@@ -45,6 +45,7 @@ mod a_waiting_source_holds_only_its_own_channel;
 mod an_identity_client_searches_where_its_parent_does;
 mod an_init_ending_the_stream_without_a_type_finishes;
 mod an_init_is_decoded_when_it_arrives;
+mod an_init_that_crossed_a_close_is_dropped;
 mod an_op_timeout_bounds_every_phase;
 mod autosave_runs_as_long_as_the_shell;
 mod b108_value_assign_mismatch;

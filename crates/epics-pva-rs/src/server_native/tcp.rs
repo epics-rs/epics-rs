@@ -78,30 +78,8 @@ const FIRST_SID: u32 = 0x0705_0301;
 
 // serverChannelID sentinel in a CREATE_CHANNEL failure reply. pvxs
 // uses `sid = -1` (serverchan.cpp:273/338) and wires it as 0xFFFFFFFF.
-// `alloc_sid` never hands this value out, so it cannot alias a live id.
+// `ChannelTable::alloc_sid` never hands this value out, so it cannot alias a live id.
 const CREATE_CHANNEL_NO_SID: u32 = u32::MAX;
-
-/// Allocate the SID for a channel about to be inserted into `channels`:
-/// the next value of the connection's counter that is neither live nor the
-/// failure sentinel, or `None` when the table cannot hold another channel.
-/// pvxs `serverchan.cpp:285-293`: refuse with "Too many Server channels"
-/// when `chanBySID` is full, else `do { sid = nextSID++; } while` the SID
-/// is in use. Called by the read loop at insert time — the one owner of
-/// `channels` — so a SID is checked against the live set it will join.
-fn alloc_sid(next: &mut u32, channels: &ChannelTable) -> Option<u32> {
-    // Every value but the sentinel is a candidate; a table holding all of
-    // them has no free SID and the skip loop below would never end.
-    if channels.len() >= u32::MAX as usize {
-        return None;
-    }
-    loop {
-        let sid = *next;
-        *next = next.wrapping_add(1);
-        if sid != CREATE_CHANNEL_NO_SID && !channels.contains_key(&sid) {
-            return Some(sid);
-        }
-    }
-}
 
 /// A pvxs `ServerConn::logRemote()` diagnostic emitted during MONITOR
 /// INIT option negotiation (`servermon.cpp:529,542,567,572`) when an
@@ -1832,8 +1810,9 @@ mod chan_table {
     use std::ops::{Deref, DerefMut};
 
     use super::{
-        Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, InitRequestCache,
-        IntroRequest, IntroWait, OpEnded, OpState, ParkedOp, PvField, RecordName, next_op_id,
+        Arc, ByteOrder, CREATE_CHANNEL_NO_SID, ChannelControl, ClientCredentials, DynSource,
+        FIRST_SID, FieldDesc, InitRequestCache, IntroRequest, IntroWait, OpEnded, OpState,
+        ParkedOp, PvField, RecordName, next_op_id,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -2076,16 +2055,51 @@ mod chan_table {
         }
     }
 
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     pub(super) struct ChannelTable {
         by_sid: HashMap<u32, ChannelState>,
         /// IOID → SID of the channel holding it in `ops` or `parked`.
         owner_by_ioid: HashMap<u32, u32>,
+        /// pvxs `ServerConn::nextSID` (`serverconn.h:141`).
+        next_sid: u32,
     }
 
     impl ChannelTable {
         pub(super) fn new() -> Self {
-            Self::default()
+            Self::starting_at(FIRST_SID)
+        }
+
+        pub(super) fn starting_at(next_sid: u32) -> Self {
+            Self {
+                by_sid: HashMap::new(),
+                owner_by_ioid: HashMap::new(),
+                next_sid,
+            }
+        }
+
+        /// The SID for a channel about to be inserted: the counter's next
+        /// value that is neither live nor the failure sentinel, or `None`
+        /// when the table cannot hold another channel (pvxs
+        /// `serverchan.cpp:285-293`).
+        pub(super) fn alloc_sid(&mut self) -> Option<u32> {
+            // A table holding every value but the sentinel has no free SID,
+            // and the skip loop below would never end.
+            if self.by_sid.len() >= u32::MAX as usize {
+                return None;
+            }
+            loop {
+                let sid = self.next_sid;
+                self.next_sid = sid.wrapping_add(1);
+                if sid != CREATE_CHANNEL_NO_SID && !self.by_sid.contains_key(&sid) {
+                    return Some(sid);
+                }
+            }
+        }
+
+        /// Whether `sid` named a channel of this connection that is gone.
+        pub(super) fn sid_is_spent(&self, sid: u32) -> bool {
+            sid.wrapping_sub(FIRST_SID) < self.next_sid.wrapping_sub(FIRST_SID)
+                && !self.by_sid.contains_key(&sid)
         }
 
         /// Open `ch` under `sid`, indexing every op it already holds. A
@@ -5883,7 +5897,7 @@ type CcTx = mpsc::Sender<CreateChannelCompletion>;
 
 /// One `(cid, name)` pair from a CREATE_CHANNEL frame, waiting for one of
 /// the connection's resolver workers. It carries no SID: the read loop
-/// allocates one at insert time ([`alloc_sid`]), against the channels it
+/// allocates one at insert time ([`ChannelTable::alloc_sid`]), against the channels it
 /// will join. `open_cred` is the credential in force when the frame was
 /// dispatched (see [`CreateChannelCompletion::open_cred`]).
 struct CreateChannelRequest {
@@ -6398,9 +6412,6 @@ pub(super) async fn handle_connection_io(
         table: ChannelTable::new(),
         peer,
     };
-    // pvxs `ServerConn::nextSID` (`serverconn.h:141`): SIDs are scoped to
-    // the connection, like the table they index.
-    let mut next_sid = FIRST_SID;
     // Receiver on the server-wide channel invalidator. A source publishes a
     // batch of PV names that must be force-disconnected out of band (PVA
     // gateway operator `:drop`/`:flush`); the read-loop arm below
@@ -6673,9 +6684,7 @@ pub(super) async fn handle_connection_io(
                         None;
                     // A resolved name still needs a SID, allocated here at the
                     // insert — the one place that hands them out.
-                    let admitted = cc
-                        .resolved
-                        .map(|resolved| (alloc_sid(&mut next_sid, &channels), resolved));
+                    let admitted = cc.resolved.map(|resolved| (channels.alloc_sid(), resolved));
                     match admitted {
                         Some((Some(sid), resolved)) => {
                             payload.put_u32(sid, order);
@@ -9042,18 +9051,23 @@ async fn handle_op(
         data_phase_owner_sid(channels, ioid, sid, kind == OpKind::Monitor)?.unwrap_or(sid)
     };
 
+    let spent = channels.sid_is_spent(sid);
     let mut ch = match channels.get_mut(&sid) {
         Some(c) => c,
-        None => {
-            // unknown SID on INIT must be connection-fatal (pvxs serverget.cpp:378-384
-            // calls bev.reset()); on data-phase it should silently drop (pvxs
-            // serverget.cpp:423-428 just returns).
-            if subcmd & 0x08 != 0 {
-                return Err(PvaError::Decode(format!(
-                    "INIT on unknown channel SID {sid} (pvxs serverget.cpp:378-384 protocol error)"
-                )));
-            }
+        None if subcmd & 0x08 == 0 => {
             return drop_unowned_exec(kind, &mut cur, inbound_order, decode_cache);
+        }
+        // The client sent it before it read the DESTROY_CHANNEL that ends the
+        // op for it. The types its pvRequest defines are the connection's.
+        None if spent => {
+            decode_init_pv_request(&mut cur, inbound_order, decode_cache)
+                .map_err(|e| PvaError::Decode(format!("INIT pvRequest: {e}")))?;
+            return Ok(());
+        }
+        None => {
+            return Err(PvaError::Decode(format!(
+                "INIT on unknown channel SID {sid} (pvxs serverget.cpp:378-384 protocol error)"
+            )));
         }
     };
 
@@ -18731,8 +18745,7 @@ mod tests {
         // Mirrors the read loop's completion arm (tcp.rs ~2895-2922): the
         // channel stores the completion's open_cred and the open callback is
         // built from `ch.open_cred`, never the (now bob) connection credential.
-        let mut next_sid = FIRST_SID;
-        let sid = alloc_sid(&mut next_sid, &channels).expect("an empty table has a free SID");
+        let sid = channels.alloc_sid().expect("an empty table has a free SID");
         channels.insert(
             sid,
             ChannelState::detached(ChannelOpen {
@@ -23431,10 +23444,16 @@ mod tests {
     #[test]
     fn alloc_sid_skips_a_live_sid_at_the_counter() {
         let source: DynSource = Arc::new(Bfr13FailSource);
-        let channels = two_channel_conn(source);
-        let mut next = 1u32;
-        assert_eq!(alloc_sid(&mut next, &channels), Some(3));
-        assert_eq!(next, 4, "the counter moves past the skipped SIDs too");
+        let mut channels = ChannelTable::starting_at(1);
+        for (sid, ch) in two_channel_conn(source).drain() {
+            channels.insert(sid, ch);
+        }
+        assert_eq!(channels.alloc_sid(), Some(3));
+        assert_eq!(
+            channels.alloc_sid(),
+            Some(4),
+            "the counter moves past the skipped SIDs too"
+        );
     }
 
     /// The counter wraps like pvxs's `nextSID++`, but the wrap must step
@@ -23442,9 +23461,8 @@ mod tests {
     /// sentinel and a live channel may never carry it.
     #[test]
     fn alloc_sid_never_hands_out_the_failure_sentinel() {
-        let channels = ChannelTable::new();
-        let mut next = CREATE_CHANNEL_NO_SID;
-        assert_eq!(alloc_sid(&mut next, &channels), Some(0));
+        let mut channels = ChannelTable::starting_at(CREATE_CHANNEL_NO_SID);
+        assert_eq!(channels.alloc_sid(), Some(0));
     }
 
     fn parked_probe(ioid: u32) -> ParkedOp {

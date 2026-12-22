@@ -1220,6 +1220,20 @@ fn alarm_status_class(condition: u16) -> i32 {
     }
 }
 
+/// The condition a mailbox PV holds for a PVA status class it was PUT, one
+/// [`alarm_status_class`] maps back to that class. No condition has a class
+/// above DB, so the rest take the first code `alarm.h` leaves unnamed.
+fn alarm_condition_of_class(class: i64) -> u16 {
+    match class {
+        0 => alarm_status::NO_ALARM,
+        1 => alarm_status::READ_ALARM,
+        2 => alarm_status::COMM_ALARM,
+        3 => alarm_status::SOFT_ALARM,
+        4 => alarm_status::DISABLE_ALARM,
+        _ => alarm_status::WRITE_ACCESS_ALARM + 1,
+    }
+}
+
 /// The one place a served PVA `timeStamp` takes the `Q:time:tag` split:
 /// pvxs splits it while filling the reply (`iocsource.cpp:239-248`), after
 /// the chain read the whole nanoseconds.
@@ -2934,7 +2948,7 @@ fn scalar_field_i64(s: &PvStructure, field: &str) -> Option<i64> {
 }
 
 /// Assign to a mailbox PV's `held` snapshot the fields present in `put`: the
-/// value, `alarm` (severity/status) and `timeStamp`. The rest stays.
+/// value, `alarm` and `timeStamp`. The rest stays.
 fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
     if let Some(leaf) = extract_put_value_leaf(put) {
         held.value = to_held_type(leaf, &held.value)?;
@@ -2946,8 +2960,14 @@ fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
         if let Some(sev) = scalar_field_i64(alarm, "severity") {
             held.alarm.severity = sev as u16;
         }
-        if let Some(status) = scalar_field_i64(alarm, "status") {
-            held.alarm.status = status as u16;
+        // A class the held condition already has says nothing new about it.
+        if let Some(class) = scalar_field_i64(alarm, "status")
+            && class != i64::from(alarm_status_class(held.alarm.status))
+        {
+            held.alarm.status = alarm_condition_of_class(class);
+        }
+        if let Some(PvField::Scalar(ScalarValue::String(message))) = alarm.get_field("message") {
+            held.alarm.amsg = message.as_str_lossy().into_owned();
         }
     }
     if let Some(PvField::Structure(ts)) = put.get_field("timeStamp") {
@@ -6111,7 +6131,7 @@ ASG(LOCKED) {
         let snap = snapshot_for(&db, b"MB:PV").await.unwrap();
         assert_eq!(snap.value, EpicsValue::Double(42.5), "value");
         assert_eq!(snap.alarm.severity, 2, "alarm.severity persisted");
-        assert_eq!(snap.alarm.status, 3, "alarm.status persisted");
+        assert_eq!(alarm_status_class(snap.alarm.status), 3, "alarm.status");
         assert_eq!(snap.user_tag, 7, "timeStamp.userTag persisted");
         let dur = snap.timestamp.since_unix_epoch();
         assert_eq!(dur.as_secs(), 1_600_000_000, "secondsPastEpoch persisted");

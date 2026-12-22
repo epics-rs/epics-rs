@@ -180,3 +180,45 @@ async fn a_put_of_another_shape_is_refused() {
         );
     }
 }
+
+/// Each alarm field reads back as it was PUT, and a later PUT that leaves
+/// them unmarked keeps them.
+#[epics_macros_rs::epics_test]
+async fn an_alarm_put_reads_back_as_put() {
+    // The classes a DB alarm condition has, and UNDEFINED.
+    for status in [0, 1, 2, 3, 4, 6] {
+        let source = mailbox(EpicsValue::Double(0.0)).await;
+        let message = PvField::Scalar(ScalarValue::String("hello".into()));
+        let alarm = [
+            ("alarm.severity", int(2)),
+            ("alarm.status", int(status)),
+            ("alarm.message", message),
+        ];
+        put(&source, &alarm).await.unwrap();
+        for value in [1.0, 2.0] {
+            let now = get(&source).await;
+            for (path, sent) in &alarm {
+                assert_eq!(leaf(&now, path), *sent, "{path} at status {status}");
+            }
+            put(&source, &[("value", double(value))]).await.unwrap();
+        }
+    }
+}
+
+/// The class a PUT repeats leaves the condition a CA client reads alone.
+#[epics_macros_rs::epics_test]
+async fn a_put_of_the_held_status_class_keeps_the_condition() {
+    let source = mailbox(EpicsValue::Double(0.0)).await;
+    let held = Snapshot::new(
+        EpicsValue::Double(1.0),
+        alarm_status::HIHI_ALARM,
+        2,
+        WallTime::now(),
+    );
+    source.db.put_pv_and_post_snapshot(PV, held).await.unwrap();
+    for (class, condition) in [(1, alarm_status::HIHI_ALARM), (0, alarm_status::NO_ALARM)] {
+        put(&source, &[("alarm.status", int(class))]).await.unwrap();
+        let snap = snapshot_for(&source.db, PV.as_bytes()).await.unwrap();
+        assert_eq!(snap.alarm.status, condition);
+    }
+}

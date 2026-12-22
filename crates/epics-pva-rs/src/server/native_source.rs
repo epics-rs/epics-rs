@@ -335,7 +335,8 @@ impl PvDatabaseSource {
             // is what lets a read move `dbnd`'s baseline (see
             // [`NativeChannel`]).
             let ch = channel_for(&db, &cache, &name, peer)?;
-            let (snap, nsec_mask) = channel_snapshot(&db, &ch.cn, &ch.value_filters).await?;
+            let (snap, nsec_mask) =
+                channel_snapshot(&db, &ch.cn, &ch.value_filters, Some(peer)).await?;
             Some((ch, snap, nsec_mask))
         }
     }
@@ -369,11 +370,15 @@ impl PvDatabaseSource {
         let property_filters = &ch.property_filters;
         // A mailbox SharedPV posts a wholly-assigned value and has no
         // record events to classify — keep the unmarked default.
-        let PvEntry::Record(rec) = channel_entry(&db, cn).await? else {
-            return self
-                .subscribe_checked_opts(checked, ctx, opts)
-                .await
-                .map(|s| (crate::server_native::source::plain_monitor_updates(s), None));
+        let rec = match channel_entry(&db, cn, Some(peer)).await? {
+            PvEntry::Record(rec) => rec,
+            PvEntry::Simple(pv) => {
+                let updates = mailbox_updates(pv).await;
+                return Some((
+                    crate::server_native::source::plain_monitor_updates(updates),
+                    None,
+                ));
+            }
         };
         // The channel's shape is settled ONCE, here, exactly as pvxs
         // settles it once per `dbChannel`: every event this stream yields
@@ -1327,7 +1332,9 @@ fn resolve_channel(db: &PvDatabase, name: &[u8]) -> Option<(ChannelName, FilterC
     Some((channel.name, channel.chain))
 }
 
-/// The database entry a resolved channel addresses.
+/// The database entry a resolved channel addresses, for the client at
+/// `peer`, whom an existence gate or search resolver may refuse it. `None` is
+/// a request that names no client, which either answers as it likes.
 ///
 /// A mailbox [`PvEntry::Simple`] is the pvxs `SharedPV` server API: it has
 /// no `dbChannel`, no field log and no filter machinery, and pvxs finds it
@@ -1335,8 +1342,12 @@ fn resolve_channel(db: &PvDatabase, name: &[u8]) -> Option<(ChannelName, FilterC
 /// there. Refusing it here keeps that answer rather than peeling the
 /// suffix off and serving the mailbox raw under a name the client believes
 /// it filtered.
-async fn channel_entry(db: &PvDatabase, cn: &ChannelName) -> Option<PvEntry> {
-    let entry = db.find_entry(&cn.record_path).await?;
+async fn channel_entry(
+    db: &PvDatabase,
+    cn: &ChannelName,
+    peer: Option<SocketAddr>,
+) -> Option<PvEntry> {
+    let entry = db.find_entry_from(&cn.record_path, peer).await?;
     if cn.json_suffix.is_some() && matches!(entry, PvEntry::Simple(_)) {
         return None;
     }
@@ -1346,7 +1357,7 @@ async fn channel_entry(db: &PvDatabase, cn: &ChannelName) -> Option<PvEntry> {
 #[cfg(test)]
 async fn snapshot_for(db: &PvDatabase, name: &[u8]) -> Option<Snapshot> {
     let (cn, filters) = resolve_channel(db, name)?;
-    channel_snapshot(db, &cn, &filters)
+    channel_snapshot(db, &cn, &filters, None)
         .await
         .map(|(snap, _)| snap)
 }
@@ -1370,8 +1381,9 @@ async fn channel_snapshot(
     db: &PvDatabase,
     cn: &ChannelName,
     filters: &FilterChain,
+    peer: Option<SocketAddr>,
 ) -> Option<(Snapshot, u64)> {
-    let mut snap = match channel_entry(db, cn).await? {
+    let mut snap = match channel_entry(db, cn, peer).await? {
         // A mailbox SharedPV has no field to address; `$` re-views a
         // string as a character array, so it is the same value and only
         // the eligibility gate applies (C `dbChannel.c:486-505`).
@@ -1559,14 +1571,14 @@ fn record_channel_desc(
 /// What CREATE_CHANNEL answers for `name`: the descriptor its reads serve,
 /// or `None` where pvxs refuses the channel. A record channel is answered
 /// from its address and takes no lock, as `onCreate` takes none.
-async fn channel_desc(db: &PvDatabase, name: &[u8]) -> Option<FieldDesc> {
+async fn channel_desc(db: &PvDatabase, name: &[u8], peer: Option<SocketAddr>) -> Option<FieldDesc> {
     let (cn, filters) = resolve_channel(db, name)?;
-    if let PvEntry::Record(rec) = channel_entry(db, &cn).await? {
+    if let PvEntry::Record(rec) = channel_entry(db, &cn, peer).await? {
         let addr = ChannelAddr::of(db, &rec, &cn.field)?;
         let render = record_channel_render(&addr, &cn, &filters)?;
         return Some(record_channel_desc(&addr, render, &filters));
     }
-    let (snap, _) = channel_snapshot(db, &cn, &filters).await?;
+    let (snap, _) = channel_snapshot(db, &cn, &filters, peer).await?;
     Some(snapshot_to_field_desc(&snap))
 }
 
@@ -1645,7 +1657,17 @@ impl ChannelSource for PvDatabaseSource {
     fn has_pv(&self, name: &[u8]) -> impl std::future::Future<Output = bool> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { channel_desc(&db, &name).await.is_some() }
+        async move { channel_desc(&db, &name, None).await.is_some() }
+    }
+
+    fn has_pv_checked(
+        &self,
+        name: &[u8],
+        ctx: crate::server_native::ChannelContext,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        let db = self.db.clone();
+        let name = RecordName::from(name);
+        async move { channel_desc(&db, &name, Some(ctx.peer)).await.is_some() }
     }
 
     /// Whether `name` is SEARCH-advertised — deliberately the looser,
@@ -1662,6 +1684,16 @@ impl ChannelSource for PvDatabaseSource {
         let db = self.db.clone();
         let name = RecordName::from(name);
         async move { db.has_name(&name).await }
+    }
+
+    fn searchable_from(
+        &self,
+        name: &[u8],
+        requester: SocketAddr,
+    ) -> impl std::future::Future<Output = bool> + Send {
+        let db = self.db.clone();
+        let name = RecordName::from(name);
+        async move { db.has_name_from(&name, Some(requester)).await }
     }
 
     /// [`Self::searchable`]'s answer on the spot, as pvxs `onSearch` answers:
@@ -1687,7 +1719,17 @@ impl ChannelSource for PvDatabaseSource {
     ) -> impl std::future::Future<Output = Option<FieldDesc>> + Send {
         let db = self.db.clone();
         let name = RecordName::from(name);
-        async move { channel_desc(&db, &name).await }
+        async move { channel_desc(&db, &name, None).await }
+    }
+
+    fn get_introspection_checked(
+        &self,
+        name: &[u8],
+        ctx: crate::server_native::ChannelContext,
+    ) -> impl std::future::Future<Output = Option<FieldDesc>> + Send {
+        let db = self.db.clone();
+        let name = RecordName::from(name);
+        async move { channel_desc(&db, &name, Some(ctx.peer)).await }
     }
 
     fn get_value(&self, name: &[u8]) -> impl std::future::Future<Output = Option<PvField>> + Send {
@@ -1695,7 +1737,7 @@ impl ChannelSource for PvDatabaseSource {
         let name = RecordName::from(name);
         async move {
             let (cn, filters) = resolve_channel(&db, &name)?;
-            let (snap, nsec_mask) = channel_snapshot(&db, &cn, &filters).await?;
+            let (snap, nsec_mask) = channel_snapshot(&db, &cn, &filters, None).await?;
             Some(snapshot_to_pv_field(&snap, nsec_mask))
         }
     }
@@ -1810,7 +1852,7 @@ impl ChannelSource for PvDatabaseSource {
             let Some((cn, filters)) = resolve_channel(&db, &name) else {
                 return Err(OpError::failed(format!("PUT: no such PV '{name}'")));
             };
-            match channel_entry(&db, &cn).await {
+            match channel_entry(&db, &cn, None).await {
                 Some(PvEntry::Simple(pv)) => pv.update_snapshot(|held| put_mailbox(held, &value)),
                 // A record-backed channel is an EXTERNAL client put, so it
                 // owes C `dbPutField` (`dbAccess.c:1242-1282`), not `dbPut`:
@@ -1883,11 +1925,14 @@ impl ChannelSource for PvDatabaseSource {
                 return Err(crate::server_native::source::put_denied(&checked, &ctx));
             }
             let name = checked.pv_name().clone();
-            let Some((cn, filters)) = resolve_channel(&db, &name) else {
-                return Err(OpError::failed(format!("PUT: no such PV '{name}'")));
-            };
-            let Some(PvEntry::Record(rec)) = channel_entry(&db, &cn).await else {
-                return self.put_value(&name, value).await;
+            let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
+            let (cn, filters) = resolve_channel(&db, &name).ok_or_else(no_such_pv)?;
+            let entry = channel_entry(&db, &cn, Some(ctx.peer)).await;
+            let rec = match entry.ok_or_else(no_such_pv)? {
+                PvEntry::Record(rec) => rec,
+                PvEntry::Simple(pv) => {
+                    return pv.update_snapshot(|held| put_mailbox(held, &value));
+                }
             };
             // pvxs reads `record._options.process` / `.block` off the INIT
             // pvRequest inside `onPut` (`singlesource.cpp:347-352`) and
@@ -1942,7 +1987,8 @@ impl ChannelSource for PvDatabaseSource {
             let name = checked.pv_name();
             let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
             let (cn, filters) = resolve_channel(&db, name).ok_or_else(no_such_pv)?;
-            let rec = match channel_entry(&db, &cn).await.ok_or_else(no_such_pv)? {
+            let entry = channel_entry(&db, &cn, Some(ctx.peer)).await;
+            let rec = match entry.ok_or_else(no_such_pv)? {
                 PvEntry::Record(rec) => rec,
                 PvEntry::Simple(pv) => {
                     let marked = prune_to_marked(&desc, &changed, 0, delta)
@@ -2026,6 +2072,7 @@ impl ChannelSource for PvDatabaseSource {
         // The op's `RemoteLogger` sink — drained by the wire layer after
         // this hook returns Ok, before the INIT reply.
         let log = ctx.log.clone();
+        let peer = ctx.peer;
         async move {
             let Some(PvField::Structure(req)) = pv_request.as_deref() else {
                 return Ok(());
@@ -2033,7 +2080,8 @@ impl ChannelSource for PvDatabaseSource {
             let Some((cn, _filters)) = resolve_channel(&db, &name) else {
                 return Ok(());
             };
-            if !matches!(channel_entry(&db, &cn).await, Some(PvEntry::Record(_))) {
+            let entry = channel_entry(&db, &cn, Some(peer)).await;
+            if !matches!(entry, Some(PvEntry::Record(_))) {
                 return Ok(());
             }
             crate::server_native::source::dbe_mask_from_pv_request(req, &log)?;
@@ -2102,29 +2150,36 @@ impl ChannelSource for PvDatabaseSource {
         &self,
         name: &[u8],
     ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
+        self.updates_for(name, None)
+    }
+
+    async fn subscribe_checked(
+        &self,
+        checked: epics_base_rs::server::access_security::AccessChecked,
+        ctx: crate::server_native::ChannelContext,
+    ) -> Option<MonitorStream<PvField>> {
+        if !checked.allows_read() {
+            return None;
+        }
+        self.updates_for(checked.pv_name(), Some(ctx.peer)).await
+    }
+}
+
+impl PvDatabaseSource {
+    /// The plain updates of `name`'s channel, for the client at `peer`.
+    fn updates_for(
+        &self,
+        name: &[u8],
+        peer: Option<SocketAddr>,
+    ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
         let db = self.db.clone();
         let events = self.events.clone();
         let name = RecordName::from(name);
         async move {
             let (cn, filters) = resolve_channel(&db, &name)?;
-            let entry = channel_entry(&db, &cn).await?;
+            let entry = channel_entry(&db, &cn, peer).await?;
             match entry {
-                PvEntry::Simple(pv) => {
-                    // pvxs `SharedPV::post()` fans every later value out to
-                    // its stored subscribers (`sharedpv.cpp:417-440`); the
-                    // simple-PV `PvSubscription` is the same mechanism —
-                    // `ProcessVariable::set` -> `notify_subscribers`.
-                    use epics_base_rs::server::pv::PvSubscription;
-                    Some(match PvSubscription::subscribe(pv).await {
-                        Ok(sub) => {
-                            MonitorStream::Upstream(UpstreamMonitor::from_pv(sub, event_field))
-                        }
-                        // Per-PV subscriber cap reached: a stream that has
-                        // ended, so the client still gets the value the
-                        // monitor is seeded with.
-                        Err(_) => MonitorStream::Channel(mpsc::channel(1).1),
-                    })
-                }
+                PvEntry::Simple(pv) => Some(mailbox_updates(pv).await),
                 PvEntry::Record(rec) => {
                     let addr = ChannelAddr::of(&db, &rec, &cn.field)?;
                     let render = record_channel_render(&addr, &cn, &filters)?;
@@ -2173,6 +2228,21 @@ impl ChannelSource for PvDatabaseSource {
                 }
             }
         }
+    }
+}
+
+/// The updates after a subscribe to the mailbox `pv`: pvxs
+/// `SharedPV::post()` fans every later value out to its stored subscribers
+/// (`sharedpv.cpp:417-440`), and the simple PV's `PvSubscription` is the same
+/// mechanism (`ProcessVariable::set` -> `notify_subscribers`).
+async fn mailbox_updates(
+    pv: Arc<epics_base_rs::server::pv::ProcessVariable>,
+) -> MonitorStream<PvField> {
+    match epics_base_rs::server::pv::PvSubscription::subscribe(pv).await {
+        Ok(sub) => MonitorStream::Upstream(UpstreamMonitor::from_pv(sub, event_field)),
+        // Per-PV subscriber cap reached: a stream that has ended, so the
+        // client still gets the value the monitor is seeded with.
+        Err(_) => MonitorStream::Channel(mpsc::channel(1).1),
     }
 }
 
@@ -4551,6 +4621,138 @@ mod tests {
         assert!(src.claims(b"GATED:PV", &from(allowed)));
         assert!(!src.claims(b"GATED:PV", &from(denied)));
         assert!(db.has_name_no_resolve(b"LAZY:PV"));
+    }
+
+    /// The operations `src` serves the client at `peer` on `name`, a mailbox
+    /// PV, out of those a client opens and uses a channel with.
+    async fn served(src: &PvDatabaseSource, name: &[u8], peer: SocketAddr) -> Vec<&'static str> {
+        let mut ctx = make_ctx("lab-pc1", "op", "ca");
+        ctx.peer = peer;
+        let checked = check_as(src, name, &ctx).await;
+        let desc = Arc::new(FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        });
+        let mut value = PvStructure::new("");
+        value
+            .fields
+            .push(("value".into(), PvField::Scalar(ScalarValue::Double(2.0))));
+        let value = PvField::Structure(value);
+        let mut marked = crate::proto::BitSet::new();
+        marked.set(1);
+        let answers = [
+            ("search", src.searchable_from(name, peer).await),
+            ("create", src.has_pv_checked(name, ctx.clone()).await),
+            (
+                "introspection",
+                src.get_introspection_checked(name, ctx.clone())
+                    .await
+                    .is_some(),
+            ),
+            (
+                "get",
+                src.read_flat_checked(checked.clone(), ctx.clone())
+                    .await
+                    .is_some(),
+            ),
+            (
+                "value",
+                src.get_value_checked(checked.clone(), ctx.clone())
+                    .await
+                    .is_some(),
+            ),
+            (
+                "put",
+                src.put_delta_checked(checked.clone(), desc, marked, &value, ctx.clone())
+                    .await
+                    .is_ok(),
+            ),
+            (
+                "whole put",
+                src.put_value_checked(checked.clone(), value, ctx.clone())
+                    .await
+                    .is_ok(),
+            ),
+            (
+                "monitor",
+                src.subscribe_seeded(checked.clone(), ctx.clone(), Default::default())
+                    .await
+                    .is_ok_and(|open| open.is_some()),
+            ),
+            (
+                "plain monitor",
+                src.subscribe_checked(checked, ctx).await.is_some(),
+            ),
+        ];
+        answers
+            .into_iter()
+            .filter_map(|(op, served)| served.then_some(op))
+            .collect()
+    }
+
+    /// The gate and the search resolver decide a channel for the client that
+    /// asks, from its search to every operation on it: a client that skips
+    /// the search gets no further than one that does not.
+    #[epics_macros_rs::epics_test]
+    async fn a_client_the_gate_or_resolver_refuses_is_served_nothing() {
+        use epics_base_rs::server::database::SearchResolver;
+        let refused: SocketAddr = "127.0.0.2:40000".parse().unwrap();
+        let served_one: SocketAddr = "127.0.0.1:40000".parse().unwrap();
+        let every_op = [
+            "search",
+            "create",
+            "introspection",
+            "get",
+            "value",
+            "put",
+            "whole put",
+            "monitor",
+            "plain monitor",
+        ];
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        db.set_existence_gate(Arc::new(move |_, peer, _| {
+            Box::pin(async move { peer != Some(refused) })
+        }))
+        .await;
+        let src = PvDatabaseSource::new(db);
+        assert!(served(&src, b"GATED:PV", refused).await.is_empty());
+        assert_eq!(served(&src, b"GATED:PV", served_one).await, every_op);
+
+        let db = Arc::new(PvDatabase::new());
+        let resolver: SearchResolver = {
+            let db = db.clone();
+            Arc::new(move |name, peer, _| {
+                let db = db.clone();
+                Box::pin(async move {
+                    peer != Some(refused) && db.add_pv(name, EpicsValue::Double(1.0)).await.is_ok()
+                })
+            })
+        };
+        db.set_search_resolver(resolver).await;
+        let src = PvDatabaseSource::new(db);
+        assert!(served(&src, b"LAZY:PV", refused).await.is_empty());
+        assert_eq!(served(&src, b"LAZY:PV", served_one).await, every_op);
+    }
+
+    /// `src`'s access decision on `name` for the client in `ctx`.
+    async fn check_as(
+        src: &PvDatabaseSource,
+        name: &[u8],
+        ctx: &ChannelContext,
+    ) -> epics_base_rs::server::access_security::AccessChecked {
+        src.access()
+            .check(
+                RecordName::from(name),
+                &ctx.creds.host,
+                &ctx.creds.account,
+                &ctx.creds.method,
+                "",
+            )
+            .await
     }
 
     /// An existence gate that answers after a yield.
@@ -9475,7 +9677,7 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
                 for dollar in ["", "$"] {
                     for chain in chains {
                         let name = format!("{rec}.{field}{dollar}{chain}");
-                        let free = channel_desc(&db, name.as_bytes()).await;
+                        let free = channel_desc(&db, name.as_bytes(), None).await;
                         let held = snapshot_for(&db, name.as_bytes())
                             .await
                             .map(|s| snapshot_to_field_desc(&s));

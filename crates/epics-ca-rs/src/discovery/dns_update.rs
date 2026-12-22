@@ -309,10 +309,13 @@ struct Registration {
 
 impl Registration {
     fn new(reg: &DnsRegistration) -> Result<Self, ClientError> {
-        let zone =
-            Name::from_str(&reg.zone).map_err(|e| ClientError::from(format!("bad zone: {e}")))?;
-        let svc_type = Name::from_str(&format!("_epics-ca._tcp.{}", reg.zone))
-            .map_err(|e| ClientError::from(format!("bad zone: {e}")))?;
+        let bad_zone = |e: ProtoError| ClientError::from(format!("bad zone {:?}: {e}", reg.zone));
+        if reg.zone.is_empty() {
+            // hickory reads it as the root zone, which is ".".
+            return Err(bad_zone("it is empty".into()));
+        }
+        let zone = Name::from_str(&reg.zone).map_err(bad_zone)?;
+        let svc_type = Name::from_str(&format!("_epics-ca._tcp.{}", reg.zone)).map_err(bad_zone)?;
         let instance_fqdn = instance_fqdn(reg, &zone)
             .map_err(|e| ClientError::from(format!("bad instance name {:?}: {e}", reg.instance)))?;
         let host_fqdn = if reg.host.ends_with('.') {

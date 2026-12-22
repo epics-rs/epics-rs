@@ -918,6 +918,23 @@ async fn a_registration_dns_cannot_carry_is_an_error_and_sends_nothing() {
     assert_eq!(dns.records().len(), 3);
 }
 
+/// A zone may be bad by itself, or too long only below the service name.
+#[test]
+fn a_bad_zone_is_quoted_in_the_error() {
+    for zone in [
+        String::new(),
+        "two..dots".to_string(),
+        vec!["i".repeat(60); 4].join("."),
+    ] {
+        let registration = DnsRegistration {
+            zone: zone.clone(),
+            ..Default::default()
+        };
+        let error = registration.check().unwrap_err().to_string();
+        assert!(error.contains(&format!("bad zone {zone:?}")), "{error}");
+    }
+}
+
 /// A server whose startup is cancelled during the first attempt.
 #[tokio::test]
 async fn a_register_call_dropped_during_its_attempt_unregisters() {

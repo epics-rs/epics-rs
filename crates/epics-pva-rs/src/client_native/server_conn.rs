@@ -5685,6 +5685,7 @@ pub(crate) mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (go, gone) = oneshot::channel::<()>();
+        let (replied, reply) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             sock.write_all(&set_byte_order()).await.unwrap();
@@ -5693,6 +5694,7 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
             let _ = read_validation_reply(&mut sock).await;
+            let _ = replied.send(());
             // Never CONNECTION_VALIDATED.
             let mut sink = [0u8; 64];
             while sock.read(&mut sink).await.is_ok_and(|n| n > 0) {}
@@ -5724,6 +5726,12 @@ pub(crate) mod tests {
         .await;
         clock.advance(Duration::from_secs(30));
         go.send(()).unwrap();
+        // The byte order alone arms a deadline at 70 s when it is read after the
+        // advance, so only the reply says that the last byte has been read.
+        tokio::time::timeout(fact_budget::FACT_BUDGET, reply)
+            .await
+            .expect("the client never answered the validation request")
+            .unwrap();
         within_budget(
             "the handshake deadline never moved to the last byte",
             || clock.armed().contains(&Duration::from_secs(70)),

@@ -323,17 +323,26 @@ pub struct ExternalIface {
     pub v6: Option<std::net::Ipv6Addr>,
 }
 
+/// One address of an up interface, loopback included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalAddr {
+    /// Interface name.
+    pub name: String,
+    /// Kernel interface index.
+    pub index: u32,
+    pub ip: std::net::IpAddr,
+}
+
 /// pvxs `IfaceMap::all_external()` (`evhelper.cpp:898-905`): every up
 /// interface with an IPv4 or IPv6 address, loopback included, in name
-/// order (`osdSockExt.cpp:259-315`). Walks `getifaddrs` itself on unix so
-/// that an interface with only an `fe80::` address is kept.
+/// order (`osdSockExt.cpp:259-315`).
 pub fn all_external() -> io::Result<Vec<ExternalIface>> {
     let mut by_name = std::collections::BTreeMap::<String, ExternalIface>::new();
-    let mut add = |name: &str, index: u32, ip: std::net::IpAddr| {
+    for ExternalAddr { name, index, ip } in external_addrs()? {
         let entry = by_name
-            .entry(name.to_string())
+            .entry(name.clone())
             .or_insert_with(|| ExternalIface {
-                name: name.to_string(),
+                name,
                 index,
                 v4: None,
                 v6: None,
@@ -342,7 +351,40 @@ pub fn all_external() -> io::Result<Vec<ExternalIface>> {
             std::net::IpAddr::V4(ip) => entry.v4 = Some(entry.v4.map_or(ip, |cur| cur.min(ip))),
             std::net::IpAddr::V6(ip) => entry.v6 = Some(entry.v6.map_or(ip, |cur| cur.min(ip))),
         }
-    };
+    }
+    Ok(by_name.into_values().collect())
+}
+
+/// The name and index of every interface, up or not, with an address or
+/// without.
+pub fn iface_indexes() -> io::Result<Vec<(String, u32)>> {
+    #[cfg(unix)]
+    // SAFETY: if_nameindex / if_freenameindex pairing; the array ends in an
+    // entry of index 0 and a null name, and is freed exactly once.
+    unsafe {
+        let head = libc::if_nameindex();
+        if head.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut out = Vec::new();
+        let mut cur = head;
+        while (*cur).if_index != 0 && !(*cur).if_name.is_null() {
+            let name = std::ffi::CStr::from_ptr((*cur).if_name);
+            out.push((name.to_string_lossy().into_owned(), (*cur).if_index));
+            cur = cur.add(1);
+        }
+        libc::if_freenameindex(head);
+        Ok(out)
+    }
+    #[cfg(not(unix))]
+    super::win_adapters::adapter_indexes()
+}
+
+/// Every address of [`all_external`]'s interfaces, in the OS's order. Walks
+/// `getifaddrs` itself on unix so that an interface with only an `fe80::`
+/// address is kept.
+pub fn external_addrs() -> io::Result<Vec<ExternalAddr>> {
+    let mut out = Vec::new();
     #[cfg(unix)]
     // SAFETY: standard getifaddrs / freeifaddrs pairing; every pointer is
     // dereferenced only while non-null, and the list is freed exactly once.
@@ -380,15 +422,25 @@ pub fn all_external() -> io::Result<Vec<ExternalIface>> {
                 let sin6 = &*(ifa.ifa_addr as *const libc::sockaddr_in6);
                 std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr).into()
             };
-            add(name, index, ip);
+            out.push(ExternalAddr {
+                name: name.to_string(),
+                index,
+                ip,
+            });
         }
         libc::freeifaddrs(head);
     }
     #[cfg(not(unix))]
-    for a in super::win_adapters::up_adapter_addrs()? {
-        add(&a.name, a.index, a.ip);
-    }
-    Ok(by_name.into_values().collect())
+    out.extend(
+        super::win_adapters::up_adapter_addrs()?
+            .into_iter()
+            .map(|a| ExternalAddr {
+                name: a.name,
+                index: a.index,
+                ip: a.ip,
+            }),
+    );
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -451,6 +503,25 @@ mod tests {
             .unwrap_or_else(|| panic!("loopback missing: {all:?}"));
         assert_ne!(lo.index, 0, "{lo:?}");
         assert!(all.windows(2).all(|w| w[0].name < w[1].name), "{all:?}");
+    }
+
+    /// Each address is on an interface [`iface_indexes`] names the same way.
+    #[test]
+    fn every_address_is_on_a_listed_interface() {
+        let addrs = external_addrs().expect("getifaddrs must succeed on the host");
+        let indexes = iface_indexes().expect("if_nameindex must succeed on the host");
+        assert!(
+            addrs.iter().any(|a| a.ip == Ipv4Addr::LOCALHOST),
+            "{addrs:?}"
+        );
+        for a in addrs {
+            // An IPv4 alias label (`eth0:1`) is an address's, not an interface's.
+            let on = a.name.split(':').next().unwrap_or_default();
+            assert!(
+                indexes.contains(&(on.to_string(), a.index)),
+                "{a:?} {indexes:?}"
+            );
+        }
     }
 
     #[test]

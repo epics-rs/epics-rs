@@ -10,6 +10,7 @@ use epics_ca_rs::copt::{self, CTool};
 use epics_ca_rs::protocol::eca_message;
 use epics_ca_rs::{CaError, CaOp, DbFieldType, EpicsValue};
 use epics_libcom_rs::cfmt::CFloat;
+use std::process::ExitCode;
 use std::time::SystemTime;
 
 /// `printf("%s\n", line)` with a name column that is the name's bytes.
@@ -360,7 +361,7 @@ fn last_of_pair(matches: &clap::ArgMatches, this_id: &str, that_id: &str) -> (bo
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let parsed = TOOL.get_matches(Args::command());
     let matches = parsed.matches();
     let args = Args::from_arg_matches(matches).expect("clap validated the arguments");
@@ -611,61 +612,70 @@ async fn main() {
             std::process::exit(1);
         }
     };
-    if let Some(done) = completion {
-        // The CLI `-w` timeout bounds the callback wait (caput.c:565).
-        match epics_base_rs::runtime::task::timeout(timeout, done).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                epics_libcom_rs::stderr_println!(
-                    "{} occurred writing data: {}",
-                    erl_error(),
-                    eca_message(e.to_eca_status(CaOp::Write))
-                );
-                std::process::exit(1);
-            }
-            // C goes on to read back and exits 0 (caput.c:565-589), which
-            // hides the failure from a script.
-            Err(_) => {
-                epics_libcom_rs::stderr_println!("Write callback operation timed out");
-                std::process::exit(1);
+    // From here on the server is owed the put, which only a client that ends
+    // has sent: no exit but the one below.
+    let ended = 'put: {
+        if let Some(done) = completion {
+            // The CLI `-w` timeout bounds the callback wait (caput.c:565).
+            match epics_base_rs::runtime::task::timeout(timeout, done).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    epics_libcom_rs::stderr_println!(
+                        "{} occurred writing data: {}",
+                        erl_error(),
+                        eca_message(e.to_eca_status(CaOp::Write))
+                    );
+                    break 'put ExitCode::FAILURE;
+                }
+                // C goes on to read back and exits 0 (caput.c:565-589), which
+                // hides the failure from a script.
+                Err(_) => {
+                    epics_libcom_rs::stderr_println!("Write callback operation timed out");
+                    break 'put ExitCode::FAILURE;
+                }
             }
         }
-    }
 
-    // Re-read for echoing to stdout (matches C caput which always reads the PV
-    // back after the put, caput.c:583). Same readback type selection as the
-    // `Old :` read above, so an ENUM `New :` value also echoes as the state
-    // label. C returns THIS readback's status as caput's exit status
-    // (caput.c:583,589), and inside `caget()` only `!nConn` yields a non-zero
-    // return (`caput.c:181`) — see [`Readback`]. A read TIMEOUT does NOT:
-    // C prints `New : <name> <zeroed value>` and exits 0.
-    if !terse {
-        // C `caput -t` suppresses the label, not the read (caput.c:580-583).
-        epics_libcom_rs::epics_print!("New : ");
-    }
-    let rb = classify_readback(
-        read_display(ch.clone()).await,
-        native_type,
-        read_as_string,
-        read_elems,
-        long_mode,
-    );
-    if let Some(warning) = readback_stderr(&rb) {
-        epics_libcom_rs::stderr_println!("{warning}");
-    }
-    match readback_line(&rb, &name_col, sep, &fmt, terse, long_mode) {
-        Some(line) => print_line(&line),
-        // `!nConn`: C's `caget()` returns 1 from `caput.c:181` BEFORE its
-        // print loop, so it emits NOTHING for this PV — no stdout line (not
-        // even a newline after the `New : ` prefix) and no stderr
-        // diagnostic. That return value IS caput's exit status
-        // (`caput.c:583,589`). Flush so the bare prefix reaches stdout
-        // before the process exits.
-        None => {
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            std::process::exit(1);
+        // Re-read for echoing to stdout (matches C caput which always reads the PV
+        // back after the put, caput.c:583). Same readback type selection as the
+        // `Old :` read above, so an ENUM `New :` value also echoes as the state
+        // label. C returns THIS readback's status as caput's exit status
+        // (caput.c:583,589), and inside `caget()` only `!nConn` yields a non-zero
+        // return (`caput.c:181`) — see [`Readback`]. A read TIMEOUT does NOT:
+        // C prints `New : <name> <zeroed value>` and exits 0.
+        if !terse {
+            // C `caput -t` suppresses the label, not the read (caput.c:580-583).
+            epics_libcom_rs::epics_print!("New : ");
         }
-    }
+        let rb = classify_readback(
+            read_display(ch.clone()).await,
+            native_type,
+            read_as_string,
+            read_elems,
+            long_mode,
+        );
+        if let Some(warning) = readback_stderr(&rb) {
+            epics_libcom_rs::stderr_println!("{warning}");
+        }
+        match readback_line(&rb, &name_col, sep, &fmt, terse, long_mode) {
+            Some(line) => {
+                print_line(&line);
+                ExitCode::SUCCESS
+            }
+            // `!nConn`: C's `caget()` returns 1 from `caput.c:181` BEFORE its
+            // print loop, so it emits NOTHING for this PV — no stdout line (not
+            // even a newline after the `New : ` prefix) and no stderr
+            // diagnostic. That return value IS caput's exit status
+            // (`caput.c:583,589`). Flush so the bare prefix reaches stdout
+            // before the process exits.
+            None => {
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                ExitCode::FAILURE
+            }
+        }
+    };
+    client.shutdown().await;
+    ended
 }
 
 /// What `caput-rs` will write. Like C `caput`, every value travels as an

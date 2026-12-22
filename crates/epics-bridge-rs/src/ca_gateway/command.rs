@@ -452,7 +452,8 @@ impl CommandHandler {
     /// the command-file path matches C exactly while the control-PV /
     /// programmatic APIs keep the extensions.
     pub async fn process_file(&self, path: &PathBuf) -> BridgeResult<String> {
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read(path)?;
+        let content = String::from_utf8_lossy(&content);
 
         // Pass 1: collapse the file into C's four flags and report invalid
         // tokens. Case-sensitive exact match, mirroring C `strcmp`.
@@ -996,6 +997,31 @@ mod tests {
         assert!(done.is_err(), "{done:?}");
         let written = std::fs::read_to_string(&report).unwrap();
         assert!(written.contains("R3 (access security report)"), "{written}");
+    }
+
+    /// C `gateCommands` compares bytes: one in a comment that is no UTF-8
+    /// stops no command, and one in a token makes that token invalid.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_command_file_may_hold_bytes_that_are_no_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join("gw.command");
+        std::fs::write(
+            dir.path().join("gw.access"),
+            "ASG(DEFAULT) { RULE(1,READ) }",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("gw.pvlist"), "Beam.* ALLOW\n").unwrap();
+        for (file, rules) in [
+            (&b"# r\xe9glages\nAS # \xb0\n"[..], 1),
+            (&b"\xe9 AS\n"[..], 1),
+            (&b"AS\xe9\n"[..], 0),
+        ] {
+            std::fs::write(&commands, file).unwrap();
+            let (handler, pvlist, _access, _beacon) = handler_reading(dir.path());
+            handler.process_file(&commands).await.unwrap();
+            assert_eq!(pvlist.load().entries().len(), rules, "{file:?}");
+        }
     }
 
     /// C `reInitialize` clears every INP channel before the new load creates

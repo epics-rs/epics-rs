@@ -454,7 +454,7 @@ impl PvRequestExpr {
     /// True iff the expression selects a specific subset of fields.
     /// (Empty fields list = select-all.)
     pub fn has_field_selectors(&self) -> bool {
-        !self.fields.is_empty()
+        self.fields.iter().any(|f| segments(f).next().is_some())
     }
 
     /// Just the top-level field names (first dotted segment) — useful
@@ -462,8 +462,7 @@ impl PvRequestExpr {
     /// selectors like `alarm.severity` are flattened to `alarm`.
     pub fn top_level_fields(&self) -> Vec<&str> {
         let mut out = Vec::new();
-        for f in &self.fields {
-            let head = f.split('.').next().unwrap_or(f);
+        for head in self.fields.iter().filter_map(|f| segments(f).next()) {
             if !out.contains(&head) {
                 out.push(head);
             }
@@ -549,6 +548,12 @@ fn set_option<V>(options: &mut Vec<(String, V)>, key: String, value: V) {
     }
 }
 
+/// The member names of a dotted field path. An empty segment names nothing
+/// (pvxs `CommonBase::_field`, clientreq.cpp:48-54).
+fn segments(path: &str) -> impl Iterator<Item = &str> {
+    path.split('.').filter(|name| !name.is_empty())
+}
+
 /// A structure of a pvRequest: the members selected in it and the options of
 /// its `_options` member, each name once.
 #[derive(Default)]
@@ -558,22 +563,18 @@ struct Selector {
 }
 
 impl Selector {
-    /// The structure at the dotted `path` below this one, selecting it. An
-    /// empty segment names nothing (pvxs `CommonBase::_field`,
-    /// clientreq.cpp:48-54).
+    /// The structure at the dotted `path` below this one, selecting it.
     fn at(&mut self, path: &str) -> &mut Self {
-        path.split('.')
-            .filter(|name| !name.is_empty())
-            .fold(self, |node, name| {
-                let i = match node.members.iter().position(|(n, _)| n == name) {
-                    Some(i) => i,
-                    None => {
-                        node.members.push((name.to_string(), Self::default()));
-                        node.members.len() - 1
-                    }
-                };
-                &mut node.members[i].1
-            })
+        segments(path).fold(self, |node, name| {
+            let i = match node.members.iter().position(|(n, _)| n == name) {
+                Some(i) => i,
+                None => {
+                    node.members.push((name.to_string(), Self::default()));
+                    node.members.len() - 1
+                }
+            };
+            &mut node.members[i].1
+        })
     }
 
     fn request(&self) -> (FieldDesc, PvField) {
@@ -1445,6 +1446,26 @@ mod tests {
             PvRequestExpr::parse("field(a.b{c,d})").unwrap(),
             PvRequestExpr::parse("field(a.b.c,a.b.d)").unwrap()
         );
+    }
+
+    #[test]
+    fn an_empty_path_segment_selects_nothing() {
+        let expr = |path: &str| PvRequestExpr {
+            fields: vec![path.into()],
+            ..Default::default()
+        };
+        for (path, same) in [(".value", "value"), ("alarm..severity.", "alarm.severity")] {
+            let (got, want) = (expr(path), expr(same));
+            assert_eq!(got.to_field_desc(), want.to_field_desc(), "{path}");
+            assert_eq!(got.top_level_fields(), want.top_level_fields(), "{path}");
+            assert!(got.has_field_selectors(), "{path}");
+        }
+        for path in ["", "."] {
+            let (got, all) = (expr(path), PvRequestExpr::default());
+            assert_eq!(got.to_field_desc(), all.to_field_desc(), "{path:?}");
+            assert!(got.top_level_fields().is_empty(), "{path:?}");
+            assert!(!got.has_field_selectors(), "{path:?}");
+        }
     }
 
     #[test]

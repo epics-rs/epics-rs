@@ -185,25 +185,32 @@ impl FieldDesc {
     /// bit. Returns `None` for a missing segment; the empty path is the
     /// root's full span.
     pub(crate) fn bit_span_for_path(&self, path: &str) -> Option<(usize, usize)> {
+        let names = (!path.is_empty()).then(|| path.split('.'));
+        self.bit_span_of(names.into_iter().flatten())
+    }
+
+    /// [`Self::bit_span_for_path`] of the member each of `names` leads to.
+    pub(crate) fn bit_span_of<'a>(
+        &self,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Option<(usize, usize)> {
         let mut desc = self;
         let mut base = 0;
-        if !path.is_empty() {
-            for head in path.split('.') {
-                let FieldDesc::Structure { fields, .. } = desc else {
-                    return None;
-                };
-                let mut offset = base + 1;
-                let mut found = None;
-                for (name, child) in fields {
-                    if name == head {
-                        found = Some(child);
-                        break;
-                    }
-                    offset += child.total_bits();
+        for head in names {
+            let FieldDesc::Structure { fields, .. } = desc else {
+                return None;
+            };
+            let mut offset = base + 1;
+            let mut found = None;
+            for (name, child) in fields {
+                if name == head {
+                    found = Some(child);
+                    break;
                 }
-                desc = found?;
-                base = offset;
+                offset += child.total_bits();
             }
+            desc = found?;
+            base = offset;
         }
         Some((base, base + desc.total_bits()))
     }

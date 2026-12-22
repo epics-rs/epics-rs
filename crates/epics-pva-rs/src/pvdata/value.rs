@@ -175,13 +175,13 @@ impl Value {
     /// The addressed leaf must still resolve to a scalar — `set()` writes
     /// scalars only and does not grow an array.
     pub fn set<T: IntoScalarValue>(&mut self, path: &str, v: T) -> Result<(), ValueError> {
-        let bit = self.bit_for_value_path(path);
-        let leaf = self
-            .lookup_mut(path)
-            .ok_or_else(|| ValueError::NoField(path.into()))?;
+        let nofield = || ValueError::NoField(path.into());
+        let segs = parse_path(path)?;
+        let bit = self.bit_of(&segs).ok_or_else(nofield)?;
+        let leaf = self.lookup_mut_in(&segs).ok_or_else(nofield)?;
         let target_type = match leaf {
             PvField::Scalar(sv) => sv.scalar_type(),
-            _ => return Err(ValueError::NoField(path.into())),
+            _ => return Err(nofield()),
         };
         let new_scalar = v
             .into_scalar(target_type)
@@ -190,9 +190,7 @@ impl Value {
                 target: format!("{target_type:?}"),
             })?;
         *leaf = PvField::Scalar(new_scalar);
-        if let Some(bit) = bit {
-            self.marks.set(bit);
-        }
+        self.marks.set(bit);
         Ok(())
     }
 
@@ -394,14 +392,17 @@ impl Value {
     /// (where the static descriptor is lost) is limited to an
     /// already-selected matching member.
     pub fn lookup_mut(&mut self, path: &str) -> Option<&mut PvField> {
-        let segs = parse_path(path).ok()?;
+        self.lookup_mut_in(&parse_path(path).ok()?)
+    }
+
+    fn lookup_mut_in(&mut self, segs: &[PathSeg]) -> Option<&mut PvField> {
         // Clone the Arc so the descriptor cursor is independent of the
         // `&mut self.field` borrow taken below — both are needed at once
         // to select a union arm by its descriptor.
         let desc = Arc::clone(&self.desc);
         let mut cur = CurMut::Field(&mut self.field);
         let mut dcur: Option<&FieldDesc> = Some(desc.as_ref());
-        for seg in &segs {
+        for seg in segs {
             let (next_cur, next_desc) = step_mut(cur, dcur, seg)?;
             cur = next_cur;
             dcur = next_desc;
@@ -418,15 +419,15 @@ impl Value {
     /// therefore marks its nearest containing structure field. For a
     /// plain dotted path this is just the leaf's own bit.
     fn bit_for_value_path(&self, path: &str) -> Option<usize> {
-        let cut = [path.find("->"), path.find('[')]
-            .into_iter()
-            .flatten()
-            .min();
-        let prefix = match cut {
-            Some(i) => path[..i].trim_end_matches('.'),
-            None => path,
-        };
-        self.desc.bit_for_path(prefix)
+        self.bit_of(&parse_path(path).ok()?)
+    }
+
+    fn bit_of(&self, segs: &[PathSeg]) -> Option<usize> {
+        let names = segs.iter().map_while(|seg| match seg {
+            PathSeg::Field(name) => Some(name.as_str()),
+            _ => None,
+        });
+        self.desc.bit_span_of(names).map(|(bit, _)| bit)
     }
 
     /// Replace the whole [`PvField`] at a dotted path, descending only
@@ -599,10 +600,13 @@ fn parse_path(path: &str) -> Result<Vec<PathSeg>, ValueError> {
     Ok(segs)
 }
 
-/// Read an identifier up to the next path delimiter (`.`, `[`, or the
-/// `-` that begins `->`).
+/// Read an identifier up to the next path delimiter (`.`, `[` or `->`).
 fn take_ident(s: &str) -> (&str, &str) {
-    let end = s.find(['.', '[', '-']).unwrap_or(s.len());
+    let end = [s.find(['.', '[']), s.find("->")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(s.len());
     (&s[..end], &s[end..])
 }
 
@@ -1850,6 +1854,47 @@ mod tests {
         assert_eq!(dst.get_as::<i32>("alarm.status").unwrap(), 9);
         assert!(dst.is_marked("alarm"));
         assert!(dst.is_marked("alarm.severity"));
+    }
+
+    /// Every way to spell a path reaches the member and its mark bit alike.
+    #[test]
+    fn a_path_marks_the_member_it_writes() {
+        let int = || FieldDesc::Scalar(ScalarType::Int);
+        let inner = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("x-y".into(), int())].into(),
+        };
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("value".into(), int()),
+                ("a-b".into(), inner),
+                ("u".into(), union_value_desc()),
+            ]
+            .into(),
+        };
+        for (path, member) in [
+            ("value", "value"),
+            (".value", "value"),
+            ("a-b.x-y", "a-b.x-y"),
+            (".a-b.x-y", "a-b.x-y"),
+        ] {
+            let mut v = Value::create_from(desc.clone());
+            v.set(path, 7i32).unwrap();
+            assert_eq!(v.iter_marked(), [member], "{path}");
+            assert_eq!(v.get_as::<i32>(path).unwrap(), 7, "{path}");
+            assert!(v.has(path) && v.is_marked(path), "{path}");
+        }
+        for path in [".", "value.", "..value", "a-b..x-y", "u.->floatValue"] {
+            let mut v = Value::create_from(desc.clone());
+            let before = v.field().clone();
+            assert!(
+                matches!(v.set(path, 7i32), Err(ValueError::NoField(p)) if p == path),
+                "{path}"
+            );
+            assert!(!v.has(path), "{path}");
+            assert_eq!(v.field(), &before, "{path}");
+        }
     }
 
     #[test]

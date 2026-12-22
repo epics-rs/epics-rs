@@ -675,8 +675,9 @@ struct Delivering {
     consumer: Consumer,
     /// Client-side deadband: suppress callback if |new - old| < deadband.
     deadband: f64,
-    /// Last delivered scalar value (for deadband filtering) on the current
-    /// connection.
+    /// The scalar of the last update the consumer was given, `None` when
+    /// that was an error, a disconnect or no scalar: the value the deadband
+    /// compares with is the one the consumer still holds.
     last_value: Option<f64>,
     /// Diagnostic counter — number of overflow-coalesce events for
     /// this subscription. Mirrors `dbEvent.c::pevent->nreplace`.
@@ -685,21 +686,25 @@ struct Delivering {
 
 impl Delivering {
     fn value(&mut self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
-        if self.deadband > 0.0
-            && let Some(new_val) = snapshot.value.to_f64()
-        {
-            if let Some(old_val) = self.last_value
-                && (new_val - old_val).abs() < self.deadband
+        if self.deadband > 0.0 {
+            let new = snapshot.value.to_f64();
+            if let (Some(new), Some(old)) = (new, self.last_value)
+                && (new - old).abs() < self.deadband
             {
                 return MonitorDeliveryOutcome::Filtered;
             }
-            self.last_value = Some(new_val);
+            self.last_value = new;
         }
         let outcome = self.consumer.value(snapshot);
         if let MonitorDeliveryOutcome::Slotted = outcome {
             self.nreplace = self.nreplace.saturating_add(1);
         }
         outcome
+    }
+
+    fn error(&mut self, err: CaError) -> MonitorDeliveryOutcome {
+        self.last_value = None;
+        self.consumer.error(err)
     }
 }
 
@@ -748,26 +753,21 @@ impl SubscriptionSink {
         let update = decode_update(data_type, count, data);
         self.deliver(|delivering| match update {
             Ok(snapshot) => delivering.value(snapshot),
-            Err(e) => delivering.consumer.error(e),
+            Err(e) => delivering.error(e),
         })
     }
 
     pub(crate) fn status(&self, eca_status: u32) -> MonitorDeliveryOutcome {
         self.deliver(|delivering| {
-            delivering.consumer.error(super::types::server_failure(
+            delivering.error(super::types::server_failure(
                 eca_status,
                 CaError::ServerError,
             ))
         })
     }
 
-    /// The channel left the connected set: the deadband starts over with
-    /// the next connection.
     fn disconnected(&self) {
-        self.deliver(|delivering| {
-            delivering.last_value = None;
-            delivering.consumer.error(CaError::Disconnected)
-        });
+        self.deliver(|delivering| delivering.error(CaError::Disconnected));
     }
 
     fn is_gone(&self) -> bool {
@@ -2127,6 +2127,41 @@ mod tests {
                 Ok(EpicsValue::Long(10)),
                 Err(ECA_DISCONN),
                 Ok(EpicsValue::Long(11)),
+            ]
+        );
+    }
+
+    /// Revoked and restored read access: rsrv sends ECA_NORDACCESS, then the
+    /// current value again (`camessage.c:1117-1124`), often the one the
+    /// subscriber last had.
+    #[test]
+    fn the_first_update_after_an_error_passes_the_deadband() {
+        use epics_base_rs::error::eca::ECA_NORDACCESS;
+        const UNDECODABLE: u16 = 99;
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(8);
+        reg.add(deadband_record(1, Consumer::Handle(tx), 5.0));
+        post_long(&mut reg, 10);
+        reg.on_monitor_error(1, ECA_NORDACCESS);
+        post_long(&mut reg, 10);
+        assert!(matches!(
+            post_long(&mut reg, 14),
+            MonitorDeliveryOutcome::Filtered
+        ));
+        reg.on_monitor_data(1, UNDECODABLE, 1, &[0; 8]);
+        post_long(&mut reg, 14);
+
+        let seen: Vec<_> = std::iter::from_fn(|| rx.take_raw())
+            .map(|update| update.map(|s| s.value).ok())
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                Some(EpicsValue::Long(10)),
+                None,
+                Some(EpicsValue::Long(10)),
+                None,
+                Some(EpicsValue::Long(14)),
             ]
         );
     }

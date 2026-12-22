@@ -381,7 +381,9 @@ dropped its `MonitorHandle`) it returns `ConsumerGone` and the
 coordinator cancels the subscription.
 
 Client-side deadband (`deadband > 0`) suppresses scalar updates whose
-absolute change is below the threshold. Disabled (0.0) by default.
+absolute change from the last update the consumer was given is below the
+threshold; the first one after an error or a disconnect always passes.
+Disabled (0.0) by default.
 
 `mark_disconnected(&[cid])` sets `needs_restore = true` and hands each
 record's consumer the disconnect (`Consumer::disconnected`).

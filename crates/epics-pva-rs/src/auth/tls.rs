@@ -248,7 +248,14 @@ fn server_config(
     let Identity { leaf, key } =
         identity.ok_or_else(|| TlsConfigError::NoKey(path.to_path_buf()))?;
     validate_leaf_cert(&leaf, path, false)?;
-    let CaCerts { all, roots } = CaCerts::sort(path, others);
+    let ca_certs = CaCerts::sort(path, others);
+    if require_client_cert && ca_certs.roots.is_empty() {
+        return Err(TlsConfigError::Verifier(format!(
+            "client_cert=require, but {}",
+            ca_certs.no_root(path, "client")
+        )));
+    }
+    let CaCerts { all, roots, .. } = ca_certs;
     let trust_roots = Arc::new(roots);
 
     // As pvxs `ossl.cpp:346` (`tls` `b3a10bf0`), a client is always asked for
@@ -269,10 +276,6 @@ fn server_config(
                 .build()
                 .map_err(|e| TlsConfigError::Verifier(e.to_string()))?,
         )
-    } else if require_client_cert {
-        return Err(TlsConfigError::Verifier(format!(
-            "client_cert=require, but {path:?} has no root CA certificate to verify a client with"
-        )));
     } else {
         // Nothing could be verified, so nothing is asked for.
         builder.with_no_client_auth()
@@ -331,13 +334,11 @@ fn client_config(
     let mut trust_roots = RootCertStore::empty();
     if let Some((path, password)) = ca_keychain {
         let certs = load_ca_certs(&path, password.as_deref())?;
-        let CaCerts { roots, .. } = CaCerts::sort(&path, certs);
-        if roots.is_empty() {
-            return Err(TlsConfigError::Verifier(format!(
-                "{path:?} has no root CA certificate to verify a server with"
-            )));
+        let ca_certs = CaCerts::sort(&path, certs);
+        if ca_certs.roots.is_empty() {
+            return Err(TlsConfigError::Verifier(ca_certs.no_root(&path, "server")));
         }
-        trust_roots.roots.extend(roots.roots);
+        trust_roots.roots.extend(ca_certs.roots.roots);
     }
     let mut identity = None;
     let mut sent_along = Vec::new();
@@ -367,16 +368,16 @@ fn client_config(
                 Err(e) => return Err(e),
             }
         }
-        let CaCerts { all, roots } = CaCerts::sort(&path, others);
-        sent_along = all;
-        trust_roots.roots.extend(roots.roots);
-        if trust_roots.is_empty() {
+        let ca_certs = CaCerts::sort(&path, others);
+        if trust_roots.is_empty() && ca_certs.roots.is_empty() {
             warn(
                 "Unable to setup TLS.  Disabled for client",
-                format_args!("{path:?} has no root CA certificate to verify a server with"),
+                format_args!("{}", ca_certs.no_root(&path, "server")),
             );
             return Ok(None);
         }
+        sent_along = ca_certs.all;
+        trust_roots.roots.extend(ca_certs.roots.roots);
         if let Some(e) = not_shown {
             warn(
                 "Servers are shown no client certificate",
@@ -596,28 +597,51 @@ struct CaCerts {
     /// The self-signed ones. An intermediate must not be here: whoever it
     /// signed would be let in without the root's owner having a say.
     roots: RootCertStore,
+    /// Which certificates are not in `roots`, and why.
+    not_roots: Vec<String>,
 }
 
 impl CaCerts {
     fn sort(path: &Path, certs: Vec<CertificateDer<'static>>) -> Self {
         let mut all = Vec::new();
         let mut roots = RootCertStore::empty();
+        let mut not_roots = Vec::new();
         for der in certs {
             let Ok((_, cert)) = x509_parser::parse_x509_certificate(&der) else {
                 tracing::warn!(?path, "ignoring a certificate that does not parse");
+                not_roots.push("one certificate does not parse".to_string());
                 continue;
             };
+            let (subject, issuer) = (cert.subject(), cert.issuer());
             let self_signed = is_self_signed(&cert);
             if !is_ca(&cert, self_signed) {
-                tracing::warn!(?path, subject = %cert.subject(), "ignoring a non-CA certificate");
+                tracing::warn!(?path, %subject, "ignoring a non-CA certificate");
+                let but = if self_signed { "self-signed, but " } else { "" };
+                not_roots.push(format!("{subject} is {but}not a CA certificate"));
                 continue;
             }
-            if self_signed && let Err(error) = roots.add(der.clone()) {
-                tracing::warn!(?path, subject = %cert.subject(), %error, "root CA not usable");
+            if !self_signed {
+                not_roots.push(format!("{subject} is a CA certificate signed by {issuer}"));
+            } else if let Err(error) = roots.add(der.clone()) {
+                tracing::warn!(?path, %subject, %error, "root CA not usable");
+                not_roots.push(format!("{subject} is not usable: {error}"));
             }
             all.push(der);
         }
-        Self { all, roots }
+        Self {
+            all,
+            roots,
+            not_roots,
+        }
+    }
+
+    /// What is wrong with `path` for whoever needs a root to verify `peer`.
+    fn no_root(&self, path: &Path, peer: &str) -> String {
+        let mut wrong = format!("{path:?} has no root CA certificate to verify a {peer} with");
+        if !self.not_roots.is_empty() {
+            wrong += &format!(": {}", self.not_roots.join("; "));
+        }
+        wrong
     }
 }
 
@@ -2433,6 +2457,12 @@ mod tests {
             Self { cert, key }
         }
 
+        fn self_signed(params: rcgen::CertificateParams) -> Self {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            Self { cert, key }
+        }
+
         fn issue(&self, params: rcgen::CertificateParams) -> Self {
             let key = rcgen::KeyPair::generate().unwrap();
             let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
@@ -2821,6 +2851,31 @@ mod tests {
                 panic!("no client could ever connect");
             };
             assert!(err.to_string().contains("no root CA certificate"), "{err}");
+        }
+    }
+
+    /// pvxs trusts no such certificate either, so whoever made one has to be
+    /// told what is wrong with it.
+    #[test]
+    fn a_keychain_without_a_root_says_why_each_certificate_is_none() {
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Site Issuing CA");
+        let own = Party::self_signed(named("lonely", rcgen::IsCa::ExplicitNoCa));
+        let own_reason = "CN=lonely is self-signed, but not a CA certificate";
+        let issuing_reason = "CN=Site Issuing CA is a CA certificate signed by CN=Site Root";
+        for (_dir, path) in ca_keychains(&[&own, &issuing]) {
+            let Err(refused) = client_config(None, Some((path, None))) else {
+                panic!("no server could ever be verified");
+            };
+            let refused = refused.to_string();
+            assert!(refused.contains(own_reason), "{refused}");
+            assert!(refused.contains(issuing_reason), "{refused}");
+        }
+        for (_dir, path) in keychains(&site.leaf("ioc"), &[&own]) {
+            let Err(refused) = server_config(&path, None, true) else {
+                panic!("no client could ever connect");
+            };
+            assert!(refused.to_string().contains(own_reason), "{refused}");
         }
     }
 
@@ -3217,6 +3272,7 @@ mod tests {
             };
             assert!(line.contains("Disabled for client"), "{line}");
             assert!(line.contains("EPICS_PVA_TLS_KEYCHAIN"), "{line}");
+            assert!(line.contains("signed by CN=Site Root"), "{line}");
         }
         let (_ca_dir, ca_path) = ca_keychains(&[&site]).remove(0);
         for (_dir, path) in &files {
@@ -3285,20 +3341,15 @@ mod tests {
         assert_eq!(sorted(&[&rollover]), (one("Root"), none.clone()));
         assert_eq!(sorted(&[&root.leaf("leaf")]), (none.clone(), none.clone()));
 
-        let self_signed = |params: rcgen::CertificateParams| {
-            let key = rcgen::KeyPair::generate().unwrap();
-            let cert = params.self_signed(&key).unwrap();
-            Party { cert, key }
-        };
-        let no_ca = self_signed(named("no-ca", rcgen::IsCa::ExplicitNoCa));
+        let no_ca = Party::self_signed(named("no-ca", rcgen::IsCa::ExplicitNoCa));
         assert_eq!(sorted(&[&no_ca]), (none.clone(), none.clone()));
         let mut params = named("crl-only", CA);
         params.key_usages = vec![rcgen::KeyUsagePurpose::CrlSign];
-        assert_eq!(sorted(&[&self_signed(params)]), (none.clone(), none));
+        assert_eq!(sorted(&[&Party::self_signed(params)]), (none.clone(), none));
         let mut params = named("signer", CA);
         params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
         assert_eq!(
-            sorted(&[&self_signed(params)]),
+            sorted(&[&Party::self_signed(params)]),
             (one("signer"), one("signer"))
         );
     }

@@ -106,7 +106,14 @@ warning, and a client without TLS. With a root, but a certificate of its own
 that is a CA's or for servers only, the client uses TLS and shows servers no
 certificate, also with one warning. An `EPICS_PVA_TLS_CA_KEYCHAIN` without a
 root CA is an error, and a client given its TLS by
-`PvaClientBuilder::with_tls` never goes without.
+`PvaClientBuilder::with_tls` never goes without. The warning and the error say
+of each certificate in the file why it is not a root CA.
+
+A server's self-signed certificate is not a root CA unless it is a CA's
+(`basicConstraints` has `CA:TRUE`), and neither pvxs nor this client trusts it.
+Up to 0.38 `EPICS_PVA_TLS_CA_KEYCHAIN` did, together with whatever that
+server's key signed. Give such a server a certificate from a root CA, and the
+clients that CA's.
 
 With these keychains a client accepts a server's certificate, as pvxs does,
 when it leads to a trusted root CA, is within its dates and may be used by a

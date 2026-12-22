@@ -1525,16 +1525,7 @@ impl ServerConn {
                                         &circuit.op_introspection,
                                     )
                                 {
-                                    // Stored under the slot's guard: `forget_ioid`
-                                    // removes the slot before the descriptor, so a
-                                    // descriptor stored here is removed with it.
-                                    if circuit
-                                        .by_ioid
-                                        .get(&ioid)
-                                        .is_some_and(|slot| !matches!(*slot, IoidSlot::Ended))
-                                    {
-                                        circuit.op_introspection.insert(ioid, desc);
-                                    }
+                                    circuit.keep_introspection(ioid, desc);
                                 }
                                 let validation = handle_validation_frame(
                                     &dispatch_frame,
@@ -2411,6 +2402,17 @@ impl Circuit {
         self.ioid_to_cmd.clear();
         self.op_introspection.clear();
         self.chan_stats.clear();
+    }
+
+    /// Keeps the type an op's INIT reply declared, for the op's owner to
+    /// release. Stored under the slot's guard: `forget_ioid` removes the slot
+    /// before the type, so one stored here is removed with it.
+    fn keep_introspection(&self, ioid: u32, desc: crate::pvdata::FieldDesc) {
+        if let Some(slot) = self.by_ioid.get(&ioid)
+            && !matches!(*slot, IoidSlot::Ended)
+        {
+            self.op_introspection.insert(ioid, desc);
+        }
     }
 }
 
@@ -6490,6 +6492,43 @@ pub(crate) mod tests {
                 "{kind}: woken once, with the op table unlocked"
             );
         }
+    }
+
+    /// The type an op's INIT reply declares is stored with the op's slot
+    /// held, so an op released meanwhile leaves none behind.
+    #[test]
+    fn an_ops_type_is_kept_with_its_slot_held() {
+        use crate::pvdata::{FieldDesc, ScalarType};
+        const IOID: u32 = 5;
+        let (circuit, _) = fresh_router();
+        circuit
+            .by_ioid
+            .insert(IOID, IoidSlot::Gpr(GprOp::new(false, ReplyTo::Armed(None))));
+        std::thread::scope(|threads| {
+            // Holds the store up at its last step.
+            let store = circuit.op_introspection.entry(IOID);
+            threads.spawn(|| {
+                circuit.keep_introspection(IOID, FieldDesc::Scalar(ScalarType::Double));
+            });
+            // A lookup takes the slot for an instant; a hold lasts.
+            let (start, mut held) = (std::time::Instant::now(), 0);
+            while held < 100 && start.elapsed() < fact_budget::FACT_BUDGET {
+                let locked = circuit.by_ioid.try_get_mut(&IOID).is_locked();
+                held = if locked { held + 1 } else { 0 };
+                std::thread::yield_now();
+            }
+            drop(store);
+            assert_eq!(held, 100, "the type was stored with the op's slot free");
+        });
+        assert!(circuit.op_introspection.contains_key(&IOID));
+
+        circuit.op_introspection.clear();
+        circuit.by_ioid.insert(IOID, IoidSlot::Ended);
+        circuit.keep_introspection(IOID, FieldDesc::Scalar(ScalarType::Double));
+        assert!(
+            circuit.op_introspection.is_empty(),
+            "an ended op's was kept"
+        );
     }
 
     /// A reply settles once the monitor frame its connection routed before

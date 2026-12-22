@@ -472,28 +472,50 @@ impl ConsoleSubscriber {
 }
 
 /// Renders one event as `LEVEL target: message key=value …`.
+///
+/// A line that begins at the margin is the start of an event, whatever a peer
+/// put into it: a control character becomes `\xNN`, and what follows a newline
+/// in a message is indented.
 struct ConsoleLine {
     out: String,
     wrote_message: bool,
 }
 
+impl ConsoleLine {
+    fn push(&mut self, c: char, in_message: bool) {
+        use std::fmt::Write;
+        if c == '\n' && in_message {
+            self.out.push_str("\n  ");
+        } else if c.is_control() {
+            let _ = write!(self.out, "\\x{:02x}", u32::from(c));
+        } else {
+            self.out.push(c);
+        }
+    }
+}
+
 impl tracing::field::Visit for ConsoleLine {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
         use std::fmt::Write;
-        if field.name() == "message" {
-            // The message field arrives as `format_args!`, whose `Debug` is its
-            // `Display` — so this is the text, not a quoted rendering of it.
-            let _ = write!(self.out, "{value:?}");
-            self.wrote_message = true;
-        } else {
-            let _ = write!(
-                self.out,
-                "{}{}={value:?}",
-                if self.wrote_message { " " } else { "" },
-                field.name()
-            );
-            self.wrote_message = true;
+        struct Value<'a>(&'a mut ConsoleLine, bool);
+        impl Write for Value<'_> {
+            fn write_str(&mut self, text: &str) -> std::fmt::Result {
+                text.chars().for_each(|c| self.0.push(c, self.1));
+                Ok(())
+            }
         }
+        let is_message = field.name() == "message";
+        if !is_message {
+            if self.wrote_message {
+                self.out.push(' ');
+            }
+            self.out.push_str(field.name());
+            self.out.push('=');
+        }
+        // The message field arrives as `format_args!`, whose `Debug` is its
+        // `Display` — so this is the text, not a quoted rendering of it.
+        let _ = write!(Value(self, is_message), "{value:?}");
+        self.wrote_message = true;
     }
 }
 
@@ -3094,6 +3116,32 @@ mod tests {
         assert_eq!(
             console.text("minor"),
             "WARN  a: a warning\nERROR a: an error\n"
+        );
+    }
+
+    #[test]
+    fn a_peer_s_text_cannot_begin_a_line_or_command_the_terminal() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = ConsoleUnderTest::new("forged");
+        let name = "a\nERROR b: forged\r\x1b[2J\u{9b}2J\x7fμ";
+        under_the_console_subscriber(ErrlogSevEnum::Info, || {
+            tracing::warn!(target: "a", instance = %name, "ignoring");
+            tracing::warn!(target: "a", instance = ?name, "ignoring");
+            tracing::warn!(target: "a", "ignoring {name}");
+        });
+        assert_eq!(
+            console.text("forged"),
+            concat!(
+                r"WARN  a: ignoring instance=a\x0aERROR b: forged\x0d\x1b[2J\x9b2J\x7fμ",
+                "\n",
+                r#"WARN  a: ignoring instance="a\nERROR b: forged\r\u{1b}[2J\u{9b}2J\u{7f}μ""#,
+                "\n",
+                "WARN  a: ignoring a\n",
+                r"  ERROR b: forged\x0d\x1b[2J\x9b2J\x7fμ",
+                "\n",
+            )
         );
     }
 

@@ -31,6 +31,7 @@
 
 use std::sync::OnceLock;
 
+use epics_base_rs::runtime::epics_string::epics_str_glob_match;
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::{Directive, ParseError};
@@ -47,35 +48,84 @@ pub type FilterReloadHandle = reload::Handle<EnvFilter, tracing_subscriber::Regi
 /// [`set_log_filter`] / [`set_log_level`] calls go through this.
 static GLOBAL_HANDLE: OnceLock<FilterReloadHandle> = OnceLock::new();
 
-/// The base log-filter spec taken from the environment, in
-/// pvxs-compatibility precedence:
+/// What pvxs's logger patterns call the diagnostics this library sends to
+/// `tracing`: `pvxs.*` and `*` match it, `pvxs.tcp.*` does not.
+const LIBRARY_LOGGER: &str = "pvxs.epics_pva_rs";
+
+/// `$PVXS_LOG`, each entry for the reader whose grammar it is in.
 ///
-/// 1. `PVXS_LOG` — the variable pvxs `logger_config_env()` reads
-///    (`log.cpp:388-394`); each pvxs tool consults it before option
-///    parsing and `-d` is documented as shorthand for
-///    `PVXS_LOG="pvxs.*=DEBUG"`. Honouring it first is what makes
-///    `PVXS_LOG=… pvget-rs PV` behave like `PVXS_LOG=… pvxget PV`.
-/// 2. `EPICS_PVA_LOG` — retained Rust-only alias, second in precedence.
-/// 3. `RUST_LOG` — the Rust-native fallback.
-///
-/// An empty value is treated as unset and skipped (pvxs `if(!*env)`), so an
-/// exported-but-empty `PVXS_LOG` does not shadow a real `EPICS_PVA_LOG`.
-/// Returns `None` when no source is set (callers default to `"info"`).
-///
-fn log_env_base() -> Option<String> {
-    for key in ["PVXS_LOG", "EPICS_PVA_LOG", "RUST_LOG"] {
-        if let Some(spec) = epics_base_rs::runtime::env::get_lossy(key) {
-            if !spec.is_empty() {
-                return Some(spec);
-            }
-        }
-    }
-    None
+/// An entry that names a pvxs logger (`pvxs.tcp.*=DEBUG`, `*=ERR`) is
+/// pvxs's own, for [`crate::pvxs_log`]. Any other (`epics_pva_rs=debug`) is
+/// an `EnvFilter` directive, which only this port takes.
+struct PvxsLogEnv {
+    loggers: String,
+    directives: String,
 }
 
-/// Build an `EnvFilter` reload-layer pair seeded from the standard log env
-/// vars via `log_env_base` (`PVXS_LOG`, then `EPICS_PVA_LOG`, then
-/// `RUST_LOG`), defaulting to `"info"` when none is set.
+impl PvxsLogEnv {
+    fn read() -> Self {
+        let env = epics_base_rs::runtime::env::get_lossy("PVXS_LOG").unwrap_or_default();
+        let (loggers, directives): (Vec<&str>, Vec<&str>) = env
+            .split(',')
+            .filter(|entry| !entry.is_empty())
+            .partition(|entry| {
+                let name = entry.split('=').next().unwrap_or_default();
+                name.is_empty() || name.starts_with("pvxs") || name.contains(['*', '?'])
+            });
+        Self {
+            loggers: loggers.join(","),
+            directives: directives.join(","),
+        }
+    }
+
+    /// The level the pvxs entries give [`LIBRARY_LOGGER`]; the last match
+    /// decides.
+    fn library_level(&self) -> Option<LevelFilter> {
+        use crate::pvxs_log::Level;
+
+        self.loggers
+            .rsplit(',')
+            .filter_map(|entry| entry.split_once('='))
+            .filter(|(pattern, _)| {
+                epics_str_glob_match(LIBRARY_LOGGER.as_bytes(), pattern.as_bytes())
+            })
+            .find_map(|(_, level)| Level::from_name(level))
+            .map(|level| match level {
+                Level::Crit | Level::Err => LevelFilter::ERROR,
+                Level::Warn => LevelFilter::WARN,
+                Level::Info => LevelFilter::INFO,
+                Level::Debug => LevelFilter::DEBUG,
+            })
+    }
+}
+
+/// The `EnvFilter` spec the environment gives, in precedence:
+///
+/// 1. the `EnvFilter` directives in `PVXS_LOG`;
+/// 2. `EPICS_PVA_LOG`, a Rust-only alias;
+/// 3. `RUST_LOG`, the Rust-native fallback.
+///
+/// A source with nothing in it is skipped (pvxs `if(!*env)`), so neither an
+/// exported-but-empty `PVXS_LOG` nor one that holds only pvxs entries
+/// shadows a real `EPICS_PVA_LOG`. Returns `None` when no source is set
+/// (callers default to `"info"`).
+fn log_env_base(pvxs_log: &PvxsLogEnv) -> Option<String> {
+    let env = epics_base_rs::runtime::env::get_lossy;
+    [
+        Some(pvxs_log.directives.clone()),
+        env("EPICS_PVA_LOG"),
+        env("RUST_LOG"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|spec| !spec.is_empty())
+}
+
+/// Build an `EnvFilter` reload-layer pair from the environment: the
+/// `EnvFilter` spec in `PVXS_LOG`, `EPICS_PVA_LOG` or `RUST_LOG`, in that
+/// precedence, or `"info"`, and on top of it the level that `PVXS_LOG`'s
+/// pvxs entries give the whole library (`pvxs.*=DEBUG` is
+/// `epics_pva_rs=debug`).
 ///
 /// Returns the wrapped layer (install into your subscriber) and a
 /// handle for runtime reconfiguration.
@@ -83,8 +133,13 @@ pub fn init_filter() -> (
     reload::Layer<EnvFilter, tracing_subscriber::Registry>,
     FilterReloadHandle,
 ) {
-    let initial_spec = log_env_base().unwrap_or_else(|| "info".to_string());
-    let filter = EnvFilter::try_new(&initial_spec).unwrap_or_else(|_| EnvFilter::new("info"));
+    let pvxs_log = PvxsLogEnv::read();
+    let base = log_env_base(&pvxs_log).unwrap_or_else(|| "info".to_string());
+    let mut filter = EnvFilter::try_new(&base).unwrap_or_else(|_| EnvFilter::new("info"));
+    if let Some(level) = pvxs_log.library_level() {
+        let directive = level_directive("epics_pva_rs", level).expect("a crate name and a level");
+        filter = filter.add_directive(directive);
+    }
     reload::Layer::new(filter)
 }
 
@@ -106,10 +161,8 @@ pub fn set_global_handle(handle: FilterReloadHandle) {
 /// `monitor.cpp:48-70`, `put.cpp:41-64`, `list.cpp:66-99`,
 /// `info.cpp:47-66`, `call.cpp:47-64`).
 ///
-/// The filter is seeded by [`init_filter`] (`PVXS_LOG`, then
-/// `EPICS_PVA_LOG`, then `RUST_LOG`, then `"info"`), so
-/// `PVXS_LOG=... pvget-rs PV` works for these tools the way
-/// `PVXS_LOG=... pvxget PV` does for pvxs. Log records go to **stderr**,
+/// The filter is seeded by [`init_filter`], and `PVXS_LOG`'s pvxs entries
+/// also set [`crate::pvxs_log`]'s loggers. Log records go to **stderr**,
 /// never stdout, so they cannot corrupt the value output a script parses.
 ///
 /// `debug` (the `-d` flag) raises the `epics_pva_rs` library namespace
@@ -123,7 +176,7 @@ pub fn set_global_handle(handle: FilterReloadHandle) {
 pub fn install_cli_logging(debug: bool) {
     use tracing_subscriber::prelude::*;
 
-    crate::pvxs_log::logger_config_env();
+    crate::pvxs_log::logger_config_str(&PvxsLogEnv::read().loggers);
     if debug {
         crate::pvxs_log::logger_level_set("pvxs.*", crate::pvxs_log::Level::Debug);
     }
@@ -227,11 +280,9 @@ mod tests {
         assert_eq!(debugs(), (true, false, true));
     }
 
-    /// The log env base must read
-    /// `PVXS_LOG` for pvxs `logger_config_env()` parity, with the documented
-    /// precedence `PVXS_LOG` > `EPICS_PVA_LOG` > `RUST_LOG`, an empty value
-    /// treated as unset (pvxs `if(!*env)`), and `None` when nothing is set.
-    /// One case per boundary.
+    /// The documented precedence `PVXS_LOG` > `EPICS_PVA_LOG` > `RUST_LOG`,
+    /// an empty value treated as unset (pvxs `if(!*env)`), and `None` when
+    /// nothing is set. One case per boundary.
     fn log_env_base_is(
         pvxs_log: Option<&str>,
         epics_pva_log: Option<&str>,
@@ -245,7 +296,7 @@ mod tests {
         ]) {
             return;
         }
-        assert_eq!(log_env_base().as_deref(), want);
+        assert_eq!(log_env_base(&PvxsLogEnv::read()).as_deref(), want);
     }
 
     /// Nothing set → None (caller defaults to "info").
@@ -269,7 +320,7 @@ mod tests {
         );
     }
 
-    /// PVXS_LOG wins over both (pvxs compatibility variable).
+    /// PVXS_LOG wins over both.
     #[test]
     fn log_env_base_prefers_pvxs_log_to_both() {
         log_env_base_is(
@@ -289,5 +340,51 @@ mod tests {
             Some("rust_log_spec"),
             Some("epics_pva_spec"),
         );
+    }
+
+    /// Whether the environment's filter shows this library's INFO and DEBUG,
+    /// and another crate's INFO, with `RUST_LOG=warn`.
+    fn pvxs_log_shows(pvxs_log: &str, want: (bool, bool, bool)) {
+        use tracing_subscriber::prelude::*;
+
+        if own_process::rerun_with_env(&[
+            ("PVXS_LOG", Some(pvxs_log)),
+            ("EPICS_PVA_LOG", None),
+            ("RUST_LOG", Some("warn")),
+        ]) {
+            return;
+        }
+        tracing_subscriber::registry().with(init_filter().0).init();
+        let shown = (
+            tracing::enabled!(target: "epics_pva_rs::client_native", Level::INFO),
+            tracing::enabled!(target: "epics_pva_rs::client_native", Level::DEBUG),
+            tracing::enabled!(target: "other", Level::INFO),
+        );
+        assert_eq!(shown, want, "PVXS_LOG={pvxs_log}");
+    }
+
+    #[test]
+    fn a_pattern_over_every_pvxs_logger_sets_the_library() {
+        pvxs_log_shows("pvxs.*=DEBUG", (true, true, false));
+    }
+
+    #[test]
+    fn a_lone_star_sets_the_library() {
+        pvxs_log_shows("*=INFO", (true, false, false));
+    }
+
+    #[test]
+    fn the_last_matching_pattern_sets_the_library() {
+        pvxs_log_shows("*=DEBUG,pvxs.*=WARN", (false, false, false));
+    }
+
+    #[test]
+    fn a_pattern_over_some_pvxs_loggers_leaves_the_library() {
+        pvxs_log_shows("pvxs.tcp.*=DEBUG", (false, false, false));
+    }
+
+    #[test]
+    fn an_env_filter_directive_in_pvxs_log_replaces_rust_log() {
+        pvxs_log_shows("pvxs.tcp.*=DEBUG,info", (true, false, true));
     }
 }

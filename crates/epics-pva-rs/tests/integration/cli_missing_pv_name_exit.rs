@@ -45,6 +45,25 @@ fn pvget_and_pvmonitor_treat_no_pv_name_as_no_work() {
     }
 }
 
+/// `PVXS_LOG` also takes this port's `EnvFilter` directives, which are not
+/// pvxs entries with a bad level.
+#[test]
+fn an_env_filter_directive_in_pvxs_log_is_not_complained_of() {
+    for (pvxs_log, want) in [
+        ("epics_pva_rs=debug", ""),
+        (
+            "pvxs.*=debug",
+            "PVXS_LOG ignore invalid level: 'pvxs.*=debug'\n",
+        ),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pvget-rs"))
+            .env("PVXS_LOG", pvxs_log)
+            .output()
+            .expect("run CLI");
+        assert_eq!(String::from_utf8_lossy(&out.stderr), want, "{pvxs_log}");
+    }
+}
+
 #[test]
 fn pvput_pvcall_and_pvinfo_print_cs_own_missing_name_diagnostic() {
     for (exe, want) in [

@@ -47,9 +47,9 @@ TLS on a host whose `EPICS_PVA_TLS_KEYCHAIN` is meant for clients only.
 
 | Variable | Default | Where |
 |----------|---------|-------|
-| `PVXS_LOG` | unset | highest-precedence log filter spec, read directly by `crate::log::init_filter` for pvxs `logger_config_env` parity; applied verbatim as a `tracing_subscriber::EnvFilter` |
-| `EPICS_PVA_LOG` | unset | retained Rust-only alias for the filter spec; used only when `PVXS_LOG` is unset |
-| `RUST_LOG` | unset | standard `tracing-subscriber` filter; used only when neither `PVXS_LOG` nor `EPICS_PVA_LOG` is set |
+| `PVXS_LOG` | unset | comma-separated entries. One that names pvxs loggers (`pvxs.*=DEBUG`, `*=ERR`) sets the levels of `crate::pvxs_log`, as in pvxs, and in `crate::log::init_filter` a pattern over the whole `pvxs.` tree also sets `epics_pva_rs`. Any other entry (`epics_pva_rs=debug`) is a `tracing_subscriber::EnvFilter` directive, ahead of the two variables below |
+| `EPICS_PVA_LOG` | unset | Rust-only alias for the `EnvFilter` spec; used only when `PVXS_LOG` holds no `EnvFilter` directive |
+| `RUST_LOG` | unset | standard `tracing-subscriber` filter; used only when neither of the above gives one |
 
 ## Operational
 

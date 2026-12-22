@@ -70,7 +70,8 @@ struct Args {
     #[arg(short = 'F', long = "forward", required_unless_present = "version")]
     forward: Vec<String>,
 
-    /// Default UDP port if a `-L` / `-F` entry omits one.
+    /// Default UDP port if a `-L` / `-F` entry omits one (otherwise
+    /// `$EPICS_PVAS_BROADCAST_PORT`, then `$EPICS_PVA_BROADCAST_PORT`).
     #[arg(short = 'p', long = "port")]
     port: Option<u16>,
 }
@@ -318,22 +319,18 @@ async fn main() {
         return;
     }
 
+    // The server's port, as pvxs reads it (`tools/mshim.cpp:240`).
     let default_port = args
         .port
-        .or_else(|| {
-            epics_base_rs::runtime::env::get_lossy("EPICS_PVA_BROADCAST_PORT")
-                // pvxs-compatible port parse (uint64 + low-16 truncate,
-                // whitespace-tolerant) instead of a strict u16 parse.
-                .and_then(|s| epics_pva_rs::config::env::parse_port_env(&s).ok())
-        })
-        .unwrap_or(5076);
+        .unwrap_or_else(epics_pva_rs::config::env::server_broadcast_port);
 
     // pvxs rejects a zero port for the fallback too — a 0 default
-    // (`-p 0` or `EPICS_PVA_BROADCAST_PORT=0`) cannot be a meaningful
+    // (`-p 0` or `EPICS_PVAS_BROADCAST_PORT=0`) cannot be a meaningful
     // PVA broadcast/search port (mshim.cpp:70-72).
     if default_port == 0 {
         epics_libcom_rs::stderr_println!(
-            "mshim-rs: non-zero port number required (got -p/EPICS_PVA_BROADCAST_PORT 0)"
+            "mshim-rs: non-zero port number required (got 0 from -p, \
+             EPICS_PVAS_BROADCAST_PORT or EPICS_PVA_BROADCAST_PORT)"
         );
         std::process::exit(2);
     }

@@ -19,8 +19,13 @@ struct Tool {
 impl Tool {
     /// Starts `bin` and waits for the line that says it listens.
     fn listening(bin: &str, args: &[&str]) -> Self {
+        Self::listening_with_env(bin, args, &[])
+    }
+
+    fn listening_with_env(bin: &str, args: &[&str], env: &[(&str, &str)]) -> Self {
         let mut child = own_process::command(bin)
             .args(args)
+            .envs(env.iter().copied())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

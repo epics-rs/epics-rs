@@ -138,8 +138,9 @@ struct Args {
     /// server (e.g. `10.0.0.1:53`). When all of --dns-update-server,
     /// --dns-update-zone, and --dns-update-instance are set, the IOC
     /// self-registers a SRV+PTR+TXT triple in the zone on startup and
-    /// removes them on graceful shutdown. Requires building with
-    /// --features discovery-dns-update.
+    /// removes them before it ends, at `exit`, end of input, SIGTERM or
+    /// SIGINT. It waits up to 2 seconds for the DNS server then. Requires
+    /// building with --features discovery-dns-update.
     #[arg(long = "dns-update-server", value_name = "HOST:PORT")]
     dns_update_server: Option<String>,
 

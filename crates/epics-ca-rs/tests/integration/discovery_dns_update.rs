@@ -239,7 +239,7 @@ impl Seen {
     }
 }
 
-struct Text(String);
+pub(crate) struct Text(pub(crate) String);
 
 impl tracing::field::Visit for Text {
     fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {

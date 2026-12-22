@@ -190,7 +190,9 @@ impl CaServerBuilder {
     /// Self-register with a unicast DNS server via RFC 2136 Dynamic
     /// DNS UPDATE. The server adds SRV/PTR/TXT records on startup,
     /// refreshes them periodically (`reg.keepalive`), and removes
-    /// them on graceful shutdown. Requires the
+    /// them when it stops: at SIGTERM, SIGINT or the exit callbacks, or
+    /// when its `run` future is dropped. The process then waits for the
+    /// DNS server, for up to 2 seconds. Requires the
     /// `discovery-dns-update` cargo feature.
     #[cfg(feature = "discovery-dns-update")]
     pub fn register_dns_update(mut self, reg: crate::discovery::DnsRegistration) -> Self {
@@ -1271,17 +1273,7 @@ impl CaServer {
             // client searches the SRV port (see the mDNS announce above).
             let mut reg = reg.clone();
             reg.port = self.port;
-            match crate::discovery::DnsUpdater::register(reg).await {
-                Ok(updater) => {
-                    if let Some(going) = &mut *started.going.lock() {
-                        going.leaving.dns = Some(updater);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e,
-                        "RFC 2136 dynamic DNS registration failed; continuing");
-                }
-            }
+            started.register_in_dns(reg).await;
         }
         #[cfg(not(feature = "discovery-dns-update"))]
         {
@@ -1448,7 +1440,8 @@ struct Started {
     /// `None` once the run has ended.
     going: Arc<Mutex<Option<Going>>>,
     /// Closes when [`Leaving`] is done.
-    left: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+    left: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    withdrawn: Withdrawn,
 }
 
 /// What a run has going, taken by whoever ends it.
@@ -1464,8 +1457,8 @@ struct Going {
 }
 
 impl Going {
-    /// Stop it all. The leaving is a task of its own, so whoever gives up on
-    /// the run does not cut it short.
+    /// Stop it all. The leaving goes on by itself, so whoever gives up on the
+    /// run does not cut it short.
     fn end(self) {
         // Before the tasks, or the run would report them as failed.
         drop(self.running);
@@ -1474,7 +1467,7 @@ impl Going {
         }
         #[cfg(feature = "discovery")]
         drop(self.mdns);
-        self.runtime.spawn(self.leaving.finish());
+        self.leaving.begin(&self.runtime);
     }
 }
 
@@ -1490,8 +1483,10 @@ impl Started {
     ) {
         let (left_writes, all_logged) = tcp::LeftWrites::new();
         let (running, exiting) = tokio::sync::oneshot::channel();
-        let (left_at_exit, all_left) = std::sync::mpsc::channel();
-        let (left_run, left) = tokio::sync::oneshot::channel();
+        let (logged_at_exit, logged) = std::sync::mpsc::channel();
+        let (dns_withdrawn, withdrawn) = std::sync::mpsc::channel();
+        let withdrawn = Withdrawn(Arc::new(Mutex::new(withdrawn)));
+        let (left_run, left) = tokio::sync::mpsc::channel(1);
         let going = Arc::new(Mutex::new(Some(Going {
             runtime: runtime.clone(),
             running,
@@ -1499,18 +1494,22 @@ impl Started {
             #[cfg(feature = "discovery")]
             mdns: None,
             leaving: Leaving {
-                all_logged,
-                audit,
+                lines: LastLines {
+                    all_logged,
+                    audit,
+                    _written: (logged_at_exit, left_run.clone()),
+                },
                 #[cfg(feature = "discovery-dns-update")]
                 dns: None,
-                _left: (left_at_exit, left_run),
+                withdrawn: (dns_withdrawn, left_run),
             },
         })));
-        end_at_exit(&runtime, going.clone(), all_left);
+        end_at_exit(&runtime, going.clone(), logged, withdrawn.clone());
         let started = Self {
             runtime,
             going,
             left,
+            withdrawn,
         };
         (started, left_writes, exiting)
     }
@@ -1527,6 +1526,39 @@ impl Started {
         handle
     }
 
+    /// Have [`keep_in_dns`] keep the run in the DNS, and wait for its first
+    /// attempt. A run that ends has it under the same lock, so also one that
+    /// ends during that attempt withdraws it.
+    #[cfg(feature = "discovery-dns-update")]
+    async fn register_in_dns(&self, reg: crate::discovery::DnsRegistration) {
+        use epics_base_rs::runtime::task::{
+            StackSizeClass, ThreadPriority, spawn_thread_without_runtime,
+        };
+        let (attempted, first_attempt) = tokio::sync::oneshot::channel();
+        if let Some(going) = &mut *self.going.lock() {
+            let (kept, ended) = tokio::sync::oneshot::channel();
+            let withdrawn = going.leaving.withdrawn.clone();
+            let spawned = spawn_thread_without_runtime(
+                "CAS-DNS".to_string(),
+                ThreadPriority::Low,
+                StackSizeClass::Big,
+                move || {
+                    let _withdrawn = withdrawn;
+                    if let Err(e) = keep_in_dns(reg, attempted, ended) {
+                        tracing::warn!(error = %e,
+                            "RFC 2136 dynamic DNS registration failed; continuing");
+                    }
+                },
+            );
+            match spawned {
+                Ok(_) => going.leaving.dns = Some(kept),
+                Err(e) => tracing::warn!(error = %e,
+                    "no thread for the RFC 2136 dynamic DNS registration; continuing"),
+            }
+        }
+        let _ = first_attempt.await;
+    }
+
     /// Stop it all and wait until it has left. False when the exit callbacks
     /// have ended the run.
     async fn stop(mut self) -> bool {
@@ -1535,7 +1567,7 @@ impl Started {
         if let Some(going) = going {
             going.end();
         }
-        let _ = (&mut self.left).await;
+        let _ = self.left.recv().await;
         by_this
     }
 }
@@ -1546,6 +1578,10 @@ impl Drop for Started {
         if let Some(going) = going {
             going.end();
         }
+        // The process may end right after this, with no exit callback.
+        epics_base_rs::runtime::task::run_blocking(|| {
+            self.withdrawn.wait_until(Withdrawn::deadline());
+        });
     }
 }
 
@@ -1563,50 +1599,110 @@ enum RunEnd {
 /// What a stopped run owes outside the process. The process must not end
 /// before it is done.
 struct Leaving {
-    /// See [`tcp::LeftWrites::new`].
-    all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
-    audit: Option<crate::audit::AuditLogger>,
+    lines: LastLines,
+    /// Dropped, has [`keep_in_dns`] withdraw the run's records.
     #[cfg(feature = "discovery-dns-update")]
-    dns: Option<crate::discovery::DnsUpdater>,
-    /// Close when this is done, for [`end_at_exit`] and [`Started::stop`].
-    _left: (
+    dns: Option<tokio::sync::oneshot::Sender<std::convert::Infallible>>,
+    /// Close once those are withdrawn, or given up on, for [`Withdrawn`] and
+    /// [`Started::stop`].
+    withdrawn: (
         std::sync::mpsc::Sender<std::convert::Infallible>,
-        tokio::sync::oneshot::Sender<std::convert::Infallible>,
+        tokio::sync::mpsc::Sender<std::convert::Infallible>,
     ),
 }
 
 impl Leaving {
+    /// Begin both parts, which go on side by side.
+    fn begin(self, runtime: &tokio::runtime::Handle) {
+        #[cfg(feature = "discovery-dns-update")]
+        drop(self.dns);
+        drop(self.withdrawn);
+        runtime.spawn(self.lines.write());
+    }
+}
+
+/// The last audit lines of a run.
+struct LastLines {
+    /// See [`tcp::LeftWrites::new`].
+    all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    audit: Option<crate::audit::AuditLogger>,
+    /// Close when they are written, for [`end_at_exit`] and [`Started::stop`].
+    _written: (
+        std::sync::mpsc::Sender<std::convert::Infallible>,
+        tokio::sync::mpsc::Sender<std::convert::Infallible>,
+    ),
+}
+
+impl LastLines {
     /// How long clients may take to go and their last audit lines to be
     /// written. A callback of the application, or a disk, can hold either.
-    const LOGGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+    const WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
-    async fn finish(mut self) {
-        #[cfg(feature = "discovery-dns-update")]
-        drop(self.dns.take());
+    async fn write(mut self) {
         let logged = async {
             let _ = self.all_logged.recv().await;
             if let Some(audit) = &self.audit {
                 audit.flush().await;
             }
         };
-        if tokio::time::timeout(Self::LOGGED_WITHIN, logged)
-            .await
-            .is_err()
-        {
+        if tokio::time::timeout(Self::WITHIN, logged).await.is_err() {
             tracing::warn!(
                 "the CA server stopped, but its clients or its audit log did not finish within {:?}",
-                Self::LOGGED_WITHIN
+                Self::WITHIN
             );
         }
     }
 }
 
+/// Closes once the run's DNS records are withdrawn, or given up on.
+#[derive(Clone)]
+struct Withdrawn(Arc<Mutex<std::sync::mpsc::Receiver<std::convert::Infallible>>>);
+
+impl Withdrawn {
+    /// How long withdrawing may take from now: twice what it gives itself, so
+    /// that a wait for it does not cut it short.
+    fn deadline() -> std::time::Instant {
+        #[cfg(feature = "discovery-dns-update")]
+        let within = 2 * crate::discovery::DnsUpdater::SHUTDOWN_BOUND;
+        #[cfg(not(feature = "discovery-dns-update"))]
+        let within = std::time::Duration::ZERO;
+        epics_base_rs::runtime::time::deadline_from_now(within)
+    }
+
+    fn wait_until(&self, by: std::time::Instant) {
+        if let Some(open) = self.0.try_lock_until(by) {
+            let _ = open.recv_timeout(by.saturating_duration_since(std::time::Instant::now()));
+        }
+    }
+}
+
+/// Keep the run's records in the DNS until `ended` closes, then withdraw them.
+/// On a thread and a runtime of its own: the run's runtime may end with the
+/// run, and its only thread may be the one that waits for this.
+#[cfg(feature = "discovery-dns-update")]
+fn keep_in_dns(
+    reg: crate::discovery::DnsRegistration,
+    attempted: tokio::sync::oneshot::Sender<()>,
+    ended: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let updater = crate::discovery::DnsUpdater::start(reg, attempted)?;
+        let _ = ended.await;
+        updater.shutdown().await;
+        Ok(())
+    })
+}
+
 /// Have the exit callbacks end the run if it is still `going`, and wait until
-/// `all_left` closes.
+/// it has left: until `logged` closes, and `withdrawn`.
 fn end_at_exit(
     runtime: &tokio::runtime::Handle,
     going: Arc<Mutex<Option<Going>>>,
-    all_left: std::sync::mpsc::Receiver<std::convert::Infallible>,
+    logged: std::sync::mpsc::Receiver<std::convert::Infallible>,
+    withdrawn: Withdrawn,
 ) {
     let only_thread = (runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
         .then(|| std::thread::current().id());
@@ -1615,12 +1711,15 @@ fn end_at_exit(
         if let Some(going) = going {
             going.end();
         }
-        // The only thread that gets the run any further cannot wait for it.
-        if only_thread != Some(std::thread::current().id()) {
-            epics_base_rs::runtime::task::run_blocking(|| {
-                let _ = all_left.recv_timeout(2 * Leaving::LOGGED_WITHIN);
-            });
-        }
+        let withdrawn_by = Withdrawn::deadline();
+        epics_base_rs::runtime::task::run_blocking(|| {
+            // Its last lines need the runtime, whose only thread cannot wait
+            // for them.
+            if only_thread != Some(std::thread::current().id()) {
+                let _ = logged.recv_timeout(2 * LastLines::WITHIN);
+            }
+            withdrawn.wait_until(withdrawn_by);
+        });
     });
 }
 
@@ -2004,6 +2103,22 @@ mod told_to_stop_tests {
             return;
         }
         stop_at_exit(CaServer::builder()).await;
+    }
+
+    #[cfg(feature = "discovery-dns-update")]
+    #[tokio::test]
+    async fn without_dns_records_it_waits_for_no_withdrawal() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+            return;
+        }
+        let server = CaServer::builder().port(0).tcp_port(0).build().await;
+        let server = server.unwrap();
+        let mark = serving_mark([crate::server::RSRV_SERVER]);
+        let mut run = Box::pin(server.run());
+        assert!(serving_or_ended(&mark, &mut run).await.is_none());
+        let dropped = std::time::Instant::now();
+        drop(run);
+        assert!(dropped.elapsed() < crate::discovery::DnsUpdater::SHUTDOWN_BOUND);
     }
 
     struct SlowDisk(Arc<AtomicBool>);

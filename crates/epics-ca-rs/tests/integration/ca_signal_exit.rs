@@ -296,181 +296,590 @@ async fn ioc_sigint_with_drain_ends_at_once() {
     killed_by(child, &rx, libc::SIGINT, Duration::from_secs(5));
 }
 
-/// A server that leaves on a signal takes back the DNS records it registered,
-/// as one that is dropped does.
+/// Whatever ends the process, the DNS records the server registered are
+/// withdrawn first.
 #[cfg(feature = "discovery-dns-update")]
-mod registered_in_dns {
+pub(crate) mod registered_in_dns {
+    use super::with_a_save_under_way::{by_main, dropped_on_a_line, eof};
+    use super::with_a_write_open::{
+        a_line, a_line_comes_in, by_exit, by_sigterm, child, child_on, child_on_its_only_thread,
+        exit_from_the_task_of, exit_on_a_line, sigterm,
+    };
     use super::*;
 
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::sync::mpsc::Sender;
+    use std::sync::mpsc::{Sender, channel};
 
-    use epics_base_rs::server::db_server::{serving_mark, serving_or_ended};
+    use epics_base_rs::runtime::exit;
     use epics_base_rs::server::ioc_app::IocApplication;
-    use epics_ca_rs::server::{CaServer, CaServerBuilder, RSRV_SERVER};
+    use epics_ca_rs::server::{CaServer, CaServerBuilder};
+    use fact_budget::FACT_BUDGET;
     use hickory_proto::op::{Message, ResponseCode};
     use hickory_proto::rr::{DNSClass, RecordType};
 
     const DNS: &str = "CA_SIGNAL_EXIT_DNS";
-    const SERVING: &str = "ca-signal-exit: serving";
 
-    /// A DNS server that accepts every UPDATE, and the records each deletes
-    /// by value.
-    fn dns() -> (SocketAddr, Receiver<Vec<RecordType>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            for conn in listener.incoming().map_while(Result::ok) {
-                let tx = tx.clone();
-                std::thread::spawn(move || accept_updates(conn, tx));
+    /// When a [`Dns`] takes a message and says so.
+    #[derive(Clone, Copy)]
+    pub(crate) enum Answer {
+        After(Duration),
+        /// Just before the next message on the connection.
+        WithTheNext,
+        Never,
+    }
+
+    /// A DNS server that refuses nothing.
+    pub(crate) struct Dns {
+        pub(crate) addr: SocketAddr,
+        arrived: Receiver<Message>,
+        taken: Receiver<Message>,
+    }
+
+    impl Dns {
+        pub(crate) fn start(answer: impl Fn(&Message) -> Answer + Copy + Send + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (arrived_tx, arrived) = channel();
+            let (taken_tx, taken) = channel();
+            std::thread::spawn(move || {
+                for conn in listener.incoming().map_while(Result::ok) {
+                    let (arrived, taken) = (arrived_tx.clone(), taken_tx.clone());
+                    std::thread::spawn(move || serve(conn, arrived, taken, answer));
+                }
+            });
+            Self {
+                addr,
+                arrived,
+                taken,
             }
-        });
-        (addr, rx)
+        }
+
+        fn wait_for_an_add(&self) {
+            while records(
+                &self.arrived.recv_timeout(FACT_BUDGET).unwrap(),
+                DNSClass::IN,
+            )
+            .is_empty()
+            {}
+        }
+
+        /// The records each UPDATE deleted after the last one that added any.
+        pub(crate) fn withdrawn(&self) -> Vec<Vec<RecordType>> {
+            let taken: Vec<_> = self.taken.try_iter().collect();
+            let adds = |message: &Message| !records(message, DNSClass::IN).is_empty();
+            let last_add = taken.iter().rposition(adds).expect("no record was added");
+            let deletes = taken[last_add..].iter();
+            let deletes = deletes.map(|message| records(message, DNSClass::NONE));
+            deletes.filter(|types| !types.is_empty()).collect()
+        }
     }
 
-    fn accept_updates(mut conn: TcpStream, deleted: Sender<Vec<RecordType>>) {
+    fn serve(
+        mut conn: TcpStream,
+        arrived: Sender<Message>,
+        taken: Sender<Message>,
+        answer: impl Fn(&Message) -> Answer,
+    ) {
         let mut len = [0; 2];
+        let mut held = Vec::new();
         while conn.read_exact(&mut len).is_ok() {
-            let mut update = vec![0; usize::from(u16::from_be_bytes(len))];
-            conn.read_exact(&mut update).unwrap();
-            let update = Message::from_vec(&update).unwrap();
-            let types = update
-                .name_servers()
-                .iter()
-                .filter(|record| record.dns_class() == DNSClass::NONE)
-                .map(|record| record.record_type())
-                .collect();
-            let _ = deleted.send(types);
-            let accepted = Message::error_msg(update.id(), update.op_code(), ResponseCode::NoError)
-                .to_vec()
-                .unwrap();
-            let len = u16::try_from(accepted.len()).unwrap().to_be_bytes();
-            conn.write_all(&[&len[..], &accepted].concat()).unwrap();
+            let mut message = vec![0; usize::from(u16::from_be_bytes(len))];
+            conn.read_exact(&mut message).unwrap();
+            let message = Message::from_vec(&message).unwrap();
+            let _ = arrived.send(message.clone());
+            match answer(&message) {
+                Answer::After(delay) => {
+                    // not-a-wait: the time the server takes
+                    std::thread::sleep(delay);
+                    held.push(message);
+                    for message in held.drain(..) {
+                        let (id, op) = (message.id(), message.op_code());
+                        // Before the answer, so all that a client had answered
+                        // is here once it is gone.
+                        let _ = taken.send(message);
+                        let answer = Message::error_msg(id, op, ResponseCode::NoError);
+                        let answer = answer.to_vec().unwrap();
+                        let len = u16::try_from(answer.len()).unwrap().to_be_bytes();
+                        let _ = conn.write_all(&[&len[..], &answer].concat());
+                    }
+                }
+                Answer::WithTheNext => held.push(message),
+                Answer::Never => {}
+            }
         }
     }
 
-    /// The child: `server`, registered with the parent's DNS server, and once
-    /// it serves `then` on the task that runs it. Its exit callback ends when
-    /// the parent says so.
-    async fn serve_registered(
-        server: CaServerBuilder,
-        then: impl FnOnce(),
-    ) -> epics_base_rs::error::CaResult<()> {
-        epics_base_rs::runtime::exit::at_exit("ca_signal_exit", || {
-            let _ = std::io::stdin().read_line(&mut String::new());
-            println!("{AT_EXIT}");
+    /// The types of the records an UPDATE adds (`IN`) or deletes (`NONE`).
+    fn records(message: &Message, class: DNSClass) -> Vec<RecordType> {
+        let updates = message.name_servers().iter();
+        let updates = updates.filter(|record| record.dns_class() == class);
+        updates.map(|record| record.record_type()).collect()
+    }
+
+    /// Prints what the child logs.
+    struct Console;
+
+    impl tracing::Subscriber for Console {
+        fn enabled(&self, of: &tracing::Metadata<'_>) -> bool {
+            *of.level() <= tracing::Level::INFO
+        }
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut text = crate::discovery_dns_update::Text(event.metadata().level().to_string());
+            event.record(&mut text);
+            println!("{}", text.0);
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    /// The child's server, which registers with the parent's DNS server.
+    async fn registered(server: CaServerBuilder) -> CaServer {
+        tracing::subscriber::set_global_default(Console).unwrap();
+        let server = server.port(0).tcp_port(0);
+        let server = server.register_dns_update(epics_ca_rs::discovery::DnsRegistration {
+            server: std::env::var(DNS).unwrap().parse().unwrap(),
+            zone: "test.local.".into(),
+            instance: "ca-signal-exit".into(),
+            ..Default::default()
         });
-        let server = server
-            .register_dns_update(epics_ca_rs::discovery::DnsRegistration {
-                server: std::env::var(DNS).unwrap().parse().unwrap(),
-                zone: "test.local.".into(),
-                instance: "ca-signal-exit".into(),
-                ..Default::default()
-            })
-            .build()
-            .await?;
-        let mark = serving_mark([RSRV_SERVER]);
-        let mut run = std::pin::pin!(server.run());
-        if let Some(ended) = serving_or_ended(&mark, &mut run).await {
-            return ended;
-        }
-        println!("{SERVING}");
-        then();
-        run.await
+        server.build().await.unwrap()
     }
 
-    /// `end` the child, letting its exit callback end only once the records
-    /// are deleted.
-    fn unregistered(
+    async fn ioc() {
+        let ioc = IocApplication::new().port(0).run(|config| async move {
+            let server = CaServerBuilder::serving(
+                config.db,
+                config.autosave_config,
+                config.autosave_manager,
+            );
+            registered(server).await.run().await
+        });
+        ioc.await.unwrap();
+    }
+
+    /// `end` the child with its server registered in `dns`, and return what it
+    /// logged from then on.
+    fn ended_registered(
         test: &str,
         drain: Option<&str>,
-        end: impl FnOnce(&mut Ioc),
-    ) -> (Ioc, Receiver<String>) {
-        let (dns, deleted) = dns();
-        let (mut child, rx) = spawn_child_with(test, drain, None, &[(DNS, dns.to_string())]);
-        loop {
-            let line = rx
-                .recv_timeout(fact_budget::FACT_BUDGET)
-                .expect("the server never served");
-            if line.contains(SERVING) {
-                break;
-            }
-        }
+        dns: &Dns,
+        end: fn(&mut Ioc),
+        ended_by: fn(ExitStatus) -> bool,
+    ) -> Vec<String> {
+        let vars = [(DNS, dns.addr.to_string())];
+        let (mut child, rx) = spawn_child_with(test, drain, None, &vars);
+        while !rx
+            .recv_timeout(FACT_BUDGET)
+            .expect("the server never registered")
+            .contains("DNS UPDATE: registered")
+        {}
         end(&mut child);
+        let status = ended(&mut child, FACT_BUDGET).expect("the IOC outlived its end");
+        assert!(ended_by(status), "{status:?}");
+        rx.iter().collect()
+    }
 
-        let mut left = vec![RecordType::SRV, RecordType::TXT, RecordType::PTR];
-        while !left.is_empty() {
-            let types = deleted
-                .recv_timeout(fact_budget::FACT_BUDGET)
-                .unwrap_or_else(|_| panic!("still registered after the end: {left:?}"));
-            left.retain(|t| !types.contains(t));
+    fn check(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
+        check_drained(test, None, end, ended_by);
+    }
+
+    fn check_drained(
+        test: &str,
+        drain: Option<&str>,
+        end: fn(&mut Ioc),
+        ended_by: fn(ExitStatus) -> bool,
+    ) {
+        // `exit` itself takes 100 ms.
+        for delay in [0, 50, 200].map(Duration::from_millis) {
+            let dns = Dns::start(move |_| Answer::After(delay));
+            let log = ended_registered(test, drain, &dns, end, ended_by);
+            assert_withdrawn(&dns, &format!("{delay:?} per answer: {log:?}"));
         }
-        let stdin = child.0.process().stdin.as_mut().unwrap();
-        writeln!(stdin).unwrap();
-        (child, rx)
     }
 
-    fn stopped_by_sigterm(test: &str, drain: Option<&str>) {
-        let (child, rx) = unregistered(test, drain, |child| kill(child, libc::SIGTERM));
-        killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(5));
+    #[track_caller]
+    pub(crate) fn assert_withdrawn(dns: &Dns, context: &str) {
+        let expected = [
+            vec![RecordType::SRV, RecordType::TXT],
+            vec![RecordType::PTR],
+        ];
+        assert_eq!(dns.withdrawn(), expected, "{context}");
     }
 
-    #[epics_base_rs::epics_test]
-    async fn a_server_run_alone_unregisters() {
+    fn sigint(child: &mut Ioc) {
+        wait_caught(child, libc::SIGINT);
+        kill(child, libc::SIGINT);
+    }
+
+    fn by_sigint(status: ExitStatus) -> bool {
+        status.signal() == Some(libc::SIGINT)
+    }
+
+    #[test]
+    fn sigterm_ends_a_server_run_alone() {
         if own_process::is_child() {
-            serve_registered(CaServer::builder().port(0).tcp_port(0), || ())
-                .await
-                .unwrap();
-            unreachable!("the server never stops");
+            child(async { registered(CaServer::builder()).await.run().await.unwrap() });
         }
-        stopped_by_sigterm(
-            "ca_signal_exit::registered_in_dns::a_server_run_alone_unregisters",
-            None,
+        check(
+            "ca_signal_exit::registered_in_dns::sigterm_ends_a_server_run_alone",
+            sigterm,
+            by_sigterm,
         );
     }
 
     #[test]
-    fn a_server_whose_own_task_exits_unregisters() {
+    fn sigint_ends_a_server_run_alone() {
         if own_process::is_child() {
-            with_a_write_open::child(async {
-                serve_registered(CaServer::builder().port(0).tcp_port(0), || {
-                    epics_base_rs::runtime::exit::exit(3)
-                })
-                .await
-                .unwrap();
-            });
+            child(async { registered(CaServer::builder()).await.run().await.unwrap() });
         }
-        let (mut child, _rx) = unregistered(
-            "ca_signal_exit::registered_in_dns::a_server_whose_own_task_exits_unregisters",
-            None,
-            |_| (),
+        check(
+            "ca_signal_exit::registered_in_dns::sigint_ends_a_server_run_alone",
+            sigint,
+            by_sigint,
         );
-        let status = ended(&mut child, fact_budget::FACT_BUDGET).expect("the IOC outlived its end");
-        assert_eq!(status.code(), Some(3), "{status:?}");
     }
 
-    #[epics_base_rs::epics_test]
-    async fn a_drained_ioc_unregisters() {
+    #[test]
+    fn sigterm_ends_an_ioc() {
         if own_process::is_child() {
-            IocApplication::new()
-                .port(0)
-                .run(|config| async move {
-                    let server = CaServerBuilder::serving(
-                        config.db,
-                        config.autosave_config,
-                        config.autosave_manager,
-                    );
-                    serve_registered(server.port(0).tcp_port(0), || ()).await
-                })
-                .await
-                .unwrap();
-            unreachable!("the IOC never stops");
+            child(ioc());
         }
-        stopped_by_sigterm(
-            "ca_signal_exit::registered_in_dns::a_drained_ioc_unregisters",
+        check(
+            "ca_signal_exit::registered_in_dns::sigterm_ends_an_ioc",
+            sigterm,
+            by_sigterm,
+        );
+    }
+
+    #[test]
+    fn sigterm_ends_a_drained_ioc() {
+        if own_process::is_child() {
+            child(ioc());
+        }
+        check_drained(
+            "ca_signal_exit::registered_in_dns::sigterm_ends_a_drained_ioc",
             Some("0"),
+            sigterm,
+            by_sigterm,
+        );
+    }
+
+    async fn at_a_prompt() {
+        let server = registered(CaServer::builder()).await;
+        server.run_with_shell(|_| {}).await.unwrap();
+    }
+
+    #[test]
+    fn the_shell_ends() {
+        if own_process::is_child() {
+            child(at_a_prompt());
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::the_shell_ends",
+            eof,
+            by_main,
+        );
+    }
+
+    #[test]
+    fn exit_ends_the_shell() {
+        if own_process::is_child() {
+            child(at_a_prompt());
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::exit_ends_the_shell",
+            |child| writeln!(child.0.process().stdin.as_mut().unwrap(), "exit").unwrap(),
+            by_main,
+        );
+    }
+
+    #[test]
+    fn a_thread_exits_the_process() {
+        if own_process::is_child() {
+            child(async {
+                std::thread::spawn(|| exit_on_a_line());
+                registered(CaServer::builder()).await.run().await.unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::a_thread_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    /// The callbacks are run by a program that ends in its own way.
+    #[test]
+    fn a_thread_runs_the_exit_callbacks() {
+        if own_process::is_child() {
+            child(async {
+                std::thread::spawn(|| {
+                    let _ = std::io::stdin().read_line(&mut String::new());
+                    exit::call_at_exits();
+                    std::process::exit(3);
+                });
+                registered(CaServer::builder()).await.run().await.unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::a_thread_runs_the_exit_callbacks",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn the_only_worker_exits_the_process() {
+        if own_process::is_child() {
+            child_on(1, async {
+                tokio::spawn(async {
+                    a_line_comes_in().await;
+                    exit::exit(3)
+                });
+                registered(CaServer::builder()).await.run().await.unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::the_only_worker_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn the_task_of_the_server_exits_the_process() {
+        if own_process::is_child() {
+            child(async {
+                exit_from_the_task_of(registered(CaServer::builder()).await).await;
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::the_task_of_the_server_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn a_local_set_exits_the_process() {
+        if own_process::is_child() {
+            child(async {
+                let server = registered(CaServer::builder()).await;
+                tokio::task::LocalSet::new()
+                    .run_until(exit_from_the_task_of(server))
+                    .await;
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::a_local_set_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn the_only_thread_exits_the_process() {
+        if own_process::is_child() {
+            child_on_its_only_thread(async {
+                exit_from_the_task_of(registered(CaServer::builder()).await).await;
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::the_only_thread_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    /// `main` gives up on its server and returns: no exit callback runs.
+    #[test]
+    fn main_drops_its_run() {
+        if own_process::is_child() {
+            child(async { dropped_on_a_line(registered(CaServer::builder()).await).await });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::main_drops_its_run",
+            a_line,
+            by_main,
+        );
+    }
+
+    #[test]
+    fn an_only_thread_drops_its_run() {
+        if own_process::is_child() {
+            child_on_its_only_thread(async {
+                dropped_on_a_line(registered(CaServer::builder()).await).await;
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::an_only_thread_drops_its_run",
+            a_line,
+            by_main,
+        );
+    }
+
+    #[test]
+    fn main_aborts_the_task_of_its_run() {
+        if own_process::is_child() {
+            child(async {
+                let server = registered(CaServer::builder()).await;
+                let run = tokio::spawn(async move { server.run().await });
+                a_line_comes_in().await;
+                run.abort();
+                assert!(run.await.unwrap_err().is_cancelled());
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::main_aborts_the_task_of_its_run",
+            a_line,
+            by_main,
+        );
+    }
+
+    /// `main` returns, and its runtime drops the IOC with its other tasks.
+    #[test]
+    fn a_runtime_drops_an_ioc() {
+        if own_process::is_child() {
+            child(async {
+                tokio::spawn(ioc());
+                a_line_comes_in().await;
+            });
+        }
+        check(
+            "ca_signal_exit::registered_in_dns::a_runtime_drops_an_ioc",
+            a_line,
+            by_main,
+        );
+    }
+
+    /// The wait has a bound, and the log says once that it was reached.
+    fn check_left(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
+        let dns = Dns::start(|message| {
+            if records(message, DNSClass::NONE).is_empty() {
+                Answer::After(Duration::ZERO)
+            } else {
+                Answer::Never
+            }
+        });
+        let log = ended_registered(test, None, &dns, end, ended_by);
+        assert_given_up_once(&log);
+    }
+
+    #[track_caller]
+    fn assert_given_up_once(log: &[String]) {
+        let said = |what| log.iter().filter(|line| line.contains(what)).count();
+        assert_eq!(said("DNS UPDATE delete on shutdown failed"), 1, "{log:?}");
+        assert_eq!(said("DNS UPDATE: unregistered"), 0, "{log:?}");
+    }
+
+    #[test]
+    fn a_silent_dns_server_is_left_by_sigterm() {
+        if own_process::is_child() {
+            child(async { registered(CaServer::builder()).await.run().await.unwrap() });
+        }
+        check_left(
+            "ca_signal_exit::registered_in_dns::a_silent_dns_server_is_left_by_sigterm",
+            sigterm,
+            by_sigterm,
+        );
+    }
+
+    #[test]
+    fn a_silent_dns_server_is_left_by_the_only_thread() {
+        if own_process::is_child() {
+            child_on_its_only_thread(async {
+                exit_from_the_task_of(registered(CaServer::builder()).await).await;
+            });
+        }
+        check_left(
+            "ca_signal_exit::registered_in_dns::a_silent_dns_server_is_left_by_the_only_thread",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn a_silent_dns_server_is_left_by_a_dropped_run() {
+        if own_process::is_child() {
+            child(async { dropped_on_a_line(registered(CaServer::builder()).await).await });
+        }
+        check_left(
+            "ca_signal_exit::registered_in_dns::a_silent_dns_server_is_left_by_a_dropped_run",
+            a_line,
+            by_main,
+        );
+    }
+
+    /// `end` the child while its first UPDATE is unanswered, by a server that
+    /// answers that one late or none at all.
+    fn check_while_registering(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
+        for late in [true, false] {
+            let dns = Dns::start(move |message| match late {
+                true if records(message, DNSClass::IN).is_empty() => Answer::After(Duration::ZERO),
+                true => Answer::WithTheNext,
+                false => Answer::Never,
+            });
+            let vars = [(DNS, dns.addr.to_string())];
+            let (mut child, rx) = spawn_child_with(test, None, None, &vars);
+            dns.wait_for_an_add();
+            end(&mut child);
+            let status = ended(&mut child, FACT_BUDGET).expect("the IOC outlived its end");
+            assert!(ended_by(status), "{status:?}");
+            let log: Vec<_> = rx.iter().collect();
+            if late {
+                // Sent on a second connection too, which may be served first.
+                let withdrawn = dns.withdrawn().concat();
+                for of in [RecordType::SRV, RecordType::TXT, RecordType::PTR] {
+                    assert!(withdrawn.contains(&of), "{of} in {withdrawn:?}: {log:?}");
+                }
+            } else {
+                assert_given_up_once(&log);
+            }
+        }
+    }
+
+    #[test]
+    fn sigterm_comes_while_it_registers() {
+        if own_process::is_child() {
+            child(async { registered(CaServer::builder()).await.run().await.unwrap() });
+        }
+        check_while_registering(
+            "ca_signal_exit::registered_in_dns::sigterm_comes_while_it_registers",
+            sigterm,
+            by_sigterm,
+        );
+    }
+
+    #[test]
+    fn a_thread_exits_while_it_registers() {
+        if own_process::is_child() {
+            child(async {
+                std::thread::spawn(|| exit_on_a_line());
+                registered(CaServer::builder()).await.run().await.unwrap();
+            });
+        }
+        check_while_registering(
+            "ca_signal_exit::registered_in_dns::a_thread_exits_while_it_registers",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn main_drops_its_run_while_it_registers() {
+        if own_process::is_child() {
+            child(async { dropped_on_a_line(registered(CaServer::builder()).await).await });
+        }
+        check_while_registering(
+            "ca_signal_exit::registered_in_dns::main_drops_its_run_while_it_registers",
+            a_line,
+            by_main,
         );
     }
 }
@@ -933,7 +1342,7 @@ mod with_a_save_under_way {
         assert!(saved.ends_with("<END>\n"), "{saved:?}");
     }
 
-    fn eof(child: &mut Ioc) {
+    pub(super) fn eof(child: &mut Ioc) {
         drop(child.0.process().stdin.take());
     }
 
@@ -1144,14 +1553,14 @@ mod with_a_save_under_way {
     }
 
     /// Run `server` until a line comes in.
-    async fn dropped_on_a_line(server: CaServer) {
+    pub(super) async fn dropped_on_a_line(server: CaServer) {
         tokio::select! {
             ended = server.run() => panic!("{ended:?}"),
             () = a_line_comes_in() => {}
         }
     }
 
-    fn by_main(status: ExitStatus) -> bool {
+    pub(super) fn by_main(status: ExitStatus) -> bool {
         status.code() == Some(0)
     }
 

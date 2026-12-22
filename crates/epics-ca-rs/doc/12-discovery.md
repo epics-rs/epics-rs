@@ -162,14 +162,16 @@ lets the IOC do it itself:
   interval, so records that the zone lost come back. So does one that two
   IOCs have in common, such as an empty `TXT` at a shared instance name,
   after the first of them to stop has deleted it;
-- on graceful shutdown, SIGTERM and SIGINT included, the IOC's `SRV` and
-  `TXT` records are deleted, and the `PTR` record too unless another IOC is
-  still registered under the same instance name. Dropping a `DnsUpdater`
-  sends these deletes without waiting for them, so call
-  `DnsUpdater::shutdown().await` before the process exits. It returns once
-  the server has answered, or after 2 seconds, when the records may still be
-  in the zone; the log says which, and the console says so if they may be.
-  An `UPDATE` that the server has not
+- when the IOC stops, its `SRV` and `TXT` records are deleted, and the `PTR`
+  record too unless another IOC is still registered under the same instance
+  name. A `CaServer`, and so `softioc-rs`, does this at `exit`, at end of
+  input (a terminal that closes included), on SIGTERM and SIGINT, and when
+  its `run()` is dropped. The process ends once the DNS server has answered,
+  or after 2 seconds, when the records may still be in the zone; the log
+  says which, and the console says so if they may be. A program with a
+  `DnsUpdater` of its own calls `DnsUpdater::shutdown().await` before it
+  exits, which waits in the same way: dropping a `DnsUpdater` sends the
+  deletes without waiting for them. An `UPDATE` that the server has not
   answered yet may be applied later, so the deletes are also sent after it
   on its own connection. If the IOC has exited before the server gets to
   them, BIND deletes the `SRV` and `TXT` records but closes the connection

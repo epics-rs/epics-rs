@@ -96,11 +96,14 @@ delegate to the IOC builder. CA-specific knobs:
 SIGTERM or SIGINT when no `IocApplication` owns those signals, or when the
 process runs its exit callbacks. Each of these ways out, and dropping the
 future, goes through `Going::end`: it stops every part, closes the clients,
-starts to withdraw the announcements and writes the last audit lines, which the
-exit callbacks wait for. An exit called on the only thread of the
-current-thread runtime that runs the server cannot wait for work of that
-runtime: the last audit lines and the DNS withdrawal are lost. So they may be
-when a `main` drops the future and returns without running the exit callbacks.
+withdraws the announcements and writes the last audit lines. Each way out waits
+for the DNS withdrawal, which gives up after 2 seconds: it has a thread and a
+runtime of its own, `CAS-DNS`, started only for a server that registers. The
+exit callbacks and `run()` itself wait for the audit lines too, at the same
+time. Two ways out may lose the last audit lines: an exit called on the only
+thread of the current-thread runtime that runs the server, which cannot wait for
+work of that runtime, and a `main` that drops the future and returns without
+running the exit callbacks.
 
 Once a thread has called `runtime::exit::exit(status)`, neither `run()` nor
 `run_with_shell` returns, so `main` cannot end the process with another status

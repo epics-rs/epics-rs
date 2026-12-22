@@ -107,3 +107,25 @@ fn an_interactive_softioc_leaves_in_order_when_its_terminal_closes() {
     let ended = ioc.ended(FACT_BUDGET).expect("it runs on without a shell");
     assert_eq!((ended.code(), ended.signal()), (Some(0), None));
 }
+
+#[cfg(feature = "discovery-dns-update")]
+#[test]
+fn it_withdraws_its_dns_records_when_its_terminal_closes() {
+    use crate::ca_signal_exit::registered_in_dns::{Answer, Dns, assert_withdrawn};
+
+    for delay in [0, 50, 200].map(Duration::from_millis) {
+        let dns = Dns::start(move |_| Answer::After(delay));
+        let (mut ioc, terminal) = on_a_terminal(&[
+            "--dns-update-server",
+            &dns.addr.to_string(),
+            "--dns-update-zone",
+            "test.local.",
+            "--dns-update-instance",
+            "ca-signal-exit",
+        ]);
+        drop(terminal);
+        let ended = ioc.ended(FACT_BUDGET).expect("it runs on without a shell");
+        assert_eq!((ended.code(), ended.signal()), (Some(0), None));
+        assert_withdrawn(&dns, &format!("{delay:?} per answer"));
+    }
+}

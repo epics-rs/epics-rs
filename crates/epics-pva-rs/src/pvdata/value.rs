@@ -240,20 +240,24 @@ impl Value {
     /// being silently dropped.
     ///
     /// A marked source structure *node* propagates only its changed-bit:
-    /// pvxs calls `dfld.mark()` for it and copies no subtree payload
-    /// (data.cpp:739-744). Every other marked field is copied in as pvxs
-    /// `copyIn` copies it; a union or `any` source passes the value it
-    /// holds (data.cpp:750).
+    /// pvxs calls `dfld.mark()` for it and copies no subtree payload, and
+    /// skips one the destination lacks (data.cpp:739-744). Every other
+    /// marked field is copied in as pvxs `copyIn` copies it; a union or
+    /// `any` source passes the value it holds (data.cpp:750).
     pub fn assign(&mut self, other: &Value) -> Result<(), ValueError> {
         for path in other.iter_marked() {
+            let src_desc = other.desc_at(&path);
+            let is_node = matches!(src_desc, Some(FieldDesc::Structure { .. }));
             let Some(dst_desc) = self.desc_at(&path) else {
+                if is_node {
+                    continue;
+                }
                 return Err(ValueError::NoField(path));
             };
             let Some(src_field) = other.lookup_field(&path) else {
                 continue;
             };
-            let src_desc = other.desc_at(&path);
-            if !matches!(src_desc, Some(FieldDesc::Structure { .. })) {
+            if !is_node {
                 let out = Src::of(src_desc, src_field)
                     .and_then(|src| copy_in(dst_desc, self.lookup_field(&path), src))
                     .map_err(|miss| match miss {
@@ -2150,6 +2154,24 @@ mod tests {
         let mut dst = Value::create_from(dst_desc);
         let err = dst.assign(&src).unwrap_err();
         assert!(matches!(err, ValueError::NoField(ref p) if p == "b"));
+    }
+
+    #[test]
+    fn assign_skips_a_marked_structure_absent_in_dest() {
+        let mut src = make_nt_int();
+        src.set("value", 5i32).unwrap();
+        src.mark("alarm").unwrap();
+        let mut dst = Value::create_from(FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
+        });
+        dst.assign(&src).unwrap();
+        assert_eq!(dst.iter_marked(), ["value"]);
+        assert_eq!(dst.get_as::<i32>("value").unwrap(), 5);
+
+        src.set("alarm.severity", 1i32).unwrap();
+        let err = dst.assign(&src).unwrap_err();
+        assert!(matches!(err, ValueError::NoField(p) if p == "alarm.severity"));
     }
 
     // ── assign() copies non-scalar payloads ──

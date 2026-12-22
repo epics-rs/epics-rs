@@ -4163,25 +4163,42 @@ pub(crate) async fn dispatch_message(
             // C `claim_ciu_action` (`camessage.c:1211-1220`): a channel
             // `dbChannel_create` refuses is CREATE_CH_FAIL, and the sid is
             // claimed only after it succeeds (`casCreateChannel`).
-            let created = epics_base_rs::server::database::channel_io::channel_create(
-                db,
-                pv_name,
-                Some(peer),
-            )
-            .await;
-            let created = match created {
-                Ok(channel) => channel,
-                Err(refusal) => {
-                    let reason = match refusal {
-                        CreateRefusal::NotFound
-                        | CreateRefusal::Channel(ChannelCreateError::NotFound) => Some("not_found"),
-                        CreateRefusal::Channel(ChannelCreateError::Filter(_)) => {
-                            Some("filter_parse_fail")
-                        }
-                        CreateRefusal::Refused => None,
-                    };
-                    refuse_create(writer, state, pv_name, client_cid, reason);
-                    return Ok(Dispatched::Done);
+            let (created, attached) = loop {
+                let created = epics_base_rs::server::database::channel_io::channel_create(
+                    db,
+                    pv_name,
+                    Some(peer),
+                )
+                .await;
+                let created = match created {
+                    Ok(channel) => channel,
+                    Err(refusal) => {
+                        let reason = match refusal {
+                            CreateRefusal::NotFound
+                            | CreateRefusal::Channel(ChannelCreateError::NotFound) => {
+                                Some("not_found")
+                            }
+                            CreateRefusal::Channel(ChannelCreateError::Filter(_)) => {
+                                Some("filter_parse_fail")
+                            }
+                            CreateRefusal::Refused => None,
+                        };
+                        refuse_create(writer, state, pv_name, client_cid, reason);
+                        return Ok(Dispatched::Done);
+                    }
+                };
+                let attached = attach(&created.target, epics_base_rs::server::pv::Attach::Channel);
+                // Asked once attached: the CA gateway retires an idle PV in the
+                // step that counts its channels, so a lookup before it can hand
+                // out a PV that no attach after it may keep.
+                match still_served(db, &created.target, pv_name, peer).await {
+                    StillServed::Yes => break (created, attached),
+                    StillServed::No => {
+                        drop(attached);
+                        refuse_create(writer, state, pv_name, client_cid, Some("not_found"));
+                        return Ok(Dispatched::Done);
+                    }
+                    StillServed::Removed => {}
                 }
             };
             let trap_channel =
@@ -4271,15 +4288,6 @@ pub(crate) async fn dispatch_message(
             let access_level = rights.access().level();
             let access = ChannelRights::wire_bits(access_level);
 
-            let attached = attach(&target, epics_base_rs::server::pv::Attach::Channel);
-            // Asked once attached: the CA gateway retires an idle PV in the
-            // step that counts its channels, so a lookup before it can hand
-            // out a PV that no attach after it may keep.
-            if !still_served(db, &target, pv_name, peer).await {
-                drop(attached);
-                refuse_create(writer, state, pv_name, client_cid, Some("not_found"));
-                return Ok(Dispatched::Done);
-            }
             let sid = state.alloc_sid();
             let shared_name: Arc<[u8]> = pv_name.into();
             state.channels.insert(
@@ -9361,24 +9369,38 @@ fn refuse_create(
     }
 }
 
+/// What [`still_served`] finds of a channel's target.
+enum StillServed {
+    Yes,
+    /// The existence gate refuses it.
+    No,
+    /// The PV is gone; its name may be served by another by now.
+    Removed,
+}
+
 /// Whether the database still serves `target` as `pv_name` to `peer`: a
-/// simple PV not destroyed that the existence gate, if one is installed,
-/// still admits. A record field is never withdrawn.
+/// simple PV that the existence gate, if one is installed, still admits, and
+/// that was not removed while the gate decided. A record field is never
+/// withdrawn.
 async fn still_served(
     db: &PvDatabase,
     target: &ChannelTarget,
     pv_name: &[u8],
     peer: SocketAddr,
-) -> bool {
+) -> StillServed {
     let ChannelTarget::SimplePv(pv) = target else {
-        return true;
+        return StillServed::Yes;
     };
-    if pv.is_destroyed() {
-        return false;
-    }
-    match db.existence_gate() {
+    let admitted = match db.existence_gate() {
         Some(gate) => gate(pv_name.into(), Some(peer), Lookup::Create).await,
         None => true,
+    };
+    if pv.is_destroyed() {
+        StillServed::Removed
+    } else if admitted {
+        StillServed::Yes
+    } else {
+        StillServed::No
     }
 }
 
@@ -19289,7 +19311,7 @@ mod attach_hook_tests {
     use epics_base_rs::server::database::PvDatabase;
     use epics_base_rs::server::pv::{Attach, Attached};
     use epics_base_rs::types::EpicsValue;
-    use std::sync::atomic::AtomicIsize;
+    use std::sync::atomic::{AtomicIsize, AtomicUsize};
 
     #[derive(Default)]
     struct Open {
@@ -19481,6 +19503,53 @@ mod attach_hook_tests {
         assert_eq!(answers, [(CA_PROTO_CREATE_CH_FAIL, 7)]);
         assert!(state.channels.is_empty(), "a channel on the withdrawn PV");
         assert_eq!(open.channels.load(Ordering::Relaxed), 0, "its attachment");
+    }
+
+    /// A PV removed as the gate is asked about its channel takes the answer
+    /// with it: the create is served by the PV that has the name now, or
+    /// refused if none has.
+    #[epics_macros_rs::epics_test]
+    async fn a_create_whose_pv_is_removed_at_the_gate_is_looked_up_again() {
+        for (admitted, replaced) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("admitted {admitted}, replaced {replaced}");
+            let db = Arc::new(PvDatabase::new());
+            db.add_pv("AT:R", EpicsValue::Double(1.0)).await.unwrap();
+            let asked = Arc::new(AtomicUsize::new(0));
+            db.set_existence_gate({
+                let (db, asked) = (Arc::downgrade(&db), asked.clone());
+                Arc::new(move |_, _, _| {
+                    let db = db.upgrade().expect("the test's");
+                    let attached = asked.fetch_add(1, Ordering::SeqCst) == 1;
+                    Box::pin(async move {
+                        if attached {
+                            db.remove_simple_pv("AT:R").await.expect("the first PV");
+                            if replaced {
+                                db.add_pv("AT:R", EpicsValue::Double(2.0)).await.unwrap();
+                            }
+                        }
+                        admitted || !attached
+                    })
+                })
+            })
+            .await;
+            let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            version.count = CA_MINOR_VERSION;
+            send(&mut state, &db, version, Vec::new()).await;
+
+            let name = pad_string("AT:R");
+            let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+            create.cid = 7;
+            create.available = CA_MINOR_VERSION as u32;
+            create.postsize = name.len() as u16;
+            send(&mut state, &db, create, name).await;
+            let on = state.channels.values().next().map(|c| match &c.target {
+                ChannelTarget::SimplePv(pv) => (pv.is_destroyed(), pv.get()),
+                ChannelTarget::RecordField { .. } => panic!("no record here"),
+            });
+            let expected = replaced.then_some((false, EpicsValue::Double(2.0)));
+            assert_eq!(on, expected, "{case}");
+        }
     }
 
     /// The gate decides a channel by the PV it is on, asked by the name the

@@ -27,6 +27,13 @@ or PKCS#12 file. One that is named but cannot be loaded is an error, never a
 plaintext server or client; so is any named keychain in a build without the
 `tls` feature, and a server keychain where the server has no TLS (RTEMS).
 
+`EPICS_PVA_TLS_KEYCHAIN` is shared by the clients and servers of a host. When a
+server takes its keychain from there, and the file loads but has no certificate
+and key a server can use (only CAs, or a certificate for clients only), the
+server runs without TLS, as if no keychain were named, and logs one warning.
+The same file is an error when `EPICS_PVAS_TLS_KEYCHAIN` names it or the server
+options say `client_cert=require`.
+
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `EPICS_PVA_TLS_KEYCHAIN` | unset | client: the root CAs to trust and, when the file holds a private key, the certificate to present, unless its `extendedKeyUsage` is for servers only. Append `;password` for an encrypted PKCS#12 file |
@@ -41,7 +48,8 @@ plaintext server or client; so is any named keychain in a build without the
 | `SSLKEYLOGFILE` | unset | file that receives the TLS session secrets, for debugging |
 
 An empty value counts as set: `EPICS_PVAS_TLS_KEYCHAIN=` runs a server without
-TLS on a host whose `EPICS_PVA_TLS_KEYCHAIN` is meant for clients only.
+TLS, and without the warning, on a host whose `EPICS_PVA_TLS_KEYCHAIN` is meant
+for clients only.
 
 ## Tracing / log
 

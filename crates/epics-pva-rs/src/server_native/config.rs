@@ -424,6 +424,8 @@ impl PvaServerConfig {
     /// (`config.cpp:172-173`), so no server binds a configuration pvxs
     /// refuses. So does a TLS keychain that is named but cannot be loaded, or
     /// that this build's server cannot use: pvxs goes on in plaintext there.
+    /// So do we, with a warning, only on a shared `EPICS_PVA_TLS_KEYCHAIN`
+    /// that is fit for clients alone ([`crate::auth::load_server_config`]).
     pub fn with_env(mut self) -> std::io::Result<Self> {
         use crate::config::env;
         let invalid = |what| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
@@ -623,5 +625,25 @@ mod tests {
         } else {
             assert!(config.unwrap().tls.is_some());
         }
+    }
+
+    /// Also where the server has no TLS at all, and refuses a keychain meant
+    /// for it.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_shared_keychain_of_cas_only_starts_a_server_without_tls() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let path = dir.join("shared.pem");
+        std::fs::write(&path, params.self_signed(&key).unwrap().pem()).unwrap();
+        // SAFETY: no other thread of this process reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_TLS_KEYCHAIN", &path) };
+
+        let config = PvaServerConfig::isolated().with_env().unwrap();
+        assert!(config.tls.is_none());
     }
 }

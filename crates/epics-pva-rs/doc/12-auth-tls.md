@@ -82,12 +82,18 @@ there is no plaintext one.
 
 `auth::load_client_config()` and `load_server_config()` read the
 [env vars](08-environment.md#tls), load the keychain (PEM or PKCS#12) and
-build a `rustls::*Config`; `Ok(None)` means none is named.
+build a `rustls::*Config`; `Ok(None)` means to run without TLS.
 `PvaClient::builder` and `PvaServerConfig::with_env` call them. A keychain
 that is named but cannot be loaded never means plaintext: `with_env` and
 `PvaClientBuilder::try_build` return the error, every operation of a client
 from `build()` fails with it, and the command-line tools print it and exit
 with 1.
+
+The variable decides about a file that loads but has no certificate and key a
+server can use. In `EPICS_PVA_TLS_KEYCHAIN`, which clients share, it is a
+client's: `load_server_config()` logs a warning and gives `Ok(None)`, and the
+server runs without TLS. In `EPICS_PVAS_TLS_KEYCHAIN`, or with
+`client_cert=require`, it is an error.
 
 ## Threading
 

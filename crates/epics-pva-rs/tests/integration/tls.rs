@@ -1526,6 +1526,29 @@ fn a_client_keychain_in_the_environment_still_reaches_a_plaintext_server() {
     assert_eq!(read_in_plaintext(PvaClient::builder), 6.5);
 }
 
+/// An IOC on a host whose `EPICS_PVA_TLS_KEYCHAIN` is set up for clients.
+#[test]
+fn a_client_keychain_in_the_environment_leaves_a_server_in_plaintext() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[make_ca("Env CA").0.pem()]);
+    runtime().block_on(async {
+        let source = Arc::new(StaticSource::new());
+        source.put("ENV:PV", 2.5).await;
+        let config = PvaServerConfig::isolated().with_env().unwrap();
+        let server = PvaServer::start(source, config).unwrap();
+        assert_eq!(server.tls_addr(), None);
+        let client = PvaClient::builder()
+            .timeout(FACT_BUDGET)
+            .server_addr(server.tcp_addr())
+            .try_build()
+            .unwrap();
+        assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 2.5);
+        server.stop();
+    });
+}
+
 #[test]
 fn disabled_tls_ignores_a_client_keychain_that_cannot_be_loaded() {
     if own_process::rerun_with_env(&[

@@ -70,6 +70,9 @@ use x509_parser::oid_registry::{
 };
 use x509_parser::prelude::{FromDer as _, ParsedExtension, X509Certificate, X509Version};
 
+use crate::config::env::SHARED_TLS_KEYCHAIN;
+use crate::pvxs_log;
+
 #[derive(Debug, thiserror::Error)]
 pub enum TlsConfigError {
     #[error("env var {0} not set")]
@@ -180,14 +183,16 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 ///
 /// Returns `Ok(None)` when TLS is not configured (neither
 /// `EPICS_PVAS_TLS_KEYCHAIN` nor `EPICS_PVA_TLS_KEYCHAIN` set, or the first
-/// one set is empty) or explicitly disabled.
+/// one set is empty) or explicitly disabled. So it does, with a warning, for
+/// an `EPICS_PVA_TLS_KEYCHAIN` that loads but holds no certificate and key a
+/// server can use, unless the options say `client_cert=require`.
 pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     // PVAS-priority fallback (pvxs `config.cpp:479`, `tls` `b3a10bf0`):
     // server reads `EPICS_PVAS_TLS_KEYCHAIN` first, then shared
     // `EPICS_PVA_TLS_KEYCHAIN`. Reading only the server-specific form left a
     // server configured with the shared keychain with TLS silently disabled.
     // `$(VAR)` is expanded inside the helper (PVA-466 parity).
-    let Some(keychain) = crate::config::env::server_tls_keychain() else {
+    let Some((keychain, variable)) = crate::config::env::server_tls_keychain_and_variable() else {
         return Ok(None);
     };
     let (path, password) =
@@ -200,7 +205,23 @@ pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let options = crate::config::env::server_tls_options();
     let require_client_cert = options.contains("client_cert=require");
 
-    server_config(&path, password.as_deref(), require_client_cert).map(Some)
+    match server_config(&path, password.as_deref(), require_client_cert) {
+        // The normal keychain of a host's clients, which must not keep the
+        // IOC beside them from starting.
+        Err(
+            e @ (TlsConfigError::NoKey(_)
+            | TlsConfigError::LeafIsCa(_)
+            | TlsConfigError::LeafEkuForbidsRole { .. }),
+        ) if variable == SHARED_TLS_KEYCHAIN && !require_client_cert => {
+            pvxs_log::log(
+                pvxs_log::SERVER_SETUP,
+                pvxs_log::Level::Warn,
+                format_args!("Unable to setup TLS.  Disabled for server : {variable}: {e}"),
+            );
+            Ok(None)
+        }
+        loaded => loaded.map(Some),
+    }
 }
 
 fn server_config(
@@ -2402,6 +2423,99 @@ mod tests {
             let refused = client_config(Some((path, None)), None).err().unwrap();
             assert!(refused.to_string().contains("no root CA"), "{refused}");
         }
+    }
+
+    /// What `load_server_config` makes of `path`: whether there is TLS, and
+    /// the warnings about it.
+    fn server_on(variable: &str, path: &Path) -> (Result<bool, TlsConfigError>, Vec<String>) {
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process(variable, path) };
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let loaded = load_server_config().map(|config| config.is_some());
+        (loaded, errlog.finish())
+    }
+
+    /// Keychains that load but have nothing to identify a server with: CAs
+    /// only, a CA and its key, and a certificate for clients only.
+    fn keychains_of_no_server(site: &Party) -> Vec<(tempfile::TempDir, PathBuf)> {
+        let mut params = named("alice", rcgen::IsCa::ExplicitNoCa);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let alice = site.issue(params);
+        let mut files = ca_keychains(&[site]);
+        files.extend(keychains(site, &[]));
+        files.extend(keychains(&alice, &[site]));
+        files
+    }
+
+    #[test]
+    fn a_shared_keychain_of_no_server_leaves_the_server_without_tls() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_OPTIONS", "client_cert=optional")]) {
+            return;
+        }
+        let site = Party::root("Site Root");
+        for (_dir, path) in keychains_of_no_server(&site) {
+            let (loaded, warned) = server_on("EPICS_PVA_TLS_KEYCHAIN", &path);
+            assert!(!loaded.unwrap(), "{path:?}");
+            let [line] = &warned[..] else {
+                panic!("one warning, not {warned:?}");
+            };
+            assert!(line.contains("Disabled for server"), "{line}");
+            assert!(line.contains("EPICS_PVA_TLS_KEYCHAIN"), "{line}");
+        }
+        for (_dir, path) in keychains(&site.leaf("ioc"), &[&site]) {
+            let (loaded, warned) = server_on("EPICS_PVA_TLS_KEYCHAIN", &path);
+            assert!(loaded.unwrap(), "{path:?}");
+            assert_eq!(warned, [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_shared_keychain_that_does_not_load_is_refused() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_OPTIONS", None::<&str>)]) {
+            return;
+        }
+        let (_dir, garbage) = write_temp(b"no keychain");
+        for path in [Path::new("/no-such-dir/shared.p12"), &garbage] {
+            let (loaded, warned) = server_on("EPICS_PVA_TLS_KEYCHAIN", path);
+            loaded.expect_err("not a client's keychain either");
+            assert_eq!(warned, [""; 0]);
+        }
+    }
+
+    fn a_keychain_of_no_server_is_refused(variable: &str) {
+        let site = Party::root("Site Root");
+        for (_dir, path) in keychains_of_no_server(&site) {
+            let (loaded, _) = server_on(variable, &path);
+            assert!(
+                matches!(
+                    loaded,
+                    Err(TlsConfigError::NoKey(_)
+                        | TlsConfigError::LeafIsCa(_)
+                        | TlsConfigError::LeafEkuForbidsRole { .. })
+                ),
+                "{loaded:?}"
+            );
+        }
+        for (_dir, path) in keychains(&site.leaf("ioc"), &[&site]) {
+            assert!(server_on(variable, &path).0.unwrap(), "{path:?}");
+        }
+    }
+
+    #[test]
+    fn a_servers_own_keychain_must_identify_it() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_OPTIONS", None::<&str>)]) {
+            return;
+        }
+        a_keychain_of_no_server_is_refused("EPICS_PVAS_TLS_KEYCHAIN");
+    }
+
+    #[test]
+    fn requiring_client_certificates_needs_a_server_certificate() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_OPTIONS", "client_cert=require")]) {
+            return;
+        }
+        a_keychain_of_no_server_is_refused("EPICS_PVA_TLS_KEYCHAIN");
+        a_keychain_of_no_server_is_refused("EPICS_PVAS_TLS_KEYCHAIN");
     }
 
     #[test]

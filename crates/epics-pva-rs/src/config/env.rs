@@ -868,19 +868,27 @@ pub fn server_tls_keychain_password() -> Option<OsString> {
 /// `EPICS_PVAS_TLS_KEYCHAIN` keeps a server off the shared keychain. Like the
 /// client's two, it is also `None` while [`tls_disabled`].
 pub fn server_tls_keychain() -> Option<OsString> {
-    named_keychain(&["EPICS_PVAS_TLS_KEYCHAIN", "EPICS_PVA_TLS_KEYCHAIN"])
+    server_tls_keychain_and_variable().map(|(keychain, _)| keychain)
+}
+
+/// The keychain variable a host's clients and servers share.
+pub(crate) const SHARED_TLS_KEYCHAIN: &str = "EPICS_PVA_TLS_KEYCHAIN";
+
+/// [`server_tls_keychain`] and the variable that names it.
+pub(crate) fn server_tls_keychain_and_variable() -> Option<(OsString, &'static str)> {
+    named_keychain(&["EPICS_PVAS_TLS_KEYCHAIN", SHARED_TLS_KEYCHAIN])
 }
 
 /// `EPICS_PVA_TLS_KEYCHAIN`, the keychain of a client; `None` when unset or
 /// empty.
 pub fn client_tls_keychain() -> Option<OsString> {
-    named_keychain(&["EPICS_PVA_TLS_KEYCHAIN"])
+    named_keychain(&[SHARED_TLS_KEYCHAIN]).map(|(keychain, _)| keychain)
 }
 
 /// `EPICS_PVA_TLS_CA_KEYCHAIN`, further root CAs for a client, which pvxs
 /// does not have; `None` when unset or empty.
 pub fn client_tls_ca_keychain() -> Option<OsString> {
-    named_keychain(&["EPICS_PVA_TLS_CA_KEYCHAIN"])
+    named_keychain(&["EPICS_PVA_TLS_CA_KEYCHAIN"]).map(|(keychain, _)| keychain)
 }
 
 /// Whether `EPICS_PVA_TLS_DISABLE` is `YES`, `1` or `TRUE` in any case, which
@@ -893,14 +901,16 @@ pub fn tls_disabled() -> bool {
     })
 }
 
-fn named_keychain(variables: &[&str]) -> Option<OsString> {
+fn named_keychain(variables: &[&'static str]) -> Option<(OsString, &'static str)> {
     if tls_disabled() {
         return None;
     }
-    let value = variables.iter().find_map(env::get)?;
+    let (value, variable) = variables
+        .iter()
+        .find_map(|&variable| Some((env::get(variable)?, variable)))?;
     // Before the expansion: a reference to an unset variable names a keychain
     // that cannot be loaded, not the absence of one.
-    (!value.is_empty()).then(|| expand_dollar_vars(value))
+    (!value.is_empty()).then(|| (expand_dollar_vars(value), variable))
 }
 
 /// TLS option string for a server-side endpoint.

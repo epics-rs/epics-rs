@@ -30,6 +30,8 @@ use crate::match_lane::MatchLane;
 
 use super::access::{AccessConfig, AccessSlot};
 use super::cache::PvCache;
+#[cfg(tokio_backend)]
+use super::control::ControlFlags;
 use super::pvlist::{PvList, parse_pvlist_file};
 use super::report::{self, PvReportEntry, StatsSnapshot};
 use super::stats::Stats;
@@ -116,6 +118,8 @@ pub struct CommandHandler {
     /// Held from reading a file to serving it, so the last reload asked for
     /// is the one served.
     reloading: Arc<tokio::sync::Mutex<()>>,
+    /// Whose quit a reload gives up its wait for, in the owner's clone.
+    quit: Option<Arc<ControlFlags>>,
 }
 
 /// What the parts of one command did, each run whatever became of the ones
@@ -193,6 +197,7 @@ impl CommandHandler {
             stats: None,
             report_path: None,
             reloading: Arc::default(),
+            quit: None,
         }
     }
 
@@ -224,6 +229,29 @@ impl CommandHandler {
     pub fn with_beacon_anomaly(mut self, beacon: Arc<super::beacon::BeaconAnomaly>) -> Self {
         self.beacon_anomaly = Some(beacon);
         self
+    }
+
+    /// Give up a reload that waits when a quit is put to `flags`.
+    pub(super) fn until_quit(mut self, flags: Arc<ControlFlags>) -> Self {
+        self.quit = Some(flags);
+        self
+    }
+
+    /// What `wait` comes to, or an error once a quit is put: a name service
+    /// may hold a reload for as long as it likes, and no stop. The quit comes
+    /// first, so no later part of a reload it ended goes on without the
+    /// earlier one: a new pvlist would serve its names under the old rules.
+    async fn unless_quit<T>(&self, wait: impl Future<Output = T>) -> BridgeResult<T> {
+        let Some(flags) = &self.quit else {
+            return Ok(wait.await);
+        };
+        tokio::select! {
+            biased;
+            () = flags.quit_put() => Err(BridgeError::GroupConfigError(
+                "reload given up, the gateway stops".into(),
+            )),
+            done = wait => Ok(done),
+        }
     }
 
     /// Dispatch a command, returning the formatted output to print. An `AS`
@@ -267,7 +295,7 @@ impl CommandHandler {
                 self.emit_report("R3", section, format!("{rules} pvlist rules"))
             }
             GatewayCommand::ReloadPvList => {
-                let _reloading = self.reloading.lock().await;
+                let _reloading = self.unless_quit(self.reloading.lock()).await?;
                 match self.reload_pvlist_and_prune().await? {
                     Some((count, pruned)) => {
                         self.announce_reload();
@@ -279,7 +307,7 @@ impl CommandHandler {
                 }
             }
             GatewayCommand::ReloadAccess => {
-                let _reloading = self.reloading.lock().await;
+                let _reloading = self.unless_quit(self.reloading.lock()).await?;
                 // C `gateServer::newAs` (gateServer.cc:580) calls
                 // `as->reInitialize(accessFile, listFile)`, which reloads
                 // BOTH the access file (gateAs::initialize) AND the
@@ -392,10 +420,13 @@ impl CommandHandler {
         let Some(path) = &self.access_path else {
             return Ok("No access path configured\n".to_string());
         };
-        let policy = read_acf(path).await.map_err(|e| match e {
-            CaError::Io(e) => BridgeError::Io(file_error(path, e)),
-            e => BridgeError::GroupConfigError(format!("ACF parse: {e}")),
-        })?;
+        let policy = self
+            .unless_quit(read_acf(path))
+            .await?
+            .map_err(|e| match e {
+                CaError::Io(e) => BridgeError::Io(file_error(path, e)),
+                e => BridgeError::GroupConfigError(format!("ACF parse: {e}")),
+            })?;
         self.access.store(AccessConfig::from_config(policy)).await;
         Ok(format!("Reloaded access file: {}\n", path.display()))
     }
@@ -414,7 +445,7 @@ impl CommandHandler {
             None => return Ok(None),
         };
         let mut new = parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
-        new.resolve_hosts().await?;
+        self.unless_quit(new.resolve_hosts()).await??;
         let count = new.entries().len();
         let new_arc = Arc::new(new);
         let pruned = match &self.pvlist {

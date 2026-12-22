@@ -106,6 +106,8 @@ pub struct ControlFlags {
     /// retained if the owner is not currently waiting, so no raise that
     /// lands mid-drain is lost — the owner re-drains on the next pass.
     wake: Notify,
+    /// Tells a reload the owner waits for that a quit was put.
+    quit_put: Notify,
 }
 
 impl ControlFlags {
@@ -121,6 +123,7 @@ impl ControlFlags {
             quit_server: AtomicBool::new(false),
             ends_server: AtomicBool::new(false),
             wake: Notify::new(),
+            quit_put: Notify::new(),
         }
     }
 
@@ -144,6 +147,19 @@ impl ControlFlags {
     fn raise(&self, trigger: ControlTrigger) {
         self.cell(trigger).store(true, Ordering::Relaxed);
         self.wake.notify_one();
+        if matches!(trigger, ControlTrigger::Quit | ControlTrigger::QuitServer) {
+            self.quit_put.notify_waiters();
+        }
+    }
+
+    /// Returns once a quit is put, or at once with one the owner has yet to
+    /// take.
+    #[cfg(tokio_backend)]
+    pub(super) async fn quit_put(&self) {
+        let put = self.quit_put.notified();
+        if !self.quit.load(Ordering::Relaxed) && !self.quit_server.load(Ordering::Relaxed) {
+            put.await;
+        }
     }
 
     /// What the owner's shutdown signal asks for, once it was given.
@@ -262,10 +278,11 @@ pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<Co
 /// Each `swap(false)` consumes-and-collapses the flag (duplicate writes
 /// that arrived before this pass become one action), and after each action
 /// the flag PV is reset to zero. `quit`/`quitServer` are checked LAST, so a
-/// quit raised in the same pass as a report/reload never pre-empts those
-/// earlier flags; once consumed it fires `shutdown` and the owner exits. Of
-/// the two put in one pass `quitServerFlag` counts, so no gateway is started
-/// that was asked to stay away.
+/// quit raised in the same pass as a report never pre-empts it; once consumed
+/// it fires `shutdown` and the owner exits. A reload is given up for a quit,
+/// one put in the same pass too: its lookups may take a name service any time,
+/// and the gateway ends. Of the two put in one pass `quitServerFlag` counts, so
+/// no gateway is started that was asked to stay away.
 pub fn spawn_control_owner(
     reactor: &epics_base_rs::runtime::task::Reactor,
     flags: Arc<ControlFlags>,
@@ -274,6 +291,7 @@ pub fn spawn_control_owner(
     command_path: Option<std::path::PathBuf>,
     shutdown: Arc<Notify>,
 ) -> epics_base_rs::runtime::task::TaskHandle<()> {
+    let handler = handler.until_quit(flags.clone());
     reactor.spawn(async move {
         loop {
             flags.wake.notified().await;
@@ -750,5 +768,94 @@ mod tests {
 
         let _ = tokio::time::timeout(std::time::Duration::from_secs(2), owner).await;
         let _ = std::fs::remove_file(&report_path);
+    }
+
+    /// A quit waits for no reload that a name service holds, whether it looks
+    /// up an access file's hosts or a pvlist's, or waits for the reload of a
+    /// signal that does, and whether the quit is put with it or later. What is
+    /// given up is given up whole: no new pvlist under the old access rules.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_quit_waits_for_no_held_reload() {
+        use epics_base_rs::server::access_security::AS_OFFLOAD;
+        let dir = tempfile::tempdir().unwrap();
+        let (acf, pvlist) = (dir.path().join("gw.access"), dir.path().join("gw.pvlist"));
+        let commands = dir.path().join("gw.command");
+        std::fs::write(&acf, "ASG(DEFAULT) { RULE(1,READ) }").unwrap();
+        std::fs::write(&commands, "AS\n").unwrap();
+        for held in ["access file", "pvlist", "signal's reload"] {
+            // The host of a DENY FROM is what a pvlist's reload waits for.
+            let deny = if held == "pvlist" {
+                "OLD DENY FROM 192.0.2.1\n"
+            } else {
+                ""
+            };
+            std::fs::write(&pvlist, format!(".* ALLOW\n{deny}")).unwrap();
+            for trigger in [ControlTrigger::NewAs, ControlTrigger::CommandFile] {
+                for together in [true, false] {
+                    // One blocking thread, so a held one holds every host
+                    // lookup of a pvlist.
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .max_blocking_threads(1)
+                        .build()
+                        .unwrap();
+                    let (release, wait) = std::sync::mpsc::channel::<()>();
+                    let wait = Arc::new(std::sync::Mutex::new(wait));
+                    let hold = move || {
+                        let _ = wait.lock().unwrap().recv();
+                    };
+                    runtime.block_on(async {
+                        if held == "pvlist" {
+                            tokio::task::spawn_blocking(hold);
+                        } else {
+                            for _ in 0..4 {
+                                AS_OFFLOAD.spawn(hold.clone()).unwrap();
+                            }
+                        }
+                        let db = Arc::new(PvDatabase::new());
+                        let flags = publish_control_pvs(&db, "gw:").await.unwrap();
+                        let served = Arc::new(ArcSwap::from_pointee(PvList::new()));
+                        let handler = CommandHandler::new(
+                            Arc::new(RwLock::new(PvCache::new())),
+                            served.clone(),
+                            Arc::new(AccessSlot::new(AccessConfig::allow_all())),
+                            Some(pvlist.clone()),
+                            Some(acf.clone()),
+                        );
+                        let by_signal = handler.clone();
+                        let mut by_signal =
+                            std::pin::pin!(by_signal.dispatch(GatewayCommand::ReloadAccess));
+                        if held == "signal's reload" {
+                            assert!(futures_util::poll!(&mut by_signal).is_pending());
+                        }
+                        let shutdown = Arc::new(Notify::new());
+                        let _owner = spawn_control_owner(
+                            &crate::test_reactor(),
+                            flags.clone(),
+                            handler,
+                            db,
+                            Some(commands.clone()),
+                            shutdown.clone(),
+                        );
+                        flags.raise(trigger);
+                        while !together && flags.cell(trigger).load(Ordering::Relaxed) {
+                            tokio::task::yield_now().await;
+                        }
+                        flags.raise(ControlTrigger::Quit);
+                        tokio::time::timeout(fact_budget::FACT_BUDGET, shutdown.notified())
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!("{held}, {trigger:?}, together {together}: no stop")
+                            });
+                        assert!(
+                            served.load().entries().is_empty(),
+                            "{held}, {trigger:?}, together {together}: half a reload"
+                        );
+                    });
+                    drop(release);
+                }
+            }
+        }
     }
 }

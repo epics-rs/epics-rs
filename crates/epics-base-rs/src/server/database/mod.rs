@@ -506,11 +506,11 @@ impl std::future::Future for NameSearch {
 /// (`gateServer.cc:1516-1637`) — without removing the PV object, so its
 /// cached value stays available for diagnostics and re-admission.
 ///
-/// The first argument is the name the PV is registered under (the
-/// same key the simple-PV map and the gateway cache use); the second is
-/// the requesting peer (`None` for host-less internal lookups). The gate
-/// governs **only** simple PVs — records and aliases are never
-/// gateway-managed and bypass it.
+/// The first argument is the channel's name as the client gave it, `$`
+/// modifier and filter suffix included, whichever name the PV serving it is
+/// registered under; the second is the requesting peer (`None` for host-less
+/// internal lookups). The gate governs **only** simple PVs — records and
+/// aliases are never gateway-managed and bypass it.
 pub type ExistenceGate = Arc<
     dyn Fn(
             RecordName,
@@ -2093,14 +2093,13 @@ impl PvDatabase {
         &self.inner.acf
     }
 
-    /// The installed [`ExistenceGate`] and the registered name it decides
-    /// `name` by, when `name` is a cached simple PV; `None` when no gate
-    /// decides it.
+    /// The installed [`ExistenceGate`] and the name to ask it about, when the
+    /// channel `name` is served by a simple PV; `None` when no gate decides it.
     pub fn existence_gate_for(&self, name: &[u8]) -> Option<(Arc<ExistenceGate>, RecordName)> {
         let gate = self.inner.existence_gate.load_full()?;
-        let record_path = filters::split_channel_name(name).record_path;
-        let (registered, _) = self.simple_pv_of(name, &record_path)?;
-        Some((gate, registered.into()))
+        let record_path = filters::parse_channel_name(name).record_path;
+        self.served_by_simple_pv(name, &record_path)
+            .then(|| (gate, name.into()))
     }
 
     /// The database debugger, or `None` when nothing is being debugged.
@@ -4063,7 +4062,7 @@ impl PvDatabase {
     fn channel_entry_no_resolve(&self, name: &[u8], record_path: &[u8]) -> Option<PvEntry> {
         let (base, _field) = parse_pv_name(record_path);
 
-        if let Some((_, pv)) = self.simple_pv_of(name, record_path) {
+        if let Some(pv) = self.simple_pv_of(name, record_path) {
             return Some(PvEntry::Simple(pv));
         }
         if let Some(rec) = self.inner.records.read().get(base) {
@@ -4356,8 +4355,7 @@ impl PvDatabase {
     /// a simple PV, or a channel [`Self::channel_test`] finds.
     pub fn has_name_no_resolve(&self, name: &[u8]) -> bool {
         // A filtered simple PV (`SP.{"arr":...}`) answers by its base name.
-        self.simple_pv_of(name, &filters::split_channel_name(name).record_path)
-            .is_some()
+        self.served_by_simple_pv(name, &filters::split_channel_name(name).record_path)
             || self.channel_test(name)
     }
 
@@ -4398,21 +4396,27 @@ impl PvDatabase {
         self.inner.simple_pvs.lock().contains_key(name)
     }
 
-    /// The simple PV the channel `name` is served by, and the name that PV is
-    /// registered under: the PV with that whole name
-    /// ([`ProcessVariable::under_whole_name`]), or the PV at `record_path`,
-    /// `name` without its modifiers, which are then the server's to apply.
-    pub(crate) fn simple_pv_of<'a>(
-        &self,
-        name: &'a [u8],
-        record_path: &'a [u8],
-    ) -> Option<(&'a [u8], Arc<ProcessVariable>)> {
+    /// The simple PV the channel `name` is served by: the PV with that whole
+    /// name ([`ProcessVariable::under_whole_name`]), or the PV at
+    /// `record_path`, `name` without its modifiers, which are then the server's
+    /// to apply.
+    fn simple_pv_of(&self, name: &[u8], record_path: &[u8]) -> Option<Arc<ProcessVariable>> {
+        if name.len() == record_path.len() {
+            return self.simple_pv_bytes(name);
+        }
         let pvs = self.inner.simple_pvs.lock();
         if let Some(pv) = pvs.get(name).filter(|pv| pv.has_whole_name()) {
-            return Some((name, pv.clone()));
+            return Some(pv.clone());
         }
         let pv = pvs.get(record_path).filter(|pv| !pv.has_whole_name())?;
-        Some((record_path, pv.clone()))
+        Some(pv.clone())
+    }
+
+    fn served_by_simple_pv(&self, name: &[u8], record_path: &[u8]) -> bool {
+        if name.len() == record_path.len() {
+            return self.simple_pv_named(name);
+        }
+        self.simple_pv_of(name, record_path).is_some()
     }
 
     /// The simple PV registered as `name`.
@@ -4431,12 +4435,15 @@ impl PvDatabase {
         let record_path = filters::split_channel_name(name).record_path;
         // One under its whole name is `db_channel_create`'s to tell.
         let simple = self.simple_pv_bytes(&record_path);
-        if simple.is_some_and(|pv| !pv.has_whole_name()) {
-            return true;
-        }
+        simple.is_some_and(|pv| !pv.has_whole_name()) || self.resolve_record_channel(&record_path)
+    }
+
+    /// [`Self::resolve_channel_create`] for a `record_path` no simple PV
+    /// serves.
+    pub(crate) fn resolve_record_channel(&self, record_path: &[u8]) -> bool {
         let (base, explicit_field) = match record_path.iter().rposition(|&b| b == b'.') {
-            Some(dot) => (&record_path[..dot], Some(parse_pv_name(&record_path).1)),
-            None => (record_path.as_slice(), None),
+            Some(dot) => (&record_path[..dot], Some(parse_pv_name(record_path).1)),
+            None => (record_path, None),
         };
         let Some(rec) = self.record_or_alias(base) else {
             return false;
@@ -4495,9 +4502,9 @@ impl PvDatabase {
             // re-runs `gateAs::findEntry`/cache-state on every
             // `pvExistTest` (gateServer.cc:1516-1637). Records/aliases
             // bypass the gate (see `existence_gate_for`).
-            if let PvEntry::Simple(pv) = &entry
+            if matches!(entry, PvEntry::Simple(_))
                 && let Some(gate) = self.inner.existence_gate.load_full()
-                && !gate(pv.name.clone(), peer, Lookup::Create).await
+                && !gate(name.into(), peer, Lookup::Create).await
             {
                 return None;
             }
@@ -4545,9 +4552,9 @@ impl PvDatabase {
     /// unless the name is a record or alias.
     pub fn search(&self, name: &[u8], peer: Option<std::net::SocketAddr>) -> NameSearch {
         let record_path = filters::split_channel_name(name).record_path;
-        if let Some((registered, _)) = self.simple_pv_of(name, &record_path) {
+        if self.served_by_simple_pv(name, &record_path) {
             return match self.inner.existence_gate.load_full() {
-                Some(gate) => NameSearch::Deciding(gate(registered.into(), peer, Lookup::Search)),
+                Some(gate) => NameSearch::Deciding(gate(name.into(), peer, Lookup::Search)),
                 None => NameSearch::Answered(true),
             };
         }

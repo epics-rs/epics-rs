@@ -109,8 +109,8 @@ pub(crate) fn db_channel_create_unreported(
     raw: &[u8],
 ) -> Result<DbChannel, ChannelCreateError> {
     let name = parse_channel_name(raw);
-    let registered = db.simple_pv_of(raw, &name.record_path);
-    if registered.is_some_and(|(_, pv)| pv.has_whole_name()) {
+    let registered = db.simple_pv_bytes(raw);
+    if registered.as_ref().is_some_and(|pv| pv.has_whole_name()) {
         return Ok(DbChannel {
             name: ChannelName {
                 record: raw.into(),
@@ -122,14 +122,16 @@ pub(crate) fn db_channel_create_unreported(
             chain: FilterChain::new(),
         });
     }
-    // An undotted `REC$` is the port's record-level long string, which C
-    // refuses (see `split_channel_name`); its `$` is the caller's to judge.
-    let probe = if name.string_view && !raw.contains(&b'.') {
-        name.record_path.as_slice()
+    let resolved = if name.record_path.len() == raw.len() {
+        registered.is_some() || db.resolve_record_channel(raw)
+    } else if name.string_view && !raw.contains(&b'.') {
+        // An undotted `REC$` is the port's record-level long string, which C
+        // refuses (see `split_channel_name`); its `$` is the caller's to judge.
+        db.resolve_channel_create(&name.record_path)
     } else {
-        raw
+        db.resolve_channel_create(raw)
     };
-    if !db.resolve_channel_create(probe) {
+    if !resolved {
         return Err(ChannelCreateError::NotFound);
     }
     let chain = match name.json_suffix.as_deref() {

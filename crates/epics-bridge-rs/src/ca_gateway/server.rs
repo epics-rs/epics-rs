@@ -1031,7 +1031,6 @@ impl GatewayServer {
         let pvlist = self.pvlist.clone();
         let stats = self.stats.clone();
         let matching = self.matching;
-        let cache = self.cache.clone();
         // The upstream holds the database this gate is installed in.
         let upstream = Arc::downgrade(&self.upstream);
         #[cfg(test)]
@@ -1048,7 +1047,6 @@ impl GatewayServer {
                     stats.record_exist_test();
                 }
                 let pvlist = pvlist.clone();
-                let cache = cache.clone();
                 let upstream = upstream.clone();
                 let admitting = admitting.clone();
                 #[cfg(test)]
@@ -1083,7 +1081,7 @@ impl GatewayServer {
                     upstream.conformed_after(&admitted_on).await;
                     // A PV without an entry is one whose subscription is
                     // being retired.
-                    let Some(entry) = cache.read().await.get(&name) else {
+                    let Some(entry) = upstream.entry_serving(&name).await else {
                         return false;
                     };
                     // Additionally require an existent upstream connection
@@ -4872,6 +4870,45 @@ mod tests {
                 }
             }
             double("MY:tot$");
+        })
+        .await;
+    }
+
+    /// A rule on a filter over one of the gateway's own PVs holds whether or
+    /// not a client has the PV open, on a search and on a create.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_filter_on_an_own_pv_is_judged_by_its_own_name_while_the_pv_is_open() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let config = GatewayConfig {
+            pvlist_content: Some(
+                ".* ALLOW\ngateway:.*\\.\\[.* DENY FROM 127.0.0.1\n\
+                 MY:\\(.*\\) ALIAS gateway:\\1\nMY:.*\\.{.* DENY FROM 127.0.0.1\n"
+                    .into(),
+            ),
+            stats_prefix: "gateway".into(),
+            ..Default::default()
+        };
+        let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+        beside_its_ioc(config, &ioc, |shadow_db, through, _| {
+            let mut served = |name: &str| {
+                let handle = tokio::runtime::Handle::current();
+                let searched = handle.block_on(shadow_db.has_name_from(name, Some(peer)));
+                (searched, created_on(through, name).is_some())
+            };
+            for _ in ["before the PVs are open", "while they are"] {
+                assert_eq!(served("gateway:load.[0:0]"), (false, false));
+                assert_eq!(served("MY:load.{\"dbnd\":{\"abs\":1}}"), (false, false));
+                assert_eq!(served("gateway:load"), (true, true));
+                assert_eq!(served("MY:load"), (true, true));
+                assert_eq!(served("gateway:load.{\"dbnd\":{\"abs\":1}}"), (true, true));
+                assert_eq!(served("MY:load.[0:0]"), (true, true));
+            }
         })
         .await;
     }

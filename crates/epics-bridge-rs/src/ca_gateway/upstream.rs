@@ -3293,6 +3293,19 @@ impl UpstreamManager {
             .map(|m| (plain.into(), m))
     }
 
+    /// The entry `name` is served from: its own, or that of the PV of the
+    /// gateway's own [`Self::plain_own`] serves it by.
+    pub(crate) async fn entry_serving(&self, name: &[u8]) -> Option<Arc<RwLock<GwPvEntry>>> {
+        let cache = self.cache.read().await;
+        if let Some(entry) = cache.get(name) {
+            return Some(entry);
+        }
+        let entry = cache.get(parse_channel_name(name).record_path)?;
+        drop(cache);
+        let own = entry.read().await.follows_own;
+        own.then_some(entry)
+    }
+
     /// Conform `name` to the pvlist served, unless that is `admitted_on` and
     /// the name is not served from `elsewhere`: the list, and what
     /// conforming did, if it was done.

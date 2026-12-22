@@ -38,8 +38,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::SystemTime;
 
-use chrono::{DateTime, Local};
 use epics_base_rs::runtime::task::{Instant, Sleep};
 use tokio::sync::mpsc;
 
@@ -200,7 +200,7 @@ struct SupervisorState {
     /// "@@@ procServ server started at:" line (C `procServStart`,
     /// `clientFactory.cc:126-128`). Distinct from any monotonic
     /// `Instant`: this is for human display, not elapsed-time math.
-    proc_started: DateTime<Local>,
+    proc_started: SystemTime,
     /// Directory the server was launched from, for infoMessage1's
     /// "@@@ Server startup directory:" line (C `myDir = getcwd(...)`,
     /// `procServ.cc:220`). Captured once at bootstrap.
@@ -230,7 +230,7 @@ struct ChildSlot {
     rx: mpsc::Receiver<ChildEvent>,
     /// Wall-clock spawn time for the welcome banner's "@@@ Child started
     /// at:" line (C `IOCStart`, `clientFactory.cc:130-132`).
-    started_wall: DateTime<Local>,
+    started_wall: SystemTime,
 }
 
 impl SupervisorState {
@@ -345,7 +345,7 @@ impl SupervisorState {
             debug_output: None,
             sighup,
             child_exit_code: 0,
-            proc_started: Local::now(),
+            proc_started: SystemTime::now(),
             // C `myDir = getcwd(NULL, 512)` (procServ.cc:220). A failure
             // to read the cwd is non-fatal display data, so fall back to
             // "." rather than aborting startup.
@@ -592,9 +592,7 @@ impl SupervisorState {
     /// oneshot.
     async fn say_child_is_shutting_down(&mut self) {
         let info3 = messages::info_message3(&self.config.keys);
-        let now = Local::now()
-            .format(&self.config.logging.time_format)
-            .to_string();
+        let now = messages::format_time(SystemTime::now(), &self.config.logging.time_format);
         self.send_to_all(
             &messages::child_shutting_down(&now, self.gate.mode(), &info3),
             Origin::Server,
@@ -759,12 +757,12 @@ impl SupervisorState {
                 messages::LogLine::NotOpen(p)
             }
         });
-        let proc_started = self.proc_started.format(tf).to_string();
+        let proc_started = messages::format_time(self.proc_started, tf);
         // `Some` ⟹ child alive (its PID + start time); `None` ⟹ shut down.
         let child_started = self
             .child
             .as_ref()
-            .map(|slot| slot.started_wall.format(tf).to_string());
+            .map(|slot| messages::format_time(slot.started_wall, tf));
         let child = self.child.as_ref().and_then(|slot| {
             child_started.as_deref().map(|started| messages::ChildLine {
                 pid: slot.handle.pid(),
@@ -838,15 +836,14 @@ impl SupervisorState {
         // C computes one timestamp per `SendToAll` and shares it between
         // the log file and the logger clients (procServ.cc:715-722). We
         // compute it once here too; the log file re-stamps with its own
-        // `Local::now()` read inside `write_chunk`, so the file and a
+        // `SystemTime::now()` read inside `write_chunk`, so the file and a
         // logger socket can differ by the sub-microsecond gap between the
         // two reads (only observable across a 1-second boundary — a
         // documented residual, PS-9).
-        let stamp = self.config.logging.stamp_log.then(|| {
-            Local::now()
-                .format(&self.config.logging.stamp_format)
-                .to_string()
-        });
+        let stamp =
+            self.config.logging.stamp_log.then(|| {
+                messages::format_time(SystemTime::now(), &self.config.logging.stamp_format)
+            });
         // C's SO_SNDTIMEO bound lives on the socket write, in the client's
         // write task (`client::CLIENT_SEND_TIMEOUT`), which is where C arms
         // it. So a peer that stops reading loses its write task within that
@@ -910,7 +907,7 @@ impl SupervisorState {
             debug_output: None,
             sighup,
             child_exit_code: 0,
-            proc_started: Local::now(),
+            proc_started: SystemTime::now(),
             startup_dir: ".".to_string(),
         }
     }
@@ -1022,7 +1019,7 @@ mod tests {
             keys: Default::default(),
             child: ChildConfig {
                 name: "test".into(),
-                program: "/bin/true".into(),
+                program: "/bin/echo".into(),
                 args: Vec::new(),
                 cwd: None,
                 kill_signal: 9,

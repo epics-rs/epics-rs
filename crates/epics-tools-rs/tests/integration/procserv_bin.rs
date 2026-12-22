@@ -246,3 +246,16 @@ fn debug_alone_copies_the_output_to_stdout_and_leaves_stdin_alone() {
     let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
     assert!(log.ends_with(&rest), "{log}\n---\n{rest}");
 }
+
+#[test]
+fn a_time_format_is_that_of_strftime() {
+    let options = ["-f", "-L", "-", "--oneshot", "--holdoff", "0"];
+    let times = ["--timefmt", "%Z %q", "--logstamp=<%Z>", "0", "/bin/echo"];
+    let out = procserv(&[&options[..], &times].concat())
+        .env("TZ", "XYZ-9")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("<XYZ>@@@ Current time: XYZ "), "{stdout}");
+}

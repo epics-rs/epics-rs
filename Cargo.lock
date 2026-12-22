@@ -1500,7 +1500,6 @@ dependencies = [
 name = "epics-tools-rs"
 version = "0.38.2"
 dependencies = [
- "chrono",
  "ctor",
  "epics-base-rs",
  "fact-budget",

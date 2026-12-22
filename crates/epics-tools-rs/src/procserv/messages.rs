@@ -11,6 +11,9 @@
 //! supervisor) makes it the lone place a divergence from C can be
 //! introduced — and the lone place a parity test has to check.
 
+use std::ffi::CString;
+use std::time::SystemTime;
+
 use crate::procserv::child::ChildExit;
 use crate::procserv::config::KeyBindings;
 use crate::procserv::restart::RestartMode;
@@ -58,6 +61,25 @@ pub fn program_name() -> String {
     std::env::args_os()
         .next()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// `at` in local time as `strftime` writes it by `format` (`--timefmt`,
+/// `--logstamp`); nothing if that takes 4 KiB, where C stops at 128 bytes.
+pub(crate) fn format_time(at: SystemTime, format: &str) -> String {
+    let Ok(format) = CString::new(format) else {
+        return String::new();
+    };
+    let since_epoch = at.duration_since(SystemTime::UNIX_EPOCH);
+    let seconds = since_epoch.unwrap_or_default().as_secs() as libc::time_t;
+    let mut text = [0u8; 4096];
+    // SAFETY: a zeroed `tm` is a valid one, and strftime writes at most
+    // `text.len()` bytes and returns how many of them are the text.
+    let len = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&seconds, &mut tm);
+        libc::strftime(text.as_mut_ptr().cast(), text.len(), format.as_ptr(), &tm)
+    };
+    String::from_utf8_lossy(&text[..len]).into_owned()
 }
 
 /// Identity lines for a connecting client — C `infoMessage1`

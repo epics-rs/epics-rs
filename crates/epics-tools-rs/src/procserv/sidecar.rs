@@ -21,15 +21,15 @@
 
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-use chrono::Local;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
 use crate::procserv::config::LoggingConfig;
 use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::listener::{BoundAddr, PreboundListener};
-use crate::procserv::messages::program_name;
+use crate::procserv::messages::{format_time, program_name};
 
 /// Prefix every new line in `chunk` with `stamp`, tracking mid-line
 /// state across calls via `in_line`. This is the one stamp-at-newline
@@ -204,7 +204,7 @@ impl LogFile {
         // carries its own `"[" … "] "` bracketing (C procServ.cc:464-468),
         // so the writer must not add any of its own or a caller-supplied
         // un-bracketed format could never be honored.
-        Local::now().format(&self.stamp_format).to_string()
+        format_time(SystemTime::now(), &self.stamp_format)
     }
 
     /// True when the log was opened against `--logfile -` (fd 1).

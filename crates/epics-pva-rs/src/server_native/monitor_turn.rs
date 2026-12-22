@@ -79,9 +79,13 @@ pub(super) enum TurnInput {
     /// The subscriber is about to check its source. Every check is preceded
     /// by one, so a post the check cannot see is a [`Self::Post`] after it.
     Look,
+    /// The client's ACK gave a spent pipeline window credit again: what the
+    /// op's queue holds has a reply due.
+    Refill,
     /// The subscriber goes to wait. `holding`: its checks left an update
-    /// queued; `blocked`: the pipeline window is spent, so no reply is due
-    /// (`servermon.cpp:82`).
+    /// queued; `blocked`: the pass found the pipeline window spent, so no
+    /// reply is due (`servermon.cpp:82`), unless something it did not wake for
+    /// has landed since: the next pass reads the window again.
     Settle { holding: bool, blocked: bool },
     /// The subscriber reserved a reply's frame, which goes out unless this
     /// step finds the op Dead. `more`: an update, or the source's end, stays
@@ -189,7 +193,14 @@ impl Turn {
                 }
             }
             TurnInput::Look => t.fresh = false,
+            TurnInput::Refill => {
+                if t.phase != Phase::Dead {
+                    t.due |= t.queued && t.phase == Phase::Executing;
+                    t.nudged = true;
+                }
+            }
             TurnInput::Settle { holding, blocked } => {
+                let blocked = blocked && !t.nudged;
                 if !holding && !t.fresh {
                     t.queued = false;
                     t.due = false;
@@ -1226,16 +1237,47 @@ mod tests {
     /// room: a client that never acknowledges ends it at the first settle.
     #[test]
     fn a_closed_op_out_of_window_is_dead() {
-        let steps = |inputs: &[TurnInput]| inputs.iter().fold(Turn::INITIAL, |t, &i| t.step(i));
-        let closed = [TurnInput::Start, TurnInput::Post, TurnInput::End];
+        use TurnInput::*;
+        let closed = [Start, Post, End, Wake];
         assert_eq!(steps(&closed).phase(), Phase::Draining);
         for (blocked, phase) in [(false, Phase::Draining), (true, Phase::Dead)] {
-            let settle = TurnInput::Settle {
+            let settle = Settle {
                 holding: true,
                 blocked,
             };
             assert_eq!(steps(&[&closed[..], &[settle]].concat()).phase(), phase);
         }
+    }
+
+    fn steps(inputs: &[TurnInput]) -> Turn {
+        inputs.iter().fold(Turn::INITIAL, |t, &i| t.step(i))
+    }
+
+    /// An ACK makes a reply due for what a spent window held back, wherever
+    /// it lands in the pass that found the window spent, so a close behind it
+    /// leaves the op its queue. It makes none due for a stopped monitor or an
+    /// empty queue.
+    #[test]
+    fn a_close_behind_an_ack_leaves_the_op_its_queue() {
+        use TurnInput::*;
+        let spent = |holding| Settle {
+            holding,
+            blocked: true,
+        };
+        let started = [Start, Post, Wake, Look];
+        let after = |rest: &[TurnInput]| steps(&[&started[..], rest].concat()).phase();
+        assert_eq!(after(&[spent(true), End]), Phase::Dead);
+        assert_eq!(after(&[spent(true), Refill, End]), Phase::Draining);
+        assert_eq!(after(&[Refill, spent(true), End]), Phase::Draining);
+        assert_eq!(after(&[Refill, End, spent(true)]), Phase::Draining);
+        assert_eq!(after(&[spent(false), Refill, End]), Phase::Dead);
+        assert_eq!(after(&[spent(true), Stop, Refill, End]), Phase::Dead);
+        assert_eq!(after(&[ClientEnd, Refill]), Phase::Dead);
+        // The credit is read again in the next pass, and it alone counts.
+        assert_eq!(
+            after(&[Refill, End, spent(true), Wake, spent(true)]),
+            Phase::Dead
+        );
     }
 
     /// A server's close sends a FINISH only for a stream the source ended

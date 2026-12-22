@@ -2544,9 +2544,6 @@ struct OpState {
     /// spawned subscriber via `Arc<AtomicU32>` so ACK messages can
     /// refill from the per-conn dispatch path.
     monitor_window: Option<Arc<std::sync::atomic::AtomicU32>>,
-    /// Pulsed when `monitor_window` transitions from 0 → >0 so the
-    /// subscriber loop can wake up and resume emission.
-    monitor_window_notify: Option<Arc<tokio::sync::Notify>>,
     /// Per-PV pipeline-window watermark levels
     /// `(low, high)` for this monitor op (from
     /// [`crate::server_native::ChannelSource::monitor_watermarks`]), or
@@ -2806,7 +2803,6 @@ struct MonitorPipelineCredit<'a> {
     /// `None` for a non-pipeline monitor — [`Self::take`] is then a
     /// no-op (mpsc backpressure stays the only gate, as before).
     window: Option<&'a Arc<std::sync::atomic::AtomicU32>>,
-    window_notify: Option<&'a Arc<tokio::sync::Notify>>,
     /// INIT-clamped `(low, high)` watermark levels, or `None` when the
     /// source declares no pipeline watermarks.
     wm_levels: Option<(usize, usize)>,
@@ -2836,42 +2832,9 @@ impl MonitorPipelineCredit<'_> {
         let ok = w.load(std::sync::atomic::Ordering::Relaxed) > 0;
         #[cfg(test)]
         if !ok {
-            self.ack_after_window_read();
+            AFTER_SPENT_WINDOW_READ.run_for(self.pv_name);
         }
         ok
-    }
-
-    /// Register for the next ACK refill, BEFORE the caller reads the window.
-    ///
-    /// Ordering is load-bearing: the ACK path increments the window and then
-    /// calls `Notify::notify_waiters()`, which stores NO permit. A waiter
-    /// registered after the window read would miss a refill that landed in
-    /// between and park forever with credit in hand. `enable()` registers
-    /// eagerly (`Notified` does not register until first polled), so arming
-    /// first and reading the window second cannot lose the wake-up in either
-    /// interleaving.
-    ///
-    /// `None` for a non-pipeline monitor — it is never credit-blocked, so it
-    /// never waits on this.
-    fn arm_refill(&self) -> Option<std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>> {
-        let n = self.window_notify?;
-        let mut notified = Box::pin(n.notified());
-        notified.as_mut().enable();
-        Some(notified)
-    }
-
-    /// Test seam on every empty-window read: lands the ACK a test queued for
-    /// this PV, the race a refill armed after the read loses.
-    #[cfg(test)]
-    fn ack_after_window_read(&self) {
-        let (Some(w), Some(n)) = (self.window, self.window_notify) else {
-            return;
-        };
-        let mut slot = ACK_AFTER_WINDOW_READ.lock().unwrap();
-        if let Some((_, count)) = slot.take_if(|(name, _)| *self.pv_name == *name) {
-            drop(slot);
-            refill_monitor_window(w, n, count);
-        }
     }
 
     /// Consume one credit for the DATA frame about to be sent and fire the LOW
@@ -2918,24 +2881,33 @@ impl MonitorPipelineCredit<'_> {
     }
 }
 
-/// A MONITOR ACK's `count` added to the window, waking a credit-parked
-/// monitor when the window was empty.
-fn refill_monitor_window(w: &std::sync::atomic::AtomicU32, n: &tokio::sync::Notify, count: u32) {
-    let prev = w.update(
-        std::sync::atomic::Ordering::SeqCst,
-        std::sync::atomic::Ordering::Relaxed,
-        |cur| cur.saturating_add(count),
-    );
-    if prev == 0 {
-        n.notify_waiters();
+/// What a test lands between the subscriber's reading of a spent window and
+/// the end of that pass, for the monitor on the named PV; taken by the first
+/// pass that reaches it.
+#[cfg(test)]
+struct AfterSpentWindowRead(std::sync::Mutex<Option<(RecordName, Box<dyn FnOnce() + Send>)>>);
+
+#[cfg(test)]
+static AFTER_SPENT_WINDOW_READ: AfterSpentWindowRead =
+    AfterSpentWindowRead(std::sync::Mutex::new(None));
+
+#[cfg(test)]
+impl AfterSpentWindowRead {
+    fn set(&self, name: &str, lands: impl FnOnce() + Send + 'static) {
+        *self.0.lock().unwrap() = Some((name.into(), Box::new(lands)));
+    }
+
+    fn run_for(&self, name: &RecordName) {
+        let taken = self.0.lock().unwrap().take_if(|(of, _)| of == name);
+        if let Some((_, lands)) = taken {
+            lands();
+        }
+    }
+
+    fn is_pending(&self) -> bool {
+        self.0.lock().unwrap().is_some()
     }
 }
-
-/// The ACK a test lands between the emit gate's window read and the park,
-/// for the monitor on the named PV; taken by the first pass that reaches it.
-#[cfg(test)]
-static ACK_AFTER_WINDOW_READ: std::sync::Mutex<Option<(&'static str, u32)>> =
-    std::sync::Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
@@ -2943,20 +2915,6 @@ thread_local! {
     /// of the window and the crossing it chooses from it, on this thread.
     static WATERMARK_RACE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::Cell::new(None) };
-}
-
-/// Await a pipeline-credit refill. Only ever polled from the emit loop's
-/// credit arm, which runs solely when the window is exhausted — and an
-/// exhausted window implies a pipeline monitor, so `refill` is `Some` there.
-/// A non-pipeline monitor is never credit-blocked; `pending()` makes that arm
-/// inert for it rather than spinning the loop.
-async fn wait_credit_refill(
-    refill: Option<std::pin::Pin<Box<tokio::sync::futures::Notified<'_>>>>,
-) {
-    match refill {
-        Some(n) => n.await,
-        None => std::future::pending().await,
-    }
 }
 
 /// Process-unique monitor-op id. A fanout gateway shares one upstream
@@ -3787,7 +3745,6 @@ struct MonitorSubscriberArgs {
     /// Credential + INIT-pvRequest context for subscribe / get / ACL.
     mon_ctx: crate::server_native::source::ChannelContext,
     window: Option<Arc<std::sync::atomic::AtomicU32>>,
-    window_notify: Option<Arc<tokio::sync::Notify>>,
     filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     monitor_options: crate::server_native::source::MonitorOptions,
     wm_seq: Arc<std::sync::atomic::AtomicU64>,
@@ -3923,7 +3880,6 @@ fn monitor_subscriber(
         src,
         mon_ctx,
         window,
-        window_notify,
         filters,
         monitor_options,
         wm_seq,
@@ -3966,7 +3922,6 @@ fn monitor_subscriber(
         src,
         mon_ctx,
         window,
-        window_notify,
         filters,
         monitor_options,
         wm_seq,
@@ -4006,7 +3961,6 @@ struct MonitorEnv {
     src: DynSource,
     mon_ctx: crate::server_native::source::ChannelContext,
     window: Option<Arc<std::sync::atomic::AtomicU32>>,
-    window_notify: Option<Arc<tokio::sync::Notify>>,
     filters: Arc<epics_base_rs::server::database::filters::FilterChain>,
     monitor_options: crate::server_native::source::MonitorOptions,
     wm_seq: Arc<std::sync::atomic::AtomicU64>,
@@ -4232,7 +4186,6 @@ async fn decoded_monitor(
         ref src,
         ref mon_ctx,
         ref window,
-        ref window_notify,
         ref filters,
         ref monitor_options,
         ref wm_seq,
@@ -4254,7 +4207,6 @@ async fn decoded_monitor(
     let mut frame_size = 0;
     let credit = MonitorPipelineCredit {
         window: window.as_ref(),
-        window_notify: window_notify.as_ref(),
         wm_levels,
         wm_seq,
         monitor_op_id,
@@ -4346,11 +4298,6 @@ async fn decoded_monitor(
         // once finished, a reply already in progress sends the rest of
         // the queue and the FINISH without it (`servermon.cpp:143,212`).
         let free = finished && chained;
-        let mut refill = None;
-        if looked.replies() && !free && !credit.available() {
-            // Armed before the window is read again (see `arm_refill`).
-            refill = credit.arm_refill();
-        }
         let room = free || credit.available();
         let turn = tx.has_turn();
         let held = drained.or_else(|| {
@@ -4469,11 +4416,7 @@ async fn decoded_monitor(
                 replies && !sends,
             );
         }
-        tokio::select! {
-            biased;
-            () = exec.nudged() => {}
-            _ = wait_credit_refill(refill) => {}
-        }
+        exec.nudged().await;
     }
     // Source closed — emit MONITOR FINISH (pvxs servermon.cpp:148-178).
     let finish = build_monitor_finish(ioid, env.order_now());
@@ -7975,7 +7918,6 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
         monitor_end: None,
         mask,
         monitor_window: None,
-        monitor_window_notify: None,
         monitor_wm: None,
         monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         monitor_op_id: next_op_id(),
@@ -8947,7 +8889,6 @@ impl MonitorHost<'_> {
                 log: Default::default(),
             },
             window: op.monitor_window.clone(),
-            window_notify: op.monitor_window_notify.clone(),
             filters: op.monitor_filters.clone(),
             monitor_options: op.monitor_options.clone(),
             wm_seq: op.monitor_wm_seq.clone(),
@@ -9256,7 +9197,7 @@ async fn open_op(
         _ => None,
     }
     .filter(|o| o.enabled);
-    let (monitor_window, monitor_window_notify) = if kind == OpKind::Monitor
+    let monitor_window = if kind == OpKind::Monitor
         && let Some(opt) = pipeline_opt.as_ref()
     {
         // Match pvxs `nack = 0` default + `op->window = nack`: an
@@ -9276,12 +9217,9 @@ async fn open_op(
             initial_nack = initial,
             "MONITOR INIT pipeline negotiated"
         );
-        (
-            Some(Arc::new(std::sync::atomic::AtomicU32::new(initial))),
-            Some(Arc::new(tokio::sync::Notify::new())),
-        )
+        Some(Arc::new(std::sync::atomic::AtomicU32::new(initial)))
     } else {
-        (None, None)
+        None
     };
 
     // Server-side channel filters (PR #205 follow-up): if the
@@ -9361,7 +9299,6 @@ async fn open_op(
         monitor_end: None,
         mask,
         monitor_window,
-        monitor_window_notify,
         monitor_wm: None,
         monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         monitor_op_id: next_op_id(),
@@ -10096,10 +10033,8 @@ async fn handle_op(
             // ACK refill — applied BEFORE START/STOP to match pvxs order
             // (servermon.cpp:643-689 applies ACK refill then START/STOP, so
             // `onHighMark` precedes `onStart` for a well-formed combined
-            // frame). The ACK count was validated above; here we add it to the
-            // pipeline window and pulse the notify so a paused subscriber wakes
-            // and resumes emission. ACKs can arrive before OR after the START —
-            // we always honour them.
+            // frame). The ACK count was validated above. ACKs can arrive
+            // before OR after the START — we always honour them.
             if let Some(ack_count) = ack_count {
                 // HIGH (resume) fires from the ACK path — pvxs
                 // `servermon.cpp:653-666` fires `onHighMark` when ACKs add
@@ -10107,12 +10042,9 @@ async fn handle_op(
                 // upstream monitor on LOW receives no further events while
                 // paused, so the subscriber could never fire it.
                 if let Some(op) = ch.ops().get(&ioid)
-                    && let (Some(w), Some(n)) = (
-                        op.monitor_window.as_ref(),
-                        op.monitor_window_notify.as_ref(),
-                    )
+                    && let Some(w) = op.monitor_window.as_ref()
                 {
-                    refill_monitor_window(w, n, ack_count);
+                    op.refill_window(ack_count);
                     if let Some(levels) = op.monitor_wm {
                         settle_watermark(w, levels, &op.monitor_wm_seq, |kind, seq| {
                             // This connection's credential context, so a
@@ -13586,14 +13518,12 @@ mod tests {
     async fn monitor_pipeline_credit_take_decrements_window() {
         use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
         let window = Arc::new(AtomicU32::new(2));
-        let notify = Arc::new(tokio::sync::Notify::new());
         let wm_seq = Arc::new(AtomicU64::new(1));
         let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
             wm_levels: None,
             window: Some(&window),
-            window_notify: Some(&notify),
             wm_seq: &wm_seq,
             monitor_op_id: 1,
             src: &src,
@@ -13612,71 +13542,8 @@ mod tests {
         );
     }
 
-    /// R12-33 — an exhausted window must SUPPRESS THE REPLY, not the drain.
-    /// pvxs `maybeReply` simply does not fire while `window == 0`
-    /// (`servermon.cpp:79-83`) and `doPost` goes on squashing into the
-    /// negotiated queue. So the credit primitive must be a non-blocking gate
-    /// (`available`) plus a wake-up (`arm_refill`) that the event loop can
-    /// select over alongside `rx.recv()` — never an await that parks the loop
-    /// and stops draining the source.
-    ///
-    /// Also pins the arm-before-read ordering: the ACK path adds credit and
-    /// calls `notify_waiters()`, which stores no permit, so a waiter armed
-    /// AFTER the window read would miss the refill and park forever.
-    #[epics_macros_rs::epics_test]
-    async fn monitor_pipeline_credit_refill_wakes_the_armed_waiter() {
-        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-        let window = Arc::new(AtomicU32::new(0));
-        let notify = Arc::new(tokio::sync::Notify::new());
-        let wm_seq = Arc::new(AtomicU64::new(1));
-        let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
-        let ctx = test_channel_ctx();
-        let credit = MonitorPipelineCredit {
-            wm_levels: None,
-            window: Some(&window),
-            window_notify: Some(&notify),
-            wm_seq: &wm_seq,
-            monitor_op_id: 1,
-            src: &src,
-            pv_name: &RecordName::from("dut"),
-            mon_ctx: &ctx,
-        };
-
-        // Exhausted: the gate is shut and the refill waiter parks.
-        let refill = credit.arm_refill();
-        assert!(!credit.available(), "no credit → the emit gate is shut");
-        assert!(
-            epics_base_rs::runtime::task::timeout(
-                Duration::from_millis(50),
-                wait_credit_refill(refill)
-            )
-            .await
-            .is_err(),
-            "with no ACK the refill waiter must park"
-        );
-
-        // Arm, THEN let the ACK land: `notify_waiters()` leaves no permit, so
-        // only an already-registered waiter is woken. This is the ordering the
-        // emit loop relies on.
-        let refill = credit.arm_refill();
-        window.fetch_add(1, Ordering::Relaxed);
-        notify.notify_waiters();
-        assert!(
-            epics_base_rs::runtime::task::timeout(
-                Duration::from_millis(500),
-                wait_credit_refill(refill)
-            )
-            .await
-            .is_ok(),
-            "an ACK refill must wake the armed waiter"
-        );
-        assert!(credit.available(), "the refilled window re-opens the gate");
-        credit.take();
-        assert_eq!(window.load(Ordering::Relaxed), 0);
-    }
-
     /// Owner path: a non-pipeline monitor (no window) is always emit-eligible,
-    /// never waits, and touches no counter.
+    /// and touches no counter.
     #[epics_macros_rs::epics_test]
     async fn monitor_pipeline_credit_no_window_is_no_op() {
         use std::sync::atomic::AtomicU64;
@@ -13686,7 +13553,6 @@ mod tests {
         let credit = MonitorPipelineCredit {
             wm_levels: None,
             window: None,
-            window_notify: None,
             wm_seq: &wm_seq,
             monitor_op_id: 1,
             src: &src,
@@ -13698,10 +13564,7 @@ mod tests {
             "a non-pipeline monitor is never credit-blocked"
         );
         credit.take();
-        assert!(
-            credit.arm_refill().is_none(),
-            "no window → nothing to wait on"
-        );
+        assert!(credit.available());
     }
 
     #[cfg(tokio_backend)]
@@ -15677,7 +15540,7 @@ mod tests {
     }
 
     /// An ACK landing between the emit gate's window read and the park still
-    /// wakes the credit-parked monitor: the refill is armed before the read.
+    /// wakes the credit-parked monitor.
     #[epics_macros_rs::epics_test]
     async fn pipeline_ack_between_window_read_and_park_wakes_the_monitor() {
         let order = ByteOrder::Little;
@@ -15724,11 +15587,18 @@ mod tests {
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
         crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
         init.put_u32(1, order);
-        // The seed takes the only credit; the next pass reads an empty window
-        // with update 1 waiting, and the ACK lands right after that read.
-        *ACK_AFTER_WINDOW_READ.lock().unwrap() = Some(("lateack", 1));
-        for (frame, queued) in [(op_frame(&init), false), (op_frame(&[0x44]), true)] {
-            if queued {
+        for (frame, starts) in [(op_frame(&init), false), (op_frame(&[0x44]), true)] {
+            if starts {
+                // The seed takes the only credit; the next pass reads an empty
+                // window with update 1 waiting, and the ACK lands right after
+                // that read.
+                let op = &channels.get(&sid).expect("channel").ops()[&ioid];
+                let acked = OpState {
+                    monitor_window: op.monitor_window.clone(),
+                    monitor_start_ctl: op.monitor_start_ctl.clone(),
+                    ..non_monitor_op_state(op.intro.clone(), OpKind::Monitor, BitSet::new())
+                };
+                AFTER_SPENT_WINDOW_READ.set("lateack", move || acked.refill_window(1));
                 post.send(three_field_value(1, 0, 0))
                     .await
                     .expect("update queued");
@@ -15759,7 +15629,7 @@ mod tests {
             .expect("the ACK in the window wakes the parked monitor")
             .expect("reply channel open");
         assert!(
-            ACK_AFTER_WINDOW_READ.lock().unwrap().is_none(),
+            !AFTER_SPENT_WINDOW_READ.is_pending(),
             "the ACK landed after the window read"
         );
         assert_eq!(pvx61_decode_data_a(&buf, &intro, order), Some(1));
@@ -16684,7 +16554,6 @@ mod tests {
                 monitor_end: None,
                 mask: BitSet::new(),
                 monitor_window: Some(window),
-                monitor_window_notify: Some(Arc::new(tokio::sync::Notify::new())),
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),
@@ -16971,7 +16840,6 @@ mod tests {
         );
         op.monitor_started = true;
         op.monitor_window = Some(window);
-        op.monitor_window_notify = Some(Arc::new(tokio::sync::Notify::new()));
         op.monitor_wm = wm;
         // even parity = "below high" (a drained window awaiting refill), odd =
         // "above" (full window). `cross_watermark` fires HIGH only from the
@@ -17083,7 +16951,6 @@ mod tests {
             fn send(&self, updates: u32) {
                 let credit = MonitorPipelineCredit {
                     window: Some(&self.window),
-                    window_notify: None,
                     wm_levels: Some(LEVELS),
                     wm_seq: &self.wm_seq,
                     monitor_op_id: 1,
@@ -17882,7 +17749,6 @@ mod tests {
                 monitor_end: Some(abort.clone()),
                 mask: BitSet::new(),
                 monitor_window: None,
-                monitor_window_notify: None,
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),
@@ -21508,7 +21374,6 @@ mod tests {
                 monitor_end: None,
                 mask: BitSet::new(),
                 monitor_window: None,
-                monitor_window_notify: None,
                 monitor_wm: None,
                 monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
                 monitor_op_id: next_op_id(),
@@ -22619,7 +22484,6 @@ mod tests {
             src,
             mon_ctx: bfr12_anon_ctx(),
             window: None,
-            window_notify: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -22697,7 +22561,6 @@ mod tests {
             src,
             mon_ctx: bfr12_anon_ctx(),
             window: None,
-            window_notify: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -22946,7 +22809,6 @@ mod tests {
                 src: src.clone(),
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
-                window_notify: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -23059,7 +22921,6 @@ mod tests {
                 src,
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
-                window_notify: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -23146,7 +23007,6 @@ mod tests {
                 src: src.clone(),
                 mon_ctx: bfr12_anon_ctx(),
                 window: None,
-                window_notify: None,
                 filters: Arc::new(Default::default()),
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -23242,7 +23102,6 @@ mod tests {
             src: src.clone(),
             mon_ctx: bfr12_anon_ctx(),
             window: None,
-            window_notify: None,
             filters: Arc::new(Default::default()),
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),

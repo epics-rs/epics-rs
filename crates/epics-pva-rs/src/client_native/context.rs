@@ -1042,7 +1042,7 @@ impl PvaClient {
     /// before the callback fires. Decode failures surface as
     /// [`crate::error::PvaError::InvalidValue`] and end the monitor.
     #[deprecated(
-        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` and decode `MonitorEvent::Data`'s value with `T::from_pv_field`"
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` and decode `MonitorEvent::Data`'s value with `T::from_pv_field`, whose request must select whole structures (`field(value,alarm)`, not `field(value,alarm.severity)`)"
     )]
     pub async fn pvmonitor_typed<T, F>(&self, pv_name: &str, callback: F) -> PvaResult<()>
     where

@@ -27,7 +27,7 @@
 //! therefore collapse to a single action, and a burst of different flags
 //! runs in main-loop order, not client write order.
 
-// RTEMS-EXEC-MODEL-ALLOW(2): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(3): checked - these run and pass in the exec-backend
 // suite.
 
 use std::sync::Arc;
@@ -36,7 +36,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use epics_base_rs::error::DbStatus;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::pv::{PvWrite, WriteContext, WriteForward, WriteHook, forward_at_once};
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 use tokio::sync::Notify;
 
 #[cfg(tokio_backend)]
@@ -148,21 +148,14 @@ const CONTROL_FLAGS: &[(&str, ControlTrigger)] = &[
     ("quitServerFlag", ControlTrigger::QuitServer),
 ];
 
-/// Whether a written value is "positive" — the C trigger condition
-/// (`processStat` acts only on `val > 0`, `gateServer.cc:1838-1875`).
-/// A zero or negative write (including the owner's own reset to 0) is a
-/// no-op, so resetting the flag does not re-trigger.
-fn is_positive(v: &EpicsValue) -> bool {
-    match v {
-        EpicsValue::Short(n) => *n > 0,
-        EpicsValue::Long(n) => *n > 0,
-        EpicsValue::Char(n) => *n > 0,
-        EpicsValue::Enum(n) => *n > 0,
-        EpicsValue::Int64(n) => *n > 0,
-        EpicsValue::UInt64(n) => *n > 0,
-        EpicsValue::Float(x) => *x > 0.0,
-        EpicsValue::Double(x) => *x > 0.0,
-        _ => false,
+/// The number `value` puts to a flag PV, by the rule a scalar put to a
+/// DBF_DOUBLE field has (`c_parse::put_string`). C's gdd reads a string as hex
+/// where it is no decimal, so that "abc" raises a flag there.
+fn put_number(value: &EpicsValue) -> Option<f64> {
+    match value.head(1).get_convert(DbFieldType::Double).ok()? {
+        EpicsValue::Double(number) => Some(number),
+        EpicsValue::DoubleArray(numbers) => numbers.first().copied(),
+        _ => None,
     }
 }
 
@@ -172,15 +165,18 @@ fn is_positive(v: &EpicsValue) -> bool {
 /// re-raises.
 fn control_write_hook(trigger: ControlTrigger, flags: Arc<ControlFlags>) -> WriteHook {
     Arc::new(move |write: PvWrite, _ctx: WriteContext| {
-        let trigger = trigger;
         let flags = flags.clone();
         Box::pin(async move {
+            let number = match &write {
+                PvWrite::Value(value) => put_number(value).ok_or(DbStatus::CAS_BAD_TYPE)?,
+                PvWrite::AlarmAck(..) => 0.0,
+            };
             // `gateStat::write` completes at once (S_casApp_success). An
             // alarm acknowledgement is no value to it: `smartCopy` refuses the
             // ack gdd (gddAppTable.cc:532-538), so the stat is processed again
             // with the value it holds, which a flag PV here holds at zero.
             let raise: WriteForward = forward_at_once(move |done| {
-                if matches!(&write, PvWrite::Value(value) if is_positive(value)) {
+                if number > 0.0 {
                     flags.raise(trigger);
                 }
                 if let Some(done) = done {
@@ -368,18 +364,62 @@ mod tests {
         .await
     }
 
-    /// is_positive matches C's `val > 0` trigger condition across the
-    /// numeric DBR types, and a zero/negative write (the owner's reset)
-    /// is inert so it never re-triggers.
-    #[test]
-    fn positive_write_triggers_only_above_zero() {
-        assert!(is_positive(&EpicsValue::Long(1)));
-        assert!(is_positive(&EpicsValue::Double(0.5)));
-        assert!(is_positive(&EpicsValue::Short(2)));
-        assert!(!is_positive(&EpicsValue::Long(0)));
-        assert!(!is_positive(&EpicsValue::Long(-1)));
-        assert!(!is_positive(&EpicsValue::Double(0.0)));
-        assert!(!is_positive(&EpicsValue::String("1".into())));
+    /// A put to any flag PV raises its flag where it reads as a number above
+    /// zero, whatever type the client puts, the string of a plain `caput`
+    /// among them; one with no number to read is refused.
+    #[tokio::test]
+    async fn a_put_raises_its_flag_by_the_number_it_reads_as() {
+        use EpicsValue::*;
+        let db = PvDatabase::new();
+        let flags = publish_control_pvs(&db, "gw:").await.unwrap();
+        let raised = [
+            String("1".into()),
+            String(" 0.5".into()),
+            Short(2),
+            UShort(40_000),
+            Long(1),
+            ULong(3_000_000_000),
+            Int64(1),
+            UInt64(1),
+            Char(1),
+            UChar(200),
+            Enum(1),
+            Float(0.5),
+            Double(0.5),
+            DoubleArray(vec![1.0, 0.0].into()),
+            CharArray(vec![1, 0].into()),
+            StringArray(vec!["1".into(), "on".into()].into()),
+        ];
+        let inert = [
+            String("0".into()),
+            String("-1".into()),
+            String("".into()),
+            UShort(0),
+            Long(-1),
+            Double(0.0),
+            Double(f64::NAN),
+            DoubleArray(vec![0.0, 1.0].into()),
+        ];
+        let refused = [
+            String("on".into()),
+            String("abc".into()),
+            String(" ".into()),
+            DoubleArray(vec![].into()),
+        ];
+        for (suffix, _, trigger) in CONTROL_FLAGS {
+            let pv = db.find_pv(format!("gw:{suffix}")).unwrap();
+            for (values, want) in [
+                (&raised[..], (true, true)),
+                (&inert[..], (true, false)),
+                (&refused[..], (false, false)),
+            ] {
+                for value in values {
+                    let taken = fire(&pv, value.clone()).await.is_ok();
+                    let raised = flags.cell(*trigger).swap(false, Ordering::Relaxed);
+                    assert_eq!((taken, raised), want, "{suffix} {value:?}");
+                }
+            }
+        }
     }
 
     /// Every control flag PV is registered as DBR_DOUBLE, matching C

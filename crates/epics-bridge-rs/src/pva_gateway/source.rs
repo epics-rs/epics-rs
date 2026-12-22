@@ -1068,13 +1068,13 @@ impl SourcePolicy {
         let in_force = || self.access.load().map().number;
         loop {
             let served_by = in_force();
-            let upstream = self.upstream_of(name, peer)?.into_owned();
-            let given = self.rights.while_allowed(waited(upstream.clone()), || {
-                std::future::ready(
+            let upstream = self.admit(name, peer).await?.into_owned();
+            let given = self
+                .rights
+                .while_allowed(waited(upstream.clone()), || async {
                     served_by == in_force()
-                        || self.upstream_of(name, peer).as_deref() == Some(&*upstream),
-                )
-            });
+                        || self.admit(name, peer).await.as_deref() == Some(&*upstream)
+                });
             if let Some(given) = given.await {
                 return given;
             }
@@ -1252,15 +1252,6 @@ impl GatewayChannelSource {
         self.policy.upstream_of(name, peer)
     }
 
-    /// [`SourcePolicy::admit`] once the ACF's `INP*` inputs hold their first
-    /// readings (or 4 s pass). C serves no client before `gateAsCa` ends; a
-    /// channel admitted earlier would meet CALC rules reading inputs not
-    /// yet read, and be refused what the first readings grant.
-    async fn admitted<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
-        self.policy.publisher.served().await;
-        self.policy.admit(name, peer).await
-    }
-
     /// The upstream GET a downstream GET forwards to, failing with the
     /// upstream's error. The answer of an upstream the policy no longer sends
     /// the peer to is not given: a GET reads nothing the peer may not see.
@@ -1284,15 +1275,21 @@ impl GatewayChannelSource {
     /// never creates a monitor, and gating on the monitor cache made a
     /// connectable PV that is slow to (or never does) produce a monitor event
     /// look "not found". The cache holds the upstream channel, so the
-    /// GET/PUT/RPC that follow reuse it.
+    /// GET/PUT/RPC that follow reuse it. A pvlist that moves the name while
+    /// it waits has its new upstream waited for, for that one's window.
+    ///
+    /// None is admitted before the ACF's `INP*` inputs hold their first
+    /// readings (or 4 s pass). C serves no client before `gateAsCa` ends; a
+    /// channel admitted earlier would meet CALC rules reading inputs not
+    /// yet read, and be refused what the first readings grant.
     async fn connects(&self, name: &[u8], peer: Option<SocketAddr>) -> bool {
-        let Some(name) = self.admitted(name, peer).await else {
-            return false;
+        self.policy.publisher.served().await;
+        let connected = |upstream: String| async move {
+            let admitted = self.cache.admit_connection(&upstream, self.connect_timeout);
+            admitted.await.ok()
         };
-        self.cache
-            .admit_connection(&name, self.connect_timeout)
-            .await
-            .is_ok()
+        let connected = self.policy.while_served(name, peer, connected);
+        connected.await.is_some()
     }
 
     /// The type `upstream` gives, `None` once it refuses to. Unbounded in
@@ -2199,9 +2196,6 @@ impl ChannelSource for GatewayChannelSource {
     }
 
     async fn is_writable(&self, name: &[u8]) -> bool {
-        let Some(name) = self.upstream_of(name, None) else {
-            return false;
-        };
         // Proxy the UPSTREAM channel's connection state, not the local cache.
         //
         // pva2pva `GWChannel::getAccessRights` delegates to the connected
@@ -2222,10 +2216,7 @@ impl ChannelSource for GatewayChannelSource {
         // charged against the admission cap, and is reachable by
         // `:drop`/`:flush`, so repeated probes reuse the one cached channel
         // rather than opening an untracked connection per call.
-        self.cache
-            .admit_connection(&name, self.connect_timeout)
-            .await
-            .is_ok()
+        self.connects(name, None).await
     }
 
     /// Forward an RPC request through the upstream client. The default
@@ -5641,10 +5632,8 @@ ASG(LOCKED) {
         assert!(!src.has_pv_checked(b"US:A", ctx).await);
     }
 
-    /// A match on the lane when a reload lands answers from the list it
-    /// began on, so the CREATE it serves is told the name exists; the
-    /// channel then opens under the new list, which closes it, and the
-    /// next CREATE is refused.
+    /// A CREATE whose match is on the lane when a reload lands is decided by
+    /// the new list, and a channel opened under it all the same is closed.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_match_in_flight_across_a_reload_opens_no_channel() {
@@ -5673,14 +5662,49 @@ ASG(LOCKED) {
             .await;
         drop(lane);
         assert!(
-            create.await.unwrap(),
-            "the match answered from the list it began on"
+            !create.await.unwrap(),
+            "admitted by the list the reload replaced"
         );
 
         let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
         src.notify_channel_open(b"US:A", &ctx, &ChannelControl::new(1, tx));
         assert_eq!(closed.try_recv().ok().map(|c| c.sid()), Some(1));
         assert!(!src.has_pv_checked(b"US:A", ctx).await);
+    }
+
+    /// A CREATE waiting for an upstream that is away is answered by the list
+    /// a reload puts in force: admitted at the upstream it moves the name to,
+    /// refused once it denies the name.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_waiting_for_an_absent_upstream_follows_a_reload() {
+        use fact_budget::FACT_BUDGET;
+        for (reloaded, served) in [
+            ("GW:N ALIAS US:HERE\n", true),
+            (".* ALLOW\nGW:N DENY\n", false),
+        ] {
+            let (upstream, _pv) = writable_upstream("US:HERE");
+            let mut src = source_pinned_at(upstream.tcp_addr());
+            src.connect_timeout = 2 * FACT_BUDGET;
+            src.set_pvlist(pvlist("GW:N ALIAS US:AWAY\n"));
+            let create = tokio::spawn({
+                let src = src.clone();
+                async move {
+                    src.has_pv_checked(b"GW:N", make_ctx("", "", "anonymous"))
+                        .await
+                }
+            });
+            let answered = epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+                while src.cache.entry_count().await == 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(!create.is_finished(), "answered with its upstream away");
+                src.set_pvlist(pvlist(reloaded));
+                create.await.unwrap()
+            });
+            let answered = answered.await.expect("waits on for the old upstream");
+            assert_eq!(answered, served, "{reloaded:?}");
+        }
     }
 
     /// One must-reply SEARCH of `name` from `sock` to the server listening
@@ -5884,13 +5908,16 @@ ASG(LOCKED) {
                 assert_eq!(src.upstream_of(name, Some(peer)), None, "{name:?} {served}");
                 assert_eq!(src.upstream_of(name, None), None, "{name:?} {served}");
                 assert_eq!(
-                    src.admitted(name, Some(peer)).await,
+                    src.policy.admit(name, Some(peer)).await,
                     None,
                     "{name:?} {served}"
                 );
             }
             assert!(src.upstream_of(b"A", Some(peer)).is_some(), "{served}");
-            assert!(src.admitted(b"A", Some(peer)).await.is_some(), "{served}");
+            assert!(
+                src.policy.admit(b"A", Some(peer)).await.is_some(),
+                "{served}"
+            );
         }
     }
 

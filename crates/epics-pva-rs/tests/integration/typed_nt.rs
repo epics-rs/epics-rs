@@ -399,7 +399,7 @@ async fn get_typed<T: TypedNT>(value: T) -> epics_pva_rs::error::PvaResult<T> {
     source.add("TYPED", pv);
     let server = PvaServer::isolated(Arc::new(source)).expect("isolated test server must start");
     let client = server.client_config();
-    tokio::time::timeout(Duration::from_secs(5), client.pvget_typed::<T>("TYPED"))
+    tokio::time::timeout(fact_budget::FACT_BUDGET, client.pvget_typed::<T>("TYPED"))
         .await
         .expect("timeout")
 }

@@ -396,7 +396,7 @@ async fn raw_method_and_argument_names_are_served_without_the_prefix() {
         ("target", ScalarValue::Double(2.5)),
     ]);
     let (_, resp) = tokio::time::timeout(
-        Duration::from_secs(5),
+        fact_budget::FACT_BUDGET,
         server.client_config().pvrpc("axis:move", &desc, &value),
     )
     .await

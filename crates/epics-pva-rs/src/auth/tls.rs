@@ -30,10 +30,11 @@
 //! - the certificate whose PKCS#12 `localKeyID` attribute matches the
 //!   private key bag's is the leaf — it is installed as the cert
 //!   presented on the wire (this is how `PKCS12_parse` pairs them too);
-//! - every other certificate in the bag is treated as a CA. Mirroring
-//!   the comment in `ossl_setup_common`, any CA shipped inside the
-//!   PKCS#12 is *trusted* (added to the verifier root store) — a CA
-//!   would never appear in a valid chain otherwise.
+//! - of the others, as in `ossl_setup_common`, a self-signed CA is
+//!   *trusted* (added to the verifier root store), any other CA is only
+//!   sent along so that a peer can build the path to the leaf, and a
+//!   certificate that is no CA is ignored. A PEM bundle is sorted by the
+//!   same rule.
 //!
 //! Two PKCS#12 encryption families are supported, auto-detected from
 //! the bag's algorithm OID:
@@ -73,7 +74,11 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use webpki::{EndEntityCert, KeyUsage};
-use x509_parser::prelude::FromDer as _;
+use x509_parser::der_parser::oid::Oid;
+use x509_parser::oid_registry::{
+    OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER, OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
+};
+use x509_parser::prelude::{FromDer as _, ParsedExtension, X509Certificate, X509Version};
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsConfigError {
@@ -206,20 +211,6 @@ pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     // harmless there.)
     let (path, inline_password) = crate::config::env::split_keychain_spec(&keychain);
     let password = inline_password.or_else(crate::config::env::server_tls_keychain_password);
-    let Keychain {
-        certs,
-        key,
-        ca_certs,
-    } = load_keychain(&path, password.as_deref())?;
-    let key = key.ok_or_else(|| TlsConfigError::NoKey(path.to_path_buf()))?;
-
-    // pvxs `ossl.cpp:255-266` (`tls` `b3a10bf0`) — config-time sanity check
-    // on the loaded server identity leaf: reject a CA cert (EXFLAG_CA) or a
-    // cert whose extendedKeyUsage forbids the SSL Server role.
-    if let Some(leaf) = certs.first() {
-        validate_leaf_cert(leaf, &path, false)?;
-    }
-
     // PVAS-priority fallback (pvxs `config.cpp:483`, `tls` `b3a10bf0`):
     // server reads `EPICS_PVAS_TLS_OPTIONS` first, then shared
     // `EPICS_PVA_TLS_OPTIONS`. Reading only the shared form silently dropped
@@ -228,60 +219,63 @@ pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let options = crate::config::env::server_tls_options();
     let require_client_cert = options.contains("client_cert=require");
 
-    // Presented chain = leaf + any CA certs the keychain carried, so a
-    // peer that lacks the intermediates can still build the path.
-    // (pvxs does the same via `SSL_CTX_build_cert_chain`.) For PEM
-    // input `ca_certs` is empty and this is exactly the old `certs`.
-    let chain: Vec<CertificateDer<'static>> =
-        certs.iter().chain(ca_certs.iter()).cloned().collect();
+    server_config(&path, password.as_deref(), require_client_cert).map(Some)
+}
 
-    // build the root CA store up front so we can (a) give it to the
-    // WebPkiClientVerifier and (b) keep it in TlsServerConfig for
-    // authority resolution when the peer sends a partial chain.
-    let trust_roots = {
-        let mut roots = RootCertStore::empty();
-        for cert in certs.iter().chain(ca_certs.iter()) {
-            let _ = roots.add(cert.clone());
-        }
-        Arc::new(roots)
-    };
+fn server_config(
+    path: &Path,
+    password: Option<&OsStr>,
+    require_client_cert: bool,
+) -> Result<TlsServerConfig, TlsConfigError> {
+    let Keychain {
+        certs,
+        key,
+        ca_certs,
+    } = load_keychain(path, password)?;
+    let key = key.ok_or_else(|| TlsConfigError::NoKey(path.to_path_buf()))?;
+    let mut certs = certs.into_iter().chain(ca_certs);
+    let leaf = certs
+        .next()
+        .ok_or_else(|| TlsConfigError::NoCert(path.to_path_buf()))?;
+    validate_leaf_cert(&leaf, path, false)?;
+    let CaCerts { all, roots } = CaCerts::sort(path, certs);
+    let trust_roots = Arc::new(roots);
 
-    // pvxs `ossl.cpp:346` (`tls` `b3a10bf0`) sets
-    // `SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE` on the server
-    // unconditionally — for `Default`, `Optional`, AND `Require` alike — so
-    // the server always sends a CertificateRequest and verifies a presented
-    // client cert; only `Require` additionally sets
-    // `SSL_VERIFY_FAIL_IF_NO_PEER_CERT` to reject certless clients.
-    // There is no pvxs mode that skips the client-cert request.
-    //
-    // The pre-fix port took `with_no_client_auth()` whenever neither
-    // `client_cert=optional` nor `=require` was set (the default), so the
-    // default TLS server never requested a client cert — every client
-    // connected anonymously and the x509 ACF identity was never
-    // established. Match pvxs: always install the verifier, requesting +
-    // verifying-if-present, and only require a cert under `=require`.
-    let verifier = if require_client_cert {
-        WebPkiClientVerifier::builder(trust_roots.clone())
-            .build()
-            .map_err(|e| TlsConfigError::Verifier(e.to_string()))?
+    // As pvxs `ossl.cpp:346` (`tls` `b3a10bf0`), a client is always asked for
+    // a certificate and one it gives is verified; `require` only decides what
+    // happens to a client that gives none.
+    let builder = ServerConfig::builder();
+    let builder = if !trust_roots.is_empty() {
+        let verifier = WebPkiClientVerifier::builder(trust_roots.clone());
+        let verifier = if require_client_cert {
+            verifier
+        } else {
+            verifier.allow_unauthenticated()
+        };
+        builder.with_client_cert_verifier(
+            verifier
+                .build()
+                .map_err(|e| TlsConfigError::Verifier(e.to_string()))?,
+        )
+    } else if require_client_cert {
+        return Err(TlsConfigError::Verifier(format!(
+            "client_cert=require, but {path:?} has no root CA certificate to verify a client with"
+        )));
     } else {
-        WebPkiClientVerifier::builder(trust_roots.clone())
-            .allow_unauthenticated()
-            .build()
-            .map_err(|e| TlsConfigError::Verifier(e.to_string()))?
+        // Nothing could be verified, so nothing is asked for.
+        builder.with_no_client_auth()
     };
-    let mut config = ServerConfig::builder()
-        .with_client_cert_verifier(verifier)
-        .with_single_cert(chain, key)?;
+    let chain = std::iter::once(leaf).chain(all).collect();
+    let mut config = builder.with_single_cert(chain, key)?;
     if let Some(key_log) = ssl_key_log() {
         config.key_log = key_log;
     }
 
-    Ok(Some(TlsServerConfig {
+    Ok(TlsServerConfig {
         config: Arc::new(config),
         require_client_cert,
         trust_roots,
-    }))
+    })
 }
 
 /// Load a client-side TLS configuration from environment variables.
@@ -305,8 +299,11 @@ pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {
         // A CA keychain may have no private key (PEM cert-only or a
         // PKCS#12 trust store) — that is fine, we only want the certs.
         let kc = load_keychain(&path, password.as_deref())?;
-        for cert in kc.certs.into_iter().chain(kc.ca_certs) {
-            let _ = roots.add(cert);
+        roots = CaCerts::sort(&path, kc.certs.into_iter().chain(kc.ca_certs)).roots;
+        if roots.is_empty() {
+            return Err(TlsConfigError::Verifier(format!(
+                "EPICS_PVA_TLS_CA_KEYCHAIN: {path:?} has no root CA certificate"
+            )));
         }
     }
 
@@ -370,6 +367,72 @@ struct Keychain {
     /// CA certificates the keychain carried (PKCS#12 only; empty for
     /// PEM, where intermediates stay inside `certs`).
     ca_certs: Vec<CertificateDer<'static>>,
+}
+
+/// The certificates a keychain holds beside its leaf, sorted as pvxs
+/// `ossl.cpp:287-326` (`tls` `b3a10bf0`) sorts them.
+struct CaCerts {
+    /// Every CA, for the chain sent to the peer.
+    all: Vec<CertificateDer<'static>>,
+    /// The self-signed ones. An intermediate must not be here: whoever it
+    /// signed would be let in without the root's owner having a say.
+    roots: RootCertStore,
+}
+
+impl CaCerts {
+    fn sort(path: &Path, certs: impl Iterator<Item = CertificateDer<'static>>) -> Self {
+        let mut all = Vec::new();
+        let mut roots = RootCertStore::empty();
+        for der in certs {
+            let Ok((_, cert)) = x509_parser::parse_x509_certificate(&der) else {
+                tracing::warn!(?path, "ignoring a certificate that does not parse");
+                continue;
+            };
+            let self_signed = is_self_signed(&cert);
+            if !is_ca(&cert, self_signed) {
+                tracing::warn!(?path, subject = %cert.subject(), "ignoring a non-CA certificate");
+                continue;
+            }
+            if self_signed && let Err(error) = roots.add(der.clone()) {
+                tracing::warn!(?path, subject = %cert.subject(), %error, "root CA not usable");
+            }
+            all.push(der);
+        }
+        Self { all, roots }
+    }
+}
+
+/// OpenSSL's `EXFLAG_SS`. The key ids tell a root from a rollover
+/// certificate, which has the root's name on both ends but another signer.
+fn is_self_signed(cert: &X509Certificate<'_>) -> bool {
+    let id_of = |oid: &Oid<'_>| {
+        let ext = cert.get_extension_unique(oid).ok().flatten()?;
+        match ext.parsed_extension() {
+            ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0),
+            ParsedExtension::AuthorityKeyIdentifier(id) => {
+                id.key_identifier.as_ref().map(|id| id.0)
+            }
+            _ => None,
+        }
+    };
+    let own = id_of(&OID_X509_EXT_SUBJECT_KEY_IDENTIFIER);
+    let signer = id_of(&OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER);
+    cert.subject().as_raw() == cert.issuer().as_raw()
+        && (own.is_none() || signer.is_none() || own == signer)
+}
+
+/// OpenSSL's `X509_check_ca`, less its Netscape extension.
+fn is_ca(cert: &X509Certificate<'_>, self_signed: bool) -> bool {
+    let may_sign = cert
+        .key_usage()
+        .ok()
+        .flatten()
+        .map(|usage| usage.value.key_cert_sign());
+    match cert.basic_constraints() {
+        Ok(Some(basic)) => basic.value.ca && may_sign != Some(false),
+        Ok(None) => may_sign.unwrap_or(self_signed && cert.version() == X509Version::V1),
+        Err(_) => false,
+    }
 }
 
 /// Read `path` and parse it as either a PEM bundle or a PKCS#12
@@ -1674,7 +1737,6 @@ mod tests {
         std::fs::read(&p12_path).expect("read the generated PKCS#12")
     }
 
-    #[cfg(feature = "pkcs12")]
     fn write_temp(bytes: &[u8]) -> (tempfile::TempDir, PathBuf) {
         use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
@@ -1976,15 +2038,8 @@ mod tests {
         assert!(!cfg.require_client_cert);
     }
 
-    /// pvxs `ossl.cpp:346` (`tls` `b3a10bf0`) sets `SSL_VERIFY_PEER` on the
-    /// server for `Default`/`Optional`/`Require` alike, so even the default TLS
-    /// server requests a client cert and verifies it if presented. The
-    /// pre-fix port took `with_no_client_auth()` for the default (no
-    /// `client_cert=` option), never sending a CertificateRequest — every
-    /// client stayed anonymous and the x509 ACF identity was never
-    /// established. Observable boundary: the default server now builds a
-    /// non-empty trust store and installs the verifier (the old
-    /// no-client-auth path left `trust_roots` empty); `require` stays off.
+    /// Without a `client_cert=` option a client certificate is still asked
+    /// for and verified, but none is needed.
     #[test]
     #[cfg(feature = "pkcs12")]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
@@ -1999,7 +2054,7 @@ mod tests {
             return;
         }
         let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
+        let p12 = make_p12(&pem, Some(&Party::root("Site Root").cert.pem()), "kc-pw");
         let (_dir, path) = write_temp(&p12);
         // SAFETY: no other thread of the child reads the environment.
         unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
@@ -2012,9 +2067,7 @@ mod tests {
         );
         assert!(
             !cfg.trust_roots.is_empty(),
-            "default server must build a trust store and install the client-cert \
-             verifier (request + verify-if-present); the pre-fix no_client_auth \
-             path left trust_roots empty and never requested a client cert"
+            "the keychain's root must verify the clients that give a certificate"
         );
     }
 
@@ -2124,7 +2177,7 @@ mod tests {
             return;
         }
         let pem = gen_self_signed("epics-pkcs12-server");
-        let p12 = make_p12(&pem, None, "kc-pw");
+        let p12 = make_p12(&pem, Some(&Party::root("Site Root").cert.pem()), "kc-pw");
         let (_dir, path) = write_temp(&p12);
         // SAFETY: no other thread of the child reads the environment.
         unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_KEYCHAIN", &path) };
@@ -2247,6 +2300,230 @@ mod tests {
     #[test]
     fn peer_credentials_of_an_empty_chain_is_none() {
         assert!(server_trusting(&[]).peer_credentials(&[]).is_none());
+    }
+
+    // ─── What a keychain's certificates are trusted for ──────────────
+
+    /// A certificate and its key, and the means to issue more under it.
+    struct Party {
+        cert: rcgen::Certificate,
+        key: rcgen::KeyPair,
+    }
+
+    fn named(cn: &str, is_ca: rcgen::IsCa) -> rcgen::CertificateParams {
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, cn);
+        params.is_ca = is_ca;
+        params.use_authority_key_identifier_extension = true;
+        params
+    }
+
+    const CA: rcgen::IsCa = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+
+    impl Party {
+        fn root(cn: &str) -> Self {
+            let (cert, key) = make_ca(cn);
+            Self { cert, key }
+        }
+
+        fn issue(&self, params: rcgen::CertificateParams) -> Self {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+            Self { cert, key }
+        }
+
+        fn intermediate(&self, cn: &str) -> Self {
+            self.issue(named(cn, CA))
+        }
+
+        fn leaf(&self, cn: &str) -> Self {
+            self.issue(named(cn, rcgen::IsCa::ExplicitNoCa))
+        }
+
+        fn der(&self) -> CertificateDer<'static> {
+            self.cert.der().clone()
+        }
+
+        fn private_key(&self) -> PrivateKeyDer<'static> {
+            PrivateKeyDer::Pkcs8(self.key.serialize_der().into())
+        }
+    }
+
+    /// The same keychain in each format this build reads: `leaf` with its
+    /// key, and `others`.
+    fn keychains(leaf: &Party, others: &[&Party]) -> Vec<(tempfile::TempDir, PathBuf)> {
+        let mut pem = leaf.cert.pem() + &leaf.key.serialize_pem();
+        pem.extend(others.iter().map(|other| other.cert.pem()));
+        let mut files = vec![pem.into_bytes()];
+        #[cfg(feature = "pkcs12")]
+        {
+            let others: Vec<&[u8]> = others
+                .iter()
+                .map(|other| other.cert.der().as_ref())
+                .collect();
+            let key = leaf.key.serialize_der();
+            let pfx = p12::PFX::new_with_cas(leaf.cert.der(), &key, &others, "", "leaf").unwrap();
+            files.push(pfx.to_der());
+        }
+        files.iter().map(|bytes| write_temp(bytes)).collect()
+    }
+
+    /// A client that trusts `server_root` and answers a request for a
+    /// certificate with `identity` and the certificates `sent_along`.
+    fn client_of(server_root: &Party, identity: &Party, sent_along: &[&Party]) -> ClientConfig {
+        let mut roots = RootCertStore::empty();
+        roots.add(server_root.der()).unwrap();
+        let mut chain = vec![identity.der()];
+        chain.extend(sent_along.iter().map(|cert| cert.der()));
+        ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_client_auth_cert(chain, identity.private_key())
+            .unwrap()
+    }
+
+    /// Shake hands in memory. `Ok` has the client certificate the server
+    /// accepted, if it took one.
+    fn handshake(
+        server: &ServerConfig,
+        client: ClientConfig,
+    ) -> Result<Option<Vec<CertificateDer<'static>>>, rustls::Error> {
+        let name = rustls::pki_types::ServerName::try_from("127.0.0.1").unwrap();
+        let mut client = rustls::ClientConnection::new(Arc::new(client), name)?;
+        let mut server = rustls::ServerConnection::new(Arc::new(server.clone()))?;
+        while client.wants_write() || server.wants_write() {
+            let mut wire = Vec::new();
+            while client.wants_write() {
+                client.write_tls(&mut wire).unwrap();
+            }
+            let mut rest = wire.as_slice();
+            while !rest.is_empty() {
+                server.read_tls(&mut rest).unwrap();
+                server.process_new_packets()?;
+            }
+            wire.clear();
+            while server.wants_write() {
+                server.write_tls(&mut wire).unwrap();
+            }
+            let mut rest = wire.as_slice();
+            while !rest.is_empty() {
+                client.read_tls(&mut rest).unwrap();
+                client.process_new_packets()?;
+            }
+        }
+        assert!(!client.is_handshaking() && !server.is_handshaking());
+        Ok(server
+            .peer_certificates()
+            .map(|chain| chain.iter().map(|cert| cert.clone().into_owned()).collect()))
+    }
+
+    /// A server whose certificate comes from a public CA does not let in
+    /// everyone else that CA has issued to.
+    #[test]
+    fn an_intermediate_in_the_server_keychain_vouches_for_no_client() {
+        let public_root = Party::root("Public Root");
+        let public = public_root.intermediate("Public Intermediate");
+        let site = Party::root("Site Root");
+        let own = public.leaf("our-server");
+        let stranger = public.leaf("stranger");
+
+        for (_dir, path) in keychains(&own, &[&public]) {
+            let server = server_config(&path, None, false).unwrap();
+            let client = client_of(&public_root, &stranger, &[&public]);
+            assert_eq!(handshake(&server.config, client), Ok(None), "{path:?}");
+        }
+        for (_dir, path) in keychains(&own, &[&public, &site]) {
+            let server = server_config(&path, None, false).unwrap();
+            let client = client_of(&public_root, &stranger, &[&public]);
+            handshake(&server.config, client).expect_err("only Site Root vouches for clients");
+        }
+    }
+
+    #[test]
+    fn a_root_in_the_server_keychain_vouches_for_its_clients() {
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Site Issuing CA");
+        let own = issuing.leaf("our-server");
+        let alice = issuing.leaf("alice");
+
+        for (_dir, path) in keychains(&own, &[&issuing, &site]) {
+            for require in [false, true] {
+                let server = server_config(&path, None, require).unwrap();
+                let client = client_of(&site, &alice, &[&issuing]);
+                let chain = handshake(&server.config, client).unwrap().unwrap();
+                let creds = server.peer_credentials(&chain).unwrap();
+                assert_eq!(creds.account, "alice");
+                assert_eq!(creds.authority, "Site Root");
+            }
+        }
+    }
+
+    #[test]
+    fn requiring_client_certificates_without_a_root_is_refused() {
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Site Issuing CA");
+        let own = issuing.leaf("our-server");
+        for (_dir, path) in keychains(&own, &[&issuing]) {
+            let Err(err) = server_config(&path, None, true) else {
+                panic!("no client could ever connect");
+            };
+            assert!(err.to_string().contains("no root CA certificate"), "{err}");
+        }
+    }
+
+    /// Subjects of the certificates `CaCerts::sort` sends along and trusts.
+    fn sorted(certs: &[&Party]) -> (Vec<String>, Vec<String>) {
+        let sorted = CaCerts::sort(Path::new("keychain"), certs.iter().map(|cert| cert.der()));
+        (
+            sorted
+                .all
+                .iter()
+                .filter_map(|der| subject_common_name(der))
+                .collect(),
+            sorted
+                .roots
+                .roots
+                .iter()
+                .filter_map(anchor_common_name)
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn only_a_self_signed_ca_is_a_trust_anchor() {
+        let root = Party::root("Root");
+        let none = Vec::<String>::new();
+        let one = |cn: &str| vec![cn.to_string()];
+
+        assert_eq!(sorted(&[&root]), (one("Root"), one("Root")));
+        let intermediate = root.intermediate("Intermediate");
+        assert_eq!(
+            sorted(&[&intermediate]),
+            (one("Intermediate"), none.clone())
+        );
+        // The root's name on both ends, and the old root's signature.
+        let rollover = root.issue(named("Root", CA));
+        assert_eq!(sorted(&[&rollover]), (one("Root"), none.clone()));
+        assert_eq!(sorted(&[&root.leaf("leaf")]), (none.clone(), none.clone()));
+
+        let self_signed = |params: rcgen::CertificateParams| {
+            let key = rcgen::KeyPair::generate().unwrap();
+            let cert = params.self_signed(&key).unwrap();
+            Party { cert, key }
+        };
+        let no_ca = self_signed(named("no-ca", rcgen::IsCa::ExplicitNoCa));
+        assert_eq!(sorted(&[&no_ca]), (none.clone(), none.clone()));
+        let mut params = named("crl-only", CA);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::CrlSign];
+        assert_eq!(sorted(&[&self_signed(params)]), (none.clone(), none));
+        let mut params = named("signer", CA);
+        params.key_usages = vec![rcgen::KeyUsagePurpose::KeyCertSign];
+        assert_eq!(
+            sorted(&[&self_signed(params)]),
+            (one("signer"), one("signer"))
+        );
     }
 
     /// Build a self-signed DER cert with explicit CA flag and EKU set,

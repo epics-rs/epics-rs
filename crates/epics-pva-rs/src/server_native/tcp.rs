@@ -77,6 +77,9 @@ pub use super::accept::{run_tcp_server, run_tcp_server_on_listener, run_tcp_serv
 // `serverconn.h:141` `nextSID=0x07050301`, a per-connection counter.
 const FIRST_SID: u32 = 0x0705_0301;
 
+/// How many ended PUTs a connection keeps the type of ([`EndedPuts`]).
+const ENDED_PUTS_KEPT: usize = 1024;
+
 // serverChannelID sentinel in a CREATE_CHANNEL failure reply. pvxs
 // uses `sid = -1` (serverchan.cpp:273/338) and wires it as 0xFFFFFFFF.
 // `ChannelTable::alloc_sid` never hands this value out, so it cannot alias a live id.
@@ -1807,13 +1810,13 @@ async fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
 /// [`ChannelTable::insert`] / [`ChannelTable::remove`] /
 /// [`ChannelTable::drain`], which index or purge the channel's ops.
 mod chan_table {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, VecDeque};
     use std::ops::{Deref, DerefMut};
 
     use super::{
         Arc, ByteOrder, CREATE_CHANNEL_NO_SID, ChannelControl, ClientCredentials, DynSource,
-        FIRST_SID, FieldDesc, InitRequestCache, IntroRequest, IntroWait, OpEnded, OpState,
-        ParkedOp, PvField, RecordName, next_op_id,
+        ENDED_PUTS_KEPT, FIRST_SID, FieldDesc, InitRequestCache, IntroRequest, IntroWait, OpEnded,
+        OpKind, OpState, ParkedOp, PvField, RecordName, holds_any, next_op_id,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -1899,6 +1902,9 @@ mod chan_table {
         /// The INIT pvRequest decode the channel's ops share, channel-level
         /// for the same reason as `put_scratch`.
         pub(super) init_request: InitRequestCache,
+        /// [`holds_any`] of the last type a PUT ended with, channel-level for
+        /// the same reason as `put_scratch`.
+        put_holds_any: Option<(Arc<FieldDesc>, bool)>,
     }
 
     /// What CREATE_CHANNEL knows about a channel at admission. Everything
@@ -1940,6 +1946,7 @@ mod chan_table {
                 put_scratch: None,
                 intro_wire: None,
                 init_request: InitRequestCache::default(),
+                put_holds_any: None,
             }
         }
 
@@ -2057,12 +2064,51 @@ mod chan_table {
     }
 
     #[derive(Debug)]
+    /// `(SID, IOID, type)` of the PUTs last taken off a connection whose value
+    /// may define types, oldest first. A PUT is written in the type its sink
+    /// opened with, which need not be its channel's.
+    #[derive(Default)]
+    struct EndedPuts(VecDeque<(u32, u32, Arc<FieldDesc>)>);
+
+    impl EndedPuts {
+        fn keep(
+            &mut self,
+            sid: u32,
+            ioid: u32,
+            op: &OpState,
+            known: &mut Option<(Arc<FieldDesc>, bool)>,
+        ) {
+            if op.kind != OpKind::Put {
+                return;
+            }
+            let holds = match known {
+                Some((desc, holds)) if Arc::ptr_eq(desc, &op.intro) => *holds,
+                _ => known.insert((op.intro.clone(), holds_any(&op.intro))).1,
+            };
+            if holds {
+                if self.0.len() == ENDED_PUTS_KEPT {
+                    self.0.pop_front();
+                }
+                self.0.push_back((sid, ioid, op.intro.clone()));
+            }
+        }
+
+        fn type_of(&self, sid: u32, ioid: u32) -> Option<Arc<FieldDesc>> {
+            self.0
+                .iter()
+                .rev()
+                .find(|(s, i, _)| (*s, *i) == (sid, ioid))
+                .map(|(_, _, desc)| desc.clone())
+        }
+    }
+
     pub(super) struct ChannelTable {
         by_sid: HashMap<u32, ChannelState>,
         /// IOID → SID of the channel holding it in `ops` or `parked`.
         owner_by_ioid: HashMap<u32, u32>,
         /// pvxs `ServerConn::nextSID` (`serverconn.h:141`).
         next_sid: u32,
+        ended_puts: EndedPuts,
     }
 
     impl ChannelTable {
@@ -2075,6 +2121,7 @@ mod chan_table {
                 by_sid: HashMap::new(),
                 owner_by_ioid: HashMap::new(),
                 next_sid,
+                ended_puts: EndedPuts::default(),
             }
         }
 
@@ -2120,13 +2167,22 @@ mod chan_table {
         }
 
         pub(super) fn remove(&mut self, sid: &u32) -> Option<ChannelState> {
-            let ch = self.by_sid.remove(sid)?;
+            let mut ch = self.by_sid.remove(sid)?;
             for ioid in ch.ops.keys().chain(ch.parked.keys()) {
                 if self.owner_by_ioid.get(ioid) == Some(sid) {
                     self.owner_by_ioid.remove(ioid);
                 }
             }
+            for (ioid, op) in ch.ops.iter() {
+                self.ended_puts.keep(*sid, *ioid, op, &mut ch.put_holds_any);
+            }
             Some(ch)
+        }
+
+        /// The type of the PUT `ioid` that ended on channel `sid`, if its
+        /// value may define types.
+        pub(super) fn ended_put_type(&self, sid: u32, ioid: u32) -> Option<Arc<FieldDesc>> {
+            self.ended_puts.type_of(sid, ioid)
         }
 
         pub(super) fn drain(&mut self) -> std::collections::hash_map::Drain<'_, u32, ChannelState> {
@@ -2140,6 +2196,7 @@ mod chan_table {
                 sid: *sid,
                 ch,
                 owner_by_ioid: &mut self.owner_by_ioid,
+                ended_puts: &mut self.ended_puts,
             })
         }
 
@@ -2168,6 +2225,7 @@ mod chan_table {
         sid: u32,
         ch: &'a mut ChannelState,
         owner_by_ioid: &'a mut HashMap<u32, u32>,
+        ended_puts: &'a mut EndedPuts,
     }
 
     impl ChannelMut<'_> {
@@ -2182,10 +2240,19 @@ mod chan_table {
 
         pub(super) fn remove_op(&mut self, ioid: u32) -> Option<OpState> {
             let op = self.ch.ops.0.remove(&ioid);
+            if let Some(op) = &op {
+                self.ended_puts
+                    .keep(self.sid, ioid, op, &mut self.ch.put_holds_any);
+            }
             if !self.ch.parked.0.contains_key(&ioid) {
                 self.owner_by_ioid.remove(&ioid);
             }
             op
+        }
+
+        /// [`ChannelTable::ended_put_type`] on this channel.
+        pub(super) fn ended_put_type(&self, ioid: u32) -> Option<Arc<FieldDesc>> {
+            self.ended_puts.type_of(self.sid, ioid)
         }
 
         pub(super) fn park(&mut self, ioid: u32, parked: ParkedOp) -> Option<ParkedOp> {
@@ -8531,18 +8598,60 @@ async fn answer_monitor_open(
     Ok(())
 }
 
-/// Take a data-phase frame no live op owns off the circuit. An RPC's argument
-/// brings its type with it, and may define one the peer refers to later.
+/// Whether a value of type `desc` can carry a type of its own.
+fn holds_any(desc: &FieldDesc) -> bool {
+    match desc {
+        FieldDesc::Variant | FieldDesc::VariantArray => true,
+        FieldDesc::Structure { fields, .. } | FieldDesc::StructureArray { fields, .. } => {
+            fields.iter().any(|(_, field)| holds_any(field))
+        }
+        FieldDesc::Union { variants, .. } | FieldDesc::UnionArray { variants, .. } => {
+            variants.iter().any(|(_, variant)| holds_any(variant))
+        }
+        FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_) => false,
+    }
+}
+
+/// Take a data-phase frame no live op owns off the circuit. The types it
+/// defines are the connection's, and the peer may refer to them later: an
+/// RPC's argument brings its own, a PUT's value does inside an `any`.
+/// `put_type` is the type of the PUT the frame names.
 fn drop_unowned_exec(
     kind: OpKind,
+    subcmd: u8,
+    put_type: Option<Arc<FieldDesc>>,
     cur: &mut std::io::Cursor<&[u8]>,
     order: ByteOrder,
     decode_cache: &mut TypeCache,
 ) -> PvaResult<()> {
-    if kind == OpKind::Rpc {
-        decode_rpc_exec_arg(cur, order, decode_cache).map_err(PvaError::Decode)?;
+    match kind {
+        OpKind::Rpc => {
+            decode_rpc_exec_arg(cur, order, decode_cache).map_err(PvaError::Decode)?;
+        }
+        OpKind::Put if subcmd & 0x40 == 0 => {
+            if let Some(desc) = put_type {
+                let mut dropped = crate::pvdata::encode::default_value_for(&desc);
+                decode_put_exec(&mut dropped, &desc, cur, order, decode_cache)?;
+            }
+        }
+        OpKind::Put | OpKind::Get | OpKind::Monitor => {}
     }
     Ok(())
+}
+
+/// Decode the members a PUT EXEC sends into `delta`, a value of type `desc`,
+/// and return which they are.
+fn decode_put_exec(
+    delta: &mut PvField,
+    desc: &FieldDesc,
+    cur: &mut std::io::Cursor<&[u8]>,
+    order: ByteOrder,
+    decode_cache: &mut TypeCache,
+) -> PvaResult<BitSet> {
+    let changed = BitSet::decode(cur, order).map_err(|e| PvaError::Decode(e.to_string()))?;
+    decode_pv_field_with_bitset_into(delta, desc, &changed, 0, cur, order, decode_cache)
+        .map_err(|e| PvaError::Decode(format!("PUT requires a value payload: {e}")))?;
+    Ok(changed)
 }
 
 /// Open the op a decoded INIT asks for on `ch`, whose type is `intro`, and
@@ -9035,24 +9144,28 @@ async fn handle_op(
         data_phase_owner_sid(channels, ioid, sid, kind == OpKind::Monitor)?.unwrap_or(sid)
     };
 
-    let spent = channels.sid_is_spent(sid);
-    let mut ch = match channels.get_mut(&sid) {
-        Some(c) => c,
-        None if subcmd & 0x08 == 0 => {
-            return drop_unowned_exec(kind, &mut cur, inbound_order, decode_cache);
+    let Some(mut ch) = channels.get_mut(&sid) else {
+        if subcmd & 0x08 == 0 {
+            let put_type = channels.ended_put_type(sid, ioid);
+            return drop_unowned_exec(
+                kind,
+                subcmd,
+                put_type,
+                &mut cur,
+                inbound_order,
+                decode_cache,
+            );
         }
         // The client sent it before it read the DESTROY_CHANNEL that ends the
         // op for it. The types its pvRequest defines are the connection's.
-        None if spent => {
+        if channels.sid_is_spent(sid) {
             decode_init_pv_request(&mut cur, inbound_order, decode_cache)
                 .map_err(|e| PvaError::Decode(format!("INIT pvRequest: {e}")))?;
             return Ok(());
         }
-        None => {
-            return Err(PvaError::Decode(format!(
-                "INIT on unknown channel SID {sid} (pvxs serverget.cpp:378-384 protocol error)"
-            )));
-        }
+        return Err(PvaError::Decode(format!(
+            "INIT on unknown channel SID {sid} (pvxs serverget.cpp:378-384 protocol error)"
+        )));
     };
 
     // Attribute this inbound op frame to the channel's report counter as
@@ -9220,7 +9333,14 @@ async fn handle_op(
         None => {
             // silently drop — pvxs serverget.cpp:423-428 returns without reply here
             // to handle the DESTROY_REQUEST/in-flight-frame race.
-            return drop_unowned_exec(kind, &mut cur, inbound_order, decode_cache);
+            return drop_unowned_exec(
+                kind,
+                subcmd,
+                ch.ended_put_type(ioid),
+                &mut cur,
+                inbound_order,
+                decode_cache,
+            );
         }
     };
 
@@ -9429,8 +9549,7 @@ async fn handle_op(
             // marked. Decode with the changed-BitSet so exactly the
             // present fields are consumed (pvData spec §5.4 bit
             // numbering).
-            let changed = BitSet::decode(&mut cur, inbound_order)
-                .map_err(|e| PvaError::Decode(e.to_string()))?;
+            //
             // pvxs `serverget.cpp:488-492` calls `onPut` immediately
             // on every CMD_PUT !init — the client's autoExec setting
             // is purely a client-side timing knob (clientget.cpp:213)
@@ -9445,16 +9564,8 @@ async fn handle_op(
                 Some((d, v)) if Arc::ptr_eq(&d, &intro) => v,
                 _ => crate::pvdata::encode::default_value_for(&intro),
             };
-            decode_pv_field_with_bitset_into(
-                &mut delta,
-                &intro,
-                &changed,
-                0,
-                &mut cur,
-                inbound_order,
-                decode_cache,
-            )
-            .map_err(|e| PvaError::Decode(format!("PUT requires a value payload: {e}")))?;
+            let changed =
+                decode_put_exec(&mut delta, &intro, &mut cur, inbound_order, decode_cache)?;
             let pv_name = ch.name.clone();
             // spawn PUT exec — put_delta_checked can be slow.
             // Decode frame data synchronously (above) so the cursor is
@@ -23564,6 +23675,62 @@ mod tests {
         assert!(!channels.ioid_live(7));
         channels.get_mut(&1).unwrap().insert_op(7, op_probe());
         assert_eq!(channels.ioid_owner(7), Some(1));
+    }
+
+    /// The types kept of ended PUTs, whether the op or its channel ended: only
+    /// those with an `any` in them, and the last `ENDED_PUTS_KEPT`.
+    #[test]
+    fn channel_table_keeps_the_types_of_the_last_puts_that_ended() {
+        let mut channels = two_channel_conn(Arc::new(Bfr13FailSource));
+        let any_in_a_union = Arc::new(FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![(
+                "choice".into(),
+                FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: vec![("any".into(), FieldDesc::VariantArray)],
+                },
+            )]
+            .into(),
+        });
+        let mut end = |ioid: u32, kind: OpKind, intro: &Arc<FieldDesc>| {
+            let mut ch = channels.get_mut(&1).unwrap();
+            let intro = intro.clone();
+            ch.insert_op(
+                ioid,
+                OpState {
+                    kind,
+                    intro,
+                    ..op_probe()
+                },
+            );
+            ch.remove_op(ioid);
+        };
+        end(1, OpKind::Put, &any_in_a_union);
+        end(2, OpKind::Put, &Arc::new(three_field_intro()));
+        end(3, OpKind::Get, &any_in_a_union);
+        let last = 4 + ENDED_PUTS_KEPT as u32;
+        (4..last).for_each(|ioid| end(ioid, OpKind::Put, &any_in_a_union));
+        let on_a_closed_channel = OpState {
+            kind: OpKind::Put,
+            intro: any_in_a_union.clone(),
+            ..op_probe()
+        };
+        let mut ch = channels.get_mut(&2).unwrap();
+        ch.insert_op(last, on_a_closed_channel);
+        channels.remove(&2);
+
+        for ioid in 1..=4 {
+            assert_eq!(channels.ended_put_type(1, ioid), None, "PUT {ioid}");
+        }
+        for (sid, ioid) in (5..last).map(|ioid| (1, ioid)).chain([(2, last)]) {
+            assert_eq!(
+                channels.ended_put_type(sid, ioid),
+                Some(any_in_a_union.clone()),
+                "PUT {ioid}"
+            );
+        }
+        assert_eq!(channels.ended_put_type(1, last), None);
     }
 
     #[test]

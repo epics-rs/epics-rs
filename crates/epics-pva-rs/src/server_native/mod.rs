@@ -67,6 +67,8 @@ pub mod runtime;
 // sockets, so it belongs to the I/O layer; host-compiled and host-tested for
 // the same reason `blocking` is. Gated as the readiness layer it sits on is:
 // `unix` only, so Windows keeps `accept` and `blocking`.
+#[cfg(test)]
+mod crossed_exec;
 #[cfg(unix)]
 pub mod reactor;
 #[cfg(test)]

@@ -139,10 +139,14 @@ impl Client {
             .set_read_timeout(Some(FACT_BUDGET))
             .expect("read timeout");
         let mut client = Client { stream, sid: 0 };
-        client.send(&PvaCodec::new().build_create_channel(1, "dut"));
-        let created = client.reply(Command::CreateChannel);
-        client.sid = u32::from_le_bytes(created[4..8].try_into().unwrap());
+        client.sid = client.create(1, "dut");
         client
+    }
+
+    pub(super) fn create(&mut self, cid: u32, name: &str) -> u32 {
+        self.send(&PvaCodec::new().build_create_channel(cid, name));
+        let created = self.reply(Command::CreateChannel);
+        u32::from_le_bytes(created[4..8].try_into().unwrap())
     }
 
     pub(super) fn send(&mut self, frame: &[u8]) {
@@ -186,7 +190,7 @@ impl Client {
 }
 
 /// `(ioid, subcmd, status ok)` of an op reply.
-fn op_reply(body: &[u8]) -> (u32, u8, bool) {
+pub(super) fn op_reply(body: &[u8]) -> (u32, u8, bool) {
     (
         u32::from_le_bytes(body[..4].try_into().unwrap()),
         body[4],

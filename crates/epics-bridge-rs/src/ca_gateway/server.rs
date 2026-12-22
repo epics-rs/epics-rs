@@ -4011,20 +4011,25 @@ mod tests {
         else {
             return;
         };
-        let gw = gateway_over_upstream_hosting_present(port).await;
+        // Upstream hosts the name only once the lookup is given up, so the
+        // connect cannot end before.
+        let (gw, upstream) = gateway_over(port, &[], "GW:.* ALLOW\n", Duration::MAX).await;
         {
-            let lookup = gw.shadow_db.has_name_from("GW:present", None);
+            let lookup = gw.shadow_db.has_name_from("GW:late", None);
             let mut lookup = std::pin::pin!(lookup);
             let first = lookup
                 .as_mut()
                 .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
             assert!(first.is_pending(), "the name connects upstream first");
         }
-        let mut subscribed = gw.upstream.is_subscribed("GW:present");
-        while !subscribed {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-            subscribed = gw.upstream.is_subscribed("GW:present");
-        }
+        upstream
+            .add_pv("GW:late", epics_base_rs::types::EpicsValue::Double(1.0))
+            .await
+            .expect("upstream gains the name");
+        until("the connect goes on without its lookup", async || {
+            gw.upstream.is_subscribed("GW:late")
+        })
+        .await;
     }
 
     const OPERATOR_ACF: &str = "UAG(Operators) { raw-e2e }\n\

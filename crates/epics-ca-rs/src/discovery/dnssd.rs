@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use hickory_resolver::TokioAsyncResolver;
 use hickory_resolver::config::{ResolverConfig, ResolverOpts};
-use hickory_resolver::proto::rr::{RData, RecordType};
+use hickory_resolver::proto::rr::{Name, RData, RecordType};
 
 use super::Backend;
 
@@ -119,17 +119,18 @@ impl Backend for DnsSdBackend {
             }
         };
 
-        // Collect the instance FQDNs the PTR records point at. Dedup
-        // via a HashSet (O(1)) and cap the count: a hostile zone could
-        // return an unbounded PTR answer, and each instance below costs
-        // three sequential DNS round-trips.
-        let mut seen_instances: HashSet<String> = HashSet::new();
-        let mut instances: Vec<String> = Vec::new();
+        // Collect the instance FQDNs the PTR records point at. They stay
+        // `Name`s: hickory reads a `&str` as a host name, which an instance
+        // name need not be (`motor_ioc`, `a b`). Dedup via a HashSet (O(1))
+        // and cap the count: a hostile zone could return an unbounded PTR
+        // answer, and each instance below costs three sequential DNS
+        // round-trips.
+        let mut seen_instances: HashSet<Name> = HashSet::new();
+        let mut instances: Vec<Name> = Vec::new();
         for rdata in ptr.iter() {
             if let RData::PTR(target) = rdata {
-                let name = target.to_string();
-                if seen_instances.insert(name.clone()) {
-                    instances.push(name);
+                if seen_instances.insert(target.0.clone()) {
+                    instances.push(target.0.clone());
                     if instances.len() >= MAX_INSTANCES {
                         tracing::warn!(zone = %self.zone, cap = MAX_INSTANCES,
                             "DNS-SD: PTR answer exceeds instance cap; truncating");
@@ -159,7 +160,7 @@ impl Backend for DnsSdBackend {
             }
             let srv = match tokio::time::timeout(
                 lookup_timeout(),
-                self.resolver.srv_lookup(instance.as_str()),
+                self.resolver.srv_lookup(instance.clone()),
             )
             .await
             {
@@ -177,11 +178,11 @@ impl Backend for DnsSdBackend {
             };
             for record in srv.iter() {
                 let port = record.port();
-                let target = record.target().to_string();
+                let target = record.target();
                 // A records.
                 if let Ok(Ok(v4)) = tokio::time::timeout(
                     lookup_timeout(),
-                    self.resolver.ipv4_lookup(target.as_str()),
+                    self.resolver.ipv4_lookup(target.clone()),
                 )
                 .await
                 {
@@ -195,7 +196,7 @@ impl Backend for DnsSdBackend {
                 // AAAA records.
                 if let Ok(Ok(v6)) = tokio::time::timeout(
                     lookup_timeout(),
-                    self.resolver.ipv6_lookup(target.as_str()),
+                    self.resolver.ipv6_lookup(target.clone()),
                 )
                 .await
                 {
@@ -218,5 +219,94 @@ impl Backend for DnsSdBackend {
                 "DNS-SD discovered IOCs");
         }
         out
+    }
+}
+
+#[cfg(all(test, tokio_backend))]
+mod tests {
+    use super::*;
+    use hickory_resolver::config::{NameServerConfig, Protocol};
+    use hickory_resolver::proto::op::{Message, MessageType};
+    use hickory_resolver::proto::rr::Record;
+    use hickory_resolver::proto::rr::rdata::{A, PTR, SRV};
+    use tokio::net::UdpSocket;
+
+    fn name(labels: &[&[u8]]) -> Name {
+        Name::from_labels(labels.iter().copied()).unwrap()
+    }
+
+    /// A DNS server on loopback that answers from `records`.
+    async fn serve(records: Vec<Record>) -> SocketAddr {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, client)) = socket.recv_from(&mut buf).await {
+                let mut answer = Message::from_vec(&buf[..n]).unwrap();
+                answer.set_message_type(MessageType::Response);
+                let asked = answer.queries()[0].clone();
+                answer.add_answers(
+                    records
+                        .iter()
+                        .filter(|r| {
+                            r.name() == asked.name() && r.record_type() == asked.query_type()
+                        })
+                        .cloned(),
+                );
+                let _ = socket.send_to(&answer.to_vec().unwrap(), client).await;
+            }
+        });
+        addr
+    }
+
+    /// An instance is found whatever bytes its name and its host's are made
+    /// of: RFC 6763 4.1.1 allows any text in the one, and sites name hosts
+    /// with `_`.
+    #[tokio::test]
+    async fn an_instance_is_found_whatever_its_name() {
+        let instances: [&[u8]; 15] = [
+            b"motor-ioc",
+            b"motor_ioc",
+            b"Motor IOC",
+            b"\"quoted\"",
+            b"a@b",
+            b"a\\b",
+            b"a\\046b",
+            b"BL.10.C",
+            b".",
+            b" ",
+            "\u{e9}\u{baa8}\u{d130}".as_bytes(),
+            b"\xff\xfe",
+            b"tab\there",
+            b"a,b;c",
+            &[b'x'; 63],
+        ];
+        let service = name(&[b"_epics-ca", b"_tcp", b"test"]);
+        let host = name(&[b"ioc_host", b"test"]);
+        let mut records = vec![Record::from_rdata(
+            host.clone(),
+            60,
+            RData::A(A::new(127, 0, 0, 1)),
+        )];
+        for (port, label) in (5000..).zip(instances) {
+            let instance = name(&[label]).append_name(&service).unwrap();
+            let ptr = RData::PTR(PTR(instance.clone()));
+            records.push(Record::from_rdata(service.clone(), 60, ptr));
+            let srv = RData::SRV(SRV::new(0, 0, port, host.clone()));
+            records.push(Record::from_rdata(instance, 60, srv));
+        }
+
+        let mut config = ResolverConfig::new();
+        config.add_name_server(NameServerConfig::new(serve(records).await, Protocol::Udp));
+        let backend = DnsSdBackend {
+            zone: "test".into(),
+            resolver: TokioAsyncResolver::tokio(config, ResolverOpts::default()),
+        };
+        let found = backend.discover().await;
+        for (port, label) in (5000..).zip(instances) {
+            let ioc = SocketAddr::from(([127, 0, 0, 1], port));
+            assert!(found.contains(&ioc), "{}", label.escape_ascii());
+        }
+        assert_eq!(found.len(), instances.len());
     }
 }

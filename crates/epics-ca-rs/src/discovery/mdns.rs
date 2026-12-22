@@ -253,7 +253,7 @@ const _: fn() = || {
     let _ = CA_SERVICE_TYPE;
 };
 
-#[cfg(test)]
+#[cfg(all(test, tokio_backend))]
 mod tests {
     use super::*;
 

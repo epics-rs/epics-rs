@@ -258,6 +258,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ("epics-ca-rs", "src/client/mod.rs"),
     ("epics-ca-rs", "src/client/sync_group.rs"),
     ("epics-ca-rs", "src/client/transport.rs"),
+    ("epics-ca-rs", "src/discovery/dnssd.rs"),
     ("epics-ca-rs", "src/server/ca_server.rs"),
     ("epics-ca-rs", "src/server/tcp.rs"),
     (

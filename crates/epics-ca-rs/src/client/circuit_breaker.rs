@@ -108,7 +108,8 @@ impl CircuitBreaker {
     }
 }
 
-/// Per-server registry. Use one instance per `CaClient`.
+/// Per-server registry. Use one instance per `CaClient`. Holds only servers
+/// with failures to remember: any other is as CLOSED as a new one.
 #[derive(Debug, Default)]
 pub struct CircuitBreakerRegistry {
     config: BreakerConfig,
@@ -127,12 +128,8 @@ impl CircuitBreakerRegistry {
         }
     }
 
-    /// Soft cap on the number of per-address breaker entries. A
-    /// long-lived client probing many transient servers (k8s pods,
-    /// dev hosts) would otherwise grow `breakers` without bound at
-    /// ~80 B/entry. When the map exceeds this, opportunistically
-    /// drop entries that are Closed and have no recent failures —
-    /// they hold no state worth preserving.
+    /// Most servers remembered at once, so that a long-lived client of many
+    /// transient ones (k8s pods, dev hosts) stays bounded.
     const MAX_BREAKERS: usize = 4096;
 
     /// Should we currently allow traffic to this server?
@@ -140,14 +137,10 @@ impl CircuitBreakerRegistry {
     /// state allows exactly **one** probe — once the probe is in flight,
     /// further calls return false until the probe resolves.
     pub fn allow(&mut self, server: SocketAddr) -> bool {
-        if self.breakers.len() >= Self::MAX_BREAKERS && !self.breakers.contains_key(&server) {
-            self.evict_idle_closed();
-        }
         let now = Instant::now();
-        let breaker = self
-            .breakers
-            .entry(server)
-            .or_insert_with(|| CircuitBreaker::new(self.config.initial_cooldown));
+        let Some(breaker) = self.breakers.get_mut(&server) else {
+            return true;
+        };
         match breaker.state {
             BreakerState::Closed => true,
             BreakerState::Open => {
@@ -188,26 +181,16 @@ impl CircuitBreakerRegistry {
 
     /// Notify that a recent attempt against `server` succeeded.
     pub fn record_success(&mut self, server: SocketAddr) {
-        if let Some(breaker) = self.breakers.get_mut(&server) {
-            breaker.state = BreakerState::Closed;
-            breaker.failures.clear();
-            breaker.cooldown_until = None;
-            breaker.current_cooldown = self.config.initial_cooldown;
-            breaker.probe_started_at = None;
-        }
+        self.breakers.remove(&server);
     }
 
     /// Notify that a recent attempt against `server` failed. May trip
     /// the breaker into OPEN.
     pub fn record_failure(&mut self, server: SocketAddr) {
-        // G4: mirror the cap-then-evict in `allow()` so a flapping
-        // workload that hits record_failure on many transient
-        // addresses (without ever calling allow on those addrs)
-        // can't grow the map past MAX_BREAKERS.
-        if self.breakers.len() >= Self::MAX_BREAKERS && !self.breakers.contains_key(&server) {
-            self.evict_idle_closed();
-        }
         let now = Instant::now();
+        if !self.breakers.contains_key(&server) {
+            self.make_room(now);
+        }
         let breaker = self
             .breakers
             .entry(server)
@@ -279,17 +262,38 @@ impl CircuitBreakerRegistry {
             .unwrap_or(false)
     }
 
-    /// Drop entries that are Closed AND have no recent failures and
-    /// no probe in flight — they hold no information that subsequent
-    /// `allow()` calls would need. Called on insert when the map
-    /// crosses MAX_BREAKERS to keep growth bounded against
-    /// long-running clients that probe many transient servers.
-    fn evict_idle_closed(&mut self) {
+    /// Leave room for one more server, taking out of a full registry those
+    /// whose failures have all left the window and, when there is none, the
+    /// one closest to that: a CLOSED one before one that tripped, then the
+    /// longest quiet.
+    fn make_room(&mut self, now: Instant) {
+        if self.breakers.len() < Self::MAX_BREAKERS {
+            return;
+        }
+        let window = self.config.window;
         self.breakers.retain(|_, b| {
-            !(matches!(b.state, BreakerState::Closed)
-                && b.failures.is_empty()
-                && b.probe_started_at.is_none())
+            b.state != BreakerState::Closed
+                || b.failures
+                    .iter()
+                    .any(|t| now.saturating_duration_since(*t) <= window)
         });
+        while self.breakers.len() >= Self::MAX_BREAKERS {
+            let Some(least) = self
+                .breakers
+                .iter()
+                .min_by_key(|(_, b)| {
+                    let last = b.failures.last().copied();
+                    (
+                        b.state != BreakerState::Closed,
+                        last.or(b.cooldown_until).or(b.probe_started_at),
+                    )
+                })
+                .map(|(server, _)| *server)
+            else {
+                return;
+            };
+            self.breakers.remove(&least);
+        }
     }
 }
 
@@ -451,5 +455,25 @@ mod tests {
         std::thread::sleep(Duration::from_millis(150));
         reg.record_failure(addr()); // first two are stale, this alone shouldn't trip
         assert!(reg.allow(addr()));
+    }
+
+    /// Servers that fail once and are never heard of again do not grow the
+    /// registry past its bound, nor push out one whose breaker tripped.
+    #[test]
+    fn one_failure_each_stays_within_the_registry() {
+        let mut reg = CircuitBreakerRegistry::with_config(BreakerConfig {
+            window: Duration::from_secs(600),
+            initial_cooldown: Duration::from_secs(600),
+            ..fast_config()
+        });
+        for _ in 0..3 {
+            reg.record_failure(addr());
+        }
+        for n in 0..2 * CircuitBreakerRegistry::MAX_BREAKERS as u32 {
+            let transient = std::net::Ipv4Addr::from(u32::from_be_bytes([10, 0, 0, 0]) + n);
+            reg.record_failure((transient, 5064).into());
+            assert!(reg.states().count() <= CircuitBreakerRegistry::MAX_BREAKERS);
+        }
+        assert!(!reg.allow(addr()));
     }
 }

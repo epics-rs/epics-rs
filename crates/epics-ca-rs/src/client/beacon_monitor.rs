@@ -197,6 +197,39 @@ struct BeaconState {
 /// ordinary beacon restarted the pending searches).
 const BEACON_STALE_THRESHOLD: Duration = Duration::from_secs(180);
 
+/// Most servers tracked at once. Unsigned beacons name any address their
+/// sender likes, so without it a flood of them grows the table for good.
+const MAX_BEACON_SERVERS: usize = 4096;
+
+impl BeaconState {
+    fn is_silent(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_seen) >= BEACON_STALE_THRESHOLD
+    }
+}
+
+fn forget_silent_servers(servers: &mut HashMap<SocketAddr, BeaconState>, now: Instant) {
+    servers.retain(|_, s| !s.is_silent(now));
+}
+
+/// Leave room for one more server, taking the silent ones out of a full
+/// table and, when none is, the one heard longest ago.
+fn make_room(servers: &mut HashMap<SocketAddr, BeaconState>, now: Instant) {
+    if servers.len() < MAX_BEACON_SERVERS {
+        return;
+    }
+    forget_silent_servers(servers, now);
+    while servers.len() >= MAX_BEACON_SERVERS {
+        let Some(oldest) = servers
+            .iter()
+            .min_by_key(|(_, s)| s.last_seen)
+            .map(|(addr, _)| *addr)
+        else {
+            return;
+        };
+        servers.remove(&oldest);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Beacon monitor task
 // ---------------------------------------------------------------------------
@@ -677,6 +710,7 @@ async fn run_beacon_monitor_inner(
 /// alternative was silent restart-detection failure for every other
 /// IOC on that port.
 fn apply_reset_server(servers: &mut HashMap<SocketAddr, BeaconState>, circuit_addr: SocketAddr) {
+    forget_silent_servers(servers, Instant::now());
     let port = circuit_addr.port();
     let inaddr_any = SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port));
 
@@ -752,29 +786,26 @@ fn handle_beacon(
     let server_addr = SocketAddr::V4(SocketAddrV4::new(server_ip, server_port));
     let now = Instant::now();
 
-    // Drop entries idle past `BEACON_STALE_THRESHOLD` so a long-silent
-    // server's revival lands on the `first_sighting = true` path and
-    // triggers the anomaly poke naturally (pvxs `tickBeaconClean`
-    // parity). This is what keeps the ordinary beacons of a steady-state
-    // network from restarting the pending searches.
-    servers.retain(|_, s| now.duration_since(s.last_seen) < BEACON_STALE_THRESHOLD);
-
-    // G1: cap the per-server BeaconState map. With
-    // EPICS_CA_BEACON_REQUIRE_SIGNED=NO an attacker can spoof
-    // beacons with arbitrary `available`/`count` to grow the map.
-    // Reap entries idle for ≥5× period_estimate when the cap is hit.
-    const MAX_BEACON_SERVERS: usize = 4096;
-    let first_sighting = !servers.contains_key(&server_addr);
-    if first_sighting && servers.len() >= MAX_BEACON_SERVERS {
-        let cutoff_threshold = Duration::from_secs(15 * 5);
-        servers.retain(|_, s| now.duration_since(s.last_seen) < cutoff_threshold);
+    // A server silent past `BEACON_STALE_THRESHOLD` is sighted anew, so its
+    // revival triggers the anomaly poke (pvxs `tickBeaconClean` parity).
+    // This is what keeps the ordinary beacons of a steady-state network from
+    // restarting the pending searches.
+    let first_sighting = servers.get(&server_addr).is_none_or(|s| s.is_silent(now));
+    if first_sighting {
+        make_room(servers, now);
+        servers.insert(
+            server_addr,
+            BeaconState {
+                last_id: beacon_id.wrapping_sub(1),
+                last_seen: now,
+                period_estimate: None,
+                count: 0,
+            },
+        );
     }
-    let entry = servers.entry(server_addr).or_insert_with(|| BeaconState {
-        last_id: beacon_id.wrapping_sub(1),
-        last_seen: now,
-        period_estimate: None,
-        count: 0,
-    });
+    let Some(entry) = servers.get_mut(&server_addr) else {
+        return;
+    };
 
     let actual_interval = now.duration_since(entry.last_seen);
     let expected_next_id = entry.last_id.wrapping_add(1);
@@ -1808,6 +1839,42 @@ mod tests {
         );
     }
 
+    /// A flood of beacons from made-up servers does not grow the table past
+    /// its bound, and a server that goes on beaconing stays known through it.
+    #[test]
+    fn a_beacon_flood_stays_within_the_table() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<CoordRequest>();
+        let nobody = std::collections::HashSet::new();
+        let mut servers: HashMap<SocketAddr, BeaconState> = HashMap::new();
+        let mut live = CaHeader::new(CA_PROTO_RSRV_IS_UP);
+        live.count = 5064;
+        live.available = u32::from_be_bytes([127, 0, 0, 1]);
+        let mut spoofed = CaHeader::new(CA_PROTO_RSRV_IS_UP);
+        spoofed.count = 5064;
+        for n in 0..2 * MAX_BEACON_SERVERS as u32 {
+            if n % 1000 == 0 {
+                live.cid = n / 1000;
+                handle_beacon(live, &mut servers, &tx, &nobody);
+            }
+            spoofed.available = u32::from_be_bytes([10, 0, 0, 0]) + n;
+            handle_beacon(spoofed, &mut servers, &tx, &nobody);
+            assert!(servers.len() <= MAX_BEACON_SERVERS);
+        }
+        let live = "127.0.0.1:5064".parse().unwrap();
+        let sighted = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter(|sent| {
+                matches!(
+                    sent,
+                    CoordRequest::ForceRescanServer {
+                        server_addr,
+                        kind: BeaconAnomalyKind::FirstSighting,
+                    } if *server_addr == live
+                )
+            })
+            .count();
+        assert_eq!(sighted, 1);
+    }
+
     #[test]
     fn stale_prune_drops_idle_entries_only() {
         // Anchor `now` a fixed span ahead of a real `base` so the back-dated
@@ -1836,8 +1903,7 @@ mod tests {
                 count: 5,
             },
         );
-        // The prune logic in handle_beacon: same retain expression.
-        servers.retain(|_, s| now.duration_since(s.last_seen) < BEACON_STALE_THRESHOLD);
+        forget_silent_servers(&mut servers, now);
         assert!(
             servers.contains_key(&fresh),
             "fresh entry must survive prune"

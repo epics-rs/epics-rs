@@ -3692,70 +3692,22 @@ async fn emit_putlog(
     }
 }
 
-/// Render an `EpicsValue` for the put-audit log, truncating to at
-/// most `max_len` characters with an ellipsis suffix when needed.
-/// Putlog lines are shipped to disk synchronously per put, so a
-/// 1M-element waveform with the default `Display` would balloon to
-/// tens of MB per write — both a perf disaster and a disk-fill
-/// vector. The truncated form is enough to distinguish scalar puts
-/// in operator-facing audits; full-fidelity tracing belongs
-/// elsewhere.
+/// Render an `EpicsValue` for the put-audit log, truncating to at most
+/// `max_len` bytes, an ellipsis included when it does. A put log line is
+/// written on every put, so a long waveform must cost neither its whole
+/// rendering nor its whole length on disk.
 fn format_value_for_audit(v: &EpicsValue, max_len: usize) -> String {
-    // bound the formatted-string allocation BEFORE running
-    // Display::fmt over the whole value. The previous
-    // `format!("{v}")` ran the full Display implementation first
-    // (every element of a million-element waveform) then truncated
-    // — a 25 MB String per put on a 1 M-element double array, with
-    // no caller bound. For arrays, slice to a small head before
-    // formatting so the heaviest path stays O(max_len) rather than
-    // O(array_len). For scalars / strings the overhead is at most
-    // one short String.
-    const HEAD_PEEK_ELEMS: usize = 32;
-    let truncated;
-    let v_for_format: &EpicsValue = match v {
-        EpicsValue::ShortArray(arr) if arr.len() > HEAD_PEEK_ELEMS => {
-            truncated = EpicsValue::ShortArray(arr.head(HEAD_PEEK_ELEMS));
-            &truncated
-        }
-        EpicsValue::FloatArray(arr) if arr.len() > HEAD_PEEK_ELEMS => {
-            truncated = EpicsValue::FloatArray(arr.head(HEAD_PEEK_ELEMS));
-            &truncated
-        }
-        EpicsValue::EnumArray(arr) if arr.len() > HEAD_PEEK_ELEMS => {
-            truncated = EpicsValue::EnumArray(arr.head(HEAD_PEEK_ELEMS));
-            &truncated
-        }
-        EpicsValue::DoubleArray(arr) if arr.len() > HEAD_PEEK_ELEMS => {
-            truncated = EpicsValue::DoubleArray(arr.head(HEAD_PEEK_ELEMS));
-            &truncated
-        }
-        EpicsValue::LongArray(arr) if arr.len() > HEAD_PEEK_ELEMS => {
-            truncated = EpicsValue::LongArray(arr.head(HEAD_PEEK_ELEMS));
-            &truncated
-        }
-        EpicsValue::CharArray(arr) if arr.len() > max_len => {
-            truncated = EpicsValue::CharArray(arr.head(max_len));
-            &truncated
-        }
-        EpicsValue::StringArray(arr) if arr.len() > HEAD_PEEK_ELEMS => {
-            truncated = EpicsValue::StringArray(arr.head(HEAD_PEEK_ELEMS));
-            &truncated
-        }
-        _ => v,
-    };
-    let s = v_for_format.text_g();
+    // Each element prints as one byte or more, so what `max_len + 1` of them
+    // leave out was past the limit anyway.
+    let s = v.head(max_len + 1).text_g();
     if s.len() <= max_len {
-        s
-    } else {
-        // Truncate at a char boundary so we don't split a UTF-8
-        // codepoint mid-byte (rare for numeric arrays but cheap
-        // safety).
-        let mut end = max_len.saturating_sub(3);
-        while !s.is_char_boundary(end) {
-            end -= 1;
-        }
-        format!("{}...", &s[..end])
+        return s;
     }
+    let mut end = max_len.saturating_sub(3);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &s[..end])
 }
 
 #[cfg(test)]
@@ -3776,6 +3728,45 @@ mod tests {
             format_value_for_audit(&EpicsValue::DoubleArray(vec![1e20, 0.5].into()), 256),
             "[1e+20, 0.5]"
         );
+    }
+
+    /// An array is logged whole while it fits the limit, and says so by an
+    /// ellipsis when it does not, whatever its element type.
+    #[test]
+    fn an_audited_array_shows_what_it_leaves_out() {
+        const LIMIT: usize = 256;
+        let whole = |n: usize| format!("[{}]", vec!["7"; n].join(", "));
+        // "[" + 85 elements of "7, " less the last ", " + "]" is 255 bytes.
+        for n in [32, 33, 40, 85, 86, 1000] {
+            let expected = match whole(n) {
+                text if text.len() <= LIMIT => text,
+                text => format!("{}...", &text[..LIMIT - 3]),
+            };
+            for v in [
+                EpicsValue::ShortArray(vec![7; n].into()),
+                EpicsValue::FloatArray(vec![7.0; n].into()),
+                EpicsValue::EnumArray(vec![7; n].into()),
+                EpicsValue::DoubleArray(vec![7.0; n].into()),
+                EpicsValue::LongArray(vec![7; n].into()),
+                EpicsValue::Int64Array(vec![7; n].into()),
+                EpicsValue::ULongArray(vec![7; n].into()),
+            ] {
+                assert_eq!(format_value_for_audit(&v, LIMIT), expected, "{n} of {v:?}");
+            }
+        }
+        for (n, end) in [(40, "\"7\"]"), (60, "...")] {
+            let v = EpicsValue::StringArray(vec!["7".into(); n].into());
+            let text = format_value_for_audit(&v, LIMIT);
+            assert!(text.ends_with(end), "{n} strings: {text}");
+        }
+        for n in [LIMIT, LIMIT + 1] {
+            let v = EpicsValue::CharArray(vec![b'x'; n].into());
+            let expected = match n {
+                LIMIT => "x".repeat(LIMIT),
+                _ => format!("{}...", "x".repeat(LIMIT - 3)),
+            };
+            assert_eq!(format_value_for_audit(&v, LIMIT), expected, "{n} chars");
+        }
     }
     /// A pass of a [`PvTask`] polls a wait that was just armed and then only
     /// once something woke it; the waits the woken one shares a waker with

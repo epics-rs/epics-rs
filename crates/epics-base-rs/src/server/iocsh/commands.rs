@@ -1506,10 +1506,11 @@ fn cmd_dbpf() -> CommandDef {
                     // TEXT goes to `dbPutField` unparsed — a byte waveform
                     // takes the characters plus their NUL, so `dbpf B:WS 65`
                     // stores `'6','5',0` and reads back `DBF_CHAR[3]: "65"`,
-                    // not the one byte 65 a JSON parse would have made.
+                    // not the one byte 65 a JSON parse would have made. A text
+                    // that fills the array leaves no room for the NUL.
                     let mut bytes = value_str.as_bytes().to_vec();
-                    bytes.truncate(capacity.saturating_sub(1));
                     bytes.push(0);
+                    bytes.truncate(capacity);
                     Some(match dbr {
                         DbFieldType::UChar => EpicsValue::UCharArray(bytes.into()),
                         _ => EpicsValue::CharArray(bytes.into()),
@@ -10760,6 +10761,10 @@ BO_REC
         for (put, expected) in [
             ("65", "DBF_CHAR[3]:        \"65\""),
             ("ABC", "DBF_CHAR[4]:        \"ABC\""),
+            ("1234567", "DBF_CHAR[8]:        \"1234567\""),
+            // At `NELM` the NUL is what `dbPut` cuts, then the text.
+            ("12345678", "DBF_CHAR[8]:        \"12345678\""),
+            ("123456789", "DBF_CHAR[8]:        \"12345678\""),
             // An empty text is still one byte, so this is `printBuffer`'s
             // SCALAR row rather than a quoted empty string.
             ("", "DBF_CHAR:           0 = 0x0"),

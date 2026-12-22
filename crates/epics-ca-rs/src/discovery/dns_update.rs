@@ -55,7 +55,7 @@ use hickory_proto::rr::dnssec::rdata::tsig::TsigAlgorithm;
 use hickory_proto::rr::dnssec::tsig::TSigner;
 use hickory_proto::xfer::{DnsExchangeSend, DnsMultiplexer};
 
-use super::tsig::{TsigAlgo, TsigKey};
+use super::tsig::{TsigAlgo, TsigKey, labels};
 use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
 
 impl TsigAlgo {
@@ -307,7 +307,12 @@ impl Registration {
 
         let signer = match &reg.tsig {
             Some(key) => {
-                let signer_name = parse_or_err(&key.name)?;
+                // Not `Name::from_str`, to which `\101` is octal. The MAC covers the
+                // name in lower case (RFC 8945 4.3.3), and hickory signs it as given.
+                let signer_name = labels(&key.name)
+                    .and_then(|labels| Name::from_labels(labels).ok())
+                    .map(|name| name.to_lowercase())
+                    .ok_or_else(|| ClientError::from(format!("bad key name {:?}", key.name)))?;
                 let tsigner = TSigner::new(
                     key.secret.clone(),
                     key.algorithm.to_proto(),

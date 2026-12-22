@@ -111,7 +111,7 @@ impl TsigKey {
 
 /// The labels of `name` as BIND reads it, or `None` if BIND refuses it: `\.` is
 /// a '.' within a label, and `\046` is the byte 46.
-fn labels(name: &str) -> Option<Vec<Vec<u8>>> {
+pub(super) fn labels(name: &str) -> Option<Vec<Vec<u8>>> {
     let (mut labels, mut label) = (Vec::new(), Vec::new());
     if name == "." || name == "@" {
         return Some(labels);

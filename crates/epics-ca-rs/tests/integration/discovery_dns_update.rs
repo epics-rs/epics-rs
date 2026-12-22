@@ -743,10 +743,22 @@ async fn a_registration_dns_cannot_carry_is_an_error_and_sends_nothing() {
     let label = |len| "i".repeat(len);
     let txt = |len| vec![("k".to_string(), "v".repeat(len - "k=".len()))];
 
-    for (instance, txt) in [(label(64), vec![]), (label(63), txt(256))] {
+    let key = |name: String| TsigKey {
+        name,
+        algorithm: TsigAlgo::HmacSha256,
+        secret: vec![7; 32],
+    };
+
+    for (instance, txt, tsig) in [
+        (label(64), vec![], None),
+        (label(63), txt(256), None),
+        (label(63), vec![], Some(key(String::new()))),
+        (label(63), vec![], Some(key(label(64)))),
+    ] {
         let registered = DnsUpdater::register(DnsRegistration {
             instance,
             txt,
+            tsig,
             ..registration(&dns)
         })
         .await;
@@ -816,6 +828,32 @@ async fn an_unsigned_refusal_of_a_signed_update_names_the_code() {
     let requests = dns.requests.lock().unwrap();
     assert_eq!(requests[0].op_code(), OpCode::Update);
     assert!(!requests[0].signature().is_empty(), "the UPDATE is signed");
+}
+
+/// The server finds the key by the name on the wire, whose lower case is signed.
+#[tokio::test]
+async fn an_update_is_signed_under_the_key_name_that_bind_reads() {
+    for (name, on_the_wire) in [
+        ("Epics-Key.test", &["epics-key", "test"][..]),
+        (r"A\101.b\.c", &["ae", "b.c"]),
+        ("\"host=a b\"", &["host=a b"]),
+        ("*_\u{e9}", &["*_\u{e9}"]),
+        ("@", &[]),
+    ] {
+        let dns = DnsServer::start(|_| Some(ResponseCode::NotAuth)).await;
+        let file = format!("key {name} {{ algorithm hmac-sha256; secret \"AAAA\"; }};");
+        let _updater = DnsUpdater::register(DnsRegistration {
+            tsig: Some(TsigKey::from_bind_str(&file).unwrap()),
+            ..registration(&dns)
+        })
+        .await
+        .expect(name);
+
+        let requests = dns.requests.lock().unwrap();
+        let signed_under: Vec<_> = requests[0].signature()[0].name().iter().collect();
+        let on_the_wire: Vec<_> = on_the_wire.iter().map(|label| label.as_bytes()).collect();
+        assert_eq!(signed_under, on_the_wire, "{name}");
+    }
 }
 
 #[tokio::test]

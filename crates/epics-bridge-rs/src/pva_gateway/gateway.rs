@@ -62,8 +62,8 @@ pub(super) fn ignore_own_servers<'a>(
 /// you need.
 pub struct PvaGatewayConfig {
     /// Upstream PvaClient to use. When `None`, the gateway builds one
-    /// with `PvaClient::builder().build()` so it picks up the
-    /// `EPICS_PVA_*` environment defaults.
+    /// from the `EPICS_PVA_*` environment with `PvaClient::new`, and does
+    /// not start if that fails.
     pub upstream_client: Option<Arc<PvaClient>>,
     /// Downstream server bind config. Use [`PvaServerConfig::isolated`]
     /// for tests that should not pollute the real network.
@@ -320,9 +320,10 @@ impl PvaGateway {
         reactor: &epics_base_rs::runtime::task::Reactor,
         config: PvaGatewayConfig,
     ) -> GwResult<Self> {
-        let client = config
-            .upstream_client
-            .unwrap_or_else(|| Arc::new(PvaClient::builder().build()));
+        let client = match config.upstream_client {
+            Some(client) => client,
+            None => Arc::new(PvaClient::new().map_err(GwError::Upstream)?),
+        };
         let inputs = config
             .inp_client
             .unwrap_or_else(|| Arc::new(PvaInpClient::new(PvaClient::clone(&client))));
@@ -522,6 +523,24 @@ mod tests {
             server_config: PvaServerConfig::isolated(),
             ..PvaGatewayConfig::default()
         }
+    }
+
+    /// A client keychain that does not load ends the start: a gateway that
+    /// came up without one could reach no upstream.
+    #[epics_base_rs::epics_test]
+    async fn a_client_keychain_that_does_not_load_refuses_the_start() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_TLS_KEYCHAIN", "/no-such-dir/client.p12"),
+            ("EPICS_PVAS_TLS_KEYCHAIN", ""),
+        ]) {
+            return;
+        }
+        let refused = PvaGateway::start(&crate::test_reactor(), isolated_cfg())
+            .err()
+            .expect("the start is refused");
+        assert!(matches!(refused, GwError::Upstream(_)), "{refused}");
+        let text = refused.to_string();
+        assert!(text.contains("/no-such-dir/client.p12"), "{text}");
     }
 
     /// R16-32: `EPICS_PVA_GW_*` timeout doubles are finite and positive at

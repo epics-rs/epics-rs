@@ -92,7 +92,7 @@ use epics_bridge_rs::pva_gateway::{
     GatewayPolicy, MultiTenantPvaGateway, MultiTenantPvaGatewayBuilder, PolicyFiles, PvaGateway,
     PvaGatewayConfig,
 };
-use epics_pva_rs::client::{PvaClient, PvaClientBuilder};
+use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::server_native::PvaServerConfig;
 
 #[derive(Parser, Debug)]
@@ -284,7 +284,7 @@ const SERVER_SETTINGS: &[&[&str]] = &[
 ];
 
 /// pvxs client `_fromDefs` settings (`config.cpp:556-599`) but
-/// `EPICS_PVA_INTF_ADDR_LIST`, which `PvaClientBuilder` cannot take.
+/// `EPICS_PVA_INTF_ADDR_LIST`, which `PvaClient::builder` cannot take.
 const CLIENT_BCAST_PORT: &[&str] = &["EPICS_PVA_BROADCAST_PORT"];
 const CLIENT_SERVER_PORT: &[&str] = &["EPICS_PVA_SERVER_PORT", "EPICS_PVAS_SERVER_PORT"];
 const CLIENT_ADDR_LIST: &[&str] = &["EPICS_PVA_ADDR_LIST"];
@@ -736,12 +736,12 @@ fn validate(cfg: &GatewayConfigFile) -> Result<(), String> {
     Ok(())
 }
 
-/// A valid config and what it starts, in its order: each client's builder
-/// and each server's config, refused here exactly as startup would refuse
-/// them.
+/// A valid config and what it starts, in its order: each client, which
+/// opens no socket until it is used, and each server's config, refused here
+/// exactly as startup would refuse them.
 struct Plan<'a> {
     cfg: &'a GatewayConfigFile,
-    clients: Vec<PvaClientBuilder>,
+    clients: Vec<PvaClient>,
     servers: Vec<PvaServerConfig>,
 }
 
@@ -825,7 +825,7 @@ fn downstream_config(s: &ServerSpec, version: u32) -> Result<PvaServerConfig, St
 /// `addrlist` is the UDP SEARCH destination list on the broadcast port,
 /// not TCP name servers (`gwmain.cpp:141-144`, `search_engine.rs`
 /// `ClientSearchConfig`).
-fn upstream_client(c: &ClientSpec, version: u32) -> Result<PvaClientBuilder, String> {
+fn upstream_client(c: &ClientSpec, version: u32) -> Result<PvaClient, String> {
     let err = |e: String| format!("client '{}': {e}", c.name);
     let defs = client_defs(c, version);
     let mut builder = PvaClient::builder();
@@ -859,7 +859,7 @@ fn upstream_client(c: &ClientSpec, version: u32) -> Result<PvaClientBuilder, Str
     if let Some(timeout) = defs.timeout(CONN_TMO).map_err(err)? {
         builder = builder.tcp_timeout(timeout);
     }
-    Ok(builder)
+    builder.try_build().map_err(|e| err(e.to_string()))
 }
 
 /// A file key's path: absent or empty is no file, and a relative path is
@@ -976,7 +976,7 @@ fn build_gateway(
     }
 
     for (c, client) in cfg.clients.iter().zip(plan.clients) {
-        builder = builder.add_upstream(c.name.clone(), Arc::new(client.build()));
+        builder = builder.add_upstream(c.name.clone(), Arc::new(client));
     }
 
     for ((s, server_config), files) in cfg.servers.iter().zip(plan.servers).zip(files) {
@@ -1582,7 +1582,7 @@ mod tests {
         for (version, ports) in [(1, (5076, 5075)), (2, (5196, 5195))] {
             let cfg = with_version(version);
             let client = upstream_client(&cfg.clients[0], version).unwrap();
-            let config = client.build().config();
+            let config = client.config();
             assert_eq!(
                 (config.udp_port, config.tcp_port),
                 ports,
@@ -1704,7 +1704,6 @@ mod tests {
         assert!(config_warnings(&cfg).is_empty());
         let config = upstream_client(&cfg.clients[0], cfg.version)
             .unwrap()
-            .build()
             .config();
         assert_eq!(
             config.name_servers,
@@ -1813,7 +1812,6 @@ mod tests {
         let cfg = parse_config(LOOPBACK).expect("parse");
         let config = upstream_client(&cfg.clients[0], cfg.version)
             .unwrap()
-            .build()
             .config();
         assert_eq!((config.udp_port, config.tcp_port), (5086, 5085));
         assert_eq!(config.address_list, vec![interface_ep("127.0.0.1:5086")]);
@@ -2052,6 +2050,30 @@ mod tests {
             let checked = run_from_config(&path, true, period, Duration::from_secs(5), 1, 1);
             assert_eq!(checked.await, exit, "client {client:?} server {server:?}");
         }
+    }
+
+    /// Clients take their TLS from the environment, and one whose keychain
+    /// does not load could reach nothing: `-C` and startup refuse it.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn check_config_refuses_a_client_keychain_that_does_not_load() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_TLS_KEYCHAIN", "/no-such-dir/client.p12"),
+            ("EPICS_PVAS_TLS_KEYCHAIN", ""),
+        ]) {
+            return;
+        }
+        let cfg = with_server(r#""serverport":0"#);
+        let refused = plan(&cfg).err().expect("the plan is refused");
+        assert!(refused.starts_with("client 'c': "), "{refused}");
+        assert!(refused.contains("/no-such-dir/client.p12"), "{refused}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.json");
+        std::fs::write(&path, LOOPBACK).unwrap();
+        let period = Period::new(Duration::from_secs(30)).unwrap();
+        let checked = run_from_config(&path, true, period, Duration::from_secs(5), 1, 1);
+        assert_eq!(checked.await, ExitCode::FAILURE);
     }
 
     /// Policy files resolve from the config file's directory, and servers

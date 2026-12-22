@@ -18,7 +18,7 @@
 //! `server_native::server_info::ServerInfoSource` — so the query works
 //! against all of them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::net::{SocketAddr, ToSocketAddrs};
 
 use clap::Parser;
@@ -280,14 +280,14 @@ async fn query_server(client: &PvaClient, raw: &str, addr: SocketAddr, info: boo
 /// feeds straight back into query mode), prints one address per
 /// `(guid, proto)` even when a server is reachable through several
 /// interfaces (`:139-147`), and suppresses Timeout/offline events
-/// (`:138-139`). Verbose mode keeps the detailed `ONLINE`/`OFFLINE` status
-/// lines.
+/// (`:138-139`). Verbose mode prints a detailed `ONLINE`/`OFFLINE` status
+/// line for every event (`:132`): the engine reports only changes.
 struct DiscoveryPrinter {
     verbose: bool,
     /// Non-verbose dedup: one printed address per `(guid, proto)`.
     tcp_seen: HashSet<([u8; 12], String)>,
-    /// Verbose dedup + "servers seen" summary count, keyed `(server, guid)`.
-    online_seen: HashMap<(SocketAddr, [u8; 12]), ()>,
+    /// What the verbose summary line counts.
+    online_seen: HashSet<(SocketAddr, [u8; 12])>,
 }
 
 impl DiscoveryPrinter {
@@ -295,7 +295,7 @@ impl DiscoveryPrinter {
         Self {
             verbose,
             tcp_seen: HashSet::new(),
-            online_seen: HashMap::new(),
+            online_seen: HashSet::new(),
         }
     }
 
@@ -308,10 +308,7 @@ impl DiscoveryPrinter {
         proto: &str,
     ) -> Option<String> {
         if self.verbose {
-            // Detailed status line; dedup by (server, guid).
-            if self.online_seen.insert((server, guid), ()).is_some() {
-                return None;
-            }
+            self.online_seen.insert((server, guid));
             Some(format!(
                 "ONLINE   {server:24}  guid={}  proto={proto}  peer={peer}",
                 fmt_guid(&guid)
@@ -770,6 +767,21 @@ mod tests {
     #[test]
     fn parse_addr_invalid_is_error() {
         assert!(parse_server_addr("[not-an-ip]", 5075).is_err());
+    }
+
+    /// Verbose mode shows a server that comes back, and each protocol of a
+    /// server that has two, but counts it once.
+    #[test]
+    fn verbose_prints_every_online_event() {
+        let mut p = DiscoveryPrinter::new(true);
+        let (server, guid, peer) = (addr("10.0.0.5:5075"), [4u8; 12], addr("10.0.0.5:1"));
+        assert!(p.on_online(server, guid, peer, "tcp").is_some());
+        assert!(p.on_timeout(server, guid, "tcp").is_some());
+        let again = p.on_online(server, guid, peer, "tcp");
+        assert!(again.is_some_and(|l| l.starts_with("ONLINE")));
+        let tls = p.on_online(server, guid, peer, "tls");
+        assert!(tls.is_some_and(|l| l.contains("proto=tls")));
+        assert_eq!(p.seen_count(), 1);
     }
 
     /// Verbose mode keeps the detailed ONLINE/OFFLINE status lines.

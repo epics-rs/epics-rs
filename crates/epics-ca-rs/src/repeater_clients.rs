@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 
 use crate::protocol::*;
 
@@ -386,46 +386,57 @@ pub(crate) fn fan_out(clients: &mut HashMap<u16, RepeaterClient>, src: SocketAdd
     }
 }
 
-/// Read `EPICS_CAS_BEACON_ADDR_LIST` (or fall back to `EPICS_CA_ADDR_LIST`)
-/// through `addAddrToChannelAccessAddressList` and `removeDuplicateAddresses`
-/// (`repeater.cpp:545-550`), and join every multicast group (224.0.0.0/4) on
-/// `INADDR_ANY`. A join failure is reported and never aborts: the repeater
-/// keeps running for unicast/broadcast beacons.
-///
-/// `default_port` is the repeater port C passes to
-/// `addAddrToChannelAccessAddressList` (`repeater.cpp:533-534`) and which
-/// therefore appears in the failure line, since C renders the address with
-/// `ipAddrToDottedIP` — `a.b.c.d:port` (`osiSock.c:166-169`).
-pub(crate) fn join_beacon_multicast_groups(sock: &socket2::Socket, default_port: u16, diag: Diag) {
+/// The address list the beacon groups are read from and its variable's name:
+/// `EPICS_CAS_BEACON_ADDR_LIST`, or else `EPICS_CA_ADDR_LIST`.
+pub(crate) fn beacon_addr_list() -> Option<(String, &'static str)> {
     use epics_base_rs::runtime::env_table::{EPICS_CA_ADDR_LIST, EPICS_CAS_BEACON_ADDR_LIST};
     // C writes `if (!add(BEACON)) add(CA)`, and `add` returns 0 when it added
     // something, so C takes EPICS_CA_ADDR_LIST only when the beacon list was
     // used — the inverse of its own comment, "if no result, take
     // CA_ADDR_LIST". That C defect is not copied.
-    let Some((list, param)) = EPICS_CAS_BEACON_ADDR_LIST
-        .get()
-        .map(|l| (l, EPICS_CAS_BEACON_ADDR_LIST))
-        .or_else(|| EPICS_CA_ADDR_LIST.get().map(|l| (l, EPICS_CA_ADDR_LIST)))
-    else {
-        return;
-    };
-    let tokens =
-        crate::iocinf::add_addr_to_channel_access_address_list(&list, param.name(), default_port);
-    for token in crate::iocinf::remove_duplicate_addresses(tokens, |t| t.sock) {
-        let SocketAddr::V4(group) = token.sock else {
-            continue;
-        };
-        let (addr, port) = (*group.ip(), group.port());
-        if !addr.is_multicast() {
-            continue;
-        }
-        if let Err(e) = sock.join_multicast_v4(&addr, &Ipv4Addr::UNSPECIFIED) {
+    [EPICS_CAS_BEACON_ADDR_LIST, EPICS_CA_ADDR_LIST]
+        .into_iter()
+        .find_map(|param| Some((param.get()?, param.name())))
+}
+
+/// The multicast groups (224.0.0.0/4) of `list`, read through
+/// `addAddrToChannelAccessAddressList` and `removeDuplicateAddresses`
+/// (`repeater.cpp:545-550`). Blocks while a name in it is looked up.
+///
+/// `default_port` is the repeater port C passes to
+/// `addAddrToChannelAccessAddressList` (`repeater.cpp:533-534`).
+pub(crate) fn beacon_multicast_groups(
+    list: &str,
+    name: &str,
+    default_port: u16,
+) -> Vec<SocketAddrV4> {
+    let tokens = crate::iocinf::add_addr_to_channel_access_address_list(list, name, default_port);
+    crate::iocinf::remove_duplicate_addresses(tokens, |t| t.sock)
+        .into_iter()
+        .filter_map(|token| match token.sock {
+            SocketAddr::V4(group) if group.ip().is_multicast() => Some(group),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Join every group on `INADDR_ANY`. A join failure is reported and never
+/// aborts: the repeater keeps running for unicast/broadcast beacons. The port
+/// is only in the failure line, since C renders the address with
+/// `ipAddrToDottedIP` — `a.b.c.d:port` (`osiSock.c:166-169`).
+pub(crate) fn join_beacon_multicast_groups(
+    sock: &socket2::Socket,
+    groups: &[SocketAddrV4],
+    diag: Diag,
+) {
+    for group in groups {
+        if let Err(e) = sock.join_multicast_v4(group.ip(), &Ipv4Addr::UNSPECIFIED) {
             // C `repeater.cpp:563` — `errlogPrintf`, not a stream: the
             // line has to reach `errlogAddListener` consumers (the IOC log
             // client among them), which a `tracing::warn!` with different
             // wording never did.
             diag.errlog(format_args!(
-                "caR: Socket mcast join to {addr}:{port} failed: {}",
+                "caR: Socket mcast join to {group} failed: {}",
                 sock_err_string(&e)
             ));
         }
@@ -538,7 +549,6 @@ pub(crate) fn register_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddrV4;
 
     fn header_bytes(cmmd: u16, available: u32) -> Vec<u8> {
         let mut h = CaHeader::new(cmmd);
@@ -973,8 +983,11 @@ mod tests {
         .expect("probe socket");
         let port = 5065u16;
 
+        let (list, name) = beacon_addr_list().expect("the list is set");
+        let groups = beacon_multicast_groups(&list, name, port);
+
         // First join: the membership is taken, and C says nothing.
-        join_beacon_multicast_groups(&sock, port, Diag::new(0));
+        join_beacon_multicast_groups(&sock, &groups, Diag::new(0));
         let first = car(errlog.lines());
         assert!(
             first.is_empty(),
@@ -982,7 +995,7 @@ mod tests {
         );
 
         // Second join of the same membership: EADDRINUSE.
-        join_beacon_multicast_groups(&sock, port, Diag::new(0));
+        join_beacon_multicast_groups(&sock, &groups, Diag::new(0));
         let lines = car(&errlog.finish());
         let prefix = format!("caR: Socket mcast join to {group}:{port} failed: ");
         assert_eq!(
@@ -1006,31 +1019,12 @@ mod tests {
     }
     /// The beacon list is read by `addAddrToChannelAccessAddressList`
     /// (repeater.cpp:545-550), so a group is any `aToIPAddr` form: `%u` is
-    /// decimal and a bare number is a raw address. Each is seen joined by
-    /// the second join failing.
+    /// decimal and a bare number is a raw address.
     #[test]
     fn beacon_groups_are_read_as_c_a_to_ip_addr() {
         // 224.0.2.4 with a leading zero, and 224.0.2.7 as a raw number.
-        if own_process::rerun_with_env(&[("EPICS_CAS_BEACON_ADDR_LIST", "0224.0.2.4 3758096903")]) {
-            return;
-        }
-
-        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-        let sock = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .expect("probe socket");
-        join_beacon_multicast_groups(&sock, 5065, Diag::new(0));
-        join_beacon_multicast_groups(&sock, 5065, Diag::new(0));
-        let seen: Vec<String> = errlog
-            .finish()
-            .iter()
-            .filter_map(|l| l.strip_prefix("caR: Socket mcast join to "))
-            .map(|rest| rest.split(' ').next().unwrap_or("").to_string())
-            .collect();
-
-        assert_eq!(seen, ["224.0.2.4:5065", "224.0.2.7:5065"]);
+        let groups = beacon_multicast_groups("0224.0.2.4 127.0.0.1 3758096903", "LIST", 5065);
+        let group = |last| SocketAddrV4::new(Ipv4Addr::new(224, 0, 2, last), 5065);
+        assert_eq!(groups, [group(4), group(7)]);
     }
 }

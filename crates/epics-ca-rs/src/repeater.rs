@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 
 use tokio::net::UdpSocket;
+use tokio::sync::oneshot;
 
 use crate::protocol::*;
 
@@ -44,6 +46,15 @@ pub async fn run_repeater() -> io::Result<()> {
 /// daemon stopped after saying why. A socket it could not create or bind
 /// is reported here, not handed to the caller to re-interpret.
 pub async fn run_repeater_with_debug(debug: u8) -> io::Result<()> {
+    run(debug, beacon_multicast_groups).await
+}
+
+/// [`run_repeater_with_debug`], with what reads the groups of an address list
+/// ([`beacon_multicast_groups`]).
+async fn run(
+    debug: u8,
+    groups_of: impl FnOnce(&str, &str, u16) -> Vec<SocketAddrV4> + Send + 'static,
+) -> io::Result<()> {
     use socket2::{Domain, Protocol, Socket, Type};
     let diag = Diag::new(debug);
     // C folds socket creation and bind into one `makeSocket` errno
@@ -116,12 +127,6 @@ pub async fn run_repeater_with_debug(debug: u8) -> io::Result<()> {
     #[cfg(not(windows))]
     let _ = sock.set_reuse_address(true);
 
-    // ca commit 97bf917: join every multicast (224.0.0.0/4) beacon address
-    // from EPICS_CAS_BEACON_ADDR_LIST (or EPICS_CA_ADDR_LIST as fallback) so
-    // multicast-configured sites actually receive the beacons they fan out.
-    // Errors are reported but non-fatal — broadcast/unicast beacons still work.
-    join_beacon_multicast_groups(&sock, port, diag);
-
     let std_sock: StdUdpSocket = sock.into();
     let socket = UdpSocket::from_std(std_sock)?;
     // pvxs `udp_collector.cpp` parity: opt the kernel into
@@ -147,6 +152,57 @@ pub async fn run_repeater_with_debug(debug: u8) -> io::Result<()> {
         format_args!("CA Repeater: Attached and initialized"),
     );
 
+    // ca commit 97bf917: join every multicast (224.0.0.0/4) beacon address
+    // from EPICS_CAS_BEACON_ADDR_LIST (or EPICS_CA_ADDR_LIST as fallback) so
+    // multicast-configured sites actually receive the beacons they fan out.
+    // Errors are reported but non-fatal — broadcast/unicast beacons still work.
+    let groups = beacon_addr_list()
+        .and_then(|(list, name)| look_up_groups(list, name, port, groups_of, diag));
+    let join_groups = async {
+        if let Some(groups) = groups
+            && let Ok(groups) = groups.await
+        {
+            join_beacon_multicast_groups(&socket2::SockRef::from(&socket), &groups, diag);
+        }
+    };
+    let ((), never) = tokio::join!(join_groups, serve(&socket, diag));
+    match never {}
+}
+
+/// The groups of `list`, read on a thread of its own: a name in it can keep a
+/// blocking lookup waiting for as long as its DNS server takes, and the
+/// repeater serves its clients meanwhile. Not a `spawn_blocking` task, which a
+/// runtime waits for when it shuts down.
+fn look_up_groups(
+    list: String,
+    name: &'static str,
+    port: u16,
+    groups_of: impl FnOnce(&str, &str, u16) -> Vec<SocketAddrV4> + Send + 'static,
+    diag: Diag,
+) -> Option<oneshot::Receiver<Vec<SocketAddrV4>>> {
+    use epics_base_rs::runtime::task::{StackSizeClass, ThreadPriority, spawn_dedicated_thread};
+    let (tx, rx) = oneshot::channel();
+    let started = spawn_dedicated_thread(
+        "CAC-beacon-list".to_string(),
+        ThreadPriority::Low,
+        StackSizeClass::Medium,
+        move || {
+            let _ = tx.send(groups_of(&list, name, port));
+        },
+    );
+    if let Err(e) = started {
+        diag.stderr(format_args!(
+            "CA Repeater: no multicast group of {name} is joined, unable to create the thread \
+             that reads it because \"{}\"",
+            sock_err_string(&e)
+        ));
+        return None;
+    }
+    Some(rx)
+}
+
+/// Register clients and fan beacons out to them, for as long as it is polled.
+async fn serve(socket: &UdpSocket, diag: Diag) -> Infallible {
     let mut clients: HashMap<u16, RepeaterClient> = HashMap::new();
     let mut buf = [0u8; 4096];
     let mut prev_drops: u32 = 0;
@@ -158,7 +214,7 @@ pub async fn run_repeater_with_debug(debug: u8) -> io::Result<()> {
         // continues. A repeater client that vanished between our fan-out send
         // and this recv otherwise killed the whole repeater.
         let (len, src, drops) =
-            match epics_base_rs::net::recv_from_with_drop_count_socket(&socket, &mut buf).await {
+            match epics_base_rs::net::recv_from_with_drop_count_socket(socket, &mut buf).await {
                 Ok(v) => v,
                 Err(e) => {
                     if !matches!(
@@ -804,6 +860,70 @@ mod tests {
             }
         }
         panic!("the repeater lost its port bind five times");
+    }
+
+    /// A lookup of the beacon list that never ends holds back its multicast
+    /// groups and no client; once it ends, the groups are joined.
+    #[test]
+    fn a_client_is_confirmed_while_the_beacon_list_is_looked_up() {
+        // The name is not looked up: the test gives the groups.
+        if own_process::rerun_with_env(&[("EPICS_CAS_BEACON_ADDR_LIST", "slow.invalid")]) {
+            return;
+        }
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let deadline =
+            || epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+
+        let client = StdUdpSocket::bind("0.0.0.0:0").expect("client bind");
+        let (_lease, (_rt, answer, port)) =
+            named_port::on_a_named_port_from(named_port::HeldPort::udp, |port| {
+                // SAFETY: no other thread runs: a daemon that lost its bind
+                // started none, and its runtime was dropped.
+                unsafe {
+                    own_process::set_in_own_process("EPICS_CA_REPEATER_PORT", port.to_string())
+                };
+                // RTEMS-EXEC-MODEL-ALLOW(1): the module is tokio_backend-only
+                // (lib.rs), so it never builds on the exec backend.
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("test runtime");
+                let (answer, answered) = mpsc::channel::<Vec<SocketAddrV4>>();
+                let daemon = rt.spawn(run(0, move |_, _, _| answered.recv().unwrap_or_default()));
+
+                let register = CaHeader::new(CA_PROTO_REPEATER_REGISTER).to_bytes();
+                let mut buf = [0u8; 64];
+                let deadline = deadline();
+                while Instant::now() < deadline {
+                    client
+                        .set_read_timeout(Some(Duration::from_millis(50)))
+                        .expect("client read timeout");
+                    let _ = client.send_to(&register, ("127.0.0.1", port));
+                    if let Ok((n, _)) = client.recv_from(&mut buf)
+                        && CaHeader::from_bytes(&buf[..n])
+                            .is_ok_and(|h| h.cmmd == CA_PROTO_REPEATER_CONFIRM)
+                    {
+                        return Some((rt, answer, port));
+                    }
+                    if daemon.is_finished() {
+                        return None;
+                    }
+                }
+                panic!("no CONFIRM while the beacon list is looked up");
+            });
+
+        // Joined twice, so that the second join tells of the first.
+        let mut errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let group = SocketAddrV4::new(Ipv4Addr::new(224, 0, 2, 9), port);
+        answer.send(vec![group, group]).expect("the lookup waits");
+        let joined = format!("caR: Socket mcast join to {group} failed: ");
+        let deadline = deadline();
+        while !errlog.lines().iter().any(|l| l.starts_with(&joined)) {
+            assert!(Instant::now() < deadline, "the group was not joined");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// The `debugPrintf` facility is shut at debug 0, on the path where

@@ -2542,6 +2542,98 @@ fn an_asserted_identity_is_not_overridden_by_a_certificate() {
     });
 }
 
+/// A client under an asserted identity searches with its gateway's engine and
+/// connects by itself: whatever the gateway does about TLS, the user finds
+/// what the gateway would and is that user there, before the gateway has
+/// searched and after it has closed.
+#[test]
+fn an_asserted_identity_finds_what_its_gateway_would_over_its_transport() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let (ca, ca_key) = make_ca("Site CA");
+    let trust_roots = roots_of(&[&ca]);
+    let (cert, key) = make_leaf("server", &ca, &ca_key);
+    let verifier = rustls::server::WebPkiClientVerifier::builder(trust_roots.clone())
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        ),
+        require_client_cert: false,
+        trust_roots,
+    };
+    let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let auth_complete: AuthCompleteHook = Arc::new(move |_peer, cred| {
+        let _ = seen_tx.send((cred.method.clone(), cred.account.to_string()));
+    });
+    let plain = PvaServerConfig {
+        auth_complete: Some(auth_complete),
+        ..PvaServerConfig::isolated()
+    };
+    let secure = PvaServerConfig {
+        tls: Some(Arc::new(tls)),
+        disable_plaintext: true,
+        ..plain.clone()
+    };
+    runtime().block_on(async {
+        let source = Arc::new(StaticSource::new());
+        source.put("FIRST:PV", 1.5).await;
+        source.put("LATER:PV", 2.5).await;
+        let plain = PvaServer::start(source.clone(), plain).unwrap();
+        let secure = PvaServer::start(source, secure).unwrap();
+
+        let without_tls = searching(&[&plain]).build();
+        name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[ca.pem()]);
+        let offering_tls = searching(&[&secure]).build();
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "gateway");
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = params.signed_by(&key, &ca, &ca_key).unwrap();
+        name_keychain(
+            "EPICS_PVA_TLS_KEYCHAIN",
+            &dir,
+            &[leaf.pem(), key.serialize_pem(), ca.pem()],
+        );
+        let offering_its_certificate = searching(&[&secure]).build();
+        let requiring = |identity| {
+            let tls = client_config(&[&ca], identity);
+            searching(&[&secure]).with_tls(Arc::new(tls)).build()
+        };
+        let certified = issued_by("gateway", (&ca, &ca_key), Vec::new());
+        for (case, gateway) in [
+            ("no TLS", without_tls),
+            ("offers TLS", offering_tls),
+            ("offers TLS, a certificate", offering_its_certificate),
+            ("requires TLS", requiring(None)),
+            ("requires TLS, a certificate", requiring(Some(certified))),
+        ] {
+            let asserted = AssertedIdentity {
+                downstream_method: "ca".into(),
+                downstream_authority: String::new(),
+            };
+            let alice = gateway.with_asserted_identity("alice", "peer-host", asserted.clone());
+            let bob = gateway.with_asserted_identity("bob", "peer-host", asserted);
+            let got = alice.pvget("FIRST:PV").await.expect(case);
+            assert_eq!(value_of(got), 1.5, "{case}");
+            assert_eq!(seen.recv().await.unwrap(), ("ca".into(), "alice".into()));
+            gateway.close();
+            let got = bob.pvget("LATER:PV").await.expect(case);
+            assert_eq!(value_of(got), 2.5, "{case}");
+            assert_eq!(seen.recv().await.unwrap(), ("ca".into(), "bob".into()));
+        }
+        plain.stop();
+        secure.stop();
+    });
+}
+
 /// What `peer` answers to a CONNECTION_VALIDATION offering `methods`: the
 /// method and the credential, as sent.
 async fn login_answered(
@@ -2574,8 +2666,9 @@ async fn login_answered(
 }
 
 /// A client that logs in as anonymous claims no account and presents no
-/// certificate, to a server and to a name server, over TCP and TLS, and when
-/// `ca` is all it is offered.
+/// certificate to a server, over TCP and TLS, and when `ca` is all it is
+/// offered. It searches with its parent's engine, whose connection to a name
+/// server is the parent's, also once the parent has closed.
 #[tokio::test]
 async fn an_anonymous_identity_sends_no_account_and_no_certificate() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -2648,8 +2741,13 @@ async fn an_anonymous_identity_sends_no_account_and_no_certificate() {
                 gateway.close();
 
                 let (answer, certificate) = accepted(&anonymous).await;
-                assert_eq!(answer, b"\x09anonymous\xFF", "{case}");
-                assert!(!certificate, "{case}");
+                if by_name_server {
+                    assert!(answer.ends_with(b"\x07gateway\x06gwhost"), "{case}");
+                    assert_eq!(certificate, over_tls, "{case}");
+                } else {
+                    assert_eq!(answer, b"\x09anonymous\xFF", "{case}");
+                    assert!(!certificate, "{case}");
+                }
                 anonymous.close();
             }
         }

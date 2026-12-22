@@ -476,12 +476,18 @@ mod with_a_write_open {
         }
     }
 
-    /// The child: runs `serve` as an IOC's `main` does, on a runtime with
-    /// more than one thread.
+    /// The child: an IOC whose `main` is `serve`.
     pub(super) fn child<F: Future<Output = ()>>(serve: F) -> ! {
-        child_on(2, serve)
+        #[tokio::main]
+        async fn ioc_main(serve: impl Future<Output = ()>) {
+            serve.await
+        }
+        at_exit();
+        ioc_main(serve);
+        std::process::exit(0)
     }
 
+    /// [`child`] on a runtime of `workers` threads.
     pub(super) fn child_on<F: Future<Output = ()>>(workers: usize, serve: F) -> ! {
         at_exit();
         tokio::runtime::Builder::new_multi_thread()
@@ -1064,7 +1070,7 @@ mod with_a_save_under_way {
 
     /// Unlike C's, the wait has a bound: a dead file server does not keep the
     /// process for ever. `end` the child with one, and check it waited for it
-    /// once.
+    /// once and said what it left.
     fn check_left(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
         let dir = tempfile::tempdir().unwrap();
         let disk = DeadDisk::new(dir.path());
@@ -1079,17 +1085,25 @@ mod with_a_save_under_way {
         let waited = ending.elapsed().as_secs();
         assert!((10..20).contains(&waited), "waited {waited} s");
         let rest: Vec<String> = rx.iter().collect();
-        let left = rest.iter().filter(|l| l.contains("not waiting for it"));
-        assert_eq!(left.count(), 1, "{rest:?}");
+        let left: Vec<_> = rest
+            .iter()
+            .filter(|l| l.contains("not waiting for it"))
+            .collect();
+        let sav = dir.path().join("x.sav");
+        assert_eq!(
+            left,
+            [&format!(
+                "save_restore: the save of '{}' has not finished within 10 s, not waiting for it",
+                sav.display()
+            )],
+            "{rest:?}"
+        );
     }
 
     #[test]
     fn that_never_ends_is_left_after_ten_seconds() {
         if own_process::is_child() {
-            child(async {
-                saving().await.run_with_shell(|_| {}).await.unwrap();
-                exit::exit(0);
-            });
+            child(async { saving().await.run_with_shell(|_| {}).await.unwrap() });
         }
         check_left(
             "ca_signal_exit::with_a_save_under_way::that_never_ends_is_left_after_ten_seconds",

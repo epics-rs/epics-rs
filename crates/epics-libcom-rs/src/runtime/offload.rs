@@ -19,7 +19,9 @@ use std::task::{Context, Poll};
 
 use tokio::sync::oneshot;
 
-use crate::runtime::task::{InheritedRuntime, StackSizeClass, ThreadPriority, spawn_pool_worker};
+use crate::runtime::task::{
+    InheritedRuntime, StackSizeClass, ThreadPriority, spawn_thread_without_runtime,
+};
 
 /// How many threads one [`OffloadPool::new`] pool may ever create. Past it,
 /// jobs queue.
@@ -143,7 +145,7 @@ impl OffloadPool {
     pub(crate) fn submit(&'static self, job: OffloadJob) -> io::Result<()> {
         let mut q = self.lock();
         if q.pending.len() + q.busy >= q.workers && q.workers < self.max_workers {
-            spawn_pool_worker(
+            spawn_thread_without_runtime(
                 format!("{} {}", self.name_prefix, q.workers),
                 self.priority,
                 StackSizeClass::Small,

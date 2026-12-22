@@ -488,9 +488,9 @@ impl AutosaveManager {
     /// `save_state` and cost it one save a pass.
     ///
     /// The task runs on its own `save_restore` thread at `taskPriority`,
-    /// as C's does (:2345). `EXEMPT` in `server/mod.rs` is what lets this
-    /// file past `a_deferred_record_tail_never_uses_the_ambient_seam`: the
-    /// pass delay is the ambient `runtime::task::sleep`.
+    /// as C's does (:2345), which enters no runtime: a runtime does not end
+    /// before the file work started on it, and a dead file server never ends
+    /// its own.
     ///
     /// `None` once a task is running: an IOC serving CA and PVA hands the
     /// manager to both servers, and a second task would save each list
@@ -511,7 +511,7 @@ impl AutosaveManager {
         held: impl FnOnce() -> H,
     ) -> bool {
         use crate::runtime::task::{
-            StackSizeClass, ThreadPriority, block_on_sync, spawn_dedicated_thread,
+            StackSizeClass, ThreadPriority, block_on_sync, spawn_thread_without_runtime,
         };
         if self.started.swap(true, Ordering::AcqRel) {
             return false;

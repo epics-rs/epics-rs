@@ -4041,11 +4041,11 @@ where
     spawn_entered(InheritedRuntime::capture(), name, priority, stack.into(), f)
 }
 
-/// [`spawn_dedicated_thread`] for a permanent worker that runs jobs from many
-/// callers: the thread enters no runtime of its own, because each job brings
-/// the one it was submitted from (see [`InheritedRuntime`]).
+/// [`spawn_dedicated_thread`] for a thread that outlives the caller's runtime,
+/// so it must not enter it: a worker whose jobs each bring their own, or a
+/// body whose blocking work must not hold up that runtime's end.
 #[cfg(tokio_backend)]
-pub(crate) fn spawn_pool_worker<F>(
+pub fn spawn_thread_without_runtime<F>(
     name: String,
     priority: ThreadPriority,
     stack: StackSizeClass,
@@ -4201,9 +4201,9 @@ where
         })
 }
 
-/// RTEMS: no thread enters a runtime, so a pool worker is a dedicated thread.
+/// RTEMS: no thread enters a runtime, so this is [`spawn_dedicated_thread`].
 #[cfg(exec_backend)]
-pub(crate) fn spawn_pool_worker<F>(
+pub fn spawn_thread_without_runtime<F>(
     name: String,
     priority: ThreadPriority,
     stack: StackSizeClass,

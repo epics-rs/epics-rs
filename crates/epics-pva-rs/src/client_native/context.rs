@@ -1982,8 +1982,19 @@ impl PvaClient {
     /// because no value bytes are transferred, which matters for large
     /// NTNDArray / NTTable PVs. Matches pvxs `Context::info(name).exec()`.
     pub async fn pvinfo(&self, pv_name: &str) -> PvaResult<FieldDesc> {
+        self.pvinfo_timeout(pv_name, self.inner.config.timeout)
+            .await
+    }
+
+    /// [`Self::pvinfo`] with `op_timeout` in place of the client's timeout.
+    /// `Duration::MAX` waits until the server answers, across reconnects.
+    pub async fn pvinfo_timeout(
+        &self,
+        pv_name: &str,
+        op_timeout: Duration,
+    ) -> PvaResult<FieldDesc> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await
+        crate::client_native::ops_v2::op_get_field(&ch, "", op_timeout).await
     }
 
     /// Like [`Self::pvinfo`] but also reports which server replied —

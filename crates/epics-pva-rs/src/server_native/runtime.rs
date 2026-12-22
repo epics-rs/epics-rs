@@ -120,8 +120,7 @@ pub struct PvaServer {
     /// The same for the first TLS listener; [`Self::tcp_addr`] when TLS
     /// shares the plaintext port, and meaningless without TLS.
     tls_addr: SocketAddr,
-    /// Programmatic interrupt for [`Self::run`]. Not used by `wait()`.
-    interrupt: Arc<tokio::sync::Notify>,
+    interrupter: ServerInterrupter,
     /// Per-peer book-keeping registry shared with `run_tcp_server`'s
     /// per-connection task. The accept loop registers an entry
     /// on connect; the connection task updates `last_rx_at` and
@@ -130,6 +129,17 @@ pub struct PvaServer {
     /// connection diagnostics (pvxs `Server::report()` parity at the
     /// "live peers + channel counts" level).
     pub(crate) peers: Arc<crate::server_native::peers::PeerRegistry>,
+}
+
+/// Ends one server's [`PvaServer::run`]; see [`PvaServer::interrupter`].
+#[derive(Clone)]
+pub struct ServerInterrupter(Arc<tokio::sync::Notify>);
+
+impl ServerInterrupter {
+    /// See [`PvaServer::interrupt`].
+    pub fn interrupt(&self) {
+        self.0.notify_one();
+    }
 }
 
 /// Closes a server's listeners and search sockets when dropped, whatever its
@@ -142,7 +152,6 @@ struct Sockets {
 impl Drop for PvaServer {
     fn drop(&mut self) {
         self.stop();
-        self.interrupt.notify_waiters();
     }
 }
 
@@ -393,25 +402,31 @@ impl PvaServer {
     }
 
     /// Block on this server until it stops, SIGINT/SIGTERM is received,
-    /// or [`Self::interrupt`] is called. pvxs `Server::run` for CLI
+    /// or an [`Self::interrupt`] ends it. pvxs `Server::run` for CLI
     /// daemons. Returns Ok on graceful shutdown, Err if a subsystem
     /// task panicked or exited abnormally, with the server's ports free.
     pub async fn run(mut self) -> PvaResult<()> {
-        let interrupt = self.interrupt.clone();
+        let interrupter = self.interrupter();
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
         };
         tokio::select! {
             _ = ctrl_c => Ok(()),
-            _ = interrupt.notified() => Ok(()),
+            _ = interrupter.0.notified() => Ok(()),
             res = self.ended() => res,
         }
     }
 
-    /// Trip [`Self::run`] from another task. Mirrors pvxs
-    /// `Server::interrupt`.
+    /// End the coming [`Self::run`] as soon as it is called, as pvxs
+    /// `Server::interrupt` does; `run` takes the server, so to end one that
+    /// is under way take an [`Self::interrupter`] first.
     pub fn interrupt(&self) {
-        self.interrupt.notify_waiters();
+        self.interrupter.interrupt();
+    }
+
+    /// A handle that ends [`Self::run`] from any task, before or during it.
+    pub fn interrupter(&self) -> ServerInterrupter {
+        self.interrupter.clone()
     }
 
     /// Snapshot summary-level diagnostics. pvxs `Server::report`
@@ -674,7 +689,7 @@ impl BoundPvaServer {
             builtin,
             tcp_addr,
             tls_addr,
-            interrupt: Arc::new(tokio::sync::Notify::new()),
+            interrupter: ServerInterrupter(Arc::new(tokio::sync::Notify::new())),
             peers,
         })
     }

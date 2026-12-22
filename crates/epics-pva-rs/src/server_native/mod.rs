@@ -121,7 +121,7 @@ pub use config::{DEFAULT_MAX_MESSAGE_SIZE, PvaServerConfig};
 pub use peers::{ChannelReport, MonitorReport, PeerEntry, PeerRegistry, PeerSnapshot};
 pub use report::{Liveness, LivenessGuard, ServerReport, ServerReportHandle};
 #[cfg(tokio_backend)]
-pub use runtime::{BoundPvaServer, PvaServer, run_pva_server};
+pub use runtime::{BoundPvaServer, PvaServer, ServerInterrupter, run_pva_server};
 pub use server_info::{
     BUILTIN_SOURCE_NAME, SERVER_PV_NAME, SERVER_SOURCE_NAME, ServerInfoSource, USER_SOURCE_NAME,
 };

@@ -37,6 +37,7 @@ mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;
 mod a_pvalink_put_skips_an_absent_field;
 mod a_ready_put_reply_is_not_held_behind_a_slow_put;
+mod a_running_server_ends_when_asked;
 mod a_source_added_to_a_running_server_closes_its_channels;
 mod a_stopped_server_frees_its_ports;
 mod a_text_put_into_a_structured_value_is_refused;

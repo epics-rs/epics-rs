@@ -26,6 +26,10 @@ also with another index or address. A name server on an interface is connected
 to with the index the interface had at the start; one on an interface that does
 not exist is ignored with a warning.
 
+An interface is given by its name or by an address it has (`224.0.2.3@10.0.0.5`).
+Given by address it is the one that has the address at the moment, whatever its
+name is by then.
+
 ## TLS
 
 `PvaServerConfig::with_env` and `PvaClient::builder` load these through

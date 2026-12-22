@@ -206,9 +206,11 @@ pub struct Endpoint {
     /// (`osiSockExt.h:142`): `parseTo<int64_t>` narrowed to `int`, -1 when the
     /// token names none. Applied only when `addr` is a multicast group.
     pub ttl: i32,
-    /// The interface's name, whichever gave it: `@name`, `@address`, or the
-    /// `%scope` of a v6 group or link-local address. `None` = OS default
-    /// route. Applied only to those two and v4 groups.
+    /// The interface: its name, from `@name` or the `%scope` of a v6 group or
+    /// link-local address, or for `@address` that address. The latter is the
+    /// interface that holds it whenever [`IfaceMap`](super::IfaceMap) is asked,
+    /// under whatever name. `None` = OS default route. Applied only to those two
+    /// and v4 groups.
     pub iface: Option<String>,
     /// `iface` came as the `%scope` of a v6 group. It is joined and sent to on
     /// that interface as with `@name`, but as an entry of a server's interface
@@ -289,9 +291,11 @@ impl Endpoint {
     /// [`Self::scoped_addr`] for a caller that keeps an address alone and so
     /// never asks again: the interface has to exist, not to be up.
     fn fixed_addr(&self) -> std::io::Result<SocketAddr> {
-        self.addr_on(|name| {
-            super::iface::index_of_name(name).ok_or_else(|| {
-                let none = format!("there is no interface {name}");
+        self.addr_on(|iface| {
+            let held = || super::IfaceMap::current().index_of(iface).ok();
+            let index = super::iface::index_of_name(iface).or_else(held);
+            index.ok_or_else(|| {
+                let none = format!("there is no interface {iface}");
                 std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, none)
             })
         })
@@ -1326,7 +1330,7 @@ pub fn resolve_intf_addr_list(value: &str, default_port: u16) -> Vec<Endpoint> {
 /// for a multicast address only, and an unset TTL is pvxs's `-1`
 /// (`osiSockExt.h:142`), so `pvxsr` shows a bare `224.0.2.3` as
 /// `224.0.2.3,-1`; a TTL of 0 prints nothing. Beyond pvxs, a link-local
-/// address prints the name of its interface while there is none of that name.
+/// address prints its interface as given while there is none of that name.
 pub(crate) fn sock_endpoint_text(ep: &Endpoint) -> String {
     let group = ep.addr.ip().is_multicast();
     let link_local = ep.is_scoped_by_iface();
@@ -2267,9 +2271,8 @@ mod tests {
         let lo = map.index_of("lo").unwrap();
         let at = Endpoint::parse("[ff02::1:77]:45990@lo", 5076).unwrap();
         assert_eq!(at.mcast_iface_v6(&map).unwrap(), lo);
-        for token in ["[ff02::1:77%lo]:45990@lo", "[ff02::1:77]:45990@127.0.0.1"] {
-            assert_eq!(Endpoint::parse(token, 5076).as_ref(), Ok(&at), "{token}");
-        }
+        let both = Endpoint::parse("[ff02::1:77%lo]:45990@lo", 5076);
+        assert_eq!(both.as_ref(), Ok(&at));
         let scoped = Endpoint {
             scoped: true,
             ..at.clone()
@@ -2289,13 +2292,8 @@ mod tests {
         };
         let unicast = Endpoint::parse("[fe80::1%lo]:45990", 5076).unwrap();
         assert_eq!((unicast.iface.as_deref(), scope(&unicast)), (Some("lo"), 0));
-        for token in ["[fe80::1]:45990@lo", "[fe80::1]:45990@127.0.0.1"] {
-            assert_eq!(
-                Endpoint::parse(token, 5076).as_ref(),
-                Ok(&unicast),
-                "{token}"
-            );
-        }
+        let named = Endpoint::parse("[fe80::1]:45990@lo", 5076);
+        assert_eq!(named.as_ref(), Ok(&unicast));
         let other = Endpoint::parse("[fe80::1%lo]:45990@nosuch", 5076).unwrap();
         assert_eq!((other.iface.as_deref(), scope(&other)), (Some("nosuch"), 0));
     }
@@ -2369,13 +2367,65 @@ mod tests {
         }
     }
 
+    /// An interface given by address is whichever holds the address: the same
+    /// one under a new name, not another one that takes the old name, and the
+    /// next one that gets the address. What prints the entry prints the address.
+    #[test]
+    fn an_interface_given_by_address_is_the_one_that_holds_it() {
+        let host = |ifaces: &[(&str, u32, [u8; 4])]| {
+            let iface = |&(name, index, v4): &(&str, u32, [u8; 4])| super::super::iface::Iface {
+                name: name.into(),
+                index,
+                v4: vec![v4.into()],
+                bcast: Vec::new(),
+                v6: Vec::new(),
+            };
+            super::super::IfaceMap::from_ifaces(ifaces.iter().map(iface).collect())
+        };
+        let (held, other) = ([127, 0, 0, 1], [10, 254, 0, 2]);
+        let hosts = [
+            (host(&[("e0", 2, held)]), Some(2)),
+            (host(&[("e0", 3, other), ("zz0", 2, held)]), Some(2)),
+            (host(&[("e0", 3, other)]), None),
+            (host(&[("e0", 3, held)]), Some(3)),
+        ];
+        let read = |entry| Endpoint::parse(entry, 9).unwrap();
+        let v4 = read("239.1.1.1@127.0.0.1");
+        let v6 = read("[ff02::42:1]@127.0.0.1");
+        let link_local = read("[fe80::1]@127.0.0.1");
+        let mut ignored = IgnoreList::new(vec![link_local.clone()]);
+        let peer = |index| -> SocketAddr { format!("[fe80::1%{index}]:9").parse().unwrap() };
+        let mut now = Instant::now();
+        let mut last = 0;
+        for (map, index) in &hosts {
+            assert_eq!(v4.mcast_iface_v4(map).ok(), index.map(|_| held.into()));
+            assert_eq!(v6.mcast_iface_v6(map).ok(), *index);
+            assert_eq!(link_local.scoped_addr(map).ok(), index.map(peer));
+            let opens = index.map_or([0, 0, 0, 0], |_| held);
+            assert_eq!(v4.group_bind_addr(map), Some((opens, 0).into()));
+
+            last = index.unwrap_or(last);
+            let list = ignored.current_at(now, || Ok(map.clone()));
+            let of = [2, 3].map(|index| list.iter().any(|e| e.is_peer(peer(index))));
+            assert_eq!(of, [2, 3].map(|index| index == last));
+            now += super::super::IfaceMap::RECHECK;
+        }
+        for (entry, text) in [
+            (&v4, "239.1.1.1:9,-1@127.0.0.1"),
+            (&v6, "[ff02::42:1]:9,-1@127.0.0.1"),
+            (&link_local, "[fe80::1]:9@127.0.0.1"),
+        ] {
+            assert_eq!(sock_endpoint_text(entry), text);
+        }
+    }
+
     /// A list of addresses alone cannot say which interface an entry is on
     /// when there is none of that name, so it leaves the entry out. The label of
     /// one of its addresses is a name of an interface too.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_list_of_addresses_alone_has_no_entry_on_an_interface_that_does_not_exist() {
-        let list = "[fe80::1]@nosuch [fe80::2]@lo [fe80::3]@lo:1 [ff02::1]@nosuch 224.0.2.3@nosuch [fd00::1]@nosuch";
+        let list = "[fe80::1]@nosuch [fe80::2]@lo [fe80::3]@lo:1 [fe80::4]@127.0.0.1 [ff02::1]@nosuch 224.0.2.3@nosuch [fd00::1]@nosuch";
         if own_process::rerun_with_env(&[("EPICS_PVA_NAME_SERVERS", list)]) {
             return;
         }
@@ -2383,6 +2433,7 @@ mod tests {
         let want = [
             format!("[fe80::2%{lo}]:5075"),
             format!("[fe80::3%{lo}]:5075"),
+            format!("[fe80::4%{lo}]:5075"),
             "224.0.2.3:5075".into(),
             "[fd00::1]:5075".into(),
         ];

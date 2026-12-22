@@ -1,6 +1,6 @@
 //! pvxs `IfaceMap` (`evhelper.cpp:818-905`): the one table an endpoint's
-//! `@iface` resolves through, for the SockEndpoint ctor's normalisation, every
-//! group join and every multicast send.
+//! `@iface`, a name or an address, resolves through, for every group join and
+//! every multicast send.
 //!
 //! pvxs never refuses an interface: a name it does not know joins and sends as
 //! the wildcard (`INADDR_ANY`, index 0), so the datagram leaves by another one.
@@ -138,8 +138,13 @@ impl IfaceMap {
     }
 
     /// The name of the interface owning `addr` as an address or a broadcast.
+    pub fn name_of(&self, addr: IpAddr) -> Option<&str> {
+        self.holder_of(addr).map(|i| i.name.as_str())
+    }
+
+    /// [`Self::name_of`] a v4 address.
     pub fn name_of_v4(&self, addr: Ipv4Addr) -> Option<&str> {
-        self.holder_of(addr.into()).map(|i| i.name.as_str())
+        self.name_of(addr.into())
     }
 
     /// `address_of(name)`: the lowest v4 address, else the lowest v6.
@@ -198,18 +203,18 @@ impl IfaceMap {
         self.ifaces.iter().map(|i| (v4(i), i.index)).collect()
     }
 
-    /// The `SockEndpoint` ctor's `@iface` (`config.cpp:64-85`): an address
-    /// becomes the name of the interface owning it, whatever `dest` is, where
-    /// pvxs maps a v4 group's alone. One that no interface has is kept and
-    /// warned about; the wildcard address names none.
+    /// The `SockEndpoint` ctor's `@iface` (`config.cpp:64-85`), as it was
+    /// given: pvxs replaces an address by the name of its interface, which is
+    /// another one once the address moves or the interface is renamed. One that
+    /// no interface has is warned about; the wildcard address names none.
     pub fn normalize(&self, dest: SocketAddr, iface: Option<String>) -> Option<String> {
         let iface = iface?;
         let addr = iface.parse::<IpAddr>().ok();
         if addr.is_some_and(|ip| ip.is_unspecified()) {
             return None;
         }
-        if let Some(i) = self.find(&iface) {
-            return Some(i.name.clone());
+        if self.find(&iface).is_some() {
+            return Some(iface);
         }
         let warn = |message: std::fmt::Arguments<'_>| {
             use crate::pvxs_log::{CONFIG, Level, log};
@@ -391,10 +396,10 @@ mod tests {
     }
 
     /// One case per way an address names its interface: v4, broadcast, any
-    /// of several v6, the lowest index of two holders; then what is kept and
-    /// what is no interface.
+    /// of several v6, the lowest index of two holders; then what no interface
+    /// has. All stay as given, but the wildcard address, which is no interface.
     #[test]
-    fn normalize_maps_an_address_to_its_interface_beside_any_destination() {
+    fn normalize_keeps_an_interface_as_given_beside_any_destination() {
         let m = map();
         for dest in [
             "239.1.1.1:5076",
@@ -404,25 +409,26 @@ mod tests {
         ] {
             let n = |s: &str| m.normalize(dest.parse().unwrap(), Some(s.to_string()));
             for (iface, name) in [
-                ("10.10.0.9", "d5"),
-                ("10.10.0.255", "d5"),
-                ("fd00::7", "v6only"),
-                ("fe80::7", "v6only"),
-                ("fe80::1", "d5"),
-                ("v6only", "v6only"),
-                ("192.0.2.7", "192.0.2.7"),
-                ("fe80::2", "fe80::2"),
-                ("nosuch", "nosuch"),
+                ("10.10.0.9", Some("d5")),
+                ("10.10.0.255", Some("d5")),
+                ("fd00::7", Some("v6only")),
+                ("fe80::7", Some("v6only")),
+                ("fe80::1", Some("d5")),
+                ("v6only", None),
+                ("192.0.2.7", None),
+                ("fe80::2", None),
+                ("nosuch", None),
             ] {
-                assert_eq!(n(iface).as_deref(), Some(name), "{dest}@{iface}");
+                assert_eq!(n(iface).as_deref(), Some(iface), "{dest}@{iface}");
+                let held = iface.parse().ok().and_then(|ip| m.name_of(ip));
+                assert_eq!(held, name, "{iface}");
             }
             assert_eq!((n("0.0.0.0"), n("::")), (None, None), "{dest}");
             assert_eq!(m.normalize(dest.parse().unwrap(), None), None);
         }
     }
 
-    /// An endpoint built by hand, or parsed before its interface had the
-    /// address, still names it by that address.
+    /// An endpoint names its interface by an address as well as by name.
     #[test]
     fn an_address_resolves_as_its_interfaces_name_does() {
         let m = map();

@@ -412,10 +412,12 @@ async fn main() {
         listen.len(),
         forward.len()
     );
+    let ifmap = epics_pva_rs::config::IfaceMap::current();
     for ep in &listen {
         let mut extras = Vec::new();
         if let Some(i) = &ep.iface {
-            extras.push(format!("iface={i}"));
+            let holder = i.parse().ok().and_then(|ip| ifmap.name_of(ip));
+            extras.push(format!("iface={}", holder.unwrap_or(i)));
         }
         if extras.is_empty() {
             epics_libcom_rs::stderr_println!("  listen {}:{}", ep.ip, ep.port);
@@ -428,7 +430,6 @@ async fn main() {
             );
         }
     }
-    let ifmap = epics_pva_rs::config::IfaceMap::current();
     for (ep, tgt) in forward.iter().zip(forward_targets.iter()) {
         let mut extras = Vec::new();
         if let Some(t) = tgt.ttl {

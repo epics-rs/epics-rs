@@ -24,7 +24,7 @@ use std::time::SystemTime;
 
 use clap::Parser;
 
-use epics_pva_rs::config::Endpoint;
+use epics_pva_rs::config::{Endpoint, IfaceMap};
 use epics_pva_rs::decode::try_parse_frame;
 use epics_pva_rs::proto::{Command, ReadExt, decode_size_nonnull, decode_string, ip_from_bytes};
 
@@ -216,8 +216,7 @@ fn parse_peer(spec: &str) -> Result<PeerFilter, String> {
 /// `SockEndpoint` (`tools/pvxvct.cpp:152-153`): `addr[,ttl][@iface][:port]`.
 /// The `ttl` is accepted for grammar compatibility but does not affect a
 /// pure listener, so it is validated and discarded. The body resolves via
-/// DNS (IPv4-preferred), and `@iface` is normalised as the `SockEndpoint`
-/// ctor does it (`config.cpp:64-85`).
+/// DNS (IPv4-preferred), and an `@iface` nobody has is warned about.
 fn parse_bind(spec: &str, default_port: u16) -> Result<BindEndpoint, String> {
     let mut rest = spec;
     let mut port = default_port;
@@ -241,14 +240,21 @@ fn parse_bind(spec: &str, default_port: u16) -> Result<BindEndpoint, String> {
         rest = head;
     }
     let addr = epics_pva_rs::cli::resolve_host_ipv4(rest)?;
-    let iface = epics_pva_rs::config::IfaceMap::current()
-        .normalize(SocketAddr::new(IpAddr::V4(addr), port), iface)
-        // What is still an address is held by no interface: the join is on 0.0.0.0.
-        .filter(|iface| iface.parse::<IpAddr>().is_err());
+    let iface = IfaceMap::current().normalize(SocketAddr::new(IpAddr::V4(addr), port), iface);
     Ok(BindEndpoint { addr, port, iface })
 }
 
 impl BindEndpoint {
+    /// The interface a group is joined on, by name; `0.0.0.0` is the one the
+    /// system picks.
+    fn joined_on<'a>(&'a self, ifmap: &'a IfaceMap) -> &'a str {
+        let of = |iface: &'a String| match iface.parse() {
+            Ok(ip) => ifmap.name_of(ip),
+            Err(_) => Some(iface.as_str()),
+        };
+        self.iface.as_ref().and_then(of).unwrap_or("0.0.0.0")
+    }
+
     /// The collector destination this `-B` requests. pvxvct never binds the
     /// destination address itself: it hands the address to the process's
     /// wildcard collector (`udp_collector::UdpManager`), which binds
@@ -466,7 +472,7 @@ fn main() {
 fn sniff(endpoints: Vec<BindEndpoint>, filters: &Arc<Filters>) {
     use epics_pva_rs::udp_collector::{Dests, Family, Group, UdpManager};
     let manager = UdpManager::instance(true);
-    let ifmap = epics_pva_rs::config::IfaceMap::current();
+    let ifmap = IfaceMap::current();
     let mut readers = Vec::new();
     let mut held = Vec::new();
     for ep in endpoints {
@@ -519,7 +525,7 @@ fn sniff(endpoints: Vec<BindEndpoint>, filters: &Arc<Filters>) {
                 "pvxvct-rs: listening on {}:{} (multicast, iface {})",
                 ep.addr,
                 ep.port,
-                ep.iface.as_deref().unwrap_or("0.0.0.0")
+                ep.joined_on(&ifmap)
             );
         } else {
             epics_libcom_rs::stderr_println!("pvxvct-rs: listening on {}:{}", ep.addr, ep.port);
@@ -637,18 +643,28 @@ mod tests {
     }
 
     /// Multicast form `mcast,ttl@iface:port` parses all segments; the
-    /// ttl is validated and discarded (a listener ignores it). The literal
-    /// interface address becomes its name, an unknown one none.
+    /// ttl is validated and discarded (a listener ignores it). The printed
+    /// interface is the one joined on: that of an address, `0.0.0.0` for one
+    /// that nobody holds.
     #[cfg(target_os = "linux")]
     #[test]
     fn parse_bind_multicast_full_form() {
         let ep = parse_bind("224.0.1.1,5@127.0.0.1:5078", 5076).unwrap();
         assert_eq!(ep.addr, Ipv4Addr::new(224, 0, 1, 1));
         assert!(ep.addr.is_multicast());
-        assert_eq!(ep.iface.as_deref(), Some("lo"));
         assert_eq!(ep.port, 5078);
-        let ep = parse_bind("224.0.1.1@192.0.2.77", 5076).unwrap();
-        assert_eq!(ep.iface, None);
+        let ifmap = IfaceMap::current();
+        assert_eq!(ep.joined_on(&ifmap), "lo");
+        for (spec, on) in [
+            ("224.0.1.1@lo", "lo"),
+            ("224.0.1.1@nosuch", "nosuch"),
+            ("224.0.1.1@192.0.2.77", "0.0.0.0"),
+            ("224.0.1.1@0.0.0.0", "0.0.0.0"),
+            ("224.0.1.1", "0.0.0.0"),
+        ] {
+            let ep = parse_bind(spec, 5076).unwrap();
+            assert_eq!(ep.joined_on(&ifmap), on, "{spec}");
+        }
     }
 
     #[test]

@@ -2535,6 +2535,16 @@ impl CircuitWriter {
         }
     }
 
+    /// Wait until `outbox` has room for a reply: C `cas_copy_in_header` sends
+    /// what is buffered before it stages more (`caserverio.c:280-286`).
+    async fn make_room(&mut self, outbox: &Outbox) -> std::io::Result<()> {
+        if outbox.has_room(0) {
+            Ok(())
+        } else {
+            self.flushed(outbox).await
+        }
+    }
+
     /// The error the writer stopped on; pending while it runs.
     async fn failed(&mut self) -> std::io::Error {
         let error = match self {
@@ -2829,10 +2839,18 @@ where
                 // A parked GET's fetch settled. Ahead of the socket read, so a
                 // client that keeps sending cannot hold its own replies back.
                 settled = state.parked_reads.next_settled() => {
-                    if let Err(e) = answer_parked_reads(&mut state, &outbox, settled) {
-                        let _ = writer.flushed(&outbox).await;
-                        print_forcing_disconnect(peer);
-                        break 'client_loop Err(e);
+                    let sid = settled.sid;
+                    for (read, result) in state.parked_reads.settle(settled) {
+                        match writer.make_room(&outbox).await {
+                            Ok(()) => {}
+                            Err(e) if is_peer_disconnect(e.kind()) => break 'client_loop Ok(()),
+                            Err(e) => break 'client_loop Err(e.into()),
+                        }
+                        if let Err(e) = answer_parked_read(&state, &outbox, sid, &read, result) {
+                            let _ = writer.flushed(&outbox).await;
+                            print_forcing_disconnect(peer);
+                            break 'client_loop Err(e);
+                        }
                     }
                     match writer.flushed(&outbox).await {
                         Ok(()) => {}
@@ -2921,6 +2939,11 @@ where
             // two hand-maintained lists that drift.
             let mut parsed_any = false;
             loop {
+                match writer.make_room(&outbox).await {
+                    Ok(()) => {}
+                    Err(e) if is_peer_disconnect(e.kind()) => break 'client_loop Ok(()),
+                    Err(e) => break 'client_loop Err(e.into()),
+                }
                 // Only the signalled arm gets here with a request held, and
                 // only after its sweep has retired what was destroyed.
                 let (hdr, payload, resume) = match postponed.take() {
@@ -8699,23 +8722,20 @@ impl ParkedReads {
     }
 }
 
-/// PCAS `casAsyncReadIOI::cbFuncAsyncIO`: answer what a settled fetch lets
+/// PCAS `casAsyncReadIOI::cbFuncAsyncIO`: answer one read a settled fetch let
 /// answer, from the channel as it stands now.
 #[cfg(tokio_backend)]
-fn answer_parked_reads(
-    state: &mut ClientState,
+fn answer_parked_read(
+    state: &ClientState,
     writer: &Outbox,
-    settled: SettledRead,
+    sid: u32,
+    read: &ReadRequest,
+    result: ReadResult,
 ) -> CaResult<()> {
-    let sid = settled.sid;
-    let ready = state.parked_reads.settle(settled);
-    let Some(entry) = state.channels.get(&sid) else {
-        return Ok(());
-    };
-    for (read, result) in ready {
-        answer_read(writer, &read, entry, result, state.client_minor_version())?;
+    match state.channels.get(&sid) {
+        Some(entry) => answer_read(writer, read, entry, result, state.client_minor_version()),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 /// The connection loop's handle on its [`run_write_notify_queue`] owner:
@@ -16587,7 +16607,9 @@ mod destroyed_channel_teardown_tests {
                 tokio::time::timeout(Duration::from_secs(3), state.parked_reads.next_settled())
                     .await
                     .expect("a parked GET settles");
-            answer_parked_reads(&mut state, &outbox, settled).expect("answered");
+            for (read, result) in state.parked_reads.settle(settled) {
+                answer_parked_read(&state, &outbox, sid, &read, result).expect("answered");
+            }
             answered.extend(read_notify_ioids(&mut drain));
         }
         assert_eq!(answered, [1, 2]);
@@ -20427,6 +20449,168 @@ mod circuit_writer_tests {
                 return;
             }
         }
+    }
+
+    fn read_notify(sid: u32, count: u32, ioid: u32) -> Vec<u8> {
+        let mut h = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        h.data_type = epics_base_rs::types::DBR_DOUBLE;
+        h.cid = sid;
+        h.available = ioid;
+        h.set_payload_size(0, count, CA_MINOR_VERSION)
+            .expect("modern peer accepts the extended header");
+        h.to_bytes_extended().to_vec()
+    }
+
+    /// A circuit with a channel to each of `pvs`, and their sids.
+    async fn connected<const N: usize>(c: &mut Circuit, pvs: [&str; N]) -> [u32; N] {
+        let (hdr, _) = read_frame(&mut c.client).await;
+        assert_eq!(hdr.cmmd, CA_PROTO_VERSION, "the greeting comes first");
+        c.client
+            .write_all(&super::non_graceful_disconnect_teardown_tests::version_frame())
+            .await
+            .expect("write VERSION");
+        let mut sids = [0; N];
+        for (cid, (pv, sid)) in (1..).zip(pvs.iter().zip(&mut sids)) {
+            c.client
+                .write_all(
+                    &super::non_graceful_disconnect_teardown_tests::create_chan_frame(cid, pv),
+                )
+                .await
+                .expect("write CREATE_CHAN");
+            *sid = loop {
+                let (hdr, _) = read_frame(&mut c.client).await;
+                if hdr.cmmd == CA_PROTO_CREATE_CHAN {
+                    break hdr.available;
+                }
+            };
+        }
+        sids
+    }
+
+    /// A client that sends a GET of each of `counts` elements and then one of
+    /// a scalar, and changes the scalar once it sees the first byte of the
+    /// answers: the value its last GET returns.
+    async fn last_get_after(counts: &[u32]) -> f64 {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", EpicsValue::DoubleArray(vec![0.0; 4096].into()))
+            .await
+            .expect("add pv");
+        db.add_pv("LAST", EpicsValue::Double(1.0))
+            .await
+            .expect("add pv");
+        // On this one-thread runtime nothing is on the wire until the circuit
+        // waits, so the first byte shows it has served all it will without.
+        let mut c = circuit(db.clone(), 64);
+        let [big, last] = connected(&mut c, ["BIG", "LAST"]).await;
+
+        let mut batch = Vec::new();
+        for (ioid, count) in (1..).zip(counts) {
+            batch.extend(read_notify(big, *count, ioid));
+        }
+        batch.extend(read_notify(last, 1, 99));
+        assert!(batch.len() <= 64, "the circuit reads the batch at once");
+        c.client.write_all(&batch).await.expect("write the GETs");
+
+        let mut replies =
+            vec![0u8; counts.iter().map(|n| 16 + 8 * *n as usize).sum::<usize>() + 16 + 8];
+        for part in [0..1, 1..replies.len()] {
+            tokio::time::timeout(FACT_BUDGET, c.client.read_exact(&mut replies[part]))
+                .await
+                .expect("the replies within the budget")
+                .expect("the replies");
+            db.find_pv("LAST").expect("pv").set(EpicsValue::Double(2.0));
+        }
+        let (_, reply) = replies.split_at(replies.len() - 24);
+        assert_eq!(reply[12..16], 99u32.to_be_bytes(), "the last GET's reply");
+        f64::from_be_bytes(reply[16..].try_into().unwrap())
+    }
+
+    /// C `cas_copy_in_header` (`caserverio.c:280-286`): a circuit with more
+    /// than a send's worth of replies staged serves no further request until
+    /// the peer takes them, so a peer that reads nothing cannot make the
+    /// server hold a reply per request.
+    #[tokio::test]
+    async fn a_request_waits_for_the_peer_once_a_send_s_worth_is_staged() {
+        const FILLS: u32 = ((MAX_TCP - 16) / 8) as u32;
+        assert_eq!(last_get_after(&[FILLS]).await, 1.0, "exactly a send");
+        assert_eq!(last_get_after(&[FILLS, 1]).await, 2.0, "one reply past it");
+        assert_eq!(last_get_after(&[FILLS + 1]).await, 2.0, "one large reply");
+    }
+
+    /// GETs parked behind a slow one are answered as the peer takes the
+    /// replies, not all encoded at once when it settles.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn parked_gets_are_answered_as_the_peer_reads() {
+        const COUNT: usize = 512 * 1024;
+        const GETS: u32 = 32;
+        const REPLY: usize = COUNT * 8;
+
+        fn peak_rss() -> usize {
+            let status = std::fs::read_to_string("/proc/self/status").expect("status");
+            let line = status.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+            let kb = line.and_then(|l| l.split_whitespace().next());
+            kb.expect("VmHWM").parse::<usize>().expect("a number") * 1024
+        }
+
+        let db = Arc::new(PvDatabase::new());
+        let value = EpicsValue::DoubleArray(vec![1.0; COUNT].into());
+        db.add_pv("BIG", value.clone()).await.expect("add pv");
+        let fetched = Arc::new(AtomicUsize::new(0));
+        let first = Arc::new(tokio::sync::Notify::new());
+        db.find_pv("BIG").expect("pv").set_read_hook({
+            let (fetched, first) = (fetched.clone(), first.clone());
+            Arc::new(move || {
+                let nth = fetched.fetch_add(1, Ordering::SeqCst);
+                let (value, first) = (value.clone(), first.clone());
+                Box::pin(async move {
+                    if nth == 0 {
+                        first.notified().await;
+                    }
+                    Ok(epics_base_rs::server::snapshot::Snapshot::new(
+                        value,
+                        0,
+                        0,
+                        std::time::SystemTime::now(),
+                    ))
+                })
+            })
+        });
+        let mut c = circuit(db, 64 * 1024);
+        let [big] = connected(&mut c, ["BIG"]).await;
+        for ioid in 1..=GETS {
+            c.client
+                .write_all(&read_notify(big, COUNT as u32, ioid))
+                .await
+                .expect("write the GET");
+        }
+        // The circuit takes settled GETs ahead of what it reads, so the ECHO
+        // sent after they all settled is answered with every one recorded.
+        tokio::time::timeout(FACT_BUDGET, async {
+            while fetched.load(Ordering::SeqCst) < GETS as usize {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every GET fetched within the budget");
+        c.client
+            .write_all(&CaHeader::new(CA_PROTO_ECHO).to_bytes())
+            .await
+            .expect("write ECHO");
+        assert_eq!(read_frame(&mut c.client).await.0.cmmd, CA_PROTO_ECHO);
+
+        let before = peak_rss();
+        first.notify_one();
+        for ioid in 1..=GETS {
+            let (hdr, payload) = read_frame(&mut c.client).await;
+            assert_eq!((hdr.cmmd, hdr.available), (CA_PROTO_READ_NOTIFY, ioid));
+            assert_eq!(payload.len(), REPLY);
+        }
+        let grown = peak_rss() - before;
+        assert!(
+            grown < GETS as usize * REPLY / 2,
+            "answering {GETS} GETs of {REPLY} bytes took {grown} more bytes"
+        );
     }
 
     /// A circuit that ends while a monitor frame is half on the wire still

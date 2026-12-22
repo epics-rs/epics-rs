@@ -1370,26 +1370,24 @@ where
     send_lock.lock().expect("CA send-lock poisoned").send()
 }
 
+/// C `cas_copy_in_header`'s flush (`caserverio.c:280-286`): a frame that does
+/// not fit sends what is buffered first, so the thread that stages it waits
+/// for the socket rather than growing the buffer.
+fn make_room<W>(outbox: &Outbox, send_lock: &Mutex<SendBuf<W>>, len: usize) -> std::io::Result<()>
+where
+    for<'a> &'a W: Write,
+{
+    if outbox.has_room(len) {
+        Ok(())
+    } else {
+        send_staged(send_lock)
+    }
+}
+
 /// The CAS-event thread's end of the circuit's send buffer.
 struct EventSendBuf<W = TcpStream> {
     outbox: Outbox,
     send_lock: Arc<Mutex<SendBuf<W>>>,
-}
-
-impl<W> EventSendBuf<W>
-where
-    for<'a> &'a W: Write,
-{
-    /// C `cas_copy_in_header`'s flush (`caserverio.c:280-286`): a frame that
-    /// does not fit sends what is buffered first, so this thread waits for the
-    /// socket rather than growing the buffer.
-    fn make_room(&self, len: usize) -> std::io::Result<()> {
-        if self.outbox.has_room(len) {
-            Ok(())
-        } else {
-            send_staged(&self.send_lock)
-        }
-    }
 }
 
 impl<W> super::tcp::EventSink for EventSendBuf<W>
@@ -1397,7 +1395,7 @@ where
     for<'a> &'a W: Write,
 {
     fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
-        self.make_room(frame.len())?;
+        make_room(&self.outbox, &self.send_lock, frame.len())?;
         self.outbox.push(frame);
         Ok(())
     }
@@ -1408,7 +1406,7 @@ where
         len_hint: usize,
         build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) -> std::io::Result<()> {
-        self.make_room(len_hint)?;
+        make_room(&self.outbox, &self.send_lock, len_hint)?;
         self.outbox
             .frame_with(hdr_len, len_hint, Credit::none(), build);
         Ok(())
@@ -1733,6 +1731,11 @@ fn handle_client_blocking(
             // `casClientMutex` across its input (`casStrmClient.cc:117`).
             let mut guard = lock_client(&client, &park);
             loop {
+                match make_room(&outbox, &send_lock, 0) {
+                    Ok(()) => {}
+                    Err(ref e) if is_peer_disconnect(e.kind()) => return Ok(()),
+                    Err(e) => return Err(CaError::Io(e)),
+                }
                 let c = &mut *guard;
                 let (hdr, payload) = match accumulated.next_message(c.client_minor_version()) {
                     Gate::NeedMore => break,

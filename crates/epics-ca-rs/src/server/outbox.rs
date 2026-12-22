@@ -43,9 +43,11 @@
 //!   coalesces.
 //!
 //! Request→reply handlers are exempt and pass `Credit::none()`: they run *in*
-//! the connection loop, which waits for the writer's flush after every read
-//! batch, so a parked drain stops dispatch and no further reply can be
-//! produced. They are self-limiting.
+//! the connection loop, which answers a request only while
+//! `Outbox::has_room` and otherwise waits for a send first, as C's
+//! `cas_copy_in_header` does (`caserverio.c:280-286`). A peer that reads
+//! nothing therefore costs a send's worth of replies and one more, however
+//! many requests it sends.
 //!
 //! Monitor producers are not. They pull from their own `EvQue` on their own
 //! task, so with an unbounded queue a client that stops reading grows the
@@ -82,13 +84,19 @@ use std::sync::Arc;
 use std::task::Waker;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-/// Frames one connection's asynchronous producers may hold un-written.
+/// Frames one connection's asynchronous producers may hold un-written, a frame
+/// larger than a send counting for each send it fills ([`frame_credit`]).
 ///
 /// Deep enough that a client keeping up never waits — the drain empties the
 /// buffer on every send — and small enough to bound a client that
-/// does not. The worst case is this many frames of the largest DBR reply the
-/// client subscribed to.
+/// does not.
 pub(crate) const MONITOR_CREDIT: usize = 64;
+
+/// What staging a frame of `len` bytes costs its producer. At most half the
+/// credit, so that one large frame can be built while another is written.
+fn frame_credit(len: usize) -> usize {
+    len.div_ceil(MAX_TCP).clamp(1, MONITOR_CREDIT / 2)
+}
 
 /// Staged bytes past which the writer sends without waiting to be asked: C's
 /// `cas_copy_in_header` sends a full buffer before it stages more.
@@ -211,7 +219,7 @@ struct Staged {
     /// size for the next, as C's send buffer keeps the size
     /// `casExpandSendBuffer` gave it.
     apart: Vec<(usize, PooledFrame)>,
-    /// Frames in `buf` that spent a [`Credit`].
+    /// Credit the staged frames spent.
     credited: usize,
     /// A flush was asked for the frames in `buf`, which is never empty
     /// while this is set.
@@ -342,9 +350,9 @@ pub(crate) struct OutboxDrain {
 /// Create a linked [`Outbox`] / [`OutboxDrain`] pair for one connection.
 ///
 /// The buffer itself is unbounded: the drain owner takes everything staged
-/// at once, and once it stalls the in-loop producers that feed it stop at the
-/// loop's next flush. What bounds it is [`Credit`], which the out-of-loop
-/// producers must hold — see the module invariant. Bounding the buffer instead
+/// at once, and once it stalls the connection loop stops at the first request
+/// it finds without [`room`](Outbox::has_room). What bounds the out-of-loop
+/// producers is [`Credit`] — see the module invariant. Bounding the buffer instead
 /// would deadlock the connection loop, which is both a producer and the one
 /// that waits for the drain.
 pub(crate) fn channel() -> (Outbox, OutboxDrain) {
@@ -392,6 +400,7 @@ impl Outbox {
         let locked = SendLocked {
             staged: std::cell::RefCell::new(self.shared.staged.lock()),
             pool: &self.shared.pool,
+            credit: &self.shared.credit,
         };
         let result = f(&locked);
         let writer = locked.staged.borrow_mut().wake_if_due();
@@ -424,7 +433,8 @@ impl Outbox {
         self.with_send_lock(|locked| locked.push_with(frame, credit));
     }
 
-    /// A frame of `len` bytes fits in what is left of one send.
+    /// A frame of `len` bytes fits in what is left of one send; for `len` 0,
+    /// no more than a send is staged.
     pub(crate) fn has_room(&self, len: usize) -> bool {
         let staged = self.shared.staged.lock();
         staged.is_empty() || (staged.apart.is_empty() && staged.buf.len() + len <= SEND_AT)
@@ -595,6 +605,7 @@ impl FrameSink for Outbox {
 pub(crate) struct SendLocked<'a> {
     staged: std::cell::RefCell<parking_lot::MutexGuard<'a, Staged>>,
     pool: &'a Arc<FramePool>,
+    credit: &'a Semaphore,
 }
 
 impl SendLocked<'_> {
@@ -618,9 +629,10 @@ impl SendLocked<'_> {
             return;
         }
         let at = staged.buf.len();
+        let cost = frame_credit(frame.len());
         staged.apart.push((at, frame));
         if credit.spend() {
-            staged.credited += 1;
+            staged.credited += 1 + self.credit.forget_permits(cost - 1);
         }
     }
 }
@@ -910,6 +922,30 @@ mod tests {
             futures_util::poll!(blocked.as_mut()).is_ready(),
             "writing the batch must release the credit its frames spent"
         );
+    }
+
+    /// How many frames of `len` bytes a stalled peer's producer stages.
+    async fn staged_before_waiting(len: usize) -> usize {
+        let (outbox, mut drain) = channel();
+        let mut staged = 0;
+        while let std::task::Poll::Ready(credit) =
+            futures_util::poll!(std::pin::pin!(outbox.reserve()))
+        {
+            outbox.push_with(vec![0; len], credit);
+            staged += 1;
+        }
+        // All of it comes back with the write, whatever the frames cost.
+        drain.take().written();
+        assert_eq!(outbox.shared.credit.available_permits(), MONITOR_CREDIT);
+        staged
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_large_frame_spends_credit_for_each_send_it_fills() {
+        assert_eq!(staged_before_waiting(MAX_TCP).await, MONITOR_CREDIT);
+        assert_eq!(staged_before_waiting(MAX_TCP + 1).await, MONITOR_CREDIT / 2);
+        // One being written and one built behind it, however large.
+        assert_eq!(staged_before_waiting(MAX_TCP * MONITOR_CREDIT).await, 2);
     }
 
     #[epics_macros_rs::epics_test]

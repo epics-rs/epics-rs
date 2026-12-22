@@ -725,21 +725,18 @@ impl BoundPvaServer {
         // `tcp_abort.abort()`) aborts every accept loop together. With
         // the default empty interface list this is exactly one listener,
         // identical to the previous single-bind behaviour.
-        let tcp_source = dyn_source;
-        let tcp_config = config.clone();
-        let tcp_peers = peers.clone();
-        let tcp_invalidator = channel_invalidator;
+        let serving = super::accept::Serving {
+            source: dyn_source,
+            config: config.clone(),
+            peers: peers.clone(),
+            channel_invalidator,
+            claims,
+            active: Arc::default(),
+        };
         let tcp_handle = tokio::spawn(async move {
             let mut set: tokio::task::JoinSet<PvaResult<()>> = tokio::task::JoinSet::new();
             for listener in tcp_listeners {
-                set.spawn(super::accept::serve_listener(
-                    tcp_source.clone(),
-                    listener,
-                    tcp_config.clone(),
-                    tcp_peers.clone(),
-                    tcp_invalidator.clone(),
-                    claims.clone(),
-                ));
+                set.spawn(super::accept::serve_listener(listener, serving.clone()));
             }
             while let Some(joined) = set.join_next().await {
                 match joined {

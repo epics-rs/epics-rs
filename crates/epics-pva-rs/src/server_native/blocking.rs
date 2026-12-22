@@ -1040,7 +1040,6 @@ impl BlockingPvaServer {
             Err(e) => return Err(e.into()),
         };
 
-        self.active.fetch_add(1, Ordering::AcqRel);
         let peer_entry = PeerEntry::new(false);
         self.peers.insert(peer, peer_entry.clone());
         let slot = ConnSlot::new(self.peers.clone(), self.active.clone(), peer);

@@ -320,15 +320,38 @@ pub(crate) struct ConnSlot {
 }
 
 impl ConnSlot {
-    /// Take ownership of the slot the caller has already counted with
-    /// `active.fetch_add`, plus the peer entry under `peer` whether it is
-    /// registered yet or not — [`PeerRegistry::remove`] of an absent peer is a
-    /// no-op, so the accept side may register the entry after the guard exists.
+    /// Count one connection in `active` while fewer than `limit` are, in one
+    /// step: a server's listeners accept in parallel.
+    ///
+    /// The guard owns the peer entry under `peer` whether it is registered
+    /// yet or not — [`PeerRegistry::remove`] of an absent peer is a no-op, so
+    /// the accept side may register the entry after the guard exists.
+    #[cfg(tokio_backend)]
+    pub(crate) fn within(
+        limit: usize,
+        peers: Arc<PeerRegistry>,
+        active: Arc<AtomicUsize>,
+        peer: SocketAddr,
+    ) -> Option<Self> {
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .ok()?;
+        Some(Self {
+            peers,
+            active,
+            peer,
+        })
+    }
+
+    /// Count a connection its caller has already admitted.
     pub(crate) fn new(
         peers: Arc<PeerRegistry>,
         active: Arc<AtomicUsize>,
         peer: SocketAddr,
     ) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
         Self {
             peers,
             active,
@@ -499,7 +522,6 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let peer: SocketAddr = "127.0.0.1:65002".parse().expect("peer");
 
-        active.fetch_add(1, Ordering::AcqRel);
         peers.insert(peer, PeerEntry::new(false));
         let slot = ConnSlot::new(peers.clone(), active.clone(), peer);
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
@@ -518,9 +540,11 @@ mod tests {
     #[test]
     fn a_slot_for_an_unregistered_peer_still_releases_the_place() {
         let peers = PeerRegistry::new();
-        let active = Arc::new(AtomicUsize::new(1));
+        let active = Arc::new(AtomicUsize::new(0));
         let peer: SocketAddr = "127.0.0.1:65003".parse().expect("peer");
-        drop(ConnSlot::new(peers.clone(), active.clone(), peer));
+        let slot = ConnSlot::new(peers.clone(), active.clone(), peer);
+        assert_eq!(active.load(Ordering::Acquire), 1);
+        drop(slot);
         assert_eq!(active.load(Ordering::Acquire), 0);
         assert!(peers.is_empty());
     }

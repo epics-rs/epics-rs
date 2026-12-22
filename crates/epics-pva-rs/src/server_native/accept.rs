@@ -20,7 +20,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use epics_base_rs::runtime::accept::AcceptBackoff;
@@ -95,19 +95,41 @@ pub async fn run_tcp_server_on_listener(
     channel_invalidator: ChannelInvalidator,
 ) -> PvaResult<()> {
     let claims = Arc::new(Claims::new(source.clone()));
-    serve_listener(source, listener, config, peers, channel_invalidator, claims).await
+    let server = Serving {
+        source,
+        config,
+        peers,
+        channel_invalidator,
+        claims,
+        active: Arc::default(),
+    };
+    serve_listener(listener, server).await
 }
 
-/// [`run_tcp_server_on_listener`] answering TCP SEARCHes through `claims`,
-/// which the server's other listeners and its UDP responder share.
-pub(crate) async fn serve_listener(
-    source: DynSource,
-    listener: TcpListener,
-    config: PvaServerConfig,
-    peers: Arc<crate::server_native::peers::PeerRegistry>,
-    channel_invalidator: ChannelInvalidator,
-    claims: Arc<Claims>,
-) -> PvaResult<()> {
+/// What all the listeners of one server share.
+#[derive(Clone)]
+pub(crate) struct Serving {
+    pub(crate) source: DynSource,
+    pub(crate) config: PvaServerConfig,
+    pub(crate) peers: Arc<crate::server_native::peers::PeerRegistry>,
+    pub(crate) channel_invalidator: ChannelInvalidator,
+    /// Shared with the UDP responder too.
+    pub(crate) claims: Arc<Claims>,
+    /// Open connections, over every listener: `max_connections` is the
+    /// server's limit, not an interface's.
+    pub(crate) active: Arc<AtomicUsize>,
+}
+
+/// [`run_tcp_server_on_listener`] for one listener of `server`.
+pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> PvaResult<()> {
+    let Serving {
+        source,
+        config,
+        peers,
+        channel_invalidator,
+        claims,
+        active,
+    } = server;
     let bind_addr = listener.local_addr().map_err(PvaError::Io)?;
     debug!(?bind_addr, "TCP listener up");
     // The accept loop is the server's connection owner, so it is where the
@@ -116,7 +138,6 @@ pub(crate) async fn serve_listener(
     // signature instead of re-deriving it from the task's thread.
     let reactor = epics_base_rs::runtime::task::Reactor::current()
         .expect("the PVA accept loop is awaited on the server's reactor");
-    let active = Arc::new(AtomicUsize::new(0));
 
     #[cfg(feature = "tls")]
     let tls_acceptor = config
@@ -162,21 +183,17 @@ pub(crate) async fn serve_listener(
                 // transport ACL, blocking direct clients that reach the
                 // endpoint via a name server / cached beacon / static
                 // address. The UDP path keeps the filter (`filter_inbound`).
-                let cur = active.fetch_add(1, Ordering::SeqCst);
                 // Single owner of the release from here on: the guard hands
                 // back both the slot and the peer entry on every exit path,
                 // including an unwind out of a source callback deep in the
                 // connection body. No arm below touches `active` by hand.
-                let slot = ConnSlot::new(peers.clone(), active.clone(), peer);
-                if cur >= config.max_connections {
-                    warn!(
-                        ?peer,
-                        "rejecting connection: max_connections={}", config.max_connections
-                    );
+                let limit = config.max_connections;
+                let Some(slot) = ConnSlot::within(limit, peers.clone(), active.clone(), peer)
+                else {
+                    warn!(?peer, "rejecting connection: max_connections={limit}");
                     drop(stream);
-                    drop(slot);
                     continue;
-                }
+                };
                 let src = source.clone();
                 let cfg = config.clone();
                 let acceptor = tls_acceptor.clone();
@@ -401,50 +418,75 @@ mod tests {
     fn the_accept_loop_releases_a_slot_only_through_the_guard() {
         let prod = production(include_str!("accept.rs"), Comments::Strip);
         assert!(
-            prod.contains("ConnSlot::new"),
+            prod.contains("ConnSlot::within"),
             "production slice no longer covers the slot guard"
         );
-        for token in ["fetch_sub", "peers.remove", "peers_for_task.remove"] {
+        for token in ["fetch_", "peers.remove", "peers_for_task.remove"] {
             assert_eq!(
                 prod.matches(token).count(),
                 0,
-                "the accept loop must not release a connection's place by hand; \
-                 found `{token}`. Both halves belong to `ConnSlot::drop`."
+                "the accept loop must not take or release a connection's place by hand; \
+                 found `{token}`. Both halves belong to `ConnSlot`."
             );
         }
+    }
+
+    /// Connect and report whether the server served the connection.
+    /// A served peer gets SET_BYTE_ORDER immediately (the server speaks
+    /// first); a refused one gets EOF.
+    #[cfg(tokio_backend)]
+    fn connect(addr: SocketAddr) -> (std::net::TcpStream, bool) {
+        use std::io::Read;
+        let mut sock = std::net::TcpStream::connect(addr).expect("connect");
+        sock.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("read timeout");
+        let mut byte = [0u8; 1];
+        let served = match sock.read(&mut byte) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(e) => panic!("neither served nor refused: {e}"),
+        };
+        (sock, served)
+    }
+
+    /// The limit is the server's: a place taken on one interface is taken on
+    /// the others.
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn max_connections_spans_the_interfaces() {
+        let addrs = [[127, 0, 0, 1], [127, 0, 0, 2]].map(|ip| SocketAddr::from((ip, 0)));
+        let config = PvaServerConfig {
+            max_connections: 2,
+            interfaces: addrs.map(Into::into).to_vec(),
+            ..PvaServerConfig::isolated()
+        };
+        let source = Arc::new(crate::server_native::SharedSource::new());
+        let server = crate::server_native::PvaServer::start(source, config).expect("start");
+        let [a, b] = addrs.map(|at| SocketAddr::new(at.ip(), server.report().tcp_port));
+
+        let (_first, served) = connect(a);
+        assert!(served, "one of two");
+        let (_second, served) = connect(b);
+        assert!(served, "the second of two, on the other interface");
+        for at in [a, b] {
+            let (_, served) = connect(at);
+            assert!(!served, "a third connection was served at {at}");
+        }
+        server.stop();
     }
 
     /// Boundary: at the limit. A refused connection must not consume the place
     /// it was refused for, and a served one must give its place back — so the
     /// limit is a limit and not a latch.
     ///
-    /// Both releases now run in `ConnSlot::drop`, and the refusal one is the
-    /// interesting half: its guard is built before the limit is checked, so
-    /// the check has nothing left to undo.
+    /// A refusal takes no place, so it has nothing to give back.
     // The whole module is `#[cfg(tokio_backend)]` in `mod.rs`, but the
     // exec-backend census reads this file on its own, so the gate is stated
     // here too: this test drives a real listener and needs the reactor.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_refused_connection_leaves_the_limit_where_it_was() {
-        use std::io::Read;
         use std::net::Ipv4Addr;
-
-        /// Connect and report whether the server served the connection.
-        /// A served peer gets SET_BYTE_ORDER immediately (the server speaks
-        /// first); a refused one gets EOF.
-        fn connect(addr: SocketAddr) -> (std::net::TcpStream, bool) {
-            let mut sock = std::net::TcpStream::connect(addr).expect("connect");
-            sock.set_read_timeout(Some(Duration::from_secs(5)))
-                .expect("read timeout");
-            let mut byte = [0u8; 1];
-            let served = match sock.read(&mut byte) {
-                Ok(0) => false,
-                Ok(_) => true,
-                Err(e) => panic!("neither served nor refused: {e}"),
-            };
-            (sock, served)
-        }
 
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await

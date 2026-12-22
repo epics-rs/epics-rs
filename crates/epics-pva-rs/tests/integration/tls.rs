@@ -417,6 +417,45 @@ async fn tls_listener_on_every_interface_uses_tls_port() {
     server.stop();
 }
 
+/// `max_connections` counts the TLS listener's connections with the
+/// plaintext one's.
+#[tokio::test]
+async fn max_connections_spans_the_plain_and_the_tls_listener() {
+    use tokio::io::AsyncReadExt;
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (cert, key) = generate_self_signed();
+    let server_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("server tls config");
+    let cfg = PvaServerConfig {
+        max_connections: 1,
+        // A client let in and not greeted must outstay the wait below.
+        tls_handshake_timeout: 2 * fact_budget::FACT_BUDGET,
+        tls: Some(Arc::new(TlsServerConfig {
+            config: Arc::new(server_cfg),
+            require_client_cert: false,
+            trust_roots: Arc::new(RootCertStore::empty()),
+        })),
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start");
+    let first_byte = async |addr: std::net::SocketAddr| {
+        let mut sock = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let mut byte = [0u8; 1];
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, sock.read(&mut byte))
+            .await
+            .expect("neither served nor refused")
+            .expect("read");
+        (sock, got)
+    };
+    let (_held, got) = first_byte(server.tcp_addr()).await;
+    assert_eq!(got, 1, "the server speaks first to a client it serves");
+    let (_, got) = first_byte(server.tls_addr().expect("TLS is on")).await;
+    assert_eq!(got, 0, "the only place is taken, so this one is refused");
+    server.stop();
+}
+
 /// With `disable_plaintext` set the server must REFUSE a plaintext peer
 /// (anti-downgrade) while still serving a TLS client. pvxs carries
 /// `tls_disable_plaintext` in the shared config and refuses the downgrade

@@ -105,9 +105,9 @@ fn ended(child: &mut Ioc, within: Duration) -> Option<ExitStatus> {
 fn killed_by(mut child: Ioc, rx: &Receiver<String>, sig: i32, within: Duration) {
     let st = ended(&mut child, within).expect("the IOC outlived the signal");
     assert_eq!(st.signal(), Some(sig), "{st:?}");
-    std::thread::sleep(Duration::from_millis(100));
+    // Both readers of the ended child stop at its EOF, and with them `rx`.
     assert!(
-        rx.try_iter().any(|l| l.contains(AT_EXIT)),
+        rx.iter().any(|l| l.contains(AT_EXIT)),
         "the exit callbacks did not run"
     );
 }

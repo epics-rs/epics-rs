@@ -1572,8 +1572,17 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         desc: std::sync::Arc<FieldDesc>,
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn PutSink>>, OpError> {
-        let sink = self.inner.open_put(checked, desc, ctx).await?;
-        Ok(sink.map(|inner| {
+        let pv = checked.pv_name().clone();
+        let creds = ctx.creds.clone();
+        let opened = self.inner.open_put(checked, desc, ctx).await;
+        // The op a refused INIT would have opened never comes to a PUT, so
+        // the refusal is the PUT's outcome.
+        if let Err(e) = &opened
+            && let Some(row) = self.row(AuditEventKind::Put, pv, Some(&creds))
+        {
+            row.end(Err(e.clone()));
+        }
+        Ok(opened?.map(|inner| {
             Box::new(AuditedPutSink {
                 inner,
                 audit: self.sink.clone(),
@@ -3206,7 +3215,7 @@ mod tests {
 
     /// Every operation an audit layer audits leaves one row when it is
     /// cancelled before the upstream answers, naming its PV and its peer.
-    #[tokio::test]
+    #[epics_base_rs::epics_test]
     async fn a_cancelled_operation_leaves_its_row() {
         let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let recorded = events.clone();
@@ -3607,6 +3616,70 @@ mod tests {
             closed.load(Ordering::SeqCst),
             "notify_channel_close must reach the inner through every wrapper"
         );
+    }
+
+    /// A PUT refused at its INIT leaves one row, whether the upstream refused
+    /// it or the `Acl` did; one whose sink opens leaves none until it puts.
+    #[epics_base_rs::epics_test]
+    async fn a_put_refused_at_its_init_leaves_its_row() {
+        struct RefusingInit;
+        impl ChannelSource for RefusingInit {
+            fn list_pvs(&self) -> Vec<RecordName> {
+                vec!["X".into()]
+            }
+            async fn has_pv(&self, _name: &[u8]) -> bool {
+                true
+            }
+            async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+                Some(FieldDesc::Scalar(ScalarType::Double))
+            }
+            async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+                None
+            }
+            async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+                Ok(())
+            }
+            async fn open_put(
+                &self,
+                _checked: AccessChecked,
+                _desc: Arc<FieldDesc>,
+                _ctx: ChannelContext,
+            ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+                Err(OpError::failed("the upstream refused the INIT"))
+            }
+            async fn is_writable(&self, _name: &[u8]) -> bool {
+                true
+            }
+            async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+                None
+            }
+        }
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let acl = AclConfig {
+            deny: vec!["DENIED".to_string()],
+            ..AclConfig::default()
+        };
+        let audited = AuditLayer::new(ClosureAudit(move |ev| recorded.lock().push(ev)))
+            .layer(AclLayer::new(acl).layer(RefusingInit));
+        for (pv, result, error) in [
+            ("X", AuditResult::Failed, "the upstream refused the INIT"),
+            ("DENIED", AuditResult::Denied, "ACL: PV 'DENIED' denied"),
+        ] {
+            let desc = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+            let opened = audited
+                .open_put(checked_for(pv).await, desc, test_ctx())
+                .await;
+            assert_eq!(opened.err().expect("refused").message, error);
+            let rows = std::mem::take(&mut *events.lock());
+            assert_eq!(rows.len(), 1, "{pv}: {rows:?}");
+            assert_eq!(rows[0].event, AuditEventKind::Put, "{pv}");
+            assert_eq!(rows[0].pv, pv);
+            assert_eq!(rows[0].user, "alice", "{pv}");
+            assert_eq!(rows[0].result, result, "{pv}");
+            assert_eq!(rows[0].error, error, "{pv}");
+        }
     }
 
     /// An operation on a PV its source has not opened yet waits through every

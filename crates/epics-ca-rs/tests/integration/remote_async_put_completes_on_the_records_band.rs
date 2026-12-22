@@ -74,7 +74,7 @@ record(ao, "OUT") {
     });
     is_busy.recv_timeout(Duration::from_secs(10)).unwrap();
 
-    db.put_record_field_from_ca("OUT", "VAL", EpicsValue::Double(4.0))
+    db.put_record_field_from_ca_no_notify("OUT", "VAL", EpicsValue::Double(4.0))
         .await
         .unwrap();
     let out = db.get_record("OUT").unwrap();

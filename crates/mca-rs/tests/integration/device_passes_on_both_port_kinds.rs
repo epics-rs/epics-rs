@@ -183,7 +183,7 @@ fn val(db: &PvDatabase) -> EpicsValue {
 }
 
 async fn put(db: &PvDatabase, field: &str, value: &str) {
-    db.put_record_field_from_ca("M", field, EpicsValue::String(value.into()))
+    db.put_record_field_from_ca_no_notify("M", field, EpicsValue::String(value.into()))
         .await
         .unwrap();
 }

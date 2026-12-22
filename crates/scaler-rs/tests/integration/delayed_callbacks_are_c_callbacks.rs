@@ -78,7 +78,7 @@ async fn the_delayed_start_and_the_autocount_restart_are_scan_once_passes() {
     let db = PvDatabase::new();
     add_scaler(&db, "SC", |r| r.dly = 0.2).await;
     add_scaler(&db, "SA", |r| r.dly1 = 0.2).await;
-    db.put_record_field_from_ca("SC", "CNT", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SC", "CNT", EpicsValue::Short(1))
         .await
         .unwrap();
     db.put_record_field_from_ca("SA", "CONT", EpicsValue::Short(1))
@@ -91,7 +91,7 @@ async fn the_delayed_start_and_the_autocount_restart_are_scan_once_passes() {
 async fn a_display_refresh_never_raises_the_disable_alarm() {
     let db = PvDatabase::new();
     add_scaler(&db, "SC", |r| r.rate = 10.0).await;
-    db.put_record_field_from_ca("SC", "CNT", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SC", "CNT", EpicsValue::Short(1))
         .await
         .unwrap();
     let alarm = |db: &PvDatabase| {
@@ -100,7 +100,7 @@ async fn a_display_refresh_never_raises_the_disable_alarm() {
         (r.common.stat, r.common.sevr)
     };
     let before = alarm(&db);
-    db.put_record_field_from_ca("SC", "DISA", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SC", "DISA", EpicsValue::Short(1))
         .await
         .unwrap();
     // Three refreshes at RATE 10, all inside the count.
@@ -128,7 +128,7 @@ async fn a_display_refresh_posts_the_counts_it_reads() {
         r.bind_dset(std::sync::Arc::new(std::sync::Mutex::new(Box::new(driver))));
     })
     .await;
-    db.put_record_field_from_ca("SC", "CNT", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SC", "CNT", EpicsValue::Short(1))
         .await
         .unwrap();
     let mut s2 = db
@@ -244,7 +244,7 @@ async fn a_user_count_leaves_the_autocount_restart_armed() {
     db.put_record_field_from_ca("SB", "CONT", EpicsValue::Short(1))
         .await
         .unwrap();
-    db.put_record_field_from_ca("SB", "CNT", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SB", "CNT", EpicsValue::Short(1))
         .await
         .unwrap();
     tokio::time::sleep(Duration::from_millis(700)).await;

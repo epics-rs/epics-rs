@@ -99,7 +99,7 @@ pub async fn start<V: ProgramVars>(
 /// `dbpf pv v`: a CA client's put, which processes the record.
 pub async fn put(db: &PvDatabase, pv: &str, v: &str) {
     let (rec, field) = pv.split_once('.').unwrap_or((pv, "VAL"));
-    db.put_record_field_from_ca(rec, field, EpicsValue::String(v.into()))
+    db.put_record_field_from_ca_no_notify(rec, field, EpicsValue::String(v.into()))
         .await
         .unwrap();
 }

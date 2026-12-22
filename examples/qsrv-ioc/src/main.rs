@@ -219,7 +219,7 @@ fn spawn_simulator(reactor: &epics_base_rs::runtime::task::Reactor, db: Arc<PvDa
             tick += 0.1;
             let temp = 22.0 + (tick * 0.5).sin();
             let _ = db
-                .put_record_field_from_ca("DEMO:AI", "VAL", EpicsValue::Double(temp))
+                .put_record_field_from_ca_no_notify("DEMO:AI", "VAL", EpicsValue::Double(temp))
                 .await;
             // Toggle every 5 seconds (tick += 0.1 per 500ms → 0.2/sec)
             let bi_val = if (tick as u64).is_multiple_of(2) {
@@ -228,7 +228,7 @@ fn spawn_simulator(reactor: &epics_base_rs::runtime::task::Reactor, db: Arc<PvDa
                 1
             };
             let _ = db
-                .put_record_field_from_ca("DEMO:BI", "VAL", EpicsValue::Enum(bi_val))
+                .put_record_field_from_ca_no_notify("DEMO:BI", "VAL", EpicsValue::Enum(bi_val))
                 .await;
         }
     });

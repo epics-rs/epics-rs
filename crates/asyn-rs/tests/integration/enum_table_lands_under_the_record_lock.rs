@@ -158,7 +158,7 @@ fn subscribe(db: &PvDatabase, field: &str) -> EventReader {
 /// A synchronous dbPutField of VAL, made on this thread.
 fn put_val(db: &PvDatabase, value: EpicsValue) {
     let held = db.lock_for_put(REC, "VAL", &value);
-    db.put_record_field_from_ca_already_locked(held, value)
+    db.put_record_field_from_ca_no_notify_already_locked(held, value)
         .expect("put accepted");
 }
 

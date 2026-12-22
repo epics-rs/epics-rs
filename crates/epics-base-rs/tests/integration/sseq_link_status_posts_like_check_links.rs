@@ -177,7 +177,7 @@ async fn sseq_link_status_event_counts_match_oracle_ioc() {
         ),
     ];
     for (field, value, want) in steps {
-        db.put_record_field_from_ca("Q", field, value)
+        db.put_record_field_from_ca_no_notify("Q", field, value)
             .await
             .unwrap();
         let got = events(&mut rxs, &want).await;
@@ -218,7 +218,7 @@ async fn sseq_link_types_never_post() {
         ("PROC", EpicsValue::Short(1)),
     ];
     for (field, value) in puts {
-        db.put_record_field_from_ca("Q", field, value)
+        db.put_record_field_from_ca_no_notify("Q", field, value)
             .await
             .unwrap();
         epics_base_rs::runtime::task::sleep(PASS).await;
@@ -315,7 +315,7 @@ record(sseq, "Q") {
     let mut dol2v = rxs.pop().expect("DOL2V");
     let mut passes = Vec::new();
     for field in ["WAIT2", "WAIT1", "PROC"] {
-        db.put_record_field_from_ca("Q", field, EpicsValue::Short(1))
+        db.put_record_field_from_ca_no_notify("Q", field, EpicsValue::Short(1))
             .await
             .unwrap();
         let (rx, seen) = posts_then_600_ms(dol2v, 1).await.unwrap();

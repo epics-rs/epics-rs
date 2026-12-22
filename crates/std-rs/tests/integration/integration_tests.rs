@@ -75,7 +75,7 @@ record(throttle, "TEST:THR") {
         .put("TEST:THR", EpicsValue::Double(20.0))
         .await
         .unwrap();
-    db.put_record_field_from_ca("TEST:THR", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("TEST:THR", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -397,7 +397,7 @@ record(epid, "TEST:PIDSUP") {
     // invent a udf clear (the original bug auto-cleared udf after
     // cycle 1 because VAL == 0.0 is not NaN), and do_pid must not run.
     for _ in 0..5 {
-        db.put_record_field_from_ca("TEST:PIDSUP", "PROC", EpicsValue::Short(1))
+        db.put_record_field_from_ca_no_notify("TEST:PIDSUP", "PROC", EpicsValue::Short(1))
             .await
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -574,7 +574,7 @@ record(epid, "TEST:PIDCLF") {
 
     // Process 5 cycles — the STPL link can never resolve.
     for _ in 0..5 {
-        db.put_record_field_from_ca("TEST:PIDCLF", "PROC", EpicsValue::Short(1))
+        db.put_record_field_from_ca_no_notify("TEST:PIDCLF", "PROC", EpicsValue::Short(1))
             .await
             .unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -1175,7 +1175,7 @@ async fn put_and_process(
     v: f64,
 ) {
     server.put(name, EpicsValue::Double(v)).await.unwrap();
-    db.put_record_field_from_ca(name, "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify(name, "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -1193,7 +1193,7 @@ async fn test_throttle_sync_defers_behind_a_queued_value() {
         "the second value is queued behind the cooldown"
     );
 
-    db.put_record_field_from_ca("TEST:THRSYNCQ", "SYNC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("TEST:THRSYNCQ", "SYNC", EpicsValue::Short(1))
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(30)).await;
@@ -1240,7 +1240,7 @@ async fn test_throttle_deferred_sync_stays_pending_when_the_put_fails() {
     put_and_process(&server, &db, "TEST:THRSYNCE", 1.0).await;
     put_and_process(&server, &db, "TEST:THRSYNCE", 2.0).await;
 
-    db.put_record_field_from_ca("TEST:THRSYNCE", "SYNC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("TEST:THRSYNCE", "SYNC", EpicsValue::Short(1))
         .await
         .unwrap();
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -1459,7 +1459,7 @@ record(epid, "E") {
             .unwrap(),
     )
     .await;
-    db.put_record_field_from_ca("E", "PROC", EpicsValue::Char(1))
+    db.put_record_field_from_ca_no_notify("E", "PROC", EpicsValue::Char(1))
         .await
         .unwrap();
     let rec = db.get_record("E").unwrap();
@@ -1548,7 +1548,7 @@ record(calc, "K") { field(CALC, "C+1") field(INPC, "K") field(INPA, "TC.SEVR NPP
     let put = |field: &'static str, v: i16| {
         let db = db.clone();
         async move {
-            db.put_record_field_from_ca("TC", field, EpicsValue::Short(v))
+            db.put_record_field_from_ca_no_notify("TC", field, EpicsValue::Short(v))
                 .await
                 .unwrap()
         }
@@ -1661,7 +1661,7 @@ record(ao, "P") { field(FLNK, "TX") }
     let put = |rec: &'static str, v: f64| {
         let db = db.clone();
         async move {
-            db.put_record_field_from_ca(rec, "VAL", EpicsValue::Double(v))
+            db.put_record_field_from_ca_no_notify(rec, "VAL", EpicsValue::Double(v))
                 .await
                 .unwrap()
         }
@@ -1722,7 +1722,7 @@ record(ao, "W2") { field(OUT, "E2.UDF NPP") }
             .unwrap();
     }
     for e in ["E1", "E2"] {
-        db.put_record_field_from_ca(e, "PROC", EpicsValue::Char(1))
+        db.put_record_field_from_ca_no_notify(e, "PROC", EpicsValue::Char(1))
             .await
             .unwrap();
     }
@@ -1764,7 +1764,7 @@ record(ao, "W2") { field(OUT, "E2.UDF NPP") }
             .unwrap();
     }
     for e in ["E1", "E2"] {
-        db.put_record_field_from_ca(e, "PROC", EpicsValue::Char(1))
+        db.put_record_field_from_ca_no_notify(e, "PROC", EpicsValue::Char(1))
             .await
             .unwrap();
     }
@@ -1795,7 +1795,11 @@ record(ao, "W") { field(OUT, "E.UDF NPP") }
         .unwrap();
     let put = |rec: &'static str, field: &'static str, v: EpicsValue| {
         let db = db.clone();
-        async move { db.put_record_field_from_ca(rec, field, v).await.unwrap() }
+        async move {
+            db.put_record_field_from_ca_no_notify(rec, field, v)
+                .await
+                .unwrap()
+        }
     };
     let alarm = || {
         let rec = db.get_record("E").unwrap();
@@ -1855,7 +1859,7 @@ record(epid, "EE") { field(SMSL, "closed_loop") field(KP, "1") field(INP, "CV") 
             .unwrap();
     }
     for rec in ["EF", "ED", "EA", "EB", "EC", "EE"] {
-        db.put_record_field_from_ca(rec, "PROC", EpicsValue::Char(1))
+        db.put_record_field_from_ca_no_notify(rec, "PROC", EpicsValue::Char(1))
             .await
             .unwrap();
     }

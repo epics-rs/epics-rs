@@ -52,7 +52,7 @@ async fn the_completing_pass_does_not_wait_for_the_records_band() {
     });
     is_busy.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
 
-    db.put_record_field_from_ca("OUT", "VAL", EpicsValue::Double(4.0))
+    db.put_record_field_from_ca_no_notify("OUT", "VAL", EpicsValue::Double(4.0))
         .await
         .unwrap();
     let out = db.get_record("OUT").unwrap();
@@ -94,7 +94,7 @@ async fn the_completing_pass_waits_for_the_low_band() {
     });
     is_busy.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
 
-    db.put_record_field_from_ca("OUT", "VAL", EpicsValue::Double(4.0))
+    db.put_record_field_from_ca_no_notify("OUT", "VAL", EpicsValue::Double(4.0))
         .await
         .unwrap();
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
@@ -148,7 +148,7 @@ record(ao, "TGT") { field(SCAN, "Event") field(EVNT, "117") }
     open_links(&db).await;
     let (releases, holds) = hold(&[CallbackPriority::Low, CallbackPriority::High]);
 
-    db.put_record_field_from_ca("OUT", "VAL", EpicsValue::Double(4.0))
+    db.put_record_field_from_ca_no_notify("OUT", "VAL", EpicsValue::Double(4.0))
         .await
         .unwrap();
     let out = db.get_record("OUT").unwrap();
@@ -235,7 +235,7 @@ async fn a_refused_put_that_processes_waits_for_the_low_band() {
     let db = refused("0").await;
     let (releases, holds) = hold(&[CallbackPriority::Low]);
 
-    db.put_record_field_from_ca("OUT", "VAL", EpicsValue::String("A+".into()))
+    db.put_record_field_from_ca_no_notify("OUT", "VAL", EpicsValue::String("A+".into()))
         .await
         .unwrap();
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
@@ -271,7 +271,7 @@ async fn a_refused_put_that_does_not_process_completes_on_the_medium_band() {
     let db = refused("1").await;
     let (releases, holds) = hold(&[CallbackPriority::Low, CallbackPriority::High]);
 
-    db.put_record_field_from_ca("OUT", "VAL", EpicsValue::String("A+".into()))
+    db.put_record_field_from_ca_no_notify("OUT", "VAL", EpicsValue::String("A+".into()))
         .await
         .unwrap();
     let out = db.get_record("OUT").unwrap();
@@ -317,7 +317,7 @@ record(calcout, "DLY") { field(CALC, "1") field(ODLY, "0.5") }
     db.process_cp_links_on_connect().await;
     open_links(&db).await;
 
-    db.put_record_field_from_ca("OUT", "VAL", EpicsValue::String("A+".into()))
+    db.put_record_field_from_ca_no_notify("OUT", "VAL", EpicsValue::String("A+".into()))
         .await
         .unwrap();
     let (out, dly) = (db.get_record("OUT").unwrap(), db.get_record("DLY").unwrap());

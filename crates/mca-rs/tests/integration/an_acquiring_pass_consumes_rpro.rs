@@ -131,7 +131,7 @@ fn a_stop_dbpf_during_the_status_read_goes_out_after_it() {
         db.ioc_init().await;
         log.lock().unwrap().clear();
 
-        db.put_record_field_from_ca("M", "PROC", EpicsValue::String("1".into()))
+        db.put_record_field_from_ca_no_notify("M", "PROC", EpicsValue::String("1".into()))
             .await
             .unwrap();
         db.put_record_field_from_ca_no_notify("M", "STOP", EpicsValue::String("1".into()))

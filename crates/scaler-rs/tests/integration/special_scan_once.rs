@@ -97,7 +97,7 @@ async fn r11_c11_cnt_put_on_a_non_passive_scaler_scans_once() {
 async fn r11_c11_passive_scaler_is_processed_once_by_the_put_itself() {
     let db = scaler_db(ScanType::Passive).await;
 
-    db.put_record_field_from_ca("SCAL", "CNT", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SCAL", "CNT", EpicsValue::Short(1))
         .await
         .unwrap();
 

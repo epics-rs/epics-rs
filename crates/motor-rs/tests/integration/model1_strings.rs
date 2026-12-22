@@ -226,7 +226,7 @@ record(motor, "S:post") { field(DTYP, "TestStrings") field(OUT, "#C47 S0 @") fie
     let put = |field: &'static str, value: EpicsValue| {
         let db = db.clone();
         async move {
-            db.put_record_field_from_ca("S:post", field, value)
+            db.put_record_field_from_ca_no_notify("S:post", field, value)
                 .await
                 .unwrap()
         }
@@ -287,7 +287,7 @@ record(motor, "S:pp") { field(DTYP, "TestStrings") field(OUT, "#C42 S0 @") field
             .any(|c| matches!(c, MotorCommand::MoveStrings { .. })),
         "{at_init:?}"
     );
-    db.put_record_field_from_ca("S:pp", "VAL", EpicsValue::Double(5.0))
+    db.put_record_field_from_ca_no_notify("S:pp", "VAL", EpicsValue::Double(5.0))
         .await
         .unwrap();
     let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::MoveAbsolute { .. })).await;
@@ -319,7 +319,7 @@ record(motor, "S:jog") { field(DTYP, "TestStrings") field(OUT, "#C43 S0 @") fiel
     .await;
     db.scan_control().run();
     sent(&mut rx);
-    db.put_record_field_from_ca("S:jog", "JOGF", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("S:jog", "JOGF", EpicsValue::Short(1))
         .await
         .unwrap();
     let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::MoveVelocity { .. })).await;
@@ -329,7 +329,7 @@ record(motor, "S:jog") { field(DTYP, "TestStrings") field(OUT, "#C43 S0 @") fiel
     assert_eq!(jogs.len(), 1, "{commands:?}");
     assert_eq!(jogs[0].0, Some(&strings("MO", "MF")), "{commands:?}");
 
-    db.put_record_field_from_ca("S:jog", "JVEL", EpicsValue::Double(2.0))
+    db.put_record_field_from_ca_no_notify("S:jog", "JVEL", EpicsValue::Double(2.0))
         .await
         .unwrap();
     let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::JogVelocity { .. })).await;
@@ -367,7 +367,7 @@ record(motor, "S:none") { field(DTYP, "TestStrings") field(OUT, "#C44 S0 @") fie
     .await;
     db.scan_control().run();
     sent(&mut rx);
-    db.put_record_field_from_ca("S:none", "VAL", EpicsValue::Double(5.0))
+    db.put_record_field_from_ca_no_notify("S:none", "VAL", EpicsValue::Double(5.0))
         .await
         .unwrap();
     let commands = sent_until(&mut rx, |c| matches!(c, MotorCommand::MoveAbsolute { .. })).await;

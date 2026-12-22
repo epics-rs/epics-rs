@@ -196,7 +196,7 @@ async fn an_accepted_put_writes_no_line() {
     let db = build().await;
     forget(&mut sink);
 
-    db.put_record_field_from_ca("T:SUB", "DESC", EpicsValue::String("ok".into()))
+    db.put_record_field_from_ca_no_notify("T:SUB", "DESC", EpicsValue::String("ok".into()))
         .await
         .unwrap();
     assert_eq!(heard(&mut sink), "");

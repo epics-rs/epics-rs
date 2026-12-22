@@ -101,7 +101,7 @@ async fn a_failed_axis_write_leaves_the_record_at_write_invalid() {
         ("SERVO", EpicsValue::Short(1)),
         ("MOVE", EpicsValue::Double(5.0)),
     ] {
-        db.put_record_field_from_ca(name, "VAL", value)
+        db.put_record_field_from_ca_no_notify(name, "VAL", value)
             .await
             .unwrap();
         idle(&db, name).await;

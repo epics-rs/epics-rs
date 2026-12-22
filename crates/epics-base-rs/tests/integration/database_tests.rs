@@ -1122,7 +1122,7 @@ async fn test_putf_survives_async_round_trip_and_clears_on_completion() {
     // Drive a CA put. AsyncRecord returns AsyncPending, so the
     // process call returns with PACT=true; PUTF must stay TRUE.
     let _ = db
-        .put_record_field_from_ca("ASYNC_PUTF", "VAL", EpicsValue::Double(7.0))
+        .put_record_field_from_ca_no_notify("ASYNC_PUTF", "VAL", EpicsValue::Double(7.0))
         .await;
 
     {
@@ -1182,7 +1182,7 @@ async fn test_put_record_field_from_ca_clears_udf_on_primary_field_write() {
     }
 
     let _ = db
-        .put_record_field_from_ca("UDF_ASYNC", "VAL", EpicsValue::Double(7.0))
+        .put_record_field_from_ca_no_notify("UDF_ASYNC", "VAL", EpicsValue::Double(7.0))
         .await;
 
     // AsyncRecord returns AsyncPending; PACT is set, process bailed
@@ -1333,7 +1333,7 @@ async fn test_putf_propagates_mid_cycle_via_async_target_out_link() {
     // stays in flight — PUTF must be set on TGT before that return
     // and stay set until completion.
     let _ = db
-        .put_record_field_from_ca("PROP_SRC", "VAL", EpicsValue::Double(11.0))
+        .put_record_field_from_ca_no_notify("PROP_SRC", "VAL", EpicsValue::Double(11.0))
         .await;
 
     let tgt = db.get_record("PROP_TGT").unwrap();

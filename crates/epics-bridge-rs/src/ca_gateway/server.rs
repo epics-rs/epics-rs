@@ -40,13 +40,9 @@ use crate::match_lane::MatchLane;
 use super::access::{AccessConfig, AccessSlot};
 use super::beacon::BeaconAnomaly;
 use super::cache::{CacheTimeouts, PvCache};
-// `CommandHandler` (the control-PV command owner) is used on all targets;
-// `GatewayCommand` is referenced only by the cfg(unix) signal handler, so
-// importing it unconditionally is an unused import on non-Unix.
 #[cfg(tokio_backend)]
 use super::command::CommandHandler;
-#[cfg(unix)]
-use super::command::GatewayCommand;
+use super::control::RunEnd;
 #[cfg(tokio_backend)]
 use super::downstream::DownstreamServer;
 use super::putlog::{PutLog, PutLogScope};
@@ -264,7 +260,9 @@ impl CacheMode {
 /// The manual impl redacts the two TLS fields to a presence marker.
 #[derive(Clone)]
 pub struct GatewayConfig {
-    /// Path to `.pvlist` file.
+    /// Path to `.pvlist` file. When this and [`Self::pvlist_content`] are
+    /// both `None`, `gateway.pvlist` in the working directory if there is
+    /// one.
     pub pvlist_path: Option<PathBuf>,
     /// Inline pvlist content (alternative to file).
     pub pvlist_content: Option<String>,
@@ -391,6 +389,18 @@ impl GatewayConfig {
         } else {
             explicit.or_else(|| Self::default().report_path)
         }
+    }
+
+    /// Name the default files in `dir` for what names none, as C
+    /// `gateResources::gateResources` does (gateResources.cc:313-327), so
+    /// that a reload reads what the start did.
+    #[cfg(tokio_backend)]
+    fn with_default_files(mut self, dir: &std::path::Path) -> Self {
+        let present = |name| Some(dir.join(name)).filter(|path| path.is_file());
+        if self.pvlist_path.is_none() && self.pvlist_content.is_none() {
+            self.pvlist_path = present("gateway.pvlist");
+        }
+        self
     }
 }
 
@@ -586,6 +596,13 @@ impl GatewayServer {
     /// constructs downstream CA server. Does not start any I/O — call
     /// [`GatewayServer::run`] for that.
     pub async fn build(config: GatewayConfig) -> BridgeResult<Self> {
+        Self::build_in(std::path::Path::new(""), config).await
+    }
+
+    /// [`Self::build`] with the default files looked for in `dir`.
+    async fn build_in(dir: &std::path::Path, config: GatewayConfig) -> BridgeResult<Self> {
+        let config = config.with_default_files(dir);
+
         // Load .pvlist
         let pvlist = if let Some(path) = &config.pvlist_path {
             let mut p = super::pvlist::parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
@@ -601,41 +618,13 @@ impl GatewayServer {
             p.resolve_hosts().await?;
             p
         } else {
-            // No pvlist configured. C ca-gateway does NOT deny everything
-            // here: `gateResources.cc:318-321` auto-loads a `gateway.pvlist`
-            // from the working directory when present, and `gateAs.cc:430-445`
-            // otherwise installs an implicit `.* ALLOW` rule so every PV is
-            // served (documented at Gateway.html:742-745). Mirror that so a
-            // no-argument / default-file deployment is a pass-through gateway
-            // rather than a black hole that rejects every downstream search
-            // before any upstream lookup. An operator who genuinely wants
-            // deny-all sets `pvlist_content: Some(String::new())` (handled
-            // above), so the two intents stay distinct.
-            const DEFAULT_PVLIST_FILE: &str = "gateway.pvlist";
-            let default_path = std::path::Path::new(DEFAULT_PVLIST_FILE);
-            if default_path.is_file() {
-                tracing::info!(
-                    file = DEFAULT_PVLIST_FILE,
-                    "ca-gateway-rs: no pvlist configured; loading default \
-                     gateway.pvlist from the working directory \
-                     (parity with gateResources.cc:318-321)"
-                );
-                let mut p = super::pvlist::parse_pvlist_file(default_path, super::PVLIST_SYNTAX)?;
-                p.resolve_hosts().await?;
-                p
-            } else {
-                tracing::info!(
-                    "ca-gateway-rs: no pvlist configured and no default \
-                     gateway.pvlist found; installing implicit '.* ALLOW' rule \
-                     (parity with gateAs.cc:430-445)"
-                );
-                // Reuse the parser so the implicit rule is byte-for-byte the
-                // structure of a hand-written `.* ALLOW` line: an anchored
-                // `^.*$` regex, default ASG, and ca-gateway's default ASL 1.
-                // No host tokens, so `resolve_hosts()` is a no-op and is
-                // skipped.
-                super::pvlist::parse_pvlist(".* ALLOW", super::PVLIST_SYNTAX)?
-            }
+            // C ca-gateway does not deny everything here: gateAs.cc:430-445
+            // installs an implicit `.* ALLOW` (Gateway.html:742-745).
+            tracing::info!(
+                "ca-gateway-rs: no pvlist configured and no default \
+                 gateway.pvlist found; installing implicit '.* ALLOW' rule"
+            );
+            super::pvlist::parse_pvlist(".* ALLOW", super::PVLIST_SYNTAX)?
         };
         let pvlist = Arc::new(ArcSwap::from_pointee(pvlist));
 
@@ -1213,21 +1202,10 @@ impl GatewayServer {
         // gateServer main loop). `quit*` fires `self.shutdown`.
         let control_handle = {
             self.control_flags.clone().map(|flags| {
-                let handler = CommandHandler::new(
-                    self.cache.clone(),
-                    self.pvlist.clone(),
-                    self.access.clone(),
-                    self.config.pvlist_path.clone(),
-                    self.config.access_path.clone(),
-                )
-                .with_upstream(self.upstream.clone())
-                .with_beacon_anomaly(self.beacon_anomaly.clone())
-                .with_stats(stats.clone())
-                .with_report_path(self.config.report_path.clone());
                 super::control::spawn_control_owner(
                     &reactor,
                     flags,
-                    handler,
+                    self.command_handler(),
                     self.shadow_db.clone(),
                     self.config.command_path.clone(),
                     self.shutdown.clone(),
@@ -1331,6 +1309,21 @@ impl GatewayServer {
         downstream_result
     }
 
+    /// What runs the commands of the signals and of the control PVs.
+    fn command_handler(&self) -> CommandHandler {
+        CommandHandler::new(
+            self.cache.clone(),
+            self.pvlist.clone(),
+            self.access.clone(),
+            self.config.pvlist_path.clone(),
+            self.config.access_path.clone(),
+        )
+        .with_upstream(self.upstream.clone())
+        .with_beacon_anomaly(self.beacon_anomaly.clone())
+        .with_stats(self.stats.clone())
+        .with_report_path(self.config.report_path.clone())
+    }
+
     /// Spawn the Unix signal watchers.
     ///
     /// - **SIGUSR1** re-reads the command file (when one is configured),
@@ -1346,16 +1339,11 @@ impl GatewayServer {
         &self,
         reactor: &epics_base_rs::runtime::task::Reactor,
     ) -> Option<epics_base_rs::runtime::task::TaskHandle<()>> {
+        use super::command::GatewayCommand;
+        use tokio::signal::unix::{SignalKind, signal};
+
         let cmd_path = self.config.command_path.clone();
-        let pvlist_path = self.config.pvlist_path.clone();
-        let access_path = self.config.access_path.clone();
-        let report_path = self.config.report_path.clone();
-        let cache = self.cache.clone();
-        let pvlist = self.pvlist.clone();
-        let access = self.access.clone();
-        let upstream = self.upstream.clone();
-        let beacon_anomaly = self.beacon_anomaly.clone();
-        let stats = self.stats.clone();
+        let handler = self.command_handler();
 
         Some(reactor.spawn(async move {
             use tokio::signal::unix::{SignalKind, signal};
@@ -1373,11 +1361,6 @@ impl GatewayServer {
                     return;
                 }
             };
-            let handler = CommandHandler::new(cache, pvlist, access, pvlist_path, access_path)
-                .with_upstream(upstream)
-                .with_beacon_anomaly(beacon_anomaly)
-                .with_stats(stats)
-                .with_report_path(report_path);
             tracing::info!(
                 command_file = ?cmd_path.as_ref().map(|p| p.display().to_string()),
                 "ca-gateway-rs: SIGUSR1/SIGUSR2 handlers armed"
@@ -1609,8 +1592,7 @@ mod tests {
         // No pvlist path AND no inline content: C ca-gateway serves every
         // PV through an implicit `.* ALLOW` rule (gateAs.cc:430-445), not a
         // deny-all. Assumes no `gateway.pvlist` exists in the crate's
-        // working directory (it does not) — the default-file probe is the
-        // thin `is_file()` branch above, exercised by `parse_pvlist_file`.
+        // working directory (it does not).
         let config = GatewayConfig {
             // Ephemeral bind — see `build_with_minimal_config`.
             server_port: Some(0),
@@ -1623,6 +1605,47 @@ mod tests {
             "no-pvlist gateway must serve all PVs via implicit .* ALLOW"
         );
         assert!(pvlist.match_name("another.unlikely.name").is_some());
+    }
+
+    /// The `gateway.pvlist` read for want of a configured one is read again
+    /// by a reload, and no other `gateway.pvlist` stands in for a pvlist
+    /// given inline.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_reload_rereads_the_default_pvlist_the_start_read() {
+        use super::super::command::GatewayCommand;
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gateway.pvlist");
+        for (inline, serves) in [
+            (None, ("OLD:x", "NEW:x")),
+            (
+                Some("INLINE:.* ALLOW\n".to_string()),
+                ("INLINE:x", "INLINE:x"),
+            ),
+        ] {
+            std::fs::write(&file, "OLD:.* ALLOW\n").unwrap();
+            let config = GatewayConfig {
+                server_port: Some(0),
+                pvlist_content: inline,
+                report_path: None,
+                ..Default::default()
+            };
+            let gw = GatewayServer::build_in(dir.path(), config).await.unwrap();
+            let served = |names: [&'static str; 3]| {
+                let pvlist = gw.pvlist().load_full();
+                names.map(|name| pvlist.match_name(name).is_some())
+            };
+            let names = ["OLD:x", "NEW:x", "INLINE:x"];
+            assert_eq!(served(names), names.map(|name| name == serves.0));
+
+            std::fs::write(&file, "NEW:.* ALLOW\n").unwrap();
+            gw.commands
+                .dispatch(crate::ca_gateway::command::GatewayCommand::ReloadAccess)
+                .await
+                .unwrap();
+            assert_eq!(served(names), names.map(|name| name == serves.1));
+        }
     }
 
     // Same reason as `build_with_minimal_config`: the gateway builds a name-servers-only

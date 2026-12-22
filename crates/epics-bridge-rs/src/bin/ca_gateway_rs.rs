@@ -32,7 +32,8 @@ use epics_bridge_rs::ca_gateway::{PutLogScope, RestartPolicy, supervise};
     version
 )]
 struct Args {
-    /// Path to .pvlist access list file
+    /// Path to .pvlist access list file (default: gateway.pvlist in the
+    /// working directory, if there is one)
     #[arg(long)]
     pvlist: Option<PathBuf>,
 

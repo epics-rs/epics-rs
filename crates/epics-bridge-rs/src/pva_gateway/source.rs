@@ -1066,19 +1066,35 @@ impl SourcePolicy {
         waited: impl Fn(String) -> F,
     ) -> Option<T> {
         let in_force = || self.access.load().map().number;
-        loop {
+        // A match is awaited, so the list can be replaced under it.
+        let forwards_to = async || loop {
             let served_by = in_force();
-            let upstream = self.admit(name, peer).await?.into_owned();
+            let upstream = self.admit(name, peer).await.map(Cow::into_owned);
+            if served_by == in_force() {
+                return (served_by, upstream);
+            }
+        };
+        let (mut served_by, mut upstream) = forwards_to().await;
+        while let Some(to) = upstream.clone() {
             let given = self
                 .rights
-                .while_allowed(waited(upstream.clone()), || async {
-                    served_by == in_force()
-                        || self.admit(name, peer).await.as_deref() == Some(&*upstream)
-                });
-            if let Some(given) = given.await {
+                .while_allowed(waited(to), || async {
+                    served_by == in_force() || forwards_to().await.1 == upstream
+                })
+                .await;
+            let now = if served_by == in_force() {
+                (served_by, upstream.clone())
+            } else {
+                forwards_to().await
+            };
+            if let Some(given) = given
+                && now.1 == upstream
+            {
                 return given;
             }
+            (served_by, upstream) = now;
         }
+        None
     }
 
     /// The upstream name `name` forwards to, or `None` when the gateway or
@@ -5670,6 +5686,89 @@ ASG(LOCKED) {
         src.notify_channel_open(b"US:A", &ctx, &ChannelControl::new(1, tx));
         assert_eq!(closed.try_recv().ok().map(|c| c.sid()), Some(1));
         assert!(!src.has_pv_checked(b"US:A", ctx).await);
+    }
+
+    /// A CREATE the pvlist refuses is admitted when a reload allows its name
+    /// while the match is on the lane.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_in_flight_across_a_reload_goes_by_the_new_list() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (upstream, _pv) = writable_upstream("US:A");
+        let src = source_pinned_at(upstream.tcp_addr());
+        src.set_pvlist(pvlist(".* ALLOW\nUS:A DENY\n"));
+        let lane = MatchLane::pva_gateway().hold();
+        let create = tokio::spawn({
+            let src = src.clone();
+            async move {
+                src.has_pv_checked(b"US:A", make_ctx("", "", "anonymous"))
+                    .await
+            }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            while lane.waiting() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the match reached the lane");
+        src.set_pvlist(pvlist(".* ALLOW\n"));
+        drop(lane);
+        assert!(
+            create.await.unwrap(),
+            "refused by the list the reload replaced"
+        );
+    }
+
+    /// An upstream's answer that comes while a reloaded list has yet to match
+    /// the name goes to no peer the list refuses the name to, nor for the
+    /// upstream it moves the name off.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_answer_ahead_of_a_reloads_match_goes_by_the_new_list() {
+        use fact_budget::FACT_BUDGET;
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for (reloaded, given) in [
+            (".* ALLOW\nGW:N DENY\n", None),
+            ("GW:N ALIAS US:NEW\n", Some("US:NEW")),
+            ("GW:N ALIAS US:OLD\n", Some("US:OLD")),
+        ] {
+            let src = make_source();
+            src.set_pvlist(pvlist("GW:N ALIAS US:OLD\n"));
+            let (answer, answered) = tokio::sync::watch::channel(false);
+            let (asked, mut asks) = tokio::sync::mpsc::unbounded_channel();
+            let served = tokio::spawn({
+                let src = src.clone();
+                async move {
+                    let upstream = |upstream: String| {
+                        let mut answered = answered.clone();
+                        asked.send(()).unwrap();
+                        async move {
+                            answered.wait_for(|up| *up).await.ok()?;
+                            Some(upstream)
+                        }
+                    };
+                    src.policy.while_served(b"GW:N", None, upstream).await
+                }
+            });
+            asks.recv().await.expect("asks the upstream");
+            let lane = MatchLane::pva_gateway().hold();
+            src.set_pvlist(pvlist(reloaded));
+            answer.send_replace(true);
+            epics_base_rs::runtime::task::timeout(FACT_BUDGET, async {
+                while lane.waiting() == 0 && !served.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the new list is asked");
+            drop(lane);
+            assert_eq!(served.await.unwrap().as_deref(), given, "{reloaded:?}");
+        }
     }
 
     /// A CREATE waiting for an upstream that is away is answered by the list

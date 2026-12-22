@@ -3501,10 +3501,11 @@ mod tests {
         let (attempt, attempts) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for sock in listener.incoming() {
-                drop(sock);
+                // Before the drop, which ends the attempt for the client.
                 if attempt.send(()).is_err() {
                     break;
                 }
+                drop(sock);
             }
         });
         let client = PvaClient::builder().timeout(FACT_BUDGET).build();

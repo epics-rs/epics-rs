@@ -697,6 +697,28 @@ pub(crate) mod registered_in_dns {
         );
     }
 
+    /// The server is run once the exit callbacks have.
+    #[test]
+    fn a_process_that_exits_starts_no_server() {
+        if own_process::is_child() {
+            child(async {
+                let server = registered(CaServer::builder()).await;
+                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                exit::at_exit("ca_signal_exit", || drop(tx));
+                std::thread::spawn(|| exit::exit(3));
+                let _ = rx.await;
+                server.run().await.unwrap();
+            });
+        }
+        let test = "ca_signal_exit::registered_in_dns::a_process_that_exits_starts_no_server";
+        let dns = Dns::start(|_| Answer::After(Duration::ZERO));
+        let (mut child, rx) = spawn_child_with(test, None, None, &[(DNS, dns.addr.to_string())]);
+        let status = ended(&mut child, FACT_BUDGET).expect("the process outlived its exit");
+        assert!(by_exit(status), "{status:?}");
+        let log: Vec<String> = rx.iter().collect();
+        assert_eq!(dns.arrived.try_iter().count(), 0, "{log:?}");
+    }
+
     /// `main` gives up on its server and returns: no exit callback runs.
     #[test]
     fn main_drops_its_run() {

@@ -1050,6 +1050,10 @@ impl CaServer {
         let runtime = tokio::runtime::Handle::try_current()
             .expect("CaServer::run is awaited on the runtime its listeners bind sockets to");
         let (started, left_writes, exiting) = Started::new(runtime, self.audit.clone());
+        // The exit callbacks may have run without this run's own.
+        if epics_base_rs::runtime::exit::exiting() {
+            std::future::pending::<()>().await;
+        }
         tokio::pin!(stop);
 
         // Drain coordination — shared between the TCP listener

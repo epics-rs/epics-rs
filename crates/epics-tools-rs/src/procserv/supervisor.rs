@@ -172,6 +172,8 @@ struct SupervisorState {
     inbound_tx: mpsc::Sender<(ClientId, InboundEvent)>,
     inbound_rx: mpsc::Receiver<(ClientId, InboundEvent)>,
     incoming_rx: mpsc::Receiver<IncomingClient>,
+    /// The accept loops, each the owner of its socket's file.
+    accepting: JoinSet<()>,
     clients: HashMap<ClientId, ClientEntry>,
     child: Option<ChildSlot>,
     gate: LaunchGate,
@@ -233,6 +235,13 @@ struct ChildSlot {
     /// Wall-clock spawn time for the welcome banner's "@@@ Child started
     /// at:" line (C `IOCStart`, `clientFactory.cc:130-132`).
     started_wall: SystemTime,
+}
+
+impl ChildSlot {
+    fn kill(&self, kill_signal: i32) {
+        let _ = self.handle.signal(kill_signal);
+        let _ = self.handle.signal(libc::SIGKILL);
+    }
 }
 
 impl SupervisorState {
@@ -311,9 +320,9 @@ impl SupervisorState {
         // log endpoint in `bind_endpoints`, C `acceptFactory(..., true)`
         // procServ.cc:533) flows to each accepted client and gates its input
         // (client.rs read task).
+        let mut accepting = JoinSet::new();
         for pl in listeners {
-            let tx = incoming_tx.clone();
-            tokio::spawn(pl.accept(tx));
+            accepting.spawn(pl.accept(incoming_tx.clone()));
         }
         // Drop our copy so listeners' txs are the only owners.
         drop(incoming_tx);
@@ -340,6 +349,7 @@ impl SupervisorState {
             inbound_tx,
             inbound_rx,
             incoming_rx,
+            accepting,
             clients: HashMap::new(),
             child: None,
             restart_tracker: RestartTracker::new(),
@@ -357,25 +367,37 @@ impl SupervisorState {
         })
     }
 
-    /// The event loop, and the end of the server after it.
+    /// The event loop, and the end of the server after it: no socket is left,
+    /// and no child.
     ///
     /// The clients have [`CLIENT_SEND_TIMEOUT`] in all to take what they are
-    /// still to be told; the end of the server waits for none beyond that.
+    /// still to be told, and so has the child to die; the end of the server
+    /// waits for none beyond that.
     async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
         let ended = self.event_loop(shutdown).await;
-        let farewell = async {
-            self.stop_child().await;
+        let dying = self.stop_child();
+        self.accepting.shutdown().await;
+        let gone = async {
+            if let Some(mut slot) = dying {
+                // Its events end once it is reaped.
+                while slot.rx.recv().await.is_some() {}
+            }
+        };
+        let told = async {
+            self.deliver().await;
             let mut closing = JoinSet::new();
             for (_, client) in self.clients.drain() {
                 closing.spawn(client.handle.close());
             }
             closing.join_all().await;
         };
-        if tokio::time::timeout(CLIENT_SEND_TIMEOUT, farewell)
+        if tokio::time::timeout(CLIENT_SEND_TIMEOUT, async { tokio::join!(gone, told) })
             .await
             .is_err()
         {
-            tracing::warn!("procserv-rs: ending with clients that do not read");
+            tracing::warn!(
+                "procserv-rs: ending with a client that does not read or a child that does not die"
+            );
         }
         ended
     }
@@ -617,18 +639,12 @@ impl SupervisorState {
     ///
     /// C teardown is two-step: the configurable `killSig` (procServ.cc:637),
     /// then an unconditional `SIGKILL` to the group (processFactory.cc:117),
-    /// so a child that traps `killSig` does not survive the server. Between the
-    /// two, as in C, everybody is told.
-    async fn stop_child(&mut self) {
-        if let Some(slot) = &self.child {
-            let _ = slot.handle.signal(self.config.child.kill_signal);
-            self.say_child_is_shutting_down();
-        }
-        self.deliver().await;
-        // Out of its slot only now: given up above, it is left to `drop`.
-        if let Some(slot) = self.child.take() {
-            let _ = slot.handle.signal(libc::SIGKILL);
-        }
+    /// so a child that traps `killSig` does not survive the server.
+    fn stop_child(&mut self) -> Option<ChildSlot> {
+        let slot = self.child.take()?;
+        slot.kill(self.config.child.kill_signal);
+        self.say_child_is_shutting_down();
+        Some(slot)
     }
 
     /// Launch the child the gate asked for.
@@ -930,6 +946,7 @@ impl SupervisorState {
             inbound_tx,
             inbound_rx,
             incoming_rx,
+            accepting: JoinSet::new(),
             clients: HashMap::new(),
             child: None,
             restart_tracker: RestartTracker::new(),
@@ -1005,10 +1022,9 @@ impl Drop for SupervisorState {
         if let Some(p) = &self.config.logging.pid_path {
             remove_pid_file(p);
         }
-        if let Some(slot) = self.child.as_ref() {
-            // `run` was dropped: the signals of `stop_child`, unannounced.
-            let _ = slot.handle.signal(self.config.child.kill_signal);
-            let _ = slot.handle.signal(libc::SIGKILL);
+        if let Some(slot) = &self.child {
+            // `run` was dropped.
+            slot.kill(self.config.child.kill_signal);
         }
     }
 }
@@ -1257,6 +1273,36 @@ mod tests {
             told = told => assert!(told < CLIENT_SEND_TIMEOUT, "{told:?}"),
             ended = ended => panic!("{ended:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn the_end_leaves_no_child_and_no_socket_file() {
+        use crate::procserv::endpoint::parse_endpoint;
+
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("control");
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/sleep".into();
+        cfg.child.args = vec!["600".into()];
+        let spec = format!("unix:{}", socket.display());
+        cfg.listen.control = vec![parse_endpoint(&spec, true).unwrap()];
+        let mut state = SupervisorState::bootstrap(cfg.into(), None, None)
+            .await
+            .unwrap();
+        state.launch_child(false).unwrap();
+        let pid = state.child.as_ref().unwrap().handle.pid();
+        // The accept loop has begun.
+        tokio::net::UnixStream::connect(&socket).await.unwrap();
+
+        let ended = state.run_until(Box::pin(std::future::ready(()))).await;
+        assert_eq!(ended.unwrap(), 0);
+        // SAFETY: signal 0 only asks whether there is such a process.
+        assert_eq!(
+            unsafe { libc::kill(pid, 0) },
+            -1,
+            "the child is still there"
+        );
+        assert!(!socket.exists(), "the socket file is still there");
     }
 
     #[tokio::test]

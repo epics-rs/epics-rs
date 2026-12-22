@@ -145,8 +145,10 @@ struct Args {
     #[arg(long = "dns-update-zone", value_name = "ZONE")]
     dns_update_zone: Option<String>,
 
-    /// Service-instance label used in the SRV record's owner name —
-    /// becomes `<INSTANCE>._epics-ca._tcp.<ZONE>`.
+    /// Service-instance name used in the SRV record's owner name —
+    /// becomes `<INSTANCE>._epics-ca._tcp.<ZONE>`. Up to 63 bytes, spaces
+    /// and UTF-8 included, or a longer one that fits in punycode; write a dot
+    /// in it as `\.` and a backslash as `\\`.
     #[arg(long = "dns-update-instance", value_name = "NAME")]
     dns_update_instance: Option<String>,
 

@@ -14,6 +14,8 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
+use super::zone::{MAX_LABEL, split};
+
 /// Algorithms supported by the TSIG signer. Mirrors RFC 4635.
 #[derive(Debug, Clone, Copy)]
 pub enum TsigAlgo {
@@ -67,7 +69,7 @@ impl TsigKey {
         let tokens = tokenize(s)?;
         let mut statement = key_in_use(s, &tokens)?;
         let name = statement.text()?;
-        if labels(name).is_none() {
+        if labels(name).is_err() {
             return Err(statement.error("the key's name is not a domain name"));
         }
         statement.mark('{')?;
@@ -109,40 +111,22 @@ impl TsigKey {
     }
 }
 
-/// The labels of `name` as BIND reads it, or `None` if BIND refuses it: `\.` is
-/// a '.' within a label, and `\046` is the byte 46.
-pub(super) fn labels(name: &str) -> Option<Vec<Vec<u8>>> {
-    let (mut labels, mut label) = (Vec::new(), Vec::new());
+/// The labels of `name` as BIND reads it, or why BIND refuses it.
+pub(super) fn labels(name: &str) -> Result<Vec<Vec<u8>>, &'static str> {
     if name == "." || name == "@" {
-        return Some(labels);
+        return Ok(Vec::new());
     }
-    let mut rest = name.as_bytes();
-    while let [first, after @ ..] = rest {
-        let byte;
-        (byte, rest) = match (first, after) {
-            (b'.', _) => {
-                labels.push(std::mem::take(&mut label));
-                rest = after;
-                continue;
-            }
-            (b'\\', [b'0'..=b'9', ..]) => {
-                let (digits, after) = after.split_at_checked(3)?;
-                (std::str::from_utf8(digits).ok()?.parse().ok()?, after)
-            }
-            // It began a bit-string label.
-            (b'\\', [b'[', ..]) if label.is_empty() => return None,
-            (b'\\', []) => return None,
-            (b'\\', [escaped, after @ ..]) => (*escaped, after),
-            _ => (*first, after),
-        };
-        label.push(byte);
-    }
-    if !label.is_empty() {
-        labels.push(label);
-    }
+    let labels = split(name)?;
     let length: usize = labels.iter().map(|label| label.len() + 1).sum();
-    let fits = |label: &Vec<u8>| (1..=63).contains(&label.len());
-    ((2..255).contains(&length) && labels.iter().all(fits)).then_some(labels)
+    if labels.is_empty() || labels.iter().any(Vec::is_empty) {
+        Err("it has an empty label")
+    } else if labels.iter().any(|label| label.len() > MAX_LABEL) {
+        Err("it has a label of more than 63 bytes")
+    } else if length > 254 {
+        Err("it has more than 255 bytes")
+    } else {
+        Ok(labels)
+    }
 }
 
 fn invalid(what: String) -> std::io::Error {
@@ -645,7 +629,7 @@ mod tests {
             let content = [b"# caf\xe9 \\\xe9\nkey ", name, rest].concat();
             std::fs::write(file.path(), content).unwrap();
             let key = TsigKey::from_bind_file(file.path()).unwrap();
-            assert_eq!(labels(&key.name), Some(vec![label.to_vec()]));
+            assert_eq!(labels(&key.name), Ok(vec![label.to_vec()]));
         }
     }
 

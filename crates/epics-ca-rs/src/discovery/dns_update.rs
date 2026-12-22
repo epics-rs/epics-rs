@@ -56,6 +56,7 @@ use hickory_proto::rr::dnssec::tsig::TSigner;
 use hickory_proto::xfer::{DnsExchangeSend, DnsMultiplexer};
 
 use super::tsig::{TsigAlgo, TsigKey, labels};
+use super::zone::instance_name;
 use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
 
 impl TsigAlgo {
@@ -74,8 +75,10 @@ pub struct DnsRegistration {
     pub server: SocketAddr,
     /// Zone the IOC belongs to (e.g. `facility.local.` — trailing dot recommended).
     pub zone: String,
-    /// Service-instance label (e.g. `motor-ioc`). Becomes
-    /// `<instance>._epics-ca._tcp.<zone>`.
+    /// Service-instance name (e.g. `motor-ioc`), of up to 63 bytes in UTF-8, or
+    /// else in punycode. Becomes `<instance>._epics-ca._tcp.<zone>`. As in a zone
+    /// file, a dot in it is written `\.` and a backslash `\\`: a plain dot begins
+    /// another label.
     pub instance: String,
     /// Hostname target for the SRV record. Must already have an A record
     /// in the same zone (or another resolvable zone). Example: `motor-host`.
@@ -144,7 +147,7 @@ impl DnsUpdater {
     /// Waits for the first attempt, but `Ok` does not mean that it succeeded:
     /// an attempt that fails is logged and made again every
     /// [`keepalive`](DnsRegistration::keepalive). `Err` is a registration no
-    /// server could take, such as an instance name that is not a DNS name.
+    /// server could take, such as an instance name of more than 63 bytes.
     pub async fn register(reg: DnsRegistration) -> Result<Self, ClientError> {
         let registration = Registration::new(&reg)?;
         let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
@@ -298,7 +301,8 @@ impl Registration {
         let zone =
             Name::from_str(&reg.zone).map_err(|e| ClientError::from(format!("bad zone: {e}")))?;
         let svc_type = parse_or_err(&format!("_epics-ca._tcp.{}", reg.zone))?;
-        let instance_fqdn = parse_or_err(&format!("{}._epics-ca._tcp.{}", reg.instance, reg.zone))?;
+        let instance_fqdn = instance_fqdn(reg, &zone)
+            .map_err(|e| ClientError::from(format!("bad instance name {:?}: {e}", reg.instance)))?;
         let host_fqdn = if reg.host.ends_with('.') {
             parse_or_err(&reg.host)?
         } else {
@@ -310,6 +314,7 @@ impl Registration {
                 // Not `Name::from_str`, to which `\101` is octal. The MAC covers the
                 // name in lower case (RFC 8945 4.3.3), and hickory signs it as given.
                 let signer_name = labels(&key.name)
+                    .ok()
                     .and_then(|labels| Name::from_labels(labels).ok())
                     .map(|name| name.to_lowercase())
                     .ok_or_else(|| ClientError::from(format!("bad key name {:?}", key.name)))?;
@@ -718,6 +723,18 @@ impl MessageFinalizer for CodeKeepingSigner {
     fn should_finalize_message(&self, _: &Message) -> bool {
         true
     }
+}
+
+/// The name that the zone snippet gives the instance, in `zone`.
+fn instance_fqdn(reg: &DnsRegistration, zone: &Name) -> Result<Name, String> {
+    let labels = labels(&instance_name(&reg.instance))?;
+    let fqdn = Name::from_labels(labels)
+        .and_then(|name| name.append_domain(zone))
+        .map_err(|e| e.to_string())?;
+    // hickory reads most plain names as the same name in lower case, and that is
+    // how they are registered. It reads others as another name, or refuses them.
+    let read = Name::from_str(&format!("{}._epics-ca._tcp.{}", reg.instance, reg.zone));
+    Ok(read.ok().filter(|name| *name == fqdn).unwrap_or(fqdn))
 }
 
 fn parse_or_err(s: &str) -> Result<Name, ClientError> {

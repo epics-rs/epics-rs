@@ -17,12 +17,12 @@ use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::Period;
-use epics_ca_rs::discovery::{DnsRegistration, DnsUpdater, TsigAlgo, TsigKey};
+use epics_ca_rs::discovery::{DnsRegistration, DnsUpdater, TsigAlgo, TsigKey, ZoneSnippet};
 use epics_ca_rs::server::CaServer;
 use fact_budget::FACT_BUDGET;
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, SRV};
-use hickory_proto::rr::{DNSClass, RData, Record};
+use hickory_proto::rr::{DNSClass, Name, RData, Record};
 use named_port::HeldPort;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -734,6 +734,148 @@ async fn an_attempt_longer_than_the_keepalive_period_is_followed_by_a_whole_peri
     };
     let (_updater, between) = tokio::join!(register, first_two_attempts);
     assert!(between >= KEEPALIVE, "{between:?}");
+}
+
+/// An IOC of each name that crashed on one port, came back on another and
+/// ended. `written` is the name in the snippet; BIND 9.18 reads it as `label`.
+/// 0.38.2 registered the punycode ones as well.
+#[tokio::test]
+async fn an_instance_is_registered_under_the_name_that_the_zone_snippet_writes() {
+    let longest = format!("{} m", "\u{e9}".repeat(30));
+    let longest_written = format!(r"{}\032m", r"\195\169".repeat(30));
+    for (instance, written, label) in [
+        ("BL7 Motor", r"BL7\032Motor", "BL7 Motor"),
+        (r"Motor 1\.5", r"Motor\0321\.5", "Motor 1.5"),
+        (r"a\\b", r"a\\b", r"a\b"),
+        (r"a\", r"a\092", r"a\"),
+        (r"a\055b", r"a\055b", "a7b"),
+        ("say \"hi\"", r"say\032\034hi\034", "say \"hi\""),
+        ("a@b", "a@b", "a@b"),
+        ("@", "@", "@"),
+        ("mot\u{f6}r", r"mot\195\182r", "mot\u{f6}r"),
+        (&longest, &longest_written, &longest),
+        (&"i".repeat(63), &"i".repeat(63), &"i".repeat(63)),
+        (
+            "монохроматор-станция-номер-десять-а",
+            "xn-------43dbd4ahc2a8bafiecjbacg9aejrmlen3e1b2omdk",
+            "xn-------43dbd4ahc2a8bafiecjbacg9aejrmlen3e1b2omdk",
+        ),
+        (
+            "ビームライン分光器モーター制御サーバー一号機",
+            "xn--eck8a3azel2fp8c5e0dfbbb4352ih8k15c3ya57v36m0y2c0nzc",
+            "xn--eck8a3azel2fp8c5e0dfbbb4352ih8k15c3ya57v36m0y2c0nzc",
+        ),
+        (
+            "éééééééééééééééééééééééééééééééé",
+            "xn--9caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "xn--9caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ),
+        (
+            "монохроматор-станция-номер-десять-аxxxxxxxxxxx",
+            "xn------xxxxxxxxxxx-tlmbd8esac5dyeaftecubacg1dej2amwen6h9byslek",
+            "xn------xxxxxxxxxxx-tlmbd8esac5dyeaftecubacg1dej2amwen6h9byslek",
+        ),
+    ] {
+        let snippet = ZoneSnippet::new().instance(instance, "h", 1).render();
+        let ptr = format!("PTR    {written}._epics-ca._tcp\n");
+        assert!(snippet.contains(&ptr), "{ptr} not in {snippet}");
+
+        let service = ["_epics-ca", "_tcp", "test", "local"].map(str::as_bytes);
+        let name = Name::from_labels([&[label.as_bytes()], &service[..]].concat()).unwrap();
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+        let ended = HeldPort::udp();
+        let mut old = srv(0, ended.port, "motor-host.test.local.");
+        old.set_name(name.clone());
+        let host = address("motor-host.test.local.", Ipv4Addr::LOCALHOST);
+        dns.zone.lock().unwrap().extend([old, host.clone()]);
+
+        let updater = DnsUpdater::register(DnsRegistration {
+            instance: instance.into(),
+            ..registration(&dns)
+        })
+        .await
+        .expect(instance);
+        until("the old record is deleted", &seen, || {
+            seen.logged(&["deleted the SRV record of an earlier run"])
+        })
+        .await;
+        assert_eq!(srvs(&dns), [(5064, "motor-host.test.local.".into())]);
+        for record in dns.zone.lock().unwrap().iter().filter(|r| **r != host) {
+            let named = match record.data() {
+                Some(RData::PTR(target)) => &target.0,
+                _ => record.name(),
+            };
+            assert!(named.iter().eq(name.iter()), "{instance}: {record}");
+        }
+
+        updater.shutdown().await;
+        assert_eq!(*dns.zone.lock().unwrap(), [host], "{instance}");
+    }
+}
+
+/// These went out in these letters before an instance could have a space.
+#[tokio::test]
+async fn a_plain_instance_name_keeps_the_letters_it_was_registered_in() {
+    for (instance, zone, on_the_wire) in [
+        ("Motor-IOC", "test.local.", &["motor-ioc"][..]),
+        ("Motor-IOC", "test.local", &["motor-ioc"]),
+        ("Motor-IOC", "site_a.local.", &["Motor-IOC"]),
+        ("Motor_IOC", "test.local.", &["Motor_IOC"]),
+        ("BL7.motor", "test.local.", &["bl7", "motor"]),
+    ] {
+        let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+        let _updater = DnsUpdater::register(DnsRegistration {
+            instance: instance.into(),
+            zone: zone.into(),
+            ..registration(&dns)
+        })
+        .await
+        .unwrap();
+
+        let zone_records = dns.zone.lock().unwrap();
+        let srv = zone_records.iter().find(|r| r.data().unwrap().is_srv());
+        let labels: Vec<_> = srv.unwrap().name().iter().collect();
+        let on_the_wire: Vec<_> = on_the_wire.iter().map(|label| label.as_bytes()).collect();
+        assert_eq!(
+            labels[..labels.len() - 4],
+            on_the_wire,
+            "{instance} in {zone}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_instance_name_dns_cannot_carry_is_refused_with_the_reason() {
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let four_labels = |len| vec!["i".repeat(len); 4].join(".");
+    for (instance, reason) in [
+        ("i".repeat(64), "more than 63 bytes"),
+        (format!("i {}", "\u{e9}".repeat(31)), "more than 63 bytes"),
+        // 64 bytes in punycode, one more than another test registers.
+        (
+            "монохроматор-станция-номер-десять-аxxxxxxxxxxxx".into(),
+            "more than 63 bytes",
+        ),
+        (four_labels(60), "255"),
+        // Too long only with the zone.
+        (four_labels(58), "255"),
+        (String::new(), "empty label"),
+        ("bl7..motor".into(), "empty label"),
+        ("motor.".into(), "empty label"),
+        (r"\[x".into(), r"cannot begin with '\['"),
+    ] {
+        let registered = DnsUpdater::register(DnsRegistration {
+            instance: instance.clone(),
+            ..registration(&dns)
+        })
+        .await;
+        let error = registered.err().expect(&instance).to_string();
+        let named = format!("bad instance name {instance:?}");
+        assert!(error.contains(&named) && error.contains(reason), "{error}");
+    }
+    assert!(dns.requests.lock().unwrap().is_empty());
 }
 
 /// No server could take these, so the caller hears of them at once.

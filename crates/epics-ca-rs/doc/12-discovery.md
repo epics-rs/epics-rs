@@ -108,6 +108,15 @@ If you'd rather not edit zone files by hand, the
 `ZoneSnippet::render()` helper produces the snippet
 programmatically.
 
+An instance name can be any text of up to 63 bytes of UTF-8, such as
+`BL7 motor (spare)`; `render()` writes it with the escapes that a zone file
+needs. A longer name that is not ASCII is written in punycode (`xn--...`), as
+0.38.2 registered it, if it fits in 63 bytes that way. Two characters have to be
+escaped by you: a dot in the name is `\.` and a backslash is `\\`, so
+`Motor 1.5` is given as `Motor 1\.5`. A plain dot begins another DNS label. A
+`DnsUpdater` (next section) takes the name in the same form and registers the
+same records.
+
 ## Self-registering IOCs (RFC 2136 Dynamic DNS UPDATE)
 
 Editing the zone file every time an IOC is added or moved is
@@ -133,9 +142,20 @@ lets the IOC do it itself:
 - an `UPDATE` that fails is logged, with the response code if the DNS
   server refused it, or else with the reason, such as a refused
   connection. A registration is then tried again every `keepalive`
-  interval until the server takes it; a delete is not. Only settings that
-  no server could take, such as an instance name that is not a DNS name,
-  stop the registration for good;
+  interval until the server takes it; a delete is not. The IOC's console,
+  where `softioc-rs` shows nothing of the log, says once that the
+  registration fails and why, again when the reason changes, and when it
+  works again. Only settings that
+  no server could take, such as an instance name that is too long,
+  stop the registration for good: `softioc-rs` then does not start and
+  prints the reason, while a `CaServer` logs it and serves without the
+  registration. Call `DnsRegistration::check()` to find out beforehand.
+  `softioc-rs` also does not start with a `--dns-update-*` option but not
+  all of server, zone and instance. Without `--dns-update-host`, the `SRV`
+  record names `$HOSTNAME`, or else the system's host name. A name that no
+  other machine can use is passed over: an empty one, `localhost`, alone or
+  with a domain, `(none)` and an IP address. If neither is left, it does not
+  start either, nor with an IP address as `--dns-update-host`;
 - a background keepalive task adds the records again every `keepalive`
   interval, so records that the zone lost come back. So does one that two
   IOCs have in common, such as an empty `TXT` at a shared instance name,

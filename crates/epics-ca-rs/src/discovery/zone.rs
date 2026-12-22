@@ -7,6 +7,8 @@
 
 use std::fmt::Write;
 
+use hickory_resolver::proto::rr::domain::Label;
+
 /// Builder for a DNS-SD zone snippet.
 pub struct ZoneSnippet {
     instances: Vec<Instance>,
@@ -35,7 +37,7 @@ impl ZoneSnippet {
     /// written offline, so the operator supplies the number.
     ///
     /// Both names may hold zone-file escapes, such as `\.` for a dot inside a
-    /// label; `render` escapes what else needs it.
+    /// label and `\\` for a backslash; `render` escapes what else needs it.
     pub fn instance(mut self, name: impl Into<String>, host: impl Into<String>, port: u16) -> Self {
         self.instances.push(Instance {
             name: name.into(),
@@ -67,25 +69,25 @@ impl ZoneSnippet {
         for inst in &self.instances {
             let _ = writeln!(
                 out,
-                "_epics-ca._tcp                  PTR    {name}._epics-ca._tcp",
-                name = name(&inst.name)
+                "_epics-ca._tcp                  PTR    {}",
+                instance_name(&inst.name)
             );
         }
         let _ = writeln!(out);
 
         // SRV + TXT per instance
         for inst in &self.instances {
+            let owner = instance_name(&inst.name);
             let _ = writeln!(
                 out,
-                "{name}._epics-ca._tcp        SRV    0 0 {port} {host}",
-                name = name(&inst.name),
+                "{owner}        SRV    0 0 {port} {host}",
                 port = inst.port,
                 host = name(&inst.host)
             );
             if !inst.txt.is_empty() {
-                let mut txt_line = format!("{}._epics-ca._tcp        TXT    ", name(&inst.name));
+                let mut txt_line = format!("{owner}        TXT    ");
                 for (k, v) in &inst.txt {
-                    let text = escape(&format!("{k}={v}"), b"\"\\");
+                    let text = escape(format!("{k}={v}"), b"\"\\");
                     txt_line.push_str(&format!("\"{text}\" "));
                 }
                 let _ = writeln!(out, "{}", txt_line.trim_end());
@@ -100,6 +102,71 @@ impl Default for ZoneSnippet {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The name of an instance's SRV and TXT records, relative to the zone, as a
+/// zone file writes it. `DnsUpdater` registers what this reads as.
+///
+/// A label is UTF-8, or punycode if only that fits, which is what 0.38.2
+/// registered. One that fits neither way stays as it is, for DNS to refuse.
+pub(super) fn instance_name(instance: &str) -> String {
+    let written = format!("{}._epics-ca._tcp", name(instance));
+    let Ok(mut labels) = split(&written) else {
+        return written;
+    };
+    if labels.iter().all(|label| label.len() <= MAX_LABEL) {
+        return written;
+    }
+    for label in labels.iter_mut().filter(|label| label.len() > MAX_LABEL) {
+        let Some(short) = punycode(label) else {
+            return written;
+        };
+        *label = short;
+    }
+    let labels: Vec<_> = labels.iter().map(|l| escape(l, b" \";()$.\\")).collect();
+    labels.join(".")
+}
+
+pub(super) const MAX_LABEL: usize = 63;
+
+fn punycode(label: &[u8]) -> Option<Vec<u8>> {
+    let label = Label::from_utf8(std::str::from_utf8(label).ok()?).ok()?;
+    Some(label.as_bytes().to_vec())
+}
+
+/// The labels of `name` as BIND reads it, of any length, or why BIND refuses an
+/// escape in it: `\.` is a '.' within a label, and `\046` is the byte 46.
+pub(super) fn split(name: &str) -> Result<Vec<Vec<u8>>, &'static str> {
+    let (mut labels, mut label) = (Vec::new(), Vec::new());
+    let mut rest = name.as_bytes();
+    while let [first, after @ ..] = rest {
+        let byte;
+        (byte, rest) = match (first, after) {
+            (b'.', _) => {
+                labels.push(std::mem::take(&mut label));
+                rest = after;
+                continue;
+            }
+            (b'\\', [b'0'..=b'9', ..]) => after
+                .split_at_checked(3)
+                .and_then(|(ddd, after)| {
+                    Some((std::str::from_utf8(ddd).ok()?.parse().ok()?, after))
+                })
+                .ok_or("a '\\' before a digit takes three digits, up to 255")?,
+            // It began a bit-string label.
+            (b'\\', [b'[', ..]) if label.is_empty() => {
+                return Err("a label cannot begin with '\\['");
+            }
+            (b'\\', []) => return Err("the '\\' at its end escapes nothing"),
+            (b'\\', [escaped, after @ ..]) => (*escaped, after),
+            _ => (*first, after),
+        };
+        label.push(byte);
+    }
+    if !label.is_empty() {
+        labels.push(label);
+    }
+    Ok(labels)
 }
 
 /// A name in a zone file. Its dots stay label separators, and its escapes
@@ -129,9 +196,9 @@ fn name(mut text: &str) -> String {
 
 /// Writes every byte that is `special` or not printable ASCII as `\DDD`, in
 /// decimal (RFC 1035 5.1).
-fn escape(text: &str, special: &[u8]) -> String {
+fn escape(text: impl AsRef<[u8]>, special: &[u8]) -> String {
     let mut out = String::new();
-    for byte in text.bytes() {
+    for &byte in text.as_ref() {
         if matches!(byte, b' '..=b'~') && !special.contains(&byte) {
             out.push(byte.into());
         } else {
@@ -195,6 +262,35 @@ mod tests {
             let s = ZoneSnippet::new().instance("i", name, 5064).render();
             let line = format!("i._epics-ca._tcp        SRV    0 0 5064 {rendered}");
             assert!(s.lines().any(|l| l == line), "{line}\nnot in\n{s}");
+        }
+    }
+
+    /// 0.38.2 registered every name that is not ASCII in punycode. The other
+    /// labels stay the same ones.
+    #[test]
+    fn a_label_too_long_in_utf_8_is_written_in_punycode() {
+        let long = "\u{e9}".repeat(32);
+        for (instance, written) in [
+            ("\u{e9}".repeat(31) + "m", r"\195\169".repeat(31) + "m"),
+            (
+                long.clone(),
+                "xn--9caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ),
+            (
+                format!(r"BL\.7 \\($möt.{long}"),
+                r"BL\0467\032\092\040\036m\195\182t.xn--9caaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            ),
+            // Neither fits.
+            ("m".repeat(64), "m".repeat(64)),
+            (
+                format!("a {long}"),
+                format!(r"a\032{}", r"\195\169".repeat(32)),
+            ),
+        ] {
+            assert_eq!(
+                instance_name(&instance),
+                format!("{written}._epics-ca._tcp")
+            );
         }
     }
 

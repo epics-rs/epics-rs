@@ -2150,8 +2150,7 @@ fn dbpr_private_pointers(
             .on_scan_list
             .then(|| std::ptr::from_ref(&inst.common.scan) as usize),
         (_, "PPN") => inst
-            .notify
-            .as_ref()
+            .live_notify()
             .map(|n| std::sync::Arc::as_ptr(n) as *const u8 as usize),
         (_, "PPNR") => inst.has_notify_restart().then_some(record_addr),
         (_, "SIMPVT") => inst.simpvt.then_some(record_addr),
@@ -6407,7 +6406,7 @@ fn cmd_db_notify_dump() -> CommandDef {
                     let rec = ctx.db().get_record(&name)?;
                     let inst = rec.read();
                     Some(Row {
-                        notify: inst.notify.clone(),
+                        notify: inst.live_notify().cloned(),
                         pact: inst.is_processing(),
                         queued: inst.notify_restart_len(),
                         name,
@@ -6424,13 +6423,11 @@ fn cmd_db_notify_dump() -> CommandDef {
                 .filter(|r| r.notify.as_ref().and_then(|w| w.entry_record()) == Some(&r.name))
             {
                 let ws = row.notify.as_ref().expect("filtered");
-                // C's `notifyProcessInProgress` / `notifyUserCallbackRequested`
-                // — the two of its seven states the port's slot distinguishes.
-                let state = if ws.completed() { 5 } else { 4 };
+                // C's `notifyProcessInProgress`, the one of its seven states a
+                // record's slot holds here: a settled set has left it.
                 ctx.console_println(&format!(
-                    "{} state {} ppn {:p}\n  waitList",
+                    "{} state 4 ppn {:p}\n  waitList",
                     row.name,
-                    state,
                     Arc::as_ptr(ws)
                 ));
                 for member in rows
@@ -7264,15 +7261,29 @@ mod tests {
         (db, ctx, dir)
     }
 
-    /// Install a put-notify on `record` and hand back the wait-set, dropping
-    /// the completion receiver — nothing here waits on it.
-    fn install_notify(db: &PvDatabase, record: &str) -> Arc<crate::server::record::NotifyWaitSet> {
-        let (tx, _rx) = crate::runtime::sync::oneshot::channel();
+    type Notify = (
+        Arc<crate::server::record::NotifyWaitSet>,
+        crate::runtime::sync::oneshot::Receiver<()>,
+    );
+
+    /// A put-notify on `record` with the receiver that keeps it waited for.
+    fn notify_on(record: &str) -> Notify {
+        let (tx, rx) = crate::runtime::sync::oneshot::channel();
+        let name = crate::types::RecordName::from(record);
+        (
+            crate::server::record::NotifyWaitSet::for_entry_record(&name, tx),
+            rx,
+        )
+    }
+
+    fn install_notify(db: &PvDatabase, record: &str) -> Notify {
+        let (ws, rx) = notify_on(record);
         db.get_record(record)
             .unwrap()
             .write()
-            .install_or_queue_notify(tx)
-            .expect("the slot was free")
+            .install_or_queue_notify(ws.clone())
+            .expect("the slot was free");
+        (ws, rx)
     }
 
     /// C prints nothing at all when no `processNotify` is outstanding —
@@ -7306,24 +7317,6 @@ mod tests {
         assert_eq!(lines[2], "    N:A pact 0");
     }
 
-    /// A settled wait-set is C's `notifyUserCallbackRequested`, the second of
-    /// the two states the port's slot distinguishes — the client callback is
-    /// pending while the record still carries the notify.
-    #[test]
-    fn a_settled_wait_set_reports_state_five() {
-        let (db, ctx, _dir) = notify_ctx();
-        let ws = install_notify(&db, "N:A");
-        ws.leave();
-        assert!(ws.completed());
-        assert!(
-            run_cmd(&ctx, "dbNotifyDump", &[])
-                .lines()
-                .next()
-                .unwrap()
-                .starts_with("N:A state 5 ppn 0x")
-        );
-    }
-
     /// One chain, ONE block: C skips every record whose `precord->ppn` is a
     /// notify some other record entered (`dbNotify.c:659-660`), so a joined
     /// member shows up only inside the entry's `waitList`.
@@ -7334,7 +7327,7 @@ mod tests {
     #[test]
     fn only_the_entry_record_of_a_chain_heads_a_block() {
         let (db, ctx, _dir) = notify_ctx();
-        let ws = install_notify(&db, "N:A");
+        let (ws, _rx) = install_notify(&db, "N:A");
         db.get_record("N:B")
             .unwrap()
             .write()
@@ -7355,7 +7348,7 @@ mod tests {
     #[test]
     fn a_joined_member_alone_prints_nothing() {
         let (db, ctx, _dir) = notify_ctx();
-        let ws = install_notify(&db, "N:A");
+        let (ws, _rx) = install_notify(&db, "N:A");
         db.get_record("N:B")
             .unwrap()
             .write()
@@ -7391,16 +7384,12 @@ mod tests {
     #[test]
     fn db_notify_dump_prints_one_restart_line_per_queued_put() {
         let (db, ctx, _dir) = notify_ctx();
-        let _ws = install_notify(&db, "N:A");
-        {
-            let rec = db.get_record("N:A").unwrap();
-            let mut inst = rec.write();
-            for _ in 0..2 {
-                let (tx, _rx) = crate::runtime::sync::oneshot::channel();
-                inst.queue_notify_put(crate::server::record::DeferredNotify::Process {
-                    completion: tx,
-                });
-            }
+        let _owner = install_notify(&db, "N:A");
+        let queued = [notify_on("N:A"), notify_on("N:A")];
+        for (ws, _) in &queued {
+            db.get_record("N:A").unwrap().write().queue_notify_put(
+                crate::server::record::DeferredNotify::Process { notify: ws.clone() },
+            );
         }
         let out = run_cmd(&ctx, "dbNotifyDump", &[]);
         let lines: Vec<&str> = out.lines().collect();

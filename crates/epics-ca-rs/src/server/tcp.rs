@@ -5070,15 +5070,6 @@ async fn write_admitted(
     // The text a refused request carries in its `CA_PROTO_ERROR`: C sends
     // `RECORD_NAME(pciu->dbch)`, the record without its field.
     let rsrv_name = entry.target.rsrv_record_name();
-    // The record a deferred put-callback parks a notify on, captured under the
-    // same `entry` borrow. C keeps it as `pciu->pPutNotify`'s
-    // `dbChannel` for exactly one purpose: `rsrvFreePutNotify` needs something
-    // to hand `dbNotifyCancel` when the client dies still busy
-    // (`camessage.c:1599-1607`). See [`PendingWriteNotify`]'s `Drop`.
-    let notify_record = match &entry.target {
-        ChannelTarget::SimplePv(_) => None,
-        ChannelTarget::RecordField { record, .. } => Some(record.name().clone()),
-    };
 
     // the write-trap mask of the ACF rule that
     // authorised this write. C `asTrapWriteWithData`
@@ -5461,7 +5452,6 @@ async fn write_admitted(
         reply,
         completion,
         sid,
-        cancel: notify_record.map(|record| (db.clone(), record)),
     }))
 }
 
@@ -5590,7 +5580,9 @@ pub(crate) enum WriteHeadOutcome {
 /// simple PV's write IO, which posts a status (pcas `casAsyncIOI`).
 /// Cancel-safe.
 pub(crate) enum PutEnd {
-    Chain(tokio::sync::oneshot::Receiver<()>),
+    /// Dropped with the client's teardown, whatever path that takes, it
+    /// cancels the put as C `rsrvFreePutNotify` does (`camessage.c:1599-1607`).
+    Chain(epics_base_rs::server::record::PutCallback),
     /// A chain that has reported, kept so the end reads the same however
     /// often it is asked: the receiver yields it once.
     ChainEnded(WriteEnded),
@@ -5694,11 +5686,6 @@ pub(crate) struct PendingWriteNotify {
     reply: DeferredReply,
     completion: Arc<PutNotifyCompletion>,
     pub sid: u32,
-    /// What the `Drop` below needs to cancel this notify: the database and the
-    /// record it parked on. `None` for a simple PV, which has no `dbCommon`
-    /// and so no `ppn` slot to release. C carries the equivalent as
-    /// `pciu->pPutNotify`'s `dbChannel`.
-    cancel: Option<(Arc<PvDatabase>, epics_base_rs::types::RecordName)>,
 }
 
 /// Register a put-callback as `entry`'s in-flight one, HERE in the head both
@@ -5852,37 +5839,6 @@ impl DeferredReply {
             }
         }
         Ok(())
-    }
-}
-
-/// C `rsrvFreePutNotify` (`rsrv/camessage.c:1599-1607`): a client torn down
-/// with `pNotify->busy` still set has its put-callback cancelled, which frees
-/// every record the notify owns and hands each one to its restart-list head.
-///
-/// A `Drop`, not a call at the teardown site, because this is a strong state
-/// transition — the record's slot is claimed on the client's behalf the moment
-/// the notify installs — and every exit path after it must release: a closed
-/// socket, a read error, a cancelled task, an unwind. One finalizer covers them
-/// all, and the alternative is a release that holds only on the paths someone
-/// remembered.
-///
-/// Ordering matters: `rx.close()` FIRST, because
-/// `PvDatabase::cancel_unanswerable_notify` recognises a dead notify by the
-/// sender having no receiver left, and `Drop::drop` runs before the struct's
-/// own fields are dropped. Without the close, the receiver is still alive at
-/// the moment the database is asked, and the cancel finds nothing to do.
-///
-/// A completion that already `settle`d is a no-op here: its wait-set fired, so
-/// the sender is spent and the record's slot is long since empty.
-impl Drop for PendingWriteNotify {
-    fn drop(&mut self) {
-        let Some((db, record)) = self.cancel.as_ref() else {
-            return;
-        };
-        if let PutEnd::Chain(rx) = &mut self.rx {
-            rx.close();
-        }
-        db.cancel_unanswerable_notify(record);
     }
 }
 
@@ -9992,7 +9948,7 @@ mod write_notify_queue_tests {
     fn pending(ioid: u32) -> (PendingWriteNotify, tokio::sync::oneshot::Sender<()>) {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let p = PendingWriteNotify {
-            rx: super::PutEnd::Chain(rx),
+            rx: super::PutEnd::Chain(rx.into()),
             reply: super::DeferredReply::WriteNotify {
                 reply: WriteNotifyReply {
                     write_type: 6,
@@ -10006,8 +9962,6 @@ mod write_notify_queue_tests {
             },
             completion: PutNotifyCompletion::new(None).0,
             sid: 1,
-            // No record parks a notify here, so nothing to cancel.
-            cancel: None,
         };
         (p, tx)
     }
@@ -10025,7 +9979,7 @@ mod write_notify_queue_tests {
         let events = EventUser::new();
         let (completion, settled) = PutNotifyCompletion::new(None);
         let mut p = PendingWriteNotify {
-            rx: super::PutEnd::Chain(tokio::sync::oneshot::channel().1),
+            rx: super::PutEnd::Chain(tokio::sync::oneshot::channel().1.into()),
             reply: super::DeferredReply::WriteNotify {
                 reply: WriteNotifyReply {
                     write_type: 6,
@@ -10039,7 +9993,6 @@ mod write_notify_queue_tests {
             },
             completion,
             sid: 1,
-            cancel: None,
         };
         p.settle(
             super::WriteEnded::Done,
@@ -10295,7 +10248,7 @@ mod write_notify_queue_tests {
         let (tx, rx) = tokio::sync::oneshot::channel();
         tx.send(()).unwrap();
         let p = PendingWriteNotify {
-            rx: super::PutEnd::Chain(rx),
+            rx: super::PutEnd::Chain(rx.into()),
             reply: super::DeferredReply::WriteNotify {
                 reply: WriteNotifyReply {
                     write_type: 6,
@@ -10309,7 +10262,6 @@ mod write_notify_queue_tests {
             },
             completion,
             sid: 1,
-            cancel: None,
         };
         let sink = Staged {
             successor: Some(settled.clone()),

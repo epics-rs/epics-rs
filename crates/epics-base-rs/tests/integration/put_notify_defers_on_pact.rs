@@ -377,7 +377,7 @@ async fn link_field_put_notify_onto_an_owned_idle_record_is_written_at_once() {
     {
         let rec = db.get_record("AI1").unwrap();
         let mut inst = rec.write();
-        inst.install_or_queue_notify(owner_tx)
+        inst.install_or_queue_notify(epics_base_rs::server::record::NotifyWaitSet::new(owner_tx))
             .expect("the record is free, so the wait-set installs");
         assert!(!inst.is_processing(), "owned, but idle");
     }
@@ -460,10 +460,7 @@ async fn deleting_a_record_releases_its_queued_put_notifies() {
 
 /// `ASY` taken by a process-notify that went async: the record's notify slot
 /// holds the wait-set and PACT is held for the device round-trip.
-async fn owned_async() -> (
-    Arc<PvDatabase>,
-    epics_base_rs::runtime::sync::oneshot::Receiver<()>,
-) {
+async fn owned_async() -> (Arc<PvDatabase>, epics_base_rs::server::record::PutCallback) {
     let db = Arc::new(PvDatabase::new());
     db.add_record(
         "ASY",
@@ -486,7 +483,7 @@ async fn owned_async() -> (
 }
 
 /// Await `rx`, failing rather than hanging; `true` when the completion fired.
-async fn ended(rx: epics_base_rs::runtime::sync::oneshot::Receiver<()>, site: &str) -> bool {
+async fn ended(rx: epics_base_rs::server::record::PutCallback, site: &str) -> bool {
     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
         .await
         .unwrap_or_else(|_| panic!("{site}: the put-notify never ended"))
@@ -606,7 +603,7 @@ async fn completion_racing_deletion_ends_the_put_notify_once() {
 }
 
 /// Await a deferred put's callback, failing the test rather than hanging.
-async fn expect_callback(rx: epics_base_rs::runtime::sync::oneshot::Receiver<()>, site: &str) {
+async fn expect_callback(rx: epics_base_rs::server::record::PutCallback, site: &str) {
     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
         .await
         .unwrap_or_else(|_| panic!("the put parked on the PACT window {site} released was never replayed — its callback never fired"))

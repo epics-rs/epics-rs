@@ -3,7 +3,8 @@ use crate::server::event_queue::PostBurst;
 use crate::server::recgbl::PutReport;
 use crate::server::record::record_instance::{LinkScanMove, ScanMove};
 use crate::server::record::{
-    AfterGate, PreparedCommonLink, PreparedLink, PutRefused, RecordCell, RecordInstance,
+    AfterGate, NotifyWaitSet, PreparedCommonLink, PreparedLink, PutCallback, PutRefused,
+    RecordCell, RecordInstance,
 };
 use crate::server::snapshot::Snapshot;
 use crate::types::{EpicsValue, PvString, RecordName};
@@ -1482,19 +1483,19 @@ fn set_empty_request_alarm(instance: &mut crate::server::record::RecordInstance)
 /// `dbPutField` / `dbPutNotify` split, plus the restart C's `dbNotify` state
 /// machine performs on a put-notify that had to wait for a PACT record.
 ///
-/// The completion *sender* travels with the request: a restarted put must
-/// signal the ORIGINAL caller's receiver, which was handed out when the put
-/// first arrived and was deferred, so the restart cannot mint a fresh channel.
+/// The put's wait-set travels with the request: a restarted put must signal
+/// the ORIGINAL caller's receiver, which was handed out when the put first
+/// arrived and was deferred, so the restart cannot mint a fresh one.
 enum NotifyRequest<'a> {
     /// No `putNotify`: C `dbPutField`, or pvxs `dbChannelPut` and
     /// `doPostProcessing`, as `split` says.
     None(PutSplit),
-    /// C `dbPutNotify` arriving fresh from a client: mint the wait-set channel.
+    /// C `dbPutNotify` arriving fresh from a client: mint the wait-set.
     New,
     /// C `dbNotify.c:213-224` restart: the client's receiver already exists,
-    /// this replay carries its sender. Still there after the put, it was
-    /// refused before it took the record.
-    Deferred(&'a mut Option<crate::runtime::sync::oneshot::Sender<()>>),
+    /// this replay carries its set. Still there after the put, it was refused
+    /// before it took the record.
+    Deferred(&'a mut Option<std::sync::Arc<NotifyWaitSet>>),
 }
 
 /// What [`PvDatabase::install_notify_and_process_already_locked`] did with a
@@ -1505,7 +1506,7 @@ enum NotifyInstall {
     /// Not Passive: completed without a process (`dbNotify.c:248-250`).
     Settled,
     /// Armed and processed.
-    Armed(std::sync::Arc<crate::server::record::NotifyWaitSet>),
+    Armed(std::sync::Arc<NotifyWaitSet>),
 }
 
 #[cfg(test)]
@@ -1549,7 +1550,7 @@ impl NotifyArrival {
     fn defers(self, record: &crate::server::record::RecordInstance) -> bool {
         match self {
             NotifyArrival::Fresh => record.notify_put_is_owned(),
-            NotifyArrival::Replay => record.notify.is_some(),
+            NotifyArrival::Replay => record.has_notify(),
         }
     }
 }
@@ -1574,86 +1575,27 @@ impl NotifyRequest<'_> {
         matches!(self, NotifyRequest::Deferred(_))
     }
 
-    /// The completion sender, plus the receiver to hand back — `Some` only for
-    /// a fresh request; a restart's receiver went to the client at deferral.
-    #[allow(clippy::type_complexity)]
-    fn into_completion(
-        self,
-    ) -> Option<(
-        crate::runtime::sync::oneshot::Sender<()>,
-        Option<crate::runtime::sync::oneshot::Receiver<()>>,
-    )> {
+    /// The wait-set of a put on `record`, plus the receiver to hand back:
+    /// `Some` only for a fresh request; a restart's went to the client at
+    /// deferral.
+    fn into_parked(self, record: &RecordName) -> Option<Parked> {
         match self {
             NotifyRequest::None(_) => None,
             NotifyRequest::New => {
                 let (tx, rx) = crate::runtime::sync::oneshot::channel();
-                Some((tx, Some(rx)))
+                Some((NotifyWaitSet::for_entry_record(record, tx), Some(rx)))
             }
-            NotifyRequest::Deferred(tx) => tx.take().map(|tx| (tx, None)),
+            NotifyRequest::Deferred(set) => set.take().map(|set| (set, None)),
         }
     }
 }
 
-/// The teardown owner for a blocking external client PUT — the PVA/QSRV
-/// counterpart of C `rsrvFreePutNotify` (`camessage.c:1630-1638`), the CA
-/// server's own client-teardown call into `dbNotifyCancel`.
-///
-/// # Invariant (CONTRACT)
-///
-/// A blocking external PUT whose awaiting future is dropped before the
-/// completion arrives MUST release the record's put-notify slot before it
-/// goes. Leaving that to the next put's arrival-time sweep is not enough: a
-/// client already parked on `notify_restart_list` is not an arrival, so it
-/// waits behind a completion that can never come.
-///
-/// pvxs has no separate hook to mirror because a blocking put IS the
-/// operation's future there: the native PVA server spawns the PUT EXEC body
-/// and stores its abort handle on the op (`server_native::tcp`,
-/// `finish_exec_data_task`), so DESTROY_CHANNEL and connection teardown alike
-/// drop `ChannelState::ops`, abort the task and drop this future mid-await.
-/// The source's `notify_channel_close` is deliberately NOT the owner: an
-/// abort only *marks* the task, and the future is dropped whenever the
-/// executor next reaches it, so a sweep run from the close callback can find
-/// the receiver still alive and release nothing.
-///
-/// The receiver is owned HERE and closed by hand because `Drop::drop` runs
-/// BEFORE a struct's own fields drop — asking the database first would find
-/// `Sender::is_closed()` still false and sweep nothing.
-struct ClientAwaitingNotify<'a> {
-    db: &'a PvDatabase,
-    record: &'a [u8],
-    rx: crate::runtime::sync::oneshot::Receiver<()>,
-    /// Set once the await returns, which disarms the release: the completion
-    /// path owns the slot from that point.
-    answered: bool,
-}
-
-impl<'a> ClientAwaitingNotify<'a> {
-    fn new(
-        db: &'a PvDatabase,
-        record: &'a [u8],
-        rx: crate::runtime::sync::oneshot::Receiver<()>,
-    ) -> Self {
-        Self {
-            db,
-            record,
-            rx,
-            answered: false,
-        }
-    }
-
-    /// A completion that fires failed (`ppn->status = notifyError`) is the
-    /// put's error, as pvxs `doneCallback` answers it (`singlesource.cpp:262`).
-    async fn answer(mut self) -> CaResult<()> {
-        // Either outcome ends the wait. `Err` means the sender was dropped
-        // without sending, and only the completion path does that — for a
-        // failed set — taking the sender out of the set first, so the sweep
-        // would no-op anyway.
-        let done = (&mut self.rx).await;
-        self.answered = true;
-        done.map_err(|_| CaError::ProcessStatus(crate::error::DbStatus::FAILED))
-    }
-}
+/// A put-callback's wait-set, and its client's receiver unless a replay, whose
+/// client has it already.
+type Parked = (
+    std::sync::Arc<NotifyWaitSet>,
+    Option<crate::runtime::sync::oneshot::Receiver<()>>,
+);
 
 /// An external put as pvxs's `dbProcessNotify` leaves it when it returns,
 /// where its `SecurityLogger` ends (`ioc/singlesource.cpp:354-368`): written
@@ -1661,26 +1603,34 @@ impl<'a> ClientAwaitingNotify<'a> {
 /// [`Self::settled`]'s; dropped first, the record's notify is handed back,
 /// so a client that goes away mid-put wedges no put queued behind it.
 pub struct ClientPutStarted<'a> {
-    settling: Settling<'a>,
+    settling: Settling,
     /// The put's own outcome, known when it started.
     status: CaResult<()>,
+    database: std::marker::PhantomData<&'a PvDatabase>,
 }
 
-enum Settling<'a> {
+/// Dropping the callback cancels the put, so a client that goes away takes it
+/// off every record without a word to the database.
+enum Settling {
     Nothing,
     /// A blocking put's processing; a failed completion fails the put.
-    Processing(ClientAwaitingNotify<'a>),
+    Processing(PutCallback),
     /// A blocking put of no value, waiting for the record to be free; a
     /// wait writes nothing, so nothing can mark it failed.
-    Waiting(ClientAwaitingNotify<'a>),
+    Waiting(PutCallback),
 }
 
 impl ClientPutStarted<'_> {
     /// A put with nothing left to settle.
     pub fn finished(status: CaResult<()>) -> Self {
+        Self::settling(Settling::Nothing, status)
+    }
+
+    fn settling(settling: Settling, status: CaResult<()>) -> Self {
         Self {
-            settling: Settling::Nothing,
+            settling,
             status,
+            database: std::marker::PhantomData,
         }
     }
 
@@ -1696,23 +1646,17 @@ impl ClientPutStarted<'_> {
     pub async fn settled(self) -> CaResult<()> {
         let settled = match self.settling {
             Settling::Nothing => Ok(()),
-            Settling::Processing(pending) => pending.answer().await,
-            Settling::Waiting(pending) => {
-                let _ = pending.answer().await;
+            // `ppn->status = notifyError` is the put's error, as pvxs
+            // `doneCallback` answers it (`singlesource.cpp:262`).
+            Settling::Processing(callback) => callback
+                .await
+                .map_err(|_| CaError::ProcessStatus(crate::error::DbStatus::FAILED)),
+            Settling::Waiting(callback) => {
+                let _ = callback.await;
                 Ok(())
             }
         };
         self.status.and(settled)
-    }
-}
-
-impl Drop for ClientAwaitingNotify<'_> {
-    fn drop(&mut self) {
-        if self.answered {
-            return;
-        }
-        self.rx.close();
-        self.db.cancel_unanswerable_notify(self.record);
     }
 }
 
@@ -1722,8 +1666,8 @@ impl Drop for ClientAwaitingNotify<'_> {
 /// The gate holds the record's whole lock set, so no other thread sees the
 /// record between the claim and the process it arms. The put's own `special()`
 /// does: a chain it drives may reach this record ([`join_put_notify`], C
-/// `dbNotifyAdd`) and finds the slot taken. That chain may also cancel this
-/// put, when its client has gone, and take the slot itself, so the release is
+/// `dbNotifyAdd`) and finds the slot taken. Once this put's client has gone the
+/// slot is free, and that chain takes it for itself, so the release is
 /// [`release_notify`]'s, of this put's own set only.
 ///
 /// **Release is the default.** The wait-set is on the record from the claim
@@ -1742,14 +1686,14 @@ struct NotifyClaim<'a> {
     held: &'a GatedRecord,
     /// `None` once committed — the record processes under the set and owns its
     /// release from then on (`finish_cycle`, C `dbNotifyCompletion`).
-    set: Option<std::sync::Arc<crate::server::record::NotifyWaitSet>>,
+    set: Option<std::sync::Arc<NotifyWaitSet>>,
 }
 
 impl NotifyClaim<'_> {
     /// The put reached its process cycle: hand the wait-set over and stop
     /// releasing it. From here the record's completion owns it
     /// (`finish_cycle`, C `dbNotifyCompletion`).
-    fn commit(mut self) -> std::sync::Arc<crate::server::record::NotifyWaitSet> {
+    fn commit(mut self) -> std::sync::Arc<NotifyWaitSet> {
         self.set
             .take()
             .expect("a claim is committed exactly once, by value")
@@ -1768,10 +1712,9 @@ impl NotifyClaim<'_> {
     }
 
     /// Give the slot up and the record on — C `restartCheck` where a request
-    /// drives no process (`dbNotify.c:263-264`). A slot a cancel has already
-    /// emptied was handed on by the cancel, and another chain's set in it
-    /// hands on when that chain completes.
-    fn release(&self, set: &std::sync::Arc<crate::server::record::NotifyWaitSet>) {
+    /// drives no process (`dbNotify.c:263-264`). Another chain's set in the
+    /// slot hands on when that chain completes.
+    fn release(&self, set: &std::sync::Arc<NotifyWaitSet>) {
         let exit = {
             let mut guard = self.held.rec.write();
             if !guard.release_notify(set) {
@@ -1787,7 +1730,7 @@ impl NotifyClaim<'_> {
     /// `ppn->status = notifyError` (`dbNotify.c:528-530`). A put replayed from
     /// the restart list was answered "pending" on arrival and holds only the
     /// completion, so this is how its waiter learns of the refusal.
-    fn commit_refused(self) -> std::sync::Arc<crate::server::record::NotifyWaitSet> {
+    fn commit_refused(self) -> std::sync::Arc<NotifyWaitSet> {
         let set = self.commit();
         set.fail();
         set
@@ -4098,12 +4041,12 @@ impl PvDatabase {
                     .await,
             );
             let settling = match completion {
-                crate::server::record::ProcessCompletion::Async(rx) => {
-                    Settling::Processing(ClientAwaitingNotify::new(self, record_name, rx))
+                crate::server::record::ProcessCompletion::Async(callback) => {
+                    Settling::Processing(callback)
                 }
                 _ => Settling::Nothing,
             };
-            return ClientPutStarted { settling, status };
+            return ClientPutStarted::settling(settling, status);
         }
         ClientPutStarted::finished(match process {
             ProcessMode::Inhibit => {
@@ -4163,19 +4106,17 @@ impl PvDatabase {
         let Some(held) = self.gate_record(record_name, "", None) else {
             return ClientPutStarted::finished(Err(channel_not_found(record_name, field)));
         };
-        self.cancel_unanswerable_notify_of(&held.rec);
         let mut guard = held.rec.write();
         if !guard.notify_put_is_owned() {
             return ClientPutStarted::finished(Ok(()));
         }
         let (tx, rx) = crate::runtime::sync::oneshot::channel();
-        guard.queue_notify_put(crate::server::record::DeferredNotify::Wait { completion: tx });
+        let notify = NotifyWaitSet::for_entry_record(&held.name, tx);
+        let callback = PutCallback::new(rx, &notify, self.async_handle());
+        guard.queue_notify_put(crate::server::record::DeferredNotify::Wait { notify });
         drop(guard);
         drop(held);
-        ClientPutStarted {
-            settling: Settling::Waiting(ClientAwaitingNotify::new(self, record_name, rx)),
-            status: Ok(()),
-        }
+        ClientPutStarted::settling(Settling::Waiting(callback), Ok(()))
     }
 
     /// An external non-blocking put that writes nothing but still owes its
@@ -4320,7 +4261,6 @@ impl PvDatabase {
         record_name: impl AsRef<[u8]>,
     ) -> CaResult<crate::server::record::ProcessCompletion> {
         let record_name = record_name.as_ref();
-        let (completion_tx, completion_rx) = crate::runtime::sync::oneshot::channel();
         // The gate wraps the install AND the cycle it arms, as C's does:
         // `dbProcessNotify` takes `dbScanLock(precord)` (dbNotify.c:355) and
         // `processNotifyCommon` assigns `precord->ppn` and calls `dbProcess`
@@ -4329,16 +4269,20 @@ impl PvDatabase {
         // on a slot it did not fill, `take` this client's wait-set and `leave`
         // it -- firing a `block=true` completion for a cycle the client never
         // requested, and leaving this one to run unarmed.
-        let installed = {
+        let (installed, callback) = {
             let held = self.gate_record(record_name, "", None).ok_or_else(|| {
                 CaError::ChannelNotFound(String::from_utf8_lossy(record_name).into_owned())
             })?;
-            self.install_notify_and_process_already_locked(
+            let (tx, rx) = crate::runtime::sync::oneshot::channel();
+            let notify = NotifyWaitSet::for_entry_record(&held.name, tx);
+            let callback = PutCallback::new(rx, &notify, self.async_handle());
+            let installed = self.install_notify_and_process_already_locked(
                 &held,
-                completion_tx,
+                notify,
                 NotifyArrival::Fresh,
-            )
-        }?;
+            )?;
+            (installed, callback)
+        };
         // The wait-set fires the oneshot only after the whole FLNK/OUT chain
         // (sync + async) settles. Already-completed ==> fully synchronous ==>
         // report immediate success. Queued or still pending ==> hand the
@@ -4348,9 +4292,7 @@ impl PvDatabase {
             NotifyInstall::Armed(notify) if notify.completed() => {
                 Ok(crate::server::record::ProcessCompletion::Sync)
             }
-            _ => Ok(crate::server::record::ProcessCompletion::Async(
-                completion_rx,
-            )),
+            _ => Ok(crate::server::record::ProcessCompletion::Async(callback)),
         }
     }
 
@@ -4459,7 +4401,7 @@ impl PvDatabase {
         // it on through a fresh callback (`:263-264`).
         //
         // The clients already hold their receivers; a failure here (record gone,
-        // field refused) must still release them, which dropping the senders
+        // field refused) must still release them, which dropping the wait-sets
         // does — the same completion a `dbNotifyCancel` gives the C client.
         let (rec, hands_on, put) = {
             let Some(held) = self.gate_record(record_name, "", None) else {
@@ -4473,28 +4415,28 @@ impl PvDatabase {
                 DeferredNotify::Put(crate::server::record::DeferredNotifyPut {
                     field,
                     value,
-                    completion,
+                    notify,
                 }) => {
                     let mut tail = PutTail::default();
-                    let mut completion = Some(completion);
+                    let mut notify = Some(notify);
                     // No parses: a put to a DBF link field is never deferred
                     // (`is_dbf_link_field` in the body), so none replays.
                     let put = self.put_record_field_from_ca_body(
                         &held,
                         &field,
                         value,
-                        NotifyRequest::Deferred(&mut completion),
+                        NotifyRequest::Deferred(&mut notify),
                         &mut LinkPutParses::default(),
                         &mut tail,
                     );
                     // A put that took the record hands it on itself
                     // ([`NotifyClaim`]).
-                    (rec, completion.is_some(), Some((field, put, tail)))
+                    (rec, notify.is_some(), Some((field, put, tail)))
                 }
                 // C `processRequest` on restart: no put, no process
                 // (`dbNotify.c:263-270`).
-                DeferredNotify::Wait { completion } => {
-                    let _ = completion.send(());
+                DeferredNotify::Wait { notify } => {
+                    notify.leave();
                     (rec, true, None)
                 }
                 // C `processGetRequest` on restart: `processNotifyCommon`
@@ -4502,15 +4444,14 @@ impl PvDatabase {
                 // alone, and only a Passive record is processed
                 // (`dbNotify.c:248-250`). The gate is already held, so this
                 // takes the already-locked entry.
-                DeferredNotify::Process { completion }
-                | DeferredNotify::ProcessGet { completion, .. } => {
+                DeferredNotify::Process { notify } | DeferredNotify::ProcessGet { notify, .. } => {
                     if rec.read().common.scan != ScanType::Passive {
-                        let _ = completion.send(());
+                        notify.leave();
                         (rec, true, None)
                     } else {
                         let _ = self.install_notify_and_process_already_locked(
                             &held,
-                            completion,
+                            notify,
                             NotifyArrival::Replay,
                         );
                         (rec, false, None)
@@ -4527,9 +4468,9 @@ impl PvDatabase {
         }
     }
 
-    /// Arm `held`'s wait-set around `completion` and drive one process
-    /// cycle -- the gate-held body behind every put-notify entry in this file,
-    /// and the only one that reaches the record's `notify` slot.
+    /// Take `notify` into `held`'s slot and drive one process cycle -- the
+    /// gate-held body behind every put-notify entry in this file, and the only
+    /// one that reaches the record's `notify` slot.
     ///
     /// **`held` is the record's advisory write gate.** That is
     /// the whole of C's gated region: both entries take the record lock before
@@ -4544,19 +4485,16 @@ impl PvDatabase {
     fn install_notify_and_process_already_locked(
         &self,
         held: &GatedRecord,
-        completion: crate::runtime::sync::oneshot::Sender<()>,
+        notify: std::sync::Arc<NotifyWaitSet>,
         arrival: NotifyArrival,
     ) -> CaResult<NotifyInstall> {
         // The gated cell, not the caller's name: C addresses a notify by
         // `dbCommon *`, so an alias is the same record (`dbNotify.c:492-499`
         // and the park test at `:225-232` compare record pointers).
-        self.cancel_unanswerable_notify_of(&held.rec);
         let notify = {
             let mut guard = held.rec.write();
             if arrival.defers(&guard) {
-                guard.queue_notify_put(crate::server::record::DeferredNotify::Process {
-                    completion,
-                });
+                guard.queue_notify_put(crate::server::record::DeferredNotify::Process { notify });
                 return Ok(NotifyInstall::Queued);
             }
             // C `processGetRequest` processes only a Passive record
@@ -4567,7 +4505,7 @@ impl PvDatabase {
             // Through the one install owner. Assigning the slot here instead
             // would drop the prior client's Sender, and its receiver then wakes
             // with the RecvError the CA dispatcher reads as success.
-            let notify = match guard.install_or_queue_notify(completion) {
+            let notify = match guard.install_or_queue_notify(notify) {
                 Some(notify) => notify,
                 None => return Ok(NotifyInstall::Queued),
             };
@@ -4583,74 +4521,6 @@ impl PvDatabase {
         Ok(NotifyInstall::Armed(notify))
     }
 
-    /// C `dbNotifyCancel` (`dbNotify.c:385-430`) as `rsrvFreePutNotify` reaches
-    /// it (`camessage.c:1630-1638`): a put-notify whose client is gone leaves
-    /// EVERY record it owns, and each record's restart-list head takes it
-    /// (`restartCheck`).
-    ///
-    /// # Invariant (CONTRACT)
-    ///
-    /// A wait-set that can never answer MUST NOT leave any record's put-notify
-    /// slot occupied. **This is the single owner of that release.** Without it
-    /// a record type that legitimately withholds its `ca_put_callback` (`busy`
-    /// at VAL=1, `mca` mid-acquisition) is wedged by the first client that
-    /// gives up: the slot stays taken forever and every later put queues behind
-    /// it unwritten.
-    ///
-    /// The sweep is over the set's own membership
-    /// ([`NotifyWaitSet::joined_records`]), not over the entry record, because
-    /// C's is (`dbNotify.c:428-430` empties the whole wait list, and only then
-    /// does `:433` deal with the entry). An entry-only release left the same
-    /// wedge one hop down the chain, on the record most likely to be holding a
-    /// set it will never leave: an FLNK target that is itself a `busy` at
-    /// VAL=1 declines its own `recGblFwdLink` by contract, so its membership
-    /// outlives the client that started the chain.
-    ///
-    /// A put-notify of `record_name` still queued for the record leaves its
-    /// restart list with nothing written (`notifyWaitForRestart`, `:400-410`).
-    ///
-    /// Takes no lock of its own on entry, and holds only one record's write
-    /// lock at a time, so it can be called from a client-teardown `Drop` and
-    /// cannot deadlock against a chain that locks records in the other order.
-    ///
-    /// [`NotifyWaitSet::joined_records`]: crate::server::record::NotifyWaitSet
-    pub fn cancel_unanswerable_notify(&self, record_name: impl AsRef<[u8]>) {
-        if let Some(rec) = self.get_record(record_name.as_ref()) {
-            self.cancel_unanswerable_notify_of(&rec);
-        }
-    }
-
-    /// [`Self::cancel_unanswerable_notify`] entered at the cell `rec`.
-    fn cancel_unanswerable_notify_of(&self, rec: &RecordCell) {
-        let (dead, queued) = {
-            let guard = rec.read();
-            (guard.unanswerable_notify(), guard.has_notify_restart())
-        };
-        if queued {
-            rec.write().drop_cancelled_restarts();
-        }
-        let Some(dead) = dead else {
-            return;
-        };
-        // C `dbNotifyCancel`: the whole wait list, then the entry. `joined`
-        // already carries the entry, so one pass covers both arms.
-        for name in dead.joined_records() {
-            let Some(member) = self.get_record(&name) else {
-                continue;
-            };
-            let exit = {
-                let mut guard = member.write();
-                if !guard.release_notify(&dead) {
-                    continue;
-                }
-                guard.pact_exit_without_release()
-            };
-            // `apply_pact_exit` takes no record lock, by construction — the
-            // drain it spawns takes the record's write gate itself.
-            self.apply_pact_exit(&name, exit);
-        }
-    }
-
     /// Claim `held`'s put-notify slot for this put, in the SAME
     /// critical section that just tested it.
     ///
@@ -4661,14 +4531,14 @@ impl PvDatabase {
         &'a self,
         held: &'a GatedRecord,
         guard: &mut crate::server::record::RecordInstance,
-        completion: crate::runtime::sync::oneshot::Sender<()>,
+        set: std::sync::Arc<NotifyWaitSet>,
     ) -> NotifyClaim<'a> {
         // Through the one install owner, which is also what makes the
         // `expect` safe: it queues instead of installing only when the slot is
         // occupied, and the caller's test — under this same guard — said it is
         // not.
         let set = guard
-            .install_or_queue_notify(completion)
+            .install_or_queue_notify(set)
             .expect("the ownership test ran in this critical section, so the slot is free");
         NotifyClaim {
             db: self,
@@ -4695,10 +4565,9 @@ impl PvDatabase {
     ) -> crate::server::record::ProcessCompletion {
         let parked = claim.map(|(c, rx)| (c.commit_refused(), rx));
         let _ = self.put_driven_process_split(record_name, rec, None);
-        parked.map_or(
-            crate::server::record::ProcessCompletion::Sync,
-            parked_completion,
-        )
+        parked.map_or(crate::server::record::ProcessCompletion::Sync, |parked| {
+            self.parked_completion(parked)
+        })
     }
 
     /// The gate-held body of the whole CA field-put family — a `fn`, so
@@ -4855,7 +4724,6 @@ impl PvDatabase {
         )> = None;
         if want_notify && !is_dbf_link_field {
             let is_restart = notify_request.is_restart();
-            self.cancel_unanswerable_notify_of(rec);
             let mut guard = rec.write();
             // A restart is already the record's owner, so only PACT can stop it
             // (C skips dbNotify.c:213 for it and falls straight to :225).
@@ -4865,7 +4733,7 @@ impl PvDatabase {
                 guard.notify_put_is_owned()
             };
             if must_wait {
-                let Some((completion, completion_rx)) = notify_request.into_completion() else {
+                let Some((notify, completion_rx)) = notify_request.into_parked(name) else {
                     // Unreachable: `want_notify` is exactly "this request
 
                     // carries a completion".
@@ -4877,10 +4745,12 @@ impl PvDatabase {
                 } else {
                     field.into_owned()
                 };
+                let callback =
+                    completion_rx.map(|rx| PutCallback::new(rx, &notify, self.async_handle()));
                 let put = crate::server::record::DeferredNotifyPut {
                     field,
                     value,
-                    completion,
+                    notify,
                 };
                 let put = crate::server::record::DeferredNotify::Put(put);
                 if is_restart {
@@ -4891,20 +4761,20 @@ impl PvDatabase {
                 // A queued put-notify IS async: it replays and completes on the
                 // restart check that frees it (C `notifyRestartInProgress` /
                 // `notifyWaitForRestart`, dbNotify.c:213-220, 225-232). `Deferred` replays
-                // carry only the sender, so `completion_rx` is `None` there and
+                // carry only the set, so `callback` is `None` there and
                 // this maps to `Sync` — but that path is the internal restart,
                 // not a fresh client put.
                 return Ok(crate::server::record::ProcessCompletion::from_signal(
-                    completion_rx,
+                    callback,
                 ));
             }
             // Not deferred, so this put owns the record — take the slot now,
             // under the guard that just said it is free. Everything below runs
             // with the wait-set installed, and every way out of this function
             // that is not a process cycle drops the claim.
-            if let Some((completion, completion_rx)) = notify_request.into_completion() {
+            if let Some((notify, completion_rx)) = notify_request.into_parked(name) {
                 claim = Some((
-                    self.claim_put_notify(held, &mut guard, completion),
+                    self.claim_put_notify(held, &mut guard, notify),
                     completion_rx,
                 ));
             }
@@ -4999,7 +4869,7 @@ impl PvDatabase {
             // when not. The gate is not reentrant, so acquiring it again
             // here deadlocks every PROC put.
             let processed = self.put_driven_process_split(record_name, rec, split);
-            return put_answer(parked, processed);
+            return self.put_answer(parked, processed);
         }
 
         // C `dbPutField` -> `dbPut` (`dbAccess.c:1263`). A special's link
@@ -5126,7 +4996,7 @@ impl PvDatabase {
         // RPRO deferral instead of a doomed re-entrant `dbProcess`.
         let processed = self.put_driven_process_split(record_name, rec, split);
 
-        put_answer(parked, processed)
+        self.put_answer(parked, processed)
     }
 
     /// Put a PV value without triggering process: `dbPutField` without its
@@ -5658,48 +5528,48 @@ impl<'v> PutChain<'v> {
     }
 }
 
-/// A put's answer once the process it drove has run.
-///
-/// A put-callback answers when its wait-set drains — the whole FLNK/OUT
-/// chain, an async target it merely started included: `completed()` says
-/// the chain settled in this call, otherwise the receiver fires from the
-/// last member's `leave`. It never reads the process status (`dbNotify`). A
-/// plain put returns that status, `dbPutField`'s `dbProcess` (`dbAccess.c:
-/// 1279`).
-fn put_answer(
-    parked: Option<(
-        std::sync::Arc<crate::server::record::NotifyWaitSet>,
-        Option<crate::runtime::sync::oneshot::Receiver<()>>,
-    )>,
-    processed: CaResult<()>,
-) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
-    match parked {
-        Some(parked) => Ok(parked_completion(parked)),
-        None => processed
-            .map(|()| crate::server::record::ProcessCompletion::Sync)
-            .map_err(|e| CaError::ProcessStatus(crate::error::DbStatus::of_error(&e)).into()),
+impl PvDatabase {
+    /// A put's answer once the process it drove has run.
+    ///
+    /// A put-callback answers when its wait-set drains — the whole FLNK/OUT
+    /// chain, an async target it merely started included: `completed()` says
+    /// the chain settled in this call, otherwise the receiver fires from the
+    /// last member's `leave`. It never reads the process status (`dbNotify`). A
+    /// plain put returns that status, `dbPutField`'s `dbProcess` (`dbAccess.c:
+    /// 1279`).
+    fn put_answer(
+        &self,
+        parked: Option<Parked>,
+        processed: CaResult<()>,
+    ) -> Result<crate::server::record::ProcessCompletion, PutRefused> {
+        match parked {
+            Some(parked) => Ok(self.parked_completion(parked)),
+            None => processed
+                .map(|()| crate::server::record::ProcessCompletion::Sync)
+                .map_err(|e| CaError::ProcessStatus(crate::error::DbStatus::of_error(&e)).into()),
+        }
     }
-}
 
-/// The completion of a put-callback whose process ran under `parked`.
-fn parked_completion(
-    (notify, completion_rx): (
-        std::sync::Arc<crate::server::record::NotifyWaitSet>,
-        Option<crate::runtime::sync::oneshot::Receiver<()>>,
-    ),
-) -> crate::server::record::ProcessCompletion {
-    use crate::server::record::ProcessCompletion;
-    if notify.completed() {
-        ProcessCompletion::Sync
-    } else {
-        ProcessCompletion::from_signal(completion_rx)
+    /// The completion of a put-callback whose process ran under `parked`.
+    fn parked_completion(
+        &self,
+        (notify, completion_rx): Parked,
+    ) -> crate::server::record::ProcessCompletion {
+        use crate::server::record::ProcessCompletion;
+        if notify.completed() {
+            ProcessCompletion::Sync
+        } else {
+            ProcessCompletion::from_signal(
+                completion_rx.map(|rx| PutCallback::new(rx, &notify, self.async_handle())),
+            )
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::PvDatabase;
-    use super::NotifyArrival;
+    use super::{NotifyArrival, NotifyWaitSet};
     use crate::types::EpicsValue;
 
     /// A read of a DECLARED field that has no value is a read FAILURE, not a
@@ -6328,7 +6198,7 @@ mod tests {
         let (owner_tx, _owner_rx) = crate::runtime::sync::oneshot::channel();
         let owner = rec
             .write()
-            .install_or_queue_notify(owner_tx)
+            .install_or_queue_notify(NotifyWaitSet::new(owner_tx))
             .expect("a free slot installs");
 
         let (client_tx, _client_rx) = crate::runtime::sync::oneshot::channel();
@@ -6336,7 +6206,7 @@ mod tests {
             db.install_notify_and_process_already_locked(
                 &db.gate_record(b"REPLAY:TAKEN", "", None)
                     .expect("the record is loaded"),
-                client_tx,
+                NotifyWaitSet::new(client_tx),
                 NotifyArrival::Replay
             )
             .expect("the record is loaded")
@@ -6377,7 +6247,6 @@ mod tests {
         assert_eq!(rec.read().notify_restart_len(), 3);
 
         drop((gone, also_gone));
-        db.cancel_unanswerable_notify("CANCEL:QUEUED");
         assert_eq!(rec.read().notify_restart_len(), 1);
     }
 
@@ -6403,14 +6272,14 @@ mod tests {
             let chain = taken.then(PvDatabase::new_put_notify);
 
             let held = db.gate_record(b"CLAIM:GONE", "", None).unwrap();
-            let claim = db.claim_put_notify(&held, &mut rec.write(), client_tx);
-            let queued = queued.map(|(completion, answer)| {
-                rec.write()
-                    .queue_notify_put(DeferredNotify::Process { completion });
+            let claim = db.claim_put_notify(&held, &mut rec.write(), NotifyWaitSet::new(client_tx));
+            let queued = queued.map(|(tx, answer)| {
+                rec.write().queue_notify_put(DeferredNotify::Process {
+                    notify: NotifyWaitSet::new(tx),
+                });
                 answer
             });
             drop(client);
-            db.cancel_unanswerable_notify("CLAIM:GONE");
             assert!(
                 !rec.read().has_notify(),
                 "{what}: the cancel frees the slot"
@@ -6470,12 +6339,14 @@ mod tests {
                 .unwrap();
             let rec = db.get_record("CLAIM:OVER").expect("record exists");
             let (client_tx, client) = oneshot::channel();
-            let (completion, queued) = oneshot::channel();
+            let (tx, queued) = oneshot::channel();
             {
                 let held = db.gate_record(b"CLAIM:OVER", "", None).unwrap();
-                let claim = db.claim_put_notify(&held, &mut rec.write(), client_tx);
-                rec.write()
-                    .queue_notify_put(DeferredNotify::Process { completion });
+                let claim =
+                    db.claim_put_notify(&held, &mut rec.write(), NotifyWaitSet::new(client_tx));
+                rec.write().queue_notify_put(DeferredNotify::Process {
+                    notify: NotifyWaitSet::new(tx),
+                });
                 if completes {
                     claim.complete_unprocessed();
                 } else {
@@ -6644,7 +6515,7 @@ mod tests {
         // C `caput REC.PROC <non-numeric>`: the store is refused and the
         // `pp(TRUE)` process still runs.
         let refused = db
-            .put_record_field_from_ca("CLAIM:ODLY", "PROC", EpicsValue::String("nope".into()))
+            .put_record_field_notify("CLAIM:ODLY", "PROC", EpicsValue::String("nope".into()))
             .await;
         assert!(refused.is_err(), "a non-numeric PROC put must be refused");
         assert!(
@@ -6678,7 +6549,7 @@ mod tests {
         // `A` is `pp(TRUE)` for calcout (C `calcoutRecord.dbd`), so a refused
         // conversion on it takes the Cause-B arm rather than returning early.
         let refused = db
-            .put_record_field_from_ca("CLAIM:ODLYB", "A", EpicsValue::String("nope".into()))
+            .put_record_field_notify("CLAIM:ODLYB", "A", EpicsValue::String("nope".into()))
             .await;
         assert!(refused.is_err(), "a non-numeric A put must be refused");
         assert!(
@@ -6709,7 +6580,7 @@ mod tests {
             db.install_notify_and_process_already_locked(
                 &db.gate_record(b"REPLAY:FREE", "", None)
                     .expect("the record is loaded"),
-                client_tx,
+                NotifyWaitSet::new(client_tx),
                 NotifyArrival::Replay
             )
             .expect("the record is loaded")

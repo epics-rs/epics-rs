@@ -138,11 +138,24 @@ impl Fixture {
     fn seen(&self) -> Vec<i32> {
         self.seen.lock().unwrap().clone()
     }
+
+    /// Wait for the last of `expected`, a cycle on a callback thread.
+    async fn sees(&self, expected: &[i32], what: &str) {
+        let until = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while self.seen() != expected {
+            assert!(
+                std::time::Instant::now() < until,
+                "{what}: {:?}",
+                self.seen()
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    }
 }
 
 /// Whoever waits for a queued request.
 enum Waiter<'a> {
-    Completion(epics_base_rs::runtime::sync::oneshot::Receiver<()>),
+    Completion(epics_base_rs::server::record::PutCallback),
     Client(ClientPutStarted<'a>),
     /// `AI`, mid-read of its `INP` target.
     Reader,
@@ -181,14 +194,11 @@ async fn queue(db: &PvDatabase, request: Request) -> Waiter<'_> {
     Waiter::Completion(completion.into_handle().expect("queued on the PACT record"))
 }
 
-fn cancel(db: &PvDatabase, waiter: Waiter<'_>, tell: bool) {
+fn cancel(db: &PvDatabase, waiter: Waiter<'_>) {
     match waiter {
         Waiter::Completion(rx) => drop(rx),
         Waiter::Client(started) => drop(started),
         Waiter::Reader => db.cancel_async_reentry("AI"),
-    }
-    if tell {
-        db.cancel_unanswerable_notify("ASY");
     }
 }
 
@@ -210,8 +220,7 @@ async fn answered(db: &PvDatabase, waiter: Waiter<'_>, what: &str) {
         .unwrap_or_else(|_| panic!("{what}: a request still waited for is never answered"));
 }
 
-/// Every subset of one queue of every kind of request, cancelled by the
-/// receiver alone (`tell` false) and with the cancel a server's teardown makes.
+/// Every subset of one queue of every kind of request, cancelled.
 #[epics_macros_rs::epics_test]
 async fn the_requests_left_run_in_order_and_the_cancelled_ones_never() {
     const QUEUE: [Request; 5] = [
@@ -221,8 +230,8 @@ async fn the_requests_left_run_in_order_and_the_cancelled_ones_never() {
         Request::ProcessGet,
         Request::Put(12),
     ];
-    for (cancelled, tell) in (0..1u32 << QUEUE.len()).flat_map(|c| [(c, false), (c, true)]) {
-        let what = format!("cancelled {cancelled:05b}, tell {tell}");
+    for cancelled in 0..1u32 << QUEUE.len() {
+        let what = format!("cancelled {cancelled:05b}");
         let f = parked(&[5], Hold::default()).await;
         let mut waiters = Vec::new();
         for request in QUEUE {
@@ -235,7 +244,7 @@ async fn the_requests_left_run_in_order_and_the_cancelled_ones_never() {
         let mut val = 5;
         for (i, (request, waiter)) in QUEUE.into_iter().zip(waiters).enumerate() {
             if cancelled & (1 << i) != 0 {
-                cancel(&f.db, waiter, tell);
+                cancel(&f.db, waiter);
                 continue;
             }
             left.push(waiter);
@@ -270,18 +279,9 @@ async fn plain_processing_outlives_the_cancelled_put() {
         .await
         .unwrap();
     drop(queued);
-    f.db.cancel_unanswerable_notify("ASY");
 
     f.db.complete_async_record("ASY").await.unwrap();
-    let until = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    while f.seen() != [5, 9] {
-        assert!(
-            std::time::Instant::now() < until,
-            "RPRO is owed: {:?}",
-            f.seen()
-        );
-        epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(1)).await;
-    }
+    f.sees(&[5, 9], "RPRO is owed").await;
     f.db.process_record_with_links("ASY", &mut ProcStack::new())
         .await
         .unwrap();
@@ -290,10 +290,10 @@ async fn plain_processing_outlives_the_cancelled_put() {
 }
 
 /// The other side of the pop: the client leaves while its put is being
-/// replayed. The put is processing by then, so it lands, and the record its
-/// unfinished cycle holds is given up to the next.
+/// replayed. The put is processing by then, so it lands, and its cycle's end
+/// hands the record to the next.
 #[epics_macros_rs::epics_test]
-async fn a_cancel_during_the_restart_gives_the_record_up() {
+async fn a_put_cancelled_during_its_restart_lands_and_hands_the_record_on() {
     let (writing, is_writing) = sync_channel(1);
     let (release, released) = sync_channel(1);
     let f = parked(&[5, 7], Mutex::new(Some((7, writing, released)))).await;
@@ -302,12 +302,10 @@ async fn a_cancel_during_the_restart_gives_the_record_up() {
 
     f.db.complete_async_record("ASY").await.unwrap();
     is_writing.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
-    drop(first);
-    let db = f.db.clone();
-    let cancel = std::thread::spawn(move || db.cancel_unanswerable_notify("ASY"));
+    let cancel = std::thread::spawn(move || drop(first));
     release.send(()).unwrap();
     cancel.join().unwrap();
-    assert_eq!(f.seen(), [5, 7], "it had begun, so it is written");
+    f.sees(&[5, 7], "it had begun, so it is written").await;
 
     f.db.complete_async_record("ASY").await.unwrap();
     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, second)

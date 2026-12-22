@@ -713,7 +713,7 @@ async fn test_pva_out_link_put_notify_chain_puts_plain() {
             .unwrap();
         // Arm a put-notify wait-set: the source record is now in a
         // blocking-put chain.
-        inst.install_or_queue_notify(tx)
+        inst.install_or_queue_notify(epics_base_rs::server::record::NotifyWaitSet::new(tx))
             .expect("the record is free, so the wait-set installs");
     }
 
@@ -4103,7 +4103,7 @@ async fn test_sdis_disable_fires_put_notify_completion() {
     {
         let rec = db.get_record("DIS_NOT_TGT").unwrap();
         let mut inst = rec.write();
-        inst.install_or_queue_notify(tx)
+        inst.install_or_queue_notify(epics_base_rs::server::record::NotifyWaitSet::new(tx))
             .expect("the record is free, so the wait-set installs");
     }
 

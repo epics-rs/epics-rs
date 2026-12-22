@@ -79,8 +79,8 @@ pub use monitor::Monitor;
 pub use pini::PiniMode;
 pub use record_instance::{
     AlarmAck, AmbientWriteOriginScope, DeferredNotify, DeferredNotifyPut, FieldIx, NotifyWaitSet,
-    PactExit, ProcessCompletion, PutRefused, RecordCell, RecordInstance, RecordMut, RecordRef,
-    ambient_write_origin_scope,
+    PactExit, ProcessCompletion, PutCallback, PutRefused, RecordCell, RecordInstance, RecordMut,
+    RecordRef, ambient_write_origin_scope,
 };
 pub(crate) use record_instance::{
     CycleLink, PreparedCommonLink, PreparedLink, PreparedLinks, RemovedLink, SimLink,

@@ -1331,6 +1331,13 @@ impl AsyncDbHandle {
         self.inner.upgrade().map(|inner| PvDatabase { inner })
     }
 
+    /// The client of `set` is gone; see [`PvDatabase::cancel_notify`].
+    pub(crate) fn cancel_notify(&self, set: &NotifyWaitSet) {
+        if let Some(db) = self.db() {
+            db.cancel_notify(set);
+        }
+    }
+
     /// True while the backing database is still alive.
     pub fn is_alive(&self) -> bool {
         self.inner.strong_count() > 0
@@ -5411,25 +5418,25 @@ impl PvDatabase {
         visited: &mut ProcStack,
     ) -> crate::runtime::sync::oneshot::Receiver<()> {
         let (tx, rx) = crate::runtime::sync::oneshot::channel();
-        let notify = {
+        let notify = NotifyWaitSet::for_entry_record(&at.name, tx);
+        {
             let mut tg = at.rec.write();
             if tg.notify_put_is_owned() {
                 tg.queue_notify_put(crate::server::record::DeferredNotify::ProcessGet {
-                    completion: tx,
+                    notify,
                     requester,
                 });
                 return rx;
             }
-            if tg.common.scan != crate::server::record::ScanType::Passive {
+            if tg.common.scan == crate::server::record::ScanType::Passive {
+                tg.common.putf = true;
+                tg.join_put_notify(Some(&notify));
+            } else {
                 drop(tg);
-                let _ = tx.send(());
+                notify.leave();
                 return rx;
             }
-            let notify = NotifyWaitSet::for_entry_record(&at.name, tx);
-            tg.common.putf = true;
-            tg.join_put_notify(Some(&notify));
-            notify
-        };
+        }
         let _ = self.process_record_with_links_recursive_at(&at.name, &at.rec, visited);
         notify.leave();
         rx
@@ -9886,6 +9893,16 @@ impl PvDatabase {
         // releasing site's own lock instead — see `PactExit`.
         if exit.restart_pending() {
             self.spawn_notify_restart(name);
+        }
+    }
+
+    /// C `dbNotifyCancel` past its wait list (`dbNotify.c:411-434`): `restartCheck`
+    /// for every record `set` was on. The set holds none of them any more
+    /// ([`NotifyWaitSet::is_live`]), so nothing is taken out of a slot here and
+    /// no record is locked: any thread may cancel, whatever it holds.
+    fn cancel_notify(&self, set: &NotifyWaitSet) {
+        for name in set.joined_records() {
+            self.spawn_notify_restart(&name);
         }
     }
 

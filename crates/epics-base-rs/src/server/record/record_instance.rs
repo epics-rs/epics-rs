@@ -2059,6 +2059,19 @@ mod link_cache {
             SlotWrite(i)
         }
 
+        /// Whether any output link with a slot is set.
+        #[inline(always)]
+        pub(super) fn holds_an_output(&self) -> bool {
+            self.2.set != 0
+        }
+
+        /// The first slot of an output link; any other number is as good for
+        /// a type that has none.
+        #[inline(always)]
+        pub(super) fn first_output(&self) -> usize {
+            self.2.outputs.trailing_zeros() as usize
+        }
+
         #[inline(always)]
         pub(super) fn siml_has_const_lset(&self) -> bool {
             self.1.const_lset
@@ -11925,13 +11938,14 @@ impl RecordInstance {
         use crate::server::recgbl::{self, EventMask};
         const MAX_LOCK: i16 = 10;
 
-        // The increment is in C's test, so every refused entry counts.
+        // C's `lcnt++` is the second operand of the test: a refusal that finds
+        // the alarm still up is not counted.
+        if self.common.stat == recgbl::alarm_status::SCAN_ALARM {
+            return None;
+        }
         let lcnt = self.common.lcnt;
         self.common.lcnt = lcnt.saturating_add(1);
-        if self.common.stat == recgbl::alarm_status::SCAN_ALARM
-            || lcnt < MAX_LOCK
-            || self.common.sevr >= AlarmSeverity::Invalid
-        {
+        if lcnt < MAX_LOCK || self.common.sevr >= AlarmSeverity::Invalid {
             return None;
         }
         recgbl::rec_gbl_set_sevr_msg(

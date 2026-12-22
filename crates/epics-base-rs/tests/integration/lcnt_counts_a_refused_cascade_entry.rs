@@ -147,3 +147,64 @@ async fn a_pact_link_target_accrues_lcnt_and_alarms_past_max_lock() {
     assert_eq!(sevr, AlarmSeverity::Invalid);
     assert_eq!(amsg, "Async in progress");
 }
+
+/// T is entered again eight times while it reads its inputs and four times by
+/// its FLNK, so a cycle that begins with no alarm ends on the eleventh refusal.
+async fn re_entered_twelve_times() -> Arc<PvDatabase> {
+    let mut text = String::from(
+        "record(calc, \"T\") { field(CALC, \"1\") field(FLNK, \"F\")\n\
+         field(INPA, \"X1 PP\") field(INPB, \"X2 PP\") field(INPC, \"X3 PP\") field(INPD, \"X4 PP\")\n\
+         field(INPE, \"X5 PP\") field(INPF, \"X6 PP\") field(INPG, \"X7 PP\") field(INPH, \"X8 PP\") }\n\
+         record(fanout, \"F\") { field(LNK1, \"T\") field(LNK2, \"T\") field(LNK3, \"T\") field(LNK4, \"T\") }\n",
+    );
+    for i in 1..=8 {
+        text += &format!("record(calc, \"X{i}\") {{ field(CALC, \"1\") field(FLNK, \"T\") }}\n");
+    }
+    db_from(&text).await
+}
+
+/// C skips `lcnt++` while STAT is still SCAN: the eight refusals before T's
+/// monitor() clears the alarm are not counted, the four after it are not enough
+/// for a new one. The values are those of a C softIoc.
+#[epics_macros_rs::epics_test]
+async fn refusals_that_find_the_scan_alarm_up_are_not_counted() {
+    let db = re_entered_twelve_times().await;
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let mut visited = epics_base_rs::server::database::ProcStack::new();
+        db.process_record_with_links("T", &mut visited)
+            .await
+            .unwrap();
+        let (stat, sevr, _) = alarm_of(&db, "T");
+        seen.push((stat, sevr, lcnt_of(&db, "T")));
+    }
+    let raised = (alarm_status::SCAN_ALARM, AlarmSeverity::Invalid, 11);
+    let cleared = (alarm_status::NO_ALARM, AlarmSeverity::NoAlarm, 4);
+    assert_eq!(seen, [raised, cleared, raised, cleared]);
+}
+
+/// The other two operands stand after `lcnt++`: an INVALID severity of another
+/// status keeps the alarm away and still counts.
+#[epics_macros_rs::epics_test]
+async fn refusals_of_a_record_invalid_for_another_reason_are_counted() {
+    let db = db_from(
+        "record(calc, \"SRC\") { field(CALC,\"1\") field(FLNK,\"TGT\") }\n\
+         record(calc, \"TGT\") { field(CALC,\"1\") }\n",
+    )
+    .await;
+    {
+        let rec = db.get_record("TGT").unwrap();
+        let mut inst = rec.write();
+        inst.common.sevr = AlarmSeverity::Invalid;
+        inst.common.stat = alarm_status::READ_ALARM;
+        inst.enter_pact();
+    }
+    for _ in 0..12 {
+        let mut visited = epics_base_rs::server::database::ProcStack::new();
+        db.process_record_with_links("SRC", &mut visited)
+            .await
+            .unwrap();
+    }
+    assert_eq!(lcnt_of(&db, "TGT"), 12);
+    assert_eq!(alarm_of(&db, "TGT").0, alarm_status::READ_ALARM);
+}

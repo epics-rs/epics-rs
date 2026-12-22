@@ -9096,63 +9096,11 @@ fn answer_read(
     let requested_type = hdr.data_type;
     let requested_count = read.count;
     let ioid = hdr.available;
-    let snapshot = match snapshot {
-        Ok(s) => s,
-        // The PV died under the read: C's `delete vc` drops it
-        // unanswered (gatePv.cc:599) and the channel retires with
-        // SERVER_DISCONN.
-        Err(_) if entry.target.is_destroyed() => return Ok(()),
-        Err(e) => {
-            tracing::debug!(error = %e, "ca server: read hook (no-cache get) failed");
-            if is_notify {
-                // C `read_reply` get-failure branch
-                // (`rsrv/camessage.c:540-557`): on
-                // `dbChannel_get_count() < 0` it keeps the
-                // CA_PROTO_READ_NOTIFY reply, abuses `m_cid` to
-                // carry ECA_GETFAIL, and commits a
-                // `dbr_size_n(type, count)` ZEROED body at the
-                // requested count (autosize `m_count==0` resets
-                // count to 0 and sizes `dbr_size_n(type, 0)`).
-                // Same abused-cid wire shape as the no-read-access
-                // frame, so it shares the builder below; the prior
-                // `send_cmd_error` emitted `count=0` + an empty
-                // body, which diverged from the C wire form.
-                send_no_read_access_event(
-                    writer,
-                    entry.refusal_channel(),
-                    StatusEvent {
-                        cmd: CA_PROTO_READ_NOTIFY,
-                        data_type: requested_type,
-                        count: requested_count,
-                        available: ioid,
-                        eca_status: ECA_GETFAIL,
-                    },
-                    ReplyContext {
-                        req_hdr: *hdr,
-                        client_minor,
-                    },
-                )?;
-            } else {
-                let record_name = entry.target.rsrv_record_name();
-                send_ca_error(
-                    writer,
-                    hdr,
-                    ECA_GETFAIL,
-                    entry.cid,
-                    record_name,
-                    client_minor,
-                )?;
-            }
-            return Ok(());
-        }
-    };
-    let Some(snapshot) = snapshot else {
+    // C refuses a READ_NOTIFY in the reply's own frame, `m_cid` carrying the
+    // status over a zeroed body (`read_reply`, `camessage.c:540-557`), and a
+    // READ with an error frame (`read_action`, `camessage.c:634-640`).
+    let refuse = |eca_status| {
         if is_notify {
-            // No snapshot (no-cache shadow PV with no upstream
-            // value): surface ECA_BADCHID through the same C
-            // `read_reply` abused-cid frame as the get-failure
-            // branch above — requested count + `dbr_size_n` zeroed
-            // body — not the prior `count=0`/empty `send_cmd_error`.
             send_no_read_access_event(
                 writer,
                 entry.refusal_channel(),
@@ -9161,15 +9109,36 @@ fn answer_read(
                     data_type: requested_type,
                     count: requested_count,
                     available: ioid,
-                    eca_status: ECA_BADCHID,
+                    eca_status,
                 },
                 ReplyContext {
                     req_hdr: *hdr,
                     client_minor,
                 },
-            )?;
+            )
+        } else {
+            send_ca_error(
+                writer,
+                hdr,
+                eca_status,
+                entry.cid,
+                entry.target.rsrv_record_name(),
+                client_minor,
+            )
         }
-        return Ok(());
+    };
+    let snapshot = match snapshot {
+        Ok(Some(s)) => s,
+        // The PV died under the read: C's `delete vc` drops it
+        // unanswered (gatePv.cc:599) and the channel retires with
+        // SERVER_DISCONN.
+        Err(_) if entry.target.is_destroyed() => return Ok(()),
+        Err(e) => {
+            tracing::debug!(error = %e, "ca server: read hook (no-cache get) failed");
+            return refuse(ECA_GETFAIL);
+        }
+        // A record field with no value to serve.
+        Ok(None) => return refuse(ECA_BADCHID),
     };
     // run the channel filter chain on the read value
     // before DBR encoding. epics-base `dbChannelRunPreChain`
@@ -9259,35 +9228,8 @@ fn answer_read(
             )));
         }
         Err(ReadReplyError::GetFail) => {
-            // C `read_reply`'s `dbChannel_get_count() < 0` branch
-            // (`camessage.c:540-557`) — the same wire shape the
-            // read-hook failure above emits, reached here because the
-            // conversion itself refused the field.
-            if is_notify {
-                return send_no_read_access_event(
-                    writer,
-                    entry.refusal_channel(),
-                    StatusEvent {
-                        cmd: CA_PROTO_READ_NOTIFY,
-                        data_type: requested_type,
-                        count: requested_count,
-                        available: ioid,
-                        eca_status: ECA_GETFAIL,
-                    },
-                    ReplyContext {
-                        req_hdr: *hdr,
-                        client_minor,
-                    },
-                );
-            }
-            return send_ca_error(
-                writer,
-                hdr,
-                ECA_GETFAIL,
-                entry.cid,
-                entry.target.rsrv_record_name(),
-                client_minor,
-            );
+            // The conversion itself refused the field.
+            return refuse(ECA_GETFAIL);
         }
         Err(ReadReplyError::Oversize { count }) => {
             // C client TCP parser requires 8-byte aligned postsize.
@@ -16680,6 +16622,40 @@ mod destroyed_channel_teardown_tests {
         }
         assert_eq!(answered, [1, 2]);
         assert!(!state.parked_reads.holds(sid), "the channel has none left");
+    }
+
+    /// A GET of a field with no value is refused in the frame its command is
+    /// answered in, so a client that sent the deprecated READ hears of it too.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_get_with_no_value_is_refused_whichever_command_asked() {
+        let (db, _pending) = parked_read_db().await;
+        let (state, outbox, mut drain, sid) = circuit_on_pending(&db).await;
+        while drain.try_next().is_some() {}
+
+        let refused = |cmmd, drain: &mut crate::server::outbox::OutboxDrain| {
+            let mut hdr = CaHeader::new(cmmd);
+            hdr.data_type = epics_base_rs::types::DBR_DOUBLE;
+            hdr.count = 1;
+            hdr.cid = sid;
+            hdr.available = 7;
+            let read = ReadRequest { hdr, count: 1 };
+            answer_parked_read(&state, &outbox, sid, &read, Ok(None)).expect("answered");
+            let frame = drain.try_next().expect("a refusal").to_vec();
+            assert!(drain.try_next().is_none(), "one frame");
+            frame
+        };
+        let notify = refused(CA_PROTO_READ_NOTIFY, &mut drain);
+        let (hdr, _) = CaHeader::from_bytes_extended(&notify).expect("header");
+        assert_eq!(
+            (hdr.cmmd, hdr.cid, hdr.available),
+            (CA_PROTO_READ_NOTIFY, ECA_BADCHID, 7)
+        );
+        let read = refused(CA_PROTO_READ, &mut drain);
+        let (hdr, len) = CaHeader::from_bytes_extended(&read).expect("header");
+        assert_eq!((hdr.cmmd, hdr.available), (CA_PROTO_ERROR, ECA_BADCHID));
+        let (echoed, _) = CaHeader::from_bytes_extended(&read[len..]).expect("the request");
+        assert_eq!((echoed.cmmd, echoed.available), (CA_PROTO_READ, 7));
     }
 
     /// The settle rules alone: a fetch that settles ahead of an earlier one on

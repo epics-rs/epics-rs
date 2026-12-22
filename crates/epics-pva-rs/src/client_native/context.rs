@@ -35,7 +35,7 @@ use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
     SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
-    sentinel_all_fields, take_cached_get, warm_exec_reply,
+    op_rpc_with_request_value, sentinel_all_fields, take_cached_get, warm_exec_reply,
 };
 use super::search_engine::{ClientSearchConfig, IgnoreGuids, NameServerConfig, SearchEngine};
 
@@ -2083,6 +2083,31 @@ impl PvaClient {
                 value: arg_value,
             },
             self.inner.config.timeout,
+        )
+        .await
+    }
+
+    /// [`Self::pvrpc_with_request`] for a pvRequest given without a type, as
+    /// a gateway holds the downstream one: it goes out under the type its own
+    /// value has. `timeout` limits the whole call, connecting the channel
+    /// included, in place of the client's operation timeout.
+    pub async fn pvrpc_with_request_value(
+        &self,
+        pv_name: &str,
+        pv_request: &PvField,
+        arg_desc: &FieldDesc,
+        arg_value: &PvField,
+        timeout: Duration,
+    ) -> PvaResult<RpcReply> {
+        let ch = self.channel(pv_name).await?;
+        op_rpc_with_request_value(
+            &ch,
+            pv_request,
+            RpcArg::Typed {
+                desc: arg_desc,
+                value: arg_value,
+            },
+            timeout,
         )
         .await
     }

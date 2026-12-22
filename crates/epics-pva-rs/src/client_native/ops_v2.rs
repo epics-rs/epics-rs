@@ -4849,6 +4849,27 @@ pub async fn op_rpc(
     op_timeout: Duration,
 ) -> PvaResult<RpcReply> {
     value_fits(request_value, request_desc, "pvRequest")?;
+    run_rpc(channel, request_desc, request_value, arg, op_timeout).await
+}
+
+/// [`op_rpc`] with a pvRequest given without a type, sent under its own.
+pub(crate) async fn op_rpc_with_request_value(
+    channel: &Arc<Channel>,
+    request: &PvField,
+    arg: RpcArg<'_>,
+    op_timeout: Duration,
+) -> PvaResult<RpcReply> {
+    let (desc, value) = typed_pv_request(request)?;
+    run_rpc(channel, &desc, &value, arg, op_timeout).await
+}
+
+async fn run_rpc(
+    channel: &Arc<Channel>,
+    request_desc: &FieldDesc,
+    request_value: &PvField,
+    arg: RpcArg<'_>,
+    op_timeout: Duration,
+) -> PvaResult<RpcReply> {
     if let RpcArg::Typed { desc, value } = arg {
         value_fits(value, desc, "RPC argument")?;
     }

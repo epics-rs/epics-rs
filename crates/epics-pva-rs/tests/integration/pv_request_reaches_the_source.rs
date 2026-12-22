@@ -6,6 +6,7 @@
 #![cfg(all(feature = "client", tokio_backend))]
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
@@ -13,7 +14,7 @@ use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::pvdata::{
-    FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, UnionItem, VariantValue,
+    FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem, VariantValue,
 };
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, MonitorOptions, MonitorStream, OpError, SourceRead,
@@ -63,6 +64,7 @@ enum Seen {
     Read(Option<PvField>),
     Subscribe(Option<PvField>, u16),
     Put(Option<PvField>),
+    Rpc(Option<PvField>),
 }
 
 /// Serves `value(1.0, 3)` and records the request each op hands it.
@@ -105,6 +107,18 @@ impl ChannelSource for Recording {
             .seen
             .send(Seen::Put(ctx.pv_request.as_deref().cloned()));
         Ok(())
+    }
+    async fn rpc_checked(
+        &self,
+        _: AccessChecked,
+        desc: FieldDesc,
+        arg: PvField,
+        ctx: ChannelContext,
+    ) -> Result<RpcReply, OpError> {
+        let _ = self
+            .seen
+            .send(Seen::Rpc(ctx.pv_request.as_deref().cloned()));
+        Ok((desc, arg).into())
     }
     async fn is_writable(&self, _: &[u8]) -> bool {
         false
@@ -328,7 +342,7 @@ fn unions<const N: usize>(items: [Option<(i32, &str, PvField)>; N]) -> PvField {
 async fn every_op(
     f: &mut Fixture,
     req: &PvField,
-) -> [(&'static str, Result<Option<PvField>, PvaError>); 3] {
+) -> [(&'static str, Result<Option<PvField>, PvaError>); 4] {
     let get = match f.client.pvget_pv_field_with_request_value(NAME, req).await {
         Ok(_) => Ok(next(&mut f.seen).await),
         Err(e) => Err(e),
@@ -342,6 +356,14 @@ async fn every_op(
         }
         Err(e) => Err(e),
     };
+    let (arg_desc, arg) = (FieldDesc::Scalar(ScalarType::Int), scalar(1));
+    let rpc = f
+        .client
+        .pvrpc_with_request_value(NAME, req, &arg_desc, &arg, FACT_BUDGET);
+    let rpc = match rpc.await {
+        Ok(_) => Ok(next(&mut f.seen).await),
+        Err(e) => Err(e),
+    };
     let monitor =
         f.client
             .pvmonitor_raw_frames_handle_with_request(NAME, req.clone(), |_, _, _| {}, |_| {});
@@ -350,9 +372,15 @@ async fn every_op(
         Err(e) => Err(e),
     };
     let request_of = |seen| match seen {
-        Seen::Read(r) | Seen::Put(r) | Seen::Subscribe(r, _) => r,
+        Seen::Read(r) | Seen::Put(r) | Seen::Rpc(r) | Seen::Subscribe(r, _) => r,
     };
-    [("get", get), ("put", put), ("monitor", monitor)].map(|(op, seen)| (op, seen.map(request_of)))
+    [
+        ("get", get),
+        ("put", put),
+        ("rpc", rpc),
+        ("monitor", monitor),
+    ]
+    .map(|(op, seen)| (op, seen.map(request_of)))
 }
 
 /// A union in a request names the member it holds, whichever that is, and
@@ -423,4 +451,27 @@ async fn a_request_that_contradicts_itself_is_refused() {
         }
     }
     assert!(f.seen.try_recv().is_err());
+}
+
+/// The timeout of `pvrpc_with_request_value` limits connecting too: the peer
+/// takes the connection and says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_rpc_timeout_of_its_own_covers_connecting() {
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let client = epics_pva_rs::client_native::context::PvaClient::builder()
+        .server_addr(silent.local_addr().unwrap())
+        .timeout(FACT_BUDGET * 4)
+        .build();
+    let request = request("field()");
+    let call = client.pvrpc_with_request_value(
+        NAME,
+        &request,
+        &FieldDesc::Scalar(ScalarType::Int),
+        &PvField::Scalar(ScalarValue::Int(1)),
+        Duration::from_millis(200),
+    );
+    let ended = tokio::time::timeout(FACT_BUDGET, call)
+        .await
+        .expect("the call outlived its own timeout");
+    assert!(matches!(ended, Err(PvaError::Timeout)), "{ended:?}");
 }

@@ -23,7 +23,7 @@ use std::time::Duration;
 use fact_budget::FACT_BUDGET;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use epics_pva_rs::auth::{TlsClientConfig, TlsServerConfig};
@@ -1470,4 +1470,118 @@ fn an_asserted_identity_is_not_overridden_by_a_certificate() {
         }
         server.stop();
     });
+}
+
+/// What `peer` answers to a CONNECTION_VALIDATION offering `methods`: the
+/// method and the credential, as sent.
+async fn login_answered(
+    mut peer: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    methods: &[&str],
+) -> Vec<u8> {
+    let mut offer = vec![0x00, 0x00, 0x01, 0x00, 0xFF, 0x7F, methods.len() as u8];
+    for method in methods {
+        offer.push(method.len() as u8);
+        offer.extend_from_slice(method.as_bytes());
+    }
+    let mut hello = vec![0xCA, 2, 0x41, 2, 0, 0, 0, 0, 0xCA, 2, 0x40, 1];
+    hello.extend_from_slice(&(offer.len() as u32).to_le_bytes());
+    hello.extend_from_slice(&offer);
+    peer.write_all(&hello).await.unwrap();
+    peer.flush().await.unwrap();
+    loop {
+        let mut header = [0; 8];
+        peer.read_exact(&mut header).await.unwrap();
+        if header[2] & 1 != 0 {
+            continue;
+        }
+        let mut payload = vec![0; u32::from_le_bytes(header[4..].try_into().unwrap()) as usize];
+        peer.read_exact(&mut payload).await.unwrap();
+        if header[3] == 1 {
+            // Past the buffer size, the registry size and the QoS.
+            return payload.split_off(8);
+        }
+    }
+}
+
+/// A client that logs in as anonymous claims no account and presents no
+/// certificate, to a server and to a name server, over TCP and TLS, and when
+/// `ca` is all it is offered.
+#[tokio::test]
+async fn an_anonymous_identity_sends_no_account_and_no_certificate() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (ca, ca_key) = make_ca("Site CA");
+    let (server_cert, server_key) = make_leaf("server", &ca, &ca_key);
+    let verifier = rustls::server::WebPkiClientVerifier::builder(roots_of(&[&ca]))
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+        ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server_cert], server_key)
+            .unwrap(),
+    ));
+    let gateway_tls = Arc::new(client_config(
+        &[&ca],
+        Some(issued_by("gateway", (&ca, &ca_key), Vec::new())),
+    ));
+    let beacons = named_port::HeldPort::udp();
+
+    for methods in [&["anonymous", "ca"][..], &["ca"]] {
+        for by_name_server in [false, true] {
+            for over_tls in [false, true] {
+                let case = format!("{methods:?}, name server: {by_name_server}, TLS: {over_tls}");
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut builder = PvaClient::builder()
+                    .timeout(FACT_BUDGET)
+                    .auto_addr_list(false)
+                    .addr_list(Vec::new())
+                    .broadcast_port(beacons.port)
+                    .user("gateway")
+                    .host("gwhost");
+                builder = match by_name_server {
+                    false => builder.server_addr(addr),
+                    true => builder.name_servers(vec![addr]),
+                };
+                if over_tls {
+                    builder = builder.with_tls(gateway_tls.clone());
+                }
+                let gateway = builder.build();
+                let anonymous = gateway.with_anonymous_identity(AssertedIdentity {
+                    downstream_method: "anonymous".into(),
+                    downstream_authority: String::new(),
+                });
+
+                let accepted = async |client: &PvaClient| {
+                    let answer = async {
+                        let (tcp, _) = listener.accept().await.unwrap();
+                        if !over_tls {
+                            return (login_answered(tcp, methods).await, false);
+                        }
+                        let mut tls = acceptor.accept(tcp).await.unwrap();
+                        let answer = login_answered(&mut tls, methods).await;
+                        (answer, tls.get_ref().1.peer_certificates().is_some())
+                    };
+                    tokio::select! {
+                        got = client.pvget("WHO:PV") => panic!("{case}: {got:?}"),
+                        answer = tokio::time::timeout(FACT_BUDGET, answer) => answer.expect(&case),
+                    }
+                };
+                let (answer, certificate) = accepted(&gateway).await;
+                assert!(answer.starts_with(b"\x02ca\xFD"), "{case}: {answer:?}");
+                assert!(
+                    answer.ends_with(b"\x07gateway\x06gwhost"),
+                    "{case}: {answer:?}"
+                );
+                assert_eq!(certificate, over_tls, "{case}");
+                gateway.close();
+
+                let (answer, certificate) = accepted(&anonymous).await;
+                assert_eq!(answer, b"\x09anonymous\xFF", "{case}");
+                assert!(!certificate, "{case}");
+                anonymous.close();
+            }
+        }
+    }
 }

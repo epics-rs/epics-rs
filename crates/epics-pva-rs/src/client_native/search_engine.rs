@@ -73,6 +73,7 @@ use super::beacon_throttle::{BeaconAction, BeaconTracker};
 use super::decode::{
     PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
 };
+use super::login::Login;
 use super::server_conn::{
     Dialed, ReadSide, Stalled, WriteSide, accept_connection_validated,
     answer_connection_validation, dial_circuit, heartbeat_timeout, read_handshake_init,
@@ -878,8 +879,7 @@ impl SearchEngine {
             Self::env_transport(extra_targets).await?,
             NameServerConfig {
                 addrs: name_servers,
-                user: Default::default(),
-                host: Default::default(),
+                login: Arc::new(Login::own("", "")),
                 tcp_timeout: heartbeat_timeout(),
             },
             ClientTls::Off,
@@ -916,8 +916,7 @@ impl SearchEngine {
             Self::config_transport(config, extra_targets).await?,
             NameServerConfig {
                 addrs: name_servers,
-                user: ns_user,
-                host: ns_host,
+                login: Arc::new(Login::own(ns_user, ns_host)),
                 tcp_timeout: ns_tcp_timeout,
             },
             ClientTls::Off,
@@ -975,8 +974,7 @@ impl SearchEngine {
             Self::env_transport(extra_targets).await?,
             NameServerConfig {
                 addrs: name_servers,
-                user: ns_user,
-                host: ns_host,
+                login: Arc::new(Login::own(ns_user, ns_host)),
                 tcp_timeout: ns_tcp_timeout,
             },
             ClientTls::Off,
@@ -1010,8 +1008,7 @@ impl SearchEngine {
             SearchTransport::NameServersOnly,
             NameServerConfig {
                 addrs: name_servers,
-                user: ns_user,
-                host: ns_host,
+                login: Arc::new(Login::own(ns_user, ns_host)),
                 tcp_timeout: ns_tcp_timeout,
             },
             ClientTls::Off,
@@ -1744,11 +1741,10 @@ fn dedup_name_servers(name_servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// The TCP name servers, and the credentials and timeout of their circuits.
+/// The TCP name servers, and the login and timeout of their circuits.
 pub(super) struct NameServerConfig {
     pub(super) addrs: Vec<SocketAddr>,
-    pub(super) user: epics_base_rs::types::PvString,
-    pub(super) host: epics_base_rs::types::PvString,
+    pub(super) login: Arc<Login>,
     pub(super) tcp_timeout: Duration,
 }
 
@@ -1856,8 +1852,7 @@ async fn run_engine(
             ready,
             queued_bytes,
             NsConnParams {
-                user: name_servers.user.clone(),
-                host: name_servers.host.clone(),
+                login: name_servers.login.clone(),
                 tcp_timeout: name_servers.tcp_timeout,
                 tls: dial_with(&tls, false),
                 taken: taken.clone(),
@@ -3241,8 +3236,7 @@ struct Shared {
 /// What one name-server connection is made with,
 /// grouped so the long-lived connect/handshake task signatures stay readable.
 struct NsConnParams {
-    user: epics_base_rs::types::PvString,
-    host: epics_base_rs::types::PvString,
+    login: Arc<Login>,
     tcp_timeout: Duration,
     tls: Option<Arc<TlsClientConfig>>,
     taken: TakenReplies,
@@ -3371,8 +3365,7 @@ async fn ns_run_once(
     params: &NsConnParams,
 ) -> std::io::Result<()> {
     let NsConnParams {
-        user,
-        host,
+        login,
         tcp_timeout,
         tls,
         taken,
@@ -3410,20 +3403,14 @@ async fn ns_run_once(
     // same Connection::build()/auth negotiation as ordinary TCP servers and
     // only flips `nameserver = true` afterward (src/client.cpp:674-685); there is
     // no name-server auth exception (clientconn.cpp:215-263). Reuse the normal
-    // client handshake helpers so the NS sees the same "ca"-preferred user/host
-    // identity a regular server connection presents, instead of forced anonymous.
+    // client handshake helpers so the NS sees the same login a regular server
+    // connection presents, instead of forced anonymous.
     let (mut byte_order, validation) =
         read_handshake_init(&mut reader, &mut rx, &clock, &arrived, tcp_timeout)
             .await
             .map_err(std::io::Error::other)?;
-    let reply = answer_connection_validation(
-        ns_addr,
-        &validation,
-        byte_order,
-        user.as_bytes(),
-        host.as_bytes(),
-    )
-    .map_err(std::io::Error::other)?;
+    let reply = answer_connection_validation(ns_addr, &validation, byte_order, login)
+        .map_err(std::io::Error::other)?;
     ns_write_all(&mut writer, &written, &reply, stall_after).await?;
     wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, &arrived, tcp_timeout)
         .await
@@ -3577,14 +3564,9 @@ async fn ns_run_once(
                     } else if frame.header.command == Command::ConnectionValidation.code() {
                         // A name server is an ordinary circuit: pvxs answers
                         // a re-validation on it too (clientconn.cpp:215-288).
-                        let reply = answer_connection_validation(
-                            ns_addr,
-                            &frame,
-                            byte_order,
-                            user.as_bytes(),
-                            host.as_bytes(),
-                        )
-                        .map_err(std::io::Error::other)?;
+                        let reply =
+                            answer_connection_validation(ns_addr, &frame, byte_order, login)
+                                .map_err(std::io::Error::other)?;
                         ns_write_all(&mut writer, &written, &reply, stall_after).await?;
                     } else if frame.header.command == Command::ConnectionValidated.code() {
                         accept_connection_validated(ns_addr, &frame)
@@ -3628,8 +3610,7 @@ mod tests {
     fn no_name_servers() -> NameServerConfig {
         NameServerConfig {
             addrs: Vec::new(),
-            user: Default::default(),
-            host: Default::default(),
+            login: Arc::new(Login::own("", "")),
             tcp_timeout: heartbeat_timeout(),
         }
     }
@@ -6874,8 +6855,7 @@ mod tests {
             Arc::clone(&ready),
             Arc::new(AtomicUsize::new(0)),
             NsConnParams {
-                user: Default::default(),
-                host: Default::default(),
+                login: Arc::new(Login::own("", "")),
                 tcp_timeout: Duration::from_secs(5),
                 tls: None,
                 taken: over_tcp(&[]),
@@ -7323,8 +7303,7 @@ mod tests {
         let (ready_tx, mut ready_rx) = mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
-            user: "op".into(),
-            host: "box".into(),
+            login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
             tls: None,
             taken: over_tcp(&[]),
@@ -7401,8 +7380,7 @@ mod tests {
         let (ready_tx, mut ready_rx) = mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
-            user: "op".into(),
-            host: "box".into(),
+            login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
             tls: None,
             taken: over_tcp(ignored),
@@ -7489,8 +7467,7 @@ mod tests {
         let (ready_tx, _ready_rx) = mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
-            user: "op".into(),
-            host: "box".into(),
+            login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
             tls: None,
             taken: over_tcp(&[]),

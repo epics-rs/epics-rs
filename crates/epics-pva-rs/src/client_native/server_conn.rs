@@ -54,6 +54,7 @@ use super::channel::Binding;
 use super::decode::{
     Frame, PeerRole, decode_connection_validated, decode_connection_validation_request,
 };
+use super::login::{Account, Credential, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use crate::frame_rx::FrameRx;
 use crate::frame_tx::CircuitWrite;
@@ -1244,7 +1245,8 @@ impl ServerConn {
         liveness_clock: LivenessClock,
     ) -> PvaResult<Arc<Self>> {
         let dialed = dial_circuit(target, None, conn.tcp_timeout, &liveness_clock).await?;
-        Self::run_handshake_and_spawn(reactor, target, dialed, user, host, conn).await
+        let login = Arc::new(Login::own(user, host));
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
     }
 
     /// Opens the connection `tls` asks for; see [`dial_circuit`].
@@ -1252,13 +1254,12 @@ impl ServerConn {
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
         tls: Option<Arc<crate::auth::TlsClientConfig>>,
-        user: &[u8],
-        host: &[u8],
+        login: Arc<Login>,
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
         let clock = LivenessClock::System;
         let dialed = dial_circuit(target, tls.as_deref(), conn.tcp_timeout, &clock).await?;
-        Self::run_handshake_and_spawn(reactor, target, dialed, user, host, conn).await
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
     }
 
     /// Open a plain TCP connection driven by **two blocking threads** instead of
@@ -1296,8 +1297,7 @@ impl ServerConn {
             reactor,
             target,
             Dialed::plain(reader, writer, &LivenessClock::System),
-            user,
-            host,
+            Arc::new(Login::own(user, host)),
             conn,
         )
         .await
@@ -1319,7 +1319,8 @@ impl ServerConn {
     ) -> PvaResult<Arc<Self>> {
         let clock = LivenessClock::System;
         let dialed = dial_tls(target, server_name, &tls, conn.tcp_timeout, &clock).await?;
-        Self::run_handshake_and_spawn(reactor, target, dialed, user, host, conn).await
+        let login = Arc::new(Login::own(user, host));
+        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
     }
 
     /// Internal: takes already-split read/write halves, runs the handshake,
@@ -1329,8 +1330,7 @@ impl ServerConn {
         reactor: &epics_base_rs::runtime::task::Reactor,
         target: SocketAddr,
         dialed: Dialed,
-        user: &[u8],
-        host: &[u8],
+        login: Arc<Login>,
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
         let ConnConfig {
@@ -1365,7 +1365,7 @@ impl ServerConn {
             owns_stall,
         } = write;
         let stall_after = owns_stall.then_some(tcp_timeout);
-        let reply = answer_connection_validation(target, &validation, byte_order, user, host)?;
+        let reply = answer_connection_validation(target, &validation, byte_order, &login)?;
         // Flushed, as every write here is: a TLS stream may keep ciphertext
         // its write accepted the plaintext for until a flush sends it.
         within_progress(&liveness_clock, &written, stall_after, async {
@@ -1462,7 +1462,6 @@ impl ServerConn {
         let reader_clock = liveness_clock.clone();
         let bytes_rx_reader = bytes_rx.clone();
         let out_order_reader = out_order.clone();
-        let (user_reader, host_reader) = (user.to_vec(), host.to_vec());
         reactor.spawn(async move {
             // A body local, so the teardown runs wherever the body ends.
             let circuit = circuit;
@@ -1566,8 +1565,7 @@ impl ServerConn {
                                     } else {
                                         ByteOrder::Little
                                     },
-                                    &user_reader,
-                                    &host_reader,
+                                    &login,
                                 );
                                 match validation {
                                     None => {}
@@ -2140,23 +2138,6 @@ impl Drop for ServerConn {
 pub(super) const DEFAULT_BUFFER_SIZE: u32 = 0x10000;
 pub(super) const DEFAULT_REGISTRY_SIZE: u16 = 32_767;
 
-/// Select the client-side auth method from the server's advertised list,
-/// preferring `"ca"` when offered and falling back to `"anonymous"`. pvxs
-/// `Connection::handle_CONNECTION_VALIDATION` scans the advertised methods and
-/// selects `"ca"` when present (clientconn.cpp:238-246), with no name-server
-/// exception — so both the normal TCP path and the name-server path must use
-/// this same rule rather than a separate hard-coded policy. `None` is a list
-/// with neither method, which pvxs answers by forcing `anonymous`.
-pub(super) fn select_client_auth(auth_methods: &[String]) -> Option<&'static str> {
-    if auth_methods.iter().any(|m| m == "ca") {
-        Some("ca")
-    } else if auth_methods.iter().any(|m| m == "anonymous") {
-        Some("anonymous")
-    } else {
-        None
-    }
-}
-
 /// pvxs `Connection::handle_CONNECTION_VALIDATION` (clientconn.cpp:215-288),
 /// run for every CONNECTION_VALIDATION a server sends, at startup or on a
 /// live circuit: the reply frame, or the error that resets the circuit.
@@ -2164,8 +2145,7 @@ pub(super) fn answer_connection_validation(
     peer: SocketAddr,
     frame: &Frame,
     reply_order: ByteOrder,
-    user: &[u8],
-    host: &[u8],
+    login: &Login,
 ) -> PvaResult<Vec<u8>> {
     use crate::pvxs_log::{CLIENT_IO, Level, log};
     log(
@@ -2180,14 +2160,14 @@ pub(super) fn answer_connection_validation(
             format_args!("Server {peer} sends invalid CONNECTION_VALIDATION.  Disconnect..."),
         )
     })?;
-    let auth = match select_client_auth(&req.auth_methods) {
-        Some(auth) => {
+    let credential = match login.credential(&req.auth_methods) {
+        Some(credential) => {
             log(
                 CLIENT_IO,
                 Level::Debug,
-                format_args!("Server {peer} selecting auth '{auth}'"),
+                format_args!("Server {peer} selecting auth '{}'", credential.method()),
             );
-            auth
+            credential
         }
         None => {
             log(
@@ -2195,26 +2175,21 @@ pub(super) fn answer_connection_validation(
                 Level::Warn,
                 format_args!("Server {peer} no supported auth.  try to force 'anonymous'"),
             );
-            "anonymous"
+            Credential::Anonymous
         }
     };
-    if auth == "ca" {
+    if let Credential::Ca(Account { user, host }) = credential {
         log(
             CLIENT_IO,
             Level::Info,
             format_args!(
                 "Server {peer} 'ca' auth as {}@{}",
-                String::from_utf8_lossy(user),
-                String::from_utf8_lossy(host)
+                user.as_str_lossy(),
+                host.as_str_lossy()
             ),
         );
     }
-    Ok(build_client_connection_validation(
-        reply_order,
-        auth,
-        user,
-        host,
-    ))
+    Ok(build_client_connection_validation(reply_order, credential))
 }
 
 /// pvxs `Connection::handle_CONNECTION_VALIDATED` (clientconn.cpp:290-319),
@@ -2256,12 +2231,11 @@ fn handle_validation_frame(
     frame: &Frame,
     peer: SocketAddr,
     reply_order: ByteOrder,
-    user: &[u8],
-    host: &[u8],
+    login: &Login,
 ) -> Option<PvaResult<Option<Vec<u8>>>> {
     let cmd = frame.header.command;
     if cmd == Command::ConnectionValidation.code() {
-        Some(answer_connection_validation(peer, frame, reply_order, user, host).map(Some))
+        Some(answer_connection_validation(peer, frame, reply_order, login).map(Some))
     } else if cmd == Command::ConnectionValidated.code() {
         Some(accept_connection_validated(peer, frame).map(|()| None))
     } else {
@@ -2969,24 +2943,19 @@ impl IoidBindings {
     }
 }
 
-pub(super) fn build_client_connection_validation(
-    order: ByteOrder,
-    auth: &str,
-    user: &[u8],
-    host: &[u8],
-) -> Vec<u8> {
+fn build_client_connection_validation(order: ByteOrder, credential: Credential<'_>) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.put_u32(DEFAULT_BUFFER_SIZE, order);
     payload.put_u16(DEFAULT_REGISTRY_SIZE, order);
     payload.put_u16(0, order); // qos
-    encode_string_into(auth, order, &mut payload);
+    encode_string_into(credential.method(), order, &mut payload);
 
     // pvxs always reads a Variant payload after the auth method string —
     // even for "anonymous". Send the null-variant marker (0xFF) for
     // anonymous, or for "ca" the inline structure pvxs `buildCAMethod`
     // builds (client.cpp:513-516): user and host, no groups, which a server
     // derives from the account itself.
-    if auth == "ca" {
+    if let Credential::Ca(Account { user, host }) = credential {
         payload.put_u8(0xFD);
         payload.put_u16(1, order);
         payload.put_u8(0x80);
@@ -2998,8 +2967,8 @@ pub(super) fn build_client_connection_validation(
         payload.put_u8(0x04);
         payload.extend_from_slice(b"host");
         payload.put_u8(0x60); // string
-        crate::proto::encode_string_bytes_into(user, order, &mut payload);
-        crate::proto::encode_string_bytes_into(host, order, &mut payload);
+        crate::proto::encode_string_bytes_into(user.as_bytes(), order, &mut payload);
+        crate::proto::encode_string_bytes_into(host.as_bytes(), order, &mut payload);
     } else {
         // Null variant — pvxs `readVariant` returns `Value()` for 0xFF.
         payload.put_u8(0xFF);
@@ -3028,8 +2997,11 @@ pub(crate) mod tests {
     /// bytes (client.cpp:519-533); both go on the wire as they are.
     #[test]
     fn a_non_utf8_user_and_host_are_sent_byte_for_byte() {
-        let reply =
-            build_client_connection_validation(ByteOrder::Little, "ca", b"op\xff", b"h\xfe");
+        let account = Account {
+            user: b"op\xff"[..].into(),
+            host: b"h\xfe"[..].into(),
+        };
+        let reply = build_client_connection_validation(ByteOrder::Little, Credential::Ca(&account));
         assert!(
             reply.windows(7).any(|w| w == b"\x03op\xff\x02h\xfe"),
             "{reply:?}"
@@ -3044,39 +3016,12 @@ pub(crate) mod tests {
         let (frame, _) = try_parse_frame_role(&request, PeerRole::Client)
             .unwrap()
             .unwrap();
+        let login = Login::own("op", "h");
         let reply =
-            answer_connection_validation(ROUTER_PEER, &frame, ByteOrder::Little, b"op", b"h")
-                .unwrap();
+            answer_connection_validation(ROUTER_PEER, &frame, ByteOrder::Little, &login).unwrap();
         assert!(
             reply.ends_with(b"\x02\x04user\x60\x04host\x60\x02op\x01h"),
             "{reply:?}"
-        );
-    }
-
-    // The auth-selection rule shared by the normal TCP connection path and the
-    // TCP name-server path (pvxs has no name-server auth exception): prefer "ca"
-    // when the server offers it, else "anonymous" when offered.
-    #[test]
-    fn select_client_auth_prefers_ca_when_offered() {
-        assert_eq!(
-            select_client_auth(&["anonymous".to_string(), "ca".to_string()]),
-            Some("ca"),
-            "must select ca when the server advertises anonymous, ca"
-        );
-        assert_eq!(
-            select_client_auth(&["ca".to_string()]),
-            Some("ca"),
-            "must select ca when it is the only method"
-        );
-        assert_eq!(
-            select_client_auth(&["anonymous".to_string()]),
-            Some("anonymous"),
-            "must fall back to anonymous when ca is not offered"
-        );
-        assert_eq!(
-            select_client_auth(&["x509".to_string()]),
-            None,
-            "a list with neither method is pvxs's forced-anonymous case"
         );
     }
 
@@ -4787,8 +4732,7 @@ pub(crate) mod tests {
                 Box::new(wr),
                 &LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
             ),
-            b"op",
-            b"box",
+            Arc::new(Login::own("op", "box")),
             ConnConfig {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
@@ -4934,8 +4878,7 @@ pub(crate) mod tests {
                 }),
                 &LivenessClock::Manual(Arc::new(crate::liveness_clock::ManualClock::default())),
             ),
-            b"op",
-            b"box",
+            Arc::new(Login::own("op", "box")),
             ConnConfig {
                 tcp_timeout: Duration::from_secs(30),
                 max_message_size: None,
@@ -5474,8 +5417,7 @@ pub(crate) mod tests {
                 half(writer),
                 &LivenessClock::Manual(clock.clone()),
             ),
-            b"op",
-            b"box",
+            Arc::new(Login::own("op", "box")),
             ConnConfig {
                 tcp_timeout: TCP_TIMEOUT,
                 max_message_size: None,
@@ -7346,8 +7288,7 @@ pub(crate) mod tests {
                     &crate::test_reactor(),
                     ROUTER_PEER,
                     dialed,
-                    b"op",
-                    b"box",
+                    Arc::new(Login::own("op", "box")),
                     conn(),
                 )
                 .await
@@ -7509,8 +7450,7 @@ pub(crate) mod tests {
                     &crate::test_reactor(),
                     ROUTER_PEER,
                     dialed,
-                    b"op",
-                    b"box",
+                    Arc::new(Login::own("op", "box")),
                     ConnConfig {
                         tcp_timeout: TCP_TIMEOUT,
                         max_message_size: None,

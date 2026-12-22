@@ -21,6 +21,7 @@
 pub mod beacon_throttle;
 pub mod channel;
 pub mod context;
+mod login;
 pub(crate) mod monitor_queue;
 pub mod operation;
 pub mod ops_v2;
@@ -62,6 +63,7 @@ mod seam_guard {
         ("beacon_throttle.rs", "impl BeaconTracker"),
         ("channel.rs", "impl ConnectionPool"),
         ("context.rs", "impl PvaClient"),
+        ("login.rs", "impl Login"),
         ("mod.rs", "pub mod context;"),
         ("monitor_queue.rs", "impl MonitorBacklog"),
         ("operation.rs", "impl<T: Send + 'static> PvaOperation<T>"),

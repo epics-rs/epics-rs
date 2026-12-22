@@ -29,7 +29,8 @@ use crate::auth::{ClientTls, TlsClientConfig, TlsConfigError};
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
-use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector};
+use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector, Resolver};
+use super::login::Login;
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
     SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
@@ -37,7 +38,6 @@ use super::ops_v2::{
     sentinel_all_fields, take_cached_get, warm_exec_reply,
 };
 use super::search_engine::{ClientSearchConfig, IgnoreGuids, NameServerConfig, SearchEngine};
-use super::transport;
 
 /// The empty pvRequest pvxs sends by default for a parameterless RPC
 /// (`pvRequest()` — an empty top-level structure). Used as the RPC
@@ -118,8 +118,8 @@ pub struct AssertedIdentity {
 pub struct PvaClientBuilder {
     timeout: Duration,
     server_addr: Option<SocketAddr>,
-    user: Option<epics_base_rs::types::PvString>,
-    host: Option<epics_base_rs::types::PvString>,
+    /// Shared with every circuit of the client built from it.
+    login: Arc<Login>,
     /// Default monitor pipeline window. `0` (the default) means the
     /// default monitor is **non-pipelined**, matching pvxs
     /// `MonitorBuilder` (`clientmon.cpp:50` — `pipeline=false`): the INIT
@@ -140,11 +140,6 @@ pub struct PvaClientBuilder {
     /// without traffic the client closes the virtual circuit. pvxs
     /// `Config::tcpTimeout = 40s` (client.h:1040).
     tcp_timeout: Duration,
-    /// set by a gateway when this client's `user`/`host`
-    /// credentials are an assertion derived from a downstream peer
-    /// whose auth method (e.g. `x509`) cannot be forwarded verbatim
-    /// on the pvAccess wire. `None` for first-party clients.
-    asserted_identity: Option<AssertedIdentity>,
     /// optional opt-in cap on a single inbound message's
     /// payload length. `None` (the default) is **unbounded**, matching
     /// pvxs, which keeps no client-side RX message-size limit. `Some(n)`
@@ -166,8 +161,10 @@ impl PvaClientBuilder {
         Self {
             timeout: Duration::from_secs(5),
             server_addr: None,
-            user: None,
-            host: None,
+            login: Arc::new(Login::own(
+                crate::auth::authnz_default_user(),
+                crate::auth::authnz_default_host(),
+            )),
             // pvxs default monitor is non-pipelined (clientmon.cpp:50
             // `pipeline=false`); pipelining is opt-in via the builder or
             // a pvRequest `record._options.pipeline`. See the field doc.
@@ -180,7 +177,6 @@ impl PvaClientBuilder {
             name_servers: env.name_servers.clone(),
             priority: 0,
             tcp_timeout: env.enforced_tcp_timeout(),
-            asserted_identity: None,
             max_message_size: None,
             search_config: ClientSearchConfig::from_config(&env),
         }
@@ -297,12 +293,16 @@ impl PvaClientBuilder {
     }
 
     pub fn user(mut self, user: impl Into<epics_base_rs::types::PvString>) -> Self {
-        self.user = Some(user.into());
+        if let Some(account) = Arc::make_mut(&mut self.login).account_mut() {
+            account.user = user.into();
+        }
         self
     }
 
     pub fn host(mut self, host: impl Into<epics_base_rs::types::PvString>) -> Self {
-        self.host = Some(host.into());
+        if let Some(account) = Arc::make_mut(&mut self.login).account_mut() {
+            account.host = host.into();
+        }
         self
     }
 
@@ -321,7 +321,7 @@ impl PvaClientBuilder {
     /// that certificate's name over `user`. A server that requires one
     /// (`client_cert=require`) refuses the client.
     pub fn asserted_identity(mut self, id: AssertedIdentity) -> Self {
-        self.asserted_identity = Some(id);
+        self.login = Arc::new(Arc::unwrap_or_clone(self.login).asserted_by(id));
         self
     }
 
@@ -352,9 +352,7 @@ impl PvaClientBuilder {
         // pvxs `ContextImpl`'s `SockAttach` (`clientimpl.h:234`).
         crate::sock_attach::can_ipv6();
         let pool = ConnectionPool::new();
-        if self.asserted_identity.is_some() {
-            self.tls = self.tls.map(|tls| transport::without_certificate(&tls));
-        }
+        self.tls = self.tls.map(|tls| self.login.tls(tls));
         if let Ok(tls) = &self.tls {
             pool.set_client_tls(tls.clone());
         }
@@ -363,14 +361,6 @@ impl PvaClientBuilder {
         pool.set_max_message_size(self.max_message_size);
         PvaClient {
             inner: Arc::new(ClientInner {
-                user: self
-                    .user
-                    .clone()
-                    .unwrap_or_else(super::super::auth::authnz_default_user),
-                host: self
-                    .host
-                    .clone()
-                    .unwrap_or_else(super::super::auth::authnz_default_host),
                 pool,
                 channels: RwLock::new(HashMap::new()),
                 search: tokio::sync::OnceCell::new(),
@@ -394,9 +384,6 @@ struct ClientInner {
     /// from this one (`with_asserted_identity`) starts from, so it carries
     /// every setting, one added later included.
     config: PvaClientBuilder,
-    /// `config`'s credentials, defaults filled in.
-    user: epics_base_rs::types::PvString,
-    host: epics_base_rs::types::PvString,
     pool: Arc<ConnectionPool>,
     channels: RwLock<HashMap<String, CacheEntry>>,
     /// Lazy: only spawn the search engine when we actually need to resolve.
@@ -641,8 +628,7 @@ impl std::fmt::Debug for PvaClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PvaClient")
             .field("timeout", &self.inner.config.timeout)
-            .field("user", &self.inner.user)
-            .field("host", &self.inner.host)
+            .field("login", &self.inner.config.login)
             .finish()
     }
 }
@@ -662,7 +648,7 @@ impl PvaClient {
     /// the gateway made on behalf of a downstream peer whose auth
     /// method could not be forwarded verbatim on the pvAccess wire.
     pub fn asserted_identity(&self) -> Option<&AssertedIdentity> {
-        self.inner.config.asserted_identity.as_ref()
+        self.inner.config.login.asserted()
     }
 
     /// Derive a new client that reaches the **same upstream server over
@@ -688,13 +674,24 @@ impl PvaClient {
         host: impl Into<epics_base_rs::types::PvString>,
         asserted: AssertedIdentity,
     ) -> PvaClient {
-        self.inner
-            .config
-            .clone()
-            .user(user)
-            .host(host)
-            .asserted_identity(asserted)
-            .build_ignoring(self.inner.ignore_guids.clone())
+        self.logging_in_as(Login::own(user, host).asserted_by(asserted))
+    }
+
+    /// [`Self::with_asserted_identity`] for a downstream peer that has no
+    /// account: the client logs in with the `anonymous` method, on its
+    /// name-server connections too, and presents no TLS certificate. A server
+    /// that offers only `ca` is sent `anonymous` all the same: a `ca` login
+    /// would claim an account.
+    pub fn with_anonymous_identity(&self, asserted: AssertedIdentity) -> PvaClient {
+        self.logging_in_as(Login::Anonymous(asserted))
+    }
+
+    fn logging_in_as(&self, login: Login) -> PvaClient {
+        let config = PvaClientBuilder {
+            login: Arc::new(login),
+            ..self.inner.config.clone()
+        };
+        config.build_ignoring(self.inner.ignore_guids.clone())
     }
 
     /// Backwards-compatible: targets a specific TCP port (UDP ignored —
@@ -763,8 +760,7 @@ impl PvaClient {
                     self.inner.config.search_config.clone(),
                     NameServerConfig {
                         addrs: self.inner.config.name_servers.clone(),
-                        user: self.inner.user.clone(),
-                        host: self.inner.host.clone(),
+                        login: self.inner.config.login.clone(),
                         tcp_timeout: self.inner.config.tcp_timeout,
                     },
                     tls.clone(),
@@ -830,36 +826,28 @@ impl PvaClient {
         }
 
         let direct = forced.or(self.inner.config.server_addr);
-        let ch = if let Some(addr) = direct {
+        let resolver = if let Some(addr) = direct {
             // Direct-server mode: no UDP search at all. Channel will go
             // straight to Connecting → Active using `addr`. Used for
             // both PvaClient-wide `server_addr` and per-channel
             // `forced_server` overrides (pvxs ConnectBuilder::server).
-            Arc::new(Channel::new_direct(
-                reactor.clone(),
-                pv_name.to_string(),
-                self.inner.user.clone(),
-                self.inner.host.clone(),
-                self.inner.config.tcp_timeout,
-                self.inner.pool.clone(),
-                addr,
-            ))
+            Resolver::Direct(addr)
         } else {
             let search = self
                 .search_engine()
                 .await?
                 .expect("a client with no server_addr searches")
                 .clone();
-            Arc::new(Channel::new(
-                reactor.clone(),
-                pv_name.to_string(),
-                self.inner.user.clone(),
-                self.inner.host.clone(),
-                self.inner.config.tcp_timeout,
-                self.inner.pool.clone(),
-                search,
-            ))
+            Resolver::Search(search)
         };
+        let ch = Arc::new(Channel::with_login(
+            reactor.clone(),
+            pv_name.to_string(),
+            self.inner.config.login.clone(),
+            self.inner.config.tcp_timeout,
+            self.inner.pool.clone(),
+            resolver,
+        ));
 
         if forced.is_some() {
             return Ok(ch);

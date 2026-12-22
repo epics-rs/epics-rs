@@ -20,6 +20,7 @@ PVA has a two-stage authentication model:
 | `auth/mod.rs` | `osd_get_roles()`, the server's group lookup; `ClientTls`, what a client does about TLS |
 | `auth/tls.rs` | `TlsClientConfig` / `TlsServerConfig`, env-driven loaders |
 | `client_native/transport.rs` | which protocols a SEARCH offers and which servers are dialled over TLS |
+| `client_native/login.rs` | who a client logs in as: the method it answers with and whether it presents its certificate |
 | `client_native/server_conn.rs::dial_circuit` | the client's TCP or TLS dial, for channels and name servers alike |
 | `server_native/config.rs` | `ClientCredentials`; `PvaServerConfig::tls`, the server-side TLS config slot |
 
@@ -64,6 +65,10 @@ A client with an asserted identity (`PvaClient::with_asserted_identity`,
 which the PVA gateway puts and calls through) presents no certificate, so
 the server sees the user the gateway names and not the gateway itself. A
 server with `client_cert=require` refuses it.
+
+For a downstream peer without an account there is
+`PvaClient::with_anonymous_identity`: it presents no certificate either and
+answers `"anonymous"` whatever the server offers.
 
 ## TLS (transport layer)
 

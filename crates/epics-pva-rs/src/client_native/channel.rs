@@ -35,6 +35,7 @@ use crate::auth::{ClientTls, TlsClientConfig};
 use crate::error::{PvaError, PvaResult};
 
 use super::beacon_throttle::BeaconTracker;
+use super::login::Login;
 use super::monitor_queue::{DeliveryFence, FencePoint};
 use super::search_engine::{Entry, SearchEngine, SearchHit, SearchReason, SearchWaiter};
 use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, ServerConn};
@@ -104,8 +105,7 @@ pub struct Channel {
     /// Pulsed whenever the state changes. Monitor loops await this to learn
     /// of disconnect / reconnect.
     pub state_changed: Notify,
-    user: epics_base_rs::types::PvString,
-    host: epics_base_rs::types::PvString,
+    login: Arc<Login>,
     /// The circuit bound threaded through `ConnectionPool::get_or_connect`
     /// into each `ServerConn`: pvxs `effective.tcpTimeout`
     /// (clientconn.cpp:71-72).
@@ -623,7 +623,7 @@ enum Attempt {
 }
 
 /// How a channel resolves its PV name to a server address.
-enum Resolver {
+pub(super) enum Resolver {
     /// Use the SearchEngine — full UDP search + retry + beacon listener.
     Search(SearchEngine),
     /// Connect directly to a known address (used by `PvaClientBuilder::server_addr`).
@@ -1002,8 +1002,8 @@ impl ConnectionPool {
         tcp_timeout: std::time::Duration,
     ) -> PvaResult<Arc<ServerConn>> {
         let tls = dial_with(&self.tls.lock(), false);
-        self.circuit(reactor, addr, tls, user, host, tcp_timeout)
-            .await
+        let login = Arc::new(Login::own(user, host));
+        self.circuit(reactor, addr, tls, login, tcp_timeout).await
     }
 
     /// The circuit to what a channel's resolver named.
@@ -1011,12 +1011,11 @@ impl ConnectionPool {
         self: &Arc<Self>,
         reactor: &epics_base_rs::runtime::task::Reactor,
         candidate: &Candidate,
-        user: &[u8],
-        host: &[u8],
+        login: Arc<Login>,
         tcp_timeout: std::time::Duration,
     ) -> PvaResult<Arc<ServerConn>> {
         let tls = dial_with(&self.tls.lock(), candidate.answered_tls);
-        self.circuit(reactor, candidate.addr, tls, user, host, tcp_timeout)
+        self.circuit(reactor, candidate.addr, tls, login, tcp_timeout)
             .await
     }
 
@@ -1026,8 +1025,7 @@ impl ConnectionPool {
         reactor: &epics_base_rs::runtime::task::Reactor,
         addr: std::net::SocketAddr,
         tls: Option<Arc<TlsClientConfig>>,
-        user: &[u8],
-        host: &[u8],
+        login: Arc<Login>,
         tcp_timeout: std::time::Duration,
     ) -> PvaResult<Arc<ServerConn>> {
         let key = CircuitKey {
@@ -1133,8 +1131,7 @@ impl ConnectionPool {
                 reactor,
                 addr,
                 tls,
-                user,
-                host,
+                login,
                 conn_config,
             ))
             .await;
@@ -1366,29 +1363,9 @@ impl Channel {
         pool: Arc<ConnectionPool>,
         search: SearchEngine,
     ) -> Self {
-        Self {
-            reactor,
-            cid: NEXT_CID.fetch_add(1, Ordering::Relaxed),
-            state: RwLock::new(ChannelState::Idle),
-            transition_lock: Arc::new(Mutex::new(())),
-            closed: pool.shutdown.child_token(),
-            state_changed: Notify::new(),
-            user,
-            host,
-            tcp_timeout,
-            pool,
-            resolver: Resolver::Search(search),
-            alternatives: parking_lot::Mutex::new(Vec::new()),
-            holdoff_until: parking_lot::Mutex::new(None),
-            link: Arc::default(),
-            last_close_registration: parking_lot::Mutex::new(None),
-            searched_before: std::sync::atomic::AtomicBool::new(false),
-            search: parking_lot::Mutex::default(),
-            search_changed: Notify::new(),
-            cached_get: parking_lot::Mutex::new(WarmGets::default()),
-            stats: ChanStat::new(&pv_name),
-            pv_name,
-        }
+        let login = Arc::new(Login::own(user, host));
+        let resolver = Resolver::Search(search);
+        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver)
     }
 
     /// Construct a channel that targets a fixed server address (no UDP search).
@@ -1401,6 +1378,19 @@ impl Channel {
         pool: Arc<ConnectionPool>,
         addr: std::net::SocketAddr,
     ) -> Self {
+        let login = Arc::new(Login::own(user, host));
+        let resolver = Resolver::Direct(addr);
+        Self::with_login(reactor, pv_name, login, tcp_timeout, pool, resolver)
+    }
+
+    pub(super) fn with_login(
+        reactor: Reactor,
+        pv_name: String,
+        login: Arc<Login>,
+        tcp_timeout: std::time::Duration,
+        pool: Arc<ConnectionPool>,
+        resolver: Resolver,
+    ) -> Self {
         Self {
             reactor,
             cid: NEXT_CID.fetch_add(1, Ordering::Relaxed),
@@ -1408,11 +1398,10 @@ impl Channel {
             transition_lock: Arc::new(Mutex::new(())),
             closed: pool.shutdown.child_token(),
             state_changed: Notify::new(),
-            user,
-            host,
+            login,
             tcp_timeout,
             pool,
-            resolver: Resolver::Direct(addr),
+            resolver,
             alternatives: parking_lot::Mutex::new(Vec::new()),
             holdoff_until: parking_lot::Mutex::new(None),
             link: Arc::default(),
@@ -1770,27 +1759,17 @@ impl Channel {
         let mut last_failure: Option<FailureClass> = None;
         let mut saw_connect_failure = false;
         for (idx, cand) in candidates.iter().enumerate() {
-            let (pool, reactor, user, host, tcp_timeout) = {
+            let (pool, reactor, login, tcp_timeout) = {
                 let this = held()?;
                 this.set_state(ChannelState::Connecting)?;
                 (
                     Arc::clone(&this.pool),
                     this.reactor.clone(),
-                    this.user.clone(),
-                    this.host.clone(),
+                    this.login.clone(),
                     this.tcp_timeout,
                 )
             };
-            let server = match pool
-                .candidate(
-                    &reactor,
-                    cand,
-                    user.as_bytes(),
-                    host.as_bytes(),
-                    tcp_timeout,
-                )
-                .await
-            {
+            let server = match pool.candidate(&reactor, cand, login, tcp_timeout).await {
                 Ok(server) => server,
                 Err(e) => {
                     let class = dial_failure_class(&e);
@@ -2825,7 +2804,8 @@ mod tests {
                 guid: None,
                 answered_tls,
             };
-            pool.candidate(&reactor, &candidate, b"u", b"h", fact_budget::FACT_BUDGET)
+            let login = Arc::new(Login::own("u", "h"));
+            pool.candidate(&reactor, &candidate, login, fact_budget::FACT_BUDGET)
                 .await
                 .unwrap()
         };

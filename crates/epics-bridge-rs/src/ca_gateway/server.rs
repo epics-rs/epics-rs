@@ -1123,6 +1123,22 @@ impl GatewayServer {
     /// [`Self::run`] for a supervisor, which starts the next gateway unless
     /// the end was meant for it too.
     pub async fn run_to_end(self) -> BridgeResult<RunEnd> {
+        // The gateway's run loop owns every long-lived task, so it is where
+        // the capability is taken; the signal handler gets it by parameter
+        // rather than re-deriving it from its own thread.
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the CA gateway run loop is awaited on its reactor");
+        // The default action of either signal ends the process, so they are
+        // caught before a start that waits on an upstream.
+        let signals = self.spawn_signal_handler(&reactor);
+        let ended = self.serve(&reactor).await;
+        if let Some(h) = signals {
+            h.abort();
+        }
+        ended
+    }
+
+    async fn serve(&self, reactor: &epics_base_rs::runtime::task::Reactor) -> BridgeResult<RunEnd> {
         let started = async {
             // `gateServer::mainLoop` runs `gateAsCa` before it serves a
             // client (gateServer.cc:226).
@@ -1148,12 +1164,6 @@ impl GatewayServer {
         let cleanup_interval = self.config.cleanup_interval;
         let stats_interval = self.config.stats_interval;
         let heartbeat_interval = self.config.heartbeat_interval;
-
-        // The gateway's run loop owns every long-lived task below, so it is
-        // where the capability is taken; the signal handler gets it by
-        // parameter rather than re-deriving it from its own thread.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("the CA gateway run loop is awaited on its reactor");
 
         // Cleanup task
         let upstream_for_cleanup = upstream.clone();
@@ -1210,9 +1220,6 @@ impl GatewayServer {
             None
         };
 
-        // SIGUSR1 → command file processing (Unix only)
-        let signal_handle = self.spawn_signal_handler(&reactor);
-
         // Control-PV command owner: drains commandFlag/report*Flag/
         // newAsFlag/quitFlag writes and dispatches each through the SAME
         // CommandHandler the SIGUSR1 path uses — one command owner for
@@ -1222,7 +1229,7 @@ impl GatewayServer {
         let control_handle = {
             self.control_flags.clone().map(|flags| {
                 super::control::spawn_control_owner(
-                    &reactor,
+                    reactor,
                     flags,
                     self.command_handler(),
                     self.shadow_db.clone(),
@@ -1251,7 +1258,7 @@ impl GatewayServer {
         // missed events from a bounded ring buffer before resuming the live
         // stream. Any genuinely unrecoverable hole surfaces as
         // `ConnEventRecv::GapTruncated` and is logged.
-        let conn_rx = downstream.connection_events(&reactor).await;
+        let conn_rx = downstream.connection_events(reactor).await;
         let conn_handle = if let Some(mut rx) = conn_rx {
             let stats_for_conn = stats.clone();
             Some(reactor.spawn(async move {
@@ -1323,9 +1330,6 @@ impl GatewayServer {
         if let Some(h) = heartbeat_handle {
             h.abort();
         }
-        if let Some(h) = signal_handle {
-            h.abort();
-        }
         if let Some(h) = control_handle {
             h.abort();
         }
@@ -1362,8 +1366,7 @@ impl GatewayServer {
     ///   report (`report2_flag`, gateServer.cc:2403-2407): it runs `R2`
     ///   directly, so it works even without a command file.
     ///
-    /// Returns None only on non-Unix. On Unix the watcher is always armed
-    /// (SIGUSR2 needs no command file); the handle is aborted at shutdown.
+    /// Both are caught once this returns; `None` if they cannot be.
     #[cfg(unix)]
     fn spawn_signal_handler(
         &self,
@@ -1374,27 +1377,22 @@ impl GatewayServer {
 
         let cmd_path = self.config.command_path.clone();
         let handler = self.command_handler();
+        let mut sigusr1 = signal(SignalKind::user_defined1())
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR1 handler");
+            })
+            .ok()?;
+        let mut sigusr2 = signal(SignalKind::user_defined2())
+            .inspect_err(|e| {
+                tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR2 handler");
+            })
+            .ok()?;
+        tracing::info!(
+            command_file = ?cmd_path.as_ref().map(|p| p.display().to_string()),
+            "ca-gateway-rs: SIGUSR1/SIGUSR2 handlers armed"
+        );
 
         Some(reactor.spawn(async move {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut sigusr1 = match signal(SignalKind::user_defined1()) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR1 handler");
-                    return;
-                }
-            };
-            let mut sigusr2 = match signal(SignalKind::user_defined2()) {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR2 handler");
-                    return;
-                }
-            };
-            tracing::info!(
-                command_file = ?cmd_path.as_ref().map(|p| p.display().to_string()),
-                "ca-gateway-rs: SIGUSR1/SIGUSR2 handlers armed"
-            );
             loop {
                 tokio::select! {
                     r = sigusr1.recv() => {

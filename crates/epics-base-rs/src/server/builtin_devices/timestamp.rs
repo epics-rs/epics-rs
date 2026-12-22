@@ -36,6 +36,7 @@ use crate::server::device_support::{
 use crate::server::recgbl::get_time_stamp;
 use crate::server::record::{ProcessContext, Record};
 use crate::types::EpicsValue;
+use epics_libcom_rs::walltime::nearest_fraction;
 
 /// Seconds from the Unix epoch (1970-01-01) to the EPICS epoch
 /// (1990-01-01), matching C `epicsTimeStamp::secPastEpoch`.
@@ -665,18 +666,10 @@ pub fn epics_time_to_strftime_bytes(buf_length: usize, format: &[u8], ts: WallTi
                 // Bare `%f` (u32::MAX) clamps to NSEC_FRAC_DIGITS; `%Nf` keeps N.
                 let width = w.min(NSEC_FRAC_DIGITS) as usize;
                 if width < buf_len_left {
-                    // C `epicsTime.cpp:222-239`: `div = 10^(9-width)`,
-                    // `frac = nsec + div/2` clamped below 1e9, then
-                    // `frac /= div` — rounding the nanosecond field to
-                    // `width` digits without a carry into whole seconds.
                     // `nsec < 1e9` always (`subsec_nanos`), so the C `OVF`
-                    // branch (`:253-263`) is dead here exactly as in C.
-                    let div = 10u64.pow(NSEC_FRAC_DIGITS - width as u32);
-                    let mut f = nsec as u64 + div / 2;
-                    if f >= 1_000_000_000 {
-                        f = 1_000_000_000 - 1;
-                    }
-                    f /= div;
+                    // branch (`epicsTime.cpp:253-263`) is dead here exactly
+                    // as in C.
+                    let f = nearest_fraction(nsec, width as u32);
                     // `"%0<width>lu"` of `f < 10^width` → exactly `width` digits.
                     let digits = format!("{f:0width$}");
                     buf_len_left -= push_truncated(&mut out, &digits, buf_len_left);

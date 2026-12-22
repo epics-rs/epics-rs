@@ -8,6 +8,7 @@ use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
 use epics_libcom_rs::runtime::stdio::stdout_bytes;
+use epics_libcom_rs::walltime::nearest_fraction;
 
 use crate::client::{CaChannel, CaClient, ConnectionEvent, channel_name_is_creatable};
 use epics_base_rs::runtime::sync::broadcast;
@@ -417,20 +418,7 @@ pub const EPICS_EPOCH_UNIX_SECS: u64 = 631_152_000;
 /// / `*** CA error` lines at `tool_lib.c:515-529`).
 ///
 /// This is the single owner of that rendering. The fractional field is NOT
-/// what `chrono`'s `%.6f` produces: C ROUNDS the nanoseconds into the
-/// requested width, and clamps so the rounding can never carry into the whole
-/// seconds (`epicsTime.cpp:233-238`, W10-B4):
-///
-/// ```c
-/// unsigned long frac = pTS->nsec + div[fracWid] / 2;   /* div[6] == 1000 */
-/// if (frac >= nSecPerSec)
-///     frac = nSecPerSec - 1;                           /* never carries */
-/// frac /= div[fracWid];
-/// ```
-///
-/// so `nsec = 1_500` prints `.000002` (chrono truncated it to `.000001`), and
-/// `nsec = 999_999_600` prints `.999999` on the SAME second rather than
-/// rolling the clock forward.
+/// what `chrono`'s `%.6f` produces, which truncates.
 pub fn format_time(ts: WallTime) -> String {
     use chrono::{DateTime, Local, TimeZone};
 
@@ -450,10 +438,7 @@ pub fn format_time(ts: WallTime) -> String {
         return "<undefined>".to_string();
     }
 
-    // Round to microseconds the way C does, then clamp: `frac` can reach
-    // 1e9 only by rounding up, and C refuses to let that touch the seconds.
-    let frac = u64::from(ts.subsec_nanos()) + 500;
-    let usec = frac.min(999_999_999) / 1_000;
+    let usec = nearest_fraction(ts.subsec_nanos(), 6);
 
     // The whole seconds are formatted from the stamp with a ZERO fraction:
     // C runs `strftime` on the `tm` and prints the fraction itself, so the

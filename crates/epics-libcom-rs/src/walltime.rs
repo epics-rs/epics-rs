@@ -86,11 +86,17 @@ impl WallTime {
     }
 }
 
-/// The milliseconds that `epicsTimeToStrftime`'s `%03f` prints for `nsec`:
-/// the nearest one, held at 999 because the seconds are already printed
-/// (epicsTime.cpp:225-240).
+/// The `digits` (0 to 9) that `epicsTimeToStrftime`'s `%0<digits>f` prints for
+/// `nsec`: the nearest value, held below a whole second because the seconds
+/// are already printed (epicsTime.cpp:225-240).
+pub fn nearest_fraction(nsec: u32, digits: u32) -> u32 {
+    let unit = 10u32.pow(9 - digits);
+    nsec.saturating_add(unit / 2).min(999_999_999) / unit
+}
+
+/// [`nearest_fraction`] in milliseconds.
 pub fn nearest_millis(nsec: u32) -> u32 {
-    nsec.saturating_add(500_000).min(999_999_999) / 1_000_000
+    nearest_fraction(nsec, 3)
 }
 
 impl std::ops::Add<Duration> for WallTime {
@@ -137,6 +143,23 @@ mod tests {
         assert_eq!(t.unix_secs(), 42);
         assert_eq!(t.subsec_nanos(), 123_456_789);
         assert_eq!(t.since_unix_epoch(), Duration::new(42, 123_456_789));
+    }
+
+    #[test]
+    fn a_fraction_rounds_to_the_nearest_and_stays_below_a_second() {
+        for (nsec, digits, want) in [
+            (499_999, 3, 0),
+            (500_000, 3, 1),
+            (999_499_999, 3, 999),
+            (999_999_999, 3, 999),
+            (499, 6, 0),
+            (500, 6, 1),
+            (999_999_999, 6, 999_999),
+            (123_456_789, 9, 123_456_789),
+            (999_999_999, 0, 0),
+        ] {
+            assert_eq!(nearest_fraction(nsec, digits), want, "{nsec} to {digits}");
+        }
     }
 
     #[test]

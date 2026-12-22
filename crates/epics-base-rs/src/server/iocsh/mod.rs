@@ -1279,10 +1279,20 @@ impl IocShell {
                 .get()
                 .is_some();
             if std::io::stdin().is_terminal() && !histedit_disabled {
-                return self.run_repl_interactive();
+                // rustyline's own list (`tty/mod.rs`). There it edits nothing
+                // and ends the read, and so the shell, on a byte that is not
+                // UTF-8.
+                let edits = std::env::var("TERM").map_or(true, |term| {
+                    let is = |t: &&str| term.eq_ignore_ascii_case(t);
+                    !["dumb", "cons25", "emacs"].iter().any(is)
+                });
+                if edits {
+                    return self.run_repl_interactive();
+                }
+                return self.run_repl_piped(&iocsh_prompt().0);
             }
         }
-        self.run_repl_piped()
+        self.run_repl_piped(&iocsh_prompt().1)
     }
 
     #[cfg(not(epics_embedded_target))]
@@ -1360,7 +1370,7 @@ impl IocShell {
                 Some(rl.readline(&prompt))
             });
             let Some(read) = read else {
-                return self.run_repl_piped();
+                return self.run_repl_piped(&styled_prompt);
             };
             match read {
                 Ok(line) => {
@@ -1404,10 +1414,10 @@ impl IocShell {
     ///
     /// Suppressing it here made every non-TTY run — which is how the tests
     /// drive this — differ from C on stdout from its first byte.
-    fn run_repl_piped(&self) -> Result<(), String> {
-        use std::io::{BufRead, Write};
-        let (_, prompt) = iocsh_prompt();
+    fn run_repl_piped(&self, prompt: &str, mut lost: bool) -> Result<(), String> {
+        use std::io::{BufRead, IsTerminal, Write};
         let stdin = std::io::stdin();
+        let typed = stdin.is_terminal();
         let mut line = Vec::new();
         loop {
             line.clear();
@@ -1423,6 +1433,9 @@ impl IocShell {
             match read {
                 Ok(0) => break, // EOF
                 Ok(_) => {
+                    if typed {
+                        erase_backspaces(&mut line);
+                    }
                     let trimmed = line.trim_ascii();
                     if trimmed.is_empty() {
                         continue;
@@ -1768,7 +1781,7 @@ pub fn use_ansi_color() -> bool {
 /// needs the *visible* text separately to compute the cursor column.
 ///
 /// Not host-only, for the same reason [`use_ansi_color`] is not: `IOCSH_PS1`
-/// is composed by [`iocsh_prompt_if`], which `run_repl_piped` calls, and that
+/// is composed by [`iocsh_prompt_if`], which `run_repl` calls, and that
 /// is the only REPL an embedded target has. This carried a
 /// `#[cfg(not(epics_embedded_target))]` and the comment "used only by the
 /// rustyline interactive editor" until `run_repl_piped` started printing the
@@ -1845,6 +1858,21 @@ enum ScriptFailure {
     Reported(String),
     /// Nobody has printed this yet.
     Unreported(String),
+}
+
+/// Take each `^H` out of a line typed at a terminal, with the character it
+/// erases. The terminal does so itself only for the one key that is its `erase`.
+fn erase_backspaces(line: &mut Vec<u8>) {
+    for byte in std::mem::take(line) {
+        if byte != b'\x08' {
+            line.push(byte);
+            continue;
+        }
+        let last = (1..=line.len().min(4))
+            .find(|n| std::str::from_utf8(&line[line.len() - n..]).is_ok())
+            .unwrap_or(1);
+        line.truncate(line.len().saturating_sub(last));
+    }
 }
 
 /// C `ANSI_RED(...)` (`errlog.h:290`, over `ANSI_ESC_RED` at `:281` and

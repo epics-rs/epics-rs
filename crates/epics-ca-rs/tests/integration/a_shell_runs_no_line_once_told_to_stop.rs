@@ -661,7 +661,12 @@ mod of_its_own {
             prompt().await.unwrap().unwrap();
             unreachable!("nothing is typed");
         }
-        for (term, raw) in [("xterm", false), ("xterm", true), ("dumb", false)] {
+        for (term, raw) in [
+            ("xterm", false),
+            ("xterm", true),
+            ("dumb", false),
+            ("dumb", true),
+        ] {
             let case = format!("TERM={term}, raw before: {raw}");
             let files = Files::new();
             let (terminal, slave) = terminal();
@@ -685,6 +690,70 @@ mod of_its_own {
             assert_eq!(ended.code(), Some(3), "{case}: {ended:?}");
             assert_eq!(mode(&terminal), own, "{case}: not given back");
             assert_eq!(rest.contains(PASTE_OFF), edits, "{case}: {rest:?}");
+        }
+    }
+
+    /// No editor reads there, so a line is bytes, as from a pipe.
+    #[epics_base_rs::epics_test]
+    async fn a_dumb_terminal_s_shell_takes_a_line_that_is_not_utf_8() {
+        const TEST: &str = "a_dumb_terminal_s_shell_takes_a_line_that_is_not_utf_8";
+        if own_process::is_child() {
+            return prompt().await.unwrap().unwrap();
+        }
+        let files = Files::new();
+        let (mut terminal, slave) = terminal();
+        let mut child = child(TEST, &files);
+        child.command().stdin(slave).env("TERM", "dumb");
+        let mut program = child.spawn();
+        terminal
+            .write_all(b"epicsEnvSet UNIT \xb5m\nepicsEnvShow UNIT\n\x04")
+            .unwrap();
+        let mut out = Vec::new();
+        program.stdout().read_to_end(&mut out).unwrap();
+        assert_eq!(program.wait_with_output().status.code(), Some(0));
+        let shown = b"UNIT=\xb5m\n";
+        let shown = out.windows(shown.len()).any(|out| out == shown);
+        assert!(shown, "{:?}", String::from_utf8_lossy(&out));
+        assert!(!out.contains(&0x1b), "{:?}", String::from_utf8_lossy(&out));
+    }
+
+    /// A terminal whose erase key is DEL hands `^H` on as it is.
+    #[epics_base_rs::epics_test]
+    async fn a_terminal_read_without_the_editor_erases_at_a_backspace() {
+        const TEST: &str = "a_terminal_read_without_the_editor_erases_at_a_backspace";
+        if own_process::is_child() {
+            return prompt().await.unwrap().unwrap();
+        }
+        // A character of two bytes, a byte that is none, one too many and the
+        // line's last.
+        let typed = b"xx\x08\x08\x08epicsEnvSet UNIT m\xc3\xa9\x08\xb5\x08mx\x08\n\
+                      epicsEnvShow UNIT\n";
+        for (at_a_terminal, shown) in [
+            (true, &b"UNIT=mm\n"[..]),
+            (false, b"UNIT=m\xc3\xa9\x08\xb5\x08mx\x08\n"),
+        ] {
+            let files = Files::new();
+            let mut child = child(TEST, &files);
+            child.command().env("TERM", "dumb");
+            let (terminal, mut program);
+            if at_a_terminal {
+                let slave;
+                (terminal, slave) = self::terminal();
+                child.command().stdin(slave);
+                program = child.spawn();
+                (&terminal).write_all(typed).unwrap();
+                (&terminal).write_all(b"\x04").unwrap();
+            } else {
+                child.command().stdin(Stdio::piped());
+                program = child.spawn();
+                let mut stdin = program.process().stdin.take().unwrap();
+                stdin.write_all(&typed[5..]).unwrap();
+            }
+            let mut out = Vec::new();
+            program.stdout().read_to_end(&mut out).unwrap();
+            assert_eq!(program.wait_with_output().status.code(), Some(0));
+            let found = out.windows(shown.len()).any(|out| out == shown);
+            assert!(found, "{:?}", String::from_utf8_lossy(&out));
         }
     }
 

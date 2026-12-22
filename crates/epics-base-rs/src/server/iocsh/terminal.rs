@@ -78,7 +78,6 @@ impl Terminal {
         let Loan::CalledIn { own, edits } = &mut self.loan else {
             return;
         };
-        // Under TERM=dumb the editor reads lines and changes nothing.
         *edits |= mode().is_some_and(|now| now.c_lflag & libc::ICANON == 0);
         if !*edits {
             return;

@@ -1836,7 +1836,15 @@ fn put_marked(
 #[cfg(feature = "client")]
 #[cold]
 fn unconverted(desc: &FieldDesc, value: &PvField) -> String {
-    format!("Unable to assign {desc} with {}", value.descriptor())
+    let held = match value {
+        PvField::Variant(any) => any.desc.as_ref().map(|d| (d, &any.value)),
+        _ => None,
+    };
+    match held.map(|(d, v)| (d, super::value_matches_descriptor(v, d))) {
+        Some((d, Ok(()))) => format!("Unable to assign {desc} with {d}"),
+        Some((_, Err(e))) => format!("Unable to assign {desc} with any: {e}"),
+        None => format!("Unable to assign {desc} with {}", value.descriptor()),
+    }
 }
 
 /// Decode a `PvField` matching `desc`, consulting `bitset` to know which

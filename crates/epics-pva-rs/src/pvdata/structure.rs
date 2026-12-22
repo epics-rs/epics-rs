@@ -256,8 +256,7 @@ impl PvField {
     ///   introspection should hand the canonical descriptor through
     ///   the PV's `open` (`SharedPV::open`) so the server emits it
     ///   directly instead of calling this recovery.
-    /// - `Variant` with no captured descriptor and bare `Null` both
-    ///   degrade to `FieldDesc::Variant`.
+    /// - Bare `Null` degrades to `FieldDesc::Variant`.
     pub fn descriptor(&self) -> FieldDesc {
         match self {
             Self::Scalar(v) => FieldDesc::Scalar(v.scalar_type()),
@@ -308,7 +307,7 @@ impl PvField {
                 struct_id: String::new(),
                 variants: Vec::new(),
             },
-            Self::Variant(v) => v.desc.clone().unwrap_or(FieldDesc::Variant),
+            Self::Variant(_) => FieldDesc::Variant,
             Self::VariantArray(_) => FieldDesc::VariantArray,
             Self::Null => FieldDesc::Variant,
         }
@@ -527,6 +526,32 @@ mod tests {
             nested.wire_descriptor().is_none(),
             "lossy field makes the whole structure lossy"
         );
+    }
+
+    /// What an `any` holds goes out under the descriptor the value gives.
+    #[test]
+    fn a_value_holding_an_any_encodes_under_its_own_descriptor() {
+        use crate::proto::ByteOrder;
+        use crate::pvdata::VariantValue;
+        use crate::pvdata::encode::{decode_pv_field, encode_pv_field};
+        for held in [
+            VariantValue::scalar(ScalarValue::Double(3.5)),
+            VariantValue::null(),
+        ] {
+            let any = PvField::Variant(Box::new(held));
+            let mut s = PvStructure::new("req_t");
+            s.set("arg", any.clone());
+            for value in [any, PvField::Structure(s)] {
+                let desc = value.descriptor();
+                let mut buf = Vec::new();
+                encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf);
+                let mut cur = std::io::Cursor::new(buf.as_slice());
+                assert_eq!(
+                    decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap(),
+                    value
+                );
+            }
+        }
     }
 
     #[test]

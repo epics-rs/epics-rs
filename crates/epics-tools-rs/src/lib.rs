@@ -107,4 +107,8 @@ pub mod procserv;
 #[ctor::ctor(unsafe)]
 fn loopback_env() {
     unsafe { own_process::install_loopback_env() }
+    #[cfg(target_os = "linux")]
+    unsafe {
+        own_process::end_what_this_process_starts()
+    }
 }

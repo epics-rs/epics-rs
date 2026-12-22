@@ -143,7 +143,7 @@ fn pid_in(pid_file: &std::path::Path) -> i32 {
     pid.trim().parse().unwrap()
 }
 
-/// A server that a test that fails must not leave behind.
+/// A server, by its pid.
 #[cfg(target_os = "linux")]
 struct Daemon(i32);
 
@@ -151,15 +151,6 @@ struct Daemon(i32);
 impl Daemon {
     fn signal(&self, signal: nix::sys::signal::Signal) {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.0), signal).unwrap();
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        if runs(self.0) {
-            self.signal(nix::sys::signal::SIGKILL);
-        }
     }
 }
 
@@ -329,7 +320,6 @@ fn a_launching_process_that_is_still_there_keeps_no_socket() {
 
     let next = launch(&["-q"]).status().unwrap();
     assert!(next.success());
-    let _next = Daemon(pid_in(&pid_file));
     launching.signal(nix::sys::signal::SIGCONT);
     first.wait().unwrap();
 }
@@ -348,8 +338,7 @@ fn the_launching_process_does_not_wait_for_the_info_file() {
     let mut told = String::new();
     let mut stderr = std::io::BufReader::new(launch.stderr.take().unwrap());
     stderr.read_line(&mut told).unwrap();
-    let (_, pid) = told.trim().split_once("daemon process: ").unwrap();
-    let _server = Daemon(pid.parse().unwrap());
+    assert!(told.contains("daemon process: "), "{told}");
     until(|| launch.try_wait().unwrap().is_some());
 }
 
@@ -362,7 +351,6 @@ fn a_start_does_not_depend_on_a_reader_of_its_messages() {
     let mut launch = procserv(&["-p", "pid", "-L", "no/log", "unix:s", "/bin/cat"]);
     let launch = launch.current_dir(dir.path()).stderr(unread());
     let ended = launch.status().unwrap();
-    let _daemon = Daemon(pid_in(&dir.path().join("pid")));
     assert_eq!(ended.code(), Some(0), "{ended}");
     UnixStream::connect(dir.path().join("s")).unwrap();
 
@@ -406,8 +394,6 @@ fn a_signal_that_comes_before_the_server_is_there_stops_it() {
             });
         }
         let status = command.current_dir(dir.path()).status().unwrap();
-        let left = std::fs::read_to_string(dir.path().join("pid")).unwrap_or_default();
-        let _left = left.trim().parse().ok().map(Daemon);
         assert_eq!(status.code(), Some(0));
         until(|| std::fs::read_dir(dir.path()).unwrap().count() == 0);
     }

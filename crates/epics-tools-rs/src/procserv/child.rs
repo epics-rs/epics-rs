@@ -165,45 +165,43 @@ impl ChildHandle {
     /// write — matches C procServ's `--ignore` flag handled in
     /// `processClass::Send`.
     pub async fn write_stdin(&self, bytes: &[u8]) -> ProcServResult<()> {
-        if !self.is_alive() {
-            return Err(ProcServError::ChildExited(None));
-        }
+        self.feed(&mut self.accepted(bytes).collect()).await
+    }
 
-        let filtered: Vec<u8> = if self.ignore_chars.is_empty() {
-            bytes.to_vec()
-        } else {
-            bytes
-                .iter()
-                .copied()
-                .filter(|b| !self.ignore_chars.contains(b))
-                .collect()
-        };
-        if filtered.is_empty() {
-            return Ok(());
-        }
+    /// `bytes` without those the child is never sent.
+    pub(crate) fn accepted(&self, bytes: &[u8]) -> impl Iterator<Item = u8> {
+        bytes
+            .iter()
+            .copied()
+            .filter(|b| !self.ignore_chars.contains(b))
+    }
 
-        let mut written = 0;
-        while written < filtered.len() {
+    /// Write `input` to the child, taking out what is written: a call that is
+    /// dropped and made again goes on where it was. Nothing is left of what a
+    /// child cannot be sent.
+    pub(crate) async fn feed(&self, input: &mut Vec<u8>) -> ProcServResult<()> {
+        let fed = self.write_out(input).await;
+        if fed.is_err() {
+            input.clear();
+        }
+        fed
+    }
+
+    async fn write_out(&self, input: &mut Vec<u8>) -> ProcServResult<()> {
+        while !input.is_empty() {
+            if !self.is_alive() {
+                return Err(ProcServError::ChildExited(None));
+            }
             let mut guard = self.master.writable().await.map_err(ProcServError::Io)?;
-            let raw = self.master.as_raw_fd();
-            let result = guard.try_io(|_| {
-                let n = unsafe {
-                    libc::write(
-                        raw,
-                        filtered[written..].as_ptr() as *const libc::c_void,
-                        filtered.len() - written,
-                    )
-                };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
+            let written = guard.try_io(|master| {
+                // SAFETY: `input` is readable for its length and `master` keeps
+                // its descriptor open.
+                let n =
+                    unsafe { libc::write(master.as_raw_fd(), input.as_ptr().cast(), input.len()) };
+                usize::try_from(n).map_err(|_| io::Error::last_os_error())
             });
-            match result {
-                Ok(Ok(n)) => written += n,
-                Ok(Err(e)) => return Err(ProcServError::Io(e)),
-                Err(_would_block) => continue,
+            if let Ok(written) = written {
+                input.drain(..written.map_err(ProcServError::Io)?);
             }
         }
         Ok(())

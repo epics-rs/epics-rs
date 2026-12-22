@@ -227,6 +227,8 @@ struct ClientEntry {
 struct ChildSlot {
     handle: ChildHandle,
     rx: mpsc::Receiver<ChildEvent>,
+    /// What the clients typed and the child has not taken yet.
+    input: Vec<u8>,
     /// Wall-clock spawn time for the welcome banner's "@@@ Child started
     /// at:" line (C `IOCStart`, `clientFactory.cc:130-132`).
     started_wall: SystemTime,
@@ -354,20 +356,14 @@ impl SupervisorState {
         })
     }
 
-    /// The event loop, given up for `shutdown` wherever it is: a handler can
-    /// wait for ever, on a child that does not read its input.
+    /// The event loop, and the end of the server after it.
     ///
     /// The clients have [`CLIENT_SEND_TIMEOUT`] in all to take what they are
     /// still to be told; the end of the server waits for none beyond that.
     async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
-        let stopped = tokio::select! {
-            ended = self.event_loop() => Some(ended),
-            () = shutdown => None,
-        };
+        let ended = self.event_loop(shutdown).await;
         let farewell = async {
-            if stopped.is_none() {
-                self.stop_child().await;
-            }
+            self.stop_child().await;
             let mut closing = JoinSet::new();
             for (_, client) in self.clients.drain() {
                 closing.spawn(client.handle.close());
@@ -380,10 +376,13 @@ impl SupervisorState {
         {
             tracing::warn!("procserv-rs: ending with clients that do not read");
         }
-        stopped.unwrap_or(Ok(self.child_exit_code))
+        ended
     }
 
-    async fn event_loop(&mut self) -> ProcServResult<i32> {
+    /// One event at a time, each handled to its end. A handler can wait for the
+    /// log and, up to [`CLIENT_SEND_TIMEOUT`], for a client, and never for the
+    /// child: that one may take its input only when its output is taken.
+    async fn event_loop(&mut self, mut shutdown: Shutdown) -> ProcServResult<i32> {
         loop {
             let due = match &self.child {
                 None => self.gate.due(Instant::now()),
@@ -403,13 +402,23 @@ impl SupervisorState {
                 Due::Nothing => self.holdoff = None,
             }
 
-            // Build a future that resolves when the child sends an
-            // event — only if there IS a child. When there isn't,
-            // we use `pending` so the select arm is always polling
-            // a valid future.
+            // The arms of the child wait for ever while there is none.
+            let (rx, input) = match &mut self.child {
+                Some(ChildSlot {
+                    handle, rx, input, ..
+                }) => (Some(rx), (!input.is_empty()).then_some((&*handle, input))),
+                None => (None, None),
+            };
+            let typed_ahead = input.is_some();
             let child_event = async {
-                match self.child.as_mut() {
-                    Some(slot) => slot.rx.recv().await,
+                match rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let child_reads = async {
+                match input {
+                    Some((handle, input)) => handle.feed(input).await,
                     None => std::future::pending().await,
                 }
             };
@@ -683,11 +692,12 @@ impl SupervisorState {
             }
         };
         let pid = handle.pid();
-        // Before anything is awaited: `run_until` can give up this call, and a
-        // child that is not in its slot is one nobody ends.
+        // Before anything is awaited: `run` can be dropped there, and a child
+        // that is not in its slot is one nobody ends.
         self.child = Some(ChildSlot {
             handle,
             rx,
+            input: Vec::new(),
             started_wall: SystemTime::now(),
         });
         // C `processClass` ctor, parent branch (processFactory.cc:193-196):
@@ -826,10 +836,9 @@ impl SupervisorState {
             // Client → child only (C's loop forwards a non-process
             // sender's bytes solely to the process recipient,
             // procServ.cc:754-756). No fan-out to clients, no log write.
-            if let Some(slot) = self.child.as_ref()
-                && let Err(e) = slot.handle.write_stdin(bytes).await
-            {
-                tracing::debug!(error = %e, "procserv-rs: child stdin write failed");
+            // The event loop hands it on.
+            if let Some(slot) = &mut self.child {
+                slot.input.extend(slot.handle.accepted(bytes));
             }
             return;
         }
@@ -1238,10 +1247,9 @@ mod tests {
         assert!(start.elapsed() < CLIENT_SEND_TIMEOUT * 2);
     }
 
-    /// More than a terminal holds, for a child that reads none of it: the
-    /// handler of that input never ends.
+    /// More than a terminal holds, for a child that reads none of it.
     #[tokio::test]
-    async fn a_shutdown_does_not_wait_for_the_handler_of_the_moment() {
+    async fn a_shutdown_does_not_wait_for_a_child_that_does_not_read() {
         use crate::procserv::client::{ClientId, InboundEvent};
 
         let mut cfg = min_config();
@@ -1263,6 +1271,66 @@ mod tests {
         let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, ended).await;
         assert_eq!(ended.expect("the server ends").unwrap(), 0);
         assert!(state.child.is_none());
+    }
+
+    /// `cat` takes no more input while nobody takes its output.
+    #[tokio::test]
+    async fn a_long_paste_reaches_a_child_that_answers_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/cat".into();
+        let mut state = SupervisorState::for_test(cfg);
+        let (mut screen, mut keys) = connect(&mut state).await.into_split();
+        let typing = tokio::spawn(async move {
+            let paste = b"0123456789abcde\n".repeat(16 * 1024);
+            keys.write_all(&paste).await.unwrap();
+            keys.write_all(b"the end\n").await.unwrap();
+            keys
+        });
+        let seen = async move {
+            let mut seen = Vec::new();
+            while !seen.windows(7).any(|w| w == b"the end") {
+                seen.drain(..seen.len().saturating_sub(6));
+                assert_ne!(screen.read_buf(&mut seen).await.unwrap(), 0);
+            }
+        };
+
+        let ended = state.run_until(Box::pin(seen));
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, ended).await;
+        assert_eq!(ended.expect("the child has it all").unwrap(), 0);
+        typing.await.unwrap();
+    }
+
+    /// The shutdown comes while the end of the child is written to the log.
+    #[tokio::test]
+    async fn a_shutdown_leaves_no_message_half_told() {
+        use crate::procserv::sidecar::LogFile;
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut cfg = min_config();
+        cfg.logging.log_path = Some(path.clone());
+        let mut state = SupervisorState::for_test(cfg);
+        state.log = LogFile::new(&state.config.logging);
+        let mut viewer = connect(&mut state).await;
+        let logged = std::future::poll_fn(move |_| {
+            let log = std::fs::read_to_string(&path).unwrap();
+            if log.contains("Received a sigChild") {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+
+        let ended = state.run_until(Box::pin(logged)).await;
+        assert_eq!(ended.unwrap(), 0);
+        let mut screen = Vec::new();
+        viewer.read_to_end(&mut screen).await.unwrap();
+        let screen = String::from_utf8_lossy(&screen);
+        assert!(screen.contains("Received a sigChild"), "{screen}");
+        assert!(screen.contains("is shutting down"), "{screen}");
     }
 
     #[test]
@@ -1315,7 +1383,10 @@ mod tests {
         };
         let mut state = SupervisorState::for_test(cfg);
         let start = Instant::now();
-        let err = state.event_loop().await.expect_err("the limit is hit");
+        let err = state
+            .event_loop(Box::pin(std::future::pending()))
+            .await
+            .expect_err("the limit is hit");
         assert!(
             matches!(err, ProcServError::RestartLimitExceeded { attempts: 1, .. }),
             "{err:?}"
@@ -1352,7 +1423,7 @@ mod tests {
                 state
                     .gate
                     .launched(Instant::now(), Duration::from_secs(3600));
-                state.event_loop().await
+                state.event_loop(Box::pin(std::future::pending())).await
             })
             .expect("a plain thread parks")
         });

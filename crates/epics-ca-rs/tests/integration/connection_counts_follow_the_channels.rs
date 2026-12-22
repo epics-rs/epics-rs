@@ -95,3 +95,27 @@ async fn the_connected_gauge_counts_the_channels_connected_now() {
     until(&client, &mut events, ConnectionEvent::Disconnected).await;
     assert_eq!(connected(), 0.0);
 }
+
+/// A channel's first connect is no reconnection, subscribed before it or not;
+/// its return is one, subscribed or not.
+#[epics_macros_rs::epics_test]
+async fn a_reconnection_is_a_connect_after_the_first() {
+    let Some((client, db, _repeater)) = client_and_server().await else {
+        return;
+    };
+    let (watched, mut watched_events) = client.create_channel_with_events("LATER", 0);
+    let _monitor = watched.subscribe().await.expect("subscription");
+    db.add_pv("LATER", EpicsValue::Double(3.0)).await.unwrap();
+    until(&client, &mut watched_events, ConnectionEvent::Connected).await;
+    let (_plain, mut events) = connect(&client, "SECOND").await;
+    let first_connects = client.diagnostics();
+    assert_eq!(first_connects.connections, 2);
+    assert_eq!(first_connects.reconnections, 0);
+    assert_eq!(first_connects.subscriptions_restored, 0);
+
+    db.remove_simple_pv("SECOND").await.expect("PV served");
+    until(&client, &mut events, ConnectionEvent::Disconnected).await;
+    db.add_pv("SECOND", EpicsValue::Double(4.0)).await.unwrap();
+    until(&client, &mut events, ConnectionEvent::Connected).await;
+    assert_eq!(client.diagnostics().reconnections, 1);
+}

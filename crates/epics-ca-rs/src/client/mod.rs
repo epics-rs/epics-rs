@@ -4102,7 +4102,7 @@ async fn run_coordinator(
                     TransportEvent::ChannelCreated(ev) => {
                         let types::ChannelCreated { cid, sid, native_type, element_count, access, server_addr, priority, writer } = *ev;
                         if let Some(ch) = channels.get_mut(&cid) {
-                            let was_disconnected = matches!(ch.state(), ChannelState::Disconnected);
+                            let reconnected = ch.last_connected_at.is_some();
                             // epics-base `16877577` parity: detect native
                             // DBR type change across reconnects so consumers
                             // (camonitor, archiver) can rebuild their
@@ -4138,7 +4138,7 @@ async fn run_coordinator(
                                 server_minor,
                             };
 
-                            if was_disconnected {
+                            if reconnected {
                                 tracing::info!(pv = %ch.pv_name, cid, sid, server = %server_addr, "channel reconnected");
                             } else {
                                 tracing::info!(pv = %ch.pv_name, cid, sid, server = %server_addr, "channel connected");
@@ -4191,7 +4191,7 @@ async fn run_coordinator(
                             );
                             diag.connections.fetch_add(1, Ordering::Relaxed);
                             diag.record(DiagEvent::Connected { pv: ch.pv_name.to_string(), server: server_addr });
-                            if restored > 0 || stale > 0 {
+                            if reconnected {
                                 diag.reconnections.fetch_add(1, Ordering::Relaxed);
                                 diag.subscriptions_restored.fetch_add(restored as u64, Ordering::Relaxed);
                                 diag.subscriptions_stale.fetch_add(stale as u64, Ordering::Relaxed);

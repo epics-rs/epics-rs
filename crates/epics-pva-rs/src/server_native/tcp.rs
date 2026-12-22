@@ -810,15 +810,25 @@ impl ParkedOp {
     }
 }
 
+/// An operation INIT, decoded in full when it arrives.
+#[derive(Debug)]
+struct OpInit {
+    kind: OpKind,
+    sid: u32,
+    ioid: u32,
+    subcmd: u8,
+    req_desc: Option<Arc<FieldDesc>>,
+    req_value: Option<Arc<PvField>>,
+    /// See [`parse_monitor_init_nack`].
+    initial_nack: Option<u32>,
+}
+
 /// What a parked op waits for, and what it resumes from.
 #[derive(Debug)]
 enum ParkedFor {
-    /// Its channel's descriptor. The INIT frame verbatim, replayed through
-    /// its own handler once the descriptor lands — so the parked path
-    /// negotiates the pvRequest, the field mask and the op state through
-    /// exactly the same code the unparked path did, never a second
-    /// transcription of it.
-    Intro(Frame),
+    /// Its channel's descriptor, which [`open_op`] goes on from. The request
+    /// is decoded already: a later INIT may refer to a type it defined.
+    Intro(OpInit),
     /// Its source's open, `open_put` for a PUT and the subscription for a
     /// MONITOR: the op the INIT built, answered once the open finishes
     /// ([`answer_put_open`], [`answer_monitor_open`]).
@@ -1409,17 +1419,19 @@ struct ParkCtx<'a> {
 /// refused from the read loop, so "no such field" still fails fast; only
 /// a source that CAN publish later suspends. Dropping the returned entry
 /// cancels the wait, which is the whole of pvxs's `conn->onClose` erase.
-#[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
 fn park_op_for_intro(
     reactor: &epics_base_rs::runtime::task::Reactor,
     ch: &mut ChannelMut<'_>,
-    frame: &Frame,
-    kind: OpKind,
-    subcmd: u8,
-    sid: u32,
-    ioid: u32,
+    init: OpInit,
     ctx: &ParkCtx<'_>,
 ) {
+    let OpInit {
+        kind,
+        sid,
+        ioid,
+        subcmd,
+        ..
+    } = init;
     let name = ch.name.clone();
     let source = ch.source.clone();
     // The wait runs under the connection's own credential, like every
@@ -1443,7 +1455,7 @@ fn park_op_for_intro(
     ch.park(
         ioid,
         ParkedOp {
-            parked_for: ParkedFor::Intro(frame.clone()),
+            parked_for: ParkedFor::Intro(init),
             kind,
             subcmd,
             wait,
@@ -6537,11 +6549,7 @@ pub(super) async fn handle_connection_io(
                     continue;
                 }
                 LoopWake::ParkReady(Some(ParkReady::Intro(ready))) => {
-                    // A descriptor wait for a parked INIT finished. This loop
-                    // owns the channel table, so it is the only place the
-                    // parked frame can be replayed — and replaying the frame
-                    // through its own handler is what keeps the parked and
-                    // unparked paths one implementation.
+                    // A descriptor wait for a parked INIT finished.
                     let Some(mut ch) = channels.get_mut(&ready.sid) else {
                         continue;
                     };
@@ -6577,27 +6585,25 @@ pub(super) async fn handle_connection_io(
                         continue;
                     };
                     // Cache it on the channel the way CREATE_CHANNEL would
-                    // have, so the replay — and every later op on this
-                    // channel — reads a real prototype.
-                    ch.introspection = Some(desc);
-                    let ParkedFor::Intro(frame) = parked.parked_for else {
+                    // have, so every later op on this channel reads a real
+                    // prototype.
+                    ch.introspection = Some(desc.clone());
+                    let ParkedFor::Intro(init) = parked.parked_for else {
                         continue;
                     };
-                    handle_op(
+                    open_op(
                         &reactor,
-                        &frame,
-                        &tx,
-                        &mut channels,
-                        order,
+                        init,
+                        desc,
+                        ch,
+                        &chan_tx,
+                        ReplyEncoding {
+                            order,
+                            config: &config,
+                            types: &mut encode_type_cache,
+                        },
                         &out_order,
-                        parked.kind,
-                        &config,
-                        &mut encode_type_cache,
-                        &mut rx_type_cache,
-                        peer,
-                        &cred,
                         &mon_fin_tx,
-                        &exec_fin_tx,
                         &ParkCtx {
                             peer,
                             cred: &cred,
@@ -8263,6 +8269,517 @@ async fn answer_monitor_open(
     Ok(())
 }
 
+/// Take a data-phase frame no live op owns off the circuit. An RPC's argument
+/// brings its type with it, and may define one the peer refers to later.
+fn drop_unowned_exec(
+    kind: OpKind,
+    cur: &mut std::io::Cursor<&[u8]>,
+    order: ByteOrder,
+    decode_cache: &mut TypeCache,
+) -> PvaResult<()> {
+    if kind == OpKind::Rpc {
+        decode_rpc_exec_arg(cur, order, decode_cache).map_err(PvaError::Decode)?;
+    }
+    Ok(())
+}
+
+/// Open the op a decoded INIT asks for on `ch`, whose type is `intro`, and
+/// answer it.
+#[allow(clippy::too_many_arguments)]
+async fn open_op(
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    init: OpInit,
+    intro: Arc<FieldDesc>,
+    mut ch: ChannelMut<'_>,
+    chan_tx: &ChannelTx,
+    mut enc: ReplyEncoding<'_>,
+    out_order: &Arc<std::sync::atomic::AtomicBool>,
+    mon_fin_tx: &mpsc::UnboundedSender<MonitorFinished>,
+    park: &ParkCtx<'_>,
+) -> PvaResult<()> {
+    let OpInit {
+        kind,
+        sid,
+        ioid,
+        subcmd,
+        req_desc,
+        req_value,
+        initial_nack,
+    } = init;
+    let (order, config) = (enc.order, enc.config);
+    let ParkCtx { peer, cred, .. } = *park;
+    let source = ch.source.clone();
+    // An RPC is never masked. pvxs `serverget.cpp:402` connects it with a
+    // default-constructed (falsy) prototype — `ctrl->connect(Value())` —
+    // so `ServerGPRConnect::connect`'s `if(prototype)` arm
+    // (`serverget.cpp:198-201`) never runs and `request2mask()` is not
+    // invoked for CMD_RPC at all. The reply is written whole
+    // (`to_wire(R, desc(value)) + to_wire_full(R, value)`,
+    // `serverget.cpp:105-109`), never through `pvMask`, so the op carries
+    // no selection mask. Running `request_to_mask` here rejected every
+    // RPC whose pvRequest named a field (`RPCBuilder::pvRequest("field(
+    // value)")`, or a gateway forwarding a downstream pvRequest) with
+    // `EmptyMask` — the RPC prototype is `FieldDesc::Variant`, which
+    // matches no named selector — where pvxs answers `Status{}` and runs
+    // the call.
+    // A PUT is masked once, in `put_open`, against the type its source
+    // gives the op.
+    let mask = if matches!(kind, OpKind::Rpc | OpKind::Put) {
+        crate::proto::BitSet::new()
+    } else {
+        match crate::pv_request::request_to_mask(&intro, req_desc.as_deref()) {
+            Ok(m) => m,
+            Err(e) => {
+                // The only variant today is `EmptyMask`: pvRequest
+                // selected no field that exists in the value
+                // descriptor (e.g. `field(noSuch)`). pvxs raises it
+                // as `throw std::runtime_error("pvRequest must select
+                // at least one field")` (`pvrequest.cpp:61-62`), from
+                // inside `request2mask()` — which runs in
+                // `Server{GPR,Monitor}Setup::connect()`
+                // (`serverget.cpp:200`, `servermon.cpp:402`), i.e.
+                // inside the *source's* connect callback, never in the
+                // protocol handler. Who catches it is therefore the
+                // source's choice, and pvxs's own hosting API catches
+                // it on both legs:
+                //   GET/PUT — `serverget.cpp:406-412` wraps
+                //     `chan->onOp(...)` in try/catch and signals a
+                //     remote *op* error.
+                //   MONITOR — `servermon.cpp:591-592` calls
+                //     `chan->onSubscribe(...)` UNGUARDED, but the only
+                //     library source, `SharedPV::Impl::connectSub`
+                //     (`sharedpv.cpp:76,94-101`), catches around
+                //     `conn->connect()` and calls `conn->error(msg)`
+                //     ("not re-throwing for consistency") — an op-level
+                //     Status reply with the circuit left up. pvxs's own
+                //     regression for this throw (`test/testget.cpp:
+                //     380-393`, SharedPV mailbox, `.field("invalid")`)
+                //     asserts exactly that remote error.
+                // So an op-level Status is the parity behaviour and this
+                // is deliberately NOT a fatal `PvaError`. The circuit
+                // reset one can observe against a C QSRV IOC comes from
+                // QSRV's sources alone (`ioc/singlesource.cpp:147`,
+                // `ioc/groupsource.cpp:399` call `connect()` bare, so the
+                // throw unwinds through `servermon.cpp:592` into
+                // `conn.cpp:277-282`'s `bev.reset()`): one client's typo'd
+                // pvRequest drops the shared TCP circuit carrying every
+                // other channel on it. That is an upstream C++ defect, not
+                // a contract to port.
+                //
+                // Pre-fix Rust silently fell back to all-fields, leaking
+                // fields the client didn't request.
+                send_chan_op_error(
+                    chan_tx,
+                    kind,
+                    ioid,
+                    subcmd,
+                    Status::error(e.to_string()),
+                    order,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    };
+
+    // Pipeline flow control is opt-in via pvRequest:
+    // `record[pipeline=true,queueSize=N]`. pvxs only enables the
+    // credit/ACK window when the client explicitly sets it;
+    // applying it unconditionally produced a 5-event-then-stall
+    // bug for default `pvmonitor` callers (initial snapshot + 4
+    // window credits). Without pipeline=true we don't gate the
+    // emit loop — mpsc backpressure remains the only limiter.
+    //
+    // pvxs reads `record._options.{pipeline,queueSize,ackAny}` only inside
+    // `handle_MONITOR` (`servermon.cpp:523-582`); GET/PUT/RPC never
+    // look at them. Parse them for MONITOR only, so every outcome of the
+    // reader — including the `NoConvert` throw below — is scoped to the one
+    // command pvxs parses them for.
+    //
+    // That throw is pvxs's third outcome, and the only one that is not a
+    // reply: `:556` runs `ackAny.as<std::string>()`, which no `copyOut` arm
+    // satisfies for an array / struct / unselected-union `ackAny`. Nothing
+    // catches between there and `conn.cpp:277-282`, which logs and calls
+    // `bev.reset()` — the circuit is dropped, with no INIT reply and no
+    // monitor. A fatal `PvaError` out of this read loop IS that reset. The
+    // port used to log a Crit CMD_MESSAGE and serve the monitor on with
+    // `ackAt = 1` (R9-33).
+    let pipeline_req = match req_value.as_deref().filter(|_| kind == OpKind::Monitor) {
+        Some(v) => Some(
+            monitor_pipeline_options(v, config.monitor_queue_limit()).map_err(|e| {
+                PvaError::Decode(format!(
+                    "MONITOR INIT: record._options.ackAny is not convertible: {e}"
+                ))
+            })?,
+        ),
+        None => None,
+    };
+    // The ONE negotiated per-op queue limit (pvxs `op->limit`): the
+    // server's per-op default unless a valid `record._options.queueSize`
+    // replaced it, whether or not pipeline flow control is enabled
+    // (`op->limit = qSize` sits outside `if(op->pipeline)`,
+    // servermon.cpp:533-543). Captured before `pipeline_req` is consumed
+    // by the move below — and read from the Options REGARDLESS of
+    // `enabled`, because the limit is not a pipeline property.
+    let negotiated_limit = match &pipeline_req {
+        Some(MonitorPipelineRequest::Options(o)) => o.queue_size,
+        _ => config.monitor_queue_limit(),
+    };
+    // pvxs `servermon.cpp:537-540`: a MONITOR pipeline request whose
+    // PRESENT `queueSize` is invalid (`<2` or unconvertible) is a
+    // negotiation error — reject the INIT (`ctrl->error(...)` +
+    // `return`) instead of silently downgrading to a non-pipeline
+    // monitor. GET/PUT/RPC never negotiate pipeline (pvxs
+    // `serverget` ignores these options), so the reject is
+    // monitor-only. The text is pvxs's, carrying the offending value;
+    // the port used to append an invented "(must be >= 2)" and to reach
+    // this path for values pvxs's conversion accepts (a real, a hex or
+    // octal string).
+    if kind == OpKind::Monitor
+        && let Some(MonitorPipelineRequest::Reject(msg)) = &pipeline_req
+    {
+        send_chan_op_error(
+            chan_tx,
+            kind,
+            ioid,
+            subcmd,
+            Status::error(msg.to_string()),
+            order,
+        )
+        .await?;
+        return Ok(());
+    }
+    // pvxs `servermon.cpp:529/542/567/572` — emit `ServerConn::logRemote()`
+    // diagnostics for PRESENT-but-invalid monitor options as IOID-tagged
+    // CMD_MESSAGE frames before continuing the INIT. MONITOR-only (GET/PUT/
+    // RPC never negotiate these options), and after the Reject early-return
+    // so a rejected pipeline INIT carries only its op-error (matching pvxs
+    // `ctrl->error()`, which emits no logRemote). Borrowed before the move
+    // below consumes `pipeline_req`.
+    if kind == OpKind::Monitor
+        && let Some(MonitorPipelineRequest::Options(o)) = &pipeline_req
+    {
+        for diag in &o.diagnostics {
+            let frame =
+                build_message_frame(chan_tx.frame(), ioid, diag.level, &diag.message, order);
+            let _ = chan_tx.send(frame).await;
+        }
+    }
+    let pipeline_opt = match pipeline_req {
+        Some(MonitorPipelineRequest::Options(o)) => Some(o),
+        _ => None,
+    }
+    .filter(|o| o.enabled);
+    let (monitor_window, monitor_window_notify) = if kind == OpKind::Monitor
+        && let Some(opt) = pipeline_opt.as_ref()
+    {
+        // Match pvxs `nack = 0` default + `op->window = nack`: an
+        // absent 0x80 initial-nack rider seeds the window to 0 (stall
+        // until first MONITOR_ACK), never to `queueSize`.
+        let initial = initial_nack.unwrap_or(0);
+        if initial == 0 {
+            warn!(
+                ioid,
+                queue_size = opt.queue_size,
+                "pipeline monitor w/o initial nack incompatible (window starts at 0 until first MONITOR_ACK)"
+            );
+        }
+        debug!(
+            ioid,
+            queue_size = opt.queue_size,
+            initial_nack = initial,
+            "MONITOR INIT pipeline negotiated"
+        );
+        (
+            Some(Arc::new(std::sync::atomic::AtomicU32::new(initial))),
+            Some(Arc::new(tokio::sync::Notify::new())),
+        )
+    } else {
+        (None, None)
+    };
+
+    // Server-side channel filters (PR #205 follow-up): if the
+    // pvRequest carries `record._options._filter` as a JSON
+    // chain spec, parse it via the shared filter framework.
+    // MONITOR only — GET/PUT/RPC don't have a stream to filter.
+    let monitor_filters = if kind == OpKind::Monitor {
+        let chain_json = req_value.as_deref().and_then(monitor_filter_chain_json);
+        match chain_json {
+            Some(j) => {
+                // A `record._options._filter` that is syntactically
+                // present but unparseable rejects the MONITOR INIT,
+                // mirroring EPICS `dbChannelCreate()`
+                // (`dbChannel.c:513-529`) and pvxs filter setup.
+                // Fail-open to an unfiltered stream would silently
+                // drop the requested throttling/slicing semantics.
+                match epics_base_rs::server::database::filters::try_parse_filter_chain(&j) {
+                    Ok(chain) => Arc::new(chain),
+                    Err(e) => {
+                        send_chan_op_error(
+                            chan_tx,
+                            kind,
+                            ioid,
+                            subcmd,
+                            Status::error(format!("invalid channel filter: {e}")),
+                            order,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                }
+            }
+            None => Arc::new(epics_base_rs::server::database::filters::FilterChain::new()),
+        }
+    } else {
+        Arc::new(epics_base_rs::server::database::filters::FilterChain::new())
+    };
+
+    // Stash the INIT pvRequest so the data-phase
+    // dispatch can forward it through `ChannelContext.pv_request`.
+    // GET needs `record._options.atomic` and the field selection a
+    // gateway forwards upstream; PUT needs `record._options.process|
+    // block`; MONITOR needs `record._options.DBE` (and other per-op
+    // stream tuning that wasn't already consumed for mask/pipeline/
+    // filter parsing). RPC needs the create-time pvRequest preserved
+    // separately from the EXEC argument (pvxs serverget.cpp:388-391
+    // stores the INIT pvRequest and hands it to the operation
+    // controller) so a source — and a gateway forwarding
+    // `createChannelRPC(..., pvRequest)` — can inspect it.
+
+    // capture the event-affecting MONITOR pvRequest
+    // options for the source's `subscribe_*_seeded` open.
+    // `queue_size` carries the
+    // client-requested `queueSize` whether or not pipeline mode is
+    // enabled (pvxs `op->limit = qSize` is honoured for plain
+    // monitors too, servermon.cpp:533-543) — the subscriber reads it
+    // as the per-op squash threshold. `server_filter` reflects
+    // whether a non-empty `_filter` chain was present. `dbe` is the
+    // resolved `record._options.DBE` value-class mask, read here once
+    // so no source re-parses it.
+    let monitor_options = if kind == OpKind::Monitor {
+        crate::server_native::source::MonitorOptions {
+            pipeline: pipeline_opt.is_some(),
+            queue_size: negotiated_limit,
+            server_filter: !monitor_filters.is_empty(),
+            dbe: crate::server_native::source::MonitorOptions::resolve_dbe(req_value.as_deref()),
+        }
+    } else {
+        crate::server_native::source::MonitorOptions::default()
+    };
+
+    // Capture the source's pipeline-window
+    // watermark levels at INIT so the subscriber loop (LOW) and the
+    // ACK dispatch (HIGH) evaluate the same `(low, high)` against the
+    // shared hysteresis flag. pvxs `servermon.cpp:332-333`: the
+    // pipeline `ackAny`/`ackAt` threshold caps those levels at
+    // `ackAt - 1`. Clamping here, once, is what makes both crossings
+    // honor `ackAny` identically (the subscriber loop reads the
+    // value threaded out of this `OpState`, not a fresh source read).
+    let monitor_wm = if kind == OpKind::Monitor {
+        clamp_watermarks(
+            source.monitor_watermarks(&ch.name).await,
+            pipeline_opt.as_ref().map(|p| p.ack_at),
+        )
+    } else {
+        None
+    };
+
+    // pvxs runs the SOURCE's `record._options` read at the top of
+    // `onSubscribe` — before `connect()` emits the INIT reply — through the
+    // THROWING `Value::as<T>()` (`ioc/singlesource.cpp:117-140`). An option
+    // whose storage no `copyOut` arm converts raises `NoConvert`, nothing
+    // catches it on the way out of `handle_MONITOR`, and
+    // `conn.cpp:277-282` calls `bev.reset()`. That failing half of
+    // `onSubscribe` is its own hook here, `check_monitor_request`, run
+    // before the subscription opens. (R9-35.)
+    //
+    // DEVIATION from C++, deliberate — CBUG-C2. QSRV's `bev.reset()` is a
+    // per-operation failure escalated to a transport reset: one client's
+    // malformed `record._options` drops the shared TCP circuit, and with it
+    // every OTHER channel multiplexed on it. Through a gateway that is one
+    // user's field typo disconnecting every other user. So the hook's `Err`
+    // is an `OpError`, answered here the same way as the pvRequest-mask
+    // failure above: an INIT reply carrying an error `Status`, the op left
+    // unregistered, the circuit and its other channels untouched. This is
+    // also what pvxs's OWN library source does for the same throw
+    // (`sharedpv.cpp:94-101` catches around `connect()` and calls
+    // `conn->error(msg)`); only QSRV's sources leave it bare.
+    if kind == OpKind::Monitor {
+        let init_ctx = crate::server_native::source::ChannelContext {
+            peer,
+            creds: cred.clone(),
+            pv_request: req_value.clone(),
+            log: Default::default(),
+        };
+        let checked = source
+            .access_gate()
+            .check_with_roles(
+                &ch.name,
+                &init_ctx.creds.host,
+                &init_ctx.creds.account,
+                &init_ctx.creds.roles,
+                &init_ctx.creds.method,
+                &init_ctx.creds.authority,
+            )
+            .await;
+        if let Err(e) = source.check_monitor_request(&checked, &init_ctx).await {
+            send_chan_op_error(chan_tx, kind, ioid, subcmd, e.wire_status(), order).await?;
+            return Ok(());
+        }
+        // R10-37: the source's `onSubscribe` diagnostics are INIT-time.
+        // pvxs records them INSIDE `onSubscribe` — `singlesource.cpp:129`'s
+        // `record._options.DBE=… selects empty mask` is written before
+        // `connect()` emits the INIT reply — so the client sees the
+        // CMD_MESSAGE ahead of that reply. Draining here, before the
+        // reply is built, is pvxs's order. Only on the Ok path: the failing
+        // DBE returns above with an error INIT reply, and pvxs's throw
+        // likewise happens before its logRemote, so it logs nothing either.
+        flush_remote_log(&init_ctx.log, ioid, order, chan_tx).await;
+    }
+
+    let op = OpState {
+        intro: intro.clone(),
+        kind,
+        monitor_started: false,
+        monitor_end: None,
+        mask,
+        monitor_window,
+        monitor_window_notify,
+        monitor_wm,
+        monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+        monitor_op_id: next_op_id(),
+        monitor_filters,
+        pv_request: req_value,
+        monitor_options,
+        data_task_end: None,
+        monitor_start_ctl: None,
+        exec_state: ExecState::Idle,
+        last_request: false,
+        put_sink: None,
+    };
+
+    // A PUT's source may hold one target for every PUT of the op. Its
+    // open, access check included, runs off this loop: one that finishes
+    // on its first poll is answered here, one that waits parks the op
+    // until it finishes, so a slow source holds up no other op on the
+    // connection.
+    if kind == OpKind::Put {
+        let ctx = crate::server_native::source::ChannelContext {
+            peer,
+            creds: cred.clone(),
+            pv_request: op.pv_request.clone(),
+            log: Default::default(),
+        };
+        let open = put_open(
+            source.clone(),
+            ch.name.clone(),
+            intro.clone(),
+            req_desc,
+            ctx,
+        );
+        let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
+        let deliver = move |opened: Option<PutOpen>| {
+            let _ = ready_tx.send(ParkReady::PutOpen(PutOpened {
+                sid,
+                ioid,
+                op_id,
+                opened: opened.unwrap_or_else(PutOpen::unanswered),
+            }));
+        };
+        return match poll_once_or_spawn(reactor, open, deliver) {
+            Ok(opened) => {
+                answer_put_open(
+                    &mut ch,
+                    chan_tx,
+                    op,
+                    ioid,
+                    subcmd,
+                    opened.unwrap_or_else(PutOpen::unanswered),
+                    enc,
+                )
+                .await
+            }
+            Err(wait) => {
+                ch.park(
+                    ioid,
+                    ParkedOp {
+                        parked_for: ParkedFor::Open(Box::new(op)),
+                        kind,
+                        subcmd,
+                        wait: Some(wait),
+                    },
+                );
+                Ok(())
+            }
+        };
+    }
+
+    // Subscribe at INIT (pvxs `onSubscribe` registers the upstream at
+    // INIT, servermon.cpp:591), so posts arriving in the INIT->START window
+    // are accrued into the op's bounded FIFO rather than lost, and answer
+    // the INIT with how the open went. Like a PUT's open, one that waits
+    // parks the op until it finishes.
+    if kind == OpKind::Monitor {
+        let host = MonitorHost {
+            chan_tx: chan_tx.clone(),
+            peer,
+            cred,
+            mon_fin_tx,
+            out_order,
+        };
+        let args = host.subscriber_args(&ch, &op, ioid);
+        let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
+        let deliver = move |outcome: Option<SubscribeOutcome>| {
+            let _ = ready_tx.send(ParkReady::MonitorOpen(Box::new(MonitorOpened {
+                sid,
+                ioid,
+                op_id,
+                outcome: outcome.unwrap_or_else(SubscribeOutcome::unanswered),
+            })));
+        };
+        return match poll_once_or_spawn(reactor, args.open(), deliver) {
+            Ok(outcome) => {
+                answer_monitor_open(
+                    &mut ch,
+                    op,
+                    args,
+                    subcmd,
+                    outcome.unwrap_or_else(SubscribeOutcome::unanswered),
+                    enc,
+                )
+                .await
+            }
+            Err(wait) => {
+                ch.park(
+                    ioid,
+                    ParkedOp {
+                        parked_for: ParkedFor::Open(Box::new(op)),
+                        kind,
+                        subcmd,
+                        wait: Some(wait),
+                    },
+                );
+                Ok(())
+            }
+        };
+    }
+
+    ch.insert_op(ioid, op);
+    let buf = init_reply_frame(
+        chan_tx.frame(),
+        &mut ch,
+        kind,
+        ioid,
+        subcmd,
+        &intro,
+        &mut enc,
+    );
+    // Attribute the op INIT reply to the channel (pvxs
+    // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
+    let _ = chan_tx.send(buf).await;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_op(
     reactor: &epics_base_rs::runtime::task::Reactor,
@@ -8344,7 +8861,7 @@ async fn handle_op(
                     "INIT on unknown channel SID {sid} (pvxs serverget.cpp:378-384 protocol error)"
                 )));
             }
-            return Ok(());
+            return drop_unowned_exec(kind, &mut cur, inbound_order, decode_cache);
         }
     };
 
@@ -8383,28 +8900,6 @@ async fn handle_op(
             )));
         }
 
-        // A non-RPC operation needs a prototype, and a channel that has
-        // none yet PARKS the INIT rather than refusing it — see
-        // [`park_op_for_intro`]. The refusal this replaced cited pvxs
-        // `serverget.cpp:182-193` as its authority, which that code is
-        // not: the `throw std::invalid_argument("Must provide prototype")`
-        // there guards an APPLICATION calling `ConnectOp::connect()` with
-        // an empty prototype, and `serverget.cpp:409-413` catches it and
-        // logs it, so the text never reaches the wire. pvxs has no path
-        // that answers a client "must provide prototype"; a closed
-        // `SharedPV` parks the op instead (`sharedpv.cpp:239-275`). RPC
-        // still proceeds without a prototype (descriptor-late), which is
-        // why it never parks.
-        let intro = match (kind, ch.introspection.clone()) {
-            (OpKind::Rpc, Some(d)) => d,
-            (OpKind::Rpc, None) => Arc::new(FieldDesc::Variant),
-            (_, Some(d)) => d,
-            (_, None) => {
-                park_op_for_intro(reactor, &mut ch, frame, kind, subcmd, sid, ioid, park);
-                return Ok(());
-            }
-        };
-
         // INIT — read pvRequest (`type + full value` per pvxs
         // clientget.cpp:351-352) and translate it to a field mask the
         // emit side will consult.
@@ -8438,167 +8933,6 @@ async fn handle_op(
                     return Err(PvaError::Decode(format!("INIT pvRequest: {e}")));
                 }
             };
-        // An RPC is never masked. pvxs `serverget.cpp:402` connects it with a
-        // default-constructed (falsy) prototype — `ctrl->connect(Value())` —
-        // so `ServerGPRConnect::connect`'s `if(prototype)` arm
-        // (`serverget.cpp:198-201`) never runs and `request2mask()` is not
-        // invoked for CMD_RPC at all. The reply is written whole
-        // (`to_wire(R, desc(value)) + to_wire_full(R, value)`,
-        // `serverget.cpp:105-109`), never through `pvMask`, so the op carries
-        // no selection mask. Running `request_to_mask` here rejected every
-        // RPC whose pvRequest named a field (`RPCBuilder::pvRequest("field(
-        // value)")`, or a gateway forwarding a downstream pvRequest) with
-        // `EmptyMask` — the RPC prototype is `FieldDesc::Variant`, which
-        // matches no named selector — where pvxs answers `Status{}` and runs
-        // the call.
-        // A PUT is masked once, in `put_open`, against the type its source
-        // gives the op.
-        let mask = if matches!(kind, OpKind::Rpc | OpKind::Put) {
-            crate::proto::BitSet::new()
-        } else {
-            match crate::pv_request::request_to_mask(&intro, req_desc.as_deref()) {
-                Ok(m) => m,
-                Err(e) => {
-                    // The only variant today is `EmptyMask`: pvRequest
-                    // selected no field that exists in the value
-                    // descriptor (e.g. `field(noSuch)`). pvxs raises it
-                    // as `throw std::runtime_error("pvRequest must select
-                    // at least one field")` (`pvrequest.cpp:61-62`), from
-                    // inside `request2mask()` — which runs in
-                    // `Server{GPR,Monitor}Setup::connect()`
-                    // (`serverget.cpp:200`, `servermon.cpp:402`), i.e.
-                    // inside the *source's* connect callback, never in the
-                    // protocol handler. Who catches it is therefore the
-                    // source's choice, and pvxs's own hosting API catches
-                    // it on both legs:
-                    //   GET/PUT — `serverget.cpp:406-412` wraps
-                    //     `chan->onOp(...)` in try/catch and signals a
-                    //     remote *op* error.
-                    //   MONITOR — `servermon.cpp:591-592` calls
-                    //     `chan->onSubscribe(...)` UNGUARDED, but the only
-                    //     library source, `SharedPV::Impl::connectSub`
-                    //     (`sharedpv.cpp:76,94-101`), catches around
-                    //     `conn->connect()` and calls `conn->error(msg)`
-                    //     ("not re-throwing for consistency") — an op-level
-                    //     Status reply with the circuit left up. pvxs's own
-                    //     regression for this throw (`test/testget.cpp:
-                    //     380-393`, SharedPV mailbox, `.field("invalid")`)
-                    //     asserts exactly that remote error.
-                    // So an op-level Status is the parity behaviour and this
-                    // is deliberately NOT a fatal `PvaError`. The circuit
-                    // reset one can observe against a C QSRV IOC comes from
-                    // QSRV's sources alone (`ioc/singlesource.cpp:147`,
-                    // `ioc/groupsource.cpp:399` call `connect()` bare, so the
-                    // throw unwinds through `servermon.cpp:592` into
-                    // `conn.cpp:277-282`'s `bev.reset()`): one client's typo'd
-                    // pvRequest drops the shared TCP circuit carrying every
-                    // other channel on it. That is an upstream C++ defect, not
-                    // a contract to port.
-                    //
-                    // Pre-fix Rust silently fell back to all-fields, leaking
-                    // fields the client didn't request.
-                    send_chan_op_error(
-                        &chan_tx,
-                        kind,
-                        ioid,
-                        subcmd,
-                        Status::error(e.to_string()),
-                        order,
-                    )
-                    .await?;
-                    return Ok(());
-                }
-            }
-        };
-
-        // Pipeline flow control is opt-in via pvRequest:
-        // `record[pipeline=true,queueSize=N]`. pvxs only enables the
-        // credit/ACK window when the client explicitly sets it;
-        // applying it unconditionally produced a 5-event-then-stall
-        // bug for default `pvmonitor` callers (initial snapshot + 4
-        // window credits). Without pipeline=true we don't gate the
-        // emit loop — mpsc backpressure remains the only limiter.
-        //
-        // pvxs reads `record._options.{pipeline,queueSize,ackAny}` only inside
-        // `handle_MONITOR` (`servermon.cpp:523-582`); GET/PUT/RPC never
-        // look at them. Parse them for MONITOR only, so every outcome of the
-        // reader — including the `NoConvert` throw below — is scoped to the one
-        // command pvxs parses them for.
-        //
-        // That throw is pvxs's third outcome, and the only one that is not a
-        // reply: `:556` runs `ackAny.as<std::string>()`, which no `copyOut` arm
-        // satisfies for an array / struct / unselected-union `ackAny`. Nothing
-        // catches between there and `conn.cpp:277-282`, which logs and calls
-        // `bev.reset()` — the circuit is dropped, with no INIT reply and no
-        // monitor. A fatal `PvaError` out of this read loop IS that reset. The
-        // port used to log a Crit CMD_MESSAGE and serve the monitor on with
-        // `ackAt = 1` (R9-33).
-        let pipeline_req = match req_value.as_deref().filter(|_| kind == OpKind::Monitor) {
-            Some(v) => Some(
-                monitor_pipeline_options(v, config.monitor_queue_limit()).map_err(|e| {
-                    PvaError::Decode(format!(
-                        "MONITOR INIT: record._options.ackAny is not convertible: {e}"
-                    ))
-                })?,
-            ),
-            None => None,
-        };
-        // The ONE negotiated per-op queue limit (pvxs `op->limit`): the
-        // server's per-op default unless a valid `record._options.queueSize`
-        // replaced it, whether or not pipeline flow control is enabled
-        // (`op->limit = qSize` sits outside `if(op->pipeline)`,
-        // servermon.cpp:533-543). Captured before `pipeline_req` is consumed
-        // by the move below — and read from the Options REGARDLESS of
-        // `enabled`, because the limit is not a pipeline property.
-        let negotiated_limit = match &pipeline_req {
-            Some(MonitorPipelineRequest::Options(o)) => o.queue_size,
-            _ => config.monitor_queue_limit(),
-        };
-        // pvxs `servermon.cpp:537-540`: a MONITOR pipeline request whose
-        // PRESENT `queueSize` is invalid (`<2` or unconvertible) is a
-        // negotiation error — reject the INIT (`ctrl->error(...)` +
-        // `return`) instead of silently downgrading to a non-pipeline
-        // monitor. GET/PUT/RPC never negotiate pipeline (pvxs
-        // `serverget` ignores these options), so the reject is
-        // monitor-only. The text is pvxs's, carrying the offending value;
-        // the port used to append an invented "(must be >= 2)" and to reach
-        // this path for values pvxs's conversion accepts (a real, a hex or
-        // octal string).
-        if kind == OpKind::Monitor
-            && let Some(MonitorPipelineRequest::Reject(msg)) = &pipeline_req
-        {
-            send_chan_op_error(
-                &chan_tx,
-                kind,
-                ioid,
-                subcmd,
-                Status::error(msg.to_string()),
-                order,
-            )
-            .await?;
-            return Ok(());
-        }
-        // pvxs `servermon.cpp:529/542/567/572` — emit `ServerConn::logRemote()`
-        // diagnostics for PRESENT-but-invalid monitor options as IOID-tagged
-        // CMD_MESSAGE frames before continuing the INIT. MONITOR-only (GET/PUT/
-        // RPC never negotiate these options), and after the Reject early-return
-        // so a rejected pipeline INIT carries only its op-error (matching pvxs
-        // `ctrl->error()`, which emits no logRemote). Borrowed before the move
-        // below consumes `pipeline_req`.
-        if kind == OpKind::Monitor
-            && let Some(MonitorPipelineRequest::Options(o)) = &pipeline_req
-        {
-            for diag in &o.diagnostics {
-                let frame =
-                    build_message_frame(chan_tx.frame(), ioid, diag.level, &diag.message, order);
-                let _ = chan_tx.send(frame).await;
-            }
-        }
-        let pipeline_opt = match pipeline_req {
-            Some(MonitorPipelineRequest::Options(o)) => Some(o),
-            _ => None,
-        }
-        .filter(|o| o.enabled);
         // pvxs `servermon.cpp:483-552` — when the client sets the
         // pipeline bit on MONITOR INIT (`subcmd & 0x80`) it appends a u32
         // `nack` (initial window credit) after the pvRequest. Read and
@@ -8616,329 +8950,55 @@ async fn handle_op(
         // on `!M.good()`, so propagating the decode error here tears down
         // the connection (matches `bev.reset()`). It is a framing
         // violation, not a legacy omission.
-        let pipeline_initial_nack = parse_monitor_init_nack(kind, subcmd, &mut cur, inbound_order)?;
-        let (monitor_window, monitor_window_notify) = if kind == OpKind::Monitor
-            && let Some(opt) = pipeline_opt.as_ref()
-        {
-            // Match pvxs `nack = 0` default + `op->window = nack`: an
-            // absent 0x80 initial-nack rider seeds the window to 0 (stall
-            // until first MONITOR_ACK), never to `queueSize`.
-            let initial = pipeline_initial_nack.unwrap_or(0);
-            if initial == 0 {
-                warn!(
-                    ioid,
-                    queue_size = opt.queue_size,
-                    "pipeline monitor w/o initial nack incompatible (window starts at 0 until first MONITOR_ACK)"
-                );
-            }
-            debug!(
-                ioid,
-                queue_size = opt.queue_size,
-                initial_nack = initial,
-                "MONITOR INIT pipeline negotiated"
-            );
-            (
-                Some(Arc::new(std::sync::atomic::AtomicU32::new(initial))),
-                Some(Arc::new(tokio::sync::Notify::new())),
-            )
-        } else {
-            (None, None)
-        };
-
-        // Server-side channel filters (PR #205 follow-up): if the
-        // pvRequest carries `record._options._filter` as a JSON
-        // chain spec, parse it via the shared filter framework.
-        // MONITOR only — GET/PUT/RPC don't have a stream to filter.
-        let monitor_filters = if kind == OpKind::Monitor {
-            let chain_json = req_value.as_deref().and_then(monitor_filter_chain_json);
-            match chain_json {
-                Some(j) => {
-                    // A `record._options._filter` that is syntactically
-                    // present but unparseable rejects the MONITOR INIT,
-                    // mirroring EPICS `dbChannelCreate()`
-                    // (`dbChannel.c:513-529`) and pvxs filter setup.
-                    // Fail-open to an unfiltered stream would silently
-                    // drop the requested throttling/slicing semantics.
-                    match epics_base_rs::server::database::filters::try_parse_filter_chain(&j) {
-                        Ok(chain) => Arc::new(chain),
-                        Err(e) => {
-                            send_chan_op_error(
-                                &chan_tx,
-                                kind,
-                                ioid,
-                                subcmd,
-                                Status::error(format!("invalid channel filter: {e}")),
-                                order,
-                            )
-                            .await?;
-                            return Ok(());
-                        }
-                    }
-                }
-                None => Arc::new(epics_base_rs::server::database::filters::FilterChain::new()),
-            }
-        } else {
-            Arc::new(epics_base_rs::server::database::filters::FilterChain::new())
-        };
-
-        // Stash the INIT pvRequest so the data-phase
-        // dispatch can forward it through `ChannelContext.pv_request`.
-        // GET needs `record._options.atomic` and the field selection a
-        // gateway forwards upstream; PUT needs `record._options.process|
-        // block`; MONITOR needs `record._options.DBE` (and other per-op
-        // stream tuning that wasn't already consumed for mask/pipeline/
-        // filter parsing). RPC needs the create-time pvRequest preserved
-        // separately from the EXEC argument (pvxs serverget.cpp:388-391
-        // stores the INIT pvRequest and hands it to the operation
-        // controller) so a source — and a gateway forwarding
-        // `createChannelRPC(..., pvRequest)` — can inspect it.
-
-        // capture the event-affecting MONITOR pvRequest
-        // options for the source's `subscribe_*_seeded` open.
-        // `queue_size` carries the
-        // client-requested `queueSize` whether or not pipeline mode is
-        // enabled (pvxs `op->limit = qSize` is honoured for plain
-        // monitors too, servermon.cpp:533-543) — the subscriber reads it
-        // as the per-op squash threshold. `server_filter` reflects
-        // whether a non-empty `_filter` chain was present. `dbe` is the
-        // resolved `record._options.DBE` value-class mask, read here once
-        // so no source re-parses it.
-        let monitor_options = if kind == OpKind::Monitor {
-            crate::server_native::source::MonitorOptions {
-                pipeline: pipeline_opt.is_some(),
-                queue_size: negotiated_limit,
-                server_filter: !monitor_filters.is_empty(),
-                dbe: crate::server_native::source::MonitorOptions::resolve_dbe(
-                    req_value.as_deref(),
-                ),
-            }
-        } else {
-            crate::server_native::source::MonitorOptions::default()
-        };
-
-        // Capture the source's pipeline-window
-        // watermark levels at INIT so the subscriber loop (LOW) and the
-        // ACK dispatch (HIGH) evaluate the same `(low, high)` against the
-        // shared hysteresis flag. pvxs `servermon.cpp:332-333`: the
-        // pipeline `ackAny`/`ackAt` threshold caps those levels at
-        // `ackAt - 1`. Clamping here, once, is what makes both crossings
-        // honor `ackAny` identically (the subscriber loop reads the
-        // value threaded out of this `OpState`, not a fresh source read).
-        let monitor_wm = if kind == OpKind::Monitor {
-            clamp_watermarks(
-                source.monitor_watermarks(&ch.name).await,
-                pipeline_opt.as_ref().map(|p| p.ack_at),
-            )
-        } else {
-            None
-        };
-
-        // pvxs runs the SOURCE's `record._options` read at the top of
-        // `onSubscribe` — before `connect()` emits the INIT reply — through the
-        // THROWING `Value::as<T>()` (`ioc/singlesource.cpp:117-140`). An option
-        // whose storage no `copyOut` arm converts raises `NoConvert`, nothing
-        // catches it on the way out of `handle_MONITOR`, and
-        // `conn.cpp:277-282` calls `bev.reset()`. That failing half of
-        // `onSubscribe` is its own hook here, `check_monitor_request`, run
-        // before the subscription opens. (R9-35.)
-        //
-        // DEVIATION from C++, deliberate — CBUG-C2. QSRV's `bev.reset()` is a
-        // per-operation failure escalated to a transport reset: one client's
-        // malformed `record._options` drops the shared TCP circuit, and with it
-        // every OTHER channel multiplexed on it. Through a gateway that is one
-        // user's field typo disconnecting every other user. So the hook's `Err`
-        // is an `OpError`, answered here the same way as the pvRequest-mask
-        // failure above: an INIT reply carrying an error `Status`, the op left
-        // unregistered, the circuit and its other channels untouched. This is
-        // also what pvxs's OWN library source does for the same throw
-        // (`sharedpv.cpp:94-101` catches around `connect()` and calls
-        // `conn->error(msg)`); only QSRV's sources leave it bare.
-        if kind == OpKind::Monitor {
-            let init_ctx = crate::server_native::source::ChannelContext {
-                peer,
-                creds: cred.clone(),
-                pv_request: req_value.clone(),
-                log: Default::default(),
-            };
-            let checked = source
-                .access_gate()
-                .check_with_roles(
-                    &ch.name,
-                    &init_ctx.creds.host,
-                    &init_ctx.creds.account,
-                    &init_ctx.creds.roles,
-                    &init_ctx.creds.method,
-                    &init_ctx.creds.authority,
-                )
-                .await;
-            if let Err(e) = source.check_monitor_request(&checked, &init_ctx).await {
-                send_chan_op_error(&chan_tx, kind, ioid, subcmd, e.wire_status(), order).await?;
-                return Ok(());
-            }
-            // R10-37: the source's `onSubscribe` diagnostics are INIT-time.
-            // pvxs records them INSIDE `onSubscribe` — `singlesource.cpp:129`'s
-            // `record._options.DBE=… selects empty mask` is written before
-            // `connect()` emits the INIT reply — so the client sees the
-            // CMD_MESSAGE ahead of that reply. Draining here, before the
-            // reply is built, is pvxs's order. Only on the Ok path: the failing
-            // DBE returns above with an error INIT reply, and pvxs's throw
-            // likewise happens before its logRemote, so it logs nothing either.
-            flush_remote_log(&init_ctx.log, ioid, order, &chan_tx).await;
-        }
-
-        let op = OpState {
-            intro: intro.clone(),
+        let initial_nack = parse_monitor_init_nack(kind, subcmd, &mut cur, inbound_order)?;
+        let init = OpInit {
             kind,
-            monitor_started: false,
-            monitor_end: None,
-            mask,
-            monitor_window,
-            monitor_window_notify,
-            monitor_wm,
-            monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
-            monitor_op_id: next_op_id(),
-            monitor_filters,
-            pv_request: req_value,
-            monitor_options,
-            data_task_end: None,
-            monitor_start_ctl: None,
-            exec_state: ExecState::Idle,
-            last_request: false,
-            put_sink: None,
-        };
-
-        // A PUT's source may hold one target for every PUT of the op. Its
-        // open, access check included, runs off this loop: one that finishes
-        // on its first poll is answered here, one that waits parks the op
-        // until it finishes, so a slow source holds up no other op on the
-        // connection.
-        if kind == OpKind::Put {
-            let ctx = crate::server_native::source::ChannelContext {
-                peer,
-                creds: cred.clone(),
-                pv_request: op.pv_request.clone(),
-                log: Default::default(),
-            };
-            let open = put_open(
-                source.clone(),
-                ch.name.clone(),
-                intro.clone(),
-                req_desc,
-                ctx,
-            );
-            let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
-            let deliver = move |opened: Option<PutOpen>| {
-                let _ = ready_tx.send(ParkReady::PutOpen(PutOpened {
-                    sid,
-                    ioid,
-                    op_id,
-                    opened: opened.unwrap_or_else(PutOpen::unanswered),
-                }));
-            };
-            return match poll_once_or_spawn(reactor, open, deliver) {
-                Ok(opened) => {
-                    answer_put_open(
-                        &mut ch,
-                        &chan_tx,
-                        op,
-                        ioid,
-                        subcmd,
-                        opened.unwrap_or_else(PutOpen::unanswered),
-                        ReplyEncoding {
-                            order,
-                            config,
-                            types: encode_cache,
-                        },
-                    )
-                    .await
-                }
-                Err(wait) => {
-                    ch.park(
-                        ioid,
-                        ParkedOp {
-                            parked_for: ParkedFor::Open(Box::new(op)),
-                            kind,
-                            subcmd,
-                            wait: Some(wait),
-                        },
-                    );
-                    Ok(())
-                }
-            };
-        }
-
-        // Subscribe at INIT (pvxs `onSubscribe` registers the upstream at
-        // INIT, servermon.cpp:591), so posts arriving in the INIT->START window
-        // are accrued into the op's bounded FIFO rather than lost, and answer
-        // the INIT with how the open went. Like a PUT's open, one that waits
-        // parks the op until it finishes.
-        if kind == OpKind::Monitor {
-            let host = MonitorHost {
-                chan_tx: chan_tx.clone(),
-                peer,
-                cred,
-                mon_fin_tx,
-                out_order,
-            };
-            let args = host.subscriber_args(&ch, &op, ioid);
-            let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
-            let deliver = move |outcome: Option<SubscribeOutcome>| {
-                let _ = ready_tx.send(ParkReady::MonitorOpen(Box::new(MonitorOpened {
-                    sid,
-                    ioid,
-                    op_id,
-                    outcome: outcome.unwrap_or_else(SubscribeOutcome::unanswered),
-                })));
-            };
-            return match poll_once_or_spawn(reactor, args.open(), deliver) {
-                Ok(outcome) => {
-                    answer_monitor_open(
-                        &mut ch,
-                        op,
-                        args,
-                        subcmd,
-                        outcome.unwrap_or_else(SubscribeOutcome::unanswered),
-                        ReplyEncoding {
-                            order,
-                            config,
-                            types: encode_cache,
-                        },
-                    )
-                    .await
-                }
-                Err(wait) => {
-                    ch.park(
-                        ioid,
-                        ParkedOp {
-                            parked_for: ParkedFor::Open(Box::new(op)),
-                            kind,
-                            subcmd,
-                            wait: Some(wait),
-                        },
-                    );
-                    Ok(())
-                }
-            };
-        }
-
-        ch.insert_op(ioid, op);
-        let buf = init_reply_frame(
-            chan_tx.frame(),
-            &mut ch,
-            kind,
+            sid,
             ioid,
             subcmd,
-            &intro,
-            &mut ReplyEncoding {
+            req_desc,
+            req_value,
+            initial_nack,
+        };
+
+        // A non-RPC operation needs a prototype, and a channel that has
+        // none yet PARKS the INIT rather than refusing it — see
+        // [`park_op_for_intro`]. The refusal this replaced cited pvxs
+        // `serverget.cpp:182-193` as its authority, which that code is
+        // not: the `throw std::invalid_argument("Must provide prototype")`
+        // there guards an APPLICATION calling `ConnectOp::connect()` with
+        // an empty prototype, and `serverget.cpp:409-413` catches it and
+        // logs it, so the text never reaches the wire. pvxs has no path
+        // that answers a client "must provide prototype"; a closed
+        // `SharedPV` parks the op instead (`sharedpv.cpp:239-275`). RPC
+        // still proceeds without a prototype (descriptor-late), which is
+        // why it never parks.
+        let intro = match (kind, ch.introspection.clone()) {
+            (OpKind::Rpc, Some(d)) => d,
+            (OpKind::Rpc, None) => Arc::new(FieldDesc::Variant),
+            (_, Some(d)) => d,
+            (_, None) => {
+                park_op_for_intro(reactor, &mut ch, init, park);
+                return Ok(());
+            }
+        };
+
+        return open_op(
+            reactor,
+            init,
+            intro,
+            ch,
+            &chan_tx,
+            ReplyEncoding {
                 order,
                 config,
                 types: encode_cache,
             },
-        );
-        // Attribute the op INIT reply to the channel (pvxs
-        // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
-        let _ = chan_tx.send(buf).await;
-        return Ok(());
+            out_order,
+            mon_fin_tx,
+            park,
+        )
+        .await;
     }
 
     // Data phase
@@ -8975,7 +9035,7 @@ async fn handle_op(
         None => {
             // silently drop — pvxs serverget.cpp:423-428 returns without reply here
             // to handle the DESTROY_REQUEST/in-flight-frame race.
-            return Ok(());
+            return drop_unowned_exec(kind, &mut cur, inbound_order, decode_cache);
         }
     };
 
@@ -23576,11 +23636,15 @@ mod tests {
 
     fn parked_probe(ioid: u32) -> ParkedOp {
         ParkedOp {
-            parked_for: ParkedFor::Intro(synth_frame(
-                Command::Get,
-                ByteOrder::Little,
-                ioid.to_le_bytes().to_vec(),
-            )),
+            parked_for: ParkedFor::Intro(OpInit {
+                kind: OpKind::Get,
+                sid: 1,
+                ioid,
+                subcmd: 0x08,
+                req_desc: None,
+                req_value: None,
+                initial_nack: None,
+            }),
             kind: OpKind::Get,
             subcmd: 0x08,
             wait: None,
@@ -23986,7 +24050,7 @@ mod tests {
     /// inserts the `ConnectOp` into `pending` and `SharedPV::open`
     /// (`:348-384`) runs it later. Nothing goes on the wire, the ioid
     /// stays live on the channel, and the descriptor wait reports back
-    /// so the connection loop can replay the original frame.
+    /// so the connection loop can open the op.
     #[epics_macros_rs::epics_test]
     async fn bfr13_init_without_a_prototype_parks_instead_of_replying() {
         use crate::server_native::runtime::PvaServerConfig;
@@ -24044,7 +24108,7 @@ mod tests {
         );
         assert!(
             channels.ioid_live(ioid),
-            "the INIT frame is held on the channel until the descriptor arrives, \
+            "the INIT is held on the channel until the descriptor arrives, \
              so a re-used ioid is still refused as a duplicate"
         );
         let Some(ParkReady::Intro(ready)) = ready_rx.recv().await else {
@@ -24053,7 +24117,7 @@ mod tests {
         assert_eq!((ready.sid, ready.ioid), (sid, ioid));
         assert!(
             ready.desc.is_some(),
-            "the source resolved a prototype, so the replay carries one"
+            "the source resolved a prototype, so the wait carries one"
         );
     }
 

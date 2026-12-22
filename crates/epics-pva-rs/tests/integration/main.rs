@@ -5,6 +5,9 @@
 
 #[path = "interop_helpers/pv_builders.rs"]
 mod interop_helpers_pv_builders;
+#[cfg(tokio_backend)]
+#[path = "interop_helpers/raw_client.rs"]
+mod interop_helpers_raw_client;
 
 mod a_blocked_connect_callback_leaves_another_client_answering;
 mod a_blocked_monitor_callback_leaves_other_circuits_answering;
@@ -33,6 +36,7 @@ mod a_unicast_search_is_answered_while_a_client_holds_the_port;
 mod a_union_array_root_pv_keeps_its_variants_on_the_wire;
 mod an_identity_client_searches_where_its_parent_does;
 mod an_init_ending_the_stream_without_a_type_finishes;
+mod an_init_is_decoded_when_it_arrives;
 mod an_op_timeout_bounds_every_phase;
 mod autosave_runs_as_long_as_the_shell;
 mod b108_value_assign_mismatch;

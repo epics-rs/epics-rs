@@ -900,6 +900,8 @@ struct ChannelControlInner {
 enum ChannelMonitors {
     /// The channel's monitors.
     Open(Vec<Weak<dyn SealQueue>>),
+    /// Ended by [`ChannelControl::close_when_answered`].
+    Answering,
     Closed,
 }
 
@@ -944,22 +946,44 @@ impl ChannelControl {
     /// after its channel closed is dropped unanswered, and the client gets the
     /// new type on the channel it connects next.
     pub fn close(&self) {
-        let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        if let ChannelMonitors::Open(queues) =
-            std::mem::replace(&mut *monitors, ChannelMonitors::Closed)
-        {
-            for queue in queues.iter().filter_map(Weak::upgrade) {
-                queue.seal();
-            }
-            let _ = self.0.close.send(self.clone());
-        }
+        self.end(ChannelMonitors::Closed);
     }
 
-    /// Whether [`Self::close`] was called: the channel's DESTROY_CHANNEL is
-    /// queued or sent.
+    /// [`Self::close`], put off until each PUT and RPC running on the channel
+    /// has its answer queued to the client, which would send an unanswered one
+    /// again on its next channel. The channel's monitors end now and it takes
+    /// no new operation; its DESTROY_CHANNEL waits for as long as the source
+    /// takes to answer, unless [`Self::close`] is called meanwhile.
+    pub fn close_when_answered(&self) {
+        self.end(ChannelMonitors::Answering);
+    }
+
+    fn end(&self, to: ChannelMonitors) {
+        let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        match (&*monitors, &to) {
+            (ChannelMonitors::Open(queues), _) => {
+                for queue in queues.iter().filter_map(Weak::upgrade) {
+                    queue.seal();
+                }
+            }
+            (ChannelMonitors::Answering, ChannelMonitors::Closed) => {}
+            _ => return,
+        }
+        *monitors = to;
+        let _ = self.0.close.send(self.clone());
+    }
+
+    /// Whether the source ended the channel, by [`Self::close`] or
+    /// [`Self::close_when_answered`]: its DESTROY_CHANNEL is due or sent.
     pub(crate) fn is_closed(&self) -> bool {
         let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        matches!(*monitors, ChannelMonitors::Closed)
+        !matches!(*monitors, ChannelMonitors::Open(_))
+    }
+
+    /// Whether the channel's DESTROY_CHANNEL waits for its answers.
+    pub(crate) fn is_answering(&self) -> bool {
+        let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*monitors, ChannelMonitors::Answering)
     }
 
     /// Whether the channel's DESTROY_CHANNEL is what ends its operations, so

@@ -1731,10 +1731,14 @@ enum ExecState {
 /// `Idle` (now transitioned to `Executing`) and the caller may spawn the
 /// task, or `None` to IGNORE this EXEC — either the op is already
 /// `Executing` (pvxs `serverget.cpp:511-514`: log + drop, do NOT abort the
-/// in-flight task) or the op no longer exists. The returned `op_id`
+/// in-flight task), the op no longer exists, or the source ended the channel:
+/// the client sends the EXEC again on its next one. The returned `op_id`
 /// (`OpState::monitor_op_id`, minted per op at INIT) tags this exec instance
 /// for the [`ExecFinished`] ABA guard.
 fn begin_exec(ch: &mut ChannelState, ioid: u32) -> Option<u64> {
+    if ch.control.is_closed() {
+        return None;
+    }
     match ch.op_mut(&ioid) {
         Some(op) if op.exec_state == ExecState::Executing => None,
         Some(op) => {
@@ -1980,8 +1984,8 @@ mod chan_table {
 
     use super::{
         Arc, ByteOrder, CREATE_CHANNEL_NO_SID, ChannelControl, ClientCredentials, DynSource,
-        ENDED_PUTS_KEPT, FIRST_SID, FieldDesc, InitRequestCache, IntroRequest, IntroWait, OpEnded,
-        OpKind, OpState, ParkedOp, PvField, RecordName, holds_any, next_op_id,
+        ENDED_PUTS_KEPT, ExecState, FIRST_SID, FieldDesc, InitRequestCache, IntroRequest,
+        IntroWait, OpEnded, OpKind, OpState, ParkedOp, PvField, RecordName, holds_any, next_op_id,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -2164,6 +2168,16 @@ mod chan_table {
                 .flat_map(OpState::end_tasks)
                 .chain(self.parked.get(&ioid).and_then(ParkedOp::end_wait))
                 .collect()
+        }
+
+        /// Whether the source's close of the channel waits for a PUT or RPC
+        /// still running on it ([`ChannelControl::close_when_answered`]).
+        pub(super) fn awaits_answers(&self) -> bool {
+            self.control.is_answering()
+                && self.ops.values().any(|op| {
+                    op.exec_state == ExecState::Executing
+                        && matches!(op.kind, OpKind::Put | OpKind::Rpc)
+                })
         }
 
         /// Take the channel apart for its close callback. The parked waits
@@ -2363,6 +2377,30 @@ mod chan_table {
                 owner_by_ioid: &mut self.owner_by_ioid,
                 ended_puts: &mut self.ended_puts,
             })
+        }
+
+        /// The channel `control` is of, while it is open.
+        pub(super) fn controlled(&self, control: &ChannelControl) -> Option<&ChannelState> {
+            self.by_sid
+                .get(&control.sid())
+                .filter(|ch| ch.control == *control)
+        }
+
+        /// End the monitors of the channel `control` is of. Each still sends
+        /// what was queued before this.
+        pub(super) fn end_monitors(&mut self, control: &ChannelControl) {
+            let monitors: Vec<u32> = self
+                .controlled(control)
+                .into_iter()
+                .flat_map(|ch| ch.ops.iter())
+                .filter(|(_, op)| op.kind == OpKind::Monitor)
+                .map(|(&ioid, _)| ioid)
+                .collect();
+            if let Some(mut ch) = self.get_mut(&control.sid()) {
+                for ioid in monitors {
+                    ch.remove_op(ioid);
+                }
+            }
         }
 
         /// SID of the channel that owns the operation `ioid`, if any.
@@ -6935,6 +6973,9 @@ pub(super) async fn handle_connection_io(
     // This connection keeps a sender to mint controls with, so the arm
     // never sees the queue end.
     let (close_tx, mut close_rx) = mpsc::unbounded_channel::<ChannelControl>();
+    // The channels their source closed, until [`ChannelState::awaits_answers`]
+    // lets each go.
+    let mut closing: Vec<ChannelControl> = Vec::new();
     let mut handshake_complete = false;
     // Client identity carried for the rest of the connection lifetime.
     //
@@ -7054,6 +7095,32 @@ pub(super) async fn handle_connection_io(
             // below, which is the only one of the two that can wake it.
             if tx.is_closed() {
                 return Ok(());
+            }
+            while let Some(due) = closing.iter().position(|control| {
+                !channels
+                    .controlled(control)
+                    .is_some_and(ChannelState::awaits_answers)
+            }) {
+                // A source closed one channel through its control (pvxs
+                // `ServerChannelControl::close`, serverchan.cpp:130-157).
+                // A control outliving its channel matches nothing here.
+                let control = closing.swap_remove(due);
+                if let Some(cid) = channels.controlled(&control).map(|ch| ch.cid) {
+                    let teardown = ChannelTeardownCtx {
+                        tx: &tx,
+                        order,
+                        peer,
+                        peer_entry: &peer_entry,
+                    };
+                    finalize_channel_destroy(
+                        control.sid(),
+                        cid,
+                        DestroyCause::ServerInitiated,
+                        &mut channels,
+                        &teardown,
+                    )
+                    .await;
+                }
             }
             // Wait on CREATE_CHANNEL completions (from the
             // connection's resolver workers), CREATE_CHANNEL requests waiting
@@ -7438,29 +7505,11 @@ pub(super) async fn handle_connection_io(
                     continue;
                 }
                 LoopWake::Closed(control) => {
-                    // A source closed one channel through its control (pvxs
-                    // `ServerChannelControl::close`, serverchan.cpp:130-157).
-                    // A control outliving its channel matches nothing here.
-                    if let Some(control) = control
-                        && let Some(cid) = channels
-                            .get(&control.sid())
-                            .filter(|ch| ch.control == control)
-                            .map(|ch| ch.cid)
-                    {
-                        let teardown = ChannelTeardownCtx {
-                            tx: &tx,
-                            order,
-                            peer,
-                            peer_entry: &peer_entry,
-                        };
-                        finalize_channel_destroy(
-                            control.sid(),
-                            cid,
-                            DestroyCause::ServerInitiated,
-                            &mut channels,
-                            &teardown,
-                        )
-                        .await;
+                    if let Some(control) = control {
+                        if control.is_answering() {
+                            channels.end_monitors(&control);
+                        }
+                        closing.push(control);
                     }
                     continue;
                 }

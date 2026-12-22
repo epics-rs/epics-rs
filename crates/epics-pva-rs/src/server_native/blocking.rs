@@ -984,7 +984,7 @@ impl BlockingPvaServer {
         stream: TcpStream,
         peer: SocketAddr,
     ) -> io::Result<()> {
-        let local_port = stream.local_addr()?.port();
+        let tcp_port = stream.local_addr()?.port();
         // One atomic borrow of all three roles — connection body, reader pump,
         // writer pump — so a server at capacity can never hold a partial set and
         // block for the rest.
@@ -1052,7 +1052,7 @@ impl BlockingPvaServer {
             tx_limit: set_options(&stream),
             writer_reactor: self.writer_reactor(reactor),
             liveness_clock: LivenessClock::System,
-            local_port,
+            tcp_port,
             claims: self.claims.clone(),
         };
         let conn_reactor = reactor.clone();
@@ -1526,7 +1526,7 @@ pub(super) mod tests {
                         tx_limit,
                         writer_reactor: crate::test_reactor(),
                         liveness_clock,
-                        local_port: 5075,
+                        tcp_port: 5075,
                         claims,
                     },
                     &registry,
@@ -1884,7 +1884,7 @@ pub(super) mod tests {
                 tx_limit,
                 writer_reactor: crate::test_reactor(),
                 liveness_clock: LivenessClock::System,
-                local_port: 5075,
+                tcp_port: 5075,
                 claims: Arc::new(Claims::new(test_source())),
             },
             &ConnRegistry::new(),
@@ -2572,7 +2572,7 @@ pub(super) mod tests {
                 tx_limit: crate::server_native::accepted::TxLimit::without_socket(),
                 writer_reactor: crate::test_reactor(),
                 liveness_clock: LivenessClock::Manual(clock.clone()),
-                local_port: 5075,
+                tcp_port: 5075,
                 claims: Arc::new(Claims::new(test_source())),
             };
             let conn = tokio::spawn(handle_connection_io(

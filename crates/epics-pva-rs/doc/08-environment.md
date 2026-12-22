@@ -49,7 +49,7 @@ alone, so a file without one is an error there.
 | `EPICS_PVAS_TLS_KEYCHAIN` | `EPICS_PVA_TLS_KEYCHAIN` | server: certificate, private key, and the root CAs its clients' certificates must lead to |
 | `EPICS_PVAS_TLS_KEYCHAIN_PASSWORD` | `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | password for a server keychain named without `;password` |
 | `EPICS_PVAS_TLS_OPTIONS` | `EPICS_PVA_TLS_OPTIONS` | server options, separated by whitespace: `client_cert=optional` (default) or `client_cert=require`; `disable_plaintext=true` (or `YES`, `1`; off with `false`, `NO`, `0`) refuses connections without TLS, and a server with no TLS to serve does not start. A value that is none of these is an error at the start; an unknown option is logged and ignored |
-| `EPICS_PVAS_TLS_PORT` | `EPICS_PVA_TLS_PORT`, else 5076 | server TLS port, besides the TCP port, which serves TLS too |
+| `EPICS_PVAS_TLS_PORT` | `EPICS_PVA_TLS_PORT`, else 5076 | server TLS port, besides the TCP port, which serves TLS too; may be the TCP port; a free port if another program has it |
 | `EPICS_PVAS_TLS_HANDSHAKE_TMO` | 10 (s) | server limit for one TLS handshake |
 | `EPICS_PVA_TLS_DISABLE` | `NO` | `YES`, `1` or `TRUE`: ignore every keychain above, server and client |
 | `SSLKEYLOGFILE` | unset | file that receives the TLS session secrets, for debugging |

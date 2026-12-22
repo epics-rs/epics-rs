@@ -42,7 +42,7 @@ use crate::error::{PvaError, PvaResult};
 use super::peers::ConnSlot;
 use super::runtime::PvaServerConfig;
 use super::search::Claims;
-use super::search_engine::serves_plaintext;
+use super::serv_iface::bind_tls;
 use super::source::{ChannelInvalidator, DynSource};
 #[cfg(feature = "tls")]
 use super::tcp::SinceProgress;
@@ -114,7 +114,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsWriteHalf<S> {
     }
 }
 
-/// Run the TCP listener forever. Backwards-compat wrapper that
+/// Serve on `bind_addr` forever, and with TLS on `config.tls_port` of the same
+/// interface too, as [`run_tcp_server_on_listener`] does. Wrapper that
 /// drops per-peer stats — equivalent to calling
 /// [`run_tcp_server_with_peers`] with an empty registry the caller
 /// can never read.
@@ -160,10 +161,13 @@ pub async fn run_tcp_server_with_peers(
 /// the bind-race window that existed when the spawn-and-bind happened
 /// inside the spawned task — concurrent isolated tests can no longer
 /// have their picked-then-dropped ephemeral ports stolen by a peer.
+///
+/// `listener` serves plaintext and TLS. When `config.tls_port` is not its
+/// port, that one is bound beside it for TLS, or a free one if it is taken.
 pub async fn run_tcp_server_on_listener(
     source: DynSource,
     listener: TcpListener,
-    config: PvaServerConfig,
+    mut config: PvaServerConfig,
     peers: Arc<crate::server_native::peers::PeerRegistry>,
     // Server-wide channel invalidator. Each accepted connection holds a
     // receiver; a source publishes the PV name(s) of any channel that must
@@ -172,6 +176,16 @@ pub async fn run_tcp_server_on_listener(
     channel_invalidator: ChannelInvalidator,
 ) -> PvaResult<()> {
     config.check_tls_is_served(true)?;
+    let addr = listener.local_addr()?;
+    config.tcp_port = addr.port();
+    let mut listeners = vec![HeldListener::new(listener, Role::Plaintext)];
+    if config.tls.is_some() {
+        let (tls, port) = bind_tls(&[addr], config.tls_port)?;
+        config.tls_port = port;
+        for listener in tls {
+            listeners.push(HeldListener::from_std(listener, Role::Tls)?);
+        }
+    }
     let claims = Arc::new(Claims::new(source.clone()));
     let server = Serving {
         source,
@@ -181,26 +195,54 @@ pub async fn run_tcp_server_on_listener(
         claims,
         active: Arc::default(),
     };
-    serve_listener(HeldListener::new(listener), server).await
+    let serving = listeners
+        .into_iter()
+        .map(|listener| serve_listener(listener, server.clone()));
+    futures_util::future::try_join_all(serving).await?;
+    Ok(())
+}
+
+/// What a listener was bound for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// Plaintext clients, and TLS ones too on a server with TLS.
+    Plaintext,
+    /// The server's TLS port, on an interface without a plaintext listener
+    /// there.
+    Tls,
 }
 
 /// A bound listener, held by its accept loop and by the server's handle. The
 /// first of them to drop its part closes it, so a stop frees the port without
 /// waiting for the loop's task; the loop is not woken, only aborted.
-pub(crate) struct HeldListener(Arc<Mutex<Option<TcpListener>>>);
+pub(crate) struct HeldListener {
+    socket: Arc<Mutex<Option<TcpListener>>>,
+    role: Role,
+}
 
 impl HeldListener {
-    pub(crate) fn new(listener: TcpListener) -> Self {
-        Self(Arc::new(Mutex::new(Some(listener))))
+    fn new(listener: TcpListener, role: Role) -> Self {
+        Self {
+            socket: Arc::new(Mutex::new(Some(listener))),
+            role,
+        }
+    }
+
+    pub(crate) fn from_std(listener: std::net::TcpListener, role: Role) -> std::io::Result<Self> {
+        listener.set_nonblocking(true)?;
+        Ok(Self::new(TcpListener::from_std(listener)?, role))
     }
 
     pub(crate) fn part(&self) -> Self {
-        Self(Arc::clone(&self.0))
+        Self {
+            socket: Arc::clone(&self.socket),
+            role: self.role,
+        }
     }
 
     /// The next connection, or `None` once closed.
     async fn accept(&self) -> Option<std::io::Result<(TcpStream, SocketAddr)>> {
-        std::future::poll_fn(|cx| match &*self.0.lock() {
+        std::future::poll_fn(|cx| match &*self.socket.lock() {
             Some(listener) => listener.poll_accept(cx).map(Some),
             None => std::task::Poll::Ready(None),
         })
@@ -210,7 +252,7 @@ impl HeldListener {
 
 impl Drop for HeldListener {
     fn drop(&mut self) {
-        *self.0.lock() = None;
+        *self.socket.lock() = None;
     }
 }
 
@@ -267,6 +309,12 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
     // finished JoinHandles.
     let mut conn_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
+    // Searches name `tcp_port` to plaintext clients on every interface, so a
+    // TLS listener on that number serves them too.
+    let role = listener.role;
+    let serves_plaintext = !config.disable_plaintext
+        && (role == Role::Plaintext || config.tls_port == config.tcp_port);
+
     let mut backoff = AcceptBackoff::new();
     loop {
         let accept_result = tokio::select! {
@@ -315,8 +363,9 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
                     // passes through this drop.
                     let mut slot = slot;
                     let tx_limit = super::accepted::set_options(&stream);
-                    let local_port = match stream.local_addr() {
-                        Ok(local) => local.port(),
+                    let tcp_port = match stream.local_addr() {
+                        Ok(local) if role == Role::Plaintext => local.port(),
+                        Ok(_) => cfg.tcp_port,
                         Err(e) => {
                             debug!(?peer, "local_addr failed, dropping connection: {e}");
                             return;
@@ -345,7 +394,7 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
                     const PEEK_WINDOW: Duration = Duration::from_millis(100);
                     let is_tls_client = match acceptor.as_ref() {
                         None => false,
-                        Some(_) if !serves_plaintext(&cfg, local_port) => true,
+                        Some(_) if !serves_plaintext => true,
                         Some(_) => {
                             let mut b = [0u8; 1];
                             match tokio::time::timeout(PEEK_WINDOW, stream.peek(&mut b)).await {
@@ -405,7 +454,7 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
                                             tx_limit,
                                             writer_reactor,
                                             liveness_clock: LivenessClock::System,
-                                            local_port,
+                                            tcp_port,
                                             claims: conn_claims,
                                         },
                                     )
@@ -443,7 +492,7 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
                                     tx_limit,
                                     writer_reactor,
                                     liveness_clock: LivenessClock::System,
-                                    local_port,
+                                    tcp_port,
                                     claims: conn_claims,
                                 },
                             )

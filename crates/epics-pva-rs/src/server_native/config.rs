@@ -48,21 +48,17 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 pub struct PvaServerConfig {
     pub tcp_port: u16,
     pub udp_port: u16,
-    /// Dedicated TLS listen port. Only consulted when [`Self::tls`] is
-    /// `Some`: the runtime then binds a *second* TCP listener on this
-    /// port (in addition to the plaintext [`Self::tcp_port`] listener)
-    /// and advertises it as the `"tls"` endpoint in UDP / TCP-circuit
-    /// SEARCH replies. Mirrors pvxs, which binds a separate per-interface
-    /// TLS socket on `effective.tls_port` (`src/server.cpp:580-594`, `tls`
-    /// `b3a10bf0`) and returns it for a protoTLS SEARCH
-    /// (`src/server.cpp:835-844`, `serverchan.cpp:195,250`).
+    /// The port that serves TLS on every interface, named as the `"tls"`
+    /// endpoint in UDP / TCP-circuit SEARCH replies. Only consulted when
+    /// [`Self::tls`] is `Some`. An interface whose plaintext listener has this
+    /// port serves both there, by a client's first byte; each other one has a
+    /// second listener for it, as in pvxs (`src/server.cpp:580-594,835-844`,
+    /// `serverchan.cpp:195,250`, `tls` `b3a10bf0`).
     ///
     /// `0` requests an OS-ephemeral TLS port (the bound value is stamped
-    /// back here at `start()`, like [`Self::tcp_port`]). When the
-    /// requested port collides with the bound plaintext port the runtime
-    /// skips the second bind and serves TLS on the shared port via the
-    /// first-byte dispatch in
-    /// `tcp::run_tcp_server_on_listener`. Default
+    /// back here at `start()`, like [`Self::tcp_port`]). A port that is taken
+    /// on any interface gives way to a free one on all of them, and a warning
+    /// names it. Default
     /// `5076` (pvxs `netcommon.h:133`); parsed from
     /// `EPICS_PVAS_TLS_PORT` / `EPICS_PVA_TLS_PORT` by [`Self::with_env`].
     pub tls_port: u16,
@@ -408,15 +404,15 @@ impl PvaServerConfig {
     }
 
     /// The addresses a server started on this configuration asks to listen on:
-    /// a plaintext one per interface, then a TLS one per interface, with the
-    /// interfaces as this host expands them. No socket is opened.
+    /// a plaintext one per interface, then with `tls` one on `tls_port` per
+    /// interface that has no plaintext address on that port, where both are
+    /// served. The interfaces are as this host expands them. No socket is
+    /// opened.
     ///
-    /// A port of 0 stays 0, for the system to pick. A first plaintext or TLS
-    /// address that is taken falls back to a port the system picks too, which
-    /// is not foreseen here. Without `tls` there are plaintext addresses
-    /// alone, and likewise when `tls_port` is the first one's port, where
-    /// both are served. `disable_plaintext` changes nothing: the plaintext
-    /// addresses serve TLS then.
+    /// A port of 0 stays 0, for the system to pick. A first plaintext address
+    /// that is taken falls back to a port the system picks too, and so do all
+    /// the TLS ones together, which is not foreseen here. `disable_plaintext`
+    /// changes nothing: the plaintext addresses serve TLS then.
     pub fn tcp_listeners(&self) -> std::io::Result<Vec<SocketAddr>> {
         let interfaces = ServerInterfaces::resolve(
             &self.interfaces,

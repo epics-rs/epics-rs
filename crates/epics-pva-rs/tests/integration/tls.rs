@@ -1206,29 +1206,236 @@ async fn a_silent_client_of_the_tls_port_is_dropped_unserved() {
     server.stop();
 }
 
-/// `tls_port` given the plaintext port's number is one port for both.
+/// What a SEARCH offering TLS is told and what one offering plaintext, on a
+/// plaintext circuit to `plain` and on a TLS one to `tls`.
+async fn told_at(
+    plain: std::net::SocketAddr,
+    tls: std::net::SocketAddr,
+    connector: &tokio_rustls::TlsConnector,
+) -> [[Option<(String, u16)>; 2]; 2] {
+    let mut told = [[None, None], [None, None]];
+    for (slot, offered) in [&["tls"][..], &["tcp"]].into_iter().enumerate() {
+        told[0][slot] = told_over_tcp(RawClient::connect(plain).await, offered).await;
+        let sock = TcpStream::connect(tls)
+            .await
+            .unwrap_or_else(|e| panic!("connect to {tls}: {e}"));
+        let secure = connector
+            .connect(server_name(), sock)
+            .await
+            .unwrap_or_else(|e| panic!("the handshake with {tls}: {e}"));
+        told[1][slot] = told_over_tcp(RawClient::over(secure).await, offered).await;
+    }
+    told
+}
+
+/// The lines of `logged` on a port that fell back.
+fn fallbacks(logged: &[String]) -> Vec<&String> {
+    let fell = |line: &&String| line.contains("unable to bind") || line.contains(" fails");
+    logged.iter().filter(fell).collect()
+}
+
+/// `run_tcp_server` serves TLS on `tls_port` of its one interface: on its own
+/// listener if that has the port, else beside it, on a free port if another
+/// program has `tls_port`.
 #[tokio::test]
-async fn a_tls_port_that_is_the_plaintext_port_serves_both() {
+async fn run_tcp_server_serves_tls_on_the_port_it_names() {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (tls, connector) = self_signed_tls();
-    let (_lease, server) = named_port::on_a_named_port(|port| {
+    let source = Arc::new(StaticSource::new());
+    source.put("HAS:PV", 1.5).await;
+    for (case, own, taken) in [
+        ("its own", true, false),
+        ("another", false, false),
+        ("one another program has", false, true),
+    ] {
+        let leases = [(); 2].map(|()| named_port::HeldPort::tcp());
+        let [port, other] = leases.each_ref().map(|lease| lease.port);
+        let asked = if own { port } else { other };
+        let _holder = taken.then(|| std::net::TcpListener::bind(("127.0.0.1", asked)).unwrap());
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
         let cfg = PvaServerConfig {
-            tcp_port: port,
-            tls_port: port,
+            tls_port: asked,
             tls: Some(tls.clone()),
             ..PvaServerConfig::isolated()
         };
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let serving = epics_pva_rs::server_native::tcp::run_tcp_server(source.clone(), addr, cfg);
+        let used = async {
+            while TcpStream::connect(addr).await.is_err() {
+                tokio::task::yield_now().await;
+            }
+            let told = told_over_tcp(RawClient::connect(addr).await, &["tls"]).await;
+            let (_, tls_port) = told.expect("TLS is served");
+            assert_eq!(tls_port != asked, taken, "{case}");
+            let told = [
+                Some(("tls".to_string(), tls_port)),
+                Some(("tcp".to_string(), port)),
+            ];
+            let at = told_at(addr, (addr.ip(), tls_port).into(), &connector).await;
+            assert_eq!(at, [told.clone(), told], "{case}");
+        };
+        tokio::select! {
+            ended = serving => panic!("{case}: the server ended: {ended:?}"),
+            used = tokio::time::timeout(FACT_BUDGET, used) => used.expect("served"),
+        }
+        let logged = errlog.finish();
+        assert_eq!(fallbacks(&logged).len(), usize::from(taken), "{logged:?}");
+    }
+}
+
+/// Every interface serves TLS on the one port that searches name, and
+/// plaintext on its own: `tls_port`, whichever plaintext listeners have it,
+/// unless another program has it on one of them. Then it is a free one on all
+/// of them, which one warning names.
+#[tokio::test]
+async fn every_interface_serves_tls_on_the_port_searches_name() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let v4 = |last| std::net::IpAddr::from([127, 0, 0, last]);
+    let v6 = std::net::IpAddr::from(std::net::Ipv6Addr::LOCALHOST);
+    let any4 = std::net::IpAddr::from([0, 0, 0, 0]);
+    let any6 = std::net::IpAddr::from(std::net::Ipv6Addr::UNSPECIFIED);
+    let two = || vec![(v4(1), 0), (v4(2), 1)];
+    // Ports are given as an index into the leases: those of the interfaces,
+    // then `tls_port`, then where another program has that one.
+    let mut cases = vec![
+        ("the first one's", two(), 0, None),
+        ("a later one's", two(), 1, None),
+        ("every one's", vec![(v4(1), 0), (v4(2), 0)], 0, None),
+        ("no one's", two(), 2, None),
+        (
+            "an interface's second one",
+            vec![(v4(1), 0), (v4(1), 1), (v4(2), 0)],
+            1,
+            None,
+        ),
+        ("a wildcard's", vec![(any4, 0)], 0, None),
+        ("taken on the first", two(), 2, Some(v4(1))),
+        ("taken on a later one", two(), 2, Some(v4(2))),
+        (
+            "the first one's, taken on a later one",
+            two(),
+            0,
+            Some(v4(2)),
+        ),
+        ("a later one's, taken on the first", two(), 1, Some(v4(1))),
+    ];
+    // Elsewhere a wildcard binds beside another program's specific address.
+    if cfg!(target_os = "linux") {
+        let any = vec![(any4, 0)];
+        cases.push(("taken on an address of a wildcard", any, 2, Some(v4(2))));
+    }
+    if std::net::TcpListener::bind((v6, 0)).is_ok() {
+        let v6_later = || vec![(v4(1), 0), (v6, 1)];
+        cases.extend([
+            ("the v6 one's", vec![(v6, 0)], 0, None),
+            ("a later v6 one's", v6_later(), 1, None),
+            ("a later v4 one's", vec![(v6, 0), (v4(1), 1)], 1, None),
+            ("no one's, v6", v6_later(), 2, None),
+            ("taken on a later v6 one", v6_later(), 2, Some(v6)),
+            ("the v6 wildcard's", vec![(any6, 0)], 0, None),
+        ]);
+    } else {
+        epics_base_rs::stderr_println!("the IPv6 cases are skipped: this host has no ::1");
+    }
+    for (case, interfaces, tls_lease, taken_on) in cases {
+        let source = Arc::new(StaticSource::new());
+        source.put("HAS:PV", 1.5).await;
+        let leases = [(); 3].map(|()| named_port::HeldPort::tcp());
+        let ports = leases.each_ref().map(|lease| lease.port);
+        let asked = ports[tls_lease];
+        let _holder = taken_on.map(|ip| std::net::TcpListener::bind((ip, asked)).unwrap());
+        let cfg = PvaServerConfig {
+            interfaces: interfaces
+                .iter()
+                .map(|&(ip, lease)| std::net::SocketAddr::new(ip, ports[lease]).into())
+                .collect(),
+            tcp_port: ports[0],
+            tls_port: asked,
+            tls: Some(tls.clone()),
+            ..PvaServerConfig::isolated()
+        };
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let server = PvaServer::start(source, cfg).unwrap_or_else(|e| panic!("{case}: {e}"));
+        let logged = errlog.finish();
+        let report = server.report();
+        assert_eq!(report.tcp_port, ports[0], "{case}");
+        assert_eq!(report.tls_port != asked, taken_on.is_some(), "{case}");
+        assert_eq!(server.tls_addr().unwrap().port(), report.tls_port, "{case}");
+
+        let fell = fallbacks(&logged);
+        assert_eq!(
+            fell.len(),
+            usize::from(taken_on.is_some()),
+            "{case}: {logged:?}"
+        );
+        for line in fell {
+            let from = format!("WARN pvxs.tcp.setup Server unable to bind port {asked}, ");
+            assert!(line.contains(&from), "{case}: {line}");
+            let to = format!(":{}\n", report.tls_port);
+            assert!(line.ends_with(&to), "{case}: {line}");
+        }
+
+        for &(interface, lease) in &interfaces {
+            let reached = match interface {
+                ip if ip == any4 => vec![v4(1), v4(3)],
+                ip if ip == any6 => vec![v4(1), v6],
+                ip => vec![ip],
+            };
+            let shared = interfaces
+                .iter()
+                .any(|&(ip, lease)| (ip, ports[lease]) == (interface, report.tls_port));
+            let beside_tls = if shared { asked } else { report.tcp_port };
+            for ip in reached {
+                let own = std::net::SocketAddr::new(ip, ports[lease]);
+                let tls_addr = std::net::SocketAddr::new(ip, report.tls_port);
+                let told = told_at(own, tls_addr, &connector).await;
+                let want = [own.port(), beside_tls].map(|plain| {
+                    [("tls", report.tls_port), ("tcp", plain)]
+                        .map(|(protocol, port)| Some((protocol.to_string(), port)))
+                });
+                assert_eq!(told, want, "{case}: {own}, {tls_addr}");
+                // One port for both is one on every interface.
+                if report.tls_port == report.tcp_port {
+                    RawClient::connect(tls_addr).await;
+                }
+            }
+        }
+        server.stop();
+    }
+}
+
+/// `disable_plaintext` holds on a plaintext listener that has `tls_port` as on
+/// every other: a client that never begins is dropped without a greeting.
+#[tokio::test]
+async fn disable_plaintext_holds_on_a_shared_port() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let leases = [(); 2].map(|()| named_port::HeldPort::tcp());
+    let ports = leases.each_ref().map(|lease| lease.port);
+    let addrs = [(1, ports[0]), (2, ports[1])]
+        .map(|(last, port)| std::net::SocketAddr::from(([127, 0, 0, last], port)));
+    for tls_port in ports {
+        let cfg = PvaServerConfig {
+            interfaces: addrs.map(Into::into).to_vec(),
+            tls_port,
+            tls: Some(tls.clone()),
+            tls_handshake_timeout: Duration::from_millis(200),
+            disable_plaintext: true,
+            ..PvaServerConfig::isolated()
+        };
         let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start");
-        (server.report().tcp_port == port).then_some(server)
-    });
-    assert_eq!(server.report().tls_port, server.report().tcp_port);
-    RawClient::connect(server.tcp_addr()).await;
-    let sock = TcpStream::connect(server.tcp_addr())
-        .await
-        .expect("connect");
-    let stream = connector.connect(server_name(), sock).await;
-    RawClient::over(stream.expect("TLS handshake")).await;
-    server.stop();
+        for addr in addrs.into_iter().flat_map(|addr| {
+            let tls_addr = std::net::SocketAddr::new(addr.ip(), tls_port);
+            [addr, tls_addr]
+        }) {
+            assert_serves_tls(addr, &connector).await;
+            let mut silent = TcpStream::connect(addr).await.expect("connect");
+            let read = tokio::time::timeout(FACT_BUDGET, silent.read(&mut [0])).await;
+            assert_eq!(read.expect("never dropped").expect("read"), 0, "{addr}");
+        }
+        server.stop();
+    }
 }
 
 /// A TLS handshake at `addr` with a server of [`self_signed_tls`], and a
@@ -1317,14 +1524,22 @@ async fn a_server_listens_where_its_config_says() {
         ..base()
     };
     type Addrs<'a> = &'a [(std::net::IpAddr, u16)];
-    let cases: [(&str, PvaServerConfig, Addrs, Addrs); 7] = [
+    let cases: [(&str, PvaServerConfig, Addrs, Addrs); 9] = [
         (
             "no list",
             with_tls(),
             &[],
             &[(ip(1), port), (ip(1), tls_port)],
         ),
-        ("no TLS", base(), &both, &[(ip(1), port), (ip(2), own)]),
+        (
+            "no TLS",
+            PvaServerConfig {
+                tls_port: own,
+                ..base()
+            },
+            &both,
+            &[(ip(1), port), (ip(2), own)],
+        ),
         (
             "TLS",
             with_tls(),
@@ -1363,7 +1578,25 @@ async fn a_server_listens_where_its_config_says() {
                 ..with_tls()
             },
             &first_own,
-            &[(ip(1), own), (ip(2), port)],
+            &[(ip(1), own), (ip(2), port), (ip(2), own)],
+        ),
+        (
+            "TLS on a later one's own port",
+            PvaServerConfig {
+                tls_port: own,
+                ..with_tls()
+            },
+            &both,
+            &[(ip(1), port), (ip(2), own), (ip(1), own)],
+        ),
+        (
+            "TLS on every one's port",
+            PvaServerConfig {
+                tls_port: port,
+                ..with_tls()
+            },
+            &[(ip(1), 0), (ip(2), 0)],
+            &[(ip(1), port), (ip(2), port)],
         ),
         (
             "ports for the system to pick",

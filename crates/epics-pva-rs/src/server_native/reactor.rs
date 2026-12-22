@@ -526,7 +526,7 @@ impl ReactorPvaServer {
         stream: TcpStream,
         peer: SocketAddr,
     ) -> io::Result<()> {
-        let local_port = stream.local_addr()?.port();
+        let tcp_port = stream.local_addr()?.port();
         let slot = match self
             .connections
             .admit(&self.peers, peer, self.config.max_connections)
@@ -564,7 +564,7 @@ impl ReactorPvaServer {
             tx_limit,
             writer_reactor: self.writer_reactor(reactor),
             liveness_clock: LivenessClock::System,
-            local_port,
+            tcp_port,
             claims: self.claims.clone(),
         };
         let conn_reactor = reactor.clone();

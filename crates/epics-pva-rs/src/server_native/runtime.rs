@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use crate::error::{PvaError, PvaResult};
 
-use super::accept::HeldListener;
+use super::accept::{HeldListener, Role};
 use super::search::Claims;
 use super::search_engine::{ServerInterfaces, Transports};
 use super::source::{ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource};
@@ -117,9 +117,6 @@ pub struct PvaServer {
     /// The first TCP listener's address, on loopback for a wildcard. Its
     /// port is the bound one, not the requested `config.tcp_port`.
     tcp_addr: SocketAddr,
-    /// The same for the first TLS listener; [`Self::tcp_addr`] when TLS
-    /// shares the plaintext port, and meaningless without TLS.
-    tls_addr: SocketAddr,
     interrupter: ServerInterrupter,
     /// Per-peer book-keeping registry shared with `run_tcp_server`'s
     /// per-connection task. The accept loop registers an entry
@@ -259,13 +256,12 @@ impl PvaServer {
         // (`run_tcp_server_on_listener`): a TLS ClientHello is upgraded; a
         // plaintext peer is served plain unless `disable_plaintext` refuses
         // it.
-        let (listeners, tcp_addr, tls_addr) = config.tcp_requests(&interfaces).bind()?;
-        let tcp_listeners = listeners
-            .into_iter()
-            .map(|l| {
-                l.set_nonblocking(true)?;
-                tokio::net::TcpListener::from_std(l).map(HeldListener::new)
-            })
+        let (plain, tls) = config.tcp_requests(&interfaces).bind()?;
+        let tcp_addr = plain[0].local_addr()?;
+        let (tls, tls_port) = tls.unwrap_or((Vec::new(), config.tls_port));
+        let tcp_listeners = (plain.into_iter().map(|l| (l, Role::Plaintext)))
+            .chain(tls.into_iter().map(|l| (l, Role::Tls)))
+            .map(|(listener, role)| HeldListener::from_std(listener, role))
             .collect::<std::io::Result<Vec<_>>>()?;
         // Single bound-port source of truth: stamp the actually-bound
         // port back onto `config` so every consumer of `config.tcp_port`
@@ -281,18 +277,11 @@ impl PvaServer {
         // overwriting it here is safe.
         config.tcp_port = tcp_addr.port();
 
-        // The address advertised as the `"tls"` endpoint: without a TLS
-        // listener the plaintext one's, which serves TLS too. Inert with TLS
-        // off.
-        let tls_addr = on_loopback(tls_addr.unwrap_or(tcp_addr), config.bind_ip);
         let tcp_addr = on_loopback(tcp_addr, config.bind_ip);
-        // Single bound-port source of truth for the TLS endpoint, mirroring
-        // the `config.tcp_port` stamp above. Only meaningful when TLS is
-        // enabled; left untouched otherwise so a disabled-TLS server's report
-        // keeps the configured value rather than aliasing the plaintext port.
-        if config.tls.is_some() {
-            config.tls_port = tls_addr.port();
-        }
+        // Single bound-port source of truth for the `"tls"` endpoint,
+        // mirroring the `config.tcp_port` stamp above; the configured value
+        // with TLS off.
+        config.tls_port = tls_port;
 
         // Bind the search socket synchronously here, for the same reason the
         // TCP listener is bound above rather than inside its task: with
@@ -358,7 +347,6 @@ impl PvaServer {
             tcp_listeners,
             sockets,
             tcp_addr,
-            tls_addr,
             udp_handle,
             udp_start,
             udp_alive,
@@ -394,11 +382,12 @@ impl PvaServer {
         self.tcp_addr
     }
 
-    /// The same for the first TLS listener, or `None` when TLS is disabled.
-    /// When TLS shares the plaintext port (no separate listener) this equals
-    /// [`Self::tcp_addr`].
+    /// Where the interface of [`Self::tcp_addr`] serves TLS, or `None` when
+    /// TLS is disabled. Every other interface serves it on the same port.
     pub fn tls_addr(&self) -> Option<SocketAddr> {
-        self.effective_config.tls.as_ref().map(|_| self.tls_addr)
+        let config = &self.effective_config;
+        let port = config.tls.as_ref().map(|_| config.tls_port)?;
+        Some(SocketAddr::new(self.tcp_addr.ip(), port))
     }
 
     /// Block on this server until it stops, SIGINT/SIGTERM is received,
@@ -454,7 +443,7 @@ impl PvaServer {
         assemble_report(ReportFields {
             tcp_port: self.tcp_addr.port(),
             udp_port: self.effective_config.udp_port,
-            tls_port: self.tls_addr.port(),
+            tls_port: self.effective_config.tls_port,
             tls_enabled: self.effective_config.tls.is_some(),
             ignore_addrs: self.effective_config.ignore_addrs.len(),
             beacon_period_secs: self.effective_config.beacon_period.as_secs(),
@@ -488,7 +477,7 @@ impl PvaServer {
         ServerReportHandle {
             bound_tcp_port: self.tcp_addr.port(),
             udp_port: self.effective_config.udp_port,
-            bound_tls_port: self.tls_addr.port(),
+            bound_tls_port: self.effective_config.tls_port,
             tls_enabled: self.effective_config.tls.is_some(),
             ignore_addrs: self.effective_config.ignore_addrs.len(),
             beacon_period_secs: self.effective_config.beacon_period.as_secs(),
@@ -548,7 +537,6 @@ pub struct BoundPvaServer {
     tcp_listeners: Vec<HeldListener>,
     sockets: Sockets,
     tcp_addr: SocketAddr,
-    tls_addr: SocketAddr,
     /// The search responders, reading since the bind ([`serve_udp`]).
     udp_handle: tokio::task::JoinHandle<PvaResult<()>>,
     /// Their started state, sent once by [`Self::start`].
@@ -576,7 +564,7 @@ impl BoundPvaServer {
         ServerReportHandle {
             bound_tcp_port: self.tcp_addr.port(),
             udp_port: self.config.udp_port,
-            bound_tls_port: self.tls_addr.port(),
+            bound_tls_port: self.config.tls_port,
             tls_enabled: self.config.tls.is_some(),
             ignore_addrs: self.config.ignore_addrs.len(),
             beacon_period_secs: self.config.beacon_period.as_secs(),
@@ -599,7 +587,6 @@ impl BoundPvaServer {
             tcp_listeners,
             sockets,
             tcp_addr,
-            tls_addr,
             udp_handle,
             udp_start,
             udp_alive,
@@ -692,7 +679,6 @@ impl BoundPvaServer {
             source: report_source,
             builtin,
             tcp_addr,
-            tls_addr,
             interrupter: ServerInterrupter(Arc::new(tokio::sync::Notify::new())),
             peers,
         })

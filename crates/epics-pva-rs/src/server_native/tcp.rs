@@ -53,7 +53,7 @@ use super::config::PvaServerConfig;
 use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
 use super::search::Claims;
-use super::search_engine::{Transports, serves_plaintext};
+use super::search_engine::Transports;
 use super::shared_pv::{SealQueue, SquashTail};
 use super::source::{
     ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorStream, OpError,
@@ -6408,11 +6408,11 @@ pub(super) struct ConnInit {
     /// What the peer-silence watchdogs read time from: the `last_rx` stamps
     /// and the inactivity deadline.
     pub(super) liveness_clock: LivenessClock,
-    /// The port this connection was accepted on, which a TCP SEARCH reply
-    /// advertises: pvxs `iface->bind_addr.port()` (`serverchan.cpp:241`).
-    /// Listeners can differ in port, so the server-wide `tcp_port` cannot
-    /// stand in for it.
-    pub(super) local_port: u16,
+    /// The plaintext port a TCP SEARCH reply names: the one this connection
+    /// was accepted on, as pvxs's `iface->bind_addr.port()`
+    /// (`serverchan.cpp:241`), as listeners can differ in port; the server's
+    /// if that is a TLS listener's.
+    pub(super) tcp_port: u16,
     /// The server's SEARCH claims, shared with its UDP responder, so one
     /// bound holds every lookup the server keeps going in the background.
     pub(super) claims: Arc<Claims>,
@@ -6608,7 +6608,7 @@ pub(super) async fn handle_connection_io(
         tx_limit,
         writer_reactor,
         liveness_clock,
-        local_port,
+        tcp_port,
         claims,
     } = init;
     #[cfg(test)]
@@ -7645,7 +7645,7 @@ pub(super) async fn handle_connection_io(
                     // had no arm here and the frame fell through to
                     // the silent default — the redirector hung waiting
                     // for SEARCH_RESPONSE.
-                    handle_tcp_search(&claims, &frame, &tx, &config, peer, local_port, &reactor)
+                    handle_tcp_search(&claims, &frame, &tx, &config, peer, tcp_port, &reactor)
                         .await?;
                 }
                 Some(Command::DestroyRequest) => {
@@ -8648,7 +8648,7 @@ async fn handle_tcp_search(
     tx: &SrvTx,
     config: &PvaServerConfig,
     peer: SocketAddr,
-    local_port: u16,
+    tcp_port: u16,
     reactor: &epics_base_rs::runtime::task::Reactor,
 ) -> PvaResult<()> {
     // Rebuild the raw frame bytes so the UDP parser sees the same
@@ -8677,14 +8677,6 @@ async fn handle_tcp_search(
         ));
     };
 
-    // Plaintext is on the port this connection came in on, as pvxs names it
-    // (`iface->bind_addr.port()`, serverchan.cpp:241), unless that is the TLS
-    // listener.
-    let tcp_port = if serves_plaintext(config, local_port) {
-        local_port
-    } else {
-        config.tcp_port
-    };
     let transports = Transports::of(config, tcp_port);
     // A circuit already has its transport, so a SEARCH on it that offers none
     // of the server's still learns of its names, unlike a broadcast one:

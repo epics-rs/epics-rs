@@ -108,8 +108,43 @@ async fn an_environment_that_cannot_serve_tls_stops_the_start() {
         if own_process::rerun_with_env(&[(CERT, cert), (KEY, key), (CLIENT_CA, client_ca)]) {
             continue;
         }
-        let refused = builder().build().await.err().expect("no server");
+        let server = builder().build().await.unwrap();
+        let refused = server.run().await.expect_err("nothing is served");
         assert!(refused.to_string().contains("TLS"), "{refused}");
+        return;
+    }
+}
+
+/// `set_tls` on a server built from its parts, which is how the CA gateway
+/// makes its own, comes after the build and still keeps the environment out.
+#[epics_macros_rs::epics_test]
+async fn a_given_config_keeps_an_incomplete_environment_out() {
+    let other = pem();
+    let file = path(&other.cert);
+    let cases = [(Some(file), None, None), (None, None, Some(file))];
+    for (cert, key, client_ca) in cases {
+        if own_process::rerun_with_env(&[(CERT, cert), (KEY, key), (CLIENT_CA, client_ca)]) {
+            continue;
+        }
+        let own = pem();
+        let given = || {
+            TlsConfig::server_from_pem(
+                tls::load_certs(own.cert.path()).unwrap(),
+                tls::load_private_key(own.key.path()).unwrap(),
+            )
+            .unwrap()
+        };
+        let before = builder().with_tls(given()).build().await.unwrap();
+        let db = Arc::new(epics_base_rs::server::database::PvDatabase::new());
+        let mut after = CaServer::from_parts(db, 0, None, None, None).await.unwrap();
+        let TlsConfig::Server(config) = given() else {
+            unreachable!()
+        };
+        after.set_tls(config);
+        for server in [before, after] {
+            let (server, _running) = serve(server);
+            assert!(answers(server.tcp_port(), &own, None).await);
+        }
         return;
     }
 }
@@ -154,6 +189,7 @@ async fn a_server_with_tls_from_the_environment_reloads_its_files() {
     let port = server.tcp_port();
 
     let new = pem();
+    // An accepted connection means the files were read.
     assert!(!answers(port, &new, None).await);
     std::fs::copy(new.cert.path(), &served[0]).unwrap();
     std::fs::copy(new.key.path(), &served[1]).unwrap();
@@ -202,15 +238,53 @@ fn softioc(port: u16, args: &[&str], env: &[(&str, &str)]) -> Ioc {
     ioc
 }
 
+/// Whether the flags are complete is known once the script has run, so an
+/// incomplete set fails the start of the server, not argv.
 #[test]
-fn a_client_ca_flag_without_a_certificate_exits_2() {
+fn a_client_ca_flag_without_a_certificate_serves_nothing() {
     let ca = pem();
+    let mut db = NamedTempFile::new().unwrap();
+    writeln!(db, "record(ai, \"TLS:AI\") {{}}").unwrap();
     let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
-        .args(["--port", "0", "--tls-client-ca", path(&ca.cert)])
+        .args(["--port", "0", "-d", path(&db)])
+        .args(["--tls-client-ca", path(&ca.cert)])
         .stdin(std::process::Stdio::null())
         .output()
         .unwrap();
-    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(said.contains(CERT), "{said}");
+}
+
+/// A script's variables complete the command line's files, whichever is
+/// missing.
+#[epics_macros_rs::epics_test]
+async fn a_startup_script_completes_the_files_of_the_command_line() {
+    let Some([ca_port, key_port]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp; 2],
+        own_process::ca_search,
+    ) else {
+        return;
+    };
+    let (own, client) = (pem(), pem());
+    let script = |lines: &[(&str, &NamedTempFile)]| {
+        let mut script = NamedTempFile::new().unwrap();
+        for (var, file) in lines {
+            writeln!(script, "epicsEnvSet(\"{var}\", \"{}\")", path(file)).unwrap();
+        }
+        script
+    };
+    let cert = ["--tls-cert", path(&own.cert)];
+
+    let st_cmd = script(&[(CLIENT_CA, &client.cert)]);
+    let key = ["--tls-key", path(&own.key)];
+    let _mtls = softioc(ca_port, &[&cert[..], &key, &[path(&st_cmd)]].concat(), &[]);
+    assert!(!answers(ca_port, &own, None).await);
+    assert!(answers(ca_port, &own, Some(&client)).await);
+
+    let st_cmd = script(&[(KEY, &own.key)]);
+    let _keyed = softioc(key_port, &[&cert[..], &[path(&st_cmd)]].concat(), &[]);
+    assert!(answers(key_port, &own, None).await);
 }
 
 #[epics_macros_rs::epics_test]

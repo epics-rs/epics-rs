@@ -1224,6 +1224,7 @@ dependencies = [
  "parking_lot",
  "proptest",
  "raw-ca",
+ "rcgen",
  "regex",
  "regex-syntax",
  "rtems-exec-gate",

@@ -338,6 +338,7 @@ own-process = { path = "../own-process" }
 # Dev-only, path-only: a raw CA circuit that names its EVENT_ADD mask, to
 # drive the gateway's downstream server as a client would.
 raw-ca = { path = "../raw-ca" }
+rcgen = "0.13"
 tempfile = "3"
 proptest = "1"
 # test-util for `time::pause`: a hold's backoff is measured on tokio's

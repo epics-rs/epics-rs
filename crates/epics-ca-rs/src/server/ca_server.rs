@@ -7,6 +7,8 @@
 // RTEMS-EXEC-MODEL-ALLOW(2): both tests bind the server's tokio::net TCP
 // listener, which needs the reactor. These run and pass in the
 // exec-backend suite on the tokio driver.
+#[cfg(feature = "experimental-rust-tls")]
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use epics_base_rs::error::{CaError, CaResult};
@@ -16,6 +18,8 @@ use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
 
 use super::acf_reload::{AcfReload, Load};
+#[cfg(feature = "experimental-rust-tls")]
+use super::server_tls::{ServerTls, TlsSlot};
 use super::stats::ServerStats;
 use super::{addr_list, beacon, tcp, udp};
 use epics_base_rs::server::database::PvDatabase;
@@ -41,11 +45,10 @@ pub struct CaServerBuilder {
     tcp_port: Option<u16>,
     /// The policy, and the file it came from when `acf_file` gave it.
     acf: Option<(Option<String>, access_security::AccessSecurityConfig)>,
-    /// Optional CA-over-TLS configuration. When set, accepted TCP
-    /// connections are wrapped in a `tokio_rustls::server::TlsStream`
-    /// before the CA handshake runs.
+    /// The error of a config [`Self::with_tls`] cannot use is
+    /// [`Self::build`]'s to return.
     #[cfg(feature = "experimental-rust-tls")]
-    tls: Option<TlsSource>,
+    tls: CaResult<ServerTls>,
     /// Optional mDNS instance name for service discovery. When set
     /// (and `discovery` feature is enabled), the server announces
     /// itself as `<instance>._epics-ca._tcp.local.` on the link-local
@@ -123,7 +126,7 @@ impl CaServerBuilder {
             tcp_port: None,
             acf: None,
             #[cfg(feature = "experimental-rust-tls")]
-            tls: None,
+            tls: Ok(ServerTls::from_env()),
             mdns_instance: None,
             mdns_txt: Vec::new(),
             #[cfg(feature = "discovery-dns-update")]
@@ -194,19 +197,27 @@ impl CaServerBuilder {
         self
     }
 
-    /// Enable CA over TLS using the supplied server-side configuration.
-    /// Built with the `experimental-rust-tls` cargo feature.
+    /// Enable CA over TLS using the supplied server-side configuration;
+    /// the `EPICS_CAS_TLS_*` variables are then not read. Built with the
+    /// `experimental-rust-tls` cargo feature.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn with_tls(mut self, tls: crate::tls::TlsConfig) -> Self {
-        self.tls = Some(TlsSource::Config(tls));
+        self.tls = ServerTls::config(tls);
         self
     }
 
-    /// Enable CA over TLS with the files `paths` names instead of the
-    /// environment's. [`CaServer::reload_tls`] reads them again.
+    /// Take the files given over those of the environment, which supplies
+    /// each one not given ([`TlsPaths::or_env`]). They are read when the
+    /// server starts serving, so a startup script may still set a variable,
+    /// and again by [`CaServer::reload_tls`].
     #[cfg(feature = "experimental-rust-tls")]
-    pub fn with_tls_files(mut self, paths: TlsPaths) -> Self {
-        self.tls = Some(TlsSource::Files(paths));
+    pub fn with_tls_files(
+        mut self,
+        cert: Option<PathBuf>,
+        key: Option<PathBuf>,
+        client_ca: Option<PathBuf>,
+    ) -> Self {
+        self.tls = Ok(ServerTls::files(cert, key, client_ca));
         self
     }
 
@@ -357,8 +368,7 @@ impl CaServerBuilder {
         let build_reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaServerBuilder::build is awaited on a runtime");
         #[cfg(feature = "experimental-rust-tls")]
-        let (tls, tls_paths) = resolve_tls(self.tls)
-            .map_err(|e| CaError::InvalidValue(format!("CA server TLS setup: {e}")))?;
+        let tls = Arc::new(self.tls?);
         // The one place a database becomes a served database, whichever
         // side it came from.
         let (db, autosave_config, autosave_manager) = match self.served {
@@ -409,8 +419,6 @@ impl CaServerBuilder {
             conn_events: Some(conn_tx),
             #[cfg(feature = "experimental-rust-tls")]
             tls,
-            #[cfg(feature = "experimental-rust-tls")]
-            tls_paths: Arc::new(std::sync::Mutex::new(tls_paths)),
             mdns_instance: self.mdns_instance,
             mdns_txt: self.mdns_txt,
             #[cfg(feature = "discovery-dns-update")]
@@ -593,21 +601,11 @@ pub struct CaServer {
     /// Optional broadcast channel for connection lifecycle events.
     /// Subscribers (e.g. ca-gateway) get one event per accept/disconnect.
     conn_events: Option<tokio::sync::broadcast::Sender<crate::server::tcp::ServerConnectionEvent>>,
-    /// Optional TLS configuration. When set, accepted TCP connections
-    /// are wrapped in a `tokio_rustls::server::TlsStream` before the
-    /// CA handshake runs. mTLS configurations additionally extract a
-    /// verified peer identity for ACF rule matching.
-    ///
-    /// Wrapped in `RwLock<Arc<...>>` (rather than just `Arc<...>`) so
-    /// `reload_tls()` can swap the active config in place — accepted
-    /// connections see the new config without restarting the listener.
+    /// Shared with the `POST /reload-tls` hook. A TLS connection is wrapped
+    /// in a `tokio_rustls::server::TlsStream` before the CA handshake runs,
+    /// and mTLS gives it a verified peer identity for ACF rule matching.
     #[cfg(feature = "experimental-rust-tls")]
-    tls: Option<Arc<std::sync::RwLock<Arc<tokio_rustls::rustls::ServerConfig>>>>,
-    /// Retained cert/key paths so `reload_tls()` knows what to re-read.
-    /// None when TLS was supplied via `with_tls(config)` rather than
-    /// path-based env config.
-    #[cfg(feature = "experimental-rust-tls")]
-    tls_paths: Arc<std::sync::Mutex<Option<TlsPaths>>>,
+    tls: Arc<ServerTls>,
     /// mDNS instance name to announce as. None disables announce.
     mdns_instance: Option<String>,
     /// Extra TXT key=value pairs for the mDNS announce.
@@ -793,25 +791,19 @@ impl CaServer {
     /// via [`Self::from_parts`] (which can't accept a TLS config
     /// directly — `from_parts` is shared with non-TLS builds).
     /// Idempotent; replaces any previously set config, and forgets the
-    /// files that one was read from.
+    /// files that one was read from. The `EPICS_CAS_TLS_*` variables are then
+    /// not read.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn set_tls(&mut self, tls: Arc<tokio_rustls::rustls::ServerConfig>) {
-        let replaced = self.tls.replace(Arc::new(std::sync::RwLock::new(tls)));
-        if replaced.is_some()
-            && let Ok(mut paths) = self.tls_paths.lock()
-        {
-            *paths = None;
-        }
+        self.tls.set(tls);
     }
 
     /// Record the cert/key/client-CA paths for later `reload_tls()`.
-    /// A server that took its TLS setup from the environment has them
-    /// already; call this only when overriding programmatically.
+    /// A server that took its TLS setup from files has them once it serves;
+    /// call this only when overriding programmatically.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn set_tls_paths(&self, paths: TlsPaths) {
-        if let Ok(mut g) = self.tls_paths.lock() {
-            *g = Some(paths);
-        }
+        self.tls.set_paths(paths);
     }
 
     /// Re-read the files the TLS config was read from (or those of
@@ -821,15 +813,19 @@ impl CaServer {
     /// until they close. The most common use is rotating certs
     /// before expiry without restarting the IOC.
     ///
-    /// Errors if no `tls_paths` is registered or the new files don't
-    /// load. The active config is left untouched on error.
+    /// Errors if the server has no TLS config (one read from files is there
+    /// once it serves), if it has no files to read, or if they don't load.
+    /// The active config is left untouched on error.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn reload_tls(&self) -> Result<(), String> {
-        let slot = self.tls.as_ref();
-        reload_tls_from(
-            slot.ok_or("TLS was never enabled on this server")?,
-            &self.tls_paths,
-        )
+        self.tls.reload()
+    }
+
+    /// Settle what this server serves with, once; the error of a setup that
+    /// cannot serve TLS.
+    #[cfg(feature = "experimental-rust-tls")]
+    pub(crate) fn resolve_tls(&self) -> CaResult<Option<TlsSlot>> {
+        self.tls.resolve()
     }
 
     /// Subscribe to connection lifecycle events. Returns a broadcast
@@ -868,7 +864,7 @@ impl CaServer {
     {
         let server = Arc::new(self);
         server
-            .with_autosave(server.clone().serve_and_prompt(register_fn))
+            .while_running(server.clone().serve_and_prompt(register_fn))
             .await
     }
 
@@ -1000,13 +996,19 @@ impl CaServer {
     /// Run the server (UDP + TCP + beacon + scan scheduler).
     /// This function runs indefinitely.
     pub async fn run(&self) -> CaResult<()> {
-        self.with_autosave(self.run_until(std::future::pending()))
+        self.while_running(self.run_until(std::future::pending()))
             .await
     }
 
-    /// The one place either way of running starts the save task, which so
-    /// lasts as long as `runner`.
-    async fn with_autosave<T>(&self, runner: impl std::future::Future<Output = T>) -> T {
+    /// The one place either way of running starts at: nothing runs over a
+    /// TLS setup that cannot serve, and the save task lasts as long as
+    /// `runner`.
+    async fn while_running(
+        &self,
+        runner: impl std::future::Future<Output = CaResult<()>>,
+    ) -> CaResult<()> {
+        #[cfg(feature = "experimental-rust-tls")]
+        self.resolve_tls()?;
         let (manager, config) = (self.autosave_manager.clone(), self.autosave_config.clone());
         autosave::with_autosave(&self.db, manager, config, runner).await
     }
@@ -1143,9 +1145,11 @@ impl CaServer {
         let conn_events = self.conn_events.clone();
         let acf_reload_tx = self.acf_reload_tx.clone();
         #[cfg(feature = "experimental-rust-tls")]
-        let tls = self.tls.clone();
+        let tls = self.resolve_tls()?;
         #[cfg(feature = "experimental-rust-tls")]
-        if tls.is_some() {
+        let tls_on = tls.is_some();
+        #[cfg(feature = "experimental-rust-tls")]
+        if tls_on {
             tracing::warn!(
                 "═══════════════════════════════════════════════════════════════════════\n  \
                  CA-over-TLS ENABLED — non-standard, Rust-only extension.\n  \
@@ -1307,12 +1311,12 @@ impl CaServer {
             ));
 
             #[cfg(feature = "experimental-rust-tls")]
-            let state = match self.tls.clone() {
-                Some(slot) => {
-                    let paths = self.tls_paths.clone();
-                    state.with_reload_tls(Arc::new(move || reload_tls_from(&slot, &paths)))
+            let state = match tls_on {
+                true => {
+                    let tls = self.tls.clone();
+                    state.with_reload_tls(Arc::new(move || tls.reload()))
                 }
-                None => state,
+                false => state,
             };
 
             let st = state.clone();
@@ -1559,54 +1563,6 @@ fn leave_at_exit() -> (
 
 #[cfg(feature = "experimental-rust-tls")]
 pub use crate::tls::TlsPaths;
-
-/// The config every accept reads; a reload swaps it.
-#[cfg(feature = "experimental-rust-tls")]
-type TlsSlot = Arc<std::sync::RwLock<Arc<tokio_rustls::rustls::ServerConfig>>>;
-
-/// Where a builder was told to take its TLS from.
-#[cfg(feature = "experimental-rust-tls")]
-enum TlsSource {
-    Config(crate::tls::TlsConfig),
-    Files(TlsPaths),
-}
-
-/// The TLS this server serves: `given`, or else the environment's, with the
-/// files it was read from. `None` only when neither asks for TLS.
-#[cfg(feature = "experimental-rust-tls")]
-fn resolve_tls(
-    given: Option<TlsSource>,
-) -> Result<(Option<TlsSlot>, Option<TlsPaths>), crate::tls::TlsError> {
-    let paths = match given {
-        Some(TlsSource::Config(config)) => {
-            let config = config.into_server()?;
-            return Ok((Some(Arc::new(std::sync::RwLock::new(config))), None));
-        }
-        Some(TlsSource::Files(paths)) => Some(paths),
-        None => TlsPaths::from_env()?,
-    };
-    let config = paths.as_ref().map(TlsPaths::load).transpose()?;
-    let slot = config.map(|c| Arc::new(std::sync::RwLock::new(c)));
-    Ok((slot, paths))
-}
-
-/// Read `paths` again into `slot`: `reload_tls` and POST /reload-tls.
-#[cfg(feature = "experimental-rust-tls")]
-fn reload_tls_from(
-    slot: &TlsSlot,
-    paths: &std::sync::Mutex<Option<TlsPaths>>,
-) -> Result<(), String> {
-    let paths = paths.lock().map_err(|e| e.to_string())?.clone();
-    let config = paths
-        .ok_or("no TLS source paths registered")?
-        .load()
-        .map_err(|e| e.to_string())?;
-    *slot
-        .write()
-        .map_err(|e| format!("tls slot poisoned: {e}"))? = config;
-    metrics::counter!("ca_server_tls_reload_total").increment(1);
-    Ok(())
-}
 
 /// Resolve an audit logger from environment variables. The default
 /// builders call this so every CaServer picks up site-wide audit

@@ -1213,8 +1213,9 @@ fn is_address(host: &str) -> bool {
 struct ServerOptions {
     /// `None` leaves the builder's own EPICS-environment seeding alone.
     port: Option<u16>,
+    /// `--tls-cert`, `--tls-key`, `--tls-client-ca`.
     #[cfg(feature = "experimental-rust-tls")]
-    tls: Option<epics_ca_rs::tls::TlsPaths>,
+    tls: [Option<std::path::PathBuf>; 3],
     mdns: Option<String>,
     mdns_txt: Vec<(String, String)>,
     #[cfg(feature = "discovery-dns-update")]
@@ -1225,29 +1226,25 @@ struct ServerOptions {
 impl ServerOptions {
     /// Every way argv can be wrong about the server, decided here.
     fn from_args(args: &Args) -> CaResult<Self> {
-        // With no TLS flag the server reads the environment when it is
-        // built, after the script that may set it.
+        // Read here only to refuse a bad file before the script runs. Whether
+        // the set is complete is known once the script has set its variables.
         #[cfg(feature = "experimental-rust-tls")]
         let tls = {
+            use epics_ca_rs::tls::{load_certs, load_private_key, load_root_store};
             let flags = [&args.tls_cert, &args.tls_key, &args.tls_client_ca];
             let [cert, key, client_ca] =
                 flags.map(|flag| flag.as_ref().map(std::path::PathBuf::from));
-            if flags.iter().any(|flag| flag.is_some()) {
-                let paths = epics_ca_rs::tls::TlsPaths::or_env(cert, key, client_ca);
-                // Loaded here only to refuse a bad file before the script runs.
-                paths
-                    .and_then(|paths| match paths {
-                        Some(paths) => paths.load().map(|_| Some(paths)),
-                        None => Ok(None),
-                    })
-                    .map_err(|e| {
-                        epics_base_rs::error::CaError::InvalidValue(format!(
-                            "--tls-cert, --tls-key, --tls-client-ca: {e}"
-                        ))
-                    })?
-            } else {
-                None
+            let bad = |flag, e| epics_base_rs::error::CaError::InvalidValue(format!("{flag}: {e}"));
+            if let Some(cert) = &cert {
+                load_certs(cert).map_err(|e| bad("--tls-cert", e))?;
             }
+            if let Some(key) = &key {
+                load_private_key(key).map_err(|e| bad("--tls-key", e))?;
+            }
+            if let Some(client_ca) = &client_ca {
+                load_root_store(client_ca).map_err(|e| bad("--tls-client-ca", e))?;
+            }
+            [cert, key, client_ca]
         };
         #[cfg(not(feature = "experimental-rust-tls"))]
         if args.tls_cert.is_some() || args.tls_key.is_some() || args.tls_client_ca.is_some() {
@@ -1375,8 +1372,9 @@ impl ServerOptions {
             builder = builder.port(port);
         }
         #[cfg(feature = "experimental-rust-tls")]
-        if let Some(tls) = self.tls {
-            builder = builder.with_tls_files(tls);
+        {
+            let [cert, key, client_ca] = self.tls;
+            builder = builder.with_tls_files(cert, key, client_ca);
         }
         if let Some(ref instance) = self.mdns {
             builder = builder.announce_mdns(instance);
@@ -1769,7 +1767,7 @@ mod tests {
 
     #[cfg(tokio_backend)]
     /// Whether argv is well-formed is C's getopt-loop question, inside the
-    /// `try` that exits 2 — so a mismatched `--tls-cert` must stop the boot
+    /// `try` that exits 2 — so a mistyped `--tls-cert` must stop the boot
     /// before the script, not surface from the protocol runner where the
     /// same typo would exit 1.
     #[epics_macros_rs::epics_test]
@@ -1788,7 +1786,7 @@ mod tests {
             Args::from_argv(["softioc-rs", "--tls-cert", "no-such-cert.pem", &script]).unwrap(),
         )
         .await
-        .expect_err("--tls-cert without --tls-key is argv's mistake");
+        .expect_err("a certificate that is not there is argv's mistake");
         assert!(
             matches!(failed, Failure::Startup(_)),
             "a bad option is the setup phase, got {:?}",

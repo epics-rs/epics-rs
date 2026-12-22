@@ -1795,14 +1795,7 @@ pub trait ChannelSource: Send + Sync + 'static {
         }
     }
 
-    /// Notify the source that the per-connection monitor outbox for
-    /// `name` just crossed UP through its high watermark. Producers
-    /// can throttle their post() rate in response. Default impl is
-    /// a no-op; [`crate::server_native::shared_pv::SharedSource`]
-    /// overrides to fire the per-PV `on_high_mark` callback.
-    /// Mirrors pvxs `MonitorControlOp::onHighMark`.
-    ///
-    /// a downstream monitor op crossed a pipeline-window
+    /// A downstream monitor op of `name` crossed a pipeline-window
     /// watermark (`ev.kind`: [`WatermarkKind::Pause`] on the LOW edge,
     /// [`WatermarkKind::Resume`] on the HIGH edge) or its subscriber task
     /// ended ([`WatermarkKind::Withdraw`]). Default no-op;

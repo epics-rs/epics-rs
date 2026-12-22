@@ -18,11 +18,11 @@
 //! - `set_high_watermark` / `set_low_watermark` — adjust the advisory
 //!   thresholds at runtime. The caller is responsible for keeping
 //!   `low <= high`; they are independent stores.
-//! - `is_paused()` / `set_paused(bool)` — observed flag the server's
-//!   TCP loop flips via [`super::source::ChannelSource::notify_watermark`]
+//! - `is_paused()` / `set_paused(bool)` — a flag the source flips in its
+//!   [`super::source::ChannelSource::notify_watermark`]
 //!   ([`super::source::WatermarkKind::Pause`] on the LOW edge,
 //!   [`super::source::WatermarkKind::Resume`] on the HIGH edge).
-//!   Producers should consult before `try_post` to avoid spinning on
+//!   Producers should consult it before `try_post` to avoid spinning on
 //!   a full outbox.
 //!
 //! `pending` accounting is symmetric and automatic on the `channel()`
@@ -82,14 +82,9 @@ pub struct MonitorControlOp<T> {
     /// `pending >= high_watermark`. Must be ≤ the bounded channel
     /// capacity for the gate to fire before backpressure does.
     high_watermark: Arc<AtomicUsize>,
-    /// Companion to `high_watermark` — when the consumer drains
-    /// `pending` back below this value the runtime fires the
-    /// resume-edge `notify_watermark`. Defaults to 0.
+    /// See [`Self::set_low_watermark`]. Defaults to 0.
     low_watermark: Arc<AtomicUsize>,
-    /// Set by the runtime via [`Self::set_paused`] when the
-    /// downstream subscriber has the outbox over the high watermark.
-    /// Producers can short-circuit `try_post` calls via
-    /// [`Self::is_paused`].
+    /// See [`Self::set_paused`].
     paused: Arc<AtomicBool>,
 }
 
@@ -168,8 +163,11 @@ impl<T> MonitorControlOp<T> {
         self.high_watermark.store(n, Ordering::Relaxed);
     }
 
-    /// Adjust the low-watermark advisory threshold. Server uses it to
-    /// decide when to fire the resume-edge `notify_watermark`.
+    /// Adjust the low watermark, a level of a pipelined monitor's window for
+    /// the source to return from
+    /// [`ChannelSource::monitor_watermarks`](super::source::ChannelSource::monitor_watermarks):
+    /// an update that leaves the window at or below it fires the pause edge.
+    /// `try_post` does not look at it.
     pub fn set_low_watermark(&self, n: usize) {
         self.low_watermark.store(n, Ordering::Relaxed);
     }
@@ -211,9 +209,12 @@ impl<T> MonitorControlOp<T> {
         }
     }
 
-    /// Signal the runtime crossed up through the high watermark.
-    /// Producers consult [`Self::is_paused`] to short-circuit post()
-    /// rather than burning the watermark check on every send.
+    /// Tell producers, through [`Self::is_paused`], whether the client is
+    /// falling behind. A source sets it from its
+    /// [`notify_watermark`](super::source::ChannelSource::notify_watermark):
+    /// `true` on the low edge, an update having left the client's window at
+    /// or below the low watermark, and `false` on the high edge, an
+    /// acknowledgement having lifted it above the high one.
     pub fn set_paused(&self, paused: bool) {
         self.paused.store(paused, Ordering::Relaxed);
     }

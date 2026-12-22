@@ -17,10 +17,8 @@
 //! This matches pvxs semantics: slow subscribers converge to the latest
 //! posted state after congestion clears.
 //!
-//! Watermarks (low/high) are advisory hints stored on the SharedPV and
-//! consulted by op_monitor when it decides whether to acknowledge a
-//! pipeline window. We don't yet wire them into the wire-level
-//! ackCount but the API is in place for callers to set them.
+//! Watermarks (low/high) are levels of a pipelined monitor's window; see
+//! [`WatermarkFn`].
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
@@ -101,22 +99,22 @@ pub type OnRpcAsyncFn = Arc<
 /// `SharedPV::onLastDisconnect` (sharedpv.cpp:303-323).
 pub type LifecycleFn = Arc<dyn Fn(&SharedPV) + Send + Sync>;
 
-/// Watermark-crossing callback fired when ANY of this SharedPV's
-/// monitor outboxes fills past `high_watermark` (transition into
-/// over-high) or drains back to empty (transition out of over-high
-/// — "low mark").
+/// Callback for a pipelined monitor's window, the number of updates that may
+/// still be sent before the client acknowledges some, crossing a watermark.
+/// The high mark means the client has room: an acknowledgement lifted the
+/// window above `high`. The low mark means it is falling behind: an update
+/// left the window at or below `low`. They alternate, starting with the low
+/// one, and both levels are held below the monitor's `ackAny`. A monitor
+/// without `record._options.pipeline` has no window and fires neither.
 ///
-/// Mirrors pvxs `MonitorControlOp::onHighMark` / `onLowMark`
-/// (sharedpv.cpp:354-371). Producers use these to throttle their
-/// post-rate when the consumer falls behind, instead of relying on
-/// the lossy default (drop or squash). Typical use:
+/// Mirrors pvxs `MonitorControlOp::onHighMark` / `onLowMark` (`source.h`
+/// `setWatermarks`), for any monitor of the PV:
 ///
 /// ```ignore
-/// shared.set_on_high_mark(Arc::new(|pv| {
-///     // Slow viewer detected — back off polling
+/// shared.set_on_low_mark(Arc::new(|_pv| {
 ///     PRODUCER_RATE.store(LOW_RATE, Ordering::Relaxed);
 /// }));
-/// shared.set_on_low_mark(Arc::new(|pv| {
+/// shared.set_on_high_mark(Arc::new(|_pv| {
 ///     PRODUCER_RATE.store(NORMAL_RATE, Ordering::Relaxed);
 /// }));
 /// ```
@@ -840,12 +838,8 @@ struct Inner {
     /// open-state (pvxs `impl->current`).
     state: PvState,
     subscribers: Subscribers,
-    /// Optional flow-control watermark: monitor stream sends MORE
-    /// only when its outbox depth crosses below `low_watermark`.
-    /// Currently advisory; preserved here for op_monitor to consult.
+    /// See [`WatermarkFn`].
     pub low_watermark: usize,
-    /// Pause sending updates when the monitor outbox depth is at or
-    /// above `high_watermark`. Currently advisory.
     pub high_watermark: usize,
     /// PUT policy: reject / mailbox / read-only / custom handler. The
     /// single source of truth for both write dispatch and `is_writable`
@@ -869,11 +863,7 @@ struct Inner {
     /// Last-channel-detached hook (pvxs `onLastDisconnect`). Fires when
     /// the last channel detaches, independent of monitor subscribers.
     on_last_disconnect: Option<LifecycleFn>,
-    /// Outbox crossed `high_watermark` going up. Producer throttle
-    /// hint. See [`WatermarkFn`].
     on_high_mark: Option<WatermarkFn>,
-    /// Outbox drained back to zero (or below `low_watermark`).
-    /// Producer un-throttle hint.
     on_low_mark: Option<WatermarkFn>,
     /// monitor start/stop hook (pvxs `onStart`). See
     /// [`OnStartFn`].
@@ -1747,34 +1737,32 @@ impl SharedPV {
         self.inner.lock().subscribers.len()
     }
 
-    /// Set the low watermark hint (advisory).
+    /// Set the window level at or below which [`Self::set_on_low_mark`]'s
+    /// callback fires, for monitors opened from now on.
     pub fn set_low_watermark(&self, low: usize) {
         self.inner.lock().low_watermark = low;
     }
 
-    /// Set the high watermark hint (advisory).
+    /// Set the window level above which [`Self::set_on_high_mark`]'s callback
+    /// fires, for monitors opened from now on.
     pub fn set_high_watermark(&self, high: usize) {
         self.inner.lock().high_watermark = high;
     }
 
-    /// Read the current watermark pair.
+    /// The watermarks, `(low, high)`.
     pub fn watermarks(&self) -> (usize, usize) {
         let g = self.inner.lock();
         (g.low_watermark, g.high_watermark)
     }
 
-    /// Install a high-mark callback. The callback fires when ANY
-    /// monitor outbox of this SharedPV transitions from below to
-    /// above `high_watermark`. Producers can use this to throttle
-    /// their `post()` rate when the slow consumer is falling
-    /// behind. See [`WatermarkFn`] for the typical pattern.
+    /// Install the callback for a client that has caught up: resume the
+    /// normal `post()` rate. See [`WatermarkFn`].
     pub fn set_on_high_mark(&self, cb: WatermarkFn) {
         self.inner.lock().on_high_mark = Some(cb);
     }
 
-    /// Install a low-mark callback (paired with `on_high_mark`).
-    /// Fires when an outbox drains back to empty after having
-    /// crossed `high_watermark`. Use to un-throttle the producer.
+    /// Install the callback for a client that is falling behind: throttle
+    /// `post()`. See [`WatermarkFn`].
     pub fn set_on_low_mark(&self, cb: WatermarkFn) {
         self.inner.lock().on_low_mark = Some(cb);
     }
@@ -2191,9 +2179,7 @@ impl super::source::ChannelSource for SharedSource {
         }
     }
 
-    /// Override default no-op: fire the per-PV `on_high_mark` /
-    /// `on_low_mark` callback so the producer can throttle. Mirrors pvxs
-    /// `MonitorControlOp` pipeline-pause semantics.
+    /// Fires the PV's `on_high_mark` on `Resume` and `on_low_mark` on `Pause`.
     fn notify_watermark(
         &self,
         name: &[u8],
@@ -3275,6 +3261,42 @@ mod tests {
         src.add("wm:pv", pv);
         assert_eq!(src.monitor_watermarks(b"wm:pv").await, Some((2, 5)));
         assert_eq!(src.monitor_watermarks(b"nope").await, None);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn the_low_mark_is_the_starved_client_and_the_high_mark_the_caught_up_one() {
+        use super::super::source::{WatermarkEvent, WatermarkKind};
+        let pv = SharedPV::new();
+        let fired = Arc::new(Mutex::new(Vec::new()));
+        for (install, mark) in [
+            (
+                SharedPV::set_on_low_mark as fn(&SharedPV, WatermarkFn),
+                "low",
+            ),
+            (SharedPV::set_on_high_mark, "high"),
+        ] {
+            let fired = fired.clone();
+            install(&pv, Arc::new(move |_| fired.lock().push(mark)));
+        }
+        let src = SharedSource::new();
+        src.add("wm:pv", pv);
+        for (seq, kind) in [
+            (2, WatermarkKind::Pause),
+            (3, WatermarkKind::Resume),
+            (0, WatermarkKind::Withdraw),
+        ] {
+            ChannelSource::notify_watermark(
+                &src,
+                b"wm:pv",
+                &channel_context(),
+                WatermarkEvent {
+                    op_id: 1,
+                    seq,
+                    kind,
+                },
+            );
+        }
+        assert_eq!(*fired.lock(), ["low", "high"]);
     }
 
     /// Regression: consecutive `put_delta` writes to a writable

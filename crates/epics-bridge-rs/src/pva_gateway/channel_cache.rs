@@ -29,7 +29,7 @@
 // seam; 672 run, 672 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -1746,10 +1746,18 @@ impl<K: Clone + Eq + std::hash::Hash> Offers<K> {
         }
     }
 
-    fn withdraw(&mut self, key: &K) {
+    fn withdraw<Q>(&mut self, key: &Q)
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: Eq + std::hash::Hash + ?Sized,
+    {
         if let Some(turn) = self.turns.remove(key) {
             self.queue.remove(&turn);
         }
+    }
+
+    fn oldest(&self) -> Option<&K> {
+        self.queue.first_key_value().map(|(_, key)| key)
     }
 
     fn pop_oldest(&mut self) -> Option<K> {
@@ -1790,13 +1798,14 @@ struct Entries {
     /// longest idle first: a variant enters as its last user leaves
     /// ([`Self::release`]) and leaves as it is used again or removed.
     idle: Offers<Variant>,
-    /// Holds offered at each turn that left them opening alone on their
-    /// channel ([`ChannelEntry::opening_alone`]), oldest offer first. Each
+    /// Channels whose hold was offered at each turn that left it opening alone
+    /// on them ([`ChannelEntry::opening_alone`]), oldest offer first. Each
     /// offer is looked at once: a hold it finds no longer so is offered again
     /// when the monitor in its way leaves, one a downstream channel is open
     /// on when that channel closes, and one an admission waits on when the
-    /// last admission leaves.
-    opening: VecDeque<(String, Weak<HoldLink>)>,
+    /// last admission leaves. A hold offered already keeps its turn, and one
+    /// that replaces another starts anew ([`ChannelCache::place_hold`]).
+    opening: Offers<String>,
 }
 
 impl Entries {
@@ -1862,6 +1871,7 @@ impl Entries {
         let Some(channel) = self.channels.remove(name) else {
             return false;
         };
+        self.opening.withdraw(name);
         for entry in channel.monitors.values() {
             self.idle.withdraw(&Variant(Arc::clone(entry)));
         }
@@ -1871,13 +1881,13 @@ impl Entries {
 
     /// Offer `name`'s hold, if it opens alone on its channel.
     fn offer(&mut self, name: &str) {
-        if let Some(link) = self
+        if self
             .channels
             .get(name)
             .and_then(ChannelEntry::opening_alone)
+            .is_some()
         {
-            self.opening
-                .push_back((name.to_owned(), Arc::downgrade(link)));
+            self.opening.offer(name.to_owned());
         }
     }
 
@@ -1885,14 +1895,16 @@ impl Entries {
     /// channel, with no downstream channel open on it and no admission
     /// waiting on it, dropping the offers before it that no longer are.
     fn evictable(&mut self, downstream: &Downstream) -> bool {
-        while let Some((name, offered)) = self.opening.front() {
-            if still_offered(&self.channels, name, offered)
-                && !downstream.in_use(name)
-                && !offered.upgrade().is_some_and(|link| link.admitted())
+        while let Some(name) = self.opening.oldest() {
+            if self
+                .channels
+                .get(name)
+                .and_then(ChannelEntry::opening_alone)
+                .is_some_and(|link| !link.admitted() && !downstream.in_use(name))
             {
                 return true;
             }
-            self.opening.pop_front();
+            self.opening.pop_oldest();
         }
         false
     }
@@ -1901,7 +1913,7 @@ impl Entries {
     /// [`Self::evictable`].
     fn evict_opening(&mut self, downstream: &Downstream, deferred: &mut Deferred) -> bool {
         if self.evictable(downstream)
-            && let Some((name, _)) = self.opening.pop_front()
+            && let Some(name) = self.opening.pop_oldest()
         {
             return self.remove_channel(&name, deferred);
         }
@@ -2030,18 +2042,6 @@ fn spawning() {
         arrived.send(()).unwrap();
         release.recv().unwrap();
     }
-}
-
-/// Whether `offered` is still the hold opening alone on `name`'s channel.
-fn still_offered(
-    channels: &HashMap<String, ChannelEntry>,
-    name: &str,
-    offered: &Weak<HoldLink>,
-) -> bool {
-    channels
-        .get(name)
-        .and_then(ChannelEntry::opening_alone)
-        .is_some_and(|link| std::ptr::eq(Arc::as_ptr(link), offered.as_ptr()))
 }
 
 /// A channel as the status report reads it: taken under the cache's lock,
@@ -3011,6 +3011,7 @@ impl ChannelCache {
                 .upstream
                 .replace(fresh),
         );
+        entries.opening.withdraw(pv_name);
         entries.offer(pv_name);
         Some(Ok(link))
     }
@@ -3152,8 +3153,11 @@ impl ChannelCache {
     /// (`pvxs_gw.cpp:905-936`).
     fn sweep(&self, entries: &mut Entries, evicted: &mut Deferred) {
         let before = entries.channels.len();
-        let mut emptied = Vec::new();
-        let Entries { channels, idle, .. } = &mut *entries;
+        let Entries {
+            channels,
+            idle,
+            opening,
+        } = &mut *entries;
         channels.retain(|name, channel| {
             let had_monitors = !channel.monitors.is_empty();
             // Evict idle monitor variants within the channel, then drop the
@@ -3193,19 +3197,13 @@ impl ChannelCache {
                     .upstream
                     .take_if(|hold| !self.downstream.in_use(name) && !hold.link.take_poke()),
             );
-            let upstream_retained = channel.upstream.is_some();
-            if had_monitors && channel.monitors.is_empty() && upstream_retained {
-                emptied.push(name.clone());
+            if channel.opening_alone().is_none() {
+                opening.withdraw(name);
+            } else if had_monitors {
+                opening.offer(name.clone());
             }
-            !channel.monitors.is_empty() || upstream_retained
+            !channel.monitors.is_empty() || channel.upstream.is_some()
         });
-        let channels = &entries.channels;
-        entries
-            .opening
-            .retain(|(name, offered)| still_offered(channels, name, offered));
-        for name in &emptied {
-            entries.offer(name);
-        }
         // pva2pva bumps `cleanerRuns` every sweep and `cleanerDust` by the
         // number of evicted CHANNELS (`chancache.cpp:112-124`,
         // `p2pApp/server.cpp:182-198`); both surface in the operator
@@ -7067,11 +7065,7 @@ mod tests {
         }
         let entries = cache.entries.lock();
         assert!(!entries.channels.contains_key("US:CLOSED"));
-        assert!(
-            entries.opening.is_empty(),
-            "{} offers",
-            entries.opening.len()
-        );
+        assert_eq!(entries.opening.len(), 0);
     }
 
     /// A hold an asker finds stays poked from the moment it is found: a sweep
@@ -7112,6 +7106,59 @@ mod tests {
             "the sweep evicted the hold the search found"
         );
         assert!(!matches!(found.get(), Link::Ended), "{:?}", found.get());
+    }
+
+    /// Asking again and again for a name nobody serves, through admissions,
+    /// downstream channels and sweeps, leaves its hold the one offer it had,
+    /// in the turn it had.
+    #[epics_base_rs::epics_test]
+    async fn a_hold_asked_for_again_keeps_its_one_offer() {
+        let closed = named_port::HeldPort::closed_tcp();
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
+        let cache = ChannelCache::with_max_entries(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().server_addr(refused).build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            2,
+        );
+        assert!(!cache.searched("US:A"));
+        assert!(!cache.searched("US:B"));
+        let open = channel(1);
+        for _ in 0..50 {
+            for name in ["US:B", "US:A"] {
+                let admitted = cache.admit_connection(name, Duration::ZERO).await;
+                assert!(
+                    matches!(admitted, Err(GwError::UpstreamTimeout(_))),
+                    "admitted {admitted:?}"
+                );
+            }
+            cache.attach_downstream("US:B", &open);
+            cache.detach_downstream(&open);
+            cache.cleanup_tick_for_test().await;
+        }
+        assert_eq!(cache.entries.lock().opening.len(), 2);
+        assert!(!cache.searched("US:C"));
+        assert_eq!(cache.names().await, ["US:B", "US:C"]);
+    }
+
+    /// A hold opened in place of one that no longer runs takes a turn of its
+    /// own, not the one of the hold it replaced.
+    #[epics_base_rs::epics_test]
+    async fn a_replacing_hold_is_offered_after_those_before_it() {
+        let cache = ChannelCache::with_max_entries(
+            reactor_losing_spawns(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+            2,
+        );
+        for name in ["US:A", "US:B"] {
+            let link = HoldLink::new(Link::Opening(Instant::now()));
+            let hold = UpstreamHold::standing(link, name, &cache.downstream);
+            cache.insert_test_hold(name, hold);
+        }
+        assert!(!cache.searched("US:A"));
+        assert!(!cache.searched("US:C"));
+        assert_eq!(cache.names().await, ["US:A", "US:C"]);
     }
 
     /// At a full cache, a new name's first pass, which has no hold or monitor

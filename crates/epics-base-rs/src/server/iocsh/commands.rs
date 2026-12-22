@@ -9835,6 +9835,43 @@ record(lso, "SOD") { field(SIZV, "128") }
         assert_eq!(db.get_pv("R:A").unwrap().to_f64(), Some(5.0));
     }
 
+    /// `dbAccess.c:147-207` `get_enum_strs`: the state strings are the enum
+    /// field's, a menu's choices the menu field's, and no other field has any.
+    #[test]
+    fn gft_gives_the_state_strings_to_the_enum_field_alone() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(mbbo, \"R:M\") { field(ZRST, \"zero\") field(ONST, \"one\") \
+             field(ZRVL, \"4\") field(DESC, \"text\") }\n\
+             record(bo, \"R:B\") { field(ZNAM, \"off\") field(ONAM, \"on\") }\n",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+
+        let strings = |field: &str| {
+            let (out, failed) = run_cmd_outcome(&ctx, "gft", &[field]);
+            assert!(!failed, "{field}: {out}");
+            let (_, reply) = out.split_once("\nDBR_GR_ENUM").unwrap();
+            let (reply, _) = reply.split_once("\nDBR_").unwrap();
+            let lines = reply.lines().skip(1).map(str::trim);
+            lines.map(str::to_string).collect::<Vec<_>>()
+        };
+        assert_eq!(strings("R:M.VAL"), ["2", "zero", "one"]);
+        assert_eq!(strings("R:B"), ["2", "off", "on"]);
+        assert_eq!(strings("R:M.OMSL"), ["2", "supervisory", "closed_loop"]);
+        let none: [&str; 0] = [];
+        for field in [
+            "R:M.ZRVL",
+            "R:M.RVAL",
+            "R:M.DESC$",
+            "R:M.ZRST$",
+            "R:B.ZNAM$",
+        ] {
+            assert_eq!(strings(field), none, "{field}");
+        }
+    }
+
     /// The names `dbChannelCreate` makes a channel of, their header and their
     /// reads, as the C IOC prints them on the same database (but a link's
     /// `(none)`, see `c_field_size`).

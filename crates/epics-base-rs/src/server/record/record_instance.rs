@@ -5947,7 +5947,6 @@ pub(crate) trait FieldMetaSource {
     fn build_metadata(&self, snap: &mut super::super::snapshot::Snapshot) -> (f64, f64, f64, f64) {
         self.populate_display_info(snap);
         self.populate_control_info(snap);
-        self.populate_enum_info(snap);
         self.explicit_alarm_limits()
     }
 
@@ -6088,27 +6087,43 @@ pub(crate) trait FieldMetaSource {
             .unwrap_or_default()
     }
 
-    /// Populate EnumInfo — C rset `get_enum_strs`.
+    /// The choice labels of `field`, C's `get_enum_strs` (`dbAccess.c:147-207`):
+    /// a menu or device field has its own list, the record's enum field
+    /// (`VAL`) the state table of its rset, any other field none, whatever
+    /// type the client asks for.
     ///
-    /// The table comes from [`Record::enum_state_strings`], the SAME slot the
-    /// string-put converter (`dbConvert.c::putStringEnum`) resolves against, so
-    /// the choice list a client reads and the names it may write are one table
-    /// by construction. It arrives already trimmed to C's `no_str` (bi/bo/busy
-    /// drop an empty ONAM behind a set ZNAM — `boRecord.c:342-352`; mbbi/mbbo
-    /// cut at the last non-empty state — `mbbiRecord.c:262-269`).
+    /// The state table comes from [`Record::enum_state_strings`], the SAME slot
+    /// the string-put converter (`dbConvert.c::putStringEnum`) resolves against,
+    /// so the choice list a client reads and the names it may write are one
+    /// table by construction. It arrives already trimmed to C's `no_str`
+    /// (bi/bo/busy drop an empty ONAM behind a set ZNAM — `boRecord.c:342-352`;
+    /// mbbi/mbbo cut at the last non-empty state — `mbbiRecord.c:262-269`).
     ///
     /// The `DBR_STRING` half of the same channel is the record's OTHER rset slot
     /// (`get_enum_str`), which is not this trimmed list — see
     /// [`EnumStringForm`]. A record that has no such slot (every record but
     /// bi/bo/busy/mbbi/mbbo, including the downstream crates' own enum records)
     /// renders from its label list, which is what C's absent slot amounts to.
-    fn populate_enum_info(&self, snap: &mut super::super::snapshot::Snapshot) {
-        if let Some(strings) = self.rec().enum_state_strings() {
-            snap.enums = Some(match self.rec().enum_slots().map(EnumSlots::form) {
-                Some(form) => super::super::snapshot::EnumInfo::with_string_form(strings, form),
-                None => super::super::snapshot::EnumInfo::new(strings),
-            });
+    /// For a menu or device field one list answers both halves
+    /// (C `getMenuString`/`getDeviceString`).
+    fn populate_enum_info(&self, field: &str, snap: &mut super::super::snapshot::Snapshot) {
+        use super::super::snapshot::EnumInfo;
+        // A menu field is served as an `Enum` on its declaration alone, by
+        // [`RecordInstance::project_to_declared_type`]; a `$` view is chars.
+        if !matches!(snap.value, EpicsValue::Enum(_)) {
+            return;
         }
+        let form = self.enum_string_form(field);
+        let states = field
+            .eq_ignore_ascii_case("VAL")
+            .then(|| self.rec().enum_state_strings())
+            .flatten();
+        snap.enums = match (states, form) {
+            (Some(states), Some(form)) => Some(EnumInfo::with_string_form(states, form)),
+            (Some(states), None) => Some(EnumInfo::new(states)),
+            (None, Some(form)) => Some(EnumInfo::with_string_form(form.slots.clone(), form)),
+            (None, None) => None,
+        };
     }
 
     /// The four limits C's `get_alarm_double` serves for the fields its rset
@@ -6168,14 +6183,7 @@ pub(crate) trait FieldMetaSource {
         // dbGetFieldIndex) patches the record-level metadata for this field.
         self.apply_field_metadata_override(field, ov, snap);
 
-        // DBF_MENU field (a shared menu such as `SCAN`/`OMSL`/`HHSV`/... or
-        // a record-specific menu such as `sel.SELM`): carry the menu index
-        // as DBR_ENUM and attach its `menu()` choice labels. See
-        // `attach_menu_enum`. This overrides any record VAL enum table
-        // built above, because a menu field
-        // carries its own menu's choices, not the record's VAL state
-        // strings.
-        self.attach_menu_enum(field, snap);
+        self.populate_enum_info(field, snap);
 
         // The metadata VALUES and the mask that says which of them this
         // channel actually supplies are assigned by the same owner, from the
@@ -6433,47 +6441,11 @@ pub(crate) trait FieldMetaSource {
         }
     }
 
-    /// Attach a `DBF_MENU` field's `menu()` choice labels to a built snapshot,
-    /// so the CA/PVA enum encoders present `"NO CONVERSION"` rather than `0`.
-    ///
-    /// The VALUE half of the `DBF_MENU` -> `DBR_ENUM` mapping is not here: the
-    /// `.dbd` declares a menu field `DBF_MENU`, the generator types that
-    /// `DbFieldType::Enum` (`mapDBFToDBR`), and
-    /// [`RecordInstance::project_to_declared_type`] — which every delivery path runs —
-    /// makes the served value an [`EpicsValue::Enum`] on that declaration
-    /// alone. So the label table is all that is left to attach, and it is
-    /// attached exactly when the served value came out an enum. A same-named
-    /// field that is NOT a menu index (`scalcout.OSV`, declared `DBF_STRING`,
-    /// shares a name with the alarm-severity menu) is served as its own
-    /// declared string and gets no choice table.
-    fn attach_menu_enum(&self, field: &str, snap: &mut super::super::snapshot::Snapshot) {
-        if !matches!(snap.value, EpicsValue::Enum(_)) {
-            return;
-        }
-        // `VAL` is the one field whose two rset slots differ: C's
-        // `get_enum_strs` (the `DBR_GR_ENUM` labels) is TRIMMED to `no_str`
-        // while `get_enum_str` (the DBR_STRING form) indexes the untrimmed
-        // state array. `populate_enum_info` owns that pair; every OTHER
-        // enum-valued field is a menu or a device, whose one choice list
-        // answers both (C `getMenuString`/`getDeviceString` index the same
-        // `papChoiceValue` the GR_ENUM reply carries).
-        if field.eq_ignore_ascii_case("VAL") {
-            return;
-        }
-        let Some(form) = self.enum_string_form(field) else {
-            return;
-        };
-        snap.enums = Some(super::super::snapshot::EnumInfo::with_string_form(
-            form.slots.clone(),
-            form,
-        ));
-    }
-
     /// Stamp a built snapshot with the property mask THIS channel supplies —
     /// [`Record::property_support`] narrowed to the addressed field by C's
     /// second gate ([`PropertySupport::narrowed_to_field`]). Called by both
     /// snapshot builders once the value has settled (after
-    /// [`RecordInstance::attach_menu_enum`] promoted a `DBF_MENU` field to its
+    /// [`RecordInstance::project_to_declared_type`] made a `DBF_MENU` field its
     /// `DBR_ENUM` form), so the mask is read off the same value the client
     /// receives and no consumer has to re-derive either gate.
     fn assign_property_support(&self, field: &str, snap: &mut super::super::snapshot::Snapshot) {

@@ -69,11 +69,11 @@ use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
     DBR_PUT_ACKS, DBR_PUT_ACKT, DbFieldType, EpicsValue, PvString, RecordName,
 };
-#[cfg(tokio_backend)]
-use epics_ca_rs::client::Arrival;
 use epics_ca_rs::client::{
     AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle, ReqCount,
 };
+#[cfg(tokio_backend)]
+use epics_ca_rs::client::{Arrival, DbrType};
 use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::AccessRightsNotifier;
@@ -248,6 +248,45 @@ fn ctrl_metadata(snap: &Snapshot) -> epics_base_rs::server::pv::PvMetadata {
         control: snap.control.clone(),
         enums: snap.enums.clone(),
     }
+}
+
+/// Whether two control reads of a PV gave the same metadata, a limit that is
+/// no number included.
+#[cfg(tokio_backend)]
+fn same_metadata(
+    a: &epics_base_rs::server::pv::PvMetadata,
+    b: &epics_base_rs::server::pv::PvMetadata,
+) -> bool {
+    fn parts(m: &epics_base_rs::server::pv::PvMetadata) -> impl PartialEq + '_ {
+        (
+            m.display.as_ref().map(|d| {
+                let limits = [
+                    d.upper_disp_limit,
+                    d.lower_disp_limit,
+                    d.upper_alarm_limit,
+                    d.upper_warning_limit,
+                    d.lower_warning_limit,
+                    d.lower_alarm_limit,
+                ];
+                (&d.units, d.precision, limits.map(f64::to_bits))
+            }),
+            m.control
+                .as_ref()
+                .map(|c| [c.upper_ctrl_limit, c.lower_ctrl_limit].map(f64::to_bits)),
+            m.enums.as_ref().map(|e| &e.strings),
+        )
+    }
+    parts(a) == parts(b)
+}
+
+/// C `propMonitor()`: of the control type, so an event carries the metadata
+/// (gatePv.cc:839-880).
+#[cfg(tokio_backend)]
+async fn property_monitor(channel: &CaChannel) -> CaResult<MonitorHandle> {
+    let ctrl = DbrType::new(channel.native_field_type()?.ctrl_dbr_type())?;
+    channel
+        .subscribe_with_mask_dbr_type(DBE_PROPERTY, ctrl, 0)
+        .await
 }
 
 /// The `.pvlist` access-security identity (group + level) resolved for
@@ -1326,15 +1365,14 @@ struct PvTask {
     refresh: Option<Refresh>,
     /// Life 0's initial property event has yet to pass: C's ignored first
     /// propEvent (`prop_get_state`, gatePv.cc:203, 1564-1568), which C can
-    /// ignore because getCB seeds before propMonitor() is enabled
-    /// (gatePv.cc:1702-1705). When the connect-time get missed, the event
-    /// seeds the metadata instead, but it still never readies the PV: the
-    /// value event does, as in C. A revival's initial event, and the first
-    /// event of a property monitor opened anew, refresh, post and may
-    /// ready, since C sets `prop_get_state` in the constructor alone.
+    /// ignore because the getCB just before propMonitor() (gatePv.cc:1702-1705)
+    /// stored the metadata. Here it is ignored when the PV has its metadata,
+    /// which the connect-time get may have missed, or read long before a
+    /// no-cache monitor opened. It never readies the PV: the value event
+    /// does, as in C. A revival's initial event, and the first event of a
+    /// property monitor opened anew, refresh, post and may ready, since C
+    /// sets `prop_get_state` in the constructor alone.
     initial_property: bool,
-    /// Whether the connect-time control get seeded the metadata.
-    seed_succeeded: bool,
     /// What downstream clients have open on the PV, whose monitors hold
     /// the upstream monitors this task follows: the value and property ones
     /// in [`CacheMode::NoCache`], the log one in archive mode. `None` when
@@ -1603,18 +1641,15 @@ impl PvTask {
     /// (`:1789-1794`). A failed control get leaves the metadata to the
     /// property monitor.
     async fn activate(&mut self, channel: &CaChannel) {
-        let ShadowLife::Registered(life, _) = self.life else {
+        if !matches!(self.life, ShadowLife::Registered(..)) {
             return;
-        };
+        }
         let ctrl = Self::ctrl_get(self.ctrl_timeout, channel).await;
         let Some(pv) = self.life.shadow().cloned() else {
             return;
         };
         if let Some(snap) = &ctrl {
             pv.set_metadata(ctrl_metadata(snap));
-        }
-        if life == 0 {
-            self.seed_succeeded = ctrl.is_some();
         }
         if self.cached {
             self.life.arm();
@@ -1684,7 +1719,10 @@ impl PvTask {
         let Some(channel) = self.channel.upgrade() else {
             return;
         };
-        let result = channel.subscribe_with_mask_autosize(0.0, mask).await;
+        let result = match monitor {
+            Monitor::Property => property_monitor(&channel).await,
+            Monitor::Value | Monitor::Log => channel.subscribe_with_mask_autosize(0.0, mask).await,
+        };
         // A transient failure (e.g. upstream still reconnecting) backs off,
         // unless the cache entry was evicted meanwhile (nobody cares anymore).
         let evicted = matches!(result, Err(ref e) if !matches!(e, CaError::Shutdown))
@@ -1877,15 +1915,12 @@ impl PvTask {
         self.log.backoff = MIN_BACKOFF;
     }
 
-    /// C `propEventCB` (gatePv.cc:1534-1607). The `DBE_PROPERTY`
-    /// subscription is purely a trigger: its payload is the value type and
-    /// carries no metadata, so each event drives a fresh `DBR_CTRL_*`
-    /// [`class_get`] to read the new limits/precision/enum-labels, whose
-    /// answer [`Self::property_refreshed`] posts. Life 0's initial event
-    /// (see `initial_property`) is skipped as redundant only when the
-    /// connect-time control get seeded the metadata.
+    /// C `propEventCB` (gatePv.cc:1534-1607). Each event drives a fresh
+    /// `DBR_CTRL_*` [`class_get`], whose answer [`Self::property_refreshed`]
+    /// posts. Life 0's initial event (see `initial_property`) is skipped when
+    /// it carries the metadata the PV has.
     fn property_event(&mut self, result: Option<CaResult<Snapshot>>) {
-        match result {
+        let event = match result {
             None => {
                 self.property.monitor = None;
                 self.property.back_off();
@@ -1894,10 +1929,12 @@ impl PvTask {
             // A decode error is a missed trigger, not fatal, and a disconnect
             // is the death the connection events report.
             Some(Err(_)) => return,
-            Some(Ok(_)) => {}
-        }
+            Some(Ok(event)) => event,
+        };
         let initial = self.life.armed() == Some(0) && std::mem::take(&mut self.initial_property);
-        if initial && self.seed_succeeded {
+        let held =
+            |pv: &Arc<ProcessVariable>| same_metadata(&pv.metadata(), &ctrl_metadata(&event));
+        if initial && self.life.shadow().is_some_and(held) {
             return;
         }
         let Some(channel) = self.channel.upgrade() else {
@@ -2381,7 +2418,7 @@ pub struct UpstreamManager {
     /// starts with (default 500 ms). A slow/denied metadata read must not
     /// hold the life back; when it exceeds this budget the seed
     /// is abandoned and the property monitor's first event seeds instead
-    /// (see `seed_succeeded`). Not a public knob — tests set it to
+    /// (see `initial_property`). Not a public knob — tests set it to
     /// `Duration::ZERO` to deterministically exercise the seed-miss recovery.
     metadata_seed_timeout: Duration,
     /// Cache mode (C `cacheMode` / `-no_cache`). Gates whether
@@ -2889,7 +2926,6 @@ impl UpstreamManager {
             log_in_step: true,
             refresh: None,
             initial_property: true,
-            seed_succeeded: false,
             wants,
             reactor: self.reactor.clone(),
         };
@@ -5877,11 +5913,11 @@ ASG(NewGroup) {
     /// units/precision/limits stay zeroed until a second property change
     /// that may never come. C avoids the gap by enabling `propMonitor()`
     /// only after `getCB` seeds (gatePv.cc:1702-1705); we instead make the
-    /// first-event skip conditional on the seed outcome (`seed_succeeded`).
+    /// first-event skip conditional on the PV having the event's metadata.
     /// Forcing a zero seed budget makes every connect-time seed miss, so a
     /// non-empty downstream `units` proves the first-event recovery seeded
-    /// it. Skipping life 0's initial event whatever `seed_succeeded` says
-    /// leaves units empty and fails this test.
+    /// it. Skipping life 0's initial event whatever the PV has leaves units
+    /// empty and fails this test.
     // Stands up an in-process async `CaServer`, whose accept/search
     // loops reach the network through the `runtime::task` seam. Under
     // this feature that seam is the std-thread executor, which starts no
@@ -6533,6 +6569,121 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
+    /// A control read of `value` in `units`, with limits that are no numbers.
+    #[cfg(tokio_backend)]
+    fn in_units(value: f64, units: &str) -> Snapshot {
+        use epics_base_rs::server::snapshot::{ControlInfo, DisplayInfo};
+        let time = std::time::SystemTime::UNIX_EPOCH;
+        let mut ctrl = Snapshot::new(EpicsValue::Double(value), 0, 0, time);
+        ctrl.display = Some(DisplayInfo {
+            units: units.into(),
+            upper_alarm_limit: f64::NAN,
+            ..Default::default()
+        });
+        ctrl.control = Some(ControlInfo {
+            upper_ctrl_limit: f64::NAN,
+            ..Default::default()
+        });
+        ctrl
+    }
+
+    /// No-cache, the first property monitor on a PV takes the metadata the
+    /// upstream changed since the connect, and no event for metadata that
+    /// did not change.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_no_cache_property_monitor_takes_the_metadata_changed_since_the_connect() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let names = ["PROP:changed", "PROP:kept"];
+        let server = CaServer::builder().port(port).tcp_port(0);
+        let server = names.iter().fold(server, |server, name| {
+            server.pv(name, EpicsValue::Double(1.0))
+        });
+        let server = server.build().await.expect("CA server");
+        let upstream_db = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager_full(
+            db.clone(),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+        for name in names {
+            upstream_db
+                .set_pv_metadata(name, &in_units(1.0, "mm"))
+                .await
+                .expect("upstream metadata");
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                .await
+                .expect("upstream connects");
+            let pv = db.find_pv(name).expect("shadow PV");
+            until("the connect read readies the PV", || !pv.is_pending()).await;
+            let units = |pv: &ProcessVariable| pv.metadata().display.map(|d| d.units.to_string());
+            assert_eq!(units(&pv).as_deref(), Some("mm"));
+
+            let upstream = upstream_db.find_pv(name).expect("upstream PV");
+            let changed = name == "PROP:changed";
+            if changed {
+                upstream.set(EpicsValue::Double(2.0));
+                upstream_db
+                    .set_pv_metadata(name, &in_units(2.0, "cm"))
+                    .await
+                    .expect("upstream metadata");
+            }
+            let mut property = shadow_monitor(&db, name, 1, DBE_PROPERTY);
+            let _open = open_monitor(&db, name, DBE_PROPERTY);
+            if !changed {
+                until("the property monitor is armed", || {
+                    upstream.subscriber_count() == 2
+                })
+                .await;
+                upstream.set(EpicsValue::Double(2.0));
+                upstream_db
+                    .post_pv_property(name, in_units(2.0, "cm"))
+                    .await
+                    .expect("upstream property event");
+            }
+            let taken = values_through(&mut property, 2.0).await;
+            assert_eq!(taken, [1.0, 2.0], "{name}");
+            until("the units follow", || units(&pv).as_deref() == Some("cm")).await;
+        }
+        mgr.shutdown().await;
+    }
+
+    /// Life 0's initial property event reads the metadata anew when it does
+    /// not carry what the PV has, as where it changed between the connect's
+    /// control get and the monitor.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_initial_property_event_is_skipped_only_for_the_metadata_held() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let (mut task, _log, _channel, _open, mgr) = archiving_task(port, "PROP:initial").await;
+        let pv = task.life.shadow().cloned().expect("alive");
+        for (held, reads) in [("mm", false), ("cm", true), ("", true)] {
+            pv.set_metadata(match held {
+                "" => Default::default(),
+                units => ctrl_metadata(&in_units(1.0, units)),
+            });
+            task.initial_property = true;
+            task.refresh = None;
+            task.property_event(Some(Ok(in_units(1.0, "mm"))));
+            assert_eq!(task.refresh.is_some(), reads, "over {held:?}");
+            assert!(!task.initial_property, "over {held:?}");
+        }
+        mgr.shutdown().await;
+    }
+
     #[cfg(tokio_backend)]
     async fn property_monitor_follows_the_life(port: u16, mode: CacheMode, start_late: bool) {
         use epics_base_rs::server::snapshot::{DisplayInfo, Snapshot};
@@ -6736,7 +6887,6 @@ ASG(NewGroup) {
             log_in_step: true,
             refresh: None,
             initial_property: true,
-            seed_succeeded: true,
             wants: None,
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("the gateway tests run on a reactor"),

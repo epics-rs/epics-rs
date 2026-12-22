@@ -311,9 +311,9 @@ impl PvRequestBuilder {
         self
     }
 
-    /// Replace the builder state by parsing a pvRequest string in the
-    /// **strict pvxs grammar**, exactly as pvxs `RequestBuilder::pvRequest(str)`
-    /// does: pvxs always runs `PVRParser` via `CommonBase::_parse`
+    /// Add the fields and options of a pvRequest string in the
+    /// **strict pvxs grammar** to what the builder holds, exactly as pvxs
+    /// `RequestBuilder::pvRequest(str)` does: pvxs always runs `PVRParser` via `CommonBase::_parse`
     /// (clientreq.cpp:137-283), which accepts only `field(name,...)`,
     /// `record[name=value,...]`, and the bare-name shorthand. The lenient
     /// pvDataCPP `createRequest` extensions — brace member groups
@@ -323,19 +323,20 @@ impl PvRequestBuilder {
     /// pvxs. For the extended pvData filter grammar use
     /// [`pv_request_lenient`](Self::pv_request_lenient).
     pub fn pv_request(mut self, expr: &str) -> Result<Self, PvRequestParseError> {
-        self.expr = PvRequestExpr::parse_pvxs_compat(expr)?;
+        Parser::new_strict(expr).parse(&mut self.expr)?;
         Ok(self)
     }
 
-    /// Replace the builder state by parsing a pvRequest string in the lenient
+    /// Add the fields and options of a pvRequest string in the lenient
     /// pvDataCPP `createRequest` extension grammar (brace member groups,
-    /// per-field option brackets, quoted / `:`-bearing option values). This is
+    /// per-field option brackets, quoted / `:`-bearing option values) to what
+    /// the builder holds. This is
     /// a deliberate superset of pvxs `RequestBuilder::pvRequest(str)` and does
     /// **not** claim pvxs request-builder parity — use
     /// [`pv_request`](Self::pv_request) where strict pvxs acceptance is
     /// required (e.g. anything advertised as pvxs command-line compatible).
     pub fn pv_request_lenient(mut self, expr: &str) -> Result<Self, PvRequestParseError> {
-        self.expr = PvRequestExpr::parse(expr)?;
+        Parser::new(expr).parse(&mut self.expr)?;
         Ok(self)
     }
 
@@ -1829,6 +1830,35 @@ mod tests {
             .expect("strict pvxs form parses")
             .build();
         assert_eq!(ok.fields, ["value", "alarm.severity"]);
+    }
+
+    #[test]
+    fn builder_pv_request_adds_to_what_the_builder_holds() {
+        let add = |b: PvRequestBuilder, lenient, text| {
+            if lenient {
+                b.pv_request_lenient(text)
+            } else {
+                b.pv_request(text)
+            }
+            .expect("parses")
+        };
+        for lenient in [false, true] {
+            let held = PvRequestBuilder::new()
+                .field("alarm")
+                .record("pipeline", true)
+                .record("queueSize", 4u32);
+            let added = add(held.clone(), lenient, "field(value)record[queueSize=8]").build();
+            assert_eq!(added.fields, ["alarm", "value"]);
+            assert_eq!(
+                option_values(&added),
+                [
+                    ("pipeline".to_string(), ScalarValue::Boolean(true)),
+                    ("queueSize".to_string(), ScalarValue::String("8".into())),
+                ],
+                "an option named again takes the later value"
+            );
+            assert_eq!(add(held.clone(), lenient, "").build(), held.build());
+        }
     }
 
     // ── typed builder vs parsed-text wire descriptor (pvxs

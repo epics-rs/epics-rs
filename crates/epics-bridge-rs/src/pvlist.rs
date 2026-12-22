@@ -281,8 +281,8 @@ struct ChannelParts<'a> {
     /// Whether the field is asked for as a string, by a `$`.
     string: bool,
     /// The `[range]` and `{json}` at the end, also one that
-    /// [`parse_channel_name`] refuses: an IOC may read it (C takes `[0x0:1]`),
-    /// and it is the same field then.
+    /// [`parse_channel_name`] refuses: an IOC may read it, and it is the same
+    /// field then.
     filter: &'a [u8],
 }
 
@@ -4492,9 +4492,8 @@ mod tests {
             Some(String::from_utf8(granted.asg.unwrap_or_default()).unwrap())
         };
         for name in [
-            "X.VAL[0x0:1]",
-            "X.VAL[0:99999999999999999999]",
-            "X.VAL$[0x0:1]",
+            "X.VAL[0:1:2:3]",
+            "X.VAL$[0:1:2:3]",
             "X.VAL{\"dbnd\":{abs:0x1}}",
         ] {
             assert_eq!(asg(".* ALLOW", name), Some("".into()), "{name}");

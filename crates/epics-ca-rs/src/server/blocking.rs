@@ -471,20 +471,22 @@ impl RunControl {
     /// Stop for good. Only the stop that ends a run dials its listeners,
     /// waking any `accept` parked in [`BlockingCaServer::serve`]: before the
     /// run nothing accepts. The dial neither opens a descriptor nor waits.
-    pub(crate) fn stop(&self) {
-        let ran = {
+    /// `false` when it was stopped already.
+    pub(crate) fn stop(&self) -> bool {
+        let was = {
             let mut state = self.lock();
-            let ran = *state == Run::Running;
+            let was = *state;
             *state = Run::Stopped;
             self.changed.notify_all();
-            ran
+            was
         };
-        if ran {
+        if was == Run::Running {
             let wakers = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
             for waker in wakers.iter() {
                 let _ = waker.wake();
             }
         }
+        !was.is_stopped()
     }
 
     /// Wait out [`Run::Held`]; `true` once running, `false` once stopped.

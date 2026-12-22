@@ -307,6 +307,10 @@ fn bind_responder_set(
 ///
 /// `ignore_addrs` filters out source addresses that should never receive
 /// search replies (EPICS_CAS_IGNORE_ADDR_LIST).
+///
+/// Ends when any responder does, with its error: a server that went on
+/// without one would be unreachable from that interface's network and not say
+/// so.
 #[cfg(tokio_backend)]
 pub async fn run_udp_search_responder(
     reactor: &epics_base_rs::runtime::task::Reactor,
@@ -315,49 +319,22 @@ pub async fn run_udp_search_responder(
     tcp_port: u16,
     ignore_addrs: Vec<Ipv4Addr>,
 ) -> CaResult<()> {
-    /// Every per-socket responder this call spawned, aborted when the call's
-    /// future goes away. The bare handles this replaces were dropped on
-    /// cancellation, and a dropped handle DETACHES its task, so a cancelled
-    /// `run_udp_search_responder` left its `recv_loop`s holding the search
-    /// sockets — and, since a task that never ends never runs its
-    /// `taskwd_insert` guard's drop, holding their watchdog rows too. C ends
-    /// `cast_server` with the thread.
-    struct RespondersOnDrop(Vec<epics_base_rs::runtime::task::TaskAbortHandle>);
-    impl Drop for RespondersOnDrop {
-        fn drop(&mut self) {
-            for h in &self.0 {
-                h.abort();
-            }
-        }
+    // Every interface's responder, aborted with the call's future: C ends
+    // `cast_server` with the thread.
+    let mut responders = epics_base_rs::runtime::task::TaskSet::new();
+    for responder in bound.responders {
+        responders.spawn(
+            reactor,
+            run_single_responder(db.clone(), responder, tcp_port, ignore_addrs.clone()),
+        );
     }
-
-    let responders = bound.responders;
-    let mut handles = Vec::with_capacity(responders.len());
-    let mut aborts = Vec::with_capacity(responders.len());
-
-    for responder in responders {
-        let db_t = db.clone();
-        let ignore_t = ignore_addrs.clone();
-        let handle = reactor
-            .spawn(async move { run_single_responder(db_t, responder, tcp_port, ignore_t).await });
-        aborts.push(handle.abort_handle());
-        handles.push(handle);
-    }
-    let _abort_siblings = RespondersOnDrop(aborts);
-
-    // Propagate the first error; the guard above stops the rest, whether this
-    // returns or is cancelled.
-    let mut handles_iter = handles.into_iter();
-    if let Some(first) = handles_iter.next() {
-        match first.await {
-            Ok(inner) => inner,
-            Err(e) => Err(epics_base_rs::error::CaError::Io(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                e.to_string(),
-            ))),
-        }
-    } else {
-        Ok(())
+    // None returns while it serves, so the first to end has failed.
+    match responders.join_next().await {
+        Some(Ok(result)) => result,
+        Some(Err(e)) => Err(epics_base_rs::error::CaError::Io(std::io::Error::other(
+            e.to_string(),
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -1591,7 +1568,7 @@ mod mr_r8_responder_plan_tests {
 }
 
 #[cfg(test)]
-mod responder_bind_tests {
+pub(in crate::server) mod responder_bind_tests {
     use super::*;
     use socket2::{Domain, Protocol, Socket, Type};
 
@@ -1950,6 +1927,19 @@ mod responder_bind_tests {
         }
     }
 
+    /// A client's search for `name`, of at most seven characters.
+    pub(in crate::server) fn search_datagram(name: &str) -> Vec<u8> {
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        let mut search = CaHeader::new(CA_PROTO_SEARCH);
+        search.postsize = 8;
+        search.count = CA_MINOR_VERSION;
+        let mut dg = [version.to_bytes(), search.to_bytes()].concat();
+        dg.extend_from_slice(name.as_bytes());
+        dg.resize(2 * CaHeader::SIZE + 8, 0);
+        dg
+    }
+
     /// A SEARCH read off the broadcast socket is answered from the
     /// interface's own socket, as `cast_server` does (`cast_server.c:127`),
     /// whatever address the kernel would pick for the other: libca takes the
@@ -1989,15 +1979,10 @@ mod responder_bind_tests {
 
         let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         for name in ["LO", "LATE"] {
-            let mut version = CaHeader::new(CA_PROTO_VERSION);
-            version.count = CA_MINOR_VERSION;
-            let mut search = CaHeader::new(CA_PROTO_SEARCH);
-            search.postsize = 8;
-            search.count = CA_MINOR_VERSION;
-            let mut dg = [version.to_bytes(), search.to_bytes()].concat();
-            dg.extend_from_slice(name.as_bytes());
-            dg.resize(2 * CaHeader::SIZE + 8, 0);
-            client.send_to(&dg, bcast_addr).await.unwrap();
+            client
+                .send_to(&search_datagram(name), bcast_addr)
+                .await
+                .unwrap();
             let mut buf = [0u8; 1024];
             let (_, from) =
                 tokio::time::timeout(fact_budget::FACT_BUDGET, client.recv_from(&mut buf))
@@ -2007,6 +1992,47 @@ mod responder_bind_tests {
             assert_eq!(from, own, "{name}");
         }
         serving.abort();
+    }
+
+    /// The search of an interface that stops ends the call with its error,
+    /// whichever interface it was.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_responder_that_dies_ends_the_search_service() {
+        for dying in [0, 1] {
+            let db = Arc::new(PvDatabase::new());
+            db.set_search_resolver(Arc::new(|_name, _peer, _lookup| {
+                panic!("a broken resolver")
+            }))
+            .await;
+            let responders: Vec<BoundResponder> = (0..2)
+                .map(|_| BoundResponder {
+                    bind_ip: Ipv4Addr::LOCALHOST,
+                    socket: Arc::new(
+                        std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind"),
+                    ),
+                    bcast: None,
+                })
+                .collect();
+            let target = responders[dying].socket.local_addr().unwrap();
+            let bound = BoundUdp {
+                port: target.port(),
+                responders,
+            };
+            let reactor = epics_base_rs::runtime::task::Reactor::current()
+                .expect("a tokio test always has a reactor");
+            let serving = run_udp_search_responder(&reactor, db, bound, 5064, Vec::new());
+
+            let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+            client
+                .send_to(&search_datagram("NONE"), target)
+                .await
+                .unwrap();
+            tokio::time::timeout(fact_budget::FACT_BUDGET, serving)
+                .await
+                .unwrap_or_else(|_| panic!("interface {dying} died unnoticed"))
+                .expect_err("its error");
+        }
     }
 
     /// Boundary — a fixed port keeps the datagram-fanout reuse flags, so

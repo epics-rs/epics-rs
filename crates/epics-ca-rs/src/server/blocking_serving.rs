@@ -11,6 +11,7 @@ use std::sync::Arc;
 use std::thread;
 
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_printf, errlog_sev_printf};
 use epics_base_rs::runtime::task::StackSizeClass;
 use epics_base_rs::runtime::worker_pool::ThreadCharge;
 use epics_base_rs::server::database::PvDatabase;
@@ -74,7 +75,7 @@ pub struct BlockingCaServing {
     tcp: Vec<thread::JoinHandle<CaResult<()>>>,
     udp: Vec<thread::JoinHandle<CaResult<()>>>,
     /// `None` only inside [`Self::serve`], before the beacon has started.
-    beacon: Option<thread::JoinHandle<()>>,
+    beacon: Option<thread::JoinHandle<CaResult<()>>>,
     /// Held until every thread above has started.
     run: Arc<RunControl>,
     stats: Arc<ServerStats>,
@@ -286,23 +287,28 @@ impl BlockingCaServing {
         for (server, responder) in self.servers.iter().zip(responders) {
             let srv = server.clone();
             self.tcp
-                .push(serving_thread(admit, "CAS-TCP", move || srv.serve())?);
+                .push(serving_thread(admit, &self.run, "CAS-TCP", move || {
+                    srv.serve()
+                })?);
             let (srv, reply) = (server.clone(), responder.socket.clone());
-            self.udp.push(serving_thread(admit, "CAS-UDP", move || {
-                srv.serve_udp_responder(&reply, &reply, "CAS-UDP")
-            })?);
+            self.udp
+                .push(serving_thread(admit, &self.run, "CAS-UDP", move || {
+                    srv.serve_udp_responder(&reply, &reply, "CAS-UDP")
+                })?);
             if let Some(bcast) = responder.bcast {
                 let (srv, reply) = (server.clone(), responder.socket);
-                self.udp.push(serving_thread(admit, "CAS-UDP2", move || {
-                    srv.serve_udp_responder(&bcast, &reply, "CAS-UDP2")
-                })?);
+                self.udp
+                    .push(serving_thread(admit, &self.run, "CAS-UDP2", move || {
+                        srv.serve_udp_responder(&bcast, &reply, "CAS-UDP2")
+                    })?);
             }
         }
         let run = self.run.clone();
         let tcp_port = self.tcp_port;
         let (beacon_addrs, period) = (cfg.beacon_addrs.clone(), cfg.beacon_period);
-        self.beacon = Some(serving_thread(admit, "CAS-beacon", move || {
-            crate::server::blocking::serve_beacons(beacon, tcp_port, &beacon_addrs, period, &run)
+        self.beacon = Some(serving_thread(admit, &self.run, "CAS-beacon", move || {
+            crate::server::blocking::serve_beacons(beacon, tcp_port, &beacon_addrs, period, &run);
+            Ok(())
         })?);
         Ok(())
     }
@@ -328,7 +334,8 @@ impl BlockingCaServing {
     }
 
     /// Wait for the serving threads; the first accept-loop or name-search
-    /// failure is the result. Returns once every accept loop has ended.
+    /// failure is the result. Returns once every accept loop has ended, which
+    /// a thread that fails brings about as [`shutdown`](Self::shutdown) does.
     pub fn join(self) -> CaResult<()> {
         let mut result = Ok(());
         for t in self.tcp {
@@ -337,8 +344,11 @@ impl BlockingCaServing {
             }
         }
         let beacon = self.beacon.map_or(Ok(()), |b| {
-            b.join()
-                .map_err(|_| CaError::InvalidValue("the CA beacon thread panicked".into()))
+            b.join().unwrap_or_else(|_| {
+                Err(CaError::InvalidValue(
+                    "the CA beacon thread panicked".into(),
+                ))
+            })
         });
         for u in self.udp {
             let r = u.join().unwrap_or_else(|_| {
@@ -356,19 +366,41 @@ impl BlockingCaServing {
 
 /// One RSRV serving thread, named as C names it and charged to the
 /// process's stack account.
-fn serving_thread<T: Send + 'static>(
+///
+/// It serves until `run` stops. One that ends before that stops the rest:
+/// what it served is gone, and [`BlockingCaServing::join`] would otherwise
+/// learn of it only at the shutdown.
+fn serving_thread(
     admit: &mut dyn FnMut(&'static str) -> io::Result<()>,
+    run: &Arc<RunControl>,
     name: &'static str,
-    body: impl FnOnce() -> T + Send + 'static,
-) -> Result<thread::JoinHandle<T>, ServeError> {
+    body: impl FnOnce() -> CaResult<()> + Send + 'static,
+) -> Result<thread::JoinHandle<CaResult<()>>, ServeError> {
+    struct StopsRun(Arc<RunControl>, &'static str);
+    impl Drop for StopsRun {
+        fn drop(&mut self) {
+            if self.0.stop() {
+                errlog_sev_printf(
+                    ErrlogSevEnum::Major,
+                    &format!("CAS: {} ended, the CA server stops\n", self.1),
+                );
+            }
+        }
+    }
     admit(name).map_err(|e| ServeError::Thread(name, e))?;
     let charge = ThreadCharge::fixed(StackSizeClass::Medium);
+    let run = run.clone();
     thread::Builder::new()
         .name(name.to_string())
         .stack_size(StackSizeClass::Medium.bytes())
         .spawn(move || {
             let _charge = charge;
-            body()
+            let _stops_run = StopsRun(run, name);
+            let result = body();
+            if let Err(e) = &result {
+                errlog_printf(&format!("CAS: {name}: {e}\n"));
+            }
+            result
         })
         .map_err(|e| ServeError::Thread(name, e))
 }

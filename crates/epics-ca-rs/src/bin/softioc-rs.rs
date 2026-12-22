@@ -1290,7 +1290,7 @@ impl ServerOptions {
                     ),
                     None => None,
                 };
-                Some(epics_ca_rs::discovery::DnsRegistration {
+                let registration = epics_ca_rs::discovery::DnsRegistration {
                     server,
                     zone: args.dns_update_zone.clone().unwrap(),
                     instance: args.dns_update_instance.clone().unwrap(),
@@ -1307,7 +1307,12 @@ impl ServerOptions {
                         args.dns_update_keepalive,
                     ),
                     tsig,
-                })
+                };
+                // The server only logs a refusal, and this binary shows no log.
+                registration.check().map_err(|e| {
+                    epics_base_rs::error::CaError::InvalidValue(format!("DNS registration: {e}"))
+                })?;
+                Some(registration)
             } else {
                 None
             }
@@ -1756,6 +1761,29 @@ mod tests {
         );
         assert_eq!(failed.status(), 2);
         assert!(!marker.exists(), "the script must not have run");
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn an_instance_name_dns_cannot_carry_is_refused_with_the_reason() {
+        let options = |instance: &str| {
+            let argv = [
+                "softioc-rs",
+                "--dns-update-server=127.0.0.1:9",
+                "--dns-update-zone=facility.test.",
+                "--dns-update-host=motor-host",
+                "--dns-update-instance",
+                instance,
+            ];
+            ServerOptions::from_args(&Args::from_argv(argv).unwrap()).map(drop)
+        };
+        let longest = format!("BL7 {}", "i".repeat(59));
+        options(&longest).expect("63 bytes");
+
+        let refused = options(&format!("{longest}i")).expect_err("64 bytes");
+        let said = refused.to_string();
+        assert!(said.contains("bad instance name"), "{said}");
+        assert!(said.contains("more than 63 bytes"), "{said}");
     }
 
     /// C `-x` is `dbLoadRecords(exit_file, "IOC=<prefix>")` and nothing else

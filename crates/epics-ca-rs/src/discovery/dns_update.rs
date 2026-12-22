@@ -131,6 +131,17 @@ impl Default for DnsRegistration {
     }
 }
 
+impl DnsRegistration {
+    /// Refuses, with the reason, what [`DnsUpdater::register`] would refuse:
+    /// names, a key or TXT strings that DNS cannot carry. Sends nothing.
+    pub fn check(&self) -> Result<(), std::io::Error> {
+        match Registration::new(self) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(std::io::Error::new(ErrorKind::InvalidInput, e.to_string())),
+        }
+    }
+}
+
 /// Drop guard that owns the keepalive task and the registration
 /// metadata required to send DELETE updates on shutdown.
 pub struct DnsUpdater {

@@ -868,31 +868,64 @@ fn code_text(code: ResponseCode) -> String {
     format!("{code} (rcode {})", u16::from(code))
 }
 
-/// The error of a reply that is not valid, with its response code if that can be
-/// read. hickory's client makes no error of this kind.
+/// Whether `message` is a response to `question`, valid or not. A server may
+/// leave the question out of it, and any section of an UPDATE (RFC 2136 3.8).
+fn is_response(message: &[u8], question: &[u8]) -> bool {
+    const RESPONSE: u8 = 0x80;
+    const OP_CODE: u8 = 0x78;
+    let (Some([id @ .., flags, code]), Some([asked_id @ .., asked_flags, _])) =
+        (message.first_chunk::<4>(), question.first_chunk::<4>())
+    else {
+        return false;
+    };
+    // Some servers turn a message down with opcode 0 whatever it had: unbound and
+    // the PowerDNS Recursor with NOTIMP, those made with miekg/dns with FORMERR.
+    // The other codes can mean success to us.
+    let turned_down = matches!(
+        ResponseCode::from(0, code & 0xf),
+        ResponseCode::FormErr
+            | ResponseCode::ServFail
+            | ResponseCode::NotImp
+            | ResponseCode::Refused
+            | ResponseCode::NotAuth
+    );
+    id == asked_id
+        && flags & RESPONSE != 0
+        && (flags & OP_CODE == asked_flags & OP_CODE || turned_down)
+        && (asked_flags & OP_CODE != 0
+            || queries(message)
+                .is_none_or(|of| of.is_empty() || queries(question).as_ref() == Some(&of)))
+}
+
+/// `None` if they cannot be read.
+fn queries(message: &[u8]) -> Option<Vec<Query>> {
+    let mut decoder = BinDecoder::new(message);
+    let count = Header::read(&mut decoder).ok()?.query_count().into();
+    Message::read_queries(&mut decoder, count).ok()
+}
+
+/// The error of a response that is not valid, with its response code if that can
+/// be read. hickory's client makes no error of this kind.
 fn bad_answer(reply: &[u8], error: ProtoError) -> ProtoError {
     // The rest of a message may hold the upper bits of the code (EDNS).
     let header = match Message::from_vec(reply) {
         Ok(message) => *message.header(),
         Err(_) => Header::read(&mut BinDecoder::new(reply)).unwrap_or_default(),
     };
-    let header = Some(header)
-        .filter(|header| header.message_type() == MessageType::Response)
-        .unwrap_or_default();
     let error = Box::new(error);
     ProtoErrorKind::FormError { header, error }.into()
 }
 
-/// A connection that reads the answer to the first message sent on it, and
-/// fails if that is not valid. All else is skipped. hickory drops an answer that
-/// it cannot read, as if there were none, and its own connection ends at a
-/// message of no bytes.
+/// A connection that reads the response to the first message sent on it, and
+/// fails if that is not valid. All else is skipped, while hickory takes any
+/// message with the id for the answer. It drops one that it cannot read, as if
+/// there were none, and its own connection ends at a message of no bytes.
 struct Connection {
     server: SocketAddr,
     socket: TcpStream,
     outgoing: StreamReceiver,
-    /// The id of the first message.
-    question: Option<[u8; 2]>,
+    /// The first message.
+    question: Option<Vec<u8>>,
     /// Each message has its length before it, here and in `unread`.
     unwritten: BytesMut,
     unread: BytesMut,
@@ -930,7 +963,7 @@ impl Stream for Connection {
         let this = &mut *self;
         while let Poll::Ready(Some(message)) = this.outgoing.poll_next_unpin(cx) {
             let message = message.bytes();
-            this.question = this.question.or(message.first_chunk().copied());
+            this.question.get_or_insert_with(|| message.to_vec());
             this.unwritten.put_u16(message.len() as u16);
             this.unwritten.put_slice(message);
         }
@@ -942,7 +975,8 @@ impl Stream for Connection {
         }
         loop {
             while let Some(message) = this.next_read() {
-                if this.question.is_some_and(|id| message.starts_with(&id)) {
+                let question = this.question.as_ref();
+                if question.is_some_and(|question| is_response(&message, question)) {
                     return Poll::Ready(Some(match Message::from_vec(&message) {
                         Ok(_) => Ok(SerialMessage::new(message.to_vec(), this.server)),
                         Err(e) => Err(bad_answer(&message, e)),

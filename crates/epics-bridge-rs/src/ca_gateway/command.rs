@@ -18,8 +18,12 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
+#[cfg(tokio_backend)]
+use epics_base_rs::{error::CaError, server::access_security::read_acf};
 use tokio::sync::RwLock;
 
+#[cfg(tokio_backend)]
+use crate::error::file_error;
 use crate::error::{BridgeError, BridgeResult};
 #[cfg(tokio_backend)]
 use crate::match_lane::MatchLane;
@@ -388,7 +392,11 @@ impl CommandHandler {
         let Some(path) = &self.access_path else {
             return Ok("No access path configured\n".to_string());
         };
-        self.access.store(AccessConfig::from_file(path)?).await;
+        let policy = read_acf(path).await.map_err(|e| match e {
+            CaError::Io(e) => BridgeError::Io(file_error(path, e)),
+            e => BridgeError::GroupConfigError(format!("ACF parse: {e}")),
+        })?;
+        self.access.store(AccessConfig::from_config(policy)).await;
         Ok(format!("Reloaded access file: {}\n", path.display()))
     }
 
@@ -961,6 +969,59 @@ mod tests {
             assert_eq!(pvlist.load().entries().len(), rules, "{case}");
             assert!(beacon.elapsed().is_some(), "{case}: raised no anomaly");
         }
+    }
+
+    /// An access file slow to be read, as one is whose HAG hosts the name
+    /// service is slow to give, holds no task of the runtime. The rights
+    /// served stay until it is read, and a reload asked for meanwhile, of a
+    /// newer file, is the one served in the end.
+    #[cfg(all(unix, tokio_backend))]
+    #[tokio::test]
+    async fn a_slow_access_file_holds_no_task_and_no_newer_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gw.access");
+        let fifo = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (opened_tx, opened) = tokio::sync::oneshot::channel();
+        let (content, contents) = std::sync::mpsc::channel::<&str>();
+        let slow = file.clone();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut pipe = std::fs::File::options().write(true).open(slow).unwrap();
+            let _ = opened_tx.send(());
+            let content = contents.recv_timeout(fact_budget::FACT_BUDGET);
+            pipe.write_all(content.unwrap_or_default().as_bytes())
+                .unwrap();
+        });
+        std::fs::write(dir.path().join("gw.pvlist"), "Beam.* ALLOW\n").unwrap();
+        let (handler, _pvlist, access, _beacon) = handler_reading(dir.path());
+        let writable = |group: &[u8]| access.load().can_write(group, 1, b"u", b"h");
+
+        let mut earlier = std::pin::pin!(handler.dispatch(GatewayCommand::ReloadAccess));
+        assert!(futures_util::poll!(&mut earlier).is_pending());
+        assert!(writable(b"DEFAULT"), "the rights served are gone");
+
+        let newer = dir.path().join("newer");
+        std::fs::write(
+            &newer,
+            "ASG(DEFAULT) { RULE(1,READ) } ASG(A) { RULE(1,WRITE) }",
+        )
+        .unwrap();
+        opened.await.expect("the earlier reload reads");
+        std::fs::rename(&newer, &file).unwrap();
+        let mut later = std::pin::pin!(handler.dispatch(GatewayCommand::ReloadAccess));
+        assert!(futures_util::poll!(&mut later).is_pending());
+        assert!(writable(b"DEFAULT"), "the rights served are gone");
+
+        content
+            .send("ASG(DEFAULT) { RULE(1,READ) } ASG(A) { RULE(1,READ) }")
+            .unwrap();
+        writer.join().unwrap();
+        earlier.await.expect("the earlier reload");
+        assert!(!writable(b"DEFAULT") && !writable(b"A"), "the earlier file");
+        later.await.expect("the later reload");
+        assert!(!writable(b"DEFAULT") && writable(b"A"), "the newer file");
     }
 
     /// A command file's commands each run whatever became of the ones before

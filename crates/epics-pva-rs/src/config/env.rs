@@ -205,8 +205,8 @@ pub struct Endpoint {
     /// Resolved destination (IP + port).
     pub addr: SocketAddr,
     /// Multicast TTL (`,<n>` modifier), pvxs's `int ttl=-1`
-    /// (`osiSockExt.h:142`): `parseTo<int64_t>` narrowed to `int`, -1 when the
-    /// token names none. Applied only when `addr` is a multicast group.
+    /// (`osiSockExt.h:142`): -1 when the token names none, or one that no
+    /// socket takes. Applied only when `addr` is a multicast group.
     pub ttl: i32,
     /// Outgoing interface (`@name-or-ip` modifier), verbatim from the
     /// token, or the one a v6 group's `%scope` names. `None` = OS default
@@ -239,9 +239,19 @@ impl Endpoint {
             (Some(c), None) => Some(&token[c + 1..]),
             _ => None,
         };
-        let ttl = match ttl_str {
-            Some(s) => crate::pvdata::convert::parse_to_i64(s).map_err(|e| e.to_string())? as i32,
+        let named = match ttl_str {
+            Some(s) => crate::pvdata::convert::parse_to_i64(s).map_err(|e| e.to_string())?,
             None => -1,
+        };
+        let ttl = if (-1..=255).contains(&named) {
+            named as i32
+        } else {
+            crate::pvxs_log::log(
+                crate::pvxs_log::CONFIG,
+                crate::pvxs_log::Level::Warn,
+                format_args!("Ignoring TTL {named} of {token} : not 0 to 255"),
+            );
+            -1
         };
         let iface = at
             .map(|a| token[a + 1..].to_string())
@@ -287,13 +297,10 @@ impl Endpoint {
     }
 
     /// The TTL / hop limit pvxs `mcast_prep_sendto` sets for this endpoint
-    /// (`evhelper.cpp:588`, `:601`): its `ttl` default `-1` is the kernel's 1.
-    /// Any other value goes as the same `int` bits.
+    /// (`evhelper.cpp:588`, `:601`): its `ttl` default `-1` is the kernel's 1,
+    /// and so is any other value no socket takes.
     pub fn mcast_ttl(&self) -> u32 {
-        match self.ttl {
-            -1 => 1,
-            ttl => ttl as u32,
-        }
+        u8::try_from(self.ttl).map_or(1, u32::from)
     }
 
     /// The v4 interface pvxs joins and sends this endpoint on
@@ -2025,25 +2032,43 @@ mod tests {
         }
     }
 
-    /// pvxs reads the TTL with `parseTo<int64_t>` into an `int`: a negative,
-    /// hex or out-of-`u8` TTL is accepted and kept, and its own default `-1`
-    /// prints and re-parses.
+    /// A TTL is read in any base, as pvxs's; one no socket takes is as none
+    /// given, whose `-1` prints and re-parses, so it neither fails the entry
+    /// nor outlasts a usable duplicate.
     #[test]
-    fn endpoint_ttl_is_pvxs_int() {
-        for (token, ttl) in [
-            ("224.0.2.3,-1", -1),
-            ("224.0.2.3,-5", -5),
-            ("224.0.2.3,0x10", 16),
-            ("224.0.2.3,300", 300),
-            ("224.0.2.3,4294967297", 1),
+    fn an_endpoint_keeps_only_a_ttl_a_socket_takes() {
+        for (token, ttl, sent) in [
+            ("224.0.2.3", -1, 1),
+            ("224.0.2.3,-1", -1, 1),
+            ("224.0.2.3,0", 0, 0),
+            ("224.0.2.3,0x10", 16, 16),
+            ("224.0.2.3,255", 255, 255),
+            ("224.0.2.3,256", -1, 1),
+            ("224.0.2.3,-2", -1, 1),
+            ("224.0.2.3,4294967328", -1, 1),
         ] {
             let ep = Endpoint::parse(token, 5076).expect(token);
-            assert_eq!(ep.ttl, ttl, "{token}");
+            assert_eq!((ep.ttl, ep.mcast_ttl()), (ttl, sent), "{token}");
         }
         let ep = Endpoint::parse("224.0.2.3", 5076).unwrap();
         assert_eq!(sock_endpoint_text(&ep), "224.0.2.3:5076,-1");
-        assert_eq!(ep.mcast_ttl(), 1);
-        assert_eq!(Endpoint::parse("224.0.2.3,-1", 5076), Ok(ep));
+        let list = parse_endpoints_with_port("224.0.2.3,300 224.0.2.3,8", 5076);
+        let one = dedup_endpoints(list);
+        assert_eq!(one.iter().map(|ep| ep.ttl).collect::<Vec<_>>(), [8]);
+    }
+
+    /// A hand-built endpoint can hold any `ttl`; what is sent fits a socket.
+    #[test]
+    fn a_hand_built_ttl_no_socket_takes_is_sent_at_the_default() {
+        let addr = "224.0.2.3:5076".parse().unwrap();
+        for (ttl, sent) in [(i32::MIN, 1), (-2, 1), (0, 0), (255, 255), (256, 1)] {
+            let ep = Endpoint {
+                addr,
+                ttl,
+                iface: None,
+            };
+            assert_eq!(ep.mcast_ttl(), sent, "{ttl}");
+        }
     }
 
     /// A programmatic `SocketAddr` carries no multicast modifiers, so the

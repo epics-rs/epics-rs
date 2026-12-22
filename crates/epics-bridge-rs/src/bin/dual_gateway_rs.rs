@@ -638,7 +638,8 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
             args.ca_report = Some(v.clone());
         }
     }
-    if !cli_set("ca_no_report") {
+    // `--ca-report` asks for the file `no_report` turns off.
+    if !cli_set("ca_no_report") && !cli_set("ca_report") {
         if let Some(v) = cfg.ca.no_report {
             args.ca_no_report = v;
         }
@@ -1148,6 +1149,36 @@ mod tests {
             Some(std::path::Path::new("/etc/gw.pvlist"))
         );
         assert_eq!(args.pva_tcp_port, Some(6000));
+    }
+
+    /// The command line decides whether there is a report file whenever it
+    /// names or refuses one; only then does the TOML.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_report_flag_wins_over_the_toml_report_keys() {
+        for (flags, toml_src, want) in [
+            (
+                &["--ca-report", "cli.txt"][..],
+                "no_report = true",
+                Some("cli.txt"),
+            ),
+            (
+                &["--ca-report", "cli.txt"],
+                "report = \"toml.txt\"",
+                Some("cli.txt"),
+            ),
+            (&["--ca-no-report"], "report = \"toml.txt\"", None),
+            (&[], "report = \"toml.txt\"", Some("toml.txt")),
+            (&[], "no_report = true", None),
+        ] {
+            let (mut args, matches) = args_and_matches(&[&["dual-gateway-rs"], flags].concat());
+            merge_config(&mut args, &cfg(&format!("[ca]\n{toml_src}\n")), &matches);
+            assert_eq!(
+                GatewayConfig::resolve_report_path(args.ca_report, args.ca_no_report),
+                want.map(PathBuf::from),
+                "{flags:?} with {toml_src}"
+            );
+        }
     }
 
     /// A key or value the gateway cannot take fails the load, and the error

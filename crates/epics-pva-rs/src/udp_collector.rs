@@ -121,6 +121,55 @@ impl Dest {
     }
 }
 
+/// An address as it was asked for. One that names an interface is on that
+/// index whenever it is held there, as what listens for TCP is, and else on
+/// the interface that has the name of the one it was on last.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ListedAddr {
+    asked: Dest,
+    at: Dest,
+    /// An address says its interface by index alone.
+    iface: Option<String>,
+}
+
+impl From<Dest> for ListedAddr {
+    fn from(asked: Dest) -> Self {
+        Self {
+            asked,
+            at: asked,
+            iface: None,
+        }
+    }
+}
+
+impl ListedAddr {
+    /// [`Members::renew`]'s, at each reading.
+    fn place(&mut self, host: &Host) {
+        if host.has(self.asked) {
+            self.at = self.asked;
+        }
+        let mut indexes = host.indexes.iter();
+        let held = host.holders(self.at).next().is_some();
+        match &self.iface {
+            Some(iface) if !held => {
+                if let Some((_, index)) = indexes.find(|(name, _)| name == iface) {
+                    self.at.ifindex = *index;
+                }
+            }
+            _ => {
+                if let Some((name, _)) = indexes.find(|(_, index)| *index == self.at.ifindex) {
+                    self.iface = Some(name.clone());
+                }
+            }
+        }
+    }
+
+    /// Whether it is on another interface than the one asked for.
+    fn moved(&self) -> bool {
+        self.at != self.asked
+    }
+}
+
 /// [`Dests`], each as it was asked for: what it takes is looked up in the
 /// interfaces as last read.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,7 +180,7 @@ pub(crate) enum Takes {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
-    Addr(Dest),
+    Addr(ListedAddr),
     /// This address of the host and the broadcast addresses it has there.
     Nic(Ipv4Addr),
     Group(McastGroup),
@@ -140,7 +189,7 @@ pub(crate) enum Asked {
 impl Asked {
     fn takes(&self, dest: Dest, host: Option<&Host>) -> bool {
         match self {
-            Self::Addr(asked) => asked.matches(dest),
+            Self::Addr(asked) => asked.at.matches(dest),
             Self::Nic(ip) => {
                 dest.ip == *ip || host.is_some_and(|host| host.is_broadcast_of(*ip, dest.ip))
             }
@@ -163,7 +212,7 @@ impl Asked {
     /// Where a build that reads no destination binds for this alone.
     fn bind_addr(&self, port: u16) -> io::Result<SocketAddr> {
         let dest = match self {
-            Self::Addr(dest) => *dest,
+            Self::Addr(asked) => asked.at,
             Self::Nic(ip) => Dest::anywhere(*ip),
             Self::Group(McastGroup { group, iface: None }) => Dest::anywhere(*group),
             Self::Group(McastGroup {
@@ -228,7 +277,7 @@ impl From<Dests> for Takes {
             Dests::Any => Self::Any,
             Dests::Only(ips) => Self::Only(
                 ips.into_iter()
-                    .map(|ip| Asked::Addr(Dest::anywhere(ip)))
+                    .map(|ip| Asked::Addr(Dest::anywhere(ip).into()))
                     .collect(),
             ),
         }
@@ -268,37 +317,93 @@ impl Takes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Listened {
     Any,
-    Only(Vec<Dest>),
+    /// Of [`Self::only`].
+    Only(Vec<ListedAddr>),
 }
 
 impl Listened {
-    /// Where the answer to `search`, sent to `dest`, leaves from: one of
-    /// these, on the interface it came in on if there is one. Else one the
-    /// server has elsewhere, which a client with a route to it can use;
-    /// without any of the family `search.reply_from` stands, and the answer
-    /// tells no more than that the server is there.
-    fn answer(&self, search: &Search, dest: Option<Dest>, host: Option<&Host>) -> ReplyFrom {
-        let from = search.reply_from;
-        let (Self::Only(addrs), Some(host)) = (self, host) else {
-            return from;
-        };
-        if addrs.iter().any(|addr| addr.ip == from.ip) {
-            return from;
+    /// The addresses TCP listeners were bound to. The kernel binds one of a
+    /// link-local address to the interface, by index and for good, and one of
+    /// any other address to none, whatever its scope.
+    pub(crate) fn only(addrs: &[SocketAddr]) -> Self {
+        let bound = addrs.iter().map(|addr| match addr {
+            SocketAddr::V6(on) if on.ip().is_unicast_link_local() => Dest::of(*addr),
+            _ => Dest::anywhere(addr.ip()),
+        });
+        Self::Only(bound.map(ListedAddr::from).collect())
+    }
+
+    /// [`Entry::place`]'s.
+    fn place(&mut self, host: &Host) {
+        if let Self::Only(addrs) = self {
+            addrs.iter_mut().for_each(|addr| addr.place(host));
         }
-        let held = |addr: &Dest| host.holds(dest.map_or(0, |dest| dest.ifindex), *addr);
-        let fits = |addr: &Dest| match addr.ip {
-            IpAddr::V4(ip) => dest.is_some_and(|dest| host.is_broadcast_of(ip, dest.ip)),
-            ip => of_one_link(ip) == of_one_link(search.src.ip()),
+    }
+
+    /// The addresses the answer to `search` may leave from, the best first:
+    /// those of these an interface holds, one that accepts circuits there
+    /// before one that moved away from its listener, then on the interface it
+    /// came in on before any other. An arrival interface that is not known
+    /// counts as each. Without an interface list, all are tried.
+    fn sources(&self, search: &Received, host: Option<&Host>) -> Vec<IpAddr> {
+        let from = search.from;
+        let Self::Only(addrs) = self else {
+            // The routing table can pick only an address listened on here.
+            let from = from.ip;
+            let any = match from {
+                IpAddr::V4(_) => Family::V4.any(),
+                IpAddr::V6(_) => Family::V6.any(),
+            };
+            return match from == any {
+                true => vec![any],
+                false => vec![from, any],
+            };
         };
-        let best = addrs
+        let client = search.src.ip();
+        let came_in_on = search.came_in_on();
+        let mut usable: Vec<_> = addrs
             .iter()
-            .filter(|addr| addr.ip.is_ipv4() == from.ip.is_ipv4())
-            .filter(|addr| held(addr) || !of_one_link(addr.ip))
-            .min_by_key(|addr| (!held(addr), !fits(addr)));
-        ReplyFrom {
-            ip: best.map_or(from.ip, |addr| addr.ip),
-            ..from
-        }
+            .filter(|addr| addr.at.ip.is_ipv4() == from.ip.is_ipv4())
+            .filter_map(|addr| {
+                let ip = addr.at.ip;
+                let sent_to = addr.at.matches(from);
+                let Some(host) = host else {
+                    return Some((addr.moved(), !sent_to, false, false, ip));
+                };
+                let mut held = host.holders(addr.at).peekable();
+                if !sent_to && held.peek().is_none() {
+                    return None;
+                }
+                let here = came_in_on == 0 || held.any(|index| index == 0 || index == came_in_on);
+                // Nothing leads a client on another link to one of these; one
+                // on this host needs no link.
+                let led_to = || match ip {
+                    IpAddr::V6(ip) if ip.is_unicast_link_local() => false,
+                    _ => host.holders(Dest::anywhere(client)).next().is_some(),
+                };
+                if !sent_to && !here && of_one_link(ip) && !led_to() {
+                    return None;
+                }
+                let fits = match ip {
+                    IpAddr::V4(ip) => search.dest.is_some_and(|d| host.is_broadcast_of(ip, d.ip)),
+                    ip => of_one_link(ip) == of_one_link(client),
+                };
+                Some((addr.moved(), !sent_to, !here, !fits, ip))
+            })
+            .collect();
+        usable.sort_by_key(|&(moved, sent_elsewhere, elsewhere, unfit, _)| {
+            (moved, sent_elsewhere, elsewhere, unfit)
+        });
+        usable.into_iter().map(|(.., ip)| ip).collect()
+    }
+
+    /// Whether an address of the family of `ip` is on no interface.
+    fn lacks(&self, ip: IpAddr, host: Option<&Host>) -> bool {
+        let (Self::Only(addrs), Some(host)) = (self, host) else {
+            return false;
+        };
+        let mut family = addrs.iter().filter(|a| a.at.ip.is_ipv4() == ip.is_ipv4());
+        family.any(|addr| host.holders(addr.at).next().is_none())
     }
 }
 
@@ -427,14 +532,26 @@ impl Host {
         held.any(|i| i.broadcast.map(IpAddr::V4) == Some(dest))
     }
 
-    /// Whether `addr` is on interface `index`.
-    fn holds(&self, index: u32, addr: Dest) -> bool {
-        let on = |ip: IpAddr, ifindex| ifindex == index && addr.matches(Dest { ip, ifindex });
+    /// The interfaces that hold `addr`.
+    fn holders(&self, addr: Dest) -> impl Iterator<Item = u32> {
+        let held = self.v4.iter().map(|i| (i.ip.into(), i.index));
         #[cfg(not(epics_embedded_target))]
-        if self.v6.iter().any(|a| on(a.ip, a.index)) {
-            return true;
-        }
-        self.v4.iter().any(|i| on(i.ip.into(), i.index))
+        let held = held.chain(self.v6.iter().map(|a| (a.ip, a.index)));
+        // Those targets list no IPv6 address, so one is taken as held.
+        #[cfg(epics_embedded_target)]
+        let held = held.chain(addr.ip.is_ipv6().then_some((addr.ip, 0)));
+        // An interface with one address of 127.0.0.0/8 takes them all.
+        let held_as = |ip: IpAddr| match ip {
+            IpAddr::V4(ip) if ip.is_loopback() => Ipv4Addr::LOCALHOST.into(),
+            ip => ip,
+        };
+        let addr = Dest {
+            ip: held_as(addr.ip),
+            ..addr
+        };
+        held.map(move |(ip, ifindex)| (held_as(ip), ifindex))
+            .filter(move |&(ip, ifindex)| addr.matches(Dest { ip, ifindex }))
+            .map(|(_, ifindex)| ifindex)
     }
 
     /// Where the caller of the public API asked for: an address stands for
@@ -641,6 +758,9 @@ impl Members {
             )),
             Err(e) => debug!("UDP collector on {}: interface list: {e}", on.port),
         }
+        if let Some(host) = &self.host {
+            self.entries.iter_mut().for_each(|e| e.place(host));
+        }
         let read = self.host.is_some();
         let joins = self.entries.iter().flat_map(|e| &e.joins);
         let joins = joins.filter(|join| {
@@ -733,18 +853,52 @@ impl Members {
         }
     }
 
-    /// The listeners of what was sent to `dest`, and the interfaces they
-    /// were found by.
-    fn taking(
+    /// Queues `search` for each listener it is for, of those in `only` if
+    /// any, with the addresses its answer may leave from. One without such an
+    /// address is not given it; returned are those an interface read since
+    /// may give one.
+    fn search(
         &mut self,
-        dest: Option<Dest>,
-    ) -> (Option<&Host>, impl Iterator<Item = &mut Deliver>) {
+        search: &Received,
+        only: Option<&[u64]>,
+        bytes: usize,
+        port: u16,
+    ) -> Vec<u64> {
         let host = self.host.as_ref();
-        let taking = self
-            .entries
-            .iter_mut()
-            .filter(move |e| e.takes.take(dest, host));
-        (host, taking.map(|e| &mut e.deliver))
+        let mut unanswered = Vec::new();
+        for entry in &mut self.entries {
+            let Deliver::Search(queue) = &mut entry.deliver else {
+                continue;
+            };
+            if only.is_some_and(|only| !only.contains(&entry.id))
+                || !entry.takes.take(search.dest, host)
+            {
+                continue;
+            }
+            let ips = queue.listened.sources(search, host);
+            if !ips.is_empty() {
+                let ifindex = search.from.ifindex;
+                queue.offer(
+                    search.answered_from(ReplyFrom { ips, ifindex }),
+                    bytes,
+                    port,
+                );
+            } else if queue.listened.lacks(search.from.ip, host) {
+                unanswered.push(entry.id);
+            }
+        }
+        unanswered
+    }
+
+    fn beacon(&mut self, beacon: &Beacon, dest: Option<Dest>) {
+        let host = self.host.as_ref();
+        for entry in &mut self.entries {
+            if let Deliver::Beacon(tx) = &entry.deliver
+                && entry.takes.take(dest, host)
+            {
+                let _ = tx.try_send(beacon.clone());
+            }
+        }
     }
 
     fn remove(&mut self, id: u64) {
@@ -754,6 +908,34 @@ impl Members {
 
 fn not_joined(group: impl std::fmt::Display, e: impl std::fmt::Display) -> String {
     format!("cannot join multicast group {group}: {e}; what is sent to it is not received there")
+}
+
+/// A SEARCH as a collector received it.
+#[derive(Debug)]
+struct Received {
+    frame: Arc<[u8]>,
+    src: SocketAddr,
+    origin: Origin,
+    /// The address it says to answer from, unspecified for none, and the
+    /// interface to answer by, 0 for the one the routing table picks.
+    from: Dest,
+    dest: Option<Dest>,
+}
+
+impl Received {
+    /// The interface, 0 where nothing says.
+    fn came_in_on(&self) -> u32 {
+        self.dest.map_or(self.from.ifindex, |dest| dest.ifindex)
+    }
+
+    fn answered_from(&self, reply_from: ReplyFrom) -> Search {
+        Search {
+            frame: self.frame.clone(),
+            src: self.src,
+            origin: self.origin,
+            reply_from,
+        }
+    }
 }
 
 /// A SEARCH as a server answers it.
@@ -1004,12 +1186,11 @@ impl SearchListener {
     }
 
     /// Answer a SEARCH from the collector's socket, as pvxs's
-    /// `UDPManager::Search::reply` does, leaving from `from` where Linux
-    /// lets it be named (`udp_collector.cpp:514-518`) and as the routing
-    /// table chooses otherwise. `from` may have left this host since the
-    /// interfaces were read, or its interface may have no route to `dest`;
-    /// the reply then goes out as the routing table chooses, and the
-    /// interfaces are read again.
+    /// `UDPManager::Search::reply` does, leaving from the first of `from`
+    /// the host still has where Linux lets it be named
+    /// (`udp_collector.cpp:514-518`) and as the routing table chooses
+    /// otherwise. An address may have left the host since the interfaces
+    /// were read, which are then read again.
     ///
     /// The SEARCH names `dest`, and no answer may be multiplied: a group is
     /// refused here, a broadcast by the OS, the socket having no
@@ -1018,42 +1199,50 @@ impl SearchListener {
         &self,
         bytes: &[u8],
         dest: SocketAddr,
-        from: ReplyFrom,
+        from: &ReplyFrom,
     ) -> io::Result<usize> {
         if dest.ip().is_multicast() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        let socket = &self.listener.collector.socket.socket;
-        #[cfg(target_os = "linux")]
-        if !from.is_any() {
-            return match crate::server_native::search_engine::send_from(
-                socket.socket(),
-                bytes,
-                dest,
-                from,
-            ) {
-                // A kernel before Linux 5.4 says EINVAL. A `dest` that is at
-                // fault gives any of these as well, which the second send
-                // then reports.
-                Err(e)
-                    if matches!(
-                        e.raw_os_error(),
-                        Some(libc::ENETUNREACH | libc::EINVAL | libc::ENODEV)
-                    ) =>
-                {
-                    let sent = socket.send_to(bytes, dest)?;
-                    self.listener
-                        .collector
-                        .ifaces_stale
-                        .store(true, Ordering::Release);
-                    Ok(sent)
-                }
-                sent => sent,
-            };
-        }
+        let collector = &self.listener.collector;
         #[cfg(not(target_os = "linux"))]
-        let _ = from;
-        socket.send_to(bytes, dest)
+        {
+            let _ = from;
+            collector.socket.socket.send_to(bytes, dest)
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use crate::server_native::search_engine::send_from;
+            let socket = collector.socket.socket.socket();
+            let outdated = || collector.ifaces_stale.store(true, Ordering::Release);
+            let mut unsent = None;
+            for (nth, &ip) in from.ips.iter().enumerate() {
+                // The interface it came in on may have no route to `dest`.
+                let elsewhere = (from.ifindex != 0).then_some(0);
+                for ifindex in std::iter::once(from.ifindex).chain(elsewhere) {
+                    match send_from(socket, bytes, dest, ip, ifindex) {
+                        // `ip` is gone (EINVAL before Linux 5.4 and for
+                        // IPv6), or no route leads to `dest`.
+                        Err(e)
+                            if matches!(
+                                e.raw_os_error(),
+                                Some(libc::ENETUNREACH | libc::EINVAL | libc::ENODEV)
+                            ) =>
+                        {
+                            unsent = Some(e);
+                        }
+                        sent => {
+                            if nth > 0 {
+                                outdated();
+                            }
+                            return sent;
+                        }
+                    }
+                }
+            }
+            outdated();
+            Err(unsent.unwrap_or_else(|| io::ErrorKind::AddrNotAvailable.into()))
+        }
     }
 
     /// A [`SearchStop`] for this listener.
@@ -1086,6 +1275,21 @@ struct Entry {
     takes: Takes,
     joins: Vec<Join>,
     deliver: Deliver,
+}
+
+impl Entry {
+    fn place(&mut self, host: &Host) {
+        if let Takes::Only(asked) = &mut self.takes {
+            for asked in asked {
+                if let Asked::Addr(addr) = asked {
+                    addr.place(host);
+                }
+            }
+        }
+        if let Deliver::Search(queue) = &mut self.deliver {
+            queue.listened.place(host);
+        }
+    }
 }
 
 enum Deliver {
@@ -1219,7 +1423,7 @@ impl Drop for Collector {
 /// which wakes without a datagram too, since a group on an interface not
 /// joined yet brings none.
 struct Schedule {
-    /// Set by a reply whose source address was gone.
+    /// Set by a SEARCH that found an address it is to be answered from gone.
     stale: Arc<AtomicBool>,
     last: Option<Reading>,
 }
@@ -1236,16 +1440,17 @@ impl Schedule {
     }
 
     /// Whether to read them now, a datagram having come in on `ifindex`, 0
-    /// for none.
+    /// for none. Whatever a peer sends, not sooner than [`IFACE_RETRY`].
     fn due(&self, ifindex: u32) -> bool {
         let Some(last) = &self.last else {
             return true;
         };
         let wait = match &last.listed {
+            _ if self.stale.load(Ordering::Acquire) => IFACE_RETRY,
             Some(listed) if ifindex == 0 || listed.contains(&ifindex) => IFACE_RECHECK,
             _ => IFACE_RETRY,
         };
-        self.stale.load(Ordering::Acquire) || last.at.elapsed() >= wait
+        last.at.elapsed() >= wait
     }
 
     fn read(&mut self) -> io::Result<Host> {
@@ -1260,6 +1465,22 @@ impl Schedule {
         });
         host
     }
+}
+
+fn read_interfaces(
+    on: &Socket,
+    schedule: &mut Schedule,
+    routes: &mut Routes,
+    members: &Mutex<Members>,
+) {
+    let host = schedule.read();
+    #[cfg(not(epics_embedded_target))]
+    if let (Some(routes), Ok(host)) = (&mut routes.host, &host) {
+        routes.take(&host.v4);
+    }
+    #[cfg(epics_embedded_target)]
+    let _ = routes;
+    members.lock().renew(host, on);
 }
 
 fn receive(
@@ -1279,12 +1500,7 @@ fn receive(
             _ => 0,
         };
         if schedule.due(ifindex) {
-            let host = schedule.read();
-            #[cfg(not(epics_embedded_target))]
-            if let (Some(routes), Ok(host)) = (&mut routes.host, &host) {
-                routes.take(&host.v4);
-            }
-            members.lock().renew(host, on);
+            read_interfaces(on, schedule, routes, members);
         }
         let datagram = match received {
             Ok(Some(d)) => d,
@@ -1305,27 +1521,32 @@ fn receive(
             Routed::Drop => {}
             #[cfg(not(epics_embedded_target))]
             Routed::Forward(bytes) => routes.forward(&on.socket, &bytes, datagram.src),
-            Routed::Search(search, dest) => {
-                let mut members = members.lock();
-                let (host, taking) = members.taking(dest);
-                for to in taking {
-                    if let Deliver::Search(queue) = to {
-                        let search = Search {
-                            reply_from: queue.listened.answer(&search, dest, host),
-                            ..search.clone()
-                        };
-                        queue.offer(search, search_bytes, routes.port);
-                    }
-                }
-            }
-            Routed::Beacon(beacon, dest) => {
-                for to in members.lock().taking(dest).1 {
-                    if let Deliver::Beacon(tx) = to {
-                        let _ = tx.try_send(beacon.clone());
-                    }
-                }
-            }
+            Routed::Search(s) => take_search(&s, on, schedule, routes, members, search_bytes),
+            Routed::Beacon(beacon, dest) => members.lock().beacon(&beacon, dest),
         }
+    }
+}
+
+/// Hands `search` to its listeners. Those with no address to answer from get
+/// it once the interfaces are read again, or not at all.
+fn take_search(
+    search: &Received,
+    on: &Socket,
+    schedule: &mut Schedule,
+    routes: &mut Routes,
+    members: &Mutex<Members>,
+    bytes: usize,
+) {
+    let port = routes.port;
+    let unanswered = members.lock().search(search, None, bytes, port);
+    if unanswered.is_empty() {
+        return;
+    }
+    schedule.stale.store(true, Ordering::Release);
+    if schedule.due(search.came_in_on()) {
+        read_interfaces(on, schedule, routes, members);
+        let only = Some(&unanswered[..]);
+        members.lock().search(search, only, bytes, port);
     }
 }
 
@@ -1337,8 +1558,8 @@ enum Routed {
     /// group instead of its listeners.
     #[cfg(not(epics_embedded_target))]
     Forward(Vec<u8>),
+    Search(Received),
     /// With the destination a listener's [`Takes`] is matched against.
-    Search(Search, Option<Dest>),
     Beacon(Beacon, Option<Dest>),
 }
 
@@ -1356,7 +1577,7 @@ enum Arrival {
     Unicast(Ipv4Addr),
     /// To a broadcast or group, or on the IPv6 socket, answered from here,
     /// pvxs `Broadcast`.
-    Direct(ReplyFrom),
+    Direct(Dest),
     /// With no destination to tell: the build or the OS reports none.
     Unknown,
 }
@@ -1404,7 +1625,7 @@ impl HostRoutes {
         }
         Some(match self.ifaces.classify(dest, datagram.ifindex) {
             DestClass::Unicast(ip) => Arrival::Unicast(ip),
-            DestClass::Broadcast(ip) => Arrival::Direct(ip.into()),
+            DestClass::Broadcast(ip) => Arrival::Direct(Dest::anywhere(ip)),
         })
     }
 }
@@ -1424,7 +1645,7 @@ fn unrouted(datagram: &CollectedDatagram) -> Arrival {
     if datagram.src.is_ipv4() {
         return Arrival::Unknown;
     }
-    Arrival::Direct(ReplyFrom {
+    Arrival::Direct(Dest {
         ip: datagram
             .dest
             .filter(|dest| !dest.is_multicast())
@@ -1492,7 +1713,7 @@ impl Routes {
         }
         let command = header.command;
         if command == Command::Search.code() {
-            let (origin, reply_from) = match arrival {
+            let (origin, from) = match arrival {
                 #[cfg(not(epics_embedded_target))]
                 Arrival::Unicast(ip) => {
                     return crate::server_native::search_engine::origin_tag_forward(raw, src, ip)
@@ -1500,18 +1721,18 @@ impl Routes {
                 }
                 Arrival::Direct(from) => (Origin::Direct, from),
                 #[cfg(not(epics_embedded_target))]
-                Arrival::Group => (Origin::Forwarded, Ipv4Addr::UNSPECIFIED.into()),
+                Arrival::Group => (Origin::Forwarded, Dest::anywhere(Ipv4Addr::UNSPECIFIED)),
                 #[cfg(not(epics_embedded_target))]
-                Arrival::Tagged(ip) => (Origin::FromOriginTag, ip.into()),
-                Arrival::Unknown => (Origin::Direct, Ipv4Addr::UNSPECIFIED.into()),
+                Arrival::Tagged(ip) => (Origin::FromOriginTag, Dest::anywhere(ip)),
+                Arrival::Unknown => (Origin::Direct, Dest::anywhere(Ipv4Addr::UNSPECIFIED)),
             };
-            let search = Search {
+            return Routed::Search(Received {
                 frame: Arc::from(raw),
                 src,
                 origin,
-                reply_from,
-            };
-            return Routed::Search(search, dest);
+                from,
+                dest,
+            });
         }
         if command == Command::Beacon.code() {
             let beacon = Beacon {
@@ -1605,7 +1826,7 @@ pub(crate) mod tests {
         };
         assert!(Takes::Any.take(Some(other), None));
         assert!(Takes::Any.take(None, None));
-        let on_1 = Takes::Only(vec![Asked::Addr(at(1))]);
+        let on_1 = Takes::Only(vec![Asked::Addr(at(1).into())]);
         assert!(on_1.take(Some(at(1)), None));
         assert!(
             !on_1.take(Some(at(2)), None),
@@ -1804,11 +2025,288 @@ pub(crate) mod tests {
             assert!(!read(None, IFACE_RETRY - EARLY).due(ifindex), "it failed");
             assert!(read(None, IFACE_RETRY).due(ifindex), "it failed");
         }
-        let mut found_one_gone = known(Duration::ZERO);
-        found_one_gone.stale.store(true, Ordering::Release);
-        assert!(found_one_gone.due(0));
-        found_one_gone.read().expect("the interfaces");
-        assert!(!found_one_gone.due(0), "read once for it");
+        let found_one_gone = |ago| {
+            let known = known(ago);
+            known.stale.store(true, Ordering::Release);
+            known
+        };
+        for ifindex in [0, 2, 3] {
+            assert!(!found_one_gone(IFACE_RETRY - EARLY).due(ifindex));
+            assert!(found_one_gone(IFACE_RETRY).due(ifindex));
+        }
+        let mut read_since = found_one_gone(IFACE_RETRY);
+        read_since.read().expect("the interfaces");
+        read_since.last.as_mut().expect("a reading").at -= IFACE_RETRY;
+        assert!(!read_since.due(0), "read once for it");
+    }
+
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_listed_address_is_on_the_interface_of_its_name() {
+        let ip: IpAddr = "fe80::2".parse().unwrap();
+        let mut listed = ListedAddr::from(Dest { ip, ifindex: 1 });
+        // Every interface, and the ones that hold the address.
+        for (ifaces, holders, index) in [
+            (&[(1, "e0"), (2, "e1")][..], &[1][..], 1),
+            (&[(1, "e1"), (7, "e0")], &[7], 7),
+            // Gone, so on none till it is back.
+            (&[(1, "e1")], &[], 7),
+            (&[(1, "e1"), (2, "e0")], &[], 2),
+            // Renamed, and another took the name.
+            (&[(1, "e0"), (2, "e2")], &[2], 2),
+            (&[(1, "e0"), (2, "e2")], &[], 2),
+            (&[(1, "e0"), (9, "e2")], &[9], 9),
+            // Again on the index asked for.
+            (&[(1, "e0"), (9, "e2")], &[1, 9], 1),
+        ] {
+            let named: Vec<_> = ifaces.iter().map(|i| (i.0, i.1, [0; 4], None)).collect();
+            let mut host = host(&named);
+            host.v6.retain(|a| holders.contains(&a.index));
+            host.v6.iter_mut().for_each(|a| a.ip = ip);
+            listed.place(&host);
+            let at = Dest { ip, ifindex: index };
+            assert_eq!(listed.at, at, "{ifaces:?} held on {holders:?}");
+        }
+    }
+
+    /// A link-local address accepts circuits only on the interface index its
+    /// listener was bound to.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn an_answer_leaves_first_from_an_address_that_accepts_circuits_there() {
+        const GROUP_V6: &str = "ff02::42";
+        const LINK: &str = "fe80::1";
+        const PUBLIC: &str = "fd00::1";
+        const BOTH: &[&str] = &["[fe80::1%2]:0", "[fd00::1%2]:0"];
+        let ip = |ip: &str| ip.parse::<IpAddr>().expect("an address");
+        let e1_was_2 = &[(5, "e1")][..];
+        for (listed, ifaces, holders, (to, on), answer) in [
+            (
+                BOTH,
+                &[(2, "e1")][..],
+                &[(LINK, 2), (PUBLIC, 2)][..],
+                (GROUP_V6, 2),
+                &[LINK, PUBLIC][..],
+            ),
+            // Remade: from the other address, also where that one was asked.
+            (
+                BOTH,
+                e1_was_2,
+                &[(LINK, 5), (PUBLIC, 5)],
+                (GROUP_V6, 5),
+                &[PUBLIC, LINK],
+            ),
+            (
+                BOTH,
+                e1_was_2,
+                &[(LINK, 5), (PUBLIC, 5)],
+                (LINK, 5),
+                &[PUBLIC, LINK],
+            ),
+            // Nothing else to answer from.
+            (BOTH, e1_was_2, &[(LINK, 5)], (GROUP_V6, 5), &[LINK]),
+            (&BOTH[..1], e1_was_2, &[(LINK, 5)], (LINK, 5), &[LINK]),
+            // The index has the address again, on another interface.
+            (
+                &BOTH[..1],
+                &[(2, "e2"), (5, "e1")],
+                &[(LINK, 2), (LINK, 5)],
+                (GROUP_V6, 2),
+                &[LINK],
+            ),
+            (
+                BOTH,
+                &[(2, "e2"), (5, "e1")],
+                &[(LINK, 2), (LINK, 5), (PUBLIC, 5)],
+                (LINK, 5),
+                &[PUBLIC],
+            ),
+            // Any interface that has it accepts for any other address.
+            (
+                &BOTH[1..],
+                &[(2, "e1"), (5, "e2")],
+                &[(PUBLIC, 5)],
+                (GROUP_V6, 2),
+                &[PUBLIC],
+            ),
+            // Sent to one no reading has seen come back yet.
+            (BOTH, e1_was_2, &[(LINK, 5)], (PUBLIC, 5), &[PUBLIC, LINK]),
+        ] {
+            let read = |ifaces: &[(u32, &'static str)], holders: &[(&str, u32)]| {
+                let named: Vec<_> = ifaces.iter().map(|i| (i.0, i.1, [0; 4], None)).collect();
+                let mut host = host(&named);
+                host.v6 = holders
+                    .iter()
+                    .map(|(addr, index)| epics_base_rs::net::ExternalAddr {
+                        name: String::new(),
+                        index: *index,
+                        ip: ip(addr),
+                    })
+                    .collect();
+                host
+            };
+            let addrs: Vec<_> = listed.iter().map(|a| a.parse().expect("one")).collect();
+            let mut listened = Listened::only(&addrs);
+            listened.place(&read(&[(2, "e1")], &[(LINK, 2), (PUBLIC, 2)]));
+            let host = read(ifaces, holders);
+            listened.place(&host);
+            let to = ip(to);
+            let from = if to.is_multicast() { ip("::") } else { to };
+            let search = Received {
+                frame: Arc::new([]),
+                src: SocketAddr::new(ip("fe80::9"), 9),
+                origin: Origin::Direct,
+                from: Dest {
+                    ip: from,
+                    ifindex: on,
+                },
+                dest: Some(Dest {
+                    ip: to,
+                    ifindex: on,
+                }),
+            };
+            let answer: Vec<_> = answer.iter().map(|a| ip(a)).collect();
+            assert_eq!(
+                listened.sources(&search, Some(&host)),
+                answer,
+                "{listed:?} held on {holders:?}, asked at {to} on {on}"
+            );
+        }
+    }
+
+    /// A client connects to the address its answer came from.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_search_is_answered_from_the_listed_addresses_an_interface_holds() {
+        let host = host(&[
+            (1, "lo", [127, 0, 0, 1], None),
+            (2, "e0", [10, 0, 0, 1], Some([10, 0, 0, 255])),
+            (3, "e1", [10, 0, 1, 1], Some([10, 0, 1, 255])),
+            (4, "e2", [10, 0, 2, 1], Some([10, 0, 2, 255])),
+        ]);
+        let ip = |ip: &str| ip.parse::<IpAddr>().expect("an address");
+        let dest = |at: &str| {
+            let (addr, index) = at.split_once('%').unwrap_or((at, "0"));
+            Dest {
+                ip: ip(addr),
+                ifindex: index.parse().expect("an index"),
+            }
+        };
+        const GROUP: &str = "239.1.1.1";
+        const GROUP_V6: &str = "ff02::42";
+        // Listed, the client, what it sent to on which interface, the address
+        // to answer from as far as the listed ones do not matter.
+        let cases: [(&[&str], &str, (&str, u32), &str, &[&str]); 16] = [
+            (
+                &["10.0.9.1", "10.0.1.1"],
+                "10.0.2.9",
+                (GROUP, 4),
+                "10.0.2.1",
+                &["10.0.1.1"],
+            ),
+            (
+                &["10.0.1.1", "10.0.0.1"],
+                "10.0.0.9",
+                (GROUP, 2),
+                "10.0.0.1",
+                &["10.0.0.1", "10.0.1.1"],
+            ),
+            (
+                &["10.0.1.1", "10.0.0.1"],
+                "10.0.0.9",
+                (GROUP, 0),
+                "0.0.0.0",
+                &["10.0.1.1", "10.0.0.1"],
+            ),
+            (
+                &["10.0.1.1", "10.0.0.1"],
+                "10.0.0.9",
+                ("10.0.0.255", 0),
+                "0.0.0.0",
+                &["10.0.0.1", "10.0.1.1"],
+            ),
+            (&["10.0.9.1"], "10.0.0.9", (GROUP, 2), "10.0.0.1", &[]),
+            // It was there when the search came.
+            (
+                &["10.0.0.1", "10.0.9.1"],
+                "10.0.0.9",
+                ("10.0.9.1", 2),
+                "10.0.9.1",
+                &["10.0.9.1", "10.0.0.1"],
+            ),
+            (&["127.0.0.1"], "10.0.0.9", (GROUP, 2), "10.0.0.1", &[]),
+            (
+                &["127.0.0.1"],
+                "10.0.0.1",
+                (GROUP, 2),
+                "10.0.0.1",
+                &["127.0.0.1"],
+            ),
+            (&["fe80::2%2"], "fe80::9", (GROUP_V6, 2), "::", &["fe80::2"]),
+            (&["fe80::2%2"], "fe80::9", (GROUP_V6, 3), "::", &[]),
+            (&["fe80::2%3"], "fe80::9", (GROUP_V6, 3), "::", &[]),
+            (&["fe80::2%2"], "fe80::9", (GROUP_V6, 0), "::", &["fe80::2"]),
+            (&["10.0.0.1"], "fe80::9", (GROUP_V6, 2), "::", &[]),
+            (&["fe80::2%2"], "10.0.0.9", (GROUP, 2), "10.0.0.1", &[]),
+            (
+                &[],
+                "10.0.0.9",
+                (GROUP, 2),
+                "10.0.0.1",
+                &["10.0.0.1", "0.0.0.0"],
+            ),
+            (&[], "fe80::9", (GROUP_V6, 2), "::", &["::"]),
+        ];
+        for (listed, client, (to, came_in_on), from, answer) in cases {
+            let listened = match listed {
+                [] => Listened::Any,
+                _ => Listened::Only(listed.iter().map(|at| dest(at).into()).collect()),
+            };
+            let search = Received {
+                frame: Arc::new([]),
+                src: SocketAddr::new(ip(client), 9),
+                origin: Origin::Direct,
+                from: dest(from),
+                dest: Some(Dest {
+                    ip: ip(to),
+                    ifindex: came_in_on,
+                }),
+            };
+            let answer: Vec<_> = answer.iter().map(|a| ip(a)).collect();
+            let got = listened.sources(&search, Some(&host));
+            assert_eq!(
+                got, answer,
+                "{listed:?} asked by {client} at {to} on {came_in_on}"
+            );
+        }
+        // The interfaces of an embedded target have no number.
+        let mut unnumbered = host;
+        unnumbered.v6.push(epics_base_rs::net::ExternalAddr {
+            name: String::new(),
+            index: 0,
+            ip: ip("fe80::7"),
+        });
+        let search = Received {
+            frame: Arc::new([]),
+            src: SocketAddr::new(ip("fe80::9"), 9),
+            origin: Origin::Direct,
+            from: dest("::%3"),
+            dest: None,
+        };
+        let listed = Listened::Only(vec![dest("fe80::7%2").into()]);
+        assert_eq!(listed.sources(&search, Some(&unnumbered)), [ip("fe80::7")]);
+        let unread = Listened::Only(vec![dest("10.0.9.1").into(), dest("10.0.1.1").into()]);
+        let search = Received {
+            frame: Arc::new([]),
+            src: SocketAddr::new(ip("10.0.0.9"), 9),
+            origin: Origin::Direct,
+            from: dest("0.0.0.0"),
+            dest: None,
+        };
+        assert_eq!(
+            unread.sources(&search, None),
+            [ip("10.0.9.1"), ip("10.0.1.1")]
+        );
     }
 
     /// The collectors of a build that reads no destination.
@@ -1826,7 +2324,7 @@ pub(crate) mod tests {
             ifindex: 7,
         };
         let bound = |reads_dest| {
-            let takes = Takes::Only(vec![Asked::Addr(dest)]);
+            let takes = Takes::Only(vec![Asked::Addr(dest.into())]);
             takes.scope(Family::V6, 5076, reads_dest).unwrap()
         };
         let on_7 = "[fe80::2%7]:5076".parse().unwrap();
@@ -1834,7 +2332,7 @@ pub(crate) mod tests {
         let wildcard = "[::]:5076".parse().unwrap();
         assert_eq!(
             bound(true),
-            (wildcard, Takes::Only(vec![Asked::Addr(dest)]))
+            (wildcard, Takes::Only(vec![Asked::Addr(dest.into())]))
         );
     }
 
@@ -1944,13 +2442,12 @@ pub(crate) mod tests {
         #[test]
         fn a_tagged_search_through_the_group_is_sent_to_its_origin() {
             let (routes, lo, bytes) = forwarded();
-            let Routed::Search(search, dest) = routes.route(&bytes, &arrived(peer(), group(), lo))
-            else {
+            let Routed::Search(search) = routes.route(&bytes, &arrived(peer(), group(), lo)) else {
                 panic!("the forward is delivered");
             };
-            assert_eq!(dest, Some(Dest::anywhere(Ipv4Addr::LOCALHOST)));
+            let host = Dest::anywhere(Ipv4Addr::LOCALHOST);
+            assert_eq!((search.dest, search.from), (Some(host), host));
             assert_eq!(search.origin, Origin::FromOriginTag);
-            assert_eq!(search.reply_from, Ipv4Addr::LOCALHOST.into());
             assert_eq!(search_id(&search.frame), 7);
         }
 
@@ -1985,10 +2482,10 @@ pub(crate) mod tests {
         #[test]
         fn an_address_gained_since_is_this_hosts_after_the_next_reading() {
             let (mut routes, to_host) = renumbered();
-            let Routed::Search(search, _) = routes.route(&search_frame(1), &to_host) else {
+            let Routed::Search(search) = routes.route(&search_frame(1), &to_host) else {
                 panic!("not an address of the last reading");
             };
-            assert_eq!(search.reply_from, Ipv4Addr::new(127, 0, 0, 9).into());
+            assert_eq!(search.from, Dest::anywhere(Ipv4Addr::new(127, 0, 0, 9)));
             let host = routes.host.as_mut().expect("the interfaces");
             host.take(&Host::read().expect("the interfaces").v4);
             assert!(matches!(
@@ -2011,12 +2508,12 @@ pub(crate) mod tests {
         #[test]
         fn an_untagged_search_through_the_group_is_sent_to_the_wildcard() {
             let (routes, lo) = v4();
-            let Routed::Search(search, dest) =
+            let Routed::Search(search) =
                 routes.route(&search_frame(3), &arrived(peer(), group(), lo))
             else {
                 panic!("an untagged SEARCH through the group is delivered");
             };
-            assert_eq!(dest, Some(Dest::anywhere(Ipv4Addr::UNSPECIFIED)));
+            assert_eq!(search.dest, Some(Dest::anywhere(Ipv4Addr::UNSPECIFIED)));
             assert_eq!(search.origin, Origin::Forwarded);
         }
 
@@ -2032,10 +2529,10 @@ pub(crate) mod tests {
                 ifindex: 0,
                 drops: 0,
             };
-            let Routed::Search(search, dest) = routes.route(&search_frame(4), &unknown) else {
+            let Routed::Search(search) = routes.route(&search_frame(4), &unknown) else {
                 panic!("a SEARCH with no destination is delivered");
             };
-            assert_eq!((dest, search.origin), (None, Origin::Direct));
+            assert_eq!((search.dest, search.origin), (None, Origin::Direct));
         }
 
         #[test]
@@ -2060,13 +2557,12 @@ pub(crate) mod tests {
             };
             let lo6 = IpAddr::V6(Ipv6Addr::LOCALHOST);
             let src = SocketAddr::new(lo6, 40000);
-            let Routed::Search(search, dest) =
-                routes.route(&search_frame(5), &arrived(src, lo6, 1))
+            let Routed::Search(search) = routes.route(&search_frame(5), &arrived(src, lo6, 1))
             else {
                 panic!("a v6 SEARCH is delivered");
             };
             assert_eq!(
-                dest,
+                search.dest,
                 Some(Dest {
                     ip: lo6,
                     ifindex: 1
@@ -2097,12 +2593,11 @@ pub(crate) mod tests {
                     dest,
                     ..arrived(src, any, ifindex)
                 };
-                let Routed::Search(search, sent_to) = routes.route(&search_frame(5), &datagram)
-                else {
+                let Routed::Search(search) = routes.route(&search_frame(5), &datagram) else {
                     panic!("a v6 SEARCH is delivered");
                 };
-                assert_eq!(sent_to, dest.map(|ip| Dest { ip, ifindex: 7 }));
-                let ReplyFrom { ip, ifindex } = search.reply_from;
+                assert_eq!(search.dest, dest.map(|ip| Dest { ip, ifindex: 7 }));
+                let Dest { ip, ifindex } = search.from;
                 assert_eq!((ip, ifindex), from, "sent to {dest:?}");
             }
         }
@@ -2135,20 +2630,24 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     mod on_the_wire {
         use super::*;
+        use crate::config::Endpoint;
+        use crate::config::env::seed_env_overrides;
+        use crate::server_native::driver::DRIVER_ENV;
+        use crate::server_native::report::ServerReport;
         use crate::server_native::search::Claims;
         use crate::server_native::search_engine::{
             SearchReplier, ServerInterfaces, Transports, answer_search,
         };
+        use crate::server_native::serving::BoundPva;
         use crate::server_native::source::DynSource;
+        use crate::server_native::{PvaServerConfig, SharedSource};
         use crate::test_netns::{self, CLIENT, SERVER, on};
-        use std::net::UdpSocket;
+        use std::net::{TcpStream, UdpSocket};
         use std::time::Duration;
 
         fn replier() -> SearchReplier {
             SearchReplier {
-                claims: Arc::new(Claims::new(
-                    Arc::new(crate::server_native::SharedSource::new()) as DynSource,
-                )),
+                claims: Arc::new(Claims::new(Arc::new(SharedSource::new()) as DynSource)),
                 reactor: crate::test_reactor(),
                 transports: Transports::Tcp(5075),
                 guid: [0; 12],
@@ -2164,17 +2663,10 @@ pub(crate) mod tests {
             to: SocketAddr,
             replies: &[&str],
         ) -> Vec<u32> {
-            let port = client.local_addr().expect("the client's address").port();
-            let codec = PvaCodec { big_endian: false };
-            let mut searches = Vec::new();
-            for (seq, reply) in (0..).zip(replies) {
-                let mut search =
-                    PvaCodec::search_frame_unicast_copy(&codec.build_discover_search(seq, port));
-                let reply = reply.parse().expect("an address");
-                search[PvaHeader::SIZE + 8..][..16]
-                    .copy_from_slice(&crate::proto::ip_to_bytes(reply));
-                searches.extend(search);
-            }
+            let searches: Vec<u8> = (0..)
+                .zip(replies)
+                .flat_map(|(seq, reply)| search_naming(client, seq, reply))
+                .collect();
             let last = replies.len() as u32 - 1;
             let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);
             let until = deadline();
@@ -2189,8 +2681,7 @@ pub(crate) mod tests {
                 }
                 while let Ok(n) = client.recv(&mut buf) {
                     if n > PvaHeader::SIZE && buf[3] == Command::SearchResponse.code() {
-                        let seq = &buf[PvaHeader::SIZE + 12..][..4];
-                        got.push(u32::from_le_bytes(seq.try_into().expect("four bytes")));
+                        got.push(answered_seq(&buf[..n]));
                     }
                 }
             }
@@ -2268,11 +2759,40 @@ pub(crate) mod tests {
             beside: &dyn Fn(),
             seq: u32,
         ) -> SocketAddr {
-            let replier = replier();
+            let search = search_by(client, seq);
+            answer_of(listener, client, to, beside, &search)
+        }
+
+        /// A SEARCH that every server answers, to `client`.
+        fn search_by(client: &UdpSocket, seq: u32) -> Vec<u8> {
             let port = client.local_addr().expect("the client's address").port();
             let codec = PvaCodec { big_endian: false };
-            let search =
-                PvaCodec::search_frame_unicast_copy(&codec.build_discover_search(seq, port));
+            PvaCodec::search_frame_unicast_copy(&codec.build_discover_search(seq, port))
+        }
+
+        /// [`search_by`], answered at `reply`.
+        fn search_naming(client: &UdpSocket, seq: u32, reply: &str) -> Vec<u8> {
+            let mut search = search_by(client, seq);
+            let reply = reply.parse().expect("an address");
+            search[PvaHeader::SIZE + 8..][..16].copy_from_slice(&crate::proto::ip_to_bytes(reply));
+            search
+        }
+
+        /// The number of the SEARCH that `answer` answers.
+        fn answered_seq(answer: &[u8]) -> u32 {
+            assert_eq!(answer[3], Command::SearchResponse.code());
+            let seq = &answer[PvaHeader::SIZE + 12..][..4];
+            u32::from_le_bytes(seq.try_into().expect("four bytes"))
+        }
+
+        fn answer_of(
+            listener: &mut SearchListener,
+            client: &UdpSocket,
+            to: SocketAddr,
+            beside: &dyn Fn(),
+            search: &[u8],
+        ) -> SocketAddr {
+            let replier = replier();
             let mut buf = [0u8; 1024];
             let until = deadline();
             loop {
@@ -2281,17 +2801,66 @@ pub(crate) mod tests {
                     .set_read_timeout(Some(Duration::from_millis(10)))
                     .expect("a read timeout");
                 beside();
-                client.send_to(&search, to).expect("send a SEARCH");
+                client.send_to(search, to).expect("send a SEARCH");
                 while let Some(search) = listener.try_recv() {
                     answer_search(listener, &search, &[], Some(&replier));
                 }
                 while let Ok((n, from)) = client.recv_from(&mut buf) {
-                    assert_eq!(buf[3], Command::SearchResponse.code());
-                    if buf[..n][PvaHeader::SIZE + 12..][..4] == seq.to_le_bytes() {
+                    if answered_seq(&buf[..n]) == search_id(search) {
                         return from;
                     }
                 }
             }
+        }
+
+        /// Whether `listener` answers a SEARCH that `client` sends `to`, where
+        /// a server of every address does.
+        fn answers(
+            manager: &UdpManager,
+            listener: &mut SearchListener,
+            client: &UdpSocket,
+            to: SocketAddr,
+        ) -> bool {
+            let family = match to {
+                SocketAddr::V4(_) => Family::V4,
+                SocketAddr::V6(_) => Family::V6,
+            };
+            let mut witness = manager
+                .on_search(family, to.port(), Dests::Any, &[])
+                .expect("the collector of the listener");
+            let [by_listener, by_witness] = [1, 2].map(|guid| SearchReplier {
+                guid: [guid; 12],
+                ..replier()
+            });
+            let mut buf = [0u8; 1024];
+            // One it does not find an address for is offered it once more
+            // after the witness has it.
+            let (mut sent, mut last) = (0, 0);
+            let until = deadline();
+            while last <= 2 {
+                assert!(Instant::now() < until, "no answer from {to}");
+                sent += 1;
+                client
+                    .send_to(&search_by(client, sent), to)
+                    .expect("send a SEARCH");
+                for (listener, replier) in
+                    [(&mut *listener, &by_listener), (&mut witness, &by_witness)]
+                {
+                    while let Some(search) = listener.try_recv() {
+                        answer_search(listener, &search, &[], Some(replier));
+                    }
+                }
+                client
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .expect("a read timeout");
+                while let Ok(n) = client.recv(&mut buf) {
+                    if buf[PvaHeader::SIZE] == 1 {
+                        return true;
+                    }
+                    last = answered_seq(&buf[..n]);
+                }
+            }
+            false
         }
 
         fn v6_listener() -> SearchListener {
@@ -2445,21 +3014,28 @@ pub(crate) mod tests {
             }
             let first = global("fd00:1::2");
             let cases = [
-                (vec![first], 0, first),
-                (vec![first], 1, first),
-                (vec![first, link("s0")], 0, link("c0")),
-                (vec![link("s0"), first], 2, first),
-                (vec![global("fd00:2::2"), first], 0, first),
-                (vec![global("fd00:2::2")], 0, global("fd00:2::2")),
-                (vec![link("s0")], 1, link("c1")),
-                (vec![global("::1")], 0, link("c0")),
-                (vec![global("10.1.0.2")], 0, link("c0")),
-                (vec![first, global("0.0.0.0")], 0, link("c0")),
+                (vec![first], 0, Some(first)),
+                (vec![first], 1, Some(first)),
+                (vec![first, link("s0")], 0, Some(link("c0"))),
+                (vec![link("s0"), first], 2, Some(first)),
+                (vec![global("fd00:2::2"), first], 0, Some(first)),
+                (vec![global("fd00:2::2")], 0, Some(global("fd00:2::2"))),
+                (vec![global("fd00:3::2"), first], 0, Some(first)),
+                (vec![global("fd00:3::2")], 0, None),
+                (vec![link("s0")], 1, None),
+                (vec![global("::1")], 0, None),
+                (vec![global("10.1.0.2")], 0, None),
+                (vec![first, global("0.0.0.0")], 0, Some(link("c0"))),
             ];
             for (seq, (listed, client, from)) in (0..).zip(cases) {
                 let mut listener = listen(&listed, GROUP_V6).v6.expect("on v6");
                 let (name, client) = &clients[client];
                 let to = on(GROUP_V6, name, listener.port()).into();
+                let Some(from) = from else {
+                    let answered = answers(&manager, &mut listener, client, to);
+                    assert!(!answered, "{listed:?} searched on {name}");
+                    continue;
+                };
                 let mut got = answer_to(&mut listener, client, to, seq);
                 got.set_port(0);
                 assert_eq!(got, from, "{listed:?} searched on {name}");
@@ -2476,7 +3052,9 @@ pub(crate) mod tests {
                 (vec!["10.1.0.3"], "10.1.0.3"),
                 (vec!["10.2.0.2"], "10.2.0.2"),
                 (vec!["10.2.0.2", "10.1.0.3"], "10.1.0.3"),
-                (vec!["127.0.0.1"], "10.1.0.2"),
+                (vec!["10.3.0.2", "10.2.0.2"], "10.2.0.2"),
+                // The client is on this host.
+                (vec!["127.0.0.1"], "127.0.0.1"),
             ]) {
                 let addrs: Vec<_> = listed.iter().map(|ip| global(ip)).collect();
                 let mut listener = listen(&addrs, &GROUP_V4.to_string()).v4.expect("on v4");
@@ -2484,6 +3062,9 @@ pub(crate) mod tests {
                 let got = answer_to(&mut listener, &client, to, seq);
                 assert_eq!(got.ip(), global(from).ip(), "{listed:?}");
             }
+            let mut gone = listen(&[global("10.3.0.2")], SITE_GROUP).v4.expect("on v4");
+            let to = (GROUP_V4, gone.port()).into();
+            assert!(!answers(&manager, &mut gone, &client, to));
         }
 
         /// A socket's IPv4 memberships are counted, and an interface that is
@@ -2936,6 +3517,276 @@ pub(crate) mod tests {
             assert!(got_second.iter().all(|&id| id == 2), "{got_second:?}");
         }
 
+        /// The drivers of this build, as [`serve`] takes them.
+        const DRIVERS: &[&str] = &[
+            #[cfg(tokio_backend)]
+            "tokio",
+            "blocking",
+            "reactor",
+        ];
+
+        /// A server on `interfaces` for as long as the first is kept.
+        fn serve(driver: &str, interfaces: &[&str]) -> (Box<dyn std::any::Any>, ServerReport) {
+            let mut config = PvaServerConfig::isolated();
+            let interfaces = interfaces.iter().map(|i| Endpoint::parse(i, 0));
+            config.interfaces = interfaces.collect::<Result<_, _>>().expect("interfaces");
+            let source = Arc::new(SharedSource::new());
+            #[cfg(tokio_backend)]
+            if driver == "tokio" {
+                let server = crate::server_native::PvaServer::start(source, config);
+                let server = server.expect("a server");
+                let report = server.report();
+                return (Box::new(server), report);
+            }
+            seed_env_overrides(&[(DRIVER_ENV.into(), driver.into())].into(), true);
+            let bound = BoundPva::bind(source, config).expect("a server binds");
+            let server = bound.serve(&crate::test_reactor()).expect("a server");
+            assert_eq!(server.kind().as_str(), driver);
+            let report = server.report_handle().report();
+            (Box::new(server), report)
+        }
+
+        /// The addresses a server listens on leave the host one after the
+        /// other, and the last comes back.
+        #[epics_macros_rs::epics_test]
+        async fn a_server_answers_from_the_listed_addresses_that_are_left() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::twin_links();
+            for driver in DRIVERS {
+                // `s0` keeps an address, or the kernel's reverse path filter
+                // drops all that comes in there.
+                dual(0, "addr add 10.9.0.2/24 dev s0\n");
+                dual(1, "");
+                let listed = ["10.1.0.2", "10.2.0.2", "239.255.42.42@s0"];
+                let (server, report) = serve(driver, &listed);
+                // The server may run on this thread.
+                let searches =
+                    crate::test_reactor().spawn_blocking(move || search_as_they_leave(&report));
+                searches.await.unwrap_or_else(|e| panic!("{driver}: {e}"));
+                drop(server);
+                for link in ["s0", "s1", "c0", "c1"] {
+                    test_netns::ip(&format!("addr flush dev {link} scope global\n"));
+                }
+            }
+        }
+
+        fn search_as_they_leave(server: &ServerReport) {
+            let mut witness = UdpManager::instance(true)
+                .on_search(Family::V4, server.udp_port, Dests::Any, &[])
+                .expect("the server's collector");
+            let [(client, to), _] = dual_clients(0, [server.udp_port, 0]);
+            let sent = std::cell::Cell::new(0);
+            let send = || {
+                sent.set(sent.get() + 1);
+                let search = search_by(&client, sent.get());
+                client.send_to(&search, to).expect("send a SEARCH");
+            };
+            // The first of the SEARCHes after `last` to be answered, and from
+            // where.
+            let answered_after = |last: u32| {
+                let mut buf = [0u8; 1024];
+                let until = deadline();
+                loop {
+                    assert!(Instant::now() < until, "none after {last} answered");
+                    client
+                        .set_read_timeout(Some(Duration::from_millis(10)))
+                        .expect("a read timeout");
+                    send();
+                    while let Ok((n, from)) = client.recv_from(&mut buf) {
+                        let seq = answered_seq(&buf[..n]);
+                        if seq > last {
+                            TcpStream::connect((from.ip(), server.tcp_port))
+                                .expect("a server where the answer came from");
+                            return (seq, from.ip().to_string());
+                        }
+                    }
+                }
+            };
+            assert_eq!(answered_after(0).1, "10.1.0.2");
+            test_netns::ip("addr del 10.1.0.2/24 dev s0\n");
+            let last = sent.get();
+            assert_eq!(answered_after(last), (last + 1, "10.2.0.2".into()));
+            test_netns::ip("addr del 10.2.0.2/24 dev s1\n");
+            let last = sent.get();
+            let mut seen = Vec::new();
+            let until = deadline();
+            while !seen.contains(&(last + 3)) {
+                assert!(Instant::now() < until, "taken: {seen:?}");
+                send();
+                std::thread::sleep(Duration::from_millis(1));
+                drain(&mut witness, &mut seen);
+            }
+            test_netns::ip("addr add 10.2.0.2/24 brd + dev s1\n");
+            let (answered, from) = answered_after(last);
+            assert_eq!(from, "10.2.0.2");
+            assert!(answered > last + 3, "SEARCH {answered} answered");
+        }
+
+        /// An address that is back answers the very SEARCH that has the
+        /// interfaces read again, which none has within [`IFACE_RETRY`].
+        #[epics_macros_rs::epics_test]
+        async fn a_search_no_address_answers_has_the_interfaces_read_first() {
+            if !test_netns::enter() {
+                return;
+            }
+            let [addr, site]: [IpAddr; 2] =
+                ["10.5.0.2", SITE_GROUP].map(|ip| ip.parse().expect("an address"));
+            let interfaces = ServerInterfaces {
+                addrs: vec![SocketAddr::new(addr, 0)],
+                groups: vec![group(SITE_GROUP, None)],
+            };
+            let listeners = interfaces.listen(&UdpManager::instance(false), 0);
+            let mut listener = listeners.expect("listeners").v4.expect("on v4");
+            let collector = Arc::clone(&listener.listener.collector);
+            // The receiving thread has nothing to read the interfaces for.
+            let members = Mutex::new(std::mem::take(&mut *collector.members.lock()));
+            let mut routes = Routes {
+                port: listener.port(),
+                host: Some(HostRoutes::default()),
+            };
+            let search = Received {
+                frame: Arc::new([]),
+                src: "10.5.0.9:9".parse().expect("a client"),
+                origin: Origin::Direct,
+                from: Dest::anywhere(Family::V4.any()),
+                dest: Some(Dest::anywhere(site)),
+            };
+            test_netns::ip("addr add 10.5.0.2/24 dev lo\n");
+            for (ago, answered) in [(IFACE_RETRY / 2, false), (IFACE_RETRY, true)] {
+                let mut schedule = Schedule {
+                    stale: Arc::default(),
+                    last: Some(Reading {
+                        at: Instant::now().checked_sub(ago).expect("a host up so long"),
+                        listed: Some(vec![1]),
+                    }),
+                };
+                let on = &collector.socket;
+                take_search(&search, on, &mut schedule, &mut routes, &members, 0x10000);
+                let got = listener.try_recv().map(|s| s.reply_from.ips);
+                assert_eq!(got, answered.then(|| vec![addr]), "read {ago:?} ago");
+            }
+        }
+
+        /// The interface comes back under another index, which leaves its old
+        /// one to another interface that has the same address.
+        #[epics_macros_rs::epics_test]
+        async fn a_link_local_address_is_on_its_interface_made_again() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::link(0);
+            let addr = on(SERVER, "s0", 0);
+            let interfaces = ServerInterfaces {
+                addrs: vec![addr.into()],
+                groups: ["s0", "s1"].map(|on| group(LINK_GROUP, Some(on))).into(),
+            };
+            let manager = UdpManager::instance(false);
+            let listeners = interfaces.listen(&manager, 0);
+            let mut listener = listeners.expect("listeners").v6.expect("on v6");
+            let was = addr.scope_id();
+            test_netns::ip(&format!(
+                "link del s0\n\
+                 link add s1 index {was} type veth peer name c1\n\
+                 link set s1 addrgenmode none up\n\
+                 link set c1 addrgenmode none up\n\
+                 addr add fe80::7/64 dev s1 nodad\n\
+                 addr add {CLIENT}/64 dev c1 nodad\n\
+                 link add s0 index {} type veth peer name c0\n\
+                 link set s0 addrgenmode none up\n\
+                 link set c0 addrgenmode none up\n\
+                 addr add {SERVER}/64 dev s0 nodad\n\
+                 addr add {CLIENT}/64 dev c0 nodad\n",
+                was + 50
+            ));
+            let client = UdpSocket::bind(on(CLIENT, "c0", 0)).expect("a client");
+            let port = listener.port();
+            for (seq, to) in [(1, SERVER), (2, LINK_GROUP)] {
+                let got = answer_to(&mut listener, &client, on(to, "c0", port).into(), seq);
+                assert_eq!(got, on(SERVER, "c0", port).into(), "sent to {to}");
+            }
+            let other = UdpSocket::bind(on(CLIENT, "c1", 0)).expect("a client");
+            let to = on(LINK_GROUP, "c1", port).into();
+            assert!(!answers(&manager, &mut listener, &other, to));
+        }
+
+        /// The listener of a link-local address stays bound to the index the
+        /// interface had, so it accepts none of the circuits asked of the one
+        /// made again.
+        #[epics_macros_rs::epics_test]
+        async fn a_client_can_connect_where_an_interface_made_again_answers_from() {
+            const PUBLIC: &str = "fd00:1::2";
+            if !test_netns::enter() {
+                return;
+            }
+            let link_up = || {
+                test_netns::link(0);
+                test_netns::ip(&format!("addr add {PUBLIC}/64 dev s0 nodad\n"));
+            };
+            link_up();
+            let on_public: SocketAddr = format!("[{PUBLIC}]:0").parse().expect("an address");
+            let bound = [on(SERVER, "s0", 0).into(), on_public]
+                .map(|addr: SocketAddr| std::net::TcpListener::bind(addr).expect("a listener"));
+            let interfaces = ServerInterfaces {
+                addrs: bound
+                    .each_ref()
+                    .map(|l| l.local_addr().expect("one"))
+                    .into(),
+                groups: vec![group(LINK_GROUP, Some("s0"))],
+            };
+            let manager = UdpManager::instance(false);
+            let listeners = interfaces.listen(&manager, 0);
+            let mut listener = listeners.expect("listeners").v6.expect("on v6");
+            for made in ["first", "again"] {
+                if made == "again" {
+                    test_netns::ip("link del s0\n");
+                    link_up();
+                }
+                let client = UdpSocket::bind(on(CLIENT, "c0", 0)).expect("a client");
+                for (seq, to) in [(1, SERVER), (2, LINK_GROUP)] {
+                    let to = on(to, "c0", listener.port()).into();
+                    let from = answer_to(&mut listener, &client, to, seq).ip();
+                    let (server, scope) = match from == on_public.ip() {
+                        true => (&bound[1], 0),
+                        false => (&bound[0], on(SERVER, "s0", 0).scope_id()),
+                    };
+                    let IpAddr::V6(ip) = from else {
+                        panic!("{from} answered on v6");
+                    };
+                    let port = server.local_addr().expect("one").port();
+                    let circuit =
+                        std::net::TcpStream::connect(SocketAddrV6::new(ip, port, 0, scope));
+                    assert!(circuit.is_ok(), "{made}, {to}: {from} {circuit:?}");
+                }
+            }
+        }
+
+        /// The interface the SEARCH came in on leads nowhere there. No address
+        /// is gone, so no interface read is asked for.
+        #[epics_macros_rs::epics_test]
+        async fn a_reply_address_of_another_link_is_reached_by_that_link() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::twin_links();
+            test_netns::ip(
+                "addr add fd00:1::2/64 dev s0 nodad\n\
+                 addr add fd00:2::2/64 dev s1 nodad\n",
+            );
+            let listener = v6_listener();
+            let dest = "[fd00:2::9]:9".parse().expect("an address");
+            for ip in ["fd00:1::2", "::"] {
+                let from = ReplyFrom {
+                    ips: vec![ip.parse().expect("an address")],
+                    ifindex: on(SERVER, "s0", 0).scope_id(),
+                };
+                listener.reply(&[7; 8], dest, &from).expect("a route by s1");
+                let stale = &listener.listener.collector.ifaces_stale;
+                assert!(!stale.load(Ordering::Acquire), "from {ip}");
+            }
+        }
+
         /// The client connects to the address an answer came from, so that is
         /// the one it asked, not the one the routing table would choose.
         #[epics_macros_rs::epics_test]
@@ -3174,12 +4025,12 @@ pub(crate) mod tests {
         let mut buf = [0u8; 8];
         let pinned = Ipv4Addr::new(127, 0, 0, 2);
         listener
-            .reply(b"pinned", to, pinned.into())
+            .reply(b"pinned", to, &pinned.into())
             .expect("a pinned send");
         let (n, from) = client.recv_from(&mut buf).expect("the pinned reply");
         assert_eq!((&buf[..n], from.ip()), (&b"pinned"[..], IpAddr::V4(pinned)));
         listener
-            .reply(b"routed", to, Ipv4Addr::UNSPECIFIED.into())
+            .reply(b"routed", to, &Ipv4Addr::UNSPECIFIED.into())
             .expect("an unpinned send");
         let (n, from) = client.recv_from(&mut buf).expect("the routed reply");
         assert_eq!(
@@ -3192,7 +4043,7 @@ pub(crate) mod tests {
     /// `192.0.2.1` is documentation space, so no address of this host.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_reply_whose_source_left_the_host_goes_out_unpinned() {
+    fn a_reply_leaves_from_the_first_of_its_addresses_the_host_has() {
         let listener = UdpManager::instance(false)
             .on_search(Family::V4, 0, Dests::Any, &[])
             .expect("a collector binds");
@@ -3201,52 +4052,38 @@ pub(crate) mod tests {
             .set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .expect("a read timeout");
         let to = client.local_addr().expect("the client's address");
-        let stale = || {
-            listener
-                .listener
-                .collector
-                .ifaces_stale
-                .load(Ordering::Acquire)
+        let collector = &listener.listener.collector;
+        let reply = |bytes: &[u8], ips: &[Ipv4Addr]| {
+            collector.ifaces_stale.store(false, Ordering::Release);
+            let ips = ips.iter().copied().map(IpAddr::V4).collect();
+            let sent = listener.reply(bytes, to, &ReplyFrom { ips, ifindex: 0 });
+            (sent, collector.ifaces_stale.load(Ordering::Acquire))
         };
-        listener
-            .reply(b"held", to, Ipv4Addr::new(127, 0, 0, 2).into())
-            .expect("a pinned send");
-        assert!(!stale(), "a source of this host");
-        // The second is refused with EINVAL by every kernel, as any address
-        // that is not the host's is by one before Linux 5.4.
-        for (gone, errno) in [
-            (Ipv4Addr::new(192, 0, 2, 1), libc::ENETUNREACH),
-            (Ipv4Addr::new(224, 0, 0, 1), libc::EINVAL),
-        ] {
-            let socket = &listener.listener.collector.socket.socket;
-            let refused = crate::server_native::search_engine::send_from(
-                socket.socket(),
-                b"pin",
-                to,
-                gone.into(),
-            );
-            assert_eq!(refused.unwrap_err().raw_os_error(), Some(errno));
-            let was = &listener.listener.collector.ifaces_stale;
-            was.store(false, Ordering::Release);
-            listener
-                .reply(b"gone", to, gone.into())
-                .expect("sent as the routing table chooses");
-            assert!(stale(), "the interfaces are read again");
+        let [first, second] = [2, 3].map(|n| Ipv4Addr::new(127, 0, 0, n));
+        let gone = Ipv4Addr::new(192, 0, 2, 1);
+        // Refused with EINVAL by every kernel, as any address that is not the
+        // host's is by one before Linux 5.4.
+        let invalid = Ipv4Addr::new(224, 0, 0, 1);
+        for (nth, (ips, from, stale)) in (0u8..).zip([
+            (&[first, second][..], first, false),
+            (&[gone, second], second, true),
+            (&[invalid, gone, first], first, true),
+        ]) {
+            let (sent, found_one_gone) = reply(&[nth], ips);
+            sent.expect("a reply");
+            assert_eq!(found_one_gone, stale, "{ips:?}");
+            let mut buf = [0u8; 8];
+            let (n, sender) = client.recv_from(&mut buf).expect("the reply");
+            assert_eq!((&buf[..n], sender.ip()), (&[nth][..], from.into()));
         }
-        let mut buf = [0u8; 8];
-        let mut got = Vec::new();
-        for _ in 0..3 {
-            let (n, from) = client.recv_from(&mut buf).expect("a reply");
-            got.push((buf[..n].to_vec(), from.ip()));
+        for ips in [&[gone][..], &[invalid, gone]] {
+            let (sent, found_one_gone) = reply(b"gone", ips);
+            let errno = sent.expect_err("no address to send from").raw_os_error();
+            assert_eq!((errno, found_one_gone), (Some(libc::ENETUNREACH), true));
         }
-        assert_eq!(
-            got,
-            [
-                (b"held".to_vec(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))),
-                (b"gone".to_vec(), IpAddr::V4(Ipv4Addr::LOCALHOST)),
-                (b"gone".to_vec(), IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            ]
-        );
+        client.set_nonblocking(true).expect("set_nonblocking");
+        let unsent = client.recv(&mut [0u8; 8]).expect_err("nothing was sent");
+        assert_eq!(unsent.kind(), io::ErrorKind::WouldBlock);
     }
 
     /// A collector takes only the groups it joined, from its bind on, so

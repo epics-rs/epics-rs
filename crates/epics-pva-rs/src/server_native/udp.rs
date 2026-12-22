@@ -821,9 +821,8 @@ mod tests {
             !answers_search_to(config(false), group).await,
             "AUTO_BEACON=NO"
         );
-        // Answered from the arrival interface even when it is not listed: a
-        // group is pvxs `Broadcast`, which is never forwarded to a peer that
-        // would then find no listener for the interface.
+        // An address that no interface lists, but that the loopback one takes:
+        // the SEARCH is answered from there.
         let unlisted = crate::server_native::PvaServerConfig {
             interfaces: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)), 0).into()],
             ..config(true)
@@ -1085,7 +1084,7 @@ mod tests {
             &[],
             frame,
             udp_src,
-            reply_iface_ip.into(),
+            &reply_iface_ip.into(),
             origin,
         );
         for reply in replies {
@@ -1171,7 +1170,7 @@ mod tests {
             &[],
             &frame,
             udp_src,
-            Ipv4Addr::new(192, 168, 9, 10).into(), // NIC the SEARCH arrived on
+            &Ipv4Addr::new(192, 168, 9, 10).into(), // NIC the SEARCH arrived on
             Origin::Direct,
         );
 
@@ -1180,11 +1179,10 @@ mod tests {
             outputs,
             vec![SearchReply {
                 dest: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9999)),
-                from: Ipv4Addr::new(192, 168, 9, 10).into(),
                 bytes: golden,
             }],
-            "the decoder must return the announced reply dest, the arrival NIC, \
-             and byte-identical SEARCH_RESPONSE bytes"
+            "the decoder must return the announced reply dest and byte-identical \
+             SEARCH_RESPONSE bytes"
         );
 
         // `ignore_addrs` reads the sender: a direct SEARCH's UDP source, a
@@ -1197,7 +1195,7 @@ mod tests {
                 &[ignored],
                 &frame,
                 src,
-                Ipv4Addr::UNSPECIFIED.into(),
+                &Ipv4Addr::UNSPECIFIED.into(),
                 origin,
             )
             .is_empty()
@@ -1223,7 +1221,7 @@ mod tests {
             guid: [0; 12],
         };
         let from = ReplyFrom {
-            ip: std::net::Ipv6Addr::UNSPECIFIED.into(),
+            ips: vec![std::net::Ipv6Addr::UNSPECIFIED.into()],
             ifindex: 7,
         };
         for (announced, dest) in [
@@ -1241,11 +1239,11 @@ mod tests {
                 &[],
                 &frame,
                 "[fe80::1%7]:40000".parse().unwrap(),
-                from,
+                &from,
                 Origin::Direct,
             );
-            let to: Vec<_> = replies.iter().map(|r| (r.dest, r.from)).collect();
-            assert_eq!(to, [(dest.parse().unwrap(), from)], "announced {announced}");
+            let to: Vec<_> = replies.iter().map(|r| r.dest).collect();
+            assert_eq!(to, [dest.parse().unwrap()], "announced {announced}");
         }
     }
 

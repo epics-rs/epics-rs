@@ -255,39 +255,35 @@ pub(crate) fn filter_inbound(peer: SocketAddr, ignore_addrs: &[(IpAddr, u16)]) -
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SearchReply {
     pub(crate) dest: SocketAddr,
-    pub(crate) from: ReplyFrom,
     pub(crate) bytes: Vec<u8>,
 }
 
-/// Where a SEARCH reply leaves from, pvxs `replySrc` and `srcIface`: an
-/// unspecified `ip` and an `ifindex` of 0 leave each to the routing table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Where a SEARCH reply leaves from, pvxs `replySrc` and `srcIface`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ReplyFrom {
-    pub(crate) ip: IpAddr,
-    /// 0 under every v4 `ip`, where pvxs names the interface: Linux takes a
-    /// v4 peer with no route through it as on-link there, and the reply is
-    /// lost without an error.
+    /// The first of these the host still has. An unspecified one leaves the
+    /// choice to the routing table.
+    pub(crate) ips: Vec<IpAddr>,
+    /// 0 for the interface the routing table picks, as for every v4 reply,
+    /// where pvxs names one: Linux takes a v4 peer with no route through it
+    /// as on-link there, and the reply is lost without an error.
     pub(crate) ifindex: u32,
 }
 
+#[cfg(test)]
 impl From<Ipv4Addr> for ReplyFrom {
     fn from(ip: Ipv4Addr) -> Self {
         Self {
-            ip: ip.into(),
+            ips: vec![ip.into()],
             ifindex: 0,
         }
     }
 }
 
 impl ReplyFrom {
-    #[cfg(target_os = "linux")]
-    pub(crate) fn is_any(self) -> bool {
-        self.ip.is_unspecified() && self.ifindex == 0
-    }
-
     /// `ip` as a reply from here reaches it: a link-local address is one of
     /// this interface's.
-    fn reach(self, ip: IpAddr, port: u16) -> SocketAddr {
+    fn reach(&self, ip: IpAddr, port: u16) -> SocketAddr {
         let mut addr = SocketAddr::new(ip, port);
         if let SocketAddr::V6(v6) = &mut addr
             && v6.ip().is_unicast_link_local()
@@ -298,9 +294,9 @@ impl ReplyFrom {
     }
 }
 
-/// Send `bytes` to `dest` from `from`, named in an `IP_PKTINFO` or
-/// `IPV6_PKTINFO` control message as pvxs's `sendtox` does: the one wildcard
-/// collector has no per-interface socket to send from.
+/// Send `bytes` to `dest` from `src` on interface `ifindex`, named in an
+/// `IP_PKTINFO` or `IPV6_PKTINFO` control message as pvxs's `sendtox` does:
+/// the one wildcard collector has no per-interface socket to send from.
 ///
 /// Only Linux does this. Elsewhere the OS picks the source from the route to
 /// `dest`, which differs only for a multi-homed host replying to a peer that
@@ -310,16 +306,17 @@ pub(crate) fn send_from<S: std::os::fd::AsFd>(
     socket: &S,
     bytes: &[u8],
     dest: SocketAddr,
-    from: ReplyFrom,
+    src: IpAddr,
+    ifindex: u32,
 ) -> io::Result<usize> {
-    match from.ip {
+    match src {
         IpAddr::V4(src) => send_with(
             socket,
             bytes,
             dest,
             (libc::IPPROTO_IP, libc::IP_PKTINFO),
             libc::in_pktinfo {
-                ipi_ifindex: from.ifindex as libc::c_int,
+                ipi_ifindex: ifindex as libc::c_int,
                 ipi_spec_dst: libc::in_addr {
                     s_addr: u32::from(src).to_be(),
                 },
@@ -335,7 +332,7 @@ pub(crate) fn send_from<S: std::os::fd::AsFd>(
                 ipi6_addr: libc::in6_addr {
                     s6_addr: src.octets(),
                 },
-                ipi6_ifindex: from.ifindex,
+                ipi6_ifindex: ifindex,
             },
         ),
     }
@@ -499,20 +496,20 @@ pub(crate) fn answer_search(
         ignore_addrs,
         &search.frame,
         search.src,
-        search.reply_from,
+        &search.reply_from,
         search.origin,
     );
-    for SearchReply { dest, from, bytes } in replies {
-        if let Err(e) = listener.reply(&bytes, dest, from) {
-            debug!(%dest, ?from, "SEARCH reply: {e}");
+    for SearchReply { dest, bytes } in replies {
+        if let Err(e) = listener.reply(&bytes, dest, &search.reply_from) {
+            debug!(%dest, from = ?search.reply_from, "SEARCH reply: {e}");
         }
     }
 }
 
 /// Process one SEARCH datagram: drain it for chained PVA messages (pvxs
 /// `udp_collector.cpp::process_one` L329) and reply to each SEARCH that
-/// matches a hosted PV. Replies leave from `reply_from` (with OS
-/// fallback), to the SEARCH payload's announced reply addr when present.
+/// matches a hosted PV. Replies leave from `reply_from`, to the SEARCH
+/// payload's announced reply addr when present.
 ///
 /// **I/O-free.** It decides *what* to send and returns it; the caller owns
 /// the socket and performs the sends ([`answer_search`]), so every driver
@@ -538,7 +535,7 @@ pub(crate) fn process_search_datagram(
     ignore_addrs: &[(IpAddr, u16)],
     frame: &[u8],
     udp_src: SocketAddr,
-    reply_from: ReplyFrom,
+    reply_from: &ReplyFrom,
     origin: Origin,
 ) -> Vec<SearchReply> {
     let mut out_dgs: Vec<SearchReply> = Vec::new();
@@ -624,7 +621,6 @@ pub(crate) fn process_search_datagram(
                         );
                         out_dgs.push(SearchReply {
                             dest: reply_dest,
-                            from: reply_from,
                             bytes: resp,
                         });
                     }
@@ -998,7 +994,7 @@ impl ServerInterfaces {
         if self.addrs.is_empty() || self.addrs.iter().any(|a| a.ip().is_unspecified()) {
             return Listened::Any;
         }
-        Listened::Only(self.addrs.iter().map(|a| Dest::of(*a)).collect())
+        Listened::only(&self.addrs)
     }
 
     /// What pvxs's listeners on the v4 collector take (`server.cpp:411-437`):
@@ -1027,7 +1023,7 @@ impl ServerInterfaces {
         let groups = self.groups.iter().filter(|g| g.group.is_ipv6());
         let takes: Vec<Asked> = listed
             .into_iter()
-            .map(Asked::Addr)
+            .map(|dest| Asked::Addr(dest.into()))
             .chain(groups.cloned().map(Asked::Group))
             .collect();
         (!takes.is_empty()).then_some(Takes::Only(takes))
@@ -1158,7 +1154,7 @@ mod tests {
                 &[],
                 &wire,
                 "127.0.0.1:5076".parse().unwrap(),
-                Ipv4Addr::LOCALHOST.into(),
+                &Ipv4Addr::LOCALHOST.into(),
                 Origin::Direct,
             );
             assert!(out.is_empty(), "length {len:#x}");
@@ -1581,7 +1577,8 @@ mod tests {
         } else {
             Vec::new()
         };
-        let only = |dest: Ipv6Addr| Some(Takes::Only(vec![Asked::Addr(Dest::anywhere(dest))]));
+        let only =
+            |dest: Ipv6Addr| Some(Takes::Only(vec![Asked::Addr(Dest::anywhere(dest).into())]));
         let cases: [(&[&str], bool, bool, Option<Takes>, Vec<Ipv4Addr>); 5] = [
             (&[], true, true, None, vec![any]),
             (&["127.0.0.1"], true, false, None, vec![Ipv4Addr::LOCALHOST]),
@@ -1619,10 +1616,11 @@ mod tests {
             addrs: vec![std::net::SocketAddrV6::new(ip, 0, 0, 3).into()],
             groups: groups.to_vec(),
         };
-        let listed = Asked::Addr(Dest {
+        let at = Dest {
             ip: ip.into(),
             ifindex: 3,
-        });
+        };
+        let listed = Asked::Addr(at.into());
         let [named, any] = groups.map(Asked::Group);
         assert_eq!(got.v6(), Some(Takes::Only(vec![listed, named, any])));
     }

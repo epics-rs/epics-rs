@@ -1,0 +1,350 @@
+//! The memory a peer's bytes can make a decode take.
+
+use super::*;
+use crate::test_alloc::peak_bytes;
+
+const BE: ByteOrder = ByteOrder::Big;
+
+/// No refused message below is long enough to be allowed more than this.
+const SMALL: usize = 8 << 20;
+
+fn reference(slot: u16) -> Vec<u8> {
+    let mut f = vec![0xFE];
+    f.extend_from_slice(&slot.to_be_bytes());
+    f
+}
+
+fn structure_of(id: &str, members: usize, member: &[u8]) -> Vec<u8> {
+    let mut f = vec![TAG_STRUCTURE];
+    encode_string_into(id, BE, &mut f);
+    encode_size_into(members as u32, BE, &mut f);
+    for i in 0..members {
+        encode_string_into(&format!("m{i}"), BE, &mut f);
+        f.extend_from_slice(member);
+    }
+    f
+}
+
+fn define(cache: &mut TypeCache, slot: u16, body: &[u8]) -> Result<FieldDesc, DecodeError> {
+    let mut f = vec![0xFD];
+    f.extend_from_slice(&slot.to_be_bytes());
+    f.extend_from_slice(body);
+    decode_type_desc_cached(&mut Cursor::new(&f[..]), BE, cache)
+}
+
+/// Slots 0 to 4, slot 4 a type of 11111 structures none of which has a leaf:
+/// a value of it is no bytes on the wire.
+fn wide_type(cache: &mut TypeCache) -> FieldDesc {
+    define(cache, 0, &structure_of("", 0, &[])).unwrap();
+    for slot in 1..4 {
+        define(cache, slot, &structure_of("", 10, &reference(slot - 1))).unwrap();
+    }
+    define(cache, 4, &structure_of("", 10, &reference(3))).unwrap()
+}
+
+fn size(n: usize) -> Vec<u8> {
+    let mut f = Vec::new();
+    encode_size_into(n as u32, BE, &mut f);
+    f
+}
+
+fn string(s: &str) -> Vec<u8> {
+    let mut f = Vec::new();
+    encode_string_into(s, BE, &mut f);
+    f
+}
+
+fn array(n: usize, element: &[u8]) -> Vec<u8> {
+    [size(n), element.repeat(n)].concat()
+}
+
+/// The client reader's walk over a complete value.
+fn walk(
+    desc: &FieldDesc,
+    wire: &[u8],
+    cache: &mut TypeCache,
+) -> Result<Option<Vec<u8>>, DecodeError> {
+    let mut all = crate::proto::BitSet::new();
+    all.set(0);
+    flatten_value_markers(wire, 0, desc, &all, BE, cache).map(|(_, rewritten)| rewritten)
+}
+
+/// `wire` is refused by the decoder and by the client reader's walk, neither
+/// having taken more than [`SMALL`].
+fn refused(desc: &FieldDesc, wire: &[u8], cache: &mut TypeCache) {
+    let (decoded, peak) =
+        peak_bytes(|| decode_pv_field_cached(desc, &mut Cursor::new(wire), BE, cache).is_ok());
+    assert!(!decoded, "decoded, taking {peak} bytes");
+    assert!(peak < SMALL, "refused after taking {peak} bytes");
+    let (walked, peak) = peak_bytes(|| walk(desc, wire, cache).is_ok());
+    assert!(!walked, "walked, taking {peak} bytes");
+    assert!(peak < SMALL, "refused after taking {peak} bytes");
+}
+
+#[test]
+fn slots_that_wrap_one_type_share_it() {
+    let mut cache = TypeCache::new();
+    wide_type(&mut cache);
+    let (_, peak) = peak_bytes(|| {
+        for slot in 5..205 {
+            define(&mut cache, slot, &structure_of("", 1, &reference(4))).unwrap();
+        }
+    });
+    assert!(peak < 1 << 20, "200 slots took {peak} bytes");
+}
+
+#[test]
+fn any_elements_of_a_referenced_type_are_paid_for() {
+    let mut cache = TypeCache::new();
+    wide_type(&mut cache);
+    let element = [&[0x01][..], &reference(4)].concat();
+    refused(&FieldDesc::VariantArray, &array(50, &element), &mut cache);
+}
+
+/// An empty array of a slot's type is no memory in the message it came in, but
+/// the reader's rewrite spells the type out for each one.
+#[test]
+fn any_elements_of_a_shared_type_are_paid_for_spelled_out() {
+    let mut cache = TypeCache::new();
+    wide_type(&mut cache);
+    define(
+        &mut cache,
+        5,
+        &[&[TAG_STRUCTURE_ARRAY][..], &reference(4)].concat(),
+    )
+    .unwrap();
+    let element = [&[0x01][..], &reference(5), &[0]].concat();
+    refused(&FieldDesc::VariantArray, &array(50, &element), &mut cache);
+
+    let m = cache.get(&5).unwrap().metrics;
+    let spelled_out = (m.nodes as usize - 1) * MEMBER_BYTES + m.text;
+    let wire = |n: usize| {
+        let long = [&[0x01, 0x60][..], &string(&"p".repeat(1 << 16))].concat();
+        [&size(n + 1)[..], &long, &element.repeat(n)].concat()
+    };
+    let fits = |n: usize| spelled_out * n <= MESSAGE_FLOOR + MESSAGE_FACTOR * wire(n).len();
+    let most = (1..).take_while(|&n| fits(n)).last().unwrap();
+    accepted(&FieldDesc::VariantArray, &wire(most), &mut cache);
+    let (outside, any) = (wire(most + 1), FieldDesc::VariantArray);
+    decode_pv_field_cached(&any, &mut Cursor::new(&outside[..]), BE, &mut cache)
+        .expect_err("outside");
+    walk(&any, &outside, &mut cache).expect_err("outside");
+}
+
+#[test]
+fn structure_elements_of_no_bytes_are_paid_for() {
+    let mut cache = TypeCache::new();
+    let FieldDesc::Structure { struct_id, fields } = wide_type(&mut cache) else {
+        unreachable!()
+    };
+    let desc = FieldDesc::StructureArray { struct_id, fields };
+    refused(&desc, &array(50, &[0x01]), &mut cache);
+}
+
+#[test]
+fn union_elements_of_no_bytes_are_paid_for() {
+    let mut cache = TypeCache::new();
+    let desc = FieldDesc::UnionArray {
+        struct_id: String::new(),
+        variants: vec![("wide".into(), wide_type(&mut cache))],
+    };
+    refused(&desc, &array(50, &[0x01, 0x00]), &mut cache);
+}
+
+#[test]
+fn a_long_id_is_paid_for_at_every_reference() {
+    let mut cache = TypeCache::new();
+    define(&mut cache, 0, &structure_of(&"i".repeat(1 << 18), 0, &[])).unwrap();
+    let element = [&[0x01][..], &reference(0)].concat();
+    refused(&FieldDesc::VariantArray, &array(50, &element), &mut cache);
+}
+
+#[test]
+fn a_union_is_paid_for_at_every_reference() {
+    let mut cache = TypeCache::new();
+    let mut union = structure_of("", 2000, &[TAG_VARIANT]);
+    union[0] = TAG_UNION;
+    define(&mut cache, 0, &union).unwrap();
+    // A null union: its type is copied and its value is one byte.
+    let element = [&[0x01][..], &reference(0), &[0xFF]].concat();
+    refused(&FieldDesc::VariantArray, &array(50, &element), &mut cache);
+}
+
+/// `wire` decodes, in one piece and through the client reader's walk.
+fn accepted(desc: &FieldDesc, wire: &[u8], cache: &mut TypeCache) -> PvField {
+    let walked = walk(desc, wire, cache).expect("walked");
+    let value = decode_pv_field_cached(desc, &mut Cursor::new(wire), BE, cache).expect("decoded");
+    let flat = walked.as_deref().unwrap_or(wire);
+    assert_eq!(
+        decode_pv_field(desc, &mut Cursor::new(flat), BE).expect("decoded from the walked bytes"),
+        value
+    );
+    value
+}
+
+#[test]
+fn large_honest_messages_still_decode() {
+    let byte = FieldDesc::Scalar(ScalarType::Byte);
+    let cache = &mut TypeCache::new();
+
+    // An image, a table of 500 columns, and 100000 rows of byte flags.
+    let image = array(4 << 20, &[7]);
+    accepted(&FieldDesc::ScalarArray(ScalarType::UByte), &image, cache);
+
+    let table = FieldDesc::Structure {
+        struct_id: "epics:nt/NTTable:1.0".into(),
+        fields: (0..500)
+            .map(|i| {
+                let column = FieldDesc::ScalarArray(ScalarType::Double);
+                (format!("column{i}"), column)
+            })
+            .collect(),
+    };
+    accepted(&table, &array(1000, &[0u8; 8]).repeat(500), cache);
+
+    let rows = FieldDesc::StructureArray {
+        struct_id: "row_t".into(),
+        fields: ["enabled", "connected", "acknowledged"]
+            .map(|name| (name.to_string(), byte.clone()))
+            .into_iter()
+            .collect(),
+    };
+    accepted(&rows, &array(100_000, &[0x01, 1, 0, 1]), cache);
+
+    // The same rows as `any`s that name their type by reference.
+    define(cache, 9, &structure_of("row_t", 3, &[0x20])).unwrap();
+    let row = [&[0x01][..], &reference(9), &[1, 0, 1]].concat();
+    accepted(&FieldDesc::VariantArray, &array(100_000, &row), cache);
+}
+
+#[test]
+fn a_pv_request_of_thousands_of_fields_decodes_from_a_reference() {
+    let mut cache = TypeCache::new();
+    let empty = structure_of("", 0, &[]);
+    let desc = define(&mut cache, 0, &structure_of("", 5000, &empty)).unwrap();
+    let again = decode_type_desc_cached(&mut Cursor::new(&reference(0)[..]), BE, &mut cache);
+    assert_eq!(again.unwrap(), desc);
+    accepted(&desc, &[], &mut cache);
+}
+
+/// The type of a monitor is agreed at INIT, so an update pays only for what it
+/// brings.
+#[test]
+fn an_update_of_a_wide_type_may_be_short() {
+    let mut cache = TypeCache::new();
+    let FieldDesc::Structure { struct_id, fields } = wide_type(&mut cache) else {
+        unreachable!()
+    };
+    let mut fields = fields.into_vec();
+    fields.extend(fields.clone());
+    fields.push(("last".into(), FieldDesc::Scalar(ScalarType::Byte)));
+    let desc = FieldDesc::Structure {
+        struct_id,
+        fields: fields.into(),
+    };
+    let last = desc.total_bits() - 1;
+    let mut changed = crate::proto::BitSet::new();
+    changed.set(last);
+    let value = decode_pv_field_with_bitset_cached(
+        &desc,
+        &changed,
+        0,
+        &mut Cursor::new(&[5][..]),
+        BE,
+        &mut cache,
+    )
+    .unwrap();
+    let PvField::Structure(s) = value else {
+        unreachable!()
+    };
+    assert_eq!(
+        s.fields.last().unwrap().1,
+        PvField::Scalar(ScalarValue::Byte(5))
+    );
+}
+
+/// `any[]` of `n` empty structures with an id of `ID` bytes, each a reference:
+/// the id is charged for the type and again for the value.
+#[test]
+fn a_message_is_refused_just_past_its_allowance() {
+    const ID: usize = 1 << 10;
+    let mut cache = TypeCache::new();
+    define(&mut cache, 0, &structure_of(&"i".repeat(ID), 0, &[])).unwrap();
+    let element = [&[0x01][..], &reference(0)].concat();
+    let fits = |n: usize| 2 * ID * n <= MESSAGE_FLOOR + MESSAGE_FACTOR * array(n, &element).len();
+    let most = (1..).take_while(|&n| fits(n)).last().unwrap();
+
+    let mut decode = |n: usize| {
+        let wire = array(n, &element);
+        decode_pv_field_cached(
+            &FieldDesc::VariantArray,
+            &mut Cursor::new(&wire[..]),
+            BE,
+            &mut cache,
+        )
+    };
+    decode(most).expect("inside");
+    let e = decode(most + 1).expect_err("outside");
+    assert!(e.to_string().contains("too much memory"), "{e}");
+    decode(most).expect("each message has an allowance of its own");
+}
+
+#[test]
+fn a_connection_is_refused_just_past_what_its_slots_may_hold() {
+    let id = 1 << 20;
+    let slot_bytes = size_of::<CachedType>() + id;
+    let most = (MAX_HELD_BYTES / slot_bytes) as u16;
+    let body = structure_of(&"i".repeat(id), 0, &[]);
+    let mut cache = TypeCache::new();
+    for slot in 0..most {
+        define(&mut cache, slot, &body).expect("inside");
+    }
+    let e = define(&mut cache, most, &body).expect_err("outside");
+    assert!(e.to_string().contains("type cache"), "{e}");
+    // A slot already bound keeps its type and takes nothing more.
+    define(&mut cache, 0, &body).expect("bound already");
+    cache.clear();
+    define(&mut cache, 0, &body).expect("a cleared cache holds nothing");
+}
+
+#[test]
+fn a_descriptor_is_refused_just_past_its_text() {
+    // Two members, `a` and `b`, of a type whose id is given once.
+    let two = |id: usize| {
+        let mut f = vec![TAG_STRUCTURE, 0xFF, 2, 1, b'a', 0xFD, 0, 0];
+        f.extend_from_slice(&structure_of(&"i".repeat(id), 0, &[]));
+        f.extend_from_slice(&[1, b'b']);
+        f.extend_from_slice(&reference(0));
+        f
+    };
+    let most = MAX_FIELD_TEXT / 2 - 1;
+    let decode = |f: Vec<u8>| decode_type_desc(&mut Cursor::new(&f[..]), BE);
+    decode(two(most)).expect("inside");
+    let e = decode(two(most + 1)).expect_err("outside");
+    assert!(e.to_string().contains("MAX_FIELD_TEXT"), "{e}");
+}
+
+#[test]
+fn a_seeded_slot_measures_as_a_defined_one() {
+    let mut cache = TypeCache::new();
+    let mut union = structure_of("u_t", 3, &structure_of("s_t", 2, &[TAG_VARIANT]));
+    union[0] = TAG_UNION;
+    let body = structure_of("top_t", 2, &union);
+    for body in [union, body] {
+        cache.clear();
+        let desc = define(&mut cache, 0, &body).unwrap();
+        let (defined, measured) = (
+            cache.get(&0).unwrap().metrics,
+            CachedType::new(desc).metrics,
+        );
+        assert_eq!(
+            (defined.nodes, defined.height, defined.text, defined.copy),
+            (
+                measured.nodes,
+                measured.height,
+                measured.text,
+                measured.copy
+            )
+        );
+    }
+}

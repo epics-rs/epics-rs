@@ -29,7 +29,7 @@
 // seam; 672 run, 672 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -1321,17 +1321,17 @@ impl Drop for AbortOnDrop {
 /// have a bound of their own: `max_subscribers` limits those in use, and the
 /// cache keeps at most `max_entries` idle ones ([`Entries::idle`]).
 struct ChannelEntry {
-    /// Its name, and where the downstream channels open on it are.
-    upstream_name: String,
-    downstream: Arc<Downstream>,
+    /// The upstream channel a search or channel admission opened, without a
+    /// monitor — pva2pva `ChannelCacheEntry::channel`. `None` for a channel
+    /// only the MONITOR path has asked for. Declared, so dropped, before
+    /// `monitors`: its end closes the downstream channels open on it, and a
+    /// monitor queue that ends while its channel is open is a FINISH, which
+    /// the client takes for good.
+    upstream: Option<UpstreamHold>,
     /// Upstream monitor variants for this channel, keyed by serialized
     /// downstream pvRequest bytes (see [`pv_request_key`]). pva2pva
     /// `ChannelCacheEntry::mon_entries`.
     monitors: HashMap<Vec<u8>, Arc<UpstreamEntry>>,
-    /// The upstream channel a search or channel admission opened, without a
-    /// monitor — pva2pva `ChannelCacheEntry::channel`. `None` for a channel
-    /// only the MONITOR path has asked for.
-    upstream: Option<UpstreamHold>,
 }
 
 /// An upstream channel held open, connected or not, for as long as its cache
@@ -1403,7 +1403,7 @@ impl Drop for Opening {
                 Link::Opening(_) => Some(Link::Failed),
                 _ => Some(Link::Ended),
             });
-            self.downstream.unregister(&self.upstream, &self.link);
+            self.downstream.end(&self.upstream, &self.link);
         }
     }
 }
@@ -1515,19 +1515,20 @@ impl HoldLink {
 /// The downstream channels open on each upstream channel: p4p
 /// `GWUpstream::dschans` (`pvxs_gw.h:83`), which its upstream's disconnect
 /// closes and for which its sweep keeps the upstream (`pvxs_gw.cpp:111-123`,
-/// `:919`). Kept by upstream name and shared with each hold of that name, not
-/// in one hold: the server reports a channel's open and close outside the
-/// cache's lock, and an operator drop may replace a hold under open channels. Each live hold's link is here too, so
-/// a channel attaching reads its upstream's connection as p4p reads
+/// `:919`). Shared by the holds of every name, and each channel kept with the
+/// link of the hold it attached to: the server reports a channel's open and
+/// close outside the cache's lock, so a removed hold may end once channels are
+/// open on the one that replaced it. Each live hold's link is here too, so a
+/// channel attaching reads its upstream's connection as p4p reads
 /// `connector->connected()` (`pvxs_gw.cpp:818-823`).
 #[derive(Default)]
 struct Downstream(parking_lot::Mutex<DownstreamChannels>);
 
 #[derive(Default)]
 struct DownstreamChannels {
-    /// Each upstream's open downstream channels; an upstream is listed only
-    /// while one is open.
-    by_upstream: HashMap<String, HashSet<ChannelControl>>,
+    /// Each upstream's open downstream channels, with the link each attached
+    /// to; an upstream is listed only while one is open.
+    by_upstream: HashMap<String, HashMap<ChannelControl, Option<Arc<HoldLink>>>>,
     /// The upstream each open downstream channel attached to, so its close
     /// detaches from that one whatever the pvlist maps its name to by then.
     attached: HashMap<ChannelControl, String>,
@@ -1535,22 +1536,31 @@ struct DownstreamChannels {
     links: HashMap<String, Arc<HoldLink>>,
 }
 
+impl DownstreamChannels {
+    /// The channels attached to `link`, a hold's of `upstream`.
+    fn open_on(&self, upstream: &str, link: &HoldLink) -> Vec<ChannelControl> {
+        let open = self.by_upstream.get(upstream).into_iter().flatten();
+        open.filter(|(_, on)| on.as_deref().is_some_and(|on| std::ptr::eq(on, link)))
+            .map(|(channel, _)| channel.clone())
+            .collect()
+    }
+}
+
 impl Downstream {
-    /// Attaches `channel` to `upstream`, and closes it unless `upstream`'s
-    /// hold is connected: a loss or drop before the attach closed nothing.
-    /// Read after the insert, the link misses no loss: one landing later
-    /// closes the channel through [`Self::lose`].
+    /// Attaches `channel` to `upstream`'s live hold, and closes it unless that
+    /// is connected: a loss or end before the attach closed nothing. Read
+    /// after the insert, the link misses neither: one landing later closes
+    /// the channel through [`Self::lose`] or [`Self::end`].
     fn attach(&self, upstream: &str, channel: &ChannelControl) {
         let up = {
             let c = &mut *self.0.lock();
+            let link = c.links.get(upstream).cloned();
             c.by_upstream
                 .entry(upstream.to_owned())
                 .or_default()
-                .insert(channel.clone());
+                .insert(channel.clone(), link.clone());
             c.attached.insert(channel.clone(), upstream.to_owned());
-            c.links
-                .get(upstream)
-                .is_some_and(|link| matches!(link.get(), Link::Up))
+            link.is_some_and(|link| matches!(link.get(), Link::Up))
         };
         if !up {
             channel.close();
@@ -1573,27 +1583,29 @@ impl Downstream {
             .insert(upstream.to_owned(), Arc::clone(link));
     }
 
-    /// Unregisters `link` unless a newer hold of `upstream` replaced it.
-    fn unregister(&self, upstream: &str, link: &Arc<HoldLink>) {
-        let c = &mut *self.0.lock();
-        if c.links.get(upstream).is_some_and(|l| Arc::ptr_eq(l, link)) {
-            c.links.remove(upstream);
+    /// The hold of `upstream` on `link` ended, its link already moved:
+    /// unregister it unless a newer hold replaced it, and close the channels
+    /// attached to it. Its upstream has not gone, so a put or RPC running
+    /// there has its answer first, as its client would send it again.
+    fn end(&self, upstream: &str, link: &Arc<HoldLink>) {
+        let open = {
+            let c = &mut *self.0.lock();
+            if c.links.get(upstream).is_some_and(|l| Arc::ptr_eq(l, link)) {
+                c.links.remove(upstream);
+            }
+            c.open_on(upstream, link)
+        };
+        for channel in open {
+            channel.close_when_answered();
         }
     }
 
-    /// `link` went from connected to disconnected: close what is open on
-    /// `upstream`, if `link` is its live hold's and not one that lost the race
-    /// to place it ([`ChannelCache::place_hold`]).
+    /// `link`, a hold's of `upstream`, went from connected to disconnected:
+    /// close the channels attached to it.
     fn lose(&self, upstream: &str, link: &HoldLink) {
-        if link.update(|link| matches!(link, Link::Up).then(|| Link::Down(Instant::now())))
-            && self
-                .0
-                .lock()
-                .links
-                .get(upstream)
-                .is_some_and(|live| std::ptr::eq(Arc::as_ptr(live), link))
-        {
-            for channel in self.open_on(upstream) {
+        if link.update(|link| matches!(link, Link::Up).then(|| Link::Down(Instant::now()))) {
+            let open = self.0.lock().open_on(upstream, link);
+            for channel in open {
                 channel.close();
             }
         }
@@ -1621,20 +1633,6 @@ impl Downstream {
     /// downstream channel is open on it, or an admission waits on it.
     fn needs(&self, upstream: &str, link: &HoldLink) -> bool {
         link.admitted() || self.in_use(upstream)
-    }
-
-    fn open_on(&self, upstream: &str) -> Vec<ChannelControl> {
-        let c = self.0.lock();
-        let open = c.by_upstream.get(upstream);
-        open.into_iter().flatten().cloned().collect()
-    }
-
-    /// The gateway gave `upstream` up, which has not gone: a put or RPC
-    /// running there has its answer first, as its client would send it again.
-    fn give_up(&self, upstream: &str) {
-        for channel in self.open_on(upstream) {
-            channel.close_when_answered();
-        }
     }
 }
 
@@ -1716,11 +1714,12 @@ impl Drop for Admitting<'_> {
     }
 }
 
-/// An admission waiting on the link returns once the hold is gone.
+/// An admission waiting on the link returns once the hold is gone, and the
+/// downstream channels attached to it close.
 impl Drop for UpstreamHold {
     fn drop(&mut self) {
         self.link.update(|_| Some(Link::Ended));
-        self.downstream.unregister(&self.upstream, &self.link);
+        self.downstream.end(&self.upstream, &self.link);
     }
 }
 
@@ -1741,24 +1740,11 @@ impl Drop for Reading {
     }
 }
 
-/// However an entry leaves the cache, the downstream channels open on it end
-/// before its monitors' queues do: a queue that ends while its channel is open
-/// is a FINISH, which the client takes for good. The hold ends first, so a
-/// channel attaching from then on closes itself ([`Downstream::attach`]).
-impl Drop for ChannelEntry {
-    fn drop(&mut self) {
-        self.upstream = None;
-        self.downstream.give_up(&self.upstream_name);
-    }
-}
-
 impl ChannelEntry {
-    fn new(upstream_name: &str, downstream: &Arc<Downstream>) -> Self {
+    fn new() -> Self {
         Self {
-            upstream_name: upstream_name.to_owned(),
-            downstream: Arc::clone(downstream),
-            monitors: HashMap::new(),
             upstream: None,
+            monitors: HashMap::new(),
         }
     }
 
@@ -1868,16 +1854,11 @@ impl Entries {
     }
 
     /// Cache `entry` in place of the variant its key had.
-    fn place(
-        &mut self,
-        entry: &Arc<UpstreamEntry>,
-        downstream: &Arc<Downstream>,
-        deferred: &mut Deferred,
-    ) {
+    fn place(&mut self, entry: &Arc<UpstreamEntry>, deferred: &mut Deferred) {
         let replaced = self
             .channels
             .entry(entry.pv_name.clone())
-            .or_insert_with(|| ChannelEntry::new(&entry.pv_name, downstream))
+            .or_insert_with(ChannelEntry::new)
             .monitors
             .insert(entry.req_key.clone(), Arc::clone(entry));
         if let Some(replaced) = replaced {
@@ -1916,9 +1897,7 @@ impl Entries {
             .monitors
             .extend(channel.monitors.remove(&entry.req_key));
         if channel.monitors.is_empty() && channel.upstream.is_none() {
-            deferred
-                .channels
-                .extend(self.channels.remove(&entry.pv_name));
+            self.channels.remove(&entry.pv_name);
         } else {
             self.offer(&entry.pv_name);
         }
@@ -2817,7 +2796,7 @@ impl ChannelCache {
                     }
                     let entry = Arc::clone(&fresh.entry);
                     entry.poke();
-                    entries.place(&entry, &self.downstream, deferred);
+                    entries.place(&entry, deferred);
                     deferred.starts.push(fresh);
                     entry
                 };
@@ -3050,7 +3029,7 @@ impl ChannelCache {
             entries
                 .channels
                 .entry(pv_name.to_string())
-                .or_insert_with(|| ChannelEntry::new(pv_name, &self.downstream))
+                .or_insert_with(ChannelEntry::new)
                 .upstream
                 .replace(fresh),
         );
@@ -3201,19 +3180,13 @@ impl ChannelCache {
             idle,
             opening,
         } = &mut *entries;
-        let Deferred {
-            channels: emptied,
-            monitors,
-            holds,
-            ..
-        } = evicted;
-        let empty = |name: &String, channel: &mut ChannelEntry| {
+        channels.retain(|name, channel| {
             let had_monitors = !channel.monitors.is_empty();
             // Evict idle monitor variants within the channel, then drop the
             // channel itself once it holds no variant. cacheSize / the
             // cleaner counter are channel-level, so an evicted variant of a
             // still-busy channel does not count as a removed channel.
-            monitors.extend(
+            evicted.monitors.extend(
                 channel
                     .monitors
                     .extract_if(|_, entry| {
@@ -3241,7 +3214,7 @@ impl ChannelCache {
             // exactly one idle tick, unless the downstream side needs it, as
             // p4p's sweep skips an upstream a downstream channel holds
             // (pvxs_gw.cpp:919).
-            holds.extend(channel.upstream.take_if(|hold| {
+            evicted.holds.extend(channel.upstream.take_if(|hold| {
                 !self.downstream.needs(name, &hold.link) && !hold.link.take_poke()
             }));
             if channel.opening_alone().is_none() {
@@ -3249,9 +3222,8 @@ impl ChannelCache {
             } else if had_monitors {
                 opening.offer(name.clone());
             }
-            channel.monitors.is_empty() && channel.upstream.is_none()
-        };
-        emptied.extend(channels.extract_if(empty).map(|(_, channel)| channel));
+            !channel.monitors.is_empty() || channel.upstream.is_some()
+        });
         // pva2pva bumps `cleanerRuns` every sweep and `cleanerDust` by the
         // number of evicted CHANNELS (`chancache.cpp:112-124`,
         // `p2pApp/server.cpp:182-198`); both surface in the operator
@@ -3442,7 +3414,7 @@ impl ChannelCache {
             .lock()
             .channels
             .entry(pv_name.to_string())
-            .or_insert_with(|| ChannelEntry::new(pv_name, &self.downstream))
+            .or_insert_with(ChannelEntry::new)
             .monitors
             .insert(req_key, entry.clone());
         entry
@@ -3459,7 +3431,7 @@ impl ChannelCache {
             .lock()
             .channels
             .entry(pv_name.to_string())
-            .or_insert_with(|| ChannelEntry::new(pv_name, &self.downstream))
+            .or_insert_with(ChannelEntry::new)
             .upstream = Some(hold);
     }
 
@@ -3471,7 +3443,7 @@ impl ChannelCache {
         entries
             .channels
             .entry(pv_name.to_string())
-            .or_insert_with(|| ChannelEntry::new(pv_name, &self.downstream))
+            .or_insert_with(ChannelEntry::new)
             .upstream = Some(hold);
         entries.offer(pv_name);
     }
@@ -4352,7 +4324,7 @@ mod tests {
             .lock()
             .channels
             .entry(pv_name.into())
-            .or_insert_with(|| ChannelEntry::new(pv_name, &cache.downstream))
+            .or_insert_with(ChannelEntry::new)
             .monitors
             .insert(pv_request_key(None).unwrap(), entry.clone());
         entry
@@ -6793,6 +6765,64 @@ mod tests {
             assert!(matches!(next.poll(cx), std::task::Poll::Ready(None)));
             assert_eq!(at_end.first.get(), Some(&true), "flush: {flush}");
         }
+    }
+
+    /// A removed name's entry ends, or its upstream is lost, once a search has
+    /// held the name anew: the channels open on the old hold close, and one
+    /// open on the new hold goes on until that ends.
+    #[epics_base_rs::epics_test]
+    async fn a_removed_hold_closes_no_channel_of_the_one_after_it() {
+        for lost in [false, true] {
+            let cache = ChannelCache::new(
+                crate::test_reactor(),
+                Arc::new(PvaClient::builder().build()),
+                Period::new(Duration::from_secs(60)).unwrap(),
+            );
+            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let (old, new) = (
+                ChannelControl::new(1, tx.clone()),
+                ChannelControl::new(2, tx),
+            );
+            cache.insert_test_connection("US:A").await;
+            cache.attach_downstream("US:A", &old);
+            let removed = cache.entries.lock().channels.remove("US:A").unwrap();
+            cache.insert_test_connection("US:A").await;
+            cache.attach_downstream("US:A", &new);
+            if lost {
+                let link = Arc::clone(&removed.upstream.as_ref().unwrap().link);
+                cache.downstream.lose("US:A", &link);
+            } else {
+                drop(removed);
+            }
+            assert_eq!(closed.try_recv().ok(), Some(old), "lost: {lost}");
+            assert!(closed.try_recv().is_err(), "lost: {lost}");
+            assert!(cache.drop_entry("US:A").await);
+            assert_eq!(closed.try_recv().ok(), Some(new), "lost: {lost}");
+        }
+    }
+
+    /// A channel that attaches to a hold as the cleaner takes it away, its
+    /// entry kept for a monitor, closes with the hold.
+    #[epics_base_rs::epics_test]
+    async fn a_channel_attached_to_a_hold_being_swept_closes() {
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let open = ChannelControl::new(1, tx);
+        cache.insert_test_connection("US:A").await;
+        let _monitor = cache.insert_parked("US:A", Vec::new()).fanout.subscribe();
+        cache.cleanup_tick_for_test().await;
+        assert_eq!(cache.held_up("US:A"), Some(true), "poked, it outlives one");
+        cache.locked(|entries, deferred| {
+            cache.sweep(entries, deferred);
+            cache.attach_downstream("US:A", &open);
+        });
+        assert_eq!(cache.names().await, ["US:A"]);
+        assert_eq!(cache.held_up("US:A"), None);
+        assert_eq!(closed.try_recv().ok(), Some(open));
     }
 
     /// One PV asked for under several distinct pvRequests is ONE cached

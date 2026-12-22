@@ -8052,23 +8052,24 @@ mod tests {
         frame
     }
 
+    fn warnings_of_a_burst(u: &mut UdpTransport) -> Vec<String> {
+        use futures_util::FutureExt;
+        warnings(|| {
+            u.burst()
+                .send(&mut discover())
+                .now_or_never()
+                .expect("nothing is sent")
+        })
+    }
+
     /// One group on two interfaces is two destinations: each has its own
     /// outage, which warns once and names its interface, whatever the other
     /// does and however often the list is worked out again.
     #[epics_macros_rs::epics_test]
     async fn an_outage_on_one_interface_is_not_the_others() {
-        use futures_util::FutureExt;
         let group = "224.0.0.1:9";
         let mut u = sends_to(vec![on_iface(group, 0, "a"), on_iface(group, 0, "b")]).await;
-        let burst = |u: &mut UdpTransport| {
-            warnings(|| {
-                u.burst()
-                    .send(&mut discover())
-                    .now_or_never()
-                    .expect("nothing is sent")
-            })
-        };
-        let first = burst(&mut u);
+        let first = warnings_of_a_burst(&mut u);
         assert_eq!(first.len(), 2, "{first:?}");
         assert!(first[0].contains("224.0.0.1:9@a"), "{first:?}");
         assert!(first[1].contains("224.0.0.1:9@b"), "{first:?}");
@@ -8082,9 +8083,38 @@ mod tests {
         };
         assert!(u.destinations.refresh_from(Ok(changed)));
         u.destinations.targets[1].sent(Ok(()));
-        let second = burst(&mut u);
+        let second = warnings_of_a_burst(&mut u);
         assert_eq!(second.len(), 1, "{second:?}");
         assert!(second[0].contains("224.0.0.1:9@b"), "{second:?}");
+    }
+
+    /// An interface that is listed and that the system then refuses for the
+    /// send is an outage of its destination, warned once.
+    #[epics_macros_rs::epics_test]
+    async fn an_interface_the_system_refuses_is_an_outage() {
+        let mut u = sends_to(vec![
+            on_iface("224.0.0.1:9", 0, "gone0"),
+            on_iface("[ff02::1]:9", 0, "gone0"),
+        ])
+        .await;
+        u.search_socket_v6 = Some(Rebinding::new(
+            "test v6 search socket",
+            bind_search_udp_v6().await.expect("v6 search socket"),
+            || async { None },
+        ));
+        let gone = crate::config::iface::Iface {
+            name: "gone0".to_owned(),
+            index: i32::MAX as u32,
+            v4: vec![Ipv4Addr::new(203, 0, 113, 99)],
+            bcast: Vec::new(),
+            v6: None,
+        };
+        u.destinations.host.names = Some(crate::config::IfaceMap::from_ifaces(vec![gone]));
+        let first = warnings_of_a_burst(&mut u);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert!(first[0].contains("224.0.0.1:9@gone0"), "{first:?}");
+        assert!(first[1].contains("[ff02::1]:9@gone0"), "{first:?}");
+        assert_eq!(warnings_of_a_burst(&mut u), [""; 0]);
     }
 
     /// Every host has joined 224.0.0.1 on every interface, so the test's

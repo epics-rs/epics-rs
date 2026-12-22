@@ -438,9 +438,10 @@ impl PvRequestExpr {
     /// This rejects the lenient pvDataCPP extensions that [`parse`] accepts
     /// — brace member groups (`field(v{a,b})`), per-field option brackets
     /// (`field(v[deadband=abs:1.0])`), quoted option values, and option
-    /// values containing `:`/`-`/`+` — so a request string accepted here is
-    /// also accepted by pvxs `RequestBuilder::pvRequest()`. Use it on call
-    /// sites that advertise pvxs request-builder compatibility; use
+    /// values containing `:`/`-`/`+` or that are the words `field` or
+    /// `record` — so a request string accepted here is also accepted by pvxs
+    /// `RequestBuilder::pvRequest()`, unless it ends in a space, which only
+    /// pvxs refuses. Use it on call sites that advertise pvxs request-builder compatibility; use
     /// [`parse`] where the extended pvData filter syntax is intended.
     ///
     /// [`parse`]: Self::parse
@@ -753,7 +754,8 @@ impl<'a> Parser<'a> {
                 self.advance(1);
                 Ok(Token::Equal)
             }
-            _ if is_ident_start(c) => {
+            // A pvxs name may start with any character it may hold.
+            _ if is_ident_start(c) || (self.strict && is_ident(c)) => {
                 let start = self.pos;
                 while let Some(c) = self.peek_char() {
                     if is_ident(c) {
@@ -987,9 +989,16 @@ impl<'a> Parser<'a> {
         self.skip_whitespace();
         if self.strict {
             // pvxs `parse_options` (clientreq.cpp:255-268) requires the value
-            // to be a `name` token (`[A-Za-z0-9._]+`); quoted strings and
-            // `:`/`-`/`+`-bearing runs are outside its grammar.
-            return self.lex_value_strict();
+            // to be a `name` token, which `field` and `record` are not.
+            let pos = self.pos;
+            return match self.lex()? {
+                Token::Name(value) => Ok(value),
+                got => Err(PvRequestParseError::Expected {
+                    pos,
+                    want: "name option value (pvxs grammar)".into(),
+                    got: format!("{got:?}"),
+                }),
+            };
         }
         if self.peek_char() == Some('"') {
             return self.lex_quoted_value();
@@ -1006,33 +1015,6 @@ impl<'a> Parser<'a> {
             return Err(PvRequestParseError::Expected {
                 pos: self.pos,
                 want: "option value".into(),
-                got: self
-                    .peek_char()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "EOF".into()),
-            });
-        }
-        Ok(self.input[start..self.pos].to_string())
-    }
-
-    /// Lex an option value under the strict pvxs grammar: a single `name`
-    /// token (`[A-Za-z0-9._]+`). Rejects quoted strings and any run that
-    /// stops on a non-`name` character (`:`, `-`, `+`), matching pvxs
-    /// `parse_options` requiring `lextok==name` for the value
-    /// (clientreq.cpp:262-263).
-    fn lex_value_strict(&mut self) -> Result<String, PvRequestParseError> {
-        let start = self.pos;
-        while let Some(c) = self.peek_char() {
-            if is_ident(c) {
-                self.advance(c.len_utf8());
-            } else {
-                break;
-            }
-        }
-        if self.pos == start {
-            return Err(PvRequestParseError::Expected {
-                pos: self.pos,
-                want: "name option value (pvxs grammar)".into(),
                 got: self
                     .peek_char()
                     .map(|c| c.to_string())
@@ -1201,9 +1183,7 @@ impl<'a> Parser<'a> {
                 }
                 Token::Name(key) if !after_pair => {
                     self.expect(Token::Equal)?;
-                    // Strict values are pvxs `name` tokens (lex_value routes
-                    // to lex_value_strict here); the parsed-text path is
-                    // always string-typed (pvxs PVRParser stores
+                    // The parsed-text path is always string-typed (pvxs PVRParser stores
                     // `string pipeline = "true"`, testpvreq.cpp:232-256).
                     let val = self.lex_value()?;
                     let val = ScalarValue::String(val.into());
@@ -2460,6 +2440,41 @@ mod tests {
             "pvxs value is a name token; ':' ends it and the trailing run is a parse error"
         );
         assert!(PvRequestExpr::parse("record[deadband=abs:1.0]").is_ok());
+    }
+
+    /// pvxs lexes `field` and `record` as keywords wherever they stand
+    /// (clientreq.cpp:180-189), so neither is an option value.
+    #[test]
+    fn pvxs_compat_rejects_a_keyword_as_option_value() {
+        for word in ["field", "record"] {
+            for request in [
+                format!("record[a={word}]"),
+                format!("record[a= {word}]"),
+                format!("record[a=b,c={word}]"),
+                format!("record[{word}=a]"),
+                format!("field({word})"),
+            ] {
+                assert!(
+                    PvRequestExpr::parse_pvxs_compat(&request).is_err(),
+                    "pvxs refuses {request}"
+                );
+            }
+            assert!(PvRequestExpr::parse(&format!("record[a={word}]")).is_ok());
+        }
+    }
+
+    /// Names that only look like a keyword, or start with a digit or a dot,
+    /// are pvxs `name` tokens.
+    #[test]
+    fn pvxs_compat_accepts_every_name_as_option_value() {
+        for value in ["fields", "field.a", "_record", "Field", "4", ".5", "."] {
+            let request = format!("record[a={value}]");
+            let expr = PvRequestExpr::parse_pvxs_compat(&request).expect(&request);
+            assert_eq!(expr.record_options, [rec_s("a", value)]);
+        }
+        let dotted = PvRequestExpr::parse_pvxs_compat("field(.value)").unwrap();
+        let plain = PvRequestExpr::parse_pvxs_compat("field(value)").unwrap();
+        assert_eq!(dotted.to_field_desc(), plain.to_field_desc());
     }
 
     /// pvxs `PVRParser::lex` (clientreq.cpp:146-147) skips only the literal

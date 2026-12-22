@@ -922,8 +922,13 @@ impl CaServer {
         let runtime = tokio::runtime::Handle::try_current().expect(
             "CaServer::run_with_shell is awaited on the runtime its listeners bind sockets to",
         );
-        let mut started = Started::default();
-        let mut server_handle = started.spawn(&runtime, async move { server_clone.run().await });
+        // Dropped with this future too, so a caller that gives up on it stops
+        // the server as the shell's end does.
+        let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        let mut server_handle = runtime.spawn(async move {
+            let stopped = async { drop(stopped.await) };
+            server_clone.run_until(stopped).await
+        });
         if let Some(ended) =
             epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await
         {
@@ -948,7 +953,7 @@ impl CaServer {
             Err(e) => Ok(Err(format!("could not start the _main_ thread: {e}"))),
         };
 
-        server_handle.abort();
+        drop(serving);
         let _ = server_handle.await;
 
         match shell_result {
@@ -988,12 +993,25 @@ impl CaServer {
     /// Run the server (UDP + TCP + beacon + scan scheduler).
     /// This function runs indefinitely.
     pub async fn run(&self) -> CaResult<()> {
-        // Every listener, poller and signal task below opens a socket or arms
-        // a timer, so all of them are reactor-bound. `run` is the entry the
-        // caller awaits on the runtime that owns them, which makes this the
-        // one place in the server that has to state the requirement — the
-        // sites themselves now take the capability instead of reading a
-        // thread-local each.
+        self.with_autosave(self.run_until(std::future::pending()))
+            .await
+    }
+
+    /// The one place either way of running starts the save task, which so
+    /// lasts as long as `runner`.
+    async fn with_autosave<T>(&self, runner: impl std::future::Future<Output = T>) -> T {
+        let (manager, config) = (self.autosave_manager.clone(), self.autosave_config.clone());
+        autosave::with_autosave(&self.db, manager, config, runner).await
+    }
+
+    /// [`Self::run`] until `stop`. However the run ends, what it owes outside
+    /// the process is done by the time this returns; see [`Leaving`].
+    async fn run_until(&self, stop: impl std::future::Future<Output = ()>) -> CaResult<()> {
+        // Every listener and poller below opens a socket or arms a timer, so
+        // all of them are reactor-bound. `run` is the entry the caller awaits
+        // on the runtime that owns them, which makes this the one place in the
+        // server that has to state the requirement — the sites themselves now
+        // take the capability instead of reading a thread-local each.
         //
         // That runtime is tokio's, not the exec model's. `CaServer` is
         // `#[cfg(not(epics_embedded_target))]`, so nothing below ever compiles
@@ -1010,15 +1028,80 @@ impl CaServer {
         // `introspection::spawn_on_the_listeners_runtime` gives for its own
         // site: whatever runtime polls `run` is by definition the one that
         // will drive the sockets `run` starts.
-        let reactor = tokio::runtime::Handle::try_current()
+        let runtime = tokio::runtime::Handle::try_current()
             .expect("CaServer::run is awaited on the runtime its listeners bind sockets to");
+        let (exiting, left) = leave_at_exit();
+        let (mut started, left_writes) = Started::new(runtime, self.audit.clone(), left);
+        tokio::pin!(stop);
+
+        // Drain coordination — shared between the TCP listener
+        // (refuses new connections while set) and the introspection /drain
+        // admin route (sets when triggered).
+        let drain = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // SIGTERM/SIGINT end the process as they end a C IOC, which has no
+        // handler, once the server is stopped and the exit callbacks have run:
+        // under an `IocApplication` that is its to do and nothing is installed
+        // here; run alone, this function does it. The rust-only drain is
+        // opt-in (`EPICS_CAS_DRAIN_GRACE_SECS` set): it takes SIGTERM from
+        // either owner, stops accepting, keeps the existing clients for the
+        // grace and then leaves the same way. The exit callbacks running are
+        // the one difference from C left (user decision 2026-10-17).
+        #[cfg(unix)]
+        use epics_base_rs::server::shutdown_signal::{self as sig, TerminateClaim};
+        // Held until the process ends, so a second SIGTERM cannot cut the
+        // exit callbacks short.
+        #[cfg(unix)]
+        let claim = self
+            .drain_grace_secs
+            .map(|grace| (TerminateClaim::new(), grace));
+        #[cfg(unix)]
+        let signal = exit_signal(!sig::application_owns(), claim.as_ref(), &drain);
+        #[cfg(not(unix))]
+        let signal = std::future::pending::<std::convert::Infallible>();
+
+        let end = tokio::select! {
+            biased;
+            by = signal => RunEnd::Signal(by),
+            () = &mut stop => RunEnd::Ended(Ok(())),
+            _ = exiting => RunEnd::Exiting,
+            ended = self.serve(&mut started, left_writes, drain.clone()) => RunEnd::Ended(ended),
+        };
+        started.stop().await;
+        match end {
+            RunEnd::Ended(ended) => ended,
+            // Whoever ends the process chose its status, so the caller must
+            // not take this for the server's end and return from `main`.
+            RunEnd::Exiting => {
+                stop.await;
+                Ok(())
+            }
+            #[cfg(unix)]
+            RunEnd::Signal(by) => {
+                // Off this task: the callbacks may need the runtime to run.
+                epics_base_rs::runtime::task::spawn_blocking(move || sig::exit_by(by))
+                    .await
+                    .map_err(|e| CaError::InvalidValue(format!("exit callbacks failed: {e}")))
+            }
+            #[cfg(not(unix))]
+            RunEnd::Signal(never) => match never {},
+        }
+    }
+
+    /// Serve until a serving part fails. Dropping the future and `started`
+    /// stops the server.
+    async fn serve(
+        &self,
+        started: &mut Started,
+        left_writes: tcp::LeftWrites,
+        drain: Arc<std::sync::atomic::AtomicBool>,
+    ) -> CaResult<()> {
+        let reactor = started.runtime.clone();
         // Autosave and the UDP responder take the backend-agnostic capability
         // by signature. Neither is this file's to re-shape, and the tasks they
         // start are the exec model's to place.
         let seam_reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaServer::run is awaited on an executor");
-
-        let mut started = Started::default();
 
         // Pin the started_at timestamp on first run() so subsequent
         // re-entries don't reset uptime accounting.
@@ -1090,10 +1173,11 @@ impl CaServer {
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_for_tcp = self.cap_token_verifier.clone();
         let stats_for_tcp = Some(self.stats.clone());
-        let tcp_handle = started.spawn(&reactor, async move {
+        let tcp_handle = started.spawn(async move {
             #[cfg(feature = "experimental-rust-tls")]
             {
-                tcp::run_tcp_listener(
+                tcp::serve_tcp(
+                    Arc::new(left_writes),
                     db_tcp,
                     bound_tcp,
                     acf_reload_tx,
@@ -1109,7 +1193,8 @@ impl CaServer {
             }
             #[cfg(not(feature = "experimental-rust-tls"))]
             {
-                tcp::run_tcp_listener(
+                tcp::serve_tcp(
+                    Arc::new(left_writes),
                     db_tcp,
                     bound_tcp,
                     acf_reload_tx,
@@ -1133,7 +1218,7 @@ impl CaServer {
                 .map(epics_base_rs::runtime::task::Period::from_secs)
         {
             let reload = self.acf_reload.clone();
-            started.spawn(&reactor, async move {
+            started.spawn(async move {
                 let mut tick = epics_base_rs::runtime::task::interval(period);
                 tick.tick().await; // skip immediate fire
                 loop {
@@ -1295,7 +1380,7 @@ impl CaServer {
             };
 
             let st = state.clone();
-            started.spawn(&reactor, async move {
+            started.spawn(async move {
                 if let Err(e) = crate::server::introspection::run_introspection(addr, st).await {
                     tracing::warn!(error = %e, "introspection HTTP exited");
                 }
@@ -1307,7 +1392,7 @@ impl CaServer {
         // and miss edge-triggered epoll events).
         let ignore_addrs = udp_cfg.ignore_addrs.clone();
         let udp_reactor = seam_reactor.clone();
-        let udp_handle = started.spawn(&reactor, async move {
+        let udp_handle = started.spawn(async move {
             udp::run_udp_search_responder(&udp_reactor, db_udp, bound_udp, tcp_port, ignore_addrs)
                 .await
         });
@@ -1360,33 +1445,135 @@ impl CaServer {
 /// Everything one [`CaServer::run`] starts in the background. Dropping it
 /// stops all of it, so a run that ends, fails part-way or is itself dropped
 /// leaves no task behind.
-#[derive(Default)]
 struct Started {
+    runtime: tokio::runtime::Handle,
     tasks: Vec<tokio::task::AbortHandle>,
     autosave: Option<autosave::manager::SaveTaskHandle>,
+    /// Taken when the run ends.
+    leaving: Option<Leaving>,
 }
 
 impl Started {
+    fn new(
+        runtime: tokio::runtime::Handle,
+        audit: Option<crate::audit::AuditLogger>,
+        left: std::sync::mpsc::Sender<std::convert::Infallible>,
+    ) -> (Self, tcp::LeftWrites) {
+        let (left_writes, all_logged) = tcp::LeftWrites::new();
+        let started = Self {
+            runtime,
+            tasks: Vec::new(),
+            autosave: None,
+            leaving: Some(Leaving {
+                all_logged,
+                audit,
+                _left: left,
+            }),
+        };
+        (started, left_writes)
+    }
+
     fn spawn<T: Send + 'static>(
         &mut self,
-        runtime: &tokio::runtime::Handle,
         task: impl std::future::Future<Output = T> + Send + 'static,
     ) -> tokio::task::JoinHandle<T> {
-        let handle = runtime.spawn(task);
+        let handle = self.runtime.spawn(task);
         self.tasks.push(handle.abort_handle());
         handle
+    }
+
+    /// Stop it all. The leaving is a task of its own, so whoever gives up on
+    /// the run does not cut it short.
+    fn end(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+        if let Some(autosave) = self.autosave.take() {
+            autosave.abort();
+        }
+        let leaving = self.leaving.take()?;
+        Some(self.runtime.spawn(leaving.finish()))
+    }
+
+    async fn stop(mut self) {
+        if let Some(left) = self.end() {
+            let _ = left.await;
+        }
     }
 }
 
 impl Drop for Started {
     fn drop(&mut self) {
-        for task in &self.tasks {
-            task.abort();
-        }
-        if let Some(autosave) = &self.autosave {
-            autosave.abort();
+        self.end();
+    }
+}
+
+/// How a [`CaServer::run_until`] ended.
+enum RunEnd {
+    /// The server did, or it was told to.
+    Ended(CaResult<()>),
+    /// The process is ending; see [`leave_at_exit`].
+    Exiting,
+    #[cfg(unix)]
+    Signal(epics_base_rs::server::shutdown_signal::ShutdownSignal),
+    #[cfg(not(unix))]
+    Signal(std::convert::Infallible),
+}
+
+/// What a stopped run owes outside the process. The process must not end
+/// before it is done.
+struct Leaving {
+    /// See [`tcp::LeftWrites::new`].
+    all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    audit: Option<crate::audit::AuditLogger>,
+    /// Closes when this is done; see [`leave_at_exit`].
+    _left: std::sync::mpsc::Sender<std::convert::Infallible>,
+}
+
+impl Leaving {
+    /// How long clients may take to go and their last audit lines to be
+    /// written. A callback of the application, or a disk, can hold either.
+    const LOGGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+
+    async fn finish(mut self) {
+        let logged = async {
+            let _ = self.all_logged.recv().await;
+            if let Some(audit) = &self.audit {
+                audit.flush().await;
+            }
+        };
+        if tokio::time::timeout(Self::LOGGED_WITHIN, logged)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "the CA server stopped, but its clients or its audit log did not finish within {:?}",
+                Self::LOGGED_WITHIN
+            );
         }
     }
+}
+
+/// Have the exit callbacks end a run that is still going, and wait until it
+/// has left. Gives the run what tells it to end, and what it closes once it
+/// has left.
+fn leave_at_exit() -> (
+    tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+    std::sync::mpsc::Sender<std::convert::Infallible>,
+) {
+    let (running, exiting) = tokio::sync::oneshot::channel();
+    let (left, all_left) = std::sync::mpsc::channel();
+    epics_base_rs::runtime::exit::at_exit("CA server", move || {
+        drop(running);
+        // A runtime with one thread, this one, cannot get the run any further
+        // while this waits.
+        let on_the_only_thread = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
+        if !on_the_only_thread {
+            let _ = all_left.recv_timeout(2 * Leaving::LOGGED_WITHIN);
+        }
+    });
+    (exiting, left)
 }
 
 #[cfg(feature = "experimental-rust-tls")]

@@ -21,6 +21,13 @@
 //! Event types: `connect`, `disconnect`, `create_chan`, `caget`,
 //! `caput`, `acf_deny`, `subscribe`, `unsubscribe`. Keep additions
 //! strictly additive — downstream log shippers parse the JSON.
+//!
+//! A `caput` is logged once its value is written or refused, so a put a
+//! gateway forwards is logged when upstream answers, `ok` or `fail`, even
+//! when the client has left by then. `unknown` means that the server stopped
+//! first: the value may have been written. A `disconnect` says why: `ok`
+//! when the client closed the circuit, else `idle`, `overflow`,
+//! `rate_limited`, `paused`, `shutdown` or `error`.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -136,7 +143,8 @@ pub struct AuditEvent<'a> {
     pub pv: &'a str,
     /// String rendering of the new value for `caput`. Empty otherwise.
     pub value: &'a str,
-    /// "ok", "denied", "fail", or empty.
+    /// "ok", "denied", "fail", "unknown", a disconnect's reason (see the
+    /// module documentation), or empty.
     pub result: &'a str,
 }
 
@@ -276,8 +284,15 @@ fn push_kv(s: &mut String, k: &str, v: &str) {
 /// skip work when no logger is configured.
 #[derive(Clone)]
 pub struct AuditLogger {
-    tx: tokio::sync::mpsc::Sender<String>,
+    tx: tokio::sync::mpsc::Sender<Queued>,
     format: AuditFormat,
+}
+
+enum Queued {
+    Line(String),
+    /// Told once every line queued before it is on the sink.
+    #[cfg(tokio_backend)]
+    Flush(tokio::sync::oneshot::Sender<()>),
 }
 
 const AUDIT_QUEUE_CAPACITY: usize = 4096;
@@ -299,7 +314,7 @@ impl AuditLogger {
         sink: AuditSink,
         format: AuditFormat,
     ) -> Self {
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(AUDIT_QUEUE_CAPACITY);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(AUDIT_QUEUE_CAPACITY);
         let sink = Arc::new(sink);
         // Takes the reactor rather than reading one off the calling thread:
         // this is the one task that ever touches the sink, so a logger built
@@ -307,8 +322,12 @@ impl AuditLogger {
         // nothing. `tokio::sync::mpsc` stays — it suspends on a
         // runtime-agnostic primitive and needs no reactor.
         reactor.spawn(async move {
-            while let Some(line) = rx.recv().await {
-                sink.write(&line).await;
+            while let Some(queued) = rx.recv().await {
+                match queued {
+                    Queued::Line(line) => sink.write(&line).await,
+                    #[cfg(tokio_backend)]
+                    Queued::Flush(done) => drop(done.send(())),
+                }
             }
         });
         Self { tx, format }
@@ -322,8 +341,17 @@ impl AuditLogger {
         // try_send: never block the caller. Drop on full queue and
         // count it — losing a line under sustained overload is
         // strictly better than pinning a CA connection.
-        if self.tx.try_send(line).is_err() {
+        if self.tx.try_send(Queued::Line(line)).is_err() {
             count_drop();
+        }
+    }
+
+    /// Wait until the lines logged so far are on the sink.
+    #[cfg(tokio_backend)]
+    pub(crate) async fn flush(&self) {
+        let (done, flushed) = tokio::sync::oneshot::channel();
+        if self.tx.send(Queued::Flush(done)).await.is_ok() {
+            let _ = flushed.await;
         }
     }
 }

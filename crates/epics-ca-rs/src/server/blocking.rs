@@ -161,11 +161,11 @@ use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::send::RetryTransient;
 use crate::server::stats::{ClientSlot, ServerStats};
 use crate::server::tcp::{
-    Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl, ReadStep,
-    Resume, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write, is_peer_disconnect,
-    log_circuit, on_event_add, on_event_cancel, on_read, print_forcing_disconnect,
-    report_gate_error, resume_write, run_event_task, serve_write_head, start_reply_owner,
-    write_end_queue,
+    Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl, LeftWrites,
+    ReadStep, Resume, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write,
+    is_peer_disconnect, log_circuit, on_event_add, on_event_cancel, on_read,
+    print_forcing_disconnect, report_gate_error, resume_write, run_event_task, serve_write_head,
+    start_reply_owner, write_end_queue,
 };
 use crate::server::udp::{self, SearchReplyBatch};
 
@@ -670,6 +670,7 @@ impl BlockingCaServer {
         if !self.run.wait_for_run() {
             return Ok(());
         }
+        let left_writes = Arc::new(LeftWrites::default());
         let mut backoff = AcceptBackoff::new();
         // Read before every `accept` as well as after: a stop that lands while
         // the loop is away (serving, refusing, backing off) is seen here even if
@@ -700,6 +701,7 @@ impl BlockingCaServer {
                     let tcp_port = self.tcp_port;
                     let caps = self.caps;
                     let stats = self.stats.clone();
+                    let left_writes = left_writes.clone();
                     // The single admission point. A client costs two threads,
                     // and it borrows both *together* — a client that could take
                     // the receiver and then wait for the event sender would, at
@@ -744,8 +746,9 @@ impl BlockingCaServer {
                         // Held for the whole client: its `Drop` returns the
                         // slot however this job ends, panic included.
                         let _slot = ClientSlot::take(stats.clone(), peer);
-                        let state =
+                        let mut state =
                             ClientState::new(tcp_port, db.clone(), Some(stats.clone()), caps);
+                        state.left_writes = left_writes;
                         if let Err(e) =
                             handle_client_blocking(event_worker, stream, peer, state, db, stats)
                         {

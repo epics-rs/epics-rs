@@ -239,7 +239,10 @@ create_chan, caput, ACF deny). Pair with `logrotate` for retention:
 each line goes to the file that has the path then, so no `postrotate`
 step is needed. The console says when lines cannot be written and when
 they can again, with the number lost; `ca_server_audit_drops_total`
-counts them. Unset disables audit.
+counts them. A put a gateway forwards is logged once upstream answers it,
+`ok` or `fail`, even when the client has left by then; `unknown` means that
+the server stopped first and the value may have been written. A disconnect
+the server decided names its reason. Unset disables audit.
 
 ### `EPICS_CAS_AUDIT` (rust-only)
 

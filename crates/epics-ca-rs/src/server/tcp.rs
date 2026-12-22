@@ -349,6 +349,7 @@ use crate::server::frame::{FrameBuf, PooledFrame, size_dbr_reply};
 use crate::server::outbox::OutboxDrain;
 #[cfg(tokio_backend)]
 use crate::server::pause;
+use crate::server::udp::{Asked, LookUp, Over, WaitingSearches};
 use epics_base_rs::error::CaResult;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::database::channel_io::get_read_snapshot;
@@ -363,7 +364,7 @@ use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::time::deadline_after;
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig};
 use epics_base_rs::server::database::filters::ChannelCreateError;
-use epics_base_rs::server::database::{Lookup, PvDatabase};
+use epics_base_rs::server::database::{Lookup, NameSearch, PvDatabase};
 use epics_base_rs::server::pv::{IoBlocked, WriteEnd};
 use epics_base_rs::types::{DbFieldType, EpicsValue, encode_dbr_into, native_type_for_dbr};
 
@@ -628,6 +629,15 @@ fn posted_status(status: Result<(), epics_base_rs::error::DbStatus>) -> u32 {
         Ok(()) => ECA_NORMAL,
         Err(_) => ECA_PUTFAIL,
     }
+}
+
+/// What the circuits of one server share.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+pub(crate) struct ServerWide {
+    pub(crate) left_writes: Arc<LeftWrites>,
+    /// Shared with the searches that come as datagrams.
+    pub(crate) waiting: Arc<WaitingSearches>,
 }
 
 /// A `caput` audit line whose result is not known yet. It is written when this
@@ -1297,8 +1307,7 @@ pub(crate) struct ClientState {
     #[cfg(tokio_backend)]
     write_notify_queue: Option<WriteNotifyQueue>,
     /// This circuit's SEARCHes still resolving. See [`CircuitSearches`].
-    #[cfg(tokio_backend)]
-    searches: CircuitSearches,
+    pub(crate) searches: CircuitSearches,
     /// This circuit's GETs that could not answer at once. See
     /// [`ParkedReads`].
     parked_reads: ParkedReads,
@@ -1666,8 +1675,7 @@ impl ClientState {
             tls_channel_binding: None,
             #[cfg(tokio_backend)]
             write_notify_queue: None,
-            #[cfg(tokio_backend)]
-            searches: CircuitSearches::default(),
+            searches: CircuitSearches::new(Arc::default()),
             parked_reads: ParkedReads::default(),
             circuit_monitors: None,
             stats,
@@ -1946,6 +1954,18 @@ impl BoundTcp {
         self.port
     }
 
+    #[cfg(test)]
+    pub(in crate::server) async fn loopback() -> Self {
+        let (listeners, port) = bind_tcp_set(vec![std::net::Ipv4Addr::LOCALHOST], 0)
+            .await
+            .expect("bind");
+        Self {
+            listeners,
+            port,
+            caps: ServerCaps::from_env(),
+        }
+    }
+
     /// The interfaces this set listens on. `rsrv_grab_tcp` deletes an address
     /// that is no interface of this host from `casIntfAddrList`
     /// (`caservertask.c:225-226`), so this is the list the UDP responders take.
@@ -2177,12 +2197,11 @@ pub async fn run_tcp_listener(
     .await
 }
 
-/// [`run_tcp_listener`], with the writes its clients leave behind kept in
-/// `left_writes`.
+/// [`run_tcp_listener`], its circuits sharing `shared`.
 #[cfg(tokio_backend)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_tcp(
-    left_writes: Arc<LeftWrites>,
+    shared: Arc<ServerWide>,
     db: Arc<PvDatabase>,
     bound: BoundTcp,
     acf_reload_tx: broadcast::Sender<()>,
@@ -2268,7 +2287,7 @@ pub(crate) async fn serve_tcp(
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_t = cap_token_verifier.clone();
         accept_tasks.spawn(accept_loop(
-            left_writes.clone(),
+            shared.clone(),
             listener,
             intf,
             actual_port,
@@ -2309,7 +2328,7 @@ pub(crate) async fn serve_tcp(
 #[cfg(tokio_backend)]
 #[allow(clippy::too_many_arguments)]
 async fn accept_loop(
-    left_writes: Arc<LeftWrites>,
+    shared: Arc<ServerWide>,
     listener: Arc<TcpListener>,
     intf: std::net::Ipv4Addr,
     actual_port: u16,
@@ -2393,7 +2412,7 @@ async fn accept_loop(
         let conn_events = conn_events.clone();
         let acf_reload_rx = acf_reload_tx.subscribe();
         let audit = audit.clone();
-        let left_writes = left_writes.clone();
+        let shared = shared.clone();
         let stats_for_client = stats.clone();
         // Read the latest server config under the RwLock so a
         // concurrent reload_tls() takes effect for the *next* accept
@@ -2497,7 +2516,7 @@ async fn accept_loop(
                                     );
                                 }
                                 handle_client(
-                                    left_writes,
+                                    shared,
                                     tls_stream,
                                     peer,
                                     db,
@@ -2522,7 +2541,7 @@ async fn accept_loop(
                         }
                     } else {
                         handle_client(
-                            left_writes,
+                            shared,
                             stream,
                             peer,
                             db,
@@ -2546,7 +2565,7 @@ async fn accept_loop(
                 #[cfg(not(feature = "experimental-rust-tls"))]
                 {
                     handle_client(
-                        left_writes,
+                        shared,
                         stream,
                         peer,
                         db,
@@ -2846,7 +2865,7 @@ impl PostponedRequest {
 #[cfg(tokio_backend)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_client<S>(
-    left_writes: Arc<LeftWrites>,
+    shared: Arc<ServerWide>,
     stream: S,
     peer: SocketAddr,
     db: Arc<PvDatabase>,
@@ -2927,7 +2946,8 @@ where
     // server front-ends derive identity identically. See `HostIdentity`.
     state.apply_connection_identity(peer, initial_hostname, tls_authority);
     state.audit = audit;
-    state.left_writes = left_writes;
+    state.left_writes = shared.left_writes.clone();
+    state.searches = CircuitSearches::new(shared.waiting.clone());
     state.audit("connect", "", "", "ok");
 
     // C `rsrv/caservertask.c::create_tcp_client:1525` calls
@@ -4404,24 +4424,30 @@ pub(crate) async fn dispatch_message(
             // PV the pvlist forbids — parity with C `pvExistTest` passing
             // the client host to `gateAs::findEntry`.
             let (tcp_port, minor) = (state.tcp_port, state.client_minor_version());
-            let mut lookup = db.search(pv_name, Some(peer));
-            let found = match crate::server::udp::answer_now(&mut lookup) {
-                Some(found) => found,
-                None => {
-                    #[cfg(tokio_backend)]
-                    if let Some(reactor) = delivery.spawn_on() {
-                        let (outbox, hdr) = (writer.clone(), *hdr);
-                        state.searches.spawn(reactor, async move {
-                            let found = lookup.await;
-                            if let Some(frame) = search_answer_tcp(&hdr, found, tcp_port, minor) {
-                                let credit = outbox.reserve().await;
-                                outbox.push_with(frame, credit);
-                                outbox.flush();
+            let found = match db.search(pv_name, Some(peer)) {
+                NameSearch::Answered(found) => found,
+                lookup => {
+                    let known = db.has_name_no_resolve(pv_name);
+                    match state.searches.look_up(lookup, known, hdr, peer, pv_name) {
+                        LookUp::Answered(found) => found,
+                        LookUp::Waits(search) => {
+                            #[cfg(tokio_backend)]
+                            if let Some(reactor) = delivery.spawn_on() {
+                                let hdr = *hdr;
+                                let answer =
+                                    move |found| search_answer_tcp(&hdr, found, tcp_port, minor);
+                                state
+                                    .searches
+                                    .spawn(reactor, search, answer, writer.clone());
+                                return Ok(Dispatched::Done);
                             }
-                        });
-                        return Ok(Dispatched::Done);
+                            let Some((found, _)) = search.resolve().await else {
+                                return Ok(Dispatched::Done);
+                            };
+                            found
+                        }
+                        LookUp::Dropped => return Ok(Dispatched::Done),
                     }
-                    lookup.await
                 }
             };
             if let Some(frame) = search_answer_tcp(hdr, found, tcp_port, minor) {
@@ -8803,31 +8829,74 @@ fn search_answer_tcp(hdr: &CaHeader, found: bool, tcp_port: u16, minor: u16) -> 
     }
 }
 
-/// A circuit's SEARCHes whose lookup did not answer at once, each resolving
-/// on a task of its own so it holds up no other request, and aborted with
-/// the circuit.
-#[cfg(tokio_backend)]
-#[derive(Default)]
-struct CircuitSearches(Vec<epics_base_rs::runtime::task::TaskAbortHandle>);
-
-#[cfg(tokio_backend)]
-impl CircuitSearches {
-    fn spawn(
-        &mut self,
-        reactor: &epics_base_rs::runtime::task::Reactor,
-        search: impl std::future::Future<Output = ()> + Send + 'static,
-    ) {
-        self.0.retain(|task| !task.is_finished());
-        self.0.push(reactor.spawn(search).abort_handle());
-    }
+/// A circuit's SEARCHes whose lookup did not answer at once, held in the
+/// server's [`WaitingSearches`]. Each resolves on a task of its own, so it
+/// holds up no other request, and ends with the circuit.
+pub(crate) struct CircuitSearches {
+    waiting: Arc<WaitingSearches>,
+    circuit: usize,
+    /// Closed with the circuit.
+    #[cfg(tokio_backend)]
+    open: tokio::sync::watch::Sender<()>,
 }
 
-#[cfg(tokio_backend)]
-impl Drop for CircuitSearches {
-    fn drop(&mut self) {
-        for task in &self.0 {
-            task.abort();
+impl CircuitSearches {
+    pub(crate) fn new(waiting: Arc<WaitingSearches>) -> Self {
+        Self {
+            circuit: waiting.circuit(),
+            waiting,
+            #[cfg(tokio_backend)]
+            open: tokio::sync::watch::Sender::default(),
         }
+    }
+
+    fn look_up(
+        &self,
+        lookup: NameSearch,
+        known: bool,
+        hdr: &CaHeader,
+        peer: SocketAddr,
+        name: &[u8],
+    ) -> LookUp {
+        let asked = || Asked {
+            over: Over::Circuit {
+                circuit: self.circuit,
+                echoed: (hdr.data_type, hdr.actual_count(), hdr.cid),
+            },
+            peer,
+            cid: hdr.available,
+            name: name.into(),
+        };
+        self.waiting.look_up(lookup, known, asked, None)
+    }
+
+    #[cfg(tokio_backend)]
+    fn spawn(
+        &self,
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        search: crate::server::udp::DeferredSearch,
+        answer: impl FnOnce(bool) -> Option<Vec<u8>> + Send + 'static,
+        outbox: Outbox,
+    ) {
+        let mut open = self.open.subscribe();
+        reactor.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = open.changed() => {}
+                () = async {
+                    let Some((found, place)) = search.resolve().await else {
+                        return;
+                    };
+                    if let Some(frame) = answer(found) {
+                        let credit = outbox.reserve().await;
+                        // Before the answer, which the client may ask again on.
+                        drop(place);
+                        outbox.push_with(frame, credit);
+                        outbox.flush();
+                    }
+                } => {}
+            }
+        });
     }
 }
 
@@ -21040,8 +21109,12 @@ mod circuit_writer_tests {
         let stats = Arc::new(super::super::stats::ServerStats::default());
         let left_writes = Arc::<super::LeftWrites>::default();
         let (client, server_io) = tokio::io::duplex(duplex);
+        let shared = super::ServerWide {
+            left_writes: left_writes.clone(),
+            ..Default::default()
+        };
         let server = tokio::spawn(handle_client(
-            left_writes.clone(),
+            Arc::new(shared),
             Budgeted {
                 io: server_io,
                 budget: budget.clone(),

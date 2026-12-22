@@ -1181,11 +1181,16 @@ impl CaServer {
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_for_tcp = self.cap_token_verifier.clone();
         let stats_for_tcp = Some(self.stats.clone());
+        let waiting = Arc::<udp::WaitingSearches>::default();
+        let shared = tcp::ServerWide {
+            left_writes: Arc::new(left_writes),
+            waiting: waiting.clone(),
+        };
         let tcp_handle = started.spawn(async move {
             #[cfg(feature = "experimental-rust-tls")]
             {
                 tcp::serve_tcp(
-                    Arc::new(left_writes),
+                    Arc::new(shared),
                     db_tcp,
                     bound_tcp,
                     acf_reload_tx,
@@ -1202,7 +1207,7 @@ impl CaServer {
             #[cfg(not(feature = "experimental-rust-tls"))]
             {
                 tcp::serve_tcp(
-                    Arc::new(left_writes),
+                    Arc::new(shared),
                     db_tcp,
                     bound_tcp,
                     acf_reload_tx,
@@ -1335,8 +1340,15 @@ impl CaServer {
         let ignore_addrs = udp_cfg.ignore_addrs.clone();
         let udp_reactor = seam_reactor.clone();
         let udp_handle = started.spawn(async move {
-            udp::run_udp_search_responder(&udp_reactor, db_udp, bound_udp, tcp_port, ignore_addrs)
-                .await
+            udp::serve_searches(
+                waiting,
+                &udp_reactor,
+                db_udp,
+                bound_udp,
+                tcp_port,
+                ignore_addrs,
+            )
+            .await
         });
 
         // C's `rsrv_run` returns having started the accept loop, so `iocRun`

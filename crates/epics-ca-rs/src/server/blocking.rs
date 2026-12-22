@@ -162,13 +162,15 @@ use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::send::RetryTransient;
 use crate::server::stats::{ClientSlot, ServerStats};
 use crate::server::tcp::{
-    Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl, LeftWrites,
-    ReadStep, Resume, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write,
-    is_peer_disconnect, log_circuit, on_event_add, on_event_cancel, on_read,
-    print_forcing_disconnect, report_gate_error, resume_write, run_event_task, serve_write_head,
-    start_reply_owner, write_end_queue,
+    Blocked, CircuitActivity, CircuitSearches, ClientState, ClientTable, Dispatched,
+    EventTaskControl, LeftWrites, ReadStep, Resume, ServerCaps, SubscriptionDelivery,
+    dispatch_message, finish_write, is_peer_disconnect, log_circuit, on_event_add, on_event_cancel,
+    on_read, print_forcing_disconnect, report_gate_error, resume_write, run_event_task,
+    serve_write_head, start_reply_owner, write_end_queue,
 };
-use crate::server::udp::{self, Deferred, SearchReplyBatch, WaitingPlace, WaitingSearches};
+use crate::server::udp::{
+    self, Deferred, DeferredSearch, SearchReplyBatch, WaitingPlace, WaitingSearches,
+};
 
 /// The EPICS priority the TCP accept loop runs at.
 ///
@@ -432,7 +434,7 @@ pub(crate) struct RunControl {
     /// One per listener served under this run, opened with it, so the stop
     /// that ends the run opens nothing to wake its `accept`.
     wakers: Mutex<Vec<AcceptWaker>>,
-    /// Shared by its search threads.
+    /// Shared by its search threads and its circuits.
     waiting: Arc<WaitingSearches>,
 }
 
@@ -706,6 +708,7 @@ impl BlockingCaServer {
                     let caps = self.caps;
                     let stats = self.stats.clone();
                     let left_writes = left_writes.clone();
+                    let waiting = self.run.waiting.clone();
                     // The single admission point. A client costs two threads,
                     // and it borrows both *together* — a client that could take
                     // the receiver and then wait for the event sender would, at
@@ -753,6 +756,7 @@ impl BlockingCaServer {
                         let mut state =
                             ClientState::new(tcp_port, db.clone(), Some(stats.clone()), caps);
                         state.left_writes = left_writes;
+                        state.searches = CircuitSearches::new(waiting);
                         if let Err(e) =
                             handle_client_blocking(event_worker, stream, peer, state, db, stats)
                         {
@@ -1209,7 +1213,7 @@ fn handle_udp_search_blocking(
         while !lookups.is_empty()
             && let Some(Some(found)) = lookups.next().now_or_never()
         {
-            if let Some(place) = found {
+            if let Some((true, place)) = found {
                 let (peer, dg) = WaitingPlace::reply(&place, tcp_port);
                 send_udp_reply(reply, peer, &dg);
             }
@@ -1277,7 +1281,7 @@ fn handle_udp_search_blocking(
             for dg in &ready {
                 send_udp_reply(reply, src, dg);
             }
-            lookups.extend(deferred.drain().map(|search| search.resolve()));
+            lookups.extend(deferred.drain().map(DeferredSearch::resolve));
         }
 
         // FIONREAD batch-up gate (C `cast_server.c:268-281`): flush the held
@@ -4000,15 +4004,27 @@ mod tests {
             waiting,
             ..RunControl::running()
         });
+        let server = BlockingCaServer::with_run(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            db.clone(),
+            Arc::default(),
+            ServerCaps::from_env(),
+            run.clone(),
+        )
+        .unwrap();
+        let circuits = server.local_addr().unwrap();
+        let accept = thread::spawn(move || server.serve());
         let ctl = run.clone();
         let udp_thread = thread::spawn(move || {
             handle_udp_search_blocking(&resp, &resp, "CAS-UDP", &[], db, 5064, &ctl)
         });
         udp::waiting_search_tests::Served {
             target,
+            circuits,
             stop: Box::new(move || {
                 run.stop();
                 udp_thread.join().unwrap().unwrap();
+                accept.join().unwrap().unwrap();
             }),
         }
     }
@@ -4036,6 +4052,16 @@ mod tests {
     #[test]
     fn a_blocking_responder_stopped_while_full_ends_every_lookup() {
         udp::waiting_search_tests::a_stop_while_full_ends_every_lookup(serve_searches);
+    }
+
+    #[test]
+    fn a_blocking_circuits_search_without_room_is_unanswered() {
+        udp::waiting_search_tests::a_circuits_search_without_room_is_unanswered(serve_searches);
+    }
+
+    #[test]
+    fn a_blocking_circuits_hung_lookup_is_given_up() {
+        udp::waiting_search_tests::a_circuits_hung_lookup_is_given_up(serve_searches);
     }
 
     /// No `ParkToken` is taken under a runtime, so a responder started inside

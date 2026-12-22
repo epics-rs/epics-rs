@@ -108,7 +108,7 @@ impl IfaceMap {
     /// `getifaddrs` error cannot blank the fanout list under a running
     /// sender.
     pub fn refresh(&self) -> io::Result<()> {
-        let new = enumerate_v4()?;
+        let new = enumerate()?;
         let mut g = self.inner.lock();
         g.ifaces = new;
         g.last_refresh = Instant::now();
@@ -247,6 +247,22 @@ fn subnet_contains(ip: Ipv4Addr, mask: Ipv4Addr, candidate: Ipv4Addr) -> bool {
     let net = u32::from(ip) & u32::from(mask);
     let cnet = u32::from(candidate) & u32::from(mask);
     net == cnet && u32::from(mask) != 0
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What this thread's enumerations return in place of the host's
+    /// interfaces.
+    pub(super) static TEST_IFACES: std::cell::RefCell<Option<Vec<IfaceInfo>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn enumerate() -> io::Result<Vec<IfaceInfo>> {
+    #[cfg(test)]
+    if let Some(ifaces) = TEST_IFACES.with_borrow(Clone::clone) {
+        return Ok(ifaces);
+    }
+    enumerate_v4()
 }
 
 /// The up IPv4 interfaces, from the one walker every target enumerates

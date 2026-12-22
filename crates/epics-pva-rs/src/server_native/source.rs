@@ -1199,9 +1199,9 @@ pub trait ChannelSource: Send + Sync + 'static {
         self.has_pv(name)
     }
 
-    /// Credential-aware [`Self::get_introspection`], called at
-    /// CREATE_CHANNEL and GET_FIELD time with the downstream connection's
-    /// [`ChannelContext`].
+    /// Credential-aware [`Self::get_introspection`], called with the
+    /// downstream connection's [`ChannelContext`] when the first operation or
+    /// GET_FIELD on a channel needs its type.
     ///
     /// descriptor discovery for a credentialed downstream
     /// peer must open/refresh upstream state under that peer's identity,

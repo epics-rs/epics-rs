@@ -12,6 +12,7 @@ mod interop_helpers_raw_client;
 mod a_blocked_connect_callback_leaves_another_client_answering;
 mod a_blocked_monitor_callback_leaves_other_circuits_answering;
 mod a_channel_close_follows_what_its_source_did_first;
+mod a_channel_speaks_the_type_it_attached_to;
 mod a_client_close_disconnects_its_monitors;
 mod a_client_starts_no_thread_per_circuit_or_socket;
 mod a_close_delivers_what_a_monitor_queued;

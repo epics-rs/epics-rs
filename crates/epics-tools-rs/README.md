@@ -178,7 +178,9 @@ place: a file that is there keeps its owner and mode, a link is followed, and
 the server needs no right to write to the directory, except to remove them. As with C `procServ`, the exit status is
 that of the last child that ended before the signal, 0 if none did, and what the
 child prints after the signal is not logged. `Ctrl-Q` and the end of `--oneshot`
-exit with the status of the last child too. `SIGHUP` opens the log file anew,
+exit with the status of the last child too. When no child can be started, because
+there is no pty or no process left, the clients and the log get the reason, and
+the restart mode holds as for a child that ended; `--oneshot` exits with 1. `SIGHUP` opens the log file anew,
 for log rotation. `SIGINT` does what `SIGTERM` does, except with `-f`, where the
 console has it.
 

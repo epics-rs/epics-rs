@@ -215,6 +215,8 @@ struct SupervisorState {
     /// normal exit (`WIFEXITED`), so a signal death leaves the prior
     /// value, and `main` returns it (`procServ.cc:798,701`). Defaults 0.
     child_exit_code: i32,
+    /// The last launch brought no child, so it has no exit code either.
+    launch_failed: bool,
     /// Wall-clock time the supervisor started, for the welcome banner's
     /// "@@@ procServ server started at:" line (C `procServStart`,
     /// `clientFactory.cc:126-128`). Distinct from any monotonic
@@ -420,6 +422,7 @@ impl SupervisorState {
             debug_output: None,
             sighup,
             child_exit_code: 0,
+            launch_failed: false,
             proc_started: SystemTime::now(),
             // C `myDir = getcwd(NULL, 512)` (procServ.cc:220). A failure
             // to read the cwd is non-fatal display data, so fall back to
@@ -493,6 +496,7 @@ impl SupervisorState {
                     self.launch_child(automatic)?;
                     continue;
                 }
+                Due::Shutdown if self.launch_failed => return Ok(1),
                 Due::Shutdown => return Ok(self.child_exit_code),
                 Due::At(at) => {
                     if self.holdoff.as_ref().map(Sleep::deadline) != Some(at) {
@@ -762,11 +766,16 @@ impl SupervisorState {
             Origin::Server,
         );
 
-        let (handle, rx) = match ChildHandle::spawn(&spec) {
+        let spawned = ChildHandle::spawn(&spec);
+        self.launch_failed = spawned.is_err();
+        let (handle, rx) = match spawned {
             Ok(spawned) => spawned,
             Err(e) => {
-                // As a child that is dead at once (processFactory.cc:158).
                 tracing::error!(error = %e, "procserv-rs: child spawn failed");
+                let name = &self.config.child.name;
+                self.send_to_all(messages::not_started(name, &e).as_bytes(), Origin::Server);
+                // As of a child that is dead at once (processFactory.cc:158).
+                self.say_child_is_shutting_down();
                 return Ok(());
             }
         };
@@ -1010,6 +1019,7 @@ impl SupervisorState {
             debug_output: None,
             sighup,
             child_exit_code: 0,
+            launch_failed: false,
             proc_started: SystemTime::now(),
             startup_dir: ".".to_string(),
         }
@@ -1707,6 +1717,19 @@ mod tests {
         );
         assert!(state.child.is_none());
         assert!(start.elapsed() >= Duration::from_secs(1), "two hold-offs");
+    }
+
+    #[tokio::test]
+    async fn a_oneshot_ends_with_the_status_of_its_run_and_with_1_without_one() {
+        for (program, status) in [("/bin/true", 0), ("with\0nul", 1)] {
+            let mut cfg = min_config();
+            cfg.child.program = program.into();
+            cfg.child.args.clear();
+            cfg.restart_mode = RestartMode::OneShot;
+            let mut state = SupervisorState::for_test(cfg);
+            let ended = state.event_loop(Box::pin(std::future::pending())).await;
+            assert_eq!(ended.unwrap(), status, "{program:?}");
+        }
     }
 
     /// A loop pass that does not reschedule the relaunch arms no timer: the

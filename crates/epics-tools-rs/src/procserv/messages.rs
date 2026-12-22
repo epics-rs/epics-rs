@@ -16,6 +16,7 @@ use std::time::SystemTime;
 
 use crate::procserv::child::ChildExit;
 use crate::procserv::config::KeyBindings;
+use crate::procserv::error::ProcServError;
 use crate::procserv::restart::RestartMode;
 
 /// C `NL` macro (procServ.h:65) — telnet line ending.
@@ -190,6 +191,12 @@ pub fn restarting_child(name: &str, argv0: &str) -> String {
         s.push_str(&format!("@@@    (as {argv0}){NL}"));
     }
     s
+}
+
+/// There is no child, and why. C tells it on stderr alone
+/// (processFactory.cc:163).
+pub(crate) fn not_started(name: &str, reason: &ProcServError) -> String {
+    format!("@@@ Child \"{name}\" could not be started: {reason}{NL}")
 }
 
 /// Post-fork birth announcement — C `processClass` constructor

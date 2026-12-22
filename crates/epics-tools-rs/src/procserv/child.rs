@@ -126,26 +126,7 @@ impl ChildHandle {
 
         match result {
             ForkptyResult::Parent { child, master } => {
-                let tree = Arc::new(ProcessTree::new(child));
-                set_nonblocking(&master)
-                    .map_err(|e| ProcServError::Forkpty(format!("set O_NONBLOCK: {e}")))?;
-                let master_fd = Arc::new(
-                    PtyMaster::register(master)
-                        .map_err(|e| ProcServError::Forkpty(format!("AsyncFd: {e}")))?,
-                );
-
-                let (tx, rx) = mpsc::channel::<ChildEvent>(64);
-
-                spawn_pump(tree.clone(), master_fd.clone(), tx);
-
-                Ok((
-                    Self {
-                        tree,
-                        master: master_fd,
-                        ignore_chars: Arc::new(spec.ignore_chars.clone()),
-                    },
-                    rx,
-                ))
+                Self::over(ProcessTree::new(child), master, &spec.ignore_chars)
             }
             ForkptyResult::Child => {
                 // We're in the child. Exec the target program.
@@ -155,6 +136,30 @@ impl ChildHandle {
                 in_child_setup_and_exec(spec, &image);
             }
         }
+    }
+
+    /// The handle of the child just forked, which is gone if there is none.
+    fn over(
+        tree: ProcessTree,
+        master: OwnedFd,
+        ignore_chars: &[u8],
+    ) -> ProcServResult<(Self, mpsc::Receiver<ChildEvent>)> {
+        let master = set_nonblocking(&master)
+            .and_then(|()| PtyMaster::register(master))
+            .map_err(|e| {
+                let _ = tree.signal(Signal::SIGKILL);
+                let _ = tree.reap();
+                ProcServError::Forkpty(format!("pty of the child: {e}"))
+            })?;
+        let (tree, master) = (Arc::new(tree), Arc::new(master));
+        let (tx, rx) = mpsc::channel::<ChildEvent>(64);
+        spawn_pump(tree.clone(), master.clone(), tx);
+        let handle = Self {
+            tree,
+            master,
+            ignore_chars: Arc::new(ignore_chars.to_vec()),
+        };
+        Ok((handle, rx))
     }
 
     /// Write bytes to the child's stdin (PTY-master write). Called
@@ -705,6 +710,20 @@ mod tests {
                 .collect();
             assert!(output.ends_with(b"the end\r\n") && output.len() > LEN);
         }
+    }
+
+    #[tokio::test]
+    async fn a_child_whose_terminal_cannot_be_watched_is_gone() {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("600")
+            .spawn()
+            .unwrap();
+        let tree = ProcessTree::new(Pid::from_raw(child.id() as i32));
+        let not_a_terminal = tempfile::tempfile().unwrap().into();
+        let refused = ChildHandle::over(tree, not_a_terminal, &[]);
+        assert!(matches!(refused, Err(ProcServError::Forkpty(_))));
+        let left = child.try_wait().unwrap_err();
+        assert_eq!(left.raw_os_error(), Some(libc::ECHILD));
     }
 
     #[tokio::test]

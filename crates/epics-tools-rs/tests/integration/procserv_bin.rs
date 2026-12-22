@@ -530,6 +530,69 @@ fn a_parent_that_ignores_sigchld_hides_no_exit_status() {
 }
 
 /// Under `-L -`, on a terminal stopped by ^S or a pipe that nobody reads.
+/// The descriptors `server` may have open. It keeps those it has.
+#[cfg(target_os = "linux")]
+fn descriptors_of(server: &std::process::Child, soft: Option<u64>) {
+    let pid = server.id() as i32;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is there for both calls.
+    unsafe {
+        let old = libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &mut limit);
+        limit.rlim_cur = soft.unwrap_or(limit.rlim_max);
+        let new = libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut());
+        assert_eq!((old, new), (0, 0));
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_child_that_cannot_be_started_is_told_and_only_a_oneshot_ends() {
+    const REASON: &str = "\"/bin/cat\" could not be started: forkpty failed: EMFILE";
+    for (mode, ends) in [("--oneshot", true), ("--noautorestart", false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let args = ["-f", "-w", "--holdoff", "0", "-L", "log", mode, "unix:s"];
+        let mut command = procserv(&args);
+        command.arg("/bin/cat").current_dir(&dir);
+        let mut server = command.stdin(Stdio::null()).spawn().unwrap();
+        let running = Daemon(server.id() as i32);
+        let mut client = None;
+        until(|| {
+            client = UnixStream::connect(dir.path().join("s")).ok();
+            client.is_some()
+        });
+        let mut client = client.unwrap();
+        client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        let mut keys = client.try_clone().unwrap();
+        let mut told = |text: &str| {
+            let mut seen = Vec::new();
+            while !String::from_utf8_lossy(&seen).contains(text) {
+                let mut piece = [0; 4096];
+                let n = client.read(&mut piece).unwrap();
+                assert_ne!(n, 0, "{:?}", String::from_utf8_lossy(&seen));
+                seen.extend_from_slice(&piece[..n]);
+            }
+        };
+        told("(plus you)");
+
+        descriptors_of(&server, Some(3));
+        keys.write_all(b"\x12").unwrap();
+        told(REASON);
+        if !ends {
+            descriptors_of(&server, None);
+            keys.write_all(b"\x12").unwrap();
+            told("The PID of new child");
+            running.signal(nix::sys::signal::SIGTERM);
+        }
+        until(|| server.try_wait().unwrap().is_some());
+        assert_eq!(server.wait().unwrap().code(), Some(i32::from(ends)));
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        assert!(log.contains(REASON), "{log}");
+    }
+}
+
 /// Until it takes nothing more.
 fn fill(fd: &impl std::os::fd::AsFd) {
     use std::os::fd::AsRawFd;

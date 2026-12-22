@@ -195,3 +195,24 @@ fn the_child_of_a_daemon_has_its_terminal_alone_open() {
     let console = String::from_utf8_lossy(&console);
     assert!(console.contains("clean\r\n"), "{console}");
 }
+
+#[test]
+fn a_child_that_cannot_start_says_why_on_the_console() {
+    let options = ["-f", "-L", "-", "--oneshot", "--holdoff", "0"];
+    let (code, stdout, _) = run(&[&options[..], &["0", "/etc/passwd"]].concat());
+    assert_eq!(code, Some(255));
+    assert!(
+        stdout.contains("procServ: child could not execute: /etc/passwd, Permission denied\r\n"),
+        "{stdout}"
+    );
+
+    let (code, stdout, _) = run(&[&options[..], &["-c", "/no/dir", "0", "/bin/cat"]].concat());
+    assert_eq!(code, Some(255));
+    assert!(
+        stdout.contains(
+            "procServ: child could not chdir to /no/dir, No such file or directory\r\n\
+             procServ: child could not execute: /bin/cat, No such file or directory\r\n"
+        ),
+        "{stdout}"
+    );
+}

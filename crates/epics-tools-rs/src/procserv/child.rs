@@ -19,9 +19,10 @@ use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
+use epics_base_rs::runtime::crt_errno::errno_text;
 use nix::errno::Errno;
 use nix::pty::ForkptyResult;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
@@ -32,6 +33,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
 use crate::procserv::error::{ProcServError, ProcServResult};
+use crate::procserv::messages::program_name;
 
 use pty_master::PtyMaster;
 
@@ -341,10 +343,12 @@ struct ChildExecImage {
     exec: CString,
     _argv: Vec<CString>,
     argv_ptrs: Vec<*const libc::c_char>,
-    /// Pre-formatted failure lines ending in ` errno=`; the child
-    /// appends the digits from a stack buffer (`write_child_failure`).
+    /// The two lines of a failure (`processFactory.cc:211-220`), up to the
+    /// text of the errno.
     chdir_fail: Vec<u8>,
     exec_fail: Vec<u8>,
+    /// `strerror` by errno, which may allocate and take a lock itself.
+    errno_text: &'static [String],
 }
 
 impl ChildExecImage {
@@ -371,48 +375,37 @@ impl ChildExecImage {
         let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
 
-        let chdir_fail = match &spec.cwd {
-            Some(p) => {
-                format!("procserv child: chdir to {} failed, errno=", p.display()).into_bytes()
-            }
-            None => Vec::new(),
-        };
+        static ERRNO_TEXT: LazyLock<Vec<String>> =
+            LazyLock::new(|| (0..256).map(errno_text).collect());
+        let name = program_name();
+        let chdir_fail = spec.cwd.as_ref().map_or_else(String::new, |p| {
+            format!("{name}: child could not chdir to {}, ", p.display())
+        });
         let exec_fail = format!(
-            "procserv child: execvp({}) failed, errno=",
+            "{name}: child could not execute: {}, ",
             spec.argv0().display()
-        )
-        .into_bytes();
+        );
 
         Ok(Self {
             cwd,
             exec,
             _argv: argv,
             argv_ptrs,
-            chdir_fail,
-            exec_fail,
+            chdir_fail: chdir_fail.into_bytes(),
+            exec_fail: exec_fail.into_bytes(),
+            errno_text: &ERRNO_TEXT,
         })
     }
-}
 
-/// Async-signal-safe failure report: `write(2)` the pre-built message,
-/// then the decimal errno and a newline formatted in a stack buffer.
-/// No allocation, no stdio lock — callable between fork and exec.
-fn write_child_failure(msg: &[u8], errno: i32) {
-    let mut buf = [0u8; 12];
-    let mut i = buf.len() - 1;
-    buf[i] = b'\n';
-    let mut n = errno.unsigned_abs();
-    loop {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
+    /// Async-signal-safe: no allocation, no stdio lock.
+    fn write_failure(&self, line: &[u8], errno: i32) {
+        let text = usize::try_from(errno)
+            .ok()
+            .and_then(|errno| self.errno_text.get(errno))
+            .map_or("Unknown error", String::as_str);
+        for part in [line, text.as_bytes(), b"\n"] {
+            let _ = unsafe { libc::write(2, part.as_ptr().cast(), part.len()) };
         }
-    }
-    unsafe {
-        let _ = libc::write(2, msg.as_ptr().cast(), msg.len());
-        let _ = libc::write(2, buf[i..].as_ptr().cast(), buf.len() - i);
     }
 }
 
@@ -448,15 +441,18 @@ fn in_child_setup_and_exec(spec: &ChildSpec, image: &ChildExecImage) -> ! {
         let _ = setrlimit(Resource::RLIMIT_CORE, core, hard);
     }
 
-    if let Some(cwd) = &image.cwd
-        && unsafe { libc::chdir(cwd.as_ptr()) } != 0
-    {
-        write_child_failure(&image.chdir_fail, nix::errno::Errno::last_raw());
-        unsafe { libc::_exit(CHILD_LAUNCH_FAILURE_EXIT) };
+    let there = image
+        .cwd
+        .as_ref()
+        .is_none_or(|cwd| unsafe { libc::chdir(cwd.as_ptr()) } == 0);
+    if there {
+        unsafe { libc::execvp(image.exec.as_ptr(), image.argv_ptrs.as_ptr()) };
     }
-
-    unsafe { libc::execvp(image.exec.as_ptr(), image.argv_ptrs.as_ptr()) };
-    write_child_failure(&image.exec_fail, nix::errno::Errno::last_raw());
+    let errno = Errno::last_raw();
+    if !there {
+        image.write_failure(&image.chdir_fail, errno);
+    }
+    image.write_failure(&image.exec_fail, errno);
     unsafe { libc::_exit(CHILD_LAUNCH_FAILURE_EXIT) }
 }
 

@@ -18,16 +18,20 @@
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::server_native::MonitorStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fact_budget::FACT_BUDGET;
+use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Mutex;
 
 use epics_pva_rs::auth::{TlsClientConfig, TlsServerConfig};
 use epics_pva_rs::client_native::context::{AssertedIdentity, PvaClient};
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServerConfig};
@@ -1584,4 +1588,145 @@ async fn an_anonymous_identity_sends_no_account_and_no_certificate() {
             }
         }
     }
+}
+
+/// Verifies as `trusting` does, and takes a client without a certificate
+/// only once `waived`.
+#[derive(Debug)]
+struct RequiredUntilWaived {
+    trusting: Arc<dyn ClientCertVerifier>,
+    waived: Arc<AtomicBool>,
+}
+
+impl ClientCertVerifier for RequiredUntilWaived {
+    fn client_auth_mandatory(&self) -> bool {
+        !self.waived.load(Ordering::SeqCst)
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.trusting.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.trusting
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.trusting.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.trusting.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.trusting.supported_verify_schemes()
+    }
+}
+
+/// Behind a server that requires a client certificate a gateway still reads
+/// under its own, while what it puts or calls for a user ends with the
+/// reason and not with a timeout. A connector waits, and connects once the
+/// server takes the user.
+#[tokio::test]
+async fn a_client_acting_for_a_user_says_why_the_server_refused_it() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (ca, ca_key) = make_ca("Site CA");
+    let (server_cert, server_key) = make_leaf("server", &ca, &ca_key);
+    let trust_roots = roots_of(&[&ca]);
+    let waived = Arc::new(AtomicBool::new(false));
+    let verifier = RequiredUntilWaived {
+        trusting: rustls::server::WebPkiClientVerifier::builder(trust_roots.clone())
+            .build()
+            .unwrap(),
+        waived: waived.clone(),
+    };
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(Arc::new(verifier))
+                .with_single_cert(vec![server_cert], server_key)
+                .unwrap(),
+        ),
+        require_client_cert: true,
+        trust_roots,
+    };
+    let config = PvaServerConfig {
+        tls: Some(Arc::new(tls)),
+        disable_plaintext: true,
+        ..PvaServerConfig::isolated()
+    };
+    let server = serve_from("WHO:PV", 1.5, config).await;
+    let gateway_tls = Arc::new(client_config(
+        &[&ca],
+        Some(issued_by("gateway", (&ca, &ca_key), Vec::new())),
+    ));
+    let forced = PvaClient::builder()
+        .timeout(FACT_BUDGET)
+        .server_addr(server.tls_addr().unwrap());
+
+    let mut connected = Vec::new();
+    for (how, builder) in [("searched", searching(&[&server])), ("forced", forced)] {
+        let gateway = builder.with_tls(gateway_tls.clone()).build();
+        assert_eq!(value_of(gateway.pvget("WHO:PV").await.unwrap()), 1.5);
+        let asserted = || AssertedIdentity {
+            downstream_method: "ca".into(),
+            downstream_authority: String::new(),
+        };
+        let alice = gateway.with_asserted_identity("alice", "peer-host", asserted());
+        let anonymous = gateway.with_anonymous_identity(asserted());
+        for (client, who) in [(alice, "user 'alice'"), (anonymous, "an anonymous user")] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Mutex::new(Some(tx));
+            let connector = client
+                .connect("WHO:PV")
+                .on_connect(move || {
+                    if let Some(tx) = tx.try_lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                })
+                .exec()
+                .await
+                .unwrap();
+            let refused = |op: &str, got: Result<(), PvaError>| {
+                let said = got
+                    .expect_err("the server requires a certificate")
+                    .to_string();
+                assert!(
+                    said.contains("requires a client certificate") && said.contains(who),
+                    "{how} {op} for {who}: {said}"
+                );
+            };
+            refused("put", client.pvput("WHO:PV", "2.5").await);
+            // Before the channel tries again.
+            refused("put", client.pvput("WHO:PV", "2.5").await);
+            let argument = PvField::Structure(PvStructure::new(""));
+            let desc = argument.descriptor();
+            let called = client.pvrpc("WHO:PV", &desc, &argument).await;
+            refused("rpc", called.map(drop));
+            connected.push((client, connector, rx));
+        }
+        assert_eq!(value_of(gateway.pvget("WHO:PV").await.unwrap()), 1.5);
+    }
+
+    waived.store(true, Ordering::SeqCst);
+    for (client, _connector, connects) in connected {
+        tokio::time::timeout(FACT_BUDGET, connects)
+            .await
+            .expect("a refused connector gave up")
+            .unwrap();
+        assert_eq!(value_of(client.pvget("WHO:PV").await.unwrap()), 1.5);
+    }
+    server.stop();
 }

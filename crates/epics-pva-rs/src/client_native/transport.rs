@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use crate::auth::{ClientTls, TlsClientConfig};
+use crate::error::PvaError;
 
 /// The protocols a SEARCH offers, the preferred one first. A reply is taken
 /// for one of these only.
@@ -35,6 +36,26 @@ pub(super) fn without_certificate(tls: &ClientTls) -> ClientTls {
         ClientTls::Offered(config) => ClientTls::Offered(presenting_none(config)),
         ClientTls::Required(config) => ClientTls::Required(presenting_none(config)),
     }
+}
+
+/// Whether `e` is a server refusing a client that presented no certificate,
+/// which TLS 1.3 reports on the client's first read, its own handshake done.
+#[cfg(feature = "tls")]
+pub(super) fn asks_for_certificate(e: &PvaError) -> bool {
+    let PvaError::Io(io) = e else {
+        return false;
+    };
+    matches!(
+        io.get_ref().and_then(|e| e.downcast_ref()),
+        Some(rustls::Error::AlertReceived(
+            rustls::AlertDescription::CertificateRequired
+        ))
+    )
+}
+
+#[cfg(not(feature = "tls"))]
+pub(super) fn asks_for_certificate(_: &PvaError) -> bool {
+    false
 }
 
 #[cfg(feature = "tls")]

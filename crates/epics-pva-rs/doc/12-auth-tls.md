@@ -63,12 +63,17 @@ the client's certificate, the authority that of the root in
 
 A client with an asserted identity (`PvaClient::with_asserted_identity`,
 which the PVA gateway puts and calls through) presents no certificate, so
-the server sees the user the gateway names and not the gateway itself. A
-server with `client_cert=require` refuses it.
+the server sees the user the gateway names and not the gateway itself.
 
 For a downstream peer without an account there is
 `PvaClient::with_anonymous_identity`: it presents no certificate either and
 answers `"anonymous"` whatever the server offers.
+
+A server with `client_cert=require` refuses both, as the gateway has no
+certificate to vouch for the user with. Behind such a server the gateway's
+reads (GET and monitors, which it makes under its own certificate) work,
+while puts and RPCs do not: they fail with an error that says the server
+requires a client certificate.
 
 ## TLS (transport layer)
 

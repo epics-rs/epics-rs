@@ -1258,8 +1258,11 @@ impl ServerConn {
         conn: ConnConfig,
     ) -> PvaResult<Arc<Self>> {
         let clock = LivenessClock::System;
-        let dialed = dial_circuit(target, tls.as_deref(), conn.tcp_timeout, &clock).await?;
-        Self::run_handshake_and_spawn(reactor, target, dialed, login, conn).await
+        let connected = async {
+            let dialed = dial_circuit(target, tls.as_deref(), conn.tcp_timeout, &clock).await?;
+            Self::run_handshake_and_spawn(reactor, target, dialed, login.clone(), conn).await
+        };
+        connected.await.map_err(|e| login.dial_error(e))
     }
 
     /// Open a plain TCP connection driven by **two blocking threads** instead of

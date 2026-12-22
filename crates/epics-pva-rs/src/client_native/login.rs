@@ -5,8 +5,9 @@
 use epics_base_rs::types::PvString;
 
 use super::context::AssertedIdentity;
-use super::transport::without_certificate;
+use super::transport::{asks_for_certificate, without_certificate};
 use crate::auth::ClientTls;
+use crate::error::PvaError;
 
 /// What the `ca` method carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +38,26 @@ impl Credential<'_> {
         match self {
             Self::Ca(_) => "ca",
             Self::Anonymous => "anonymous",
+        }
+    }
+}
+
+/// A server that takes only clients with a certificate, met under a login that
+/// acts for somebody else and so has none.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error(
+    "the server requires a client certificate, and a client acting for {acts_for} has none to present"
+)]
+pub(super) struct CertificateRequired {
+    acts_for: String,
+}
+
+impl CertificateRequired {
+    /// The one in `e`.
+    pub(super) fn of(e: &PvaError) -> Option<&Self> {
+        match e {
+            PvaError::Io(io) => io.get_ref()?.downcast_ref(),
+            _ => None,
         }
     }
 }
@@ -98,6 +119,28 @@ impl Login {
             Self::Own(_) => tls,
             Self::Asserted(..) | Self::Anonymous(_) => without_certificate(&tls),
         }
+    }
+
+    /// `e`, which ended a dial under this login: a [`CertificateRequired`] if
+    /// what [`Self::tls`] withholds is what the server asked for.
+    pub(super) fn dial_error(&self, e: PvaError) -> PvaError {
+        if asks_for_certificate(&e) {
+            self.certificate_required().unwrap_or(e)
+        } else {
+            e
+        }
+    }
+
+    pub(super) fn certificate_required(&self) -> Option<PvaError> {
+        let acts_for = match self {
+            Self::Own(_) => return None,
+            Self::Asserted(account, _) => format!("user '{}'", account.user.as_str_lossy()),
+            Self::Anonymous(_) => "an anonymous user".into(),
+        };
+        Some(PvaError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            CertificateRequired { acts_for },
+        )))
     }
 }
 

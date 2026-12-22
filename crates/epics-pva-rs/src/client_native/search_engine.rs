@@ -862,6 +862,9 @@ pub(crate) enum Entry {
 /// buckets on, to slow its reconnect loop (`client.cpp:156-165`, `:213`).
 const HOLDOFF_BUCKETS: usize = 10;
 
+/// [`HOLDOFF_BUCKETS`] of the ring's 1 s ticks.
+pub(super) const RING_HOLDOFF: Duration = Duration::from_secs(HOLDOFF_BUCKETS as u64);
+
 impl SearchEngine {
     /// Spawn the engine. Returns a handle that channels use to issue
     /// `find()` requests.

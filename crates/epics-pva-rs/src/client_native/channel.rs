@@ -35,9 +35,11 @@ use crate::auth::{ClientTls, TlsClientConfig};
 use crate::error::{PvaError, PvaResult};
 
 use super::beacon_throttle::BeaconTracker;
-use super::login::Login;
+use super::login::{CertificateRequired, Login};
 use super::monitor_queue::{DeliveryFence, FencePoint};
-use super::search_engine::{Entry, SearchEngine, SearchHit, SearchReason, SearchWaiter};
+use super::search_engine::{
+    Entry, RING_HOLDOFF, SearchEngine, SearchHit, SearchReason, SearchWaiter,
+};
 use super::server_conn::{ChanStat, ConnConfig, CreateReply, CreatedSid, ServerConn};
 use super::transport::dial_with;
 
@@ -120,10 +122,9 @@ pub struct Channel {
     /// first server, it pops the next alternative before falling back to
     /// a fresh UDP search.
     alternatives: parking_lot::Mutex<Vec<Candidate>>,
-    /// Earliest instant at which `ensure_active` may dial a forced server
-    /// again, set per failure class (see `reconnect_holdoff`). A searched
-    /// channel is held off in the search ring.
-    holdoff_until: parking_lot::Mutex<Option<std::time::Instant>>,
+    /// What an op meets until the channel tries again, set per failure class
+    /// (see `reconnect_holdoff`).
+    hold: parking_lot::Mutex<Option<Hold>>,
     /// What the bindings of the channel's SIDs share.
     link: Arc<Link>,
     /// The SID the channel holds (`activate`), released
@@ -432,6 +433,12 @@ async fn reconnect_forced(ch: Arc<Channel>, id: u64) {
         if !ch.link.keep_resolving(id, failed && ch.is_closed()) {
             return;
         }
+        // An op ends at a refused login; a connector outlasts it.
+        tokio::select! {
+            biased;
+            () = ch.until_closed() => {}
+            () = ch.hold_ends() => {}
+        }
     }
 }
 
@@ -622,6 +629,15 @@ enum Attempt {
     Failed(PvaError),
 }
 
+/// A failed attempt's hold on the ops that come after it.
+struct Hold {
+    until: std::time::Instant,
+    /// Ops end with this, the server's refusal of the login: waiting mends
+    /// nothing. Without it they wait for `until`; those of a searched channel
+    /// wait in the ring instead.
+    refusal: Option<PvaError>,
+}
+
 /// How a channel resolves its PV name to a server address.
 pub(super) enum Resolver {
     /// Use the SearchEngine — full UDP search + retry + beacon listener.
@@ -791,7 +807,10 @@ type DialGate = Arc<Mutex<Option<PvaError>>>;
 /// `e` again, for each caller that waits on the one failure.
 pub(crate) fn copy_of(e: &PvaError) -> PvaError {
     match e {
-        PvaError::Io(io) => PvaError::Io(std::io::Error::new(io.kind(), io.to_string())),
+        PvaError::Io(io) => PvaError::Io(match CertificateRequired::of(e) {
+            Some(refusal) => std::io::Error::new(io.kind(), refusal.clone()),
+            None => std::io::Error::new(io.kind(), io.to_string()),
+        }),
         PvaError::Timeout => PvaError::Timeout,
         PvaError::Interrupted => PvaError::Interrupted,
         PvaError::ChannelNotFound(s) => PvaError::ChannelNotFound(s.clone()),
@@ -1403,7 +1422,7 @@ impl Channel {
             pool,
             resolver,
             alternatives: parking_lot::Mutex::new(Vec::new()),
-            holdoff_until: parking_lot::Mutex::new(None),
+            hold: parking_lot::Mutex::new(None),
             link: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
             searched_before: std::sync::atomic::AtomicBool::new(false),
@@ -1520,10 +1539,13 @@ impl Channel {
                 .get()
                 .copied()
                 .unwrap_or_else(std::time::Instant::now);
-            *self.holdoff_until.lock() = Some(epics_base_rs::runtime::time::deadline_after(
-                lost_at,
-                DIRECT_RECONNECT_HOLDOFF,
-            ));
+            *self.hold.lock() = Some(Hold {
+                until: epics_base_rs::runtime::time::deadline_after(
+                    lost_at,
+                    DIRECT_RECONNECT_HOLDOFF,
+                ),
+                refusal: None,
+            });
         }
         self.transition(state, ChannelState::Idle)
     }
@@ -1619,22 +1641,10 @@ impl Channel {
                 return Ok(live);
             }
 
-            // Sleep out the wait a forced-server channel's last failure
-            // armed. A searched channel's waits in the ring instead.
-            let now = std::time::Instant::now();
-            let wait = {
-                let mut h = self.holdoff_until.lock();
-                match *h {
-                    Some(t) if t > now => Some(t - now),
-                    _ => {
-                        *h = None;
-                        None
-                    }
-                }
-            };
-            if let Some(d) = wait {
-                epics_base_rs::runtime::task::sleep(d).await;
+            if let Some(refusal) = self.standing_refusal() {
+                return Err(refusal);
             }
+            self.hold_ends().await;
 
             // Pull a candidate server. Prefer cached alternatives from the
             // most recent multi-window search; otherwise issue a fresh search.
@@ -1698,7 +1708,8 @@ impl Channel {
                 Attempt::Refused => refused = true,
                 // The op stays pending across the holdoff and tries again, as
                 // pvxs keeps it on a channel it rebuilds or re-searches
-                // (`client.cpp:206-224`); only its own deadline ends it. Its
+                // (`client.cpp:206-224`); only its own deadline ends it, or a
+                // refused login, which the next turn reports. Its
                 // search enters the ring as any other re-search, as pvxs
                 // re-searches a channel whose circuit was lost while creating
                 // on the next tick (`client.cpp:166-168`, :211-213).
@@ -1746,8 +1757,9 @@ impl Channel {
         is_direct: bool,
     ) -> PvaResult<Attempt> {
         let held = || ch.upgrade().ok_or_else(channel_closed);
+        *held()?.hold.lock() = None;
         if candidates.is_empty() {
-            if held()?.hold_off(reconnect_holdoff(None, is_direct)) {
+            if held()?.hold_off(reconnect_holdoff(None, is_direct), None) {
                 return Ok(Attempt::HeldOff);
             }
             return Ok(Attempt::Failed(PvaError::Protocol(
@@ -1793,10 +1805,6 @@ impl Channel {
                     // Stash remaining candidates as alternatives.
                     let leftovers: Vec<_> = candidates.iter().skip(idx + 1).copied().collect();
                     *this.alternatives.lock() = leftovers;
-                    // Successful Active — clear any pending reconnect
-                    // holdoff; the next disconnect re-derives its pacing
-                    // from its own failure class.
-                    *this.holdoff_until.lock() = None;
                     return Ok(Attempt::Bound(server, sid));
                 }
                 Err(e) => {
@@ -1815,7 +1823,11 @@ impl Channel {
         if refusal_reenters_search(last_failure, saw_connect_failure, is_direct) {
             return Ok(Attempt::Refused);
         }
-        if held()?.hold_off(reconnect_holdoff(last_failure, is_direct)) {
+        let refusal = last_err
+            .as_ref()
+            .filter(|e| CertificateRequired::of(e).is_some())
+            .map(copy_of);
+        if held()?.hold_off(reconnect_holdoff(last_failure, is_direct), refusal) {
             return Ok(Attempt::HeldOff);
         }
         Ok(Attempt::Failed(last_err.unwrap_or_else(|| {
@@ -1823,13 +1835,34 @@ impl Channel {
         })))
     }
 
+    /// The refusal that ended the last attempt, until the next is due.
+    fn standing_refusal(&self) -> Option<PvaError> {
+        let hold = self.hold.lock();
+        let hold = hold.as_ref()?;
+        let refusal = hold.refusal.as_ref()?;
+        (hold.until > std::time::Instant::now()).then(|| copy_of(refusal))
+    }
+
+    async fn hold_ends(&self) {
+        let until = self.hold.lock().as_ref().map(|hold| hold.until);
+        let left = until.and_then(|t| t.checked_duration_since(std::time::Instant::now()));
+        if let Some(left) = left {
+            epics_base_rs::runtime::task::sleep(left).await;
+        }
+    }
+
     /// Arms `holdoff`; false if the channel cannot try again: its search
     /// cannot re-enter the ring.
-    fn hold_off(self: &Arc<Self>, holdoff: Option<Holdoff>) -> bool {
-        *self.holdoff_until.lock() = match holdoff {
-            Some(Holdoff::Wait(d)) => Some(epics_base_rs::runtime::time::deadline_from_now(d)),
-            _ => None,
+    fn hold_off(self: &Arc<Self>, holdoff: Option<Holdoff>, refusal: Option<PvaError>) -> bool {
+        let lasts = match holdoff {
+            Some(Holdoff::Wait(d)) => Some(d),
+            Some(Holdoff::Ring) => refusal.is_some().then_some(RING_HOLDOFF),
+            None => None,
         };
+        *self.hold.lock() = lasts.map(|d| Hold {
+            until: epics_base_rs::runtime::time::deadline_from_now(d),
+            refusal,
+        });
         match (holdoff, &self.resolver) {
             (Some(Holdoff::Ring), Resolver::Search(engine)) => {
                 self.ensure_search(engine, Entry::Holdoff, false)
@@ -2230,7 +2263,7 @@ impl Channel {
 #[cfg(test)]
 impl Channel {
     pub(crate) fn holdoff_armed(&self) -> bool {
-        self.holdoff_until.lock().is_some()
+        self.hold.lock().is_some()
     }
 }
 
@@ -2843,7 +2876,7 @@ mod tests {
             );
             epics_base_rs::runtime::task::yield_now().await;
         }
-        let holdoff_end = ch.holdoff_until.lock().expect("armed just above");
+        let holdoff_end = ch.hold.lock().as_ref().expect("armed just above").until;
         assert!(
             futures_poll_once(active.as_mut()).await.is_none(),
             "a channel in its holdoff connected"
@@ -4121,6 +4154,80 @@ mod tests {
         );
     }
 
+    /// A channel of a server that refuses its login, held until `until`.
+    fn refused_channel(server: SocketAddr, until: std::time::Instant) -> Arc<Channel> {
+        let ch = Channel::new_direct(
+            crate::test_reactor(),
+            "TEST:PV".into(),
+            "u".into(),
+            "h".into(),
+            fact_budget::FACT_BUDGET,
+            ConnectionPool::new(),
+            server,
+        );
+        let login = Login::Anonymous(super::super::context::AssertedIdentity {
+            downstream_method: "anonymous".into(),
+            downstream_authority: String::new(),
+        });
+        *ch.hold.lock() = Some(Hold {
+            until,
+            refusal: login.certificate_required(),
+        });
+        Arc::new(ch)
+    }
+
+    fn after_a_fact_budget() -> std::time::Instant {
+        epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET)
+    }
+
+    /// While a refused login holds the channel, an op ends with the refusal at
+    /// once; after that it tries again.
+    #[epics_macros_rs::epics_test]
+    async fn an_op_ends_with_the_refusal_that_holds_its_channel() {
+        let closed = named_port::HeldPort::closed_tcp();
+        let server = SocketAddr::from(([127, 0, 0, 1], closed.port));
+
+        let held = refused_channel(server, after_a_fact_budget());
+        let ended = futures_poll_once(Box::pin(held.ensure_active())).await;
+        let refusal = ended.expect("the op waited").map(drop).unwrap_err();
+        assert!(CertificateRequired::of(&refusal).is_some(), "{refusal}");
+
+        let due = refused_channel(server, std::time::Instant::now());
+        let ended = futures_poll_once(Box::pin(due.ensure_active())).await;
+        assert!(ended.is_none(), "the op ended without an attempt");
+    }
+
+    /// A connector sleeps out a refused login instead of asking the channel
+    /// again and again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_connector_sleeps_out_the_refusal_that_holds_its_channel() {
+        struct Woken(AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let closed = named_port::HeldPort::closed_tcp();
+        let server = SocketAddr::from(([127, 0, 0, 1], closed.port));
+        let ch = refused_channel(server, after_a_fact_budget());
+        let connector = Arc::new(Connector::new(None, None));
+        let _callbacks = ch.add_connector(&connector).unwrap();
+        let id = ch.link.connectors.lock().resolving.as_ref().unwrap().0;
+
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = std::task::Waker::from(woken.clone());
+        let mut resolver = Box::pin(reconnect_forced(ch.clone(), id));
+        let polled = resolver
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(&waker));
+        assert!(polled.is_pending(), "the connector gave up");
+        // tokio wakes a task that is out of its budget once others have run.
+        epics_base_rs::runtime::task::yield_now().await;
+        assert!(!woken.0.load(Ordering::SeqCst), "the connector goes on");
+        ch.remove_connector(&connector);
+    }
+
     /// A failed connect holds the channel's search off in the ring once, at
     /// the failure, as pvxs does: an op or connect that comes during the
     /// holdoff joins that search instead of holding off a new one from its
@@ -4332,7 +4439,7 @@ mod tests {
 
         // The channel's own attempt failed once its holdoff is armed.
         let start = std::time::Instant::now();
-        while ch.holdoff_until.lock().is_none() {
+        while !ch.holdoff_armed() {
             assert!(
                 start.elapsed() < FACT_BUDGET,
                 "the first connect never failed"

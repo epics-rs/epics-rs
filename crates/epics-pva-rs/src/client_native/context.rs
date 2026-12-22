@@ -133,10 +133,7 @@ pub struct PvaClientBuilder {
     /// the client then connects nowhere.
     tls: Result<ClientTls, Arc<TlsConfigError>>,
     name_servers: Vec<SocketAddr>,
-    /// Operation priority hint, propagated to TCP `IPTOS_PREC_*` bits
-    /// where the OS supports it. pvxs `CommonBuilder::priority(int)`
-    /// (client.h:692) — 0..7, default 0 (BEST_EFFORT). Stored for inspection
-    /// / future TCP TOS wiring.
+    /// See [`Self::priority`]: nothing reads it.
     priority: u8,
     /// TCP idle timeout for client-side connections. After this long
     /// without traffic the client closes the virtual circuit. pvxs
@@ -188,9 +185,9 @@ impl PvaClientBuilder {
         }
     }
 
-    /// Mirrors pvxs `CommonBuilder::priority(int)` — propagates to
-    /// the TCP TOS / DSCP byte where the OS supports it. Range 0..7;
-    /// values outside the range are clamped.
+    /// Has no effect, as pvxs `CommonBuilder::priority(int)` (client.h:692)
+    /// has none: the value is kept, clamped to 0..7, and neither the wire nor
+    /// the socket's TOS byte carries it.
     pub fn priority(mut self, p: u8) -> Self {
         self.priority = p.min(7);
         self

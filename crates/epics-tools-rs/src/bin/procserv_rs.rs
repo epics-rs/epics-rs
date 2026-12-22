@@ -277,7 +277,7 @@ mod app {
             None
         };
 
-        runtime.block_on(async move {
+        let ended = runtime.block_on(async move {
             // The `TtyGuard` must outlive the session: dropping it restores
             // the terminal's echo/canonical mode (C `ttySetCharNoEcho(false)`
             // after the select loop, procServ.cc:684).
@@ -333,7 +333,11 @@ mod app {
                     ExitCode::FAILURE
                 }
             }
-        })
+        });
+        // A log that takes nothing more has been given up by now; its write
+        // would hold up the drop of the runtime for ever.
+        runtime.shutdown_background();
+        ended
     }
 
     #[cfg(test)]

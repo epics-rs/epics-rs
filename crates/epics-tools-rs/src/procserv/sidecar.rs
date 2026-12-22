@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use tokio::fs::File;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use crate::procserv::config::LoggingConfig;
 use crate::procserv::error::{ProcServError, ProcServResult};
@@ -75,26 +75,36 @@ enum LogSink {
 }
 
 impl LogSink {
-    /// Append `buf` and flush, regardless of the underlying sink.
-    async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+    /// Append `buf` from `taken` on and flush, regardless of the underlying
+    /// sink. Dropped and called again, it goes on where it was.
+    async fn write_from(&mut self, taken: &mut usize, buf: &[u8]) -> std::io::Result<()> {
+        async fn write_rest(
+            out: &mut (impl AsyncWrite + Unpin),
+            taken: &mut usize,
+            buf: &[u8],
+        ) -> std::io::Result<()> {
+            while *taken < buf.len() {
+                match out.write(&buf[*taken..]).await? {
+                    0 => return Err(std::io::ErrorKind::WriteZero.into()),
+                    n => *taken += n,
+                }
+            }
+            out.flush().await
+        }
         match self {
             LogSink::File { handle: None, .. } => Ok(()),
             LogSink::File {
                 handle: Some(handle),
                 ..
             } => {
-                handle.write_all(buf).await?;
-                handle.flush().await?;
+                write_rest(handle, taken, buf).await?;
                 // C `fsync(logFileFD)` after every log write
                 // (procServ.cc:748): a power loss must not lose lines the
                 // server already accepted. tokio's `flush` only pushes the
                 // userspace buffer to the OS — `sync_all` is the fsync.
                 handle.sync_all().await
             }
-            LogSink::Stdout(out) => {
-                out.write_all(buf).await?;
-                out.flush().await
-            }
+            LogSink::Stdout(out) => write_rest(out, taken, buf).await,
         }
     }
 }
@@ -119,6 +129,10 @@ pub struct LogFile {
     /// procServ.h:138 — a stamp only fires at the start of
     /// each new line, even when the PTY writes partial chunks.
     in_line: bool,
+    /// What the sink does not have for certain yet.
+    owed: Vec<u8>,
+    /// How much of `owed` the sink has taken so far.
+    taken: usize,
 }
 
 impl LogFile {
@@ -138,6 +152,8 @@ impl LogFile {
             stamp_log: config.stamp_log,
             stamp_format: config.stamp_format.clone(),
             in_line: false,
+            owed: Vec::new(),
+            taken: 0,
         };
         log.reopen();
         Some(log)
@@ -185,16 +201,33 @@ impl LogFile {
     /// `\n`s; partial lines are appended without a stamp until the
     /// next newline.
     pub async fn write_chunk(&mut self, chunk: &[u8]) -> ProcServResult<()> {
+        self.queue(chunk);
+        self.deliver().await
+    }
+
+    /// The first half of [`Self::write_chunk`]: [`Self::deliver`] writes it.
+    pub(crate) fn queue(&mut self, chunk: &[u8]) {
         // C default `stampLog == false`: write the child's bytes verbatim,
         // no per-line timestamp (`procServ.cc:744`). The log is then
         // byte-identical to the child output.
-        let written = if self.stamp_log {
+        if self.stamp_log {
             let stamp = self.format_stamp();
-            let out = stamp_lines(chunk, stamp.as_bytes(), &mut self.in_line);
-            self.sink.write_all(&out).await
+            let stamped = stamp_lines(chunk, stamp.as_bytes(), &mut self.in_line);
+            self.owed.extend(stamped);
         } else {
-            self.sink.write_all(chunk).await
-        };
+            self.owed.extend_from_slice(chunk);
+        }
+    }
+
+    /// Write what was queued. Dropped and called again, it goes on where it
+    /// was; what fails is not tried again.
+    pub(crate) async fn deliver(&mut self) -> ProcServResult<()> {
+        if self.owed.is_empty() {
+            return Ok(());
+        }
+        let written = self.sink.write_from(&mut self.taken, &self.owed).await;
+        self.owed.clear();
+        self.taken = 0;
         written.map_err(ProcServError::Io)
     }
 

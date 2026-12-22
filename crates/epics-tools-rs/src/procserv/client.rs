@@ -14,12 +14,12 @@
 //! Read-only clients (`readonly: true`) silently drop their input
 //! after IAC stripping, matching `clientItem::readFromFd:192`.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 
 use crate::procserv::telnet::{TelnetEvent, TelnetParser, iac_escape};
 
@@ -181,10 +181,30 @@ impl ClientHandle {
         self.out_tx.send(frame).await.is_ok()
     }
 
-    /// [`Self::send`] without the wait for room in the queue: the frame comes
-    /// back in the error.
-    pub(crate) fn try_send(&self, frame: OutboundFrame) -> Result<(), TrySendError<OutboundFrame>> {
-        self.out_tx.try_send(frame)
+    /// Queue of `owed` what there is room for.
+    pub(crate) fn queue(&self, owed: &mut VecDeque<OutboundFrame>) {
+        while !owed.is_empty() {
+            let Ok(room) = self.out_tx.try_reserve() else {
+                return;
+            };
+            if let Some(frame) = owed.pop_front() {
+                room.send(frame);
+            }
+        }
+    }
+
+    /// [`Self::send`] all of `owed`. Dropped, it leaves there what is not
+    /// queued yet.
+    pub(crate) async fn deliver(&self, owed: &mut VecDeque<OutboundFrame>) -> bool {
+        while !owed.is_empty() {
+            let Ok(room) = self.out_tx.reserve().await else {
+                return false;
+            };
+            if let Some(frame) = owed.pop_front() {
+                room.send(frame);
+            }
+        }
+        true
     }
 
     /// Let go of the client and wait until it has all that was queued. For

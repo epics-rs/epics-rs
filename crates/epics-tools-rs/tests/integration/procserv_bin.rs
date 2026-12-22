@@ -273,3 +273,47 @@ fn a_parent_that_ignores_sigchld_hides_no_exit_status() {
     }
     assert_eq!(server.status().unwrap().code(), Some(5));
 }
+
+/// Under `-L -`, on a terminal stopped by ^S or a pipe that nobody reads.
+#[test]
+fn sigterm_ends_it_while_stdout_takes_nothing() {
+    use std::os::fd::{AsFd, AsRawFd};
+
+    use nix::fcntl::{FcntlArg, OFlag, fcntl};
+
+    let (_unread, stdout) = std::io::pipe().unwrap();
+    let mode = |flags| fcntl(stdout.as_raw_fd(), FcntlArg::F_SETFL(flags));
+    mode(OFlag::O_NONBLOCK).unwrap();
+    while nix::unistd::write(stdout.as_fd(), b".").is_ok() {}
+    mode(OFlag::empty()).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = procserv(&["-f", "-L", "-", "-p", "pid", "unix:s", "/bin/sh", "-c"])
+        .arg("echo $$ > child; exec sleep 600")
+        .current_dir(&dir)
+        .stdout(stdout)
+        .spawn()
+        .unwrap();
+    let since = std::time::Instant::now();
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        while !done() {
+            assert!(since.elapsed() < FACT_BUDGET, "{what}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let child = dir.path().join("child");
+    let read = || std::fs::read_to_string(&child).unwrap_or_default();
+    wait("no child", &mut || read().ends_with('\n'));
+
+    let pid = nix::unistd::Pid::from_raw(server.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::SIGTERM).unwrap();
+    let child = nix::unistd::Pid::from_raw(read().trim().parse().unwrap());
+    wait("the child lives", &mut || {
+        nix::sys::signal::kill(child, None).is_err()
+    });
+    wait("the server lives", &mut || {
+        server.try_wait().unwrap().is_some()
+    });
+    assert_eq!(server.wait().unwrap().code(), Some(0));
+    assert!(!dir.path().join("pid").exists());
+}

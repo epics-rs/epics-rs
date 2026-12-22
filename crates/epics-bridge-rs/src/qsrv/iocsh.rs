@@ -751,6 +751,21 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A group file that is absent, or is not text, is named in the error.
+    #[test]
+    fn an_unreadable_group_file_is_named_in_the_error() {
+        let provider = BridgeProvider::new(Arc::new(PvDatabase::new()));
+        let dir = tempfile::tempdir().expect("fixture root");
+        let binary = dir.path().join("binary.json");
+        std::fs::write(&binary, b"\xff").unwrap();
+        for path in [dir.path().join("absent.json"), binary] {
+            let path = path.to_str().unwrap();
+            let loaded = provider.load_group_file(path);
+            let error = loaded.expect_err("an unreadable group file").to_string();
+            assert!(error.contains(path), "{error}");
+        }
+    }
+
     /// softIocPVX 1.5.3 on `dbLoadGroup("nosuch.json")`: stderr is exactly
     /// `Error opening "nosuch.json"` and the line is marked failed.
     #[test]

@@ -43,9 +43,14 @@ pub enum BridgeError {
 
 pub type BridgeResult<T> = Result<T, BridgeError>;
 
+/// `error`, naming the file it is about.
+#[cfg(any(feature = "ca-gateway", feature = "pva-gateway", feature = "qsrv-core"))]
+pub(crate) fn file_error(path: &std::path::Path, error: std::io::Error) -> std::io::Error {
+    std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
 /// `std::fs::read` whose error names the file.
 #[cfg(any(feature = "ca-gateway", feature = "pva-gateway"))]
 pub(crate) fn read_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
-    std::fs::read(path)
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))
+    std::fs::read(path).map_err(|e| file_error(path, e))
 }

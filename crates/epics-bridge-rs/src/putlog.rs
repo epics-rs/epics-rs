@@ -45,7 +45,7 @@
 //! [`PutLogLine::TrapWrite`] writes the C default valueless line,
 //! [`PutLogLine::AllWrites`] writes the value/old/outcome audit line.
 
-// RTEMS-EXEC-MODEL-ALLOW(5): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(6): checked - these run and pass in the exec-backend
 // suite.
 
 /// Which client writes the put log records. Selected by the write hook
@@ -72,7 +72,7 @@ use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 
-use crate::error::BridgeResult;
+use crate::error::{BridgeResult, file_error};
 
 /// Default rotation threshold: 100 MiB. Rolls `path` to `path.1`
 /// (overwriting any prior `.1`) and re-opens. Operators typically
@@ -222,13 +222,15 @@ impl PutLog {
         let mut line = epics_base_rs::runtime::log::single_line_bytes(record).into_owned();
         line.push(b'\n');
 
+        let named = |e| file_error(&self.path, e);
         let mut guard = self.file.lock().await;
         if guard.is_none() {
             let f = OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&self.path)
-                .await?;
+                .await
+                .map_err(named)?;
             // Initialise byte counter from existing file size so a
             // restart picks up the rotation threshold mid-cycle.
             let len = f.metadata().await.map(|m| m.len()).unwrap_or(0);
@@ -237,8 +239,8 @@ impl PutLog {
         }
 
         if let Some(f) = guard.as_mut() {
-            f.write_all(&line).await?;
-            f.flush().await?;
+            f.write_all(&line).await.map_err(named)?;
+            f.flush().await.map_err(named)?;
         }
         let mut counter = self.bytes_written.lock().await;
         *counter = counter.saturating_add(line.len() as u64);
@@ -560,6 +562,22 @@ mod tests {
         assert!(!ts.contains('+'), "must not carry a tz offset, got {ts:?}");
 
         let _ = std::fs::remove_file(&temp);
+    }
+
+    /// A put log that cannot be opened, or written once open, is named in
+    /// the error.
+    #[tokio::test]
+    async fn a_put_log_that_cannot_be_written_is_named_in_the_error() {
+        let dir = tempfile::tempdir().expect("temp");
+        let mut unwritable = vec![dir.path().to_path_buf(), dir.path().join("absent/put.log")];
+        if cfg!(target_os = "linux") {
+            unwritable.push("/dev/full".into());
+        }
+        for path in unwritable {
+            let written = PutLog::new(path.clone()).write_record(b"a put").await;
+            let error = written.expect_err("an unwritable put log").to_string();
+            assert!(error.contains(&path.display().to_string()), "{error}");
+        }
     }
 
     #[test]

@@ -945,7 +945,8 @@ impl BridgeProvider {
 
     /// Load group PV definitions from a JSON file.
     pub fn load_group_file(&self, path: &str) -> BridgeResult<()> {
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| crate::error::file_error(path.as_ref(), e))?;
         self.load_group_config(&content)
     }
 

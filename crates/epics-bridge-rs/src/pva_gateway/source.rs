@@ -857,6 +857,50 @@ impl SourcePolicy {
         self.channels.lock().remove(channel);
     }
 
+    /// The check of `name` for `ctx`'s peer by the policy in force, or `None`
+    /// when that does not give it the right `allows` tests, or the name.
+    async fn granted(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        allows: fn(&AccessChecked) -> bool,
+    ) -> Option<AccessChecked> {
+        let checked = self
+            .gate
+            .check_with_roles(
+                name,
+                &ctx.creds.host,
+                &ctx.creds.account,
+                &ctx.creds.roles,
+                &ctx.creds.method,
+                &ctx.creds.authority,
+            )
+            .await;
+        if !allows(&checked) {
+            return None;
+        }
+        self.upstream_of_check(&checked, Some(ctx.peer))?;
+        Some(checked)
+    }
+
+    /// What `waited` gives, or `None` once the policy no longer gives the
+    /// peer `checked` was made for the right `allows` tests: the upstream may
+    /// take any time to answer.
+    async fn while_granted<T>(
+        &self,
+        checked: &AccessChecked,
+        ctx: &ChannelContext,
+        allows: fn(&AccessChecked) -> bool,
+        waited: impl Future<Output = T>,
+    ) -> Option<T> {
+        let name = checked.pv_name().as_bytes();
+        self.rights
+            .while_allowed(waited, || async {
+                checked.is_current(&self.gate) || self.granted(name, ctx, allows).await.is_some()
+            })
+            .await
+    }
+
     /// What `waited` gives for the upstream name `name` forwards to, or
     /// `None` once the pvlist does not serve it to `peer`.
     async fn while_served<T, F: Future<Output = Option<T>>>(
@@ -1266,21 +1310,15 @@ impl GatewayChannelSource {
     }
 
     /// What `open` gives, or `None`, a refusal like one at the start, once
-    /// the policy no longer lets the peer `checked` was made for read the PV:
-    /// the upstream may take any time to answer.
+    /// the peer may no longer read the PV.
     async fn open_while_readable<T>(
         &self,
         checked: &AccessChecked,
         ctx: &ChannelContext,
         open: impl Future<Output = Result<Option<T>, OpError>>,
     ) -> Result<Option<T>, OpError> {
-        let name = checked.pv_name().as_bytes();
         self.policy
-            .rights
-            .while_allowed(open, || async {
-                checked.is_current(&self.policy.gate)
-                    || self.revalidate_read(name, ctx.clone()).await.is_some()
-            })
+            .while_granted(checked, ctx, AccessChecked::allows_read, open)
             .await
             .unwrap_or(Ok(None))
     }
@@ -1439,6 +1477,15 @@ struct GatewayPutSink {
     putlog: Option<Arc<PutLog>>,
 }
 
+/// A call on a put op: the check it came with, the right it needs and its
+/// answer without that right.
+struct PutCall<'a> {
+    checked: &'a AccessChecked,
+    ctx: &'a ChannelContext,
+    allows: fn(&AccessChecked) -> bool,
+    refused: fn() -> OpError,
+}
+
 /// An upstream PUT op, with the name and the client it was opened under. An
 /// identity has a new client once the pool gave up its last one, which is
 /// closed a moment later.
@@ -1463,11 +1510,13 @@ impl GatewayPutSink {
     /// The session for upstream `name` as `lease`'s identity: the open one,
     /// unless it was spent or opened for another name or on another client. The
     /// downstream's changed bits are numbered against the op's type, so a
-    /// reopened session must have that type.
+    /// reopened session must have that type. One the upstream takes long to
+    /// give is not waited for once the policy refuses `call`.
     async fn session(
         &mut self,
         name: Cow<'_, str>,
         lease: &UpstreamLease,
+        call: &PutCall<'_>,
     ) -> Result<&mut epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
         if self.session.as_ref().is_some_and(|open| {
             open.name != *name || open.client.as_ptr() != Arc::as_ptr(&lease.client)
@@ -1477,7 +1526,12 @@ impl GatewayPutSink {
         match &mut self.session {
             Some(open) => Ok(&mut open.session),
             slot @ None => {
-                let session = Self::open(lease, &name, self.pv_request.as_deref()).await?;
+                let open = Self::open(lease, &name, self.pv_request.as_deref());
+                let session = self
+                    .policy
+                    .while_granted(call.checked, call.ctx, call.allows, open)
+                    .await
+                    .ok_or_else(call.refused)??;
                 if **session.introspection() != *self.desc {
                     return Err(OpError::failed(format!(
                         "upstream PUT type of '{name}' is not this op's; reopen the put"
@@ -1517,14 +1571,21 @@ impl PutSink for GatewayPutSink {
     {
         Box::pin(async move {
             if !checked.allows_read() {
-                return Err(OpError::denied("Get permission denied by gateway"));
+                return Err(get_denied());
             }
             let name = self.policy.upstream_of_check_op(&checked, Some(ctx.peer))?;
             let lease = self.identities.client_for(&ctx)?;
-            let result = match self.session(name.clone(), &lease).await?.get().await {
+            let call = PutCall {
+                checked: &checked,
+                ctx: &ctx,
+                allows: AccessChecked::allows_read,
+                refused: get_denied,
+            };
+            let session = self.session(name.clone(), &lease, &call).await?;
+            let result = match session.get().await {
                 Err(PutError::NotSent(_)) => {
                     self.session = None;
-                    self.session(name, &lease).await?.get().await
+                    self.session(name, &lease, &call).await?.get().await
                 }
                 result => result,
             };
@@ -1563,21 +1624,28 @@ impl PutSink for GatewayPutSink {
                     tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
                 }
             }
-            let result = match self
-                .session(name.clone(), &lease)
-                .await?
-                .put(delta, &changed)
-                .await
-            {
+            let call = PutCall {
+                checked: &checked,
+                ctx: &ctx,
+                allows: AccessChecked::allows_write,
+                refused: super::error::put_denied,
+            };
+            let session = self.session(name.clone(), &lease, &call).await?;
+            let result = match session.put(delta, &changed).await {
                 Err(PutError::NotSent(_)) => {
                     self.session = None;
-                    self.session(name, &lease).await?.put(delta, &changed).await
+                    let session = self.session(name, &lease, &call).await?;
+                    session.put(delta, &changed).await
                 }
                 result => result,
             };
             self.settle(result)
         })
     }
+}
+
+fn get_denied() -> OpError {
+    OpError::denied("Get permission denied by gateway")
 }
 
 /// The gateway ACF's write gate, which every PUT passes before anything of
@@ -1725,23 +1793,9 @@ impl ChannelSource for GatewayChannelSource {
     /// fails the per-event ACL re-check, so its monitors end like a revoked
     /// READ.
     async fn revalidate_read(&self, pv_name: &[u8], ctx: ChannelContext) -> Option<AccessChecked> {
-        let checked = self
-            .policy
-            .gate
-            .check_with_roles(
-                pv_name,
-                &ctx.creds.host,
-                &ctx.creds.account,
-                &ctx.creds.roles,
-                &ctx.creds.method,
-                &ctx.creds.authority,
-            )
-            .await;
-        if !checked.allows_read() {
-            return None;
-        }
-        self.policy.upstream_of_check(&checked, Some(ctx.peer))?;
-        Some(checked)
+        self.policy
+            .granted(pv_name, &ctx, AccessChecked::allows_read)
+            .await
     }
 
     /// [`Self::await_introspection`] for a caller that cannot wait: `None`
@@ -3666,6 +3720,151 @@ ASG(LOCKED) {
             .unwrap()
             .expect("the put, running when the old client was closed");
         assert!(started.try_recv().is_err(), "the put ran twice");
+    }
+
+    /// A writable upstream that opens a PUT op once `answers` has a permit
+    /// for it.
+    #[cfg(tokio_backend)]
+    struct LateOps {
+        opens: tokio::sync::watch::Sender<usize>,
+        answers: tokio::sync::Semaphore,
+        puts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[cfg(tokio_backend)]
+    struct CountedPuts(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[cfg(tokio_backend)]
+    impl PutSink for CountedPuts {
+        fn desc(&self) -> Arc<FieldDesc> {
+            double_desc()
+        }
+        fn put<'a>(
+            &'a mut self,
+            _: AccessChecked,
+            _: epics_pva_rs::proto::BitSet,
+            _: &'a PvField,
+            _: ChannelContext,
+        ) -> Pin<Box<dyn Future<Output = Result<(), OpError>> + Send + 'a>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(std::future::ready(Ok(())))
+        }
+        fn get<'a>(
+            &'a mut self,
+            _: AccessChecked,
+            _: ChannelContext,
+        ) -> Pin<Box<dyn Future<Output = Result<SourceRead, OpError>> + Send + 'a>> {
+            Box::pin(std::future::ready(Ok(SourceRead::from(nt_double(1.0).0))))
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    impl ChannelSource for LateOps {
+        fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+            Vec::new()
+        }
+        async fn has_pv(&self, _: &[u8]) -> bool {
+            true
+        }
+        async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+            Some(double_desc().as_ref().clone())
+        }
+        async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+            Some(nt_double(1.0).0)
+        }
+        async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+            Err(OpError::failed("a PUT here goes through its op"))
+        }
+        async fn is_writable(&self, _: &[u8]) -> bool {
+            true
+        }
+        async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+        async fn open_put(
+            &self,
+            _: AccessChecked,
+            _: Arc<FieldDesc>,
+            _: ChannelContext,
+        ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+            self.opens.send_modify(|n| *n += 1);
+            self.answers.acquire().await.unwrap().forget();
+            Ok(Some(Box::new(CountedPuts(self.puts.clone()))))
+        }
+    }
+
+    /// A put and a readback that wait for the upstream to open their op again
+    /// are refused at once by an ACF that takes their right meanwhile, and
+    /// the put is never made; one that leaves it lets them go on.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_call_waiting_for_its_reopened_put_op_ends_once_the_acf_refuses_it() {
+        const NOTHING: &str = "ASG(DEFAULT) {\n RULE(1, NONE)\n}\n";
+        const READ: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
+        const WRITE: &str = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n";
+        let acf = |text: &str| Some(parse_acf(text).unwrap());
+        for (is_put, reloaded, refusal) in [
+            (true, READ, Some("Put permission denied by gateway")),
+            (true, WRITE, None),
+            (false, NOTHING, Some("Get permission denied by gateway")),
+            (false, READ, None),
+        ] {
+            let (opens, mut opened) = tokio::sync::watch::channel(0);
+            let upstream = Arc::new(LateOps {
+                opens,
+                answers: tokio::sync::Semaphore::new(1),
+                puts: Default::default(),
+            });
+            let config = epics_pva_rs::server_native::PvaServerConfig::isolated();
+            let us =
+                epics_pva_rs::server_native::PvaServer::start(upstream.clone(), config).unwrap();
+            let src = source_pinned_at(us.tcp_addr());
+            src.set_acf(acf(WRITE)).await;
+            let ctx = make_ctx("h", "alice", "ca");
+            let checked = check(&src, "PV", &ctx).await;
+            let mut op = src
+                .open_put(checked.clone(), double_desc(), ctx.clone())
+                .await
+                .expect("alice's op opens")
+                .expect("a session of its own");
+            let mut evicted = Vec::new();
+            src.identities.pool.lock().evict_idle(1, &mut evicted);
+            close_evicted(evicted);
+
+            let call = tokio::spawn(async move {
+                if is_put {
+                    let (value, changed) = nt_double(5.0);
+                    op.put(checked, changed, &value, ctx).await
+                } else {
+                    op.get(checked, ctx).await.map(drop)
+                }
+            });
+            let reopens = opened.wait_for(|n| *n == 2);
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, reopens)
+                .await
+                .expect("the op is opened again")
+                .unwrap();
+            src.set_acf(acf(reloaded)).await;
+            if refusal.is_none() {
+                upstream.answers.add_permits(1);
+            }
+            let ended = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET / 2, call)
+                .await
+                .expect("the call still waits")
+                .unwrap();
+            match refusal {
+                Some(refusal) => {
+                    let refused = ended.expect_err("the ACF refuses it");
+                    assert_eq!(refused.kind, OpErrorKind::Denied);
+                    assert_eq!(refused.message, refusal);
+                }
+                None => ended.expect("the ACF still lets it"),
+            }
+            assert_eq!(
+                upstream.puts.load(std::sync::atomic::Ordering::SeqCst),
+                usize::from(is_put && refusal.is_none())
+            );
+        }
     }
 
     /// Makes `pv` answer its first RPC only once the returned sender is used

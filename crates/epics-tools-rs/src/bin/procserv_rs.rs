@@ -137,32 +137,27 @@ mod app {
             args.pid_file = std::env::var_os("PROCSERV_PID").map(PathBuf::from);
         }
 
-        // C `inDebugMode`: `-d`/`--debug` OR a present `PROCSERV_DEBUG`
-        // env var (procServ.cc:225,291-292). It raises the diagnostic
-        // verbosity (C's `PRINTF` = `if (inDebugMode) printf`,
-        // procServ.h:30 → a debug-level tracing default, still overridable
-        // by RUST_LOG) and keeps the child in the foreground.
-        let debug = args.debug || std::env::var_os("PROCSERV_DEBUG").is_some();
+        args.debug |= std::env::var_os("PROCSERV_DEBUG").is_some();
         let quiet = args.quiet;
 
+        // On stderr: stdout carries the child's output under `--logfile -`.
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-                    tracing_subscriber::EnvFilter::new(if debug { "debug" } else { "info" })
+                    tracing_subscriber::EnvFilter::new(if args.debug { "debug" } else { "warn" })
                 }),
             )
+            .with_writer(|| epics_base_rs::runtime::log::StagedStderr)
+            .with_ansi(epics_base_rs::runtime::log::stderr_is_terminal())
             .try_init();
 
-        let mut cfg = match build_config(args) {
+        let cfg = match build_config(args) {
             Ok(c) => c,
             Err(e) => {
                 epics_base_rs::stderr_println!("{program}: {e}");
                 return ExitCode::FAILURE;
             }
         };
-        // The `-d` flag already forced foreground in `build_config`; OR in
-        // the env-only half of `inDebugMode` here.
-        cfg.foreground = cfg.foreground || debug;
         let foreground = cfg.foreground;
 
         // Reject a config that cannot run (no control endpoint, empty

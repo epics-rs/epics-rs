@@ -71,3 +71,12 @@ fn a_usage_error_ends_it_with_1_and_help_and_version_with_0() {
     assert_eq!(code, Some(1));
     assert_eq!(stderr, "procServ: Invalid socket spec ''\n");
 }
+
+#[test]
+fn stdout_carries_the_console_alone_under_a_log_file_of_dash() {
+    let argv = ["-f", "-L", "-", "--oneshot", "--holdoff", "0", "0"];
+    let (code, stdout, stderr) = run(&[&argv[..], &["/bin/echo", "hi"]].concat());
+    assert_eq!((code, &*stderr), (Some(0), ""));
+    assert!(stdout.contains("\nhi\r\n"), "{stdout}");
+    assert!(!stdout.contains("listener accepted"), "{stdout}");
+}

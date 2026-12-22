@@ -167,7 +167,8 @@ except with `-f`, where the console has it.
 
 ### Logging
 
-`procserv-rs` uses the `tracing` ecosystem with an `EnvFilter`:
+`procserv-rs` writes its own diagnostics to stderr, from warnings up, or from
+debug up with `-d` or `PROCSERV_DEBUG` set. `RUST_LOG` overrides either:
 
 ```bash
 RUST_LOG=debug procserv-rs -f -P 4051 -- softIoc -d my.db

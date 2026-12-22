@@ -2685,14 +2685,14 @@ async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it(
 
 /// A TCP forwarder to `upstream` whose open connections the test can cut
 /// while it keeps accepting new ones.
-struct CuttableProxy {
-    addr: SocketAddr,
+pub(super) struct CuttableProxy {
+    pub(super) addr: SocketAddr,
     links: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     _accept: tokio::task::JoinHandle<()>,
 }
 
 impl CuttableProxy {
-    async fn start(upstream: SocketAddr) -> Self {
+    pub(super) async fn start(upstream: SocketAddr) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let links = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2714,7 +2714,7 @@ impl CuttableProxy {
         }
     }
 
-    fn cut(&self) {
+    pub(super) fn cut(&self) {
         for link in self.links.lock().unwrap().drain(..) {
             link.abort();
         }

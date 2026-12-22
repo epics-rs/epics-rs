@@ -1236,12 +1236,14 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// regardless of open state (`sharedpv.cpp:478-488`) — which is why a
     /// pvxs client gets its channel and then simply waits.
     ///
-    /// The default resolves immediately, so a source whose descriptor is
-    /// decided at channel creation — the IOC database, a gateway —
-    /// refuses exactly as before: `None` here is "never", not "not yet".
-    /// Only a source that can publish later (a [`SharedPV`](crate::server_native::SharedPV))
-    /// overrides it, and the wait is cancelled by dropping the future,
-    /// which is all pvxs's `conn->onClose` erase amounts to.
+    /// `None` here is "never", not "not yet": the operation is refused, which
+    /// ends it for good at the client. A source that bounds
+    /// [`Self::get_introspection_checked`] in time, or that can publish later
+    /// (a [`SharedPV`](crate::server_native::SharedPV)), overrides this and
+    /// waits. The default resolves immediately, for a source whose
+    /// descriptor is decided at channel creation, as the IOC database's is.
+    /// The wait is cancelled by dropping the future, which is all pvxs's
+    /// `conn->onClose` erase amounts to.
     fn await_introspection(
         &self,
         name: &[u8],

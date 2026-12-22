@@ -11,7 +11,8 @@
 use std::borrow::Cow;
 
 use crate::pvdata::{
-    FieldDesc, Pairing, PvField, PvStructure, ScalarType, StructFields, UnionItem,
+    FieldDesc, Pairing, PvField, PvStructure, ScalarType, ScalarValue, StructFields,
+    TypedScalarArray, UnionItem,
 };
 
 /// `value` as it goes out, with the type it goes out under, or why no type
@@ -63,7 +64,17 @@ fn type_of<'v>(
             for v in all() {
                 match v {
                     PvField::ScalarArray(a) => {
-                        a.iter().try_for_each(|v| holds(v.scalar_type()))?;
+                        let mut types = a.iter().map(ScalarValue::scalar_type);
+                        let Some(st) = types.next() else { continue };
+                        let Some(other) = types.find(|t| *t != st) else {
+                            holds(st)?;
+                            continue;
+                        };
+                        let Some(one) = TypedScalarArray::from_untyped(a) else {
+                            return Err(self::clash(&format!("{st}[]"), &format!("{other}[]")));
+                        };
+                        *as_given = false;
+                        holds(one.scalar_type())?;
                     }
                     PvField::ScalarArrayTyped(a) => holds(a.scalar_type())?,
                     other => return Err(clash(other)),
@@ -231,6 +242,13 @@ fn restate(mut held: Vec<&mut PvField>) {
             if let PvField::UnionArray(a) = &**v {
                 **v = PvField::VariantArray(vec![None; a.len()]);
             }
+        }
+    }
+    for v in &mut held {
+        if let PvField::ScalarArray(a) = &**v
+            && let Some(typed) = TypedScalarArray::from_untyped(a)
+        {
+            **v = PvField::ScalarArrayTyped(typed);
         }
     }
     let mut structures: Vec<&mut PvStructure> = Vec::new();
@@ -481,6 +499,20 @@ mod tests {
         let refused =
             encode_pv_request_value(&mixed(ScalarValue::String("x".into())), ByteOrder::Little);
         assert!(refused.is_err(), "{refused:?}");
+    }
+
+    #[test]
+    fn a_member_of_mixed_numbers_goes_out_as_the_type_that_holds_them() {
+        let mixed = |b| with_member(PvField::ScalarArray(vec![ScalarValue::Int(1), b]));
+        let doubles = with_member(PvField::scalar_array_double(vec![1.0, 2.5]));
+        assert_eq!(sent(&mixed(ScalarValue::Double(2.5))), doubles);
+        let refused =
+            encode_pv_request_value(&mixed(ScalarValue::String("x".into())), ByteOrder::Little)
+                .unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "invalid value: pvRequest: in `a`, one place holds both int[] and string[]"
+        );
     }
 
     #[test]

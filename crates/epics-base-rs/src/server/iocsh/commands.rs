@@ -8,6 +8,7 @@ use crate::runtime::log::ERL_ERROR;
 use crate::server::database::char_view::{
     self, CharView, c_field_size, char_view, field_addr_types, long_string_len,
 };
+use crate::server::database::filters::db_channel_create;
 use crate::server::database::filters::sync::DbState;
 use crate::server::database::{DbNameParts, DbNode, parse_pv_name};
 use crate::server::db_loader;
@@ -2706,8 +2707,10 @@ fn cmd_dbtgf() -> CommandDef {
             // `nameToAddr` already resolved: a name it accepted is never
             // re-tried against a second, narrower question here, which is what
             // made `dbtgf T:AI.RSET` answer not-found where C prints the block.
+            let snap = ctx
+                .db()
+                .channel_snapshot_for_field(&addr.rec, &addr.field, false);
             let inst = addr.rec.read();
-            let snap = inst.snapshot_for_field(&addr.field);
             let (class, native) = addr.types(snap.as_ref().map(|s| &s.value));
 
             for line in dbtgf_option_lines(&inst, class, snap.as_ref()) {
@@ -2792,8 +2795,10 @@ fn cmd_dbtgf() -> CommandDef {
 /// (`dbTest.c:527-591`).
 fn dbtgf_char_view(ctx: &CommandContext, addr: &DbAddr, view: &CharView) {
     {
+        let snap = ctx
+            .db()
+            .channel_snapshot_for_field(&addr.rec, &addr.field, false);
         let inst = addr.rec.read();
-        let snap = inst.snapshot_for_field(&addr.field);
         for line in dbtgf_option_lines(&inst, view.field_type, snap.as_ref()) {
             ctx.println(&line);
         }
@@ -2925,8 +2930,9 @@ fn cmd_dbtpf() -> CommandDef {
                 // through the same tab buffer, whose column count
                 // restarts after the un-tabbed prefix (`dbTest.c:690-696`).
                 let readback = {
+                    let snap = ctx.db().channel_snapshot_for_field(&addr.rec, field, false);
                     let inst = addr.rec.read();
-                    inst.snapshot_for_field(field).map(|snap| {
+                    snap.map(|snap| {
                         let dbr = inst.field_desc(field).map_or(DbfCode::String, |fd| {
                             field_addr_types(fd, Some(&snap.value)).1
                         });
@@ -3421,9 +3427,9 @@ impl CaChannel {
             field.to_ascii_uppercase()
         };
         let rec = ctx.db().get_record(base)?;
+        let mut snap = ctx.db().channel_snapshot_for_field(&rec, &field, false)?;
         let inst = rec.read();
         let fd = inst.field_desc(&field)?;
-        let mut snap = inst.snapshot_for_field(&field)?;
         snap.alarm.ackt = Some(u16::from(inst.common.ackt));
         snap.alarm.acks = Some(inst.common.acks as u16);
         Some(Self {
@@ -4289,10 +4295,18 @@ async fn dbtpn_lines(
         }
         // C `getCallback` -> `dbChannelGet(ppn->chan, DBR_STRING, ...)`
         // (`dbNotify.c:550-551`), printed unquoted.
-        let rendered = db.get_record(base).and_then(|rec| {
-            let inst = rec.read();
-            Some(dbr_string_text(inst.snapshot_for_field(&field)?))
-        });
+        let rendered = db
+            .get_record(base)
+            .and_then(|rec| match field.strip_suffix('$') {
+                Some(core) => {
+                    let view = char_view(&rec.read(), core)?;
+                    let first = view.get(crate::types::DbFieldType::String, 1)?;
+                    string_elements(&first)?.into_iter().next()
+                }
+                None => Some(dbr_string_text(
+                    db.channel_snapshot_for_field(&rec, &field, false)?,
+                )),
+            });
         match rendered {
             Some(text) => lines.push(format!("dbtpn:getCallback value {text}")),
             None => {
@@ -4333,15 +4347,41 @@ async fn dbtpn_lines(
 /// (`dbAccess.c:995-1018`).
 fn dbr_string_text(mut snap: crate::server::snapshot::Snapshot) -> String {
     snap.value.truncate(1);
-    let row = dbr_string_row(&snap).or_else(|| {
-        match snap.value.get_convert(crate::types::DbFieldType::String) {
-            Ok(EpicsValue::String(s)) => Some(vec![s.to_string()]),
-            Ok(EpicsValue::StringArray(a)) => Some(a.iter().map(|s| s.to_string()).collect()),
-            _ => None,
-        }
-    });
+    let row = dbr_string_row(&snap).or_else(|| string_elements(&snap.value));
     row.and_then(|row| row.into_iter().next())
         .unwrap_or_default()
+}
+
+/// The elements of `value` read as `DBR_STRING`.
+fn string_elements(value: &EpicsValue) -> Option<Vec<String>> {
+    match value.get_convert(crate::types::DbFieldType::String) {
+        Ok(EpicsValue::String(s)) => Some(vec![s.to_string()]),
+        Ok(EpicsValue::StringArray(a)) => Some(a.iter().map(|s| s.to_string()).collect()),
+        _ => None,
+    }
+}
+
+/// What `dbtpn` and `tpn` put to and read of the channel `name` they created:
+/// the field, with its `$`, of the record under its own name, which C prints
+/// (`dbNotify.c:566`, `db_test.c:206`) where `name` has an alias. A range and
+/// filters are not kept, as a put and an unlogged read go to the field.
+fn notify_target(ctx: &CommandContext, name: &[u8]) -> Option<Vec<u8>> {
+    let parts = DbNameParts::of(name);
+    let rec = ctx.db().get_record(parts.record)?;
+    let view = if parts.tail.starts_with(b"$") {
+        "$"
+    } else {
+        ""
+    };
+    Some(
+        [
+            rec.name().as_bytes(),
+            b".",
+            parts.field.as_bytes(),
+            view.as_bytes(),
+        ]
+        .concat(),
+    )
 }
 
 /// `dbtpn "name", "value"` — C `dbtpn` (`dbNotify.c:590-625`), registered at
@@ -4385,19 +4425,14 @@ fn cmd_dbtpn() -> CommandDef {
             };
             // C `dbChannelCreate` (`dbNotify.c:600-604`) resolves record AND
             // field; either missing is one message.
-            let (base, field) = parse_pv_name(name);
-            let known = ctx.db().get_record(base).is_some_and(|rec| {
-                let inst = rec.read();
-                inst.snapshot_for_field(&field.to_ascii_uppercase())
-                    .is_some()
-            });
-            if !known {
+            let name = channel_name(name);
+            let created = db_channel_create(ctx.db(), &name).ok();
+            let Some(name) = created.and_then(|_| notify_target(ctx, &name)) else {
                 ctx.console_println("dbtpn: No such channel");
                 return Ok(CommandOutcome::Failed);
-            }
+            };
 
             let db = ctx.db().clone();
-            let name = name.clone();
             let value = match &args[1] {
                 ArgValue::String(v) => Some(v.clone()),
                 _ => None,
@@ -4484,20 +4519,16 @@ fn cmd_tpn() -> CommandDef {
                 return Ok(CommandOutcome::Failed);
             };
             // C `dbChannel_create` (`db_test.c:239-243`) resolves record
-            // AND field; either missing is the one message.
-            let (base, field) = parse_pv_name(name);
-            let known = ctx.db().get_record(base).is_some_and(|rec| {
-                let inst = rec.read();
-                inst.snapshot_for_field(&field.to_ascii_uppercase())
-                    .is_some()
-            });
-            if !known {
+            // AND field; either missing is the one message, and so is a
+            // field with no DBR type (`db_access.c:112`).
+            let name = channel_name(name);
+            let created = record_channel_create(ctx.db(), &name).ok();
+            let Some(name) = created.and_then(|_| notify_target(ctx, &name)) else {
                 ctx.println("Channel couldn't be created");
                 return Ok(CommandOutcome::Failed);
-            }
+            };
 
             let db = ctx.db().clone();
-            let name = name.clone();
             let value = value.clone();
             ctx.bridge().spawn(async move {
                 for line in tpn_lines(&db, &name, value).await {
@@ -14000,6 +14031,144 @@ record(ai, "SIM:C") { field(VAL, "1") }
         assert_eq!(
             run_cmd(&ctx, "tpn", &[]),
             "Usage: tpn \"pv_name\", \"value\"\n"
+        );
+    }
+
+    /// A calcout's `B` is read through its `INPB`, by every command that makes
+    /// a channel of it.
+    #[test]
+    fn a_link_backed_field_answers_the_channel_commands() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(ai, \"R:SRC\") { field(VAL, \"2.5\") field(PREC, \"3\") } \
+             record(calcout, \"R:CO\") { field(INPB, \"R:SRC\") field(CALC, \"B\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.ioc_init());
+
+        assert!(!run_cmd_outcome(&ctx, "dbtpn", &["R:CO.B"]).1);
+        assert!(!run_cmd_outcome(&ctx, "tpn", &["R:CO.B", "4"]).1);
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:CO.B", None)),
+            [
+                "dbtpn:getCallback value 2.500",
+                "dbtpnCallback: success record=R:CO"
+            ]
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:CO.B", Some("4".into()))),
+            ["dbtpnCallback: success record=R:CO"]
+        );
+        let shown = |cmd: &str, args: &[&str], line: &str| {
+            let out = run_cmd(&ctx, cmd, args);
+            assert!(out.lines().any(|l| l.trim_end() == line), "{cmd}: {out}");
+        };
+        shown("dbtgf", &["R:CO.B"], "DBF_DOUBLE:         2.5");
+        shown("gft", &["R:CO.B"], "DBR_DOUBLE\t2.5000");
+        shown("pft", &["R:CO.B", "4"], "DBR_DOUBLE\t4.0000");
+        shown(
+            "dbtpf",
+            &["R:CO.B", "4"],
+            "Put as DBR_DOUBLE Ok, result as DBF_DOUBLE:         2.5",
+        );
+    }
+
+    /// `dbtpn` takes the names `dbChannelCreate` does (`dbNotify.c:600`), and
+    /// `tpn` those of them whose field has a DBR type (`db_access.c:112`).
+    #[test]
+    fn dbtpn_and_tpn_take_the_names_dbchannelcreate_does() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            "record(ai, \"R:SRC\") { field(VAL, \"2.5\") } \
+             record(calcout, \"R:CO\") { field(INPB, \"R:SRC\") field(CALC, \"B\") } \
+             record(waveform, \"R:WF\") { field(FTVL, \"DOUBLE\") field(NELM, \"3\") }",
+        )
+        .unwrap();
+        ctx.block_on(db.add_pv("R:SIMPLE", EpicsValue::Double(1.0)))
+            .unwrap();
+        ctx.block_on(db.ioc_init());
+
+        for (name, dbtpn, tpn) in [
+            ("R:CO", true, true),
+            ("R:CO.", true, true),
+            ("R:CO.VAL", true, true),
+            ("R:CO.b", true, true),
+            ("R:CO.RTYP", true, true),
+            ("R:CO.DESC$", true, true),
+            ("R:CO.INPB$", true, true),
+            ("R:WF[0:1]", false, false),
+            ("R:WF.VAL[0:1]", true, true),
+            ("R:WF.VAL{\"arr\":{\"s\":1}}", true, true),
+            ("R:CO.RSET", true, false),
+            ("R:CO.VAL$", false, false),
+            ("R:CO$", false, false),
+            ("R:CO.VAL x", false, false),
+            ("R:WF.VAL{\"arr\":", false, false),
+            ("R:CO.NOSUCH", false, false),
+            ("R:NOPE", false, false),
+            ("R:SIMPLE", false, false),
+        ] {
+            let taken = |cmd: &str| !run_cmd_outcome(&ctx, cmd, &[name, "1"]).1;
+            assert_eq!((taken("dbtpn"), taken("tpn")), (dbtpn, tpn), "{name}");
+        }
+    }
+
+    /// C's callbacks print `dbChannelRecord(chan)->name`, the record of an
+    /// alias, and the put and the read go to its field.
+    #[test]
+    fn dbtpn_and_tpn_of_an_alias_print_its_record() {
+        let (db, ctx) = make_ctx();
+        load_records(&ctx, "record(ai, \"R:AI\") { alias(\"R:AL\") }").unwrap();
+        ctx.block_on(db.ioc_init());
+
+        let target = |name: &[u8]| notify_target(&ctx, &channel_name(name)).unwrap();
+        assert_eq!(
+            ctx.block_on(tpn_lines(&db, &target(b"R:AL"), "3".into())),
+            ["tpnCallback 'R:AI': Success"]
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, &target(b"R:AL.val"), None)),
+            [
+                "dbtpn:getCallback value 3",
+                "dbtpnCallback: success record=R:AI"
+            ]
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, &target(b"R:AL.DESC$"), Some("65".into()))),
+            ["dbtpnCallback: success record=R:AI"]
+        );
+        assert_eq!(
+            db.get_pv("R:AI.DESC").unwrap(),
+            EpicsValue::String("A".into())
+        );
+    }
+
+    /// The `$` of a string field is an array of character codes, and `dbtpn`
+    /// puts and reads one element.
+    #[test]
+    fn dbtpn_of_a_long_string_puts_and_reads_one_character_code() {
+        let (db, ctx) = make_ctx();
+        load_records(&ctx, "record(ai, \"R:AI\") { field(DESC, \"old\") }").unwrap();
+        ctx.block_on(db.ioc_init());
+
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:AI.DESC$", Some("65".into()))),
+            ["dbtpnCallback: success record=R:AI"]
+        );
+        assert_eq!(
+            db.get_pv("R:AI.DESC").unwrap(),
+            EpicsValue::String("Ald".into())
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:AI.DESC$", None))
+                .remove(0),
+            "dbtpn:getCallback value 65"
+        );
+        assert_eq!(
+            ctx.block_on(dbtpn_lines(&db, b"R:AI.DESC$", Some("text".into()))),
+            ["R:AI dbtpnCallback processNotify.status 2"]
         );
     }
 

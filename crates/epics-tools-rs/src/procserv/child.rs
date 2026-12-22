@@ -13,7 +13,7 @@
 //! - per-line PTY-master read with EIO/EOF → child-died detection
 //! - `kill(-pid, sig)` for signal forwarding to the entire group, with a
 //!   bare-pid fallback C lacks (see [`ChildHandle::signal`])
-//! - SIGCHLD-style reap via blocking `waitpid` on a side task
+//! - reaping on SIGCHLD, without a thread that the system could refuse
 
 use std::ffi::{CString, OsString};
 use std::io;
@@ -25,7 +25,7 @@ use epics_base_rs::runtime::crt_errno::errno_text;
 use nix::errno::Errno;
 use nix::pty::ForkptyResult;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
-use nix::sys::signal::{Signal, kill};
+use nix::sys::signal::{SigSet, Signal, kill};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
 use tokio::sync::mpsc;
@@ -116,6 +116,7 @@ impl ChildHandle {
         // BEFORE forkpty (epics-base#211 fork-safety class; see
         // `ChildExecImage`).
         let image = ChildExecImage::prepare(spec)?;
+        let child_ends = child_ends().map_err(ProcServError::Io)?;
         // SAFETY: forkpty is unsafe because between fork and exec we
         // may only call async-signal-safe functions. The child arm
         // calls exactly those: close, signal/pthread_sigmask, setrlimit,
@@ -125,9 +126,12 @@ impl ChildHandle {
             .map_err(|e| ProcServError::Forkpty(e.to_string()))?;
 
         match result {
-            ForkptyResult::Parent { child, master } => {
-                Self::over(ProcessTree::new(child), master, &spec.ignore_chars)
-            }
+            ForkptyResult::Parent { child, master } => Self::over(
+                ProcessTree::new(child),
+                child_ends,
+                master,
+                &spec.ignore_chars,
+            ),
             ForkptyResult::Child => {
                 // We're in the child. Exec the target program.
                 // `in_child_setup_and_exec` returns `!` — either
@@ -141,6 +145,7 @@ impl ChildHandle {
     /// The handle of the child just forked, which is gone if there is none.
     fn over(
         tree: ProcessTree,
+        child_ends: ChildEnds,
         master: OwnedFd,
         ignore_chars: &[u8],
     ) -> ProcServResult<(Self, mpsc::Receiver<ChildEvent>)> {
@@ -148,12 +153,12 @@ impl ChildHandle {
             .and_then(|()| PtyMaster::register(master))
             .map_err(|e| {
                 let _ = tree.signal(Signal::SIGKILL);
-                let _ = tree.reap();
+                let _ = waitpid(tree.leader, None);
                 ProcServError::Forkpty(format!("pty of the child: {e}"))
             })?;
         let (tree, master) = (Arc::new(tree), Arc::new(master));
         let (tx, rx) = mpsc::channel::<ChildEvent>(64);
-        spawn_pump(tree.clone(), master.clone(), tx);
+        spawn_pump(tree.clone(), child_ends, master.clone(), tx);
         let handle = Self {
             tree,
             master,
@@ -287,36 +292,56 @@ impl ProcessTree {
         }
     }
 
-    /// Wait for the end of the child, kill what it leaves behind as C
+    /// If the child has ended, kill what it leaves behind as C
     /// `~processClass` does (`processFactory.cc:117`), and reap it.
-    fn reap(&self) -> nix::Result<WaitStatus> {
-        let ended = wait_unreaped(self.leader);
+    fn reap(&self) -> nix::Result<Option<WaitStatus>> {
         let mut reaped = self.reaped();
+        let ended = has_ended(self.leader);
+        if ended == Ok(false) {
+            return Ok(None);
+        }
         *reaped = true;
         ended?;
         let _ = kill(self.group(), Signal::SIGKILL);
-        waitpid(self.leader, None)
+        waitpid(self.leader, None).map(Some)
+    }
+
+    /// Reap the child when it ends, of which `child_ends` tells.
+    async fn reaped_at_end(&self, mut child_ends: ChildEnds) -> nix::Result<WaitStatus> {
+        loop {
+            if let Some(status) = self.reap()? {
+                return Ok(status);
+            }
+            child_ends.recv().await;
+        }
     }
 }
 
-/// Wait for the end of the child `pid` and leave it to be reaped.
-fn wait_unreaped(pid: Pid) -> nix::Result<()> {
-    loop {
-        // SAFETY: an all-zero `siginfo_t` is a valid one for `waitid` to fill.
-        let ended = unsafe {
-            let mut info: libc::siginfo_t = std::mem::zeroed();
-            libc::waitid(
-                libc::P_PID,
-                pid.as_raw() as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOWAIT,
-            )
-        };
-        match Errno::result(ended) {
-            Err(Errno::EINTR) => {}
-            ended => return ended.map(drop),
-        }
-    }
+type ChildEnds = tokio::signal::unix::Signal;
+
+/// The `SIGCHLD`s from here on, also in a process that was started with that
+/// signal ignored or blocked.
+fn child_ends() -> io::Result<ChildEnds> {
+    let mut sigchld = SigSet::empty();
+    sigchld.add(Signal::SIGCHLD);
+    sigchld.thread_unblock()?;
+    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::child())
+}
+
+/// Whether the child `pid` has ended. It is left to be reaped.
+fn has_ended(pid: Pid) -> nix::Result<bool> {
+    // SAFETY: an all-zero `siginfo_t` is a valid one for `waitid` to fill.
+    let (result, info) = unsafe {
+        let mut info: libc::siginfo_t = std::mem::zeroed();
+        let result = libc::waitid(
+            libc::P_PID,
+            pid.as_raw() as libc::id_t,
+            &mut info,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        );
+        (result, info)
+    };
+    Errno::result(result).map(|_| info.si_signo != 0)
 }
 
 /// Exit status of a child that could not be launched.
@@ -388,12 +413,11 @@ fn restore_c_child_signal_environment() {
 
 /// Everything the post-fork child path needs, built in the parent
 /// BEFORE `forkpty` (upstream fork-safety class, epics-base#211).
-/// Respawns run from the live multi-threaded tokio supervisor, so at
-/// fork time another thread can hold the malloc arena or the stdio
-/// lock; a child-side `CString::new` or `eprintln!` can then deadlock
-/// before ever reaching `execvp`. `argv_ptrs` is the NULL-terminated
-/// `execvp` vector; it borrows `_argv`'s heap buffers, which stay put
-/// when the struct moves.
+/// Other threads run in the process that forks, so at fork time one of
+/// them can hold the malloc arena or the stdio lock; a child-side
+/// `CString::new` or `eprintln!` can then deadlock before ever reaching
+/// `execvp`. `argv_ptrs` is the NULL-terminated `execvp` vector; it borrows
+/// `_argv`'s heap buffers, which stay put when the struct moves.
 struct ChildExecImage {
     cwd: Option<CString>,
     exec: CString,
@@ -484,9 +508,9 @@ pub(crate) fn closed_by_exec() -> Vec<RawFd> {
 /// `write(2)` (back through the PTY to the parent) and `_exit`s with
 /// [`CHILD_LAUNCH_FAILURE_EXIT`].
 ///
-/// Everything here must be async-signal-safe: the supervisor forks from
-/// the multi-threaded tokio runtime, so the child can inherit a held
-/// malloc arena or stdio lock. All allocation and formatting happened in
+/// Everything here must be async-signal-safe: another thread of the
+/// supervisor can hold the malloc arena or the stdio lock at the fork, and
+/// the child inherits it held. All allocation and formatting happened in
 /// [`ChildExecImage::prepare`] before the fork; this path is limited to
 /// `close(2)`, signal/sigmask restoration, `setrlimit`, `chdir(2)`, `execvp(3)`
 /// (whose PATH walk uses stack buffers in modern glibc/musl — the same
@@ -552,19 +576,22 @@ const PTY_CAPACITY: usize = 128 * 1024;
 /// The child's event stream: its output, then its exit.
 fn spawn_pump(
     tree: Arc<ProcessTree>,
+    child_ends: ChildEnds,
     master: Arc<PtyMaster>,
     tx: mpsc::Sender<ChildEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut reaped = tokio::task::spawn_blocking(move || tree.reap());
+        let mut reaped = std::pin::pin!(tree.reaped_at_end(child_ends));
         let mut buf = vec![0u8; 4096];
         let mut open = true;
         let status = loop {
             tokio::select! {
-                status = &mut reaped => break status.ok(),
+                status = &mut reaped => break status,
                 read = read_when_ready(&master, &mut buf), if open => match read {
                     Ok(n) if n > 0 => {
                         if tx.send(ChildEvent::Output(buf[..n].to_vec())).await.is_err() {
+                            drop(master);
+                            let _ = reaped.await;
                             return;
                         }
                     }
@@ -580,8 +607,8 @@ fn spawn_pump(
         // Preserve C's WIFEXITED/WIFSIGNALED distinction (procServ.cc:794-805):
         // a signal death is reported as such, never folded into 128+sig.
         let exit = match status {
-            Some(Ok(WaitStatus::Exited(_, code))) => ChildExit::Exited(code),
-            Some(Ok(WaitStatus::Signaled(_, sig, _))) => ChildExit::Signaled(sig as i32),
+            Ok(WaitStatus::Exited(_, code)) => ChildExit::Exited(code),
+            Ok(WaitStatus::Signaled(_, sig, _)) => ChildExit::Signaled(sig as i32),
             _ => ChildExit::Unknown,
         };
         let mut left = PTY_CAPACITY;
@@ -785,7 +812,7 @@ mod tests {
             .unwrap();
         let tree = ProcessTree::new(Pid::from_raw(child.id() as i32));
         let not_a_terminal = tempfile::tempfile().unwrap().into();
-        let refused = ChildHandle::over(tree, not_a_terminal, &[]);
+        let refused = ChildHandle::over(tree, child_ends().unwrap(), not_a_terminal, &[]);
         assert!(matches!(refused, Err(ProcServError::Forkpty(_))));
         let left = child.try_wait().unwrap_err();
         assert_eq!(left.raw_os_error(), Some(libc::ECHILD));

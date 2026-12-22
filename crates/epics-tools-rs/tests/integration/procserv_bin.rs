@@ -20,6 +20,15 @@ fn procserv(args: &[&str]) -> Command {
     cmd
 }
 
+/// `command` may have `most` of `resource`.
+#[cfg(target_os = "linux")]
+fn limited(command: &mut Command, resource: nix::sys::resource::Resource, most: libc::rlim_t) {
+    // SAFETY: `setrlimit` is a bare system call.
+    unsafe {
+        command.pre_exec(move || Ok(nix::sys::resource::setrlimit(resource, most, most)?));
+    }
+}
+
 /// Exit code, stdout and stderr.
 fn run(args: &[&str]) -> (Option<i32>, String, String) {
     let out = procserv(args).output().unwrap();
@@ -361,17 +370,31 @@ fn a_start_does_not_depend_on_a_reader_of_its_messages() {
     assert_eq!(ended.code(), Some(libc::EADDRINUSE), "{ended}");
 }
 
-/// tokio refuses to start without a worker, which is after the fork.
+/// With one descriptor less than it runs with, the runtime is what fails.
 #[test]
+#[cfg(target_os = "linux")]
 fn a_daemon_that_does_not_come_to_run_fails_the_launch() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut launch = procserv(&["-q", "-p", "pid", "unix:s", "/bin/cat"]);
-    let launch = launch.current_dir(dir.path());
-    let ended = launch.env("TOKIO_WORKER_THREADS", "0").output().unwrap();
-    let told = String::from_utf8(ended.stderr).unwrap();
-    assert_eq!(ended.status.code(), Some(1), "{told}");
-    assert!(told.contains("daemon process ended before"), "{told}");
-    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    use nix::sys::resource::Resource;
+
+    let mut refused = String::new();
+    for most in 8.. {
+        let dir = tempfile::tempdir().unwrap();
+        let mut launch = procserv(&["-L", "log", "-l", "unix:l", "unix:s", "/bin/cat"]);
+        launch.current_dir(dir.path());
+        limited(&mut launch, Resource::RLIMIT_NOFILE, most);
+        let ended = launch.output().unwrap();
+        let told = String::from_utf8(ended.stderr).unwrap();
+        if ended.status.success() {
+            let pid = told.split("daemon process: ").nth(1).unwrap();
+            let pid = pid.lines().next().unwrap().parse().unwrap();
+            Daemon(pid).signal(nix::sys::signal::SIGTERM);
+            break;
+        }
+        assert_ne!(told, "", "{most}");
+        assert!(!dir.path().join("s").exists(), "{most}: {told}");
+        refused = told;
+    }
+    assert!(refused.contains("daemon process ended before"), "{refused}");
 }
 
 /// SIGTERM blocked and sent before the server has run one instruction.
@@ -614,6 +637,42 @@ fn a_time_format_is_that_of_strftime() {
     assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("<XYZ>@@@ Current time: XYZ "), "{stdout}");
+}
+
+/// Threads count as processes, for all but root.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_server_that_is_refused_every_thread_runs_logs_and_ends() {
+    use nix::sys::resource::Resource;
+
+    for to in ["log", "-"] {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("log");
+        let mut server = procserv(&["-f", "-L", to, "unix:s", "/bin/cat"]);
+        server
+            .current_dir(&dir)
+            .stdout(std::fs::File::create(&log).unwrap());
+        limited(&mut server, Resource::RLIMIT_NPROC, 0);
+        let mut server = server.spawn().unwrap();
+        until(|| {
+            let log = std::fs::read_to_string(&log).unwrap();
+            log.contains("could not be started") || log.contains("The PID of new child")
+        });
+        Daemon(server.id() as i32).signal(nix::sys::signal::SIGTERM);
+        until(|| server.try_wait().unwrap().is_some());
+    }
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_daemon_without_a_log_has_one_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = just_started(dir.path(), &[], &["/bin/cat"]);
+    until(|| UnixStream::connect(dir.path().join("s")).is_ok());
+    let threads = std::fs::read_dir(format!("/proc/{}/task", server.0)).unwrap();
+    assert_eq!(threads.count(), 1);
+    server.signal(nix::sys::signal::SIGTERM);
+    until(|| !runs(server.0));
 }
 
 #[test]

@@ -82,9 +82,9 @@ impl Launcher {
 /// `forkAndGo`: the daemon must stay in the launch directory so the
 /// child and relative log/pid/info paths resolve there (procServ PS-15).
 ///
-/// MUST be called BEFORE the tokio runtime starts; otherwise the
-/// runtime's worker threads survive in the parent (they don't
-/// transfer across fork). The bin entry handles this ordering.
+/// MUST be called BEFORE the tokio runtime starts, whose epoll set the two
+/// processes would share, and before any thread: none goes through a fork.
+/// The bin entry handles this ordering.
 pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<Launcher> {
     // Open /dev/null up front (C does this before the fork,
     // procServ.cc:875-880) so a failure is reported by the foreground
@@ -362,15 +362,6 @@ fn set_dispositions(in_fg_mode: bool) {
     unsafe {
         if let Err(e) = signal(Signal::SIGXFSZ, SigHandler::SigIgn) {
             tracing::error!(error = %e, "procserv-rs: unable to ignore SIGXFSZ; continuing");
-        }
-    }
-
-    // Ignored, as a parent can leave it, a dead child is gone before
-    // `child::ProcessTree::reap` has its exit status and its group.
-    // SAFETY: disposition-only (SIG_DFL); no userspace handler.
-    unsafe {
-        if let Err(e) = signal(Signal::SIGCHLD, SigHandler::SigDfl) {
-            tracing::error!(error = %e, "procserv-rs: unable to reset SIGCHLD; continuing");
         }
     }
 

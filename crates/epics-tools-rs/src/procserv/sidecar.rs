@@ -19,14 +19,14 @@
 //!   `CTL=`/`LOG=` per listener (`writeAddressEnv`,
 //!   `acceptFactory.cc:52-61,88-98`) and the trailing `;` stripped.
 
-use std::fs::TryLockError;
-use std::io::Write;
+use std::fs::{File, TryLockError};
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::fs::File;
-use tokio::io::{AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
 
 use crate::procserv::config::LoggingConfig;
 use crate::procserv::error::{ProcServError, ProcServResult};
@@ -66,49 +66,68 @@ pub(crate) fn stamp_lines(chunk: &[u8], stamp: &[u8], in_line: &mut bool) -> Vec
 /// when the operator passes `--logfile -`. C `openLogFile`
 /// (`procServ.cc:920-922`) special-cases `logFile == "-"` to
 /// `logFileFD = 1` and otherwise `open()`s the path; this enum is the
-/// port of that fork. Both arms implement `AsyncWrite`, so the writer
-/// path is identical once the sink is chosen.
+/// port of that fork.
 enum LogSink {
     /// Regular append-mode log file; `None` if it did not open.
-    File { handle: Option<File>, path: PathBuf },
+    File {
+        handle: Option<Arc<File>>,
+        path: PathBuf,
+    },
     /// `--logfile -` → fd 1. In daemon mode fd 1 is `/dev/null`
     /// (`daemon::fork_and_go`), in foreground it is the terminal — the
     /// same as C, which writes to whatever fd 1 points at.
-    Stdout(tokio::io::Stdout),
+    Stdout,
 }
 
 impl LogSink {
-    /// Append `buf` from `taken` on and flush, regardless of the underlying
-    /// sink. Dropped and called again, it goes on where it was.
-    async fn write_from(&mut self, taken: &mut usize, buf: &[u8]) -> std::io::Result<()> {
-        async fn write_rest(
-            out: &mut (impl AsyncWrite + Unpin),
-            taken: &mut usize,
-            buf: &[u8],
-        ) -> std::io::Result<()> {
-            while *taken < buf.len() {
-                match out.write(&buf[*taken..]).await? {
-                    0 => return Err(std::io::ErrorKind::WriteZero.into()),
-                    n => *taken += n,
-                }
-            }
-            out.flush().await
-        }
-        match self {
-            LogSink::File { handle: None, .. } => Ok(()),
-            LogSink::File {
-                handle: Some(handle),
-                ..
-            } => {
-                write_rest(handle, taken, buf).await?;
+    /// What appends `bytes`, on whichever thread it runs.
+    fn write(&self, bytes: Vec<u8>) -> impl FnOnce() -> io::Result<()> + Send + 'static {
+        let file = match self {
+            LogSink::File { handle, .. } => handle.clone(),
+            LogSink::Stdout => None,
+        };
+        let to_stdout = matches!(self, LogSink::Stdout);
+        move || match file {
+            Some(file) => {
+                (&*file).write_all(&bytes)?;
                 // C `fsync(logFileFD)` after every log write
                 // (procServ.cc:748): a power loss must not lose lines the
-                // server already accepted. tokio's `flush` only pushes the
-                // userspace buffer to the OS — `sync_all` is the fsync.
-                handle.sync_all().await
+                // server already accepted.
+                file.sync_all()
             }
-            LogSink::Stdout(out) => write_rest(out, taken, buf).await,
+            None if to_stdout => {
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(&bytes)?;
+                stdout.flush()
+            }
+            None => Ok(()),
         }
+    }
+}
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// Runs the writes in their order on one thread, away from the event loop: a
+/// terminal can stop reading for ever. A system that refuses the thread has
+/// them run where they are given, as in C.
+#[derive(Default)]
+struct LogThread(Option<mpsc::Sender<Job>>);
+
+impl LogThread {
+    fn run(&mut self, job: Job) {
+        let thread = self.0.take().or_else(|| {
+            let (jobs, given) = mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("procserv-log".into())
+                .spawn(move || given.into_iter().for_each(|job| job()))
+                .ok()
+                .map(|_| jobs)
+        });
+        match &thread {
+            Some(jobs) => jobs.send(job).expect("no write panics"),
+            None => job(),
+        }
+        self.0 = thread;
     }
 }
 
@@ -132,10 +151,11 @@ pub struct LogFile {
     /// procServ.h:138 — a stamp only fires at the start of
     /// each new line, even when the PTY writes partial chunks.
     in_line: bool,
-    /// What the sink does not have for certain yet.
+    /// What was not given to `thread` yet.
     owed: Vec<u8>,
-    /// How much of `owed` the sink has taken so far.
-    taken: usize,
+    thread: LogThread,
+    /// The result of what was given to `thread` last.
+    writing: Option<oneshot::Receiver<io::Result<()>>>,
 }
 
 impl LogFile {
@@ -146,7 +166,7 @@ impl LogFile {
     pub fn new(config: &LoggingConfig) -> Option<Self> {
         let path = config.log_path.clone()?;
         let sink = if path.as_os_str() == "-" {
-            LogSink::Stdout(tokio::io::stdout())
+            LogSink::Stdout
         } else {
             LogSink::File { handle: None, path }
         };
@@ -156,7 +176,8 @@ impl LogFile {
             stamp_format: config.stamp_format.clone(),
             in_line: false,
             owed: Vec::new(),
-            taken: 0,
+            thread: LogThread::default(),
+            writing: None,
         };
         log.reopen();
         Some(log)
@@ -186,7 +207,7 @@ impl LogFile {
             .open(&*path);
         match file {
             Ok(file) => {
-                *handle = Some(File::from_std(file));
+                *handle = Some(Arc::new(file));
                 // The new file starts with a stamp.
                 self.in_line = false;
             }
@@ -225,13 +246,23 @@ impl LogFile {
     /// Write what was queued. Dropped and called again, it goes on where it
     /// was; what fails is not tried again.
     pub(crate) async fn deliver(&mut self) -> ProcServResult<()> {
-        if self.owed.is_empty() {
-            return Ok(());
+        let mut result = Ok(());
+        loop {
+            if let Some(writing) = &mut self.writing {
+                let written = writing.await.expect("no write panics");
+                self.writing = None;
+                result = result.and(written);
+            }
+            if self.owed.is_empty() {
+                return result.map_err(ProcServError::Io);
+            }
+            let write = self.sink.write(std::mem::take(&mut self.owed));
+            let (written, writing) = oneshot::channel();
+            self.writing = Some(writing);
+            self.thread.run(Box::new(move || {
+                let _ = written.send(write());
+            }));
         }
-        let written = self.sink.write_from(&mut self.taken, &self.owed).await;
-        self.owed.clear();
-        self.taken = 0;
-        written.map_err(ProcServError::Io)
     }
 
     fn format_stamp(&self) -> String {
@@ -246,7 +277,7 @@ impl LogFile {
     /// True when the log was opened against `--logfile -` (fd 1).
     #[cfg(test)]
     fn logs_to_stdout(&self) -> bool {
-        matches!(self.sink, LogSink::Stdout(_))
+        matches!(self.sink, LogSink::Stdout)
     }
 }
 

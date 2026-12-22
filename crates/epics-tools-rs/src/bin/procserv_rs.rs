@@ -195,8 +195,8 @@ mod app {
         // (PS-49). C binds every acceptItem before `forkAndGo` and
         // `exit(error)`s on failure (procServ.cc:513-543,551). A short-lived
         // current-thread runtime supplies the reactor the bind helpers need;
-        // it is fully dropped (no tokio worker thread) before the fork, and
-        // the bound fds are inherited by the daemon child across it.
+        // it is fully dropped before the fork, and the bound fds are
+        // inherited by the daemon child across it.
         let prebound = {
             let bind_rt = match tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -236,8 +236,8 @@ mod app {
         // soon as this process ends (procServ.cc:553).
         let log = LogFile::new(&cfg.logging);
 
-        // Daemonize BEFORE starting the tokio runtime — the runtime's
-        // worker threads don't survive fork(). After fork_and_go returns
+        // Daemonize BEFORE starting the tokio runtime — what it polls
+        // would be shared across the fork(). After fork_and_go returns
         // we're in the daemon child (or directly in foreground mode) and
         // safe to start tokio. The foreground parent prints the spawn
         // notice + no-log-file warning (unless `quiet`) and waits for the pid
@@ -287,23 +287,24 @@ mod app {
                 .with_log(log)
                 .with_held_signals(held_signals),
             Err(e) => {
-                tracing::error!(error = %e, "procserv-rs: build failed");
+                say(format_args!("{program}: {e}"));
                 return ExitCode::FAILURE;
             }
         };
 
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
+        // On this thread alone, as C: the system can refuse any other.
+        let runtime = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
         {
             Ok(r) => r,
             Err(e) => {
-                tracing::error!(error = %e, "procserv-rs: tokio runtime build failed");
+                say(format_args!("{program}: runtime build failed: {e}"));
                 return ExitCode::FAILURE;
             }
         };
 
-        let ended = runtime.block_on(async move {
+        runtime.block_on(async move {
             // The `TtyGuard` must outlive the session: dropping it restores
             // the terminal's echo/canonical mode (C `ttySetCharNoEcho(false)`
             // after the select loop, procServ.cc:684).
@@ -355,11 +356,7 @@ mod app {
                     ExitCode::FAILURE
                 }
             }
-        });
-        // A log that takes nothing more has been given up by now; its write
-        // would hold up the drop of the runtime for ever.
-        runtime.shutdown_background();
-        ended
+        })
     }
 
     #[cfg(test)]

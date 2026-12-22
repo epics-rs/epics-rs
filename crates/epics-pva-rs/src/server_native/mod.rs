@@ -47,6 +47,8 @@ pub mod driver;
 // it is not part of [`runtime`].
 pub mod config;
 pub mod monitor_control;
+// A MONITOR op's server-side channel filters, which `tcp`'s subscriber runs.
+mod monitor_filter;
 // A MONITOR op's reply turn, which `tcp`'s subscriber replies by.
 mod monitor_turn;
 pub mod op_handle;

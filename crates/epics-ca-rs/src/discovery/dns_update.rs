@@ -29,14 +29,20 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::task::Period;
 
-use hickory_client::client::{AsyncClient, ClientHandle, Signer};
+use futures_util::StreamExt;
+use hickory_client::client::AsyncClient;
 use hickory_client::error::ClientError;
-use hickory_client::rr::rdata::{SRV, TXT};
-use hickory_client::rr::{Name, RData, Record};
+use hickory_client::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode, UpdateMessage};
+use hickory_client::rr::rdata::{PTR, SRV, TXT};
+use hickory_client::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_client::tcp::TcpClientStream;
+use hickory_proto::DnsHandle;
+use hickory_proto::error::{ProtoError, ProtoResult};
 use hickory_proto::iocompat::AsyncIoTokioAsStd;
+use hickory_proto::op::{MessageFinalizer, MessageVerifier};
 use hickory_proto::rr::dnssec::rdata::tsig::TsigAlgorithm;
 use hickory_proto::rr::dnssec::tsig::TSigner;
+use hickory_proto::xfer::DnsMultiplexer;
 
 use super::tsig::{TsigAlgo, TsigKey};
 use tokio::net::TcpStream as TokioTcpStream;
@@ -106,7 +112,7 @@ impl DnsUpdater {
     /// Send the initial CREATE UPDATE and spawn a keepalive loop.
     pub async fn register(reg: DnsRegistration) -> Result<Self, ClientError> {
         // Initial registration.
-        send_update(&reg, UpdateOp::Create).await?;
+        send_update(&reg, UpdateOp::Add).await?;
         tracing::info!(zone = %reg.zone, instance = %reg.instance,
             server = %reg.server, "DNS UPDATE: registered");
         metrics::counter!("ca_server_dns_update_register_total").increment(1);
@@ -119,7 +125,7 @@ impl DnsUpdater {
             loop {
                 tokio::select! {
                     _ = interval.tick() => {
-                        if let Err(e) = send_update(&reg_clone, UpdateOp::Refresh).await {
+                        if let Err(e) = send_update(&reg_clone, UpdateOp::Add).await {
                             tracing::warn!(error = %e, "DNS UPDATE refresh failed");
                             metrics::counter!("ca_server_dns_update_refresh_failures_total").increment(1);
                         }
@@ -160,11 +166,12 @@ impl Drop for DnsUpdater {
 
 #[derive(Debug, Clone, Copy)]
 enum UpdateOp {
-    Create,
-    Refresh,
+    Add,
     Delete,
 }
 
+/// Sends one UPDATE, which the server applies whole or not at all (RFC 2136
+/// 3.7), so `Ok` means every record of `op` is in the zone or out of it.
 async fn send_update(reg: &DnsRegistration, op: UpdateOp) -> Result<(), ClientError> {
     let zone =
         Name::from_str(&reg.zone).map_err(|e| ClientError::from(format!("bad zone: {e}")))?;
@@ -176,10 +183,7 @@ async fn send_update(reg: &DnsRegistration, op: UpdateOp) -> Result<(), ClientEr
         parse_or_err(&format!("{}.{}", reg.host, reg.zone))?
     };
 
-    // Connect to the DNS server. TCP because UPDATE messages can grow.
-    let (stream, sender) = TcpClientStream::<AsyncIoTokioAsStd<TokioTcpStream>>::new(reg.server);
-
-    let signer: Option<Arc<Signer>> = match &reg.tsig {
+    let signer = match &reg.tsig {
         Some(key) => {
             let signer_name = parse_or_err(&key.name)?;
             let tsigner = TSigner::new(
@@ -189,48 +193,104 @@ async fn send_update(reg: &DnsRegistration, op: UpdateOp) -> Result<(), ClientEr
                 300, // fudge: 300s skew tolerance per RFC 2845 recommendation
             )
             .map_err(|e| ClientError::from(format!("TSIG init: {e}")))?;
-            Some(Arc::new(Signer::TSIG(tsigner)))
+            Some(Arc::new(CodeKeepingSigner(tsigner)))
         }
         None => None,
     };
 
-    let (mut client, bg) = AsyncClient::new(stream, sender, signer).await?;
-    tokio::spawn(bg);
-
     let ttl = reg.ttl.as_secs() as u32;
-    // SRV record
-    let srv_rdata = RData::SRV(SRV::new(0, 0, reg.port, host_fqdn));
-    let srv = Record::from_rdata(instance_fqdn.clone(), ttl, srv_rdata);
-
-    // TXT record
-    let txt_strs: Vec<String> = reg.txt.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    let txt_rdata = RData::TXT(TXT::new(txt_strs));
-    let txt = Record::from_rdata(instance_fqdn.clone(), ttl, txt_rdata);
-
-    // PTR record (service-type → instance)
-    let ptr_rdata = RData::PTR(hickory_client::rr::rdata::PTR(instance_fqdn.clone()));
-    let ptr = Record::from_rdata(svc_type, ttl, ptr_rdata);
-
-    match op {
-        UpdateOp::Create | UpdateOp::Refresh => {
-            // Use append() with must_exist=false — replaces if present,
-            // creates otherwise. RFC 2136 leaves create vs update up to
-            // the server; append-with-may-exist works for both.
-            client.append(srv, zone.clone(), false).await.map_err(|e| {
-                tracing::debug!(error = %e, "SRV append failed");
-                e
-            })?;
-            client.append(txt, zone.clone(), false).await?;
-            client.append(ptr, zone, false).await?;
-        }
-        UpdateOp::Delete => {
-            // delete_by_rdata removes the specific record we know we added.
-            let _ = client.delete_by_rdata(srv.clone(), zone.clone()).await;
-            let _ = client.delete_by_rdata(txt, zone.clone()).await;
-            let _ = client.delete_by_rdata(ptr, zone).await;
+    let mut txt_strs: Vec<String> = reg.txt.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    if txt_strs.is_empty() {
+        // TXT rdata is one string or more (RFC 1035 3.3.14, RFC 6763 6.1).
+        txt_strs.push(String::new());
+    }
+    let srv = RData::SRV(SRV::new(0, 0, reg.port, host_fqdn));
+    let txt = RData::TXT(TXT::new(txt_strs));
+    let ptr = RData::PTR(PTR(instance_fqdn.clone()));
+    let mut records = vec![
+        Record::from_rdata(instance_fqdn.clone(), ttl, srv),
+        Record::from_rdata(instance_fqdn, ttl, txt),
+        Record::from_rdata(svc_type, ttl, ptr),
+    ];
+    if let UpdateOp::Delete = op {
+        // "Delete An RR From An RRset": this rdata only (RFC 2136 2.5.4).
+        for record in &mut records {
+            record.set_dns_class(DNSClass::NONE).set_ttl(0);
         }
     }
-    Ok(())
+
+    let mut zone_section = Query::new();
+    zone_section
+        .set_name(zone)
+        .set_query_class(DNSClass::IN)
+        .set_query_type(RecordType::SOA);
+    let mut edns = Edns::new();
+    edns.set_max_payload(4096).set_version(0);
+    let mut update = Message::new();
+    update
+        .set_message_type(MessageType::Query)
+        .set_op_code(OpCode::Update)
+        .set_recursion_desired(false)
+        .set_edns(edns);
+    update.add_zone(zone_section);
+    update.add_updates(records);
+
+    let reply = exchange(reg.server, signer, update)
+        .await
+        .map_err(|e| ClientError::from(format!("DNS server {}: {e}", reg.server)))?;
+    match reply.response_code() {
+        ResponseCode::NoError => Ok(()),
+        code => Err(ClientError::from(format!(
+            "DNS server {} answered {}",
+            reg.server,
+            code_text(code)
+        ))),
+    }
+}
+
+async fn exchange(
+    server: SocketAddr,
+    signer: Option<Arc<CodeKeepingSigner>>,
+    message: Message,
+) -> Result<Message, ProtoError> {
+    // TCP because UPDATE messages can grow.
+    let (stream, sender) = TcpClientStream::<AsyncIoTokioAsStd<TokioTcpStream>>::new(server);
+    let (client, bg) = AsyncClient::connect(DnsMultiplexer::new(stream, sender, signer)).await?;
+    tokio::spawn(bg);
+    match client.send(message).next().await {
+        Some(reply) => Ok(reply?.into_message()),
+        None => Err(ProtoError::from("the connection closed without a reply")),
+    }
+}
+
+fn code_text(code: ResponseCode) -> String {
+    format!("{code} (rcode {})", u16::from(code))
+}
+
+/// A `TSigner` whose failed check of a reply still names the reply's response
+/// code. A server that rejects the key answers unsigned (RFC 8945 5.2), and
+/// hickory drops such a reply, code and all.
+struct CodeKeepingSigner(TSigner);
+
+impl MessageFinalizer for CodeKeepingSigner {
+    fn finalize_message(
+        &self,
+        message: &Message,
+        current_time: u32,
+    ) -> ProtoResult<(Vec<Record>, Option<MessageVerifier>)> {
+        let (records, verifier) = self.0.finalize_message(message, current_time)?;
+        let verifier = verifier.map(|mut verify| -> MessageVerifier {
+            Box::new(move |reply| {
+                verify(reply).map_err(|e| match Message::from_vec(reply) {
+                    Ok(m) if m.response_code() != ResponseCode::NoError => {
+                        ProtoError::from(format!("answered {}; {e}", code_text(m.response_code())))
+                    }
+                    _ => e,
+                })
+            })
+        });
+        Ok((records, verifier))
+    }
 }
 
 fn parse_or_err(s: &str) -> Result<Name, ClientError> {

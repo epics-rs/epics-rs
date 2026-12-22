@@ -1,4 +1,5 @@
-//! The port a server registers over RFC 2136 is the one a client searches.
+//! What a server registers over RFC 2136, and what it says when the DNS
+//! server does not take it.
 //!
 //! A client turns the SRV port it discovers into a UDP SEARCH destination
 //! (`discovery_mdns` is the same contract over mDNS), so the registered port
@@ -7,34 +8,233 @@
 
 #![cfg(all(feature = "discovery-dns-update", tokio_backend))]
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use epics_ca_rs::discovery::DnsRegistration;
+use epics_ca_rs::discovery::{DnsRegistration, DnsUpdater, TsigAlgo, TsigKey};
 use epics_ca_rs::server::CaServer;
-use hickory_proto::op::Message;
-use hickory_proto::rr::RData;
-use tokio::io::AsyncReadExt;
-use tokio::net::TcpListener;
+use fact_budget::FACT_BUDGET;
+use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::rr::{DNSClass, RData, Record};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// A DNS server for one zone, on a loopback port. `answer` is asked for the
+/// response code of each request; the zone changes only on NOERROR.
+struct DnsServer {
+    addr: SocketAddr,
+    zone: Arc<Mutex<Vec<Record>>>,
+    requests: Arc<Mutex<Vec<Message>>>,
+}
+
+impl DnsServer {
+    async fn start(answer: impl Fn(&Message) -> ResponseCode + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("DNS server bind");
+        let server = Self {
+            addr: listener.local_addr().unwrap(),
+            zone: Arc::default(),
+            requests: Arc::default(),
+        };
+        let (zone, requests) = (server.zone.clone(), server.requests.clone());
+        let answer = Arc::new(answer);
+        tokio::spawn(async move {
+            while let Ok((conn, _)) = listener.accept().await {
+                tokio::spawn(serve(
+                    conn,
+                    zone.clone(),
+                    requests.clone(),
+                    Arc::clone(&answer),
+                ));
+            }
+        });
+        server
+    }
+
+    /// The zone, one `name type rdata` line per record, sorted.
+    fn records(&self) -> Vec<String> {
+        let mut lines: Vec<String> = self.zone.lock().unwrap().iter().map(line).collect();
+        lines.sort();
+        lines
+    }
+}
+
+fn line(r: &Record) -> String {
+    let rdata = r.data().map(|d| d.to_string()).unwrap_or_default();
+    format!("{} {} {rdata}", r.name(), r.record_type())
+}
+
+/// Each message on the wire is a 2-byte length, then the message.
+async fn serve(
+    mut conn: TcpStream,
+    zone: Arc<Mutex<Vec<Record>>>,
+    requests: Arc<Mutex<Vec<Message>>>,
+    answer: Arc<impl Fn(&Message) -> ResponseCode>,
+) {
+    while let Ok(len) = conn.read_u16().await {
+        let mut body = vec![0u8; len.into()];
+        conn.read_exact(&mut body).await.expect("read a request");
+        let request = Message::from_vec(&body).expect("decode a request");
+        let code = answer(&request);
+        if code == ResponseCode::NoError {
+            apply(&mut zone.lock().unwrap(), request.name_servers());
+        }
+        let mut reply = Message::new();
+        reply
+            .set_id(request.id())
+            .set_message_type(MessageType::Response)
+            .set_op_code(request.op_code())
+            .set_response_code(code)
+            .add_queries(request.queries().iter().cloned());
+        requests.lock().unwrap().push(request);
+        let reply = reply.to_vec().expect("encode a reply");
+        conn.write_u16(reply.len() as u16).await.unwrap();
+        conn.write_all(&reply).await.unwrap();
+    }
+}
+
+/// The UPDATE section, RFC 2136 2.5: class IN adds a record, class NONE
+/// deletes the one with that rdata.
+fn apply(zone: &mut Vec<Record>, updates: &[Record]) {
+    for update in updates {
+        zone.retain(|r| !(r.name() == update.name() && r.data() == update.data()));
+        match update.dns_class() {
+            DNSClass::IN => zone.push(update.clone()),
+            DNSClass::NONE => {}
+            class => panic!("no test sends an update of class {class}"),
+        }
+    }
+}
+
+/// The log lines and the counters of this thread, on which a
+/// `#[tokio::test]` runs every task of its runtime.
+#[derive(Clone, Default)]
+struct Seen {
+    log: Arc<Mutex<Vec<String>>>,
+    counters: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
+}
+
+impl Seen {
+    fn logged(&self, all_of: &[&str]) -> bool {
+        let log = self.log.lock().unwrap();
+        log.iter()
+            .any(|l| all_of.iter().all(|part| l.contains(part)))
+    }
+
+    fn count(&self, name: &str) -> u64 {
+        let counters = self.counters.lock().unwrap();
+        counters.get(name).map_or(0, |c| c.load(Ordering::Relaxed))
+    }
+}
+
+struct Text(String);
+
+impl tracing::field::Visit for Text {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0 += &format!(" {}={value:?}", field.name());
+    }
+}
+
+impl tracing::Subscriber for Seen {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = Text(event.metadata().level().to_string());
+        event.record(&mut text);
+        self.log.lock().unwrap().push(text.0);
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+impl metrics::Recorder for Seen {
+    fn describe_counter(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_gauge(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn describe_histogram(
+        &self,
+        _: metrics::KeyName,
+        _: Option<metrics::Unit>,
+        _: metrics::SharedString,
+    ) {
+    }
+    fn register_counter(&self, key: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Counter {
+        let mut counters = self.counters.lock().unwrap();
+        metrics::Counter::from_arc(counters.entry(key.name().to_owned()).or_default().clone())
+    }
+    fn register_gauge(&self, _: &metrics::Key, _: &metrics::Metadata<'_>) -> metrics::Gauge {
+        metrics::Gauge::noop()
+    }
+    fn register_histogram(
+        &self,
+        _: &metrics::Key,
+        _: &metrics::Metadata<'_>,
+    ) -> metrics::Histogram {
+        metrics::Histogram::noop()
+    }
+}
+
+async fn until(what: &str, seen: &Seen, mut fact: impl FnMut() -> bool) {
+    let begun = Instant::now();
+    while !fact() {
+        assert!(
+            begun.elapsed() < FACT_BUDGET,
+            "never happened: {what}; log {:#?}",
+            seen.log.lock().unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+const REGISTERED: &str = "ca_server_dns_update_register_total";
+
+fn registration(server: &DnsServer) -> DnsRegistration {
+    DnsRegistration {
+        server: server.addr,
+        zone: "test.local.".into(),
+        instance: "motor-ioc".into(),
+        host: "motor-host".into(),
+        port: 5064,
+        ..Default::default()
+    }
+}
+
+fn is_delete(request: &Message) -> bool {
+    request
+        .name_servers()
+        .iter()
+        .any(|r| r.dns_class() == DNSClass::NONE)
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_registered_srv_port_is_the_udp_search_port() {
-    let dns = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("fake DNS bind");
-    let reg = DnsRegistration {
-        server: dns.local_addr().unwrap(),
-        zone: "test.local.".into(),
-        instance: "ca-rs-dns-update-test".into(),
-        host: "localhost".into(),
-        // Overwritten by the server with the port it actually serves.
-        port: 5064,
-        ..Default::default()
-    };
+    let dns = DnsServer::start(|_| ResponseCode::NoError).await;
     let server = CaServer::builder()
         .pv("DNSU:VAL", epics_base_rs::types::EpicsValue::Long(1))
         .port(0)
-        .register_dns_update(reg)
+        // The server overwrites the port with the one it actually serves.
+        .register_dns_update(registration(&dns))
         .build()
         .await
         .expect("build");
@@ -45,26 +245,112 @@ async fn the_registered_srv_port_is_the_udp_search_port() {
         let _ = running.run().await;
     });
 
-    let (mut conn, _) = tokio::time::timeout(Duration::from_secs(10), dns.accept())
-        .await
-        .expect("the server sent no DNS UPDATE")
-        .expect("accept");
-    let mut srv_ports = Vec::new();
-    // Each UPDATE is a 2-byte length, then the message; the SRV append is the
-    // first, and a later one carries nothing this test needs.
-    let mut len = [0u8; 2];
-    tokio::time::timeout(Duration::from_secs(10), conn.read_exact(&mut len))
-        .await
-        .expect("UPDATE length")
-        .expect("read length");
-    let mut body = vec![0u8; u16::from_be_bytes(len) as usize];
-    conn.read_exact(&mut body).await.expect("read UPDATE");
-    let msg = Message::from_vec(&body).expect("decode UPDATE");
-    for record in msg.name_servers() {
-        if let Some(RData::SRV(srv)) = record.data() {
-            srv_ports.push(srv.port());
+    until("a record in the zone", &Seen::default(), || {
+        !dns.records().is_empty()
+    })
+    .await;
+    let srv_ports: Vec<u16> = srvs(&dns).into_iter().map(|(port, _)| port).collect();
+    // Ends the registration, so the records go.
+    task.abort();
+    assert_eq!(srv_ports, [udp_port], "SRV port in the zone");
+}
+
+/// The three records arrive in one UPDATE, so a server that refuses one adds
+/// none of them; and a TXT record without a string is a format error to a
+/// strict server (RFC 1035 3.3.14).
+#[tokio::test]
+async fn a_registration_is_one_update_and_its_delete_empties_the_zone() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let _metrics = metrics::set_default_local_recorder(&seen);
+    let dns = DnsServer::start(|_| ResponseCode::NoError).await;
+
+    let updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    assert_eq!(
+        dns.records(),
+        [
+            "_epics-ca._tcp.test.local. PTR motor-ioc._epics-ca._tcp.test.local.",
+            "motor-ioc._epics-ca._tcp.test.local. SRV 0 0 5064 motor-host.test.local.",
+            "motor-ioc._epics-ca._tcp.test.local. TXT ",
+        ]
+    );
+    for request in dns.requests.lock().unwrap().iter() {
+        assert_eq!(request.name_servers().len(), 3, "records in one UPDATE");
+        for record in request.name_servers() {
+            if let Some(RData::TXT(txt)) = record.data() {
+                assert_eq!(txt.txt_data().len(), 1, "strings in an empty TXT");
+            }
         }
     }
-    task.abort();
-    assert_eq!(srv_ports, [udp_port], "SRV port of the first UPDATE");
+    assert_eq!(seen.count(REGISTERED), 1);
+
+    drop(updater);
+    until("the zone is empty", &seen, || dns.records().is_empty()).await;
+    until("the unregister line", &seen, || {
+        seen.logged(&["INFO", "unregistered on shutdown"])
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_registration_names_the_code_and_is_not_counted() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let _metrics = metrics::set_default_local_recorder(&seen);
+    let dns = DnsServer::start(|_| ResponseCode::Refused).await;
+
+    let refused = DnsUpdater::register(registration(&dns)).await.err();
+
+    let error = refused.expect("a refused registration").to_string();
+    assert!(
+        error.contains("Query Refused (rcode 5)") && error.contains(&dns.addr.to_string()),
+        "{error}"
+    );
+    assert_eq!(seen.count(REGISTERED), 0);
+    assert!(!seen.logged(&["DNS UPDATE: registered"]));
+}
+
+/// A server that does not know the key answers NOTAUTH without a signature
+/// (RFC 8945 5.2.1).
+#[tokio::test]
+async fn an_unsigned_refusal_of_a_signed_update_names_the_code() {
+    let dns = DnsServer::start(|_| ResponseCode::NotAuth).await;
+    let refused = DnsUpdater::register(DnsRegistration {
+        tsig: Some(TsigKey {
+            name: "epics-key".into(),
+            algorithm: TsigAlgo::HmacSha256,
+            secret: vec![7; 32],
+        }),
+        ..registration(&dns)
+    })
+    .await
+    .err();
+
+    let error = refused.expect("a refused registration").to_string();
+    assert!(error.contains("(rcode 9)"), "{error}");
+    let requests = dns.requests.lock().unwrap();
+    assert!(!requests[0].signature().is_empty(), "the UPDATE is signed");
+}
+
+#[tokio::test]
+async fn a_refused_delete_at_shutdown_is_logged_with_its_code() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let dns = DnsServer::start(|request| {
+        if is_delete(request) {
+            ResponseCode::Refused
+        } else {
+            ResponseCode::NoError
+        }
+    })
+    .await;
+
+    drop(DnsUpdater::register(registration(&dns)).await.unwrap());
+
+    until("the refused delete is logged", &seen, || {
+        seen.logged(&["WARN", "delete on shutdown failed", "(rcode 5)"])
+    })
+    .await;
+    assert!(!seen.logged(&["unregistered on shutdown"]));
+    assert_eq!(dns.records().len(), 3);
 }

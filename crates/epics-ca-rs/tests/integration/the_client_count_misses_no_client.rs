@@ -139,7 +139,8 @@ fn a_connection_event_finds_the_count_that_goes_with_it() {
                 None => Some(greeted(port).await),
                 Some(_leaves) => None,
             };
-            let deadline = std::time::Instant::now() + fact_budget::FACT_BUDGET;
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             let seen = loop {
                 if let Some(seen) = *count.seen.lock().unwrap() {
                     break seen;

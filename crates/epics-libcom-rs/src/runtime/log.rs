@@ -27,6 +27,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use crate::runtime::background::facility::{panic_is_contained, run_isolated};
 use crate::runtime::sync::{CMutex, Event, EventWaiter, PriorityInheritanceMutex};
 
+mod call_site;
+
 /// The one place errlog bytes become console bytes, and it adds nothing.
 ///
 /// C's console writer is `fprintf(console, "%s", base+1u)` (`errlog.c:795`,
@@ -451,7 +453,23 @@ fn is_a_tty(stream: &impl std::io::IsTerminal) -> bool {
 /// filters, ANSI, timestamps off a clock that is quantised to whole seconds on
 /// RTEMS — is wanted on an IOC console. What is wanted is C's property: a
 /// diagnostic reaches the console.
-struct ConsoleSubscriber;
+struct ConsoleSubscriber {
+    level: tracing::Level,
+    call_sites: call_site::CallSites,
+}
+
+impl ConsoleSubscriber {
+    fn from_severity(least: ErrlogSevEnum) -> Self {
+        Self {
+            level: match least {
+                ErrlogSevEnum::Info => tracing::Level::INFO,
+                ErrlogSevEnum::Minor => tracing::Level::WARN,
+                ErrlogSevEnum::Major | ErrlogSevEnum::Fatal => tracing::Level::ERROR,
+            },
+            call_sites: call_site::CallSites::new(),
+        }
+    }
+}
 
 /// Renders one event as `LEVEL target: message key=value …`.
 struct ConsoleLine {
@@ -490,13 +508,26 @@ fn render_event(event: &tracing::Event<'_>) -> String {
     line.out
 }
 
+/// `LEVEL more from target held back …`, for the first line a call site has
+/// held back.
+fn render_notice(meta: &tracing::Metadata<'_>) -> String {
+    let file = meta.file().unwrap_or_default();
+    format!(
+        "{:<5} more from {} held back ({}:{}), one line a second goes on",
+        meta.level(),
+        meta.target(),
+        file.rsplit(['/', '\\']).next().unwrap_or_default(),
+        meta.line().unwrap_or_default(),
+    )
+}
+
 impl tracing::Subscriber for ConsoleSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() <= tracing::Level::INFO
+        *metadata.level() <= self.level
     }
 
     fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
-        Some(tracing::level_filters::LevelFilter::INFO)
+        Some(self.level.into())
     }
 
     /// Through [`Console`], not `eprintln!`, so this subscriber's console is
@@ -512,7 +543,22 @@ impl tracing::Subscriber for ConsoleSubscriber {
     /// `eltc` does not gate it, and that is C's line too: `pvt.toConsole`
     /// gates messages that went through errlog's queue, and these did not.
     fn event(&self, event: &tracing::Event<'_>) {
-        console().write(format_args!("{}\n", render_event(event)));
+        use call_site::Share;
+        let meta = event.metadata();
+        match self
+            .call_sites
+            .admit(meta.callsite(), std::time::Instant::now())
+        {
+            Share::Line { held_back: 0 } => {
+                console().write(format_args!("{}\n", render_event(event)));
+            }
+            Share::Line { held_back } => console().write(format_args!(
+                "{} ({held_back} more held back before this)\n",
+                render_event(event)
+            )),
+            Share::Notice => console().write(format_args!("{}\n", render_notice(meta))),
+            Share::Nothing => {}
+        }
     }
 
     // Spans are not rendered: this crate's diagnostics are events, and storing
@@ -543,8 +589,20 @@ impl tracing::Subscriber for ConsoleSubscriber {
 ///
 /// Returns `false` when a subscriber was already installed — the caller's own
 /// choice takes precedence and nothing is changed.
+///
+/// It prints INFO and above; [`install_console_subscriber_from`] takes the
+/// least severity. One call site prints at most 200 lines at once and then one
+/// a second, so neither a start nor a client fills the console: the first line
+/// held back is announced, and the next one printed carries the count.
+/// `errlog` lines are not held back.
 pub fn install_console_subscriber() -> bool {
-    tracing::subscriber::set_global_default(ConsoleSubscriber).is_ok()
+    install_console_subscriber_from(ErrlogSevEnum::Info)
+}
+
+/// [`install_console_subscriber`] for events of severity `least` and above:
+/// `Info` is INFO, `Minor` WARN, `Major` and `Fatal` ERROR.
+pub fn install_console_subscriber_from(least: ErrlogSevEnum) -> bool {
+    tracing::subscriber::set_global_default(ConsoleSubscriber::from_severity(least)).is_ok()
 }
 
 /// Set once by [`install_panic_hook`], so a second call cannot chain the hook
@@ -2052,12 +2110,21 @@ mod tests {
         use tracing::level_filters::LevelFilter;
         use tracing::subscriber::with_default;
 
-        let level = with_default(ConsoleSubscriber, LevelFilter::current);
-        assert_eq!(
-            level,
-            LevelFilter::INFO,
-            "the console takes INFO and above, matching a C IOC's errlog console"
-        );
+        for (least, level) in [
+            (ErrlogSevEnum::Info, LevelFilter::INFO),
+            (ErrlogSevEnum::Minor, LevelFilter::WARN),
+            (ErrlogSevEnum::Major, LevelFilter::ERROR),
+            (ErrlogSevEnum::Fatal, LevelFilter::ERROR),
+        ] {
+            assert_eq!(
+                with_default(
+                    ConsoleSubscriber::from_severity(least),
+                    LevelFilter::current
+                ),
+                level,
+                "{least:?}"
+            );
+        }
     }
 
     /// A capturing stand-in that shares the console's rendering. What it
@@ -2116,9 +2183,10 @@ mod tests {
             return;
         }
         use tracing::level_filters::LevelFilter;
-        let taken = tracing::subscriber::with_default(ConsoleSubscriber, || {
-            LevelFilter::current() >= LevelFilter::DEBUG
-        });
+        let taken = tracing::subscriber::with_default(
+            ConsoleSubscriber::from_severity(ErrlogSevEnum::Info),
+            || LevelFilter::current() >= LevelFilter::DEBUG,
+        );
         assert!(!taken, "DEBUG must be below the console's level");
     }
 
@@ -2996,13 +3064,110 @@ mod tests {
             return;
         }
         let console = ConsoleUnderTest::new("subscriber");
-        tracing::subscriber::with_default(ConsoleSubscriber, || {
-            tracing::warn!(target: "epics_base_rs::runtime", "a runtime line");
-        });
+        tracing::subscriber::with_default(
+            ConsoleSubscriber::from_severity(ErrlogSevEnum::Info),
+            || {
+                tracing::warn!(target: "epics_base_rs::runtime", "a runtime line");
+            },
+        );
         assert_eq!(
             console.text("subscriber"),
             "WARN  epics_base_rs::runtime: a runtime line\n"
         );
+    }
+
+    fn under_the_console_subscriber(least: ErrlogSevEnum, emit: impl FnOnce()) {
+        tracing::subscriber::with_default(ConsoleSubscriber::from_severity(least), emit);
+    }
+
+    #[test]
+    fn a_console_from_minor_prints_warnings_and_errors() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = ConsoleUnderTest::new("minor");
+        under_the_console_subscriber(ErrlogSevEnum::Minor, || {
+            tracing::info!(target: "a", "an info");
+            tracing::warn!(target: "a", "a warning");
+            tracing::error!(target: "a", "an error");
+        });
+        assert_eq!(
+            console.text("minor"),
+            "WARN  a: a warning\nERROR a: an error\n"
+        );
+    }
+
+    /// The first line held back is announced, a later one tells how many were
+    /// left out, and neither another call site nor errlog is held back.
+    #[test]
+    fn a_call_site_s_flood_is_announced_and_counted() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let console = ConsoleUnderTest::new("flood");
+        under_the_console_subscriber(ErrlogSevEnum::Info, || {
+            let line = line!() + 1;
+            let flood = |i: u32| tracing::warn!(target: "a", "flood {i}");
+            (0..200).for_each(flood);
+            let burst: String = (0..200).map(|i| format!("WARN  a: flood {i}\n")).collect();
+            assert_eq!(console.text("flood"), burst);
+
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let flood_until = |first: u32, told: &dyn Fn(u32) -> String| {
+                let i = (first..).find(|&i| {
+                    assert!(std::time::Instant::now() < deadline, "not told");
+                    flood(i);
+                    console.text("flood").ends_with(&told(i))
+                });
+                i.expect("a line that is told")
+            };
+            // The 201st, or a later one if a second went by in the burst.
+            let held = flood_until(200, &|_| {
+                format!("WARN  more from a held back (log.rs:{line}), one line a second goes on\n")
+            });
+            let text = console.text("flood");
+            tracing::warn!(target: "a", "another call site");
+            (0..300).for_each(|i| console.log(&format!("errlog {i}\n")));
+            let now = console.text("flood");
+            let mut others = now.strip_prefix(&text).expect("the burst").lines();
+            assert_eq!(others.next(), Some("WARN  a: another call site"));
+            assert_eq!(others.count(), 300, "errlog lines");
+
+            let counted = |i| {
+                let left_out = i - held;
+                format!("WARN  a: flood {i} ({left_out} more held back before this)\n")
+            };
+            let printed = flood_until(held + 1, &counted);
+            assert_eq!(
+                console.text("flood").strip_prefix(&now),
+                Some(&*counted(printed))
+            );
+        });
+    }
+
+    #[test]
+    fn a_line_held_back_is_not_rendered() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        struct Counted<'a>(&'a std::cell::Cell<u32>);
+        impl std::fmt::Display for Counted<'_> {
+            fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.set(self.0.get() + 1);
+                Ok(())
+            }
+        }
+        let console = ConsoleUnderTest::new("rendered");
+        let rendered = std::cell::Cell::new(0);
+        under_the_console_subscriber(ErrlogSevEnum::Info, || {
+            for _ in 0..210 {
+                tracing::warn!("{}", Counted(&rendered));
+            }
+        });
+        let text = console.text("rendered");
+        assert!(text.contains(" held back ("), "{text}");
+        let told = text.lines().filter(|line| !line.contains(" held back ("));
+        assert_eq!(rendered.get() as usize, told.count());
     }
 
     /// The stream a swap replaces stops receiving at the swap — C sequences
@@ -3177,7 +3342,10 @@ mod tests {
                 "none",
                 tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default()),
             ),
-            ("ours", tracing::Dispatch::new(ConsoleSubscriber)),
+            (
+                "ours",
+                tracing::Dispatch::new(ConsoleSubscriber::from_severity(ErrlogSevEnum::Info)),
+            ),
             (
                 "foreign",
                 tracing::Dispatch::new(CapturingSubscriber(events.clone())),

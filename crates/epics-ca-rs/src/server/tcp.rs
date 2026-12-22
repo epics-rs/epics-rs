@@ -21223,7 +21223,7 @@ mod circuit_writer_tests {
 
     /// The write the PV has forwarded and not ended.
     async fn forwarded(open: &OpenWrites) -> epics_base_rs::server::pv::WriteDone {
-        let deadline = std::time::Instant::now() + FACT_BUDGET;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
         loop {
             if let Some(done) = open.lock().unwrap().pop() {
                 return done;
@@ -21646,7 +21646,7 @@ mod circuit_writer_tests {
         let received = c.stats.bytes_in.load(Ordering::Relaxed);
         let batch = [write_notify_frame(rec, 2, 2.0), plain_write(side, 7.0)].concat();
         c.client.write_all(&batch).await.expect("request");
-        let deadline = std::time::Instant::now() + FACT_BUDGET;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
         while c.stats.bytes_in.load(Ordering::Relaxed) < received + batch.len() as u64 {
             assert!(std::time::Instant::now() < deadline, "never received");
             tokio::time::sleep(Duration::from_millis(5)).await;

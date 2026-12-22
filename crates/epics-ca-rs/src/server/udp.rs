@@ -1456,6 +1456,7 @@ impl UdpRateLimiter {
 #[cfg(all(test, tokio_backend))]
 mod search_rate_limit_tests {
     use super::*;
+    use epics_base_rs::runtime::time::deadline_after;
     use std::net::IpAddr;
     use std::time::{Duration, Instant};
 
@@ -1468,8 +1469,8 @@ mod search_rate_limit_tests {
         assert!(limiter.allow_at(a, start));
         assert!(!limiter.allow_at(a, start));
         assert!(limiter.allow_at(b, start), "one source spent another's cap");
-        assert!(!limiter.allow_at(a, start + Duration::from_millis(999)));
-        assert!(limiter.allow_at(a, start + Duration::from_secs(1)));
+        assert!(!limiter.allow_at(a, deadline_after(start, Duration::from_millis(999))));
+        assert!(limiter.allow_at(a, deadline_after(start, Duration::from_secs(1))));
 
         let off = UdpRateLimiter::new(0);
         assert!((0..100).all(|_| off.allow(&SocketAddr::new(a, 1))));

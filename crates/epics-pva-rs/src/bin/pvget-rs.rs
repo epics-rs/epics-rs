@@ -85,7 +85,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/get.cpp:62-64).
     if args.version {
-        print!("{}", cli::version_information());
+        epics_libcom_rs::epics_print!("{}", cli::version_information());
         return;
     }
 
@@ -213,7 +213,7 @@ async fn main() {
                         OutputMode::Nt => format::format_nt(&pv_name, &read.desc, &read.value),
                     }
                 };
-                print!("{output}");
+                epics_libcom_rs::epics_print!("{output}");
             }
             // pvxs prints no line per PV for a timeout, only the count
             // (tools/get.cpp:136-138).

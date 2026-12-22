@@ -179,9 +179,9 @@ fn uname_line() -> String {
 /// (`tools/info.cpp:123-126`).
 fn target_information() {
     match target_information_string() {
-        Ok(s) => print!("{s}"),
+        Ok(s) => epics_libcom_rs::epics_print!("{s}"),
         Err((partial, what)) => {
-            print!("{partial}");
+            epics_libcom_rs::epics_print!("{partial}");
             epics_libcom_rs::stderr_println!("\x1b[31;1mERROR\x1b[0m: {what}");
             std::process::exit(1);
         }
@@ -195,7 +195,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/info.cpp `case 'V'`).
     if args.version {
-        print!("{}", cli::version_information());
+        epics_libcom_rs::epics_print!("{}", cli::version_information());
         return;
     }
 
@@ -271,12 +271,17 @@ async fn main() {
                                 } else {
                                     format!(":{}", c.authority)
                                 };
-                                println!("# TLS x509{authority}/{}@{server_addr}", c.account);
+                                epics_libcom_rs::epics_println!(
+                                    "# TLS x509{authority}/{}@{server_addr}",
+                                    c.account
+                                );
                             }
                             None => {
                                 // Plain `pva://` TCP — no peer certificate,
                                 // so no X.509 identity to report.
-                                println!("# anonymous/anonymous@{server_addr}");
+                                epics_libcom_rs::epics_println!(
+                                    "# anonymous/anonymous@{server_addr}"
+                                );
                             }
                         }
                     }
@@ -285,7 +290,10 @@ async fn main() {
                     // Rust-specific `<pv>` / `Server:` / `Type:` label block; the
                     // `--show-credentials` `#` line above is a Rust-only
                     // diagnostic kept ahead of the pvxs-format block.
-                    print!("{}", format::format_info_value(pv_name, server_addr, &desc));
+                    epics_libcom_rs::epics_print!(
+                        "{}",
+                        format::format_info_value(pv_name, server_addr, &desc)
+                    );
                 }
                 // One Timeout line for the batch (tools/info.cpp:113-115).
                 Err(epics_pva_rs::error::PvaError::Timeout) => timed_out = true,

@@ -120,7 +120,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/call.cpp:55).
     if args.version {
-        print!("{}", epics_pva_rs::cli::version_information());
+        epics_libcom_rs::epics_print!("{}", epics_pva_rs::cli::version_information());
         return;
     }
 
@@ -170,7 +170,7 @@ async fn main() {
                 match mode {
                     OutputMode::Json => {
                         let s = epics_pva_rs::format::format_json(&pv_name, &resp_value, None);
-                        println!("{s}");
+                        epics_libcom_rs::epics_println!("{s}");
                     }
                     OutputMode::Raw => {
                         let s = epics_pva_rs::format::format_raw(
@@ -179,11 +179,11 @@ async fn main() {
                             &resp_value,
                             None,
                         );
-                        println!("{s}");
+                        epics_libcom_rs::epics_println!("{s}");
                     }
                     OutputMode::Nt => {
                         let s = epics_pva_rs::format::format_nt(&pv_name, &resp_desc, &resp_value);
-                        println!("{s}");
+                        epics_libcom_rs::epics_println!("{s}");
                     }
                 }
             }

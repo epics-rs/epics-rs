@@ -555,7 +555,7 @@ async fn main() {
     };
 
     if !terse {
-        print!("Old : ");
+        epics_libcom_rs::epics_print!("Old : ");
         let rb = classify_readback(
             read_display(ch.clone()).await,
             native_type,
@@ -641,7 +641,7 @@ async fn main() {
     // C prints `New : <name> <zeroed value>` and exits 0.
     if !terse {
         // C `caput -t` suppresses the label, not the read (caput.c:580-583).
-        print!("New : ");
+        epics_libcom_rs::epics_print!("New : ");
     }
     let rb = classify_readback(
         read_display(ch.clone()).await,

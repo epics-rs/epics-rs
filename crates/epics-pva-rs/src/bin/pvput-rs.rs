@@ -101,7 +101,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/put.cpp:55).
     if args.version {
-        print!("{}", cli::version_information());
+        epics_libcom_rs::epics_print!("{}", cli::version_information());
         return;
     }
 
@@ -240,17 +240,19 @@ async fn main() {
         && let Some(old_get) = &old_get
     {
         match old_get {
-            Ok(r) => print!("{}", render("Old : ", &r.value, &r.introspection)),
-            Err(e) => println!("Old : *** {e}"),
+            Ok(r) => {
+                epics_libcom_rs::epics_print!("{}", render("Old : ", &r.value, &r.introspection))
+            }
+            Err(e) => epics_libcom_rs::epics_println!("Old : *** {e}"),
         }
     }
     let new_label = new_echo_label(args.quiet);
     match &new_get {
-        Ok(r) => print!("{}", render(new_label, &r.value, &r.introspection)),
+        Ok(r) => epics_libcom_rs::epics_print!("{}", render(new_label, &r.value, &r.introspection)),
         // A readback GET failure is not the PUT result (already checked);
         // report it to stderr so quiet's stdout stays value-only.
         Err(e) if args.quiet => epics_libcom_rs::stderr_println!("pvput-rs: readback failed: {e}"),
-        Err(e) => println!("New : *** {e}"),
+        Err(e) => epics_libcom_rs::epics_println!("New : *** {e}"),
     }
 }
 

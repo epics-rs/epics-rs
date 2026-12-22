@@ -1,4 +1,5 @@
 use clap::Parser;
+use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
 use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
@@ -87,7 +88,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/monitor.cpp:63).
     if args.version {
-        print!("{}", cli::version_information());
+        epics_libcom_rs::epics_print!("{}", cli::version_information());
         return;
     }
 
@@ -202,7 +203,7 @@ async fn main() {
                             OutputMode::Nt => format::format_nt(&pv_name, &intro, &value),
                         }
                     };
-                    print!("{output}");
+                    stdout_bytes_or_exit(output.as_bytes());
                 }
                 MonitorEvent::Connected { peer } => {
                     epics_libcom_rs::stderr_println!("{pv_name} Connected to {peer}");

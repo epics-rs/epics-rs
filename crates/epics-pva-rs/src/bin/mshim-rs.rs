@@ -315,7 +315,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before binding any
     // socket (mshim `case 'V'`).
     if args.version {
-        print!("{}", epics_pva_rs::cli::version_information());
+        epics_libcom_rs::epics_print!("{}", epics_pva_rs::cli::version_information());
         return;
     }
 

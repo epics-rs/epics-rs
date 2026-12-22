@@ -105,6 +105,16 @@ pub fn stdout_bytes(bytes: &[u8]) {
     let _ = with_stdout(|out| out.write_all(bytes));
 }
 
+/// [`stdout_bytes`] for a tool that prints until it is stopped: once nobody
+/// reads its stdout any more (`camonitor PV | head -1`) the process exits 0.
+pub fn stdout_bytes_or_exit(bytes: &[u8]) {
+    if let Err(e) = with_stdout(|out| out.write_all(bytes))
+        && e.kind() == std::io::ErrorKind::BrokenPipe
+    {
+        std::process::exit(0);
+    }
+}
+
 /// C `printf` in a file that includes `epicsStdio.h`: to the thread's stdout.
 #[macro_export]
 macro_rules! epics_print {

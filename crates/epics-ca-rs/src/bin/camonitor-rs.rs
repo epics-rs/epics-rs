@@ -9,11 +9,12 @@ use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{PvString, WallTime};
 use epics_ca_rs::cli::{
     CountPrefix, FloatFormat, FloatStyle, ValueFormat, format_time, format_value_segment,
-    name_column, println_named, sevr_to_str, stat_to_str,
+    name_column, named_line, sevr_to_str, stat_to_str,
 };
 use epics_ca_rs::client::{CaClient, ConnectionEvent, EnumReadback, MonitorHandle};
 use epics_ca_rs::copt::{self, CTool};
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
 
 /// Owner of every C-scanned option argument in this binary (see
 /// [`epics_ca_rs::copt`]).
@@ -600,11 +601,11 @@ impl Printer {
             Event::Disconnected(at) => {
                 let name_col = name_column(self.pvs[pv].name.as_bytes(), sep == ' ');
                 let now = format_server_timestamp(at);
-                println_named(&name_col, format_args!("{sep}{now} *** disconnected"));
+                print_line(&name_col, format_args!("{sep}{now} *** disconnected"));
             }
             Event::NotConnected => {
                 let name_col = name_column(self.pvs[pv].name.as_bytes(), sep == ' ');
-                println_named(
+                print_line(
                     &name_col,
                     format_args!("{sep}*** Not connected (PV not found)"),
                 );
@@ -646,11 +647,15 @@ impl Printer {
         } else {
             (stat_to_str(stat), sevr_to_str(sevr))
         };
-        println_named(
+        print_line(
             &name_col,
             format_args!("{sep}{time_seg}{value_seg}{sep}{stat_str}{sep}{sevr_str}"),
         );
     }
+}
+
+fn print_line(name: &[u8], rest: std::fmt::Arguments<'_>) {
+    stdout_bytes_or_exit(&named_line(name, rest));
 }
 
 /// parse a `camonitor -m <msk>` mask string into `DBE_*` bits,

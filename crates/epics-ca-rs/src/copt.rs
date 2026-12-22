@@ -437,7 +437,7 @@ impl<'m> Scan<'m> {
                 }
             }
             Some((_, Terminal::Version)) => {
-                println!("{version_info}");
+                epics_libcom_rs::epics_println!("{version_info}");
                 std::process::exit(0)
             }
             Some((_, Terminal::Usage(status))) => {

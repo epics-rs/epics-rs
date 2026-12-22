@@ -24,6 +24,7 @@ use std::net::{SocketAddr, ToSocketAddrs};
 use clap::Parser;
 use futures_util::future::join_all;
 
+use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::search_engine::{Discovered, SearchEngine};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
@@ -250,17 +251,17 @@ async fn query_server(client: &PvaClient, raw: &str, addr: SocketAddr, info: boo
                         line.push_str(&format!(" lang={l:?}"));
                     }
                 }
-                println!("{line}");
+                epics_libcom_rs::epics_println!("{line}");
             } else {
                 if verbose {
-                    println!("# From {raw}");
+                    epics_libcom_rs::epics_println!("# From {raw}");
                 }
                 let names = channel_names(&resp_value);
                 if names.is_empty() && verbose {
                     epics_libcom_rs::stderr_println!("# {raw}: server returned no channels");
                 }
                 for name in names {
-                    println!("{name}");
+                    epics_libcom_rs::epics_println!("{name}");
                 }
             }
         }
@@ -411,7 +412,7 @@ async fn discover_mode(args: &Args) {
                 proto,
             } => {
                 if let Some(line) = printer.on_online(server, guid, peer, &proto) {
-                    println!("{line}");
+                    stdout_bytes_or_exit(format!("{line}\n").as_bytes());
                 }
             }
             Discovered::Timeout {
@@ -421,14 +422,14 @@ async fn discover_mode(args: &Args) {
                 ..
             } => {
                 if let Some(line) = printer.on_timeout(server, guid, &proto) {
-                    println!("{line}");
+                    stdout_bytes_or_exit(format!("{line}\n").as_bytes());
                 }
             }
         }
     }
 
     if args.verbose && printer.seen_count() > 0 {
-        println!("\n{} server(s) seen.", printer.seen_count());
+        epics_libcom_rs::epics_println!("\n{} server(s) seen.", printer.seen_count());
     }
 }
 
@@ -439,7 +440,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before discovery
     // (tools/list.cpp:75-82).
     if args.version {
-        print!("{}", epics_pva_rs::cli::version_information());
+        epics_libcom_rs::epics_print!("{}", epics_pva_rs::cli::version_information());
         return;
     }
 

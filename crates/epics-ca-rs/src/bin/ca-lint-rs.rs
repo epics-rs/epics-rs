@@ -51,8 +51,8 @@ enum Issue {
 impl Issue {
     fn print(&self) {
         match self {
-            Issue::Warn(s) => println!("warning: {s}"),
-            Issue::Error(s) => println!("error: {s}"),
+            Issue::Warn(s) => epics_libcom_rs::epics_println!("warning: {s}"),
+            Issue::Error(s) => epics_libcom_rs::epics_println!("error: {s}"),
         }
     }
 }
@@ -186,7 +186,7 @@ fn lint_db_file(path: &str, macros: &HashMap<String, String>, issues: &mut Vec<I
             }
         }
     }
-    println!("{path}: parsed {} record(s)", recs.len());
+    epics_libcom_rs::epics_println!("{path}: parsed {} record(s)", recs.len());
 }
 
 fn lint_acf_file(path: &str, issues: &mut Vec<Issue>) {
@@ -205,7 +205,7 @@ fn lint_acf_file(path: &str, issues: &mut Vec<Issue>) {
             return;
         }
     };
-    println!(
+    epics_libcom_rs::epics_println!(
         "{path}: parsed {} UAG, {} HAG, {} ASG",
         cfg.uag.len(),
         cfg.hag.len(),
@@ -312,7 +312,7 @@ fn main() {
             Issue::Error(_) => errs += 1,
         }
     }
-    println!("ca-lint-rs: {errs} error(s), {warns} warning(s)");
+    epics_libcom_rs::epics_println!("ca-lint-rs: {errs} error(s), {warns} warning(s)");
     if errs > 0 {
         std::process::exit(2);
     }

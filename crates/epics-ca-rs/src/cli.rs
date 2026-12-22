@@ -7,6 +7,7 @@
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::stdio::stdout_bytes;
 
 use crate::client::{CaChannel, CaClient, ConnectionEvent, channel_name_is_creatable};
 use epics_base_rs::runtime::sync::broadcast;
@@ -296,14 +297,18 @@ pub fn name_column(name: &[u8], pad: bool) -> Vec<u8> {
     col
 }
 
-/// `printf("%s...\n", name, ...)`: the name's bytes, then `rest`, in one
-/// stdout write.
-pub fn println_named(name: &[u8], rest: std::fmt::Arguments<'_>) {
+/// `"%s...\n"` of `name` and `rest`: the name's bytes, then `rest`.
+pub fn named_line(name: &[u8], rest: std::fmt::Arguments<'_>) -> Vec<u8> {
     use std::io::Write as _;
     let mut line = name.to_vec();
     let _ = line.write_fmt(rest);
     line.push(b'\n');
-    let _ = std::io::stdout().lock().write_all(&line);
+    line
+}
+
+/// [`named_line`], in one stdout write.
+pub fn println_named(name: &[u8], rest: std::fmt::Arguments<'_>) {
+    stdout_bytes(&named_line(name, rest));
 }
 
 /// `epicsAlarmConditionStrings` (`libcom/src/misc/alarmString.c:27-50`) —

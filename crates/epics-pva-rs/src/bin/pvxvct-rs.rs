@@ -24,6 +24,7 @@ use std::time::SystemTime;
 
 use clap::Parser;
 
+use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
 use epics_pva_rs::config::Endpoint;
 use epics_pva_rs::decode::{Frame, try_parse_frame};
 use epics_pva_rs::proto::{Command, ReadExt, decode_size_nonnull, decode_string, ip_from_bytes};
@@ -364,13 +365,14 @@ fn show(bytes: &[u8], peer: SocketAddr, filters: &Filters) {
             } else {
                 beacon.server.ip()
             };
-            println!(
-                "{} BEACON   peer={peer:21} server={server_ip}:{} proto={} guid={}",
+            let line = format!(
+                "{} BEACON   peer={peer:21} server={server_ip}:{} proto={} guid={}\n",
                 now_iso(),
                 beacon.server.port(),
                 beacon.proto,
                 fmt_guid(&beacon.guid)
             );
+            stdout_bytes_or_exit(line.as_bytes());
         }
         Some(Command::Search) if !filters.server_only => {
             let Some(search) = decode_search(&frame) else {
@@ -382,14 +384,15 @@ fn show(bytes: &[u8], peer: SocketAddr, filters: &Filters) {
             if !pv_filter_allows(&filters.pvnames, &search.names) {
                 return;
             }
-            println!(
-                "{} SEARCH   peer={peer:21} seq={} reply={}:{} pvs={:?}",
+            let line = format!(
+                "{} SEARCH   peer={peer:21} seq={} reply={}:{} pvs={:?}\n",
                 now_iso(),
                 search.seq,
                 search.reply.ip(),
                 search.reply.port(),
                 search.names
             );
+            stdout_bytes_or_exit(line.as_bytes());
         }
         _ => {}
     }
@@ -404,7 +407,7 @@ fn main() {
     // pvxs `-V` prints version_information and exits before binding any
     // sniffer socket (pvxvct `case 'V'`).
     if args.version {
-        print!("{}", epics_pva_rs::cli::version_information());
+        epics_libcom_rs::epics_print!("{}", epics_pva_rs::cli::version_information());
         return;
     }
 

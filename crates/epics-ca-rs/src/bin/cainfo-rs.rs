@@ -164,8 +164,8 @@ async fn main() {
     // client status dump (the Rust equivalent is `diagnostics()`) and
     // skip the per-PV block entirely.
     if stat_mode {
-        println!("--- Client Diagnostics ---");
-        println!("{}", client.diagnostics());
+        epics_libcom_rs::epics_println!("--- Client Diagnostics ---");
+        epics_libcom_rs::epics_println!("{}", client.diagnostics());
         return;
     }
 
@@ -215,10 +215,10 @@ async fn main() {
     // above, and `-s 0` is plain per-PV mode.
     if diag {
         if !pv_names.is_empty() {
-            println!();
+            epics_libcom_rs::epics_println!();
         }
-        println!("--- Client Diagnostics ---");
-        println!("{}", client.diagnostics());
+        epics_libcom_rs::epics_println!("--- Client Diagnostics ---");
+        epics_libcom_rs::epics_println!("{}", client.diagnostics());
     }
 
     if failed {

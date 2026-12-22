@@ -89,6 +89,7 @@ mod cli_attached_equals;
 mod cli_cainfo_host;
 mod cli_caput_enum_order;
 mod cli_client_exception;
+mod cli_closed_stdout;
 mod cli_connect_gate;
 mod cli_dbr_type_race;
 mod cli_denial_output;

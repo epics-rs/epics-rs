@@ -759,7 +759,7 @@ fn format_client_timestamp() -> String {
 fn print_read_error(mode: OutputMode, name_col: &[u8], pv_name: &[u8], sep: char, e: &ReadError) {
     let marker = e.marker();
     match mode {
-        OutputMode::Terse => println!("{marker}"),
+        OutputMode::Terse => epics_libcom_rs::epics_println!("{marker}"),
         OutputMode::SpecifiedDbr => println_named(pv_name, format_args!("\n    {marker}")),
         OutputMode::Plain => println_named(name_col, format_args!("{sep}{marker}")),
         OutputMode::All => match e {
@@ -1079,7 +1079,7 @@ async fn main() {
                 let rendered = format_value(value, &fmt, None, CountPrefix::IfRequestedOrArray);
                 let is_scalar = value.count() == 1;
                 if mode == OutputMode::Terse {
-                    println!("{rendered}");
+                    epics_libcom_rs::epics_println!("{rendered}");
                 } else {
                     println_named(
                         &pad_name(is_scalar, pv_name),

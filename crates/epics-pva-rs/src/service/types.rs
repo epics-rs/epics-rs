@@ -1,7 +1,7 @@
 //! Argument / response / error types for [`super::PvaService`].
 
 use crate::nt::NTScalar;
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, convert};
 
 /// Errors a service method can surface. The framework converts
 /// these into PVA `Status::Error` responses.
@@ -34,63 +34,101 @@ impl From<&str> for ServiceError {
 
 /// One argument deserializable from a [`PvField`]. Every type the
 /// `#[pva_service]` macro accepts as a method parameter must
-/// implement this. Built-in impls cover the PVA scalar set; users
-/// can implement it on their own struct types or pull from
-/// [`crate::nt::TypedNT`] via the blanket impl below.
+/// implement this. Built-in impls cover the PVA scalar set, and convert
+/// between its types as pvxs `Value::as<T>()` does, so the strings `pvxcall
+/// name=value` sends reach a numeric or `bool` (`"true"`/`"false"`)
+/// parameter. Unlike pvxs, an integer parameter refuses a value it cannot
+/// hold rather than cut it. Users can implement it on their own types.
 pub trait ServiceArg: Sized {
     fn from_pv_field(field: &PvField) -> Result<Self, String>;
 }
 
-macro_rules! impl_arg_scalar {
-    ($t:ty, $sv:ident, $coerce:expr) => {
-        impl ServiceArg for $t {
-            fn from_pv_field(field: &PvField) -> Result<Self, String> {
-                match field {
-                    PvField::Scalar(ScalarValue::$sv(v)) => Ok(*v),
-                    PvField::Scalar(other) => $coerce(other)
-                        .ok_or_else(|| format!("expected {}, got {:?}", stringify!($t), other)),
-                    other => Err(format!("expected scalar, got {other:?}")),
-                }
-            }
-        }
-    };
+/// The scalar an argument holds, through a selected union or `any`.
+fn scalar_arg(field: &PvField) -> Result<&ScalarValue, String> {
+    match field {
+        PvField::Scalar(v) => Ok(v),
+        PvField::Variant(v) => scalar_arg(&v.value),
+        PvField::Union { value, .. } => scalar_arg(value),
+        other => Err(format!("expected scalar, got {other:?}")),
+    }
 }
 
-impl_arg_scalar!(f64, Double, |s: &ScalarValue| match s {
-    ScalarValue::Float(v) => Some(*v as f64),
-    ScalarValue::Long(v) => Some(*v as f64),
-    ScalarValue::Int(v) => Some(*v as f64),
-    _ => None,
-});
-impl_arg_scalar!(f32, Float, |s: &ScalarValue| match s {
-    ScalarValue::Double(v) => Some(*v as f32),
-    _ => None,
-});
-impl_arg_scalar!(i64, Long, |s: &ScalarValue| match s {
-    ScalarValue::Int(v) => Some(*v as i64),
-    _ => None,
-});
-impl_arg_scalar!(i32, Int, |s: &ScalarValue| match s {
-    // use try_from so a Long value outside i32 range surfaces
-    // as WrongArgType instead of silently truncating modulo 2^32.
-    ScalarValue::Long(v) => i32::try_from(*v).ok(),
-    ScalarValue::Short(v) => Some(*v as i32),
-    _ => None,
-});
-impl_arg_scalar!(i16, Short, |_: &ScalarValue| None);
-impl_arg_scalar!(i8, Byte, |_: &ScalarValue| None);
-impl_arg_scalar!(u64, ULong, |_: &ScalarValue| None);
-impl_arg_scalar!(u32, UInt, |_: &ScalarValue| None);
-impl_arg_scalar!(u16, UShort, |_: &ScalarValue| None);
-impl_arg_scalar!(u8, UByte, |_: &ScalarValue| None);
-impl_arg_scalar!(bool, Boolean, |_: &ScalarValue| None);
+/// `v` as an integer, `None` when it is not one. A string is read as pvxs
+/// `parseTo` reads it, and a `-1` for an unsigned is out of range, not wrapped.
+fn integer_arg(v: &ScalarValue) -> Option<i128> {
+    let real = |v: f64| (v.fract() == 0.0).then_some(v as i128);
+    match v {
+        ScalarValue::Boolean(v) => Some(i128::from(*v)),
+        ScalarValue::Byte(v) => Some(i128::from(*v)),
+        ScalarValue::Short(v) => Some(i128::from(*v)),
+        ScalarValue::Int(v) => Some(i128::from(*v)),
+        ScalarValue::Long(v) => Some(i128::from(*v)),
+        ScalarValue::UByte(v) => Some(i128::from(*v)),
+        ScalarValue::UShort(v) => Some(i128::from(*v)),
+        ScalarValue::UInt(v) => Some(i128::from(*v)),
+        ScalarValue::ULong(v) => Some(i128::from(*v)),
+        ScalarValue::Float(v) => real(f64::from(*v)),
+        ScalarValue::Double(v) => real(*v),
+        ScalarValue::String(s) => {
+            let s = s.as_str_lossy();
+            convert::parse_to_i64(&s)
+                .map(i128::from)
+                .or_else(|_| convert::parse_to_u64(&s).map(i128::from))
+                .ok()
+        }
+    }
+}
+
+fn real_arg(v: &ScalarValue) -> Option<f64> {
+    match v {
+        ScalarValue::Float(v) => Some(f64::from(*v)),
+        ScalarValue::Double(v) => Some(*v),
+        ScalarValue::String(s) => convert::parse_to_f64(&s.as_str_lossy()).ok(),
+        integer => integer_arg(integer).map(|v| v as f64),
+    }
+}
+
+fn convert_arg<T>(
+    field: &PvField,
+    convert: impl FnOnce(&ScalarValue) -> Option<T>,
+) -> Result<T, String> {
+    let v = scalar_arg(field)?;
+    convert(v).ok_or_else(|| format!("expected {}, got {v:?}", std::any::type_name::<T>()))
+}
+
+macro_rules! impl_arg_integer {
+    ($($t:ty)*) => {$(
+        impl ServiceArg for $t {
+            fn from_pv_field(field: &PvField) -> Result<Self, String> {
+                convert_arg(field, |v| integer_arg(v)?.try_into().ok())
+            }
+        }
+    )*};
+}
+
+impl_arg_integer!(i64 i32 i16 i8 u64 u32 u16 u8);
+
+impl ServiceArg for f64 {
+    fn from_pv_field(field: &PvField) -> Result<Self, String> {
+        convert_arg(field, real_arg)
+    }
+}
+
+impl ServiceArg for f32 {
+    fn from_pv_field(field: &PvField) -> Result<Self, String> {
+        convert_arg(field, |v| real_arg(v).map(|v| v as f32))
+    }
+}
+
+impl ServiceArg for bool {
+    fn from_pv_field(field: &PvField) -> Result<Self, String> {
+        convert::as_bool(field).map_err(|e| e.to_string())
+    }
+}
 
 impl ServiceArg for String {
     fn from_pv_field(field: &PvField) -> Result<Self, String> {
-        match field {
-            PvField::Scalar(ScalarValue::String(s)) => Ok(s.as_str_lossy().into_owned()),
-            other => Err(format!("expected String scalar, got {other:?}")),
-        }
+        convert::as_string(field).map_err(|e| e.to_string())
     }
 }
 
@@ -254,6 +292,95 @@ impl<T: IntoServiceResponse, E: std::fmt::Display> IntoServiceOutcome for Result
 mod tests {
     use super::*;
     use crate::pvdata::value_matches_descriptor;
+
+    fn arg<T: ServiceArg>(v: ScalarValue) -> Result<T, String> {
+        T::from_pv_field(&PvField::Scalar(v))
+    }
+
+    fn text<T: ServiceArg>(v: &str) -> Result<T, String> {
+        arg(ScalarValue::String(v.into()))
+    }
+
+    #[test]
+    fn a_string_converts_to_the_parameter_type() {
+        assert_eq!(text::<f64>("1.5"), Ok(1.5));
+        assert_eq!(text::<f32>("-2e3 "), Ok(-2000.0));
+        assert_eq!(text::<i32>("-7"), Ok(-7));
+        assert_eq!(text::<u16>("0x10"), Ok(16));
+        assert_eq!(text::<u64>("18446744073709551615"), Ok(u64::MAX));
+        assert_eq!(text::<bool>("true"), Ok(true));
+        assert_eq!(text::<bool>("false"), Ok(false));
+        assert_eq!(text::<String>("1"), Ok("1".into()));
+
+        for refused in ["", "x", "1 x", "1.5"] {
+            assert!(text::<i64>(refused).is_err(), "{refused:?}");
+        }
+        for refused in ["", "x", "1.5 m"] {
+            assert!(text::<f64>(refused).is_err(), "{refused:?}");
+        }
+        for refused in ["", "1", "True"] {
+            assert!(text::<bool>(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn an_integer_parameter_takes_only_what_it_holds() {
+        assert_eq!(text::<i8>("127"), Ok(127));
+        assert!(text::<i8>("128").is_err());
+        assert_eq!(text::<u64>("0"), Ok(0));
+        assert!(text::<u64>("-1").is_err());
+        assert_eq!(arg::<u32>(ScalarValue::Long(4294967295)), Ok(u32::MAX));
+        assert!(arg::<u32>(ScalarValue::Long(4294967296)).is_err());
+        assert!(arg::<u32>(ScalarValue::Int(-1)).is_err());
+        assert_eq!(arg::<i64>(ScalarValue::Double(5.0)), Ok(5));
+        for refused in [5.5, 1e30, f64::NAN, f64::INFINITY] {
+            assert!(
+                arg::<i64>(ScalarValue::Double(refused)).is_err(),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_number_converts_to_every_parameter_type() {
+        assert_eq!(arg::<f64>(ScalarValue::UInt(3)), Ok(3.0));
+        assert_eq!(arg::<f32>(ScalarValue::Long(3)), Ok(3.0));
+        assert_eq!(arg::<i16>(ScalarValue::Long(3)), Ok(3));
+        assert_eq!(arg::<bool>(ScalarValue::Long(1)), Ok(true));
+        assert_eq!(arg::<String>(ScalarValue::Long(3)), Ok("3".into()));
+    }
+
+    #[test]
+    fn a_union_argument_is_its_selected_member() {
+        let union = |selector, value| PvField::Union {
+            selector,
+            variant_name: String::new(),
+            value: Box::new(value),
+        };
+        let one = PvField::Scalar(ScalarValue::String("1".into()));
+        assert_eq!(i32::from_pv_field(&union(0, one)), Ok(1));
+        assert!(i32::from_pv_field(&union(-1, PvField::Null)).is_err());
+    }
+
+    #[test]
+    fn a_default_stands_in_only_for_an_absent_argument() {
+        let mut request = PvStructure::new("");
+        for (name, value) in [("good", "2"), ("bad", "x")] {
+            let value = PvField::Scalar(ScalarValue::String(value.into()));
+            request.fields.push((name.into(), value));
+        }
+        let args = crate::service::Args::from_pv_field(&PvField::Structure(request));
+        assert_eq!(args.get_named_or("absent", 1.0).unwrap(), 1.0);
+        assert_eq!(args.get_named_or("good", 1.0).unwrap(), 2.0);
+        assert!(matches!(
+            args.get_named_or("bad", 1.0),
+            Err(ServiceError::WrongArgType(name, _)) if name == "bad"
+        ));
+        assert!(matches!(
+            args.get_named::<f64>("absent"),
+            Err(ServiceError::MissingArg(name)) if name == "absent"
+        ));
+    }
 
     fn member_names(d: &FieldDesc) -> Vec<&str> {
         match d {

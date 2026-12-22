@@ -307,6 +307,38 @@ async fn pva_service_method_err_surfaces_as_rpc_error() {
     );
 }
 
+/// What `pvxcall`, `pvcall-rs` and any other `name=value` caller sends: every
+/// argument a string.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_numeric_method_takes_a_string_argument() {
+    let source = SharedSource::new();
+    epics_pva_rs::service::add_rpc_service(&source, "calc", Counter::default())
+        .expect("registration must succeed");
+    let server = PvaServer::isolated(Arc::new(source)).expect("isolated test server must start");
+    let client = server.client_config();
+    let square = async |x: &str| {
+        let (desc, value) = nturi_request(&[("x", ScalarValue::String(x.into()))]);
+        client
+            .pvrpc("calc:square", &desc, &value)
+            .await
+            .map(|reply| reply.into_value().expect("value reply").1)
+    };
+
+    let PvField::Structure(reply) = square("1.5").await.expect("rpc err") else {
+        panic!("not a structure");
+    };
+    assert_eq!(
+        reply.get_field("value"),
+        Some(&PvField::Scalar(ScalarValue::Double(2.25)))
+    );
+    let err = square("fast").await.expect_err("not a number");
+    assert!(
+        err.to_string().contains("wrong type for argument 'x'"),
+        "{err}"
+    );
+}
+
 /// Direct-struct RPC request shape: arguments live at the top
 /// level instead of inside `query.<name>`. pvxs `pvxcall` and
 /// pvAccessJava both send NTURI by default, but custom services

@@ -167,3 +167,25 @@ async fn an_out_of_range_enum_index_warns_and_still_puts() {
     assert_eq!(code, 0, "stderr {err:?}");
     assert!(!err.contains("may be too large"), "name path: {err:?}");
 }
+
+/// `epicsStrtod` reads a hexadecimal index (`caput.c:470,498`); text after the
+/// number is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_hexadecimal_enum_index_is_put() {
+    let port = server_with_mbbo("TST:MBBO").await;
+    for (args, shown) in [
+        (&["TST:MBBO", "0x2"][..], " Two"),
+        (&["-n", "TST:MBBO", "0x1"], " 1"),
+    ] {
+        let (out, err, code) = caput(port, args).await;
+        assert_eq!(code, 0, "{args:?}: {err:?}");
+        let new = out.lines().find(|l| l.starts_with("New : "));
+        assert!(new.is_some_and(|l| l.ends_with(shown)), "{args:?}: {out:?}");
+    }
+    for value in ["0x", "2x"] {
+        let (out, err, code) = caput(port, &["TST:MBBO", value]).await;
+        assert_eq!(code, 1, "{value}: {out:?}");
+        assert_eq!(err, format!("Enum string value '{value}' invalid.\n"));
+    }
+}

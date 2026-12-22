@@ -1005,7 +1005,7 @@ fn classify_enum_token(
     menu: &[epics_ca_rs::PvString],
 ) -> Result<EnumToken, String> {
     if force_numeric {
-        let index = parse_enum_double(token)
+        let index = copt::scan_double(token)
             .ok_or_else(|| format!("Enum index value '{token}' is not a number."))?;
         warn_if_enum_index_too_large(token, index, menu); // caput.c:477-479
         return Ok(EnumToken::Number(index));
@@ -1025,7 +1025,7 @@ fn classify_enum_token(
         return Err(format!("Enum string value '{escaped}' invalid."));
     }
     let text = String::from_utf8_lossy(escaped.as_bytes()).into_owned();
-    let index = parse_enum_double(&text)
+    let index = copt::scan_double(&text)
         .ok_or_else(|| format!("Enum string value '{escaped}' invalid."))?;
     // C warns with `sbuf[i]` here — the ESCAPED text, not the raw argv token
     // it warns with on the `-n` path above (caput.c:505-507 vs :477-479).
@@ -1051,18 +1051,6 @@ fn warn_if_enum_index_too_large(token: &str, index: f64, menu: &[epics_ca_rs::Pv
     if index >= menu.len() as f64 {
         epics_libcom_rs::stderr_println!("Warning: enum index value '{token}' may be too large.");
     }
-}
-
-/// Parse an ENUM value as a number, mirroring C `epicsStrtod`
-/// (caput.c:470,498). Returns `None` when the token is not a number.
-/// Stricter than `strtod` in rejecting trailing garbage (e.g. "1.5x"),
-/// which is irrelevant for the clean indices ENUM values carry.
-fn parse_enum_double(s: &str) -> Option<f64> {
-    let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    t.parse::<f64>().ok()
 }
 
 /// Build an ENUM waveform write, applying [`classify_enum_token`] to each
@@ -1100,14 +1088,14 @@ fn build_enum_array(
             value: epics_ca_rs::EpicsValue::DoubleArray(numbers.into()),
         });
     }
-    // At least one menu name → DBR_STRING array. A `Number` element keeps
-    // its escaped token text; the server resolves it by index parse.
-    let names = tokens
-        .iter()
-        .zip(&classified)
-        .map(|(t, c)| match c {
-            EnumToken::Name(s) => s.clone(),
-            EnumToken::Number(_) => raw_from_escaped_string(t),
+    // At least one menu name → DBR_STRING array. The server reads a `Number`
+    // element's leading digits as a base-10 index and ignores the rest, so
+    // `0x2` goes as `2`, and an exponent (`1e-05`) would name state 1.
+    let names = classified
+        .into_iter()
+        .map(|c| match c {
+            EnumToken::Name(s) => s,
+            EnumToken::Number(n) => format!("{:.0}", CFloat(n.trunc())).into(),
         })
         .collect();
     Ok(WriteValue::EnumStringArray(names))
@@ -1676,17 +1664,19 @@ mod tests {
         // Mixed `-a PV 2 Stop 1`: at least one name → DBR_STRING[] for the
         // whole array (we avoid C's last-element-wins corruption that would
         // zero the name element).
-        match build_write_value(
-            &vals(&["2", "Stop", "1"]),
-            DbFieldType::Enum,
-            false,
-            false,
-            false,
-            true,
-            &menu,
-        ) {
-            Ok(WriteValue::EnumStringArray(a)) => assert_eq!(a, vec!["Stop", "1"]),
-            other => panic!("mixed array → DBR_STRING[], got {other:?}"),
+        for (number, sent) in [("1", "1"), ("0x1", "1"), ("1.9", "1"), ("1e-5", "0")] {
+            match build_write_value(
+                &vals(&["2", "Stop", number]),
+                DbFieldType::Enum,
+                false,
+                false,
+                false,
+                true,
+                &menu,
+            ) {
+                Ok(WriteValue::EnumStringArray(a)) => assert_eq!(a, vec!["Stop", sent]),
+                other => panic!("mixed array → DBR_STRING[], got {other:?}"),
+            }
         }
     }
 

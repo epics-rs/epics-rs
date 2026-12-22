@@ -162,6 +162,13 @@ fn channel_elements(channel: &CaChannel) -> u32 {
     channel.element_count().unwrap_or(0)
 }
 
+/// The type and element count `channel` is connected with; `None` while it is
+/// not.
+async fn connected_as(channel: &CaChannel) -> Option<(DbFieldType, u32)> {
+    let info = channel.info().await.ok()?;
+    Some((info.native_type, info.element_count))
+}
+
 /// The no-cache read a life starts from, at connect and at every revival:
 /// the read a client's first read makes C issue, `eventType()` =
 /// `DBR_TIME_<native>` (gatePv.cc:976-979), so its alarm and time come with
@@ -1140,6 +1147,9 @@ struct PvTask {
     entry: Arc<RwLock<GwPvEntry>>,
     db: Arc<PvDatabase>,
     life: ShadowLife,
+    /// What the channel was connected with when the life began, read ahead of
+    /// its PV, so a change in between shows as one.
+    opened_as: Option<(DbFieldType, u32)>,
     /// Where each life's PV is registered and removed.
     shadow: Shadow,
     /// The shadow PV the last death removed, kept for its hooks; `Some`
@@ -1372,12 +1382,14 @@ impl PvTask {
             Ok(ConnectionEvent::Connected) => self.revive(&channel).await,
             Ok(ConnectionEvent::AccessRightsChanged { .. }) => self.access(&channel),
             Ok(ConnectionEvent::NativeTypeChanged { .. }) => {}
-            // The lost events may have been a death or a revival.
+            // The lost events may have been a death, a revival or both.
             Err(broadcast::error::RecvError::Lagged(_)) => {
-                if channel.info().await.is_ok() {
-                    self.revive(&channel).await;
-                } else {
+                let connected = connected_as(&channel).await;
+                if connected.is_none() || connected != self.opened_as {
                     self.death().await;
+                }
+                if connected.is_some() {
+                    self.revive(&channel).await;
                 }
                 self.access(&channel);
             }
@@ -1423,6 +1435,7 @@ impl PvTask {
         let Some(dead) = self.retired.clone() else {
             return;
         };
+        self.opened_as = connected_as(channel).await;
         let shadow = dead
             .respawn(shadow_pv(self.name.clone(), None, channel))
             .pending();
@@ -2644,6 +2657,7 @@ impl UpstreamManager {
                 rights
             }
         });
+        let opened_as = connected_as(&channel).await;
         // The hooks are bound before the PV is ever inserted into
         // `simple_pvs`, so a downstream client cannot race a CREATE_CHAN +
         // WRITE_NOTIFY into a window where the PV is findable but the hook
@@ -2733,6 +2747,7 @@ impl UpstreamManager {
             entry,
             db: self.shadow_db.clone(),
             life: ShadowLife::Registered(0, pv),
+            opened_as,
             shadow: turn.shadow.clone(),
             retired: None,
             notifier: self.access_notifier.clone(),
@@ -6096,6 +6111,7 @@ ASG(NewGroup) {
             entry,
             db,
             life,
+            opened_as: None,
             shadow,
             retired: None,
             notifier: Arc::new(ArcSwapOption::empty()),
@@ -6428,6 +6444,122 @@ ASG(NewGroup) {
         assert_eq!(pv.get(), EpicsValue::Double(1.0));
         let posted = &task.stats.post_event_count;
         assert_eq!(posted.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// A lag can hide an outage the upstream came back from with another type
+    /// or element count. The life then ends as in the outage, and the next one
+    /// has what the channel is connected with. It goes on while the channel is
+    /// connected with what it began with, however long its value has become.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_lag_ends_a_life_only_over_a_retyping() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let doubles = |v: &[f64]| EpicsValue::DoubleArray(v.to_vec().into());
+        let chars = |v: &[u8]| EpicsValue::CharArray(v.to_vec().into());
+        let one = || EpicsValue::Double(1.0);
+        let text = EpicsValue::String("abc".into());
+        // The upstream PV and its value at the connect, the value its monitor
+        // brings, the value it is reopened with behind the lag, and whether
+        // the life goes on.
+        let cases = [
+            ("LAG:none", Some(one()), None, None, true),
+            (
+                "LAG:grown",
+                Some(doubles(&[1.0])),
+                Some(doubles(&[1.0; 3])),
+                None,
+                true,
+            ),
+            (
+                "LAG:empty",
+                Some(doubles(&[])),
+                Some(doubles(&[1.0; 3])),
+                None,
+                true,
+            ),
+            ("LAG:rec.VAL$", None, Some(chars(b"abc\0")), None, true),
+            ("LAG:rec.VAL$[7:2]", None, Some(chars(b"\0")), None, true),
+            ("LAG:same", Some(one()), None, Some(one()), true),
+            (
+                "LAG:count",
+                Some(doubles(&[1.0])),
+                None,
+                Some(doubles(&[1.0; 3])),
+                false,
+            ),
+            ("LAG:type", Some(one()), None, Some(text), false),
+        ];
+        let mut server = CaServer::builder().port(port).tcp_port(0).record(
+            "LAG:rec",
+            epics_base_rs::server::records::stringin::StringinRecord::new("abc"),
+        );
+        for (name, connected, ..) in &cases {
+            if let Some(value) = connected {
+                server = server.pv(name, value.clone());
+            }
+        }
+        let server = server.build().await.expect("CA server");
+        let upstream = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = pinned_manager_full(
+            db.clone(),
+            cache.clone(),
+            CacheMode::Cached,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        for (name, _, brought, reopened, stays) in cases {
+            let channel = Arc::new(mgr.client.create_channel(name));
+            channel
+                .wait_connected(fact_budget::FACT_BUDGET)
+                .await
+                .expect("upstream connects");
+            let mut task = played_task(
+                Arc::downgrade(&channel),
+                name,
+                cache.clone(),
+                db.clone(),
+                ShadowLife::Dead(0),
+                Follower::new(true, None, None),
+                Follower::new(true, None, None),
+            )
+            .await;
+            task.retired = Some(Arc::new(ProcessVariable::new(name, one())));
+            assert!(task.connection(Ok(ConnectionEvent::Connected)).await);
+            let pv = db.find_pv(name).expect("the life's PV");
+            if let Some(value) = brought {
+                pv.set(value).expect("a value of the PV's type");
+            }
+            if let Some(value) = &reopened {
+                let mut events = channel.connection_events();
+                upstream
+                    .reopen_simple_pv(ProcessVariable::new(name, value.clone()))
+                    .expect("the upstream PV");
+                epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+                    while events.recv().await.expect("event") != ConnectionEvent::Disconnected {}
+                    while events.recv().await.expect("event") != ConnectionEvent::Connected {}
+                })
+                .await
+                .expect("the upstream channel comes back");
+            }
+
+            let lag = broadcast::error::RecvError::Lagged(1);
+            assert!(task.connection(Err(lag)).await, "{name}");
+            let now = db.find_pv(name).expect("served");
+            assert_eq!(Arc::ptr_eq(&now, &pv), stays, "{name}");
+            assert_eq!(pv.is_destroyed(), !stays, "{name}");
+            if let Some(value) = reopened {
+                assert_eq!(now.db_field_type(), value.db_field_type(), "{name}");
+                assert_eq!(now.no_elements(), value.count(), "{name}");
+            }
+        }
+        mgr.shutdown().await;
     }
 
     /// A shadow records the PV it registers, and forgets the one it

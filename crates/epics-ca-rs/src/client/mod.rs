@@ -1182,14 +1182,6 @@ impl CaClient {
             conn_tx,
         });
 
-        if !refused {
-            let _ = self.search_tx.send(SearchRequest::Schedule {
-                cid,
-                pv_name: pv_name.clone(),
-                reason: SearchReason::Initial,
-            });
-        }
-
         let lifecycle = Arc::new(ChannelLifecycle {
             cid,
             coord_tx: self.coord_tx.clone(),
@@ -3759,8 +3751,6 @@ async fn run_coordinator(
 ) {
     let lane = callback_thread.lane();
     let mut channels: HashMap<u32, ChannelInner> = HashMap::new();
-    let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = HashMap::new();
-    let mut pending_found: HashMap<u32, (SocketAddr, types::ReplySetUp)> = HashMap::new();
     let mut subscriptions = SubscriptionRegistry::new();
     // per-circuit flow control. EVENTS_OFF/ON is a per-tcpiiu
     // CA message, so the outstanding-event count and the on/off gate
@@ -3772,11 +3762,15 @@ async fn run_coordinator(
                 let Some(req) = req else { return };
                 match req {
                     CoordRequest::RegisterChannel { cid, pv_name, priority, conn_tx } => {
-                        // Drain any waiters that arrived before registration.
-                        for waiter in pending_wait_connected.remove(&cid).unwrap_or_default() {
-                            conn_tx.wait_connected(waiter);
-                        }
+                        // Searched for from here, after which its replies
+                        // find it registered; one that finds no channel is
+                        // of a channel dropped since.
                         let link = if channel_name_is_creatable(pv_name.as_bytes()) {
+                            let _ = search_tx.send(SearchRequest::Schedule {
+                                cid,
+                                pv_name: pv_name.clone(),
+                                reason: SearchReason::Initial,
+                            });
                             Link::Searching
                         } else {
                             Link::Refused
@@ -3794,12 +3788,6 @@ async fn run_coordinator(
                             conn_tx,
                             last_connected_at: None,
                         });
-                        // Process any Found response that arrived before registration.
-                        if let Some((server_addr, set_up)) = pending_found.remove(&cid)
-                            && let Some(ch) = channels.get_mut(&cid)
-                        {
-                            create_found(ch, server_addr, set_up, &transport_tx);
-                        }
                     }
                     CoordRequest::WaitConnected { cid, reply } => {
                         if let Some(ch) = channels.get(&cid) {
@@ -3807,13 +3795,6 @@ async fn run_coordinator(
                             // as libca's `ca_pend_io` wakes from the connect
                             // callback's path (`oldChannelNotify.cpp:80-97`).
                             ch.conn_tx.wait_connected(reply);
-                        } else {
-                            // Channel not yet registered — stash the waiter
-                            // so RegisterChannel can drain it when it arrives.
-                            pending_wait_connected
-                                .entry(cid)
-                                .or_default()
-                                .push(reply);
                         }
                     }
                     CoordRequest::Subscribe { cid, mask, deadband, consumer, kind, reply } => {
@@ -4065,10 +4046,6 @@ async fn run_coordinator(
                     SearchResponse::Found { cid, server_addr, set_up } => {
                         if let Some(ch) = channels.get_mut(&cid) {
                             create_found(ch, server_addr, set_up, &transport_tx);
-                        } else {
-                            // Channel not registered yet — stash the Found
-                            // response so RegisterChannel can process it.
-                            pending_found.insert(cid, (server_addr, set_up));
                         }
                     }
                     // deliver ECA_DBLCHNL via the registered
@@ -6514,6 +6491,18 @@ mod monitor_pause_tests {
     }
 }
 
+/// The search a channel's registration schedules, which its replies follow.
+#[cfg(test)]
+async fn first_search(search_rx: &mut mpsc::UnboundedReceiver<SearchRequest>) {
+    assert!(matches!(
+        search_rx.recv().await,
+        Some(SearchRequest::Schedule {
+            reason: SearchReason::Initial,
+            ..
+        })
+    ));
+}
+
 #[cfg(all(test, tokio_backend))]
 mod receive_watchdog_delay_tests {
     //! `ca_receive_watchdog_delay` answers from the receive watchdog of the
@@ -6526,7 +6515,7 @@ mod receive_watchdog_delay_tests {
         let (coord_tx, coord_rx) = mpsc::unbounded_channel();
         let (found_tx, found_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
-        let (search_tx, _search_rx) = mpsc::unbounded_channel();
+        let (search_tx, mut search_rx) = mpsc::unbounded_channel();
         let (transport_tx, mut commands) = mpsc::unbounded_channel();
         #[cfg(ca_beacon_monitor)]
         let (beacon_ctrl_tx, _beacon_ctrl_rx) = mpsc::unbounded_channel();
@@ -6557,6 +6546,7 @@ mod receive_watchdog_delay_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut search_rx).await;
         assert_eq!(ch.receive_watchdog_delay().await, None, "not connected");
 
         found_tx
@@ -6940,6 +6930,7 @@ mod disconnect_transition_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut search_rx).await;
         found_tx
             .send(SearchResponse::Found {
                 cid: 1,
@@ -8647,6 +8638,7 @@ mod review_race_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut r.search_rx).await;
         r.found_tx
             .send(SearchResponse::Found {
                 cid: 1,
@@ -8737,6 +8729,7 @@ mod review_race_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut r.search_rx).await;
         r.found_tx
             .send(SearchResponse::Found {
                 cid: 1,
@@ -8793,6 +8786,7 @@ mod review_race_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut r.search_rx).await;
         find_again(r).await;
         while conn_rx.try_recv().is_ok() {}
         conn_rx
@@ -8995,6 +8989,7 @@ mod review_race_tests {
                 conn_tx,
             })
             .unwrap();
+        first_search(&mut r.search_rx).await;
         let a = types::CircuitIo::new();
         r.event_tx.send(queued(&a)).unwrap();
         r.event_tx.send(create_ch_fail(&a)).unwrap();
@@ -9469,26 +9464,49 @@ mod review_race_tests {
         );
     }
 
-    /// No search reply moves a refused channel toward its server: one
-    /// stashed before it registers and one read after send no CREATE_CHAN.
+    /// The cids whose CREATE_CHAN the coordinator has sent since the last call.
+    fn creates(r: &mut Rig) -> Vec<u32> {
+        std::iter::from_fn(|| r.try_command())
+            .filter_map(|sent| match sent {
+                TransportCommand::CreateChannel { cid, .. } => Some(cid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// No search reply moves a refused channel toward its server.
     #[epics_macros_rs::epics_test]
     async fn a_found_reply_creates_no_refused_channel() {
         let mut r = rig();
-        r.found_tx.send(found(20)).unwrap();
-        r.settle().await;
         register(&r, 20, "");
         register(&r, 21, &"L".repeat(2000));
         register(&r, 22, "FOUND:SENTINEL");
         settle_requests(&r).await;
-        r.found_tx.send(found(21)).unwrap();
-        r.found_tx.send(found(22)).unwrap();
-        r.settle().await;
-        let mut created = Vec::new();
-        while let Some(sent) = r.try_command() {
-            if let TransportCommand::CreateChannel { cid, .. } = sent {
-                created.push(cid);
-            }
+        for cid in 20..=22 {
+            r.found_tx.send(found(cid)).unwrap();
         }
-        assert_eq!(created, [22]);
+        r.settle().await;
+        assert_eq!(creates(&mut r), [22]);
+    }
+
+    /// A search reply read after its channel was dropped is forgotten, as C
+    /// looks its cid up and finds none (`cac.cpp:611-618`): the next channel
+    /// of that cid is created where its own reply says.
+    #[epics_macros_rs::epics_test]
+    async fn a_found_reply_of_a_dropped_channel_creates_none() {
+        let mut r = rig();
+        register(&r, 1, "DROPPED:PV");
+        r.coord_tx
+            .send(CoordRequest::DropChannel { cid: 1 })
+            .unwrap();
+        settle_requests(&r).await;
+        r.found_tx.send(found(1)).unwrap();
+        r.settle().await;
+        register(&r, 1, "NEXT:PV");
+        settle_requests(&r).await;
+        assert!(creates(&mut r).is_empty());
+        r.found_tx.send(found(1)).unwrap();
+        r.settle().await;
+        assert_eq!(creates(&mut r), [1]);
     }
 }

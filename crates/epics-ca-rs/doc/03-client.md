@@ -73,8 +73,6 @@ which fans out `Unsubscribe` for each child subscription, then
 let mut channels:        HashMap<u32, ChannelInner> = HashMap::new();
 let mut subscriptions:   SubscriptionRegistry      = ...;
 let mut flow_control:    HashMap<SocketAddr, FlowControlState> = ...;
-let mut pending_wait_connected: HashMap<u32, Vec<oneshot::Sender<()>>> = ...;
-let mut pending_found:   HashMap<u32, SocketAddr> = ...;
 ```
 
 A single `tokio::select!` multiplexes three input streams:
@@ -87,8 +85,8 @@ A single `tokio::select!` multiplexes three input streams:
 
 | Variant | Producer | Effect |
 |---------|----------|--------|
-| `RegisterChannel` | `create_channel` | Insert `ChannelInner`, drain any early `pending_*` |
-| `WaitConnected` | `wait_connected` | Hand the reply to the channel's connection sender, which resolves it once its receivers hold the connect; stash it until `RegisterChannel` |
+| `RegisterChannel` | `create_channel` | Insert `ChannelInner`, schedule its search |
+| `WaitConnected` | `wait_connected` | Hand the reply to the channel's connection sender, which resolves it once its receivers hold the connect |
 | `Subscribe` | `subscribe_with_deadband` | Insert into `SubscriptionRegistry`; if Connected, send `TransportCommand::Subscribe` |
 | `Unsubscribe` | `MonitorHandle::drop` | Send EVENT_CANCEL, remove from registry |
 | `DropChannel` | `CaChannel::drop` | Cancel subs + ClearChannel + remove |

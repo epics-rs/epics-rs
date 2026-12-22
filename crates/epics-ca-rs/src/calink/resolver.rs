@@ -817,7 +817,11 @@ impl CaLinkResolver {
                     Err(e) => return Err(CaLinkError::ClientInit(e.to_owned())),
                 };
                 #[cfg(not(exec_backend))]
-                let client = CaClient::new().await;
+                let client = self
+                    .reactor
+                    .spawn(CaClient::new())
+                    .await
+                    .map_err(|e| CaLinkError::ClientInit(e.to_string()))?;
                 client
                     .map(Arc::new)
                     .map_err(|e| CaLinkError::ClientInit(e.to_string()))

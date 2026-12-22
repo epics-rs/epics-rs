@@ -184,6 +184,7 @@ mod the_ca_servers_set_tcp_nodelay_on_the_accepted_socket;
 mod the_client_count_misses_no_client;
 mod the_introspection_endpoint_bounds_a_peer;
 mod the_introspection_endpoint_reports_the_server;
+mod the_links_client_lives_on_the_iocs_runtime;
 mod tls_end_to_end;
 mod tls_helpers;
 mod tls_server_setup;

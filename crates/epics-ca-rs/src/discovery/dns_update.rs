@@ -109,43 +109,84 @@ pub struct DnsUpdater {
 }
 
 impl DnsUpdater {
-    /// Send the initial CREATE UPDATE and spawn a keepalive loop.
+    /// Registers the IOC and keeps it registered until the returned guard
+    /// drops.
+    ///
+    /// Waits for the first attempt, but `Ok` does not mean that it succeeded:
+    /// an attempt that fails is logged and made again every
+    /// [`keepalive`](DnsRegistration::keepalive). `Err` is a registration no
+    /// server could take, such as an instance name that is not a DNS name.
     pub async fn register(reg: DnsRegistration) -> Result<Self, ClientError> {
-        // Initial registration.
-        send_update(&reg, UpdateOp::Add).await?;
-        tracing::info!(zone = %reg.zone, instance = %reg.instance,
-            server = %reg.server, "DNS UPDATE: registered");
-        metrics::counter!("ca_server_dns_update_register_total").increment(1);
-
-        let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-        let reg_clone = reg.clone();
-        let handle = tokio::spawn(async move {
-            let mut interval = epics_base_rs::runtime::task::interval(reg_clone.keepalive);
-            interval.tick().await; // first tick fires immediately; skip
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        if let Err(e) = send_update(&reg_clone, UpdateOp::Add).await {
-                            tracing::warn!(error = %e, "DNS UPDATE refresh failed");
-                            metrics::counter!("ca_server_dns_update_refresh_failures_total").increment(1);
-                        }
-                    }
-                    _ = &mut shutdown_rx => break,
-                }
-            }
-            // Best-effort delete on shutdown.
-            if let Err(e) = send_update(&reg_clone, UpdateOp::Delete).await {
-                tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed");
-            } else {
-                tracing::info!(zone = %reg_clone.zone, instance = %reg_clone.instance,
-                    "DNS UPDATE: unregistered on shutdown");
-            }
-        });
-
-        Ok(Self {
+        let registration = Registration::new(&reg)?;
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (attempted_tx, attempted_rx) = tokio::sync::oneshot::channel();
+        // Made before the wait, so that a caller that gives up on it
+        // unregisters as well.
+        let updater = Self {
             shutdown_tx: Some(shutdown_tx),
-            handle: Some(handle),
-        })
+            handle: Some(tokio::spawn(keep_registered(
+                registration,
+                reg,
+                attempted_tx,
+                shutdown_rx,
+            ))),
+        };
+        let _ = attempted_rx.await;
+        Ok(updater)
+    }
+}
+
+/// Every attempt to register is made here, so that only an UPDATE the server
+/// took is logged and counted as a registration.
+async fn keep_registered(
+    registration: Registration,
+    reg: DnsRegistration,
+    attempted_tx: tokio::sync::oneshot::Sender<()>,
+    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut attempted_tx = Some(attempted_tx);
+    let mut registered = false;
+    loop {
+        let attempt = registration.register().await;
+        let first = attempt.is_ok() && !registered;
+        match attempt {
+            Ok(()) if registered => {}
+            Ok(()) => {
+                registered = true;
+                tracing::info!(zone = %reg.zone, instance = %reg.instance,
+                    server = %reg.server, "DNS UPDATE: registered");
+                metrics::counter!("ca_server_dns_update_register_total").increment(1);
+            }
+            Err(e) if registered => {
+                tracing::warn!(error = %e, "DNS UPDATE refresh failed");
+                metrics::counter!("ca_server_dns_update_refresh_failures_total").increment(1);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, retry_in = ?reg.keepalive.get(),
+                    "DNS UPDATE registration failed");
+            }
+        }
+        if let Some(tx) = attempted_tx.take() {
+            let _ = tx.send(());
+        }
+        // After the registration, which must not depend on a server that
+        // takes UPDATEs also answering lookups.
+        if first && let Err(e) = registration.delete_stale().await {
+            tracing::warn!(error = %e,
+                "DNS UPDATE: cannot delete the SRV record of an earlier run");
+        }
+        // Counted from the end of an attempt, which may take longer than this.
+        tokio::select! {
+            _ = epics_base_rs::runtime::task::sleep(reg.keepalive.get()) => {}
+            _ = &mut shutdown_rx => break,
+        }
+    }
+    // Best-effort delete on shutdown.
+    if let Err(e) = registration.send(UpdateOp::Delete).await {
+        tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed");
+    } else {
+        tracing::info!(zone = %reg.zone, instance = %reg.instance,
+            "DNS UPDATE: unregistered on shutdown");
     }
 }
 
@@ -170,81 +211,109 @@ enum UpdateOp {
     Delete,
 }
 
-/// Sends one UPDATE, which the server applies whole or not at all (RFC 2136
-/// 3.7), so `Ok` means every record of `op` is in the zone or out of it.
-async fn send_update(reg: &DnsRegistration, op: UpdateOp) -> Result<(), ClientError> {
-    let zone =
-        Name::from_str(&reg.zone).map_err(|e| ClientError::from(format!("bad zone: {e}")))?;
-    let svc_type = parse_or_err(&format!("_epics-ca._tcp.{}", reg.zone))?;
-    let instance_fqdn = parse_or_err(&format!("{}._epics-ca._tcp.{}", reg.instance, reg.zone))?;
-    let host_fqdn = if reg.host.ends_with('.') {
-        parse_or_err(&reg.host)?
-    } else {
-        parse_or_err(&format!("{}.{}", reg.host, reg.zone))?
-    };
+/// A [`DnsRegistration`] whose names, key and TXT strings DNS can carry.
+struct Registration {
+    server: SocketAddr,
+    zone: Name,
+    records: [Record; 3],
+    signer: Option<Arc<CodeKeepingSigner>>,
+}
 
-    let signer = match &reg.tsig {
-        Some(key) => {
-            let signer_name = parse_or_err(&key.name)?;
-            let tsigner = TSigner::new(
-                key.secret.clone(),
-                key.algorithm.to_proto(),
-                signer_name,
-                300, // fudge: 300s skew tolerance per RFC 2845 recommendation
-            )
-            .map_err(|e| ClientError::from(format!("TSIG init: {e}")))?;
-            Some(Arc::new(CodeKeepingSigner(tsigner)))
+impl Registration {
+    fn new(reg: &DnsRegistration) -> Result<Self, ClientError> {
+        let zone =
+            Name::from_str(&reg.zone).map_err(|e| ClientError::from(format!("bad zone: {e}")))?;
+        let svc_type = parse_or_err(&format!("_epics-ca._tcp.{}", reg.zone))?;
+        let instance_fqdn = parse_or_err(&format!("{}._epics-ca._tcp.{}", reg.instance, reg.zone))?;
+        let host_fqdn = if reg.host.ends_with('.') {
+            parse_or_err(&reg.host)?
+        } else {
+            parse_or_err(&format!("{}.{}", reg.host, reg.zone))?
+        };
+
+        let signer = match &reg.tsig {
+            Some(key) => {
+                let signer_name = parse_or_err(&key.name)?;
+                let tsigner = TSigner::new(
+                    key.secret.clone(),
+                    key.algorithm.to_proto(),
+                    signer_name,
+                    300, // fudge: 300s skew tolerance per RFC 2845 recommendation
+                )
+                .map_err(|e| ClientError::from(format!("TSIG init: {e}")))?;
+                Some(Arc::new(CodeKeepingSigner(tsigner)))
+            }
+            None => None,
+        };
+
+        let ttl = reg.ttl.as_secs() as u32;
+        let mut txt_strs: Vec<String> = reg.txt.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        if txt_strs.is_empty() {
+            // TXT rdata is one string or more (RFC 1035 3.3.14, RFC 6763 6.1).
+            txt_strs.push(String::new());
         }
-        None => None,
-    };
-
-    let ttl = reg.ttl.as_secs() as u32;
-    let mut txt_strs: Vec<String> = reg.txt.iter().map(|(k, v)| format!("{k}={v}")).collect();
-    if txt_strs.is_empty() {
-        // TXT rdata is one string or more (RFC 1035 3.3.14, RFC 6763 6.1).
-        txt_strs.push(String::new());
+        let srv = RData::SRV(SRV::new(0, 0, reg.port, host_fqdn));
+        let txt = RData::TXT(TXT::new(txt_strs));
+        let ptr = RData::PTR(PTR(instance_fqdn.clone()));
+        let registration = Self {
+            server: reg.server,
+            zone,
+            records: [
+                Record::from_rdata(instance_fqdn.clone(), ttl, srv),
+                Record::from_rdata(instance_fqdn, ttl, txt),
+                Record::from_rdata(svc_type, ttl, ptr),
+            ],
+            signer,
+        };
+        // A TXT string over 255 bytes is found only by encoding it.
+        registration
+            .update(UpdateOp::Add)
+            .to_vec()
+            .map_err(|e| ClientError::from(format!("bad registration: {e}")))?;
+        Ok(registration)
     }
-    let srv = RData::SRV(SRV::new(0, 0, reg.port, host_fqdn));
-    let txt = RData::TXT(TXT::new(txt_strs));
-    let ptr = RData::PTR(PTR(instance_fqdn.clone()));
-    let mut records = vec![
-        Record::from_rdata(instance_fqdn.clone(), ttl, srv),
-        Record::from_rdata(instance_fqdn, ttl, txt),
-        Record::from_rdata(svc_type, ttl, ptr),
-    ];
-    if let UpdateOp::Delete = op {
-        // "Delete An RR From An RRset": this rdata only (RFC 2136 2.5.4).
-        for record in &mut records {
-            record.set_dns_class(DNSClass::NONE).set_ttl(0);
+
+    fn update(&self, op: UpdateOp) -> Message {
+        let mut records = self.records.clone();
+        if let UpdateOp::Delete = op {
+            // "Delete An RR From An RRset": this rdata only (RFC 2136 2.5.4).
+            for record in &mut records {
+                record.set_dns_class(DNSClass::NONE).set_ttl(0);
+            }
         }
+        let mut zone_section = Query::new();
+        zone_section
+            .set_name(self.zone.clone())
+            .set_query_class(DNSClass::IN)
+            .set_query_type(RecordType::SOA);
+        let mut edns = Edns::new();
+        edns.set_max_payload(4096).set_version(0);
+        let mut update = Message::new();
+        update
+            .set_message_type(MessageType::Query)
+            .set_op_code(OpCode::Update)
+            .set_recursion_desired(false)
+            .set_edns(edns);
+        update.add_zone(zone_section);
+        update.add_updates(records);
+        update
     }
 
-    let mut zone_section = Query::new();
-    zone_section
-        .set_name(zone)
-        .set_query_class(DNSClass::IN)
-        .set_query_type(RecordType::SOA);
-    let mut edns = Edns::new();
-    edns.set_max_payload(4096).set_version(0);
-    let mut update = Message::new();
-    update
-        .set_message_type(MessageType::Query)
-        .set_op_code(OpCode::Update)
-        .set_recursion_desired(false)
-        .set_edns(edns);
-    update.add_zone(zone_section);
-    update.add_updates(records);
-
-    let reply = exchange(reg.server, signer, update)
-        .await
-        .map_err(|e| ClientError::from(format!("DNS server {}: {e}", reg.server)))?;
-    match reply.response_code() {
-        ResponseCode::NoError => Ok(()),
-        code => Err(ClientError::from(format!(
-            "DNS server {} answered {}",
-            reg.server,
-            code_text(code)
-        ))),
+    /// Sends one UPDATE, which the server applies whole or not at all (RFC
+    /// 2136 3.7), so `Ok` means every record of `op` is in the zone or out of
+    /// it.
+    async fn send(&self, op: UpdateOp) -> Result<(), ClientError> {
+        let reply = exchange(self.server, self.signer.clone(), self.update(op))
+            .await
+            .map_err(|e| ClientError::from(format!("DNS server {}: {e}", self.server)))?;
+        match reply.response_code() {
+            ResponseCode::NoError => Ok(()),
+            code => Err(ClientError::from(format!(
+                "DNS server {} answered {}",
+                self.server,
+                code_text(code)
+            ))),
+        }
     }
 }
 

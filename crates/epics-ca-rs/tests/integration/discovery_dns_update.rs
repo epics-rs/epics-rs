@@ -10,10 +10,12 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::num::NonZeroU64;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use epics_base_rs::runtime::task::Period;
 use epics_ca_rs::discovery::{DnsRegistration, DnsUpdater, TsigAlgo, TsigKey};
 use epics_ca_rs::server::CaServer;
 use fact_budget::FACT_BUDGET;
@@ -21,9 +23,11 @@ use hickory_proto::op::{Message, MessageType, ResponseCode};
 use hickory_proto::rr::{DNSClass, RData, Record};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 /// A DNS server for one zone, on a loopback port. `answer` is asked for the
-/// response code of each request; the zone changes only on NOERROR.
+/// response code of each request, and on `None` the connection closes without
+/// a reply; the zone changes only on NOERROR.
 struct DnsServer {
     addr: SocketAddr,
     zone: Arc<Mutex<Vec<Record>>>,
@@ -31,7 +35,9 @@ struct DnsServer {
 }
 
 impl DnsServer {
-    async fn start(answer: impl Fn(&Message) -> ResponseCode + Send + Sync + 'static) -> Self {
+    async fn start(
+        answer: impl Fn(&Message) -> Option<ResponseCode> + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("DNS server bind");
@@ -73,14 +79,14 @@ async fn serve(
     mut conn: TcpStream,
     zone: Arc<Mutex<Vec<Record>>>,
     requests: Arc<Mutex<Vec<Message>>>,
-    answer: Arc<impl Fn(&Message) -> ResponseCode>,
+    answer: Arc<impl Fn(&Message) -> Option<ResponseCode>>,
 ) {
     while let Ok(len) = conn.read_u16().await {
         let mut body = vec![0u8; len.into()];
         conn.read_exact(&mut body).await.expect("read a request");
         let request = Message::from_vec(&body).expect("decode a request");
         let code = answer(&request);
-        if code == ResponseCode::NoError {
+        if code == Some(ResponseCode::NoError) {
             apply(&mut zone.lock().unwrap(), request.name_servers());
         }
         let mut reply = Message::new();
@@ -88,9 +94,10 @@ async fn serve(
             .set_id(request.id())
             .set_message_type(MessageType::Response)
             .set_op_code(request.op_code())
-            .set_response_code(code)
             .add_queries(request.queries().iter().cloned());
         requests.lock().unwrap().push(request);
+        let Some(code) = code else { return };
+        reply.set_response_code(code);
         let reply = reply.to_vec().expect("encode a reply");
         conn.write_u16(reply.len() as u16).await.unwrap();
         conn.write_all(&reply).await.unwrap();
@@ -229,7 +236,7 @@ fn is_delete(request: &Message) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_registered_srv_port_is_the_udp_search_port() {
-    let dns = DnsServer::start(|_| ResponseCode::NoError).await;
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
     let server = CaServer::builder()
         .pv("DNSU:VAL", epics_base_rs::types::EpicsValue::Long(1))
         .port(0)
@@ -263,7 +270,7 @@ async fn a_registration_is_one_update_and_its_delete_empties_the_zone() {
     let seen = Seen::default();
     let _log = tracing::subscriber::set_default(seen.clone());
     let _metrics = metrics::set_default_local_recorder(&seen);
-    let dns = DnsServer::start(|_| ResponseCode::NoError).await;
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
 
     let updater = DnsUpdater::register(registration(&dns)).await.unwrap();
     assert_eq!(
@@ -292,30 +299,146 @@ async fn a_registration_is_one_update_and_its_delete_empties_the_zone() {
     .await;
 }
 
+/// Whatever stops an attempt at boot, the IOC is registered once it goes away.
 #[tokio::test]
-async fn a_refused_registration_names_the_code_and_is_not_counted() {
+async fn a_registration_that_fails_at_boot_is_tried_until_the_server_takes_it() {
+    for (failure, logged) in [
+        (Some(ResponseCode::Refused), "Query Refused (rcode 5)"),
+        (None, "closed"),
+    ] {
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let _metrics = metrics::set_default_local_recorder(&seen);
+        let healthy = Arc::new(AtomicBool::new(false));
+        let dns = DnsServer::start({
+            let healthy = healthy.clone();
+            move |_| match healthy.load(Ordering::Relaxed) {
+                true => Some(ResponseCode::NoError),
+                false => failure,
+            }
+        })
+        .await;
+
+        let _updater = DnsUpdater::register(DnsRegistration {
+            keepalive: Period::from_millis(NonZeroU64::new(10).unwrap()),
+            ..registration(&dns)
+        })
+        .await
+        .expect("a failed attempt is retried");
+        let server = dns.addr.to_string();
+        until("two failed attempts", &seen, || {
+            dns.requests.lock().unwrap().len() >= 2
+        })
+        .await;
+        assert!(seen.logged(&["WARN", "registration failed", &server, logged]));
+        assert!(!seen.logged(&["DNS UPDATE: registered"]));
+        assert_eq!(seen.count(REGISTERED), 0);
+
+        healthy.store(true, Ordering::Relaxed);
+        until("the registration", &seen, || {
+            seen.logged(&["INFO", "DNS UPDATE: registered"])
+        })
+        .await;
+        let refreshes = dns.requests.lock().unwrap().len() + 2;
+        until("two refreshes", &seen, || {
+            dns.requests.lock().unwrap().len() >= refreshes
+        })
+        .await;
+        assert_eq!(dns.records().len(), 3);
+        assert_eq!(seen.count(REGISTERED), 1);
+    }
+}
+
+/// A server that is down may take longer to fail an attempt than the period.
+#[tokio::test]
+async fn an_attempt_longer_than_the_keepalive_period_is_followed_by_a_whole_period() {
+    const KEEPALIVE: Duration = Duration::from_millis(100);
+    let dns = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let register = DnsUpdater::register(DnsRegistration {
+        server: dns.local_addr().unwrap(),
+        keepalive: Period::from_millis(NonZeroU64::new(100).unwrap()),
+        ..Default::default()
+    });
+    let first_two_attempts = async {
+        let first = dns.accept().await.unwrap();
+        let begun = Instant::now();
+        until("three periods", &Seen::default(), || {
+            begun.elapsed() > 3 * KEEPALIVE
+        })
+        .await;
+        let ended = Instant::now();
+        drop(first);
+        let _second = dns.accept().await.unwrap();
+        ended.elapsed()
+    };
+    let (_updater, between) = tokio::join!(register, first_two_attempts);
+    assert!(between >= KEEPALIVE, "{between:?}");
+}
+
+/// No server could take these, so the caller hears of them at once.
+#[tokio::test]
+async fn a_registration_dns_cannot_carry_is_an_error_and_sends_nothing() {
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let label = |len| "i".repeat(len);
+    let txt = |len| vec![("k".to_string(), "v".repeat(len - "k=".len()))];
+
+    for (instance, txt) in [(label(64), vec![]), (label(63), txt(256))] {
+        let registered = DnsUpdater::register(DnsRegistration {
+            instance,
+            txt,
+            ..registration(&dns)
+        })
+        .await;
+        assert!(registered.is_err());
+    }
+    assert!(dns.requests.lock().unwrap().is_empty());
+
+    let _updater = DnsUpdater::register(DnsRegistration {
+        instance: label(63),
+        txt: txt(255),
+        ..registration(&dns)
+    })
+    .await
+    .expect("the longest label and TXT string");
+    assert_eq!(dns.records().len(), 3);
+}
+
+/// A server whose startup is cancelled during the first attempt.
+#[tokio::test]
+async fn a_register_call_dropped_during_its_attempt_unregisters() {
     let seen = Seen::default();
     let _log = tracing::subscriber::set_default(seen.clone());
-    let _metrics = metrics::set_default_local_recorder(&seen);
-    let dns = DnsServer::start(|_| ResponseCode::Refused).await;
+    let received = Arc::new(Notify::new());
+    let dns = DnsServer::start({
+        let received = received.clone();
+        move |_| {
+            received.notify_one();
+            Some(ResponseCode::NoError)
+        }
+    })
+    .await;
 
-    let refused = DnsUpdater::register(registration(&dns)).await.err();
+    tokio::select! {
+        biased;
+        _ = received.notified() => {}
+        _ = DnsUpdater::register(registration(&dns)) => panic!("registered before the drop"),
+    }
 
-    let error = refused.expect("a refused registration").to_string();
-    assert!(
-        error.contains("Query Refused (rcode 5)") && error.contains(&dns.addr.to_string()),
-        "{error}"
-    );
-    assert_eq!(seen.count(REGISTERED), 0);
-    assert!(!seen.logged(&["DNS UPDATE: registered"]));
+    until("the deletes", &seen, || {
+        seen.logged(&["INFO", "unregistered on shutdown"])
+    })
+    .await;
+    assert_eq!(dns.records(), [""; 0]);
 }
 
 /// A server that does not know the key answers NOTAUTH without a signature
 /// (RFC 8945 5.2.1).
 #[tokio::test]
 async fn an_unsigned_refusal_of_a_signed_update_names_the_code() {
-    let dns = DnsServer::start(|_| ResponseCode::NotAuth).await;
-    let refused = DnsUpdater::register(DnsRegistration {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let dns = DnsServer::start(|_| Some(ResponseCode::NotAuth)).await;
+    let _updater = DnsUpdater::register(DnsRegistration {
         tsig: Some(TsigKey {
             name: "epics-key".into(),
             algorithm: TsigAlgo::HmacSha256,
@@ -324,10 +447,9 @@ async fn an_unsigned_refusal_of_a_signed_update_names_the_code() {
         ..registration(&dns)
     })
     .await
-    .err();
+    .unwrap();
 
-    let error = refused.expect("a refused registration").to_string();
-    assert!(error.contains("(rcode 9)"), "{error}");
+    assert!(seen.logged(&["WARN", "registration failed", "(rcode 9)"]));
     let requests = dns.requests.lock().unwrap();
     assert!(!requests[0].signature().is_empty(), "the UPDATE is signed");
 }
@@ -337,11 +459,11 @@ async fn a_refused_delete_at_shutdown_is_logged_with_its_code() {
     let seen = Seen::default();
     let _log = tracing::subscriber::set_default(seen.clone());
     let dns = DnsServer::start(|request| {
-        if is_delete(request) {
+        Some(if is_delete(request) {
             ResponseCode::Refused
         } else {
             ResponseCode::NoError
-        }
+        })
     })
     .await;
 

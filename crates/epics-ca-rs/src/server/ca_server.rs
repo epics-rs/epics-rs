@@ -1340,10 +1340,7 @@ impl CaServer {
             let mut reg = reg.clone();
             reg.port = self.port;
             match crate::discovery::DnsUpdater::register(reg).await {
-                Ok(updater) => {
-                    tracing::info!("RFC 2136 dynamic DNS registration active");
-                    Some(updater)
-                }
+                Ok(updater) => Some(updater),
                 Err(e) => {
                     tracing::warn!(error = %e,
                         "RFC 2136 dynamic DNS registration failed; continuing");

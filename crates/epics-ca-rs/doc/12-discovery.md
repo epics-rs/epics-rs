@@ -116,6 +116,11 @@ lets the IOC do it itself:
 
 - on startup, the server sends an authenticated `UPDATE` message
   adding `SRV` / `PTR` / `TXT` records;
+- an `UPDATE` that fails, because the DNS server cannot be reached or
+  refuses it, is logged with the server's response code and sent again
+  every `keepalive` interval until the server takes it. Only settings
+  that no server could take, such as an instance name that is not a DNS
+  name, stop the registration for good;
 - a background keepalive task refreshes them every `keepalive`
   interval so a dead IOC's records age out naturally;
 - on graceful shutdown the `Drop` impl sends a `DELETE` UPDATE so

@@ -23,6 +23,8 @@ use std::time::Duration;
 use fact_budget::FACT_BUDGET;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
@@ -421,7 +423,6 @@ async fn tls_listener_on_every_interface_uses_tls_port() {
 /// plaintext one's.
 #[tokio::test]
 async fn max_connections_spans_the_plain_and_the_tls_listener() {
-    use tokio::io::AsyncReadExt;
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (cert, key) = generate_self_signed();
     let server_cfg = ServerConfig::builder()
@@ -460,10 +461,8 @@ async fn max_connections_spans_the_plain_and_the_tls_listener() {
 /// (anti-downgrade) while still serving a TLS client. pvxs carries
 /// `tls_disable_plaintext` in the shared config and refuses the downgrade
 /// client-side (it drops a plaintext SEARCH reply, src/client.cpp:944); the
-/// Rust server unifies TLS + plaintext on each listener via the
-/// first-byte peek, so the server-side guarantee is to drop the non-TLS
-/// peer at accept time. Pre-fix the option was never parsed and a plain
-/// client was always served.
+/// Rust server takes no plaintext peer on any port. Pre-fix the option was
+/// never parsed and a plain client was always served.
 #[tokio::test]
 async fn disable_plaintext_server_refuses_plain_but_serves_tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -500,8 +499,8 @@ async fn disable_plaintext_server_refuses_plain_but_serves_tls() {
     };
     let server = epics_pva_rs::server_native::PvaServer::start(source, cfg).expect("server start");
 
-    // A plaintext client (no TLS) must be refused: the server drops the
-    // connection after the first-byte peek instead of serving plain PVA.
+    // A plaintext client (no TLS) must be refused: the server waits for a
+    // TLS handshake, and never speaks first.
     let plain = PvaClient::builder()
         .timeout(Duration::from_millis(800))
         .server_addr(server.tcp_addr())
@@ -1031,9 +1030,11 @@ async fn told_over_udp(server: &PvaServer, offered: &[&str]) -> Option<(String, 
     }
 }
 
-/// The same over a plaintext circuit to `addr`.
-async fn told_over_tcp(addr: std::net::SocketAddr, offered: &[&str]) -> Option<(String, u16)> {
-    let mut circuit = RawClient::connect(addr).await;
+/// The same over `circuit`.
+async fn told_over_tcp(
+    mut circuit: RawClient<impl AsyncRead + AsyncWrite + Unpin>,
+    offered: &[&str],
+) -> Option<(String, u16)> {
     for frame in searches(offered, 0) {
         circuit.write(&frame).await;
     }
@@ -1051,16 +1052,7 @@ async fn told_over_tcp(addr: std::net::SocketAddr, offered: &[&str]) -> Option<(
 #[tokio::test]
 async fn a_search_is_told_of_a_transport_its_client_has() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (cert, key) = generate_self_signed();
-    let server_cfg = ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .expect("server tls config");
-    let server_tls = Arc::new(TlsServerConfig {
-        config: Arc::new(server_cfg),
-        require_client_cert: false,
-        trust_roots: Arc::new(RootCertStore::empty()),
-    });
+    let (server_tls, connector) = self_signed_tls();
     let source = Arc::new(StaticSource::new());
     source.put("HAS:PV", 1.5).await;
     let start = |disable_plaintext| {
@@ -1083,11 +1075,12 @@ async fn a_search_is_told_of_a_transport_its_client_has() {
         (&["tcp", "tls"], &tls),
     ] {
         assert_eq!(&told_over_udp(&server, offered).await, want, "{offered:?}");
-        // The TLS listener takes a plaintext circuit too.
-        for addr in [server.tcp_addr(), server.tls_addr().unwrap()] {
-            let told = told_over_tcp(addr, offered).await;
-            assert_eq!(&told, want, "{offered:?} on {addr}");
-        }
+        let plain = RawClient::connect(server.tcp_addr()).await;
+        assert_eq!(&told_over_tcp(plain, offered).await, want, "{offered:?}");
+        let sock = TcpStream::connect(server.tls_addr().unwrap()).await;
+        let secure = connector.connect(server_name(), sock.unwrap()).await;
+        let secure = RawClient::over(secure.expect("TLS handshake")).await;
+        assert_eq!(&told_over_tcp(secure, offered).await, want, "{offered:?}");
     }
 
     let client = PvaClient::builder()
@@ -1114,6 +1107,108 @@ async fn a_search_is_told_of_a_transport_its_client_has() {
         assert_eq!(told_over_tcp(circuit, offered).await, tls, "{offered:?}");
     }
     secure.stop();
+}
+
+/// A server's self-signed identity, and a client's connector that trusts it.
+fn self_signed_tls() -> (Arc<TlsServerConfig>, tokio_rustls::TlsConnector) {
+    let (cert, key) = generate_self_signed();
+    let server = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.clone()], key)
+        .expect("server tls config");
+    let mut roots = RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let client = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let server = TlsServerConfig {
+        config: Arc::new(server),
+        require_client_cert: false,
+        trust_roots: Arc::new(RootCertStore::empty()),
+    };
+    (Arc::new(server), Arc::new(client).into())
+}
+
+fn server_name() -> rustls::pki_types::ServerName<'static> {
+    std::net::IpAddr::from([127, 0, 0, 1]).into()
+}
+
+/// A busy or distant client may begin its handshake later than a port that
+/// serves plaintext too waits for one.
+#[tokio::test]
+async fn a_tls_client_may_begin_late_where_only_tls_is_served() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let start = |disable_plaintext| {
+        let cfg = PvaServerConfig {
+            tls: Some(tls.clone()),
+            disable_plaintext,
+            ..PvaServerConfig::isolated()
+        };
+        PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start")
+    };
+    let mixed = start(false);
+    let secure = start(true);
+    for addr in [
+        mixed.tls_addr().unwrap(),
+        secure.tls_addr().unwrap(),
+        secure.tcp_addr(),
+    ] {
+        let late = TcpStream::connect(addr).await.expect("connect");
+        // Served as plaintext once the wait of a port for both is over.
+        RawClient::connect(mixed.tcp_addr()).await;
+        let stream = connector
+            .connect(server_name(), late)
+            .await
+            .unwrap_or_else(|e| panic!("the handshake with {addr}: {e}"));
+        RawClient::over(stream).await;
+    }
+    mixed.stop();
+    secure.stop();
+}
+
+/// A client that never begins gets `tls_handshake_timeout`, and no plaintext
+/// greeting before the end of the stream.
+#[tokio::test]
+async fn a_silent_client_of_the_tls_port_is_dropped_unserved() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let cfg = PvaServerConfig {
+        tls: Some(self_signed_tls().0),
+        tls_handshake_timeout: Duration::from_millis(200),
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start");
+    let mut silent = TcpStream::connect(server.tls_addr().unwrap())
+        .await
+        .expect("connect");
+    let read = tokio::time::timeout(FACT_BUDGET, silent.read(&mut [0])).await;
+    assert_eq!(read.expect("never dropped").expect("read"), 0);
+    server.stop();
+}
+
+/// `tls_port` given the plaintext port's number is one port for both.
+#[tokio::test]
+async fn a_tls_port_that_is_the_plaintext_port_serves_both() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let (_lease, server) = named_port::on_a_named_port(|port| {
+        let cfg = PvaServerConfig {
+            tcp_port: port,
+            tls_port: port,
+            tls: Some(tls.clone()),
+            ..PvaServerConfig::isolated()
+        };
+        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect("server start");
+        (server.report().tcp_port == port).then_some(server)
+    });
+    assert_eq!(server.report().tls_port, server.report().tcp_port);
+    RawClient::connect(server.tcp_addr()).await;
+    let sock = TcpStream::connect(server.tcp_addr())
+        .await
+        .expect("connect");
+    let stream = connector.connect(server_name(), sock).await;
+    RawClient::over(stream.expect("TLS handshake")).await;
+    server.stop();
 }
 
 /// The certificates a peer presents, leaf first, and the leaf's key.

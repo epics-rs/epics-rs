@@ -334,10 +334,12 @@ pub(crate) fn send_from_v4<S: std::os::fd::AsFd>(
     }
 }
 
-/// Whether a server of `config` serves a plaintext peer: `disable_plaintext`
-/// closes that only on a server that has TLS to serve instead.
-pub(crate) fn serves_plaintext(config: &super::config::PvaServerConfig) -> bool {
-    config.tls.is_none() || !config.disable_plaintext
+/// Whether a server of `config` serves a plaintext peer on `port`. Only one
+/// with TLS to serve instead refuses: on its TLS port, unless that is the
+/// plaintext port too, and with `disable_plaintext` on every port.
+pub(crate) fn serves_plaintext(config: &super::config::PvaServerConfig, port: u16) -> bool {
+    let tls_port = port == config.tls_port && port != config.tcp_port;
+    config.tls.is_none() || !(config.disable_plaintext || tls_port)
 }
 
 /// The transports a server accepts circuits on.
@@ -359,7 +361,7 @@ impl Transports {
     /// Those of a server of `config` whose plaintext port is `tcp`.
     pub(crate) fn of(config: &super::config::PvaServerConfig, tcp: u16) -> Self {
         let tls = config.tls_port;
-        match (config.tls.is_some(), serves_plaintext(config)) {
+        match (config.tls.is_some(), serves_plaintext(config, tcp)) {
             (false, _) => Self::Tcp(tcp),
             (true, true) => Self::Both { tcp, tls },
             (true, false) => Self::Tls(tls),

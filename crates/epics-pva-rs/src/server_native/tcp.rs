@@ -52,7 +52,7 @@ use super::config::PvaServerConfig;
 use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
 use super::search::Claims;
-use super::search_engine::Transports;
+use super::search_engine::{Transports, serves_plaintext};
 use super::source::{
     ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorStream, OpError,
 };
@@ -7845,10 +7845,10 @@ async fn handle_tcp_search(
     // Plaintext is on the port this connection came in on, as pvxs names it
     // (`iface->bind_addr.port()`, serverchan.cpp:241), unless that is the TLS
     // listener.
-    let tcp_port = if config.tls.is_some() && local_port == config.tls_port {
-        config.tcp_port
-    } else {
+    let tcp_port = if serves_plaintext(config, local_port) {
         local_port
+    } else {
+        config.tcp_port
     };
     let transports = Transports::of(config, tcp_port);
     // A circuit already has its transport, so a SEARCH on it that offers none

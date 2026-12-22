@@ -11,7 +11,7 @@ use epics_pva_rs::proto::{
 use epics_pva_rs::pvdata::FieldDesc;
 use epics_pva_rs::pvdata::encode::encode_type_desc;
 use fact_budget::FACT_BUDGET;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 pub const ORDER: ByteOrder = ByteOrder::Little;
@@ -19,8 +19,8 @@ pub const ORDER: ByteOrder = ByteOrder::Little;
 pub const INIT: u8 = 0x08;
 
 /// A validated circuit to a PVA server.
-pub struct RawClient {
-    pub sock: TcpStream,
+pub struct RawClient<S = TcpStream> {
+    pub sock: S,
     /// Read and not yet taken as a message.
     buf: Vec<u8>,
 }
@@ -84,6 +84,13 @@ impl RawClient {
     pub async fn connect(addr: SocketAddr) -> Self {
         let sock = TcpStream::connect(addr).await.expect("connect");
         sock.set_nodelay(true).ok();
+        Self::over(sock).await
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> RawClient<S> {
+    /// Validate the circuit on a connected `sock`.
+    pub async fn over(sock: S) -> Self {
         let mut client = Self {
             sock,
             buf: Vec::new(),

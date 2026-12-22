@@ -241,16 +241,17 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                         }
                     };
 
-                    // TLS-NAMESERVER: peek the first byte to dispatch
-                    // TLS vs plain PVA on a single port.
+                    // Where nothing but TLS is served, every client has
+                    // `tls_handshake_timeout` to begin. A port that serves
+                    // plaintext too has to guess, for a name server names one
+                    // address for both: peek the first byte.
                     //
                     // TLS ClientHello record type = 0x16 — the TLS
                     // client sends this IMMEDIATELY after TCP connect
                     // (client-initiates). Plain PVA clients NEVER send
                     // a first byte; the server sends SET_BYTE_ORDER first.
                     //
-                    // Dispatch rule (pvxs uses separate listeners per
-                    // protocol via serverconn.h:193 `isTLS`; we unify):
+                    // Dispatch rule:
                     //   peek Ok(1) && byte == 0x16 → TLS path
                     //   peek timeout (≤ 100 ms)    → plain PVA path
                     //   peek Ok(1) && byte != 0x16  → plain PVA path
@@ -262,6 +263,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                     const PEEK_WINDOW: Duration = Duration::from_millis(100);
                     let is_tls_client = match acceptor.as_ref() {
                         None => false,
+                        Some(_) if !serves_plaintext(&cfg, local_port) => true,
                         Some(_) => {
                             let mut b = [0u8; 1];
                             match tokio::time::timeout(PEEK_WINDOW, stream.peek(&mut b)).await {
@@ -279,21 +281,6 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                             }
                         }
                     };
-
-                    // Anti-downgrade: when the operator requires TLS
-                    // (`disable_plaintext`), refuse a non-TLS peer before it
-                    // can reach the plain code path. pvxs enforces the
-                    // refusal on the CLIENT (it drops a plaintext SEARCH
-                    // reply, src/client.cpp:944); the Rust server unifies TLS +
-                    // plaintext on each listener via the peek above, so the
-                    // equivalent server-side guarantee lives here.
-                    if !is_tls_client && !serves_plaintext(&cfg) {
-                        debug!(
-                            ?peer,
-                            "refusing plaintext connection: disable_plaintext set (TLS required)"
-                        );
-                        return;
-                    }
 
                     // register this connection in the peer registry
                     // so PvaServer::report() can surface it. Deferred to

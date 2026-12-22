@@ -2080,15 +2080,21 @@ impl ChannelSource for PvDatabaseSource {
         };
         // A record monitor's gate seeds it (see `open_monitor`); a mailbox
         // has no gate and is seeded by a read.
-        let initial = match on_start {
-            Some(_) => None,
-            None => self.read_checked(checked, ctx).await,
-        };
-        Ok(Some(crate::server_native::source::SubscriptionSeed {
-            initial,
-            updates,
-            on_start,
-            rights: crate::server_native::source::RightsChanges::Polled,
+        Ok(Some(match on_start {
+            Some(_) => crate::server_native::source::SubscriptionSeed {
+                initial: None,
+                updates,
+                on_start,
+                rights: crate::server_native::source::RightsChanges::Polled,
+            },
+            None => {
+                let read = self.read_checked(checked, ctx).await;
+                crate::server_native::source::SubscriptionSeed::read_after(
+                    updates,
+                    read,
+                    crate::server_native::source::SourceRead::fold,
+                )
+            }
         }))
     }
 
@@ -2104,36 +2110,20 @@ impl ChannelSource for PvDatabaseSource {
             let entry = channel_entry(&db, &cn).await?;
             match entry {
                 PvEntry::Simple(pv) => {
-                    // Register the live subscriber BEFORE reading the
-                    // initial snapshot so a PUT racing between the two is
-                    // delivered through the stream, not missed. pvxs
-                    // `SharedPV::post()` fans every later value out to its
-                    // stored subscribers (`sharedpv.cpp:417-440`); the
+                    // pvxs `SharedPV::post()` fans every later value out to
+                    // its stored subscribers (`sharedpv.cpp:417-440`); the
                     // simple-PV `PvSubscription` is the same mechanism —
                     // `ProcessVariable::set` -> `notify_subscribers`.
                     use epics_base_rs::server::pv::PvSubscription;
-                    match PvSubscription::subscribe(pv.clone()).await {
+                    Some(match PvSubscription::subscribe(pv).await {
                         Ok(sub) => {
-                            let initial = snapshot_to_pv_field(&pv.snapshot(), 0);
-                            // The seed rides on the stream and is handed out
-                            // ahead of the subscription's own events, exactly
-                            // as the bridge's `tx.send(initial)` did before it
-                            // entered the loop. Dropping the stream drops
-                            // `sub`, whose `Drop` removes the subscriber slot
-                            // from the ProcessVariable.
-                            Some(MonitorStream::Upstream(
-                                UpstreamMonitor::from_pv(sub, event_field).with_seed(initial),
-                            ))
+                            MonitorStream::Upstream(UpstreamMonitor::from_pv(sub, event_field))
                         }
-                        Err(_) => {
-                            // Per-PV subscriber cap reached: still honour the
-                            // connect-time read so the client at least sees
-                            // the current value, then end the stream.
-                            let (tx, rx) = mpsc::channel::<PvField>(1);
-                            let _ = tx.send(snapshot_to_pv_field(&pv.snapshot(), 0)).await;
-                            Some(MonitorStream::Channel(rx))
-                        }
-                    }
+                        // Per-PV subscriber cap reached: a stream that has
+                        // ended, so the client still gets the value the
+                        // monitor is seeded with.
+                        Err(_) => MonitorStream::Channel(mpsc::channel(1).1),
+                    })
                 }
                 PvEntry::Record(rec) => {
                     let addr = ChannelAddr::of(&db, &rec, &cn.field)?;
@@ -5063,10 +5053,6 @@ mod tests {
             .await
             .expect("subscribe to simple PV");
 
-        // Connect-time snapshot.
-        let first = rx.recv().await.expect("initial monitor snapshot");
-        assert_eq!(monitor_double(&first), Some(1.0));
-
         // A PVA PUT through the same source must reach the monitor.
         src.put_value_ctx(
             "SIMPLE:MON",
@@ -5084,7 +5070,7 @@ mod tests {
         assert_eq!(
             monitor_double(&updated),
             Some(2.0),
-            "simple-PV monitor must observe the PUT, not only the initial snapshot"
+            "simple-PV monitor must observe the PUT"
         );
     }
 
@@ -5104,7 +5090,6 @@ mod tests {
             .subscribe_ctx("SIMPLE:META", make_ctx("127.0.0.1", "anon", "ca"))
             .await
             .expect("subscribe to simple PV");
-        rx.recv().await.expect("initial monitor snapshot");
 
         db.find_pv("SIMPLE:META")
             .expect("the PV")
@@ -7073,11 +7058,9 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
     // the seed ordering, the empty-mask filter, and Empty-vs-Disconnected
     // on the non-blocking path (the whole reason the adapters exist).
 
-    /// The `PvSubscription` bridge sent the connect-time snapshot before
-    /// entering its loop. The adapter must hand the same value out first —
-    /// and, unlike the task, without the consumer awaiting anything: this
-    /// is the property that lets an RTEMS operation thread drain a monitor
-    /// without a reactor.
+    /// The adapter hands its seed out first, without the consumer awaiting
+    /// anything: this is the property that lets an RTEMS operation thread
+    /// drain a monitor without a reactor.
     #[epics_macros_rs::epics_test]
     async fn the_upstream_seed_is_the_first_item_and_needs_no_await() {
         use tokio::sync::mpsc::error::TryRecvError;
@@ -7086,12 +7069,15 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
         db.add_pv("SEED:MON", EpicsValue::Double(7.0))
             .await
             .unwrap();
-        let src = PvDatabaseSource::new(db.clone());
-
-        let mut rx = src
-            .subscribe_ctx("SEED:MON", make_ctx("127.0.0.1", "anon", "ca"))
+        let pv = db.find_pv("SEED:MON").expect("the PV");
+        let sub = epics_base_rs::server::pv::PvSubscription::subscribe(pv.clone())
             .await
             .expect("subscribe to simple PV");
+        let seed = snapshot_to_pv_field(&pv.snapshot(), 0);
+        let mut rx = MonitorStream::Upstream(
+            UpstreamMonitor::from_pv(sub, |snap| Some(snapshot_to_pv_field(&snap, 0)))
+                .with_seed(seed),
+        );
 
         let first = rx.try_recv().expect("the seed is available with no await");
         assert_eq!(

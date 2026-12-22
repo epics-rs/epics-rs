@@ -24,9 +24,8 @@ fn leaf(v: &PvField, path: &str) -> PvField {
     at(&mut v.clone(), path).clone()
 }
 
-/// PUT with exactly `fields` marked, as a client's EXEC arrives.
-async fn put(source: &PvDatabaseSource, fields: &[(&str, PvField)]) -> Result<(), String> {
-    let ctx = ChannelContext {
+fn ctx() -> ChannelContext {
+    ChannelContext {
         peer: ([127, 0, 0, 1], 0).into(),
         creds: Arc::new(crate::server_native::config::ClientCredentials {
             account: "anyone".into(),
@@ -37,7 +36,11 @@ async fn put(source: &PvDatabaseSource, fields: &[(&str, PvField)]) -> Result<()
         }),
         pv_request: None,
         log: Default::default(),
-    };
+    }
+}
+
+/// PUT with exactly `fields` marked, as a client's EXEC arrives.
+async fn put(source: &PvDatabaseSource, fields: &[(&str, PvField)]) -> Result<(), String> {
     let desc = Arc::new(source.get_introspection(PV.as_bytes()).await.unwrap());
     let mut delta = default_value_for(&desc);
     let mut changed = crate::proto::BitSet::new();
@@ -50,7 +53,7 @@ async fn put(source: &PvDatabaseSource, fields: &[(&str, PvField)]) -> Result<()
         .check(PV, "h", "anyone", "anonymous", "")
         .await;
     source
-        .put_delta_checked(checked, desc, changed, &delta, ctx)
+        .put_delta_checked(checked, desc, changed, &delta, ctx())
         .await
         .map_err(|e| e.message)
 }
@@ -254,4 +257,25 @@ async fn a_put_without_a_time_is_stamped_now() {
         assert!(secs >= before, "{sent:?} stamped {secs}, sent at {before}");
         assert_eq!(leaf(&now, old[2].0), int(7), "userTag is the sender's");
     }
+}
+
+/// pvxs `connectSub` posts the current value once (`sharedpv.cpp:69-92`), so
+/// a PUT is the monitor's second update.
+#[epics_macros_rs::epics_test]
+async fn a_monitor_delivers_the_value_it_opened_on_once() {
+    let source = mailbox(EpicsValue::Double(1.0)).await;
+    let checked = source.access().check(PV, "localhost", "op", "ca", "").await;
+    let seed = source
+        .subscribe_seeded(checked, ctx(), Default::default())
+        .await
+        .unwrap()
+        .unwrap();
+    put(&source, &[("value", double(5.0))]).await.unwrap();
+
+    let mut updates = seed.updates;
+    let mut seen = vec![leaf(&seed.initial.unwrap().value, "value")];
+    while let Ok(update) = updates.try_recv() {
+        seen.push(leaf(&update.value, "value"));
+    }
+    assert_eq!(seen, [double(1.0), double(5.0)]);
 }

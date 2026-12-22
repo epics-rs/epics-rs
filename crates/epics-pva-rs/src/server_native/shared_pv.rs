@@ -321,6 +321,11 @@ impl<T> MonitorRing<T> {
     pub(crate) fn producer_done(&self) -> bool {
         self.shared.inner.lock().producer_done
     }
+
+    /// The elements queued now.
+    pub(crate) fn queued(&self) -> usize {
+        self.shared.inner.lock().items.len()
+    }
 }
 
 impl<T: SquashTail> MonitorRing<T> {

@@ -1680,10 +1680,14 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// (server-equivalent) and treats the source's
     /// [`Self::subscribe_checked_opts_marked`] stream as updates-only —
     /// correct for every source whose subscription does not itself
-    /// replay the current value. A source that must capture the seed
-    /// atomically with subscriber registration (the PVA gateway's shared
-    /// upstream-monitor `snapshot`) overrides this to return both from
-    /// one critical section.
+    /// replay the current value. It reads after it subscribes, and an
+    /// update the stream already holds once the read is taken is folded
+    /// into the seed, not delivered after it: the client's first value is
+    /// the newest of them, and it sees none of them on its own. A read that
+    /// returns `None` leaves them queued and seeds nothing. A source that
+    /// must capture the seed atomically with subscriber registration (the
+    /// PVA gateway's shared upstream-monitor `snapshot`) overrides this to
+    /// return both from one critical section.
     ///
     /// The server opens the subscription at the op's INIT and answers the
     /// INIT with how it went, as a pvxs `onSubscribe` does through
@@ -1703,13 +1707,12 @@ pub trait ChannelSource: Send + Sync + 'static {
             else {
                 return Ok(None);
             };
-            let initial = self.read_checked(checked, ctx).await;
-            Ok(Some(SubscriptionSeed {
-                initial,
+            let read = self.read_checked(checked, ctx).await;
+            Ok(Some(SubscriptionSeed::read_after(
                 updates,
-                on_start: None,
-                rights: RightsChanges::Polled,
-            }))
+                read,
+                SourceRead::fold,
+            )))
         }
     }
 
@@ -1717,7 +1720,8 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// a decoded [`SourceRead`] seed (the server encodes the START frame
     /// through the regular path even on the raw path) plus the raw
     /// update stream. Default seeds via [`Self::read_checked`] and
-    /// delegates the stream to [`Self::subscribe_raw_checked_opts`].
+    /// delegates the stream to [`Self::subscribe_raw_checked_opts`], folding
+    /// what it holds by then into the seed as [`Self::subscribe_seeded`] does.
     /// `Ok(None)` is a source with no raw path, for which the server opens
     /// [`Self::subscribe_seeded`] instead; `Err` refuses the op's INIT.
     fn subscribe_raw_seeded(
@@ -1733,13 +1737,15 @@ pub trait ChannelSource: Send + Sync + 'static {
             else {
                 return Ok(None);
             };
-            let initial = self.read_checked(checked, ctx).await;
-            Ok(Some(SubscriptionSeed {
-                initial,
+            let intro = self
+                .get_introspection_checked(checked.pv_name(), ctx.clone())
+                .await;
+            let read = self.read_checked(checked, ctx).await;
+            Ok(Some(SubscriptionSeed::read_after(
                 updates,
-                on_start: None,
-                rights: RightsChanges::Polled,
-            }))
+                read,
+                |read, event| read.fold_raw(event, intro.as_ref()),
+            )))
         }
     }
 
@@ -2260,6 +2266,72 @@ impl ReadMarks {
 }
 
 impl SourceRead {
+    /// Take on `update`, a post no older than this read. Hands back one that
+    /// has no value in this read's type.
+    pub(crate) fn fold(&mut self, update: MonitorUpdate) -> Option<MonitorUpdate> {
+        if update.type_changed {
+            return Some(update);
+        }
+        if !update.rights_changed {
+            self.value = update.value.into_owned();
+            self.mark(update.marked.map(Marks::into_vec));
+        }
+        None
+    }
+
+    /// [`Self::fold`] for a raw body, which holds only the fields it marks;
+    /// `intro` reads one that carries no introspection of its own. Hands back
+    /// a malformed body too, for the server's malformed-raw policy.
+    fn fold_raw(
+        &mut self,
+        event: RawMonitorEvent,
+        intro: Option<&FieldDesc>,
+    ) -> Option<RawMonitorEvent> {
+        use crate::proto::BitSet;
+        if event.rights_changed {
+            return None;
+        }
+        if event.type_changed {
+            return Some(event);
+        }
+        let mut body = std::io::Cursor::new(&event.body_bytes[..]);
+        let mut apply = || {
+            let intro = event.intro.as_deref().or(intro)?;
+            let changed = BitSet::decode(&mut body, event.byte_order).ok()?;
+            crate::pvdata::encode::decode_pv_field_with_bitset_into(
+                &mut self.value,
+                intro,
+                &changed,
+                0,
+                &mut body,
+                event.byte_order,
+                &mut crate::pvdata::encode::TypeCache::new(),
+            )
+            .ok()?;
+            BitSet::decode(&mut body, event.byte_order).ok()?;
+            Some(
+                (!changed.get(0))
+                    .then(|| crate::pvdata::encode::changed_bitset_paths(intro, &changed)),
+            )
+        };
+        match apply() {
+            Some(marked) => {
+                self.mark(marked);
+                None
+            }
+            None => Some(event),
+        }
+    }
+
+    /// Mark `newer` too; `None`, on either side, is every leaf.
+    fn mark(&mut self, newer: Option<Vec<String>>) {
+        self.marked = self.marked.take().zip(newer).map(|(marked, newer)| {
+            let mut paths = marked.into_paths();
+            union_paths(&mut paths, &newer);
+            ReadMarks::Paths(paths)
+        });
+    }
+
     /// A read whose marked leaves the source declares explicitly.
     pub fn marked(value: PvField, marked: Vec<String>) -> Self {
         Self {
@@ -2468,9 +2540,16 @@ impl PlainMonitor {
 
     fn drain_bound(&self) -> Option<usize> {
         match &self.0 {
-            PlainMonitorKind::Channel(rx) => Some(rx.len()),
             PlainMonitorKind::Ring(_) => None,
-            PlainMonitorKind::Upstream(up) => Some(up.held()),
+            _ => Some(self.queued()),
+        }
+    }
+
+    fn queued(&self) -> usize {
+        match &self.0 {
+            PlainMonitorKind::Channel(rx) => rx.len(),
+            PlainMonitorKind::Ring(ring) => ring.queued(),
+            PlainMonitorKind::Upstream(up) => up.held(),
         }
     }
 
@@ -2567,10 +2646,19 @@ impl<T> MonitorStream<T> {
     /// producer outrunning the drain cannot keep the pass from its send.
     pub(crate) fn drain_bound(&self) -> Option<usize> {
         match self {
-            Self::Channel(rx) => Some(rx.len()),
             Self::Ring(_) => None,
-            Self::Upstream(up) => Some(up.held()),
             Self::Mapped { inner, .. } => inner.drain_bound(),
+            _ => Some(self.queued()),
+        }
+    }
+
+    /// The updates this stream holds now.
+    fn queued(&self) -> usize {
+        match self {
+            Self::Channel(rx) => rx.len(),
+            Self::Ring(ring) => ring.queued(),
+            Self::Upstream(up) => up.held(),
+            Self::Mapped { inner, .. } => inner.queued(),
         }
     }
 
@@ -2940,6 +3028,40 @@ pub struct SubscriptionSeed<T> {
     /// How the subscription learns of a change to the source's access
     /// rights.
     pub rights: RightsChanges,
+}
+
+impl<T> SubscriptionSeed<T> {
+    /// The seed of `updates`, a subscription registered before `read` was
+    /// taken. A post it already holds is one `read` saw or a newer one, so
+    /// each is folded into the seed and none may follow it. One that `fold`
+    /// hands back is the end of the stream. Without a `read` the posts stay
+    /// queued: none of them passed its access check.
+    pub(crate) fn read_after(
+        mut updates: MonitorStream<T>,
+        read: Option<SourceRead>,
+        fold: impl Fn(&mut SourceRead, T) -> Option<T>,
+    ) -> Self {
+        let mut initial = read;
+        if let Some(seed) = &mut initial {
+            for _ in 0..updates.queued() {
+                let Ok(update) = updates.try_recv() else {
+                    break;
+                };
+                if let Some(last) = fold(seed, update) {
+                    let (tx, rx) = mpsc::channel(1);
+                    let _ = tx.try_send(last);
+                    (initial, updates) = (None, MonitorStream::Channel(rx));
+                    break;
+                }
+            }
+        }
+        Self {
+            initial,
+            updates,
+            on_start: None,
+            rights: RightsChanges::Polled,
+        }
+    }
 }
 
 /// A source's answer to a MONITOR's subscription open
@@ -3748,6 +3870,295 @@ mod tests {
             ],
             "every callback ran, and a panic in one did not skip the next"
         );
+    }
+
+    /// A post of a two-field PV: its value, and the fields it marks.
+    #[derive(Clone, Copy)]
+    enum Post {
+        Value((i32, i32), &'static [&'static str]),
+        TypeChange,
+    }
+
+    fn pair_desc() -> FieldDesc {
+        use crate::pvdata::ScalarType::Int;
+        FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("a".into(), FieldDesc::Scalar(Int)),
+                ("b".into(), FieldDesc::Scalar(Int)),
+            ]
+            .into(),
+        }
+    }
+
+    fn pair((a, b): (i32, i32)) -> PvField {
+        let mut s = crate::pvdata::PvStructure::new("");
+        for (name, v) in [("a", a), ("b", b)] {
+            s.fields
+                .push((name.into(), PvField::Scalar(ScalarValue::Int(v))));
+        }
+        PvField::Structure(s)
+    }
+
+    /// A source on the default `subscribe_seeded` / `subscribe_raw_seeded`,
+    /// `posts` being what it posts while the seed read runs. It names its type
+    /// only to a client, as a source with an access rule of its own may.
+    struct PostsDuringRead {
+        posts: Vec<Post>,
+        read: Option<(i32, i32)>,
+        decoded: Mutex<Option<mpsc::Sender<MonitorUpdate>>>,
+        raw: Mutex<Option<mpsc::Sender<RawMonitorEvent>>>,
+    }
+
+    impl PostsDuringRead {
+        fn post(&self, post: Post) {
+            if let Some(tx) = &*self.decoded.lock().unwrap() {
+                let update = match post {
+                    Post::Value(v, paths) => MonitorUpdate {
+                        value: pair(v).into(),
+                        ..marked(0, paths)
+                    },
+                    Post::TypeChange => MonitorUpdate::type_change(),
+                };
+                tx.try_send(update).unwrap();
+            }
+            if let Some(tx) = &*self.raw.lock().unwrap() {
+                tx.try_send(raw_event(post)).unwrap();
+            }
+        }
+    }
+
+    /// `post` as an upstream server's frame body, the marked fields only.
+    fn raw_event(post: Post) -> RawMonitorEvent {
+        let mut event = RawMonitorEvent {
+            rights_changed: false,
+            ..RawMonitorEvent::rights_change()
+        };
+        match post {
+            Post::Value(v, marked) => {
+                let marked: Vec<_> = marked.iter().map(|m| m.to_string()).collect();
+                let desc = pair_desc();
+                let changed = crate::pvdata::encode::marked_changed_bitset(&desc, &marked);
+                let mut body = Vec::new();
+                changed.write_into(event.byte_order, &mut body);
+                crate::pvdata::encode::encode_pv_field_with_bitset(
+                    &pair(v),
+                    &desc,
+                    &changed,
+                    0,
+                    event.byte_order,
+                    &mut body,
+                );
+                crate::proto::BitSet::new().write_into(event.byte_order, &mut body);
+                event.body_bytes = body.into();
+            }
+            Post::TypeChange => event.type_changed = true,
+        }
+        event
+    }
+
+    impl ChannelSource for PostsDuringRead {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            Vec::new()
+        }
+        async fn has_pv(&self, _n: &[u8]) -> bool {
+            true
+        }
+        async fn get_introspection(&self, _n: &[u8]) -> Option<FieldDesc> {
+            None
+        }
+        async fn get_introspection_checked(
+            &self,
+            _n: &[u8],
+            _ctx: ChannelContext,
+        ) -> Option<FieldDesc> {
+            Some(pair_desc())
+        }
+        async fn get_value(&self, _n: &[u8]) -> Option<PvField> {
+            self.posts.iter().for_each(|p| self.post(*p));
+            self.read.map(pair)
+        }
+        async fn put_value(&self, _n: &[u8], _v: PvField) -> Result<(), OpError> {
+            Ok(())
+        }
+        async fn is_writable(&self, _n: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(&self, _n: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+        async fn subscribe_checked_opts_marked(
+            &self,
+            _checked: AccessChecked,
+            _ctx: ChannelContext,
+            _opts: MonitorOptions,
+        ) -> Option<MonitorStream<MonitorUpdate>> {
+            let (tx, rx) = mpsc::channel(8);
+            *self.decoded.lock().unwrap() = Some(tx);
+            Some(rx.into())
+        }
+        async fn subscribe_raw(&self, _n: &[u8]) -> Option<MonitorStream<RawMonitorEvent>> {
+            let (tx, rx) = mpsc::channel(8);
+            *self.raw.lock().unwrap() = Some(tx);
+            Some(rx.into())
+        }
+    }
+
+    /// The seed of a monitor opened on the default path, then every update
+    /// queued behind it once the PV has posted `(9, 9)`: the value a client
+    /// holds after each, or `None` for a type change.
+    async fn opened(
+        raw: bool,
+        posts: &[Post],
+        read: Option<(i32, i32)>,
+    ) -> (Option<PvField>, Vec<Option<PvField>>) {
+        let source = PostsDuringRead {
+            posts: posts.to_vec(),
+            read,
+            decoded: Default::default(),
+            raw: Default::default(),
+        };
+        let ctx = ChannelContext {
+            peer: ([127, 0, 0, 1], 0).into(),
+            creds: Arc::new(crate::server_native::config::ClientCredentials {
+                account: Default::default(),
+                method: "anonymous".into(),
+                host: String::new(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+        let checked = source.access().check("dut", "", "", "anonymous", "").await;
+        let last = Post::Value((9, 9), &["a", "b"]);
+        let mut seen = Vec::new();
+        if raw {
+            let open =
+                ChannelSource::subscribe_raw_seeded(&source, checked, ctx, Default::default());
+            let mut seed = open.await.unwrap().unwrap();
+            let ended = source.raw.lock().unwrap().as_ref().unwrap().is_closed();
+            if !ended {
+                source.post(last);
+            }
+            let initial = seed.initial.map(|r| r.value);
+            let mut held = SourceRead::from(initial.clone().unwrap_or_else(|| pair((0, 0))));
+            while let Ok(event) = seed.updates.try_recv() {
+                let folded = held.fold_raw(event, Some(&pair_desc())).is_none();
+                seen.push(folded.then(|| held.value.clone()));
+            }
+            (initial, seen)
+        } else {
+            let open = ChannelSource::subscribe_seeded(&source, checked, ctx, Default::default());
+            let mut seed = open.await.unwrap().unwrap();
+            let ended = source.decoded.lock().unwrap().as_ref().unwrap().is_closed();
+            if !ended {
+                source.post(last);
+            }
+            while let Ok(update) = seed.updates.try_recv() {
+                seen.push((!update.type_changed).then(|| update.value.into_owned()));
+            }
+            (seed.initial.map(|r| r.value), seen)
+        }
+    }
+
+    /// Each value once and none older than the seed, whichever of the store
+    /// and the post of a value the read fell between.
+    #[epics_macros_rs::epics_test]
+    async fn a_post_during_the_seed_read_is_delivered_once() {
+        const A: Post = Post::Value((2, 1), &["a"]);
+        const B: Post = Post::Value((2, 3), &["b"]);
+        for raw in [false, true] {
+            for (posts, read, seed) in [
+                (&[][..], (1, 1), (1, 1)),
+                (&[A], (2, 1), (2, 1)),
+                (&[A], (1, 1), (2, 1)),
+                (&[A, B], (1, 1), (2, 3)),
+            ] {
+                assert_eq!(
+                    opened(raw, posts, Some(read)).await,
+                    (Some(pair(seed)), vec![Some(pair((9, 9)))]),
+                    "raw {raw}, {} posts, read {read:?}",
+                    posts.len()
+                );
+            }
+        }
+    }
+
+    /// A read that returned nothing, denied or without a value, seeds nothing
+    /// and leaves the posts to the server's check of each update.
+    #[epics_macros_rs::epics_test]
+    async fn a_post_is_no_seed_when_the_read_returned_none() {
+        let post = Post::Value((2, 1), &["a", "b"]);
+        for raw in [false, true] {
+            assert_eq!(
+                opened(raw, &[post], None).await,
+                (None, vec![Some(pair((2, 1))), Some(pair((9, 9)))]),
+                "raw {raw}"
+            );
+        }
+    }
+
+    /// A type change during the read ends the monitor before any value.
+    #[epics_macros_rs::epics_test]
+    async fn a_type_change_during_the_seed_read_is_kept() {
+        let posts = [
+            Post::Value((2, 1), &["a"]),
+            Post::TypeChange,
+            Post::Value((3, 1), &["a"]),
+        ];
+        for raw in [false, true] {
+            assert_eq!(
+                opened(raw, &posts, Some((3, 1))).await,
+                (None, vec![None]),
+                "raw {raw}"
+            );
+        }
+    }
+
+    /// The seed marks what the read or a folded post marked; `None`, on
+    /// either side, is every leaf.
+    #[test]
+    fn a_folded_post_adds_its_marks_to_the_seed() {
+        for (read, post, want) in [
+            (Some("a"), &["b"][..], Some(vec!["a", "b"])),
+            (Some("a"), &["a"], Some(vec!["a"])),
+            (None, &["b"], None),
+        ] {
+            let mut decoded = SourceRead {
+                value: pair((1, 1)),
+                marked: read.map(|m| ReadMarks::Paths(vec![m.into()])),
+            };
+            let mut raw = decoded.clone();
+            let update = MonitorUpdate {
+                value: pair((1, 3)).into(),
+                ..marked(0, post)
+            };
+            assert!(decoded.fold(update).is_none());
+            let event = raw_event(Post::Value((1, 3), post));
+            assert!(raw.fold_raw(event, Some(&pair_desc())).is_none());
+            for seed in [decoded, raw] {
+                let paths = seed.marked.map(ReadMarks::into_paths);
+                assert_eq!(
+                    paths,
+                    want.clone()
+                        .map(|w| w.iter().map(|p| p.to_string()).collect::<Vec<_>>())
+                );
+            }
+        }
+    }
+
+    /// A raw body that does not decode reaches the server as it came.
+    #[test]
+    fn a_malformed_raw_body_is_handed_back() {
+        let mut event = raw_event(Post::Value((2, 1), &["a"]));
+        event.body_bytes.truncate(event.body_bytes.len() - 1);
+        let bytes = event.body_bytes.clone();
+        let mut read = SourceRead::from(pair((1, 1)));
+        let back = read
+            .fold_raw(event, Some(&pair_desc()))
+            .expect("handed back");
+        assert_eq!(back.body_bytes, bytes);
     }
 
     fn batch(names: &[&str]) -> Arc<[RecordName]> {

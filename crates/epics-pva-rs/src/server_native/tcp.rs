@@ -15471,10 +15471,12 @@ mod tests {
         // The seed takes the only credit; the next pass reads an empty window
         // with update 1 waiting, and the ACK lands right after that read.
         *ACK_AFTER_WINDOW_READ.lock().unwrap() = Some(("lateack", 1));
-        post.send(three_field_value(1, 0, 0))
-            .await
-            .expect("update queued");
-        for frame in [op_frame(&init), op_frame(&[0x44])] {
+        for (frame, queued) in [(op_frame(&init), false), (op_frame(&[0x44]), true)] {
+            if queued {
+                post.send(three_field_value(1, 0, 0))
+                    .await
+                    .expect("update queued");
+            }
             pvx61_drive(
                 &frame,
                 &tx,

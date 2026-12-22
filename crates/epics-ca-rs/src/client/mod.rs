@@ -1103,7 +1103,7 @@ impl CaClient {
 
     /// End the client, and return once its circuits are gone. Each first sends
     /// every put accepted on it, one that waits for its channel's states
-    /// included, then closes its sending side and waits up to 2 s for the
+    /// included, then closes its sending side and waits up to 30 s for the
     /// server to close the other. One whose server takes no more
     /// is given up, one already unresponsive at once:
     /// [`Self::shutdown_bound`]. Requests made from now on fail.

@@ -3560,9 +3560,10 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
-/// How long a finished circuit waits for the server to close its side, where
-/// C waits 30 s for its receive thread (`tcpiiu.cpp:205`).
-const CLOSE_LINGER: Duration = Duration::from_secs(2);
+/// How long a finished circuit waits for the server to close its side: as C
+/// for its receive thread (`tcpiiu.cpp:205`). A server busy for less than this
+/// still gets the puts it has not read.
+const CLOSE_LINGER: Duration = Duration::from_secs(30);
 
 /// How long `write_loop` waits for a finished circuit's send side to close.
 fn close_bound(conn_tmo: Duration) -> Duration {
@@ -7581,7 +7582,7 @@ mod circuit_send_tests {
             .expect("frame enqueue must succeed");
         drop(write_tx);
 
-        write_loop(
+        send_all(write_loop(
             writer,
             write_rx,
             io.clone(),
@@ -7592,8 +7593,7 @@ mod circuit_send_tests {
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             ),
             TEST_CONN_TMO,
-        )
-        .await;
+        ));
 
         assert_eq!(
             *socket.lock().unwrap(),
@@ -7614,6 +7614,13 @@ mod circuit_send_tests {
             event_rx.try_recv().is_err(),
             "a clean send emits no transport event"
         );
+    }
+
+    /// `ends`, a `write_loop` whose writer is always ready, up to its wait for
+    /// the server's close.
+    fn send_all(ends: impl Future<Output = ()>) {
+        let cx = &mut Context::from_waker(std::task::Waker::noop());
+        assert!(std::pin::pin!(ends).poll(cx).is_pending());
     }
 
     /// Takes every byte at once and records each write's length and the
@@ -7661,7 +7668,7 @@ mod circuit_send_tests {
             seen: seen.clone(),
         };
 
-        write_loop(
+        send_all(write_loop(
             writer,
             write_rx,
             io.clone(),
@@ -7672,8 +7679,7 @@ mod circuit_send_tests {
                 mpsc::unbounded_channel::<WatchdogNotice>().0,
             ),
             TEST_CONN_TMO,
-        )
-        .await;
+        ));
 
         let seen = seen.lock().unwrap();
         let written: usize = seen.iter().map(|(len, _)| len).sum();

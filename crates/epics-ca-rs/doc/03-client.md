@@ -375,7 +375,7 @@ Drains outgoing frames from mpsc, batches them up to `WRITE_BATCH` (a
 longer frame goes alone) and sends them in 16 KiB chunks. Each chunk is
 under the `EPICS_CA_CONN_TMO` send watchdog, whose expiry marks the
 circuit unresponsive and never closes it. At the client's end the loop
-closes the sending side and waits up to 2 s for the server's close. On
+closes the sending side and waits up to 30 s for the server's close. On
 any I/O error it returns. However a pump ends,
 returning or panicking, its death guard reports the circuit to the
 transport manager, which retires it and emits its one `TcpClosed`

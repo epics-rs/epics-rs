@@ -26,6 +26,8 @@ use std::time::Duration;
 use epics_base_rs::runtime::sync::oneshot;
 use epics_base_rs::server::snapshot::DbrClass;
 use epics_base_rs::types::EpicsValue;
+#[cfg(feature = "experimental-rust-tls")]
+use epics_ca_rs::client::CaClientConfig;
 use epics_ca_rs::client::{CaChannel, CaClient, DbrType};
 use epics_ca_rs::protocol::{
     CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_EVENT_ADD,
@@ -79,7 +81,7 @@ struct Mock {
 
 impl Mock {
     fn start(ports: [u16; 2]) -> Self {
-        Self::start_with(ports, |_| ())
+        Self::start_with(ports, |_| (), Circuit::serve)
     }
 
     /// One whose circuits outlast `EPICS_CA_CONN_TMO` with nothing read: they
@@ -100,6 +102,7 @@ impl Mock {
     fn start_with(
         [search_port, circuit_port]: [u16; 2],
         set_up: impl FnOnce(&TcpListener),
+        serve: impl Fn(Circuit, TcpStream) + Clone + Send + 'static,
     ) -> Self {
         let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, search_port)).expect("bind UDP");
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, circuit_port)).expect("bind TCP");
@@ -168,7 +171,8 @@ impl Mock {
                             asked: asked.clone(),
                             sends_on: false,
                         };
-                        circuits.push(thread::spawn(move || circuit.serve(stream)));
+                        let serve = serve.clone();
+                        circuits.push(thread::spawn(move || serve(circuit, stream)));
                     }
                     Err(_) => thread::sleep(Duration::from_millis(20)),
                 }
@@ -234,8 +238,14 @@ struct Circuit {
 }
 
 impl Circuit {
-    fn serve(self, mut stream: TcpStream) {
-        stream
+    fn serve(self, socket: TcpStream) {
+        let stream = socket.try_clone().expect("a second handle");
+        self.serve_over(socket, stream);
+    }
+
+    /// The circuit read and written through `stream`, which runs on `socket`.
+    fn serve_over(self, socket: TcpStream, mut stream: impl Read + Write) {
+        socket
             // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
             .set_read_timeout(Some(Duration::from_millis(50)))
             .unwrap();
@@ -253,7 +263,7 @@ impl Circuit {
                 match ask {
                     Ok(Ask::Unread(tx)) => {
                         let mut all = vec![0u8; 64 << 20];
-                        let _ = tx.send(stream.peek(&mut all).unwrap_or(0));
+                        let _ = tx.send(socket.peek(&mut all).unwrap_or(0));
                     }
                     Ok(Ask::Post(tx)) => {
                         let subid = subscription.expect("subscribed before the post");
@@ -536,7 +546,10 @@ fn for_each_circuit(port: u16, mut f: impl FnMut(&socket2::Socket)) {
 }
 
 async fn connected() -> (CaClient, CaChannel) {
-    let client = CaClient::new().await.expect("CA client");
+    connected_with(CaClient::new().await.expect("CA client")).await
+}
+
+async fn connected_with(client: CaClient) -> (CaClient, CaChannel) {
     let ch = client.create_channel(ARRAY);
     ch.wait_connected(FACT_BUDGET)
         .await
@@ -675,12 +688,67 @@ fn proc_net_tcp() -> Vec<Vec<String>> {
 #[cfg(target_os = "linux")]
 #[epics_macros_rs::epics_test]
 async fn a_shutdown_leaves_its_puts_to_a_server_that_posts_before_it_reads_them() {
-    const PUTS: usize = 3;
     let Some(ports) = rerun() else {
         return;
     };
     let mock = Mock::start(ports);
-    let (client, ch) = connected().await;
+    posts_then_reads(mock, connected().await, Duration::ZERO).await;
+}
+
+/// How long the server of the two tests below is busy before it posts.
+#[cfg(target_os = "linux")]
+const BUSY: Duration = Duration::from_secs(5);
+
+#[cfg(target_os = "linux")]
+#[epics_macros_rs::epics_test]
+async fn a_shutdown_leaves_its_puts_to_a_server_busy_for_seconds() {
+    let Some(ports) = rerun() else {
+        return;
+    };
+    let mock = Mock::start(ports);
+    posts_then_reads(mock, connected().await, BUSY).await;
+}
+
+#[cfg(all(target_os = "linux", feature = "experimental-rust-tls"))]
+#[epics_macros_rs::epics_test]
+async fn a_shutdown_leaves_its_puts_to_a_tls_server_busy_for_seconds() {
+    use epics_ca_rs::tls::{Roots, TlsConfig};
+    use tokio_rustls::rustls::{ServerConnection, StreamOwned};
+
+    let Some(ports) = rerun() else {
+        return;
+    };
+    let made = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("rcgen");
+    let cert = made.cert.der().clone();
+    let key = rustls_pki_types::PrivatePkcs8KeyDer::from(made.key_pair.serialize_der());
+    let Ok(TlsConfig::Server(config)) = TlsConfig::server_from_pem(vec![cert.clone()], key.into())
+    else {
+        panic!("a server config");
+    };
+    let mut roots = Roots::empty();
+    roots.add(cert).expect("a trusted certificate");
+    let mock = Mock::start_with(
+        ports,
+        |_| (),
+        move |circuit, socket| {
+            let tls = ServerConnection::new(config.clone()).expect("a TLS server");
+            let stream = StreamOwned::new(tls, socket.try_clone().expect("a second handle"));
+            circuit.serve_over(socket, stream);
+        },
+    );
+    let client = CaClient::new_with_config(CaClientConfig {
+        tls: Some(TlsConfig::client_from_roots(roots)),
+        ..Default::default()
+    });
+    let connected = connected_with(client.await.expect("CA client")).await;
+    posts_then_reads(mock, connected, BUSY).await;
+}
+
+/// A server that reads nothing when its client shuts down, posts `busy` after
+/// the client has closed its half, and then reads.
+#[cfg(target_os = "linux")]
+async fn posts_then_reads(mock: Mock, (client, ch): (CaClient, CaChannel), busy: Duration) {
+    const PUTS: usize = 3;
     let scalar = client.create_channel(SCALAR);
     scalar
         .wait_connected(FACT_BUDGET)
@@ -724,6 +792,8 @@ async fn a_shutdown_leaves_its_puts_to_a_server_that_posts_before_it_reads_them(
         );
         epics_libcom_rs::runtime::task::sleep(Duration::from_millis(5)).await;
     }
+    // not-a-wait: the time the server reads nothing, which is the case tested.
+    epics_libcom_rs::runtime::task::sleep(busy).await;
     // A reset the first one draws is the second one's error.
     for _ in 0..2 {
         let (posted, sent) = oneshot::channel();
@@ -791,7 +861,7 @@ async fn a_shutdown_gives_up_on_a_server_that_takes_no_more() {
     mock.stop();
 
     assert!(
-        (Duration::from_secs(1)..Duration::from_secs(30)).contains(&bound),
+        (Duration::from_secs(1)..Duration::from_secs(60)).contains(&bound),
         "not of the client's own EPICS_CA_CONN_TMO: {bound:?}"
     );
     assert!(waits, "the put waits while the backlog is past its bound");

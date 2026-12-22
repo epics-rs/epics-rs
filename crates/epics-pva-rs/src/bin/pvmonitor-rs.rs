@@ -127,9 +127,9 @@ async fn main() {
     // engine, and one coherent hurryUp() can follow the install loop. `-w`
     // bounds the connect/operation timeout (pvxs monitor has none; threaded
     // per finding 23) rather than being silently dropped.
-    let client = PvaClient::builder()
-        .timeout(epics_pva_rs::cli::timeout_duration(args.timeout))
-        .build();
+    let client = epics_pva_rs::cli::client_or_exit(
+        PvaClient::builder().timeout(epics_pva_rs::cli::timeout_duration(args.timeout)),
+    );
 
     // pvxs `-v` prints the context's effective config once, before any
     // subscription is started (tools/monitor.cpp:111-114). It is a

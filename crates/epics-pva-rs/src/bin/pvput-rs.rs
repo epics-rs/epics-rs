@@ -139,9 +139,9 @@ async fn main() {
     // (epicsEvent.h:101-107). Route `-w` through `wait_timeout_duration`
     // so `-w 0` maps to an immediate (zero) timeout rather than the generic
     // `timeout_duration` 5 s clamp.
-    let client = PvaClient::builder()
-        .timeout(epics_pva_rs::cli::wait_timeout_duration(args.timeout))
-        .build();
+    let client = epics_pva_rs::cli::client_or_exit(
+        PvaClient::builder().timeout(epics_pva_rs::cli::wait_timeout_duration(args.timeout)),
+    );
 
     // pvxs `-v` prints the context's effective config once, after the
     // argument checks and before the PUT (tools/put.cpp:115-118). It is a

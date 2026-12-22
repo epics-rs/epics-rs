@@ -831,7 +831,8 @@ pub fn server_tls_keychain_password() -> Option<OsString> {
 /// `EPICS_PVA_TLS_KEYCHAIN`-only (pvxs `config.cpp:654`, `tls` `b3a10bf0`).
 /// `$(VAR)` / `${VAR}` refs are expanded (PVA-466 parity). Returns `None`
 /// when neither variable is set, or the one taken is empty: an empty
-/// `EPICS_PVAS_TLS_KEYCHAIN` keeps a server off the shared keychain.
+/// `EPICS_PVAS_TLS_KEYCHAIN` keeps a server off the shared keychain. Like the
+/// client's two, it is also `None` while [`tls_disabled`].
 pub fn server_tls_keychain() -> Option<OsString> {
     named_keychain(&["EPICS_PVAS_TLS_KEYCHAIN", "EPICS_PVA_TLS_KEYCHAIN"])
 }
@@ -848,7 +849,20 @@ pub fn client_tls_ca_keychain() -> Option<OsString> {
     named_keychain(&["EPICS_PVA_TLS_CA_KEYCHAIN"])
 }
 
+/// Whether `EPICS_PVA_TLS_DISABLE` is `YES`, `1` or `TRUE` in any case, which
+/// turns off the TLS the other variables configure, a server's included.
+pub fn tls_disabled() -> bool {
+    getenv("EPICS_PVA_TLS_DISABLE").is_some_and(|v| {
+        ["YES", "1", "TRUE"]
+            .iter()
+            .any(|on| v.trim().eq_ignore_ascii_case(on))
+    })
+}
+
 fn named_keychain(variables: &[&str]) -> Option<OsString> {
+    if tls_disabled() {
+        return None;
+    }
     let value = variables.iter().find_map(env::get)?;
     // Before the expansion: a reference to an unset variable names a keychain
     // that cannot be loaded, not the absence of one.

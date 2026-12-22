@@ -10,15 +10,16 @@ consulted in the source tree.
 |----------|---------|-------|
 | `EPICS_PVA_BROADCAST_PORT` | 5076 | UDP search + beacon port (`client_native/search_engine.rs::DEFAULT_BROADCAST_PORT`, `server_native/runtime.rs::PvaServerConfig::default`) |
 | `EPICS_PVA_SERVER_PORT` | 5075 | downstream TCP port (`PvaServerConfig::default`) |
-| `EPICS_PVAS_INTF_ADDR_LIST` | `""` (auto) | server bind / multicast join list (`config/env.rs::list_intf_addrs`) |
+| `EPICS_PVAS_INTF_ADDR_LIST` | `""` (auto) | server bind / multicast join list (`config/env.rs::server_intf_addr_list`) |
 | `EPICS_PVA_ADDR_LIST` | `""` (auto-broadcast) | client unicast/broadcast targets (`SearchEngine::extra_targets`) |
 | `EPICS_PVA_AUTO_ADDR_LIST` | `YES` | when `NO`, suppress per-NIC broadcast fan-out (server beacon + client search) |
 | `EPICS_PVA_NAME_SERVERS` | `""` | space-separated `host:port` list for TCP-via-name-server search (`PvaClientBuilder::name_servers`) |
-| `EPICS_PVA_BEACON_PERIOD` | 15 (s) | server-side beacon period (`PvaServerConfig::beacon_period`) |
+| `EPICS_PVAS_BEACON_PERIOD` | 15 (s) | server beacon period of the first burst (`PvaServerConfig::beacon_period`) |
+| `EPICS_PVAS_BEACON_PERIOD_LONG` | 12 × the period above | server beacon period after the burst (`PvaServerConfig::beacon_period_long`) |
 | `EPICS_PVAS_IGNORE_ADDR_LIST` | `""` | server search-ignore list (`PvaServerConfig::ignore_addrs`) |
 | `EPICS_PVAS_BEACON_ADDR_LIST` | `""` | explicit beacon destinations (`PvaServerConfig::beacon_destinations`) |
 
-## Auth
+## TLS
 
 `PvaServerConfig::with_env` and `PvaClient::builder` load these through
 `auth::load_server_config` and `auth::load_client_config`. A keychain is a PEM
@@ -29,7 +30,7 @@ plaintext server or client; so is any named keychain in a build without the
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `EPICS_PVA_TLS_KEYCHAIN` | unset | client: the root CAs to trust and, when the file holds a private key, the certificate to present. Append `;password` for an encrypted PKCS#12 file |
-| `EPICS_PVA_TLS_CA_KEYCHAIN` | unset | client: further root CAs to trust; a private key beside them is not used |
+| `EPICS_PVA_TLS_CA_KEYCHAIN` | unset | client: further root CAs to trust |
 | `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | unset | password for a client keychain named without `;password` |
 | `EPICS_PVAS_TLS_KEYCHAIN` | `EPICS_PVA_TLS_KEYCHAIN` | server: certificate, private key, and the root CAs its clients' certificates must lead to |
 | `EPICS_PVAS_TLS_KEYCHAIN_PASSWORD` | `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | password for a server keychain named without `;password` |
@@ -55,23 +56,12 @@ TLS on a host whose `EPICS_PVA_TLS_KEYCHAIN` is meant for clients only.
 | Variable | Default | Where |
 |----------|---------|-------|
 | `EPICS_PVA_CONN_TMO` | 30 (s) | client-side TCP idle timeout (`PvaClientBuilder::tcp_timeout` default) |
-| `EPICS_PVA_PIPELINE_SIZE` | 4 | monitor pipeline depth (`ops_v2.rs::DEFAULT_PIPELINE_SIZE`) |
 | `EPICS_PVAS_MAX_CONNECTIONS` | 1024 | server hard cap (`PvaServerConfig::max_connections`) |
-| `EPICS_PVAS_OP_TIMEOUT` | 60 (s) | server per-connection idle timeout (`PvaServerConfig::op_timeout`) |
-| `EPICS_PVAS_MONITOR_QUEUE_DEPTH` | 4 | server monitor squash threshold (`PvaServerConfig::monitor_queue_depth`) |
-| `EPICS_PVAS_MONITOR_HIGH_WATERMARK` | 64 | server monitor backpressure warning threshold |
-
-## Diagnostic / experimental
-
-| Variable | Default | Where |
-|----------|---------|-------|
-| `EPICS_PVAS_EMIT_TYPE_CACHE` | `NO` | when `YES`, server emits 0xFD/0xFE markers (incompat. with pvAccessCPP — see `07-introspection-cache.md`) |
-| `EPICS_PVA_RS_CHAOS` | unset | hidden test knob — when set, server randomly stalls / drops reads (`crate::chaos`) |
-| `EPICS_PVA_RS_FORCE_INLINE_TYPE` | `YES` | client preference: when `YES`, never request `OPT_TYPECACHE` from server |
+| `EPICS_PVAS_SEND_TMO` | the effective `EPICS_PVA_CONN_TMO` | server write timeout (`PvaServerConfig::send_timeout`) |
 
 ## How variables are consumed
 
-The crate goes through `epics_base_rs::runtime::env::get(name)` to
-read every variable, so a process running the test runtime in
-isolation (`run_in_isolated_env`) sees its own env without affecting
-peers. Production binaries fall through to `std::env::var`.
+`config/env.rs` reads the variables from the process environment through
+`epics_base_rs::runtime::env`. `PvaClient::builder` applies the client's.
+A server applies its own with `PvaServerConfig::with_env`;
+`PvaServerConfig::default` and `PvaServerConfig::isolated` read none.

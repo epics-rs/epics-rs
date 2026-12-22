@@ -17,11 +17,10 @@ PVA has a two-stage authentication model:
 
 | Module | Role |
 |--------|------|
-| `auth/mod.rs` | `ClientCredentials` types; `osd_get_roles()`, the server's group lookup |
+| `auth/mod.rs` | `osd_get_roles()`, the server's group lookup; `ClientTls`, what a client does about TLS |
 | `auth/tls.rs` | `TlsClientConfig` / `TlsServerConfig`, env-driven loaders |
-| `client_native/conn.rs` (legacy, deleted) — was the dev-time TLS test harness | removed in v0.10.5 |
 | `client_native/server_conn.rs::connect_tls` | client-side `pvas://` TCP wrapper |
-| `server_native/runtime.rs::PvaServerConfig::tls` | server-side TLS config slot |
+| `server_native/config.rs` | `ClientCredentials`; `PvaServerConfig::tls`, the server-side TLS config slot |
 
 ## CONNECTION_VALIDATION
 
@@ -64,10 +63,12 @@ the client's certificate, the authority that of the root in
 
 | Direction | Knob |
 |-----------|------|
-| Client opt-in | `PvaClientBuilder::with_tls(Arc<TlsClientConfig>)` or `EPICS_PVA_TLS_CERT/KEY/CA` env vars |
-| Server opt-in | `PvaServerConfig::tls = Some(Arc<TlsServerConfig>)` or `EPICS_PVAS_TLS_CERT/KEY` |
-| mTLS policy | `EPICS_PVAS_TLS_CLIENT_CERT = none / optional / require` |
-| Disable | `EPICS_PVA_TLS_DISABLE=YES` (client-side override) |
+| Client, every connection | `PvaClientBuilder::with_tls(Arc<TlsClientConfig>)` |
+| Client, offered to servers that have it | `EPICS_PVA_TLS_KEYCHAIN`, `EPICS_PVA_TLS_CA_KEYCHAIN` |
+| Server opt-in | `PvaServerConfig::tls = Some(Arc<TlsServerConfig>)`, or `EPICS_PVAS_TLS_KEYCHAIN` with `PvaServerConfig::with_env` |
+| mTLS policy | `EPICS_PVAS_TLS_OPTIONS=client_cert=optional` or `client_cert=require` |
+| Refuse plaintext | `PvaServerConfig::disable_plaintext`, or `EPICS_PVAS_TLS_OPTIONS=disable_plaintext=true` |
+| Disable | `EPICS_PVA_TLS_DISABLE=YES`, server and client |
 
 When the server is configured with TLS, beacons advertise `proto =
 "tls"` and search responses set the same; clients that built without
@@ -75,41 +76,29 @@ TLS skip these on search.
 
 ### Loading
 
-`auth/tls.rs::client_from_env()` and `server_from_env()` read the
-env vars, load the cert + key files (PEM), build a `rustls::*Config`,
-and return an `Arc`-wrapped handle. Failures are typed errors (not
-panics); CLIs surface them with `--verbose` traces.
-
-### Capability tokens (server-side, behind feature flag)
-
-When the `cap-tokens` feature is enabled on the downstream side, the
-client's `CLIENT_NAME` payload may begin with `cap:<token>`. The
-server's installed `TokenVerifier` validates the token and the
-resolved subject becomes the ACF-matched username. Unverifiable
-tokens are logged and replaced with an `unverified:` sentinel that
-ACF rules can deliberately deny. Plain (non-`cap:`) usernames pass
-through unchanged.
+`auth::load_client_config()` and `load_server_config()` read the
+[env vars](08-environment.md#tls), load the keychain (PEM or PKCS#12) and
+build a `rustls::*Config`; `Ok(None)` means none is named.
+`PvaClient::builder` and `PvaServerConfig::with_env` call them. A keychain
+that is named but cannot be loaded never means plaintext: `with_env` and
+`PvaClientBuilder::try_build` return the error, every operation of a client
+from `build()` fails with it, and the command-line tools print it and exit
+with 1.
 
 ## Threading
 
 TLS handshake is synchronous-async (`tokio_rustls::TlsConnector` /
 `TlsAcceptor`). Each accept spawns a task that runs the handshake
-before delegating to `handle_client`. Existing clients continue to
+before delegating to `handle_connection_io`. Existing clients continue to
 serve traffic while new TLS handshakes are in flight on other
 threads — the TLS handshake is per-accept, not per-server.
 
 ## Mixed environments
 
-`pva-rs` server can serve plaintext and TLS clients on different
-ports — bind two `PvaServer`s with the same `Arc<source>` and
-different `PvaServerConfig`s. The shared source means both hand out
-the same data; the config carries the bind / TLS independently.
+A server with TLS serves plaintext and TLS clients on its TCP port,
+telling them apart by the first byte a client sends, and listens on
+`PvaServerConfig::tls_port` too. `disable_plaintext` turns the
+plaintext clients away.
 
-## Reload
-
-`PvaServer::reload_tls_from_env()` (when wired up via
-`PvaServerConfig::tls_paths`) re-reads cert + key from disk and
-swaps the active `Arc<rustls::ServerConfig>` in place. Existing
-connections continue with their pinned config; only new accepts see
-the swap. Mirrors pvxs `Server::reloadTLS` at the swap-while-running
-granularity.
+A changed keychain takes effect when the server or client is started
+again.

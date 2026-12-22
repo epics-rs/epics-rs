@@ -1,16 +1,16 @@
 //! Authentication / transport-security helpers for pvAccess.
 //!
-//! - [`plain`] — username/host AuthZ ("ca" mode); used over plain TCP. This
-//!   is what every connection negotiates today.
+//! - [`plain`] — username/host AuthZ ("ca" mode); used over plain TCP. What
+//!   a connection without a client certificate negotiates.
 //! - [`x509`] — the X.509 credential type, free of any TLS stack.
 //! - `tls` — TLS-secured TCP via `rustls`, behind the `tls` feature (ON by
-//!   default). Reads cert/key paths from the standard `EPICS_PVA{,S}_TLS_*`
-//!   environment variables and produces ready-to-use `TlsConnector` /
-//!   `TlsAcceptor` handles.
+//!   default). [`load_server_config`] and [`load_client_config`] read the
+//!   keychains the `EPICS_PVA{,S}_TLS_*` environment variables name.
 //!
-//! Use of TLS is opt-in — callers wire `auth::tls::client_connector()` /
-//! `auth::tls::server_acceptor()` into their `Connection::connect_tls` /
-//! `run_pva_server_tls` entry points.
+//! TLS is opt-in: it is used when the environment names a keychain, which
+//! `PvaServerConfig::with_env` and `PvaClient::builder` load, or when a caller
+//! sets `PvaServerConfig::tls` or `PvaClientBuilder::with_tls`. A keychain
+//! that is named but cannot be loaded is an error, never plaintext.
 //!
 //! # Building without the `tls` feature
 //!
@@ -21,35 +21,43 @@
 //! [`TlsServerConfig`] and [`TlsClientConfig`] are the real rustls-backed
 //! structs with the feature on, and **uninhabited** placeholders with it off.
 //!
-//! That is the whole seam. `ServerConfig::tls: Option<Arc<TlsServerConfig>>`,
-//! `PvaClientBuilder::with_tls`, `ChannelPool::set_tls` and every
+//! That is the whole seam. `PvaServerConfig::tls: Option<Arc<TlsServerConfig>>`,
+//! `PvaClientBuilder::with_tls`, `ConnectionPool::set_tls` and every
 //! `config.tls.is_some()` decision compile untouched either way — but with
 //! the feature off no value of the config type can exist, so the option is
 //! provably `None` and the accept/connect upgrade paths (the only code that
 //! actually touches a rustls type) are the only things that need gating.
 
+#[cfg(not(feature = "tls"))]
+mod no_tls;
 pub mod plain;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod x509;
 
+use std::sync::Arc;
+
 pub use plain::{authnz_default_host, authnz_default_user, osd_get_roles, posix_groups};
 pub use x509::X509Credentials;
 
+#[cfg(not(feature = "tls"))]
+pub use no_tls::{
+    TlsClientConfig, TlsConfigError, TlsServerConfig, load_client_config, load_server_config,
+};
 #[cfg(feature = "tls")]
-pub use tls::{TlsClientConfig, TlsConfigError, TlsServerConfig};
+pub use tls::{
+    TlsClientConfig, TlsConfigError, TlsServerConfig, load_client_config, load_server_config,
+};
 
-/// Server-side TLS configuration — uninhabited without the `tls` feature.
-///
-/// Not a stub: it is deliberately impossible to construct, which is what
-/// makes `ServerConfig::tls` provably `None` on a no-TLS build and lets the
-/// non-TLS server path compile with no `#[cfg]` at all.
-#[cfg(not(feature = "tls"))]
-#[derive(Debug)]
-pub enum TlsServerConfig {}
-
-/// Client-side TLS configuration — uninhabited without the `tls` feature.
-/// See [`TlsServerConfig`].
-#[cfg(not(feature = "tls"))]
-#[derive(Debug)]
-pub enum TlsClientConfig {}
+/// What a client does about TLS.
+#[derive(Clone, Default)]
+pub enum ClientTls {
+    /// Every connection is plaintext.
+    #[default]
+    Off,
+    /// The environment names a keychain, as pvxs reads it: TLS is offered, and
+    /// a server that answers with plain `tcp` is still reached.
+    Offered(Arc<TlsClientConfig>),
+    /// `PvaClientBuilder::with_tls`: every connection is TLS.
+    Required(Arc<TlsClientConfig>),
+}

@@ -480,9 +480,10 @@ async fn main() {
     // it does not fall back to a finite per-RPC timeout. Route `-w`
     // through the same `TimeoutPolicy::wait_or_forever` so `-w 0` is a
     // no-deadline operation timeout here too, not a 5 s clamp.
-    let client = PvaClient::builder()
-        .timeout(epics_pva_rs::cli::TimeoutPolicy::wait_or_forever(args.timeout).op_timeout())
-        .build();
+    let client = epics_pva_rs::cli::client_or_exit(
+        PvaClient::builder()
+            .timeout(epics_pva_rs::cli::TimeoutPolicy::wait_or_forever(args.timeout).op_timeout()),
+    );
 
     // pvxs `tools/list.cpp:156-197` `exec()`s every server RPC before
     // waiting, then waits once on a shared event bounded by a single

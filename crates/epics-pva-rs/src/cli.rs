@@ -134,6 +134,19 @@ fn short_form(token: &str, cmd: &clap::Command, argv: &[std::ffi::OsString]) -> 
     letters.next().is_none().then_some(letter)
 }
 
+/// The client a tool runs on. Exits with 1 when the environment names a TLS
+/// keychain that cannot be loaded, whatever the tool does with the errors of
+/// its single operations.
+#[cfg(feature = "client")]
+pub fn client_or_exit(
+    builder: crate::client_native::context::PvaClientBuilder,
+) -> crate::client_native::context::PvaClient {
+    builder.try_build().unwrap_or_else(|e| {
+        epics_libcom_rs::stderr_println!("{e}");
+        std::process::exit(1);
+    })
+}
+
 /// Default PVA CLI timeout in seconds when a user-supplied `-w`
 /// is missing or non-finite. Matches `pvget-rs` default of 5.0 s
 /// (epics-base `pvget` likewise defaults to 5 s, vs CA tools' 1 s).

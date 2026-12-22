@@ -20,8 +20,10 @@ use epics_pva_rs::server_native::MonitorStream;
 use std::sync::Arc;
 use std::time::Duration;
 
+use fact_budget::FACT_BUDGET;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
 use epics_pva_rs::auth::{TlsClientConfig, TlsServerConfig};
@@ -993,7 +995,7 @@ async fn client_as_server_sees_it(
     .expect("server start");
 
     let client = PvaClient::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .server_addr(server.tcp_addr())
         .with_tls(Arc::new(client_config(&[&site_ca], Some(client))))
         .build();
@@ -1083,7 +1085,7 @@ async fn a_root_the_server_sends_along_is_not_its_authority() {
     )
     .expect("server start");
     let client = PvaClient::builder()
-        .timeout(Duration::from_secs(5))
+        .timeout(FACT_BUDGET)
         .server_addr(server.tcp_addr())
         .with_tls(Arc::new(client_config(&[&site], None)))
         .build();
@@ -1092,4 +1094,207 @@ async fn a_root_the_server_sends_along_is_not_its_authority() {
     assert_eq!(seen.account, "pva-test-server");
     assert_eq!(seen.authority, "Site A CA");
     server.stop();
+}
+
+/// Writes a PEM keychain into `dir` and names it in `variable`.
+fn name_keychain(variable: &str, dir: &std::path::Path, pem: &[String]) {
+    let path = dir.join(format!("{variable}.pem"));
+    std::fs::write(&path, pem.concat()).unwrap();
+    // SAFETY: this crate and std read the environment through `std::env`.
+    unsafe { own_process::set_in_own_process(variable, &path) };
+}
+
+fn value_of(got: PvField) -> f64 {
+    match got {
+        PvField::Structure(s) => match s.get_value() {
+            Some(ScalarValue::Double(d)) => *d,
+            other => panic!("expected a double, got {other:?}"),
+        },
+        other => panic!("expected NTScalar structure, got {other:?}"),
+    }
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn the_server_environment_serves_tls_and_requires_client_certificates() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let (ca, ca_key) = make_ca("Env CA");
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = params.signed_by(&key, &ca, &ca_key).unwrap();
+    name_keychain(
+        "EPICS_PVAS_TLS_KEYCHAIN",
+        &dir,
+        &[leaf.pem(), key.serialize_pem(), ca.pem()],
+    );
+    // SAFETY: as in `name_keychain`.
+    unsafe {
+        own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", "client_cert=require");
+    }
+
+    let (cert, key) = make_leaf("alice", &ca, &ca_key);
+    let known = client_config(
+        &[&ca],
+        Some(Identity {
+            chain: vec![cert],
+            key,
+        }),
+    );
+    let unknown = client_config(&[&ca], None);
+    runtime().block_on(async {
+        let source = Arc::new(StaticSource::new());
+        source.put("ENV:PV", 4.5).await;
+        let config = PvaServerConfig::isolated().with_env().unwrap();
+        let server = PvaServer::start(source, config).unwrap();
+        let addr = server.tls_addr().expect("a TLS listener");
+        let client = PvaClient::builder()
+            .timeout(FACT_BUDGET)
+            .server_addr(addr)
+            .with_tls(Arc::new(known))
+            .build();
+        assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 4.5);
+
+        let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let alert = match tokio_rustls::TlsConnector::from(unknown.config)
+            .connect(addr.ip().into(), tcp)
+            .await
+        {
+            // In TLS 1.3 the client is done before the server has judged it.
+            Ok(mut tls) => tls.read_u8().await.unwrap_err(),
+            Err(e) => e,
+        };
+        assert!(alert.to_string().contains("CertificateRequired"), "{alert}");
+        server.stop();
+    });
+}
+
+#[test]
+fn a_client_keychain_that_cannot_be_loaded_dials_nothing() {
+    if own_process::rerun_with_env(&[("EPICS_PVA_TLS_KEYCHAIN", "/no-such-dir/client.p12")]) {
+        return;
+    }
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let refused = |what: &str, e: epics_pva_rs::error::PvaError| {
+        let e = e.to_string();
+        assert!(e.contains("/no-such-dir/client.p12"), "{what}: {e}");
+    };
+    refused("new", PvaClient::new().err().unwrap());
+    refused("try_build", PvaClient::builder().try_build().err().unwrap());
+
+    runtime().block_on(async {
+        let builder = || PvaClient::builder().timeout(FACT_BUDGET);
+        for client in [
+            builder().server_addr(addr).build(),
+            builder().name_servers(vec![addr]).build(),
+        ] {
+            refused("start", client.start().await.unwrap_err());
+            refused("get", client.pvget("ENV:PV").await.unwrap_err());
+            refused(
+                "get from",
+                client.pvget_from("ENV:PV", addr).await.unwrap_err(),
+            );
+            refused("put", client.pvput("ENV:PV", "1").await.unwrap_err());
+            refused(
+                "monitor",
+                client
+                    .pvmonitor_events("ENV:PV", None, Default::default(), |_| ())
+                    .await
+                    .unwrap_err(),
+            );
+            refused("rpc", client.pvrpc_null("ENV:PV").await.unwrap_err());
+            for got in client.pvget_many(&["ENV:PV"]).await {
+                refused("get many", got.unwrap_err());
+            }
+        }
+    });
+    let nobody = listener.accept().unwrap_err();
+    assert_eq!(nobody.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+/// A plaintext server's value as `builder`'s client reads it.
+fn read_in_plaintext(
+    builder: impl FnOnce() -> epics_pva_rs::client_native::context::PvaClientBuilder,
+) -> f64 {
+    runtime().block_on(async {
+        let source = Arc::new(StaticSource::new());
+        source.put("ENV:PV", 6.5).await;
+        let server = PvaServer::start(source, PvaServerConfig::isolated()).unwrap();
+        let client = builder()
+            .timeout(FACT_BUDGET)
+            .server_addr(server.tcp_addr())
+            .try_build()
+            .unwrap();
+        let got = client.pvget("ENV:PV").await.unwrap();
+        server.stop();
+        value_of(got)
+    })
+}
+
+#[test]
+fn a_client_keychain_in_the_environment_still_reaches_a_plaintext_server() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[make_ca("Env CA").0.pem()]);
+    assert_eq!(read_in_plaintext(PvaClient::builder), 6.5);
+}
+
+#[test]
+fn disabled_tls_ignores_a_client_keychain_that_cannot_be_loaded() {
+    if own_process::rerun_with_env(&[
+        ("EPICS_PVA_TLS_KEYCHAIN", "/no-such-dir/client.p12"),
+        ("EPICS_PVA_TLS_DISABLE", "YES"),
+    ]) {
+        return;
+    }
+    assert_eq!(read_in_plaintext(PvaClient::builder), 6.5);
+}
+
+#[test]
+fn with_tls_replaces_what_the_environment_names() {
+    if own_process::rerun_with_env(&[("EPICS_PVA_TLS_KEYCHAIN", "/no-such-dir/client.p12")]) {
+        return;
+    }
+    let (ca, ca_key) = make_ca("Given CA");
+    let (cert, key) = make_leaf("server", &ca, &ca_key);
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        ),
+        require_client_cert: false,
+        trust_roots: Arc::new(RootCertStore::empty()),
+    };
+    runtime().block_on(async {
+        let source = Arc::new(StaticSource::new());
+        source.put("ENV:PV", 8.5).await;
+        let config = PvaServerConfig {
+            tls: Some(Arc::new(tls)),
+            disable_plaintext: true,
+            ..PvaServerConfig::isolated()
+        };
+        let server = PvaServer::start(source, config).unwrap();
+        let client = PvaClient::builder()
+            .timeout(FACT_BUDGET)
+            .server_addr(server.tls_addr().unwrap())
+            .with_tls(Arc::new(client_config(&[&ca], None)))
+            .try_build()
+            .unwrap();
+        assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 8.5);
+        server.stop();
+    });
 }

@@ -148,9 +148,11 @@ and a `PeerRegistry`. `server/` provides the IOC-facing wrapper
 `epics-base-rs` `PvDatabase` into a `ChannelSource`.
 
 ### Auth (`auth/`)
-`plain` implements username/host "ca" AuthZ negotiated by every connection
-today. `tls` adds opt-in rustls-backed TLS for `pvas://`, reading cert/key
-paths from the standard `EPICS_PVA{,S}_TLS_*` environment variables.
+`plain` implements the username/host "ca" AuthZ of a connection without a
+client certificate. `tls` adds opt-in rustls-backed TLS for `pvas://`:
+`PvaServerConfig::with_env` and `PvaClient::builder` load the keychains
+`EPICS_PVAS_TLS_KEYCHAIN` and `EPICS_PVA_TLS_KEYCHAIN` name, and one that
+cannot be loaded is an error, never plaintext.
 
 ### Config (`config/`)
 Mirrors pvxs's `Config::fromEnv()` for the standard `EPICS_PVA_*` (client) and
@@ -185,7 +187,7 @@ The crate builds 8 binaries, declared in `Cargo.toml` and gated on the
 | feature | what it does |
 |---|---|
 | `client` (default) | the native client — `client_native`, the `client` re-export, `PvaServer::client_config()`, and the `pv*` binaries. Off leaves a server-only build; the wire decoder the server needs is `crate::decode`, which is always compiled |
-| `tls` (default) | `pvas://` over rustls. Off drops rustls and with it `ring`/`getrandom 0.2`, which do not build for RTEMS — and `auth::TlsServerConfig`/`TlsClientConfig` become uninhabited, so the `tls` config fields still compile and are provably `None` |
+| `tls` (default) | `pvas://` over rustls. Off drops rustls and with it `ring`/`getrandom 0.2`, which do not build for RTEMS — and `auth::TlsServerConfig`/`TlsClientConfig` become uninhabited, so the `tls` config fields still compile and are provably `None`; a keychain the environment names is then an error |
 | `pkcs12` (default) | PKCS#12 keychains in `auth::tls` (implies `tls`). Off is PEM-only. Closes the second `getrandom 0.2` path |
 | `bringup-probes` | the client-side dial-attempt counter and `client_native::server_conn::dial_attempts()` the RTEMS bring-up measurements read |
 
@@ -244,7 +246,8 @@ if let PvField::Structure(s) = client.pvget("MY:PV").await? {
 
 Server-side `EPICS_PVAS_*` variables (e.g. `EPICS_PVAS_INTF_ADDR_LIST`,
 `EPICS_PVAS_BEACON_ADDR_LIST`) fall back to their `EPICS_PVA_*` counterparts.
-TLS paths use `EPICS_PVA{,S}_TLS_*`.
+The TLS variables, `EPICS_PVA{,S}_TLS_*`, are listed in
+[`doc/08-environment.md`](doc/08-environment.md#tls).
 
 ## Server
 

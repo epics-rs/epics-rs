@@ -25,6 +25,7 @@ use epics_base_rs::runtime::task::Period;
 
 use parking_lot::RwLock;
 
+use crate::auth::{ClientTls, TlsClientConfig, TlsConfigError};
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
@@ -128,7 +129,9 @@ pub struct PvaClientBuilder {
     /// `MonitorFlow::from_record_options`). A non-zero value here turns
     /// every default monitor into a credit-windowed pipelined subscription.
     pipeline_size: u32,
-    tls: Option<Arc<crate::auth::TlsClientConfig>>,
+    /// An error when the environment names a keychain that cannot be loaded:
+    /// the client then connects nowhere.
+    tls: Result<ClientTls, Arc<TlsConfigError>>,
     name_servers: Vec<SocketAddr>,
     /// Operation priority hint, propagated to TCP `IPTOS_PREC_*` bits
     /// where the OS supports it. pvxs `CommonBuilder::priority(int)`
@@ -171,7 +174,11 @@ impl PvaClientBuilder {
             // `pipeline=false`); pipelining is opt-in via the builder or
             // a pvRequest `record._options.pipeline`. See the field doc.
             pipeline_size: 0,
-            tls: None,
+            tls: match crate::auth::load_client_config() {
+                Ok(None) => Ok(ClientTls::Off),
+                Ok(Some(tls)) => Ok(ClientTls::Offered(Arc::new(tls))),
+                Err(e) => Err(Arc::new(e)),
+            },
             name_servers: env.name_servers.clone(),
             priority: 0,
             tcp_timeout: env.enforced_tcp_timeout(),
@@ -269,10 +276,12 @@ impl PvaClientBuilder {
     }
 
     /// Enable TLS for every connection. Pass an `Arc<TlsClientConfig>`
-    /// from `crate::auth::tls::load_client_config()` (or built from
-    /// scratch via `rustls`).
-    pub fn with_tls(mut self, tls: Arc<crate::auth::TlsClientConfig>) -> Self {
-        self.tls = Some(tls);
+    /// from `crate::auth::load_client_config()` (or built from
+    /// scratch via `rustls`). Replaces what [`Self::new`] loaded from the
+    /// environment, which only offers TLS: a server that answers with plain
+    /// `tcp` is still reached.
+    pub fn with_tls(mut self, tls: Arc<TlsClientConfig>) -> Self {
+        self.tls = Ok(ClientTls::Required(tls));
         self
     }
 
@@ -319,8 +328,18 @@ impl PvaClientBuilder {
         self
     }
 
+    /// When the environment names a TLS keychain that cannot be loaded, every
+    /// operation of the client fails with the reason; [`Self::try_build`]
+    /// reports it at once.
     pub fn build(self) -> PvaClient {
         self.build_ignoring(Default::default())
+    }
+
+    /// [`Self::build`], or why the client could connect to nothing.
+    pub fn try_build(self) -> PvaResult<PvaClient> {
+        let client = self.build();
+        client.inner.tls()?;
+        Ok(client)
     }
 
     fn build_ignoring(mut self, ignore_guids: IgnoreGuids) -> PvaClient {
@@ -328,8 +347,8 @@ impl PvaClientBuilder {
         // pvxs `ContextImpl`'s `SockAttach` (`clientimpl.h:234`).
         crate::sock_attach::can_ipv6();
         let pool = ConnectionPool::new();
-        if self.tls.is_some() {
-            pool.set_tls(self.tls.clone());
+        if let Ok(ClientTls::Required(tls)) = &self.tls {
+            pool.set_tls(Some(tls.clone()));
         }
         // thread the opt-in cap into the pool so every dialed
         // connection enforces it (default `None` = unbounded).
@@ -390,6 +409,15 @@ struct ClientInner {
 }
 
 impl ClientInner {
+    /// What this client does about TLS. Every path that opens a socket asks
+    /// first, so a keychain that cannot be loaded never means plaintext.
+    fn tls(&self) -> PvaResult<&ClientTls> {
+        self.config
+            .tls
+            .as_ref()
+            .map_err(|e| PvaError::InvalidValue(format!("TLS configuration: {e}")))
+    }
+
     /// [`PvaClient::close`]'s teardown, run once. A teardown that panicked runs
     /// again rather than poisoning every later close, `Drop`'s included.
     fn close(&self) {
@@ -617,7 +645,7 @@ impl PvaClient {
     }
 
     pub fn new() -> PvaResult<Self> {
-        Ok(Self::builder().build())
+        Self::builder().try_build()
     }
 
     /// the gateway-asserted downstream identity behind this
@@ -694,6 +722,7 @@ impl PvaClient {
     /// The client's search engine, started on first use. A client bound to
     /// one server (`server_addr`) searches for nothing and has none.
     async fn search_engine(&self) -> PvaResult<Option<&SearchEngine>> {
+        self.inner.tls()?;
         if self.inner.config.server_addr.is_some() {
             return Ok(None);
         }
@@ -752,6 +781,7 @@ impl PvaClient {
         if pv_name.is_empty() {
             return Err(PvaError::InvalidValue("empty channel name".into()));
         }
+        self.inner.tls()?;
         // Closed-context gate. pvxs `Channel::build()` refuses to
         // construct a channel once the context has left `Running`,
         // throwing "Context close()d" (src/client.cpp:349-352). `close()`

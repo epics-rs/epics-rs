@@ -9,11 +9,17 @@
 //!   PKCS#12 keychain (also accepted on the client side as
 //!   `EPICS_PVA_TLS_KEYCHAIN_PASSWORD`). PEM keys in our pipeline are
 //!   unencrypted, so the password is only consulted for PKCS#12 input.
-//! - `EPICS_PVA_TLS_KEYCHAIN`   — client cert (mutual TLS); PEM or PKCS#12.
-//! - `EPICS_PVA_TLS_OPTIONS`    — option string; we recognise
-//!   `client_cert=optional` / `client_cert=require`
+//! - `EPICS_PVA_TLS_KEYCHAIN`   — the root CAs a client trusts and, with a
+//!   private key, its own cert (mutual TLS); PEM or PKCS#12. Also a server's
+//!   keychain when `EPICS_PVAS_TLS_KEYCHAIN` is unset.
+//! - `EPICS_PVA_TLS_CA_KEYCHAIN` — further root CAs for a client.
+//! - `EPICS_PVAS_TLS_OPTIONS`, else `EPICS_PVA_TLS_OPTIONS` — a server's
+//!   options: `client_cert=optional` / `client_cert=require`,
+//!   `disable_plaintext=true`
 //! - `EPICS_PVA_TLS_DISABLE`    — set to `YES` to disable TLS even when
 //!   configured
+//!
+//! `PvaServerConfig::with_env` and `PvaClient::builder` load them.
 //!
 //! ## PKCS#12 parity with pvxs
 //!
@@ -150,15 +156,7 @@ pub struct TlsClientConfig {
     pub trust_roots: Arc<RootCertStore>,
 }
 
-/// True iff `EPICS_PVA_TLS_DISABLE` is set to a truthy value.
-pub fn tls_disabled() -> bool {
-    matches!(
-        std::env::var("EPICS_PVA_TLS_DISABLE")
-            .as_deref()
-            .map(|s| s.trim().to_ascii_uppercase()),
-        Ok(s) if s == "YES" || s == "1" || s == "TRUE"
-    )
-}
+pub use crate::config::env::tls_disabled;
 
 /// Resolve the shared TLS key-logger from `$SSLKEYLOGFILE`.
 ///
@@ -192,9 +190,6 @@ fn ssl_key_log() -> Option<Arc<dyn rustls::KeyLog>> {
 /// `EPICS_PVAS_TLS_KEYCHAIN` nor `EPICS_PVA_TLS_KEYCHAIN` set, or the first
 /// one set is empty) or explicitly disabled.
 pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
-    if tls_disabled() {
-        return Ok(None);
-    }
     // PVAS-priority fallback (pvxs `config.cpp:479`, `tls` `b3a10bf0`):
     // server reads `EPICS_PVAS_TLS_KEYCHAIN` first, then shared
     // `EPICS_PVA_TLS_KEYCHAIN`. Reading only the server-specific form left a
@@ -288,9 +283,6 @@ fn keychain_spec(
 /// Returns `Ok(None)` when both are unset or empty, or TLS is explicitly
 /// disabled.
 pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {
-    if tls_disabled() {
-        return Ok(None);
-    }
     let spec = |value| keychain_spec(value, crate::config::env::client_tls_keychain_password);
     let keychain = crate::config::env::client_tls_keychain().map(spec);
     let ca_keychain = crate::config::env::client_tls_ca_keychain().map(spec);

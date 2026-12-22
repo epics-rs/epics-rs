@@ -36,9 +36,9 @@ futures-util = "0.3"
 # `pvalink`'s forward-link slot, which its worker stores once the channel opens.
 arc-swap = { version = "1", optional = true }
 
-# TLS for `pvas://` (opt-in at runtime via `EPICS_PVAS_TLS_KEYCHAIN`, and at
-# compile time via the `tls` feature — ON by default, so a hosted build is
-# unchanged).
+# TLS for `pvas://` (opt-in at runtime via `EPICS_PVAS_TLS_KEYCHAIN` and
+# `EPICS_PVA_TLS_KEYCHAIN`, and at compile time via the `tls` feature — ON by
+# default, so a hosted build is unchanged).
 #
 # These three are the reason `cargo tree -p epics-pva-rs -e normal -i ring`
 # resolved at all: `ring` drags `getrandom 0.2`, which `compile_error!`s on
@@ -118,7 +118,7 @@ bringup-probes = []
 # drops rustls/tokio-rustls/rustls-pemfile/rustls-webpki/x509-parser — and
 # with them `ring` and `getrandom 0.2`, the crate that does not build for
 # RTEMS. With the feature off, `auth::TlsServerConfig`/`TlsClientConfig`
-# become uninhabited placeholder types: the `tls` fields on `ServerConfig` /
+# become uninhabited placeholder types: the `tls` fields on `PvaServerConfig` /
 # `PvaClientBuilder` still exist and still compile, but are provably `None`
 # because no value of the config type can be constructed. See `auth::mod`.
 tls = [

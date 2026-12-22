@@ -44,7 +44,7 @@ pub(crate) fn op_reply(cmd: Command, ioid: u32, subcmd: u8, body: &[u8]) -> Poke
     Poke::Send(app_frame(cmd, p))
 }
 
-fn ok_with_type() -> Vec<u8> {
+pub(crate) fn ok_with_type() -> Vec<u8> {
     let mut body = Vec::new();
     Status::ok().write_into(ORDER, &mut body);
     encode_type_desc(&pv_type(), ORDER, &mut body);

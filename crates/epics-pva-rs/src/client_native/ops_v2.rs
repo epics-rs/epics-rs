@@ -2290,9 +2290,11 @@ impl PutSession {
         Ok(read)
     }
 
-    /// Reads the reply a dropped call left on `stream`, so the next one reads
-    /// its own. Nothing of the next call has gone out yet.
-    async fn read_past_unanswered(&mut self) -> Result<(), PutError> {
+    /// Waits for the reply an earlier [`Self::put`] or [`Self::get`], dropped
+    /// before it came, left on the op; a wait that is dropped can be made
+    /// again. After `Ok` the next call queues its frame on its first poll or
+    /// fails without sending it; an error here spends the session.
+    pub async fn read_past_unanswered(&mut self) -> Result<(), PutError> {
         let Some(kind) = self.unanswered else {
             return Ok(());
         };

@@ -262,7 +262,7 @@ impl Rig {
 
 type Op<'a> = Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
 
-fn nt_value(value: f64) -> PvField {
+pub(crate) fn nt_value(value: f64) -> PvField {
     let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
     s.set("value", PvField::Scalar(ScalarValue::Double(value)));
     PvField::Structure(s)

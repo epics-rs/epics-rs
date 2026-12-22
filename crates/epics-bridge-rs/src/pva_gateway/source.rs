@@ -879,6 +879,22 @@ impl GatewayChannelSource {
         self.cache.reactor()
     }
 
+    fn put_sink(
+        &self,
+        desc: Arc<FieldDesc>,
+        pv_request: Option<Arc<PvField>>,
+        session: Option<(String, epics_pva_rs::client_native::ops_v2::PutSession)>,
+    ) -> GatewayPutSink {
+        GatewayPutSink {
+            identities: self.identities.clone(),
+            policy: Arc::clone(&self.policy),
+            pv_request,
+            desc,
+            session,
+            putlog: self.putlog.clone(),
+        }
+    }
+
     /// The policy of the server this source proxies for.
     pub(crate) fn server_policy(&self) -> ServerPolicy {
         ServerPolicy {
@@ -1078,7 +1094,8 @@ struct GatewayPutSink {
     policy: Arc<SourcePolicy>,
     pv_request: Option<Arc<PvField>>,
     /// The op's type: the upstream PUT op's, as the session opened at the
-    /// downstream INIT gave it.
+    /// downstream INIT gave it, or the channel's when the ACF refused the
+    /// peer WRITE then and no session was opened.
     desc: Arc<FieldDesc>,
     /// The upstream name the session was opened for, and the session.
     session: Option<(String, epics_pva_rs::client_native::ops_v2::PutSession)>,
@@ -1118,7 +1135,7 @@ impl GatewayPutSink {
                 let session = Self::open(client, &name, self.pv_request.as_deref()).await?;
                 if **session.introspection() != *self.desc {
                     return Err(OpError::failed(format!(
-                        "upstream PUT type of '{name}' changed since the op opened"
+                        "upstream PUT type of '{name}' is not this op's; reopen the put"
                     )));
                 }
                 Ok(&mut slot.insert((name.into_owned(), session)).1)
@@ -1499,10 +1516,10 @@ impl ChannelSource for GatewayChannelSource {
         result.map_err(upstream_op_error)
     }
 
-    /// A put on an op `open_put` opened nothing upstream for. The write gate
-    /// comes before the trait default's read of the prior, so a peer the
-    /// ACF does not let write reaches nothing upstream; one a rule has
-    /// granted since merges and writes as that default does.
+    /// A put on an op `open_put` opened nothing upstream for, because the
+    /// ACF refused its peer then: refused still, or forwarded as
+    /// `GatewayPutSink::put` forwards any put, on an upstream op of its
+    /// own, once a rule grants it.
     async fn put_delta_checked(
         &self,
         checked: AccessChecked,
@@ -1511,18 +1528,9 @@ impl ChannelSource for GatewayChannelSource {
         delta: &PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        refuse_unwritable(&checked, &ctx)?;
-        let merged = match self.get_value_checked(checked.clone(), ctx.clone()).await {
-            Some(prior) => epics_pva_rs::pvdata::encode::fill_unmarked_from_prior(
-                &desc,
-                &changed,
-                0,
-                delta.clone(),
-                &prior,
-            ),
-            None => delta.clone(),
-        };
-        self.put_value_checked(checked, merged, ctx).await
+        self.put_sink(desc, ctx.pv_request.clone(), None)
+            .put(checked, changed, delta, ctx)
+            .await
     }
 
     async fn is_writable(&self, name: &[u8]) -> bool {
@@ -1588,8 +1596,8 @@ impl ChannelSource for GatewayChannelSource {
     /// peer's identity like `put_value_checked`, whose type the downstream
     /// op takes; every put on it is gated by the gateway ACF in
     /// `GatewayPutSink::put`. A peer the ACF does not let write gets no
-    /// upstream op: its op keeps the channel's type and each put is refused
-    /// in `put_value_checked`, or forwarded there once a rule grants it.
+    /// upstream op: its op keeps the channel's type and each put goes to
+    /// `put_delta_checked`.
     async fn open_put(
         &self,
         checked: AccessChecked,
@@ -1604,14 +1612,11 @@ impl ChannelSource for GatewayChannelSource {
         }
         let client = self.identities.client_for(&ctx)?;
         let session = GatewayPutSink::open(&client, &name, ctx.pv_request.as_deref()).await?;
-        Ok(Some(Box::new(GatewayPutSink {
-            identities: self.identities.clone(),
-            policy: Arc::clone(&self.policy),
-            pv_request: ctx.pv_request,
-            desc: session.introspection().clone(),
-            session: Some((name, session)),
-            putlog: self.putlog.clone(),
-        })))
+        Ok(Some(Box::new(self.put_sink(
+            session.introspection().clone(),
+            ctx.pv_request,
+            Some((name, session)),
+        ))))
     }
 
     /// Credential-aware RPC. RPC is treated as WRITE-class for ACF: a

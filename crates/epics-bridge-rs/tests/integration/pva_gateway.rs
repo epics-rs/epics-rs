@@ -1258,6 +1258,62 @@ async fn a_put_session_is_refused_for_a_user_the_acf_denies() {
     assert_eq!(tag_of(&us_pv.current().unwrap()).as_deref(), Some("alice"));
 }
 
+/// A put op opened while the ACF refused its user forwards, once a reload
+/// grants it, exactly the leaves each PUT marks: a leaf it did not mark keeps
+/// its upstream value, also when the gateway itself may not read the PV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_granted_after_its_op_opened_forwards_only_its_marked_leaves() {
+    use epics_base_rs::server::access_security::{AccessGate, new_acf_cell, parse_acf};
+    let refused = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
+    let granted = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n";
+    let alice_only = "UAG(ops) {alice}\nASG(DEFAULT) {\n RULE(1, WRITE) { UAG(ops) }\n}\n";
+    for upstream_acf in [granted, alice_only] {
+        let pv = SharedPV::build_mailbox();
+        pv.open(tagged_desc(), tagged(42.0, "a")).unwrap();
+        let source = SharedSource::new();
+        source.add("GW:LATE:PV", pv.clone());
+        let gate = AccessGate::required(
+            new_acf_cell(Some(parse_acf(upstream_acf).unwrap())),
+            Arc::new(|_| Box::pin(async { ("DEFAULT".to_string(), 1) })),
+        );
+        assert!(source.set_access_gate(gate).is_ok());
+        let (_us, us_addr) = spawn_upstream_source(source);
+        let upstream = Arc::new(
+            PvaClient::builder()
+                .server_addr(us_addr)
+                .user("gateway")
+                .timeout(FACT_BUDGET)
+                .build(),
+        );
+        let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+        gw.source().set_acf(Some(parse_acf(refused).unwrap())).await;
+        let alice = peer(
+            SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+            "alice",
+        );
+        let mut session = alice
+            .pvput_open("GW:LATE:PV", None)
+            .await
+            .expect("the put op opens");
+        session
+            .put(&tagged(0.0, "refused"), &marks("tag"))
+            .await
+            .expect_err("no rule grants WRITE yet");
+        assert_eq!(pv.current(), Some(tagged(42.0, "a")));
+
+        gw.source().set_acf(Some(parse_acf(granted).unwrap())).await;
+        session
+            .put(&tagged(0.0, "b"), &marks("tag"))
+            .await
+            .expect("the rule grants it now");
+        assert_eq!(
+            pv.current(),
+            Some(tagged(42.0, "b")),
+            "upstream ACF: {upstream_acf}"
+        );
+    }
+}
+
 /// Every PUT on a put op through an audited gateway records its row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_put_session_audits_every_put() {

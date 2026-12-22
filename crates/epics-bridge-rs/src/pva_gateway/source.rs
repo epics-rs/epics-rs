@@ -35,7 +35,7 @@ use epics_base_rs::server::access_security::AccessLevel;
 use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
 use epics_pva_rs::client_native::ops_v2::PutError;
 use epics_pva_rs::error::PvaError;
-use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply};
+use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply, value_matches_descriptor};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelControl, ChannelSource, FlatRead, MonitorStream, OpError,
@@ -954,6 +954,8 @@ impl GatewayChannelSource {
 
     /// One upstream RPC, limited by [`Self::rpc_timeout`] alone. Without a
     /// downstream pvRequest it sends the empty one [`PvaClient::pvrpc`] does.
+    /// An argument that is not of its type is refused: it would be encoded as
+    /// that type's default.
     async fn forward_rpc(
         &self,
         client: &PvaClient,
@@ -962,17 +964,12 @@ impl GatewayChannelSource {
         arg_desc: &FieldDesc,
         arg_value: &PvField,
     ) -> Result<RpcReply, OpError> {
+        value_matches_descriptor(arg_value, arg_desc)
+            .map_err(|e| OpError::failed(format!("RPC argument for {name}: {e}")))?;
         let empty = PvField::Structure(PvStructure::new(""));
         let pv_request = pv_request.unwrap_or(&empty);
         client
-            .pvrpc_with_request_timeout(
-                name,
-                &pv_request.descriptor(),
-                pv_request,
-                arg_desc,
-                arg_value,
-                self.rpc_timeout,
-            )
+            .pvrpc_with_request_value(name, pv_request, arg_desc, arg_value, self.rpc_timeout)
             .await
             .map_err(|e| match e {
                 PvaError::Timeout => OpError::failed(format!("upstream rpc timeout for {name}")),

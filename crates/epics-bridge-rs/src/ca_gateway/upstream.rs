@@ -820,8 +820,8 @@ impl ShadowLife {
     }
 }
 
-/// Aborts the PV's task with the subscription that owns it.
-struct AbortOnDrop(TaskHandle<()>);
+/// Aborts the task with what owns it.
+pub(super) struct AbortOnDrop(pub(super) TaskHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -2357,6 +2357,8 @@ pub struct UpstreamManager {
     /// `postAccessRights` / `gateChan::resetAsClient` (gateVc.cc:170-199,
     /// 1624-1638) and RSRV `asComputeAllAsg`.
     access_notifier: Arc<ArcSwapOption<AccessRightsNotifier>>,
+    /// Reads the access file's `INP*` inputs on `client`, which it holds.
+    _inputs: AbortOnDrop,
 }
 
 #[cfg(tokio_backend)]
@@ -2407,7 +2409,7 @@ impl UpstreamManager {
         let access_notifier: Arc<ArcSwapOption<AccessRightsNotifier>> =
             Arc::new(ArcSwapOption::empty());
         // C ca-gateway runs `gateAsCa` on its upstream CA context.
-        cfg.access.serve_inputs(
+        let inputs = AbortOnDrop(cfg.access.serve_inputs(
             &reactor,
             Arc::new(super::acf_inp::CaInpClient::new(client.clone())),
             {
@@ -2418,7 +2420,7 @@ impl UpstreamManager {
                     }
                 }
             },
-        );
+        ));
         Ok(Self {
             slots: Slots::new(cfg.shadow_db.clone(), reactor.clone()),
             reactor,
@@ -2450,6 +2452,7 @@ impl UpstreamManager {
             #[cfg(test)]
             conform_gate: parking_lot::Mutex::new(None),
             access_notifier,
+            _inputs: inputs,
         })
     }
 
@@ -2478,6 +2481,11 @@ impl UpstreamManager {
         if let Some(notifier) = self.access_notifier.load_full() {
             notifier.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn client(&self) -> &Arc<CaClient> {
+        &self.client
     }
 
     /// The pvlist served, as the last [`Self::reload`] stored it.

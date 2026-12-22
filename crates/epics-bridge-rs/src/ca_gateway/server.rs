@@ -50,6 +50,8 @@ use super::putlog::{PutLog, PutLogScope};
 use super::pvlist::{PvList, PvListMatch};
 use super::stats::Stats;
 #[cfg(tokio_backend)]
+use super::upstream::AbortOnDrop;
+#[cfg(tokio_backend)]
 use super::upstream::UpstreamManager;
 use super::upstream::UpstreamManagerConfig;
 
@@ -841,7 +843,8 @@ impl GatewayServer {
     async fn install_search_resolver(&self) {
         let pvlist = self.pvlist.clone();
         let matching = self.matching;
-        let upstream = self.upstream.clone();
+        // The upstream holds the database this resolver is installed in.
+        let upstream = Arc::downgrade(&self.upstream);
         let stats = self.stats.clone();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
         let admitting = Arc::new(Admitting::new(matching, reactor.clone()));
@@ -892,6 +895,7 @@ impl GatewayServer {
                         let connect = {
                             let Listed { name, pvlist } = listed.clone();
                             async move {
+                                let upstream = upstream.upgrade()?;
                                 let subscribed = upstream.subscribe_admitted(&pvlist, &name, m);
                                 let served = subscribed.await.ok().flatten();
                                 #[cfg(test)]
@@ -952,7 +956,8 @@ impl GatewayServer {
         let stats = self.stats.clone();
         let matching = self.matching;
         let cache = self.cache.clone();
-        let upstream = self.upstream.clone();
+        // The upstream holds the database this gate is installed in.
+        let upstream = Arc::downgrade(&self.upstream);
         #[cfg(test)]
         let gates = self.lookup_gates.clone();
         let stat_prefix: Arc<[u8]> = self.stats.prefix().as_bytes().into();
@@ -998,6 +1003,9 @@ impl GatewayServer {
                     }
                     #[cfg(test)]
                     super::upstream::pause(&gates.admitted).await;
+                    let Some(upstream) = upstream.upgrade() else {
+                        return false;
+                    };
                     upstream.conformed_after(&admitted_on).await;
                     // Stat / heartbeat / control PVs are published straight
                     // into the shadow DB under the stat prefix and never
@@ -1144,11 +1152,11 @@ impl GatewayServer {
             .expect("the CA gateway run loop is awaited on its reactor");
         // The default action of either signal ends the process, so they are
         // caught before a start that waits on an upstream.
-        let signals = self.spawn_signal_handler(&reactor);
+        let signals = self.spawn_signal_handler(&reactor).map(AbortOnDrop);
         let ended = self.serve(&reactor).await;
-        if let Some(h) = signals {
-            h.abort();
-        }
+        drop(signals);
+        self.upstream.shutdown().await;
+        self.downstream.stop_connection_events().await;
         ended
     }
 
@@ -1163,7 +1171,6 @@ impl GatewayServer {
             r = started => r?,
             () = self.shutdown.notified() => {
                 tracing::info!("ca-gateway-rs: shutdown requested before serving");
-                self.upstream.shutdown().await;
                 return Ok(RunEnd::QuitServer);
             }
         };
@@ -1182,7 +1189,7 @@ impl GatewayServer {
         // Cleanup task
         let upstream_for_cleanup = upstream.clone();
         let stats_for_cleanup = stats.clone();
-        let cleanup_handle = reactor.spawn(async move {
+        let _cleanup = AbortOnDrop(reactor.spawn(async move {
             let mut tick = epics_base_rs::runtime::task::interval(cleanup_interval);
             tick.tick().await; // first tick is immediate, skip
             loop {
@@ -1198,14 +1205,14 @@ impl GatewayServer {
                     tracing::info!(evicted = evicted.len(), "ca-gateway-rs: cache eviction");
                 }
             }
-        });
+        }));
 
         // Stats refresh task
         let cache_for_stats = cache.clone();
         let upstream_for_stats = upstream.clone();
         let stats_for_refresh = stats.clone();
         let db_for_stats = shadow_db.clone();
-        let stats_handle = reactor.spawn(async move {
+        let _stats = AbortOnDrop(reactor.spawn(async move {
             let mut tick = epics_base_rs::runtime::task::interval(stats_interval);
             tick.tick().await;
             loop {
@@ -1216,13 +1223,13 @@ impl GatewayServer {
                     .refresh(&cache_for_stats, &db_for_stats, cache_size, upstream_count)
                     .await;
             }
-        });
+        }));
 
         // Heartbeat task
-        let heartbeat_handle = if let Some(period) = heartbeat_interval {
+        let _heartbeat = heartbeat_interval.map(|period| {
             let stats_hb = stats.clone();
             let db_hb = shadow_db.clone();
-            Some(reactor.spawn(async move {
+            AbortOnDrop(reactor.spawn(async move {
                 let mut tick = epics_base_rs::runtime::task::interval(period);
                 tick.tick().await;
                 loop {
@@ -1230,9 +1237,7 @@ impl GatewayServer {
                     stats_hb.heartbeat_tick(&db_hb).await;
                 }
             }))
-        } else {
-            None
-        };
+        });
 
         // Control-PV command owner: drains commandFlag/report*Flag/
         // newAsFlag/quitFlag writes and dispatches each through the SAME
@@ -1240,18 +1245,16 @@ impl GatewayServer {
         // every trigger source (mirrors C routing all flags through the
         // gateServer main loop). `quit*` fires `quit`.
         let quit = Arc::new(tokio::sync::Notify::new());
-        let control_handle = {
-            self.control_flags.clone().map(|flags| {
-                super::control::spawn_control_owner(
-                    reactor,
-                    flags,
-                    self.command_handler(),
-                    self.shadow_db.clone(),
-                    self.config.command_path.clone(),
-                    quit.clone(),
-                )
-            })
-        };
+        let _control = self.control_flags.clone().map(|flags| {
+            AbortOnDrop(super::control::spawn_control_owner(
+                reactor,
+                flags,
+                self.command_handler(),
+                self.shadow_db.clone(),
+                self.config.command_path.clone(),
+                quit.clone(),
+            ))
+        });
         let quit_put = async {
             match &self.control_flags {
                 Some(flags) => {
@@ -1273,9 +1276,9 @@ impl GatewayServer {
         // stream. Any genuinely unrecoverable hole surfaces as
         // `ConnEventRecv::GapTruncated` and is logged.
         let conn_rx = downstream.connection_events(reactor).await;
-        let conn_handle = if let Some(mut rx) = conn_rx {
+        let _connections = conn_rx.map(|mut rx| {
             let stats_for_conn = stats.clone();
-            Some(reactor.spawn(async move {
+            AbortOnDrop(reactor.spawn(async move {
                 use super::downstream::ConnEventRecv;
                 use epics_ca_rs::server::ServerConnectionEvent;
                 loop {
@@ -1303,58 +1306,25 @@ impl GatewayServer {
                     }
                 }
             }))
-        } else {
-            None
-        };
+        });
 
         // Run downstream CaServer until either the server returns
         // (fatal I/O) or SIGINT/SIGTERM arrives (graceful
-        // shutdown). On signal we tear down upstream subscriptions
-        // first so the upstream IOC sees a clean disconnect, then
-        // abort the auxiliary tasks.
-        let downstream_result = {
-            let downstream_run = downstream.run();
-            tokio::pin!(downstream_run);
-            let ctrl_c = tokio::signal::ctrl_c();
-            tokio::pin!(ctrl_c);
-            tokio::select! {
-                r = &mut downstream_run => r.map(|()| RunEnd::Quit),
-                _ = &mut ctrl_c => {
-                    tracing::info!("ca-gateway-rs: SIGINT received — shutting down");
-                    self.upstream.shutdown().await;
-                    Ok(RunEnd::QuitServer)
-                }
-                // A stored Notify permit is honored even if it fired before
-                // we reached this select. Same teardown as SIGINT.
-                _ = self.shutdown.notified() => {
-                    tracing::info!("ca-gateway-rs: shutdown requested");
-                    self.upstream.shutdown().await;
-                    Ok(RunEnd::QuitServer)
-                }
-                end = quit_put => {
-                    self.upstream.shutdown().await;
-                    Ok(end)
-                }
+        // shutdown).
+        tokio::select! {
+            r = downstream.run() => r.map(|()| RunEnd::Quit),
+            _ = tokio::signal::ctrl_c() => {
+                tracing::info!("ca-gateway-rs: SIGINT received — shutting down");
+                Ok(RunEnd::QuitServer)
             }
-        };
-
-        // Cleanup
-        cleanup_handle.abort();
-        stats_handle.abort();
-        if let Some(h) = heartbeat_handle {
-            h.abort();
+            // A stored Notify permit is honored even if it fired before
+            // we reached this select. Same teardown as SIGINT.
+            _ = self.shutdown.notified() => {
+                tracing::info!("ca-gateway-rs: shutdown requested");
+                Ok(RunEnd::QuitServer)
+            }
+            end = quit_put => Ok(end),
         }
-        if let Some(h) = control_handle {
-            h.abort();
-        }
-        if let Some(h) = conn_handle {
-            h.abort();
-        }
-        // B11: stop the connection-event forwarder task spawned by
-        // `connection_events()` so it does not outlive the server.
-        downstream.stop_connection_events().await;
-
-        downstream_result
     }
 
     /// What runs the commands of the signals and of the control PVs.
@@ -3895,6 +3865,55 @@ mod tests {
             gw.access.store(acf).await;
         }
         gw
+    }
+
+    /// However a gateway ends, its upstream client ends with it, and the
+    /// descriptors of one that never served are closed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_gateway_that_ended_keeps_no_upstream_client() {
+        use super::super::stats::open_fd_count;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        // The first gateway opens what the process keeps for good.
+        drop(gateway_under(".* ALLOW\n", None, false).await);
+        for ended in ["dropped", "start failed", "stopped", "cancelled"] {
+            let before = open_fd_count();
+            let mut gw = gateway_under(".* ALLOW\n", None, false).await;
+            let client = Arc::downgrade(gw.upstream.client());
+            match ended {
+                "dropped" => drop(gw),
+                "start failed" => {
+                    gw.config.preload_path = Some("no such file".into());
+                    gw.run().await.expect_err("an unreadable preload file");
+                }
+                _ => {
+                    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+                    let stop = gw.shutdown_handle();
+                    let served = tokio::spawn(gw.run());
+                    tokio::task::block_in_place(|| drop(raw_ca::connect_and_handshake(addr)));
+                    if ended == "stopped" {
+                        stop.request();
+                        served.await.expect("no panic").expect("a clean end");
+                    } else {
+                        served.abort();
+                        served.await.expect_err("cancelled");
+                    }
+                }
+            }
+            until(&format!("{ended}: the client is dropped"), async || {
+                client.strong_count() == 0
+            })
+            .await;
+            if matches!(ended, "dropped" | "start failed") {
+                until(
+                    &format!("{ended}: its descriptors are closed"),
+                    async || open_fd_count() <= before,
+                )
+                .await;
+            }
+        }
     }
 
     /// `--putlog-all` records the put a read-only gateway or the access file

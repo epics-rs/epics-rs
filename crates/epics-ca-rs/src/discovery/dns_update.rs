@@ -311,14 +311,16 @@ impl Registration {
     fn new(reg: &DnsRegistration) -> Result<Self, ClientError> {
         let zone =
             Name::from_str(&reg.zone).map_err(|e| ClientError::from(format!("bad zone: {e}")))?;
-        let svc_type = parse_or_err(&format!("_epics-ca._tcp.{}", reg.zone))?;
+        let svc_type = Name::from_str(&format!("_epics-ca._tcp.{}", reg.zone))
+            .map_err(|e| ClientError::from(format!("bad zone: {e}")))?;
         let instance_fqdn = instance_fqdn(reg, &zone)
             .map_err(|e| ClientError::from(format!("bad instance name {:?}: {e}", reg.instance)))?;
         let host_fqdn = if reg.host.ends_with('.') {
-            parse_or_err(&reg.host)?
+            Name::from_str(&reg.host)
         } else {
-            parse_or_err(&format!("{}.{}", reg.host, reg.zone))?
-        };
+            Name::from_str(&format!("{}.{}", reg.host, reg.zone))
+        }
+        .map_err(|e| ClientError::from(format!("bad host name {:?}: {e}", reg.host)))?;
 
         let signer = match &reg.tsig {
             Some(key) => {
@@ -746,10 +748,6 @@ fn instance_fqdn(reg: &DnsRegistration, zone: &Name) -> Result<Name, String> {
     // how they are registered. It reads others as another name, or refuses them.
     let read = Name::from_str(&format!("{}._epics-ca._tcp.{}", reg.instance, reg.zone));
     Ok(read.ok().filter(|name| *name == fqdn).unwrap_or(fqdn))
-}
-
-fn parse_or_err(s: &str) -> Result<Name, ClientError> {
-    Name::from_str(s).map_err(|e| ClientError::from(format!("bad name {s:?}: {e}")))
 }
 
 // RTEMS-EXEC-MODEL-ALLOW(2): the module is built for the tokio backend only

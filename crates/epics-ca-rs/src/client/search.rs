@@ -1387,9 +1387,20 @@ impl SearchTransport {
     /// Parks forever without a UDP transport — the degradation shape the
     /// PVA client's optional beacon socket already used, and the reason the
     /// arm needs no `if` of its own.
-    async fn recv(&self, buf: &mut [u8]) -> std::io::Result<SearchDatagram> {
+    ///
+    /// An `EPICS_CA_ADDR_LIST` host name whose lookup ends meanwhile gets its
+    /// address here, where the engine waits.
+    async fn recv(&mut self, buf: &mut [u8]) -> std::io::Result<SearchDatagram> {
         match self {
-            Self::Udp(u) => u.socket.recv(buf).await,
+            Self::Udp(u) => {
+                let UdpTransport { socket, dests, .. } = &mut **u;
+                loop {
+                    tokio::select! {
+                        datagram = socket.recv(buf) => return datagram,
+                        () = dests.looked_up() => {}
+                    }
+                }
+            }
             Self::NameServersOnly => {
                 let _ = buf;
                 std::future::pending().await
@@ -1453,12 +1464,12 @@ impl SearchTransport {
         }
     }
 
-    /// Re-resolve every `EPICS_CA_ADDR_LIST` entry that was configured as a
-    /// hostname rather than an IP literal. No-op without a UDP transport —
-    /// the entries being refreshed are UDP destinations.
-    fn refresh_dns(&mut self) {
+    /// Look every host name in `EPICS_CA_ADDR_LIST` up again; [`Self::recv`]
+    /// takes the answers. No-op without a UDP transport — the names are of
+    /// UDP destinations.
+    fn look_up_hosts(&mut self) {
         match self {
-            Self::Udp(u) => u.dests.refresh_dns(),
+            Self::Udp(u) => u.dests.look_up_hosts(),
             Self::NameServersOnly => {}
         }
     }
@@ -1648,15 +1659,9 @@ async fn run_engine(
     let mut tick = interval(normal_tick);
     tick.tick().await; // skip immediate fire
 
-    // Periodic DNS refresh for `EPICS_CA_ADDR_LIST`
-    // entries whose `hostname` was set at startup (i.e. non-IP-literal
-    // entries). On each tick the engine calls
-    // `SearchDests::refresh_dns`; a changed resolution updates the
-    // entry's `sock` so subsequent `fire_searches` use the new IP.
-    // Period is operator-tunable via `EPICS_CA_DNS_REFRESH_SECS`;
-    // default 60 s balances responsiveness against DNS load. Literal
-    // IP entries (`hostname == None`) short-circuit inside
-    // `refresh_dns` so the cost is bounded by hostname count.
+    // Follows the host names in `EPICS_CA_ADDR_LIST` whose IOC moves. The
+    // default of `EPICS_CA_DNS_REFRESH_SECS`, 60 s, balances responsiveness
+    // against DNS load.
     let dns_refresh = epics_base_rs::runtime::env::get_lossy("EPICS_CA_DNS_REFRESH_SECS")
         .and_then(|s| s.parse().ok())
         .map_or(DEFAULT_DNS_REFRESH, Period::from_secs);
@@ -1728,7 +1733,7 @@ async fn run_engine(
             _ = governor.tick() => release_governed(&mut state, Instant::now()),
 
             _ = dns_refresh.tick() => {
-                transport.refresh_dns();
+                transport.look_up_hosts();
             }
         }
     }
@@ -1763,12 +1768,10 @@ async fn sleep_until_due(due: Option<Instant>) {
 /// resolved at startup forever, so a name server that moves behind a
 /// stable DNS name is lost until client restart (the epics-base#488
 /// family, which C fixed for neither list). The entry arrives here as an
-/// [`AddrEntry`](super::AddrEntry) and every redial re-resolves its
-/// hostname first — the same deviation, same primitive, and same
-/// keep-cached-IP-on-failure policy as the `EPICS_CA_ADDR_LIST` refresh
-/// (`SearchTransport::refresh_dns`). Literal-IP entries re-resolve to
-/// themselves; the extra lookup per redial is bounded by the CONN_TMO
-/// cadence.
+/// [`AddrEntry`](super::AddrEntry) and every redial looks its hostname up
+/// first ([`dial_addr`](super::AddrEntry::dial_addr)), as the
+/// `EPICS_CA_ADDR_LIST` refresh does (`SearchTransport::look_up_hosts`). The
+/// extra lookup per redial is bounded by the CONN_TMO cadence.
 async fn run_nameserver_connection(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut entry: super::AddrEntry,
@@ -1777,29 +1780,8 @@ async fn run_nameserver_connection(
     conn_tmo: Duration,
 ) {
     loop {
-        let prev_sock = entry.sock;
-        let addr = match entry.refresh_dns() {
-            Ok(new_sock) => {
-                if new_sock != prev_sock {
-                    tracing::info!(
-                        target: "epics_ca_rs::client::search",
-                        hostname = ?entry.hostname,
-                        old = %prev_sock,
-                        new = %new_sock,
-                        "ca-rs: EPICS_CA_NAME_SERVERS entry re-resolved"
-                    );
-                }
-                new_sock
-            }
-            Err(e) => {
-                tracing::debug!(
-                    target: "epics_ca_rs::client::search",
-                    hostname = ?entry.hostname,
-                    error = %e,
-                    "ca-rs: name-server DNS refresh failed; keeping cached IP"
-                );
-                entry.sock
-            }
+        let Some(addr) = dropping_searches(&mut outgoing_rx, entry.dial_addr()).await else {
+            return;
         };
         // The client's one dial (`transport::dial_ca`), which is also what
         // decides the transport: on a target with no reactor this circuit
@@ -4734,6 +4716,71 @@ mod tests {
             "Reconnect should be sent by the first early rung (32 ms); \
              took {elapsed:?}"
         );
+    }
+
+    /// A DNS server that answers nothing stops no SEARCH: the one below is
+    /// sent while the lookup of the other destination's name hangs.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn searches_go_on_while_a_host_name_is_looked_up() {
+        static DNS: crate::client::HeldResolver = crate::client::HeldResolver::new();
+        if own_process::rerun_with_env(&[
+            ("EPICS_CA_AUTO_ADDR_LIST", "NO"),
+            ("EPICS_CA_DNS_REFRESH_SECS", "1"),
+        ]) {
+            return;
+        }
+        let ioc = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("bind the searched IOC");
+        let ioc_addr = ioc.local_addr().expect("its address");
+        let mut dests = SearchDests::of(&[ioc_addr]);
+        dests.push_host(crate::client::AddrEntry::host(
+            "silent",
+            Ipv4Addr::LOCALHOST,
+            ioc_addr.port(),
+            |_| DNS.resolve(),
+        ));
+        let (req_tx, req_rx) = mpsc::unbounded_channel();
+        let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
+        let transport = SearchTransport::bind_udp(dests).expect("bind the engine's UDP socket");
+        let engine = tokio::spawn(run_engine(
+            epics_base_rs::runtime::task::Reactor::current()
+                .expect("the test driver enters an executor"),
+            transport,
+            NameServers {
+                entries: Vec::new(),
+                conn_tmo: crate::client::transport::TEST_CONN_TMO,
+            },
+            req_rx,
+            resp_tx,
+            std::sync::Arc::new(dashmap::DashMap::new()),
+            MIN_NORMAL_TICK,
+        ));
+        DNS.wait_begun();
+
+        let pv = "TEST:CA:DNS:PV";
+        req_tx
+            .send(SearchRequest::Schedule {
+                cid: 7,
+                pv_name: pv.into(),
+                reason: SearchReason::Initial,
+            })
+            .expect("the engine runs");
+        let mut buf = [0u8; 4096];
+        let searched = async {
+            loop {
+                let n = ioc.recv(&mut buf).await.expect("receive a SEARCH");
+                if buf[..n].windows(pv.len()).any(|w| w == pv.as_bytes()) {
+                    return;
+                }
+            }
+        };
+        // Half the time the lookup hangs for.
+        let searched = tokio::time::timeout(fact_budget::FACT_BUDGET / 2, searched).await;
+        DNS.answer(Ipv4Addr::LOCALHOST);
+        engine.abort();
+        searched.expect("a SEARCH while the lookup hangs");
     }
 
     /// End-to-end retry schedule of a search nothing answers, at the

@@ -260,7 +260,8 @@ When `EPICS_CA_NAME_SERVERS` is set, `run_engine` spawns one
 `EPICS_CA_NAMESERVER_QUEUE_DEPTH` frames (default 256, minimum 8).
 Each task:
 
-1. Re-resolves the entry's hostname, dials it with
+1. Looks the entry's hostname up again, keeping the last address when
+   that fails or takes over 5 s, dials it with
    `transport::dial_ca`, and after a failed dial or a retired circuit
    waits `EPICS_CA_CONN_TMO` before the next attempt, as libca
    `tcpRecvThread::connect` does

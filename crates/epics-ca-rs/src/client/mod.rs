@@ -54,6 +54,8 @@ use std::time::Duration;
 use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
+use epics_base_rs::runtime::task::ThreadPriority;
+use futures_util::FutureExt;
 use parking_lot::Mutex;
 
 // `channel` is `pub(crate)`, but `CaChannel::info` and `CaClient::cainfo`
@@ -821,7 +823,7 @@ impl CaClient {
         let nameserver_entries = parse_nameserver_list();
         // Build the per-address SNI registry. Two sources:
         // 1. EPICS_CA_NAME_SERVERS hostnames — live rows, re-keyed by
-        //    each entry's own `refresh_dns` so a nameserver that moves
+        //    each entry's own `poll_lookup` so a nameserver that moves
         //    behind a stable DNS name keeps its SNI override
         //    (epics-base#488 residual).
         // 2. EPICS_CA_TLS_SNI_MAP for IPs reached via UDP search
@@ -5023,40 +5025,21 @@ fn no_udp_socket(which: &str, e: std::io::Error) -> CaError {
     .into()
 }
 
-/// Resolve one `EPICS_CA_ADDR_LIST` SEARCH destination.
-/// `EPICS_CA_NAME_SERVERS` entries go through `parse_nameserver_list` instead.
-fn resolve_host(host: &str, port: u16) -> CaResult<SocketAddr> {
-    // Try direct IP parse first (fast path)
-    if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
-    }
-    // DNS resolution — prefer IPv4 (CA protocol is IPv4-only)
-    use std::net::ToSocketAddrs;
-    let addr_str = format!("{host}:{port}");
-    let addrs: Vec<SocketAddr> = addr_str
-        .to_socket_addrs()
-        .map_err(|e| CaError::Protocol(format!("cannot resolve '{host}': {e}")))?
-        .collect();
-    addrs
-        .iter()
-        .find(|a| a.is_ipv4())
-        .or(addrs.first())
-        .copied()
-        .ok_or_else(|| CaError::Protocol(format!("no addresses for '{host}'")))
-}
+/// Runs the lookups of configured host names: one blocks its thread until the
+/// resolver gives up, which takes as long as the site's DNS is silent.
+static HOST_LOOKUPS: OffloadPool = OffloadPool::new("CAC-DNS", ThreadPriority::Low);
 
-/// One entry in `EPICS_CA_ADDR_LIST` with its original DNS form
-/// retained — addresses the Launchpad #488 / GitHub #862/#863 family
-/// where startup-time-only DNS resolution leaves stale IPs after a
-/// peer restarts on a new IP.
-///
-/// `hostname == None` means the entry was a literal IPv4; nothing to
-/// re-resolve. `hostname == Some(name)` means the entry started life
-/// as a DNS name and a reconnection path may call `resolve_host`
-/// again to refresh `sock`.
-#[derive(Debug, Clone)]
+/// How long the redial of a name server waits for its host name's address
+/// before it dials the last one.
+const HOST_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// One entry of `EPICS_CA_ADDR_LIST` or `EPICS_CA_NAME_SERVERS`. It keeps the
+/// host name it was given by, so that a peer which moves is followed
+/// (epics-base#488, #862, #863).
 pub(crate) struct AddrEntry {
+    /// The last address the host name had, or the literal.
     pub sock: SocketAddr,
+    /// `None` for an IP literal.
     pub hostname: Option<String>,
     pub port: u16,
     /// TLS-only: SNI registry this entry publishes fresh resolutions
@@ -5064,6 +5047,20 @@ pub(crate) struct AddrEntry {
     /// `EPICS_CA_NAME_SERVERS` entries; `None` for addr-list entries.
     #[cfg(feature = "experimental-rust-tls")]
     sni: Option<std::sync::Arc<SniOverrides>>,
+    resolve: fn(&str) -> std::io::Result<Ipv4Addr>,
+    /// One at a time, so that a name whose server is silent holds one thread
+    /// and not one per attempt.
+    lookup: Option<Offloaded<std::io::Result<Ipv4Addr>>>,
+}
+
+impl std::fmt::Debug for AddrEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.sock)?;
+        match &self.hostname {
+            Some(host) => write!(f, " ({host})"),
+            None => Ok(()),
+        }
+    }
 }
 
 impl AddrEntry {
@@ -5074,40 +5071,143 @@ impl AddrEntry {
             port,
             #[cfg(feature = "experimental-rust-tls")]
             sni: None,
+            resolve: epics_libcom_rs::runtime::socket::host_to_ip_addr,
+            lookup: None,
         }
     }
 
-    /// Publish this entry's future [`refresh_dns`](Self::refresh_dns)
-    /// resolutions into `sni`, so a TLS data circuit to the re-resolved
-    /// address still finds the operator-supplied hostname.
+    /// Publish this entry's later resolutions into `sni`, so a TLS data
+    /// circuit to the re-resolved address still finds the operator-supplied
+    /// hostname.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn with_sni(mut self, sni: std::sync::Arc<SniOverrides>) -> Self {
         self.sni = Some(sni);
         self
     }
 
-    /// Re-resolve the hostname (if any) and return the freshened
-    /// SocketAddr. Returns `Ok(self.sock)` unchanged when there's
-    /// nothing to refresh (literal IP entry).
-    ///
-    /// Wired into the search engine's periodic
-    /// refresh task. The task runs every `EPICS_CA_DNS_REFRESH_SECS`
-    /// (default 60 s) and calls this on every `AddrEntry`; a
-    /// changed resolution updates `self.sock` so the next
-    /// `fire_searches` batch uses the fresh IP.
-    pub fn refresh_dns(&mut self) -> CaResult<SocketAddr> {
-        let Some(host) = self.hostname.as_deref() else {
-            return Ok(self.sock);
+    /// Look the host name up again, unless that is still under way. Returns
+    /// whether [`Self::poll_lookup`] has an answer to wait for.
+    pub fn look_up(&mut self) -> bool {
+        let Some(host) = &self.hostname else {
+            return false;
         };
-        let new_sock = resolve_host(host, self.port)?;
-        self.sock = new_sock;
-        // The one place a tracked hostname is ever resolved, so the SNI
-        // registry row can never lag the address actually being dialed.
-        #[cfg(feature = "experimental-rust-tls")]
-        if let Some(sni) = &self.sni {
-            sni.record_resolution(host, new_sock);
+        if self.lookup.is_some() {
+            tracing::debug!(entry = ?self, "ca-rs: host name still being looked up; keeping its address");
+            return true;
         }
-        Ok(new_sock)
+        let (host, resolve) = (host.clone(), self.resolve);
+        match HOST_LOOKUPS.run(move || resolve(&host)) {
+            Ok(lookup) => self.lookup = Some(lookup),
+            Err(e) => {
+                tracing::debug!(entry = ?self, error = %e, "ca-rs: no thread to look a host name up; keeping its address");
+            }
+        }
+        self.lookup.is_some()
+    }
+
+    /// Ready when the lookup under way has ended, its answer now
+    /// [`Self::sock`]; a failed one leaves the last address. Pending while
+    /// none is under way.
+    pub fn poll_lookup(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        let (Some(host), Some(lookup)) = (&self.hostname, &mut self.lookup) else {
+            return std::task::Poll::Pending;
+        };
+        let answer = std::task::ready!(std::pin::Pin::new(lookup).poll(cx));
+        self.lookup = None;
+        match answer {
+            Ok(ip) => {
+                let (old, new) = (self.sock, SocketAddr::from((ip, self.port)));
+                self.sock = new;
+                // The one place a tracked hostname gets a new address, so the
+                // SNI registry row can never lag the one being dialed.
+                #[cfg(feature = "experimental-rust-tls")]
+                if let Some(sni) = &self.sni {
+                    sni.record_resolution(host, new);
+                }
+                if new != old {
+                    tracing::info!(host, %old, %new, "ca-rs: host name has a new address");
+                }
+            }
+            Err(e) => {
+                tracing::debug!(entry = ?self, error = %e, "ca-rs: host name lookup failed; keeping its address");
+            }
+        }
+        std::task::Poll::Ready(())
+    }
+
+    /// The address to dial now: the host name's present one, or its last when
+    /// the lookup fails or takes longer than [`HOST_LOOKUP_TIMEOUT`].
+    pub async fn dial_addr(&mut self) -> SocketAddr {
+        // An answer that came after the last call stopped waiting: the last
+        // good address, but as old as that call.
+        let _ = std::future::poll_fn(|cx| self.poll_lookup(cx)).now_or_never();
+        if self.look_up() {
+            let answered = std::future::poll_fn(|cx| self.poll_lookup(cx));
+            let _ = epics_base_rs::runtime::task::timeout(HOST_LOOKUP_TIMEOUT, answered).await;
+        }
+        self.sock
+    }
+}
+
+/// A resolver that answers when the test says so.
+#[cfg(test)]
+pub(crate) struct HeldResolver {
+    /// Lookups begun, and the answer once there is one.
+    state: Mutex<(usize, Option<Ipv4Addr>)>,
+    changed: parking_lot::Condvar,
+}
+
+#[cfg(test)]
+impl HeldResolver {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: Mutex::new((0, None)),
+            changed: parking_lot::Condvar::new(),
+        }
+    }
+
+    pub(crate) fn resolve(&self) -> std::io::Result<Ipv4Addr> {
+        let mut state = self.state.lock();
+        state.0 += 1;
+        self.changed.notify_all();
+        self.changed
+            .wait_while_for(&mut state, |s| s.1.is_none(), fact_budget::FACT_BUDGET);
+        state.1.ok_or_else(|| std::io::ErrorKind::TimedOut.into())
+    }
+
+    /// Lookups begun.
+    #[cfg(tokio_backend)]
+    pub(crate) fn begun(&self) -> usize {
+        self.state.lock().0
+    }
+
+    #[cfg(tokio_backend)]
+    pub(crate) fn wait_begun(&self) {
+        let mut state = self.state.lock();
+        self.changed
+            .wait_while_for(&mut state, |s| s.0 == 0, fact_budget::FACT_BUDGET);
+        assert_ne!(state.0, 0, "no lookup began");
+    }
+
+    pub(crate) fn answer(&self, ip: Ipv4Addr) {
+        self.state.lock().1 = Some(ip);
+        self.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+impl AddrEntry {
+    /// The host name `name` at `ip`, looked up by `resolve` from here on.
+    pub(crate) fn host(
+        name: &str,
+        ip: Ipv4Addr,
+        port: u16,
+        resolve: fn(&str) -> std::io::Result<Ipv4Addr>,
+    ) -> Self {
+        Self {
+            resolve,
+            ..Self::new(SocketAddr::from((ip, port)), Some(name.into()), port)
+        }
     }
 }
 
@@ -5362,11 +5462,40 @@ mod addr_entry_tests {
     }
 
     #[test]
-    fn refresh_noop_for_literal_ip() {
-        let original_sock = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 5064));
-        let mut entry = AddrEntry::new(original_sock, None, 5064);
-        let refreshed = entry.refresh_dns().expect("noop refresh succeeds");
-        assert_eq!(refreshed, original_sock);
+    fn a_literal_has_nothing_to_look_up() {
+        let sock = SocketAddr::from(([10, 0, 0, 1], 5064));
+        let mut entry = AddrEntry::new(sock, None, 5064);
+        assert!(!entry.look_up());
+        assert_eq!(entry.dial_addr().now_or_never(), Some(sock));
+    }
+
+    /// The name server's redial does not wait out a silent DNS server, and
+    /// takes the answer that came after it stopped waiting.
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_waits_a_bounded_time_for_its_host_name() {
+        static DNS: HeldResolver = HeldResolver::new();
+        let last = Ipv4Addr::new(192, 0, 2, 1);
+        let moved = Ipv4Addr::new(192, 0, 2, 2);
+        let mut entry = AddrEntry::host("ns", last, 5064, |_| DNS.resolve());
+
+        assert_eq!(entry.dial_addr().await, SocketAddr::from((last, 5064)));
+        assert_eq!(entry.dial_addr().await, SocketAddr::from((last, 5064)));
+        DNS.wait_begun();
+        assert_eq!(DNS.begun(), 1, "one name has one lookup at a time");
+
+        DNS.answer(moved);
+        std::future::poll_fn(|cx| entry.poll_lookup(cx)).await;
+        assert_eq!(entry.sock, SocketAddr::from((moved, 5064)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_lookup_keeps_the_last_address() {
+        let last = Ipv4Addr::new(192, 0, 2, 1);
+        let mut entry = AddrEntry::host("ns", last, 5064, |_| {
+            Err(std::io::ErrorKind::NotFound.into())
+        });
+        assert_eq!(entry.dial_addr().await, SocketAddr::from((last, 5064)));
+        assert!(entry.look_up(), "the next dial looks it up again");
     }
 }
 
@@ -5439,7 +5568,7 @@ fn env_var_bytes(name: &[u8]) -> Option<Vec<u8>> {
 
 /// Live SNI / cert-verification-name registry, shared between the
 /// transport manager (reader, one [`SniOverrides::lookup`] per TLS
-/// connect) and every nameserver [`AddrEntry::refresh_dns`] (writer,
+/// connect) and every nameserver [`AddrEntry::poll_lookup`] (writer,
 /// one [`SniOverrides::record_resolution`] per successful re-resolve).
 ///
 /// Two layers, one meaning each:
@@ -5450,7 +5579,7 @@ fn env_var_bytes(name: &[u8]) -> Option<Vec<u8>> {
 ///   `EPICS_CA_NAME_SERVERS` entry given by name. Keyed by hostname,
 ///   not by resolved address, so a nameserver that moves behind a
 ///   stable DNS name cannot leave a stale address key behind: the same
-///   `refresh_dns` that redials the new address rewrites the row.
+///   lookup that gives the redial its new address rewrites the row.
 ///   (Replaces the startup-frozen `SocketAddr`-keyed snapshot — the
 ///   epics-base#488 residual that lost a moved nameserver's SNI
 ///   override until client restart.)
@@ -5587,7 +5716,7 @@ pub(crate) fn parse_nameserver_list() -> Vec<AddrEntry> {
     // `AddrEntry`, not a bare `SocketAddr`: the hostname must survive to
     // the per-nameserver circuit so its redial path can re-resolve DNS
     // (the same Launchpad-#488 family `EPICS_CA_ADDR_LIST` already
-    // handles via `AddrEntry::refresh_dns`). The resolved port carries
+    // handles via `AddrEntry::look_up`). The resolved port carries
     // over — explicit `host:port` entries keep it, bare hostnames got
     // `default_server_port` above.
     let out: Vec<AddrEntry> = crate::iocinf::add_addr_to_channel_access_address_list(
@@ -5842,13 +5971,13 @@ mod tls_sni_config_tests {
     }
 
     /// epics-base#488 residual: the SNI row must follow the hostname,
-    /// not the address it resolved to at startup. `refresh_dns` — the
-    /// one place a tracked hostname is resolved — rewrites the row, so
+    /// not the address it resolved to at startup. `poll_lookup` — the
+    /// one place a tracked hostname gets a new address — rewrites the row, so
     /// a TLS circuit to the moved nameserver's new address still gets
     /// its hostname and the stale address stops matching.
     #[cfg(feature = "experimental-rust-tls")]
-    #[test]
-    fn a_moved_nameserver_keeps_its_sni_override() {
+    #[epics_macros_rs::epics_test]
+    async fn a_moved_nameserver_keeps_its_sni_override() {
         let stale: SocketAddr = "192.0.2.1:5064".parse().unwrap();
         let sni = std::sync::Arc::new(SniOverrides::new(
             std::collections::HashMap::new(),
@@ -5858,7 +5987,7 @@ mod tls_sni_config_tests {
 
         // The nameserver task's redial path: refresh through the entry.
         let mut entry = AddrEntry::new(stale, Some("localhost".into()), 5064).with_sni(sni.clone());
-        let fresh = entry.refresh_dns().expect("localhost resolves");
+        let fresh = entry.dial_addr().await;
         assert_ne!(fresh, stale, "precondition: the resolution moved");
         assert_eq!(sni.lookup(fresh).as_deref(), Some("localhost"));
         assert_eq!(

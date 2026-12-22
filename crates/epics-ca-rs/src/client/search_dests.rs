@@ -1,7 +1,9 @@
 //! Where the UDP SEARCHes go.
 
+use std::future::poll_fn;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::net::iface_v4;
@@ -233,26 +235,30 @@ impl SearchDests {
         &self.union
     }
 
-    /// Resolve the operator's host names again.
-    pub(crate) fn refresh_dns(&mut self) {
+    /// Look the operator's host names up again. [`Self::looked_up`] takes the
+    /// answers; until then, or without one, a name keeps its last address.
+    pub(crate) fn look_up_hosts(&mut self) {
         for entry in &mut self.operator {
-            let old = entry.sock;
-            match entry.refresh_dns() {
-                Ok(new) if new != old => tracing::info!(
-                    hostname = ?entry.hostname,
-                    %old,
-                    %new,
-                    "ca-rs: EPICS_CA_ADDR_LIST entry re-resolved"
-                ),
-                Ok(_) => {}
-                Err(e) => tracing::debug!(
-                    hostname = ?entry.hostname,
-                    error = %e,
-                    "ca-rs: DNS refresh failed; keeping cached IP"
-                ),
-            }
+            entry.look_up();
         }
-        self.unite();
+    }
+
+    /// Until a lookup ends, whose answer is then in [`Self::current`]. Never,
+    /// while none is under way.
+    pub(crate) async fn looked_up(&mut self) {
+        poll_fn(|cx| {
+            let mut ended = false;
+            for entry in &mut self.operator {
+                ended |= entry.poll_lookup(cx).is_ready();
+            }
+            if ended {
+                self.unite();
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
     }
 
     fn named(&self) -> impl Iterator<Item = SocketAddr> {
@@ -288,10 +294,16 @@ impl SearchDests {
         dests.set(list.to_vec());
         dests
     }
+
+    pub(crate) fn push_host(&mut self, entry: AddrEntry) {
+        self.operator.push(entry);
+        self.unite();
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::HeldResolver;
     use super::*;
     use std::cell::RefCell;
 
@@ -444,16 +456,39 @@ mod tests {
 
     /// The application's address stays when a host name in
     /// `EPICS_CA_ADDR_LIST` that was at it moves.
-    #[test]
-    fn an_added_address_outlives_a_host_name_at_it() {
-        let host = AddrEntry::new(at(NIC_A), Some("localhost".into()), 5064);
+    #[epics_macros_rs::epics_test]
+    async fn an_added_address_outlives_a_host_name_at_it() {
+        let host = AddrEntry::host("ioc", NIC_A, 5064, |_| Ok(NIC_B));
         let mut dests = SearchDests {
             operator: vec![host],
             ..SearchDests::default()
         };
         dests.add(at(NIC_A));
-        dests.refresh_dns();
-        assert_eq!(dests.current(), [at(Ipv4Addr::LOCALHOST), at(NIC_A)]);
+        dests.look_up_hosts();
+        dests.looked_up().await;
+        assert_eq!(dests.current(), [at(NIC_B), at(NIC_A)]);
+    }
+
+    /// A name whose DNS server is silent keeps its address and holds no other
+    /// name back.
+    #[epics_macros_rs::epics_test]
+    async fn a_silent_lookup_delays_no_other_host_name() {
+        static DNS: HeldResolver = HeldResolver::new();
+        let moved = Ipv4Addr::new(10, 0, 1, 255);
+        let mut dests = SearchDests {
+            operator: vec![
+                AddrEntry::host("silent", NIC_A, 5064, |_| DNS.resolve()),
+                AddrEntry::host("ioc", NIC_B, 5064, |_| Ok(Ipv4Addr::LOCALHOST)),
+            ],
+            ..SearchDests::default()
+        };
+        dests.look_up_hosts();
+        dests.looked_up().await;
+        assert_eq!(dests.current(), [at(NIC_A), at(Ipv4Addr::LOCALHOST)]);
+
+        DNS.answer(moved);
+        dests.looked_up().await;
+        assert_eq!(dests.current(), [at(moved), at(Ipv4Addr::LOCALHOST)]);
     }
 
     /// A push backend scans once and streams only what changes after.

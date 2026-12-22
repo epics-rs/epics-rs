@@ -160,21 +160,23 @@ lets the IOC do it itself:
   interval, so records that the zone lost come back. So does one that two
   IOCs have in common, such as an empty `TXT` at a shared instance name,
   after the first of them to stop has deleted it;
-- on graceful shutdown the IOC's `SRV` and `TXT` records are deleted, and
-  the `PTR` record too unless another IOC is still registered under the
-  same instance name. Dropping a `DnsUpdater` sends these deletes without
-  waiting for them, so call `DnsUpdater::shutdown().await` before the
-  process exits. It returns once the server has answered, or after 2
-  seconds, when the records may still be in the zone; the log says which.
-  An `UPDATE` that the server has not answered yet may be applied later, so
-  the deletes are also sent after it on its own connection. If the IOC has
-  exited before the server gets to them, BIND deletes the `SRV` and `TXT`
-  records but closes the connection before it reaches the `PTR` record's
-  delete. A client that finds this `PTR` record logs that the name has no
-  `SRV` record and goes on; the next IOC to stop under the name deletes it.
-  An IOC restarted while the DNS server hangs can lose its new records until
-  the next `keepalive` (30 seconds by default), if the server then serves the
-  new IOC's connection before those of the old one.
+- on graceful shutdown, SIGTERM and SIGINT included, the IOC's `SRV` and
+  `TXT` records are deleted, and the `PTR` record too unless another IOC is
+  still registered under the same instance name. Dropping a `DnsUpdater`
+  sends these deletes without waiting for them, so call
+  `DnsUpdater::shutdown().await` before the process exits. It returns once
+  the server has answered, or after 2 seconds, when the records may still be
+  in the zone; the log says which, and the console says so if they may be.
+  An `UPDATE` that the server has not
+  answered yet may be applied later, so the deletes are also sent after it
+  on its own connection. If the IOC has exited before the server gets to
+  them, BIND deletes the `SRV` and `TXT` records but closes the connection
+  before it reaches the `PTR` record's delete. A client that finds this
+  `PTR` record logs that the name has no `SRV` record and goes on; the next
+  IOC to stop under the name deletes it. An IOC restarted while the DNS
+  server hangs can lose its new records until the next `keepalive` (30
+  seconds by default), if the server then serves the new IOC's connection
+  before those of the old one.
 
 An IOC that crashes, or whose host dies, leaves its records in the zone:
 DNS does not expire them, since a TTL only limits how long a client may
@@ -182,7 +184,18 @@ cache an answer. Until they are gone, a discovering client sends its
 searches to that address as well, and gets no answer from it. The IOC's
 next registration deletes the old `SRV` record, within the limits above,
 but not one for another host, nor a `TXT` record with other values: after
-such a change, delete them by hand (`nsupdate`).
+such a change, delete them by hand (`nsupdate`). Up to 0.38.2 a full host
+name got the zone added, as in `ioc1.facility.local.facility.local`; that
+counts as the same host.
+
+The host that the `SRV` record names is one in the zone or a full name:
+
+- `--dns-update-host` is a full name if it ends with a dot or lies in the
+  zone, so `ioc1.facility.local` is one in the zone `facility.local.`. The
+  zone is added to any other: `ioc1` gives `ioc1.facility.local`, and
+  `ioc1.example.org` needs the dot at its end, as in `ioc1.example.org.`;
+- `$HOSTNAME` or the system's host name is a full name if it has a dot in it;
+- the `host` of a `DnsRegistration` is a full name only if it ends with a dot.
 
 ```bash
 softioc-rs --pv MOTOR:X:VAL:double:0.0 \

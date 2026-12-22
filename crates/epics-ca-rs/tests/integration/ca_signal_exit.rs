@@ -32,8 +32,19 @@ impl Drop for Ioc {
 /// This test run again as the child, with the drain grace `drain` and
 /// `ignore` at `SIG_IGN`.
 fn spawn_child(test: &str, drain: Option<&str>, ignore: Option<i32>) -> (Ioc, Receiver<String>) {
+    spawn_child_with(test, drain, ignore, &[])
+}
+
+/// [`spawn_child`] with `vars` set as well.
+fn spawn_child_with(
+    test: &str,
+    drain: Option<&str>,
+    ignore: Option<i32>,
+    vars: &[(&str, String)],
+) -> (Ioc, Receiver<String>) {
     let mut child = own_process::Child::new(test);
     let cmd = child.command();
+    cmd.envs(vars.iter().map(|(k, v)| (k, v)));
     // Held open: at EOF the shell ends and the IOC exits, as C's does.
     cmd.stdin(Stdio::piped());
     if let Some(grace) = drain {
@@ -601,7 +612,7 @@ mod with_a_write_open {
                     let _ = std::io::stdin().read_line(&mut String::new());
                     exit::exit(3)
                 });
-                server.run().await.unwrap();
+                saving().await.run().await.unwrap();
             });
         }
         check(

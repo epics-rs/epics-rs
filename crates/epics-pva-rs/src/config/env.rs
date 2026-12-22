@@ -164,7 +164,8 @@ impl PvaConfigDefs {
 }
 
 /// Parse a `EPICS_PVA_ADDR_LIST`-style string into a list of
-/// `SocketAddr`, discarding any per-entry multicast modifiers. Entries are
+/// `SocketAddr`, discarding any per-entry multicast modifiers but a v6
+/// group's interface, which is its scope. Entries are
 /// **whitespace-separated** (pvxs `split_addr_into`, `config.cpp:151-183`);
 /// each is an `<addr>[,ttl][@iface]` [`Endpoint`] whose address is kept.
 /// Accepts plain IPs (gets `default_port` appended), `ip:port`, DNS
@@ -178,8 +179,8 @@ impl PvaConfigDefs {
 /// instead.
 pub fn parse_addr_list_with_port(env: &str, default_port: u16) -> Vec<SocketAddr> {
     parse_endpoints_with_port(env, default_port)
-        .into_iter()
-        .map(|e| e.addr)
+        .iter()
+        .map(Endpoint::scoped_addr)
         .collect()
 }
 
@@ -271,6 +272,18 @@ impl Endpoint {
             ttl: -1,
             iface,
         }
+    }
+
+    /// The endpoint for a caller that takes an address alone: a v6 group's
+    /// `iface` is its scope again, the reverse of [`Self::on`].
+    pub(crate) fn scoped_addr(&self) -> SocketAddr {
+        let mut addr = self.addr;
+        if let (SocketAddr::V6(group), Some(iface)) = (&mut addr, &self.iface)
+            && group.ip().is_multicast()
+        {
+            group.set_scope_id(super::IfaceMap::current().index_of(iface));
+        }
+        addr
     }
 
     /// The TTL / hop limit pvxs `mcast_prep_sendto` sets for this endpoint
@@ -1929,6 +1942,29 @@ mod tests {
         let unicast = Endpoint::parse("[fe80::1%lo]:45990", 5076).unwrap();
         assert_eq!(unicast.iface, None);
         assert!(matches!(unicast.addr, SocketAddr::V6(a) if a.scope_id() == lo));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_addr_list_keeps_a_v6_groups_interface_as_its_scope() {
+        let lo = super::super::IfaceMap::current().index_of("lo");
+        let v6 = |ip: &str, scope| {
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip.parse().unwrap(),
+                5076,
+                0,
+                scope,
+            ))
+        };
+        for (entry, addr) in [
+            ("[ff02::42:1%lo]:5076", v6("ff02::42:1", lo)),
+            ("[ff02::42:1]:5076@lo", v6("ff02::42:1", lo)),
+            ("[ff02::42:1]:5076", v6("ff02::42:1", 0)),
+            ("[fe80::1%lo]:5076", v6("fe80::1", lo)),
+            ("[fe80::1]:5076@lo", v6("fe80::1", 0)),
+        ] {
+            assert_eq!(parse_addr_list_with_port(entry, 5076), [addr], "{entry}");
+        }
     }
 
     /// A malformed entry fails with the `what()` pvxs's `SockEndpoint` throws.

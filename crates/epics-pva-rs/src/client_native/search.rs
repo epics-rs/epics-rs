@@ -58,8 +58,8 @@ fn auto_addr_list_enabled() -> bool {
 pub fn build_search_targets(extra: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
     search_endpoints(extra)
-        .into_iter()
-        .map(|e| e.addr)
+        .iter()
+        .map(Endpoint::scoped_addr)
         .filter(|a| seen.insert(*a))
         .collect()
 }
@@ -204,6 +204,19 @@ mod tests {
         assert_eq!(v[0].port(), 5076);
         assert_eq!(v[1].port(), 5076);
         assert_eq!(v[1].ip(), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_v6_group_on_two_interfaces_is_two_targets() {
+        let lo = crate::config::IfaceMap::current().index_of("lo");
+        let on = |scope| {
+            let group = std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0x42, 1);
+            SocketAddr::V6(std::net::SocketAddrV6::new(group, 5076, 0, scope))
+        };
+        let targets = build_search_targets(&[on(lo), on(0), on(lo)]);
+        assert_eq!(targets[..2], [on(lo), on(0)]);
+        assert!(!targets[2..].contains(&on(lo)), "{targets:?}");
     }
 
     #[test]

@@ -1200,9 +1200,11 @@ pub struct PolicyHost(String);
 
 impl PolicyHost {
     /// The bracket-less host form of a peer address (`192.0.2.1`, `::1`),
-    /// which is the shape `from_hosts` holds after resolution.
+    /// which is the shape `from_hosts` holds after resolution. An IPv4 peer
+    /// of a dual-stack listener arrives IPv4-mapped (`::ffff:192.0.2.1`) and
+    /// is the same host as over IPv4.
     pub fn from_peer(peer: std::net::SocketAddr) -> Self {
-        PolicyHost(peer.ip().to_string())
+        PolicyHost(peer.ip().to_canonical().to_string())
     }
 
     /// Same, from the `"ip:port"` string a `WriteContext` carries.
@@ -3924,6 +3926,16 @@ mod tests {
             PolicyHost::from_peer_str("[::1]:5064").map(|h| h.as_str().to_string()),
             Some("::1".to_string()),
             "IPv6 is bracket-less once it is a policy host"
+        );
+        assert_eq!(
+            PolicyHost::from_peer_str("[::ffff:192.0.2.7]:44321").map(|h| h.as_str().to_string()),
+            Some("192.0.2.7".to_string()),
+            "a dual-stack listener's IPv4 peer is the IPv4 host"
+        );
+        assert_eq!(
+            PolicyHost::from_peer_str("[::192.0.2.7]:44321").map(|h| h.as_str().to_string()),
+            Some("::c000:207".to_string()),
+            "an IPv4-compatible address is not an IPv4 host"
         );
         for not_a_peer in [
             "opi-1",               // a claimed name

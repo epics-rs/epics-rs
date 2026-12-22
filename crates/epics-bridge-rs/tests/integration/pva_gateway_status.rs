@@ -6,6 +6,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::sync::Arc;
+use std::time::Duration;
 
 use epics_base_rs::runtime::task::{Instant, Period, deadline_from_now};
 use epics_bridge_rs::pva_gateway::{
@@ -509,6 +510,75 @@ async fn as_test_judges_a_named_user_by_the_method_it_names() {
             &ScalarValue::Boolean(put),
             "{args:?}"
         );
+    }
+}
+
+/// An IPv4 peer of a dual-stack listener, the default bind, reaches the
+/// gateway IPv4-mapped. `DENY FROM` its dotted address refuses it GET and
+/// PUT, `asTest` answers what those are answered, for the caller and for a
+/// mapped `peer=`, and a name the rule does not cover is served.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ipv4_mapped_peer_is_judged_by_its_ipv4_host() {
+    let source = SharedSource::new();
+    for name in ["ST:A", "ST:HOSTED"] {
+        let pv = SharedPV::build_mailbox();
+        let (desc, value) = nt_double(2.5);
+        pv.open(desc, value).unwrap();
+        source.add(name, pv);
+    }
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+    let acf =
+        "HAG(here) {127.0.0.1}\nASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { HAG(here) }\n}\n";
+    let (policy, _dir) = policy(acf, ".* ALLOW\nST:HOSTED DENY FROM 127.0.0.1\n").await;
+    let up = PvaClient::builder()
+        .server_addr(us.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
+    let mapped = PvaServerConfig {
+        bind_ip: Ipv4Addr::LOCALHOST.to_ipv6_mapped().into(),
+        ..PvaServerConfig::isolated()
+    };
+    let gw = MultiTenantPvaGatewayBuilder::new()
+        .add_upstream("up", Arc::new(up))
+        .add_downstream("down", mapped, &["up"], None)
+        .downstream_policy(policy, None)
+        .downstream_status_prefix("GW:")
+        .start(&reactor())
+        .expect("gateway starts");
+    let port = gw.downstream("down").expect("downstream").tcp_addr().port();
+    let alice = |timeout| {
+        PvaClient::builder()
+            .server_addr(SocketAddr::from((Ipv4Addr::LOCALHOST, port)))
+            .user("alice")
+            .timeout(timeout)
+            .build()
+    };
+    // A refused channel is retried until the operation's own timeout.
+    let refused = alice(Duration::from_secs(1));
+    let alice = alice(FACT_BUDGET);
+
+    alice.pvput("ST:A", "3").await.expect("an uncovered name");
+    let (got, put) = tokio::join!(refused.pvget("ST:HOSTED"), refused.pvput("ST:HOSTED", "3"));
+    got.expect_err("GET refused");
+    put.expect_err("PUT refused");
+
+    for peer in [&[][..], &[("peer", "::ffff:127.0.0.1")]] {
+        let mine = as_test(&alice, &[&[("pv", "ST:A")], peer].concat())
+            .await
+            .expect("asTest");
+        assert_eq!(
+            scalar(path(&mine, "peer")),
+            &ScalarValue::String("127.0.0.1".into())
+        );
+        assert_eq!(
+            scalar(path(&mine, "permission.put")),
+            &ScalarValue::Boolean(true)
+        );
+        let denied = as_test(&alice, &[&[("pv", "ST:HOSTED")], peer].concat())
+            .await
+            .unwrap_err();
+        assert!(denied.contains("Denied"), "{denied}");
     }
 }
 

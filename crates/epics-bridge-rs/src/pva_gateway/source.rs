@@ -2043,19 +2043,18 @@ impl ServerPolicy {
     pub(crate) async fn access_test(
         &self,
         name: &[u8],
-        host: std::net::IpAddr,
+        host: &PolicyHost,
         user: &[u8],
         roles: &[epics_base_rs::types::PvString],
         method: &str,
         authority: &str,
     ) -> Option<AccessTest> {
-        self.policy
-            .upstream_of(name, Some(SocketAddr::new(host, 0)))?;
+        self.policy.upstream_for(name, Some(host))?;
         let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), name);
         let checked = self
             .policy
             .gate
-            .check_with_roles(name, &host.to_string(), user, roles, method, authority)
+            .check_with_roles(name, host.as_str(), user, roles, method, authority)
             .await;
         Some(AccessTest { asg, asl, checked })
     }

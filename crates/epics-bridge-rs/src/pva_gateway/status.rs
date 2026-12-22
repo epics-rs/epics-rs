@@ -34,6 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use super::channel_cache::ChannelCache;
 use super::middleware::{Layer, ReadOnlyLayer};
 use super::source::{GatewayChannelSource, ServerPolicy};
+use crate::pvlist::PolicyHost;
 
 /// p4p `App.run`'s period between two updates of the status PVs.
 pub(crate) const STATS_PERIOD: Period = Period::from_secs(NonZeroU64::new(30).unwrap());
@@ -921,19 +922,20 @@ impl StatusRpcSource {
                 authority = ctx.creds.authority.clone();
             }
         }
-        let mut peer = query_string(args, "peer");
-        if peer.is_empty() {
-            peer = ctx.peer.ip().to_string();
-        }
-        if user.is_empty() || peer.is_empty() || pv.is_empty() {
+        if user.is_empty() || pv.is_empty() {
             return Err("Missing required arguments pv= user= and peer=".to_owned());
         }
-        let host = self.resolve(peer).await?;
+        let peer = query_string(args, "peer");
+        let host = PolicyHost::from_peer(if peer.is_empty() {
+            ctx.peer
+        } else {
+            self.resolve(peer).await?
+        });
         let Some(test) = self
             .policy
             .access_test(
                 pv.as_bytes(),
-                host,
+                &host,
                 user.as_bytes(),
                 &roles,
                 &method,
@@ -946,7 +948,7 @@ impl StatusRpcSource {
         Ok(permission_value(
             &pv,
             &user,
-            host,
+            &host,
             &roles,
             &test.asg,
             test.asl,
@@ -955,12 +957,12 @@ impl StatusRpcSource {
     }
 
     /// p4p's `socket.gethostbyname(peer)`, which also takes a host:port here.
-    async fn resolve(&self, peer: String) -> Result<IpAddr, String> {
+    async fn resolve(&self, peer: String) -> Result<SocketAddr, String> {
         if let Ok(ip) = peer.parse::<IpAddr>() {
-            return Ok(ip);
+            return Ok(SocketAddr::new(ip, 0));
         }
         if let Ok(addr) = peer.parse::<SocketAddr>() {
-            return Ok(addr.ip());
+            return Ok(addr);
         }
         let lookup = self.reactor.spawn_blocking(move || {
             let addrs: Vec<SocketAddr> = (peer.as_str(), 0)
@@ -971,7 +973,7 @@ impl StatusRpcSource {
                 .iter()
                 .find(|a| a.is_ipv4())
                 .or(addrs.first())
-                .map(SocketAddr::ip)
+                .copied()
                 .ok_or_else(|| format!("cannot resolve '{peer}': no address"))
         });
         lookup
@@ -1147,7 +1149,7 @@ fn permission_desc() -> FieldDesc {
 fn permission_value(
     pv: &str,
     user: &str,
-    host: IpAddr,
+    host: &PolicyHost,
     roles: &[PvString],
     asg: &str,
     asl: u8,
@@ -1156,7 +1158,7 @@ fn permission_value(
     let mut v = Value::create_from(permission_desc());
     set(&mut v, "pv", pv);
     set(&mut v, "account", user);
-    set(&mut v, "peer", host.to_string());
+    set(&mut v, "peer", host.as_str());
     set_array(
         &mut v,
         "roles",

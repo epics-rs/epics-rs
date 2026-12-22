@@ -6,13 +6,14 @@
 use epics_base_rs::types::RecordName;
 use futures_util::FutureExt;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
 use crate::proto::{MessageType, Status};
 use crate::pvdata::flat::FlatValue;
 use crate::pvdata::{FieldDesc, NoConvert, PvField, PvStructure, RpcReply, ScalarValue, convert};
+use crate::server_native::shared_pv::SealQueue;
 pub use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 pub use epics_base_rs::server::database::ProcessMode;
 
@@ -888,13 +889,43 @@ pub struct ChannelControl(Arc<ChannelControlInner>);
 struct ChannelControlInner {
     sid: u32,
     close: mpsc::UnboundedSender<ChannelControl>,
+    monitors: Mutex<ChannelMonitors>,
+}
+
+/// What [`ChannelControl::close`] ends at the source's call, ahead of the
+/// connection destroying the channel.
+enum ChannelMonitors {
+    /// The channel's monitors.
+    Open(Vec<Weak<dyn SealQueue>>),
+    Closed,
 }
 
 impl ChannelControl {
     /// Channel `sid` of a connection that takes its [`Self::close`]
     /// requests from `close`.
     pub fn new(sid: u32, close: mpsc::UnboundedSender<ChannelControl>) -> Self {
-        Self(Arc::new(ChannelControlInner { sid, close }))
+        Self(Arc::new(ChannelControlInner {
+            sid,
+            close,
+            monitors: Mutex::new(ChannelMonitors::Open(Vec::new())),
+        }))
+    }
+
+    /// The source opened a monitor on the channel, which `queue` ends.
+    /// On a channel closed before that there is nothing to end: the server
+    /// drops the monitor with its INIT.
+    pub(crate) fn adopt_monitor(&self, queue: Arc<dyn SealQueue>) {
+        let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        let ChannelMonitors::Open(queues) = &mut *monitors else {
+            return false;
+        };
+        if let Some(queue) = queue {
+            if queues.len() == queues.capacity() {
+                queues.retain(|q| q.strong_count() > 0);
+            }
+            queues.push(Arc::downgrade(&queue));
+        }
+        true
     }
 
     /// The channel's server id on its connection.
@@ -906,8 +937,20 @@ impl ChannelControl {
     /// `DESTROY_CHANNEL`, as pvxs `ServerChannelControl::close`
     /// (`serverchan.cpp:130-157`); a no-op once the channel or its
     /// connection has closed.
+    ///
+    /// The channel's monitors take nothing more from here on: a source that
+    /// drops them next has not ended their streams, so the client sees a
+    /// disconnect and searches for the name again.
     pub fn close(&self) {
-        let _ = self.0.close.send(self.clone());
+        let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        if let ChannelMonitors::Open(queues) =
+            std::mem::replace(&mut *monitors, ChannelMonitors::Closed)
+        {
+            for queue in queues.iter().filter_map(Weak::upgrade) {
+                queue.seal();
+            }
+            let _ = self.0.close.send(self.clone());
+        }
     }
 }
 
@@ -2539,7 +2582,7 @@ impl PlainMonitor {
         }
     }
 
-    fn sealer(&self) -> Option<Arc<dyn crate::server_native::shared_pv::SealQueue>> {
+    fn sealer(&self) -> Option<Arc<dyn SealQueue>> {
         match &self.0 {
             PlainMonitorKind::Ring(ring) => Some(ring.sealer()),
             PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => None,
@@ -2639,7 +2682,7 @@ impl<T> MonitorStream<T> {
 
     /// What closes the op's own queue when the op ends; `None` for a stream
     /// the server drains, which its reader closes ([`Self::close`]).
-    pub(crate) fn sealer(&self) -> Option<Arc<dyn crate::server_native::shared_pv::SealQueue>>
+    pub(crate) fn sealer(&self) -> Option<Arc<dyn SealQueue>>
     where
         T: Send + 'static,
     {

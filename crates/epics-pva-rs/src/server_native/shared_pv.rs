@@ -230,7 +230,8 @@ struct MonitorQueueShared<T> {
     stat: std::sync::OnceLock<Arc<super::peers::MonitorStat>>,
 }
 
-/// A ring's queue as the op it serves holds it.
+/// A monitor's queue, a ring's own or the whole op's, as whoever ends the op
+/// holds it.
 pub(crate) trait SealQueue: Send + Sync {
     /// The op ended: queue nothing from now on. What is queued, the
     /// producer's end included, stays for the reader.

@@ -748,7 +748,38 @@ struct OpenedMonitor {
     /// The source's watermarks, clamped once here so the subscriber (LOW)
     /// and the ACK dispatch (HIGH) read the same pair.
     wm_levels: Option<(usize, usize)>,
+    end: Arc<MonitorOpEnd>,
     seed: MonitorSeed,
+}
+
+/// The one way a MONITOR op ends, whoever ends it: its channel's
+/// [`ChannelControl::close`] at the source's call, or [`MonitorStartControl`]
+/// for the read loop.
+struct MonitorOpEnd {
+    turn: Arc<MonitorTurn>,
+    /// The source's own queue, when the op sends from it directly.
+    queue: Option<Arc<dyn SealQueue>>,
+}
+
+impl MonitorOpEnd {
+    fn new(turn: Arc<MonitorTurn>, queue: Option<Arc<dyn SealQueue>>) -> Arc<Self> {
+        Arc::new(Self { turn, queue })
+    }
+
+    /// The queue is sealed first: an ended op still sends what its queue
+    /// holds, which must be what the source posted before the end.
+    fn end(&self, input: TurnInput) {
+        if let Some(queue) = &self.queue {
+            queue.seal();
+        }
+        self.turn.apply(input);
+    }
+}
+
+impl SealQueue for MonitorOpEnd {
+    fn seal(&self) {
+        self.end(TurnInput::End);
+    }
 }
 
 /// The raw path's subscription when the op takes whole frames and its
@@ -766,13 +797,6 @@ impl MonitorSeed {
         match self {
             Self::Raw(opening) => opening.first_look(turn),
             Self::Decoded(opening) => opening.first_look(turn),
-        }
-    }
-
-    fn sealer(&self) -> Option<Arc<dyn SealQueue>> {
-        match self {
-            Self::Raw(opening) => opening.seed.updates.sealer(),
-            Self::Decoded(opening) => opening.seed.updates.sealer(),
         }
     }
 }
@@ -2415,6 +2439,23 @@ struct OpState {
 }
 
 impl OpState {
+    /// A MONITOR ACK's `count` added to the pipeline window, which gives the
+    /// subscriber its reply due again when the window was spent.
+    fn refill_window(&self, count: u32) {
+        use std::sync::atomic::Ordering;
+        let Some(w) = &self.monitor_window else {
+            return;
+        };
+        let before = w.update(Ordering::SeqCst, Ordering::Relaxed, |cur| {
+            cur.saturating_add(count)
+        });
+        if before == 0
+            && let Some(ctl) = &self.monitor_start_ctl
+        {
+            ctl.end.turn.apply(TurnInput::Refill);
+        }
+    }
+
     /// Take the monitor Executing → Idle; a reply its subscriber had due
     /// still goes out ([`MonitorTurn`]).
     fn pause_monitor(&self) {
@@ -2915,7 +2956,7 @@ impl MonitorGateDriver {
 /// believing it is still producing, and a DESTROY following a
 /// PAUSE/CANCEL does not double-fire `false`.
 ///
-/// The edge is the op's [`MonitorTurn`] phase changing, which is also what
+/// The edge follows the op's [`MonitorTurn`] phase, which is also what
 /// the subscriber's emit gate and its source's [`crate::server_native::
 /// source::MonitorGate`] (QSRV `db_event_enable`/`db_event_disable` on
 /// STOP/RESUME) follow, so the source-level pause vote and the per-op
@@ -2924,16 +2965,16 @@ struct MonitorStartControl {
     src: DynSource,
     pv_name: RecordName,
     ctx: crate::server_native::source::ChannelContext,
-    turn: Arc<MonitorTurn>,
-    /// The source's own queue, when the op sends from it directly.
-    queue: Option<Arc<dyn SealQueue>>,
+    end: Arc<MonitorOpEnd>,
+    /// The last `notify_monitor_start` told the source to start.
+    started: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for MonitorStartControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MonitorStartControl")
             .field("pv_name", &self.pv_name)
-            .field("turn", &self.turn.get())
+            .field("turn", &self.end.turn.get())
             .finish_non_exhaustive()
     }
 }
@@ -2943,30 +2984,26 @@ impl MonitorStartControl {
         src: DynSource,
         pv_name: RecordName,
         ctx: crate::server_native::source::ChannelContext,
-        turn: Arc<MonitorTurn>,
-        queue: Option<Arc<dyn SealQueue>>,
+        end: Arc<MonitorOpEnd>,
     ) -> Self {
         Self {
             src,
             pv_name,
             ctx,
-            turn,
-            queue,
+            end,
+            started: false.into(),
         }
     }
 
-    /// START (`desired`) or STOP; `notify_monitor_start` only on a real edge.
+    /// START (`desired`) or STOP.
     fn set(&self, desired: bool) {
         let input = if desired {
             TurnInput::Start
         } else {
             TurnInput::Stop
         };
-        let (before, after) = self.turn.apply(input);
-        if before.phase() != after.phase() {
-            self.src
-                .notify_monitor_start(&self.pv_name, &self.ctx, desired);
-        }
+        let (_, after) = self.end.turn.apply(input);
+        self.tell_source(after.phase() == Phase::Executing);
     }
 
     /// The client ended the op: nothing more is sent for it.
@@ -2974,21 +3011,28 @@ impl MonitorStartControl {
         self.end(TurnInput::ClientEnd);
     }
 
-    /// The queue is sealed first: an ended op still sends what its queue
-    /// holds, which must be what the source posted before the end.
     fn end(&self, input: TurnInput) {
-        if let Some(queue) = &self.queue {
-            queue.seal();
-        }
-        if self.turn.apply(input).0.phase() == Phase::Executing {
+        self.end.end(input);
+        self.tell_source(false);
+    }
+
+    /// `notify_monitor_start` on an edge only. The edge is of what the source
+    /// was last told: a close moves the op's turn at the source's own call,
+    /// where the source may hold its locks and is not called back.
+    fn tell_source(&self, started: bool) {
+        if self
+            .started
+            .swap(started, std::sync::atomic::Ordering::Relaxed)
+            != started
+        {
             self.src
-                .notify_monitor_start(&self.pv_name, &self.ctx, false);
+                .notify_monitor_start(&self.pv_name, &self.ctx, started);
         }
     }
 
     #[cfg(test)]
     fn is_executing(&self) -> bool {
-        self.turn.get().phase() == Phase::Executing
+        self.end.turn.get().phase() == Phase::Executing
     }
 }
 
@@ -3494,8 +3538,11 @@ impl MonitorSubscriberArgs {
     /// path when the op takes whole frames (a 1:1 mask, no pipeline window,
     /// no server filter chain) and the source offers one, else the decoded
     /// path; a subscription the source did not open is pvxs's implied error.
+    /// One it opened on a channel it has closed is dropped without an answer,
+    /// as the DESTROY_CHANNEL on its way ends the parked op.
     fn open(
         &self,
+        control: &ChannelControl,
         ack_at: Option<u32>,
     ) -> impl std::future::Future<Output = SubscribeOutcome> + Send + 'static {
         let total_bits = self.intro.total_bits();
@@ -3507,6 +3554,7 @@ impl MonitorSubscriberArgs {
         let (src, name) = (self.src.clone(), self.pv_name.clone());
         let (ctx, opts) = (self.mon_ctx.clone(), self.monitor_options.clone());
         let log = ctx.log.clone();
+        let control = control.clone();
         let open = async move {
             let wm_levels = clamp_watermarks(src.monitor_watermarks(&name).await, ack_at);
             // Version capture must precede the check (an older-or-equal
@@ -3529,6 +3577,7 @@ impl MonitorSubscriberArgs {
                     return Ok(OpenedMonitor {
                         checked_at,
                         wm_levels,
+                        end: MonitorOpEnd::new(MonitorTurn::new(), seed.updates.sealer()),
                         seed: MonitorSeed::Raw(Opening::new(seed)),
                     });
                 }
@@ -3545,6 +3594,7 @@ impl MonitorSubscriberArgs {
             Ok(OpenedMonitor {
                 checked_at,
                 wm_levels,
+                end: MonitorOpEnd::new(MonitorTurn::new(), seed.updates.sealer()),
                 seed: MonitorSeed::Decoded(Opening::new(seed)),
             })
         };
@@ -3553,6 +3603,9 @@ impl MonitorSubscriberArgs {
                 .await
                 .map_err(OpError::failed)
                 .and_then(|r| r);
+            if let Ok(monitor) = &opened {
+                control.adopt_monitor(monitor.end.clone());
+            }
             SubscribeOutcome { opened, log }
         }
     }
@@ -3617,13 +3670,12 @@ fn monitor_subscriber(
         ..mon_ctx.clone()
     };
 
-    let turn = MonitorTurn::new();
+    let turn = opened.end.turn.clone();
     let start_ctl = Arc::new(MonitorStartControl::new(
         src.clone(),
         pv_name.clone(),
         credential_ctx,
-        turn.clone(),
-        opened.seed.sealer(),
+        opened.end.clone(),
     ));
 
     let mut fin_guard = MonitorFinishGuard::new(
@@ -4140,6 +4192,16 @@ async fn decoded_monitor(
     fin.reply(tx, finish).await;
 }
 
+/// The subscription of a test's op, on an open channel.
+#[cfg(test)]
+async fn opened_monitor(args: &MonitorSubscriberArgs) -> OpenedMonitor {
+    let control = ChannelControl::new(args.sid, mpsc::unbounded_channel().0);
+    args.open(&control, None)
+        .await
+        .opened
+        .expect("the source opens the subscription")
+}
+
 /// [`monitor_subscriber`] on a task of its own, for tests that drive one
 /// subscriber without a connection writer.
 #[cfg(test)]
@@ -4150,11 +4212,7 @@ async fn spawn_monitor_subscriber(
     epics_base_rs::runtime::task::TaskHandle<()>,
     Arc<MonitorStartControl>,
 ) {
-    let opened = args
-        .open(None)
-        .await
-        .opened
-        .expect("the source opens the subscription");
+    let opened = opened_monitor(&args).await;
     let (task, start_ctl) = monitor_subscriber(args, opened);
     (reactor.spawn(task), start_ctl)
 }
@@ -8736,7 +8794,7 @@ async fn open_op(
                 outcome: outcome.unwrap_or_else(SubscribeOutcome::unanswered),
             })));
         };
-        let open = args.open(pipeline_opt.as_ref().map(|p| p.ack_at));
+        let open = args.open(&ch.control, pipeline_opt.as_ref().map(|p| p.ack_at));
         return match poll_once_or_spawn(reactor, open, deliver) {
             Ok(outcome) => {
                 answer_monitor_open(
@@ -16280,8 +16338,7 @@ mod tests {
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorTurn::new(),
-            None,
+            MonitorOpEnd::new(MonitorTurn::new(), None),
         ));
         if executing {
             ctl.set(true); // Idle->Executing edge (records "start:true")
@@ -17163,8 +17220,7 @@ mod tests {
             source.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorTurn::new(),
-            None,
+            MonitorOpEnd::new(MonitorTurn::new(), None),
         ));
         ctl.set(true);
         let mut channels = ChannelTable::new();
@@ -21773,8 +21829,7 @@ mod tests {
             src,
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorTurn::new(),
-            None,
+            MonitorOpEnd::new(MonitorTurn::new(), None),
         );
         // The Idle->Executing edge, so the terminal edge has something to
         // undo and `drop` really calls the callback.
@@ -21824,8 +21879,7 @@ mod tests {
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            MonitorTurn::new(),
-            None,
+            MonitorOpEnd::new(MonitorTurn::new(), None),
         ));
         ctl.set(true); // record the Idle→Executing edge
         op.monitor_start_ctl = Some(ctl); // op now holds the only Arc ref
@@ -21867,8 +21921,7 @@ mod tests {
             source,
             "dut".into(),
             bfr12_anon_ctx(),
-            turn.clone(),
-            None,
+            MonitorOpEnd::new(turn.clone(), None),
         ));
         ctl.set(true);
         let (end, state) = OpEnd::new();
@@ -21927,11 +21980,7 @@ mod tests {
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
-        let opened = args
-            .open(None)
-            .await
-            .opened
-            .expect("the source opens the subscription");
+        let opened = opened_monitor(&args).await;
         let (task, start_ctl) = monitor_subscriber(args, opened);
         let (end, state) = OpEnd::new();
         let mut subscriber = UntilEnd::new(Box::pin(task), state);
@@ -22011,11 +22060,7 @@ mod tests {
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
-        let opened = args
-            .open(None)
-            .await
-            .opened
-            .expect("the source opens the subscription");
+        let opened = opened_monitor(&args).await;
         let (end, start_ctl) = chan_tx
             .send_hosting(vec![0xA0; NEXT], |tx| {
                 monitor_subscriber(MonitorSubscriberArgs { tx, ..args }, opened)
@@ -22127,8 +22172,7 @@ mod tests {
             src.clone(),
             "dut".into(),
             bfr12_anon_ctx(),
-            turn.clone(),
-            None,
+            MonitorOpEnd::new(turn.clone(), None),
         );
         let mut gate_driver = MonitorGateDriver::new(Some(gate));
         let exec = SubscriberTurn::new(turn);
@@ -22573,11 +22617,7 @@ mod tests {
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
-        let opened = args
-            .open(None)
-            .await
-            .opened
-            .expect("the source opens the subscription");
+        let opened = opened_monitor(&args).await;
         let (task, start_ctl) = monitor_subscriber(args, opened);
         let join = crate::test_reactor().spawn(
             task.with_subscriber(tracing_subscriber::registry().with(Capture(logged.clone()))),

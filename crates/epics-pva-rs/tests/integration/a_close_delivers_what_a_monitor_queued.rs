@@ -1,6 +1,8 @@
 //! A source that closes a channel ends its monitors with everything they had
 //! queued: each update, then FINISH if the source had ended the subscription,
-//! then DESTROY_CHANNEL.
+//! then DESTROY_CHANNEL. A subscription it drops after the close has not ended:
+//! a client takes a FINISH for good, and searches again after a
+//! DESTROY_CHANNEL alone.
 //!
 //! pvxs sends the one reply it had scheduled and drops the rest with the
 //! channel (`servermon.cpp:115-127`), so its client can lose the last values
@@ -24,13 +26,16 @@ use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, TypedSca
 use epics_pva_rs::server_native::source::{MonitorOpen, RightsChanges, SubscriptionSeed};
 use epics_pva_rs::server_native::{
     ChannelContext, ChannelControl, ChannelSource, MonitorOptions, MonitorOutbox, MonitorRing,
-    MonitorStream, MonitorUpdate, OpError, PvaServer, PvaServerConfig,
+    MonitorStream, MonitorUpdate, OpError, PvaServer, PvaServerConfig, SharedPV, SharedSource,
 };
 use fact_budget::FACT_BUDGET;
 
 use crate::interop_helpers_raw_client::{INIT, RawClient, message};
 
 const RUNS: usize = 25;
+/// A channel its source closes while it opens a monitor on it, whose producer
+/// it then drops.
+const CLOSES_AS_IT_OPENS: &str = "CLOSES";
 /// Room for every update a case posts.
 const RING: usize = 64;
 
@@ -123,7 +128,11 @@ impl ChannelSource for Rings {
             alive: Arc::downgrade(&held),
         };
         let name = checked.pv_name().as_bytes().to_vec();
-        self.monitors.lock().unwrap().insert(name, open);
+        if name == CLOSES_AS_IT_OPENS.as_bytes() {
+            self.controls.lock().unwrap()[&name].close();
+        } else {
+            self.monitors.lock().unwrap().insert(name, open);
+        }
         Ok(Some(SubscriptionSeed {
             initial: Some(array(0, 1).into()),
             updates: MonitorStream::Ring(ring.holding(held)),
@@ -238,15 +247,23 @@ fn at_each_worker_count<F: Future<Output = ()>>(case: impl Fn(Arc<Rings>, PvaSer
     }
 }
 
+/// When a source drops the subscription of a channel it closes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Dropped {
+    BeforeTheClose,
+    AfterTheClose,
+    /// Handed to the case, which outlives the channel.
+    Kept,
+}
+
 /// `count` updates of `len` doubles queued at once and the channel closed, from
-/// a task of the server's runtime. The subscription ends ahead of the close if
-/// `finish`, else it is returned.
+/// a task of the server's runtime.
 async fn post_and_close(
     source: &Arc<Rings>,
     pv: &'static str,
     count: usize,
     len: usize,
-    finish: bool,
+    dropped: Dropped,
 ) -> Option<Open> {
     let source = source.clone();
     let act = move || {
@@ -254,18 +271,18 @@ async fn post_and_close(
         for mark in 1..=count {
             open.outbox.post(array(mark, len).into(), false);
         }
-        let open = (!finish).then_some(open);
+        let open = (dropped != Dropped::BeforeTheClose).then_some(open);
         source.close(pv);
-        open
+        open.filter(|_| dropped == Dropped::Kept)
     };
     tokio::spawn(async move { act() })
         .await
         .expect("the source")
 }
 
-fn posted(count: usize, finish: bool) -> Vec<Seen> {
+fn posted(count: usize, dropped: Dropped) -> Vec<Seen> {
     let mut seen: Vec<_> = (1..=count).map(Seen::Update).collect();
-    seen.extend(finish.then_some(Seen::Finish));
+    seen.extend((dropped == Dropped::BeforeTheClose).then_some(Seen::Finish));
     seen.push(Seen::Destroyed);
     seen
 }
@@ -275,24 +292,68 @@ fn every_queued_update_and_the_finish_go_out_ahead_of_the_close() {
     at_each_worker_count(|source, server| async move {
         let mut client = Client::connect(&server).await;
         let mut id = 0;
-        for (count, finish) in [
-            (0, true),
-            (1, true),
-            (3, true),
-            (0, false),
-            (1, false),
-            (3, false),
+        for dropped in [
+            Dropped::BeforeTheClose,
+            Dropped::AfterTheClose,
+            Dropped::Kept,
         ] {
-            for run in 0..RUNS {
+            for (count, run) in [0, 1, 3]
+                .iter()
+                .flat_map(|&n| (0..RUNS).map(move |r| (n, r)))
+            {
                 id += 1;
                 client.monitor(id, "DUT", None).await;
-                let _open = post_and_close(&source, "DUT", count, 1, finish).await;
+                let _open = post_and_close(&source, "DUT", count, 1, dropped).await;
                 assert_eq!(
                     client.read_to_the_end_of(id).await,
-                    posted(count, finish),
-                    "run {run}"
+                    posted(count, dropped),
+                    "{dropped:?}, run {run}"
                 );
             }
+        }
+    });
+}
+
+/// The client reads no error for the monitor either, which it would take for
+/// good as well.
+#[test]
+fn a_monitor_that_opens_on_a_closed_channel_goes_with_it() {
+    at_each_worker_count(|_source, server| async move {
+        let mut client = Client::connect(&server).await;
+        for id in 1..=RUNS as u32 {
+            let sid = client.raw.create_channel(id, CLOSES_AS_IT_OPENS).await;
+            let request = build_pv_request(false);
+            let init = client.codec.build_monitor_init(sid, id, &request, None);
+            client.raw.write(&init).await;
+            assert_eq!(client.read_to_the_end_of(id).await, [Seen::Destroyed]);
+        }
+    });
+}
+
+/// The clients of a removed PV come back once its name does, also if whoever
+/// removed it then closes the PV.
+#[test]
+fn a_removed_pv_that_is_then_closed_ends_no_monitor() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    rt.block_on(async {
+        let desc = nt(FieldDesc::ScalarArray(ScalarType::Double));
+        let source = Arc::new(SharedSource::new());
+        let server = PvaServer::isolated(source.clone()).expect("server");
+        let mut client = Client::connect(&server).await;
+        for id in 1..=RUNS as u32 {
+            let pv = SharedPV::new();
+            pv.open(desc.clone(), array(0, 1)).expect("the PV opens");
+            source.add("DUT", pv);
+            client.monitor(id, "DUT", None).await;
+            let source = source.clone();
+            tokio::spawn(async move { source.remove("DUT").expect("the PV").close() })
+                .await
+                .expect("the owner");
+            assert_eq!(client.read_to_the_end_of(id).await, [Seen::Destroyed]);
         }
     });
 }
@@ -313,8 +374,9 @@ fn a_long_queue_goes_out_beside_a_monitor_that_is_never_idle() {
         });
         for id in 2..=5 {
             client.monitor(id, "DUT", None).await;
-            post_and_close(&source, "DUT", 8, 32 * 1024, true).await;
-            assert_eq!(client.read_to_the_end_of(id).await, posted(8, true));
+            let dropped = Dropped::BeforeTheClose;
+            post_and_close(&source, "DUT", 8, 32 * 1024, dropped).await;
+            assert_eq!(client.read_to_the_end_of(id).await, posted(8, dropped));
         }
         while client.next().await != (1, Seen::Update(9)) {}
         drop(client);
@@ -331,7 +393,7 @@ fn a_close_past_a_spent_window_waits_for_no_acknowledgement() {
         for id in 1..=RUNS as u32 {
             client.monitor(id, "DUT", Some(2)).await;
             let alive = source.monitors.lock().unwrap()[&b"DUT"[..]].alive.clone();
-            let _open = post_and_close(&source, "DUT", 3, 1, false).await;
+            let _open = post_and_close(&source, "DUT", 3, 1, Dropped::Kept).await;
             assert_eq!(
                 client.read_to_the_end_of(id).await,
                 [Seen::Update(1), Seen::Destroyed]
@@ -372,7 +434,7 @@ fn a_connection_that_ends_takes_a_monitor_still_sending_with_it() {
             client.monitor(1, "DUT", None).await;
             let alive = source.monitors.lock().unwrap()[&b"DUT"[..]].alive.clone();
             // More than the sockets between them hold.
-            post_and_close(&source, "DUT", RING, 256 * 1024, true).await;
+            post_and_close(&source, "DUT", RING, 256 * 1024, Dropped::BeforeTheClose).await;
             assert_eq!(client.next().await, (1, Seen::Update(1)));
             assert!(alive.upgrade().is_some(), "there is more to send");
             let (client, server) = match stuck {

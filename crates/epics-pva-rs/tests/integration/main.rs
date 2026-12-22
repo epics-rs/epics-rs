@@ -36,6 +36,7 @@ mod a_polling_loop_backs_off_like_a_monitor;
 mod a_put_into_an_any_sends_the_value_s_own_type;
 mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;
+mod a_put_writes_only_what_was_sent;
 mod a_pv_s_end_ends_its_channels;
 mod a_pvalink_put_skips_an_absent_field;
 mod a_ready_put_reply_is_not_held_behind_a_slow_put;

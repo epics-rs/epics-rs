@@ -709,8 +709,8 @@ impl epics_pva_rs::server_native::ChannelSource for WriteOnly {
     }
 }
 
-/// A field a put leaves unmarked is its type's default to a source with no
-/// value to read, not what the put before it on the same op sent.
+/// A source with no value to read is given the fields a put sent and no
+/// others: neither a default nor what the put before it on the same op sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_put_to_a_source_without_a_value_carries_nothing_of_the_put_before() {
     let (tx, mut puts) = mpsc::unbounded_channel();
@@ -720,8 +720,23 @@ async fn a_put_to_a_source_without_a_value_carries_nothing_of_the_put_before() {
     let client = server.client_config();
     let mut session = client.pvput_open("PS:WRITEONLY", None).await.unwrap();
 
+    let given = |fields: Vec<(String, PvField)>| {
+        Some(PvField::Structure(PvStructure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields,
+        }))
+    };
+    let double = PvField::Scalar(ScalarValue::Double(7.0));
+    let mut severity = PvStructure::new("alarm_t");
+    severity.set("severity", PvField::Scalar(ScalarValue::Int(3)));
+    let severity = PvField::Structure(severity);
+
     session.put(&value(7.0, 3), &bits(&[1])).await.unwrap();
-    assert_eq!(puts.recv().await, Some(value(7.0, 0)));
+    assert_eq!(puts.recv().await, given(vec![("value".into(), double)]));
     session.put(&value(9.0, 3), &bits(&[3])).await.unwrap();
-    assert_eq!(puts.recv().await, Some(value(0.0, 3)));
+    assert_eq!(puts.recv().await, given(vec![("alarm".into(), severity)]));
+    session.put(&value(9.0, 4), &bits(&[])).await.unwrap();
+    assert_eq!(puts.recv().await, given(vec![]));
+    session.put(&value(9.0, 4), &bits(&[0])).await.unwrap();
+    assert_eq!(puts.recv().await, Some(value(9.0, 4)));
 }

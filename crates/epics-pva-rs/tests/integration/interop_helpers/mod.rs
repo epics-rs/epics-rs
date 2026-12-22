@@ -675,6 +675,7 @@ const CPP_HELPERS: &[(&str, &[&str])] = &[
     ("reverse_server", &[]),
     ("be_reverse_server", &["-DPVXS_ENABLE_EXPERT_API"]),
     ("r20_typed_monitor", &[]),
+    ("partial_put", &[]),
     ("request_server", &[]),
 ];
 

@@ -68,6 +68,9 @@ mod monitor_stream;
 #[path = "interop_pvxs_mods/monitor_type_change.rs"]
 mod monitor_type_change;
 #[cfg(unix)]
+#[path = "interop_pvxs_mods/partial_put.rs"]
+mod partial_put;
+#[cfg(unix)]
 #[path = "interop_pvxs_mods/pipeline_r1.rs"]
 mod pipeline_r1;
 #[cfg(unix)]
@@ -118,6 +121,6 @@ mod type_cache;
 #[cfg(unix)]
 #[path = "interop_pvxs_mods/udp_v6_port_held.rs"]
 mod udp_v6_port_held;
-
+#[cfg(unix)]
 #[path = "interop_pvxs_mods/untyped_any.rs"]
 mod untyped_any;

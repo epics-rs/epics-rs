@@ -161,6 +161,8 @@ pub fn put_denied(checked: &AccessChecked, ctx: &ChannelContext) -> OpError {
 pub struct PutOptions {
     pub process: ProcessMode,
     /// If true, block until record processing completes (uses put_notify).
+    /// A blocking put without a value waits for the record and does not
+    /// process it.
     pub block: bool,
 }
 
@@ -174,14 +176,10 @@ impl Default for PutOptions {
 }
 
 /// What a record channel's PUT does to the record, decided once for every
-/// IOC source as pvxs `SingleSource::onPut` decides it
-/// (`singlesource.cpp:347-383`): a blocking put whose `value` is unmarked is
-/// `processRequest`, which neither writes nor processes (`dbNotify.c:233-252`);
-/// a non-blocking one whose unmarked `value` is an array writes nothing
-/// (`putArray` of a null array) and still post-processes; any other put
-/// writes `value`, its type default when unmarked (`iocsource.cpp:589-591`).
-/// pvxs empties a string array there (`putStringArray`), where this keeps it
-/// as it does any other array.
+/// IOC source: a value the client did not send is never written, and the
+/// record then processes as the options ask, as in pvxs 1.5.4
+/// (`iocsource.cpp:589`). A blocking put without a value is `processRequest`,
+/// which waits for the record and does not process it (`dbNotify.c:233-252`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordPutKind {
     Write,
@@ -190,22 +188,15 @@ pub enum RecordPutKind {
 }
 
 impl RecordPutKind {
-    /// `desc` is the channel's type; `value_marked` whether the client
-    /// marked its `value`.
-    pub fn decide(desc: &FieldDesc, value_marked: bool, opts: &PutOptions) -> Self {
-        let array = match desc {
-            FieldDesc::Structure { fields, .. } => fields
-                .iter()
-                .any(|(n, d)| n == "value" && matches!(d, FieldDesc::ScalarArray(_))),
-            _ => false,
-        };
+    /// `value_sent` is whether the client marked the leaf that is written:
+    /// `value`, or an NTEnum's `value.index`.
+    pub fn decide(value_sent: bool, opts: &PutOptions) -> Self {
         // `forceProcessing == False` clears `doWait` (`singlesource.cpp:349-351`).
         let waits = opts.block && opts.process != ProcessMode::Inhibit;
-        match (value_marked, waits) {
+        match (value_sent, waits) {
             (true, _) => Self::Write,
             (false, true) => Self::Nothing,
-            (false, false) if array => Self::PostProcess,
-            (false, false) => Self::Write,
+            (false, false) => Self::PostProcess,
         }
     }
 }
@@ -1462,7 +1453,8 @@ pub trait ChannelSource: Send + Sync + 'static {
         }
     }
 
-    /// Apply a PUT.
+    /// Apply a PUT. `value` lacks the fields the client did not send when
+    /// this PV's value cannot be read ([`Self::put_delta_checked`]).
     fn put_value(
         &self,
         name: &[u8],
@@ -1500,6 +1492,10 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// PV (two writers read the same prior; the second write drops
     /// the first's disjoint fields).
     ///
+    /// A PV whose value cannot be read has nothing to merge with: the value
+    /// handed on then holds the marked fields alone, so a field that is
+    /// missing from it was not sent.
+    ///
     /// The default impl forwards to [`Self::put_value_checked`] (not
     /// the ctx-less `put_value`) so credential-aware sources — the
     /// pva-gateway routes PUTs through a per-`(account, method)`
@@ -1526,6 +1522,7 @@ pub trait ChannelSource: Send + Sync + 'static {
         delta: &PvField,
         ctx: ChannelContext,
     ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
+        use crate::pvdata::encode::{fill_unmarked_from_prior, prune_to_marked};
         async move {
             // Default (non-atomic) merge for sources without a
             // contained merge primitive. Single-client correct.
@@ -1535,24 +1532,28 @@ pub trait ChannelSource: Send + Sync + 'static {
             // through the ctx-less `get_value` would let an
             // access-controlled or credential-routed source resolve
             // the prior under an anonymous/default context — a denied
-            // or differently-resolved read then replaces unmarked leaves
-            // with type defaults. Route the prior read through
+            // or differently-resolved read then loses the unmarked leaves.
+            // Route the prior read through
             // `get_value_checked` with a clone of the same `checked`
             // token and `ctx`, so credential-aware sources merge under
             // their own identity. `put_value_checked` below still
             // enforces the WRITE gate.
-            let prior = self
-                .get_value_checked(checked.clone(), ctx.clone())
-                .await
-                .unwrap_or_else(|| crate::pvdata::encode::default_value_for(&desc));
-            let merged = crate::pvdata::encode::fill_unmarked_from_prior(
-                &desc,
-                &changed,
-                0,
-                delta.clone(),
-                &prior,
-            );
-            self.put_value_checked(checked, merged, ctx).await
+            let prior = self.get_value_checked(checked.clone(), ctx.clone()).await;
+            let value = match &prior {
+                Some(prior) => {
+                    let delta = delta.clone();
+                    fill_unmarked_from_prior(&desc, &changed, 0, delta, prior)
+                }
+                None => {
+                    prune_to_marked(&desc, &changed, 0, delta).unwrap_or_else(|| match &*desc {
+                        FieldDesc::Structure { struct_id, .. } => {
+                            PvField::Structure(PvStructure::new(struct_id))
+                        }
+                        _ => PvField::Null,
+                    })
+                }
+            };
+            self.put_value_checked(checked, value, ctx).await
         }
     }
 

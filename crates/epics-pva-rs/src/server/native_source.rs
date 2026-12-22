@@ -2010,19 +2010,9 @@ impl ChannelSource for PvDatabaseSource {
         }
     }
 
-    /// A record channel's PUT takes the value pvxs's `SingleSource::onPut`
-    /// receives, not the trait default's read-merge-write.
-    ///
-    /// pvxs decodes every EXEC into a freshly built value
-    /// (`Value::Helper::build(op->type)` + `from_wire_valid`,
-    /// `serverget.cpp:466-469`), so an unmarked leaf is its type default, and
-    /// the non-blocking put writes `value` (an NTEnum's `value.index`) whether
-    /// marked or not (`singlesource.cpp:371-380`, `iocsource.cpp:589-591`).
-    /// A blocking put whose `value` is unmarked is `processRequest`
-    /// (`singlesource.cpp:363-364`), which `dbNotify.c:233-252` answers with
-    /// neither a write nor a process; a non-blocking one whose unmarked
-    /// `value` is an array writes nothing (`putArray` of a null array) and
-    /// still post-processes ([`RecordPutKind`]).
+    /// A record channel's PUT writes the `value` (an NTEnum's `value.index`)
+    /// the client sent, and nothing without one ([`RecordPutKind`]): not the
+    /// trait default's read-merge-write.
     ///
     /// A mailbox PV takes the marked fields alone, as `SharedPV::post`
     /// assigns them (`sharedpv.cpp:417-431`).
@@ -2034,7 +2024,7 @@ impl ChannelSource for PvDatabaseSource {
         delta: &PvField,
         ctx: crate::server_native::ChannelContext,
     ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
-        use crate::pvdata::encode::{default_value_for, prune_to_marked};
+        use crate::pvdata::encode::prune_to_marked;
         let db = self.db.clone();
         async move {
             if !checked.allows_write() {
@@ -2053,31 +2043,15 @@ impl ChannelSource for PvDatabaseSource {
                 }
             };
             let opts = put_options_from_ctx(&ctx);
-            // `delta` is decoded against `desc`, so `value` is marked when any
-            // bit of its span, or the root's, is set.
-            let value_marked = desc
-                .bit_span_for_path("value")
-                .is_some_and(|(a, b)| changed.get(0) || changed.any_in(a..b));
-            let default;
-            let put = match RecordPutKind::decide(&desc, value_marked, &opts) {
+            let value_sent = changed.get(0)
+                || ["value", "value.index"]
+                    .into_iter()
+                    .filter_map(|p| desc.bit_for_path(p))
+                    .any(|b| changed.get(b));
+            let put = match RecordPutKind::decide(value_sent, &opts) {
                 RecordPutKind::Nothing => RecordPut::Nothing,
                 RecordPutKind::PostProcess => RecordPut::PostProcess,
-                // Only the value leaf (`value.index` on an NTEnum) is written.
-                // With its own, its parent's and the root's bits clear it
-                // holds an earlier EXEC's data, and reads as the default.
-                RecordPutKind::Write => RecordPut::Write(
-                    if changed.get(0)
-                        || ["value", "value.index"]
-                            .into_iter()
-                            .filter_map(|p| desc.bit_for_path(p))
-                            .any(|b| changed.get(b))
-                    {
-                        delta
-                    } else {
-                        default = default_value_for(&desc);
-                        &default
-                    },
-                ),
+                RecordPutKind::Write => RecordPut::Write(delta),
             };
             put_record(&db, &checked, &ctx, (&cn, &filters), &rec, put, &opts).await
         }
@@ -2865,7 +2839,7 @@ where
 enum RecordPut<'a> {
     /// Write this value, then process as the options ask.
     Write(&'a PvField),
-    /// Write nothing and post-process: pvxs's `putArray` of a null array.
+    /// Write nothing and process as the options ask.
     PostProcess,
     /// Write nothing, process nothing, reply once the record is free:
     /// pvxs's blocking `processRequest`.
@@ -7988,14 +7962,13 @@ ASG(PLAIN) {
         val_of(db, "MB")
     }
 
-    /// pvxs builds each EXEC's value fresh and its non-blocking put writes
-    /// `value.index` marked or not (`serverget.cpp:466-469`,
-    /// `singlesource.cpp:371-380`): an unmarked index lands as 0, never as the
-    /// record's prior index nor the stale delta slot.
+    /// An index nobody sent leaves the record's, and never writes what an
+    /// earlier put on the same op left in the delta.
     #[epics_macros_rs::epics_test]
-    async fn unmarked_enum_index_put_writes_zero() {
+    async fn unmarked_enum_index_put_processes_without_a_write() {
         let db = enum_delta_put(false, make_ctx("lab-pc1", "op", "ca")).await;
-        assert_eq!(mb_index(&db), 0.0);
+        assert_eq!(mb_index(&db), 2.0);
+        assert!(has_processed(&db, "MB"));
     }
 
     #[epics_macros_rs::epics_test]

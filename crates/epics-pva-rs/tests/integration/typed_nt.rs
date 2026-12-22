@@ -325,6 +325,40 @@ fn typed_nt_table_descriptor_is_full_nttable() {
     }
 }
 
+/// Rust keywords are ordinary names on the wire.
+#[derive(Debug, Clone, NTTable, PartialEq)]
+struct Tracks {
+    r#type: Vec<f64>,
+}
+
+#[derive(Debug, Clone, NTScalar, PartialEq)]
+struct Track {
+    value: f64,
+    #[nt(meta)]
+    r#ref: Alarm,
+}
+
+#[test]
+fn typed_nt_raw_field_names_go_out_without_the_prefix() {
+    let desc = Tracks::descriptor();
+    assert_eq!(member_names(member(&desc, "value")), ["type"]);
+    let tracks = Tracks {
+        r#type: vec![1.0, 2.0],
+    };
+    let field = tracks.to_pv_field();
+    let PvField::Structure(s) = &field else {
+        panic!("expected structure value, got {field:?}");
+    };
+    let Some(PvField::Structure(columns)) = s.get_field("value") else {
+        panic!("no columns in {field:?}");
+    };
+    assert!(columns.get_field("type").is_some(), "{columns:?}");
+    assert_eq!(Tracks::from_pv_field(&field).expect("decode"), tracks);
+
+    let desc = Track::descriptor();
+    assert_eq!(member_names(&desc), ["value", "ref", "alarm", "timeStamp"]);
+}
+
 #[test]
 fn typed_nt_table_value_carries_mandatory_metadata() {
     let scan = ScanResult {

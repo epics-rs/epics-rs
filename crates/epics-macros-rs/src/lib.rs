@@ -44,6 +44,7 @@
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use quote::{quote, quote_spanned};
+use syn::ext::IdentExt;
 use syn::parse::Parse;
 use syn::spanned::Spanned;
 use syn::{Data, DeriveInput, Fields, ItemFn, Lit, parse_macro_input};
@@ -1480,7 +1481,7 @@ fn parse_members(fields: &syn::FieldsNamed, record_fields: bool) -> syn::Result<
     {
         let ident = field.ident.as_ref().unwrap().clone();
         let mut info = FieldInfo {
-            epics_name: ident.to_string().to_uppercase(),
+            epics_name: ident.unraw().to_string().to_uppercase(),
             ident,
             ty: field.ty.clone(),
             read_only: false,
@@ -2023,7 +2024,10 @@ pub fn derive_nt_scalar(input: TokenStream) -> TokenStream {
             .into();
     };
 
-    let meta_field_names: Vec<String> = meta_fields.iter().map(|(i, _)| i.to_string()).collect();
+    let meta_field_names: Vec<String> = meta_fields
+        .iter()
+        .map(|(i, _)| i.unraw().to_string())
+        .collect();
     let meta_field_idents: Vec<&syn::Ident> = meta_fields.iter().map(|(i, _)| i).collect();
     let meta_field_tys: Vec<&syn::Type> = meta_fields.iter().map(|(_, t)| t).collect();
 
@@ -2241,7 +2245,7 @@ pub fn pva_service(_attr: TokenStream, item: TokenStream) -> TokenStream {
             Some(syn::FnArg::Receiver(_)) => {}
             _ => continue, // skip non-method functions
         }
-        let method_name = m.sig.ident.to_string();
+        let method_name = m.sig.ident.unraw().to_string();
         let method_ident = &m.sig.ident;
 
         let mut arg_names: Vec<String> = Vec::new();
@@ -2254,7 +2258,7 @@ pub fn pva_service(_attr: TokenStream, item: TokenStream) -> TokenStream {
             let syn::Pat::Ident(pat_ident) = &*pat_ty.pat else {
                 continue;
             };
-            arg_names.push(pat_ident.ident.to_string());
+            arg_names.push(pat_ident.ident.unraw().to_string());
             arg_idents.push(pat_ident.ident.clone());
             arg_tys.push((*pat_ty.ty).clone());
         }
@@ -2386,7 +2390,7 @@ pub fn derive_nt_table(input: TokenStream) -> TokenStream {
         col_idents.push(ident);
         col_tys.push(field.ty.clone());
     }
-    let col_names: Vec<String> = col_idents.iter().map(|i| i.to_string()).collect();
+    let col_names: Vec<String> = col_idents.iter().map(|i| i.unraw().to_string()).collect();
 
     if col_idents.is_empty() {
         return syn::Error::new_spanned(name, "NTTable derive requires at least one column field")

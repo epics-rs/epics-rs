@@ -12,7 +12,7 @@
 //! - Unknown field error handling
 
 use epics_base_rs::error::CaError;
-use epics_base_rs::server::record::{FieldDeclaration, Record};
+use epics_base_rs::server::record::{FieldDeclaration, Record, RecordFields, record_impl};
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 use epics_macros_rs::EpicsRecord;
 
@@ -765,4 +765,40 @@ fn derive_maps_plain_fields_to_slots() {
     assert_eq!(s.val, "short");
     assert_eq!(s.val.as_bytes().as_ptr(), buf);
     assert!(matches!(s.slot_mut(stringin::VAL), Some(SlotMut::Str(_))));
+}
+
+/// The field constants a crate generates from its own `.dbd`.
+mod own_slots {
+    pub mod gauge {
+        use epics_base_rs::server::record::FieldSlot;
+        pub use epics_base_rs::server::record::store::Short as TYPE;
+        pub const TYPE: FieldSlot = FieldSlot(0);
+    }
+}
+
+#[derive(RecordFields)]
+#[record(type = "gauge", crate_path = "epics_base_rs", slots = "own_slots")]
+struct GaugeRecord {
+    r#type: i16,
+}
+
+#[record_impl(crate_path = "epics_base_rs")]
+impl Record for GaugeRecord {
+    epics_base_rs::slot_map!(own_slots::gauge; TYPE => r#type);
+
+    fn record_type(&self) -> &'static str {
+        "gauge"
+    }
+}
+
+/// A field whose name is a Rust keyword keeps its `.dbd` name.
+#[test]
+fn a_raw_member_is_the_field_without_the_prefix() {
+    let mut gauge = GaugeRecord { r#type: 3 };
+    assert!(matches!(
+        gauge.get_field("TYPE"),
+        Some(EpicsValue::Short(3))
+    ));
+    gauge.put_field("TYPE", EpicsValue::Short(4)).unwrap();
+    assert_eq!(gauge.r#type, 4);
 }

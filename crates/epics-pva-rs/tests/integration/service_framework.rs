@@ -369,6 +369,51 @@ fn direct_struct_request(args: &[(&str, ScalarValue)]) -> (FieldDesc, PvField) {
 }
 
 #[cfg(tokio_backend)]
+struct Axis;
+
+#[cfg(tokio_backend)]
+#[pva_service]
+impl Axis {
+    async fn r#move(&self, r#type: String, target: f64) -> Result<f64, String> {
+        match r#type.as_str() {
+            "relative" => Ok(target + 1.0),
+            other => Err(format!("no {other} move")),
+        }
+    }
+}
+
+/// A Rust keyword is an ordinary name to a client.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn raw_method_and_argument_names_are_served_without_the_prefix() {
+    let source = SharedSource::new();
+    let names = epics_pva_rs::service::add_rpc_service(&source, "axis", Axis).expect("registered");
+    assert_eq!(names, ["axis:move"]);
+    let server = PvaServer::isolated(Arc::new(source)).expect("isolated test server must start");
+
+    let (desc, value) = nturi_request(&[
+        ("type", ScalarValue::String("relative".into())),
+        ("target", ScalarValue::Double(2.5)),
+    ]);
+    let (_, resp) = tokio::time::timeout(
+        Duration::from_secs(5),
+        server.client_config().pvrpc("axis:move", &desc, &value),
+    )
+    .await
+    .expect("rpc timeout")
+    .expect("rpc err")
+    .into_value()
+    .expect("value reply");
+    let PvField::Structure(s) = &resp else {
+        panic!("unexpected response: {resp:?}");
+    };
+    assert_eq!(
+        s.get_field("value"),
+        Some(&PvField::Scalar(ScalarValue::Double(3.5)))
+    );
+}
+
+#[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pva_service_accepts_direct_struct_request() {
     let source = SharedSource::new();

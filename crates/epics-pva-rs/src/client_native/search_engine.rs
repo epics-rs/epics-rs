@@ -42,6 +42,7 @@ use std::time::Duration;
 use crate::config::Endpoint;
 use crate::server_native::search_engine::McastJoins;
 use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket, SearchUdpSocketV6};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
@@ -1787,6 +1788,8 @@ async fn run_engine(
     let mut pending: HashMap<u32, Pending> = HashMap::new(); // by search_id
     let mut reply_windows = ReplyWindows::default();
     let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
+    // Yields as a subscriber's reader goes.
+    let mut unsubscribed = FuturesUnordered::new();
     // Search bucket ring (pvxs client.cpp searchBuckets[30]). Each
     // bucket holds the search_ids whose retry slot is "this bucket"
     // on the rotating cursor. Tick advances the cursor and processes
@@ -1992,6 +1995,8 @@ async fn run_engine(
                 }
                 Some(SearchCommand::Subscribe { responder }) => {
                     let (tx, rx) = mpsc::unbounded_channel::<Discovered>();
+                    let reader = tx.clone();
+                    unsubscribed.push(async move { reader.closed().await });
                     subscribers.push(tx);
                     let _ = responder.send(rx);
                 }
@@ -2027,6 +2032,8 @@ async fn run_engine(
                 }
                 None => break,
             },
+
+            Some(()) = unsubscribed.next() => subscribers.retain(|tx| !tx.is_closed()),
 
             Some(Watch { pv_name, waiter, entry }) = watch_rx.recv() => {
                 // A search of its own, as for Find.
@@ -2743,20 +2750,21 @@ fn flush_expired_pending(pending: &mut HashMap<u32, Pending>, search_buckets: &m
 
 /// Deliver a discovery event to every live subscriber.
 ///
-/// Single owner of the subscriber-eviction policy. pvxs runs each
-/// discovery callback inline on the client loop and never drops an event:
-/// `ContextImpl::serverEvent` (client.cpp) calls every live discoverer's
-/// callback synchronously, and a discovery operation is removed only when
-/// the caller cancels it (clientdiscover.cpp:83-112) — a slow consumer is
-/// never reinterpreted as cancellation or as a reason to skip an event.
+/// pvxs runs each discovery callback inline on the client loop and never
+/// drops an event: `ContextImpl::serverEvent` (client.cpp) calls every live
+/// discoverer's callback synchronously, and a discovery operation is removed
+/// only when the caller cancels it (clientdiscover.cpp:83-112) — a slow
+/// consumer is never reinterpreted as cancellation or as a reason to skip an
+/// event.
 ///
 /// Each subscriber owns an unbounded queue, so this delivery is lossless
 /// by construction: there is no "queue full" state to drop on, a slow
 /// consumer's backlog grows rather than losing Online/Timeout transitions,
 /// and `send` fails only once the receiver has been dropped — which is
-/// exactly the caller cancelling, so that subscriber is removed. This is
-/// the structural analog of the inline pvxs callback: no bounded queue,
-/// no overflow branch, removal only on cancellation.
+/// exactly the caller cancelling, so that subscriber is removed; between
+/// events [`run_engine`] removes it. This is the structural analog of the
+/// inline pvxs callback: no bounded queue, no overflow branch, removal only
+/// on cancellation.
 fn publish_discovery(subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>, evt: Discovered) {
     // `send` on an unbounded channel never blocks and never drops; it errors
     // only when the receiver is gone (the discovery operation was cancelled).
@@ -8715,6 +8723,44 @@ mod tests {
             0,
             "timers armed by nine passes that moved no deadline"
         );
+        drop(cmd_tx);
+        engine.join().unwrap();
+    }
+
+    /// A subscriber goes with its reader, without an event to find it gone.
+    /// Closing a receiver is to its senders what dropping it is.
+    #[test]
+    fn a_discover_subscriber_goes_with_its_reader() {
+        let (cmd_tx, engine) = idle_engine(|| {});
+        let subscribe = || {
+            let (responder, rx) = oneshot::channel();
+            cmd_tx
+                .blocking_send(SearchCommand::Subscribe { responder })
+                .unwrap();
+            rx.blocking_recv().unwrap()
+        };
+        let mut kept = subscribe();
+        let mut gone = subscribe();
+        gone.close();
+        let start = std::time::Instant::now();
+        while gone.sender_strong_count() > 0 {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the engine kept a subscriber nobody reads"
+            );
+            std::thread::yield_now();
+        }
+        let server = SocketAddr::from(([127, 0, 0, 1], 1));
+        cmd_tx
+            .blocking_send(SearchCommand::BeaconObserved {
+                server,
+                guid: [7; 12],
+            })
+            .unwrap();
+        assert!(matches!(
+            kept.blocking_recv(),
+            Some(Discovered::Online { server: s, .. }) if s == server
+        ));
         drop(cmd_tx);
         engine.join().unwrap();
     }

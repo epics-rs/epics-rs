@@ -4492,11 +4492,16 @@ mod tests {
     #[cfg(tokio_backend)]
     fn channel_on(circuit: &mut raw_ca::Circuit, name: &str) -> Option<(u16, u16, Vec<u8>)> {
         let (sid, dbr, count) = created_on(circuit, name)?;
+        Some((dbr, count, read_on(circuit, sid, dbr, count)[16..].to_vec()))
+    }
+
+    /// The reply to a get of `count` elements of the channel `sid`.
+    #[cfg(tokio_backend)]
+    fn read_on(circuit: &mut raw_ca::Circuit, sid: u32, dbr: u16, count: u16) -> Vec<u8> {
         let mut read = epics_ca_rs::protocol::CaHeader::new(CA_PROTO_READ_NOTIFY);
         (read.data_type, read.count, read.cid) = (dbr, count, sid);
         circuit.send(&read.to_bytes());
-        let reply = circuit.expect(CA_PROTO_READ_NOTIFY, name);
-        Some((dbr, count, reply[16..].to_vec()))
+        circuit.expect(CA_PROTO_READ_NOTIFY, "a get")
     }
 
     /// The server id, type and count `name` is created with on `circuit`.
@@ -4834,6 +4839,181 @@ mod tests {
                 assert_ne!(of_ioc.1, 0, "{name}");
                 assert_eq!(channel_on(through, name), Some(of_ioc), "{name}");
             }
+        })
+        .await;
+    }
+
+    /// Without the cache a get, whatever count it asks for, returns what the
+    /// IOC would: of a PV that has grown since the connect every element, of
+    /// an array filled in part no more than asked, and as many as it holds to
+    /// a get that asks for none.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_get_without_the_cache_returns_what_the_upstream_holds() {
+        use epics_base_rs::types::EpicsValue;
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let held = |values: &[f64]| EpicsValue::DoubleArray(values.to_vec().into());
+        ioc.database()
+            .add_pv("A:grown", held(&[4.0, 5.0]))
+            .await
+            .expect("add");
+        let config = GatewayConfig {
+            pvlist_content: Some(".* ALLOW\n".into()),
+            cache_mode: CacheMode::NoCache,
+            ..Default::default()
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            let here = tokio::runtime::Handle::current();
+            for name in ["A:wf", "A:so.VAL$", "A:grown"] {
+                assert!(searched(shadow_db, name), "{name}");
+            }
+            for stored in [vec![], vec![1], vec![1, 2, 3], vec![1, 2, 3, 4]] {
+                let value = EpicsValue::LongArray(stored.clone().into());
+                here.block_on(ioc.database().put_pv("A:wf.VAL", value))
+                    .expect("the waveform takes them");
+                let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
+                    let (sid, dbr, count) = created_on(circuit, "A:wf").expect("A:wf");
+                    [0, 1, 2, count].map(|asked| read_on(circuit, sid, dbr, asked))
+                });
+                assert_eq!(of_gateway, of_ioc, "{stored:?}");
+            }
+            let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
+                let (sid, dbr, count) = created_on(circuit, "A:so.VAL$").expect("A:so.VAL$");
+                [0, count].map(|asked| read_on(circuit, sid, dbr, asked))
+            });
+            assert_eq!(of_gateway, of_ioc);
+
+            let monitored = |circuit: &mut raw_ca::Circuit| {
+                let (sid, _, count) = created_on(circuit, "A:grown").expect("A:grown");
+                assert_eq!(count, 2);
+                let mut subscribe = raw_ca::event_add_frame_with_mask(sid, 7, DBE_VALUE);
+                // As many elements as the channel has at each event.
+                subscribe[6..8].fill(0);
+                circuit.send(&subscribe);
+            };
+            monitored(direct);
+            monitored(through);
+            let grown = held(&[4.0, 5.0, 6.0, 7.0]);
+            here.block_on(ioc.database().put_pv_and_post("A:grown", grown))
+                .expect("the server posts");
+            for circuit in [&mut *direct, &mut *through] {
+                while circuit.expect(CA_PROTO_EVENT_ADD, "the grown value")[6..8] != [0, 4] {}
+            }
+            let of_ioc = channel_on(direct, "A:grown").expect("A:grown");
+            assert_eq!(of_ioc.1, 4);
+            assert_eq!(channel_on(through, "A:grown"), Some(of_ioc));
+        })
+        .await;
+    }
+
+    /// A get of a long string returns what the IOC returns to it, unless it
+    /// asks for no more than the text: the IOC puts a NUL over the last
+    /// character (dbAccess.c:1043), the C gateway copies its cached text into
+    /// a reply of that count (gateVc.cc:929), and so does this one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_get_of_part_of_a_long_string_is_cut_as_the_c_gateway_cuts_it() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        for cache_mode in [CacheMode::Cached, CacheMode::NoCache] {
+            let config = GatewayConfig {
+                pvlist_content: Some(".* ALLOW\n".into()),
+                cache_mode,
+                ..Default::default()
+            };
+            beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+                let name = "A:so.VAL$";
+                assert!(searched(shadow_db, name));
+                let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
+                    let (sid, dbr, native) = created_on(circuit, name).expect(name);
+                    [0, 1, 2, 5, 6, 7, native].map(|count| {
+                        let reply = read_on(circuit, sid, dbr, count);
+                        let sent = usize::from(u16::from_be_bytes([reply[6], reply[7]]));
+                        reply[16..16 + sent].to_vec()
+                    })
+                });
+                let short = [&b"p"[..], b"pl", b"plain"];
+                assert_eq!(of_gateway[1..4], short, "{cache_mode:?}");
+                assert_eq!(of_ioc[1..4], [&b"\0"[..], b"p\0", b"plai\0"]);
+                assert_eq!(of_gateway[0], b"plain\0", "{cache_mode:?}");
+                assert_eq!(of_gateway[0], of_ioc[0], "{cache_mode:?}");
+                assert_eq!(of_gateway[4..], of_ioc[4..], "{cache_mode:?}");
+            })
+            .await;
+        }
+    }
+
+    /// A monitor's first value without the cache is the connect's read, as
+    /// long as the array is.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_first_event_without_the_cache_is_as_long_as_the_array() {
+        use epics_base_rs::types::EpicsValue;
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        ioc.database()
+            .put_pv("A:wf.VAL", EpicsValue::LongArray(vec![1, 2].into()))
+            .await
+            .expect("the waveform takes them");
+        let config = GatewayConfig {
+            pvlist_content: Some(".* ALLOW\n".into()),
+            cache_mode: CacheMode::NoCache,
+            ..Default::default()
+        };
+        // The next event of the subscription `mask` is the id of.
+        let next = |circuit: &mut raw_ca::Circuit, mask: u16| loop {
+            let event = circuit.expect(CA_PROTO_EVENT_ADD, "an event");
+            if event[12..16] == u32::from(mask).to_be_bytes() {
+                break event;
+            }
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            assert!(searched(shadow_db, "A:wf"));
+            for mask in [DBE_VALUE, DBE_PROPERTY] {
+                let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
+                    let (sid, ..) = created_on(circuit, "A:wf").expect("A:wf");
+                    let mut subscribe = raw_ca::event_add_frame_with_mask(sid, mask.into(), mask);
+                    // As many elements as the channel has at each event.
+                    subscribe[6..8].fill(0);
+                    circuit.send(&subscribe);
+                    next(circuit, mask)
+                });
+                assert_eq!(of_gateway, of_ioc, "{mask}");
+            }
+            // A property event carries the value as well, once the gateway's
+            // own monitors, opened for this client's, are on the record too.
+            let here = tokio::runtime::Handle::current();
+            here.block_on(epics_base_rs::runtime::task::timeout(
+                fact_budget::FACT_BUDGET,
+                async {
+                    let record = ioc.database().get_record("A:wf").expect("A:wf");
+                    while record.read().subscriber_count("VAL") < 4 {
+                        tokio::task::yield_now().await;
+                    }
+                },
+            ))
+            .expect("the gateway monitors the values and the properties");
+            let egu = EpicsValue::String("mm".into());
+            here.block_on(ioc.database().put_record_field_from_ca("A:wf", "EGU", egu))
+                .expect("the units change");
+            let [of_ioc, of_gateway] =
+                [&mut *direct, &mut *through].map(|circuit| next(circuit, DBE_PROPERTY));
+            assert_eq!(of_gateway, of_ioc);
         })
         .await;
     }

@@ -71,7 +71,9 @@ use epics_base_rs::types::{
 };
 #[cfg(tokio_backend)]
 use epics_ca_rs::client::Arrival;
-use epics_ca_rs::client::{AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle};
+use epics_ca_rs::client::{
+    AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle, ReqCount,
+};
 use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::AccessRightsNotifier;
@@ -173,7 +175,11 @@ fn channel_elements(channel: &CaChannel) -> u32 {
 /// the value. Best-effort: a slow upstream does not hold the life back.
 async fn connect_read(channel: &CaChannel, pv: impl std::fmt::Display) -> Option<Snapshot> {
     match channel
-        .get_with_metadata(DbrClass::Time, Duration::from_millis(500))
+        .get_with_metadata_count(
+            DbrClass::Time,
+            ReqCount::Autosize(0),
+            Duration::from_millis(500),
+        )
         .await
     {
         Ok(snap) => Some(snap),
@@ -222,15 +228,16 @@ fn shadow_pv(
 }
 
 /// The C gateway's `ca_array_get_callback` of a `class` of the native type
-/// (`gatePv.cc:954`, `:979`) and its `DBE_PROPERTY` event data (`:859`): no
-/// deadline, so it ends on the answer or a disconnect. The request is sent
-/// when this resolves, once the upstream circuit's send backlog allows.
+/// (`gatePv.cc:954`, `:979`) and its `DBE_PROPERTY` event data (`:859`): as
+/// many elements as the channel has when it answers, not when it connected,
+/// and no deadline, so it ends on the answer or a disconnect. The request is
+/// sent when this resolves, once the upstream circuit's send backlog allows.
 async fn class_get(
     channel: &CaChannel,
     class: fn(&DbFieldType) -> u16,
 ) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static> {
     channel
-        .get_with_completion(class(&channel.native_field_type()?), 0)
+        .get_with_completion(class(&channel.native_field_type()?), ReqCount::Autosize(0))
         .await
 }
 

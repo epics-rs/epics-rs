@@ -38,6 +38,8 @@
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::thread::{self, ThreadId};
 
+use crate::runtime::background::facility::run_isolated;
+
 /// The thread that ends the process.
 static EXITING: OnceLock<ThreadId> = OnceLock::new();
 
@@ -118,6 +120,9 @@ where
 /// again (it will find nothing). Calling it a second time is a no-op, which is
 /// what makes it safe to put on more than one exit path.
 ///
+/// A callback that panics costs neither the others their run nor the process
+/// its end.
+///
 /// This is the IOC's shutdown, not the process's `exit()`: it returns, and the
 /// caller decides what happens next. [`exit`] is the pairing C's `main` uses.
 pub fn call_at_exits() {
@@ -129,7 +134,7 @@ pub fn call_at_exits() {
     let _running = Running;
     for node in nodes.into_iter().rev() {
         tracing::debug!(target: "epics_libcom_rs::exit", name = %node.name, "atExit");
-        (node.func)();
+        run_isolated(&format!("atExit {}", node.name), node.func);
     }
 }
 
@@ -250,6 +255,39 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
             "call_at_exits must not hold the list lock while a callback runs"
         );
+    }
+
+    #[cfg(unix)]
+    fn with_a_panicking_callback(end: fn() -> !) -> ! {
+        at_exit("first", || println!("callback done"));
+        at_exit("last", || panic!("a callback's own"));
+        thread::spawn(move || end());
+        loop {
+            thread::park();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_callback_s_panic_leaves_an_exit_its_status() {
+        if own_process::is_child() {
+            with_a_panicking_callback(|| exit(3));
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.code(), Some(3), "{stdout}");
+        assert!(stdout.contains("callback done"), "{stdout}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_callback_s_panic_leaves_a_signal_its_end() {
+        use std::os::unix::process::ExitStatusExt;
+        if own_process::is_child() {
+            with_a_panicking_callback(|| exit_by_signal(libc::SIGTERM));
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{stdout}");
+        assert!(stdout.contains("callback done"), "{stdout}");
     }
 
     /// End this process by `first` on another thread, then by `second` while

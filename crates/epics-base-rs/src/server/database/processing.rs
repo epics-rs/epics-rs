@@ -5529,28 +5529,30 @@ impl PvDatabase {
         // `processCallback` (:734/756/787) and commits the alarm only in
         // `asyncFinish` (`recGblResetAlarms`, :471). The put therefore
         // inherits the source's PENDING alarm.
-        let (src_putf, parsed) = {
-            let inst = rec.read();
-            let parsed = inst
-                .stored_link_shared(link_field)
-                .filter(|l| !matches!(***l, crate::server::record::ParsedLink::None))
-                .cloned();
-            (inst.common.putf, parsed)
-        };
         let (waitset, completion) = Self::new_put_notify();
-        if let Some(parsed) = parsed {
-            // Seed the cycle-guard with the source so a target linking back
-            // does not re-process it, exactly as a top-level OUT-link write
-            // does (`process_record_with_links_inner` inserts its own name).
-            let mut visited = ProcStack::new();
-            visited.claim(&rec);
-            // Through the put owner: C `dbPutLinkAsync` raises the source's
-            // LINK_ALARM/INVALID on a failed put exactly as the synchronous
-            // `dbPutLink` does (dbLink.c:467-469). The put runs under the
-            // source's set, as C's `processCallback` holds `dbScanLock`.
-            // `processCallback` reads no status: sseq's `asyncFinish` returns 0.
-            let _ = self.with_frame(&rec, |frame| {
-                self.write_out_link_value(
+        // Seed the cycle-guard with the source so a target linking back
+        // does not re-process it, exactly as a top-level OUT-link write
+        // does (`process_record_with_links_inner` inserts its own name).
+        let mut visited = ProcStack::new();
+        visited.claim(&rec);
+        // The link is read and put under one hold of the source's set, as C's
+        // `processCallback` holds `dbScanLock`: a link another client clears
+        // in between would name a record outside that set.
+        self.with_frame(&rec, |frame| {
+            let (src_putf, parsed) = {
+                let inst = frame.read();
+                let parsed = inst
+                    .stored_link_shared(link_field)
+                    .filter(|l| !matches!(***l, crate::server::record::ParsedLink::None))
+                    .cloned();
+                (inst.common.putf, parsed)
+            };
+            if let Some(parsed) = parsed {
+                // Through the put owner: C `dbPutLinkAsync` raises the source's
+                // LINK_ALARM/INVALID on a failed put exactly as the synchronous
+                // `dbPutLink` does (dbLink.c:467-469). `processCallback` reads
+                // no status: sseq's `asyncFinish` returns 0.
+                let _ = self.write_out_link_value(
                     frame,
                     parsed,
                     super::PutSrc::Owned(value),
@@ -5560,9 +5562,9 @@ impl PvDatabase {
                         field: link_field,
                     },
                     &mut visited,
-                )
-            });
-        }
+                );
+            }
+        });
         // Release the initiator's own count (C `dbProcessNotify` holds one
         // count for the requester and drops it after issuing the put). The
         // set then drains — firing `completion` — when the downstream

@@ -964,6 +964,7 @@ mod seq_link_alarm_same_cycle;
 mod seq_monitor_posts_from_its_own_copies;
 mod seq_posts_dov_from_its_group;
 mod seq_precision_is_three_way;
+mod seq_reads_each_group_when_its_step_runs;
 mod seq_restamps_time_per_group;
 mod served_native_type_is_declared;
 mod shell_ioc_init_runs_dset_init_passes;

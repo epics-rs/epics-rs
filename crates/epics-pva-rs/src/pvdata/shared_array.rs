@@ -104,14 +104,7 @@ impl<T> SharedArray<T> {
     where
         T: Clone,
     {
-        if Arc::strong_count(&self.inner) > 1 {
-            let cloned: Vec<T> = self.inner.iter().cloned().collect();
-            self.inner = Arc::from(cloned.into_boxed_slice());
-        }
-        // By the time we get here, strong_count == 1, so there's no
-        // other holder. `Arc::get_mut` is the safe API and returns
-        // Some when unique.
-        Arc::get_mut(&mut self.inner).expect("shared array must be unique after make_mut")
+        Arc::make_mut(&mut self.inner)
     }
 
     /// Immutable iterator. Same as `<&[T] as IntoIterator>::iter`.
@@ -257,6 +250,16 @@ mod tests {
         a.make_mut()[0] = 42;
         assert_eq!(a.as_slice(), &[42, 2, 3]);
         assert_eq!(b.as_slice(), &[1, 2, 3]);
+    }
+
+    #[test]
+    fn make_mut_with_a_weak_holder_writes() {
+        let arc: Arc<[i32]> = Arc::from(vec![1, 2, 3]);
+        let weak = Arc::downgrade(&arc);
+        let mut a = SharedArray::from_arc(arc);
+        a.make_mut()[0] = 42;
+        assert_eq!(a.as_slice(), &[42, 2, 3]);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

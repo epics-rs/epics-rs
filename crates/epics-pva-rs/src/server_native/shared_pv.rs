@@ -25,7 +25,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
 use std::sync::{
-    Arc,
+    Arc, Weak,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
@@ -307,9 +307,13 @@ impl<T> MonitorRing<T> {
         make_monitor_queue(limit)
     }
 
-    /// This ring, owning `producers` until it drops.
+    /// This ring, owning `producers` until it drops, besides what it owns
+    /// already.
     pub fn holding(mut self, producers: impl Send + Sync + 'static) -> Self {
-        self._producers = Some(Box::new(producers));
+        self._producers = Some(match self._producers.take() {
+            Some(held) => Box::new((held, producers)),
+            None => Box::new(producers),
+        });
         self
     }
 
@@ -713,8 +717,7 @@ enum Subscriber {
 }
 
 impl Subscriber {
-    /// `false` once the reader is gone.
-    fn post(&self, value: &PvField, marked: Option<&Marks>) -> bool {
+    fn post(&self, value: &PvField, marked: Option<&Marks>) {
         match self {
             Self::Value(tx) => tx.post(value.clone(), false),
             Self::Marked(tx) => tx.post(
@@ -727,22 +730,62 @@ impl Subscriber {
                 },
                 false,
             ),
-        }
+        };
+    }
+}
+
+/// The monitors of a PV, in the order they subscribed. Each is here for as
+/// long as its reader holds the ring: the ring's [`Subscription`] takes it out.
+#[derive(Default)]
+struct Subscribers {
+    next_id: u64,
+    live: Vec<(u64, Subscriber)>,
+}
+
+impl Subscribers {
+    fn add(&mut self, subscriber: Subscriber) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.live.push((id, subscriber));
+        id
     }
 
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Value(tx) => tx.is_closed(),
-            Self::Marked(tx) => tx.is_closed(),
+    fn remove(&mut self, id: u64) -> Option<Subscriber> {
+        let at = self.live.binary_search_by_key(&id, |(id, _)| *id).ok()?;
+        Some(self.live.remove(at).1)
+    }
+
+    fn clear(&mut self) {
+        self.live.clear();
+    }
+
+    fn len(&self) -> usize {
+        self.live.len()
+    }
+
+    /// Queue a post of `value`, which assigned `marked` (`None`: all of it),
+    /// on every subscriber. A full queue squashes its tail (pvxs
+    /// `servermon.cpp:283-286`).
+    fn deliver(&self, value: &PvField, marked: Option<Marks>) {
+        for (_, subscriber) in &self.live {
+            subscriber.post(value, marked.as_ref());
         }
     }
 }
 
-/// Queue a post of `value`, which assigned `marked` (`None`: all of it), on
-/// every subscriber, dropping those whose reader is gone. A full queue
-/// squashes its tail (pvxs `servermon.cpp:283-286`).
-fn deliver(subscribers: &mut Vec<Subscriber>, value: &PvField, marked: Option<Marks>) {
-    subscribers.retain(|s| s.post(value, marked.as_ref()));
+/// A ring's place in [`Subscribers`], given up when the ring drops (pvxs
+/// `sharedpv.cpp:84-88`).
+struct Subscription {
+    pv: Weak<Mutex<Inner>>,
+    id: u64,
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        if let Some(pv) = self.pv.upgrade() {
+            let _gone = pv.lock().subscribers.remove(self.id);
+        }
+    }
 }
 
 /// The channels attached to a PV, as pvxs `impl->channels`.
@@ -796,8 +839,7 @@ struct Inner {
     /// Published type + value, or `Closed`. Single source of truth for
     /// open-state (pvxs `impl->current`).
     state: PvState,
-    /// Open subscribers. Each slot holds a MonitorOutbox for squash-to-tail delivery.
-    subscribers: Vec<Subscriber>,
+    subscribers: Subscribers,
     /// Optional flow-control watermark: monitor stream sends MORE
     /// only when its outbox depth crosses below `low_watermark`.
     /// Currently advisory; preserved here for op_monitor to consult.
@@ -842,7 +884,7 @@ impl Default for Inner {
     fn default() -> Self {
         Self {
             state: PvState::Closed,
-            subscribers: Vec::new(),
+            subscribers: Subscribers::default(),
             low_watermark: 4,
             high_watermark: 64,
             put_policy: PutPolicy::Reject,
@@ -1105,7 +1147,7 @@ impl SharedPV {
                 "SharedPV::try_post: value does not fit opened descriptor ({e})"
             )));
         }
-        deliver(&mut inner.subscribers, &value, None);
+        inner.subscribers.deliver(&value, None);
         *cur = value;
         *marks = every_field();
         Ok(inner.subscribers.len())
@@ -1170,7 +1212,7 @@ impl SharedPV {
         })?;
         assigned.union_with(marks);
         let marked = posted.marks(desc, marks);
-        deliver(&mut inner.subscribers, cur, marked);
+        inner.subscribers.deliver(cur, marked);
         Ok(inner.subscribers.len())
     }
 
@@ -1205,8 +1247,8 @@ impl SharedPV {
         let initial = value.clone();
         let (outbox, inbox) = make_monitor_queue(limit);
         outbox.post(initial, false);
-        g.subscribers.push(Subscriber::Value(outbox));
-        Some(inbox)
+        let id = g.subscribers.add(Subscriber::Value(outbox));
+        Some(inbox.holding(self.subscription(id)))
     }
 
     /// Add an **updates-only** subscriber and atomically capture the
@@ -1226,8 +1268,15 @@ impl SharedPV {
         let mut g = self.inner.lock();
         let initial = Self::read_open(&g.state)?;
         let (outbox, inbox) = make_monitor_queue(limit);
-        g.subscribers.push(Subscriber::Marked(outbox));
-        Some((initial, inbox))
+        let id = g.subscribers.add(Subscriber::Marked(outbox));
+        Some((initial, inbox.holding(self.subscription(id))))
+    }
+
+    fn subscription(&self, id: u64) -> Subscription {
+        Subscription {
+            pv: Arc::downgrade(&self.inner),
+            id,
+        }
     }
 
     /// The current value with the fields assigned into it (None while
@@ -1379,7 +1428,7 @@ impl SharedPV {
                     // squash-to-tail for a normal post; retain drops
                     // receivers that have closed.
                     let marked = marked_paths(desc, &posted).map(|m| Marks::Shared(m.into()));
-                    deliver(&mut inner.subscribers, &merged, marked);
+                    inner.subscribers.deliver(&merged, marked);
                     *prior = merged;
                     marks.union_with(&posted);
                     return Ok(());
@@ -1689,15 +1738,9 @@ impl SharedPV {
         }
     }
 
-    /// Drop dead (closed-receiver) monitor subscribers so a long-idle PV
-    /// doesn't retain closed outboxes until the next `post()`. This is a
-    /// monitor-subscriber cleanup only: it does NOT fire
-    /// `on_last_disconnect`, which is a *channel*-lifecycle edge driven by
-    /// [`Self::detach_channel`] (pvxs keeps `subscribers` and
-    /// `impl->channels` separate, sharedpv.cpp:252-296).
-    pub fn prune_subscribers(&self) {
-        self.inner.lock().subscribers.retain(|s| !s.is_closed());
-    }
+    /// Does nothing: a subscriber leaves the PV as its reader is dropped.
+    #[deprecated(note = "a subscriber leaves the PV as its reader is dropped")]
+    pub fn prune_subscribers(&self) {}
 
     #[cfg(test)]
     pub(crate) fn subscriber_count(&self) -> usize {
@@ -2493,6 +2536,56 @@ mod tests {
     }
 
     #[test]
+    fn a_dropped_reader_leaves_the_pv_without_a_post() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(1))
+            .unwrap();
+        let first = pv.subscribe(4).unwrap();
+        let (_, dropped) = pv.subscribe_seeded(4).unwrap();
+        let mut last = pv.subscribe(4).unwrap();
+        drop(dropped);
+        assert_eq!(pv.subscriber_count(), 2);
+        drop(first);
+        assert_eq!(pv.subscriber_count(), 1);
+
+        assert_eq!(pv.try_post(nt_scalar_int_value(2)), 1);
+        assert_eq!(last.try_recv(), Ok(nt_scalar_int_value(1)));
+        assert_eq!(last.try_recv(), Ok(nt_scalar_int_value(2)));
+        drop(last);
+        assert_eq!(pv.subscriber_count(), 0);
+    }
+
+    #[test]
+    fn a_reader_from_before_close_takes_no_later_one_with_it() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(1))
+            .unwrap();
+        let before = pv.subscribe(4).unwrap();
+        pv.close();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(2))
+            .unwrap();
+        let _after = pv.subscribe(4).unwrap();
+        drop(before);
+        assert_eq!(pv.subscriber_count(), 1);
+    }
+
+    #[test]
+    fn a_ring_given_something_to_hold_stays_subscribed() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(1))
+            .unwrap();
+        let held = Arc::new(());
+        let mut ring = pv.subscribe(4).unwrap().holding(held.clone());
+        assert_eq!(pv.try_post(nt_scalar_int_value(2)), 1);
+        assert_eq!(ring.try_recv(), Ok(nt_scalar_int_value(1)));
+        assert_eq!(ring.try_recv(), Ok(nt_scalar_int_value(2)));
+        assert!(matches!(ring.try_recv(), Err(TryRecvError::Empty)));
+        drop(ring);
+        assert_eq!(Arc::strong_count(&held), 1);
+        assert_eq!(pv.subscriber_count(), 0);
+    }
+
+    #[test]
     fn shared_pv_close_drops_subscribers() {
         let pv = SharedPV::new();
         pv.open(nt_scalar_int_desc(), nt_scalar_int_value(0))
@@ -2749,8 +2842,7 @@ mod tests {
     /// tracked separately from monitor `subscribers` (`:252-275`). The
     /// Rust hooks previously fired off the monitor-subscriber count, so a
     /// GET/PUT/RPC/GET_FIELD-only client never opened a lazy PV and
-    /// `on_last_disconnect` (only reachable via the never-called
-    /// `prune_subscribers`) never fired at all. They must now key off
+    /// `on_last_disconnect` never fired at all. They must now key off
     /// `attach_channel`/`detach_channel` 0↔1 transitions, and a monitor
     /// `subscribe()` must NOT fire them.
     #[test]

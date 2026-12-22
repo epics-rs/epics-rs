@@ -367,7 +367,6 @@ impl CaServerBuilder {
         let (db, autosave_config, autosave_manager) = match self.served {
             None => {
                 let (db, autosave_config) = self.ioc.build_served().await?;
-                epics_base_rs::server::access_security::serve_acf(&db, self.acf);
                 (db, autosave_config, None)
             }
             Some(AdoptedDatabase {
@@ -388,6 +387,9 @@ impl CaServerBuilder {
             Some(RsrvSockets { tcp, udp }) => (tcp, udp),
             None => bind_sockets(self.port, self.tcp_port.unwrap_or(self.port)).await?,
         };
+        // After the last failure: an adopted database's cell is shared, and a
+        // server that does not start leaves its policy alone.
+        access_security::serve_acf(&db, self.acf);
         let server = CaServer {
             db,
             port: udp.port(),
@@ -447,10 +449,11 @@ impl CaServerBuilder {
     ///
     /// It enforces `db`'s own policy cell ([`PvDatabase::acf`]), so this
     /// server, the sibling PVA/QSRV servers and the iocsh `asInit` command
-    /// all gate on one cell. The database-building methods (`pv`, `record`, `db_file`,
+    /// all gate on one cell; [`Self::acf`] and [`Self::acf_file`] replace the
+    /// policy in it. The database-building methods (`pv`, `record`, `db_file`,
     /// `register_*`) belong to [`Self::new`]'s route and do nothing here;
-    /// every SERVER-side option — port, TLS, mDNS, DNS-UPDATE, audit,
-    /// introspection, drain — applies to both.
+    /// every SERVER-side option — port, access security, TLS, mDNS,
+    /// DNS-UPDATE, audit, introspection, drain — applies to both.
     pub fn serving(
         db: Arc<PvDatabase>,
         autosave_config: Option<(autosave::SaveSetConfig, autosave::SaveStrategy)>,

@@ -1812,8 +1812,7 @@ impl PvTask {
                             let stored = pv.snapshot();
                             let held =
                                 meta.value == stored.value && meta.timestamp == stored.timestamp;
-                            pv.set_metadata(ctrl_metadata(&meta));
-                            match pv.post_property(meta).await {
+                            match pv.refresh_property(ctrl_metadata(&meta), meta) {
                                 Ok(()) => self.step_log(
                                     self.log_in_step && (held || self.open().log_property == 0),
                                 ),
@@ -6444,6 +6443,44 @@ ASG(NewGroup) {
         assert_eq!(pv.get(), EpicsValue::Double(1.0));
         let posted = &task.stats.post_event_count;
         assert_eq!(posted.load(std::sync::atomic::Ordering::Relaxed), 0);
+    }
+
+    /// A property event's metadata and value go into the shadow PV together
+    /// or not at all.
+    #[cfg(tokio_backend)]
+    #[epics_base_rs::epics_test]
+    async fn a_refused_property_post_leaves_the_metadata() {
+        let name = "OWN:property";
+        let units = |units: &str, value: EpicsValue| {
+            let mut snapshot = Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH);
+            snapshot.display = Some(epics_base_rs::server::snapshot::DisplayInfo {
+                units: units.into(),
+                ..Default::default()
+            });
+            snapshot
+        };
+        let db = Arc::new(PvDatabase::new());
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .expect("registered");
+        let mut task = played_task(
+            std::sync::Weak::new(),
+            name,
+            Arc::new(RwLock::new(PvCache::new())),
+            db.clone(),
+            ShadowLife::Alive(0, pv.clone()),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        for (meta, served) in [
+            (units("mm", EpicsValue::Double(1.0)), "mm"),
+            (units("cm", EpicsValue::String("abc".into())), "mm"),
+            (units("cm", EpicsValue::Double(1.0)), "cm"),
+        ] {
+            task.property_refreshed((Ok(meta), false)).await;
+            assert_eq!(pv.snapshot().display.expect("units").units, served);
+        }
     }
 
     /// A lag can hide an outage the upstream came back from with another type

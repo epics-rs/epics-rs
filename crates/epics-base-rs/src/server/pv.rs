@@ -1635,8 +1635,8 @@ impl ProcessVariable {
     /// Install (or replace) the shadow DBR_GR_*/DBR_CTRL_*/enum
     /// metadata served on this PV's snapshots. Used by the CA / PVA
     /// gateway after fetching the upstream IOC's control metadata. See
-    /// [`PvMetadata`]. To publish the change to downstream property
-    /// monitors, follow with [`Self::post_property`].
+    /// [`PvMetadata`]. [`Self::refresh_property`] publishes the change to
+    /// downstream property monitors too.
     pub fn set_metadata(&self, metadata: PvMetadata) {
         *self.metadata.write() = metadata;
     }
@@ -1881,16 +1881,24 @@ impl ProcessVariable {
     /// it with, converted as [`Snapshot::put_value`] converts a put. The rule
     /// of every value this PV stores or posts after its first.
     fn fitted(&self, held: &EpicsValue, value: EpicsValue) -> Result<EpicsValue, DbStatus> {
+        match self.conversion(held, &value) {
+            None => Ok(value),
+            Some((to, shape)) => {
+                put_converted(value, to, shape, self.metadata.read().enums.as_ref())
+            }
+        }
+    }
+
+    /// The type and shape [`Self::fitted`] converts `value` to, `None` when it
+    /// has them.
+    fn conversion(&self, held: &EpicsValue, value: &EpicsValue) -> Option<(DbFieldType, PutShape)> {
         let to = held.db_field_type();
         let shape = match self.either_shape {
             true => PutShape::Either,
             false => PutShape::of(held),
         };
-        let fits = shape == PutShape::Either || shape == PutShape::of(&value);
-        if fits && value.db_field_type() == to {
-            return Ok(value);
-        }
-        put_converted(value, to, shape, self.metadata.read().enums.as_ref())
+        let fits = shape == PutShape::Either || shape == PutShape::of(value);
+        (!fits || value.db_field_type() != to).then_some((to, shape))
     }
 
     /// The owner's write: store `new_value` in the type and shape the PV has
@@ -2104,9 +2112,9 @@ impl ProcessVariable {
     /// re-read the installed units / precision / limits / enum labels at
     /// delivery with the *upstream* alarm state.
     ///
-    /// Used by the CA / PVA gateway when an upstream `DBE_PROPERTY` event
-    /// fires (metadata changed) after it has refreshed the shadow PV via
-    /// [`Self::set_metadata`]. The caller supplies the snapshot rather than
+    /// For an upstream `DBE_PROPERTY` event (metadata changed), which
+    /// [`Self::refresh_property`] installs and posts in one step. The caller
+    /// supplies the snapshot rather than
     /// this method synthesising one: C ca-gateway decodes the upstream
     /// `DBR_CTRL_*` callback and re-posts the value with `setStatSevr()`
     /// status/severity preserved (`gatePv.cc:2413-2438`,
@@ -2119,6 +2127,20 @@ impl ProcessVariable {
     /// `DBE_PROPERTY` subscribers receive them.
     pub async fn post_property(&self, snapshot: Snapshot) -> DbResult {
         self.post_snapshot(snapshot, crate::server::recgbl::EventMask::PROPERTY)
+    }
+
+    /// [`Self::set_metadata`] of `metadata` and [`Self::post_property`] of
+    /// `snapshot`, whose enum label is one of `metadata`'s. On `Err` the value
+    /// has no conversion and the PV keeps the metadata it had.
+    pub fn refresh_property(&self, metadata: PvMetadata, mut snapshot: Snapshot) -> DbResult {
+        let conversion = self.conversion(&self.value.read(), &snapshot.value);
+        if let Some((to, shape)) = conversion {
+            snapshot.value = put_converted(snapshot.value, to, shape, metadata.enums.as_ref())?;
+        }
+        self.set_metadata(metadata);
+        let post = crate::server::recgbl::EventMask::PROPERTY;
+        self.deliver(post, snapshot, 0, Posted::Alone);
+        Ok(())
     }
 
     /// Notify all subscribers of a new value, tagged with the writer's
@@ -3457,6 +3479,39 @@ mod metadata_tests {
             val_rx.try_recv().is_err(),
             "DBE_VALUE-only subscriber must not receive a property post"
         );
+    }
+
+    /// The labels a property event brings are the ones its own value is read
+    /// by, and a value with none of them leaves the PV its old ones.
+    #[test]
+    fn refresh_property_reads_a_label_by_the_metadata_it_brings() {
+        const DBE_PROPERTY: u16 = 8;
+        let labels = |a: &str, b: &str| PvMetadata {
+            enums: Some(EnumInfo::new(vec![a.into(), b.into()])),
+            ..Default::default()
+        };
+        let text = |s: &str| {
+            let value = EpicsValue::String(s.into());
+            Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH)
+        };
+        let pv = Arc::new(ProcessVariable::new("test:switch", EpicsValue::Enum(0)));
+        pv.set_metadata(labels("OFF", "ON"));
+        let mut prop_rx = pv
+            .add_subscriber(1, DbFieldType::Enum, DBE_PROPERTY)
+            .expect("subscriber added");
+
+        assert!(
+            pv.refresh_property(labels("SHUT", "OPEN"), text("ON"))
+                .is_err()
+        );
+        assert!(prop_rx.try_recv().is_err());
+        assert_eq!(pv.metadata().enums.unwrap().strings, ["OFF", "ON"]);
+
+        pv.refresh_property(labels("SHUT", "OPEN"), text("OPEN"))
+            .expect("one of its own labels");
+        let ev = prop_rx.try_recv().expect("the property post");
+        assert_eq!(ev.value().as_value(), Some(&EpicsValue::Enum(1)));
+        assert_eq!(pv.metadata().enums.unwrap().strings, ["SHUT", "OPEN"]);
     }
 
     /// A waveform's property post carries the control value it posts, which

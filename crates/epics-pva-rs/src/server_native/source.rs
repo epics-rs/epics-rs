@@ -4,6 +4,7 @@
 //! public surface.
 
 use epics_base_rs::types::RecordName;
+use futures_util::FutureExt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -3141,33 +3142,94 @@ pub struct SourceShow {
     pub nested: bool,
 }
 
-/// Run one synchronous source lifecycle callback, containing a panic in it.
+/// Ask source `T` one thing, containing a panic in it: `None` is a source that
+/// gave no answer.
 ///
-/// INVARIANT: a panic out of user source code MUST NOT reach the connection
-/// state machine. pvxs learned this the hard way — a throw from `onSubscribe`,
-/// `onStart`, `onCancel` or `onClose` reached `ConnBase::bevRead`, which
-/// `reset()`s the circuit and so drops every *other* channel on that
-/// connection; and a throw escaping `ServerOp::cleanup` left the op short of
-/// `Dead`, which `~ServerOp` then asserts on (pvxs `cfcdff4`, `serverchan.cpp`
-/// / `serverconn.cpp` / `servermon.cpp`). Panicking is strictly worse here than
-/// throwing is there: two of the port's call sites run inside a `Drop`
-/// (`MonitorStartControl::drop`, the connection-teardown `channels.drain()`
-/// loop), where an unwind is either an immediate process abort or a silent loss
-/// of every remaining channel's close notification.
+/// INVARIANT: a panic out of user source code MUST NOT reach the server, which
+/// serves other sources and other channels beside this one. It answers as the
+/// source that says no: it does not claim the name, has no such channel, type
+/// or registry. pvxs lets a throw from `onSubscribe`, `onStart`, `onCancel` or
+/// `onClose` reach `ConnBase::bevRead`, which `reset()`s the circuit under
+/// every other channel on it, or escape `ServerOp::cleanup` short of `Dead`,
+/// which `~ServerOp` asserts on (pvxs `cfcdff4`, `serverchan.cpp` /
+/// `serverconn.cpp` / `servermon.cpp`). Here two of the notifications run
+/// inside a `Drop`, where an unwind aborts the process or loses every remaining
+/// channel's close.
 ///
-/// OWNER: this function, reached only through the [`ChannelSourceObj`] blanket
-/// forwarders below. The server holds every source as [`DynSource`], so the
-/// vtable is the *only* way it can enter user code — which makes the
-/// containment structural rather than a rule each call site has to remember.
-/// No call site in `server_native` wraps these callbacks itself.
-fn contain_callback_panic(what: &str, name: &[u8], f: impl FnOnce()) {
-    if epics_base_rs::runtime::background::facility::contain(std::panic::AssertUnwindSafe(f))
-        .is_err()
-    {
-        // pvxs logs and carries on (`log_err_printf(connsetup, ...)`); the
-        // transition the callback was reporting has already been committed by
-        // the caller, so there is nothing to roll back.
-        tracing::error!(pv = %String::from_utf8_lossy(name), "source {what} panicked; connection continues");
+/// OWNER: this function and [`contained_future`], reached only through the
+/// [`ChannelSourceObj`] forwarders below. The server holds every source as
+/// [`DynSource`], so that vtable is the only way into user code, and no caller
+/// contains these itself. The methods an operation runs (its access check, its
+/// open, read, write, call and subscription) are not contained there: their
+/// panic is that operation's error, which `catch_handler_panic` makes of it.
+fn contained<T: ?Sized, R>(what: &'static str, name: &[u8], f: impl FnOnce() -> R) -> Option<R> {
+    epics_base_rs::runtime::background::facility::contain(std::panic::AssertUnwindSafe(f))
+        .inspect_err(|_| PANICS.report(std::any::type_name::<T>(), what, name))
+        .ok()
+}
+
+/// [`contained`] for a question the source answers with a future: `fut` makes
+/// the source's future as well as polling it, since a method may panic before
+/// it returns one.
+fn contained_future<'a, T: ?Sized, R: Default>(
+    what: &'static str,
+    name: &'a [u8],
+    fut: impl std::future::Future<Output = R> + Send + 'a,
+) -> impl std::future::Future<Output = R> + Send + 'a {
+    epics_base_rs::runtime::background::facility::contain_future(std::panic::AssertUnwindSafe(fut))
+        .map(move |answer| {
+            answer
+                .inspect_err(|_| PANICS.report(std::any::type_name::<T>(), what, name))
+                .unwrap_or_default()
+        })
+}
+
+static PANICS: std::sync::LazyLock<PanicLog> = std::sync::LazyLock::new(PanicLog::default);
+
+/// What a source panicking in one method has logged. A client repeats a SEARCH
+/// many times a second, so a method that panics each time logs one line per
+/// [`Self::EVERY`], with the count it left out.
+#[derive(Default)]
+struct PanicLog {
+    /// Per source type and method, so no larger than the program.
+    seen: parking_lot::Mutex<
+        std::collections::HashMap<(&'static str, &'static str), (std::time::Instant, u64)>,
+    >,
+}
+
+impl PanicLog {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// How many panics of `source` in `what` have gone unlogged, when the one
+    /// at `now` is to be logged.
+    fn admit(
+        &self,
+        source: &'static str,
+        what: &'static str,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        let mut seen = self.seen.lock();
+        let Some((last, unlogged)) = seen.get_mut(&(source, what)) else {
+            seen.insert((source, what), (now, 0));
+            return Some(0);
+        };
+        if now.duration_since(*last) < Self::EVERY {
+            *unlogged += 1;
+            return None;
+        }
+        *last = now;
+        Some(std::mem::take(unlogged))
+    }
+
+    fn report(&self, source: &'static str, what: &'static str, name: &[u8]) {
+        if let Some(unlogged) = self.admit(source, what, std::time::Instant::now()) {
+            tracing::error!(
+                source,
+                pv = %String::from_utf8_lossy(name),
+                unlogged,
+                "source panicked in {what}; the server goes on without its answer"
+            );
+        }
     }
 }
 
@@ -3412,52 +3474,72 @@ pub trait ChannelSourceObj: Send + Sync {
 
 impl<T: ChannelSource + 'static> ChannelSourceObj for T {
     fn list_pvs(&self) -> Vec<RecordName> {
-        <Self as ChannelSource>::list_pvs(self)
+        contained::<T, _>("list_pvs", b"", || <Self as ChannelSource>::list_pvs(self))
+            .unwrap_or_default()
     }
     fn has_pv<'a>(
         &'a self,
         name: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::has_pv(self, name))
+        Box::pin(contained_future::<T, _>("has_pv", name, async move {
+            <Self as ChannelSource>::has_pv(self, name).await
+        }))
     }
     fn searchable<'a>(
         &'a self,
         name: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::searchable(self, name))
+        Box::pin(contained_future::<T, _>("searchable", name, async move {
+            <Self as ChannelSource>::searchable(self, name).await
+        }))
     }
     fn searchable_from<'a>(
         &'a self,
         name: &'a [u8],
         requester: SocketAddr,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::searchable_from(
-            self, name, requester,
+        Box::pin(contained_future::<T, _>(
+            "searchable_from",
+            name,
+            async move { <Self as ChannelSource>::searchable_from(self, name, requester).await },
         ))
     }
     fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool {
-        <Self as ChannelSource>::claims(self, name, search)
+        contained::<T, _>("claims", name, || {
+            <Self as ChannelSource>::claims(self, name, search)
+        })
+        .unwrap_or_default()
     }
     fn get_introspection<'a>(
         &'a self,
         name: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FieldDesc>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::get_introspection(self, name))
+        Box::pin(contained_future::<T, _>(
+            "get_introspection",
+            name,
+            async move { <Self as ChannelSource>::get_introspection(self, name).await },
+        ))
     }
     fn has_pv_checked<'a>(
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::has_pv_checked(self, name, ctx))
+        Box::pin(contained_future::<T, _>(
+            "has_pv_checked",
+            name,
+            async move { <Self as ChannelSource>::has_pv_checked(self, name, ctx).await },
+        ))
     }
     fn get_introspection_checked<'a>(
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FieldDesc>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::get_introspection_checked(
-            self, name, ctx,
+        Box::pin(contained_future::<T, _>(
+            "get_introspection_checked",
+            name,
+            async move { <Self as ChannelSource>::get_introspection_checked(self, name, ctx).await },
         ))
     }
     fn await_introspection<'a>(
@@ -3465,8 +3547,10 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FieldDesc>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::await_introspection(
-            self, name, ctx,
+        Box::pin(contained_future::<T, _>(
+            "await_introspection",
+            name,
+            async move { <Self as ChannelSource>::await_introspection(self, name, ctx).await },
         ))
     }
     fn resolve_owner<'a>(
@@ -3474,15 +3558,21 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DynSource>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::resolve_owner(self, name, ctx))
+        Box::pin(contained_future::<T, _>(
+            "resolve_owner",
+            name,
+            async move { <Self as ChannelSource>::resolve_owner(self, name, ctx).await },
+        ))
     }
     fn channel_report_info<'a>(
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::channel_report_info(
-            self, name, ctx,
+        Box::pin(contained_future::<T, _>(
+            "channel_report_info",
+            name,
+            async move { <Self as ChannelSource>::channel_report_info(self, name, ctx).await },
         ))
     }
     fn get_value<'a>(
@@ -3530,13 +3620,25 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         <Self as ChannelSource>::access(self)
     }
     fn beacon_change(&self) -> u64 {
-        <Self as ChannelSource>::beacon_change(self)
+        contained::<T, _>("beacon_change", b"", || {
+            <Self as ChannelSource>::beacon_change(self)
+        })
+        .unwrap_or_default()
     }
     fn registry_entries(&self) -> Option<Vec<RegistryEntry>> {
-        <Self as ChannelSource>::registry_entries(self)
+        contained::<T, _>("registry_entries", b"", || {
+            <Self as ChannelSource>::registry_entries(self)
+        })
+        .flatten()
     }
     fn show(&self) -> SourceShow {
-        <Self as ChannelSource>::show(self)
+        contained::<T, _>("show", b"", || <Self as ChannelSource>::show(self)).unwrap_or(
+            SourceShow {
+                kind: "Source",
+                names: Vec::new(),
+                nested: true,
+            },
+        )
     }
     fn revalidate_read<'a>(
         &'a self,
@@ -3591,7 +3693,9 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         &'a self,
         name: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::is_writable(self, name))
+        Box::pin(contained_future::<T, _>("is_writable", name, async move {
+            <Self as ChannelSource>::is_writable(self, name).await
+        }))
     }
     fn check_monitor_request<'a>(
         &'a self,
@@ -3730,27 +3834,29 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         ))
     }
     fn notify_watermark(&self, name: &[u8], ctx: &ChannelContext, ev: WatermarkEvent) {
-        contain_callback_panic("notify_watermark", name, || {
+        contained::<T, _>("notify_watermark", name, || {
             <Self as ChannelSource>::notify_watermark(self, name, ctx, ev)
         });
     }
     fn notify_monitor_start(&self, name: &[u8], ctx: &ChannelContext, start: bool) {
-        contain_callback_panic("notify_monitor_start", name, || {
+        contained::<T, _>("notify_monitor_start", name, || {
             <Self as ChannelSource>::notify_monitor_start(self, name, ctx, start)
         });
     }
     fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
-        contain_callback_panic("notify_channel_open", name, || {
+        contained::<T, _>("notify_channel_open", name, || {
             <Self as ChannelSource>::notify_channel_open(self, name, ctx, channel)
         });
     }
     fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
-        contain_callback_panic("notify_channel_close", name, || {
+        contained::<T, _>("notify_channel_close", name, || {
             <Self as ChannelSource>::notify_channel_close(self, name, ctx, channel)
         });
     }
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
-        <Self as ChannelSource>::set_channel_invalidator(self, invalidator);
+        contained::<T, _>("set_channel_invalidator", b"", || {
+            <Self as ChannelSource>::set_channel_invalidator(self, invalidator)
+        });
     }
     fn monitor_watermarks<'a>(
         &'a self,
@@ -3862,6 +3968,29 @@ mod tests {
                 "notify_channel_close",
             ],
             "every callback ran, and a panic in one did not skip the next"
+        );
+    }
+
+    #[test]
+    fn a_repeated_panic_logs_one_line_an_interval() {
+        let log = PanicLog::default();
+        let start = std::time::Instant::now();
+        let just = std::time::Duration::from_nanos(1);
+        assert_eq!(log.admit("source", "claims", start), Some(0));
+        assert_eq!(log.admit("source", "claims", start), None);
+        assert_eq!(
+            log.admit("source", "claims", start + PanicLog::EVERY - just),
+            None
+        );
+        assert_eq!(log.admit("source", "has_pv", start), Some(0));
+        assert_eq!(log.admit("other", "claims", start), Some(0));
+
+        let next = start + PanicLog::EVERY;
+        assert_eq!(log.admit("source", "claims", next), Some(2));
+        assert_eq!(log.admit("source", "claims", next), None);
+        assert_eq!(
+            log.admit("source", "claims", next + PanicLog::EVERY),
+            Some(1)
         );
     }
 

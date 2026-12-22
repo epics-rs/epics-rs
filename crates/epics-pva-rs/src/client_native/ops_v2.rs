@@ -2821,10 +2821,9 @@ impl Drop for MonitorOp {
     }
 }
 
-/// User-facing handle returned by [`op_monitor_handle`]. Drops cleanly
-/// without aborting the inner task — call [`Self::stop`] explicitly to
-/// signal teardown. Mirrors pvxs `Subscription` at the public-method
-/// level.
+/// User-facing handle returned by [`op_monitor_handle`]. Dropping it ends
+/// the subscription as [`Self::stop`] does. Mirrors pvxs `Subscription` at
+/// the public-method level.
 pub struct SubscriptionHandle {
     state: Arc<SubscriptionState>,
     task: Option<epics_base_rs::runtime::background::JoinFuture<PvaResult<()>>>,
@@ -2866,7 +2865,7 @@ impl SubscriptionHandle {
     /// `syncCancel(false)` analog). Routes through the single teardown
     /// owner so the server-side IOID is released and a loop parked in
     /// `stream.recv().await` is woken immediately; does not await the
-    /// task. Drop alone does not stop the task — call this explicitly.
+    /// task, which [`Self::stop_sync`] does.
     pub fn stop(&self) {
         self.state.teardown();
     }

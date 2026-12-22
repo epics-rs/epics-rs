@@ -3667,6 +3667,7 @@ mod tests {
         for (file, src) in [
             ("server/blocking.rs", include_str!("blocking.rs")),
             ("server/tcp.rs", include_str!("tcp.rs")),
+            ("server/introspection.rs", include_str!("introspection.rs")),
         ] {
             // One accept loop per file today. Counting rather than merely
             // checking presence is what makes this catch a *newly added*
@@ -3674,6 +3675,9 @@ mod tests {
             let loops = src.matches(concat!("self.listener.acc", "ept()")).count()
                 + src
                     .matches(concat!("res = listener.acc", "ept() => match res {"))
+                    .count()
+                + src
+                    .matches(concat!("match listener.acc", "ept().aw", "ait {"))
                     .count();
             let backoffs = src.matches(concat!("AcceptBack", "off::new()")).count();
             assert_eq!(

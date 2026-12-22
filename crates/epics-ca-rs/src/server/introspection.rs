@@ -31,7 +31,8 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use epics_base_rs::runtime::accept::AcceptBackoff;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
 use super::rate_limit::RateLimitConfig;
@@ -69,6 +70,12 @@ pub struct IntrospectionState {
     /// pin spawned tasks indefinitely.
     pub conn_semaphore: Arc<tokio::sync::Semaphore>,
 }
+
+/// The most a request line and its headers may take together.
+const MAX_REQUEST_HEAD: u64 = 16 * 1024;
+
+/// How long a peer has to send its request head, and then to take the reply.
+const PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl IntrospectionState {
     pub fn new(ca_port: u16) -> Arc<Self> {
@@ -182,31 +189,28 @@ pub async fn run_introspection(
     tracing::info!(bind = %addr, "introspection HTTP server listening");
     // Aborted with this future, as the CA circuits are with their listener.
     let mut requests = tokio::task::JoinSet::new();
+    let mut backoff = AcceptBackoff::new();
     loop {
         while requests.try_join_next().is_some() {}
-        let (stream, peer) = match listener.accept().await {
-            Ok(v) => v,
+        let (mut stream, peer) = match listener.accept().await {
+            Ok(accepted) => {
+                backoff.accepted();
+                accepted
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "introspection accept failed");
+                tokio::time::sleep(backoff.failed()).await;
                 continue;
             }
         };
-        // Concurrency cap. Without this, a peer opening N
-        // trickle connections holds N tasks for the per-line read
-        // timeout × header count = ~2.5 minutes each. The semaphore
-        // permit lives for the duration of the spawned handler.
+        // Concurrency cap. The semaphore permit lives for the duration of
+        // the spawned handler.
         let permit = match state.conn_semaphore.clone().try_acquire_owned() {
             Ok(p) => p,
             Err(_) => {
                 tracing::warn!(peer = %peer, "introspection: rejecting (semaphore full)");
-                let mut s = stream;
-                let _ = write_response_raw(
-                    &mut s,
-                    503,
-                    "Service Unavailable",
-                    "{\"error\":\"too many connections\"}",
-                )
-                .await;
+                let _ =
+                    write_response(&mut stream, 503, "{\"error\":\"too many connections\"}").await;
                 continue;
             }
         };
@@ -247,68 +251,46 @@ where
     requests.spawn(future);
 }
 
-async fn write_response_raw(
-    stream: &mut TcpStream,
-    status: u16,
-    text: &str,
-    body: &str,
-) -> std::io::Result<()> {
-    let resp = format!(
-        "HTTP/1.1 {status} {text}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
+/// A request line and its headers, names in lower case.
+type RequestHead = (String, Vec<(String, String)>);
+
+/// `None` for a peer that closed without a request.
+async fn read_head(stream: &mut TcpStream) -> std::io::Result<Option<RequestHead>> {
+    use std::io::{Error, ErrorKind};
+    let mut head = BufReader::new(stream).take(MAX_REQUEST_HEAD);
+    let mut lines = Vec::new();
+    loop {
+        let mut line = String::new();
+        head.read_line(&mut line).await?;
+        if !line.ends_with('\n') && head.limit() == 0 {
+            return Err(Error::new(ErrorKind::InvalidData, "request head too long"));
+        }
+        if line.is_empty() && lines.is_empty() {
+            return Ok(None);
+        }
+        // RFC 7230 requires reading until the empty line.
+        if !lines.is_empty() && matches!(line.as_str(), "" | "\r\n" | "\n") {
+            break;
+        }
+        lines.push(line);
+    }
+    let headers = lines[1..]
+        .iter()
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
+        .collect();
+    Ok(Some((lines.swap_remove(0), headers)))
 }
 
-async fn handle_request(stream: TcpStream, state: Arc<IntrospectionState>) -> std::io::Result<()> {
-    // Slowloris guard: a peer that completes TCP and never sends bytes
-    // (or trickles them one byte at a time) would otherwise pin a
-    // tokio task forever. 5 s is generous for a local-admin HTTP
-    // request; reject silently on timeout.
-    const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-    const MAX_HEADERS: usize = 32;
-    let mut reader = BufReader::new(stream);
-    let mut request_line = String::new();
-    let read_request_line =
-        tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_line(&mut request_line))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "request line timeout")
-            })??;
-    if read_request_line == 0 {
+async fn handle_request(
+    mut stream: TcpStream,
+    state: Arc<IntrospectionState>,
+) -> std::io::Result<()> {
+    let Some((request_line, headers)) =
+        tokio::time::timeout(PEER_TIMEOUT, read_head(&mut stream)).await??
+    else {
         return Ok(());
-    }
-    // Capture headers so we can check X-Reload-Token on POST routes.
-    // RFC 7230 requires reading until the empty line.
-    let mut headers: Vec<(String, String)> = Vec::new();
-    loop {
-        if headers.len() >= MAX_HEADERS {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "too many headers",
-            ));
-        }
-        let mut header = String::new();
-        let read_n = tokio::time::timeout(HEADER_READ_TIMEOUT, reader.read_line(&mut header))
-            .await
-            .map_err(|_| {
-                std::io::Error::new(std::io::ErrorKind::TimedOut, "header read timeout")
-            })??;
-        if read_n == 0 {
-            break;
-        }
-        if header == "\r\n" || header == "\n" {
-            break;
-        }
-        if let Some((name, value)) = header.split_once(':') {
-            headers.push((
-                name.trim().to_ascii_lowercase(),
-                value.trim().trim_end_matches(['\r', '\n']).to_string(),
-            ));
-        }
-    }
-
+    };
     let (method, path) = parse_request_line(&request_line);
     let (status, body) = match (method, path) {
         ("GET", "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
@@ -377,9 +359,9 @@ async fn handle_request(stream: TcpStream, state: Arc<IntrospectionState>) -> st
             }
         }
         ("GET", _) | ("POST", _) => (404, "{\"error\":\"not_found\"}".to_string()),
-        _ => return write_response(reader.into_inner(), 405, "Method Not Allowed", "").await,
+        _ => (405, String::new()),
     };
-    write_response(reader.into_inner(), status, status_text(status), &body).await
+    write_response(&mut stream, status, &body).await
 }
 
 fn escape_json(s: &str) -> String {
@@ -411,27 +393,23 @@ fn parse_request_line(line: &str) -> (&str, &str) {
 fn status_text(code: u16) -> &'static str {
     match code {
         200 => "OK",
+        401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
         500 => "Internal Server Error",
         501 => "Not Implemented",
+        503 => "Service Unavailable",
         _ => "OK",
     }
 }
 
-async fn write_response(
-    mut stream: TcpStream,
-    code: u16,
-    status: &str,
-    body: &str,
-) -> std::io::Result<()> {
+async fn write_response(stream: &mut TcpStream, code: u16, body: &str) -> std::io::Result<()> {
     let response = format!(
-        "HTTP/1.1 {code} {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {code} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        status_text(code),
         body.len()
     );
-    stream.write_all(response.as_bytes()).await?;
-    stream.flush().await?;
-    Ok(())
+    tokio::time::timeout(PEER_TIMEOUT, stream.write_all(response.as_bytes())).await?
 }
 
 fn render_info(state: &IntrospectionState) -> String {

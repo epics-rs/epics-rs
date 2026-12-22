@@ -240,19 +240,29 @@ async fn run_beacons(
             serve.transports.announced(),
         );
         let ifmap = crate::config::IfaceMap::for_endpoints(dests.iter().map(|d| &d.ep));
-        for dest in &mut dests {
-            let sock = match dest.ep.addr {
-                SocketAddr::V4(_) => Ok(&v4),
-                SocketAddr::V6(_) => v6.as_deref().ok_or_else(super::beacon::no_v6_socket),
-            };
-            let to = sock.and_then(|s| Ok((s, super::beacon::egress(s, &dest.ep, &ifmap)?)));
-            let sent = match to {
-                Ok((sock, to)) => sock.send_to(&beacon, to).await.map(|_| ()),
-                Err(e) => Err(e),
-            };
-            dest.sent(sent);
-        }
+        send_beacon(&beacon, &v4, v6.as_deref(), &mut dests, &ifmap).await;
         tokio::time::sleep(cycle.period()).await;
+    }
+}
+
+async fn send_beacon(
+    beacon: &[u8],
+    v4: &tokio::net::UdpSocket,
+    v6: Option<&tokio::net::UdpSocket>,
+    dests: &mut [super::beacon::BeaconDest],
+    ifmap: &crate::config::IfaceMap,
+) {
+    for dest in dests {
+        let sock = match dest.ep.addr {
+            SocketAddr::V4(_) => Ok(v4),
+            SocketAddr::V6(_) => v6.ok_or_else(super::beacon::no_v6_socket),
+        };
+        let to = sock.and_then(|s| Ok((s, super::beacon::egress(s, &dest.ep, ifmap)?)));
+        let sent = match to {
+            Ok((sock, to)) => sock.send_to(beacon, to).await.map(|_| ()),
+            Err(e) => Err(e),
+        };
+        dest.sent(sent);
     }
 }
 
@@ -918,6 +928,18 @@ mod tests {
             ],
             ..Default::default()
         }
+    }
+
+    /// The tokio half of
+    /// `beacon::tests::a_beacon_whose_interface_is_refused_is_not_sent`.
+    #[cfg(unix)]
+    #[epics_macros_rs::epics_test]
+    async fn a_beacon_whose_interface_is_refused_is_not_sent() {
+        let to = crate::server_native::beacon::tests::Refused::new();
+        let v4 = bind_beacon_send_v4().expect("the beacon socket");
+        let mut dests: Vec<_> = to.dests.iter().cloned().map(Into::into).collect();
+        send_beacon(b"beacon", &v4, None, &mut dests, &to.ifmap).await;
+        to.check(b"beacon");
     }
 
     #[epics_macros_rs::epics_test]

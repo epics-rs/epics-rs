@@ -177,8 +177,9 @@ pub(crate) fn beacon_socket_v4() -> std::io::Result<std::net::UdpSocket> {
 /// `evsocket::mcast_prep_sendto` has it (`evhelper.cpp:573-609`), and a
 /// link-local address takes that interface as its scope.
 ///
-/// An interface that is not up is an error. pvxs asks for none then, and the
-/// beacon leaves by whichever one the routing table has first.
+/// An interface that is not up, or that the system refuses, is an error and the
+/// caller sends nothing. pvxs asks for none when it is not up, and sends after a
+/// refusal by the interface `sock` was given for the destination before.
 pub(crate) fn egress(
     sock: &impl McastSocket,
     ep: &Endpoint,
@@ -204,28 +205,23 @@ pub(crate) fn egress(
         _ => Ok(()),
     };
     let mut to = ep.addr;
-    let prepared = match &mut to {
+    match &mut to {
         SocketAddr::V4(v4) if v4.ip().is_multicast() => {
             let addr = iface.map_or(Ipv4Addr::UNSPECIFIED, |name| ifmap.address_of_v4(name));
             named(!addr.is_unspecified())?;
-            mcast_prep_v4(sock, ep.mcast_ttl(), addr)
+            mcast_prep_v4(sock, ep.mcast_ttl(), addr)?;
         }
         SocketAddr::V6(v6) if v6.ip().is_multicast() => {
             let index = index();
             named(index != 0)?;
-            mcast_prep_v6(sock, ep.mcast_ttl(), index)
+            mcast_prep_v6(sock, ep.mcast_ttl(), index)?;
         }
         SocketAddr::V6(v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0 => {
             let index = index();
             named(index != 0)?;
             v6.set_scope_id(index);
-            Ok(())
         }
-        _ => Ok(()),
-    };
-    // pvxs logs a refused option and sends anyway.
-    if let Err(e) = prepared {
-        debug!(%to, error = %e, "beacon multicast TTL/IF prep failed");
+        _ => {}
     }
     Ok(to)
 }
@@ -335,25 +331,29 @@ impl BeaconSender {
                 .cycle
                 .frame(self.source.beacon_change(), self.guid, self.transport);
             let ifmap = crate::config::IfaceMap::for_endpoints(self.dests.iter().map(|d| &d.ep));
-            for dest in &mut self.dests {
-                let sock = match dest.ep.addr {
-                    SocketAddr::V4(_) => Ok(&self.v4),
-                    SocketAddr::V6(_) => self.v6.as_ref().ok_or_else(no_v6_socket),
-                };
-                let sent = sock
-                    .and_then(|sock| sock.send_to(&beacon, egress(sock, &dest.ep, &ifmap)?))
-                    .map(|_| ());
-                dest.sent(sent);
-            }
+            self.send(&beacon, &ifmap);
             if sleep(self.cycle.period()) {
                 return;
             }
         }
     }
+
+    fn send(&mut self, beacon: &[u8], ifmap: &crate::config::IfaceMap) {
+        for dest in &mut self.dests {
+            let sock = match dest.ep.addr {
+                SocketAddr::V4(_) => Ok(&self.v4),
+                SocketAddr::V6(_) => self.v6.as_ref().ok_or_else(no_v6_socket),
+            };
+            let sent = sock
+                .and_then(|sock| sock.send_to(beacon, egress(sock, &dest.ep, ifmap)?))
+                .map(|_| ());
+            dest.sent(sent);
+        }
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn tcp(port: u16) -> Transport {
@@ -475,14 +475,18 @@ mod tests {
     /// not up; one the routing table can place needs none.
     #[test]
     fn a_destination_on_an_interface_that_is_not_up_is_not_sent_elsewhere() {
-        let sock = beacon_socket_v4().expect("a beacon socket");
+        let v4 = beacon_socket_v4().expect("a beacon socket");
+        let Some(v6) = beacon_socket_v6() else {
+            return;
+        };
         let to = |addr: &str, iface: Option<&str>| {
             let ep = Endpoint {
                 addr: addr.parse().expect("an address"),
                 ttl: -1,
                 iface: iface.map(str::to_owned),
             };
-            egress(&sock, &ep, &crate::config::IfaceMap::default())
+            let sock = if ep.addr.is_ipv4() { &v4 } else { &v6 };
+            egress(sock, &ep, &crate::config::IfaceMap::default())
         };
         for addr in ["239.255.7.7:5076", "[ff02::1]:5076", "[fe80::1]:5076"] {
             let refused = to(addr, Some("gone0")).expect_err(addr);
@@ -492,6 +496,100 @@ mod tests {
         for addr in ["192.0.2.1:5076", "[2001:db8::1]:5076", "[fe80::1%7]:5076"] {
             assert_eq!(to(addr, Some("gone0")).expect(addr).to_string(), addr);
         }
+    }
+
+    /// A group on an interface that is listed and that the system refuses,
+    /// between two destinations it takes.
+    #[cfg(unix)]
+    pub(crate) struct Refused {
+        pub(crate) dests: Vec<Endpoint>,
+        pub(crate) ifmap: crate::config::IfaceMap,
+        clients: [std::net::UdpSocket; 3],
+    }
+
+    #[cfg(unix)]
+    impl Refused {
+        pub(crate) fn new() -> Self {
+            let group = Ipv4Addr::new(239, 255, 7, 7);
+            let clients = [(); 3].map(|()| {
+                let client = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+                client
+                    .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+                    .expect("a join on loopback");
+                client
+                    .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                    .unwrap();
+                client
+            });
+            let to = |n: usize, addr: Ipv4Addr, iface: Option<&str>| Endpoint {
+                addr: (addr, clients[n].local_addr().unwrap().port()).into(),
+                ttl: -1,
+                iface: iface.map(str::to_owned),
+            };
+            Self {
+                dests: vec![
+                    to(0, group, Some("n0")),
+                    to(1, group, Some("n1")),
+                    to(2, Ipv4Addr::LOCALHOST, None),
+                ],
+                ifmap: crate::config::IfaceMap::of_v4(&[
+                    (Ipv4Addr::LOCALHOST, 1),
+                    (Ipv4Addr::new(203, 0, 113, 99), i32::MAX as u32),
+                ]),
+                clients,
+            }
+        }
+
+        /// `beacon` has come where it can and not to the refused destination.
+        pub(crate) fn check(&self, beacon: &[u8]) {
+            let end = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            for (client, had) in self.clients.iter().zip([true, false, true]) {
+                let port = client.local_addr().unwrap().port();
+                end.send_to(b"end", (Ipv4Addr::LOCALHOST, port)).unwrap();
+                let mut buf = [0u8; 256];
+                let n = client.recv(&mut buf).expect("a beacon or the end");
+                assert_eq!(&buf[..n], if had { beacon } else { b"end" });
+            }
+        }
+    }
+
+    /// A group whose interface is refused does not leave by the one the socket
+    /// was given for the destination before, and is an outage said once.
+    #[cfg(unix)]
+    #[test]
+    fn a_beacon_whose_interface_is_refused_is_not_sent() {
+        let to = Refused::new();
+        let mut config = crate::server_native::PvaServerConfig::isolated();
+        config.auto_beacon = false;
+        config.beacon_destinations = to.dests.clone();
+        let source = std::sync::Arc::new(crate::server_native::SharedSource::new());
+        let mut sender = BeaconSender::bind(source, &config, 0).expect("the beacon sockets");
+        let mut warned = |beacon: &[u8]| {
+            crate::udp_collector::tests::warnings(|| sender.send(beacon, &to.ifmap))
+        };
+        let first = warned(b"first");
+        to.check(b"first");
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert!(first[0].contains("@n1"), "{first:?}");
+        assert_eq!(warned(b"second"), [""; 0]);
+    }
+
+    /// The IPv6 half, by what `egress` returns: loopback has no route for a
+    /// group.
+    #[cfg(unix)]
+    #[test]
+    fn a_v6_interface_the_system_refuses_is_an_error() {
+        let Some(sock) = beacon_socket_v6() else {
+            return;
+        };
+        let to = Refused::new();
+        let ep = |iface: &str| Endpoint {
+            addr: "[ff02::1]:5076".parse().unwrap(),
+            ttl: -1,
+            iface: Some(iface.to_owned()),
+        };
+        egress(&sock, &ep("n0"), &to.ifmap).expect("loopback");
+        egress(&sock, &ep("n1"), &to.ifmap).expect_err("no interface has that index");
     }
 
     /// An IPv4 address names the interface that holds it, for either family;

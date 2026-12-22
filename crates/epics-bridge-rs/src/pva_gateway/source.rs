@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -238,7 +238,6 @@ fn close_evicted(evicted: Vec<Arc<PvaClient>>) {
 /// One request's use of an identity's upstream client, held while the
 /// request is in flight.
 struct UpstreamLease {
-    identity: UpstreamIdentity,
     client: Arc<PvaClient>,
     /// A named identity's hold on its slot.
     _slot: Option<SlotHold>,
@@ -327,7 +326,6 @@ impl UpstreamIdentities {
             }))
         });
         UpstreamLease {
-            identity: UpstreamIdentity::Anonymous,
             client: client.clone(),
             _slot: None,
         }
@@ -363,7 +361,7 @@ impl UpstreamIdentities {
                 let client = Arc::new(identity.client(&self.base));
                 let in_flight = Arc::new(());
                 pool.slots.insert(
-                    identity.clone(),
+                    identity,
                     IdentitySlot {
                         client: client.clone(),
                         in_flight: in_flight.clone(),
@@ -376,7 +374,6 @@ impl UpstreamIdentities {
         close_evicted(evicted);
         let (client, in_flight) = leased?;
         Ok(UpstreamLease {
-            identity: UpstreamIdentity::Named(identity),
             client,
             _slot: Some(SlotHold {
                 in_flight: Some(in_flight),
@@ -566,7 +563,7 @@ pub(crate) struct ServerPolicy {
 /// order with the frames published around it.
 struct PolicyRights {
     gate: epics_base_rs::server::access_security::AccessGate,
-    caches: parking_lot::Mutex<Vec<std::sync::Weak<ChannelCache>>>,
+    caches: parking_lot::Mutex<Vec<Weak<ChannelCache>>>,
 }
 
 impl PolicyRights {
@@ -1288,8 +1285,8 @@ fn audit_line(
 /// (`p2pApp/channel.cpp:117-127`). Each put sends exactly the leaves the
 /// downstream marked, after the checks `put_value_checked` makes, and a
 /// readback reads the upstream op. A session an upstream disconnect spent,
-/// one for a name the pvlist no longer routes to, or one opened before the
-/// peer logged in as another user, is replaced; a call that found its session
+/// one for a name the pvlist no longer routes to, or one on a client other
+/// than the one the call leased, is replaced; a call that found its session
 /// spent before sending anything is made once more on the replacement, and
 /// one that was sent never is.
 struct GatewayPutSink {
@@ -1306,10 +1303,12 @@ struct GatewayPutSink {
     putlog: Option<Arc<PutLog>>,
 }
 
-/// An upstream PUT op, with the name and the identity it was opened under.
+/// An upstream PUT op, with the name and the client it was opened under. An
+/// identity has a new client once the pool gave up its last one, which is
+/// closed a moment later.
 struct OpenPut {
     name: String,
-    identity: UpstreamIdentity,
+    client: Weak<PvaClient>,
     session: epics_pva_rs::client_native::ops_v2::PutSession,
 }
 
@@ -1326,7 +1325,7 @@ impl GatewayPutSink {
     }
 
     /// The session for upstream `name` as `lease`'s identity: the open one,
-    /// unless it was spent or opened for another name or identity. The
+    /// unless it was spent or opened for another name or on another client. The
     /// downstream's changed bits are numbered against the op's type, so a
     /// reopened session must have that type.
     async fn session(
@@ -1334,11 +1333,9 @@ impl GatewayPutSink {
         name: Cow<'_, str>,
         lease: &UpstreamLease,
     ) -> Result<&mut epics_pva_rs::client_native::ops_v2::PutSession, OpError> {
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|open| open.name != *name || open.identity != lease.identity)
-        {
+        if self.session.as_ref().is_some_and(|open| {
+            open.name != *name || open.client.as_ptr() != Arc::as_ptr(&lease.client)
+        }) {
             self.session = None;
         }
         match &mut self.session {
@@ -1353,7 +1350,7 @@ impl GatewayPutSink {
                 Ok(&mut slot
                     .insert(OpenPut {
                         name: name.into_owned(),
-                        identity: lease.identity.clone(),
+                        client: Arc::downgrade(&lease.client),
                         session,
                     })
                     .session)
@@ -1833,7 +1830,7 @@ impl ChannelSource for GatewayChannelSource {
             ctx.pv_request,
             Some(OpenPut {
                 name,
-                identity: client.identity.clone(),
+                client: Arc::downgrade(&client.client),
                 session,
             }),
         ))))
@@ -3323,6 +3320,47 @@ ASG(LOCKED) {
             now.get_value(),
             Some(&epics_pva_rs::pvdata::ScalarValue::Double(5.0))
         );
+    }
+
+    /// A put on an op whose client the pool has given up goes through the
+    /// user's new one, so closing the old one, which is done after the slot
+    /// is gone, does not cut it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_after_its_identitys_eviction_is_not_cut_by_the_close() {
+        let (us, pv) = writable_upstream("US:W");
+        let (started_tx, mut started) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        pv.on_put(move |_pv, _value| {
+            let _ = started_tx.send(());
+            tokio::task::block_in_place(|| released.lock().recv()).map_err(|e| e.to_string())
+        });
+        let src = source_pinned_at(us.tcp_addr());
+        let ctx = make_ctx("h", "alice", "ca");
+        let checked = src.policy.gate.check("US:W", "h", "alice", "ca", "").await;
+        let mut op = src
+            .open_put(checked.clone(), double_desc(), ctx.clone())
+            .await
+            .expect("alice's op opens")
+            .expect("a session of its own");
+        let mut evicted = Vec::new();
+        src.identities.pool.lock().evict_idle(1, &mut evicted);
+        assert_eq!(evicted.len(), 1);
+
+        let put = tokio::spawn(async move {
+            let (value, changed) = nt_double(5.0);
+            op.put(checked, changed, &value, ctx).await
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, started.recv())
+            .await
+            .expect("the put never reached the upstream");
+        close_evicted(evicted);
+        release.send(()).unwrap();
+        put.await
+            .unwrap()
+            .expect("the put, running when the old client was closed");
+        assert!(started.try_recv().is_err(), "the put ran twice");
     }
 
     /// Makes `pv` answer its first RPC only once the returned sender is used

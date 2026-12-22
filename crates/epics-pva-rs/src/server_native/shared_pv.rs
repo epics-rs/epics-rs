@@ -22,7 +22,7 @@
 //! pipeline window. We don't yet wire them into the wire-level
 //! ackCount but the API is in place for callers to set them.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -35,7 +35,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 use super::source::{Marks, MonitorStream, MonitorUpdate, ReadMarks, SourceRead};
 use crate::proto::BitSet;
 use crate::pvdata::{FieldDesc, PvField, RpcReply, Value};
-use crate::server_native::source::{ChannelInvalidator, OpError};
+use crate::server_native::source::{ChannelControl, OpError};
 
 /// User-provided put handler, installed with [`SharedPV::on_put`]. Mirrors
 /// pvxs `SharedPV::onPut` (sharedpv.cpp:329). Returning Err causes the
@@ -743,6 +743,38 @@ fn deliver(subscribers: &mut Vec<Subscriber>, value: &PvField, marked: Option<Ma
     subscribers.retain(|s| s.post(value, marked.as_ref()));
 }
 
+/// The channels attached to a PV, as pvxs `impl->channels`.
+#[derive(Default)]
+struct AttachedChannels {
+    open: HashSet<ChannelControl>,
+    /// Closed by [`SharedPV::close`], teardown not reported yet.
+    closing: HashSet<ChannelControl>,
+}
+
+impl AttachedChannels {
+    /// Whether `channel` is the first. One that attaches after
+    /// [`Self::close`] is, whether or not the closed ones are gone yet:
+    /// pvxs `close()` moves its set out (`sharedpv.cpp:408`).
+    fn attach(&mut self, channel: &ChannelControl) -> bool {
+        let first = self.open.is_empty();
+        self.open.insert(channel.clone()) && first
+    }
+
+    /// Whether `channel` was the last.
+    fn detach(&mut self, channel: &ChannelControl) -> bool {
+        (self.open.remove(channel) || self.closing.remove(channel))
+            && self.open.is_empty()
+            && self.closing.is_empty()
+    }
+
+    /// The channels the caller must now close.
+    fn close(&mut self) -> Vec<ChannelControl> {
+        let open: Vec<_> = self.open.drain().collect();
+        self.closing.extend(open.iter().cloned());
+        open
+    }
+}
+
 /// Per-PV state stored inside [`SharedPV`].
 struct Inner {
     /// Published type + value, or `Closed`. Single source of truth for
@@ -769,17 +801,14 @@ struct Inner {
     /// (`#[pva_service]`) so dispatch can run on the calling task's
     /// own runtime without `block_in_place`/`block_on`.
     on_rpc_async: Option<OnRpcAsyncFn>,
-    /// Count of currently-attached client channels (pvxs
-    /// `impl->channels.size()`). Driven by [`SharedPV::attach_channel`] /
-    /// [`SharedPV::detach_channel`] from the server's CREATE_CHANNEL /
-    /// channel-teardown owner — NOT by monitor subscriptions. The
-    /// first/last-channel hooks key off its 0↔1 transitions.
-    channel_count: usize,
-    /// First-channel-attached hook (pvxs `onFirstConnect`). Fires on the
-    /// channel-count 0→1 transition, independent of monitor subscribers.
+    /// Driven by the server's CREATE_CHANNEL / channel-teardown owner, NOT
+    /// by monitor subscriptions.
+    channels: AttachedChannels,
+    /// First-channel-attached hook (pvxs `onFirstConnect`). Fires when
+    /// the first channel attaches, independent of monitor subscribers.
     on_first_connect: Option<LifecycleFn>,
-    /// Last-channel-detached hook (pvxs `onLastDisconnect`). Fires on the
-    /// channel-count 1→0 transition, independent of monitor subscribers.
+    /// Last-channel-detached hook (pvxs `onLastDisconnect`). Fires when
+    /// the last channel detaches, independent of monitor subscribers.
     on_last_disconnect: Option<LifecycleFn>,
     /// Outbox crossed `high_watermark` going up. Producer throttle
     /// hint. See [`WatermarkFn`].
@@ -790,14 +819,6 @@ struct Inner {
     /// monitor start/stop hook (pvxs `onStart`). See
     /// [`OnStartFn`].
     on_start: Option<OnStartFn>,
-    /// Server channel-invalidators bound by the [`SharedSource`] this PV
-    /// is registered with, paired with the name it is registered under.
-    /// [`SharedPV::close`] publishes each name through its invalidator so the
-    /// per-connection read loop force-disconnects every attached server
-    /// channel for this PV — the second half of pvxs `SharedPV::close()`
-    /// (`sharedpv.cpp:411-414` closes every attached channel, not just the
-    /// value/type). Empty for a standalone (never-registered) PV.
-    invalidators: Vec<(ChannelInvalidator, RecordName)>,
 }
 
 impl Default for Inner {
@@ -810,13 +831,12 @@ impl Default for Inner {
             put_policy: PutPolicy::Reject,
             on_rpc: None,
             on_rpc_async: None,
-            channel_count: 0,
+            channels: AttachedChannels::default(),
             on_first_connect: None,
             on_last_disconnect: None,
             on_high_mark: None,
             on_low_mark: None,
             on_start: None,
-            invalidators: Vec::new(),
         }
     }
 }
@@ -975,16 +995,6 @@ impl SharedPV {
         matches!(self.inner.lock().state, PvState::Open { .. })
     }
 
-    /// Bind a [`SharedSource`]'s server channel-invalidator and the name
-    /// this PV is registered under, so a later [`Self::close`] can
-    /// force-disconnect every attached server channel. Called by
-    /// [`SharedSource`] at registration time (and when the server installs
-    /// the invalidator). Multiple bindings accumulate: one PV registered
-    /// under several names / sources closes them all.
-    pub(crate) fn bind_invalidator(&self, invalidator: ChannelInvalidator, name: RecordName) {
-        self.inner.lock().invalidators.push((invalidator, name));
-    }
-
     /// Close the PV: clear its descriptor and value, drop all subscribers,
     /// AND force-disconnect every attached server channel. After close,
     /// `current()` / `introspection()` (and thus GET / GET_FIELD) return
@@ -992,28 +1002,20 @@ impl SharedPV {
     /// clears `impl->current`, which is what makes `fetch()` throw
     /// `"open() first"` afterwards (`:443-469`).
     ///
-    /// pvxs `sharedpv.cpp:407-414` ALSO moves out the attached-channel set
-    /// and calls `chan->close()` on each, sending a server-initiated
-    /// `DESTROY_CHANNEL`. We mirror that by publishing the registered name(s)
-    /// through the bound [`ChannelInvalidator`]: every per-connection read
-    /// loop tears down the channels it serves under that name through the
-    /// single teardown owner (`finalize_channel_destroy` →
-    /// `notify_channel_close` once + report close + `DESTROY_CHANNEL`). This
-    /// closes the close/reopen-with-new-descriptor hazard where a live
-    /// pre-close channel kept negotiating ops against the stale descriptor it
-    /// captured at CREATE_CHANNEL while the source served the reopened value.
+    /// The channels are the ones [`Self::attach_channel`] was given
+    /// (pvxs `sharedpv.cpp:407-414`), so none keeps negotiating against the
+    /// descriptor it captured at CREATE_CHANNEL once the PV reopens on
+    /// another type. A client that asks again reattaches: withdraw the name
+    /// with [`SharedSource::remove`] to keep it out.
     pub fn close(&self) {
-        // Snapshot the bindings under the lock, then publish after releasing
-        // it — `publish` only enqueues to per-connection mpsc queues, but
-        // keeping it off the PV lock avoids re-entrancy hazards.
-        let invalidations: Vec<(ChannelInvalidator, RecordName)> = {
+        let channels = {
             let mut g = self.inner.lock();
             g.state = PvState::Closed;
             g.subscribers.clear();
-            g.invalidators.clone()
+            g.channels.close()
         };
-        for (invalidator, name) in invalidations {
-            invalidator.publish(std::sync::Arc::from(vec![name]));
+        for channel in channels {
+            channel.close();
         }
     }
 
@@ -1563,10 +1565,10 @@ impl SharedPV {
         self.inner.lock().on_rpc_async = Some(arc);
     }
 
-    /// Hook fired when the *first client channel* attaches (channel
-    /// count 0 → 1). Mirrors pvxs `SharedPV::onFirstConnect`
-    /// (`sharedpv.cpp:299-313`): applications hook here to open the PV /
-    /// start a producer on demand. Driven by [`Self::attach_channel`],
+    /// Hook fired when the *first client channel* attaches, and again for
+    /// the first one to attach after a [`Self::close`]. Mirrors pvxs
+    /// `SharedPV::onFirstConnect` (`sharedpv.cpp:299-313`): applications
+    /// hook here to open the PV / start a producer on demand. Driven by [`Self::attach_channel`],
     /// NOT by monitor subscriptions — a GET/PUT/RPC/GET_FIELD-only client
     /// triggers it just like a monitoring one.
     pub fn on_first_connect<F>(&self, handler: F)
@@ -1576,9 +1578,8 @@ impl SharedPV {
         self.inner.lock().on_first_connect = Some(Arc::new(handler));
     }
 
-    /// Hook fired when the *last client channel* detaches (channel count
-    /// N → 0). Mirrors pvxs `SharedPV::onLastDisconnect`
-    /// (`sharedpv.cpp:278-296`) — pair with `on_first_connect` to gate
+    /// Hook fired when the *last client channel* detaches. Mirrors pvxs
+    /// `SharedPV::onLastDisconnect` (`sharedpv.cpp:278-296`) — pair with `on_first_connect` to gate
     /// cost-of-production on actual channel interest. Driven by
     /// [`Self::detach_channel`], NOT by monitor subscriptions.
     pub fn on_last_disconnect<F>(&self, handler: F)
@@ -1588,18 +1589,17 @@ impl SharedPV {
         self.inner.lock().on_last_disconnect = Some(Arc::new(handler));
     }
 
-    /// Record that a client channel attached, firing `on_first_connect`
-    /// on the channel-count 0 → 1 transition. Called by the server's
-    /// CREATE_CHANNEL owner via `SharedSource::notify_channel_open`,
-    /// mirroring pvxs `SharedPV::attach` inserting into `impl->channels`
-    /// and running `onFirstConnect` on empty→non-empty
-    /// (`sharedpv.cpp:299-313`). The callback runs after the lock is
-    /// released so it may re-enter `open`/`post`/`current`.
-    pub fn attach_channel(&self) {
+    /// Record that `channel` attached, firing `on_first_connect` for the
+    /// first one (pvxs `SharedPV::attach`, `sharedpv.cpp:299-313`), and keep
+    /// it so [`Self::close`] can disconnect it. [`SharedSource`] calls this;
+    /// a source that wraps a `SharedPV` itself calls it from
+    /// [`ChannelSource::notify_channel_open`](super::source::ChannelSource::notify_channel_open).
+    /// The callback runs after the lock is released so it may re-enter
+    /// `open`/`post`/`current`.
+    pub fn attach_channel(&self, channel: &ChannelControl) {
         let cb = {
             let mut g = self.inner.lock();
-            g.channel_count += 1;
-            if g.channel_count == 1 {
+            if g.channels.attach(channel) {
                 g.on_first_connect.clone()
             } else {
                 None
@@ -1610,25 +1610,18 @@ impl SharedPV {
         }
     }
 
-    /// Record that a client channel detached, firing `on_last_disconnect`
-    /// on the channel-count 1 → 0 transition. Called by the server's
-    /// channel-teardown owner via `SharedSource::notify_channel_close`,
-    /// mirroring pvxs erasing from `impl->channels` and running
-    /// `onLastDisconnect` on the non-empty→empty edge
-    /// (`sharedpv.cpp:278-296`). Saturating so a stray close never
-    /// underflows the count.
-    pub fn detach_channel(&self) {
+    /// Record that `channel` is gone, firing `on_last_disconnect` for the
+    /// last one (`sharedpv.cpp:278-296`). The counterpart of
+    /// [`Self::attach_channel`], from
+    /// [`ChannelSource::notify_channel_close`](super::source::ChannelSource::notify_channel_close);
+    /// a channel that is not attached changes nothing.
+    pub fn detach_channel(&self, channel: &ChannelControl) {
         let cb = {
             let mut g = self.inner.lock();
-            if g.channel_count == 0 {
-                None
+            if g.channels.detach(channel) {
+                g.on_last_disconnect.clone()
             } else {
-                g.channel_count -= 1;
-                if g.channel_count == 0 {
-                    g.on_last_disconnect.clone()
-                } else {
-                    None
-                }
+                None
             }
         };
         if let Some(f) = cb {
@@ -1764,14 +1757,10 @@ pub struct SharedSource {
     /// within one beacon interval (when `list_pvs()` is unchanged
     /// before/after, e.g. remove+re-add of the same name).
     beacon_change: AtomicU64,
-    /// Server channel-invalidator, installed by the runtime via
-    /// [`ChannelSource::set_channel_invalidator`](super::source::ChannelSource::set_channel_invalidator)
-    /// before connections are accepted. `None` until then (e.g. before the
-    /// server runs, or in tests that never start one). Bound into every
-    /// registered [`SharedPV`] so [`SharedPV::close`] can force-disconnect
-    /// the PV's attached server channels (pvxs `SharedPV::close()` channel
-    /// teardown, `sharedpv.cpp:411-414`).
-    invalidator: Mutex<Option<super::source::ChannelInvalidator>>,
+    /// Every channel open on this source, with the name it was opened under
+    /// and the PV that name served then: the name may be removed, or serve
+    /// another PV, before the channel closes. Locked after `pvs`.
+    channels: Mutex<HashMap<ChannelControl, (RecordName, SharedPV)>>,
 }
 
 impl SharedSource {
@@ -1780,7 +1769,7 @@ impl SharedSource {
             pvs: Mutex::new(HashMap::new()),
             access_gate: std::sync::OnceLock::new(),
             beacon_change: AtomicU64::new(0),
-            invalidator: Mutex::new(None),
+            channels: Mutex::new(HashMap::new()),
         }
     }
 
@@ -1810,20 +1799,10 @@ impl SharedSource {
     /// swap underneath in-flight operations holding the old `SharedPV`.
     pub fn try_add(&self, name: impl Into<RecordName>, pv: SharedPV) -> Result<(), AddPvError> {
         use std::collections::hash_map::Entry;
-        // Single lock-acquisition order across this and
-        // `set_channel_invalidator`: `pvs` first, then `invalidator`. The PV
-        // inner mutex (`bind_invalidator`) is a leaf, so no cycle exists.
         let mut pvs = self.pvs.lock();
         match pvs.entry(name.into()) {
             Entry::Occupied(e) => Err(AddPvError(e.key().clone())),
             Entry::Vacant(slot) => {
-                // If the server is already running, bind its invalidator now
-                // so `SharedPV::close()` force-disconnects this PV's channels.
-                // A PV added before the server starts is bound later, when the
-                // runtime calls `set_channel_invalidator`.
-                if let Some(invalidator) = self.invalidator.lock().clone() {
-                    pv.bind_invalidator(invalidator, slot.key().clone());
-                }
                 slot.insert(pv);
                 // pvxs `Server::addPV` bumps `beaconChange` only after the
                 // built-in `StaticSource::add` succeeds (it throws on a
@@ -1852,13 +1831,32 @@ impl SharedSource {
         }
     }
 
-    /// Remove a previously-added PV by name. Returns the removed
-    /// SharedPV when the name was present. Used by
+    /// Remove a previously-added PV by name and disconnect every client
+    /// channel opened under it (pvxs `StaticSource::remove`,
+    /// `sharedpv.cpp:584-604`). Returns the removed SharedPV when the name
+    /// was present. Unlike pvxs it is not closed: it keeps its value, and
+    /// the clients of any other name it serves, until its owner calls
+    /// [`SharedPV::close`]. Used by
     /// [`crate::service::remove_rpc_service`] to tear down an RPC
     /// service registered via `add_rpc_service`; also useful for
     /// dynamic IOC topologies where PVs come and go at runtime.
     pub fn remove(&self, name: impl AsRef<[u8]>) -> Option<SharedPV> {
-        let removed = self.pvs.lock().remove(name.as_ref());
+        let name = name.as_ref();
+        let (removed, orphans) = {
+            let mut pvs = self.pvs.lock();
+            let removed = pvs.remove(name);
+            let orphans: Vec<ChannelControl> = self
+                .channels
+                .lock()
+                .iter()
+                .filter(|(_, (opened, _))| opened.as_bytes() == name)
+                .map(|(channel, _)| channel.clone())
+                .collect();
+            (removed, orphans)
+        };
+        for channel in orphans {
+            channel.close();
+        }
         // pvxs `Server::removePV` bumps `beaconChange` unconditionally
         // (src/server.cpp:188-189): the `StaticSource::remove` it delegates to
         // returns without throwing when the name is absent
@@ -1901,22 +1899,6 @@ impl super::source::ChannelSource for SharedSource {
     /// the single server `beaconChange` (`src/server.cpp:180,189`).
     fn beacon_change(&self) -> u64 {
         self.beacon_change.load(Ordering::Relaxed)
-    }
-
-    /// Store the server's channel-invalidator and bind it into every
-    /// already-registered [`SharedPV`], so `SharedPV::close()` can
-    /// force-disconnect that PV's attached server channels (the channel
-    /// half of pvxs `SharedPV::close()`, `sharedpv.cpp:411-414`). PVs added
-    /// after this call are bound by [`Self::try_add`]. Same lock order as
-    /// `try_add` — `pvs` first, then `invalidator` — so the two cannot
-    /// deadlock, and holding `pvs` across the install makes the
-    /// store-and-bind atomic against a concurrent `add`.
-    fn set_channel_invalidator(&self, invalidator: super::source::ChannelInvalidator) {
-        let pvs = self.pvs.lock();
-        *self.invalidator.lock() = Some(invalidator.clone());
-        for (name, pv) in pvs.iter() {
-            pv.bind_invalidator(invalidator.clone(), name.clone());
-        }
     }
 
     fn list_pvs(&self) -> Vec<RecordName> {
@@ -2171,37 +2153,42 @@ impl super::source::ChannelSource for SharedSource {
         }
     }
 
-    /// Override default no-op: route the channel-attach edge to the named
-    /// `SharedPV` so it can fire `on_first_connect` on the first channel.
-    /// This is the channel-lifecycle path pvxs drives through
-    /// `SharedPV::attach` (`sharedpv.cpp:299-313`), kept separate from
-    /// monitor subscription. A GET/PUT/RPC/GET_FIELD-only channel opens
-    /// the producer here, not only a monitoring one.
+    /// Override default no-op: attach the channel to the PV `name` serves
+    /// now. A GET/PUT/RPC/GET_FIELD-only channel opens the producer here, not
+    /// only a monitoring one. A name [`Self::remove`]d while the channel was
+    /// being created serves nothing, so the channel is closed.
     fn notify_channel_open(
         &self,
         name: &[u8],
         _ctx: &super::source::ChannelContext,
-        _channel: &super::source::ChannelControl,
+        channel: &ChannelControl,
     ) {
-        let pv = self.pvs.lock().get(name).cloned();
-        if let Some(p) = pv {
-            p.attach_channel();
+        let pv = {
+            let pvs = self.pvs.lock();
+            pvs.get_key_value(name).map(|(name, pv)| {
+                self.channels
+                    .lock()
+                    .insert(channel.clone(), (name.clone(), pv.clone()));
+                pv.clone()
+            })
+        };
+        match pv {
+            Some(pv) => pv.attach_channel(channel),
+            None => channel.close(),
         }
     }
 
-    /// Override default no-op: route the channel-detach edge to the named
-    /// `SharedPV` so it can fire `on_last_disconnect` on the last channel
-    /// leaving (pvxs `sharedpv.cpp:278-296`). Mirror of
-    /// [`super::source::ChannelSource::notify_channel_open`].
+    /// Override default no-op: detach the channel from the PV it was
+    /// attached to, whatever its name serves by now.
     fn notify_channel_close(
         &self,
-        name: &[u8],
+        _name: &[u8],
         _ctx: &super::source::ChannelContext,
-        _channel: &super::source::ChannelControl,
+        channel: &ChannelControl,
     ) {
-        let pv = self.pvs.lock().get(name).cloned();
-        if let Some(p) = pv {
-            p.detach_channel();
+        let opened = self.channels.lock().remove(channel);
+        if let Some((_, pv)) = opened {
+            pv.detach_channel(channel);
         }
     }
 
@@ -2217,6 +2204,7 @@ impl super::source::ChannelSource for SharedSource {
 mod tests {
     use super::*;
     use crate::pvdata::{ScalarType, ScalarValue};
+    use crate::server_native::source::{ChannelContext, ChannelSource};
 
     fn nt_scalar_int_desc() -> FieldDesc {
         FieldDesc::Structure {
@@ -2470,63 +2458,170 @@ mod tests {
         assert_eq!(pv.try_post(nt_scalar_int_value(1)), 0);
     }
 
-    /// `SharedPV::close()` must publish the PV's registered name(s) through
-    /// the bound server invalidator so each per-connection read loop
-    /// force-disconnects the channels it serves under that name — the
-    /// channel half of pvxs `SharedPV::close()` (`sharedpv.cpp:411-414`).
-    /// Covers BOTH binding paths: a PV registered before the server
-    /// installs the invalidator (`set_channel_invalidator` injection) and a
-    /// PV registered after (`try_add` injection).
-    #[test]
-    fn close_publishes_registered_name_through_invalidator() {
-        use crate::server_native::source::{ChannelInvalidator, ChannelSource};
+    type Closes = tokio::sync::mpsc::UnboundedReceiver<ChannelControl>;
 
-        // Path 1: PV registered BEFORE the invalidator is installed.
-        let src = SharedSource::new();
-        let pv_before = SharedPV::build_mailbox();
-        pv_before
-            .open(nt_scalar_int_desc(), nt_scalar_int_value(0))
-            .unwrap();
-        src.add("before", pv_before.clone());
-
-        let invalidator = ChannelInvalidator::new();
-        let mut rx = invalidator.subscribe();
-        src.set_channel_invalidator(invalidator);
-
-        // Path 2: PV registered AFTER the invalidator is installed.
-        let pv_after = SharedPV::build_mailbox();
-        pv_after
-            .open(nt_scalar_int_desc(), nt_scalar_int_value(0))
-            .unwrap();
-        src.add("after", pv_after.clone());
-
-        pv_before.close();
-        let batch = rx.try_recv().expect("close() must publish a batch");
-        assert_eq!(
-            batch.as_ref(),
-            ["before".to_string()],
-            "close() publishes the pre-install-registered name"
-        );
-
-        pv_after.close();
-        let batch = rx.try_recv().expect("close() must publish a batch");
-        assert_eq!(
-            batch.as_ref(),
-            ["after".to_string()],
-            "close() publishes the post-install-registered name"
-        );
+    /// Channel `sid`, and the end its connection takes its closes from.
+    fn channel(sid: u32) -> (ChannelControl, Closes) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (ChannelControl::new(sid, tx), rx)
     }
 
-    /// A standalone `SharedPV` never registered with a source has no bound
-    /// invalidator: `close()` must still clear value/subscribers and must
-    /// not panic — there is simply no channel teardown to publish.
+    fn channel_context() -> ChannelContext {
+        ChannelContext {
+            peer: "127.0.0.1:5075".parse().unwrap(),
+            creds: std::sync::Arc::new(crate::server_native::config::ClientCredentials {
+                account: Default::default(),
+                method: "anonymous".into(),
+                host: String::new(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        }
+    }
+
+    /// An open int PV that counts its first-connects and last-disconnects.
+    fn counted_pv() -> (SharedPV, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let pv = SharedPV::build_mailbox();
+        pv.open(nt_scalar_int_desc(), nt_scalar_int_value(0))
+            .unwrap();
+        let (first, last) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (f, l) = (first.clone(), last.clone());
+        pv.on_first_connect(move |_| {
+            f.fetch_add(1, Ordering::SeqCst);
+        });
+        pv.on_last_disconnect(move |_| {
+            l.fetch_add(1, Ordering::SeqCst);
+        });
+        (pv, first, last)
+    }
+
     #[test]
-    fn close_without_invalidator_is_silent() {
+    fn close_closes_the_channels_attached_to_the_pv() {
+        let src = SharedSource::new();
+        let (a, _, _) = counted_pv();
+        let (b, _, _) = counted_pv();
+        src.add("a", a.clone());
+        src.add("b", b);
+        let ctx = channel_context();
+        let (ch_a, mut closed_a) = channel(1);
+        let (ch_b, mut closed_b) = channel(2);
+        src.notify_channel_open(b"a", &ctx, &ch_a);
+        src.notify_channel_open(b"b", &ctx, &ch_b);
+
+        a.close();
+
+        assert_eq!(closed_a.try_recv(), Ok(ch_a));
+        assert!(closed_b.try_recv().is_err(), "the other PV's channel stays");
+    }
+
+    #[test]
+    fn close_without_channels_withdraws_the_value() {
         let pv = SharedPV::new();
         pv.open(nt_scalar_int_desc(), nt_scalar_int_value(0))
             .unwrap();
         pv.close();
         assert!(!pv.is_open());
+    }
+
+    #[test]
+    fn the_first_channel_after_close_connects_again() {
+        let (pv, first, last) = counted_pv();
+        let (old, _closed) = channel(1);
+        let (new, _closed) = channel(2);
+        pv.attach_channel(&old);
+        pv.close();
+
+        pv.attach_channel(&new);
+        assert_eq!(first.load(Ordering::SeqCst), 2);
+
+        pv.detach_channel(&old);
+        assert_eq!(last.load(Ordering::SeqCst), 0, "`new` is still attached");
+        pv.detach_channel(&new);
+        assert_eq!(last.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn remove_closes_the_channels_opened_under_the_name() {
+        let src = SharedSource::new();
+        let (pv, _, last) = counted_pv();
+        src.add("gone", pv.clone());
+        src.add("alias", pv.clone());
+        let ctx = channel_context();
+        let (gone, mut closed_gone) = channel(1);
+        let (alias, mut closed_alias) = channel(2);
+        src.notify_channel_open(b"gone", &ctx, &gone);
+        src.notify_channel_open(b"alias", &ctx, &alias);
+
+        assert!(src.remove("gone").is_some());
+
+        assert_eq!(closed_gone.try_recv(), Ok(gone.clone()));
+        assert!(closed_alias.try_recv().is_err(), "`alias` is still served");
+        assert!(pv.is_open());
+        src.notify_channel_close(b"gone", &ctx, &gone);
+        assert_eq!(last.load(Ordering::SeqCst), 0);
+        src.notify_channel_close(b"alias", &ctx, &alias);
+        assert_eq!(last.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_channel_leaves_the_pv_it_was_opened_on() {
+        let src = SharedSource::new();
+        let ctx = channel_context();
+        let (old, _, old_last) = counted_pv();
+        let (new, new_first, new_last) = counted_pv();
+        let (ch_old, _closed) = channel(1);
+        let (ch_new, mut closed_new) = channel(2);
+        src.add("dut", old.clone());
+        src.notify_channel_open(b"dut", &ctx, &ch_old);
+        src.remove("dut");
+        src.add("dut", new);
+        src.notify_channel_open(b"dut", &ctx, &ch_new);
+        assert_eq!(new_first.load(Ordering::SeqCst), 1);
+
+        src.notify_channel_close(b"dut", &ctx, &ch_old);
+        assert_eq!(old_last.load(Ordering::SeqCst), 1);
+        assert_eq!(new_last.load(Ordering::SeqCst), 0);
+
+        old.close();
+        assert!(
+            closed_new.try_recv().is_err(),
+            "closing the removed PV reached the channel of the one that replaced it"
+        );
+    }
+
+    #[test]
+    fn a_channel_opened_on_a_removed_name_is_closed() {
+        let src = SharedSource::new();
+        let ctx = channel_context();
+        let (pv, first, _) = counted_pv();
+        src.add("dut", pv);
+        src.remove("dut");
+        let (ch, mut closed) = channel(1);
+        src.notify_channel_open(b"dut", &ctx, &ch);
+        assert_eq!(closed.try_recv(), Ok(ch));
+        assert_eq!(first.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn remove_rpc_service_closes_the_channels_of_its_methods() {
+        struct Ping;
+        impl crate::service::PvaService for Ping {
+            fn methods(self: Arc<Self>) -> Vec<crate::service::ServiceMethod> {
+                vec![crate::service::ServiceMethod {
+                    name: "ping".into(),
+                    dispatch: Arc::new(|_| Box::pin(async { panic!("not called") })),
+                }]
+            }
+        }
+        let src = SharedSource::new();
+        let names = crate::service::add_rpc_service(&src, "svc", Ping).unwrap();
+        let ctx = channel_context();
+        let (ch, mut closed) = channel(1);
+        src.notify_channel_open(b"svc:ping", &ctx, &ch);
+        crate::service::remove_rpc_service(&src, &names);
+        assert_eq!(closed.try_recv(), Ok(ch));
     }
 
     /// Regression: pvxs runs `onFirstConnect`/`onLastDisconnect` off the
@@ -2540,10 +2635,11 @@ mod tests {
     /// `subscribe()` must NOT fire them.
     #[test]
     fn channel_lifecycle_hooks_track_channels_not_subscribers() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         let first = Arc::new(AtomicUsize::new(0));
         let last = Arc::new(AtomicUsize::new(0));
         let pv = SharedPV::new();
+        let (a, _closed) = channel(1);
+        let (b, _closed) = channel(2);
         {
             let f = first.clone();
             pv.on_first_connect(move |p| {
@@ -2573,14 +2669,14 @@ mod tests {
         assert!(!pv.is_open());
 
         // First channel attach fires on_first_connect → lazy open.
-        pv.attach_channel();
+        pv.attach_channel(&a);
         assert_eq!(first.load(Ordering::SeqCst), 1);
         assert!(pv.is_open(), "on_first_connect opened the PV");
         // A GET-only client (no monitor) now sees the value.
         assert!(pv.current().is_some());
 
         // Second channel attach: no re-fire (only the 0→1 edge counts).
-        pv.attach_channel();
+        pv.attach_channel(&b);
         assert_eq!(
             first.load(Ordering::SeqCst),
             1,
@@ -2588,12 +2684,12 @@ mod tests {
         );
 
         // One detach with a channel still left: on_last must NOT fire.
-        pv.detach_channel();
+        pv.detach_channel(&a);
         assert_eq!(last.load(Ordering::SeqCst), 0);
         assert!(pv.is_open());
 
         // Last detach: on_last_disconnect fires and closes the PV.
-        pv.detach_channel();
+        pv.detach_channel(&b);
         assert_eq!(
             last.load(Ordering::SeqCst),
             1,
@@ -2601,12 +2697,12 @@ mod tests {
         );
         assert!(!pv.is_open());
 
-        // A stray extra detach must not underflow the count or re-fire.
-        pv.detach_channel();
+        // A stray extra detach must not re-fire.
+        pv.detach_channel(&b);
         assert_eq!(
             last.load(Ordering::SeqCst),
             1,
-            "saturating detach: no re-fire below zero"
+            "a channel already gone changes nothing"
         );
     }
 
@@ -2618,9 +2714,6 @@ mod tests {
     /// matching pvxs lazy GET/PUT/RPC/GET_FIELD coverage.
     #[epics_macros_rs::epics_test]
     async fn shared_source_channel_open_close_drives_lazy_lifecycle() {
-        use crate::server_native::source::{ChannelContext, ChannelSource};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
         let src = SharedSource::new();
         let pv = SharedPV::new();
         let opened = Arc::new(AtomicUsize::new(0));
@@ -2635,26 +2728,14 @@ mod tests {
         pv.on_last_disconnect(|p| p.close());
         src.add("dut", pv);
 
-        let ctx = ChannelContext {
-            peer: "127.0.0.1:5075".parse().unwrap(),
-            creds: std::sync::Arc::new(crate::server_native::config::ClientCredentials {
-                account: Default::default(),
-                method: "anonymous".into(),
-                host: String::new(),
-                authority: String::new(),
-                roles: Vec::new(),
-            }),
-            pv_request: None,
-            log: Default::default(),
-        };
+        let ctx = channel_context();
 
         // No channel yet: a GET-only path sees a closed PV.
         assert!(src.get_value(b"dut").await.is_none());
 
         // Channel attach (the CREATE_CHANNEL owner's hook) drives lazy
         // open — no monitor subscription involved.
-        let channel =
-            super::super::source::ChannelControl::new(1, tokio::sync::mpsc::unbounded_channel().0);
+        let (channel, _closed) = channel(1);
         src.notify_channel_open(b"dut", &ctx, &channel);
         assert_eq!(opened.load(Ordering::SeqCst), 1);
         assert!(

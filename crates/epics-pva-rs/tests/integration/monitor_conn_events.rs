@@ -255,3 +255,100 @@ async fn a_refused_init_is_not_initialized() {
         "{end:?}"
     );
 }
+
+/// `SharedSource::remove` disconnects a monitor of the name, which then
+/// reaches the PV added under it next (pvxs `StaticSource::remove`,
+/// `sharedpv.cpp:584-604`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_shared_pv_lets_its_monitor_reach_the_next_one() {
+    let open_pv = |v| {
+        let pv = SharedPV::build_mailbox();
+        pv.open(nt_double_desc(), nt_double(v))
+            .expect("SharedPV must open");
+        pv
+    };
+    let source = Arc::new(SharedSource::new());
+    source.add("CONN:SWAP:PV", open_pv(1.0));
+    let server = PvaServer::isolated(source.clone()).expect("test PVA server must start");
+    let client = PvaClient::builder()
+        .server_addr(server.tcp_addr())
+        .timeout(Duration::from_secs(3))
+        .build();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let (value_tx, mut value_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _handle = client
+        .pvmonitor_handle(
+            "CONN:SWAP:PV",
+            move |_desc, value| {
+                let _ = value_tx.send(value.clone());
+            },
+            move |ev| {
+                let _ = tx.send(ev);
+            },
+        )
+        .await
+        .expect("typed monitor must start");
+    let mut next_value = async |what: &str| {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, value_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+            .expect("the monitor is held")
+    };
+    assert_eq!(next_value("the first PV's value").await, nt_double(1.0));
+
+    source.remove("CONN:SWAP:PV").expect("the PV was served");
+    while next_event(&mut rx, "Disconnected after the removal").await
+        != MonitorConnEvent::Disconnected
+    {}
+
+    source.add("CONN:SWAP:PV", open_pv(2.0));
+    assert_eq!(next_value("the second PV's value").await, nt_double(2.0));
+}
+
+/// One source on two servers: closing a PV added once both run disconnects
+/// the channels of both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn close_disconnects_the_channels_of_every_server_of_the_source() {
+    let source = Arc::new(SharedSource::new());
+    let servers =
+        [(); 2].map(|()| PvaServer::isolated(source.clone()).expect("test PVA server must start"));
+    let pv = SharedPV::build_mailbox();
+    pv.open(nt_double_desc(), nt_double(1.0))
+        .expect("SharedPV must open");
+    source.add("CONN:TWO:PV", pv.clone());
+
+    let mut watches = Vec::new();
+    for server in &servers {
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(Duration::from_secs(3))
+            .build();
+        let (tx, mut edges) = tokio::sync::mpsc::unbounded_channel();
+        let down = tx.clone();
+        let watch = client
+            .connect("CONN:TWO:PV")
+            .on_connect(move || {
+                let _ = tx.send(true);
+            })
+            .on_disconnect(move || {
+                let _ = down.send(false);
+            })
+            .exec()
+            .await
+            .expect("connect must start");
+        while !next_edge(&mut edges, "connect").await {}
+        watches.push((client, watch, edges));
+    }
+
+    pv.close();
+    for (_, _, edges) in &mut watches {
+        assert!(!next_edge(edges, "disconnect after close()").await);
+    }
+}
+
+async fn next_edge(rx: &mut tokio::sync::mpsc::UnboundedReceiver<bool>, what: &str) -> bool {
+    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+        .expect("the watcher is held")
+}

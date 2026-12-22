@@ -299,6 +299,16 @@ impl Membership {
         Ok(left.unwrap_or(unnamed))
     }
 
+    /// Whether a socket that does not have it can take it.
+    #[cfg(windows)]
+    fn is_open(self) -> bool {
+        let any = match self.group() {
+            IpAddr::V4(_) => IpAddr::from(Ipv4Addr::UNSPECIFIED),
+            IpAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+        };
+        std::net::UdpSocket::bind((any, 0)).is_ok_and(|socket| self.set(&socket, true).is_ok())
+    }
+
     fn set(self, socket: &std::net::UdpSocket, member: bool) -> io::Result<()> {
         match self {
             Self::V4OnIndex { group, index } => v4_by_index::set(socket, group, index, member),
@@ -587,6 +597,11 @@ impl CollectorUdpSocket {
             Err(e) if e.kind() == io::ErrorKind::AddrInUse && !on_device::takes(membership) => {
                 self.leave(membership)?;
                 self.add(membership)
+            }
+            // What Windows says of an interface it does not have as well.
+            #[cfg(windows)]
+            Err(e) if e.kind() == io::ErrorKind::AddrNotAvailable && membership.is_open() => {
+                Err(io::Error::new(io::ErrorKind::AddrInUse, e))
             }
             done => done,
         }
@@ -2085,6 +2100,27 @@ mod tests {
                 "IP_PKTINFO destination"
             );
         }
+    }
+
+    /// A caller tells a group the socket has already from one it cannot have.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_second_join_of_a_group_is_in_use_and_one_on_no_interface_is_not() {
+        let collector = CollectorUdpSocket::bind_v4(0).expect("collector bind");
+        let on = |iface| Membership::V4OnAddr {
+            group: Ipv4Addr::new(239, 255, 42, 43),
+            iface,
+        };
+        let loopback = on(Ipv4Addr::LOCALHOST);
+        let kind = |at| collector.join(at).map_err(|e| e.kind());
+        assert_eq!(kind(loopback), Ok(()));
+        assert_eq!(kind(loopback), Err(io::ErrorKind::AddrInUse));
+        let nowhere = kind(on(Ipv4Addr::new(192, 0, 2, 1)));
+        assert!(
+            matches!(nowhere, Err(e) if e != io::ErrorKind::AddrInUse),
+            "{nowhere:?}"
+        );
+        assert_eq!(kind(loopback), Err(io::ErrorKind::AddrInUse));
     }
 
     /// A woken collector's waiting receive returns `Ok(None)` at once rather

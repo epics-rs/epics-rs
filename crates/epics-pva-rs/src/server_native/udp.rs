@@ -4,7 +4,7 @@
 //! SEARCH_RESPONSE messages naming our TCP endpoint. Beacons are emitted
 //! periodically to advertise our presence.
 
-// RTEMS-EXEC-MODEL-ALLOW(14): this file does not build on the exec backend -
+// RTEMS-EXEC-MODEL-ALLOW(15): this file does not build on the exec backend -
 // server_native/mod.rs declares it under #[cfg(tokio_backend)] pub mod udp;.
 use std::io::Cursor;
 use std::net::{IpAddr, SocketAddr};
@@ -266,15 +266,25 @@ async fn send_beacon(
     }
 }
 
+/// The bytes of SEARCH answered before the runtime's other tasks get their
+/// turn: tokio's own budget counts a SEARCH of thousands of names as one step.
+const SEARCH_TURN: usize = 1024;
+
 /// Answer what `listener` is sent, once `started` holds the replier.
 async fn answer_searches(
     mut listener: SearchListener,
     ignore_addrs: Vec<(IpAddr, u16)>,
     started: SearchStarted,
 ) -> PvaResult<()> {
+    let mut answered = 0;
     while let Some(search) = listener.recv().await {
         let replier = started.borrow().clone();
         answer_search(&listener, &search, &ignore_addrs, replier.as_ref());
+        answered += search.frame.len();
+        if answered >= SEARCH_TURN {
+            answered = 0;
+            tokio::task::yield_now().await;
+        }
     }
     Ok(())
 }
@@ -2434,6 +2444,60 @@ mod tests {
             assert_eq!(replies.len(), BURST as usize);
             let cids: HashSet<u32> = replies.into_iter().flatten().collect();
             assert_eq!(cids, (1..=BURST).collect());
+        }
+
+        /// SEARCHes that wait in the queue are answered with a turn for the
+        /// runtime's other tasks in between, however many names each carries.
+        #[tokio::test]
+        async fn a_flood_of_searches_leaves_turns_to_the_other_tasks() {
+            const SEARCHES: usize = 50;
+            const NAMES: u32 = 100;
+            let lease = crate::udp_collector::tests::own_number();
+            let interfaces = ServerInterfaces {
+                addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port))],
+                ..Default::default()
+            };
+            let listener = interfaces
+                .listen(&UdpManager::instance(false), lease.port)
+                .expect("bind")
+                .v4
+                .expect("the IPv4 listener");
+            let client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let names: Vec<_> = (0..NAMES).map(|cid| (cid, format!("N:{cid}"))).collect();
+            let entries: Vec<_> = names.iter().map(|(cid, n)| (*cid, n.as_str())).collect();
+            for _ in 0..SEARCHES {
+                search(&client, lease.port, &entries).await;
+            }
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while listener.queued() < SEARCHES {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{} of {SEARCHES} queued",
+                    listener.queued()
+                );
+                tokio::task::yield_now().await;
+            }
+
+            let source = Arc::new(HeldSource::default());
+            let (_started, started) = tokio::sync::watch::channel(Some(SearchReplier {
+                claims: Arc::new(Claims::new(source.clone())),
+                reactor: epics_base_rs::runtime::task::Reactor::current().unwrap(),
+                transports: Transports::Tcp(1),
+                guid: [0; 12],
+            }));
+            let answering = tokio::spawn(answer_searches(listener, Vec::new(), started));
+            let (mut seen, mut longest) = (0, 0);
+            while seen < SEARCHES * NAMES as usize {
+                tokio::task::yield_now().await;
+                let asked = source.asks(b"");
+                longest = longest.max(asked - seen);
+                seen = asked;
+            }
+            answering.abort();
+            assert!(longest <= 2 * NAMES as usize, "{longest} names in one turn");
         }
 
         /// A MustReply SEARCH of a name not found yet is answered at once, with

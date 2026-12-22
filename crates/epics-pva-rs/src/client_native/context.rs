@@ -1414,6 +1414,25 @@ impl PvaClient {
         .await
     }
 
+    /// [`pvput_args`](Self::pvput_args) of tokens as the shell gave them,
+    /// which need not be UTF-8: a string takes a token's bytes as they are,
+    /// and a value that has to be parsed is refused when it is not UTF-8.
+    pub async fn pvput_args_bytes(
+        &self,
+        pv_name: &str,
+        tokens: &[impl AsRef<[u8]>],
+        request: Option<&crate::pv_request::PvRequestExpr>,
+    ) -> PvaResult<()> {
+        let ch = self.channel(pv_name).await?;
+        crate::client_native::ops_v2::op_put_args_bytes(
+            &ch,
+            tokens,
+            request.map(|r| r as _),
+            self.inner.config.timeout,
+        )
+        .await
+    }
+
     /// Value-only read-modify-write — fetch the channel's `.value`
     /// subfield, hand it to `build` as a mutable [`PvField`], then PUT
     /// the modified value back. Mirrors pvxs
@@ -3555,6 +3574,37 @@ mod tests {
                 "sync_cancel({sync_cancel}): the queued initial on_disconnect"
             );
         }
+    }
+
+    /// A string PV holds a put argument's bytes, UTF-8 or not.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn an_argument_that_is_not_utf8_is_put_as_its_bytes() {
+        use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue, Value};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open_value(Value::create_from(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::String))].into(),
+        }))
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("BYTES:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+
+        client
+            .pvput_args_bytes("BYTES:PV", &[b"a\xe9 b"], None)
+            .await
+            .expect("put");
+        let PvField::Structure(got) = client.pvget("BYTES:PV").await.expect("get") else {
+            panic!("a structure was put");
+        };
+        assert_eq!(
+            got.get_field("value"),
+            Some(&PvField::Scalar(ScalarValue::String(b"a\xe9 b"[..].into())))
+        );
     }
 
     /// `close()` returns once each connect's `on_disconnect` for it has run,

@@ -25,6 +25,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::timeout;
+use epics_base_rs::types::PvString;
 use tokio::sync::mpsc;
 use tracing::debug;
 
@@ -1083,12 +1084,13 @@ pub async fn op_put_tokens(
     request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
+    let tokens: Vec<&[u8]> = tokens.iter().map(String::as_bytes).collect();
     op_put_inner_build(
         channel,
         request,
         op_timeout,
         value_target_is_enum,
-        |intro, previous| build_put_value_mode(intro, PlainValue::Tokens(tokens), previous),
+        |intro, previous| build_put_value_mode(intro, PlainValue::Tokens(&tokens), previous),
     )
     .await
 }
@@ -1106,6 +1108,16 @@ pub async fn op_put_tokens(
 pub async fn op_put_args(
     channel: &Arc<Channel>,
     tokens: &[String],
+    request: Option<&dyn EncodePvRequest>,
+    op_timeout: Duration,
+) -> PvaResult<()> {
+    op_put_args_bytes(channel, tokens, request, op_timeout).await
+}
+
+/// [`op_put_args`] of tokens that need not be UTF-8.
+pub(crate) async fn op_put_args_bytes<T: AsRef<[u8]>>(
+    channel: &Arc<Channel>,
+    tokens: &[T],
     request: Option<&dyn EncodePvRequest>,
     op_timeout: Duration,
 ) -> PvaResult<()> {
@@ -5048,12 +5060,15 @@ fn value_target_desc(intro: &FieldDesc) -> &FieldDesc {
 ///
 /// The decision needs the prototype, so this runs from inside the PUT
 /// op after INIT (see [`op_put_inner_build`]).
-fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResult<PvField> {
+fn build_put_value_from_tokens<T: AsRef<[u8]>>(
+    intro: &FieldDesc,
+    tokens: &[T],
+) -> PvaResult<PvField> {
     // The first character, untrimmed, as pvput.cpp:144 tests it.
     if let [token] = tokens
-        && token.starts_with('[')
+        && token.as_ref().starts_with(b"[")
     {
-        let json = parse_pvput_json(token.trim()).map_err(PvaError::InvalidValue)?;
+        let json = parse_pvput_json(token.as_ref()).map_err(PvaError::InvalidValue)?;
         return with_value(intro, |desc| {
             parse_json_into_field(desc, &json, 0, &mut BitSet::new())
         });
@@ -5068,8 +5083,9 @@ fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResul
                 .iter()
                 .skip(1)
                 .map(|tok| match st {
-                    ScalarType::String => Ok(ScalarValue::String(tok.as_str().into())),
-                    _ => ScalarValue::parse(*st, tok.trim()).map_err(PvaError::InvalidValue),
+                    ScalarType::String => Ok(ScalarValue::String(tok.as_ref().into())),
+                    _ => ScalarValue::parse(*st, utf8(tok.as_ref())?.trim())
+                        .map_err(PvaError::InvalidValue),
                 })
                 .collect::<PvaResult<Vec<_>>>()?;
             with_value(intro, |_| Ok(PvField::ScalarArray(items)))
@@ -5080,9 +5096,12 @@ fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResul
                     "Can't assign multiple values to scalar".to_string(),
                 ));
             }
-            plain_value(intro, &tokens[0])
+            plain_value(intro, tokens[0].as_ref())
         }
-        _ => plain_value(intro, &tokens.join(" ")),
+        _ => {
+            let tokens: Vec<&[u8]> = tokens.iter().map(AsRef::as_ref).collect();
+            plain_value(intro, &tokens.join(&b' '))
+        }
     }
 }
 
@@ -5090,8 +5109,8 @@ fn build_put_value_from_tokens(intro: &FieldDesc, tokens: &[String]) -> PvaResul
 /// plain value marks ([`value_only_bit_set`]): pvxs `lookup("value").from()`
 /// (`put.cpp:128-135`). A structured `.value`, or a structure without one,
 /// refuses it in [`build_put_value`].
-fn plain_value(intro: &FieldDesc, text: &str) -> PvaResult<PvField> {
-    with_value(intro, |desc| build_put_value(desc, text))
+fn plain_value(intro: &FieldDesc, text: &[u8]) -> PvaResult<PvField> {
+    with_value(intro, |desc| build_put_bytes(desc, text))
 }
 
 /// `value` built for the prototype's `.value`, every other member at its
@@ -5153,8 +5172,16 @@ fn value_target_is_enum(intro: &FieldDesc) -> bool {
 /// use the untyped [`PvField::ScalarArray`]. Resolving the label must accept
 /// either, else an enum-by-label put silently falls through to the integer
 /// fallback and rejects every real label.
-fn enum_choices_from_previous(previous: &PvField) -> Option<Vec<String>> {
-    let labels = |items: &[ScalarValue]| items.iter().map(|sv| sv.to_string()).collect::<Vec<_>>();
+fn enum_choices_from_previous(previous: &PvField) -> Option<Vec<PvString>> {
+    let labels = |items: &[ScalarValue]| {
+        items
+            .iter()
+            .map(|sv| match sv {
+                ScalarValue::String(label) => label.clone(),
+                other => other.to_string().into(),
+            })
+            .collect::<Vec<_>>()
+    };
     match value_at_path(previous, &["value", "choices"])? {
         PvField::ScalarArray(items) => Some(labels(&items)),
         PvField::ScalarArrayTyped(a) => Some(labels(&a.to_scalar_values())),
@@ -5167,7 +5194,7 @@ fn enum_choices_from_previous(previous: &PvField) -> Option<Vec<String>> {
 /// a token equal to a choice writes that choice's position, otherwise it is
 /// parsed as the integer index directly. `choices` is `None` when no
 /// get-first snapshot is available (the integer fallback still applies).
-fn resolve_enum_index(token: &str, choices: Option<&[String]>) -> PvaResult<i32> {
+fn resolve_enum_index(token: &[u8], choices: Option<&[PvString]>) -> PvaResult<i32> {
     if let Some(choices) = choices {
         if let Some(i) = choices.iter().position(|c| c == token) {
             return Ok(i as i32);
@@ -5175,7 +5202,8 @@ fn resolve_enum_index(token: &str, choices: Option<&[String]>) -> PvaResult<i32>
     }
     // `idxfld->putFrom(bare[0])`: pvData `parseToPOD` into the int32 index,
     // base 0 and range checked.
-    crate::pvdata::convert::parse_to_i64(token)
+    let token = String::from_utf8_lossy(token);
+    crate::pvdata::convert::parse_to_i64(&token)
         .ok()
         .and_then(|n| i32::try_from(n).ok())
         .ok_or_else(|| {
@@ -5222,8 +5250,8 @@ fn build_put_value_mode(
 ) -> PvaResult<(PvField, BitSet)> {
     if value_target_is_enum(intro) {
         let token = match value {
-            PlainValue::Tokens([token]) => token.as_str(),
-            PlainValue::Text(text) => text,
+            PlainValue::Tokens([token]) => token,
+            PlainValue::Text(text) => text.as_bytes(),
             PlainValue::Tokens(_) => {
                 return Err(PvaError::InvalidValue(
                     "Can't assign multiple values to enum".to_string(),
@@ -5236,7 +5264,7 @@ fn build_put_value_mode(
     }
     let value = match value {
         PlainValue::Tokens(tokens) => build_put_value_from_tokens(intro, tokens)?,
-        PlainValue::Text(text) => plain_value(intro, text)?,
+        PlainValue::Text(text) => plain_value(intro, text.as_bytes())?,
     };
     Ok((value, value_only_bit_set(intro)))
 }
@@ -5246,7 +5274,7 @@ fn build_put_value_mode(
 /// whole.
 #[derive(Clone, Copy)]
 enum PlainValue<'a> {
-    Tokens(&'a [String]),
+    Tokens(&'a [&'a [u8]]),
     Text(&'a str),
 }
 
@@ -5960,15 +5988,17 @@ fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaR
 /// conversion is `epics_base_rs::json5`, the workspace's single reader of
 /// that dialect, read whole so `NaN` and `Infinity` stay doubles as yajl
 /// lexes them (`yajl_lex.c:673-693`).
-fn parse_pvput_json(raw: &str) -> Result<PutJson, String> {
-    epics_base_rs::json5::parse(raw).map_err(|e| format!("invalid JSON value: {e}"))
+fn parse_pvput_json(raw: &[u8]) -> Result<PutJson, String> {
+    let invalid = |e: &dyn std::fmt::Display| format!("invalid JSON value: {e}");
+    let raw = std::str::from_utf8(raw).map_err(|e| invalid(&e))?;
+    epics_base_rs::json5::parse(raw.trim()).map_err(|e| invalid(&e))
 }
 
 type PutJson = epics_base_rs::json5::Value;
 
 fn build_put_field_pairs(
     intro: &FieldDesc,
-    pairs: &[(String, String)],
+    pairs: &[(&str, &[u8])],
 ) -> PvaResult<(PvField, BitSet)> {
     let mut value = delta_root(intro);
     let mut changed = BitSet::new();
@@ -5979,30 +6009,23 @@ fn build_put_field_pairs(
         })?;
         // pvput.cpp:222 tests the untrimmed first character: ` [1]` is a
         // plain value.
-        if raw.starts_with('[') || raw.starts_with('{') {
+        if raw.starts_with(b"[") || raw.starts_with(b"{") {
             let field_desc = field_desc_at_path(intro, &parts).ok_or_else(|| {
                 PvaError::InvalidValue(format!("field path '{fname}' not present in introspection"))
             })?;
-            let json = parse_pvput_json(raw.trim())
+            let json = parse_pvput_json(raw)
                 .map_err(|e| PvaError::InvalidValue(format!("{fname} : {e}")))?;
             // `parse_json_into_field` marks the assigned leaves (or the
             // array/leaf bit) — do not also blanket-mark the field bit.
             let fv = parse_json_into_field(field_desc, &json, bit, &mut changed)?;
             assign_at_path(&mut value, intro, &parts, fv);
-        } else if !matches!(
-            field_desc_at_path(intro, &parts),
-            Some(FieldDesc::Scalar(_))
-        ) {
+        } else if let Some(field @ FieldDesc::Scalar(_)) = field_desc_at_path(intro, &parts) {
+            assign_at_path(&mut value, intro, &parts, build_put_bytes(field, raw)?);
+            changed.set(bit);
+        } else {
             // pvput.cpp:233-236: a plain value writes only a scalar field;
             // any other is reported and left out of the put.
             epics_libcom_rs::stderr_println!("{fname} : Error: need a scalar field");
-        } else {
-            (value, changed) = assign_fields(
-                intro,
-                value,
-                changed,
-                &[(fname.clone(), PutLeaf::Str(raw.clone()))],
-            )?;
         }
     }
     Ok((value, changed))
@@ -6030,9 +6053,9 @@ fn build_put_field_pairs(
 /// `[...]` shorthand among them, lowers through
 /// [`build_put_value_from_tokens`] and field pairs lower through
 /// [`build_put_field_pairs`] (JSON-aware).
-fn build_put_from_args(
+fn build_put_from_args<T: AsRef<[u8]>>(
     intro: &FieldDesc,
-    tokens: &[String],
+    tokens: &[T],
     previous: Option<&PvField>,
 ) -> PvaResult<(PvField, BitSet)> {
     // pvput.cpp:124-130: an unresolved `f=v` is a bare string value only
@@ -6042,28 +6065,28 @@ fn build_put_from_args(
         FieldDesc::Scalar(crate::pvdata::ScalarType::String)
     );
 
-    let mut bare: Vec<String> = Vec::new();
-    let mut pairs: Vec<(String, String)> = Vec::new();
-    for tok in tokens {
-        match tok.split_once('=') {
-            // No `=`: a plain bare value (pvput.cpp:112-114).
-            None => bare.push(tok.clone()),
+    let mut bare: Vec<&[u8]> = Vec::new();
+    let mut pairs: Vec<(&str, &[u8])> = Vec::new();
+    for tok in tokens.iter().map(AsRef::as_ref) {
+        // No `=`: a plain bare value (pvput.cpp:112-114).
+        let Some(eq) = tok.iter().position(|&b| b == b'=') else {
+            bare.push(tok);
+            continue;
+        };
+        let (fname, val) = (&tok[..eq], &tok[eq + 1..]);
+        match std::str::from_utf8(fname) {
             // `f=v` with `f` present in the prototype: a field assignment
             // (pvput.cpp:116-121).
-            Some((fname, val)) if !fname.is_empty() && intro.bit_for_path(fname).is_some() => {
-                pairs.push((fname.to_string(), val.to_string()));
+            Ok(fname) if !fname.is_empty() && intro.bit_for_path(fname).is_some() => {
+                pairs.push((fname, val));
             }
             // `f=v` with `f` absent (or an empty field name): either a
             // bare string value containing `=`, or warn-and-ignore.
-            Some((fname, _)) => {
-                if value_is_string {
-                    bare.push(tok.clone());
-                } else {
-                    epics_libcom_rs::stderr_println!(
-                        "{fname} : Warning: no such field. Ignoring it."
-                    );
-                }
-            }
+            _ if value_is_string => bare.push(tok),
+            _ => epics_libcom_rs::stderr_println!(
+                "{} : Warning: no such field. Ignoring it.",
+                String::from_utf8_lossy(fname)
+            ),
         }
     }
 
@@ -6084,8 +6107,9 @@ fn build_put_from_args(
     // structure, so this only applies to a structure prototype. The test
     // reads the untrimmed first character, as pvput.cpp's `bare[0][0]`
     // does: a value led by a space is a plain value.
-    if bare.len() == 1 && bare[0].starts_with('{') && matches!(intro, FieldDesc::Structure { .. }) {
-        let json = parse_pvput_json(bare[0].trim()).map_err(PvaError::InvalidValue)?;
+    if bare.len() == 1 && bare[0].starts_with(b"{") && matches!(intro, FieldDesc::Structure { .. })
+    {
+        let json = parse_pvput_json(bare[0]).map_err(PvaError::InvalidValue)?;
         let mut changed = BitSet::new();
         let value = parse_json_into_field(intro, &json, 0, &mut changed)?;
         return Ok((value, changed));
@@ -6111,6 +6135,25 @@ fn list_items(text: &str, sep: char) -> impl Iterator<Item = &str> {
         .then(|| text.split(sep).map(str::trim))
         .into_iter()
         .flatten()
+}
+
+/// `bytes` as text, for a value that has to be parsed.
+fn utf8(bytes: &[u8]) -> PvaResult<&str> {
+    std::str::from_utf8(bytes)
+        .map_err(|e| PvaError::InvalidValue(format!("'{}': {e}", String::from_utf8_lossy(bytes))))
+}
+
+/// [`build_put_value`] of a CLI argument, which need not be UTF-8: what can
+/// hold a string takes its bytes as they are, the rest parse text.
+fn build_put_bytes(desc: &FieldDesc, bytes: &[u8]) -> PvaResult<PvField> {
+    match desc {
+        FieldDesc::Scalar(ScalarType::String) => {
+            Ok(PvField::Scalar(ScalarValue::String(bytes.into())))
+        }
+        FieldDesc::Union { .. } => build_put_union(desc, None, bytes),
+        FieldDesc::Variant => Ok(PvField::Variant(Box::new(build_put_variant(bytes)))),
+        _ => build_put_value(desc, utf8(bytes)?),
+    }
 }
 
 fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
@@ -6202,7 +6245,7 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
 fn build_put_union(
     union: &FieldDesc,
     cur: Option<&PvField>,
-    value_str: &str,
+    value_str: impl Into<PvString>,
 ) -> PvaResult<PvField> {
     let text = PvField::Scalar(ScalarValue::String(value_str.into()));
     crate::pvdata::copy_in_field(union, cur, None, &text).ok_or_else(|| refused(union, &text))
@@ -6211,7 +6254,7 @@ fn build_put_union(
 /// Build a variant ("any") PUT value. pvxs `put.cpp:135` assigns the text
 /// with `fld.from(sv)`, and an Any assigned a string holds that string
 /// (`data.cpp:668-680`), verbatim.
-fn build_put_variant(value_str: &str) -> VariantValue {
+fn build_put_variant(value_str: impl Into<PvString>) -> VariantValue {
     VariantValue {
         desc: Some(FieldDesc::Scalar(ScalarType::String)),
         value: PvField::Scalar(ScalarValue::String(value_str.into())),
@@ -7048,7 +7091,7 @@ mod tests {
                 struct_id: String::new(),
                 fields: vec![("b".to_string(), int())].into(),
             };
-            let tokens = t(&["1"]);
+            let tokens = [b"1".as_slice()];
             for intro in [&structured, &no_value] {
                 for value in [PlainValue::Tokens(&tokens), PlainValue::Text("1")] {
                     let err = build_put_value_mode(intro, value, None).unwrap_err();
@@ -7119,6 +7162,63 @@ mod tests {
             assert_eq!(scalar_at(&value, &["value"]), &ScalarValue::Double(42.0));
             assert!(changed.get(intro.bit_for_path("value").unwrap()));
             assert!(!changed.get(intro.bit_for_path("alarm.severity").unwrap()));
+        }
+
+        /// A token that is not UTF-8 lands in a string byte for byte, bare,
+        /// after an `=` or as an array element, and names an enum choice by
+        /// its bytes; a number and JSON refuse it.
+        #[test]
+        fn a_token_that_is_not_utf8_keeps_its_bytes() {
+            let string = |b: &[u8]| ScalarValue::String(b.into());
+            let text = nt(ScalarType::String);
+            for tok in [&b"a\xe9 b"[..], b"\xe9=b"] {
+                let (value, _) = build_put_from_args(&text, &[tok], None).unwrap();
+                assert_eq!(scalar_at(&value, &["value"]), &string(tok));
+            }
+            let (value, _) = build_put_from_args(&text, &[b"value=\xe9"], None).unwrap();
+            assert_eq!(scalar_at(&value, &["value"]), &string(b"\xe9"));
+
+            let of = |value: FieldDesc| FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![("value".to_string(), value)].into(),
+            };
+            let put = |desc: &FieldDesc, tokens: &[&[u8]], previous: Option<&PvField>| {
+                let (value, _) = build_put_from_args(desc, tokens, previous)?;
+                Ok::<_, PvaError>(value_at_path(&value, &["value"]).unwrap())
+            };
+            let strings = of(FieldDesc::ScalarArray(ScalarType::String));
+            assert_eq!(
+                put(&strings, &[b"2", b"\xe9", b"b"], None).unwrap(),
+                PvField::ScalarArray(vec![string(b"\xe9"), string(b"b")])
+            );
+            let any = put(&of(FieldDesc::Variant), &[b"\xe9"], None).unwrap();
+            assert!(
+                matches!(&any, PvField::Variant(v) if v.value == PvField::Scalar(string(b"\xe9"))),
+                "{any:?}"
+            );
+
+            let number = of(FieldDesc::Scalar(ScalarType::Double));
+            for (desc, token) in [(&number, &b"1\xe9"[..]), (&strings, b"[\"\xe9\"]")] {
+                let refused = put(desc, &[token], None).unwrap_err();
+                assert!(matches!(refused, PvaError::InvalidValue(_)), "{refused:?}");
+            }
+
+            let menu = of(FieldDesc::Structure {
+                struct_id: "enum_t".to_string(),
+                fields: vec![
+                    ("index".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+                    (
+                        "choices".to_string(),
+                        FieldDesc::ScalarArray(ScalarType::String),
+                    ),
+                ]
+                .into(),
+            });
+            let mut previous = delta_root(&menu);
+            let choices = PvField::ScalarArray(vec![string(b"\xe8"), string(b"\xe9")]);
+            assign_at_path(&mut previous, &menu, &["value", "choices"], choices);
+            let (value, _) = build_put_from_args(&menu, &[b"\xe9"], Some(&previous)).unwrap();
+            assert_eq!(scalar_at(&value, &["value", "index"]), &ScalarValue::Int(1));
         }
 
         /// pvxs `put.cpp:135` parses the text with `parseTo` at base 0, and a

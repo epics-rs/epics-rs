@@ -2585,14 +2585,18 @@ fn catch_handler_panic<T>(
     })
 }
 
-/// What the access gate of `src` grants `ctx`'s peer on `name`.
+/// What the access gate of `src` grants `ctx`'s peer for an operation of
+/// `channel` on `name`; `None` once `src` has ended the channel, when the
+/// operation neither reaches `src` nor is answered.
 async fn check_access(
     src: &DynSource,
     name: &RecordName,
     ctx: &crate::server_native::source::ChannelContext,
-) -> crate::server_native::source::AccessChecked {
+    channel: &ChannelControl,
+) -> Option<crate::server_native::source::AccessChecked> {
     let creds = &ctx.creds;
-    src.access_gate()
+    let checked = src
+        .access_gate()
         .check_with_roles(
             name,
             &creds.host,
@@ -2601,7 +2605,9 @@ async fn check_access(
             &creds.method,
             &creds.authority,
         )
-        .await
+        .await;
+    src.notify_channel_operation(name.as_bytes(), ctx, channel);
+    (!channel.is_closed()).then_some(checked)
 }
 
 #[derive(Debug, Clone)]
@@ -3858,12 +3864,15 @@ impl MonitorSubscriberArgs {
         let budget = self.tx.tx.updates.clone();
         let log = ctx.log.clone();
         let control = control.clone();
+        let channel = control.clone();
         let open = async move {
             let wm_levels = clamp_watermarks(src.monitor_watermarks(&name).await, ack_at);
             // Version capture must precede the check (an older-or-equal
             // captured version => the subscriber re-checks after a reload).
             let checked_at = src.access_gate().acl_version();
-            let checked = check_access(&src, &name, &ctx).await;
+            let checked = check_access(&src, &name, &ctx, &channel)
+                .await
+                .ok_or_else(channel_ended)?;
             // CBUG-C2: pvxs QSRV leaves the `NoConvert` a malformed
             // `record._options` raises uncaught (`singlesource.cpp:117-140`),
             // which resets the circuit under every other channel on it
@@ -8887,6 +8896,12 @@ fn init_reply_frame(
     payload.seal(true, order, cmd.code())
 }
 
+/// Why an INIT whose channel its source has ended fails; [`refuse_init`]
+/// sends nothing on such a channel.
+fn channel_ended() -> OpError {
+    OpError::failed("the source ended the channel")
+}
+
 /// A PUT op's `open_put`, access check included, as the future the read
 /// loop polls once and parks the op behind when it waits. The op's
 /// pvRequest mask is taken here and only here, against the type the op
@@ -8899,11 +8914,14 @@ async fn put_open(
     intro: Arc<FieldDesc>,
     req_desc: Option<Arc<FieldDesc>>,
     ctx: crate::server_native::source::ChannelContext,
+    channel: ChannelControl,
 ) -> PutOpen {
     let log = ctx.log.clone();
     let desc = intro.clone();
     let open = async {
-        let checked = check_access(&source, &name, &ctx).await;
+        let checked = check_access(&source, &name, &ctx, &channel)
+            .await
+            .ok_or_else(channel_ended)?;
         source.open_put(checked, desc, ctx).await
     };
     let opened = catch_handler_panic(open)
@@ -9451,6 +9469,7 @@ async fn open_op(
             intro.clone(),
             req_desc,
             ctx,
+            ch.control.clone(),
         );
         let (ready_tx, op_id) = (park.ready_tx.clone(), op.monitor_op_id);
         let deliver = move |opened: Option<PutOpen>| {
@@ -9848,6 +9867,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
+            let channel = ch.control.clone();
             let run = poll_inline_or_spawn(reactor, async move {
                 // returns this op to `Idle` (via the read-loop owner)
                 // when the task ends, so a later explicit re-EXEC is accepted.
@@ -9860,12 +9880,13 @@ async fn handle_op(
                 };
                 let op_log = ctx.log.clone();
                 let read = async {
-                    let checked = check_access(&src, &pv_name, &ctx).await;
-                    src.try_read_flat_checked(checked, ctx).await
+                    let checked = check_access(&src, &pv_name, &ctx, &channel).await?;
+                    Some(src.try_read_flat_checked(checked, ctx).await)
                 };
                 let got = match catch_handler_panic(read).await {
-                    Ok(Ok(v)) => Ok(v),
-                    Ok(Err(e)) => Err(e.wire_status()),
+                    Ok(None) => return,
+                    Ok(Some(Ok(v))) => Ok(v),
+                    Ok(Some(Err(e))) => Err(e.wire_status()),
                     Err(msg) => Err(Status::error(msg.to_string())),
                 };
                 exec_fin_guard
@@ -9934,6 +9955,7 @@ async fn handle_op(
                     scratch: None,
                 };
                 let exec_fin_tx_task = exec_fin_tx.clone();
+                let channel = ch.control.clone();
                 let run = poll_inline_or_spawn(reactor, async move {
                     let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                     let ctx = crate::server_native::source::ChannelContext {
@@ -9946,8 +9968,8 @@ async fn handle_op(
                     // gave the op.
                     let op_log = ctx.log.clone();
                     let read = async {
-                        let checked = check_access(&src, &pv_name, &ctx).await;
-                        match put_sink {
+                        let checked = check_access(&src, &pv_name, &ctx, &channel).await?;
+                        Some(match put_sink {
                             Some(sink) => {
                                 let mut sink = sink.0.lock_owned().await;
                                 sink.get(checked, ctx).await.map_err(|e| e.wire_status())
@@ -9956,11 +9978,13 @@ async fn handle_op(
                                 .read_checked(checked, ctx)
                                 .await
                                 .ok_or_else(|| Status::error("PV not found")),
-                        }
+                        })
                     };
-                    let got = catch_handler_panic(read)
-                        .await
-                        .unwrap_or_else(|msg| Err(Status::error(msg)));
+                    let got = match catch_handler_panic(read).await {
+                        Ok(None) => return,
+                        Ok(Some(got)) => got,
+                        Err(msg) => Err(Status::error(msg)),
+                    };
                     exec_fin_guard
                         .reply(&tx_clone, move |tx| {
                             got.and_then(|read| {
@@ -10041,6 +10065,7 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
+            let channel = ch.control.clone();
             let run = poll_inline_or_spawn(reactor, async move {
                 let mut exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let ctx = crate::server_native::source::ChannelContext {
@@ -10055,8 +10080,8 @@ async fn handle_op(
                 // inside the PUT and reply afterwards).
                 let op_log = ctx.log.clone();
                 let put = async {
-                    let checked = check_access(&src, &pv_name, &ctx).await;
-                    match put_sink {
+                    let checked = check_access(&src, &pv_name, &ctx, &channel).await?;
+                    Some(match put_sink {
                         Some(sink) => {
                             let mut sink = sink.0.lock_owned().await;
                             sink.put(checked, changed, &delta, ctx).await
@@ -10065,16 +10090,16 @@ async fn handle_op(
                             src.put_delta_checked(checked, intro_t.clone(), changed, &delta, ctx)
                                 .await
                         }
-                    }
+                    })
                 };
                 let result = catch_handler_panic(put)
                     .await
-                    .map_err(OpError::failed)
-                    .and_then(|r| r);
+                    .unwrap_or_else(|msg| Some(Err(OpError::failed(msg))));
                 // Source borrow released — send the scratch home with the
                 // completion signal (every later exit path goes through
                 // the guard's Drop).
                 exec_fin_guard.set_scratch((intro_t.clone(), delta));
+                let result = result?;
                 // This is the EXEC-only leg: the 0x40 readback returned at
                 // the top of the arm, so a PUT reply here is a bare status
                 // word and the readback has exactly one framing owner.
@@ -10275,15 +10300,76 @@ async fn handle_op(
                 scratch: None,
             };
             let exec_fin_tx_task = exec_fin_tx.clone();
+            let channel = ch.control.clone();
             let run = poll_inline_or_spawn(reactor, async move {
                 let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
                 let op_log = rpc_ctx_val.log.clone();
                 let call = async {
-                    let checked = check_access(&src, &pv_name, &rpc_ctx_val).await;
-                    src.rpc_checked(checked, req_desc, req_value, rpc_ctx_val)
-                        .await
+                    let checked = check_access(&src, &pv_name, &rpc_ctx_val, &channel).await?;
+                    Some(
+                        src.rpc_checked(checked, req_desc, req_value, rpc_ctx_val)
+                            .await,
+                    )
                 };
-                let result = catch_handler_panic(call)
+                let result = match catch_handler_panic(call).await {
+                    Ok(None) => return,
+                    Ok(Some(result)) => result,
+                    Err(msg) => Err(OpError::failed(msg)),
+                };
+                exec_fin_guard
+                    .reply(&tx_clone, move |tx| {
+                        match result {
+                            Ok(reply) => {
+                                let mut payload = tx.frame();
+                                payload.put_u32(ioid, order);
+                                // pvxs `serverget.cpp:83` echoes the request subcmd.
+                                payload.put_u8(subcmd);
+                                Status::ok().write_into(order, &mut payload);
+                                // pvxs `serverget.cpp:105-109`:
+                                //     auto type = Value::Helper::desc(value);
+                                //     to_wire(R, type);
+                                //     if(value) to_wire_full(R, value);
+                                // — the descriptor is ALWAYS written, the value
+                                // body only when the reply carries one.
+                                // `ExecOp::reply()` (the no-argument overload,
+                                // `srvcommon.h:108`) replies with a
+                                // default-constructed `Value`, so `desc()` is
+                                // `nullptr` and `to_wire(Buf&, const FieldDesc*)`
+                                // writes the single `0xFF` NULL type code
+                                // (`dataencode.cpp:29-33`).
+                                match reply {
+                                    RpcReply::Empty => {
+                                        payload.put_u8(crate::pvdata::encode::TAG_NULL);
+                                    }
+                                    RpcReply::Value(desc, value) => {
+                                        // Inline, not through the connection's
+                                        // EncodeTypeCache: that is the read loop's.
+                                        encode_type_desc(&desc, order, &mut payload);
+                                        if let Err(e) =
+                                            encode_pv_field(&value, &desc, order, &mut payload)
+                                        {
+                                            let status = Status::error(format!(
+                                                "RPC reply does not match its type: {e}"
+                                            ));
+                                            return ExecReply::error(
+                                                OpKind::Rpc,
+                                                ioid,
+                                                subcmd,
+                                                status,
+                                                order,
+                                            )
+                                            .after(&op_log, ioid, order);
+                                        }
+                                    }
+                                }
+                                ExecReply::done(payload.seal(true, order, Command::Rpc.code()))
+                            }
+                            Err(e) => {
+                                ExecReply::error(OpKind::Rpc, ioid, subcmd, e.wire_status(), order)
+                            }
+                        }
+                        .after(&op_log, ioid, order)
+                    })
                     .await
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, run);

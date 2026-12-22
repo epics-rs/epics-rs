@@ -6,6 +6,7 @@
 #![cfg(tokio_backend)]
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
@@ -68,6 +69,9 @@ struct Held {
     running: mpsc::UnboundedSender<Running>,
     controls: Mutex<HashMap<Vec<u8>, ChannelControl>>,
     producers: Mutex<Vec<Producer>>,
+    reads: AtomicUsize,
+    /// End a channel at its next operation.
+    ends: AtomicBool,
     closed: mpsc::UnboundedSender<()>,
 }
 
@@ -111,6 +115,7 @@ impl ChannelSource for Held {
         Some(desc())
     }
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
         if name == READS.as_bytes() {
             self.run("GET").await.ok()?;
         }
@@ -154,6 +159,11 @@ impl ChannelSource for Held {
         let mut controls = self.controls.lock().unwrap();
         controls.insert(name.to_vec(), channel.clone());
     }
+    fn notify_channel_operation(&self, _: &[u8], _: &ChannelContext, channel: &ChannelControl) {
+        if self.ends.load(Ordering::SeqCst) {
+            channel.close_when_answered();
+        }
+    }
     fn notify_channel_close(&self, _: &[u8], _: &ChannelContext, _: &ChannelControl) {
         let _ = self.closed.send(());
     }
@@ -186,6 +196,8 @@ impl Case {
             running: running_tx,
             controls: Mutex::default(),
             producers: Mutex::default(),
+            reads: AtomicUsize::new(0),
+            ends: AtomicBool::new(false),
             closed: closed_tx,
         });
         let server = PvaServer::isolated(source.clone()).expect("server");
@@ -427,5 +439,47 @@ async fn an_operation_the_server_reads_after_a_close_does_not_run() {
         case.client.write(&exec).await;
         assert_eq!(case.seen_now().await, [Seen::Destroyed]);
         assert!(case.running.try_recv().is_err());
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_operation_its_source_ends_the_channel_at_does_not_run() {
+    const READBACK: u8 = 0x40;
+    for (cmd, subcmd) in [
+        (Command::Get, 0),
+        (Command::Put, 0),
+        (Command::Put, READBACK),
+        (Command::Rpc, 0),
+        (Command::Put, INIT),
+        (Command::Monitor, INIT),
+    ] {
+        let mut case = Case::open("CHANNEL").await;
+        let running = case.start(PUT).await;
+        let ioid = match cmd {
+            Command::Get => GET,
+            Command::Rpc => RPC,
+            _ => IDLE,
+        };
+        let frame = match subcmd {
+            INIT => op_message(cmd, case.sid, ioid, INIT, &build_pv_request(false)),
+            _ => {
+                case.init(cmd, ioid).await;
+                match subcmd {
+                    0 => case.exec(ioid),
+                    _ => op_message(cmd, case.sid, ioid, subcmd, &[]),
+                }
+            }
+        };
+        let reads = case.source.reads.load(Ordering::SeqCst);
+        case.source.ends.store(true, Ordering::SeqCst);
+        case.client.write(&frame).await;
+        assert_eq!(case.seen_now().await, [], "{cmd:?} {subcmd:#x}");
+        running.answer.send(Ok(())).expect("it still runs");
+        assert_eq!(case.next().await, Some(reply(PUT, true)));
+        assert_eq!(case.next().await, Some(Seen::Destroyed));
+        assert_eq!(case.seen_now().await, [], "{cmd:?} {subcmd:#x}");
+        assert!(case.running.try_recv().is_err(), "{cmd:?} {subcmd:#x}");
+        assert_eq!(case.source.reads.load(Ordering::SeqCst), reads);
+        assert!(case.source.producers.lock().unwrap().is_empty());
     }
 }

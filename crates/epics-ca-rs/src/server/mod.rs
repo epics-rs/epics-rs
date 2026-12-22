@@ -283,31 +283,24 @@ impl RsrvServing {
 }
 
 /// The address lists RSRV's `casr` prints from level 1 up
-/// (`caservertask.c:938-1017`), assembled for
-/// [`iocsh::casr_command`].
-///
-/// C builds its `servers` list at bind time out of `casIntfAddrList`,
-/// and its multicast / beacon / ignore lists out of the same env parse;
-/// [`addr_list::from_env`] is that parse and is memoized, so reading it
-/// here re-derives the binder's own lists rather than re-resolving them.
-/// The one place this can disagree with the sockets actually bound is an
-/// interface whose broadcast responder failed to bind — `bind_udp_responders`
-/// logs that failure and continues, and C's report, reading the socket,
-/// would drop back to the "name server" wording.
-#[cfg(tokio_backend)]
-pub(crate) fn casr_addrs(server: &CaServer) -> CaResult<iocsh::CasrAddrs> {
+/// (`caservertask.c:938-1017`), for [`iocsh::casr_command`]. The interfaces
+/// are those of the sockets a server bound, as C's `servers` list is, and not
+/// the configured ones: a bind can drop an interface.
+fn casr_addrs(
+    responders: &[udp::BoundResponder],
+    udp_port: u16,
+    tcp_port: u16,
+    cfg: &addr_list::CasUdpConfig,
+) -> iocsh::CasrAddrs {
     use std::net::SocketAddr;
 
-    let cfg = addr_list::from_env()?;
-    let (udp_port, tcp_port) = (server.udp_port(), server.tcp_port());
-    Ok(iocsh::CasrAddrs {
-        interfaces: cfg
-            .intf_addrs
+    iocsh::CasrAddrs {
+        interfaces: responders
             .iter()
-            .map(|ip| iocsh::CasrInterface {
-                tcp: SocketAddr::from((*ip, tcp_port)),
-                udp: SocketAddr::from((*ip, udp_port)),
-                udp_bcast: bcast_responder_addr(*ip, udp_port),
+            .map(|r| iocsh::CasrInterface {
+                tcp: SocketAddr::from((r.bind_ip, tcp_port)),
+                udp: SocketAddr::from((r.bind_ip, udp_port)),
+                udp_bcast: r.bcast.as_ref().and_then(|b| b.local_addr().ok()),
             })
             .collect(),
         mcast: cfg
@@ -322,44 +315,6 @@ pub(crate) fn casr_addrs(server: &CaServer) -> CaResult<iocsh::CasrAddrs> {
             .iter()
             .map(|ip| SocketAddr::from((*ip, 0)))
             .collect(),
-    })
-}
-
-/// Where C binds a second UDP name-server socket for an interface, and this
-/// port binds one too.
-///
-/// Loopback is the one place the answer is `None` while C still binds:
-/// `osiSockDiscoverBroadcastAddresses` short-circuits an `INADDR_LOOPBACK`
-/// match to the loopback address itself (`osdNetIfAddrs.c:42-54`), so
-/// `rsrv_init` binds `udpbcast` to the same `127.0.0.1:<port>` under
-/// `epicsSocketEnableAddressUseForDatagramFanout` and runs a second
-/// `cast_server` thread, `CAS-UDP2` (`caservertask.c:677-706`, `:728-738`).
-/// SO_REUSEPORT hands each datagram to exactly one of that pair, so C
-/// answers a loopback search once — which is what one socket does.
-/// Measured with `ss -lunp`, `softIoc R7.0.10` against this port with
-/// `EPICS_CAS_INTF_ADDR_LIST` pinned: on `172.17.0.1` (`IFF_BROADCAST`)
-/// both bind `172.17.0.1:5188` and `172.17.255.255:5188`; on `127.0.0.1`
-/// C binds `127.0.0.1:5188` twice and this binds it once.
-///
-/// `casr` needs no adjustment for that: C picks its wording from whether
-/// the second socket exists, not from what the interface is
-/// (`caservertask.c:953-966`), so one socket prints C's own single
-/// `CAS-UDP name server` line.
-///
-/// The broadcast responder address for one interface, under the same
-/// gate `bind_udp_responders` binds the socket with — C
-/// `caservertask.c:671,728` skips it on Windows and Cygwin, and there is no
-/// broadcast address for a wildcard or loopback interface.
-#[cfg(tokio_backend)]
-fn bcast_responder_addr(ip: std::net::Ipv4Addr, port: u16) -> Option<std::net::SocketAddr> {
-    #[cfg(not(ca_udp_bcast))]
-    {
-        let _ = (ip, port);
-        None
-    }
-    #[cfg(ca_udp_bcast)]
-    {
-        addr_list::broadcast_for_ip(ip).map(|b| std::net::SocketAddr::from((b, port)))
     }
 }
 

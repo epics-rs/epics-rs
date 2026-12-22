@@ -430,7 +430,12 @@ impl CaServerBuilder {
         // `dbsr` layer report empty on every `scope-ioc`-shaped IOC.
         crate::server::iocsh::publish_casr_source(
             server.stats(),
-            crate::server::casr_addrs(&server).unwrap_or_default(),
+            crate::server::casr_addrs(
+                server.udp.responders(),
+                server.port,
+                server.tcp_port,
+                &addr_list::from_env()?,
+            ),
         );
         Ok(server)
     }

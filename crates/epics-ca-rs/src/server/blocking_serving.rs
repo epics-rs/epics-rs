@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
@@ -231,28 +231,7 @@ impl BlockingCaServing {
             sockets.push(responder);
         }
 
-        let casr = iocsh::CasrAddrs {
-            interfaces: sockets
-                .iter()
-                .map(|r| iocsh::CasrInterface {
-                    tcp: SocketAddr::from((r.bind_ip, bound_tcp)),
-                    udp: SocketAddr::from((r.bind_ip, udp_port)),
-                    udp_bcast: r.bcast.as_ref().and_then(|b| b.local_addr().ok()),
-                })
-                .collect(),
-            mcast: cfg
-                .mcast_addrs
-                .iter()
-                .map(|ip| SocketAddr::from((*ip, udp_port)))
-                .collect(),
-            beacon: cfg.beacon_addrs.clone(),
-            // C prints these with `sin_port = 0`.
-            ignore: cfg
-                .ignore_addrs
-                .iter()
-                .map(|ip| SocketAddr::from((*ip, 0)))
-                .collect(),
-        };
+        let casr = super::casr_addrs(&sockets, udp_port, bound_tcp, &cfg);
 
         let mut serving = Self {
             servers,
@@ -737,7 +716,7 @@ pub(super) mod tests {
 
         /// Whether a search for `PV` sent to `responder` draws a reply within
         /// `wait`.
-        fn answers(responder: SocketAddr, wait: Duration) -> bool {
+        fn answers(responder: std::net::SocketAddr, wait: Duration) -> bool {
             let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
             probe.set_read_timeout(Some(wait)).unwrap();
             let mut version = CaHeader::new(CA_PROTO_VERSION);
@@ -872,7 +851,7 @@ pub(super) mod tests {
             )
         };
         let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind both interfaces");
-        let tcp: Vec<SocketAddr> = sockets
+        let tcp: Vec<std::net::SocketAddr> = sockets
             .listeners
             .iter()
             .map(|l| l.local_addr().unwrap())

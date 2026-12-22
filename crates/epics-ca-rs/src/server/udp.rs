@@ -118,6 +118,12 @@ impl BoundUdp {
     }
 
     /// The responders, in interface-list order.
+    #[cfg(tokio_backend)]
+    pub(crate) fn responders(&self) -> &[BoundResponder] {
+        &self.responders
+    }
+
+    /// [`Self::responders`], given up.
     pub(crate) fn into_responders(self) -> Vec<BoundResponder> {
         self.responders
     }

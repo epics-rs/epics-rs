@@ -672,6 +672,48 @@ mod tests {
         );
     }
 
+    /// `casr 1` names the interfaces a server listens on: one its bind dropped
+    /// is not among them, whichever driver serves.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn casr_names_no_interface_the_bind_dropped() {
+        use crate::server::blocking_serving::BlockingCaServing;
+        use epics_base_rs::server::database::PvDatabase;
+
+        // 192.0.2.1 is no interface of this host.
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "192.0.2.1 127.0.0.1"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
+        }
+        let db = Arc::new(PvDatabase::new());
+        let reported = |tcp: u16, udp: u16| {
+            let report = casr_report_lines(1);
+            assert_eq!(
+                report[2..4],
+                [
+                    format!("CAS-TCP server on 127.0.0.1:{tcp} with"),
+                    format!("    CAS-UDP name server on 127.0.0.1:{udp}"),
+                ],
+                "{report:?}"
+            );
+            assert!(!report.concat().contains("192.0.2.1"), "{report:?}");
+        };
+
+        let server =
+            crate::server::ca_server::CaServer::from_parts(db.clone(), 0, None, None, None)
+                .await
+                .expect("bind an ephemeral server");
+        reported(server.tcp_port(), server.udp_port());
+
+        let serving = BlockingCaServing::start(0, 0, db, Arc::new(ServerStats::default()))
+            .expect("bind an ephemeral server");
+        reported(serving.tcp_port(), serving.udp_port());
+        serving.shutdown();
+        serving.join().expect("every serving thread ends");
+    }
+
     /// The CA server joins the `dbServer` list under C's name, and `dbsr`
     /// then prints C's frame around this layer's own report — the
     /// `rsrv_register_server` half of the fix (`caservertask.c:1572-1575`).

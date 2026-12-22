@@ -5101,6 +5101,112 @@ mod tests {
         .await;
     }
 
+    /// A monitor opened after its PV changed upstream comes to hold the event
+    /// the IOC gives a monitor opened there at the same time, whatever its
+    /// class, with the cache or without, and whether or not a get came
+    /// between.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_monitor_opened_after_a_change_holds_what_the_ioc_has() {
+        use epics_base_rs::types::{DbFieldType, EpicsValue};
+        use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, DBE_ALARM};
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let time = DbFieldType::Long.time_dbr_type();
+        let ctrl = DbFieldType::Long.ctrl_dbr_type();
+        let classes = [
+            (DBE_VALUE, time),
+            (DBE_LOG, time),
+            (DBE_ALARM, time),
+            (DBE_PROPERTY, ctrl),
+        ];
+        let cases: Vec<_> = [(false, true), (true, true), (false, false), (true, false)]
+            .into_iter()
+            .flat_map(|(read, units)| classes.map(|(mask, dbr)| (read, units, mask, dbr)))
+            .enumerate()
+            .collect();
+        let modes = [
+            ("A:kept", CacheMode::Cached, false),
+            ("A:read", CacheMode::NoCache, false),
+            ("A:logged", CacheMode::NoCache, true),
+        ];
+        let names = |prefix| (0..cases.len()).map(move |n| format!("{prefix}{n}"));
+        let records: String = modes
+            .iter()
+            .flat_map(|(prefix, ..)| names(prefix))
+            .map(|name| {
+                format!(
+                    "record(longout, \"{name}\") {{ field(VAL, \"1\") field(PINI, \"YES\") \
+                         field(EGU, \"old\") field(HIGH, \"5\") field(HSV, \"MINOR\") }}\n"
+                )
+            })
+            .collect();
+        let ioc = epics_ca_rs::server::CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .db_string(&records, &std::collections::HashMap::new())
+            .expect("the records load");
+        let ioc = Arc::new(ioc.build().await.expect("CA server"));
+        tokio::spawn({
+            let ioc = ioc.clone();
+            async move { ioc.run().await }
+        });
+        for (prefix, cache_mode, archive) in modes {
+            let config = GatewayConfig {
+                pvlist_content: Some(".* ALLOW\n".into()),
+                cache_mode,
+                archive,
+                ..Default::default()
+            };
+            beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+                let here = tokio::runtime::Handle::current();
+                for &(n, (read, units, mask, dbr)) in &cases {
+                    let name = format!("{prefix}{n}");
+                    let case = format!(
+                        "{cache_mode:?}, archive {archive}, get {read}, units {units}, {mask}"
+                    );
+                    // With the cache such a monitor may open ahead of the
+                    // value event, which is none of its own.
+                    if cache_mode == CacheMode::Cached && !units && mask == DBE_PROPERTY {
+                        continue;
+                    }
+                    assert!(searched(shadow_db, &name), "{case}");
+                    let sids = [&mut *direct, &mut *through].map(|circuit| {
+                        let (sid, ..) = created_on(circuit, &name).expect(&name);
+                        read_on(circuit, sid, time, 1);
+                        sid
+                    });
+                    let units = units.then(|| ("EGU", EpicsValue::String("new".into())));
+                    for (field, value) in units.into_iter().chain([("VAL", EpicsValue::Long(7))]) {
+                        here.block_on(ioc.database().put_record_field_from_ca(&name, field, value))
+                            .expect("the change");
+                    }
+                    if read {
+                        read_on(through, sids[1], time, 1);
+                    }
+                    let mut subscribed = [&mut *direct, &mut *through].into_iter().zip(sids).map(
+                        |(circuit, sid)| {
+                            let mut add = raw_ca::event_add_frame_with_mask(sid, n as u32, mask);
+                            add[4..6].copy_from_slice(&dbr.to_be_bytes());
+                            circuit.send(&add);
+                            circuit
+                        },
+                    );
+                    let of_ioc = subscribed
+                        .next()
+                        .expect("direct")
+                        .expect(CA_PROTO_EVENT_ADD, &case);
+                    let through = subscribed.next().expect("through");
+                    while through.expect(CA_PROTO_EVENT_ADD, &case) != of_ioc {}
+                }
+            })
+            .await;
+        }
+    }
+
     /// The gateway applies a filter to a PV of its own itself, whichever of
     /// the two names is opened first, under an alias as well. An alias spelled
     /// with a `$` serves the PV it names.

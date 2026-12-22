@@ -16,6 +16,9 @@
 //! - Run pvxs `pvxget` with `EPICS_PVA_TLS_KEYCHAIN=<p12>`.
 //! - Assert pvxget succeeds and round-trips the value.
 //!
+//! The other way round, a client on the environment's keychain reads a TLS
+//! softIocPVX that runs on the certificates pvxs makes for its own tests.
+//!
 //! The Rust↔Rust handshake is already covered by `tests/integration/tls.rs`.
 
 #![cfg(tokio_backend)]
@@ -231,4 +234,54 @@ async fn interop_tls_a_pvxget_over_tls_to_rust_server() {
         stdout.contains("value int32_t = 777"),
         "TLS round-trip missing expected value.\n{stdout}",
     );
+}
+
+/// pvxs's certificates have a CommonName and no subjectAltName.
+#[test]
+fn interop_tls_an_environment_client_reads_a_pvxs_tls_server() {
+    use super::interop_helpers::{PvxsLogs, SOFT_IOC_PVX, ioc_ready, soft_ioc_pvx_command};
+    use super::interop_helpers::{pvxs_arch, pvxs_tls_home, start_pvxs};
+    use epics_pva_rs::pvdata::ScalarValue;
+
+    let root = pvxs_tls_home().expect("a TLS-enabled pvxs tree (set PVXS_TLS_HOME)");
+    let certs = root.join("test").join(format!("O.{}", pvxs_arch()));
+    let ca = certs.join("ca.p12");
+    let keychain = ca.to_str().unwrap();
+    if own_process::rerun_with_env(&[("EPICS_PVA_TLS_KEYCHAIN", keychain)]) {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("t.db");
+    std::fs::write(&db, "record(ai, \"TLS:AI\") { field(VAL, \"4.5\") }\n").expect("write db");
+    // One signed by an intermediate, one by the root.
+    for server in ["server1.p12", "superserver1.p12"] {
+        let logs = PvxsLogs::in_dir(dir.path(), server);
+        let build = || {
+            let ca = named_port::HeldPort::tcp_and_udp();
+            let tls = named_port::HeldPort::tcp();
+            let bin = locate_tls_binary(SOFT_IOC_PVX);
+            let (mut cmd, [tcp, search]) = soft_ioc_pvx_command(&bin, &db, ca.port);
+            cmd.env("EPICS_PVAS_TLS_KEYCHAIN", certs.join(server))
+                .env("EPICS_PVAS_TLS_PORT", tls.port.to_string());
+            (cmd, [tls, tcp, search, ca])
+        };
+        let at = |ports: &[named_port::HeldPort; 4]| ([127, 0, 0, 1], ports[0].port).into();
+        let (_ioc, ports) =
+            start_pvxs(&logs, build, |ports, text| ioc_ready(&at(ports), text)).unwrap();
+        let env = epics_pva_rs::auth::load_client_config().unwrap().unwrap();
+        let client = epics_pva_rs::client_native::context::PvaClient::builder()
+            .timeout(fact_budget::FACT_BUDGET)
+            .server_addr(at(&ports))
+            .with_tls(Arc::new(env))
+            .try_build()
+            .unwrap();
+        let got = tokio::runtime::Runtime::new()
+            .unwrap()
+            .block_on(client.pvget("TLS:AI"))
+            .unwrap_or_else(|e| panic!("{server}: {e}\n{}", logs.text()));
+        let epics_pva_rs::pvdata::PvField::Structure(got) = got else {
+            panic!("{server}: {got:?}");
+        };
+        assert_eq!(got.get_value(), Some(&ScalarValue::Double(4.5)), "{server}");
+    }
 }

@@ -102,6 +102,16 @@ warning, and a client without TLS. An `EPICS_PVA_TLS_CA_KEYCHAIN` without a
 root CA is an error, and a client given its TLS by
 `PvaClientBuilder::with_tls` never goes without.
 
+With these keychains a client accepts a server's certificate, as pvxs does,
+when it leads to a trusted root CA, is within its dates and may be used by a
+server (`extendedKeyUsage`, if present, has `serverAuth`). It need not name the
+server, and pvxs's own certificates do not: a certificate that lists IP
+addresses in its `subjectAltName` is good for those only, any other for every
+address. Any holder of a server certificate from the site's CA is thus accepted
+as a server; the check does not prove which one answered. List the server's IP
+addresses in its certificate to tie it to them, or give
+`PvaClientBuilder::with_tls` a `rustls::ClientConfig` with a stricter verifier.
+
 A server that asks for TLS it cannot serve does not start. That is
 `disable_plaintext` on a server without TLS, whatever the reason: no keychain
 is named, the shared one is a client's, `EPICS_PVA_TLS_DISABLE` is set, or the

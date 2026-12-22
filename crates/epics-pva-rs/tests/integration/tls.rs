@@ -1611,3 +1611,113 @@ fn with_tls_replaces_what_the_environment_names() {
         server.stop();
     });
 }
+
+/// What a client on the environment's `Site CA` reads over TLS, dialling
+/// 127.0.0.1, from a server with the certificate `leaf` signed by `ca`.
+async fn read_over_tls(
+    leaf: rcgen::CertificateParams,
+    (ca, ca_key): &(rcgen::Certificate, rcgen::KeyPair),
+) -> Result<f64, String> {
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = leaf.signed_by(&key, ca, ca_key).unwrap();
+    let key = PrivatePkcs8KeyDer::from(key.serialize_der());
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], key.into())
+                .unwrap(),
+        ),
+        require_client_cert: false,
+        trust_roots: Arc::new(RootCertStore::empty()),
+    };
+    let source = Arc::new(StaticSource::new());
+    source.put("ENV:PV", 3.5).await;
+    let config = PvaServerConfig {
+        tls: Some(Arc::new(tls)),
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(source, config).unwrap();
+    let addr = server.tls_addr().unwrap();
+    let env = epics_pva_rs::auth::load_client_config().unwrap().unwrap();
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let shaken = tokio_rustls::TlsConnector::from(env.config.clone())
+        .connect(addr.ip().into(), tcp)
+        .await;
+    let got = match shaken {
+        Ok(_) => {
+            let client = PvaClient::builder()
+                .timeout(FACT_BUDGET)
+                .server_addr(addr)
+                .with_tls(Arc::new(env))
+                .try_build()
+                .unwrap();
+            Ok(value_of(client.pvget("ENV:PV").await.unwrap()))
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    server.stop();
+    got
+}
+
+/// The certificate of a server at `sans`.
+fn server_at(sans: &[&str]) -> rcgen::CertificateParams {
+    let sans: Vec<String> = sans.iter().map(|san| san.to_string()).collect();
+    let mut params = rcgen::CertificateParams::new(sans).unwrap();
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+    params
+}
+
+#[test]
+fn an_environment_client_takes_a_server_the_site_ca_vouches_for() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let site = make_ca("Site CA");
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[site.0.pem()]);
+    runtime().block_on(async {
+        for sans in [
+            &[][..],
+            &["ioc.example"],
+            &["127.0.0.1"],
+            &["ioc.example", "192.0.2.1", "127.0.0.1"],
+            &["::ffff:127.0.0.1"],
+        ] {
+            assert_eq!(
+                read_over_tls(server_at(sans), &site).await,
+                Ok(3.5),
+                "{sans:?}"
+            );
+        }
+    });
+}
+
+#[test]
+fn an_environment_client_refuses_a_server_the_site_ca_does_not_vouch_for() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let site = make_ca("Site CA");
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[site.0.pem()]);
+    let mut client_only = server_at(&[]);
+    client_only.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+    let mut expired = server_at(&[]);
+    expired.not_after = rcgen::date_time_ymd(2020, 1, 1);
+    let elsewhere = server_at(&["192.0.2.1", "2001:db8::1", "ioc.example"]);
+    runtime().block_on(async {
+        for (leaf, ca, why) in [
+            (
+                elsewhere,
+                &site,
+                &["\"127.0.0.1\"", "192.0.2.1", "2001:db8::1"][..],
+            ),
+            (client_only, &site, &["key usage for server authentication"]),
+            (expired, &site, &["certificate expired"]),
+            (server_at(&[]), &make_ca("Other CA"), &["UnknownIssuer"]),
+        ] {
+            let refusal = read_over_tls(leaf, ca).await.unwrap_err();
+            assert!(why.iter().all(|part| refusal.contains(part)), "{refusal}");
+        }
+    });
+}

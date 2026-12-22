@@ -60,19 +60,29 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufReader, Read};
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor, UnixTime};
-use rustls::server::WebPkiClientVerifier;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
+use rustls::crypto::{
+    CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
+};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
+use rustls::server::{ParsedCertificate, WebPkiClientVerifier};
+use rustls::{
+    CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig,
+    SignatureScheme,
+};
 use webpki::{EndEntityCert, KeyUsage};
 use x509_parser::der_parser::oid::Oid;
 use x509_parser::oid_registry::{
     OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER, OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
 };
-use x509_parser::prelude::{FromDer as _, ParsedExtension, X509Certificate, X509Version};
+use x509_parser::prelude::{
+    FromDer as _, GeneralName, ParsedExtension, X509Certificate, X509Version,
+};
 
 use crate::config::env::SHARED_TLS_KEYCHAIN;
 use crate::pvxs_log;
@@ -361,9 +371,15 @@ fn client_config(
     }
 
     let trust_roots = Arc::new(trust_roots);
-    let builder = ClientConfig::builder_with_provider(crypto_provider())
+    let provider = crypto_provider();
+    let verifier = SiteServerVerifier {
+        trust_roots: trust_roots.clone(),
+        supported: provider.signature_verification_algorithms,
+    };
+    let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
-        .with_root_certificates(trust_roots.clone());
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier));
     let mut config = match identity {
         Some((chain, key)) => builder.with_client_auth_cert(chain, key)?,
         None => builder.with_no_client_auth(),
@@ -376,6 +392,101 @@ fn client_config(
         config: Arc::new(config),
         trust_roots,
     }))
+}
+
+/// Verifies a server for a client on the environment's keychain. As in pvxs,
+/// the chain to a trusted root decides, because a site's certificates need
+/// not say where their server runs. One that lists IP addresses is held to
+/// them.
+#[derive(Debug)]
+struct SiteServerVerifier {
+    trust_roots: Arc<RootCertStore>,
+    supported: WebPkiSupportedAlgorithms,
+}
+
+impl ServerCertVerifier for SiteServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let cert = ParsedCertificate::try_from(end_entity)?;
+        verify_server_cert_signed_by_trust_anchor(
+            &cert,
+            &self.trust_roots,
+            intermediates,
+            now,
+            self.supported.all,
+        )?;
+        match server_name {
+            ServerName::IpAddress(dialled) => {
+                let dialled = IpAddr::from(*dialled).to_canonical();
+                let listed = listed_ips(end_entity)?;
+                if !listed.is_empty() && !listed.contains(&Ok(dialled)) {
+                    return Err(CertificateError::NotValidForNameContext {
+                        expected: ServerName::IpAddress(dialled.into()),
+                        presented: listed
+                            .into_iter()
+                            .map(|ip| {
+                                ip.map_or_else(|raw| format!("{raw:02x?}"), |ip| ip.to_string())
+                            })
+                            .collect(),
+                    }
+                    .into());
+                }
+            }
+            name => verify_server_name(&cert, name)?,
+        }
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(message, cert, dss, &self.supported)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(message, cert, dss, &self.supported)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.supported.supported_schemes()
+    }
+}
+
+/// The IP addresses in a certificate's subjectAltName, `Err` for one that is
+/// neither IPv4 nor IPv6.
+fn listed_ips(cert: &CertificateDer<'_>) -> Result<Vec<Result<IpAddr, Vec<u8>>>, CertificateError> {
+    let (_, cert) =
+        x509_parser::parse_x509_certificate(cert).map_err(|_| CertificateError::BadEncoding)?;
+    let names = cert
+        .subject_alternative_name()
+        .map_err(|_| CertificateError::BadEncoding)?;
+    let names = names.iter().flat_map(|names| &names.value.general_names);
+    Ok(names
+        .filter_map(|name| match name {
+            GeneralName::IPAddress(raw) => Some(
+                <[u8; 4]>::try_from(*raw)
+                    .map(IpAddr::from)
+                    .or_else(|_| <[u8; 16]>::try_from(*raw).map(IpAddr::from))
+                    .map(|ip| ip.to_canonical())
+                    .map_err(|_| raw.to_vec()),
+            ),
+            _ => None,
+        })
+        .collect())
 }
 
 // ─── Keychain loading (PEM or PKCS#12) ──────────────────────────────────
@@ -2505,6 +2616,37 @@ mod tests {
         Ok(server
             .peer_certificates()
             .map(|chain| chain.iter().map(|cert| cert.clone().into_owned()).collect()))
+    }
+
+    #[test]
+    fn a_dialled_ipv4_address_is_the_same_mapped_into_ipv6() {
+        let site = Party::root("Site Root");
+        let verify = |listed: &str, dialled: &str| {
+            let mut leaf = named("ioc", rcgen::IsCa::ExplicitNoCa);
+            leaf.subject_alt_names = vec![rcgen::SanType::IpAddress(listed.parse().unwrap())];
+            let mut trust_roots = RootCertStore::empty();
+            trust_roots.add(site.der()).unwrap();
+            SiteServerVerifier {
+                trust_roots: Arc::new(trust_roots),
+                supported: crypto_provider().signature_verification_algorithms,
+            }
+            .verify_server_cert(
+                &site.issue(leaf).der(),
+                &[],
+                &ServerName::try_from(dialled).unwrap(),
+                &[],
+                UnixTime::now(),
+            )
+        };
+        for (listed, dialled) in [
+            ("192.0.2.1", "::ffff:192.0.2.1"),
+            ("::ffff:192.0.2.1", "192.0.2.1"),
+            ("2001:db8::1", "2001:db8::1"),
+        ] {
+            verify(listed, dialled).unwrap();
+        }
+        let refusal = verify("192.0.2.1", "::ffff:192.0.2.2").unwrap_err();
+        assert!(refusal.to_string().contains("\"192.0.2.2\""), "{refusal}");
     }
 
     /// A server whose certificate comes from a public CA does not let in

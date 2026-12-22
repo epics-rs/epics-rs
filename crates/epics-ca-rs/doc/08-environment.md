@@ -84,7 +84,7 @@ spawns a long-lived TCP connection that:
 - Receives outgoing search payloads from the engine and forwards them
   to TCP
 - Reads incoming bytes and feeds them back through
-  `handle_udp_response` for parsing
+  `handle_tcp_response` for parsing
 
 Used to traverse firewalls or NAT where UDP broadcast can't reach
 the IOC. Default: empty (no nameserver connections).

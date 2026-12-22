@@ -52,8 +52,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Snippet of a UDP/TCP search-response datagram, plus the address it
 /// arrived from and the minor its name-service circuit's server declared
-/// before it. Used to feed nameserver TCP responses through the same
-/// `handle_udp_response` parser as plain UDP search replies.
+/// before it. Feeds nameserver TCP responses to `handle_tcp_response`.
 type ParsedDatagram = (Vec<u8>, SocketAddr, u16);
 
 /// Send `buf` toward `addr`, expanding to a per-interface fanout when the
@@ -1620,8 +1619,7 @@ async fn run_engine(
     // Spawn a connection task per EPICS_CA_NAME_SERVERS entry.
     // Each task auto-reconnects on C's EPICS_CA_CONN_TMO cadence and
     // forwards outgoing search bytes to its TCP socket. Incoming responses are
-    // queued via tcp_response_tx for the main loop to process through
-    // the shared handle_udp_response parser.
+    // queued via tcp_response_tx for the main loop's handle_tcp_response.
     let (tcp_response_tx, mut tcp_response_rx) = mpsc::unbounded_channel::<ParsedDatagram>();
     // Launchpad bug #739789: while a name server's TCP socket is
     // unresponsive, an unbounded queue piles up the per-tick search

@@ -839,8 +839,7 @@ pub(crate) struct SubscriptionRecord {
     pub server_addr: SocketAddr,
     /// the CA priority of the channel this subscription rides.
     /// Fixed at channel creation and preserved across reconnects (only
-    /// `server_addr` can change). `(server_addr, priority)` is the
-    /// circuit this subscription's flow control accounts against.
+    /// `server_addr` can change).
     pub priority: u8,
     pub sink: OwnedSink,
     /// Where its updates are read: the circuit its EVENT_ADD went out on,

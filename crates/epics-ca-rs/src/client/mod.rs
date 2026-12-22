@@ -3755,9 +3755,6 @@ async fn run_coordinator(
     let lane = callback_thread.lane();
     let mut channels: HashMap<u32, ChannelInner> = HashMap::new();
     let mut subscriptions = SubscriptionRegistry::new();
-    // per-circuit flow control. EVENTS_OFF/ON is a per-tcpiiu
-    // CA message, so the outstanding-event count and the on/off gate
-    // are tracked per `(server_addr, priority)`.
 
     loop {
         tokio::select! {

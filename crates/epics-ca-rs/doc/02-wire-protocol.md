@@ -64,7 +64,7 @@ The most important reinterpretations:
   uses the UDP packet's source IP.
 - `~0u32` (0xFFFFFFFF) — same meaning, libca's "address unknown"
   sentinel. Both must be handled. See
-  `client/search.rs::handle_udp_response`.
+  `client/search.rs::handle_search_response`.
 
 ## Opcode table
 
@@ -259,12 +259,8 @@ RSRV_IS_UP: cmmd=13, data_type=CA_MINOR_VERSION, count=server TCP port,
             available=server IP (or 0 → repeater fills in)
 ```
 
-Receivers track `(server_addr, last_id)`. Anomaly when:
-
-- `beacon_id != last_id + 1` (sequence break → IOC restarted)
-- `actual_interval < period_estimate / 3` (fast ramp → IOC restarted)
-
-Detection: `client/beacon_monitor.rs::handle_beacon`.
+The client tells a restarted or returning IOC by a break in the ids or in
+the beacons' period: see [`03-client.md`](03-client.md), "Beacon monitor".
 
 ### Repeater protocol
 

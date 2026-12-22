@@ -209,7 +209,7 @@ The port deliberately mirrors libca behaviour rather than tidying it up.
 The cases that matter most:
 
 - **Search response parsing**: accept `cid == 0` and `cid == ~0u32` as
-  "use UDP source address" (`client/search.rs::handle_udp_response`).
+  "use UDP source address" (`client/search.rs::handle_search_response`).
 - **CA_PROTO_NOT_FOUND** when client sets `CA_DO_REPLY=10`
   (`server/udp.rs`, `server/tcp.rs`).
 - **Beacon fan-out** uses `discover_broadcast_addrs()` to mirror

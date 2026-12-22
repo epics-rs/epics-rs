@@ -23,6 +23,8 @@ struct Target {
     reads: usize,
     /// The readbacks from this one on wait once they have their value.
     held_from: usize,
+    /// The readbacks from this one on fail their puts.
+    refused_from: usize,
     /// What each put's DATA marked, in the order read.
     puts: Vec<BitSet>,
     /// The puts whose handler may store its DATA.
@@ -69,10 +71,9 @@ impl ChannelSource for Source {
         self.target.send_modify(|t| {
             nth = t.reads;
             t.reads += 1;
-            read = Some(if t.marks_all {
-                t.stored.clone().into()
-            } else {
-                SourceRead::marked(t.stored.clone(), Vec::new())
+            read = (nth < t.refused_from).then(|| match t.marks_all {
+                true => t.stored.clone().into(),
+                false => SourceRead::marked(t.stored.clone(), Vec::new()),
             });
         });
         let mut target = self.target.subscribe();
@@ -129,6 +130,7 @@ impl Puts {
             marks_all,
             reads: 0,
             held_from: usize::MAX,
+            refused_from: usize::MAX,
             puts: Vec::new(),
             let_go: BTreeSet::new(),
             over: BTreeSet::new(),
@@ -196,6 +198,10 @@ impl Puts {
 
     /// A write by a link of its own to `field`, or its forward to `>`.
     async fn write(&self, field: &str, value: impl Into<PvField>) {
+        self.write_by(new_link(), field, value).await;
+    }
+
+    async fn write_by(&self, link: LinkRef<'_>, field: &str, value: impl Into<PvField>) {
         if field == ">" {
             (self.link.scan_forward(LinkSerial::new(), false).await).unwrap();
             return;
@@ -205,7 +211,7 @@ impl Puts {
             ..self.link.config().clone()
         };
         (self.link)
-            .put_out_field(new_link(), &config, &value.into(), false)
+            .put_out_field(link, &config, &value.into(), false)
             .await
             .unwrap();
     }
@@ -223,12 +229,20 @@ impl Puts {
             .await;
     }
 
-    /// The first DATA marked `paths` and nothing else.
+    /// The put has writes to send, and sends them no INIT.
+    fn assert_waiting(&self, case: &str) {
+        let out = self.link.channel.outbox.lock();
+        let put = &out.put.as_ref().expect("a put has the write").op;
+        assert!(out.going().next().is_some(), "{case}");
+        assert!(out.next(put).is_none(), "{case}");
+    }
+
+    /// The newest DATA marked `paths` and nothing else.
     fn assert_marked(&self, paths: &[&str], case: &str) {
         let bits: Vec<usize> = (paths.iter())
             .map(|path| self.desc.bit_for_path(path).expect("a field of the type"))
             .collect();
-        let marked: Vec<usize> = self.target.borrow().puts[0].iter().collect();
+        let marked: Vec<usize> = (self.target.borrow().puts.last().unwrap().iter()).collect();
         assert_eq!(marked, bits, "{paths:?} {case}");
     }
 
@@ -328,6 +342,18 @@ async fn first_answered_during_the_seconds_readback(
             "{id:?} {writes:?}, marks_all={marks_all}"
         );
     }
+}
+
+/// The writes of `together` go out in one DATA.
+async fn one_data(id: &str, together: &[(&str, f64)]) -> Puts {
+    let puts = Puts::to_doubles(id, true);
+    puts.target.send_modify(|t| t.held_from = 0);
+    for &(field, value) in together {
+        puts.write(field, doubles(field, value)).await;
+    }
+    puts.target.send_modify(|t| t.held_from = usize::MAX);
+    puts.until_read(1).await;
+    puts
 }
 
 /// Two links' writes to two fields, as to two members of a group, are
@@ -492,6 +518,30 @@ async fn a_waiting_write_holds_back_no_write_to_another_field() {
     }
 }
 
+/// But one whose DATA sends the field back, which would put the value from
+/// before the DATA it waits for over that one's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_value_holds_back_a_write_that_sends_the_present_one() {
+    let puts = Puts::to_doubles(NT_SCALAR, true);
+    puts.target.send_modify(|t| t.held_from = 0);
+    let link = new_link();
+    puts.write_by(link, "value", double(3.0)).await;
+    puts.write("control.minStep", double(5.0)).await;
+    puts.target.send_modify(|t| t.held_from = usize::MAX);
+    puts.until_read(1).await;
+    puts.write_by(link, "value", double(7.0)).await;
+    puts.assert_waiting("alone");
+    puts.write("display.limitLow", double(9.0)).await;
+    puts.assert_waiting("beside the one that sends it back");
+    puts.finish(0).await;
+    puts.until_read(2).await;
+    puts.assert_marked(&["value", "display.limitLow"], "both");
+    puts.finish(1).await;
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [7., 5., 9., 0.]);
+    assert_eq!(puts.target.borrow().puts.len(), 2);
+}
+
 /// Nor does it leave with a write to another field that does not convert.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiting_write_outlasts_one_that_does_not_convert() {
@@ -507,6 +557,68 @@ async fn a_waiting_write_outlasts_one_that_does_not_convert() {
     puts.until_unanswered(0).await;
     assert_eq!(puts.doubles(), [7., 5., 0., 0.]);
     assert_eq!(puts.target.borrow().puts.len(), 2);
+}
+
+/// Nor is it lost with the put it shares with a write to another field, one
+/// refused before its DATA: that failure is the other's, and the reply the
+/// waiting one is held for sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_write_outlasts_a_refused_put() {
+    let puts = one_data(GROUP, &[("value", 3.0), ("control.minStep", 5.0)]).await;
+    puts.target.send_modify(|t| t.refused_from = 1);
+    let blocked = |field: &str, value| {
+        let config = PvaLinkConfig {
+            field: field.into(),
+            ..puts.link.config().clone()
+        };
+        let link = puts.link.clone();
+        tokio::spawn(async move {
+            (link.put_out_field(new_link(), &config, &double(value), true)).await
+        })
+    };
+    let waiting = blocked("value", 7.0);
+    puts.until_unanswered(3).await;
+    let refused = blocked("display.limitLow", 9.0);
+    let ends = |write| epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, write);
+    (ends(refused).await.expect("the refusal ends it").unwrap()).expect_err("refused");
+    assert_eq!(puts.target.borrow().puts.len(), 1);
+    assert!(!waiting.is_finished());
+    puts.target.send_modify(|t| t.refused_from = usize::MAX);
+    puts.finish(0).await;
+    puts.until_read(2).await;
+    puts.finish(1).await;
+    (ends(waiting).await.expect("its reply ends it").unwrap()).expect("written");
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [7., 5., 9., 0.]);
+    assert_eq!(puts.target.borrow().puts.len(), 2);
+}
+
+/// The refused write goes with the next put: its writer knows of the failure,
+/// and no reply to another field's put sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_write_waits_for_the_next_write() {
+    let puts = one_data(GROUP, &[("value", 3.0)]).await;
+    puts.target.send_modify(|t| t.refused_from = 1);
+    let config = PvaLinkConfig {
+        field: "display.limitLow".into(),
+        ..puts.link.config().clone()
+    };
+    let nine = double(9.0);
+    let refused = (puts.link).put_out_field(new_link(), &config, &nine, true);
+    (epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, refused).await)
+        .expect("the refusal ends it")
+        .expect_err("refused");
+    puts.target.send_modify(|t| t.refused_from = usize::MAX);
+    puts.finish(0).await;
+    puts.until_unanswered(1).await;
+    assert!(puts.link.channel.outbox.lock().put.is_none());
+    puts.write("display.limitHigh", double(5.0)).await;
+    puts.until_read(2).await;
+    puts.assert_marked(&["display.limitLow", "display.limitHigh"], "both");
+    puts.finish(1).await;
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [3., 0., 9., 5.]);
+    assert_eq!(puts.target.borrow().reads, 3);
 }
 
 /// A link's DATA marks what the link writes, so another client's change to

@@ -66,7 +66,7 @@ impl State {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Sent {
-    circuit: usize,
+    binding: usize,
     at: u64,
 }
 
@@ -174,16 +174,32 @@ fn leaves(field: &str) -> Leaves {
     LEAVES.into_iter().filter(|leaf| under(leaf)).collect()
 }
 
+/// The leaves `w` writes, a forward none.
+fn writes(w: &MWrite) -> Leaves {
+    (w.value.iter()).flat_map(|_| leaves(w.field)).collect()
+}
+
+#[derive(Default)]
+struct MNext {
+    /// The links it goes out for.
+    going: Vec<usize>,
+    writes: Vec<(usize, MWrite)>,
+    /// The DATAs it takes over.
+    over: Vec<u64>,
+}
+
 #[derive(Debug)]
 enum MBuild {
     /// Its put is no longer the channel's, or has no write to send.
     Ended,
-    /// Its INIT asked something else.
+    /// Its INIT asked something else, or it is left with the writes it held.
     Asked,
     Sent {
         at: u64,
         sent: Values,
         superseded: Vec<u64>,
+        /// The put for the writes it held.
+        next: Option<usize>,
     },
     /// No write converted, or their DATA did not encode.
     Unconverted,
@@ -236,6 +252,13 @@ impl Model {
         })
     }
 
+    /// Whether a write to send asks for a put, `again` after a lost circuit.
+    fn asks(&self, again: bool) -> bool {
+        (self.going().iter()).any(|(link, w)| {
+            again && w.retry || !matches!(self.links[link].taken, Some((_, State::Refused)))
+        })
+    }
+
     fn owes(&self) -> bool {
         self.links.values().any(|l| l.taken.is_some())
     }
@@ -250,9 +273,6 @@ impl Model {
         if !staged && self.going().is_empty() {
             return None;
         }
-        let op = self.ops;
-        self.ops += 1;
-        self.holder = Some(op);
         for l in self.links.values_mut() {
             if let Some(mut w) = l.staged.take() {
                 if let Some((old, _)) = l.taken.take() {
@@ -263,7 +283,7 @@ impl Model {
                 *state = state.sent().map_or(State::Queued, State::Sent);
             }
         }
-        Some(op)
+        Some(self.new_put())
     }
 
     /// `w` in, its order and its waiter this model's to give.
@@ -330,6 +350,148 @@ impl Model {
         (self.datas.iter())
             .filter(|(_, data)| self.alive[data.circuit])
             .map(|(at, data)| (*at, &data.leaves))
+            .collect()
+    }
+
+    /// The writes to send, those that go or wait together.
+    fn parts(&self) -> Vec<Vec<(usize, MWrite)>> {
+        let mut left = self.going();
+        let mut parts = Vec::new();
+        while let Some(first) = left.pop() {
+            let (mut write, mut send) = (writes(&first.1), self.sends(&first.1));
+            let mut together = vec![first];
+            loop {
+                let before = (send.len(), together.len());
+                for (at, has) in self.in_the_way() {
+                    let mut has = has.clone();
+                    has.extend(self.sent_in(at).iter().flat_map(|(_, w)| writes(w)));
+                    if !self.sent_in(at).is_empty() && !has.is_disjoint(&write) {
+                        send.extend(has);
+                    }
+                }
+                let (with, apart): (Vec<_>, Vec<_>) = (left.into_iter()).partition(|(_, w)| {
+                    !writes(w).is_disjoint(&send) || !self.sends(w).is_disjoint(&write)
+                });
+                for (_, w) in &with {
+                    write.extend(writes(w));
+                    send.extend(self.sends(w));
+                }
+                together.extend(with);
+                left = apart;
+                if before == (send.len(), together.len()) {
+                    break;
+                }
+            }
+            parts.push(together);
+        }
+        parts
+    }
+
+    /// What the next build sends, `None` with no write to send now. A part may
+    /// take over the DATA another waits for, whichever is tried first.
+    fn next(&self) -> Option<MNext> {
+        let mut parts = self.parts();
+        let mut next = MNext {
+            over: (self.in_the_way().into_iter())
+                .filter(|(at, _)| self.sent_in(*at).is_empty())
+                .map(|(at, _)| at)
+                .collect(),
+            ..MNext::default()
+        };
+        while let Some((i, (writes, over))) = (parts.iter().enumerate())
+            .find_map(|(i, part)| Some((i, self.takes_over(part, &next.over)?)))
+        {
+            (next.going).extend(parts.remove(i).iter().map(|(link, _)| *link));
+            next.writes.extend(writes);
+            next.over.extend(over);
+        }
+        next.writes.sort_by_key(|(_, w)| w.order);
+        next.over.sort_unstable();
+        (!next.going.is_empty()).then_some(next)
+    }
+
+    /// What goes with `together` of the DATAs but `gone`, and those: `None`
+    /// if one is in the way.
+    fn takes_over(
+        &self,
+        together: &[(usize, MWrite)],
+        gone: &[u64],
+    ) -> Option<(Vec<(usize, MWrite)>, Vec<u64>)> {
+        let (mut writes, mut over) = (together.to_vec(), Vec::new());
+        loop {
+            let mut more: Vec<u64> = (self.in_the_way().into_iter())
+                .filter(|(at, has)| {
+                    !gone.contains(at)
+                        && !over.contains(at)
+                        && (writes.iter())
+                            .filter(|(_, w)| w.value.is_some())
+                            .any(|(_, w)| !leaves(w.field).is_disjoint(has))
+                })
+                .map(|(at, _)| at)
+                .collect();
+            if more.is_empty() {
+                return Some((writes, over));
+            }
+            let writes_over = |new: &MWrite, old: &MWrite| {
+                new.value.is_some()
+                    && old.value.is_some()
+                    && !leaves(new.field).is_disjoint(&leaves(old.field))
+            };
+            more.retain(|at| {
+                self.datas[at].block
+                    || (self.sent_in(*at).iter())
+                        .all(|(_, old)| writes.iter().any(|(_, new)| writes_over(new, old)))
+            });
+            if more.is_empty() {
+                return None;
+            }
+            for at in more {
+                writes.extend(self.sent_in(at));
+                over.push(at);
+            }
+        }
+    }
+
+    /// The writes DATA `at` is to answer.
+    fn sent_in(&self, at: u64) -> Vec<(usize, MWrite)> {
+        (self.links.iter())
+            .filter_map(|(&link, l)| match &l.taken {
+                Some((w, State::Sent { at: a, .. })) if *a == at => Some((link, w.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The values a DATA of the leaves `has` sends back.
+    fn back(&self, has: &Leaves) -> Leaves {
+        let mut back = Leaves::new();
+        if self.nt {
+            back.insert("value");
+        }
+        if has.contains("display.display") {
+            back.insert("display.value");
+        }
+        back
+    }
+
+    /// The leaves a DATA of `w` sends.
+    fn sends(&self, w: &MWrite) -> Leaves {
+        if w.value.is_none() {
+            return LEAVES.into();
+        }
+        let has = writes(w);
+        &has | &self.back(&has)
+    }
+
+    /// The DATAs out on a live circuit that no writer waits on, and the
+    /// leaves they write.
+    fn in_the_way(&self) -> Vec<(u64, &Leaves)> {
+        (self.datas.iter())
+            .filter(|(at, (circuit, _))| {
+                self.alive[*circuit]
+                    && (self.sent_in(**at).iter()).all(|(_, w)| w.waiters.is_empty())
+            })
+            .map(|(at, (_, has))| (*at, has))
             .collect()
     }
 
@@ -406,10 +568,9 @@ impl Model {
                     && old.value.is_some()
                     && !leaves(new.field).is_disjoint(&leaves(old.field))
             };
-            more.retain(|at| {
-                self.datas[at].block
-                    || (self.sent_in(*at).iter())
-                        .all(|(_, old)| writes.iter().any(|(_, new)| writes_over(new, old)))
+            more.retain(|&at| {
+                (self.sent_in(at).iter())
+                    .all(|(_, old)| writes.iter().any(|(_, new)| writes_over(new, old)))
             });
             if more.is_empty() {
                 return None;
@@ -421,54 +582,13 @@ impl Model {
         }
     }
 
-    /// The writes DATA `at` is to answer.
-    fn sent_in(&self, at: u64) -> Vec<(usize, MWrite)> {
-        (self.links.iter())
-            .filter_map(|(&link, l)| match &l.taken {
-                Some((w, State::Sent { at: a, .. })) if *a == at => Some((link, w.clone())),
-                _ => None,
-            })
-            .collect()
-    }
-
-    /// The writes the next build sends, and the DATAs it takes over.
-    fn next(&self) -> (Vec<(usize, MWrite)>, Vec<u64>) {
-        let mut writes = self.going();
-        let mut over = Vec::new();
-        loop {
-            let more: Vec<u64> = (self.datas.iter())
-                .filter(|(at, (circuit, has))| {
-                    let left = self.sent_in(**at);
-                    self.alive[*circuit]
-                        && !over.contains(*at)
-                        && left.iter().all(|(_, w)| w.waiters.is_empty())
-                        && (left.is_empty()
-                            || (writes.iter())
-                                .filter(|(_, w)| w.value.is_some())
-                                .any(|(_, w)| !leaves(w.field).is_disjoint(has)))
-                })
-                .map(|(at, _)| *at)
-                .collect();
-            if more.is_empty() {
-                break;
-            }
-            for at in more {
-                writes.extend(self.sent_in(at));
-                over.push(at);
-            }
-        }
-        writes.sort_by_key(|(_, w)| w.order);
-        over.sort_unstable();
-        (writes, over)
-    }
-
     /// What `op`'s INIT asks: PP if a write it would send asks to process,
     /// NPP if one asks not to and none to, and `block` while a writer waits.
     fn request(&self, op: usize) -> Option<Asked> {
-        if self.holder != Some(op) || self.going().is_empty() {
+        if self.holder != Some(op) {
             return None;
         }
-        let (writes, _) = self.next();
+        let writes = self.next()?.writes;
         let asks = |p: ProcMode| writes.iter().any(|(_, w)| w.proc == p);
         let proc = match (asks(ProcMode::Pp), asks(ProcMode::Npp)) {
             (true, _) => ProcMode::Pp,
@@ -497,9 +617,14 @@ impl Model {
         marked: bool,
         lost: bool,
     ) -> MBuild {
-        let Some(asks) = self.request(op) else {
+        let (Some(asks), Some(next)) = (self.request(op), self.next()) else {
             return MBuild::Ended;
         };
+        let MNext {
+            going,
+            writes,
+            over,
+        } = next;
         if (asks.proc, asks.block) != (asked.proc, asked.block) {
             return MBuild::Asked;
         }
@@ -540,16 +665,10 @@ impl Model {
                 has.extend(leaves(w.field));
             }
         }
-        let mut back = Leaves::new();
-        if writes.iter().any(|(_, w)| w.value.is_none()) {
-            back.extend(LEAVES);
-        }
-        if self.nt {
-            back.insert("value");
-        }
-        if !leaves("display.display").is_disjoint(&has) {
-            back.insert("display.value");
-        }
+        let mut back = match writes.iter().any(|(_, w)| w.value.is_none()) {
+            true => LEAVES.into(),
+            false => self.back(&has),
+        };
         back.retain(|leaf| !has.contains(leaf) && (marked || over_present.contains_key(leaf)));
         if !back.is_empty() && asks.replies != asked.replies {
             return MBuild::Asked;
@@ -563,22 +682,19 @@ impl Model {
                 )
             })
             .collect();
-        let going = self.going();
-        let stands = (going.iter()).all(|(link, _)| failed.iter().any(|(l, _)| l == link));
-        failed.retain(|(link, _)| !stands || going.iter().any(|(l, _)| l == link));
+        let stands = (going.iter()).all(|link| failed.iter().any(|(l, _)| l == link));
+        failed.retain(|(link, _)| !stands || going.contains(link));
         for (link, w) in &failed {
             self.drop_taken(*link, &Outcome::Unconverted(w.value.clone().unwrap()));
         }
         if stands {
-            self.holder = None;
-            return MBuild::Unconverted;
+            return self.sent_none();
         }
         if let Some(value) = sent.values().find(|v| v.starts_with(UNSENDABLE)) {
-            for (link, _) in &going {
+            for link in &going {
                 self.drop_taken(*link, &Outcome::Unconverted(value.clone()));
             }
-            self.holder = None;
-            return MBuild::Unconverted;
+            return self.sent_none();
         }
         if lost {
             return MBuild::Lost;
@@ -623,12 +739,9 @@ impl Model {
 
     /// The put ends before the DATA of `links`' writes.
     fn refuse(&mut self, links: Vec<usize>, why: &Outcome) {
-        let going: Vec<usize> = self.going().into_iter().map(|(link, _)| link).collect();
         for link in links {
             let (w, state) = self.links.get_mut(&link).unwrap().taken.as_mut().unwrap();
-            if going.contains(&link) {
-                *state = State::Refused(state.sent());
-            }
+            *state = State::Refused;
             Self::end(&mut self.waiters, w, why);
         }
         self.holder = None;
@@ -663,11 +776,8 @@ impl Model {
             return self.left();
         }
         if data.is_none() {
-            let going: Vec<usize> = self.going().into_iter().map(|(l, _)| l).collect();
-            for link in going {
-                let (w, _) = self.links.get_mut(&link).unwrap().taken.as_mut().unwrap();
-                Self::end(&mut self.waiters, w, &outcome);
-            }
+            let refused = self.next().map(|n| n.going).unwrap_or_default();
+            self.refuse(refused, &outcome);
         }
         self.holder = None;
         if outcome == Outcome::Ok || data.is_some() && !self.going().is_empty() {
@@ -695,9 +805,12 @@ impl Model {
     }
 
     /// The put writes left owing nothing ends; the staged writes go to the
-    /// next.
+    /// next. With none, the writes to send that ask for one get it.
     fn left(&mut self) -> Option<usize> {
-        if self.holder.is_none() || self.owes() {
+        if self.holder.is_none() {
+            return if self.asks(false) { self.start() } else { None };
+        }
+        if self.owes() {
             return None;
         }
         self.holder = None;
@@ -712,16 +825,16 @@ impl Model {
         self.resend()
     }
 
-    /// A put for the writes to send, asked for by a connect and by an op
-    /// whose DATA's binding is lost: the channel's, if it has one.
     /// DATA `at`'s op ended with no reply.
     fn lost(&mut self, at: u64) -> Option<usize> {
         self.datas.remove(&at);
         self.resend()
     }
 
+    /// A put for the writes to send, asked for by a connect and by an op
+    /// whose DATA's binding is lost: the channel's, if it has one.
     fn resend(&mut self) -> Option<usize> {
-        if self.holder.is_some() || self.going().is_empty() {
+        if self.holder.is_some() || !self.asks(true) {
             return None;
         }
         self.start()
@@ -729,12 +842,8 @@ impl Model {
 
     /// The holder's sender dropped before its result.
     fn drop_holder(&mut self) {
-        let going: Vec<usize> = self.going().into_iter().map(|(l, _)| l).collect();
-        for link in going {
-            let (w, _) = self.links.get_mut(&link).unwrap().taken.as_mut().unwrap();
-            Self::end(&mut self.waiters, w, &Outcome::Disconnected);
-        }
-        self.holder = None;
+        let going = self.going().into_iter().map(|(l, _)| l).collect();
+        self.refuse(going, &Outcome::Disconnected);
     }
 
     fn detach(&mut self, link: usize) -> Option<usize> {
@@ -909,13 +1018,12 @@ struct Flying {
 
 enum Phase {
     Fresh,
-    Parked(watch::Receiver<PutState>),
+    Parked(watch::Receiver<PutState>, watch::Receiver<()>),
     Initing {
         asked: Asked,
         circuit: Option<usize>,
         /// Its readback, once the server read it.
         present: Option<Values>,
-        state: watch::Receiver<PutState>,
     },
     Sent {
         data: Data,
@@ -1059,20 +1167,17 @@ impl Driver {
         let op = self.tasks[i].sending.op.clone();
         let ended = Self::ended(&op);
         let live = self.live_circuit();
-        let state = match &mut self.tasks[i].phase {
+        match &mut self.tasks[i].phase {
             Phase::Fresh => {
                 if ended {
                     return None;
                 }
-                let mut state = op.state.subscribe();
-                state.borrow_and_update();
-                state
             }
-            Phase::Parked(state) => {
+            Phase::Parked(state, changes) => {
                 if ended {
                     return None;
                 }
-                if !state.has_changed().unwrap_or(false) {
+                if !state.has_changed().unwrap() && !changes.has_changed().unwrap() {
                     return Some(false);
                 }
                 Event::Read {
@@ -1134,7 +1239,7 @@ impl Driver {
                 });
                 return if ends { None } else { Some(false) };
             }
-        };
+        }
         let asked = self.channel.outbox.lock().next(&op).map(|n| n.asks);
         let model = self.model.request(op_id);
         self.check(asked == model, || {
@@ -1145,9 +1250,8 @@ impl Driver {
                 asked,
                 circuit: live,
                 present: None,
-                state,
             },
-            None => Phase::Parked(state),
+            None => Phase::Parked(op.state.subscribe(), self.channel.outbox.changes()),
         };
         Some(true)
     }
@@ -1301,21 +1405,23 @@ impl Driver {
                         Phase::Initing { .. } | Phase::Sent { queued: true, .. }
                     )
             });
-            self.check(moving, || {
+            // For a reply on its way, or one read before its circuit's loss.
+            let held = self.model.next().is_none();
+            let waits = self.tasks.iter().any(|t| {
+                matches!(&t.phase, Phase::Sent { data, queued, .. }
+                    if (held || *queued) && !self.model.sent_in(data.at).is_empty())
+            });
+            self.check(moving || waits, || {
                 format!("op {holder} holds writes to send on a live circuit and sends no INIT")
             });
         }
-        if self.live_circuit().is_some() && holder.is_none() {
-            let goes = self.model.next().map(|n| n.going).unwrap_or_default();
-            let stranded = (self.to_send().into_iter()).find(|w| {
-                goes.iter().any(|link| {
-                    (self.model.links[link].taken.as_ref()).is_some_and(|(t, state)| {
-                        t.order == w.order && !matches!(state, State::Refused(_))
-                    })
-                })
-            });
-            self.check(stranded.is_none(), || {
-                format!("a writer waits on {stranded:?}, which no put will send")
+        for (at, _) in self.model.in_the_way() {
+            if !self.model.owed(at) {
+                continue;
+            }
+            let waits = self.tasks.iter().any(|t| t.phase == Phase::Sent(at));
+            self.check(waits, || {
+                format!("DATA {at} has no op left to read its reply")
             });
         }
     }
@@ -1437,7 +1543,6 @@ impl Driver {
             asked,
             circuit: Some(circuit),
             present: Some(present),
-            state,
         } = std::mem::replace(&mut self.tasks[i].phase, Phase::Fresh)
         else {
             unreachable!()
@@ -1466,7 +1571,7 @@ impl Driver {
             self.marked,
         );
         fake.lost = rng.one_in(12);
-        let built = (self.channel.outbox.lock()).build(&op, asked, &mut fake, "PV");
+        let (built, held) = self.channel.build(&op, asked, &mut fake, "PV");
         let model = (self.model).build(
             op_id,
             asked,
@@ -1477,13 +1582,12 @@ impl Driver {
         );
         self.trace.push(format!("  {model:?}"));
         match (built, model) {
-            (Build::Asked, MBuild::Asked) => self.tasks[i].phase = Phase::Fresh,
             (Build::Unsent(PvaError::Disconnected), MBuild::Lost) => {
                 self.tasks[i].phase = Phase::Fresh;
                 self.lose_circuit(rng);
             }
-            (Build::Ended, MBuild::Ended | MBuild::Unconverted) => {
-                self.tasks[i].phase = Phase::Parked(state)
+            (Build::Asked, MBuild::Asked) | (Build::Ended, MBuild::Ended | MBuild::Unconverted) => {
+                self.tasks[i].phase = Phase::Fresh
             }
             (
                 Build::Sent((), data),
@@ -1491,6 +1595,7 @@ impl Driver {
                     at,
                     sent,
                     superseded,
+                    next,
                 },
             ) => {
                 let wire = Some((sent.clone(), superseded.clone()));
@@ -1513,6 +1618,7 @@ impl Driver {
                         served: None,
                     },
                 );
+                self.spawned(held, next, "held");
             }
             (built, _) => self.fail(&format!(
                 "op {op_id}: real build {}",
@@ -1808,7 +1914,7 @@ impl Driver {
     }
 
     /// A new link's `retry` write to `field`.
-    fn writes(&mut self, field: &'static str, defer: bool) -> usize {
+    fn writes(&mut self, field: &'static str, block: bool, defer: bool) -> usize {
         self.links.push(Link {
             serial: LinkSerial::new(),
             field: Some(field),
@@ -1823,7 +1929,7 @@ impl Driver {
             retry: true,
             waiters: Vec::new(),
         };
-        self.put(self.links.len() - 1, w, false, defer);
+        self.put(self.links.len() - 1, w, block, defer);
         self.links.len() - 1
     }
 
@@ -1846,12 +1952,12 @@ impl Driver {
 #[test]
 fn a_put_whose_send_fails_after_it_cancelled_a_data_goes_out_again() {
     let mut driver = Driver::scripted();
-    driver.writes("alarm.severity", true);
-    driver.writes("control", false);
+    driver.writes("alarm.severity", false, true);
+    driver.writes("control", false, false);
     driver.holder_reads();
     driver.poll(driver.holder_task());
-    driver.writes("alarm", true);
-    let gone = driver.writes("control", false);
+    driver.writes("alarm", false, true);
+    let gone = driver.writes("control", false, false);
     driver.holder_reads();
     driver.shut();
     driver.poll(driver.holder_task());
@@ -1865,6 +1971,30 @@ fn a_put_whose_send_fails_after_it_cancelled_a_data_goes_out_again() {
     let mut rng = Rng(0);
     driver.settle(&mut rng);
     driver.drain(&mut rng);
+}
+
+/// One write replaces a DATA whose own go out again over what a second DATA
+/// sends back; another replaces that one.
+#[test]
+fn a_data_two_writes_come_to_replace_ends_once() {
+    for block in [true, false] {
+        let mut driver = Driver::scripted();
+        driver.writes("display", false, true);
+        driver.writes("alarm.severity", true, false);
+        driver.holder_reads();
+        driver.poll(driver.holder_task());
+        driver.writes("display.display", block, false);
+        driver.holder_reads();
+        driver.poll(driver.holder_task());
+        driver.writes("alarm.severity", false, true);
+        driver.writes("display.display", false, false);
+        driver.holder_reads();
+        driver.poll(driver.holder_task());
+        driver.compare();
+        let sent = driver.world.lock().datas.len();
+        assert_eq!(sent, 3, "DATAs with the second waited for: {block}");
+        driver.drain(&mut Rng(0));
+    }
 }
 
 /// `PVALINK_MODEL_SEEDS` and `PVALINK_MODEL_STEPS` widen the run.

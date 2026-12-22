@@ -1625,7 +1625,14 @@ async fn ex_r1_pipeline_credit_not_consumed_by_filtered_events() {
         }
     });
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Values pushed before the monitor is there are not its to deliver.
+    tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+        while *count.lock() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the monitor's first value");
 
     // Push 30 values. With dec n=3 the filter drops far more than the
     // 4-deep window, so a credit-on-drop bug stalls the stream within

@@ -6059,6 +6059,17 @@ fn build_put_from_args(
     }
 }
 
+/// The items of an array PUT's text: none in blank text, else what stands
+/// around each `sep`. An empty item is the element type's to take or refuse;
+/// skipping it would shift the items after it.
+fn list_items(text: &str, sep: char) -> impl Iterator<Item = &str> {
+    let text = text.trim();
+    (!text.is_empty())
+        .then(|| text.split(sep).map(str::trim))
+        .into_iter()
+        .flatten()
+}
+
 fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
     match desc {
         FieldDesc::Scalar(st) => ScalarValue::parse(*st, value_str)
@@ -6066,11 +6077,7 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
             .map_err(PvaError::InvalidValue),
         FieldDesc::ScalarArray(st) => {
             let mut items = Vec::new();
-            for tok in value_str
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            for tok in list_items(value_str, ',') {
                 items.push(ScalarValue::parse(*st, tok).map_err(PvaError::InvalidValue)?);
             }
             Ok(PvField::ScalarArray(items))
@@ -6091,11 +6098,7 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
                 variants: variants.clone(),
             };
             let mut items = Vec::new();
-            for tok in value_str
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            for tok in list_items(value_str, ';') {
                 let elem = build_put_union(&element, None, tok)?;
                 match elem {
                     PvField::Union {
@@ -6119,10 +6122,7 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
         FieldDesc::Variant => Ok(PvField::Variant(Box::new(build_put_variant(value_str)))),
         FieldDesc::VariantArray => {
             // Comma-separated tokens, each one Any.
-            let items = value_str
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            let items = list_items(value_str, ',')
                 .map(|tok| Some(build_put_variant(tok)))
                 .collect();
             Ok(PvField::VariantArray(items))
@@ -6133,11 +6133,7 @@ fn build_put_value(desc: &FieldDesc, value_str: &str) -> PvaResult<PvField> {
             // there is none, its first scalar leaf). An empty input yields
             // a zero-length array.
             let mut items = Vec::new();
-            for tok in value_str
-                .split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
+            for tok in list_items(value_str, ';') {
                 let element_desc = FieldDesc::Structure {
                     struct_id: struct_id.clone(),
                     fields: fields.clone(),
@@ -9235,6 +9231,73 @@ mod tests {
             other => panic!("expected variant array, got {other:?}"),
         }
         assert_round_trips(&desc, &v);
+    }
+
+    /// An empty item of a list keeps its place: a string takes it, a number
+    /// refuses the put. Only blank text is a zero-length array.
+    #[test]
+    fn put_list_text_keeps_an_empty_item() {
+        let int = FieldDesc::Scalar(ScalarType::Int);
+        let string = FieldDesc::Scalar(ScalarType::String);
+        let of = |element: &FieldDesc| {
+            [
+                FieldDesc::UnionArray {
+                    struct_id: String::new(),
+                    variants: vec![("v".into(), element.clone())],
+                },
+                FieldDesc::StructureArray {
+                    struct_id: "elem_t".into(),
+                    fields: vec![("value".into(), element.clone())].into(),
+                },
+            ]
+        };
+        let len = |v: PvField| match v {
+            PvField::ScalarArray(items) => items.len(),
+            PvField::UnionArray(items) => items.len(),
+            PvField::VariantArray(items) => items.len(),
+            PvField::StructureArray(items) => items.len(),
+            other => panic!("expected an array, got {other:?}"),
+        };
+        let string_lists = [
+            FieldDesc::ScalarArray(ScalarType::String),
+            FieldDesc::VariantArray,
+        ]
+        .map(|d| (d, ","))
+        .into_iter()
+        .chain(of(&string).map(|d| (d, ";")));
+        for (desc, sep) in string_lists {
+            for (text, n) in [
+                ("", 0),
+                (" ", 0),
+                ("a", 1),
+                ("a,,b", 3),
+                (",a", 2),
+                ("a, ", 2),
+            ] {
+                let text = text.replace(',', sep);
+                assert_eq!(
+                    len(build_put_value(&desc, &text).unwrap()),
+                    n,
+                    "{desc:?} {text:?}"
+                );
+            }
+        }
+        let int_lists = [(FieldDesc::ScalarArray(ScalarType::Int), ",")]
+            .into_iter()
+            .chain(of(&int).map(|d| (d, ";")));
+        for (desc, sep) in int_lists {
+            assert_eq!(len(build_put_value(&desc, "").unwrap()), 0, "{desc:?}");
+            let two = "1,2".replace(',', sep);
+            assert_eq!(len(build_put_value(&desc, &two).unwrap()), 2, "{desc:?}");
+            for text in ["1,,3", ",1", "1,"] {
+                let text = text.replace(',', sep);
+                let put = build_put_value(&desc, &text);
+                assert!(
+                    matches!(put, Err(PvaError::InvalidValue(_))),
+                    "{desc:?} {text:?}: {put:?}"
+                );
+            }
+        }
     }
 
     #[test]

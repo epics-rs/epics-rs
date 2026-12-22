@@ -710,13 +710,35 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_put_handler_drops_its_server() {
+        use super::super::blocking::tests::{
+            assert_a_put_handler_drops_its_server, stop_wait_drop,
+        };
+        assert_a_put_handler_drops_its_server(|source| {
+            let (server, accept) = serve_source(Ipv4Addr::LOCALHOST, source, isolated_config());
+            let addr = server.local_addr().expect("addr");
+            (
+                addr,
+                stop_wait_drop(server, ReactorPvaServer::shutdown, accept),
+            )
+        });
+    }
+
     fn start_server_on(
         ip: Ipv4Addr,
         config: PvaServerConfig,
     ) -> (Arc<ReactorPvaServer>, thread::JoinHandle<()>) {
+        serve_source(ip, test_source(), config)
+    }
+
+    fn serve_source(
+        ip: Ipv4Addr,
+        source: DynSource,
+        config: PvaServerConfig,
+    ) -> (Arc<ReactorPvaServer>, thread::JoinHandle<()>) {
         let server = Arc::new(
-            ReactorPvaServer::bind((ip, 0), test_source(), config)
-                .expect("bind the reactor PVA server"),
+            ReactorPvaServer::bind((ip, 0), source, config).expect("bind the reactor PVA server"),
         );
         let serving = server.clone();
         let accept = spawn_dedicated_thread(

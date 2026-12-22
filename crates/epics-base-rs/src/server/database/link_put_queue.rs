@@ -913,7 +913,7 @@ impl LinkPutQueue {
         self.work.notify_one();
         let thread = self.owner.lock().take();
         if let Some(thread) = thread {
-            let _ = thread.join();
+            let _ = crate::runtime::task::join_unless_current(thread);
         }
     }
 }
@@ -1692,6 +1692,28 @@ mod tests {
             .await
             .unwrap();
         assert!(before.lock().unwrap().take().unwrap().is_removed());
+    }
+
+    /// What a CP link processes runs on the `dbCaLink` thread, and may exit
+    /// the IOC, this shutdown with it.
+    #[epics_macros_rs::epics_test]
+    async fn a_cp_link_s_processing_shuts_the_queue_down() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        let queue = Arc::downgrade(&db.inner.link_puts);
+        db.process_cp_links_on_connect().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _worker = db.inner.link_puts.spawn_cp_worker(async move {
+            queue.upgrade().expect("the database holds it").shutdown();
+            let _ = tx.send(());
+        });
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
+            .await
+            .expect("the shutdown is still waiting")
+            .expect("the shutdown returned to what was processing");
     }
 
     /// Boundary: a relink makes a new `caLink` (`dbCa.c:380`), so a put

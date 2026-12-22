@@ -1111,6 +1111,11 @@ impl Drop for BlockingPvaServer {
     /// socket, which unwinds its body down the existing EOF path; running it
     /// here — before the `conn_pool` field drops — is what makes the pool's
     /// join terminate. Idempotent, and a repeat dials nothing.
+    ///
+    /// A source still inside a call of its own keeps the drop waiting, as
+    /// pvxs's `Server::stop` waits for a handler; [`shutdown`](Self::shutdown)
+    /// does not wait. A put handler may drop the server it runs in: the
+    /// connection it was called from ends once it returns.
     fn drop(&mut self) {
         self.shutdown();
     }
@@ -3117,8 +3122,15 @@ pub(super) mod tests {
     }
 
     fn start_server(config: PvaServerConfig) -> (Arc<BlockingPvaServer>, thread::JoinHandle<()>) {
+        serve_source(test_source(), config)
+    }
+
+    fn serve_source(
+        source: DynSource,
+        config: PvaServerConfig,
+    ) -> (Arc<BlockingPvaServer>, thread::JoinHandle<()>) {
         let server = Arc::new(
-            BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), test_source(), config)
+            BlockingPvaServer::bind((Ipv4Addr::LOCALHOST, 0), source, config)
                 .expect("bind the blocking PVA server"),
         );
         let serving = server.clone();
@@ -4174,6 +4186,146 @@ pub(super) mod tests {
             BlockingPvaServer::shutdown,
             BlockingPvaServer::serve_udp_search,
         );
+    }
+
+    /// Serves "dut", and in a put runs `handler`, once `suspends` has had it
+    /// leave the connection's thread for an executor's.
+    pub(crate) struct RunsInAPut {
+        suspends: bool,
+        handler: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl ChannelSource for RunsInAPut {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            vec!["dut".into()]
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            name == b"dut"
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+            Some(scalar_intro())
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+            Some(scalar_value(0.0))
+        }
+        async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+            let mut polled = !self.suspends;
+            std::future::poll_fn(|cx| {
+                if std::mem::replace(&mut polled, true) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })
+            .await;
+            let handler = self.handler.lock().unwrap().take();
+            handler.expect("one put")();
+            Ok(())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            true
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+    }
+
+    /// Put 1.0 to "dut" on a fresh channel, without waiting for the answer.
+    fn put_dut(client: &mut TestClient) {
+        let order = ByteOrder::Little;
+        client.send(&app_frame(
+            Command::CreateChannel,
+            order,
+            create_channel_payload(1, "dut", order),
+        ));
+        let created = client.read_until(Command::CreateChannel);
+        let mut created = Cursor::new(&created[..]);
+        assert_eq!(created.get_u32(order).expect("cid"), 1);
+        let sid = created.get_u32(order).expect("sid");
+        let request = |subcommand: u8| {
+            let mut payload = Vec::new();
+            payload.put_u32(sid, order);
+            payload.put_u32(1, order);
+            payload.put_u8(subcommand);
+            payload
+        };
+        let mut init = request(0x08);
+        let no_fields = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: Vec::new().into(),
+        };
+        encode_type_desc(&no_fields, order, &mut init);
+        client.send(&app_frame(Command::Put, order, init));
+        let answer = client.read_until(Command::Put);
+        assert_eq!(answer[5], 0xFF, "the PUT INIT is accepted");
+        let mut exec = request(0x00);
+        crate::proto::BitSet::all_set(scalar_intro().total_bits()).write_into(order, &mut exec);
+        crate::pvdata::encode::encode_pv_field(
+            &scalar_value(1.0),
+            &scalar_intro(),
+            order,
+            &mut exec,
+        );
+        client.send(&app_frame(Command::Put, order, exec));
+    }
+
+    /// A put handler that stops the server it runs in, waits for the stop and
+    /// drops the last handle goes on after the drop, and nothing of the server
+    /// is left once it has returned. `serve` starts the server; what it returns
+    /// is its address and those three steps.
+    pub(crate) fn assert_a_put_handler_drops_its_server(
+        serve: impl Fn(Arc<RunsInAPut>) -> (SocketAddr, Box<dyn FnOnce() + Send>),
+    ) {
+        for suspends in [false, true] {
+            let source = Arc::new(RunsInAPut {
+                suspends,
+                handler: Mutex::new(None),
+            });
+            let (addr, stop_wait_drop) = serve(source.clone());
+            let (tx, rx) = std::sync::mpsc::channel();
+            *source.handler.lock().unwrap() = Some(Box::new(move || {
+                stop_wait_drop();
+                let _ = tx.send(TcpStream::connect(addr).is_err());
+            }));
+            let served = Arc::downgrade(&source);
+            drop(source);
+            // Idle beside it: the drop still waits for this one's threads.
+            let mut idle = TestClient::connect(addr);
+            idle.read_until(Command::ConnectionValidation);
+            put_dut(&mut TestClient::connect(addr));
+            let refused = rx
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .unwrap_or_else(|e| panic!("suspends={suspends}: the drop did not return: {e}"));
+            assert!(refused, "suspends={suspends}: the port is still served");
+            eventually("the connections end and let go of the source", || {
+                served.upgrade().is_none()
+            });
+        }
+    }
+
+    /// The three steps for a driver whose accept loop runs on `accept`.
+    pub(crate) fn stop_wait_drop<S: Send + Sync + 'static>(
+        server: Arc<S>,
+        shutdown: fn(&S),
+        accept: thread::JoinHandle<()>,
+    ) -> Box<dyn FnOnce() + Send> {
+        Box::new(move || {
+            shutdown(&server);
+            accept.join().expect("accept thread joined");
+            drop(Arc::into_inner(server).expect("the last handle"));
+        })
+    }
+
+    #[test]
+    fn a_put_handler_drops_its_server() {
+        assert_a_put_handler_drops_its_server(|source| {
+            let (server, accept) = serve_source(source, isolated_config());
+            let addr = server.local_addr().expect("addr");
+            (
+                addr,
+                stop_wait_drop(server, BlockingPvaServer::shutdown, accept),
+            )
+        });
     }
 
     /// pvxs throws out of the `Server` constructor when the collector cannot

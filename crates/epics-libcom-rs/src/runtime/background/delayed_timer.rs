@@ -732,7 +732,7 @@ impl Drop for DelayedTimer {
         self.inner.shut_down();
         self.inner.wake.wake();
         if let Some(w) = self.worker.take() {
-            let _ = w.join();
+            let _ = crate::runtime::task::join_unless_current(w);
         }
     }
 }
@@ -879,6 +879,29 @@ mod tests {
             Ok(()),
             "the deadline after a panicking wake never fired: the timer thread died with it"
         );
+    }
+
+    /// A wake runs inline on the timer thread, so what it drops there may own
+    /// the timer.
+    #[test]
+    fn a_wake_drops_its_own_timer() {
+        let pool = CallbackPool::new();
+        let timer = Arc::new(DelayedTimer::new(pool.handle()));
+        let h = timer.handle();
+        let (tx, rx) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let mine = Arc::clone(&timer);
+        let _key = h.schedule_wake(
+            Duration::ZERO,
+            Box::new(move || {
+                let _ = wait.recv();
+                drop(mine);
+                let _ = tx.send(());
+            }),
+        );
+        drop(timer);
+        go.send(()).expect("the wake is waiting on this");
+        assert_eq!(rx.recv_timeout(T), Ok(()), "the drop never returned");
     }
 
     /// Boundary: a caller panics while holding the state lock. With a

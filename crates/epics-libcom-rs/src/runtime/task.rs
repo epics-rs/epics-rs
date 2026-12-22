@@ -4172,6 +4172,20 @@ where
         })
 }
 
+/// Wait for `thread` to end; `None` when it is the calling thread, which is
+/// detached and ends once what it runs returns, as C `epicsThreadMustJoin`
+/// has it. For every join that a handler, a callback or a record can reach:
+/// one that drops its own server or exits the IOC is on such a thread.
+pub fn join_unless_current<T>(
+    thread: std::thread::JoinHandle<T>,
+) -> Option<std::thread::Result<T>> {
+    (!is_current(&thread)).then(|| thread.join())
+}
+
+pub(crate) fn is_current<T>(thread: &std::thread::JoinHandle<T>) -> bool {
+    thread.thread().id() == std::thread::current().id()
+}
+
 /// [`spawn_dedicated_thread`] on a [`std::thread::Scope`], for a body that
 /// borrows from the thread that spawns it.
 pub fn spawn_dedicated_thread_scoped<'scope, F>(

@@ -1,6 +1,6 @@
 //! Top-level [`PvaServer`] runtime: spawns UDP responder + TCP listener.
 
-// RTEMS-EXEC-MODEL-ALLOW(21): this file does not build on the exec backend -
+// RTEMS-EXEC-MODEL-ALLOW(22): this file does not build on the exec backend -
 // server_native/mod.rs declares it under #[cfg(tokio_backend)] mod runtime;.
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
@@ -780,6 +780,27 @@ mod tcp_fallback_tests {
         ] {
             assert_eq!(tcp_search_port(SocketAddr::from((ip, port))), port);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_handler_drops_its_server() {
+        use crate::server_native::blocking::tests::{
+            assert_a_put_handler_drops_its_server, eventually, isolated_config,
+        };
+        assert_a_put_handler_drops_its_server(|source| {
+            let server = PvaServer::start(source, isolated_config()).expect("start");
+            let addr = server.tcp_addr();
+            let stop_wait_drop = move || {
+                tokio::task::block_in_place(|| {
+                    server.stop();
+                    eventually("the stop ends the accept loop", || {
+                        !server.report().tcp_alive
+                    });
+                    drop(server);
+                })
+            };
+            (addr, Box::new(stop_wait_drop))
+        });
     }
 
     /// The fallback says so in pvxs's words, at WARN: softIocPVX 1.5.3 on a

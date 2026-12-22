@@ -1214,10 +1214,8 @@ impl Drop for EventTask {
     /// so the last handle can drop there.
     fn drop(&mut self) {
         self.exit.notify_one();
-        if let Some(thread) = self.thread.take()
-            && thread.thread().id() != std::thread::current().id()
-        {
-            let _ = thread.join();
+        if let Some(thread) = self.thread.take() {
+            let _ = crate::runtime::task::join_unless_current(thread);
         }
     }
 }

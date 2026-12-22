@@ -41,7 +41,7 @@ use std::thread::JoinHandle;
 
 use super::facility::{run_facility_loop, run_isolated};
 use crate::runtime::sync::{Event, UnlistedPriorityInheritanceMutex};
-use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
+use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority, join_unless_current};
 
 /// A queued "process this record" tail. C stores `{prec, cb, usr}`
 /// (`dbScan.c:664-668`); the Rust port boxes a closure that already captures
@@ -477,10 +477,9 @@ impl ScanOnceQueue {
         if let Some(w) = worker {
             // Called from a tail on the worker itself: it exits once this
             // returns and the queue is empty, so the flag stays set.
-            if w.thread().id() == std::thread::current().id() {
+            if join_unless_current(w).is_none() {
                 return;
             }
-            let _ = w.join();
         }
         let mut st = self.inner.state.lock();
         st.shutdown = false;
@@ -499,7 +498,7 @@ impl Drop for ScanOnceQueue {
         self.inner.shut_down();
         let worker = self.inner.worker.lock().take();
         if let Some(w) = worker {
-            let _ = w.join();
+            let _ = join_unless_current(w);
         }
     }
 }
@@ -665,6 +664,31 @@ mod tests {
         )
         .unwrap();
         rx.recv_timeout(T).expect("stop on the worker returned");
+    }
+
+    /// As above for the last handle: the drop returns to its tail, and what
+    /// is queued behind that still runs, as at a drop from elsewhere.
+    #[test]
+    fn a_tail_drops_its_own_queue() {
+        let q = Arc::new(ScanOnceQueue::new());
+        let (tx, rx) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let (me, dropped) = (Arc::clone(&q), tx.clone());
+        q.scan_once(
+            "REC",
+            Box::new(move || {
+                let _ = wait.recv();
+                drop(me);
+                dropped.send("dropped").unwrap();
+            }),
+        )
+        .unwrap();
+        q.scan_once("REC", Box::new(move || tx.send("behind it").unwrap()))
+            .unwrap();
+        drop(q);
+        go.send(()).unwrap();
+        assert_eq!(rx.recv_timeout(T), Ok("dropped"));
+        assert_eq!(rx.recv_timeout(T), Ok("behind it"));
     }
 
     #[test]

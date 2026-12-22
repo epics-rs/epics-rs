@@ -821,7 +821,7 @@ impl Task {
         epics_println!("waiting for caPutLogTask to terminate");
         let thread = lock(&self.shared.thread).take();
         if let Some(thread) = thread {
-            let _ = thread.join();
+            let _ = epics_libcom_rs::runtime::task::join_unless_current(thread);
         }
     }
 
@@ -1339,6 +1339,51 @@ mod tests {
             .copied()
             .collect::<Vec<_>>();
         assert_eq!(text, b"T h u REC new=2.5 old=1");
+    }
+
+    /// The log PV's processing runs on the `caPutLog` thread, and may exit
+    /// the IOC, this stop with it.
+    #[epics_base_rs::epics_test]
+    async fn the_log_pvs_processing_stops_the_task() {
+        if own_process::rerun_with_env(&[("EPICS_AS_PUT_LOG_PV", Some("CPL:LOG"))]) {
+            return;
+        }
+        let clients: &'static Clients = Box::leak(Box::new(Clients::new()));
+        let task = Arc::new(Task::new(clients));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let stops = Arc::clone(&task);
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .register_subroutine("stopLog", move |_| {
+                stops.stop();
+                let _ = tx.send(());
+                Ok(0)
+            })
+            .db_string(
+                r#"record(waveform, "CPL:LOG") {
+                       field(FTVL, "CHAR") field(NELM, "256") field(FLNK, "CPL:STOP")
+                   }
+                   record(sub, "CPL:STOP") { field(SNAM, "stopLog") }"#,
+                &Default::default(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(
+            epics_base_rs::server::access_security::parse_acf(
+                "ASG(DEFAULT) { RULE(1, WRITE, TRAPWRITE) }",
+            )
+            .unwrap(),
+        )));
+        let starter = Arc::clone(&task);
+        let db2 = db.clone();
+        let status = std::thread::spawn(move || starter.start(CA_PUT_LOG_ALL, 0.01, &db2))
+            .join()
+            .unwrap();
+        assert_eq!(status, CA_PUT_LOG_SUCCESS);
+        task.send(put("REC", DbfCode::Double, double(1.0), double(2.5)));
+        rx.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the stop returned to the record");
     }
 
     /// `dbPutField(pcaPutLogPV, DBR_CHAR, msg, len+1)` (`caPutLogTask.c:358`)

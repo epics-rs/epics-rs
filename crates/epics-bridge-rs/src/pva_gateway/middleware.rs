@@ -43,7 +43,7 @@ use epics_pva_rs::server_native::{ChannelContext, SearchContext};
 use super::source::GatewayChannelSource;
 use epics_pva_rs::server_native::source::{
     ChannelSource, FlatRead, MonitorStream, OpError, OpErrorKind, PutSink, RawMonitorEvent,
-    SourceRead, WatermarkEvent,
+    SourceRead, SourceShow, WatermarkEvent,
 };
 // Follows `layer_access_control`, its only user.
 #[cfg(any(tokio_backend, test))]
@@ -88,6 +88,9 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
     fn list_pvs(&self) -> Vec<RecordName> {
         self.inner.list_pvs()
     }
+    fn show(&self) -> SourceShow {
+        self.inner.show()
+    }
     async fn has_pv(&self, name: &[u8]) -> bool {
         self.inner.has_pv(name).await
     }
@@ -109,6 +112,9 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
         ctx: ChannelContext,
     ) -> Option<FieldDesc> {
         self.inner.get_introspection_checked(name, ctx).await
+    }
+    async fn await_introspection(&self, name: &[u8], ctx: ChannelContext) -> Option<FieldDesc> {
+        self.inner.await_introspection(name, ctx).await
     }
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
         self.inner.get_value(name).await
@@ -614,6 +620,11 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
         names.retain(|n| self.config.allowed(n));
         names
     }
+    fn show(&self) -> SourceShow {
+        let mut show = self.inner.show();
+        show.names.retain(|n| self.config.allowed(n));
+        show
+    }
     async fn has_pv(&self, name: &[u8]) -> bool {
         if !self.config.allowed(name) {
             return false;
@@ -647,6 +658,12 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
             return None;
         }
         self.inner.get_introspection_checked(name, ctx).await
+    }
+    async fn await_introspection(&self, name: &[u8], ctx: ChannelContext) -> Option<FieldDesc> {
+        if !self.config.allowed(name) {
+            return None;
+        }
+        self.inner.await_introspection(name, ctx).await
     }
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
         if !self.config.allowed(name) {
@@ -1356,6 +1373,9 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
     fn list_pvs(&self) -> Vec<RecordName> {
         self.inner.list_pvs()
     }
+    fn show(&self) -> SourceShow {
+        self.inner.show()
+    }
     async fn has_pv(&self, name: &[u8]) -> bool {
         self.inner.has_pv(name).await
     }
@@ -1377,6 +1397,9 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
     ) -> Option<FieldDesc> {
         self.inner.get_introspection_checked(name, ctx).await
+    }
+    async fn await_introspection(&self, name: &[u8], ctx: ChannelContext) -> Option<FieldDesc> {
+        self.inner.await_introspection(name, ctx).await
     }
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
         let result = self.inner.get_value(name).await;
@@ -2129,6 +2152,9 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
     fn list_pvs(&self) -> Vec<RecordName> {
         self.inner.list_pvs()
     }
+    fn show(&self) -> SourceShow {
+        self.inner.show()
+    }
     async fn has_pv(&self, name: &[u8]) -> bool {
         self.inner.has_pv(name).await
     }
@@ -2144,6 +2170,9 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
         ctx: ChannelContext,
     ) -> Option<FieldDesc> {
         self.inner.get_introspection_checked(name, ctx).await
+    }
+    async fn await_introspection(&self, name: &[u8], ctx: ChannelContext) -> Option<FieldDesc> {
+        self.inner.await_introspection(name, ctx).await
     }
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
         self.inner.get_value(name).await
@@ -3261,6 +3290,83 @@ mod tests {
             closed.load(Ordering::SeqCst),
             "notify_channel_close must reach the inner through every wrapper"
         );
+    }
+
+    /// An operation on a PV its source has not opened yet waits through every
+    /// layer for the `open()`, except on a name the `Acl` denies.
+    #[epics_base_rs::epics_test]
+    async fn every_layer_waits_for_an_unopened_pv() {
+        use epics_pva_rs::server_native::{SharedPV, SharedSource};
+        use fact_budget::FACT_BUDGET;
+        use std::time::Duration;
+
+        let desc = FieldDesc::Scalar(ScalarType::Double);
+        let unopened = || {
+            let pv = SharedPV::new();
+            let source = SharedSource::new();
+            source.add("X", pv.clone());
+            source.add("DENIED", SharedPV::new());
+            (pv, source)
+        };
+        let acl = AclConfig {
+            deny: vec!["DENIED".to_string()],
+            ..AclConfig::default()
+        };
+        let holdoff = || {
+            GetHoldoffLayer::new(
+                Duration::ZERO,
+                crate::test_reactor(),
+                Arc::new(CountingUpstream::new()),
+            )
+        };
+        macro_rules! waits {
+            ($layer:expr) => {{
+                let (pv, source) = unopened();
+                let layered = $layer.layer(source);
+                let mut wait = Box::pin(layered.await_introspection(b"X", test_ctx()));
+                assert!(
+                    futures_util::poll!(&mut wait).is_pending(),
+                    "{} refused an unopened PV",
+                    stringify!($layer)
+                );
+                pv.open(desc.clone(), PvField::Scalar(ScalarValue::Double(1.0)))
+                    .unwrap();
+                let opened = epics_base_rs::runtime::task::timeout(FACT_BUDGET, wait).await;
+                assert_eq!(opened, Ok(Some(desc.clone())), "{}", stringify!($layer));
+                layered
+            }};
+        }
+        waits!(ReadOnlyLayer);
+        waits!(AuditLayer::new(NoopAudit));
+        waits!(holdoff());
+        let denying = waits!(AclLayer::new(acl));
+        assert_eq!(
+            futures_util::FutureExt::now_or_never(
+                denying.await_introspection(b"DENIED", test_ctx())
+            ),
+            Some(None),
+            "a denied name is refused, not waited for"
+        );
+    }
+
+    /// The report shows the source a layer wraps, less the names it denies.
+    #[test]
+    fn a_layered_source_shows_as_the_source_it_wraps() {
+        use epics_pva_rs::server_native::{SharedPV, SharedSource};
+        let source = SharedSource::new();
+        source.add("X", SharedPV::new());
+        source.add("DENIED", SharedPV::new());
+        let kind = source.show().kind;
+        let acl = AclConfig {
+            deny: vec!["DENIED".to_string()],
+            ..AclConfig::default()
+        };
+        let stack =
+            AuditLayer::new(NoopAudit).layer(ReadOnlyLayer.layer(AclLayer::new(acl).layer(source)));
+        let show = stack.show();
+        assert_eq!(show.kind, kind);
+        assert_eq!(show.names, [RecordName::from("X")]);
+        assert!(!show.nested);
     }
 
     /// RPC through the `ReadOnly` wrapper must be rejected at the layer.

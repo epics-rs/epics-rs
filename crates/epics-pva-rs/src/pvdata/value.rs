@@ -104,7 +104,9 @@ impl Value {
         (desc, self.field, self.marks)
     }
 
-    /// True iff `path` exists.
+    /// True iff `path` exists: [`Self::set`] would reach it. A union member
+    /// does when the type declares it, selected or not; what an `any` or an
+    /// array holds is looked up in the value.
     pub fn has(&self, path: &str) -> bool {
         self.bit_for_value_path(path).is_some()
     }
@@ -369,12 +371,14 @@ impl Value {
     /// parent operator `<` is not supported: a root `Value` exposes no
     /// parent handle to walk up to.
     pub fn lookup(&self, path: &str) -> Option<&PvField> {
-        let segs = parse_path(path).ok()?;
-        let mut cur = Cur::Field(&self.field);
-        for seg in &segs {
-            cur = step(cur, seg)?;
+        let mut at = (Cur::Field(&self.field), Some(self.desc.as_ref()));
+        for seg in &parse_path(path).ok()? {
+            let Step::To(cur, desc) = step(at.0, at.1, seg)? else {
+                return None;
+            };
+            at = (cur, desc);
         }
-        match cur {
+        match at.0 {
             Cur::Field(f) => Some(f),
             _ => None,
         }
@@ -422,9 +426,13 @@ impl Value {
     /// compound array a single bit; its contents are not separately
     /// addressed. A path that descends through `->` or `[index]`
     /// therefore marks its nearest containing structure field. For a
-    /// plain dotted path this is just the leaf's own bit.
+    /// plain dotted path this is just the leaf's own bit, and the type
+    /// alone tells whether it exists.
     fn bit_for_value_path(&self, path: &str) -> Option<usize> {
-        self.bit_of(&parse_path(path).ok()?)
+        let segs = parse_path(path).ok()?;
+        let bit = self.bit_of(&segs)?;
+        let dotted = segs.iter().all(|seg| matches!(seg, PathSeg::Field(_)));
+        (dotted || reaches(Cur::Field(&self.field), Some(&self.desc), &segs)).then_some(bit)
     }
 
     fn bit_of(&self, segs: &[PathSeg]) -> Option<usize> {
@@ -616,21 +624,45 @@ fn take_ident(s: &str) -> (&str, &str) {
     (&s[..end], &s[end..])
 }
 
-/// True iff a union with `selector`/`variant_name` can be dereferenced
-/// by `member`: the union must have a variant selected, and when a
-/// member name is given it must be the selected one.
-fn deref_union(selector: i32, variant_name: &str, member: &Option<String>) -> bool {
-    if selector < 0 {
-        return false;
-    }
-    match member {
-        None => true,
-        Some(m) => m == variant_name,
-    }
+/// The member of a union that `->` or `->member` leads to.
+enum Arm<'d> {
+    /// The one the union holds, and its type where that is known.
+    Selected(Option<&'d FieldDesc>),
+    /// Another one that the union's type declares, at this index.
+    Declared(usize, &'d (String, FieldDesc)),
+}
+
+/// Find the member `->member` names, or for a bare `->` the one selected.
+/// The type `dcur` declares the members and `selector` picks one; inside an
+/// `any`, where `dcur` is `None`, only the name the value carries is known.
+fn union_arm<'d>(
+    selector: i32,
+    variant_name: &str,
+    dcur: Option<&'d FieldDesc>,
+    member: &Option<String>,
+) -> Option<Arm<'d>> {
+    let selected = usize::try_from(selector).ok();
+    let (Some(FieldDesc::Union { variants, .. }) | Some(FieldDesc::UnionArray { variants, .. })) =
+        dcur
+    else {
+        let named = member.as_ref().is_none_or(|m| m == variant_name);
+        return (selected.is_some() && named).then_some(Arm::Selected(None));
+    };
+    let Some(member) = member else {
+        return Some(Arm::Selected(variants.get(selected?).map(|(_, d)| d)));
+    };
+    let index = variants.iter().position(|(n, _)| n == member)?;
+    let variant = &variants[index];
+    Some(if selected == Some(index) {
+        Arm::Selected(Some(&variant.1))
+    } else {
+        Arm::Declared(index, variant)
+    })
 }
 
 /// Read-side traversal cursor — the value tree's array elements are not
 /// themselves `PvField`, so the cursor tracks the concrete container.
+#[derive(Clone, Copy)]
 enum Cur<'a> {
     Field(&'a PvField),
     Struct(&'a PvStructure),
@@ -638,18 +670,38 @@ enum Cur<'a> {
     Variant(&'a VariantValue),
 }
 
-fn step<'a>(cur: Cur<'a>, seg: &PathSeg) -> Option<Cur<'a>> {
+/// Where one read-side step leads.
+enum Step<'a> {
+    /// To this part of the value, of this type where that is known.
+    To(Cur<'a>, Option<&'a FieldDesc>),
+    /// To a union member of this type that is not the selected one: there is
+    /// no value to read, and a write would select it.
+    Unselected(&'a FieldDesc),
+}
+
+/// One read-side traversal step, over the value and its type alike, as
+/// [`step_mut`] takes it.
+fn step<'a>(cur: Cur<'a>, dcur: Option<&'a FieldDesc>, seg: &PathSeg) -> Option<Step<'a>> {
+    let member = |s: &'a PvStructure, name: &str| {
+        let child = Cur::Field(s.get_field(name)?);
+        Some(Step::To(child, struct_child_desc(dcur, name)))
+    };
+    let union = |selector, variant_name, value, name| {
+        Some(match union_arm(selector, variant_name, dcur, name)? {
+            Arm::Selected(desc) => Step::To(Cur::Field(value), desc),
+            Arm::Declared(_, (_, desc)) => Step::Unselected(desc),
+        })
+    };
     match (seg, cur) {
-        (PathSeg::Field(n), Cur::Field(PvField::Structure(s))) => Some(Cur::Field(s.get_field(n)?)),
-        (PathSeg::Field(n), Cur::Struct(s)) => Some(Cur::Field(s.get_field(n)?)),
+        (PathSeg::Field(n), Cur::Field(PvField::Structure(s)) | Cur::Struct(s)) => member(s, n),
         (PathSeg::Index(i), Cur::Field(PvField::StructureArray(items))) => {
-            Some(Cur::Struct(items.get(*i)?.as_ref()?))
+            Some(Step::To(Cur::Struct(items.get(*i)?.as_ref()?), dcur))
         }
         (PathSeg::Index(i), Cur::Field(PvField::UnionArray(items))) => {
-            Some(Cur::Union(items.get(*i)?.as_ref()?))
+            Some(Step::To(Cur::Union(items.get(*i)?.as_ref()?), dcur))
         }
         (PathSeg::Index(i), Cur::Field(PvField::VariantArray(items))) => {
-            Some(Cur::Variant(items.get(*i)?.as_ref()?))
+            Some(Step::To(Cur::Variant(items.get(*i)?.as_ref()?), None))
         }
         (
             PathSeg::Deref(m),
@@ -658,13 +710,26 @@ fn step<'a>(cur: Cur<'a>, seg: &PathSeg) -> Option<Cur<'a>> {
                 variant_name,
                 value,
             }),
-        ) if deref_union(*selector, variant_name, m) => Some(Cur::Field(value)),
-        (PathSeg::Deref(m), Cur::Field(PvField::Variant(v))) => any_member(v, m),
-        (PathSeg::Deref(m), Cur::Union(it)) if deref_union(it.selector, &it.variant_name, m) => {
-            Some(Cur::Field(&it.value))
+        ) => union(*selector, variant_name, value, m),
+        (PathSeg::Deref(m), Cur::Union(it)) => union(it.selector, &it.variant_name, &it.value, m),
+        (PathSeg::Deref(m), Cur::Field(PvField::Variant(v))) => {
+            Some(Step::To(any_member(v, m)?, None))
         }
-        (PathSeg::Deref(m), Cur::Variant(v)) => any_member(v, m),
+        (PathSeg::Deref(m), Cur::Variant(v)) => Some(Step::To(any_member(v, m)?, None)),
         _ => None,
+    }
+}
+
+/// Whether [`Value::lookup_mut_in`] would get through `segs`. A member it
+/// would select on the way is looked at as the default it would allocate.
+fn reaches(cur: Cur<'_>, dcur: Option<&FieldDesc>, segs: &[PathSeg]) -> bool {
+    let Some((seg, rest)) = segs.split_first() else {
+        return true;
+    };
+    match step(cur, dcur, seg) {
+        Some(Step::To(cur, desc)) => reaches(cur, desc, rest),
+        Some(Step::Unselected(desc)) => reaches(Cur::Field(&default_for(desc)), Some(desc), rest),
+        None => false,
     }
 }
 
@@ -765,17 +830,6 @@ fn struct_child_desc<'d>(dcur: Option<&'d FieldDesc>, name: &str) -> Option<&'d 
     }
 }
 
-/// The descriptor of a union variant named `name`, from a `Union` /
-/// `UnionArray` descriptor.
-fn union_variant_desc<'d>(dcur: Option<&'d FieldDesc>, name: &str) -> Option<&'d FieldDesc> {
-    match dcur {
-        Some(FieldDesc::Union { variants, .. }) | Some(FieldDesc::UnionArray { variants, .. }) => {
-            variants.iter().find(|(n, _)| n == name).map(|(_, d)| d)
-        }
-        _ => None,
-    }
-}
-
 /// Mutable union dereference / selection — pvxs `traverse(modify=true)`
 /// union branch (data.cpp:867-905). Shared by the plain-union field arm
 /// and the union-array-element arm.
@@ -796,35 +850,16 @@ fn select_union_member<'f, 'd>(
     dcur: Option<&'d FieldDesc>,
     member: &Option<String>,
 ) -> Option<(CurMut<'f>, Option<&'d FieldDesc>)> {
-    match member {
-        None => {
-            if *selector < 0 {
-                return None;
-            }
-            let mdesc = union_variant_desc(dcur, variant_name);
-            Some((CurMut::Field(value), mdesc))
+    let desc = match union_arm(*selector, variant_name, dcur, member)? {
+        Arm::Selected(desc) => desc,
+        Arm::Declared(index, (name, desc)) => {
+            *value = default_for(desc);
+            *selector = index as i32;
+            variant_name.clone_from(name);
+            Some(desc)
         }
-        Some(m) => match dcur {
-            Some(FieldDesc::Union { variants, .. })
-            | Some(FieldDesc::UnionArray { variants, .. }) => {
-                let idx = variants.iter().position(|(n, _)| n == m)?;
-                let mdesc = &variants[idx].1;
-                if *selector != idx as i32 {
-                    *value = default_for(mdesc);
-                    *selector = idx as i32;
-                    *variant_name = m.clone();
-                }
-                Some((CurMut::Field(value), Some(mdesc)))
-            }
-            _ => {
-                if *selector >= 0 && variant_name == m {
-                    Some((CurMut::Field(value), None))
-                } else {
-                    None
-                }
-            }
-        },
-    }
+    };
+    Some((CurMut::Field(value), desc))
 }
 
 /// Walk leaf paths for `desc` (depth-first §5.4).
@@ -2110,6 +2145,12 @@ mod tests {
         assert!(v.lookup(path).is_none(), "lookup {path}");
         assert!(v.lookup_mut(path).is_none(), "lookup_mut {path}");
         assert_eq!(v.set(path, 1i32), missing, "set {path}");
+        assert_eq!(v.mark(path), missing, "mark {path}");
+        assert_eq!(v.unmark(path), missing, "unmark {path}");
+        assert!(!v.has(path), "has {path}");
+        v.mark_all();
+        assert!(!v.is_marked(path), "is_marked {path}");
+        v.unmark_all();
         assert_eq!(v.field(), &before, "{path}");
     }
 
@@ -2171,6 +2212,101 @@ mod tests {
         assert_eq!(v.get_as::<i32>("any->"), Ok(7));
         assert_refused(&mut v, "any->value");
         assert_refused(&mut Value::create_from(v.desc().clone()), "any->value");
+    }
+
+    /// A path exists when `set` would reach it; asking selects nothing.
+    #[test]
+    fn a_path_exists_when_a_write_would_reach_it() {
+        let int = || FieldDesc::Scalar(ScalarType::Int);
+        let rows = || FieldDesc::StructureArray {
+            struct_id: String::new(),
+            fields: vec![("a".into(), int())].into(),
+        };
+        let variants = vec![
+            ("i".into(), int()),
+            ("in".into(), union_value_desc()),
+            ("rows".into(), rows()),
+            (
+                "s".into(),
+                FieldDesc::Structure {
+                    struct_id: String::new(),
+                    fields: vec![("c".into(), int())].into(),
+                },
+            ),
+        ];
+        let union = FieldDesc::Union {
+            struct_id: String::new(),
+            variants,
+        };
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("u".into(), union), ("rows".into(), rows())].into(),
+        };
+        let mut row = PvStructure::new("");
+        row.fields
+            .push(("a".into(), PvField::Scalar(ScalarValue::Int(5))));
+        for selected in [None, Some("u->i"), Some("u->s")] {
+            let mut v = Value::create_from(desc.clone());
+            *v.lookup_mut("rows").unwrap() = PvField::StructureArray(vec![Some(row.clone())]);
+            if let Some(member) = selected {
+                v.lookup_mut(member).unwrap();
+            }
+            for (path, exists) in [
+                ("u->", selected.is_some()),
+                ("u->i", true),
+                ("u->s", true),
+                ("u->s.c", true),
+                ("u->in->intValue", true),
+                ("u->rows", true),
+                ("u->bogus", false),
+                ("u->i.c", false),
+                ("u->s.bogus", false),
+                ("u->in->bogus", false),
+                ("u->in->", false),
+                ("u->rows[0]", false),
+                ("u->rows.a", false),
+                ("u.i", false),
+                ("rows[0]", true),
+                ("rows[0].a", true),
+                ("rows[0].bogus", false),
+                ("rows[1].a", false),
+                ("rows.a", false),
+                ("rows->a", false),
+                ("bogus->i", false),
+            ] {
+                let at = format!("{path} with {selected:?}");
+                let before = v.field().clone();
+                assert_eq!(v.has(path), exists, "has {at}");
+                assert_eq!(v.mark(path).is_ok(), exists, "mark {at}");
+                assert_eq!(v.is_marked(path), exists, "is_marked {at}");
+                assert_eq!(v.marks().is_empty(), !exists, "marks {at}");
+                assert_eq!(v.unmark(path).is_ok(), exists, "unmark {at}");
+                assert!(v.marks().is_empty(), "marks {at}");
+                assert_eq!(v.field(), &before, "{at}");
+                assert_eq!(v.clone().lookup_mut(path).is_some(), {
+                    // `lookup_mut` lends a field, and an element is not one.
+                    exists && path != "rows[0]"
+                });
+            }
+        }
+    }
+
+    /// The selector names the member, whatever name the value carries.
+    #[test]
+    fn a_union_member_is_found_by_its_selector() {
+        let mut v = struct_of(
+            "value",
+            union_value_desc(),
+            PvField::Union {
+                selector: 1,
+                variant_name: String::new(),
+                value: Box::new(PvField::Scalar(ScalarValue::Int(3))),
+            },
+        );
+        assert_eq!(v.get_as::<i32>("value->intValue"), Ok(3));
+        v.set("value->intValue", 4i32).unwrap();
+        assert_eq!(v.get_as::<i32>("value->intValue"), Ok(4));
+        assert!(v.lookup("value->floatValue").is_none());
     }
 
     #[test]

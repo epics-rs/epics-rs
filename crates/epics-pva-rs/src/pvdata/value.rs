@@ -1065,26 +1065,14 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
                 desc: None,
                 value: PvField::Null,
             },
-            _ => {
-                let ty = src.ty().ok_or(Miss::NoConvert)?.into_owned();
-                // An undeclared array is typed by its first element, which
-                // the rest must convert into.
-                let value = match src {
-                    Src::Plain(None, _) | Src::Struct(None, _) => copy_in(&ty, None, src)?,
-                    _ => src.value(),
-                };
-                VariantValue {
-                    desc: Some(ty),
-                    value,
-                }
-            }
+            _ => any_of(src)?,
         }))),
         FieldDesc::StructureArray { struct_id, fields } => {
             let (decl, arr) = array_src(src)?;
             if is_empty_array(arr) {
                 return Ok(PvField::StructureArray(Vec::new()));
             }
-            if decl == Some(dst) {
+            if decl == Some(dst) && super::value_matches_descriptor(arr, dst).is_ok() {
                 return Ok(arr.clone());
             }
             map_elems(decl, arr, |e| match e.deref() {
@@ -1099,7 +1087,7 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
             if is_empty_array(arr) {
                 return Ok(PvField::UnionArray(Vec::new()));
             }
-            if decl == Some(dst) {
+            if decl == Some(dst) && super::value_matches_descriptor(arr, dst).is_ok() {
                 return Ok(arr.clone());
             }
             map_elems(decl, arr, |e| {
@@ -1136,35 +1124,52 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
                         struct_id: struct_id.clone(),
                         variants: variants.clone(),
                     };
-                    Ok(PvField::VariantArray(
-                        items
-                            .iter()
-                            .map(|it| {
-                                it.as_ref().map(|u| VariantValue {
-                                    desc: Some(ty.clone()),
-                                    value: PvField::Union {
-                                        selector: u.selector,
-                                        variant_name: u.variant_name.clone(),
-                                        value: Box::new(u.value.clone()),
-                                    },
-                                })
-                            })
-                            .collect(),
-                    ))
+                    let held = |u: &UnionItem| {
+                        let value = PvField::Union {
+                            selector: u.selector,
+                            variant_name: u.variant_name.clone(),
+                            value: Box::new(u.value.clone()),
+                        };
+                        Ok(VariantValue {
+                            value: of_type(value, &ty)?,
+                            desc: Some(ty.clone()),
+                        })
+                    };
+                    items
+                        .iter()
+                        .map(|it| it.as_ref().map(held).transpose())
+                        .collect::<Result<_, _>>()
+                        .map(PvField::VariantArray)
                 }
                 _ => map_elems(decl, arr, |e| {
                     Ok(match e {
                         Src::Null => None,
-                        _ => Some(VariantValue {
-                            desc: Some(e.ty().ok_or(Miss::NoConvert)?.into_owned()),
-                            value: e.value(),
-                        }),
+                        _ => Some(any_of(e)?),
                     })
                 })
                 .map(PvField::VariantArray),
             }
         }
     }
+}
+
+/// An `any` holding `src`. An undeclared array is typed by its first
+/// element, which the rest must convert into.
+fn any_of(src: Src<'_>) -> Result<VariantValue, Miss> {
+    let ty = src.ty().ok_or(Miss::NoConvert)?.into_owned();
+    Ok(VariantValue {
+        value: of_type(src.value(), &ty)?,
+        desc: Some(ty),
+    })
+}
+
+/// `v`, declared to be of type `ty`, as a value of it: itself where it is
+/// one, else converted member by member.
+fn of_type(v: PvField, ty: &FieldDesc) -> Result<PvField, Miss> {
+    if super::value_matches_descriptor(&v, ty).is_ok() {
+        return Ok(v);
+    }
+    copy_in(ty, None, Src::of(Some(ty), &v)?)
 }
 
 /// A structure `src` copied into one of type `struct_id`/`fields` holding

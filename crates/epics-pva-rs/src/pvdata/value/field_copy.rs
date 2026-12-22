@@ -537,4 +537,64 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// What does not fit the member or field it is declared to be in is no
+    /// value of it, in a single one as in an array of them.
+    #[test]
+    fn copy_in_field_refuses_a_value_not_of_its_declared_type() {
+        let id = String::new;
+        let member = || vec![("i".to_string(), FieldDesc::Scalar(ScalarType::Int))];
+        let point = pt_desc(ScalarType::Int);
+        let points = FieldDesc::StructureArray {
+            struct_id: "pt".into(),
+            fields: vec![("x".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
+        };
+        let one = FieldDesc::Union {
+            struct_id: id(),
+            variants: member(),
+        };
+        let many = FieldDesc::UnionArray {
+            struct_id: id(),
+            variants: member(),
+        };
+        let union = |x: PvField| PvField::Union {
+            selector: 0,
+            variant_name: "i".into(),
+            value: Box::new(x),
+        };
+        let unions = |x: PvField| {
+            PvField::UnionArray(vec![Some(UnionItem {
+                selector: 0,
+                variant_name: "i".into(),
+                value: x,
+            })])
+        };
+        let structure = |x| PvField::Structure(pt(x));
+        let structures = |x| PvField::StructureArray(vec![Some(pt(x))]);
+        type Make<'a> = &'a dyn Fn(PvField) -> PvField;
+        let (any, anys) = (FieldDesc::Variant, FieldDesc::VariantArray);
+        let cases: [(&FieldDesc, &FieldDesc, Make); 8] = [
+            (&one, &one, &union),
+            (&many, &many, &unions),
+            (&one, &any, &union),
+            (&many, &anys, &unions),
+            (&point, &any, &structure),
+            (&points, &points, &structures),
+            (&points, &anys, &structures),
+            (&points, &any, &structures),
+        ];
+        let mut wrong = Vec::new();
+        let abc = PvField::Scalar(ScalarValue::String("abc".into()));
+        let seven = PvField::Scalar(ScalarValue::String("7".into()));
+        for (ty, dst, make) in cases {
+            let copied = |x: &PvField| copy_in_field(dst, None, Some(ty), &make(x.clone()));
+            if let Some(got) = copied(&abc) {
+                wrong.push(format!("{ty} into {dst}: {got:?}"));
+            }
+            if copied(&seven) != copied(&int(7)) || copied(&int(7)).is_none() {
+                wrong.push(format!("{ty} into {dst}, to convert: {:?}", copied(&seven)));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }

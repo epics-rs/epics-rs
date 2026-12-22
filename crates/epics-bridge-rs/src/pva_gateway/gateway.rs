@@ -197,7 +197,8 @@ impl PvaGatewayConfig {
     ///
     /// The underlying `PvaServerConfig` is left untouched — call
     /// `.with_env()` on it separately if you also want
-    /// `EPICS_PVA[S]_*` applied to the downstream server.
+    /// `EPICS_PVA[S]_*` applied to the downstream server, or
+    /// `.with_tls_env()` for its TLS settings alone.
     pub fn with_env(mut self) -> Self {
         // Both timeout doubles go through the PVA env resolver (pvxs
         // `parse_timeout`): an out-of-range value such as `1e300` is finite

@@ -64,6 +64,17 @@
 //! extension. p4p's version 2 also takes a JSON list of such strings
 //! (`gw.py:563-587`); the entries join into one list for one server,
 //! where p4p starts one server per entry.
+//!
+//! In both modes the TLS settings come from the environment, as those of any
+//! other PVA server and client: `EPICS_PVAS_TLS_KEYCHAIN`,
+//! `EPICS_PVAS_TLS_PORT` and `EPICS_PVAS_TLS_OPTIONS` for the downstream
+//! servers, `EPICS_PVA_TLS_KEYCHAIN` for the upstream clients. A server
+//! variable that is unset takes its `EPICS_PVA_TLS_*` form, so a client
+//! keychain with a server certificate also turns the servers' TLS on; an
+//! empty `EPICS_PVAS_TLS_KEYCHAIN` keeps it off. A keychain that does not
+//! load, or `disable_plaintext=true` on a server without one, fails startup
+//! and `-C`. Of several servers on one address the first gets the TLS port,
+//! unless an entry's own port is the same, and each other a free one.
 
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below it is unreachable in that configuration by construction.
@@ -779,8 +790,9 @@ fn pass_through_is_text(
 
 /// The downstream server config for one `servers` entry: its
 /// [`server_defs`] read as pvxs server `_fromDefs` reads them
-/// (`config.cpp:398-436`), without the environment, as p4p's gateway
-/// server (`useenv=False`). `EPICS_PVAS_INTF_ADDR_LIST` is a single IPv4
+/// (`config.cpp:398-436`), without the environment but for the TLS
+/// settings, which no key gives; p4p's gateway server (`useenv=False`)
+/// takes none of it. `EPICS_PVAS_INTF_ADDR_LIST` is a single IPv4
 /// address in pva2pva's pvAccessCPP (`serverContext.cpp:122-128`), a list
 /// here as in pvxs, resolved, sorted and refused exactly as the env list
 /// is. An invalid port, bool or timeout is refused where pvxs logs it and
@@ -816,6 +828,9 @@ fn downstream_config(s: &ServerSpec, version: u32) -> Result<PvaServerConfig, St
         config.idle_timeout = timeout;
         config.send_timeout = timeout;
     }
+    let tls = |e: std::io::Error| err(e.to_string());
+    let config = config.with_tls_env().map_err(tls)?;
+    config.check_tls_is_served(true).map_err(tls)?;
     Ok(config)
 }
 
@@ -1143,8 +1158,8 @@ impl ResolvedConfig {
     /// CLI-derived downstream `server_config` and the env/CLI timeouts.
     /// `server_config` keeps `..PvaServerConfig::default()` (not the
     /// base's server config) so the existing flag-mode server defaults
-    /// are unchanged by this resolution.
-    fn into_flag_config(self, args: &Args) -> PvaGatewayConfig {
+    /// are unchanged by this resolution, but for the TLS settings.
+    fn into_flag_config(self, args: &Args) -> std::io::Result<PvaGatewayConfig> {
         // epics-base PR #205 IPv6 Stage 1: `PvaServerConfig::bind_ip` is
         // `IpAddr` so v4 and v6 bind addresses pass through unchanged.
         //
@@ -1160,13 +1175,14 @@ impl ResolvedConfig {
                 .unwrap_or_else(epics_pva_rs::config::env::server_broadcast_port),
             bind_ip: args.bind,
             ..PvaServerConfig::default()
-        };
-        PvaGatewayConfig {
+        }
+        .with_tls_env()?;
+        Ok(PvaGatewayConfig {
             server_config,
             cleanup_interval: self.cleanup,
             connect_timeout: self.connect,
             ..self.base
-        }
+        })
     }
 }
 
@@ -1228,7 +1244,13 @@ async fn async_main(args: Args) -> ExitCode {
     }
 
     // Flag mode: one upstream client, one downstream server.
-    let cfg = resolved.into_flag_config(&args);
+    let cfg = match resolved.into_flag_config(&args) {
+        Ok(c) => c,
+        Err(e) => {
+            epics_base_rs::stderr_println!("pva-gateway-rs: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let reactor = epics_base_rs::runtime::task::Reactor::current()
         .expect("main is awaited on the daemon's runtime");
@@ -1764,7 +1786,7 @@ mod tests {
         // Explicit --connect-timeout-secs: CLI overrides env/default.
         let args = Args::parse_from(["pva-gateway-rs", "--connect-timeout-secs", "9"]);
         let resolved = ResolvedConfig::from_args(&args);
-        let cfg = resolved.into_flag_config(&args);
+        let cfg = resolved.into_flag_config(&args).unwrap();
 
         assert!(
             cfg.read_only,
@@ -2074,6 +2096,59 @@ mod tests {
         let period = Period::new(Duration::from_secs(30)).unwrap();
         let checked = run_from_config(&path, true, period, Duration::from_secs(5), 1, 1);
         assert_eq!(checked.await, ExitCode::FAILURE);
+    }
+
+    /// What `--tcp-port 0 --udp-port 0` and the keys saying the same serve,
+    /// with `tls_port` for TLS: nothing of the environment's addresses and
+    /// timeouts.
+    #[cfg(tokio_backend)]
+    fn assert_servers_are_configured_but_for(tls_port: u16) {
+        let args = Args::parse_from(["pva-gateway-rs", "--tcp-port", "0", "--udp-port", "0"]);
+        let flags = ResolvedConfig::from_args(&args).into_flag_config(&args);
+        let json = with_server(r#""serverport":0,"bcastport":0"#);
+        let json = downstream_config(&json.servers[0], json.version).unwrap();
+        let default = PvaServerConfig::default();
+        for (config, interfaces) in [
+            (flags.unwrap().server_config, vec![]),
+            (json, vec![IpAddr::from([0, 0, 0, 0])]),
+        ] {
+            assert!(config.tls.is_none());
+            assert_eq!(config.tls_port, tls_port);
+            assert!(!config.disable_plaintext);
+            assert_eq!(config.tls_handshake_timeout, default.tls_handshake_timeout);
+            assert_eq!((config.tcp_port, config.udp_port), (0, 0));
+            assert_eq!(config.bind_ip, default.bind_ip);
+            let on: Vec<_> = config.interfaces.iter().map(|e| e.addr.ip()).collect();
+            assert_eq!(on, interfaces);
+            assert_eq!(config.ignore_addrs, default.ignore_addrs);
+            assert_eq!(config.beacon_destinations, default.beacon_destinations);
+            assert_eq!(config.idle_timeout, default.idle_timeout);
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn without_a_tls_variable_a_server_is_what_its_config_says() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_IGNORE_ADDR_LIST", "127.0.0.9"),
+            ("EPICS_PVA_CONN_TMO", "77"),
+        ]) {
+            return;
+        }
+        assert_servers_are_configured_but_for(PvaServerConfig::default().tls_port);
+    }
+
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_server_takes_only_its_tls_from_the_environment() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_PORT", "7001"),
+            ("EPICS_PVAS_IGNORE_ADDR_LIST", "127.0.0.9"),
+            ("EPICS_PVA_CONN_TMO", "77"),
+        ]) {
+            return;
+        }
+        assert_servers_are_configured_but_for(7001);
     }
 
     /// Policy files resolve from the config file's directory, and servers

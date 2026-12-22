@@ -29,6 +29,12 @@
 //! half's workers take whichever cores they find. Lifecycle: the first
 //! half to exit, or Ctrl-C, asks every half to stop; each runs its own
 //! clean shutdown, and the exit code reflects every half's result.
+//!
+//! The PVA half takes its TLS settings from the environment, as
+//! `pva-gateway-rs` does: `EPICS_PVAS_TLS_KEYCHAIN`, `EPICS_PVAS_TLS_PORT`
+//! and `EPICS_PVAS_TLS_OPTIONS` for its server, each unset one taken from its
+//! `EPICS_PVA_TLS_*` form, and `EPICS_PVA_TLS_KEYCHAIN` for its client. An
+//! empty `EPICS_PVAS_TLS_KEYCHAIN` keeps the server's TLS off.
 
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below it is unreachable in that configuration by construction.
@@ -526,7 +532,9 @@ async fn run_pva_gateway(args: &Args) -> Result<(), String> {
             .unwrap_or_else(epics_pva_rs::config::env::server_broadcast_port),
         bind_ip: args.pva_bind,
         ..PvaServerConfig::default()
-    };
+    }
+    .with_tls_env()
+    .map_err(|e| format!("PVA server: {e}"))?;
     let base = PvaGatewayConfig::default().with_env();
     let control_prefix = match args.pva_control_prefix.as_deref() {
         // An explicit empty string is the operator disabling the feature.

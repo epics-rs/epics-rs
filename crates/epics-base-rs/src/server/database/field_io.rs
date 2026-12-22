@@ -3819,6 +3819,13 @@ impl PvDatabase {
     /// A refusal drops the completion of any process it still drove; a
     /// caller that answers a put callback uses
     /// [`Self::put_record_field_notify`].
+    ///
+    /// Dropping the returned [`ProcessCompletion::Async`] cancels the put: if
+    /// it is still queued behind the record's owner, it is never written. A
+    /// caller that does not wait for it uses
+    /// [`Self::put_record_field_from_ca_no_notify`].
+    ///
+    /// [`ProcessCompletion::Async`]: crate::server::record::ProcessCompletion::Async
     pub async fn put_record_field_from_ca(
         &self,
         record_name: impl AsRef<[u8]>,
@@ -3832,7 +3839,8 @@ impl PvDatabase {
 
     /// [`Self::put_record_field_from_ca`], keeping on a refusal the
     /// completion of the process the put still drove: a caller that answers
-    /// a put callback answers the error when that settles, as C does.
+    /// a put callback answers the error when that settles, as C does. Dropping
+    /// the completion cancels the put, as it does there.
     pub async fn put_record_field_notify(
         &self,
         record_name: impl AsRef<[u8]>,
@@ -3858,7 +3866,8 @@ impl PvDatabase {
     /// which acquired every member-record gate up-front via
     /// [`Self::lock_records`]. The per-record gate is NOT reentrant, so the
     /// atomic group path MUST use this `_already_locked` entry to avoid
-    /// dead-locking on its own `ManyRecordWriteGuard`.
+    /// dead-locking on its own `ManyRecordWriteGuard`. Dropping the
+    /// completion cancels the put, as in [`Self::put_record_field_from_ca`].
     pub fn put_record_field_from_ca_already_locked(
         &self,
         held: HeldRecord<'_>,
@@ -3869,7 +3878,8 @@ impl PvDatabase {
     }
 
     /// [`Self::put_record_field_from_ca_already_locked`], keeping a refused
-    /// put's completion as [`Self::put_record_field_notify`] does.
+    /// put's completion as [`Self::put_record_field_notify`] does. Dropping
+    /// the completion cancels the put here too.
     pub fn put_record_field_notify_already_locked(
         &self,
         mut held: HeldRecord<'_>,
@@ -4286,7 +4296,8 @@ impl PvDatabase {
     /// drained); an async record returns `Async(rx)` for the caller to await.
     /// A notify already in flight on the record does not refuse this one: it
     /// joins the record's restart queue and replays when the record frees,
-    /// which is C's only outcome here.
+    /// which is C's only outcome here. Dropping the returned completion
+    /// cancels it: a request still queued then never processes.
     pub async fn process_record_with_notify(
         &self,
         record_name: impl AsRef<[u8]>,
@@ -4438,15 +4449,8 @@ impl PvDatabase {
                 return;
             };
             let rec = std::sync::Arc::clone(&held.rec);
-            let queued = loop {
-                match rec.write().take_next_notify_restart() {
-                    None => return,
-                    // C `dbNotifyCancel` took a cancelled request off the list
-                    // (`dbNotify.c:400-410`), so it costs no callback.
-                    Some(DeferredNotify::ProcessGet { requester, .. })
-                        if !requester.is_current() => {}
-                    Some(queued) => break queued,
-                }
+            let Some(queued) = rec.write().take_next_notify_restart() else {
+                return;
             };
             match queued {
                 DeferredNotify::Put(crate::server::record::DeferredNotifyPut {
@@ -4590,6 +4594,9 @@ impl PvDatabase {
     /// VAL=1 declines its own `recGblFwdLink` by contract, so its membership
     /// outlives the client that started the chain.
     ///
+    /// A put-notify of `record_name` still queued for the record leaves its
+    /// restart list with nothing written (`notifyWaitForRestart`, `:400-410`).
+    ///
     /// Takes no lock of its own on entry, and holds only one record's write
     /// lock at a time, so it can be called from a client-teardown `Drop` and
     /// cannot deadlock against a chain that locks records in the other order.
@@ -4603,7 +4610,14 @@ impl PvDatabase {
 
     /// [`Self::cancel_unanswerable_notify`] entered at the cell `rec`.
     fn cancel_unanswerable_notify_of(&self, rec: &RecordCell) {
-        let Some(dead) = rec.read().unanswerable_notify() else {
+        let (dead, queued) = {
+            let guard = rec.read();
+            (guard.unanswerable_notify(), guard.has_notify_restart())
+        };
+        if queued {
+            rec.write().drop_cancelled_restarts();
+        }
+        let Some(dead) = dead else {
             return;
         };
         // C `dbNotifyCancel`: the whole wait list, then the entry. `joined`
@@ -6326,6 +6340,31 @@ mod tests {
             rec.read().notify_restart_pending(),
             "the replay must be queued behind the owner, not dropped"
         );
+    }
+
+    /// C `dbNotifyCancel` takes a queued request off the list at once
+    /// (`dbNotify.c:400-410`), so clients that come and go while a record
+    /// stays busy leave nothing behind.
+    #[epics_macros_rs::epics_test]
+    async fn a_cancel_empties_the_restart_list_of_a_record_still_busy() {
+        use crate::server::records::ai::AiRecord;
+
+        let db = PvDatabase::new();
+        db.add_record("CANCEL:QUEUED", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        let rec = db.get_record("CANCEL:QUEUED").expect("record exists");
+        rec.write().enter_pact();
+
+        let put = |v| db.put_record_field_from_ca("CANCEL:QUEUED", "VAL", EpicsValue::Double(v));
+        let gone = put(1.0).await.unwrap();
+        let _waiting = put(2.0).await.unwrap();
+        let also_gone = put(3.0).await.unwrap();
+        assert_eq!(rec.read().notify_restart_len(), 3);
+
+        drop((gone, also_gone));
+        db.cancel_unanswerable_notify("CANCEL:QUEUED");
+        assert_eq!(rec.read().notify_restart_len(), 1);
     }
 
     /// The claim's owner path: a put-notify that reaches its process cycle

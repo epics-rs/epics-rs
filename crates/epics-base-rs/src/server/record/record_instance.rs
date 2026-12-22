@@ -652,6 +652,22 @@ pub enum DeferredNotify {
     },
 }
 
+impl DeferredNotify {
+    /// C `notifyCanceled` (`dbNotify.c:393`): whoever asked is gone, so this
+    /// request must write and process nothing.
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Put(DeferredNotifyPut { completion, .. })
+            | Self::Wait { completion }
+            | Self::Process { completion } => completion.is_closed(),
+            Self::ProcessGet {
+                completion,
+                requester,
+            } => completion.is_closed() || !requester.is_current(),
+        }
+    }
+}
+
 /// The PACT→idle transition, as a value.
 ///
 /// Carries one bit: whether the record owed a restart at the moment the token
@@ -9257,6 +9273,8 @@ impl RecordInstance {
         !self.notify_restart_list.is_empty()
     }
 
+    /// Queue `put` behind the record's owner. It is dropped, nothing written
+    /// or processed, once the receiver of its `completion` is.
     pub fn queue_notify_put(&mut self, put: DeferredNotify) {
         debug_assert!(
             self.notify_put_is_owned(),
@@ -9290,11 +9308,26 @@ impl RecordInstance {
     /// list of a removed one). The freedom test lives here rather than at the call
     /// site, so promoting onto a record that is still PACT or still carries a
     /// wait-set is not expressible.
+    ///
+    /// A cancelled request is dropped here and costs no callback, as C
+    /// `dbNotifyCancel` took it off the list (`dbNotify.c:400-410`).
     pub(crate) fn take_next_notify_restart(&mut self) -> Option<DeferredNotify> {
         if self.notify.is_some() || self.is_processing() {
             return None;
         }
-        self.notify_restart_list.pop_front()
+        while let Some(next) = self.notify_restart_list.pop_front() {
+            if !next.is_cancelled() {
+                return Some(next);
+            }
+        }
+        None
+    }
+
+    /// C `dbNotifyCancel`'s `notifyWaitForRestart` arm: `ellSafeDelete` from
+    /// the restart list (`dbNotify.c:400-410`), the others keeping their order.
+    pub(crate) fn drop_cancelled_restarts(&mut self) {
+        self.notify_restart_list
+            .retain(|queued| !queued.is_cancelled());
     }
 
     /// Does this record owe anyone a restart? The cheap read that keeps the

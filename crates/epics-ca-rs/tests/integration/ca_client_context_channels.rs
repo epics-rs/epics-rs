@@ -292,6 +292,7 @@ async fn a_network_put_does_what_its_own_type_does_at_the_server() {
             record(ai, "CCNET:ai") {}
             record(longin, "CCNET:longin") {}
             record(stringin, "CCNET:stringin") {}
+            record(int64in, "CCNET:int64in") {}
             record(waveform, "CCNET:doublewf") { field(FTVL, "DOUBLE") field(NELM, "4") }
             record(waveform, "CCNET:charwf") { field(FTVL, "CHAR") field(NELM, "8") }
             record(waveform, "CCNET:stringwf") { field(FTVL, "STRING") field(NELM, "4") }

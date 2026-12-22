@@ -315,13 +315,7 @@ impl Lexer {
                 }
             }
         };
-        let identifier = tok == Tok::Str && !matches!(txt.get(start_offset), Some(b'"' | b'\''));
-        let (tok, out) = self.lexed(tok, txt, start_offset, *off);
-        // An identifier has no quotes for the string arm to strip.
-        if identifier {
-            return (tok, txt.get(start_offset..*off).unwrap_or(&[]).to_vec());
-        }
-        (tok, out)
+        self.lexed(tok, txt, start_offset, *off)
     }
 
     /// C's `lexed:` epilogue (`yajl_lex.c:749-776`).
@@ -342,8 +336,10 @@ impl Lexer {
         } else if tok != Tok::Error {
             out = txt.get(start_offset..off).unwrap_or(&[]).to_vec();
         }
-        // "special case for strings. skip the quotes." (`:772-776`)
-        if matches!(tok, Tok::Str | Tok::StrWithEscapes) && out.len() >= 2 {
+        // "special case for strings. skip the quotes." (`:772-776`); a key's
+        // identifier has none.
+        if matches!(tok, Tok::Str | Tok::StrWithEscapes) && matches!(out[..], [b'"' | b'\'', .., _])
+        {
             out = out[1..out.len() - 1].to_vec();
         }
         (tok, out)

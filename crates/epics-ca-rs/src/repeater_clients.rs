@@ -495,6 +495,13 @@ pub(crate) fn register_client(
 ) {
     let port = src.port();
 
+    // One port is one client: its wildcard socket registers from loopback and
+    // from an interface address by turns, and is reached at the one it used
+    // last, since the other can have left this host.
+    if clients.get(&port).is_some_and(|c| c.addr != src) {
+        clients.remove(&port);
+    }
+
     let mut new_client = false;
     if !clients.contains_key(&port) {
         // Rust-only soft cap (C has none): sweep first so a full table of

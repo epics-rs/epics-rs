@@ -8,7 +8,7 @@
 //! through a per-entry tokio broadcast channel so multiple downstream
 //! clients share one upstream subscription.
 
-// RTEMS-EXEC-MODEL-ALLOW(24): checked to pass on the exec backend under
+// RTEMS-EXEC-MODEL-ALLOW(25): checked to pass on the exec backend under
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
 // --features pva-gateway` (the gateway's spawns/timers ride the runtime::task
 // seam; 678 run, 678 passed on this tree). The default exec-backend gate omits
@@ -864,15 +864,6 @@ impl SourcePolicy {
         (!self.banned.contains(upstream.as_ref())).then_some(upstream)
     }
 
-    fn upstream_of_op<'a>(
-        &self,
-        name: &'a [u8],
-        peer: Option<SocketAddr>,
-    ) -> Result<Cow<'a, str>, OpError> {
-        upstream_name_op(name)?;
-        self.upstream_of(name, peer).ok_or_else(|| not_served(name))
-    }
-
     /// [`Self::upstream_of_check`], failing with the refusal.
     fn upstream_of_check_op<'a>(
         &self,
@@ -958,14 +949,6 @@ impl GatewayChannelSource {
     async fn admitted<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
         self.policy.publisher.served().await;
         self.policy.admit(name, peer).await
-    }
-
-    fn upstream_of_op<'a>(
-        &self,
-        name: &'a [u8],
-        peer: Option<SocketAddr>,
-    ) -> Result<Cow<'a, str>, OpError> {
-        self.policy.upstream_of_op(name, peer)
     }
 
     /// The upstream GET a downstream GET forwards to, failing with the
@@ -1805,7 +1788,15 @@ impl ChannelSource for GatewayChannelSource {
         request_desc: FieldDesc,
         request_value: PvField,
     ) -> Result<RpcReply, OpError> {
-        let name = self.upstream_of_op(name, None)?;
+        let checked = self.policy.gate.check(name, "", "", "anonymous", "").await;
+        if !checked.allows_write() {
+            tracing::debug!(
+                pv = %String::from_utf8_lossy(name),
+                "pva-gateway: ctx-less RPC denied by gateway ACF"
+            );
+            return Err(super::error::rpc_denied());
+        }
+        let name = self.policy.upstream_of_check_op(&checked, None)?;
         // No monitor-gated preflight (see `put_value`): the RPC forwards
         // through the anonymous client, which connects on demand and
         // surfaces the upstream error itself.
@@ -4671,6 +4662,30 @@ ASG(DEFAULT) {
             err.message, "Put permission denied by gateway",
             "denial must name the gateway as enforcer: {err:?}",
         );
+    }
+
+    /// An RPC without a peer is judged as the anonymous peer: an ACF that
+    /// gives it no WRITE refuses the call, which reaches no upstream, and one
+    /// that does lets it through.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_rpc_without_a_peer_needs_the_acfs_write() {
+        let (us, pv) = writable_upstream("US:W");
+        pv.on_rpc_async(|_pv, desc, value| async move { Ok((desc, value)) });
+        let src = source_pinned_at(us.tcp_addr());
+        let call = async || {
+            let value = nt_double(5.0).0;
+            src.rpc(b"US:W", value.descriptor(), value).await
+        };
+        src.set_acf(Some(parse_acf("ASG(DEFAULT) { RULE(1, READ) }").unwrap()))
+            .await;
+        let refused = call().await.expect_err("no WRITE");
+        assert_eq!(refused.kind, OpErrorKind::Denied);
+        assert_eq!(refused.message, "RPC permission denied by gateway");
+        assert_eq!(upstream_accounts(&us), [""; 0]);
+        src.set_acf(Some(parse_acf("ASG(DEFAULT) { RULE(1, WRITE) }").unwrap()))
+            .await;
+        call().await.expect("WRITE");
     }
 
     /// BUG 3: with no ACF installed (legacy pass-through), the ctx-less

@@ -222,12 +222,23 @@ mod caught {
 }
 
 /// `signo`'s handler, `SIG_DFL` or `SIG_IGN`; `None` if it cannot be read.
-#[cfg(all(unix, tokio_backend))]
+#[cfg(all(unix, not(epics_embedded_target)))]
 fn disposition(signo: i32) -> Option<libc::sighandler_t> {
     // SAFETY: a query only (null new action) into a local.
     unsafe {
         let mut old: libc::sigaction = std::mem::zeroed();
         (libc::sigaction(signo, std::ptr::null(), &mut old) == 0).then_some(old.sa_sigaction)
+    }
+}
+
+/// C `epicsSignalInstallSigHupIgnore` (`osi/os/posix/osdSignal.cpp`), which
+/// `iocBuild` calls: an IOC outlives its terminal. A handler the program
+/// installed stays.
+pub(crate) fn ignore_hangup() {
+    #[cfg(all(unix, not(epics_embedded_target)))]
+    if disposition(libc::SIGHUP) == Some(libc::SIG_DFL) {
+        // SAFETY: `SIG_IGN` runs no code of ours.
+        unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
     }
 }
 

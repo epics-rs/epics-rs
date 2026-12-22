@@ -168,6 +168,7 @@ mod softioc_ioc_init_failure_lines;
 mod softioc_ioc_init_redirect;
 mod softioc_ioc_init_starts_scanning;
 mod softioc_iocinit_line_precedes_init_record;
+mod softioc_outlives_its_terminal;
 mod softioc_pini_order;
 mod softioc_prompt_ioc_init_starts_the_ca_server;
 mod softioc_resolves_a_ca_link;

@@ -1759,6 +1759,7 @@ impl BuildSequence {
         // C raises the caller to ok-to-block here (`iocInit.c:125-127`).
         crate::runtime::task::set_thread_ok_to_block(true);
         crate::runtime::log::errlog_printf("Starting iocInit\n");
+        super::shutdown_signal::ignore_hangup(); // `iocInit.c:144`
         build.reach(InitHookState::AtBeginning);
         for line in crate::server::iocsh::misc_commands::core_release_block() {
             out(&line);
@@ -5106,6 +5107,52 @@ mod lifecycle_tests {
                 "initHookAfterIocBuilt",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    fn hang_up() {
+        // SAFETY: a signal to this process, which its test has prepared.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGHUP) }, 0);
+    }
+
+    /// `iocInit.c:144`: every IOC outlives its terminal, whatever runs it.
+    #[cfg(unix)]
+    #[epics_macros_rs::epics_test]
+    async fn an_ioc_ignores_a_hangup_from_ioc_init_on() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        build_and_run().await;
+        hang_up();
+        assert_eq!(get_ioc_state(), IocState::Running);
+    }
+
+    /// BOUNDARY: a program's own SIGHUP handler, installed before iocInit or
+    /// after it, still gets the signal.
+    #[cfg(all(unix, tokio_backend))]
+    #[epics_macros_rs::epics_test]
+    async fn a_programs_own_hangup_handler_outlives_ioc_init() {
+        use tokio::signal::unix::{SignalKind, signal};
+        const AFTER: &str = "HANDLER_AFTER_IOC_INIT";
+        for after in ["no", "yes"] {
+            if own_process::rerun_with_env(&[(AFTER, after)]) {
+                continue;
+            }
+            let handler = || signal(SignalKind::hangup()).unwrap();
+            let mut hangups = if std::env::var(AFTER).unwrap() == "yes" {
+                build_and_run().await;
+                handler()
+            } else {
+                let installed = handler();
+                build_and_run().await;
+                installed
+            };
+            hang_up();
+            tokio::time::timeout(fact_budget::FACT_BUDGET, hangups.recv())
+                .await
+                .expect("the handler was taken away");
+            return;
+        }
     }
 
     /// BOUNDARY: `iocBuild_1` from anything but `iocVoid` refuses and moves

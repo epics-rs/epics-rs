@@ -1,0 +1,109 @@
+//! What becomes of softioc-rs when its terminal closes, as of softIoc
+//! R7.0.10: `iocInit` ignores SIGHUP (`iocInit.c:144`), so with `-S` it runs
+//! on, and an interactive shell reads its end and leaves with status 0.
+#![cfg(all(target_os = "linux", tokio_backend))]
+
+use fact_budget::FACT_BUDGET;
+use std::fs::File;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, ExitStatus, Stdio};
+use std::time::Duration;
+
+struct Ioc {
+    process: Child,
+    /// The port its beacons go to.
+    _repeater: named_port::HeldPort,
+}
+
+impl Drop for Ioc {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+    }
+}
+
+impl Ioc {
+    /// How the process ended, or `None` when it still runs after `within`.
+    fn ended(&mut self, within: Duration) -> Option<ExitStatus> {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(within);
+        loop {
+            if let Some(status) = self.process.try_wait().unwrap() {
+                return Some(status);
+            }
+            if std::time::Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// A terminal: `(master, slave)`.
+fn terminal() -> (File, File) {
+    let (mut master, mut slave) = (0, 0);
+    // SAFETY: openpty fills both descriptors, which are ours from then on;
+    // the child must not hold the master, or it never sees it close.
+    unsafe {
+        let null = std::ptr::null_mut();
+        let opened = libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast());
+        assert_eq!(opened, 0);
+        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
+        (File::from_raw_fd(master), File::from_raw_fd(slave))
+    }
+}
+
+/// softioc-rs with `args` on a terminal of its own, running, and the
+/// terminal's other end.
+fn on_a_terminal(args: &[&str]) -> (Ioc, File) {
+    let (mut master, slave) = terminal();
+    let stream = || Stdio::from(slave.try_clone().unwrap());
+    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+    std::fs::write(db.path(), "record(ai, \"X\") {}\n").unwrap();
+    let mut command = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
+    command.args(["--port", "0"]).args(args);
+    let repeater = named_port::HeldPort::udp();
+    command.env("EPICS_CA_REPEATER_PORT", repeater.port.to_string());
+    command.arg("-d").arg(db.path());
+    command.stdin(stream()).stdout(stream()).stderr(stream());
+    let tty = slave.as_raw_fd();
+    // SAFETY: setsid and ioctl are async-signal-safe; `tty` is open until
+    // the exec.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() == -1 || libc::ioctl(tty, libc::TIOCSCTTY, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let ioc = Ioc {
+        process: command.spawn().unwrap(),
+        _repeater: repeater,
+    };
+    let mut console = Vec::new();
+    let mut read = [0; 4096];
+    while !String::from_utf8_lossy(&console).contains("iocRun: All initialization complete") {
+        let n = master.read(&mut read).unwrap();
+        console.extend_from_slice(&read[..n]);
+    }
+    (ioc, master)
+}
+
+#[test]
+fn a_softioc_without_a_shell_outlives_its_terminal() {
+    let (mut ioc, terminal) = on_a_terminal(&["-S"]);
+    drop(terminal);
+    // absence-window: an IOC that runs on shows nothing to wait for.
+    let ended = ioc.ended(Duration::from_millis(500));
+    assert_eq!(ended, None, "it died with its terminal");
+}
+
+#[test]
+fn an_interactive_softioc_leaves_in_order_when_its_terminal_closes() {
+    let (mut ioc, terminal) = on_a_terminal(&[]);
+    drop(terminal);
+    let ended = ioc.ended(FACT_BUDGET).expect("it runs on without a shell");
+    assert_eq!((ended.code(), ended.signal()), (Some(0), None));
+}

@@ -4,9 +4,8 @@
 //! [`epics_base_rs::server::ioc_builder::IocBuilder`] and adds only
 //! CA-specific configuration (port, access security).
 
-// RTEMS-EXEC-MODEL-ALLOW(2): both tests bind the server's tokio::net TCP
-// listener, which needs the reactor. These run and pass in the
-// exec-backend suite on the tokio driver.
+// RTEMS-EXEC-MODEL-ALLOW(3): this file does not build on the exec backend —
+// `server/mod.rs` gates it on `tokio_backend`.
 #[cfg(feature = "experimental-rust-tls")]
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1968,75 +1967,6 @@ mod acf_reload_needs_no_runtime {
             loaded,
             "an off-runtime reload must reach the cell, not panic in the pool"
         );
-    }
-}
-
-#[cfg(test)]
-mod listeners_need_the_tokio_runtime {
-    //! The measurement behind `run`'s capability mint.
-    //!
-    //! Under `exec_backend`, `runtime::task::Reactor::current()` is a ZST that
-    //! never fails and whose `spawn` is a callback band. Minting `run`'s
-    //! listener capability from it therefore compiled, passed its own
-    //! `expect`, and put the accept loop on `cbMedium` — where the
-    //! `tokio::net::TcpStream` minted for the first accepted client panics
-    //! with *"there is no reactor running"*. Nothing on the default backend
-    //! can see it: there the same capability already *is* the tokio handle.
-    //!
-    //! The case is `exec_backend`-only for that reason, and deliberately
-    //! end-to-end: the
-    //! defect lives between binding a socket (which succeeds on either
-    //! backend, at construction) and answering on it, so only a client that
-    //! actually connects can tell the two apart.
-
-    // RTEMS-EXEC-MODEL-ALLOW(1): the case exists to prove the CA server serves
-    // a client with the exec backend selected, so this site is ungated on
-    // purpose and is measured green in the exec-backend suite.
-    #[cfg(exec_backend)]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_accepted_client_reads_a_value_on_the_exec_backend() {
-        let Some([tcp_port]) = named_port::rerun_holding_ports(
-            [named_port::HeldPort::tcp],
-            own_process::ca_name_servers,
-        ) else {
-            return;
-        };
-        let server = super::CaServer::builder()
-            .port(0)
-            .tcp_port(tcp_port)
-            .pv("EXEC:VAL", epics_base_rs::types::EpicsValue::Long(4242))
-            .build()
-            .await
-            .expect("build");
-
-        // `build()` bound both sockets, so there is no start-up race to wait
-        // out.
-        //
-        // Reached over `EPICS_CA_NAME_SERVERS` rather than a UDP search, and
-        // not for speed: this host runs other IOCs, and a broadcast search on
-        // 127.0.0.1 can be answered — or drowned — by any of them. A
-        // name-server entry dials one `host:port`, so the circuit under test
-        // is the one this test built.
-        let server = std::sync::Arc::new(server);
-        let serving = server.clone();
-        let server_task = tokio::spawn(async move {
-            let _ = serving.run().await;
-        });
-
-        let client = crate::client::CaClient::new()
-            .await
-            .expect("a client on this runtime");
-        let ch = client.create_channel("EXEC:VAL");
-        ch.wait_connected(std::time::Duration::from_secs(10))
-            .await
-            .expect("the accept loop answers on the exec backend");
-        let (_, value) = ch
-            .get_with_timeout(std::time::Duration::from_secs(10))
-            .await
-            .expect("a read completes over the accepted circuit");
-        assert_eq!(value.to_f64().unwrap_or(0.0) as i64, 4242);
-
-        server_task.abort();
     }
 }
 

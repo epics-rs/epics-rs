@@ -23,10 +23,8 @@
 //! you've cleared the network policy explicitly. There is no auth —
 //! treat this like `/proc`.
 
-// RTEMS-EXEC-MODEL-ALLOW(2): end_to_end_healthz and
-// reload_acf_runs_on_the_access_security_offload bind a tokio::net TCP
-// listener for a real request, which needs the reactor. These run and pass in the
-// exec-backend suite on the tokio driver.
+// RTEMS-EXEC-MODEL-ALLOW(2): this file does not build on the exec backend —
+// `server/mod.rs` gates it on `tokio_backend`.
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};

@@ -27,22 +27,30 @@ fn upstream(name: &str) -> (PvaServer, SocketAddr) {
     upstream_of(name, 1.0)
 }
 
-/// An upstream serving `name` at `value`.
-fn upstream_of(name: &str, value: f64) -> (PvaServer, SocketAddr) {
-    let pv = SharedPV::new();
+fn double(value: f64) -> PvField {
     let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
-    s.fields
-        .push(("value".into(), PvField::Scalar(ScalarValue::Double(value))));
+    s.set("value", PvField::Scalar(ScalarValue::Double(value)));
+    PvField::Structure(s)
+}
+
+/// An NTScalar double PV at `value`.
+fn double_pv(value: f64) -> SharedPV {
+    let pv = SharedPV::new();
     pv.open(
         FieldDesc::Structure {
             struct_id: "epics:nt/NTScalar:1.0".into(),
             fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
         },
-        PvField::Structure(s),
+        double(value),
     )
     .unwrap();
+    pv
+}
+
+/// An upstream serving `name` at `value`.
+fn upstream_of(name: &str, value: f64) -> (PvaServer, SocketAddr) {
     let source = SharedSource::new();
-    source.add(name, pv);
+    source.add(name, double_pv(value));
     let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
     let addr = server.tcp_addr();
     (server, addr)
@@ -498,4 +506,81 @@ async fn the_loss_of_one_upstream_closes_only_the_channels_open_on_it() {
         },
     )
     .await;
+}
+
+/// Monitors of a fast upstream go on past a flush and a drop of their names:
+/// each channel closes and its client opens it again, where a FINISH would
+/// have ended the monitor for good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_flushed_or_dropped_names_monitors_go_on() {
+    const NAMES: usize = 40;
+    const PEERS: usize = 10;
+    let source = SharedSource::new();
+    let name = |i: usize| format!("US:{i}");
+    let pvs: Vec<SharedPV> = (0..NAMES)
+        .map(|i| {
+            let pv = double_pv(0.0);
+            source.add(name(i), pv.clone());
+            pv
+        })
+        .collect();
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+    let (gw, _ds) = gateway(Arc::new(client(us.tcp_addr())), Duration::from_secs(60));
+    let downstream = SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port));
+
+    let (tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let mut tasks = tokio::task::JoinSet::new();
+    for peer in 0..PEERS {
+        let ds = client(downstream);
+        for i in 0..NAMES {
+            let (ds, tx, at) = (ds.clone(), tx.clone(), peer * NAMES + i);
+            tasks.spawn(async move {
+                ds.pvmonitor_events(&name(i), None, Default::default(), move |event| {
+                    let _ = tx.send(match event {
+                        MonitorEvent::Data { value, .. } => (at, value_of(&value)),
+                        MonitorEvent::Finished => (at, None),
+                        _ => return,
+                    });
+                })
+                .await
+            });
+        }
+    }
+    let posted = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let posting = Arc::clone(&posted);
+    tasks.spawn(async move {
+        loop {
+            let v = posting.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            for pv in &pvs {
+                pv.try_post(double(f64::from(v)));
+            }
+            // not-a-wait: the upstream's pace.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    });
+
+    let mut all_past = async |what: &str| {
+        let after = f64::from(posted.load(std::sync::atomic::Ordering::SeqCst));
+        let mut behind: std::collections::HashSet<usize> = (0..NAMES * PEERS).collect();
+        tokio::time::timeout(FACT_BUDGET, async {
+            while !behind.is_empty() {
+                let (at, value) = seen.recv().await.expect("the monitors run");
+                let value = value.unwrap_or_else(|| panic!("{what} finished monitor {at}"));
+                if value > after {
+                    behind.remove(&at);
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{} monitors got nothing after {what}", behind.len()));
+    };
+    all_past("the start").await;
+    for _ in 0..3 {
+        assert_eq!(gw.cache().flush().await, NAMES);
+        all_past("a flush").await;
+        for i in 0..NAMES {
+            assert!(gw.cache().drop_entry(&name(i)).await);
+        }
+        all_past("a drop").await;
+    }
 }

@@ -1321,6 +1321,9 @@ impl Drop for AbortOnDrop {
 /// have a bound of their own: `max_subscribers` limits those in use, and the
 /// cache keeps at most `max_entries` idle ones ([`Entries::idle`]).
 struct ChannelEntry {
+    /// Its name, and where the downstream channels open on it are.
+    upstream_name: String,
+    downstream: Arc<Downstream>,
     /// Upstream monitor variants for this channel, keyed by serialized
     /// downstream pvRequest bytes (see [`pv_request_key`]). pva2pva
     /// `ChannelCacheEntry::mon_entries`.
@@ -1738,9 +1741,22 @@ impl Drop for Reading {
     }
 }
 
+/// However an entry leaves the cache, the downstream channels open on it end
+/// before its monitors' queues do: a queue that ends while its channel is open
+/// is a FINISH, which the client takes for good. The hold ends first, so a
+/// channel attaching from then on closes itself ([`Downstream::attach`]).
+impl Drop for ChannelEntry {
+    fn drop(&mut self) {
+        self.upstream = None;
+        self.downstream.give_up(&self.upstream_name);
+    }
+}
+
 impl ChannelEntry {
-    fn new() -> Self {
+    fn new(upstream_name: &str, downstream: &Arc<Downstream>) -> Self {
         Self {
+            upstream_name: upstream_name.to_owned(),
+            downstream: Arc::clone(downstream),
             monitors: HashMap::new(),
             upstream: None,
         }
@@ -1852,11 +1868,16 @@ impl Entries {
     }
 
     /// Cache `entry` in place of the variant its key had.
-    fn place(&mut self, entry: &Arc<UpstreamEntry>, deferred: &mut Deferred) {
+    fn place(
+        &mut self,
+        entry: &Arc<UpstreamEntry>,
+        downstream: &Arc<Downstream>,
+        deferred: &mut Deferred,
+    ) {
         let replaced = self
             .channels
             .entry(entry.pv_name.clone())
-            .or_insert_with(ChannelEntry::new)
+            .or_insert_with(|| ChannelEntry::new(&entry.pv_name, downstream))
             .monitors
             .insert(entry.req_key.clone(), Arc::clone(entry));
         if let Some(replaced) = replaced {
@@ -1895,7 +1916,9 @@ impl Entries {
             .monitors
             .extend(channel.monitors.remove(&entry.req_key));
         if channel.monitors.is_empty() && channel.upstream.is_none() {
-            self.channels.remove(&entry.pv_name);
+            deferred
+                .channels
+                .extend(self.channels.remove(&entry.pv_name));
         } else {
             self.offer(&entry.pv_name);
         }
@@ -1910,7 +1933,7 @@ impl Entries {
         for entry in channel.monitors.values() {
             self.idle.withdraw(&Variant(Arc::clone(entry)));
         }
-        deferred.channel(channel);
+        deferred.channels.push(channel);
         true
     }
 
@@ -1966,6 +1989,7 @@ impl Entries {
 /// (`pvxs_gw.cpp:855-870`, `:905-936`).
 #[derive(Default)]
 struct Deferred {
+    channels: Vec<ChannelEntry>,
     monitors: Vec<Arc<UpstreamEntry>>,
     spares: Vec<Unplaced>,
     starts: Vec<Unplaced>,
@@ -1974,20 +1998,16 @@ struct Deferred {
 }
 
 impl Deferred {
-    fn channel(&mut self, channel: ChannelEntry) {
-        self.monitors.extend(channel.monitors.into_values());
-        self.holds.extend(channel.upstream);
-    }
-
     fn run(self, reactor: &Reactor) {
         let Self {
+            channels,
             monitors,
             spares,
             starts,
             holds,
             wakes,
         } = self;
-        drop((monitors, spares, holds));
+        drop((holds, channels, monitors, spares));
         for Unplaced { entry, task } in starts {
             let task = spawn_unlocked(reactor, task);
             let _ = entry.monitor_task.set(AbortOnDrop(task.abort_handle()));
@@ -2797,7 +2817,7 @@ impl ChannelCache {
                     }
                     let entry = Arc::clone(&fresh.entry);
                     entry.poke();
-                    entries.place(&entry, deferred);
+                    entries.place(&entry, &self.downstream, deferred);
                     deferred.starts.push(fresh);
                     entry
                 };
@@ -3030,7 +3050,7 @@ impl ChannelCache {
             entries
                 .channels
                 .entry(pv_name.to_string())
-                .or_insert_with(ChannelEntry::new)
+                .or_insert_with(|| ChannelEntry::new(pv_name, &self.downstream))
                 .upstream
                 .replace(fresh),
         );
@@ -3181,13 +3201,19 @@ impl ChannelCache {
             idle,
             opening,
         } = &mut *entries;
-        channels.retain(|name, channel| {
+        let Deferred {
+            channels: emptied,
+            monitors,
+            holds,
+            ..
+        } = evicted;
+        let empty = |name: &String, channel: &mut ChannelEntry| {
             let had_monitors = !channel.monitors.is_empty();
             // Evict idle monitor variants within the channel, then drop the
             // channel itself once it holds no variant. cacheSize / the
             // cleaner counter are channel-level, so an evicted variant of a
             // still-busy channel does not count as a removed channel.
-            evicted.monitors.extend(
+            monitors.extend(
                 channel
                     .monitors
                     .extract_if(|_, entry| {
@@ -3215,7 +3241,7 @@ impl ChannelCache {
             // exactly one idle tick, unless the downstream side needs it, as
             // p4p's sweep skips an upstream a downstream channel holds
             // (pvxs_gw.cpp:919).
-            evicted.holds.extend(channel.upstream.take_if(|hold| {
+            holds.extend(channel.upstream.take_if(|hold| {
                 !self.downstream.needs(name, &hold.link) && !hold.link.take_poke()
             }));
             if channel.opening_alone().is_none() {
@@ -3223,8 +3249,9 @@ impl ChannelCache {
             } else if had_monitors {
                 opening.offer(name.clone());
             }
-            !channel.monitors.is_empty() || channel.upstream.is_some()
-        });
+            channel.monitors.is_empty() && channel.upstream.is_none()
+        };
+        emptied.extend(channels.extract_if(empty).map(|(_, channel)| channel));
         // pva2pva bumps `cleanerRuns` every sweep and `cleanerDust` by the
         // number of evicted CHANNELS (`chancache.cpp:112-124`,
         // `p2pApp/server.cpp:182-198`); both surface in the operator
@@ -3326,34 +3353,19 @@ impl ChannelCache {
     /// with it every nested `UpstreamEntry`), then returns the number of
     /// channels removed.
     ///
-    /// Each removed entry's `AbortOnDrop` aborts its upstream monitor
-    /// task once the last `Arc<UpstreamEntry>` is released; any live
-    /// downstream monitor's queue simply stops receiving events (the
-    /// next downstream search re-opens a fresh upstream monitor). This mirrors `pva2pva`'s manual
-    /// channel-cache drop.
-    ///
-    /// As the single removal owner, flush also closes every downstream
-    /// channel open on a dropped entry, once its puts and RPCs are answered,
-    /// not merely starving it of events.
+    /// Every downstream channel open on a removed entry closes, once its puts
+    /// and RPCs are answered, and its client's next search opens a fresh
+    /// upstream monitor.
     /// pva2pva drops the `ChannelCacheEntry` and `channel->destroy()` fans
     /// `DESTROYED` to every `GWChannel` (chancache.cpp:76-99), so no
     /// downstream channel outlives its entry to bind to the one the next
     /// search creates.
     pub async fn flush(&self) -> usize {
-        let names: Vec<String> = self.locked(|entries, deferred| {
+        self.locked(|entries, deferred| {
             let Entries { channels, .. } = std::mem::take(entries);
-            channels
-                .into_iter()
-                .map(|(name, channel)| {
-                    deferred.channel(channel);
-                    name
-                })
-                .collect()
-        });
-        for name in &names {
-            self.downstream.give_up(name);
-        }
-        names.len()
+            deferred.channels.extend(channels.into_values());
+            deferred.channels.len()
+        })
     }
 
     /// B6: drop the cached channel for an exact PV name, taking all its
@@ -3361,14 +3373,9 @@ impl ChannelCache {
     /// the channel, so every variant under it goes). Returns `true` if the
     /// channel was present and removed.
     ///
-    /// On a removal, also closes the downstream channels open on it (same
-    /// rationale as [`Self::flush`]).
+    /// The downstream channels open on it close, as in [`Self::flush`].
     pub async fn drop_entry(&self, pv_name: &str) -> bool {
-        let found = self.locked(|entries, deferred| entries.remove_channel(pv_name, deferred));
-        if found {
-            self.downstream.give_up(pv_name);
-        }
-        found
+        self.locked(|entries, deferred| entries.remove_channel(pv_name, deferred))
     }
 
     /// Test-only: insert a synthetic, parked entry under `pv_name` so
@@ -3435,7 +3442,7 @@ impl ChannelCache {
             .lock()
             .channels
             .entry(pv_name.to_string())
-            .or_insert_with(ChannelEntry::new)
+            .or_insert_with(|| ChannelEntry::new(pv_name, &self.downstream))
             .monitors
             .insert(req_key, entry.clone());
         entry
@@ -3452,7 +3459,7 @@ impl ChannelCache {
             .lock()
             .channels
             .entry(pv_name.to_string())
-            .or_insert_with(ChannelEntry::new)
+            .or_insert_with(|| ChannelEntry::new(pv_name, &self.downstream))
             .upstream = Some(hold);
     }
 
@@ -3464,7 +3471,7 @@ impl ChannelCache {
         entries
             .channels
             .entry(pv_name.to_string())
-            .or_insert_with(ChannelEntry::new)
+            .or_insert_with(|| ChannelEntry::new(pv_name, &self.downstream))
             .upstream = Some(hold);
         entries.offer(pv_name);
     }
@@ -4345,7 +4352,7 @@ mod tests {
             .lock()
             .channels
             .entry(pv_name.into())
-            .or_insert_with(ChannelEntry::new)
+            .or_insert_with(|| ChannelEntry::new(pv_name, &cache.downstream))
             .monitors
             .insert(pv_request_key(None).unwrap(), entry.clone());
         entry
@@ -6744,6 +6751,50 @@ mod tests {
         assert!(closed.try_recv().is_err());
     }
 
+    /// A removed name's channels close before its monitors' queues end, which
+    /// on an open channel is a FINISH its client takes for good.
+    #[epics_base_rs::epics_test]
+    async fn a_removed_names_channels_close_before_its_monitors_end() {
+        /// Whether the channel had closed when its monitor's queue ended.
+        struct AtEnd {
+            closed: parking_lot::Mutex<tokio::sync::mpsc::UnboundedReceiver<ChannelControl>>,
+            first: OnceLock<bool>,
+        }
+        impl std::task::Wake for AtEnd {
+            fn wake(self: Arc<Self>) {
+                self.first
+                    .get_or_init(|| self.closed.lock().try_recv().is_ok());
+            }
+        }
+        for flush in [true, false] {
+            let cache = ChannelCache::new(
+                crate::test_reactor(),
+                Arc::new(PvaClient::builder().build()),
+                Period::new(Duration::from_secs(60)).unwrap(),
+            );
+            let (tx, closed) = tokio::sync::mpsc::unbounded_channel();
+            cache.insert_test_connection("US:M").await;
+            let mut monitor = cache.insert_parked("US:M", Vec::new()).fanout.subscribe();
+            cache.attach_downstream("US:M", &ChannelControl::new(1, tx));
+            let at_end = Arc::new(AtEnd {
+                closed: closed.into(),
+                first: OnceLock::new(),
+            });
+            let waker = Arc::clone(&at_end).into();
+            let cx = &mut std::task::Context::from_waker(&waker);
+            let mut next = std::pin::pin!(monitor.updates.recv());
+            assert!(next.as_mut().poll(cx).is_pending());
+
+            if flush {
+                assert_eq!(cache.flush().await, 1);
+            } else {
+                assert!(cache.drop_entry("US:M").await);
+            }
+            assert!(matches!(next.poll(cx), std::task::Poll::Ready(None)));
+            assert_eq!(at_end.first.get(), Some(&true), "flush: {flush}");
+        }
+    }
+
     /// One PV asked for under several distinct pvRequests is ONE cached
     /// channel with several unique subscriptions — pva2pva keys the top-level
     /// `ChannelCache::entries` by channel name and nests the per-pvRequest
@@ -7245,7 +7296,9 @@ mod tests {
                         "the first pass evicted the offered hold (monitored: {monitored})"
                     );
                     cache.locked(|entries, deferred| {
-                        deferred.channel(entries.channels.remove("US:FREED").unwrap());
+                        deferred
+                            .channels
+                            .extend(entries.channels.remove("US:FREED"));
                     });
                 }
             })));

@@ -106,6 +106,7 @@ mod unbounded_op_timeout;
 mod warm_get_cache_after_destroy;
 mod warm_get_is_keyed_by_its_request;
 mod warm_get_lost_route_runs_again;
+mod warm_get_partial_replies;
 mod warm_get_reply_fault_resets_circuit;
 mod wire_golden_complex_types;
 mod wire_golden_decode_roundtrip;

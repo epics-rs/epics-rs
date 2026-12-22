@@ -672,6 +672,9 @@ mod tests {
             .await
             .unwrap();
         let forwarded = saw(&member, b"pre.start.forward").await;
+        // The collector woke the responder before that forward: let it take the
+        // group SEARCH off its queue before `start`.
+        tokio::task::yield_now().await;
 
         let pv = SharedPV::new();
         pv.open(f64::descriptor(), f64::to_pv_field(&1.0)).unwrap();

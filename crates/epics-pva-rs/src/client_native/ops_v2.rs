@@ -37,7 +37,7 @@ use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem, VariantValue,
 };
 
-use super::channel::Channel;
+use super::channel::{Channel, Sent};
 use super::decode::{
     Frame, GetFieldResponse, OpDataResponse, OpResponse, decode_get_field_response,
     decode_op_response,
@@ -446,9 +446,9 @@ pub struct MarkedRead {
     pub desc: Arc<FieldDesc>,
     /// The decoded value.
     pub value: PvField,
-    /// The reply's changed bitset, numbered against `desc`, or `None` when
-    /// the root bit (0) was set — the wire's way of saying "the whole
-    /// structure".
+    /// The reply's changed bitset, numbered against `desc`, or `None` for
+    /// the whole structure: the root bit (0) was set, or the client filled
+    /// the fields the reply left out from the op's earlier ones.
     pub marked: Option<BitSet>,
     /// The server that answered, pvxs `Result::peerName`
     /// (`clientget.cpp:568`): the channel may be bound elsewhere by now.
@@ -616,7 +616,7 @@ async fn op_get_attempt(channel: &Arc<Channel>, get: OneShotGet<'_>) -> PvaResul
     let order = server.byte_order();
     let pv_req = get.pv_request(order);
 
-    if let Some(warm) = take_warm_get(channel, &server, sid, &pv_req) {
+    if let Some(mut warm) = take_warm_get(channel, &server, sid, &pv_req) {
         let codec = PvaCodec {
             big_endian: matches!(order, ByteOrder::Big),
         };
@@ -625,10 +625,11 @@ async fn op_get_attempt(channel: &Arc<Channel>, get: OneShotGet<'_>) -> PvaResul
         // neither pvxs nor this crate's server answers an ioid it forgot
         // (`serverget.cpp:421-428`), so a cold retry would run the source's
         // GET twice. The op is not kept, and its drop ends it as `_cancel`.
-        let d = try_warm_get(&server, &codec, &warm).await??;
-        let read = marked_read(&warm.intro, d, server.addr);
-        channel.cached_get.lock().keep(warm);
-        return Ok(read);
+        if let Some(d) = try_warm_get(&server, &codec, &mut warm).await?? {
+            let read = marked_read(&warm.intro, d, server.addr);
+            channel.cached_get.lock().keep(warm);
+            return Ok(read);
+        }
     }
     one_shot_on(channel, server, sid, order, get, &pv_req).await
 }
@@ -698,24 +699,56 @@ impl<'a> OneShotOp for OneShotGet<'a> {
     fn keep(
         &self,
         channel: &Arc<Channel>,
-        server: &Arc<ServerConn>,
+        op: &IoidGuard,
         sid: u32,
-        ioid: u32,
         intro: &Arc<FieldDesc>,
         pv_request: &[u8],
+        read: &MarkedRead,
     ) -> bool {
-        if !server.make_ioid_reusable(ioid) {
+        // A field option such as pvDatabase's `deadband` or `ignore` has
+        // the op's later replies leave out changes, not only what is
+        // unchanged.
+        if self.request.is_some() && has_field_options(pv_request, op.server.byte_order()) {
+            return false;
+        }
+        if !op.server.make_ioid_reusable(op.ioid) {
             return false;
         }
         channel.cached_get.lock().keep(super::channel::CachedGet {
-            server: Arc::downgrade(server),
+            server: Arc::downgrade(&op.server),
             sid,
-            ioid,
+            ioid: op.ioid,
             intro: intro.clone(),
+            sent: match &read.marked {
+                Some(marks) => Sent::Marks(marks.clone()),
+                None => Sent::Whole(read.value.clone()),
+            },
             request: pv_request.into(),
         });
         true
     }
+}
+
+/// Whether an encoded pvRequest sets an option on a field
+/// (`field(value[deadband=abs:1.0])`). The field tree is the request's
+/// `field` structure, or without one the whole request, as pvDatabase's
+/// `PVCopy::create` has it.
+fn has_field_options(pv_request: &[u8], order: ByteOrder) -> bool {
+    fn any(desc: &FieldDesc) -> bool {
+        matches!(desc, FieldDesc::Structure { fields, .. }
+            if fields.iter().any(|(name, member)| name == "_options" || any(member)))
+    }
+    let mut cur = std::io::Cursor::new(pv_request);
+    let Ok(request) = crate::pvdata::encode::decode_type_desc(&mut cur, order) else {
+        return false;
+    };
+    let field = match &request {
+        FieldDesc::Structure { fields, .. } => fields.iter().find_map(|(name, member)| {
+            (name == "field" && matches!(member, FieldDesc::Structure { .. })).then_some(member)
+        }),
+        _ => None,
+    };
+    any(field.unwrap_or(&request))
 }
 
 /// Take the channel's cached GET op opened with `pv_request`, if any.
@@ -753,13 +786,93 @@ fn take_warm_get(
 async fn try_warm_get(
     server: &Arc<super::server_conn::ServerConn>,
     codec: &PvaCodec,
-    warm: &super::channel::CachedGet,
-) -> PvaResult<PvaResult<OpDataResponse>> {
+    warm: &mut super::channel::CachedGet,
+) -> PvaResult<PvaResult<Option<OpDataResponse>>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     server.arm_ioid_reusable(warm.ioid, tx)?;
     server.send_for_channel_sync(warm.sid, codec.build_get(warm.sid, warm.ioid))?;
     let frame = await_oneshot_frame(rx).await?;
-    get_exec_reply(server, warm.sid, &frame, &warm.intro)
+    warm_exec_reply(server, warm, &frame)
+}
+
+/// A kept op's exec reply ([`get_exec_reply`]), completed from what the op
+/// has [`Sent`]; `None` when only a fresh op's reply tells the fields it
+/// leaves out.
+pub(super) fn warm_exec_reply(
+    server: &ServerConn,
+    warm: &mut super::channel::CachedGet,
+    frame: &Frame,
+) -> PvaResult<PvaResult<Option<OpDataResponse>>> {
+    let reply = get_exec_reply(server, warm.sid, frame, &warm.intro)?;
+    Ok(reply.map(|mut d| {
+        match &mut warm.sent {
+            // Twice whole: this server sends the whole value each time, so
+            // the copy is not needed.
+            Sent::Whole(_) if d.changed.get(0) => warm.sent = Sent::Marks(d.changed.clone()),
+            Sent::Whole(value) => {
+                crate::pvdata::copy_marked(&warm.intro, &d.changed, 0, &d.value, value);
+                d.value.clone_from(value);
+                d.changed.set(0);
+            }
+            Sent::Marks(marks) if d.changed.covers(marks) => marks.union_with(&d.changed),
+            Sent::Marks(_) => return None,
+        }
+        Some(d)
+    }))
+}
+
+/// The complete value a [`PutSession`]'s readbacks have read. A server may
+/// answer a later one with only the changes since the earlier one, so each
+/// goes through [`Self::complete`], as pvxs keeps `info->prototype`
+/// (`clientget.cpp:464-470`).
+struct LastValue {
+    value: Complete,
+    /// Every leaf a reply of the op marked.
+    marked: BitSet,
+}
+
+enum Complete {
+    /// A data reply that marked all the replies before it did, undecoded: a
+    /// server that sends its whole value each time sends no other.
+    Reply(Frame),
+    Merged(PvField),
+}
+
+impl LastValue {
+    /// After the op's first data reply, which marked `marked`.
+    fn of(reply: Frame, marked: BitSet) -> Self {
+        Self {
+            value: Complete::Reply(reply),
+            marked,
+        }
+    }
+
+    /// Fills the fields `d`, decoded from the op's next `reply`, left out
+    /// with what the earlier replies brought. `d.changed` stays the reply's.
+    fn complete(
+        &mut self,
+        intro: &FieldDesc,
+        reply: Frame,
+        d: &mut OpDataResponse,
+    ) -> PvaResult<()> {
+        let before = std::mem::replace(&mut self.value, Complete::Reply(reply));
+        let whole = d.changed.covers(&self.marked);
+        self.marked.union_with(&d.changed);
+        if whole {
+            return Ok(());
+        }
+        let mut value = match before {
+            Complete::Merged(value) => value,
+            Complete::Reply(reply) => match decode_op_response(&reply, Some(intro))? {
+                OpResponse::Data(d) => d.value,
+                other => unreachable!("kept as a data reply: {other:?}"),
+            },
+        };
+        crate::pvdata::copy_marked(intro, &d.changed, 0, &d.value, &mut value);
+        d.value.clone_from(&value);
+        self.value = Complete::Merged(value);
+        Ok(())
+    }
 }
 
 /// The one check of a GET exec reply, cold or warm: pvxs takes only a data
@@ -767,7 +880,7 @@ async fn try_warm_get(
 /// (`clientget.cpp:487-503`). The inner error is the server's refusal: a
 /// data-phase failure arrives as a status-only reply (the request subcmd
 /// echoed, no bitset or value), which decodes to `OpResponse::Status`.
-pub(super) fn get_exec_reply(
+fn get_exec_reply(
     server: &ServerConn,
     sid: u32,
     frame: &Frame,
@@ -1152,11 +1265,11 @@ trait OneShotOp: Copy {
     fn keep(
         &self,
         _: &Arc<Channel>,
-        _: &Arc<ServerConn>,
-        _: u32,
+        _: &IoidGuard,
         _: u32,
         _: &Self::Intro,
         _: &[u8],
+        _: &Self::Out,
     ) -> bool {
         false
     }
@@ -1239,7 +1352,9 @@ async fn one_shot_on<O: OneShotOp>(
 
     // Free the router slot before this attempt's frames: freed after them,
     // glibc's free lists cost a multi-field PUT 0.4% more instructions.
-    if result.is_ok() && op.keep(channel, &server, sid, ioid, &intro, pv_req) {
+    if let Ok(out) = &result
+        && op.keep(channel, &ioid_guard, sid, &intro, pv_req, out)
+    {
         ioid_guard.keep();
     } else {
         ioid_guard.done();
@@ -2074,6 +2189,8 @@ pub async fn op_put_open(
         _held: held,
         order,
         intro,
+        last: None,
+        owed: BitSet::new(),
         unanswered: None,
         _channel: channel,
     })
@@ -2092,6 +2209,10 @@ pub struct PutSession {
     _held: HeldIoid,
     order: ByteOrder,
     intro: Arc<FieldDesc>,
+    /// `None` before the first readback.
+    last: Option<LastValue>,
+    /// Marked by a readback and not yet returned by [`Self::get`].
+    owed: BitSet,
     /// A request went out and its reply is still on `stream`: the call that
     /// sent it was dropped before taking it. Written only by
     /// [`PutSession::send_request`] and [`PutSession::take_reply`], each in
@@ -2144,23 +2265,33 @@ impl PutSession {
 
     /// The op's readback, pvxs's `reExecGet` (`client.h:150-154`): the
     /// present value, of [`Self::introspection`]'s type, and the leaves the
-    /// server marked in it. Leaves the op open.
+    /// server marked since the last readback returned. Leaves the op open.
     pub async fn get(&mut self) -> Result<(PvField, BitSet), PutError> {
         self.read_past_unanswered().await?;
         let codec = PvaCodec {
             big_endian: self.order.is_big(),
         };
         self.send_request(codec.build_put_get(self.sid, self.ioid), Unanswered::Get)?;
-        let frame = self
-            .take_reply()
-            .await
-            .map_err(PutError::Sent)?
-            .settle()
-            .await;
-        put_readback_reply(&self.server, self.sid, &frame, &self.intro)
-            .and_then(|r| r)
-            .map(|d| (d.value, d.changed))
-            .map_err(PutError::Sent)
+        let reply = self.take_reply().await.map_err(PutError::Sent)?;
+        let read = self.readback(&reply);
+        reply.settle().await;
+        let d = read.and_then(|r| r).map_err(PutError::Sent)?;
+        Ok((d.value, std::mem::take(&mut self.owed)))
+    }
+
+    /// A readback's reply, completed in the step that took it: the server
+    /// counts it as sent though the call that asked for it is dropped.
+    fn readback(&mut self, reply: &Reply) -> PvaResult<PvaResult<OpDataResponse>> {
+        let mut read = put_readback_reply(&self.server, self.sid, reply.frame(), &self.intro)?;
+        if let Ok(d) = &mut read {
+            let reply = reply.frame().clone();
+            match &mut self.last {
+                Some(last) => last.complete(&self.intro, reply, d)?,
+                None => self.last = Some(LastValue::of(reply, d.changed.clone())),
+            }
+            self.owed.union_with(&d.changed);
+        }
+        Ok(read)
     }
 
     /// Reads the reply a dropped call left on `stream`, so the next one reads
@@ -2169,21 +2300,15 @@ impl PutSession {
         let Some(kind) = self.unanswered else {
             return Ok(());
         };
-        let stale = self
-            .take_reply()
-            .await
-            .map_err(PutError::NotSent)?
-            .settle()
-            .await;
-        match kind {
-            Unanswered::Put => put_done_reply(&self.server, self.sid, &stale, &self.intro)
-                .map(drop)
-                .map_err(PutError::NotSent)?,
-            Unanswered::Get => put_readback_reply(&self.server, self.sid, &stale, &self.intro)
-                .map(drop)
-                .map_err(PutError::NotSent)?,
-        }
-        Ok(())
+        let stale = self.take_reply().await.map_err(PutError::NotSent)?;
+        let read = match kind {
+            Unanswered::Put => {
+                put_done_reply(&self.server, self.sid, stale.frame(), &self.intro).map(drop)
+            }
+            Unanswered::Get => self.readback(&stale).map(drop),
+        };
+        stale.settle().await;
+        read.map_err(PutError::NotSent)
     }
 
     /// Queues `frame`, a request the server answers on the op, and records

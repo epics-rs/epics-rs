@@ -156,9 +156,22 @@ pub(crate) struct CachedGet {
     pub(crate) sid: u32,
     pub(crate) ioid: u32,
     pub(crate) intro: Arc<crate::pvdata::FieldDesc>,
+    pub(crate) sent: Sent,
     /// The INIT pvRequest the op was opened with, as encoded on the wire:
     /// only a GET sending the same bytes may re-exec it.
     pub(crate) request: Box<[u8]>,
+}
+
+/// What a kept op has sent, which tells how to read a later reply that
+/// leaves fields out.
+pub(crate) enum Sent {
+    /// The value, after a first reply that marked the whole structure: a
+    /// field left out later is unchanged, as in pvDatabase's
+    /// `ChannelGetLocal::get`.
+    Whole(crate::pvdata::PvField),
+    /// The marks of its replies: a field left out later may be unchanged or
+    /// no longer set, and only a fresh op's reply tells.
+    Marks(crate::proto::BitSet),
 }
 
 /// A channel's kept GET ops, at most [`WarmGets::BOUND`], least recently

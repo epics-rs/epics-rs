@@ -120,6 +120,19 @@ impl BitSet {
         }
     }
 
+    /// True iff these marks take in every field `other` marks: all of its
+    /// bits, or bit 0, the whole structure.
+    #[cfg(feature = "client")]
+    pub(crate) fn covers(&self, other: &BitSet) -> bool {
+        let mine = self.bytes.iter().copied().chain(std::iter::repeat(0));
+        self.get(0)
+            || other
+                .bytes
+                .iter()
+                .zip(mine)
+                .all(|(&b, mine)| b & !mine == 0)
+    }
+
     /// True iff no bits are set.
     pub fn is_empty(&self) -> bool {
         self.bytes.iter().all(|&b| b == 0)

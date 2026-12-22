@@ -18,7 +18,6 @@ use std::io::Cursor;
 
 use super::buffer::{ByteOrder, DecodeError, ReadExt, WriteExt};
 use super::string::{decode_string, encode_string_into};
-use crate::decode_err;
 
 /// Severity / kind of a `Status`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,8 +158,9 @@ impl Status {
         if kind_byte == 0xFF {
             return Ok(Status::OkNoMsg);
         }
-        let kind = StatusKind::from_byte(kind_byte)
-            .ok_or_else(|| decode_err!("unknown status kind 0x{kind_byte:02X}"))?;
+        // A kind this version does not know fails the operation, not the
+        // stream (pvxs `pvaproto.h:469-471`).
+        let kind = StatusKind::from_byte(kind_byte).unwrap_or(StatusKind::Fatal);
         let message = decode_string(cur, order)?.unwrap_or_default();
         let stack = decode_string(cur, order)?.unwrap_or_default();
         Ok(Status::Detailed {
@@ -279,6 +279,27 @@ mod tests {
             s.encode(ByteOrder::Little),
             vec![0x02, 0x04, b'o', b'o', b'p', b's', 0x00]
         );
+    }
+
+    #[test]
+    fn an_unknown_kind_is_fatal_and_read_to_its_end() {
+        for kind in [0x04, 0x7F, 0xFE] {
+            let mut buf = Status::error_with_location("a.rs", 7, "why").encode(ByteOrder::Little);
+            buf[0] = kind;
+            let end = buf.len() as u64;
+            buf.extend_from_slice(b"rest");
+            let mut cur = Cursor::new(buf.as_slice());
+            let got = Status::decode(&mut cur, ByteOrder::Little).unwrap();
+            assert_eq!(cur.position(), end, "kind {kind:#04x}");
+            assert_eq!(
+                got,
+                Status::Detailed {
+                    kind: StatusKind::Fatal,
+                    message: "why".into(),
+                    stack: "a.rs:7".into(),
+                }
+            );
+        }
     }
 
     #[test]

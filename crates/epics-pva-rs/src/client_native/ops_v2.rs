@@ -35,7 +35,8 @@ use crate::proto::{BitSet, ByteOrder, Command, PvaHeader, QosFlags, WriteExt};
 use crate::pv_request::{build_pv_request_fields, build_pv_request_value_only};
 use crate::pvdata::encode::{default_value_for, encode_pv_field, encode_type_desc};
 use crate::pvdata::{
-    FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem, VariantValue,
+    FieldDesc, Pairing, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem,
+    VariantValue,
 };
 
 use super::channel::{Channel, Sent};
@@ -1562,16 +1563,24 @@ fn assign_at_path(root: &mut PvField, desc: &FieldDesc, parts: &[&str], leaf: Pv
 /// inlined into `assign_at_path`, it cost a one-field PUT +0.4-0.6% cycles.
 #[inline(never)]
 fn write_over(dst: &mut PvField, desc: &FieldDesc, leaf: PvField) {
-    match leaf {
-        PvField::Structure(src)
-            if matches!(desc, FieldDesc::Structure { .. })
-                && matches!(dst, PvField::Structure(_)) =>
-        {
-            for (name, member) in src.fields {
-                assign_at_path(dst, desc, &[&name], member);
-            }
+    let (PvField::Structure(to), FieldDesc::Structure { fields, .. }) = (&mut *dst, desc) else {
+        *dst = leaf;
+        return;
+    };
+    let PvField::Structure(mut src) = leaf else {
+        *dst = leaf;
+        return;
+    };
+    let (mut typed, mut held) = (Pairing::default(), Pairing::default());
+    for i in 0..src.fields.len() {
+        let Some(at) = typed.find(&src.fields, i, fields) else {
+            continue;
+        };
+        let member = std::mem::replace(&mut src.fields[i].1, PvField::Null);
+        match held.find(fields, at, &to.fields) {
+            Some(k) => write_over(&mut to.fields[k].1, &fields[at].1, member),
+            None => to.fields.push((fields[at].0.clone(), member)),
         }
-        leaf => *dst = leaf,
     }
 }
 
@@ -1772,12 +1781,12 @@ pub fn effective_typed_put_path(intro: &FieldDesc, field_path: &str) -> String {
 fn value_put_delta(intro: &FieldDesc, value: &PvField) -> PvaResult<(PvField, BitSet)> {
     let (path, leaf) = match (intro.bit_for_path("value"), value) {
         (None, _) => ("", value),
-        (Some(_), PvField::Structure(s)) => (
-            "value",
-            s.get_field("value").ok_or_else(|| {
+        (Some(_), PvField::Structure(s)) => {
+            let at = member_named(&s.fields, "value")?.ok_or_else(|| {
                 PvaError::InvalidValue("whole-value PUT structure has no 'value' member".into())
-            })?,
-        ),
+            })?;
+            ("value", &s.fields[at].1)
+        }
         (Some(_), _) => ("value", value),
     };
     build_field_delta(intro, &[(path.to_string(), PutLeaf::Typed(leaf.clone()))])
@@ -5161,7 +5170,7 @@ fn with_value(
     let FieldDesc::Structure { fields, struct_id } = intro else {
         return value(intro);
     };
-    let Some(at) = fields.iter().position(|(n, _)| n == "value") else {
+    let Some(at) = member_named(fields, "value")? else {
         return value(intro);
     };
     let mut s = PvStructure::new(struct_id);
@@ -5260,15 +5269,13 @@ fn resolve_enum_index(token: &[u8], choices: Option<&[PvString]>) -> PvaResult<i
 /// array.
 fn build_enum_value_delta(intro: &FieldDesc, index: i32) -> PvaResult<(PvField, BitSet)> {
     let mut value = delta_root(intro);
+    let (bit, _) = put_target(intro, "value.index")?;
     assign_at_path(
         &mut value,
         intro,
         &["value", "index"],
         PvField::Scalar(ScalarValue::Int(index)),
     );
-    let bit = intro.bit_for_path("value.index").ok_or_else(|| {
-        PvaError::InvalidValue("enum prototype has no value.index field".to_string())
-    })?;
     let mut changed = BitSet::new();
     changed.set(bit);
     Ok((value, changed))
@@ -5366,30 +5373,27 @@ fn assign_fields(
     mut changed: BitSet,
     assignments: &[(String, PutLeaf)],
 ) -> PvaResult<(PvField, BitSet)> {
-    let missing = |path: &str| {
-        PvaError::InvalidValue(format!("field path '{path}' not present in introspection"))
-    };
     // (bit, call index): a field's bit precedes its members', the one
     // order key order decides, and the index keeps call order within a bit.
-    let mut stack = [(0, 0); 4];
+    let mut stack = [(0, 0, intro); 4];
     let mut heap;
-    let order: &mut [(usize, usize)] = match stack.get_mut(..assignments.len()) {
+    let order: &mut [(usize, usize, &FieldDesc)] = match stack.get_mut(..assignments.len()) {
         Some(order) => order,
         None => {
-            heap = vec![(0, 0); assignments.len()];
+            heap = vec![(0, 0, intro); assignments.len()];
             &mut heap
         }
     };
     for (slot, (i, (path, _))) in order.iter_mut().zip(assignments.iter().enumerate()) {
-        *slot = (intro.bit_for_path(path).ok_or_else(|| missing(path))?, i);
+        let (bit, desc) = put_target(intro, path)?;
+        *slot = (bit, i, desc);
     }
     if order.len() > 1 {
-        order.sort_unstable();
+        order.sort_unstable_by_key(|&(bit, i, _)| (bit, i));
     }
-    for &(bit, i) in &*order {
+    for &(bit, i, desc) in &*order {
         let (path, leaf) = &assignments[i];
         let parts: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-        let desc = field_desc_at_path(intro, &parts).ok_or_else(|| missing(path))?;
         let cur = field_at_path(&value, &parts);
         let Some(pv) = leaf_into_field(desc, cur, leaf, bit, &mut changed)? else {
             continue;
@@ -5438,7 +5442,8 @@ fn struct_refuses(source: &FieldDesc) -> PvaError {
 /// `NoField` for one the target lacks (`data.cpp:746-756`). A structure
 /// it only marks, when the source's is marked (`:739-744`, `:759-760`),
 /// and no typed structure is, so none is marked and one holding no leaf
-/// may be absent or sit over a leaf.
+/// may be absent or sit over a leaf. The members of a name the types repeat
+/// go in order, the nth into the nth.
 fn members_into(
     struct_id: &str,
     fields: &[(String, FieldDesc)],
@@ -5452,43 +5457,45 @@ fn members_into(
         PvaError::InvalidValue(format!("field '{name}' not present in target structure"))
     };
     let mut out = PvStructure::new(struct_id);
-    for (name, member) in &src.fields {
+    let (mut typed, mut target, mut held) =
+        (Pairing::default(), Pairing::default(), Pairing::default());
+    for (i, (name, member)) in src.fields.iter().enumerate() {
         let member_ty = match src_ty {
             Some(FieldDesc::Structure { fields, .. }) => {
-                fields.iter().find(|(n, _)| n == name).map(|(_, d)| d)
+                typed.find(&src.fields, i, fields).map(|at| &fields[at].1)
             }
             _ => None,
         };
-        let mut child_bit = bit + 1;
-        let child = fields.iter().find_map(|(n, d)| {
-            if n == name {
-                Some(d)
-            } else {
-                child_bit += d.total_bits();
-                None
+        let at = target.find(&src.fields, i, fields);
+        let child_cur = match (at, cur) {
+            (Some(at), Some(PvField::Structure(c))) => {
+                held.find(fields, at, &c.fields).map(|k| &c.fields[k].1)
             }
-        });
-        let child_cur = match cur {
-            Some(PvField::Structure(c)) => c.get_field(name),
             _ => None,
         };
-        let value = match (child, member) {
-            (Some(FieldDesc::Structure { struct_id, fields }), PvField::Structure(s)) => {
-                PvField::Structure(members_into(
-                    struct_id, fields, child_cur, s, member_ty, child_bit, changed,
-                )?)
+        let value = match (at, member) {
+            (Some(at), _)
+                if matches!(fields[at].1, FieldDesc::Structure { .. })
+                    || !matches!(member, PvField::Structure(_)) =>
+            {
+                let before: usize = fields[..at].iter().map(|(_, d)| d.total_bits()).sum();
+                let child_bit = bit + 1 + before;
+                let child = &fields[at].1;
+                typed_into_field(child, child_cur, member, member_ty, child_bit, changed)?
             }
             (_, PvField::Structure(s)) => match first_leaf(s) {
                 Some(leaf) => return Err(absent(leaf)),
-                None => continue,
+                None => None,
             },
-            (None, _) => return Err(absent(name)),
-            (Some(child), _) => {
-                match typed_into_field(child, child_cur, member, member_ty, child_bit, changed)? {
-                    Some(v) => v,
-                    None => continue,
-                }
-            }
+            _ => return Err(absent(name)),
+        };
+        let value = match (value, at) {
+            (Some(value), _) => value,
+            // Its place is kept, unmarked, for a later member of its name.
+            (None, Some(at)) if fields[at + 1..].iter().any(|(n, _)| n == name) => child_cur
+                .cloned()
+                .unwrap_or_else(|| default_value_for(&fields[at].1)),
+            (None, _) => continue,
         };
         out.fields.push((name.clone(), value));
     }
@@ -5595,10 +5602,42 @@ fn refused(desc: &FieldDesc, pv: &PvField) -> PvaError {
     })
 }
 
+/// The position of the member called `name`. A type may repeat a name, and
+/// the name alone then does not say which member is meant: an error.
+fn member_named<T>(fields: &[(String, T)], name: &str) -> PvaResult<Option<usize>> {
+    let at = fields.iter().position(|(n, _)| n == name);
+    match at {
+        Some(at) if fields[at + 1..].iter().any(|(n, _)| n == name) => Err(PvaError::InvalidValue(
+            format!("field name '{name}' is ambiguous: the type has more than one of that name"),
+        )),
+        at => Ok(at),
+    }
+}
+
+/// The bit and shape of the field a PUT names by dotted `path`.
+fn put_target<'a>(intro: &'a FieldDesc, path: &str) -> PvaResult<(usize, &'a FieldDesc)> {
+    let missing =
+        || PvaError::InvalidValue(format!("field path '{path}' not present in introspection"));
+    let (mut bit, mut desc) = (0, intro);
+    if !path.is_empty() {
+        for name in path.split('.') {
+            let FieldDesc::Structure { fields, .. } = desc else {
+                return Err(missing());
+            };
+            let at = member_named(fields, name)?.ok_or_else(missing)?;
+            bit += 1 + fields[..at]
+                .iter()
+                .map(|(_, d)| d.total_bits())
+                .sum::<usize>();
+            desc = &fields[at].1;
+        }
+    }
+    Ok((bit, desc))
+}
+
 /// The descriptor at a dotted field path inside `desc`, or `None` when a
 /// segment is missing or a non-structure is traversed. The descriptor
-/// twin of [`value_at_path`], used to lower a JSON field value against the
-/// right target shape.
+/// twin of [`value_at_path`].
 fn field_desc_at_path<'a>(desc: &'a FieldDesc, parts: &[&str]) -> Option<&'a FieldDesc> {
     match parts.split_first() {
         None => Some(desc),
@@ -5911,7 +5950,7 @@ fn json_into_struct(
         .map(|(n, _)| cur.as_ref().and_then(|c| c.get_field(n).cloned()))
         .collect();
     for (key, jv) in obj {
-        let i = fields.iter().position(|(n, _)| n == key).ok_or_else(|| {
+        let i = member_named(fields, key)?.ok_or_else(|| {
             PvaError::InvalidValue(format!(
                 "JSON field '{key}' not present in target structure"
             ))
@@ -5973,11 +6012,9 @@ fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaR
     if let Some(members) = j.as_object() {
         let mut u = cur.cloned().unwrap_or_else(|| default_value_for(desc));
         for (name, jv) in members {
-            let (selector, (_, member)) = variants
-                .iter()
-                .enumerate()
-                .find(|(_, (n, _))| n == name)
+            let selector = member_named(variants, name)?
                 .ok_or_else(|| PvaError::InvalidValue(format!("no member '{name}' in union")))?;
+            let member = &variants[selector].1;
             let held = match std::mem::replace(&mut u, PvField::Null) {
                 PvField::Union {
                     selector: s, value, ..
@@ -6043,23 +6080,18 @@ fn build_put_field_pairs(
     let mut changed = BitSet::new();
     for (fname, raw) in pairs {
         let parts: Vec<&str> = fname.split('.').filter(|s| !s.is_empty()).collect();
-        let bit = intro.bit_for_path(fname).ok_or_else(|| {
-            PvaError::InvalidValue(format!("field path '{fname}' not present in introspection"))
-        })?;
+        let (bit, desc) = put_target(intro, fname)?;
         // pvput.cpp:222 tests the untrimmed first character: ` [1]` is a
         // plain value.
         if raw.starts_with(b"[") || raw.starts_with(b"{") {
-            let field_desc = field_desc_at_path(intro, &parts).ok_or_else(|| {
-                PvaError::InvalidValue(format!("field path '{fname}' not present in introspection"))
-            })?;
             let json = parse_pvput_json(raw)
                 .map_err(|e| PvaError::InvalidValue(format!("{fname} : {e}")))?;
             // `parse_json_into_field` marks the assigned leaves (or the
             // array/leaf bit) — do not also blanket-mark the field bit.
-            let fv = parse_json_into_field(field_desc, &json, bit, &mut changed)?;
+            let fv = parse_json_into_field(desc, &json, bit, &mut changed)?;
             assign_at_path(&mut value, intro, &parts, fv);
-        } else if let Some(field @ FieldDesc::Scalar(_)) = field_desc_at_path(intro, &parts) {
-            assign_at_path(&mut value, intro, &parts, build_put_bytes(field, raw)?);
+        } else if let FieldDesc::Scalar(_) = desc {
+            assign_at_path(&mut value, intro, &parts, build_put_bytes(desc, raw)?);
             changed.set(bit);
         } else {
             // pvput.cpp:233-236: a plain value writes only a scalar field;
@@ -6311,7 +6343,7 @@ fn build_put_struct_element(desc: &FieldDesc, value_str: &str) -> PvaResult<PvFi
     };
     // Prefer a field literally named "value"; else the first scalar or
     // scalar-array leaf.
-    let target = fields.iter().position(|(n, _)| n == "value").or_else(|| {
+    let target = member_named(fields, "value")?.or_else(|| {
         fields
             .iter()
             .position(|(_, d)| matches!(d, FieldDesc::Scalar(_) | FieldDesc::ScalarArray(_)))
@@ -8850,6 +8882,214 @@ mod tests {
                 want.set(intro.bit_for_path(m).unwrap());
             }
             assert_eq!(bits, want, "{path:?}");
+        }
+    }
+
+    /// A type may repeat a member name. A structure's members go in order, the
+    /// nth of a name into the nth; a name given alone means no one of them.
+    mod a_type_that_repeats_a_name {
+        use super::*;
+
+        fn structure_of(fields: Vec<(&str, FieldDesc)>) -> FieldDesc {
+            FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: fields
+                    .into_iter()
+                    .map(|(n, d)| (n.to_string(), d))
+                    .collect::<Vec<_>>()
+                    .into(),
+            }
+        }
+        fn structure(members: Vec<(&str, PvField)>) -> PvField {
+            let mut s = PvStructure::new("");
+            s.fields = members
+                .into_iter()
+                .map(|(n, v)| (n.to_string(), v))
+                .collect();
+            PvField::Structure(s)
+        }
+        fn int(v: i32) -> PvField {
+            PvField::Scalar(ScalarValue::Int(v))
+        }
+        fn none() -> PvField {
+            PvField::ScalarArray(vec![])
+        }
+        const INT: FieldDesc = FieldDesc::Scalar(ScalarType::Int);
+
+        /// What the server reads of a PUT delta onto `held`.
+        fn put_onto(
+            intro: &FieldDesc,
+            held: &PvField,
+            (value, changed): (PvField, BitSet),
+        ) -> PvField {
+            use crate::pvdata::encode::{decode_pv_field_with_bitset, fill_unmarked_from_prior};
+            let mut wire = Vec::new();
+            encode_pv_field_with_bitset(&value, intro, &changed, 0, ByteOrder::Little, &mut wire);
+            let mut cur = Cursor::new(&wire[..]);
+            let read = decode_pv_field_with_bitset(intro, &changed, 0, &mut cur, ByteOrder::Little)
+                .unwrap();
+            assert_eq!(cur.position() as usize, wire.len());
+            fill_unmarked_from_prior(intro, &changed, 0, read, held)
+        }
+
+        #[test]
+        fn takes_each_member_of_a_structure_in_order() {
+            let intro = structure_of(vec![
+                ("x", INT),
+                ("s", structure_of(vec![("x", INT), ("x", INT)])),
+                ("x", INT),
+            ]);
+            let value = |a, b, c, d| {
+                structure(vec![
+                    ("x", int(a)),
+                    ("s", structure(vec![("x", int(b)), ("x", int(c))])),
+                    ("x", int(d)),
+                ])
+            };
+            let held = value(-1, -2, -3, -4);
+            let put = |sources: Vec<PvField>| {
+                let assignments: Vec<_> = sources
+                    .into_iter()
+                    .map(|v| (String::new(), PutLeaf::Typed(v)))
+                    .collect();
+                let fresh = put_onto(
+                    &intro,
+                    &held,
+                    build_field_delta(&intro, &assignments).unwrap(),
+                );
+                let onto = assign_fields(&intro, held.clone(), BitSet::new(), &assignments);
+                assert_eq!(put_onto(&intro, &held, onto.unwrap()), fresh);
+                fresh
+            };
+            assert_eq!(put(vec![value(1, 2, 3, 4)]), value(1, 2, 3, 4));
+            assert_eq!(
+                put(vec![value(1, 2, 3, 4), value(5, 6, 7, 8)]),
+                value(5, 6, 7, 8)
+            );
+            // An empty array assigns a scalar nothing.
+            let second = |a, b| {
+                structure(vec![
+                    ("x", none()),
+                    ("s", structure(vec![("x", none()), ("x", int(a))])),
+                    ("x", int(b)),
+                ])
+            };
+            assert_eq!(put(vec![second(3, 4)]), value(-1, -2, 3, 4));
+            assert_eq!(
+                put(vec![value(1, 2, 3, 4), second(7, 8)]),
+                value(1, 2, 7, 8)
+            );
+            let first = structure(vec![("x", int(9))]);
+            assert_eq!(put(vec![first.clone(), second(7, 8)]), value(9, -2, 7, 8));
+            assert_eq!(put(vec![second(7, 8), first]), value(9, -2, 7, 8));
+        }
+
+        #[test]
+        fn refuses_a_structure_with_more_of_the_name() {
+            let intro = structure_of(vec![("x", INT), ("y", INT)]);
+            let source = structure(vec![("x", int(1)), ("x", int(2))]);
+            let e = build_field_delta(&intro, &[(String::new(), PutLeaf::Typed(source))]);
+            assert!(e.unwrap_err().to_string().contains("'x' not present"));
+        }
+
+        #[test]
+        fn takes_each_member_as_its_own_declared_type() {
+            let intro = structure_of(vec![
+                ("any", FieldDesc::Variant),
+                ("any", FieldDesc::Variant),
+            ]);
+            let ty = structure_of(vec![
+                ("any", FieldDesc::ScalarArray(ScalarType::Int)),
+                ("any", FieldDesc::ScalarArray(ScalarType::String)),
+            ]);
+            let source = structure(vec![("any", none()), ("any", none())]);
+            let delta =
+                build_field_delta(&intro, &[(String::new(), PutLeaf::Declared(ty, source))]);
+            let PvField::Structure(got) = delta.unwrap().0 else {
+                panic!("not a structure")
+            };
+            let types: Vec<_> = got
+                .fields
+                .iter()
+                .map(|(_, v)| match v {
+                    PvField::Variant(v) => v.desc.clone(),
+                    v => panic!("{v:?}"),
+                })
+                .collect();
+            assert_eq!(
+                types,
+                [ScalarType::Int, ScalarType::String].map(|t| Some(FieldDesc::ScalarArray(t)))
+            );
+        }
+
+        #[test]
+        fn refuses_the_name_given_alone() {
+            let intro = structure_of(vec![
+                ("x", INT),
+                ("y", INT),
+                ("x", INT),
+                ("value", structure_of(vec![("x", INT), ("x", INT)])),
+                (
+                    "u",
+                    FieldDesc::Union {
+                        struct_id: String::new(),
+                        variants: vec![("x".into(), INT), ("y".into(), INT), ("x".into(), INT)],
+                    },
+                ),
+            ]);
+            let refused = |what: &str, got: PvaResult<(PvField, BitSet)>| {
+                let e = got.expect_err(what).to_string();
+                assert!(e.contains("'x' is ambiguous"), "{what}: {e}");
+            };
+            for arg in [
+                "x=1",
+                "value.x=1",
+                r#"{"x":1}"#,
+                r#"{"value":{"x":1}}"#,
+                r#"value={"x":1}"#,
+                r#"{"u":{"x":1}}"#,
+            ] {
+                refused(arg, build_put_from_args(&intro, &[arg], None));
+            }
+            for path in ["x", "value.x"] {
+                for leaf in [PutLeaf::Str("1".into()), PutLeaf::Typed(int(1))] {
+                    refused(path, build_field_delta(&intro, &[(path.into(), leaf)]));
+                }
+            }
+            // The one `y` beside them is no such name.
+            for (arg, bit) in [("y=1", 2), (r#"{"y":1}"#, 2), (r#"{"u":{"y":1}}"#, 7)] {
+                let (_, changed) = build_put_from_args(&intro, &[arg], None).expect(arg);
+                assert_eq!(changed.iter().collect::<Vec<_>>(), [bit], "{arg}");
+            }
+        }
+
+        /// A plain value goes to `value`, unless there are two.
+        #[test]
+        fn refuses_a_plain_value_for_two_values() {
+            let enum_t = FieldDesc::Structure {
+                struct_id: "enum_t".into(),
+                fields: vec![
+                    ("index".into(), INT),
+                    ("choices".into(), FieldDesc::ScalarArray(ScalarType::String)),
+                ]
+                .into(),
+            };
+            for ty in [INT, FieldDesc::ScalarArray(ScalarType::Int), enum_t] {
+                let intro = structure_of(vec![("value", ty.clone()), ("value", ty)]);
+                let whole = structure(vec![("value", int(1)), ("value", int(2))]);
+                for (how, got) in [
+                    ("tokens", build_put_from_args(&intro, &["1"], None)),
+                    (
+                        "text",
+                        build_put_value_mode(&intro, PlainValue::Text("1"), None),
+                    ),
+                    ("typed", value_put_delta(&intro, &int(1))),
+                    ("whole", value_put_delta(&intro, &whole)),
+                ] {
+                    let e = got.expect_err(how).to_string();
+                    assert!(e.contains("'value' is ambiguous"), "{how}: {e}");
+                }
+            }
         }
     }
 

@@ -534,8 +534,20 @@ struct SourcePolicy {
     stores: Mutex<u64>,
     /// Where every change to what `gate` decides is announced.
     rights: Arc<PolicyRights>,
-    /// Runs a [`Self::store`] waiting for its ACF's first readings.
+    /// The open channels of the sources enforcing this policy. A pvlist put
+    /// in force closes each one whose name it forwards elsewhere.
+    channels: Mutex<HashMap<ChannelControl, Arc<OpenChannel>>>,
+    /// Runs a [`Self::store`] waiting for its ACF's first readings, and
+    /// [`Self::close_moved`].
     reactor: Reactor,
+}
+
+/// An open downstream channel, and the upstream name the pvlist forwarded
+/// it to as it opened.
+struct OpenChannel {
+    name: Box<[u8]>,
+    peer: SocketAddr,
+    upstream: Box<str>,
 }
 
 /// The ACF and pvlist one downstream server enforces (p4p's per-server
@@ -621,6 +633,7 @@ impl SourcePolicy {
             waiting_pvlists: Mutex::default(),
             stores: Mutex::default(),
             rights,
+            channels: Mutex::default(),
             reactor: reactor.clone(),
         }
     }
@@ -673,22 +686,80 @@ impl SourcePolicy {
     /// pvlist that came with it or with a store it superseded. One that came
     /// with a later store waits for that store's ACF. The lock orders the
     /// pvlists put in force here and in [`Self::set_pvlist`].
-    fn enforce(&self, store: u64, acf: Option<Arc<AccessSecurityConfig>>) {
+    fn enforce(self: &Arc<Self>, store: u64, acf: Option<Arc<AccessSecurityConfig>>) {
         let mut waiting = self.waiting_pvlists.lock();
         let due = waiting.partition_point(|(of, _)| *of <= store);
         match waiting.drain(..due).next_back() {
-            Some((_, pvlist)) => self.access.store(acf, Arc::new(ServedNames(Some(pvlist)))),
+            Some((_, pvlist)) => {
+                let names = Arc::new(ServedNames(Some(pvlist.clone())));
+                self.access.store(acf, names);
+                self.close_moved(Some(pvlist));
+            }
             None => self.access.acf().store(acf),
         }
     }
 
-    fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
+    fn set_pvlist(self: &Arc<Self>, pvlist: Option<Arc<PvList>>) {
         {
             let mut waiting = self.waiting_pvlists.lock();
             waiting.clear();
-            self.access.store_map(Arc::new(ServedNames(pvlist)));
+            let names = Arc::new(ServedNames(pvlist.clone()));
+            self.access.store_map(names);
         }
+        self.close_moved(pvlist);
         self.rights.changed();
+    }
+
+    /// Close the channels open now whose name `pvlist`, just put in force,
+    /// forwards to another upstream name than they opened on: their monitors
+    /// are on the old one, and the peer's next open goes to the new. One the
+    /// list no longer serves stays, its monitors ending in their streams.
+    fn close_moved(self: &Arc<Self>, pvlist: Option<Arc<PvList>>) {
+        let open: Vec<_> = {
+            let channels = self.channels.lock();
+            channels
+                .iter()
+                .map(|(c, o)| (c.clone(), o.clone()))
+                .collect()
+        };
+        if open.is_empty() {
+            return;
+        }
+        let policy = Arc::clone(self);
+        self.reactor.spawn(async move {
+            for (channel, open) in open {
+                let to = policy
+                    .admit_by(pvlist.clone(), &open.name, Some(open.peer))
+                    .await;
+                if to.is_some_and(|to| *to != *open.upstream) {
+                    channel.close();
+                }
+            }
+        });
+    }
+
+    /// The upstream name `channel`, just opened by `peer` as `name`, is on
+    /// until it closes; `None` when the pvlist does not serve it, or gave way
+    /// to another meanwhile, whose [`Self::close_moved`] may have missed it.
+    fn channel_opened<'a>(
+        &self,
+        name: &'a [u8],
+        peer: SocketAddr,
+        channel: &ChannelControl,
+    ) -> Option<Cow<'a, str>> {
+        let access = self.access.load();
+        let upstream = self.upstream_in(access.map(), name, Some(&PolicyHost::from_peer(peer)))?;
+        let open = OpenChannel {
+            name: name.into(),
+            peer,
+            upstream: upstream.as_ref().into(),
+        };
+        self.channels.lock().insert(channel.clone(), Arc::new(open));
+        std::ptr::eq(access.map(), self.access.load().map()).then_some(upstream)
+    }
+
+    fn channel_closed(&self, channel: &ChannelControl) {
+        self.channels.lock().remove(channel);
     }
 
     /// The upstream name `name` forwards to, or `None` when the gateway or
@@ -759,10 +830,21 @@ impl SourcePolicy {
 
     /// [`Self::upstream_of`], matched on [`SearchLane`].
     async fn admit<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
+        let pvlist = self.access.load().map().0.clone();
+        self.admit_by(pvlist, name, peer).await
+    }
+
+    /// [`Self::admit`] by `pvlist`.
+    async fn admit_by<'a>(
+        &self,
+        pvlist: Option<Arc<PvList>>,
+        name: &'a [u8],
+        peer: Option<SocketAddr>,
+    ) -> Option<Cow<'a, str>> {
         if !answerable(name) {
             return None;
         }
-        let Some(list) = self.access.load().map().0.clone() else {
+        let Some(list) = pvlist else {
             return self.unlisted(name);
         };
         self.forwarded(&self.matching.match_name(list, name, peer).await?)
@@ -1422,13 +1504,14 @@ impl ChannelSource for GatewayChannelSource {
     /// A channel the pvlist no longer serves to its peer, after a reload
     /// since its admission, is closed instead of attached.
     fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
-        match self.upstream_of(name, Some(ctx.peer)) {
+        match self.policy.channel_opened(name, ctx.peer, channel) {
             Some(upstream) => self.cache.attach_downstream(&upstream, channel),
             None => channel.close(),
         }
     }
 
     fn notify_channel_close(&self, _name: &[u8], _ctx: &ChannelContext, channel: &ChannelControl) {
+        self.policy.channel_closed(channel);
         self.cache.detach_downstream(channel);
     }
 
@@ -2328,6 +2411,69 @@ mod tests {
             .await
     }
 
+    /// A channel open on `upstream` as `name`, attached at `src`.
+    #[cfg(tokio_backend)]
+    fn open_channel(
+        src: &GatewayChannelSource,
+        sid: u32,
+        name: &str,
+        closes: &tokio::sync::mpsc::UnboundedSender<ChannelControl>,
+    ) -> ChannelControl {
+        let channel = ChannelControl::new(sid, closes.clone());
+        let ctx = make_ctx("", "", "anonymous");
+        src.notify_channel_open(name.as_bytes(), &ctx, &channel);
+        channel
+    }
+
+    /// The next channel closed by its source.
+    #[cfg(tokio_backend)]
+    async fn next_closed(
+        closed: &mut tokio::sync::mpsc::UnboundedReceiver<ChannelControl>,
+    ) -> ChannelControl {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, closed.recv())
+            .await
+            .expect("no channel was closed")
+            .unwrap()
+    }
+
+    /// A pvlist put in force, alone or with an ACF, closes the channels whose
+    /// name it forwards to another upstream, and no other: not one it
+    /// forwards where it opened, by whatever rule, nor one it stops serving.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_new_pvlist_closes_the_channels_it_forwards_elsewhere() {
+        for with_acf in [false, true] {
+            let src = make_source();
+            for upstream in ["US:A", "US:B", "GW:SAME"] {
+                src.cache.insert_test_connection(upstream).await;
+            }
+            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\nGW:M ALIAS US:A\n"));
+            let moved = open_channel(&src, 1, "GW:N", &tx);
+            open_channel(&src, 2, "GW:M", &tx);
+            open_channel(&src, 3, "GW:SAME", &tx);
+            open_channel(&src, 4, "US:A", &tx);
+            let gone = open_channel(&src, 5, "GW:N", &tx);
+            src.notify_channel_close(b"GW:N", &make_ctx("", "", "anonymous"), &gone);
+            assert!(closed.try_recv().is_err(), "with_acf {with_acf}");
+
+            let list = pvlist(".* ALLOW\nGW:N ALIAS US:B\nGW:(M) ALIAS US:A\nUS:A DENY\n");
+            if with_acf {
+                src.server_policy().store(None, list).await;
+            } else {
+                src.set_pvlist(list);
+            }
+            assert_eq!(next_closed(&mut closed).await, moved, "with_acf {with_acf}");
+            let reopened = open_channel(&src, 6, "GW:N", &tx);
+            src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\nGW:M ALIAS US:A\n"));
+            assert_eq!(
+                next_closed(&mut closed).await,
+                reopened,
+                "with_acf {with_acf}"
+            );
+        }
+    }
+
     /// One peer opens a name twice across a pvlist reload that remaps it: each
     /// channel stays credited to the upstream it opened on, so closing the
     /// first frees only the first upstream's hold, and a drop of the second
@@ -2336,26 +2482,57 @@ mod tests {
     #[tokio::test]
     async fn a_channel_reopened_across_a_reload_is_credited_to_its_own_upstream() {
         let src = make_source();
-        let ctx = make_ctx("", "", "anonymous");
         let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
-        let (first, second) = (
-            ChannelControl::new(1, tx.clone()),
-            ChannelControl::new(2, tx),
-        );
         src.cache.insert_test_connection("US:A").await;
         src.cache.insert_test_connection("US:B").await;
         src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:A\n"));
-        src.notify_channel_open(b"GW:N", &ctx, &first);
+        let first = open_channel(&src, 1, "GW:N", &tx);
         src.set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:B\n"));
-        src.notify_channel_open(b"GW:N", &ctx, &second);
+        let second = open_channel(&src, 2, "GW:N", &tx);
 
-        src.notify_channel_close(b"GW:N", &ctx, &first);
+        assert_eq!(next_closed(&mut closed).await, first);
+        src.notify_channel_close(b"GW:N", &make_ctx("", "", "anonymous"), &first);
         src.cache.cleanup_tick_for_test().await;
         src.cache.cleanup_tick_for_test().await;
         assert_eq!(src.cache.names().await, ["US:B"]);
         assert!(src.cache.drop_entry("US:B").await);
         assert_eq!(closed.try_recv().ok(), Some(second));
         assert!(closed.try_recv().is_err());
+    }
+
+    /// A channel opening while a reload moves its name to another upstream
+    /// ends up on the new one or closed.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_channel_opened_during_a_reload_stays_on_the_old_upstream() {
+        const RELOADS: usize = 60;
+        let src = Arc::new(make_source());
+        src.cache.insert_test_connection("US:0").await;
+        src.cache.insert_test_connection("US:1").await;
+        let rules: String = (0..20).map(|n| format!("OTHER{n}:.* ALLOW\n")).collect();
+        let list = |n: usize| pvlist(&format!(".* ALLOW\nGW:N ALIAS US:{}\n{rules}", n % 2));
+        src.set_pvlist(list(0));
+        let ctx = make_ctx("", "", "anonymous");
+        for n in 1..=RELOADS {
+            let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            let next = list(n);
+            let start = Arc::new(std::sync::Barrier::new(2));
+            let opening = std::thread::spawn({
+                let (src, start) = (src.clone(), start.clone());
+                move || {
+                    start.wait();
+                    open_channel(&src, 1, "GW:N", &tx)
+                }
+            });
+            start.wait();
+            src.set_pvlist(next);
+            let channel = opening.join().unwrap();
+            let on = src.policy.channels.lock()[&channel].upstream.clone();
+            if *on != *format!("US:{}", n % 2) {
+                assert_eq!(next_closed(&mut closed).await, channel);
+            }
+            src.notify_channel_close(b"GW:N", &ctx, &channel);
+        }
     }
 
     /// A channel opening on an upstream that is not connected by then is

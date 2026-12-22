@@ -12,6 +12,7 @@ use epics_base_rs::runtime::task::Period;
 use epics_bridge_rs::pva_gateway::{PvaGateway, PvaGatewayConfig};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::context::ConnectHandle;
+use epics_pva_rs::client_native::ops_v2::MonitorEvent;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
@@ -22,10 +23,15 @@ fn reactor() -> epics_base_rs::runtime::task::Reactor {
 }
 
 fn upstream(name: &str) -> (PvaServer, SocketAddr) {
+    upstream_of(name, 1.0)
+}
+
+/// An upstream serving `name` at `value`.
+fn upstream_of(name: &str, value: f64) -> (PvaServer, SocketAddr) {
     let pv = SharedPV::new();
     let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
     s.fields
-        .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
+        .push(("value".into(), PvField::Scalar(ScalarValue::Double(value))));
     pv.open(
         FieldDesc::Structure {
             struct_id: "epics:nt/NTScalar:1.0".into(),
@@ -241,32 +247,83 @@ async fn an_operator_drop_closes_a_channel_opened_under_an_alias() {
     );
 }
 
-/// Two peers open one name across a pvlist reload that remaps it to another
-/// upstream: the loss of the first upstream closes the first peer's channel
-/// and leaves the second peer's, open on the upstream still there.
+/// A client of the two upstreams at `addrs`.
+fn client_of(addrs: [SocketAddr; 2]) -> PvaClient {
+    PvaClient::builder()
+        .name_servers(addrs.to_vec())
+        .addr_list(Vec::new())
+        .auto_addr_list(false)
+        .timeout(FACT_BUDGET)
+        .build()
+}
+
+/// A monitor open on a name follows a pvlist reload that aliases it to
+/// another upstream PV: its channel closes, and the client's next one is on
+/// the new.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_monitor_follows_a_reload_that_aliases_its_name_elsewhere() {
+    let (_old, old_addr) = upstream_of("US:OLD", 1.0);
+    let (_new, new_addr) = upstream_of("US:NEW", 2.0);
+    let (gw, ds) = gateway(
+        Arc::new(client_of([old_addr, new_addr])),
+        Duration::from_secs(60),
+    );
+    gw.source()
+        .set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:OLD\n"));
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let monitor = tokio::spawn(async move {
+        ds.pvmonitor_events("GW:N", None, Default::default(), move |event| {
+            let _ = tx.send(match &event {
+                MonitorEvent::Data { value, .. } => format!("{:?}", value_of(value)),
+                MonitorEvent::Disconnected => "disconnected".into(),
+                other => format!("{other:?}"),
+            });
+        })
+        .await
+    });
+    let mut next = async || {
+        tokio::time::timeout(FACT_BUDGET, events.recv())
+            .await
+            .expect("no event")
+            .expect("the monitor ended")
+    };
+    assert_eq!(next().await, "Some(1.0)");
+    gw.source()
+        .set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:NEW\n"));
+    assert_eq!(next().await, "disconnected");
+    assert_eq!(next().await, "Some(2.0)");
+    monitor.abort();
+}
+
+fn value_of(value: &PvField) -> Option<f64> {
+    let PvField::Structure(s) = value else {
+        return None;
+    };
+    match s.get_field("value")? {
+        PvField::Scalar(ScalarValue::Double(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+/// Two peers open two names on two upstreams: the loss of the first upstream
+/// closes the first peer's channel and leaves the second peer's, open on the
+/// upstream still there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_loss_of_one_upstream_closes_only_the_channels_open_on_it() {
     let (lost, lost_addr) = upstream("US:LOST");
     let (_kept, kept_addr) = upstream("US:KEPT");
-    let up = PvaClient::builder()
-        .name_servers(vec![lost_addr, kept_addr])
-        .addr_list(Vec::new())
-        .auto_addr_list(false)
-        .timeout(FACT_BUDGET)
-        .build();
+    let up = client_of([lost_addr, kept_addr]);
     let (gw, first) = gateway(Arc::new(up), Duration::from_secs(1));
     let second = client(SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)));
     gw.source()
-        .set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:LOST\n"));
-    let (_h1, mut first_rx) = watch(&first, "GW:N").await;
+        .set_pvlist(pvlist(".* ALLOW\nGW:(.*) ALIAS US:\\1\n"));
+    let (_h1, mut first_rx) = watch(&first, "GW:LOST").await;
     assert!(
         wait_for(&mut first_rx, "up").await,
         "the first peer never connected"
     );
-    gw.source()
-        .set_pvlist(pvlist(".* ALLOW\nGW:N ALIAS US:KEPT\n"));
     let (second_tx, mut second_rx) = tokio::sync::mpsc::unbounded_channel();
-    let _h2 = report(&second, "GW:N", second_tx.clone(), ("up", "down")).await;
+    let _h2 = report(&second, "GW:KEPT", second_tx.clone(), ("up", "down")).await;
     assert!(
         wait_for(&mut second_rx, "up").await,
         "the second peer never connected"
@@ -278,10 +335,13 @@ async fn the_loss_of_one_upstream_closes_only_the_channels_open_on_it() {
         wait_for(&mut first_rx, "down").await,
         "the lost upstream's downstream channel stayed open"
     );
-    second.pvget("GW:N").await.expect("the second peer's get");
+    second
+        .pvget("GW:KEPT")
+        .await
+        .expect("the second peer's get");
     cleaner_runs(&gw, 2).await;
     second
-        .pvget("GW:N")
+        .pvget("GW:KEPT")
         .await
         .expect("the second peer's get after the cleaner");
     // A close of the second peer's channel, sent with the first one or by a

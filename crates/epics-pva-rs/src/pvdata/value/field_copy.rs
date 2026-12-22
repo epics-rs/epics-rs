@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::{Src, copy_in, same_type};
+use super::{Src, copy_in};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, value_matches_descriptor};
 
 /// pvxs `Value::copyIn` of `src`, of type `src_ty`, into a field of type
@@ -40,8 +40,7 @@ pub(crate) fn copied_in<'a>(
 }
 
 /// Whether `v`, of type `d`, copies into a field of type `d` as itself:
-/// every member of its exact type in declared order, and every union
-/// selecting the first member of its type, as [`union_in`](super::union_in) reselects.
+/// every member of its exact type in declared order.
 fn copies_as_is(v: &PvField, d: &FieldDesc) -> bool {
     match (v, d) {
         (PvField::Scalar(sv), FieldDesc::Scalar(t)) => sv.scalar_type() == *t,
@@ -102,11 +101,9 @@ fn union_as_is(
 ) -> bool {
     match usize::try_from(selector) {
         Err(_) => name.is_empty() && matches!(value, PvField::Null),
-        Ok(i) => variants.get(i).is_some_and(|(n, d)| {
-            n == name
-                && copies_as_is(value, d)
-                && !variants[..i].iter().any(|(_, e)| same_type(e, d))
-        }),
+        Ok(i) => variants
+            .get(i)
+            .is_some_and(|(n, d)| n == name && copies_as_is(value, d)),
     }
 }
 
@@ -155,6 +152,183 @@ mod tests {
             copy_in_field(&dst, None, None, &src),
             Some(PvField::UnionArray(vec![item(1), None]))
         );
+    }
+
+    /// The member a union selected is the member written, whatever other
+    /// members share its type; `any` carries no choice and takes the first.
+    #[test]
+    fn copy_in_field_writes_the_member_the_source_selected() {
+        let double = |x| PvField::Scalar(ScalarValue::Double(x));
+        let member = |n: &str, t| (n.to_string(), FieldDesc::Scalar(t));
+        let temps = vec![
+            member("celsius", ScalarType::Double),
+            member("kelvin", ScalarType::Double),
+            member("raw", ScalarType::Int),
+        ];
+        let turned = vec![
+            member("kelvin", ScalarType::Double),
+            member("celsius", ScalarType::Double),
+        ];
+        let kelvin = &turned[..1];
+        let renamed = [member("k", ScalarType::Double)];
+        let retyped = [
+            member("raw", ScalarType::Double),
+            member("kelvin", ScalarType::String),
+        ];
+        // The source's own type, its (selector, name, value), the members
+        // written into, and the (selector, name, value) that arrives.
+        type Pick<'a> = (i32, &'a str, PvField);
+        type Members<'a> = &'a [(String, FieldDesc)];
+        let cases: Vec<(&str, Option<Members>, Pick, Members, Option<Pick>)> = vec![
+            (
+                "of the op's type",
+                None,
+                (1, "kelvin", double(3.0)),
+                &temps,
+                Some((1, "kelvin", double(3.0))),
+            ),
+            (
+                "unnamed",
+                None,
+                (1, "", double(3.0)),
+                &temps,
+                Some((1, "kelvin", double(3.0))),
+            ),
+            (
+                "a stale name",
+                None,
+                (1, "celsius", double(3.0)),
+                &temps,
+                Some((1, "kelvin", double(3.0))),
+            ),
+            (
+                "a value to convert",
+                None,
+                (1, "kelvin", int(3)),
+                &temps,
+                Some((1, "kelvin", double(3.0))),
+            ),
+            (
+                "a value that does not convert",
+                None,
+                (2, "raw", PvField::Scalar(ScalarValue::String("x".into()))),
+                &temps,
+                None,
+            ),
+            (
+                "past the last member",
+                None,
+                (3, "", double(3.0)),
+                &temps,
+                None,
+            ),
+            (
+                "neither selected nor named",
+                None,
+                (1, "celsius", int(3)),
+                &temps,
+                None,
+            ),
+            (
+                "another order, undeclared",
+                None,
+                (2, "kelvin", double(3.0)),
+                &temps,
+                Some((1, "kelvin", double(3.0))),
+            ),
+            (
+                "another order",
+                Some(&turned),
+                (0, "kelvin", double(3.0)),
+                &temps,
+                Some((1, "kelvin", double(3.0))),
+            ),
+            (
+                "fewer members",
+                Some(&temps),
+                (1, "kelvin", double(3.0)),
+                kelvin,
+                Some((0, "kelvin", double(3.0))),
+            ),
+            (
+                "another name",
+                Some(&temps),
+                (1, "kelvin", double(3.0)),
+                &renamed,
+                Some((0, "k", double(3.0))),
+            ),
+            (
+                "another type",
+                Some(&temps),
+                (1, "kelvin", double(3.5)),
+                &retyped,
+                Some((
+                    1,
+                    "kelvin",
+                    PvField::Scalar(ScalarValue::String("3.5".into())),
+                )),
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, own, (selector, name, value), into, want) in cases {
+            let id = String::new;
+            let union = |v: Members| FieldDesc::Union {
+                struct_id: id(),
+                variants: v.to_vec(),
+            };
+            let unions = |v: Members| FieldDesc::UnionArray {
+                struct_id: id(),
+                variants: v.to_vec(),
+            };
+            let one = |(selector, name, value): Pick| PvField::Union {
+                selector,
+                variant_name: name.into(),
+                value: Box::new(value),
+            };
+            let many = |(selector, name, value): Pick| {
+                PvField::UnionArray(vec![Some(UnionItem {
+                    selector,
+                    variant_name: name.into(),
+                    value,
+                })])
+            };
+            let pick = (selector, name, value);
+            let got = copy_in_field(
+                &union(into),
+                None,
+                own.map(union).as_ref(),
+                &one(pick.clone()),
+            );
+            if got != want.clone().map(one) {
+                wrong.push(format!("{what}: {got:?}"));
+            }
+            let got = copy_in_field(&unions(into), None, own.map(unions).as_ref(), &many(pick));
+            // As the wire has it: the selector and the value.
+            let sent = |f: PvField| match f {
+                PvField::UnionArray(items) => items
+                    .into_iter()
+                    .map(|it| it.map(|u| (u.selector, u.value)))
+                    .collect::<Vec<_>>(),
+                other => panic!("{other:?}"),
+            };
+            if got.clone().map(sent) != want.map(|w| sent(many(w))) {
+                wrong.push(format!("{what}, in a union[]: {got:?}"));
+            }
+        }
+        // The first of a type goes to a value that selects none.
+        let any = PvField::Variant(Box::new(VariantValue {
+            desc: Some(FieldDesc::Scalar(ScalarType::Double)),
+            value: double(3.0),
+        }));
+        let dst = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: temps,
+        };
+        let got = copy_in_field(&dst, None, None, &any);
+        if !matches!(got, Some(PvField::Union { selector: 0, .. })) {
+            wrong.push(format!("an any: {got:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

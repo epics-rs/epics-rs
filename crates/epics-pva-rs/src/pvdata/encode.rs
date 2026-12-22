@@ -2944,6 +2944,46 @@ mod tests {
         assert_eq!(&a[..8], &4.5f64.to_le_bytes());
     }
 
+    /// A PUT into `union { double celsius; double kelvin; }` holding kelvin
+    /// goes out under kelvin's selector.
+    #[cfg(feature = "client")]
+    #[test]
+    fn a_put_delta_sends_the_selected_union_member() {
+        let member = |n: &str| (n.to_string(), FieldDesc::Scalar(ScalarType::Double));
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![(
+                "value".to_string(),
+                FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: vec![member("celsius"), member("kelvin")],
+                },
+            )]
+            .into(),
+        };
+        let mut root = PvStructure::new("");
+        root.fields.push((
+            "value".into(),
+            PvField::Union {
+                selector: 1,
+                variant_name: "kelvin".into(),
+                value: Box::new(PvField::Scalar(ScalarValue::Double(3.0))),
+            },
+        ));
+        let mut marked = crate::proto::BitSet::new();
+        marked.set(1);
+        let mut out = Vec::new();
+        encode_put_delta(
+            &PvField::Structure(root),
+            &desc,
+            &marked,
+            ByteOrder::Little,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [&[1u8][..], &3.0f64.to_le_bytes()].concat());
+    }
+
     /// `decode_type_desc_cached_opt` is pvxs `from_wire_type`
     /// (`dataencode.cpp:729-745`): the NULL (`0xFF`) type code consumes
     /// exactly one byte and yields the absent `Value` (`Ok(None)`) with the

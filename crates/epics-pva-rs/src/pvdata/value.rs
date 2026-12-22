@@ -835,15 +835,75 @@ enum Miss {
 
 /// A source as pvxs `copyIn` receives it (`data.cpp:154-166`, `:750`):
 /// null, a scalar or array it unpacks (`Plain`), or a typed compound
-/// `Value`: a structure, or the non-structure value a union or `any`
-/// holds (`Held`). Each carries its declared type when the source has a
-/// descriptor; without one the type is read off the value.
+/// `Value`: a structure, or the non-structure value an `any` holds
+/// (`Held`), or what a union holds and the member it selected (`Member`).
+/// Each carries its declared type when the source has a descriptor;
+/// without one the type is read off the value.
 #[derive(Clone, Copy)]
 enum Src<'a> {
     Null,
     Plain(Option<&'a FieldDesc>, &'a PvField),
     Struct(Option<&'a FieldDesc>, &'a PvStructure),
     Held(Option<&'a FieldDesc>, &'a PvField),
+    Member(Member<'a>),
+}
+
+/// The value a union holds, and its choice of member: `name` and `ty` as
+/// the source's own type declares them, or without one the name the value
+/// carries and no type.
+#[derive(Clone, Copy)]
+struct Member<'a> {
+    selector: usize,
+    name: &'a str,
+    ty: Option<&'a FieldDesc>,
+    value: &'a PvField,
+}
+
+impl<'a> Member<'a> {
+    fn of(
+        decl: Option<&'a [(String, FieldDesc)]>,
+        selector: i32,
+        name: &'a str,
+        value: &'a PvField,
+    ) -> Src<'a> {
+        match usize::try_from(selector) {
+            Ok(selector) if !matches!(value, PvField::Null) => {
+                let member = decl.and_then(|v| v.get(selector));
+                Src::Member(Member {
+                    selector,
+                    name: member.map_or(name, |(n, _)| n),
+                    ty: member.map(|(_, d)| d),
+                    value,
+                })
+            }
+            _ => Src::Null,
+        }
+    }
+
+    /// The member of `variants` this one goes into. A choice made in a
+    /// declared type carries over by name, and to the first member of its
+    /// type where the name is unknown (`data.cpp:690-704`). An undeclared
+    /// value counts in `variants`, unless both its name and what it holds
+    /// say it was selected in another type.
+    fn index_in(&self, variants: &[(String, FieldDesc)]) -> Option<usize> {
+        let named = variants.iter().position(|(n, _)| n == self.name);
+        let is_of = |i: usize| super::value_matches_descriptor(self.value, &variants[i].1).is_ok();
+        if self.ty.is_none() {
+            let i = self.selector;
+            if i < variants.len() && (self.name.is_empty() || named == Some(i) || is_of(i)) {
+                return Some(i);
+            }
+            if self.name.is_empty() || named.is_some_and(|i| !is_of(i)) {
+                return None;
+            }
+        }
+        named.or_else(|| first_of_type(variants, &*Src::held(self.ty, self.value).ty()?))
+    }
+}
+
+/// How a typed value that selects no member is placed (`data.cpp:690-704`).
+fn first_of_type(variants: &[(String, FieldDesc)], ty: &FieldDesc) -> Option<usize> {
+    variants.iter().position(|(_, d)| same_type(ty, d))
 }
 
 impl<'a> Src<'a> {
@@ -852,17 +912,16 @@ impl<'a> Src<'a> {
             PvField::Null => Src::Null,
             PvField::Structure(s) => Src::Struct(decl, s),
             PvField::Union {
-                selector, value, ..
-            } if *selector >= 0 => {
-                let member = match decl {
-                    Some(FieldDesc::Union { variants, .. }) => {
-                        variants.get(*selector as usize).map(|(_, d)| d)
-                    }
+                selector,
+                variant_name,
+                value,
+            } => {
+                let decl = match decl {
+                    Some(FieldDesc::Union { variants, .. }) => Some(&variants[..]),
                     _ => None,
                 };
-                Src::held(member, value)
+                Member::of(decl, *selector, variant_name, value)
             }
-            PvField::Union { .. } => Src::Null,
             PvField::Variant(vv) => match &vv.desc {
                 Some(d) => Src::held(Some(d), &vv.value),
                 None => Src::Null,
@@ -879,9 +938,17 @@ impl<'a> Src<'a> {
         }
     }
 
+    /// What a union passes to any field but a union (`data.cpp:750`).
+    fn deref(self) -> Self {
+        match self {
+            Src::Member(m) => Src::held(m.ty, m.value),
+            _ => self,
+        }
+    }
+
     fn ty(&self) -> Option<Cow<'a, FieldDesc>> {
-        match *self {
-            Src::Null => None,
+        match self.deref() {
+            Src::Null | Src::Member(_) => None,
             Src::Plain(Some(d), _) | Src::Struct(Some(d), _) | Src::Held(Some(d), _) => {
                 Some(Cow::Borrowed(d))
             }
@@ -894,7 +961,7 @@ impl<'a> Src<'a> {
         match *self {
             Src::Null => PvField::Null,
             Src::Struct(_, s) => PvField::Structure(s.clone()),
-            Src::Plain(_, v) | Src::Held(_, v) => v.clone(),
+            Src::Plain(_, v) | Src::Held(_, v) | Src::Member(Member { value: v, .. }) => v.clone(),
         }
     }
 }
@@ -924,6 +991,10 @@ fn struct_type(s: &PvStructure) -> Option<FieldDesc> {
 /// pvxs `Value::copyIn` of `src` into a field of type `dst` holding `cur`
 /// (`data.cpp:536-772`).
 fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvField, Miss> {
+    let src = match dst {
+        FieldDesc::Union { .. } => src,
+        _ => src.deref(),
+    };
     match dst {
         FieldDesc::Scalar(t) => match src {
             Src::Plain(_, PvField::Scalar(sv)) => coerce_scalar(sv, *t, ScalarCopy::In)
@@ -980,7 +1051,7 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
             if decl == Some(dst) {
                 return Ok(arr.clone());
             }
-            map_elems(decl, arr, |e| match e {
+            map_elems(decl, arr, |e| match e.deref() {
                 Src::Null => Ok(None),
                 Src::Struct(d, s) => struct_in(struct_id, fields, None, d, s).map(Some),
                 _ => Err(Miss::NoConvert),
@@ -1108,7 +1179,8 @@ fn struct_in(
 
 /// pvxs `copyIn` into a union (`data.cpp:683-727`): a scalar or array
 /// goes into the selected member, else into the first member it converts
-/// into; a typed value selects the member of its type and is held as is.
+/// into; what a union holds goes into the member it selected; any other
+/// typed value selects the first member of its type and is held as is.
 fn union_in(
     variants: &[(String, FieldDesc)],
     cur: Option<&PvField>,
@@ -1141,12 +1213,13 @@ fn union_in(
                 .find_map(|(i, (_, d))| copy_in(d, None, src).ok().map(|v| select(i, v)))
                 .ok_or(Miss::NoConvert)
         }
+        Src::Member(m) => {
+            let i = m.index_in(variants).ok_or(Miss::NoConvert)?;
+            copy_in(&variants[i].1, None, Src::of(m.ty, m.value)).map(|v| select(i, v))
+        }
         Src::Struct(..) | Src::Held(..) => {
             let ty = src.ty().ok_or(Miss::NoConvert)?;
-            let i = variants
-                .iter()
-                .position(|(_, d)| same_type(&ty, d))
-                .ok_or(Miss::NoConvert)?;
+            let i = first_of_type(variants, &ty).ok_or(Miss::NoConvert)?;
             let value = match (src, &variants[i].1) {
                 (Src::Struct(decl, s), FieldDesc::Structure { struct_id, fields }) => {
                     PvField::Structure(struct_in(struct_id, fields, None, decl, s)?)
@@ -1168,7 +1241,7 @@ fn array_src(src: Src<'_>) -> Result<(Option<&FieldDesc>, &PvField), Miss> {
 }
 
 /// `f` over the elements of compound array `arr`, each as the value it
-/// holds: a structure, a union's selected member, an `any`'s value.
+/// holds: a structure, a union's member, an `any`'s value.
 fn map_elems<T>(
     decl: Option<&FieldDesc>,
     arr: &PvField,
@@ -1197,20 +1270,15 @@ fn map_elems<T>(
         }
         PvField::UnionArray(items) => {
             let variants = match decl {
-                Some(FieldDesc::UnionArray { variants, .. }) => Some(variants),
+                Some(FieldDesc::UnionArray { variants, .. }) => Some(&variants[..]),
                 _ => None,
             };
             items
                 .iter()
                 .map(|it| {
                     f(match it {
-                        Some(u) if u.selector >= 0 => Src::held(
-                            variants
-                                .and_then(|v| v.get(u.selector as usize))
-                                .map(|(_, d)| d),
-                            &u.value,
-                        ),
-                        _ => Src::Null,
+                        Some(u) => Member::of(variants, u.selector, &u.variant_name, &u.value),
+                        None => Src::Null,
                     })
                 })
                 .collect()

@@ -1148,9 +1148,10 @@ pub fn server_beacon_addr_list() -> Vec<SocketAddr> {
 /// Presence-aware [`server_beacon_addr_list`] — `None` when neither
 /// `EPICS_PVAS_BEACON_ADDR_LIST` nor `EPICS_PVA_ADDR_LIST` is set, so
 /// `with_env` preserves caller-supplied `beacon_destinations`. Address-only
-/// projection of [`server_beacon_endpoints_opt`].
+/// projection of [`server_beacon_endpoints_opt`], a v6 group's interface as
+/// its scope.
 pub fn server_beacon_addr_list_opt() -> Option<Vec<SocketAddr>> {
-    server_beacon_endpoints_opt().map(|eps| eps.into_iter().map(|e| e.addr).collect())
+    server_beacon_endpoints_opt().map(|eps| eps.iter().map(Endpoint::scoped_addr).collect())
 }
 
 /// Endpoint-preserving variant of [`server_beacon_addr_list_opt`]: keeps each
@@ -1965,6 +1966,35 @@ mod tests {
         ] {
             assert_eq!(parse_addr_list_with_port(entry, 5076), [addr], "{entry}");
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_beacon_addr_list_keeps_a_v6_groups_interface_as_its_scope() {
+        if own_process::rerun_with_env(&[(
+            "EPICS_PVAS_BEACON_ADDR_LIST",
+            "[ff02::42:1%lo]:5076 [ff02::42:2]:5076@lo [ff02::42:3]:5076 [fe80::1%lo]:5076",
+        )]) {
+            return;
+        }
+        let lo = super::super::IfaceMap::current().index_of("lo");
+        let list = server_beacon_addr_list();
+        assert_eq!(server_beacon_addr_list_opt().as_ref(), Some(&list));
+        let mut got: Vec<_> = list
+            .iter()
+            .map(|a| match a {
+                SocketAddr::V6(a) => (a.ip().to_string(), a.scope_id()),
+                SocketAddr::V4(a) => panic!("{a}"),
+            })
+            .collect();
+        got.sort();
+        let want = [
+            ("fe80::1", lo),
+            ("ff02::42:1", lo),
+            ("ff02::42:2", lo),
+            ("ff02::42:3", 0),
+        ];
+        assert_eq!(got, want.map(|(ip, scope)| (ip.to_string(), scope)));
     }
 
     /// A malformed entry fails with the `what()` pvxs's `SockEndpoint` throws.

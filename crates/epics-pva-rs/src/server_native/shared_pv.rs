@@ -179,7 +179,10 @@ impl<T: SquashTail> MonitorQueueInner<T> {
                     || value.is_rights_change()
                     || !self.items.is_empty() =>
             {
-                self.items.post(limit - 1, value, maybe)
+                match self.items.post(limit - 1, value, maybe) {
+                    Posted::Queued(behind) => Posted::Queued(behind + 1),
+                    posted => posted,
+                }
             }
             Seat::Held { .. } if maybe => Posted::Dropped,
             Seat::Held { fold: Some(tail) } => {

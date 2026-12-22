@@ -17,6 +17,8 @@ use crate::codec::PvaCodec;
 use crate::proto::{Command, PvaHeader};
 use crate::pv_request::build_pv_request_value_only;
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+use crate::server_native::blocking::tests::isolated_config;
+use crate::server_native::config::PvaServerConfig;
 use crate::server_native::source::{ChannelSource, DynSource, MonitorStream, OpError};
 use fact_budget::FACT_BUDGET;
 
@@ -298,10 +300,15 @@ impl Drop for Driven {
 pub(super) fn driven_by(
     kind: crate::server_native::driver::DriverKind,
 ) -> impl FnOnce(DynSource) -> (Driven, SocketAddr) {
-    use crate::server_native::blocking::tests::{harness_reactor, isolated_config};
+    move |source| driven_with(kind)(source, isolated_config())
+}
+
+pub(super) fn driven_with(
+    kind: crate::server_native::driver::DriverKind,
+) -> impl FnOnce(DynSource, PvaServerConfig) -> (Driven, SocketAddr) {
+    use crate::server_native::blocking::tests::harness_reactor;
     use crate::server_native::{SharedSource, driver, serv_iface::ServListeners};
-    move |source| {
-        let config = isolated_config();
+    move |source, config| {
         let listeners = ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &config).expect("bind");
         let (server, _) = driver::from_listeners(
             kind,
@@ -320,6 +327,14 @@ pub(super) fn driven_by(
 
 #[cfg(tokio_backend)]
 pub(super) fn driven_by_tokio(source: DynSource) -> (tokio::runtime::Runtime, SocketAddr) {
+    driven_by_tokio_with(source, isolated_config())
+}
+
+#[cfg(tokio_backend)]
+pub(super) fn driven_by_tokio_with(
+    source: DynSource,
+    config: PvaServerConfig,
+) -> (tokio::runtime::Runtime, SocketAddr) {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
         .enable_all()
@@ -332,7 +347,7 @@ pub(super) fn driven_by_tokio(source: DynSource) -> (tokio::runtime::Runtime, So
     runtime.spawn(crate::server_native::accept::run_tcp_server_on_listener(
         source,
         listener,
-        crate::server_native::blocking::tests::isolated_config(),
+        config,
         crate::server_native::peers::PeerRegistry::new(),
         crate::server_native::source::ChannelInvalidator::new(),
     ));

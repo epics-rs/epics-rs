@@ -78,6 +78,8 @@ pub mod reactor;
 #[cfg(test)]
 mod read_race;
 pub mod search;
+#[cfg(test)]
+mod stopped_client;
 // One UDP datagram's worth of SEARCH decode on top of [`search`]: chained
 // message drain, ORIGIN_TAG forward decision, reply-destination resolution,
 // source filter. Returns the datagrams to send instead of sending them, so it

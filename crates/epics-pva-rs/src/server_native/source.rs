@@ -2845,6 +2845,24 @@ impl<T> MonitorStream<T> {
     }
 }
 
+impl MonitorStream<RawMonitorEvent> {
+    /// [`Self::seat_first`] for a seed the server keeps, not encoded yet: a
+    /// ring holds its slot until [`Self::release_first`].
+    pub(crate) fn hold_first(&self) {
+        if let Self::Ring(ring) = self {
+            ring.hold_first();
+        }
+    }
+
+    /// What a ring folded into the seed [`Self::hold_first`] seated.
+    pub(crate) fn release_first(&self) -> Option<RawMonitorEvent> {
+        match self {
+            Self::Ring(ring) => ring.release_first(),
+            _ => None,
+        }
+    }
+}
+
 impl MonitorStream<PvField> {
     /// Serve this `PvField` stream as a `U` stream through `map`. The `fn`
     /// pointer (not a boxed closure) and the non-nesting [`PlainMonitor`] inner

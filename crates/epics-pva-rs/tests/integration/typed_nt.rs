@@ -356,3 +356,94 @@ fn typed_nt_table_round_trip() {
     let back = ScanResult::from_pv_field(&f).expect("decode");
     assert_eq!(scan, back);
 }
+
+#[cfg(tokio_backend)]
+async fn get_typed<T: TypedNT>(value: T) -> epics_pva_rs::error::PvaResult<T> {
+    let pv = SharedPV::new();
+    pv.open(T::descriptor(), value.to_pv_field()).unwrap();
+    let source = SharedSource::new();
+    source.add("TYPED", pv);
+    let server = PvaServer::isolated(Arc::new(source)).expect("isolated test server must start");
+    let client = server.client_config();
+    tokio::time::timeout(Duration::from_secs(5), client.pvget_typed::<T>("TYPED"))
+        .await
+        .expect("timeout")
+}
+
+/// A decoded array is `ScalarArrayTyped`; the readers knew the builders'
+/// `ScalarArray` only, so every one of these failed against a server.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_array_read_from_a_server_decodes_to_its_type() {
+    macro_rules! same {
+        ($value:expr) => {{
+            let value = $value;
+            assert_eq!(get_typed(value.clone()).await.expect("typed get"), value);
+        }};
+    }
+    same!(vec![1.5f64, -2.0]);
+    same!(vec![1.5f32]);
+    same!(vec![-5i8, 6]);
+    same!(vec![5u8, 6]);
+    same!(vec![-5i16]);
+    same!(vec![5u16]);
+    same!(vec![-5i32]);
+    same!(vec![5u32]);
+    same!(vec![-5i64]);
+    same!(vec![5u64]);
+    same!(vec!["a".to_string(), "\u{e9}".to_string()]);
+    same!(Vec::<f64>::new());
+    same!(EnumValue {
+        index: 1,
+        choices: vec!["off".into(), "on".into()],
+    });
+    same!(EnumValue {
+        index: 0,
+        choices: Vec::new(),
+    });
+    same!(Trajectory {
+        value: vec![1.0, 2.0],
+        alarm: Alarm::default(),
+    });
+    same!(ValveState {
+        value: EnumValue {
+            index: 2,
+            choices: vec!["closed".into(), "open".into(), "fault".into()],
+        },
+        alarm: Alarm::default(),
+    });
+    same!(ScanResult {
+        timestamp: vec![1.0, 2.0],
+        position: vec![10.0, 20.0],
+        intensity: vec![0.1, 0.2],
+    });
+}
+
+/// The element type is checked in both forms, and at length zero.
+#[test]
+fn an_array_of_another_element_type_is_a_type_error() {
+    use epics_pva_rs::nt::TypedNTError;
+    use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue, TypedScalarArray};
+    let read = |value: PvField| {
+        let mut s = PvStructure::new("epics:nt/NTScalarArray:1.0");
+        s.fields.push(("value".into(), value));
+        <Vec<f64>>::from_pv_field(&PvField::Structure(s))
+    };
+    for other in [
+        PvField::ScalarArrayTyped(TypedScalarArray::Int(vec![1].into())),
+        PvField::ScalarArrayTyped(TypedScalarArray::Int(Vec::new().into())),
+        PvField::ScalarArray(vec![ScalarValue::Double(1.0), ScalarValue::Int(1)]),
+        PvField::Scalar(ScalarValue::Double(1.0)),
+    ] {
+        let err = read(other.clone()).expect_err(&format!("{other:?}"));
+        assert!(
+            matches!(&err, TypedNTError::WrongType { field, .. } if field == "value"),
+            "{other:?}: {err}"
+        );
+    }
+    let empty = PvField::Structure(PvStructure::new("epics:nt/NTScalarArray:1.0"));
+    assert!(matches!(
+        <Vec<f64>>::from_pv_field(&empty),
+        Err(TypedNTError::MissingField(name)) if name == "value"
+    ));
+}

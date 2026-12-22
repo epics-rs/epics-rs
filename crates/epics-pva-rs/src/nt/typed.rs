@@ -36,7 +36,7 @@
 //! convenience — `#[nt(meta)] alarm: Alarm` is the canonical NT
 //! shape.
 
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
 
 /// Errors surfaced at the typed/untyped boundary.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -564,18 +564,74 @@ fn nt_scalar_array_root(elem_type: crate::pvdata::ScalarType) -> FieldDesc {
     }
 }
 
+/// An element type [`read_array`] reads.
+trait ArrayElem: Sized {
+    const TYPE: ScalarType;
+    fn from_scalar(v: &ScalarValue) -> Option<Self>;
+    fn from_typed(a: &TypedScalarArray) -> Option<Vec<Self>>;
+}
+
+/// The elements of the array member `name`, which a decoded value holds as
+/// [`PvField::ScalarArrayTyped`] and a built one may hold as
+/// [`PvField::ScalarArray`].
+fn read_array<T: ArrayElem>(s: &PvStructure, name: &str) -> Result<Vec<T>, TypedNTError> {
+    let wrong = |detail| TypedNTError::WrongType {
+        field: name.into(),
+        detail,
+    };
+    match s.get_field(name) {
+        None => Err(TypedNTError::MissingField(name.into())),
+        Some(PvField::ScalarArray(items)) => items
+            .iter()
+            .map(|v| {
+                T::from_scalar(v)
+                    .ok_or_else(|| wrong(format!("expected {:?} elements, got {v:?}", T::TYPE)))
+            })
+            .collect(),
+        Some(PvField::ScalarArrayTyped(a)) => T::from_typed(a).ok_or_else(|| {
+            wrong(format!(
+                "expected {:?} elements, got {:?}",
+                T::TYPE,
+                a.scalar_type()
+            ))
+        }),
+        Some(other) => Err(wrong(format!(
+            "expected {:?}, got {:?}",
+            FieldDesc::ScalarArray(T::TYPE),
+            other.descriptor()
+        ))),
+    }
+}
+
 macro_rules! impl_typed_nt_scalar_array {
-    // Element decode helper: the String variant now stores a `PvString`, so
-    // take a lossy text view to land back in `Vec<String>`; numeric variants
-    // are identity. (Encode is uniform `.into()` — String→PvString or
-    // numeric identity — so only decode needs the per-variant split.)
+    // The String variant stores a `PvString`, read as its lossy text.
     (@from_elem String, $x:expr) => {
         $x.as_str_lossy().into_owned()
     };
     (@from_elem $sv:ident, $x:expr) => {
-        $x.clone()
+        *$x
     };
     ($t:ty, $st:ident, $sv:ident) => {
+        impl ArrayElem for $t {
+            const TYPE: ScalarType = ScalarType::$st;
+            fn from_scalar(v: &ScalarValue) -> Option<Self> {
+                match v {
+                    ScalarValue::$sv(x) => Some(impl_typed_nt_scalar_array!(@from_elem $sv, x)),
+                    _ => None,
+                }
+            }
+            fn from_typed(a: &TypedScalarArray) -> Option<Vec<Self>> {
+                match a {
+                    TypedScalarArray::$sv(a) => Some(
+                        a.iter()
+                            .map(|x| impl_typed_nt_scalar_array!(@from_elem $sv, x))
+                            .collect(),
+                    ),
+                    _ => None,
+                }
+            }
+        }
+
         impl TypedNT for ::std::vec::Vec<$t> {
             fn descriptor() -> FieldDesc {
                 nt_scalar_array_root(crate::pvdata::ScalarType::$st)
@@ -606,28 +662,7 @@ macro_rules! impl_typed_nt_scalar_array {
                         got: s.struct_id.clone(),
                     });
                 }
-                let items = match s.get_field("value") {
-                    Some(PvField::ScalarArray(items)) => items,
-                    _ => return Err(TypedNTError::MissingField("value".into())),
-                };
-                let mut out = ::std::vec::Vec::with_capacity(items.len());
-                for v in items {
-                    match v {
-                        ScalarValue::$sv(x) => {
-                            out.push(impl_typed_nt_scalar_array!(@from_elem $sv, x))
-                        }
-                        other => {
-                            return Err(TypedNTError::WrongType {
-                                field: "value[]".into(),
-                                detail: format!(
-                                    "expected {} element, got {other:?}",
-                                    stringify!($t)
-                                ),
-                            });
-                        }
-                    }
-                }
-                Ok(out)
+                read_array(s, "value")
             }
         }
     };
@@ -726,22 +761,7 @@ impl TypedNT for EnumValue {
         };
         let index = get_i32(value_struct, "index").unwrap_or(0);
         let choices = match value_struct.get_field("choices") {
-            Some(PvField::ScalarArray(items)) => items
-                .iter()
-                .map(|v| match v {
-                    ScalarValue::String(s) => Ok(s.as_str_lossy().into_owned()),
-                    other => Err(TypedNTError::WrongType {
-                        field: "choices[]".into(),
-                        detail: format!("expected string, got {other:?}"),
-                    }),
-                })
-                .collect::<Result<::std::vec::Vec<_>, _>>()?,
-            Some(other) => {
-                return Err(TypedNTError::WrongType {
-                    field: "choices".into(),
-                    detail: format!("expected scalar-array, got {other:?}"),
-                });
-            }
+            Some(_) => read_array(value_struct, "choices")?,
             None => ::std::vec::Vec::new(),
         };
         Ok(Self { index, choices })

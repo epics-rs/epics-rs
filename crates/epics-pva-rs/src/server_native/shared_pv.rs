@@ -662,7 +662,8 @@ impl PostedMarks {
             return None;
         }
         if let Some((bits, set)) = &self.0
-            && bits == marks
+            // `==` tells apart equal sets whose storage differs in length.
+            && (bits == marks || bits.iter().eq(marks.iter()))
         {
             return Some(Marks::Shared(Arc::clone(set)));
         }
@@ -3994,6 +3995,26 @@ mod tests {
         assert!(!sets[1].same_set(&sets[2]));
         assert_eq!(sets[1], vec!["value".to_string()]);
         assert_eq!(sets[2], vec!["timeStamp.secondsPastEpoch".to_string()]);
+    }
+
+    /// Marks are the same when the same bits are set, whatever was set and
+    /// cleared on the way.
+    #[test]
+    fn a_mark_set_and_cleared_leaves_the_set_shared() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let (_, mut rx) = pv.subscribe_seeded(4).unwrap();
+        let mut cleared = bits(&[1, 40]);
+        cleared.clear(40);
+        for marks in [bits(&[1]), cleared, bits(&[1])] {
+            pv.post_delta(&marks, &nt_scalar_ts_value(5, 0, 0)).unwrap();
+        }
+        let sets: Vec<Marks> = (0..3)
+            .map(|_| rx.try_recv().unwrap().marked.unwrap())
+            .collect();
+        assert!(sets[0].same_set(&sets[1]));
+        assert!(sets[1].same_set(&sets[2]));
     }
 
     /// The seed put first takes a slot, and what was posted before it queues

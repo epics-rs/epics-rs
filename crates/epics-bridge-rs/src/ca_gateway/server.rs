@@ -4140,4 +4140,119 @@ mod tests {
         reload(&gw, "PV:.* ALLOW\n").await;
         assert_eq!(rights(b"raw-e2e"), [(false, false)]);
     }
+
+    /// A pvlist alias of one of the gateway's own PVs is that PV under the
+    /// alias's name and rights, as C attaches it to the stat
+    /// (gateServer.cc:1586-1616, 1747-1768).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_alias_of_an_own_pv_serves_it_under_the_rights_of_the_alias() {
+        use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_WRITE_NOTIFY, ECA_NORMAL};
+        use tokio::task::block_in_place;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let pvlist = "gateway:.* ALLOW Hidden 1\n\
+            MY:TOTAL ALIAS gateway:vctotal\n\
+            MY:QUIT ALIAS gateway:quitFlag Operators 1\n";
+        let gw = gateway_under(pvlist, Some(OPERATOR_ACF), false).await;
+        let db = gw.shadow_db.clone();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let served = tokio::spawn(gw.run());
+
+        let mut circuit = block_in_place(|| {
+            let mut circuit = raw_ca::connect_and_handshake(addr);
+            let sid = raw_ca::create_channel(&mut circuit, 1, "MY:TOTAL");
+            circuit.send(&raw_ca::event_add_frame_with_mask(sid, 3, DBE_VALUE));
+            circuit.expect(CA_PROTO_EVENT_ADD, "the value the alias starts with");
+            circuit
+        });
+        let posted = "a value no count of this gateway reaches";
+        db.put_pv_and_post(
+            "gateway:vctotal",
+            epics_base_rs::types::EpicsValue::Double(4321.0),
+        )
+        .await
+        .unwrap();
+        let mut circuit = block_in_place(|| {
+            while raw_ca::payload_double(&circuit.expect(CA_PROTO_EVENT_ADD, posted)) != 4321.0 {}
+            circuit
+        });
+
+        let status = block_in_place(|| {
+            let sid = raw_ca::create_channel(&mut circuit, 2, "MY:QUIT");
+            circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE_NOTIFY, sid, 7, 1.0));
+            let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, "the put's answer");
+            u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]])
+        });
+        assert_eq!(status, ECA_NORMAL);
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the put through the alias stops the gateway")
+            .expect("run does not panic")
+            .expect("run ends cleanly");
+    }
+
+    /// An alias of one of the gateway's own PVs follows a reload and is
+    /// evicted when idle, as any served name; the PV itself stays.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_alias_of_an_own_pv_is_conformed_and_evicted_as_a_served_name() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let gw = gateway_under("MY:X ALIAS gateway:fd\n", Some(OPERATOR_ACF), false).await;
+        let set = async |name: &str, value: f64| {
+            let value = epics_base_rs::types::EpicsValue::Double(value);
+            gw.shadow_db.put_pv_and_post(name, value).await.unwrap();
+        };
+        set("gateway:fd", 7.0).await;
+        set("gateway:load", 0.5).await;
+        let rights = |user: &[u8]| {
+            let pv = gw.shadow_db.find_pv("MY:X").expect("the alias's PV");
+            let decision = pv.access_hook().expect("an access check")(user, b"localhost");
+            (decision.read, decision.write)
+        };
+        until_served(&gw, "MY:X", 7.0).await;
+        assert_eq!(rights(b"raw-e2e"), (true, false));
+        assert_eq!(
+            gw.upstream.subscription_count(),
+            0,
+            "an own PV has no upstream"
+        );
+
+        reload(&gw, "MY:X ALIAS gateway:fd Operators 1\n").await;
+        assert_eq!(rights(b"raw-e2e"), (true, true));
+
+        reload(&gw, "MY:X ALIAS gateway:load\n").await;
+        until_served(&gw, "MY:X", 0.5).await;
+
+        reload(&gw, "gateway:.* ALLOW\n").await;
+        assert!(!gw.shadow_db.has_name_from("MY:X", None).await);
+        assert_eq!(holds(&gw, "MY:X").await, (false, false, false));
+
+        reload(&gw, "MY:X ALIAS gateway:load\n").await;
+        until_served(&gw, "MY:X", 0.5).await;
+        let idle = CacheTimeouts {
+            inactive_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert_eq!(gw.upstream.cleanup(&idle).await, ["MY:X"]);
+        assert_eq!(holds(&gw, "MY:X").await, (false, false, false));
+        assert!(gw.shadow_db.find_pv("gateway:load").is_some());
+    }
+
+    /// A preload line may name one of the gateway's own PVs: it is served
+    /// already, and nothing searches upstream for it.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_preload_of_an_own_pv_connects_nothing() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let gw = gateway_under(".* ALLOW\n", None, false).await;
+        assert!(gw.upstream.subscribe(b"gateway:heartbeat").await.unwrap());
+        assert_eq!(gw.upstream.subscription_count(), 0);
+        assert!(gw.cache.read().await.get("gateway:heartbeat").is_none());
+    }
 }

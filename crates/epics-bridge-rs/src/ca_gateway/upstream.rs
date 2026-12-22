@@ -55,6 +55,8 @@ use epics_base_rs::error::{CaError, CaOp, CaResult, DbStatus};
 use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::PvDatabase;
+#[cfg(tokio_backend)]
+use epics_base_rs::server::pv::PvSubscription;
 use epics_base_rs::server::pv::{
     AccessDecision, AccessHook, ProcessVariable, PvWrite, WriteContext, WriteDone, WriteForward,
     WriteHook,
@@ -253,11 +255,14 @@ impl PvAcl {
     }
 }
 
-/// One of the gateway's own PVs, a stat or a control flag. `acl` is what the
-/// pvlist served admits its name as, `None` if it does not admit it.
+/// One of the gateway's own PVs, a stat or a control flag.
 #[cfg(tokio_backend)]
 struct OwnPv {
-    name: RecordName,
+    pv: Arc<ProcessVariable>,
+    /// The PV's write hook behind the checks [`guard_own`] puts before it.
+    write: Option<WriteHook>,
+    /// What the pvlist served admits the PV's name as, `None` if it does not
+    /// admit it.
     acl: Arc<ArcSwapOption<PvAcl>>,
 }
 
@@ -284,16 +289,18 @@ struct Parked {
 /// CA-gateway behaviour (cas/io/casChannel.cc) where the upstream
 /// channel is reused across the gateway's lifetime.
 struct UpstreamSubscription {
-    /// The upstream PV `channel` serves the name from.
+    /// The PV the name is served from: `channel`'s upstream one, or with no
+    /// channel the gateway's own, which the name is an alias of.
     upstream: RecordName,
-    channel: Arc<CaChannel>,
+    channel: Option<Arc<CaChannel>>,
     /// Live `.pvlist` ASG/ASL for this shadow PV, shared by-`Arc` with
     /// the read and write hook closures so a `AS`/`PVL` reload can swap
     /// the group/level in place. Replaces the previous by-value
     /// `asg`/`asl` capture that left hooks enforcing the identity
     /// resolved at first subscription forever.
     acl: PvAclCell,
-    /// The `PvTask`: the shadow PV's lives and its upstream monitors.
+    /// The `PvTask`, the shadow PV's lives and its upstream monitors, or the
+    /// task following the gateway's own PV.
     /// Aborted on drop (when the subscription is removed via
     /// `unsubscribe`).
     task: AbortOnDrop,
@@ -2296,9 +2303,10 @@ pub struct UpstreamManager {
     /// Held by [`Self::reload`] while it stores a pvlist and conforms every
     /// cached name to it, and by `subscribe_admitted` while it
     /// conforms its name to the served list, so neither applies a list the
-    /// other has replaced. It holds the gateway's own PVs, which a reload
-    /// conforms with them.
-    conforming: tokio::sync::Mutex<Vec<OwnPv>>,
+    /// other has replaced.
+    conforming: tokio::sync::Mutex<()>,
+    /// The gateway's own PVs by name, set once by [`Self::guard_own_pvs`].
+    own: std::sync::OnceLock<HashMap<RecordName, OwnPv>>,
     /// Budget for the lazy-resolution `wait_connected` gate in
     /// `ensure_subscribed`. Sourced from `CacheTimeouts::connect_timeout`
     /// so the connect-timeout policy has ONE owner shared with the cache
@@ -2437,7 +2445,8 @@ impl UpstreamManager {
                 stats: cfg.stats,
                 beacon_anomaly: cfg.beacon_anomaly,
             },
-            conforming: tokio::sync::Mutex::new(Vec::new()),
+            conforming: tokio::sync::Mutex::new(()),
+            own: std::sync::OnceLock::new(),
             connect_timeout: cfg.connect_timeout,
             metadata_seed_timeout: Duration::from_millis(500),
             cache_mode: cfg.cache_mode,
@@ -2498,7 +2507,7 @@ impl UpstreamManager {
         let slots = self.slots.map.lock();
         slots
             .values()
-            .filter(|slot| matches!(slot, Slot::Live(_)))
+            .filter(|slot| matches!(slot, Slot::Live(sub) if sub.channel.is_some()))
             .count()
     }
 
@@ -2560,6 +2569,13 @@ impl UpstreamManager {
                 String::from_utf8_lossy(upstream_name)
             )));
         };
+        let own = self
+            .own
+            .get()
+            .and_then(|own| own.get(upstream_name.as_bytes()));
+        if own.is_some_and(|own| *own.pv.name == *served_name) {
+            return Ok(Created::Served);
+        }
         let shown = String::from_utf8_lossy(served_name);
         // A name whose connect missed answers from the channel it kept, and
         // one whose upstream went down from its subscription's: a dead or
@@ -2607,6 +2623,13 @@ impl UpstreamManager {
             };
             (entry, attachments)
         };
+
+        if let Some(own) = own {
+            let acl = PvAcl { asg, asl };
+            return self
+                .follow_own(turn, served_name, own, acl, &entry, attachments)
+                .await;
+        }
 
         // Create one CA channel and reuse it for both monitor and
         // direct PUT/GET. Stored as Arc so the lifecycle guard fires
@@ -2827,7 +2850,58 @@ impl UpstreamManager {
         let shadow = turn.shadow.clone();
         turn.live(UpstreamSubscription {
             upstream: upstream_name.into(),
-            channel,
+            channel: Some(channel),
+            acl,
+            task,
+            shadow,
+        });
+        Ok(Created::Served)
+    }
+
+    /// Serve `served_name`, an alias of the gateway's own PV `own`, by a
+    /// shadow PV following it, where C attaches the alias to the stat itself
+    /// (gateServer.cc:1747-1768): it is conformed, evicted and ended as any
+    /// other served name.
+    async fn follow_own(
+        &self,
+        turn: CreateTurn,
+        served_name: &[u8],
+        own: &OwnPv,
+        acl: PvAcl,
+        entry: &RwLock<GwPvEntry>,
+        attachments: Arc<Attachments>,
+    ) -> BridgeResult<Created> {
+        let refused = |e: &dyn std::fmt::Display| {
+            BridgeError::PutRejected(format!("alias of {} not served: {e}", own.pv.name))
+        };
+        // Subscribed before the value it starts from is read, so no update
+        // falls between them.
+        let mut updates = PvSubscription::subscribe(own.pv.clone())
+            .await
+            .map_err(|e| refused(&format_args!("{e:?}")))?;
+        let pv = ProcessVariable::from_snapshot(served_name, own.pv.snapshot());
+        pv.set_metadata(own.pv.metadata());
+        let acl: PvAclCell = Arc::new(ArcSwap::from_pointee(acl));
+        let admitted = {
+            let acl = acl.clone();
+            move || Some(acl.load_full())
+        };
+        guard_own(&pv, &own.pv, own.write.clone(), admitted, &self.write_env);
+        pv.set_attach_hook(attachments.hook());
+        let pv = turn
+            .shadow
+            .register(&self.shadow_db, pv)
+            .map_err(|e| refused(&e))?;
+        entry.write().await.life();
+        let task = AbortOnDrop(self.reactor.spawn(async move {
+            while let Some(update) = updates.recv_snapshot().await {
+                pv.set_snapshot_as(update, EventMask::VALUE | EventMask::LOG);
+            }
+        }));
+        let shadow = turn.shadow.clone();
+        turn.live(UpstreamSubscription {
+            upstream: own.pv.name.clone(),
+            channel: None,
             acl,
             task,
             shadow,
@@ -2954,7 +3028,8 @@ impl UpstreamManager {
     pub async fn put(&self, upstream_name: &str, value: &EpicsValue) -> BridgeResult<()> {
         let channel_for_op = self
             .slots
-            .live(upstream_name.as_bytes(), |s| s.channel.clone());
+            .live(upstream_name.as_bytes(), |s| s.channel.clone())
+            .flatten();
         if let Some(ch) = channel_for_op {
             return async { ch.put_with_completion(value).await?.await }
                 .await
@@ -2971,7 +3046,8 @@ impl UpstreamManager {
     pub async fn get(&self, upstream_name: &str, timeout: Duration) -> BridgeResult<EpicsValue> {
         let channel_for_op = self
             .slots
-            .live(upstream_name.as_bytes(), |s| s.channel.clone());
+            .live(upstream_name.as_bytes(), |s| s.channel.clone())
+            .flatten();
         if let Some(ch) = channel_for_op {
             let (_dbf, value) = ch
                 .get_with_timeout(timeout)
@@ -3063,8 +3139,8 @@ impl UpstreamManager {
     /// served PV has, its name's ASG/ASL kept live by [`Self::reload`]: C
     /// gives each an `asclient` of its pvlist entry (gateStat.cc:123-131).
     pub(crate) async fn guard_own_pvs(&self) {
-        let mut own = self.conforming.lock().await;
         let pvlist = self.pvlist();
+        let mut own = HashMap::new();
         for name in self.shadow_db.all_simple_pv_names() {
             let Some(pv) = self.shadow_db.find_pv(&name) else {
                 continue;
@@ -3072,25 +3148,18 @@ impl UpstreamManager {
             let acl = Arc::new(ArcSwapOption::from(
                 own_acl(&pvlist, &name).await.map(Arc::new),
             ));
-            pv.set_access_hook({
-                let (acl, env) = (acl.clone(), self.write_env.clone());
-                Arc::new(move |user: &[u8], host: &[u8]| {
-                    let source = AccessRights {
-                        read: true,
-                        write: true,
-                    };
-                    env.rights(acl.load().as_deref(), user, host, source)
-                })
-            });
-            pv.set_write_hook(guard_own_write(
-                name.clone(),
-                Arc::downgrade(&pv),
-                pv.write_hook(),
-                acl.clone(),
-                self.write_env.clone(),
-            ));
-            own.push(OwnPv { name, acl });
+            let write = pv.write_hook();
+            let admitted = {
+                let acl = acl.clone();
+                move || acl.load_full()
+            };
+            guard_own(&pv, &pv, write.clone(), admitted, &self.write_env);
+            own.insert(name, OwnPv { pv, write, acl });
         }
+        assert!(
+            self.own.set(own).is_ok(),
+            "the gateway's own PVs are guarded once, before it serves"
+        );
     }
 
     /// Serve `pvlist` and conform every cached name to it, C
@@ -3107,12 +3176,12 @@ impl UpstreamManager {
         let mut reloaded = Reloaded::default();
         let mut access = None;
         {
-            let own = self.conforming.lock().await;
+            let _order = self.conforming.lock().await;
             self.write_env.pvlist.store(pvlist.clone());
-            for pv in own.iter() {
-                let next = own_acl(&pvlist, &pv.name).await;
-                if pv.acl.load().as_deref() != next.as_ref() {
-                    pv.acl.store(next.map(Arc::new));
+            for (name, own) in self.own.get().into_iter().flatten() {
+                let next = own_acl(&pvlist, name).await;
+                if own.acl.load().as_deref() != next.as_ref() {
+                    own.acl.store(next.map(Arc::new));
                     let change = AccessChange(Some(self.access_notifier.clone()));
                     access = AccessChange::fold(access, Some(change));
                 }
@@ -3360,7 +3429,7 @@ fn guard_own(
                 .await;
             taken
         })
-    })
+    }));
 }
 
 /// ca-gateway `putCB` (gateVc.cc:1519-1533): an upstream put callback
@@ -6145,6 +6214,7 @@ ASG(NewGroup) {
         let channel = mgr
             .slots
             .live(name.as_bytes(), |sub| sub.channel.clone())
+            .flatten()
             .expect("subscribed");
         channel
             .wait_connected(fact_budget::FACT_BUDGET)
@@ -6261,6 +6331,7 @@ ASG(NewGroup) {
         let channel = mgr
             .slots
             .live(name.as_bytes(), |sub| sub.channel.clone())
+            .flatten()
             .expect("subscribed");
         let mut read = Box::pin(
             class_get(&channel, DbFieldType::time_dbr_type)
@@ -9543,7 +9614,7 @@ ASG(NewGroup) {
                         let shadow = turn.shadow.clone();
                         let sub = UpstreamSubscription {
                             upstream: UPSTREAMS[upstream].into(),
-                            channel,
+                            channel: Some(channel),
                             acl: Arc::new(ArcSwap::from_pointee(PvAcl { asg: None, asl: 0 })),
                             task: AbortOnDrop(self.slots.reactor.spawn(std::future::pending())),
                             shadow: shadow.clone(),

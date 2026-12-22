@@ -187,6 +187,10 @@ struct Args {
     #[arg(value_name = "st.cmd")]
     startup_script: Option<String>,
 
+    /// Ignored, as C softIoc ignores what follows its script.
+    #[arg(value_name = "ignored")]
+    ignored: Vec<String>,
+
     /// The `-D`/`-m`/`-d`/`-a`/`-x` sequence in the order argv spelled it,
     /// recovered by [`Args::from_argv`]. Skipped by clap because the
     /// per-flag `Vec`s above have already lost the interleaving and only
@@ -1654,6 +1658,16 @@ mod tests {
         assert_eq!(args.startup_script.as_deref(), Some("st.cmd"));
         assert!(args.pvs.is_empty());
         assert!(args.db_files.is_empty());
+    }
+
+    /// C runs `argv[optind]` and ignores the rest (`softMain.cpp:228`), an
+    /// option among it still being one.
+    #[test]
+    fn what_follows_the_startup_script_is_ignored() {
+        let args = Args::from_argv(["softioc", "st.cmd", "extra", "-S", "more"]).unwrap();
+        assert_eq!(args.startup_script.as_deref(), Some("st.cmd"));
+        assert_eq!(args.after_startup(), AfterStartup::Serve);
+        assert!(Args::from_argv(["softioc", "st.cmd", "extra", "-q"]).is_err());
     }
 
     /// C `softMain.cpp:194-197` writes the `-d` call as this exact text

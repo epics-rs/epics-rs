@@ -1096,7 +1096,7 @@ impl GatewayServer {
             Some(p) => p,
             None => return Ok(0),
         };
-        let content = std::fs::read(path)?;
+        let content = crate::error::read_file(path)?;
         let subscribing: Vec<_> = content
             .split(|b| *b == b'\n')
             .map(<[u8]>::trim_ascii)
@@ -2943,6 +2943,27 @@ mod tests {
                 .expect("the preload ends");
         assert_eq!(preloaded.ok(), Some(1));
         until_serving(&gw, "GW:a", 1.0, false).await;
+    }
+
+    /// A preload file that cannot be read ends the start with an error that
+    /// names it.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_unreadable_preload_file_is_named_in_the_error() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let dir = tempfile::tempdir().expect("temp");
+        for unreadable in [dir.path().join("missing"), dir.path().to_path_buf()] {
+            let config = GatewayConfig {
+                preload_path: Some(unreadable.clone()),
+                ..Default::default()
+            };
+            let run = gateway_of(config, None).await.run().await;
+            let error = run.expect_err("an unreadable preload file").to_string();
+            let named = unreadable.display().to_string();
+            assert!(error.contains(&named), "{named}: {error}");
+        }
     }
 
     /// A preload name that is absent upstream holds up neither the names

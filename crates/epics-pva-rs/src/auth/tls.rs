@@ -188,8 +188,9 @@ fn ssl_key_log() -> Option<Arc<dyn rustls::KeyLog>> {
 
 /// Load a server-side TLS configuration from environment variables.
 ///
-/// Returns `Ok(None)` when TLS is not configured (no `EPICS_PVAS_TLS_KEYCHAIN`
-/// set) or explicitly disabled.
+/// Returns `Ok(None)` when TLS is not configured (neither
+/// `EPICS_PVAS_TLS_KEYCHAIN` nor `EPICS_PVA_TLS_KEYCHAIN` set, or the first
+/// one set is empty) or explicitly disabled.
 pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     if tls_disabled() {
         return Ok(None);
@@ -284,25 +285,19 @@ fn keychain_spec(
 /// one. `EPICS_PVA_TLS_CA_KEYCHAIN`, which pvxs does not have, names further
 /// root CAs.
 ///
-/// Returns `Ok(None)` when no client cert / CA is configured (in which case
-/// callers can still build a `webpki_roots`-rooted client config) or when
-/// TLS is explicitly disabled.
+/// Returns `Ok(None)` when both are unset or empty, or TLS is explicitly
+/// disabled.
 pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {
     if tls_disabled() {
         return Ok(None);
     }
-    let named = |variable| {
-        let value = epics_base_rs::runtime::env::get(variable)?;
-        Some(keychain_spec(
-            crate::config::env::expand_dollar_vars(&value),
-            crate::config::env::client_tls_keychain_password,
-        ))
-    };
-    client_config(
-        named("EPICS_PVA_TLS_KEYCHAIN"),
-        named("EPICS_PVA_TLS_CA_KEYCHAIN"),
-    )
-    .map(Some)
+    let spec = |value| keychain_spec(value, crate::config::env::client_tls_keychain_password);
+    let keychain = crate::config::env::client_tls_keychain().map(spec);
+    let ca_keychain = crate::config::env::client_tls_ca_keychain().map(spec);
+    if keychain.is_none() && ca_keychain.is_none() {
+        return Ok(None);
+    }
+    client_config(keychain, ca_keychain).map(Some)
 }
 
 fn client_config(
@@ -1543,6 +1538,54 @@ mod tests {
             return;
         }
         assert!(load_server_config().unwrap().is_none());
+    }
+
+    fn no_client_keychain_is_no_client_tls(value: Option<&str>) {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_TLS_KEYCHAIN", value),
+            ("EPICS_PVA_TLS_CA_KEYCHAIN", value),
+            ("EPICS_PVA_TLS_DISABLE", None),
+        ]) {
+            return;
+        }
+        assert!(load_client_config().unwrap().is_none());
+    }
+
+    #[test]
+    fn unset_client_keychains_yield_none() {
+        no_client_keychain_is_no_client_tls(None);
+    }
+
+    #[test]
+    fn empty_client_keychains_yield_none() {
+        no_client_keychain_is_no_client_tls(Some(""));
+    }
+
+    #[test]
+    fn an_empty_server_keychain_yields_none() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_KEYCHAIN", Some("")),
+            ("EPICS_PVA_TLS_KEYCHAIN", Some("/nonexistent.pem")),
+            ("EPICS_PVA_TLS_DISABLE", None),
+        ]) {
+            return;
+        }
+        assert!(load_server_config().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_ca_keychain_alone_is_client_tls() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVA_TLS_KEYCHAIN", None::<&str>),
+            ("EPICS_PVA_TLS_CA_KEYCHAIN", Some("/nonexistent.pem")),
+            ("EPICS_PVA_TLS_DISABLE", None),
+        ]) {
+            return;
+        }
+        assert!(matches!(
+            load_client_config(),
+            Err(TlsConfigError::Io { .. })
+        ));
     }
 
     // ─── format auto-detection ──────────────────────────────────────

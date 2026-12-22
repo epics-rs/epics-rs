@@ -830,11 +830,29 @@ pub fn server_tls_keychain_password() -> Option<OsString> {
 /// left such a server with TLS silently disabled. The client path stays
 /// `EPICS_PVA_TLS_KEYCHAIN`-only (pvxs `config.cpp:654`, `tls` `b3a10bf0`).
 /// `$(VAR)` / `${VAR}` refs are expanded (PVA-466 parity). Returns `None`
-/// when neither variable is set.
+/// when neither variable is set, or the one taken is empty: an empty
+/// `EPICS_PVAS_TLS_KEYCHAIN` keeps a server off the shared keychain.
 pub fn server_tls_keychain() -> Option<OsString> {
-    env::get("EPICS_PVAS_TLS_KEYCHAIN")
-        .or_else(|| env::get("EPICS_PVA_TLS_KEYCHAIN"))
-        .map(expand_dollar_vars)
+    named_keychain(&["EPICS_PVAS_TLS_KEYCHAIN", "EPICS_PVA_TLS_KEYCHAIN"])
+}
+
+/// `EPICS_PVA_TLS_KEYCHAIN`, the keychain of a client; `None` when unset or
+/// empty.
+pub fn client_tls_keychain() -> Option<OsString> {
+    named_keychain(&["EPICS_PVA_TLS_KEYCHAIN"])
+}
+
+/// `EPICS_PVA_TLS_CA_KEYCHAIN`, further root CAs for a client, which pvxs
+/// does not have; `None` when unset or empty.
+pub fn client_tls_ca_keychain() -> Option<OsString> {
+    named_keychain(&["EPICS_PVA_TLS_CA_KEYCHAIN"])
+}
+
+fn named_keychain(variables: &[&str]) -> Option<OsString> {
+    let value = variables.iter().find_map(env::get)?;
+    // Before the expansion: a reference to an unset variable names a keychain
+    // that cannot be loaded, not the absence of one.
+    (!value.is_empty()).then(|| expand_dollar_vars(value))
 }
 
 /// TLS option string for a server-side endpoint.
@@ -2462,6 +2480,16 @@ mod tests {
     #[test]
     fn server_tls_keychain_neither_set_is_none() {
         server_tls_keychain_is(None, None, None);
+    }
+
+    #[test]
+    fn an_empty_pvas_tls_keychain_keeps_the_server_off_the_shared_one() {
+        server_tls_keychain_is(Some(""), Some("/cli/client.p12"), None);
+    }
+
+    #[test]
+    fn a_tls_keychain_that_expands_to_nothing_is_still_named() {
+        server_tls_keychain_is(Some("$(EPICS_RS_AUDIT_UNSET)"), None, Some(""));
     }
 
     /// `split_keychain_spec` matches pvxs `ossl.cpp:223-229` (`tls`

@@ -1,8 +1,8 @@
 //! `mshim-rs` — beacon multicast shim mirroring pvxs `tools/mshim.cpp`.
 //!
 //! Listens on one or more `-L <ip[:port]>` endpoints and forwards
-//! every received UDP datagram to one or more `-F <ip[:port]>`
-//! destinations. Used to bridge IPv4 multicast to PVA clients /
+//! every SEARCH and BEACON sent to them to one or more
+//! `-F <ip[:port]>` destinations. Used to bridge IPv4 multicast to PVA clients /
 //! servers that don't speak multicast natively.
 //!
 //! ```text
@@ -27,24 +27,22 @@
 #[cfg(tokio_backend)]
 use std::collections::HashSet;
 #[cfg(tokio_backend)]
-use std::io::ErrorKind;
-#[cfg(tokio_backend)]
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 #[cfg(tokio_backend)]
 use std::sync::Arc;
 
 #[cfg(tokio_backend)]
 use clap::Parser;
 #[cfg(tokio_backend)]
-use epics_base_rs::net::{IfaceMap, PortOrigin, PortUse};
+use epics_base_rs::net::IfaceMap;
 #[cfg(tokio_backend)]
 use epics_pva_rs::cli;
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::udp::ForwardableDatagram;
 #[cfg(tokio_backend)]
-use socket2::{Domain, Protocol, SockRef, Socket, Type};
+use epics_pva_rs::udp_collector::{Dests, Family, Group, UdpManager};
 #[cfg(tokio_backend)]
-use tokio::net::UdpSocket;
+use socket2::SockRef;
 
 #[derive(Parser)]
 #[command(
@@ -80,7 +78,7 @@ struct Args {
 #[derive(Debug)]
 #[cfg(tokio_backend)]
 struct Endpoint {
-    ip: IpAddr,
+    ip: Ipv4Addr,
     port: u16,
     /// `,ttl#` override — multicast TTL for forwarded packets.
     ttl: Option<u32>,
@@ -135,12 +133,11 @@ fn parse_endpoint(s: &str, default_port: u16) -> Result<Endpoint, String> {
     // resolver enforces AF_INET (a name with no IPv4 address fails); the
     // zero-port check stays here so a misconfigured `:0` fails at parse
     // time instead of surviving startup and then failing on every send.
-    let ip = IpAddr::V4(cli::resolve_host_ipv4(ip_str)?);
+    let ip = cli::resolve_host_ipv4(ip_str)?;
     if port == 0 {
         return Err("non-zero port number required".into());
     }
-    let iface =
-        epics_pva_rs::config::IfaceMap::current().normalize(SocketAddr::new(ip, port), iface);
+    let iface = epics_pva_rs::config::IfaceMap::current().normalize((ip, port).into(), iface);
     Ok(Endpoint {
         ip,
         port,
@@ -149,31 +146,47 @@ fn parse_endpoint(s: &str, default_port: u16) -> Result<Endpoint, String> {
     })
 }
 
+/// Forwards through `out` what is sent to `ep`, taken from the process's
+/// collector as pvxs's mshim does (`tools/mshim.cpp:236-242`): a datagram for
+/// another destination that reaches the port is not `ep`'s.
 #[cfg(tokio_backend)]
-fn bind_listen(ep: &Endpoint) -> std::io::Result<UdpSocket> {
-    let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
-    sock.set_broadcast(true)?;
-    sock.set_nonblocking(true)?;
-    // Multicast groups must bind 0.0.0.0; unicast/broadcast bind to
-    // the actual address so packets only show up there.
-    let bind_addr = if matches!(ep.ip, IpAddr::V4(v4) if v4.is_multicast()) {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), ep.port)
-    } else {
-        SocketAddr::new(ep.ip, ep.port)
-    };
-    PortUse::Shared.bind(&sock, bind_addr, PortOrigin::Configured)?;
-    if let IpAddr::V4(v4) = ep.ip
-        && v4.is_multicast()
-    {
+fn listen(manager: &UdpManager, ep: &Endpoint, out: &Arc<Forwarder>) -> std::io::Result<()> {
+    let mut joins = Vec::new();
+    if ep.ip.is_multicast() {
         // pvxs `SockEndpoint::resolve`: the `@iface` interface's address,
         // the wildcard when it names none or none that resolves.
-        let join_iface = ep.iface.as_deref().map_or(Ipv4Addr::UNSPECIFIED, |n| {
+        let iface = ep.iface.as_deref().map_or(Ipv4Addr::UNSPECIFIED, |n| {
             epics_pva_rs::config::IfaceMap::current().address_of_v4(n)
         });
-        sock.join_multicast_v4(&v4, &join_iface)?;
+        // The collector only logs a join that fails.
+        UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?.join_multicast_v4(&ep.ip, &iface)?;
+        joins.push(Group::V4 {
+            group: ep.ip,
+            iface,
+        });
     }
-    let std_sock: StdUdpSocket = sock.into();
-    UdpSocket::from_std(std_sock)
+    let dests = if ep.ip.is_unspecified() {
+        Dests::Any
+    } else {
+        Dests::Only(vec![ep.ip.into()])
+    };
+    let mut searches = manager.on_search(Family::V4, ep.port, dests.clone(), &joins)?;
+    let (tx, mut beacons) = tokio::sync::mpsc::channel(256);
+    let held = manager.on_beacon(Family::V4, ep.port, dests, &joins, tx)?;
+    let to = Arc::clone(out);
+    std::thread::spawn(move || {
+        while let Some(search) = searches.blocking_recv() {
+            to.forward(&search.frame, search.src);
+        }
+    });
+    let to = Arc::clone(out);
+    std::thread::spawn(move || {
+        let _held = held;
+        while let Some(beacon) = beacons.blocking_recv() {
+            to.forward(&beacon.bytes, beacon.from);
+        }
+    });
+    Ok(())
 }
 
 /// A resolved forward destination plus its per-destination multicast
@@ -243,6 +256,35 @@ fn host_broadcast_addrs() -> std::io::Result<HashSet<Ipv4Addr>> {
         .collect())
 }
 
+/// The `-F` destinations and the one socket everything leaves from.
+#[cfg(tokio_backend)]
+struct Forwarder {
+    socket: UdpSocket,
+    targets: Vec<ForwardTarget>,
+    host_broadcasts: HashSet<Ipv4Addr>,
+}
+
+#[cfg(tokio_backend)]
+impl Forwarder {
+    /// Send a SEARCH or BEACON from `source` to each destination, rebuilt for
+    /// it (`tools/mshim.cpp:95-229`): the SEARCH `Unicast` flag follows the
+    /// destination, and an unspecified reply or server address becomes the
+    /// source's. Only the first message of a datagram is, as pvxs decodes no
+    /// other, and one that does not decode is dropped.
+    fn forward(&self, datagram: &[u8], source: SocketAddr) {
+        let Some(message) = ForwardableDatagram::decode_first(datagram) else {
+            return;
+        };
+        for tgt in &self.targets {
+            let unicast = dest_is_unicast(tgt.addr, &self.host_broadcasts);
+            let frame = message.rebuild_for(unicast, source);
+            if let Err(e) = self.socket.send_to(&frame, tgt.addr) {
+                epics_libcom_rs::stderr_println!("mshim-rs: forward to {}: {e}", tgt.addr);
+            }
+        }
+    }
+}
+
 #[cfg(tokio_backend)]
 #[tokio::main]
 async fn main() {
@@ -278,7 +320,7 @@ async fn main() {
         std::process::exit(2);
     }
 
-    let listen: Vec<Endpoint> = match args
+    let endpoints: Vec<Endpoint> = match args
         .listen
         .iter()
         .map(|s| parse_endpoint(s, default_port))
@@ -309,54 +351,28 @@ async fn main() {
     let forward_targets: Vec<ForwardTarget> = forward
         .iter()
         .map(|e| ForwardTarget {
-            addr: SocketAddr::new(e.ip, e.port),
+            addr: (e.ip, e.port).into(),
             ttl: e.ttl,
             iface_v4: e.iface.as_deref().map(|n| ifmap.address_of_v4(n)),
         })
         .collect();
 
-    // Build the send socket via socket2 so we can set per-socket
-    // multicast options (TTL / outbound interface). Tokio requires
-    // nonblocking sockets when adopting via `from_std`.
-    let send_socket = match Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)) {
+    let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
         Ok(s) => s,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("mshim-rs: create send socket: {e}");
+            epics_libcom_rs::stderr_println!("mshim-rs: bind send socket: {e}");
             std::process::exit(1);
         }
     };
-    if let Err(e) = send_socket.bind(&SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0).into())
-    {
-        epics_libcom_rs::stderr_println!("mshim-rs: bind send socket: {e}");
-        std::process::exit(1);
-    }
-    if let Err(e) = send_socket.set_nonblocking(true) {
-        epics_libcom_rs::stderr_println!("mshim-rs: send socket set_nonblocking: {e}");
-        std::process::exit(1);
-    }
-    if let Err(e) = send_socket.set_broadcast(true) {
+    if let Err(e) = socket.set_broadcast(true) {
         epics_libcom_rs::stderr_println!("mshim-rs: set_broadcast: {e}");
     }
-    // mshim uses a single shared send socket. `IP_MULTICAST_TTL` /
-    // `IP_MULTICAST_IF` are setsockopt state on that socket, so the
-    // recv loop re-asserts both for every multicast destination before
-    // its send — overrides when present, platform defaults otherwise —
-    // so one destination's settings never bleed into another's.
-    let send_sock_std: StdUdpSocket = send_socket.into();
-    let send_sock = match UdpSocket::from_std(send_sock_std) {
-        Ok(s) => s,
-        Err(e) => {
-            epics_libcom_rs::stderr_println!("mshim-rs: send socket from_std: {e}");
-            std::process::exit(1);
-        }
-    };
-    let send_sock = std::sync::Arc::new(send_sock);
 
     // Snapshot the host's interface subnet-broadcast addresses once so a
     // SEARCH forwarded to e.g. `192.168.1.255` is classified broadcast,
     // not unicast — pvxs `IfaceMap::is_broadcast` parity (mshim.cpp:141).
     let host_broadcasts = match host_broadcast_addrs() {
-        Ok(a) => Arc::new(a),
+        Ok(a) => a,
         Err(e) => {
             // Without the snapshot every forwarded broadcast would be
             // misclassified as unicast, so this is fatal rather than an
@@ -366,12 +382,25 @@ async fn main() {
         }
     };
 
+    let forwarder = Arc::new(Forwarder {
+        socket,
+        targets: forward_targets.clone(),
+        host_broadcasts,
+    });
+    let manager = UdpManager::instance(true);
+    for ep in &endpoints {
+        if let Err(e) = listen(&manager, ep, &forwarder) {
+            epics_libcom_rs::stderr_println!("mshim-rs: bind {}:{}: {e}", ep.ip, ep.port);
+            std::process::exit(1);
+        }
+    }
+
     epics_libcom_rs::stderr_println!(
         "mshim-rs: listening on {} endpoint(s), forwarding to {} target(s)",
-        listen.len(),
+        endpoints.len(),
         forward.len()
     );
-    for ep in &listen {
+    for ep in &endpoints {
         let mut extras = Vec::new();
         if let Some(i) = &ep.iface {
             extras.push(format!("iface={i}"));
@@ -407,120 +436,8 @@ async fn main() {
         }
     }
 
-    let mut handles = Vec::new();
-    for ep in listen {
-        let sock = match bind_listen(&ep) {
-            Ok(s) => s,
-            Err(e) => {
-                epics_libcom_rs::stderr_println!("mshim-rs: bind {}:{}: {e}", ep.ip, ep.port);
-                std::process::exit(1);
-            }
-        };
-        let targets = forward_targets.clone();
-        let send_sock = send_sock.clone();
-        let host_broadcasts = host_broadcasts.clone();
-        let h = tokio::spawn(async move {
-            let mut buf = vec![0u8; 4096];
-            loop {
-                match sock.recv_from(&mut buf).await {
-                    Ok((n, peer)) => {
-                        // pvxs `mshim` does NOT relay the raw datagram: it
-                        // decodes the SEARCH/BEACON, drops anything else,
-                        // and rebuilds a fresh wire body per destination —
-                        // toggling the SEARCH `Unicast` flag and resolving
-                        // an `isAny` reply/server address to the original
-                        // source (mshim.cpp:95-200). pvxs decodes only the
-                        // FIRST PVA header per datagram and ignores any
-                        // trailing bytes (`UDPCollector::process_one`,
-                        // udp_collector.cpp:329-352), so forward exactly
-                        // one rebuilt message — never amplify a chained
-                        // datagram into several forwarded packets.
-                        let Some(message) = ForwardableDatagram::decode_first(&buf[..n]) else {
-                            // Unrecognized / malformed: drop, never relay
-                            // raw bytes (pvxs forwards only decoded msgs).
-                            continue;
-                        };
-                        for tgt in &targets {
-                            // Avoid an obvious feedback loop: don't
-                            // forward back to the source endpoint of
-                            // the same datagram.
-                            if tgt.addr == peer {
-                                continue;
-                            }
-                            // SEARCH `Unicast` flag: set for a unicast
-                            // destination, cleared for multicast/broadcast
-                            // (pvxs mshim.cpp:140-146). A subnet broadcast
-                            // (e.g. 192.168.1.255) is recognized via the
-                            // host interface map, not just 255.255.255.255.
-                            // BEACON ignores the flag.
-                            let dest_unicast = dest_is_unicast(tgt.addr, &host_broadcasts);
-                            // Apply per-destination multicast options
-                            // before the send — for EVERY multicast
-                            // target, override or not (see
-                            // `multicast_opts_for`). `set_multicast_*`
-                            // operate on the shared send socket, so a
-                            // destination without overrides must still
-                            // reset to the defaults or it inherits the
-                            // previous destination's settings.
-                            if let Some((ttl, iface)) = multicast_opts_for(tgt) {
-                                // `SockRef` borrows the tokio socket's
-                                // fd so we can reach the setsockopt-
-                                // backed multicast options tokio's
-                                // `UdpSocket` doesn't expose directly
-                                // (notably `IP_MULTICAST_IF`).
-                                let sref = SockRef::from(send_sock.as_ref());
-                                if let Err(e) = sref.set_multicast_ttl_v4(ttl) {
-                                    epics_libcom_rs::stderr_println!(
-                                        "mshim-rs: set multicast ttl for {}: {e}",
-                                        tgt.addr
-                                    );
-                                }
-                                if let Err(e) = sref.set_multicast_if_v4(&iface) {
-                                    epics_libcom_rs::stderr_println!(
-                                        "mshim-rs: set multicast iface for {}: {e}",
-                                        tgt.addr
-                                    );
-                                }
-                            }
-                            let frame = message.rebuild_for(dest_unicast, peer);
-                            if let Err(e) = send_sock.send_to(&frame, tgt.addr).await
-                                && e.kind() != ErrorKind::WouldBlock
-                            {
-                                epics_libcom_rs::stderr_println!(
-                                    "mshim-rs: forward to {}: {e}",
-                                    tgt.addr
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        epics_libcom_rs::stderr_println!(
-                            "mshim-rs: recv on {}:{}: {e}",
-                            ep.ip,
-                            ep.port
-                        );
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                }
-            }
-        });
-        handles.push(h);
-    }
-
-    // Wait forever; tokio::signal::ctrl_c gives clean exit.
-    tokio::select! {
-        _ = futures_join_all(handles) => {}
-        _ = tokio::signal::ctrl_c() => {
-            epics_libcom_rs::stderr_println!("mshim-rs: shutting down");
-        }
-    }
-}
-
-#[cfg(tokio_backend)]
-async fn futures_join_all(handles: Vec<tokio::task::JoinHandle<()>>) {
-    for h in handles {
-        let _ = h.await;
-    }
+    let _ = tokio::signal::ctrl_c().await;
+    epics_libcom_rs::stderr_println!("mshim-rs: shutting down");
 }
 
 /// The `exec_backend` arm. The shim's whole job is forwarding UDP between
@@ -617,7 +534,7 @@ mod tests {
     fn parse_endpoint_resolves_hostname() {
         let ep = parse_endpoint("localhost:15076", 5076).expect("localhost resolves");
         assert!(
-            matches!(ep.ip, IpAddr::V4(v4) if v4.is_loopback()),
+            ep.ip.is_loopback(),
             "expected IPv4 loopback, got {:?}",
             ep.ip
         );

@@ -5,11 +5,13 @@
 //! libhdf5's own `atexit` hook. Here one exit callback ends them all, under
 //! one limit however many of them are stuck.
 
+use std::sync::LazyLock;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 use epics_libcom_rs::runtime::exit::at_exit;
 use tokio::sync::mpsc::{UnboundedSender, WeakUnboundedSender};
+use tokio::sync::watch;
 
 use super::PluginParamMsg;
 
@@ -25,6 +27,14 @@ struct FilePlugin {
 }
 
 static FILE_PLUGINS: parking_lot::Mutex<Vec<FilePlugin>> = parking_lot::Mutex::new(Vec::new());
+
+static BEGUN: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::Sender::new(false));
+
+/// Resolves once the exit has begun to end the plugins, for a wait of the
+/// data loop that does not read the `End` sent to it.
+pub(super) async fn begun() {
+    let _ = BEGUN.subscribe().wait_for(|begun| *begun).await;
+}
 
 /// Have the exit end the plugin of `port`.
 ///
@@ -45,6 +55,7 @@ pub(super) fn register(port: &str, data_loop: &UnboundedSender<PluginParamMsg>) 
 }
 
 fn end_file_plugins(drain: Duration, close: Duration) {
+    BEGUN.send_replace(true);
     let plugins = std::mem::take(&mut *FILE_PLUGINS.lock());
     let drain_until = Instant::now() + drain;
     let give_up = drain_until + close;
@@ -110,14 +121,15 @@ mod tests {
     #[derive(Default)]
     struct DiskState {
         done: Vec<String>,
-        stuck: bool,
+        /// The write of a frame of this id or a later one waits.
+        stuck_from: Option<i32>,
         waiting: bool,
     }
 
     impl Disk {
         fn stuck() -> Arc<Self> {
             let disk = Arc::<Self>::default();
-            disk.state.lock().stuck = true;
+            disk.stick_from(0);
             disk
         }
 
@@ -146,8 +158,13 @@ mod tests {
             self.wait_until("a write that waits", |s| s.waiting);
         }
 
+        fn stick_from(&self, id: i32) {
+            self.state.lock().stuck_from = Some(id);
+            self.changed.notify_all();
+        }
+
         fn free(&self) {
-            self.state.lock().stuck = false;
+            self.state.lock().stuck_from = None;
             self.changed.notify_all();
         }
     }
@@ -167,7 +184,7 @@ mod tests {
             let mut state = self.disk.state.lock();
             state.waiting = true;
             self.disk.changed.notify_all();
-            while state.stuck {
+            while state.stuck_from.is_some_and(|id| array.unique_id >= id) {
                 self.disk.changed.wait(&mut state);
             }
             state.waiting = false;
@@ -488,6 +505,29 @@ mod tests {
         assert_eq!(disk.done(), ["open", "1", "close"]);
         assert_eq!(plugin.get(plugin.handle.ndarray_params.num_captured), 1);
         assert_eq!(plugin.get(plugin.handle.ndarray_params.capture), 0);
+    }
+
+    #[test]
+    fn the_limit_holds_for_the_frames_of_a_queue_just_replaced() {
+        if in_the_parent() {
+            return;
+        }
+        let disk = Disk::stuck();
+        let plugin = Plugin::stream_stuck_on_its_first_frame("END_RESIZE", &disk);
+        plugin
+            .put(plugin.handle.plugin_params.queue_size, 8)
+            .unwrap();
+        let ended = spawn(|| end_file_plugins(Duration::ZERO, FACT_BUDGET));
+        wait_until("the end begun", || *BEGUN.borrow());
+        disk.stick_from(2);
+        wait_until("the backlog dropped behind the second frame", || {
+            plugin.get(plugin.handle.plugin_params.dropped_arrays) >= 2
+        });
+        disk.free();
+        ended.recv_timeout(FACT_BUDGET).unwrap();
+        let done = disk.done();
+        assert!(!done.contains(&"3".to_string()), "{done:?}");
+        assert_eq!(done.last().unwrap(), "close");
     }
 
     #[test]

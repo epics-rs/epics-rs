@@ -4771,6 +4771,15 @@ fn plugin_data_loop<P: NDPluginProcess>(
                                     while open || in_flight > 0 {
                                         tokio::select! {
                                             biased;
+                                            // `End` waits in `param_rx`: the
+                                            // rest is the loop's, which has
+                                            // the limit on it.
+                                            () = exit::begun(), if open => {
+                                                while let Some(msg) = old.recv_msg().await {
+                                                    held.push_back(msg);
+                                                }
+                                                open = false;
+                                            }
                                             msg = old.recv_msg(), if open && in_flight < pool.size() => match msg {
                                                 // One stamped past the
                                                 // changes applied so far

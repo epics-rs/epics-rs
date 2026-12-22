@@ -208,7 +208,12 @@ impl UdpManager {
             logged: 0,
         };
         let listener = self.listen(family, port, dests, joins, Deliver::Search(queue))?;
-        Ok(SearchListener { rx, held, listener })
+        Ok(SearchListener {
+            rx,
+            held,
+            port: listener.port(),
+            hold: Arc::new(Mutex::new(Some(listener))),
+        })
     }
 
     /// Send the BEACONs sent to `dests` on `port` to `to`, joining `joins`;
@@ -283,7 +288,18 @@ pub struct SearchListener {
     /// The bytes of SEARCH queued, shared with the collector's
     /// [`SearchQueue`].
     held: Arc<AtomicUsize>,
-    listener: Listener,
+    port: u16,
+    hold: SearchHold,
+}
+
+/// A [`SearchListener`]'s [`Listener`], shared with its [`SearchStop`]s;
+/// `None` once one of them has let go of it.
+type SearchHold = Arc<Mutex<Option<Listener>>>;
+
+/// The last listener of a collector closes its socket, and does so inside
+/// the lock, so that whoever finds `hold` empty finds the port free too.
+fn let_go(hold: &SearchHold) {
+    *hold.lock() = None;
 }
 
 impl SearchListener {
@@ -310,7 +326,7 @@ impl SearchListener {
     }
 
     pub fn port(&self) -> u16 {
-        self.listener.port()
+        self.port
     }
 
     /// The SEARCHes delivered and not read yet.
@@ -324,14 +340,18 @@ impl SearchListener {
     /// lets it be named (`udp_collector.cpp:514-518`) and as the routing
     /// table chooses otherwise. `from` may have left this host since the
     /// interfaces were read; the reply then goes out as the routing table
-    /// chooses, and they are read again.
+    /// chooses, and they are read again. A stopped listener answers nothing.
     pub(crate) fn reply(
         &self,
         bytes: &[u8],
         dest: SocketAddr,
         from: Option<Ipv4Addr>,
     ) -> io::Result<usize> {
-        let socket = &self.listener.collector.socket;
+        let hold = self.hold.lock();
+        let Some(Listener { collector, .. }) = &*hold else {
+            return Err(io::ErrorKind::NotConnected.into());
+        };
+        let socket = &collector.socket;
         #[cfg(target_os = "linux")]
         if let Some((dest, src)) = crate::server_native::search_engine::reply_pin(dest, from) {
             return match crate::server_native::search_engine::send_from_v4(
@@ -345,10 +365,7 @@ impl SearchListener {
                 // reports.
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EINVAL)) => {
                     let sent = socket.send_to(bytes, dest.into())?;
-                    self.listener
-                        .collector
-                        .ifaces_stale
-                        .store(true, Ordering::Release);
+                    collector.ifaces_stale.store(true, Ordering::Release);
                     Ok(sent)
                 }
                 sent => sent,
@@ -362,25 +379,28 @@ impl SearchListener {
     /// A [`SearchStop`] for this listener.
     pub fn stop(&self) -> SearchStop {
         SearchStop {
-            listeners: Arc::downgrade(&self.listener.collector.listeners),
-            id: self.listener.id,
+            hold: Arc::clone(&self.hold),
         }
     }
 }
 
-/// Ends its [`SearchListener`]'s deliveries when dropped, so that a reader
-/// waiting in [`SearchListener::blocking_recv`] gets `None` once the queue
-/// is drained, without the reader dropping its listener.
+impl Drop for SearchListener {
+    fn drop(&mut self) {
+        let_go(&self.hold);
+    }
+}
+
+/// Stops its [`SearchListener`] when dropped, without the reader dropping
+/// it: a reader waiting in [`SearchListener::blocking_recv`] gets `None`
+/// once the queue is drained, and the port is free, unless another listener
+/// of this process is on it.
 pub struct SearchStop {
-    listeners: Weak<Mutex<Vec<Entry>>>,
-    id: u64,
+    hold: SearchHold,
 }
 
 impl Drop for SearchStop {
     fn drop(&mut self) {
-        if let Some(listeners) = self.listeners.upgrade() {
-            listeners.lock().retain(|e| e.id != self.id);
-        }
+        let_go(&self.hold);
     }
 }
 
@@ -842,6 +862,11 @@ mod tests {
     use crate::proto::ByteOrder;
     use std::time::Instant;
 
+    fn collector_of(listener: &SearchListener) -> Arc<Collector> {
+        let hold = listener.hold.lock();
+        Arc::clone(&hold.as_ref().expect("not stopped").collector)
+    }
+
     fn search_frame(id: u32) -> Vec<u8> {
         search_frame_named(id, "COLLECTOR:PV")
     }
@@ -1178,7 +1203,7 @@ mod tests {
         let b = manager
             .on_search(Family::V4, a.port(), Dests::Any, &[])
             .expect("the same collector");
-        assert!(Arc::ptr_eq(&a.listener.collector, &b.listener.collector));
+        assert!(Arc::ptr_eq(&collector_of(&a), &collector_of(&b)));
         let port = a.port();
         let open = || {
             manager
@@ -1237,10 +1262,12 @@ mod tests {
 
     /// The SEARCHes `listener`'s queue dropped.
     fn dropped(listener: &SearchListener) -> u32 {
-        let listeners = listener.listener.collector.listeners.lock();
+        let hold = listener.hold.lock();
+        let Listener { collector, id } = hold.as_ref().expect("the listener is not stopped");
+        let listeners = collector.listeners.lock();
         let entry = listeners
             .iter()
-            .find(|e| e.id == listener.listener.id)
+            .find(|e| e.id == *id)
             .expect("the listener's entry");
         match &entry.deliver {
             Deliver::Search(queue) => queue.dropped,
@@ -1288,9 +1315,7 @@ mod tests {
             .expect("the same collector");
         let name = "F".repeat(8000);
         let len = DATAGRAM_OVERHEAD + search_frame_named(0, &name).len();
-        let fits = idle
-            .listener
-            .collector
+        let fits = collector_of(&idle)
             .socket
             .recv_buffer_size()
             .expect("SO_RCVBUF")
@@ -1391,13 +1416,7 @@ mod tests {
             .set_read_timeout(Some(fact_budget::FACT_BUDGET))
             .expect("a read timeout");
         let to = client.local_addr().expect("the client's address");
-        let stale = || {
-            listener
-                .listener
-                .collector
-                .ifaces_stale
-                .load(Ordering::Acquire)
-        };
+        let stale = || collector_of(&listener).ifaces_stale.load(Ordering::Acquire);
         listener
             .reply(b"held", to, Some(Ipv4Addr::new(127, 0, 0, 2)))
             .expect("a pinned send");
@@ -1451,7 +1470,12 @@ mod tests {
         let listener = UdpManager::instance(false)
             .on_search(Family::V4, 0, Dests::Any, &[])
             .expect("a collector binds");
-        let socket = socket2::SockRef::from(listener.listener.collector.socket.socket());
+        let hold = listener.hold.lock();
+        let collector = &hold
+            .as_ref()
+            .expect("the listener is not stopped")
+            .collector;
+        let socket = socket2::SockRef::from(collector.socket.socket());
         assert!(!socket.multicast_all_v4().expect("IP_MULTICAST_ALL"));
     }
 

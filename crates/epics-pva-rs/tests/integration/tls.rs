@@ -268,6 +268,26 @@ async fn tls_client_to_tls_server_full_handshake() {
     server.stop();
 }
 
+/// A stop frees `tls_port` as it frees the plaintext port: on one thread, no
+/// task of the server has run between the stop and the bind.
+#[tokio::test(flavor = "current_thread")]
+async fn a_stopped_server_frees_its_tls_port() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, _) = self_signed_tls();
+    let (_lease, (port, server)) =
+        named_port::on_a_named_port_from(named_port::HeldPort::tcp, |port| {
+            let cfg = PvaServerConfig {
+                tls_port: port,
+                tls: Some(tls.clone()),
+                ..PvaServerConfig::isolated()
+            };
+            let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).ok()?;
+            (server.report().tls_port == port).then_some((port, server))
+        });
+    server.stop();
+    std::net::TcpListener::bind(("127.0.0.1", port)).expect("the TLS port is free");
+}
+
 /// A TLS-enabled server must bind a DEDICATED TLS listener on its own
 /// port (default `EPICS_PVAS_TLS_PORT` 5076 / ephemeral when 0),
 /// distinct from the plaintext `tcp_port`, and a client addressed

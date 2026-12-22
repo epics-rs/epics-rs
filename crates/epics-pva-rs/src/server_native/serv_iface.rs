@@ -3,18 +3,19 @@
 //! std sockets so every driver — tokio, blocking, reactor — binds the same set.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use epics_libcom_rs::runtime::socket::AcceptWaker;
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use super::config::PvaServerConfig;
 use super::search_engine::ServerInterfaces;
 use crate::error::{PvaError, PvaResult};
 use crate::pvxs_log::{self, Level, TCP_SETUP};
 use crate::sock_attach::can_ipv6;
+use crate::udp_collector::SearchStop;
 
 /// Resolve the TCP listener bind addresses from the server interface
 /// list.
@@ -215,78 +216,192 @@ const STOPPED: u8 = 2;
 /// and a stopped server opens nothing. pvxs instead ignores a stop that finds
 /// the server not yet `Running` (`server.cpp:619`).
 pub(crate) struct ServeGate {
-    state: Mutex<u8>,
+    state: Mutex<Gate>,
     changed: Condvar,
 }
 
+struct Gate {
+    phase: u8,
+    /// The server's search sockets; empty once stopped.
+    searches: Vec<SearchStop>,
+}
+
+impl Gate {
+    fn stop(&mut self) {
+        self.phase = STOPPED;
+        self.searches.clear();
+    }
+}
+
 impl ServeGate {
-    fn state(&self) -> MutexGuard<'_, u8> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(Gate {
+                phase: IDLE,
+                searches: Vec::new(),
+            }),
+            changed: Condvar::new(),
+        }
     }
 
-    fn set(&self, mut state: MutexGuard<'_, u8>, to: u8) {
-        *state = to;
-        self.changed.notify_all();
+    fn state(&self) -> MutexGuard<'_, Gate> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// Serve, unless a stop came first; whether the server serves.
     pub(crate) fn open(&self) -> bool {
-        let state = self.state();
-        if *state == IDLE {
-            self.set(state, SERVING);
-            return true;
+        let mut state = self.state();
+        if state.phase == IDLE {
+            state.phase = SERVING;
+            self.changed.notify_all();
         }
-        *state == SERVING
+        state.phase == SERVING
+    }
+
+    /// Stop a search listener with this server, at once if it has stopped.
+    pub(crate) fn hold(&self, search: SearchStop) {
+        let mut state = self.state();
+        if state.phase != STOPPED {
+            state.searches.push(search);
+        }
     }
 
     /// A start that cannot finish: stopped for good, unless it opened. Never
     /// needs a wake, as no accept runs before [`Self::open`].
     pub(crate) fn fail(&self) {
-        let state = self.state();
-        if *state == IDLE {
-            self.set(state, STOPPED);
+        let mut state = self.state();
+        if state.phase == IDLE {
+            state.stop();
+            self.changed.notify_all();
         }
     }
 
-    /// Stopped for good; whether the server served until now. Only
-    /// [`ServListeners::stop`] calls it, which wakes the accepts it served.
-    fn close(&self) -> bool {
-        let state = self.state();
-        let served = *state == SERVING;
-        self.set(state, STOPPED);
-        served
+    /// Stopped for good, with the search ports free. Only
+    /// [`ServListeners::stop`] calls it, which closes the TCP ports too.
+    fn close(&self) {
+        self.state().stop();
+        self.changed.notify_all();
     }
 
     /// Until the start or a stop decides; whether the server serves.
     pub(crate) fn wait(&self) -> bool {
-        let state = self.changed.wait_while(self.state(), |s| *s == IDLE);
-        *state.unwrap_or_else(|e| e.into_inner()) == SERVING
+        let state = self.changed.wait_while(self.state(), |s| s.phase == IDLE);
+        state.unwrap_or_else(|e| e.into_inner()).phase == SERVING
     }
 
     /// Sleep `period` or until stopped; `true` once stopped.
     pub(crate) fn sleep(&self, period: Duration) -> bool {
         let state = self
             .changed
-            .wait_timeout_while(self.state(), period, |s| *s != STOPPED);
-        *state.unwrap_or_else(|e| e.into_inner()).0 == STOPPED
+            .wait_timeout_while(self.state(), period, |s| s.phase != STOPPED);
+        state.unwrap_or_else(|e| e.into_inner()).0.phase == STOPPED
     }
 
     pub(crate) fn serving(&self) -> bool {
-        *self.state() == SERVING
+        self.state().phase == SERVING
     }
 
-    fn stopped(&self) -> bool {
-        *self.state() == STOPPED
+    pub(crate) fn stopped(&self) -> bool {
+        self.state().phase == STOPPED
+    }
+}
+
+/// How long a stop waits for a parked accept to give its listener up.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
+/// A bound listener that a stop closes wherever its accept loop is.
+pub(crate) struct ServListener {
+    addr: SocketAddr,
+    /// Opened with the listener, so a stop needs no descriptor to wake a
+    /// parked accept.
+    waker: AcceptWaker,
+    state: Mutex<Listening>,
+    closed: Condvar,
+}
+
+enum Listening {
+    Idle(TcpListener),
+    /// [`ServListener::accept`] has the listener.
+    Accepting,
+    /// It has the listener, and closes it when it returns.
+    Closing,
+    Closed,
+}
+
+impl ServListener {
+    fn new(listener: TcpListener) -> io::Result<Self> {
+        let addr = listener.local_addr()?;
+        Ok(Self {
+            addr,
+            waker: AcceptWaker::new(addr)?,
+            state: Mutex::new(Listening::Idle(listener)),
+            closed: Condvar::new(),
+        })
+    }
+
+    fn state(&self) -> MutexGuard<'_, Listening> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The next connection, or `None` once stopped. One thread accepts.
+    pub(crate) fn accept(&self) -> Option<io::Result<TcpStream>> {
+        let listener = {
+            let mut state = self.state();
+            match std::mem::replace(&mut *state, Listening::Accepting) {
+                Listening::Idle(listener) => listener,
+                stopped => {
+                    *state = stopped;
+                    return None;
+                }
+            }
+        };
+        let accepted = listener.accept();
+        let mut state = self.state();
+        if matches!(*state, Listening::Accepting) {
+            *state = Listening::Idle(listener);
+            return Some(accepted.map(|(stream, _)| stream));
+        }
+        drop(listener);
+        *state = Listening::Closed;
+        self.closed.notify_all();
+        None
+    }
+
+    /// Close the listener, or have the accept that has it do so. The dial
+    /// that wakes the accept never waits: one that meets a full backlog
+    /// finds an accept that is not parked.
+    fn close(&self) {
+        let mut state = self.state();
+        match *state {
+            Listening::Idle(_) => *state = Listening::Closed,
+            Listening::Accepting => {
+                *state = Listening::Closing;
+                if let Err(e) = self.waker.wake() {
+                    debug!(addr = ?self.addr, "PVA accept not woken: {e}");
+                }
+            }
+            Listening::Closing | Listening::Closed => {}
+        }
+    }
+
+    /// Wait for the accept that [`Self::close`] woke. It is bounded, as a
+    /// host firewall may drop the dial.
+    fn wait_closed(&self) {
+        let waited = self
+            .closed
+            .wait_timeout_while(self.state(), CLOSE_WAIT, |s| {
+                matches!(s, Listening::Closing)
+            });
+        if waited.unwrap_or_else(|e| e.into_inner()).1.timed_out() {
+            error!(addr = ?self.addr, "PVA listener still open: its accept was not woken");
+        }
     }
 }
 
 /// A driver's bound listeners, one accept loop each, as rsrv runs one
 /// `CAS-TCP` per interface.
 pub(crate) struct ServListeners {
-    listeners: Vec<TcpListener>,
-    /// One per listener, opened with it, so [`Self::stop`] needs no
-    /// descriptor to wake a parked accept.
-    wakers: Vec<AcceptWaker>,
+    listeners: Vec<ServListener>,
     port: u16,
     gate: Arc<ServeGate>,
     /// [`Self::serve`] is refused the further accept thread at this index.
@@ -314,18 +429,13 @@ impl ServListeners {
             PvaError::Io(e) => e,
             e => io::Error::other(e),
         })?;
-        let wakers = listeners
-            .iter()
-            .map(|l| AcceptWaker::new(l.local_addr()?))
-            .collect::<io::Result<_>>()?;
         Ok(Self {
-            listeners,
-            wakers,
+            listeners: listeners
+                .into_iter()
+                .map(ServListener::new)
+                .collect::<io::Result<_>>()?,
             port,
-            gate: Arc::new(ServeGate {
-                state: Mutex::new(IDLE),
-                changed: Condvar::new(),
-            }),
+            gate: Arc::new(ServeGate::new()),
             #[cfg(test)]
             refuse_thread: None,
         })
@@ -343,8 +453,8 @@ impl ServListeners {
     }
 
     /// The first listener's address.
-    pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listeners[0].local_addr()
+    pub(crate) fn local_addr(&self) -> SocketAddr {
+        self.listeners[0].addr
     }
 
     /// Run `accept` on every listener until each returns: the first on the
@@ -353,10 +463,11 @@ impl ServListeners {
     /// returns `true` and [`ServeGate::open`] then finds no stop. A thread
     /// that cannot be created is the `Err`, and then no listener has
     /// accepted: pvxs's `Server` throws on a listener it cannot set up
-    /// (`serverconn.cpp:426-449`). `accept` returns once [`Self::stopped`].
+    /// (`serverconn.cpp:426-449`). `accept` returns once
+    /// [`ServListener::accept`] gives `None`.
     pub(crate) fn serve(
         &self,
-        accept: impl Fn(&TcpListener) + Sync,
+        accept: impl Fn(&ServListener) + Sync,
         started: impl FnOnce() -> bool,
     ) -> io::Result<()> {
         use epics_base_rs::runtime::task::{StackSizeClass, spawn_dedicated_thread_scoped};
@@ -381,7 +492,7 @@ impl ServListeners {
                     .map(drop),
                 };
                 if let Err(e) = spawned {
-                    error!(addr = ?listener.local_addr(), "PVA accept thread not started: {e}");
+                    error!(addr = ?listener.addr, "PVA accept thread not started: {e}");
                     let _ = all_created.set(false);
                     return Err(e);
                 }
@@ -406,22 +517,22 @@ impl ServListeners {
         (self.refuse_thread == Some(thread)).then(|| io::ErrorKind::WouldBlock.into())
     }
 
-    /// End accepting, search answers and beacons for good, waking any
-    /// accept parked in [`Self::serve`] with its listener's waker. Only an
-    /// opened gate's listeners are dialled, and the dial never waits: one
-    /// that meets a full backlog finds that listener's accept loop not
-    /// parked, and it sees [`Self::stopped`] at its next accept.
+    /// End accepting, search answers and beacons for good. The server's
+    /// ports are free on return.
     pub(crate) fn stop(&self) {
-        if self.gate.close() {
-            for waker in &self.wakers {
-                let _ = waker.wake();
-            }
+        self.gate.close();
+        for listener in &self.listeners {
+            listener.close();
+        }
+        for listener in &self.listeners {
+            listener.wait_closed();
         }
     }
+}
 
-    /// Whether [`Self::stop`] has run: an accept loop's exit condition.
-    pub(crate) fn stopped(&self) -> bool {
-        self.gate.stopped()
+impl Drop for ServListeners {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

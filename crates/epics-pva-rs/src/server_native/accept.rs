@@ -30,9 +30,11 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use epics_base_rs::runtime::accept::AcceptBackoff;
+use epics_libcom_rs::runtime::socket::server_listener;
+use parking_lot::Mutex;
 #[cfg(feature = "tls")]
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, warn};
 
 use crate::error::{PvaError, PvaResult};
@@ -179,7 +181,37 @@ pub async fn run_tcp_server_on_listener(
         claims,
         active: Arc::default(),
     };
-    serve_listener(listener, server).await
+    serve_listener(HeldListener::new(listener), server).await
+}
+
+/// A bound listener, held by its accept loop and by the server's handle. The
+/// first of them to drop its part closes it, so a stop frees the port without
+/// waiting for the loop's task; the loop is not woken, only aborted.
+pub(crate) struct HeldListener(Arc<Mutex<Option<TcpListener>>>);
+
+impl HeldListener {
+    pub(crate) fn new(listener: TcpListener) -> Self {
+        Self(Arc::new(Mutex::new(Some(listener))))
+    }
+
+    pub(crate) fn part(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+
+    /// The next connection, or `None` once closed.
+    async fn accept(&self) -> Option<std::io::Result<(TcpStream, SocketAddr)>> {
+        std::future::poll_fn(|cx| match &*self.0.lock() {
+            Some(listener) => listener.poll_accept(cx).map(Some),
+            None => std::task::Poll::Ready(None),
+        })
+        .await
+    }
+}
+
+impl Drop for HeldListener {
+    fn drop(&mut self) {
+        *self.0.lock() = None;
+    }
 }
 
 /// What all the listeners of one server share.
@@ -197,7 +229,7 @@ pub(crate) struct Serving {
 }
 
 /// [`run_tcp_server_on_listener`] for one listener of `server`.
-pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> PvaResult<()> {
+pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> PvaResult<()> {
     let Serving {
         source,
         config,
@@ -206,8 +238,6 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
         claims,
         active,
     } = server;
-    let bind_addr = listener.local_addr().map_err(PvaError::Io)?;
-    debug!(?bind_addr, "TCP listener up");
     // The accept loop is the server's connection owner, so it is where the
     // capability every per-connection task needs is taken: each task gets a
     // clone, and `handle_connection_io` states the requirement in its
@@ -241,7 +271,10 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
     loop {
         let accept_result = tokio::select! {
             biased;
-            res = listener.accept() => res,
+            res = listener.accept() => match res {
+                Some(res) => res,
+                None => return Ok(()),
+            },
             // Drain finished connection tasks. Returns None when the
             // set is empty — that branch resolves immediately, but
             // `biased` makes the listener arm preferred so we never

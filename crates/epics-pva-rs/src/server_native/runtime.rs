@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use crate::error::{PvaError, PvaResult};
 
+use super::accept::HeldListener;
 use super::search::Claims;
 use super::search_engine::{ServerInterfaces, Transports};
 use super::serv_iface::tcp_bind_addresses;
 use super::source::{ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource};
 use super::udp::{SearchReplier, random_guid, serve_udp};
 use crate::sock_attach::can_ipv6;
-use crate::udp_collector::UdpManager;
+use crate::udp_collector::{SearchListener, SearchStop, UdpManager};
 
 // The config record moved to [`super::config`] so the protocol layer can name
 // it without inheriting this module's host-only gate. Re-exported here so
@@ -90,26 +91,19 @@ fn bind_serv_ifaces(
 
 /// Handle to a running PVA server returned by [`PvaServer::start`].
 ///
-/// Holds the JoinHandles for the UDP responder and TCP listener tasks
-/// plus a shutdown channel. Use [`PvaServer::stop`] for graceful
-/// shutdown — accept loop exits immediately so no new connections, and
-/// existing per-client handler tasks unwind on their next read/write
-/// (TCP keepalive plus the read-loop's `op_timeout` bound the stragglers).
-/// [`PvaServer::wait`] blocks until both tasks have observed the
-/// shutdown and returned.
+/// [`Self::stop`] ends it, and so does dropping the handle: on return its
+/// TCP, TLS and search ports are free, and its connections end at their next
+/// suspension point. [`Self::wait`] and [`Self::run`] take the handle, so the
+/// ports are free too once either has returned or its future is dropped.
+/// pvxs's `Server::stop` keeps the ports for a later `start`
+/// (`server.cpp:601-645`); this server is started once.
 pub struct PvaServer {
-    /// Wrapped in Option so consuming methods (`run`, `wait`) can
-    /// `.take()` the handles while leaving the struct intact for
-    /// the Drop impl below.
     /// The search responders of both families and the beacons, ended
     /// together ([`serve_udp`]).
-    udp_handle: Option<tokio::task::JoinHandle<PvaResult<()>>>,
-    tcp_handle: Option<tokio::task::JoinHandle<PvaResult<()>>>,
-    /// Held only for the Drop impl. JoinHandle can't be cloned and
-    /// `run`/`wait` may have already taken it, so Drop uses these
-    /// AbortHandles to reach the live task either way.
-    udp_abort: tokio::task::AbortHandle,
-    tcp_abort: tokio::task::AbortHandle,
+    udp_handle: tokio::task::JoinHandle<PvaResult<()>>,
+    tcp_handle: tokio::task::JoinHandle<PvaResult<()>>,
+    /// `None` once stopped.
+    sockets: parking_lot::Mutex<Option<Sockets>>,
     /// The v4 responder's, down from the start when no v4 entry bound one.
     udp_alive: Liveness,
     /// The v6 responder's, `None` when no v6 entry bound one.
@@ -147,21 +141,16 @@ pub struct PvaServer {
     pub(crate) peers: Arc<crate::server_native::peers::PeerRegistry>,
 }
 
+/// Closes a server's listeners and search sockets when dropped, whatever its
+/// tasks are doing.
+struct Sockets {
+    _tcp: Vec<HeldListener>,
+    _search: Vec<SearchStop>,
+}
+
 impl Drop for PvaServer {
-    /// Abort the listener tasks when the server value is dropped.
-    /// Without this the bound TCP/UDP sockets and their accept loops
-    /// outlive the PvaServer struct, leaking ports across test runs
-    /// and surviving panics in the binary's main task. Per-connection
-    /// handler tasks unwind on their next IO call.
-    ///
-    /// Unconditional: `run`/`wait` move the JoinHandles into their own
-    /// future, so a caller that aborts that future (a cancelled run
-    /// task) would otherwise leave the listener and responder bound
-    /// with nobody to stop them. The AbortHandles reach the live task
-    /// either way, and aborting one that already finished is a no-op.
     fn drop(&mut self) {
-        self.udp_abort.abort();
-        self.tcp_abort.abort();
+        self.stop();
         self.interrupt.notify_waiters();
     }
 }
@@ -362,6 +351,16 @@ impl PvaServer {
         let (udp_alive, v4_guard) = Liveness::guarded();
         let (udp_v6_alive, v6_guard) = Liveness::guarded();
         let udp_v6_alive = udp.v6.is_some().then_some(udp_v6_alive);
+        let tcp_listeners: Vec<_> = tcp_listeners.into_iter().map(HeldListener::new).collect();
+        let sockets = Sockets {
+            _tcp: tcp_listeners.iter().map(HeldListener::part).collect(),
+            _search: udp
+                .v4
+                .iter()
+                .chain(&udp.v6)
+                .map(SearchListener::stop)
+                .collect(),
+        };
         let (udp_start, started) = tokio::sync::watch::channel(None);
         let udp_handle = tokio::spawn(serve_udp(
             udp,
@@ -381,6 +380,7 @@ impl PvaServer {
             pvxs_config,
             guid,
             tcp_listeners,
+            sockets,
             bound_tcp_port,
             bound_tls_port,
             udp_handle,
@@ -453,27 +453,16 @@ impl PvaServer {
     /// Block on this server until it stops, SIGINT/SIGTERM is received,
     /// or [`Self::interrupt`] is called. pvxs `Server::run` for CLI
     /// daemons. Returns Ok on graceful shutdown, Err if a subsystem
-    /// task panicked or exited abnormally.
+    /// task panicked or exited abnormally, with the server's ports free.
     pub async fn run(mut self) -> PvaResult<()> {
         let interrupt = self.interrupt.clone();
         let ctrl_c = async {
             let _ = tokio::signal::ctrl_c().await;
         };
-        let udp = self.udp_handle.take().expect("PvaServer::run called twice");
-        let tcp = self.tcp_handle.take().expect("PvaServer::run called twice");
         tokio::select! {
             _ = ctrl_c => Ok(()),
             _ = interrupt.notified() => Ok(()),
-            r = udp => match r {
-                Ok(res) => res,
-                Err(e) if e.is_cancelled() => Ok(()),
-                Err(e) => Err(crate::error::PvaError::Protocol(format!("udp task panic: {e}"))),
-            },
-            r = tcp => match r {
-                Ok(res) => res,
-                Err(e) if e.is_cancelled() => Ok(()),
-                Err(e) => Err(crate::error::PvaError::Protocol(format!("tcp task panic: {e}"))),
-            },
+            res = self.ended() => res,
         }
     }
 
@@ -497,8 +486,7 @@ impl PvaServer {
     /// so a subsequent report returns the deltas since this one. Channel
     /// membership and credentials are not reset.
     pub fn report_zeroed(&self, zero: bool) -> ServerReport {
-        // Liveness from the owned TCP JoinHandle (a `None` handle — taken by
-        // `run`/`wait` — reads as not-alive) and the responders' guards.
+        // Liveness from the owned TCP JoinHandle and the responders' guards.
         // `ServerReportHandle::report` resolves the same booleans; both
         // feed the single [`assemble_report`] builder so the struct shape
         // can never drift between the two paths.
@@ -511,11 +499,7 @@ impl PvaServer {
             beacon_period_secs: self.effective_config.beacon_period.as_secs(),
             udp_alive: self.udp_alive.alive(),
             udp_v6_alive: self.udp_v6_alive.as_ref().is_some_and(Liveness::alive),
-            tcp_alive: self
-                .tcp_handle
-                .as_ref()
-                .map(|h| !h.is_finished())
-                .unwrap_or(false),
+            tcp_alive: !self.tcp_handle.is_finished(),
             peers: &self.peers,
             zero,
         })
@@ -552,60 +536,40 @@ impl PvaServer {
             builtin: self.builtin.clone(),
             running: Some(Running {
                 source: self.source.clone(),
-                tcp_alive: finished_reads_down(self.tcp_abort.clone()),
+                tcp_alive: finished_reads_down(self.tcp_handle.abort_handle()),
                 udp_alive: self.udp_alive.clone(),
                 udp_v6_alive: self.udp_v6_alive.clone(),
             }),
         }
     }
 
-    /// Stop accepting new connections. Aborts both background tasks;
-    /// per-client tasks already spawned continue independently and
-    /// unwind on their next failed I/O. Mirrors pvxs `Server::stop`
-    /// (src/server.cpp:616) at the "no new connections" granularity. For
-    /// hard-stop semantics drop the entire `PvaServer` instead.
+    /// Stop accepting, stop answering SEARCHes and end the connections, as
+    /// dropping the server does. The server's ports are free on return; a
+    /// connection ends at its next suspension point.
     pub fn stop(&self) {
-        self.tcp_abort.abort();
-        self.udp_abort.abort();
+        *self.sockets.lock() = None;
+        self.tcp_handle.abort();
+        self.udp_handle.abort();
     }
 
     /// Block until either task returns. Either subsystem exiting is
     /// treated as fatal — an Err here means the server is no longer
-    /// serving even if `stop()` wasn't called.
+    /// serving even if `stop()` wasn't called. The server's ports are free
+    /// on return.
     pub async fn wait(mut self) -> PvaResult<()> {
-        // select! drops the losing branch's JoinHandle, but
-        // dropping a JoinHandle does NOT abort the task. Without an
-        // explicit abort, a UDP-side panic leaves the TCP listener
-        // orphaned (and vice versa). Use the per-server AbortHandles
-        // (also held by Drop) to abort the loser regardless of which
-        // branch fires first.
-        let udp_abort = self.udp_abort.clone();
-        let tcp_abort = self.tcp_abort.clone();
-        let udp = self
-            .udp_handle
-            .take()
-            .expect("PvaServer::wait called twice");
-        let tcp = self
-            .tcp_handle
-            .take()
-            .expect("PvaServer::wait called twice");
-        tokio::select! {
-            r = udp => {
-                tcp_abort.abort();
-                match r {
-                    Ok(res) => res,
-                    Err(e) if e.is_cancelled() => Ok(()),
-                    Err(e) => Err(crate::error::PvaError::Protocol(format!("udp task panic: {e}"))),
-                }
-            },
-            r = tcp => {
-                udp_abort.abort();
-                match r {
-                    Ok(res) => res,
-                    Err(e) if e.is_cancelled() => Ok(()),
-                    Err(e) => Err(crate::error::PvaError::Protocol(format!("tcp task panic: {e}"))),
-                }
-            },
+        self.ended().await
+    }
+
+    /// The first of the server's tasks to end, and how it did.
+    async fn ended(&mut self) -> PvaResult<()> {
+        let (task, res) = tokio::select! {
+            res = &mut self.udp_handle => ("udp", res),
+            res = &mut self.tcp_handle => ("tcp", res),
+        };
+        match res {
+            Ok(res) => res,
+            Err(e) if e.is_cancelled() => Ok(()),
+            Err(e) => Err(PvaError::Protocol(format!("{task} task panic: {e}"))),
         }
     }
 }
@@ -614,13 +578,14 @@ impl PvaServer {
 /// listeners queue connections until [`Self::start`]; its search sockets are
 /// read from the bind, forwarding a local unicast SEARCH and answering none,
 /// as pvxs's collector is until `Server::Pvt::start` (`server.cpp:555`).
-/// Dropping it closes the search sockets.
+/// Dropping it frees its ports.
 pub struct BoundPvaServer {
     config: PvaServerConfig,
     /// [`pvxs_config_text`] of the bound server.
     pvxs_config: Arc<str>,
     guid: [u8; 12],
-    tcp_listeners: Vec<tokio::net::TcpListener>,
+    tcp_listeners: Vec<HeldListener>,
+    sockets: Sockets,
     bound_tcp_port: u16,
     bound_tls_port: u16,
     /// The search responders, reading since the bind ([`serve_udp`]).
@@ -671,6 +636,7 @@ impl BoundPvaServer {
             pvxs_config,
             guid,
             tcp_listeners,
+            sockets,
             bound_tcp_port,
             bound_tls_port,
             udp_handle,
@@ -723,7 +689,7 @@ impl BoundPvaServer {
         // the per-listener `run_tcp_server_on_listener` futures in a
         // JoinSet: the first listener to return Err ends the service and
         // dropping the supervisor future (PvaServer::stop →
-        // `tcp_abort.abort()`) aborts every accept loop together. With
+        // `tcp_handle.abort()`) aborts every accept loop together. With
         // the default empty interface list this is exactly one listener,
         // identical to the previous single-bind behaviour.
         let serving = super::accept::Serving {
@@ -754,13 +720,10 @@ impl BoundPvaServer {
             Ok(())
         });
 
-        let udp_abort = udp_handle.abort_handle();
-        let tcp_abort = tcp_handle.abort_handle();
         Ok(PvaServer {
-            udp_handle: Some(udp_handle),
-            tcp_handle: Some(tcp_handle),
-            udp_abort,
-            tcp_abort,
+            udp_handle,
+            tcp_handle,
+            sockets: parking_lot::Mutex::new(Some(sockets)),
             udp_alive,
             udp_v6_alive,
             effective_config: config,

@@ -22,7 +22,7 @@ use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::nt::{NTScalar, NTTable};
 use epics_pva_rs::proto::BitSet;
 use epics_pva_rs::pvdata::{
-    FieldDesc, IntoScalarValue, PvField, RpcReply, ScalarType, ScalarValue, Value,
+    FieldDesc, IntoScalarValue, PvField, RpcReply, ScalarType, ScalarValue, TypedScalarArray, Value,
 };
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelSource, DynSource, MonitorOpen, MonitorOptions,
@@ -1112,6 +1112,7 @@ fn query_strings(args: &PvField, name: &str) -> Vec<PvString> {
                 _ => None,
             })
             .collect(),
+        Some(PvField::ScalarArrayTyped(TypedScalarArray::String(items))) => items.to_vec(),
         _ => Vec::new(),
     }
 }

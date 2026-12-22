@@ -513,6 +513,48 @@ async fn as_test_judges_a_named_user_by_the_method_it_names() {
     }
 }
 
+/// The `roles=` array of an `asTest` is judged as the named user's roles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn as_test_judges_a_named_user_by_the_roles_it_names() {
+    let us = upstream();
+    let acf = "UAG(ops) {\"role/operators\"}\nASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(ops) }\n}\n";
+    let (policy, _dir) = policy(acf, ".* ALLOW\n").await;
+    let gw = gateway(&us, &[("down", "GW:")], policy);
+    let alice = client(&gw, "down", "alice");
+    for (roles, put) in [
+        (&[][..], false),
+        (&["guests"], false),
+        (&["guests", "operators"], true),
+    ] {
+        let uri = NTURI::new()
+            .arg_scalar("pv", ScalarType::String)
+            .arg_scalar("user", ScalarType::String)
+            .arg("roles", FieldDesc::ScalarArray(ScalarType::String));
+        let string = |s: &str| ScalarValue::String(s.into());
+        let mut value = uri.create();
+        if let PvField::Structure(root) = &mut value
+            && let Some(PvField::Structure(query)) = root.get_field_mut("query")
+        {
+            query.set("pv", PvField::Scalar(string("ST:A")));
+            query.set("user", PvField::Scalar(string("bob")));
+            query.set(
+                "roles",
+                PvField::ScalarArray(roles.iter().map(|r| string(r)).collect()),
+            );
+        }
+        let reply = alice.pvrpc("GW:asTest", &uri.build(), &value).await;
+        let Ok(Some((_, PvField::Structure(r)))) = reply.map(|r| r.into_value()) else {
+            panic!("{roles:?}: no permission");
+        };
+        assert_eq!(strings(path(&r, "roles")), roles, "{roles:?}");
+        assert_eq!(
+            scalar(path(&r, "permission.put")),
+            &ScalarValue::Boolean(put),
+            "{roles:?}"
+        );
+    }
+}
+
 /// An IPv4 peer of a dual-stack listener, the default bind, reaches the
 /// gateway IPv4-mapped. `DENY FROM` its dotted address refuses it GET and
 /// PUT, `asTest` answers what those are answered, for the caller and for a

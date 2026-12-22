@@ -1105,6 +1105,13 @@ impl GatewayServer {
         ShutdownHandle(self.shutdown.clone())
     }
 
+    /// The longest [`Self::run`] goes on after [`ShutdownHandle::request`].
+    /// An upstream server that goes on taking queued puts extends it as it
+    /// does [`CaClient::shutdown_bound`](epics_ca_rs::client::CaClient::shutdown_bound).
+    pub fn shutdown_bound(&self) -> Duration {
+        self.upstream.shutdown_bound()
+    }
+
     /// Run the gateway daemon. Blocks until shutdown.
     pub async fn run(self) -> BridgeResult<()> {
         let started = async {

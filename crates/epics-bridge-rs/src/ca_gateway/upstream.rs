@@ -338,6 +338,11 @@ fn flood_event(_: &Flood) -> Option<&Snapshot> {
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
+/// How long a shutdown waits for the subscriptions to end. They wait on no
+/// peer, so it runs out only on a machine too busy to run them.
+#[cfg(tokio_backend)]
+const ENDS_BOUND: Duration = Duration::from_secs(2);
+
 /// One upstream monitor of a PV, the value or the property one, with the
 /// exponential re-subscribe backoff that C leaves to the CA library.
 #[cfg(tokio_backend)]
@@ -3140,20 +3145,35 @@ impl UpstreamManager {
     /// entry with it, and shut the upstream client down.
     pub async fn shutdown(&self) {
         let names: Vec<RecordName> = self.slots.map.lock().keys().cloned().collect();
-        let ends: Vec<_> = {
-            let mut cache = self.cache.write().await;
-            names
-                .iter()
-                .filter_map(|name| match self.retire(&mut cache, name, None) {
-                    Retired::Ending(end) => Some(end),
-                    Retired::Gone | Retired::Busy(_) => None,
-                })
-                .collect()
-        };
-        for end in ends {
-            let _ = end.await;
+        let ended = epics_base_rs::runtime::task::timeout(ENDS_BOUND, async {
+            let ends: Vec<_> = {
+                let mut cache = self.cache.write().await;
+                names
+                    .iter()
+                    .filter_map(|name| match self.retire(&mut cache, name, None) {
+                        Retired::Ending(end) => Some(end),
+                        Retired::Gone | Retired::Busy(_) => None,
+                    })
+                    .collect()
+            };
+            for end in ends {
+                let _ = end.await;
+            }
+        })
+        .await;
+        if ended.is_err() {
+            tracing::warn!(
+                "ca-gateway-rs: subscriptions still ending after {ENDS_BOUND:?} — \
+                 shutting the upstream client down"
+            );
         }
         self.client.shutdown().await;
+    }
+
+    /// The longest [`Self::shutdown`] takes, counted as
+    /// [`CaClient::shutdown_bound`] counts.
+    pub fn shutdown_bound(&self) -> Duration {
+        ENDS_BOUND + self.client.shutdown_bound()
     }
 }
 

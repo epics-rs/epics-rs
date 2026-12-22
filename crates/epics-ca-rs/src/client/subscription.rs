@@ -895,9 +895,9 @@ pub(crate) struct SubscriptionRegistry {
 /// A positive cap (`camonitor -#N`) is clamped to the native element count
 /// (C `camonitor.c:169` `reqElems = reqElems > nElems ? nElems : reqElems`)
 /// and sent as a concrete non-zero count, so an over-large `-#` requests the
-/// native count rather than triggering autosize. Re-run on every connect
-/// against the fresh native count, exactly as C runs the clamp inside its
-/// connect handler.
+/// native count rather than triggering autosize. Run on the first connect and
+/// on one that finds another native type, as C `camonitor`'s connect handler
+/// does (`camonitor.c:141-180`).
 pub(crate) fn resolve_subscription_count(req_count: Option<u32>, element_count: u32) -> u32 {
     match req_count {
         Some(n) if n > 0 => n.min(element_count),

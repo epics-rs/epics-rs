@@ -3278,12 +3278,13 @@ impl CaChannel {
     /// Like [`Self::subscribe_with_mask_readback`], but bounds the monitor
     /// to at most `req_count` array elements (`camonitor -#`); `None`
     /// requests the full native count. The cap is clamped to the channel's
-    /// native element count at connect-time — `reqElems > nElems` requests
-    /// `nElems`, mirroring C `camonitor.c:169` — and re-clamped on reconnect
-    /// against the fresh native count, so a large-waveform monitor transfers
-    /// and decodes only the requested slice on every event instead of the
-    /// whole array (C `camonitor.c:168-180` applies `reqElems` to the
-    /// `ca_create_subscription` count).
+    /// native element count at the first connect — `reqElems > nElems`
+    /// requests `nElems`, mirroring C `camonitor.c:169` — so a large-waveform
+    /// monitor transfers and decodes only the requested slice on every event
+    /// instead of the whole array (C `camonitor.c:168-180` applies `reqElems`
+    /// to the `ca_create_subscription` count). As in C it is clamped again
+    /// only for a PV that returns with another native type: one that returns
+    /// with more elements goes on sending as many as before.
     pub async fn subscribe_with_mask_readback_count(
         &self,
         deadband: f64,

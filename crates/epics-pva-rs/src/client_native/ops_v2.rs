@@ -3131,6 +3131,10 @@ pub fn encode_pv_request_value(req: &PvField, order: ByteOrder) -> Result<Vec<u8
 /// gateway request that never asked for a pipeline opens a plain upstream
 /// monitor, matching pvxs.
 fn record_options_from_request(req: &PvField) -> Vec<(String, crate::pvdata::ScalarValue)> {
+    let req = match req {
+        PvField::Variant(any) => &any.value,
+        value => value,
+    };
     let root = match req {
         PvField::Structure(s) => s,
         _ => return Vec::new(),

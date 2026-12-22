@@ -166,6 +166,72 @@ fn a_long_message_is_refused_just_past_the_ceiling() {
     }
 }
 
+/// Arrays whose elements take a slot and nothing else: the type, an element and
+/// the slot's size.
+fn slots_alone() -> Vec<(FieldDesc, Vec<u8>, usize)> {
+    let union = FieldDesc::UnionArray {
+        struct_id: String::new(),
+        variants: vec![("b".into(), FieldDesc::Scalar(ScalarType::Byte))],
+    };
+    let structure = FieldDesc::StructureArray {
+        struct_id: String::new(),
+        fields: vec![].into(),
+    };
+    let any = FieldDesc::VariantArray;
+    let null = vec![0x00];
+    let selects_nothing = vec![0x01, 0xFF];
+    let [any_slot, union_slot, structure_slot] = [
+        size_of::<Option<VariantValue>>(),
+        size_of::<Option<UnionItem>>(),
+        size_of::<Option<PvStructure>>(),
+    ];
+    vec![
+        (any.clone(), null.clone(), any_slot),
+        (any, selects_nothing.clone(), any_slot),
+        (union.clone(), null.clone(), union_slot),
+        (union, selects_nothing, union_slot),
+        (structure.clone(), null, structure_slot),
+        (structure, vec![0x01], structure_slot),
+    ]
+}
+
+/// The slots of an array are memory a server is short of, null or not.
+#[test]
+fn array_slots_are_refused_just_past_the_ceiling() {
+    std::thread::scope(|s| {
+        for (desc, element, slot) in slots_alone() {
+            s.spawn(move || {
+                let most = MESSAGE_CEILING / slot;
+                let mut server = TypeCache::new();
+                let decode = |n: usize, cache: &mut TypeCache| {
+                    let wire = array(n, &element);
+                    walk(&desc, &wire, cache)?;
+                    decode_pv_field_cached(&desc, &mut Cursor::new(&wire[..]), BE, cache)
+                };
+                decode(most, &mut server).expect("inside");
+                refused(&desc, &array(most + 1, &element), &mut server);
+                decode(most + 1, &mut TypeCache::without_ceiling()).expect("a client");
+            });
+        }
+    });
+}
+
+/// Null slots leave all that a message's length allows to its other elements.
+#[test]
+fn null_slots_are_not_charged_to_the_length() {
+    const NULLS: usize = 1 << 16;
+    let mut client = TypeCache::without_ceiling();
+    let spelled_out = wide_array_type(&mut client);
+    let any = FieldDesc::VariantArray;
+    let element = [&[0x01][..], &reference(5), &[0]].concat();
+    let wire = |n: usize| [size(NULLS + n), vec![0; NULLS], element.repeat(n)].concat();
+    let fits = |n: usize| spelled_out * n <= MESSAGE_FLOOR + MESSAGE_FACTOR * wire(n).len();
+    let most = (1..).take_while(|&n| fits(n)).last().unwrap();
+    accepted(&any, &wire(most), &mut client);
+    decode_pv_field_cached(&any, &mut Cursor::new(&wire(most + 1)[..]), BE, &mut client)
+        .expect_err("outside");
+}
+
 /// Two updates waiting in a client's queue merge, however long they are.
 #[test]
 fn updates_past_the_servers_ceiling_are_squashed() {

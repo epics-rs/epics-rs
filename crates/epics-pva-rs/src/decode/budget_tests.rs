@@ -96,9 +96,13 @@ fn elements(n: usize, padding: usize) -> Vec<u8> {
     f
 }
 
-/// Elements that spell out to more memory than a server takes for a message.
-fn over_the_ceiling() -> Vec<u8> {
-    elements(400, 2 << 20)
+/// Elements that take more memory than a server gives a message: types spelled
+/// out, and nulls.
+fn over_the_ceiling() -> [Vec<u8>; 2] {
+    let mut nulls = Vec::new();
+    encode_size_into(3 << 20, ORDER, &mut nulls);
+    nulls.resize(nulls.len() + (3 << 20), 0);
+    [elements(400, 2 << 20), nulls]
 }
 
 /// The reply to the operation request `payload`, `None` when it wants none.
@@ -286,9 +290,11 @@ async fn an_rpc_reply_takes_what_its_length_allows() {
 
 /// A client takes what a server refuses for its size alone.
 async fn a_reply_may_pass_the_servers_ceiling(op: Op) {
-    let (outcome, peak) = reply(op, over_the_ceiling()).await;
-    println!("{op:?}: {outcome:?}, peak {peak}");
-    assert_eq!(outcome, Outcome::Took, "{op:?}");
+    for value in over_the_ceiling() {
+        let (outcome, peak) = reply(op, value).await;
+        println!("{op:?}: {outcome:?}, peak {peak}");
+        assert_eq!(outcome, Outcome::Took, "{op:?}");
+    }
 }
 
 #[epics_macros_rs::epics_test]
@@ -423,9 +429,14 @@ async fn sent(message: Sent, values: Vec<Vec<u8>>) -> Vec<Outcome> {
 /// comes through.
 #[cfg(tokio_backend)]
 async fn a_message_may_not_pass_the_servers_ceiling(message: Sent) {
+    let [types, nulls] = over_the_ceiling();
     assert_eq!(
-        sent(message, vec![elements(100, 2 << 20), over_the_ceiling()]).await,
-        [Outcome::Took, Outcome::ResetTheCircuit],
+        sent(message, vec![elements(100, 2 << 20), types, nulls]).await,
+        [
+            Outcome::Took,
+            Outcome::ResetTheCircuit,
+            Outcome::ResetTheCircuit
+        ],
         "{message:?}"
     );
 }

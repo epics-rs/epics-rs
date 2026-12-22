@@ -603,11 +603,32 @@ impl Allowance {
                  more than {MESSAGE_FACTOR} bytes for each received"
             )
         })?;
+        self.charge_ceiling(bytes)
+    }
+
+    /// Charge for what the message's own bytes always pay for.
+    fn charge_ceiling(&mut self, bytes: usize) -> Result<(), DecodeError> {
         self.under_ceiling = self.under_ceiling.checked_sub(bytes).ok_or_else(|| {
             decode_err!("message takes too much memory: at most {MESSAGE_CEILING} bytes")
         })?;
         Ok(())
     }
+}
+
+/// The length of an array of `T`s, charging the message for their slots: a null
+/// element is one byte and takes as much room as any other.
+fn decode_slots<T>(
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+    what: &str,
+) -> Result<usize, DecodeError> {
+    const { assert!(size_of::<T>() <= MESSAGE_FACTOR) }
+    let n = decode_size_nonnull(cur, order, what)? as usize;
+    cache
+        .message
+        .charge_ceiling(n.saturating_mul(size_of::<T>()))?;
+    Ok(n)
 }
 
 /// A resolved type-cache slot: a descriptor and the measurements a later
@@ -2261,7 +2282,8 @@ fn walk_value_present(
             walk_members(fields, cur, order, cache, cow, depth)?;
         }
         FieldDesc::StructureArray { struct_id, fields } => {
-            let n = decode_size_nonnull(cur, order, "structure array length")? as usize;
+            let n =
+                decode_slots::<Option<PvStructure>>(cur, order, cache, "structure array length")?;
             let element_bytes = fields.value_bytes(struct_id);
             for _ in 0..n {
                 match cur.get_u8()? {
@@ -2288,7 +2310,7 @@ fn walk_value_present(
             }
         }
         FieldDesc::UnionArray { variants, .. } => {
-            let n = decode_size_nonnull(cur, order, "union array length")? as usize;
+            let n = decode_slots::<Option<UnionItem>>(cur, order, cache, "union array length")?;
             for _ in 0..n {
                 match cur.get_u8()? {
                     0x00 => {}
@@ -2312,7 +2334,8 @@ fn walk_value_present(
         }
         FieldDesc::Variant => walk_any(cur, order, cache, cow, depth)?,
         FieldDesc::VariantArray => {
-            let n = decode_size_nonnull(cur, order, "variant array length")? as usize;
+            let n =
+                decode_slots::<Option<VariantValue>>(cur, order, cache, "variant array length")?;
             for _ in 0..n {
                 match cur.get_u8()? {
                     0x00 => {}
@@ -2723,7 +2746,8 @@ fn decode_pv_field_at_depth(
             decode_structure_at_depth(struct_id, fields, cur, order, cache, depth)?,
         ),
         FieldDesc::StructureArray { struct_id, fields } => {
-            let n = decode_size_nonnull(cur, order, "structure array length")? as usize;
+            let n =
+                decode_slots::<Option<PvStructure>>(cur, order, cache, "structure array length")?;
             let element_bytes = fields.value_bytes(struct_id);
             let mut out = Vec::new();
             for _ in 0..n {
@@ -2788,7 +2812,7 @@ fn decode_pv_field_at_depth(
             }
         }
         FieldDesc::UnionArray { variants, .. } => {
-            let n = decode_size_nonnull(cur, order, "union array length")? as usize;
+            let n = decode_slots::<Option<UnionItem>>(cur, order, cache, "union array length")?;
             let mut items = Vec::new();
             for _ in 0..n {
                 room_for_next(&mut items, n);
@@ -2861,7 +2885,8 @@ fn decode_pv_field_at_depth(
             }
         }
         FieldDesc::VariantArray => {
-            let n = decode_size_nonnull(cur, order, "variant array length")? as usize;
+            let n =
+                decode_slots::<Option<VariantValue>>(cur, order, cache, "variant array length")?;
             let mut items = Vec::new();
             for _ in 0..n {
                 room_for_next(&mut items, n);

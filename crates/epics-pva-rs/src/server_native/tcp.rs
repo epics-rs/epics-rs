@@ -590,24 +590,52 @@ impl std::fmt::Debug for ChannelState {
     }
 }
 
-/// One operation INIT not yet answered because a source has yet to answer
-/// it. See [`ChannelState::parked`].
+/// A request not yet answered because a source has yet to answer it. See
+/// [`ChannelState::parked`].
 #[derive(Debug)]
-struct ParkedOp {
-    parked_for: ParkedFor,
-    kind: OpKind,
-    /// INIT subcommand, kept for the refusal reply: a source that answers
-    /// "no descriptor, ever" still owes this op an error, and the reply
-    /// echoes the subcommand it arrived with.
-    subcmd: u8,
-    /// Ends the wait when this entry is dropped.
-    wait: Option<OpEnd>,
+enum ParkedOp {
+    /// It needs its channel's descriptor, which the channel has one
+    /// [`IntroWait`] for however many requests need it. They are answered in
+    /// `arrival` order.
+    Intro { arrival: u64, request: IntroRequest },
+    /// Its source's open, `open_put` for a PUT and the subscription for a
+    /// MONITOR: the op the INIT built, answered once the open finishes
+    /// ([`answer_put_open`], [`answer_monitor_open`]).
+    Open {
+        op: Box<OpState>,
+        subcmd: u8,
+        /// Ends the open when this entry is dropped.
+        wait: OpEnd,
+    },
 }
 
 impl ParkedOp {
+    /// `None` for a descriptor wait, which is the channel's.
     fn end_wait(&self) -> Option<OpEnded> {
-        self.wait.as_ref().map(OpEnd::end)
+        match self {
+            Self::Intro { .. } => None,
+            Self::Open { wait, .. } => Some(wait.end()),
+        }
     }
+}
+
+/// A request that needs its channel's descriptor, decoded in full when it
+/// arrives: a later one may refer to a type it defined.
+#[derive(Debug)]
+enum IntroRequest {
+    /// [`open_op`] goes on from it.
+    Init(OpInit),
+    GetField,
+}
+
+/// A channel's one wait for its descriptor, there only while a request is
+/// parked for it.
+#[derive(Debug)]
+struct IntroWait {
+    /// Tells this wait's answer from another's.
+    id: u64,
+    /// Ends the wait when dropped.
+    end: OpEnd,
 }
 
 /// An operation INIT, decoded in full when it arrives.
@@ -623,20 +651,8 @@ struct OpInit {
     initial_nack: Option<u32>,
 }
 
-/// What a parked op waits for, and what it resumes from.
-#[derive(Debug)]
-enum ParkedFor {
-    /// Its channel's descriptor, which [`open_op`] goes on from. The request
-    /// is decoded already: a later INIT may refer to a type it defined.
-    Intro(OpInit),
-    /// Its source's open, `open_put` for a PUT and the subscription for a
-    /// MONITOR: the op the INIT built, answered once the open finishes
-    /// ([`answer_put_open`], [`answer_monitor_open`]).
-    Open(Box<OpState>),
-}
-
-/// A parked op's wait finished, sent from the waiting task back to the read
-/// loop that owns the channel table.
+/// A source's answer that parked requests wait for, sent from the waiting
+/// task back to the read loop that owns the channel table.
 #[derive(Debug)]
 enum ParkReady {
     Intro(IntroReady),
@@ -726,6 +742,9 @@ impl std::fmt::Debug for SubscribeOutcome {
 struct OpenedMonitor {
     /// The ACL version the open's access check was taken at.
     checked_at: u64,
+    /// The source's watermarks, clamped once here so the subscriber (LOW)
+    /// and the ACK dispatch (HIGH) read the same pair.
+    wm_levels: Option<(usize, usize)>,
     seed: MonitorSeed,
 }
 
@@ -784,14 +803,13 @@ fn monitor_create_implied() -> OpError {
     OpError::failed("Monitor Create implied error")
 }
 
-/// A parked op's descriptor answer.
+/// The answer to a channel's [`IntroWait`].
 #[derive(Debug)]
 struct IntroReady {
     sid: u32,
-    ioid: u32,
-    /// `None` is the source's permanent answer — no descriptor will come —
-    /// and the parked op is refused. It is NOT "not yet": a source that
-    /// can publish later suspends inside `await_introspection` instead.
+    wait: u64,
+    /// `None` refuses the requests: no descriptor will come. A source that
+    /// can publish one later waits inside `await_introspection` instead.
     desc: Option<Arc<FieldDesc>>,
 }
 
@@ -1204,63 +1222,126 @@ struct ParkCtx<'a> {
     ready_tx: &'a mpsc::UnboundedSender<ParkReady>,
 }
 
-/// Hold an operation INIT that arrived before its channel had a
-/// descriptor, and start the wait for one.
+/// The descriptor of `ch`, asked of its source when the channel has none.
+/// `Pending` when the source has yet to answer: the caller parks its request
+/// ([`ParkedOp::Intro`]) for [`answer_intro_waiters`].
 ///
-/// The single owner of the port's `pending`/`mpending` (pvxs
-/// `sharedpv.cpp:239-249`, `:259-275`): every INIT that needs a prototype
-/// comes here when the channel has none, whatever the command, so a PV
-/// opened after a client connected serves GET, PUT and MONITOR
-/// alike — `SharedPV::open` completes them all at once
-/// (`:348-384`), and the search that let the client connect never
-/// consulted the open state either (`:478-488`).
-///
-/// A source with no descriptor to give answers `None` and the op is
-/// refused from the read loop, so "no such field" still fails fast; only
-/// a source that CAN publish later suspends. Dropping the returned entry
-/// cancels the wait, which is the whole of pvxs's `conn->onClose` erase.
-fn park_op_for_intro(
+/// The one place this server asks for a channel's type. It is the port's
+/// `pending`/`mpending` (pvxs `sharedpv.cpp:239-249`, `:259-275`): a PV
+/// opened after a client connected serves GET, PUT, MONITOR and GET_FIELD
+/// alike, as `SharedPV::open` completes them all at once (`:348-384`). The
+/// source is asked off the read loop, so one that is slow to answer holds up
+/// its own channel and no other, and only once the channel is in the table,
+/// so a PV that closes and opens with another type after this read finds the
+/// channel to invalidate.
+fn channel_intro(
     reactor: &epics_base_rs::runtime::task::Reactor,
     ch: &mut ChannelMut<'_>,
-    init: OpInit,
     ctx: &ParkCtx<'_>,
-) {
-    let OpInit {
-        kind,
-        sid,
-        ioid,
-        subcmd,
-        ..
-    } = init;
-    let name = ch.name.clone();
-    let source = ch.source.clone();
+) -> std::task::Poll<Option<Arc<FieldDesc>>> {
+    if ch.introspection.is_some() {
+        return std::task::Poll::Ready(ch.introspection.clone());
+    }
+    if ch.intro_wait.is_some() {
+        return std::task::Poll::Pending;
+    }
+    let (sid, id) = (ch.sid, next_op_id());
+    let (name, source) = (ch.name.clone(), ch.source.clone());
     // The wait runs under the connection's own credential, like every
     // other per-operation source call (pvxs builds each op from
     // `conn->cred`).
-    let wait_ctx = crate::server_native::source::ChannelContext {
-        peer: ctx.peer,
-        creds: ctx.cred.clone(),
-        pv_request: None,
-        log: Default::default(),
-    };
+    let wait_ctx = channel_lifecycle_ctx(ctx.peer, ctx.cred);
+    let wait = async move { source.await_introspection(&name, wait_ctx).await };
     let ready_tx = ctx.ready_tx.clone();
-    let wait = poll_inline_or_spawn(reactor, async move {
-        let desc = source.await_introspection(&name, wait_ctx).await;
+    let deliver = move |desc: Option<Option<FieldDesc>>| {
         let _ = ready_tx.send(ParkReady::Intro(IntroReady {
             sid,
-            ioid,
-            desc: desc.map(Arc::new),
+            wait: id,
+            desc: desc.flatten().map(Arc::new),
         }));
-    });
-    ch.park(
-        ioid,
-        ParkedOp {
-            parked_for: ParkedFor::Intro(init),
-            kind,
-            subcmd,
-            wait,
-        },
-    );
+    };
+    match poll_once_or_spawn(reactor, wait, deliver) {
+        Ok(desc) => {
+            ch.introspection = desc.flatten().map(Arc::new);
+            std::task::Poll::Ready(ch.introspection.clone())
+        }
+        Err(end) => {
+            ch.intro_wait = Some(IntroWait { id, end });
+            std::task::Poll::Pending
+        }
+    }
+}
+
+/// Answer the requests parked for `ready`'s channel's descriptor, in the
+/// order they arrived.
+#[allow(clippy::too_many_arguments)]
+async fn answer_intro_waiters(
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    channels: &mut ChannelTable,
+    ready: IntroReady,
+    tx: &SrvTx,
+    mut enc: ReplyEncoding<'_>,
+    out_order: &Arc<std::sync::atomic::AtomicBool>,
+    mon_fin_tx: &mpsc::UnboundedSender<MonitorFinished>,
+    park: &ParkCtx<'_>,
+) -> PvaResult<()> {
+    let IntroReady { sid, wait, desc } = ready;
+    let waiting = match channels.get_mut(&sid) {
+        Some(mut ch) => ch.end_intro_wait(wait, desc.clone()),
+        None => return Ok(()),
+    };
+    for (ioid, request) in waiting {
+        let Some(ch) = channels.get_mut(&sid) else {
+            break;
+        };
+        let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+        match (request, desc.clone()) {
+            (IntroRequest::GetField, desc) => {
+                reply_get_field(&chan_tx, ioid, desc.as_deref(), enc.order).await;
+            }
+            (IntroRequest::Init(init), Some(desc)) => {
+                open_op(
+                    reactor,
+                    init,
+                    desc,
+                    ch,
+                    &chan_tx,
+                    enc.reborrow(),
+                    out_order,
+                    mon_fin_tx,
+                    park,
+                )
+                .await?;
+            }
+            (IntroRequest::Init(init), None) => {
+                refuse_untyped_init(&chan_tx, &init, enc.order).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse an INIT whose source has no type for its channel, as pvxs answers
+/// an op its source never connected, from the setup op's destructor
+/// (servermon.cpp:394, serverget.cpp:179).
+async fn refuse_untyped_init(
+    chan_tx: &ChannelTx,
+    init: &OpInit,
+    order: ByteOrder,
+) -> PvaResult<()> {
+    let error = match init.kind {
+        OpKind::Monitor => monitor_create_implied(),
+        _ => OpError::failed("Op Create implied error"),
+    };
+    send_chan_op_error(
+        chan_tx,
+        init.kind,
+        init.ioid,
+        init.subcmd,
+        error.wire_status(),
+        order,
+    )
+    .await
 }
 
 /// Apply the data-phase op continuation after a GET/PUT/RPC EXEC body
@@ -1603,11 +1684,6 @@ impl Drop for ExecFinishGuard {
 ///   returns the op to `Idle` (`:89-90`, `:114-115`) WITHOUT touching
 ///   `last_request` — the sticky marker survives an error for a later EXEC.
 ///   So removal requires `last_request && success`; otherwise return to Idle.
-/// - one-shot (`GetField`):
-///   `GET_FIELD` is a `ServerIntrospect` removed on EVERY terminal reply,
-///   success or error (`serverintrospect.cpp:47-49`; the Rust slow path always
-///   reserves it as `last_request`). It keeps the unconditional
-///   `last_request` rule and ignores `success`.
 ///
 /// The task is waited out before either: it queues the signal just ahead of
 /// its frame, from its own thread, so the frame may not be queued yet, and a
@@ -1633,15 +1709,7 @@ async fn apply_exec_finish(channels: &mut ChannelTable, fin: ExecFinished) {
     else {
         return;
     };
-    let remove = match op.kind {
-        // GPR cleanup is gated on a
-        // successful reply; an error reply keeps the op Idle with the sticky
-        // last_request marker for a later EXEC.
-        OpKind::Get | OpKind::Put | OpKind::Rpc => op.last_request && fin.success,
-        // GET_FIELD one-shot: removed once
-        // the single reserved reply is out, regardless of status.
-        _ => op.last_request,
-    };
+    let remove = op.last_request && fin.success;
     // Its producer signalled after reserving its frame, or on ending with
     // nothing owed, so this wait cannot depend on the writer.
     all_ended(op.end_tasks().collect()).await;
@@ -1679,7 +1747,7 @@ mod chan_table {
 
     use super::{
         Arc, ByteOrder, ChannelControl, ClientCredentials, DynSource, FieldDesc, InitRequestCache,
-        OpEnded, OpState, ParkedOp, PvField, RecordName,
+        IntroRequest, IntroWait, OpEnded, OpState, ParkedOp, PvField, RecordName, next_op_id,
     };
 
     // Not `Clone`: `parked` owns the end handles for the descriptor waits
@@ -1725,21 +1793,23 @@ mod chan_table {
         pub(super) control: ChannelControl,
         /// ioid → (introspection negotiated for this op, kind)
         ops: ChannelOps,
-        /// ioid → an operation INIT held because the channel has no
-        /// descriptor YET.
+        /// ioid → a request held because its source has yet to answer: for
+        /// the channel's descriptor, or for the op's own open.
         ///
-        /// pvxs never answers such an INIT with an error: `SharedPV::onOp`
-        /// inserts the `ConnectOp` into `pending` (`sharedpv.cpp:239-249`),
+        /// pvxs never answers an INIT that came before the PV had a type
+        /// with an error: `SharedPV::onOp` inserts the `ConnectOp` into
+        /// `pending` (`sharedpv.cpp:239-249`),
         /// `onSubscribe` puts the `MonitorSetupOp` into `mpending`
         /// (`:259-275`), and `SharedPV::open` walks both sets running
         /// `connectOp`/`connectSub` (`:348-384`), so a client that connected
         /// before `open()` gets its INIT reply the moment the PV opens. This
         /// map is the connection's half of those two sets; the PV's half is
         /// the task suspended in [`SharedPV::wait_open`](crate::server_native::SharedPV::wait_open),
-        /// whose abort handle each entry owns. Dropping the entry — channel
-        /// teardown, DESTROY_REQUEST, connection end — cancels the wait, which
-        /// is exactly what pvxs's `conn->onClose` erase does.
+        /// which `intro_wait` ends.
         parked: ParkedOps,
+        /// The one wait for this channel's descriptor, there while the source
+        /// has yet to answer and `introspection` is `None`.
+        pub(super) intro_wait: Option<IntroWait>,
         /// Reusable PUT-delta decode scratch, keyed by the op intro it was
         /// built for (`Arc::ptr_eq`). A PUT EXEC takes it, decodes
         /// the marked fields in place ([`super::decode_pv_field_with_bitset_into`])
@@ -1800,6 +1870,7 @@ mod chan_table {
                 control,
                 ops: ChannelOps::default(),
                 parked: ParkedOps::default(),
+                intro_wait: None,
                 put_scratch: None,
                 intro_wire: None,
                 init_request: InitRequestCache::default(),
@@ -1843,6 +1914,7 @@ mod chan_table {
                 .values()
                 .flat_map(OpState::end_tasks)
                 .chain(self.parked.values().filter_map(ParkedOp::end_wait))
+                .chain(self.intro_wait.as_ref().map(|w| w.end.end()))
                 .collect()
         }
 
@@ -1876,8 +1948,10 @@ mod chan_table {
                 control,
                 ops,
                 parked,
+                intro_wait,
                 ..
             } = self;
+            drop(intro_wait);
             drop(parked);
             drop(ops);
             (name, source, open_cred, control)
@@ -1904,8 +1978,8 @@ mod chan_table {
         }
     }
 
-    /// INITs parked on one channel until its descriptor lands. Membership
-    /// changes only through [`ChannelMut::park`] / [`ChannelMut::unpark`].
+    /// Requests parked on one channel until its source answers. Membership
+    /// changes only through [`ChannelMut`].
     #[derive(Debug, Default)]
     pub(super) struct ParkedOps(HashMap<u32, ParkedOp>);
 
@@ -2022,12 +2096,60 @@ mod chan_table {
             self.ch.parked.0.insert(ioid, parked)
         }
 
+        /// The descriptor wait ends with the last request parked for it.
         pub(super) fn unpark(&mut self, ioid: u32) -> Option<ParkedOp> {
             let parked = self.ch.parked.0.remove(&ioid);
+            if self.ch.intro_wait.is_some()
+                && !self
+                    .ch
+                    .parked
+                    .values()
+                    .any(|p| matches!(p, ParkedOp::Intro { .. }))
+            {
+                self.ch.intro_wait = None;
+            }
             if !self.ch.ops.0.contains_key(&ioid) {
                 self.owner_by_ioid.remove(&ioid);
             }
             parked
+        }
+
+        /// Hold a request until the channel's descriptor wait ends.
+        pub(super) fn park_for_intro(&mut self, ioid: u32, request: IntroRequest) {
+            let arrival = next_op_id();
+            self.park(ioid, ParkedOp::Intro { arrival, request });
+        }
+
+        /// End the descriptor wait `wait` with its answer, and take the
+        /// requests parked for it in the order they arrived. A wait this
+        /// channel is not on ends nothing.
+        pub(super) fn end_intro_wait(
+            &mut self,
+            wait: u64,
+            desc: Option<Arc<FieldDesc>>,
+        ) -> Vec<(u32, IntroRequest)> {
+            if self.ch.intro_wait.as_ref().map(|w| w.id) != Some(wait) {
+                return Vec::new();
+            }
+            self.ch.intro_wait = None;
+            self.ch.introspection = desc;
+            let mut waiting: Vec<(u64, u32)> = self
+                .ch
+                .parked
+                .iter()
+                .filter_map(|(ioid, parked)| match parked {
+                    ParkedOp::Intro { arrival, .. } => Some((*arrival, *ioid)),
+                    ParkedOp::Open { .. } => None,
+                })
+                .collect();
+            waiting.sort_unstable();
+            waiting
+                .into_iter()
+                .filter_map(|(_, ioid)| match self.unpark(ioid) {
+                    Some(ParkedOp::Intro { request, .. }) => Some((ioid, request)),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
@@ -3241,20 +3363,24 @@ struct MonitorSubscriberArgs {
     monitor_options: crate::server_native::source::MonitorOptions,
     wm_seq: Arc<std::sync::atomic::AtomicU64>,
     monitor_op_id: u64,
-    wm_levels: Option<(usize, usize)>,
     mon_fin_tx: mpsc::UnboundedSender<MonitorFinished>,
     /// Connection's live outbound byte-order cell.
     out_order: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MonitorSubscriberArgs {
-    /// The open of this op's subscription, access check included, as the
-    /// future the read loop polls once and parks the op behind when it waits
-    /// ([`put_open`]'s counterpart). It opens the raw path when the op takes
-    /// whole frames (a 1:1 mask, no pipeline window, no server filter chain)
-    /// and the source offers one, else the decoded path; a subscription the
-    /// source did not open is pvxs's implied error.
-    fn open(&self) -> impl std::future::Future<Output = SubscribeOutcome> + Send + 'static {
+    /// The open of this op's subscription, as the future the read loop polls
+    /// once and parks the op behind when it waits ([`put_open`]'s
+    /// counterpart). Everything a MONITOR INIT asks its source is asked here:
+    /// the watermarks, capped by the pipeline's `ack_at`; the access check;
+    /// the source's own `record._options`; the subscription. It opens the raw
+    /// path when the op takes whole frames (a 1:1 mask, no pipeline window,
+    /// no server filter chain) and the source offers one, else the decoded
+    /// path; a subscription the source did not open is pvxs's implied error.
+    fn open(
+        &self,
+        ack_at: Option<u32>,
+    ) -> impl std::future::Future<Output = SubscribeOutcome> + Send + 'static {
         let total_bits = self.intro.total_bits();
         let raw = self.mask.count() == total_bits
             && self.mask.size() >= total_bits
@@ -3265,6 +3391,7 @@ impl MonitorSubscriberArgs {
         let (ctx, opts) = (self.mon_ctx.clone(), self.monitor_options.clone());
         let log = ctx.log.clone();
         let open = async move {
+            let wm_levels = clamp_watermarks(src.monitor_watermarks(&name).await, ack_at);
             // Version capture must precede the check (an older-or-equal
             // captured version => the subscriber re-checks after a reload).
             let checked_at = src.access_gate().acl_version();
@@ -3279,6 +3406,12 @@ impl MonitorSubscriberArgs {
                     &ctx.creds.authority,
                 )
                 .await;
+            // CBUG-C2: pvxs QSRV leaves the `NoConvert` a malformed
+            // `record._options` raises uncaught (`singlesource.cpp:117-140`),
+            // which resets the circuit under every other channel on it
+            // (`conn.cpp:277-282`). Here it refuses this one INIT, as pvxs's
+            // own `SharedPV` does (`sharedpv.cpp:94-101`).
+            src.check_monitor_request(&checked, &ctx).await?;
             if raw {
                 if let Some(seed) = src
                     .subscribe_raw_seeded(checked.clone(), ctx.clone(), opts.clone())
@@ -3288,6 +3421,7 @@ impl MonitorSubscriberArgs {
                         .admit_only(seed.initial.is_none(), true, raw_marks_something);
                     return Ok(OpenedMonitor {
                         checked_at,
+                        wm_levels,
                         seed: MonitorSeed::Raw(Opening::new(seed)),
                     });
                 }
@@ -3303,6 +3437,7 @@ impl MonitorSubscriberArgs {
                 });
             Ok(OpenedMonitor {
                 checked_at,
+                wm_levels,
                 seed: MonitorSeed::Decoded(Opening::new(seed)),
             })
         };
@@ -3363,7 +3498,6 @@ fn monitor_subscriber(
         monitor_options,
         wm_seq,
         monitor_op_id,
-        wm_levels,
         mon_fin_tx,
         out_order,
     } = args;
@@ -3407,7 +3541,7 @@ fn monitor_subscriber(
         monitor_options,
         wm_seq,
         monitor_op_id,
-        wm_levels,
+        wm_levels: opened.wm_levels,
         out_order,
     };
     let exec = SubscriberTurn::new(turn);
@@ -3899,7 +4033,7 @@ async fn spawn_monitor_subscriber(
     Arc<MonitorStartControl>,
 ) {
     let opened = args
-        .open()
+        .open(None)
         .await
         .opened
         .expect("the source opens the subscription");
@@ -3913,12 +4047,6 @@ enum OpKind {
     Put,
     Monitor,
     Rpc,
-    /// PVA `GET_FIELD` (cmd 17): one-shot introspection. pvxs models this
-    /// as a real `ServerIntrospect` op in `opByIOID`
-    /// (serverintrospect.cpp:141-178); the Rust slow path reserves its
-    /// IOID in `ch.ops` under this kind while the source introspection is
-    /// in flight.
-    GetField,
 }
 
 impl OpKind {
@@ -3929,7 +4057,6 @@ impl OpKind {
             OpKind::Put => Command::Put,
             OpKind::Monitor => Command::Monitor,
             OpKind::Rpc => Command::Rpc,
-            OpKind::GetField => Command::GetField,
         }
     }
 }
@@ -5352,19 +5479,18 @@ struct CreateChannelCompletion {
     /// not whatever the connection re-authenticated to while the resolver
     /// was still running (pvxs `serverchan.cpp:62`).
     open_cred: Arc<ClientCredentials>,
-    /// `Some` → PV was found; carries the negotiated descriptor and the
-    /// owner source bound into the channel. `None` → not found; emit an
-    /// error response and insert no channel. Folding "found" and "owner"
-    /// into one optional makes the invariant "a found channel always has
-    /// a bound owner" hold by construction — there is no `found == true`
-    /// state without an owner to bind.
+    /// `Some` → PV was found; carries the owner source bound into the
+    /// channel. `None` → not found; emit an error response and insert no
+    /// channel. Folding "found" and "owner" into one optional makes the
+    /// invariant "a found channel always has a bound owner" hold by
+    /// construction — there is no `found == true` state without an owner to
+    /// bind.
     resolved: Option<ResolvedChannel>,
 }
 
-/// Successful CREATE_CHANNEL resolution: the descriptor negotiated for
-/// the channel plus the owner source that accepted it.
+/// Successful CREATE_CHANNEL resolution. It names no type: the first request
+/// that needs one reads it ([`channel_intro`]).
 struct ResolvedChannel {
-    intro: Option<Arc<FieldDesc>>,
     owner: DynSource,
     /// Source-supplied contextual info for the report's per-channel
     /// `info` field, queried from the bound owner at resolution time —
@@ -5396,14 +5522,11 @@ struct CreateChannelRequest {
 pub(super) const CREATE_CHANNEL_QUEUE_DEPTH: usize = 64;
 
 /// Resolver workers per connection: the most CREATE_CHANNEL names one
-/// connection can have inside the source (`has_pv` … `get_introspection`)
-/// at once. More than one because this server negotiates the channel's
-/// descriptor at CREATE_CHANNEL, where pvxs negotiates it per op
-/// (`serverget.cpp` / `servermon.cpp` INIT): a single worker would let one
-/// slow describe head-of-line block every sibling channel on the
-/// connection, which pvxs never does. Finite so that the in-flight work a
-/// peer can hold open is `CREATE_CHANNEL_RESOLVE_CONCURRENCY +
-/// CREATE_CHANNEL_QUEUE_DEPTH` names, not one per frame it manages to send.
+/// connection can have inside the source (`has_pv` … `channel_report_info`)
+/// at once. More than one so that a name slow to resolve, as a gateway's
+/// upstream search is, holds up no sibling channel. Finite so that the
+/// in-flight work a peer can hold open is bounded by this plus
+/// `CREATE_CHANNEL_QUEUE_DEPTH` names, not one per frame it manages to send.
 pub(super) const CREATE_CHANNEL_RESOLVE_CONCURRENCY: usize = 16;
 
 /// Per-connection context the accept loop establishes before handing the
@@ -5983,7 +6106,7 @@ pub(super) async fn handle_connection_io(
             // for queue space, and new frames from the socket. Servicing
             // completions here rather than inline in the CREATE_CHANNEL
             // handler lets the read loop keep dispatching other frames while
-            // has_pv() / get_introspection() run in the background.
+            // has_pv() runs in the background.
             //
             // Completions are polled ahead of the socket: a signal a task has
             // already queued is APPLIED before the next frame is dispatched. It is
@@ -6106,7 +6229,7 @@ pub(super) async fn handle_connection_io(
                 LoopWake::Created(cc_opt) => {
                     // A worker finished one CREATE_CHANNEL entry. `None` means
                     // every resolver worker is gone (source panics inside
-                    // `has_pv` / `get_introspection`): every queued and future
+                    // `has_pv`): every queued and future
                     // CREATE_CHANNEL on this connection would go unanswered,
                     // and a closed receiver resolves `None` forever, so unwind
                     // the connection instead of spinning here.
@@ -6152,7 +6275,7 @@ pub(super) async fn handle_connection_io(
                                         name: cc.name,
                                         cid: cc.cid,
                                         sid,
-                                        introspection: resolved.intro,
+                                        introspection: None,
                                         source: resolved.owner,
                                         stat: stat.clone(),
                                         open_cred: cc.open_cred,
@@ -6177,41 +6300,6 @@ pub(super) async fn handle_connection_io(
                                 // which identity the source sees the channel open under.
                                 let ctx = channel_lifecycle_ctx(peer, &ch.open_cred);
                                 ch.source.notify_channel_open(&ch.name, &ctx, &ch.control);
-                            }
-                            // The attach hook above can lazily open a SharedPV that
-                            // was still closed when the resolver snapshotted its
-                            // descriptor (`resolved.intro == None`), e.g.
-                            // `on_first_connect(|p| p.open(...))` (pvxs
-                            // `sharedpv.cpp:299-313` runs `onFirstConnect` on the
-                            // empty->non-empty channel edge). pvxs serves later
-                            // operations from the owner's post-open descriptor; bind
-                            // the owner, drive its open hook, THEN obtain and cache
-                            // the descriptor from that SAME owner — so a GET / PUT /
-                            // MONITOR INIT reads a real prototype straight away
-                            // instead of parking on a PV the hook just opened. This
-                            // is a cache warm, not a second gate: an INIT that still
-                            // finds no descriptor parks (`park_op_for_intro`) and is
-                            // replayed when one arrives, which is what covers an
-                            // ASYNCHRONOUS `open()` landing after CREATE_CHANNEL.
-                            // Only fires when the snapshot was absent; an
-                            // already-resolved descriptor (the common case) is left
-                            // untouched, so this adds no source round-trip for a PV
-                            // that was open at resolve time.
-                            let refresh = channels.get(&sid).and_then(|ch| {
-                                ch.introspection.is_none().then(|| {
-                                    (
-                                        ch.source.clone(),
-                                        ch.name.clone(),
-                                        channel_lifecycle_ctx(peer, &ch.open_cred),
-                                    )
-                                })
-                            });
-                            if let Some((owner, name, ctx)) = refresh
-                                && let Some(intro) =
-                                    owner.get_introspection_checked(&name, ctx).await
-                                && let Some(mut ch) = channels.get_mut(&sid)
-                            {
-                                ch.introspection = Some(Arc::new(intro));
                             }
                         }
                         Some((None, _)) => {
@@ -6355,54 +6443,11 @@ pub(super) async fn handle_connection_io(
                     continue;
                 }
                 LoopWake::ParkReady(Some(ParkReady::Intro(ready))) => {
-                    // A descriptor wait for a parked INIT finished.
-                    let Some(mut ch) = channels.get_mut(&ready.sid) else {
-                        continue;
-                    };
-                    if !matches!(
-                        ch.parked().get(&ready.ioid).map(|p| &p.parked_for),
-                        Some(ParkedFor::Intro(_))
-                    ) {
-                        continue;
-                    }
-                    let Some(parked) = ch.unpark(ready.ioid) else {
-                        continue;
-                    };
-                    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
-                    let Some(desc) = ready.desc else {
-                        // The source has no descriptor for this channel and
-                        // never will — a park is not an indefinite hold. pvxs
-                        // answers an op its source never connected from the
-                        // setup op's destructor (servermon.cpp:394,
-                        // serverget.cpp:179).
-                        let text = match parked.kind {
-                            OpKind::Monitor => "Monitor Create implied error",
-                            _ => "Op Create implied error",
-                        };
-                        send_chan_op_error(
-                            &chan_tx,
-                            parked.kind,
-                            ready.ioid,
-                            parked.subcmd,
-                            Status::error(text),
-                            order,
-                        )
-                        .await?;
-                        continue;
-                    };
-                    // Cache it on the channel the way CREATE_CHANNEL would
-                    // have, so every later op on this channel reads a real
-                    // prototype.
-                    ch.introspection = Some(desc.clone());
-                    let ParkedFor::Intro(init) = parked.parked_for else {
-                        continue;
-                    };
-                    open_op(
+                    answer_intro_waiters(
                         &reactor,
-                        init,
-                        desc,
-                        ch,
-                        &chan_tx,
+                        &mut channels,
+                        ready,
+                        &tx,
                         ReplyEncoding {
                             order,
                             config: &config,
@@ -6728,23 +6773,7 @@ pub(super) async fn handle_connection_io(
                     .await?;
                 }
                 Some(Command::GetField) => {
-                    // GET_FIELD is a real IOID-keyed operation (pvxs models it as
-                    // `ServerIntrospect` in `opByIOID`, serverintrospect.cpp:141-178).
-                    // The slow path reserves its IOID in `ch.ops` before spawning
-                    // the introspection task and releases it through the same
-                    // `ExecFinished` completion owner GET/PUT/RPC use, so duplicate
-                    // IOIDs, DESTROY_REQUEST, and teardown are handled uniformly.
-                    handle_get_field(
-                        &reactor,
-                        &frame,
-                        &tx,
-                        &mut channels,
-                        order,
-                        peer,
-                        &cred,
-                        &exec_fin_tx,
-                    )
-                    .await?;
+                    handle_get_field(&reactor, &frame, &tx, &mut channels, order, &park).await?;
                 }
                 Some(Command::Search) => {
                     // TCP-circuit SEARCH (pvxs
@@ -7048,6 +7077,7 @@ fn decode_rpc_exec_arg(
 /// Build a minimal [`OpState`] for non-MONITOR ops (GET / PUT /
 /// RPC). The monitor-specific fields are all defaulted
 /// to inert values — these ops never spawn a subscriber task.
+#[cfg(test)]
 fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> OpState {
     OpState {
         intro,
@@ -7178,9 +7208,8 @@ fn decode_create_channel(
 /// Spawn this connection's CREATE_CHANNEL resolver workers,
 /// [`CREATE_CHANNEL_RESOLVE_CONCURRENCY`] of them sharing `requests`. Each
 /// takes one request at a time and runs `has_pv_checked` → `resolve_owner`
-/// → `get_introspection_checked` → `channel_report_info` under that
-/// request's snapshotted credential, then streams the
-/// [`CreateChannelCompletion`] back through `cc_tx`. The fixed pool over a
+/// → `channel_report_info` under that request's snapshotted credential, then
+/// streams the [`CreateChannelCompletion`] back through `cc_tx`. The fixed pool over a
 /// bounded queue is what bounds the resolution a peer can hold open; the
 /// returned guards abort every worker when the read loop ends.
 fn spawn_create_channel_resolvers(
@@ -7219,9 +7248,9 @@ fn spawn_create_channel_resolvers(
 }
 
 /// Resolve one CREATE_CHANNEL request against `source`: existence, owner
-/// binding, descriptor negotiation and report info, all under the
-/// downstream connection's identity so a gateway opens upstream state
-/// under THIS peer's credentials, not the shared identity (pvxs builds
+/// binding and report info, all under the downstream connection's identity
+/// so a gateway opens upstream state under THIS peer's credentials, not the
+/// shared identity (pvxs builds
 /// `ServerChannelControl` with `conn->cred`, `serverchan.cpp:62`).
 /// `pv_request` is `None` — CREATE_CHANNEL carries no per-op pvRequest.
 /// The context is built from the request's snapshot, so resolution and the
@@ -7242,22 +7271,12 @@ async fn resolve_create_channel(
             Some(inner) => inner,
             None => source.clone(),
         };
-        // Negotiate the descriptor through the bound owner, so
-        // it matches the source that will serve the operations.
-        let intro = owner
-            .get_introspection_checked(&req.name, conn_ctx.clone())
-            .await
-            .map(Arc::new);
         // Capture the owner's per-channel report info once at
         // admission — pvxs lets a Source stash a `ReportInfo`
         // on the channel control during onCreate
         // (`source.h:192`), surfaced later in `Report::Channel`.
         let report_info = owner.channel_report_info(&req.name, conn_ctx.clone()).await;
-        Some(ResolvedChannel {
-            intro,
-            owner,
-            report_info,
-        })
+        Some(ResolvedChannel { owner, report_info })
     } else {
         None
     };
@@ -7578,10 +7597,19 @@ async fn handle_cancel_request(frame: &Frame, channels: &mut ChannelTable) -> Pv
             all_ended(op.end_tasks().collect()).await;
         }
     }
-    if let Some(mut ch) = channels.get_mut(&osid)
-        && let Some(op) = ch.op_mut(&ioid)
-    {
-        if op.exec_state == ExecState::Executing {
+    if let Some(mut ch) = channels.get_mut(&osid) {
+        // A cancelled GET_FIELD never answers (`serverintrospect.cpp:26-27`),
+        // which leaves its one-shot op nothing to do.
+        if let Some(ParkedOp::Intro {
+            request: IntroRequest::GetField,
+            ..
+        }) = ch.parked().get(&ioid)
+        {
+            ch.unpark(ioid);
+        }
+        if let Some(op) = ch.op_mut(&ioid)
+            && op.exec_state == ExecState::Executing
+        {
             // Non-monitor (GET/PUT/RPC) in flight. pvxs
             // sets the op `Idle`, after which a late reply is dropped
             // because the op is no longer Executing (`serverget.cpp:37-49`
@@ -7704,9 +7732,8 @@ async fn handle_destroy_request(frame: &Frame, channels: &mut ChannelTable) -> P
     }
     if let Some(mut ch) = channels.get_mut(&osid) {
         ch.remove_op(ioid);
-        // A DESTROY on an op still parked for its descriptor cancels the
-        // wait — pvxs's `conn->onClose` erasing it from `pending` /
-        // `mpending` (`sharedpv.cpp:231-237`, `:263-270`).
+        // One still parked is erased as pvxs's `conn->onClose` erases it from
+        // `pending` / `mpending` (`sharedpv.cpp:231-237`, `:263-270`).
         ch.unpark(ioid);
     }
     Ok(())
@@ -7795,6 +7822,16 @@ struct ReplyEncoding<'a> {
     order: ByteOrder,
     config: &'a PvaServerConfig,
     types: &'a mut EncodeTypeCache,
+}
+
+impl ReplyEncoding<'_> {
+    fn reborrow(&mut self) -> ReplyEncoding<'_> {
+        ReplyEncoding {
+            order: self.order,
+            config: self.config,
+            types: self.types,
+        }
+    }
 }
 
 fn init_reply_frame(
@@ -7949,18 +7986,14 @@ async fn answer_put_open(
 /// the ioid).
 fn unpark_opened(ch: &mut ChannelMut<'_>, ioid: u32, op_id: u64) -> Option<(OpState, u8)> {
     let current = matches!(
-        ch.parked().get(&ioid).map(|p| &p.parked_for),
-        Some(ParkedFor::Open(op)) if op.monitor_op_id == op_id
+        ch.parked().get(&ioid),
+        Some(ParkedOp::Open { op, .. }) if op.monitor_op_id == op_id
     );
     if !current {
         return None;
     }
     match ch.unpark(ioid) {
-        Some(ParkedOp {
-            parked_for: ParkedFor::Open(op),
-            subcmd,
-            ..
-        }) => Some((*op, subcmd)),
+        Some(ParkedOp::Open { op, subcmd, .. }) => Some((*op, subcmd)),
         _ => None,
     }
 }
@@ -8006,7 +8039,6 @@ impl MonitorHost<'_> {
             monitor_options: op.monitor_options.clone(),
             wm_seq: op.monitor_wm_seq.clone(),
             monitor_op_id: op.monitor_op_id,
-            wm_levels: op.monitor_wm,
             mon_fin_tx: self.mon_fin_tx.clone(),
             out_order: self.out_order.clone(),
         }
@@ -8042,7 +8074,13 @@ async fn answer_monitor_open(
         }
     };
     let intro = op.intro.clone();
-    ch.insert_op(ioid, op);
+    ch.insert_op(
+        ioid,
+        OpState {
+            monitor_wm: opened.wm_levels,
+            ..op
+        },
+    );
     let buf = init_reply_frame(
         chan_tx.frame(),
         ch,
@@ -8367,76 +8405,6 @@ async fn open_op(
         crate::server_native::source::MonitorOptions::default()
     };
 
-    // Capture the source's pipeline-window
-    // watermark levels at INIT so the subscriber loop (LOW) and the
-    // ACK dispatch (HIGH) evaluate the same `(low, high)` against the
-    // shared hysteresis flag. pvxs `servermon.cpp:332-333`: the
-    // pipeline `ackAny`/`ackAt` threshold caps those levels at
-    // `ackAt - 1`. Clamping here, once, is what makes both crossings
-    // honor `ackAny` identically (the subscriber loop reads the
-    // value threaded out of this `OpState`, not a fresh source read).
-    let monitor_wm = if kind == OpKind::Monitor {
-        clamp_watermarks(
-            source.monitor_watermarks(&ch.name).await,
-            pipeline_opt.as_ref().map(|p| p.ack_at),
-        )
-    } else {
-        None
-    };
-
-    // pvxs runs the SOURCE's `record._options` read at the top of
-    // `onSubscribe` — before `connect()` emits the INIT reply — through the
-    // THROWING `Value::as<T>()` (`ioc/singlesource.cpp:117-140`). An option
-    // whose storage no `copyOut` arm converts raises `NoConvert`, nothing
-    // catches it on the way out of `handle_MONITOR`, and
-    // `conn.cpp:277-282` calls `bev.reset()`. That failing half of
-    // `onSubscribe` is its own hook here, `check_monitor_request`, run
-    // before the subscription opens. (R9-35.)
-    //
-    // DEVIATION from C++, deliberate — CBUG-C2. QSRV's `bev.reset()` is a
-    // per-operation failure escalated to a transport reset: one client's
-    // malformed `record._options` drops the shared TCP circuit, and with it
-    // every OTHER channel multiplexed on it. Through a gateway that is one
-    // user's field typo disconnecting every other user. So the hook's `Err`
-    // is an `OpError`, answered here the same way as the pvRequest-mask
-    // failure above: an INIT reply carrying an error `Status`, the op left
-    // unregistered, the circuit and its other channels untouched. This is
-    // also what pvxs's OWN library source does for the same throw
-    // (`sharedpv.cpp:94-101` catches around `connect()` and calls
-    // `conn->error(msg)`); only QSRV's sources leave it bare.
-    if kind == OpKind::Monitor {
-        let init_ctx = crate::server_native::source::ChannelContext {
-            peer,
-            creds: cred.clone(),
-            pv_request: req_value.clone(),
-            log: Default::default(),
-        };
-        let checked = source
-            .access_gate()
-            .check_with_roles(
-                &ch.name,
-                &init_ctx.creds.host,
-                &init_ctx.creds.account,
-                &init_ctx.creds.roles,
-                &init_ctx.creds.method,
-                &init_ctx.creds.authority,
-            )
-            .await;
-        if let Err(e) = source.check_monitor_request(&checked, &init_ctx).await {
-            send_chan_op_error(chan_tx, kind, ioid, subcmd, e.wire_status(), order).await?;
-            return Ok(());
-        }
-        // R10-37: the source's `onSubscribe` diagnostics are INIT-time.
-        // pvxs records them INSIDE `onSubscribe` — `singlesource.cpp:129`'s
-        // `record._options.DBE=… selects empty mask` is written before
-        // `connect()` emits the INIT reply — so the client sees the
-        // CMD_MESSAGE ahead of that reply. Draining here, before the
-        // reply is built, is pvxs's order. Only on the Ok path: the failing
-        // DBE returns above with an error INIT reply, and pvxs's throw
-        // likewise happens before its logRemote, so it logs nothing either.
-        flush_remote_log(&init_ctx.log, ioid, order, chan_tx).await;
-    }
-
     let op = OpState {
         intro: intro.clone(),
         kind,
@@ -8445,7 +8413,7 @@ async fn open_op(
         mask,
         monitor_window,
         monitor_window_notify,
-        monitor_wm,
+        monitor_wm: None,
         monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         monitor_op_id: next_op_id(),
         monitor_filters,
@@ -8502,11 +8470,10 @@ async fn open_op(
             Err(wait) => {
                 ch.park(
                     ioid,
-                    ParkedOp {
-                        parked_for: ParkedFor::Open(Box::new(op)),
-                        kind,
+                    ParkedOp::Open {
+                        op: Box::new(op),
                         subcmd,
-                        wait: Some(wait),
+                        wait,
                     },
                 );
                 Ok(())
@@ -8537,7 +8504,8 @@ async fn open_op(
                 outcome: outcome.unwrap_or_else(SubscribeOutcome::unanswered),
             })));
         };
-        return match poll_once_or_spawn(reactor, args.open(), deliver) {
+        let open = args.open(pipeline_opt.as_ref().map(|p| p.ack_at));
+        return match poll_once_or_spawn(reactor, open, deliver) {
             Ok(outcome) => {
                 answer_monitor_open(
                     &mut ch,
@@ -8552,11 +8520,10 @@ async fn open_op(
             Err(wait) => {
                 ch.park(
                     ioid,
-                    ParkedOp {
-                        parked_for: ParkedFor::Open(Box::new(op)),
-                        kind,
+                    ParkedOp::Open {
+                        op: Box::new(op),
                         subcmd,
-                        wait: Some(wait),
+                        wait,
                     },
                 );
                 Ok(())
@@ -8613,8 +8580,7 @@ async fn handle_op(
     // GET/PUT/RPC data task installs an `ExecFinishGuard` cloned from this so
     // the owner returns the op to `Idle` when the response is sent.
     exec_fin_tx: &mpsc::UnboundedSender<ExecFinished>,
-    // Where an INIT goes when the channel has no descriptor yet — the
-    // port's `pending`/`mpending`. See [`park_op_for_intro`].
+    // Where an INIT waits for its source.
     park: &ParkCtx<'_>,
 ) -> PvaResult<()> {
     // Inbound payload decodes with the frame's own header order (pvxs
@@ -8761,25 +8727,20 @@ async fn handle_op(
             initial_nack,
         };
 
-        // A non-RPC operation needs a prototype, and a channel that has
-        // none yet PARKS the INIT rather than refusing it — see
-        // [`park_op_for_intro`]. The refusal this replaced cited pvxs
-        // `serverget.cpp:182-193` as its authority, which that code is
-        // not: the `throw std::invalid_argument("Must provide prototype")`
-        // there guards an APPLICATION calling `ConnectOp::connect()` with
-        // an empty prototype, and `serverget.cpp:409-413` catches it and
-        // logs it, so the text never reaches the wire. pvxs has no path
-        // that answers a client "must provide prototype"; a closed
-        // `SharedPV` parks the op instead (`sharedpv.cpp:239-275`). RPC
-        // still proceeds without a prototype (descriptor-late), which is
-        // why it never parks.
-        let intro = match (kind, ch.introspection.clone()) {
-            (OpKind::Rpc, Some(d)) => d,
-            (OpKind::Rpc, None) => Arc::new(FieldDesc::Variant),
-            (_, Some(d)) => d,
-            (_, None) => {
-                park_op_for_intro(reactor, &mut ch, init, park);
-                return Ok(());
+        // An RPC needs no prototype (`serverget.cpp:402`), so it never waits
+        // for one.
+        let intro = if kind == OpKind::Rpc {
+            Arc::new(FieldDesc::Variant)
+        } else {
+            match channel_intro(reactor, &mut ch, park) {
+                std::task::Poll::Ready(Some(intro)) => intro,
+                std::task::Poll::Ready(None) => {
+                    return refuse_untyped_init(&chan_tx, &init, order).await;
+                }
+                std::task::Poll::Pending => {
+                    ch.park_for_intro(ioid, IntroRequest::Init(init));
+                    return Ok(());
+                }
             }
         };
 
@@ -9516,31 +9477,17 @@ async fn handle_op(
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, end);
         }
-        // GET_FIELD has its own handler (`handle_get_field`) and is never
-        // dispatched into `handle_op`.
-        OpKind::GetField => {
-            unreachable!("GET_FIELD is routed to its own handler, not handle_op")
-        }
     }
     Ok(())
 }
 
-/// Returns `Some(AbortOnDrop)` when a slow-path task was spawned so the
-/// caller can store it for connection-lifetime abort on teardown.
-#[allow(clippy::too_many_arguments)] // the `reactor` capability is the 8th
 async fn handle_get_field(
     reactor: &epics_base_rs::runtime::task::Reactor,
     frame: &Frame,
     tx: &SrvTx,
     channels: &mut ChannelTable,
     order: ByteOrder,
-    peer: SocketAddr,
-    cred: &Arc<ClientCredentials>,
-    // data-phase-completion sender (see [`handle_op`]). The slow-path
-    // introspection task installs an `ExecFinishGuard` so the read-loop
-    // owner releases the reserved GET_FIELD IOID once the reply is sent
-    // (or the task is aborted by DESTROY / teardown).
-    exec_fin_tx: &mpsc::UnboundedSender<ExecFinished>,
+    park: &ParkCtx<'_>,
 ) -> PvaResult<()> {
     // Inbound payload decodes with the frame's own header order (pvxs
     // latches `peerBE` per received message, conn.cpp:195-198); `order`
@@ -9571,18 +9518,7 @@ async fn handle_get_field(
     // unexpected traffic on a busy IOID, and (b) leave the original
     // op's state untouched but with the wire conversation polluted.
     // Match pvxs: reject IOID-reuse via the same silent path.
-    let chan = match channels.get(&sid) {
-        Some(c) => c,
-        None => {
-            debug!(sid, ioid, "GET_FIELD on unknown SID: dropping");
-            return Ok(());
-        }
-    };
-    // pvxs rejects GET_FIELD when the IOID is already live on the
-    // connection (`opByIOID.find(ioid)!=end()`, serverintrospect.cpp:157).
-    // A reserved slow-path GET_FIELD op lives in `ch.ops` too (below), so a
-    // duplicate GET_FIELD frame for an in-flight introspection is caught by
-    // this same check rather than spawning a second task that double-replies.
+    // A GET_FIELD waiting for its descriptor holds its IOID too.
     if channels.ioid_live(ioid) {
         debug!(
             sid,
@@ -9590,124 +9526,46 @@ async fn handle_get_field(
         );
         return Ok(());
     }
+    let Some(mut ch) = channels.get_mut(&sid) else {
+        debug!(sid, ioid, "GET_FIELD on unknown SID: dropping");
+        return Ok(());
+    };
     // Attribute the GET_FIELD request and its reply to the channel
     // (pvxs serverintrospect.cpp:164 `chan->statRx += rxlen`, :45
-    // `ch->statTx += enqueueTxBody(CMD_GET_FIELD)`); both the cached
-    // fast-path reply and the spawned slow-path reply go through
-    // `chan_tx`.
-    chan.stat.add_op_rx(frame);
-    let chan_tx = ChannelTx::new(tx.clone(), chan.stat.clone());
-    if let Some(intro) = chan.introspection.clone() {
-        // Fast path: introspection already cached on the channel; reply
-        // inline. This completes synchronously before returning to the read
-        // loop, so there is no async window for a duplicate IOID to race —
-        // pvxs inserts+removes the introspect op within one `doReply` here
-        // too. No reservation needed.
-        let mut payload = Vec::new();
-        payload.put_u32(ioid, order);
-        Status::ok().write_into(order, &mut payload);
-        encode_type_desc(&intro, order, &mut payload);
-        let h = PvaHeader::application(true, order, Command::GetField.code(), payload.len() as u32);
-        let mut buf = Vec::new();
-        h.write_into(&mut buf);
-        buf.extend_from_slice(&payload);
-        let _ = chan_tx.send(buf).await;
-        return Ok(());
-    }
-
-    // Slow path: introspection not yet cached; fetch from the
-    // CREATE_CHANNEL-bound owner without blocking the read loop — not the
-    // top-level registry (pvxs serverchan.cpp:70-112 / src/server.cpp:100-112;
-    // see `handle_op`).
-    let pv_name = chan.name.clone();
-    let src = chan.source.clone();
-    let tx_clone = chan_tx.clone();
-    // introspect under the downstream connection's identity. pvxs builds
-    // the GET_FIELD ConnectOp with `conn->cred` (`serverintrospect.cpp:66`);
-    // a gateway must resolve the upstream type against THIS peer's
-    // credentials. `pv_request` is `None` — GET_FIELD carries no pvRequest.
-    let conn_ctx = crate::server_native::source::ChannelContext {
-        peer,
-        creds: cred.clone(),
-        pv_request: None,
-        log: Default::default(),
-    };
-    // The immutable borrow of `chan` ends here (all needed values cloned),
-    // so we can take the mutable borrow to reserve the IOID.
-
-    // Reserve the IOID as a real GET_FIELD op before spawning, mirroring
-    // pvxs setting the `ServerIntrospect` op to Executing in `opByIOID`
-    // (serverintrospect.cpp:164-178). The op carries no descriptor yet
-    // (that is what the introspection fetches); `last_request = true` so the
-    // `ExecFinished` owner removes it once the single reply is out
-    // (apply_exec_finish), and `data_task_end` (installed below) lets
-    // DESTROY_REQUEST / channel teardown end the in-flight task by
-    // dropping the op — the same lifecycle GET/PUT/RPC use.
-    let mut reserve = non_monitor_op_state(
-        Arc::new(FieldDesc::Variant),
-        OpKind::GetField,
-        BitSet::with_capacity(0),
-    );
-    reserve.exec_state = ExecState::Executing;
-    reserve.last_request = true;
-    let op_id = reserve.monitor_op_id;
-    let mut chan_mut = channels.get_mut(&sid).expect("SID presence verified above");
-    chan_mut.insert_op(ioid, reserve);
-
-    let exec_fin = ExecFinished {
-        sid,
-        ioid,
-        op_id,
-        success: false,
-        scratch: None,
-    };
-    let exec_fin_tx_task = exec_fin_tx.clone();
-    let end = poll_inline_or_spawn(reactor, async move {
-        // terminal finalizer — releases the reserved IOID on EVERY exit
-        // (reply sent, panic, or abort), like the GET/PUT/RPC exec tasks.
-        let exec_fin_guard = ExecFinishGuard::new(exec_fin_tx_task, exec_fin);
-        // GET_FIELD parks like every other op: pvxs routes it through the
-        // channel's own `onOp` (`serverintrospect.cpp:174-176`), so a
-        // closed `SharedPV` puts this introspect in `pending` too and
-        // answers when `open()` runs. The reserved IOID's end guard
-        // ends the wait if the channel or connection goes away first.
-        let intro = src.await_introspection(&pv_name, conn_ctx).await;
-        let mut payload = Vec::new();
-        payload.put_u32(ioid, order);
-        match intro {
-            Some(desc) => {
-                // pvxs `serverintrospect.cpp:38-42`: `ioid + status`
-                // then the descriptor, written only when non-null.
-                Status::ok().write_into(order, &mut payload);
-                encode_type_desc(&desc, order, &mut payload);
-            }
-            None => {
-                // A source that cannot supply a descriptor must reply
-                // `Status::Error` with NO descriptor — pvxs
-                // `ServerIntrospectControl::error` →
-                // `doReply(nullptr, Status::Error)`
-                // (`serverintrospect.cpp:83-87`), and the `if(type)`
-                // guard at `:41-42` omits the type word. Fabricating a
-                // `Variant` here (the old `unwrap_or`) reported success
-                // and taught the client a wrong type tree, so a later
-                // GET/PUT/MONITOR would decode against the wrong shape.
-                // The text is `~ServerIntrospectControl`'s
-                // (`serverintrospect.cpp:70-72`).
-                Status::error("Implicit Cancel".to_string()).write_into(order, &mut payload);
-            }
+    // `ch->statTx += enqueueTxBody(CMD_GET_FIELD)`).
+    ch.stat.add_op_rx(frame);
+    let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
+    match channel_intro(reactor, &mut ch, park) {
+        std::task::Poll::Ready(desc) => {
+            reply_get_field(&chan_tx, ioid, desc.as_deref(), order).await;
         }
-        let h = PvaHeader::application(true, order, Command::GetField.code(), payload.len() as u32);
-        let mut buf = Vec::new();
-        h.write_into(&mut buf);
-        buf.extend_from_slice(&payload);
-        // GET_FIELD is one-shot: the flag is unread.
-        exec_fin_guard.reply(&tx_clone, buf, false).await;
-    });
-    // Install the end guard on the reserved op so DESTROY_REQUEST /
-    // teardown (which drop the op) end this task. `subcmd` is irrelevant
-    // here — `last_request` is already set on the reserved op above.
-    finish_exec_data_task(&mut chan_mut, ioid, 0, end);
+        std::task::Poll::Pending => ch.park_for_intro(ioid, IntroRequest::GetField),
+    }
     Ok(())
+}
+
+/// Answer a GET_FIELD. A source without a descriptor is an error with no
+/// type word (pvxs `serverintrospect.cpp:38-42`, `:70-72`, `:83-87`): a
+/// made-up type would have the client decode later values against it.
+async fn reply_get_field(
+    chan_tx: &ChannelTx,
+    ioid: u32,
+    desc: Option<&FieldDesc>,
+    order: ByteOrder,
+) {
+    let mut payload = chan_tx.frame();
+    payload.put_u32(ioid, order);
+    match desc {
+        Some(desc) => {
+            Status::ok().write_into(order, &mut payload);
+            encode_type_desc(desc, order, &mut payload);
+        }
+        None => {
+            Status::error("Implicit Cancel".to_string()).write_into(order, &mut payload);
+        }
+    }
+    let buf = payload.seal(true, order, Command::GetField.code());
+    let _ = chan_tx.send(buf).await;
 }
 
 /// Per-channel op error reply. pvxs charges every error reply to the
@@ -12860,9 +12718,9 @@ mod tests {
         let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
+            wm_levels: None,
             window: Some(&window),
             window_notify: Some(&notify),
-            wm_levels: None,
             wm_seq: &wm_seq,
             monitor_op_id: 1,
             src: &src,
@@ -12901,9 +12759,9 @@ mod tests {
         let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
+            wm_levels: None,
             window: Some(&window),
             window_notify: Some(&notify),
-            wm_levels: None,
             wm_seq: &wm_seq,
             monitor_op_id: 1,
             src: &src,
@@ -12953,9 +12811,9 @@ mod tests {
         let src: DynSource = Arc::new(crate::server_native::SharedSource::new());
         let ctx = test_channel_ctx();
         let credit = MonitorPipelineCredit {
+            wm_levels: None,
             window: None,
             window_notify: None,
-            wm_levels: None,
             wm_seq: &wm_seq,
             monitor_op_id: 1,
             src: &src,
@@ -18393,7 +18251,7 @@ mod tests {
                 name: completion.name.clone(),
                 cid: completion.cid,
                 sid,
-                introspection: resolved.intro,
+                introspection: None,
                 source: resolved.owner,
                 stat: crate::server_native::peers::ChannelStat::new(String::new()),
                 open_cred: completion.open_cred,
@@ -20709,9 +20567,11 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
@@ -20767,9 +20627,11 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
@@ -20835,9 +20697,11 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
@@ -20965,8 +20829,7 @@ mod tests {
         }
     }
 
-    /// GET_FIELD slow path on a channel whose source returns no
-    /// descriptor must reply `Status::Error` with NO descriptor, matching
+    /// GET_FIELD on a channel whose source returns no descriptor must reply `Status::Error` with NO descriptor, matching
     /// pvxs `ServerIntrospectControl::error` → `doReply(nullptr, Status::
     /// Error)` (`serverintrospect.cpp:83-87`) and the `if(type)` guard at
     /// `:41-42`. The old `unwrap_or(FieldDesc::Variant)` reported success
@@ -20984,7 +20847,6 @@ mod tests {
         // SharedSource with no PV named "dut": get_introspection → None.
         let source: DynSource = Arc::new(SharedSource::new());
 
-        // Channel exists but introspection was never cached → slow path.
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -21008,24 +20870,22 @@ mod tests {
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        // The reserved GET_FIELD op (holding the task's end guard) lives
-        // in `channels`, which stays in scope until after the reply below,
-        // so the slow-path task is not ended before it replies.
         handle_get_field(
             &crate::test_reactor(),
             &frame,
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
 
-        // Slow path spawns the source call; await its reply.
-        let resp = rx.recv().await.expect("GET_FIELD slow-path reply emitted");
+        let resp = rx.recv().await.expect("GET_FIELD reply emitted");
         let (rframe, _) = try_parse_frame(&resp).unwrap().unwrap();
         let decoded = decode_get_field_response(&rframe).unwrap();
         assert_eq!(decoded.ioid, ioid);
@@ -21039,11 +20899,10 @@ mod tests {
         );
     }
 
-    /// Companion: a successful GET_FIELD slow path still returns the
-    /// exact descriptor the source provided (no regression from the
-    /// error-path fix).
+    /// Companion: a GET_FIELD on a channel without a cached type returns the
+    /// exact descriptor the source provides.
     #[epics_macros_rs::epics_test]
-    async fn get_field_slow_path_returns_source_descriptor() {
+    async fn get_field_without_a_cached_type_returns_the_source_descriptor() {
         use crate::decode::{decode_get_field_response, try_parse_frame};
         use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
         use crate::server_native::SharedSource;
@@ -21068,7 +20927,6 @@ mod tests {
         shared.add("dut", pv);
         let source: DynSource = Arc::new(shared);
 
-        // Channel introspection not cached → exercise the slow path.
         let mut channels = ChannelTable::new();
         channels.insert(
             sid,
@@ -21092,78 +20950,71 @@ mod tests {
 
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
-        // The reserved GET_FIELD op (holding the task's end guard) lives
-        // in `channels`, which stays in scope until after the reply below,
-        // so the slow-path task is not ended before it replies.
         handle_get_field(
             &crate::test_reactor(),
             &frame,
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &ParkCtx {
+                peer,
+                cred: &cred,
+                ready_tx: &discard_park_ready(),
+            },
         )
         .await
         .expect("handler returns Ok");
 
-        let resp = rx.recv().await.expect("GET_FIELD slow-path reply emitted");
+        let resp = rx.recv().await.expect("GET_FIELD reply emitted");
         let (rframe, _) = try_parse_frame(&resp).unwrap().unwrap();
         let decoded = decode_get_field_response(&rframe).unwrap();
         assert!(decoded.status.is_success(), "valid descriptor → Status::Ok");
         assert_eq!(
             decoded.introspection.as_ref(),
             Some(&intro),
-            "slow path must return the exact source descriptor"
+            "the reply must carry the exact source descriptor"
         );
     }
 
-    /// A slow GET_FIELD reserves its IOID before spawning the source
-    /// introspection, so a second GET_FIELD reusing the same `(sid, ioid)`
-    /// while the first is still in flight is dropped silently and never
-    /// spawns a second task — only one reply reaches the client. Mirrors
+    /// A source whose introspection waits for a permit, counting its calls.
+    struct GatedIntrospectSource {
+        gate: Arc<tokio::sync::Semaphore>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl crate::server_native::ChannelSource for GatedIntrospectSource {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            vec!["dut".into()]
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            name == b"dut"
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _permit = self.gate.acquire().await.unwrap();
+            Some(three_field_intro())
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+            None
+        }
+        async fn put_value(&self, _name: &[u8], _v: PvField) -> Result<(), OpError> {
+            Ok(())
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+    }
+
+    /// A GET_FIELD waiting for its descriptor holds its IOID, so a second one
+    /// reusing it is dropped silently: one reply, one introspection. Mirrors
     /// pvxs `opByIOID.find(ioid)!=end()` rejection (serverintrospect.cpp:157)
     /// once the introspect op is inserted Executing (:164-178).
     #[epics_macros_rs::epics_test]
     async fn slow_get_field_reserves_ioid_against_duplicate() {
-        use crate::pvdata::FieldDesc;
-        use crate::server_native::source::ChannelSource;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
-
-        // Source whose introspection blocks on a semaphore so the first
-        // GET_FIELD stays in flight while the duplicate arrives, and which
-        // counts how many times introspection is actually invoked.
-        struct GatedIntrospectSource {
-            gate: Arc<tokio::sync::Semaphore>,
-            calls: Arc<AtomicUsize>,
-        }
-        impl ChannelSource for GatedIntrospectSource {
-            fn list_pvs(&self) -> Vec<RecordName> {
-                vec!["dut".into()]
-            }
-            async fn has_pv(&self, name: &[u8]) -> bool {
-                name == b"dut"
-            }
-            async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
-                self.calls.fetch_add(1, Ordering::SeqCst);
-                let _permit = self.gate.acquire().await.unwrap();
-                Some(FieldDesc::Variant)
-            }
-            async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
-                None
-            }
-            async fn put_value(&self, _name: &[u8], _v: PvField) -> Result<(), OpError> {
-                Ok(())
-            }
-            async fn is_writable(&self, _name: &[u8]) -> bool {
-                false
-            }
-            async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
-                None
-            }
-        }
 
         let order = ByteOrder::Little;
         let sid: u32 = 7;
@@ -21200,7 +21051,12 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
 
-        // First GET_FIELD: reserves the IOID and spawns the (blocked) task.
+        let (ready_tx, mut ready_rx) = mpsc::unbounded_channel::<ParkReady>();
+        let park = ParkCtx {
+            peer,
+            cred: &cred,
+            ready_tx: &ready_tx,
+        };
         let frame1 = build();
         handle_get_field(
             &crate::test_reactor(),
@@ -21208,15 +21064,13 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &park,
         )
         .await
         .expect("first GET_FIELD Ok");
         assert!(
-            channels[&sid].ops().contains_key(&ioid),
-            "slow GET_FIELD must reserve its IOID in ch.ops"
+            channels.ioid_live(ioid),
+            "a waiting GET_FIELD must hold its IOID"
         );
 
         // Duplicate GET_FIELD on the same IOID while the first is in flight:
@@ -21228,18 +21082,34 @@ mod tests {
             &tx,
             &mut channels,
             order,
-            peer,
-            &cred,
-            &discard_exec_fin(),
+            &park,
         )
         .await
         .expect("duplicate GET_FIELD Ok (silently dropped)");
 
-        // Release the first task and let it reply.
         gate.add_permits(1);
-        let _first = rx.recv().await.expect("the one reserved GET_FIELD replies");
-        // No second reply: drain briefly and assert empty.
-        tokio::task::yield_now().await;
+        let Some(ParkReady::Intro(ready)) = ready_rx.recv().await else {
+            panic!("the descriptor wait reports back");
+        };
+        let config = PvaServerConfig::default();
+        answer_intro_waiters(
+            &crate::test_reactor(),
+            &mut channels,
+            ready,
+            &tx,
+            ReplyEncoding {
+                order,
+                config: &config,
+                types: &mut EncodeTypeCache::new(),
+            },
+            &fixed_out_order(order),
+            &discard_mon_fin(),
+            &park,
+        )
+        .await
+        .expect("the waiting GET_FIELD is answered");
+        let _first = rx.try_recv().expect("the waiting GET_FIELD replies");
+        assert!(!channels.ioid_live(ioid), "an answered GET_FIELD is gone");
         assert!(
             rx.try_recv().is_err(),
             "a duplicate-IOID GET_FIELD must not produce a second reply"
@@ -21761,12 +21631,11 @@ mod tests {
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             monitor_op_id: 7,
-            wm_levels: None,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
         let opened = args
-            .open()
+            .open(None)
             .await
             .opened
             .expect("the source opens the subscription");
@@ -21846,12 +21715,11 @@ mod tests {
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             monitor_op_id: 7,
-            wm_levels: None,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
         let opened = args
-            .open()
+            .open(None)
             .await
             .opened
             .expect("the source opens the subscription");
@@ -22109,7 +21977,6 @@ mod tests {
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 monitor_op_id: 7,
-                wm_levels: None,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
             },
@@ -22223,7 +22090,6 @@ mod tests {
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 monitor_op_id: 7,
-                wm_levels: None,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
             },
@@ -22311,7 +22177,6 @@ mod tests {
                 monitor_options: Default::default(),
                 wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 monitor_op_id: 7,
-                wm_levels: None,
                 mon_fin_tx,
                 out_order: fixed_out_order(ByteOrder::Little),
             },
@@ -22408,12 +22273,11 @@ mod tests {
             monitor_options: Default::default(),
             wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             monitor_op_id: 7,
-            wm_levels: None,
             mon_fin_tx,
             out_order: fixed_out_order(ByteOrder::Little),
         };
         let opened = args
-            .open()
+            .open(None)
             .await
             .opened
             .expect("the source opens the subscription");
@@ -23100,8 +22964,9 @@ mod tests {
     }
 
     fn parked_probe(ioid: u32) -> ParkedOp {
-        ParkedOp {
-            parked_for: ParkedFor::Intro(OpInit {
+        ParkedOp::Intro {
+            arrival: 0,
+            request: IntroRequest::Init(OpInit {
                 kind: OpKind::Get,
                 sid: 1,
                 ioid,
@@ -23110,9 +22975,6 @@ mod tests {
                 req_value: None,
                 initial_nack: None,
             }),
-            kind: OpKind::Get,
-            subcmd: 0x08,
-            wait: None,
         }
     }
 
@@ -23149,9 +23011,8 @@ mod tests {
         assert!(!channels.ioid_live(7));
     }
 
-    /// The slow GET_FIELD path holds one IOID in `ops` while a park for
-    /// the same IOID may still be pending: releasing one side must keep
-    /// the IOID live until the other side releases too.
+    /// Releasing an IOID held both in `ops` and in `parked` from one side
+    /// must keep it live until the other side releases too.
     #[test]
     fn channel_table_ioid_stays_live_while_ops_or_parked_still_hold_it() {
         let source: DynSource = Arc::new(Bfr13FailSource);
@@ -23523,7 +23384,11 @@ mod tests {
 
         let order = ByteOrder::Little;
         let (sid, ioid) = (1u32, 703u32);
-        let source: DynSource = Arc::new(Bfr13FailSource);
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let source: DynSource = Arc::new(GatedIntrospectSource {
+            gate: gate.clone(),
+            calls: Arc::default(),
+        });
         let mut channels = bfr13_channels(None, source.clone());
         let (tx, mut rx) = test_srv_tx(16);
         let config = PvaServerConfig::default();
@@ -23576,10 +23441,11 @@ mod tests {
             "the INIT is held on the channel until the descriptor arrives, \
              so a re-used ioid is still refused as a duplicate"
         );
+        gate.add_permits(1);
         let Some(ParkReady::Intro(ready)) = ready_rx.recv().await else {
             panic!("descriptor wait reports back");
         };
-        assert_eq!((ready.sid, ready.ioid), (sid, ioid));
+        assert_eq!(ready.sid, sid);
         assert!(
             ready.desc.is_some(),
             "the source resolved a prototype, so the wait carries one"
@@ -25545,62 +25411,6 @@ mod bfr15_tests {
         assert!(
             !channels[&sid].ops().contains_key(&ioid),
             "a SUCCESSFUL last-request reply removes the op (serverget.cpp:111-114)"
-        );
-    }
-
-    /// GET_FIELD is a `ServerIntrospect` one-shot (serverintrospect.cpp:47-49):
-    /// it is removed on EVERY terminal reply — success OR error — unlike a GPR
-    /// op. The success-gating from that fix must apply
-    /// ONLY to GPR kinds; a naive `last_request && success` for all kinds would
-    /// leak a failed introspection's reserved IOID. Lock the kind distinction:
-    /// an error completion of a GET_FIELD op still frees it.
-    #[epics_macros_rs::epics_test]
-    async fn get_field_one_shot_removed_on_error_completion() {
-        let (sid, ioid) = (4u32, 90u32);
-        let source: DynSource = Arc::new(crate::server_native::SharedSource::new());
-        let mut op = non_monitor_op_state(
-            std::sync::Arc::new(FieldDesc::Variant),
-            OpKind::GetField,
-            BitSet::with_capacity(0),
-        );
-        op.exec_state = ExecState::Executing;
-        // The Rust slow path always reserves a GET_FIELD op as last_request.
-        op.last_request = true;
-        let op_id = op.monitor_op_id;
-
-        let mut channels = ChannelTable::new();
-        let mut ops = HashMap::new();
-        ops.insert(ioid, op);
-        channels.insert(
-            sid,
-            ChannelState::detached(ChannelOpen {
-                name: "dut".into(),
-                cid: 0,
-                sid,
-                introspection: Some(std::sync::Arc::new(FieldDesc::Variant)),
-                source,
-                stat: crate::server_native::peers::ChannelStat::new(String::new()),
-                open_cred: Arc::new(ClientCredentials::anonymous(TEST_PEER)),
-            })
-            .with_ops(ops),
-        );
-
-        // Error completion (success = false) of a one-shot GET_FIELD still
-        // removes it — the success gate does not reach this kind.
-        apply_exec_finish(
-            &mut channels,
-            ExecFinished {
-                sid,
-                ioid,
-                op_id,
-                success: false,
-                scratch: None,
-            },
-        )
-        .await;
-        assert!(
-            !channels[&sid].ops().contains_key(&ioid),
-            "GET_FIELD one-shot is removed on every terminal reply, even an error"
         );
     }
 }

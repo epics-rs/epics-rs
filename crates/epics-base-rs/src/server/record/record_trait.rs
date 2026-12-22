@@ -7176,7 +7176,7 @@ fn put_value_in_shape(shape: StoredShape, value: EpicsValue) -> EpicsValue {
         // C's SCALAR arm: the clamp at `:1360` leaves one element.
         (false, true) => value.first_element().unwrap_or(value),
         // C's ARRAY arm at `nRequest == 1`.
-        (true, false) => one_element_buffer(&value).unwrap_or(value),
+        (true, false) => value.one_element_buffer().unwrap_or(value),
         _ => value,
     }
 }
@@ -7313,30 +7313,6 @@ pub(crate) fn dbput_coerce_value_in<R: Record + ?Sized>(
     };
     let value = put_value_in_shape(shape, value);
     coerce_put_value_in_row(record, field, target, value, row)
-}
-
-/// `value` as the one-element buffer of its OWN element type. The element type
-/// is not this function's business — [`coerce_put_value`] runs C's
-/// `dbPutConvertRoutine` row over the request afterwards, array to array.
-fn one_element_buffer(value: &EpicsValue) -> Option<EpicsValue> {
-    Some(match value {
-        EpicsValue::Short(v) => EpicsValue::ShortArray(vec![*v].into()),
-        EpicsValue::Float(v) => EpicsValue::FloatArray(vec![*v].into()),
-        EpicsValue::Enum(v) => EpicsValue::EnumArray(vec![*v].into()),
-        EpicsValue::Double(v) => EpicsValue::DoubleArray(vec![*v].into()),
-        EpicsValue::Long(v) => EpicsValue::LongArray(vec![*v].into()),
-        EpicsValue::Int64(v) => EpicsValue::Int64Array(vec![*v].into()),
-        EpicsValue::UInt64(v) => EpicsValue::UInt64Array(vec![*v].into()),
-        EpicsValue::UShort(v) => EpicsValue::UShortArray(vec![*v].into()),
-        EpicsValue::ULong(v) => EpicsValue::ULongArray(vec![*v].into()),
-        EpicsValue::UChar(v) => EpicsValue::UCharArray(vec![*v].into()),
-        EpicsValue::Char(v) => EpicsValue::CharArray(vec![*v].into()),
-        EpicsValue::String(v) => EpicsValue::StringArray(vec![v.clone()].into()),
-        // Not a stored value; `convert_to` collapses it to a bare index.
-        EpicsValue::EnumWithChoices { .. } => return None,
-        // Already a buffer.
-        _ => return None,
-    })
 }
 
 pub fn put_field_internal_default<R: Record + ?Sized>(

@@ -3012,7 +3012,7 @@ fn scalar_field_i64(s: &PvStructure, field: &str) -> Option<i64> {
 /// no time is stamped now (`sharedpv.cpp:113-121`).
 fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
     if let Some(leaf) = extract_put_value_leaf(put) {
-        held.value = to_held_type(leaf, &held.value)?;
+        put_held_value(held, leaf)?;
     }
     let part = |name| match put {
         PvField::Structure(put) => put.get_field(name),
@@ -3052,20 +3052,19 @@ fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
     Ok(())
 }
 
-/// `leaf` in the type `held` has, as pvxs assigns into a posted value
-/// (`Value::assign`, `data.cpp`): the type a client opened the PV with stands.
-fn to_held_type(leaf: &PvField, held: &EpicsValue) -> Result<EpicsValue, OpError> {
+/// Assign `leaf` to `held`'s value in the type it has, as pvxs assigns into a
+/// posted value (`Value::assign`, `data.cpp`), which takes no scalar for an
+/// array nor an array for a scalar.
+fn put_held_value(held: &mut Snapshot, leaf: &PvField) -> Result<(), OpError> {
     let no_convert = || OpError::failed("PUT value has no conversion to the PV's type");
     let value = match leaf {
         PvField::Scalar(b @ ScalarValue::Boolean(_)) => scalar_to_epics(b),
         leaf => crate::leaf_convert::pv_leaf_to_epics_value(leaf).ok_or_else(no_convert)?,
     };
-    if value.is_array() != held.is_array() {
+    if value.is_array() != held.value.is_array() {
         return Err(no_convert());
     }
-    value
-        .get_convert(held.db_field_type())
-        .map_err(|_| no_convert())
+    held.put_value(value).map_err(|_| no_convert())
 }
 
 fn pv_field_to_epics(field: &PvField) -> Option<EpicsValue> {

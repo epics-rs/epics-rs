@@ -1887,6 +1887,20 @@ impl ProcessVariable {
         self.notify_subscribers(new_value, origin);
     }
 
+    /// A put by anyone but the PV's owner: `value` in the type and shape the
+    /// PV has ([`Snapshot::put_value`]), with no alarm and the time now. On
+    /// `Err` the PV keeps what it holds and posts nothing. [`Self::set`] is the
+    /// owner's write, which defines the type.
+    pub fn put(&self, value: EpicsValue) -> crate::error::DbResult {
+        self.update_snapshot(|held| {
+            held.put_value(value)?;
+            held.alarm = Default::default();
+            held.timestamp = crate::runtime::time::now_wall();
+            held.user_tag = 0;
+            Ok(())
+        })
+    }
+
     /// Set value from a full snapshot (value + alarm + timestamp) and post
     /// it to every value, log and alarm monitor.
     pub fn set_snapshot(&self, snapshot: Snapshot) {
@@ -1905,9 +1919,10 @@ impl ProcessVariable {
     }
 
     /// [`Self::set_snapshot`] of what `change` makes of the stored snapshot,
-    /// with no other write between the read and the store. On `Err` the PV
-    /// keeps what it holds and posts nothing. `change` runs under the PV's
-    /// value lock, so it must not reach for this PV.
+    /// with no other write between the read and the store; alarm monitors get
+    /// it only when the alarm changed. On `Err` the PV keeps what it holds and
+    /// posts nothing. `change` runs under the PV's value lock, so it must not
+    /// reach for this PV.
     pub fn update_snapshot<E>(
         &self,
         change: impl FnOnce(&mut Snapshot) -> Result<(), E>,
@@ -1915,12 +1930,13 @@ impl ProcessVariable {
         use crate::server::recgbl::EventMask;
         let value = self.value.write();
         let mut snapshot = self.snapshot_of(value.clone());
+        let alarm = snapshot.alarm.clone();
         change(&mut snapshot)?;
-        self.store(
-            value,
-            snapshot,
-            EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
-        );
+        let mut post = EventMask::VALUE | EventMask::LOG;
+        if snapshot.alarm != alarm {
+            post |= EventMask::ALARM;
+        }
+        self.store(value, snapshot, post);
         Ok(())
     }
 
@@ -2567,6 +2583,44 @@ mod mask_gate_tests {
         .unwrap_err();
         assert_eq!(pv.get(), EpicsValue::Double(0.0));
         assert!(sub.try_recv_snapshot().is_err());
+    }
+
+    /// A put is stored and posted in the PV's type, to an alarm monitor only
+    /// when it clears an alarm; one that does not convert changes nothing.
+    #[test]
+    fn a_put_keeps_the_type_and_posts_an_alarm_it_changed() {
+        let pv = pv();
+        let mut values = pv
+            .add_subscriber(1, DbFieldType::Double, DBE_VALUE)
+            .unwrap();
+        let mut alarms = pv
+            .add_subscriber(2, DbFieldType::Double, DBE_ALARM)
+            .unwrap();
+        while values.try_recv().is_ok() {}
+        while alarms.try_recv().is_ok() {}
+
+        pv.put(EpicsValue::String("2.5".into())).unwrap();
+        assert_eq!(pv.get(), EpicsValue::Double(2.5));
+        let event = values.try_recv().expect("the put posts its value");
+        assert_eq!(event.value().as_value(), Some(&EpicsValue::Double(2.5)));
+        assert!(alarms.try_recv().is_err(), "no alarm changed");
+
+        pv.put(EpicsValue::String("abc".into())).unwrap_err();
+        assert_eq!(pv.get(), EpicsValue::Double(2.5));
+        assert!(values.try_recv().is_err(), "a refused put posts nothing");
+
+        let mut held = pv.snapshot();
+        held.alarm.severity = 2;
+        held.user_tag = 7;
+        held.timestamp = crate::types::WallTime::from_unix(1, 0);
+        pv.set_snapshot(held);
+        while alarms.try_recv().is_ok() {}
+        pv.put(EpicsValue::Long(4)).unwrap();
+        let after = pv.snapshot();
+        assert_eq!(after.value, EpicsValue::Double(4.0));
+        assert_eq!((after.alarm.severity, after.user_tag), (0, 0));
+        assert!(after.timestamp.unix_secs() > 1, "stamped by the put");
+        assert!(alarms.try_recv().is_ok(), "the put cleared the alarm");
     }
 
     /// The last event a monitor gets is what the PV holds, and a read never

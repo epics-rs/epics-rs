@@ -43,6 +43,36 @@ async fn an_out_link_puts_to_the_simple_pv_that_spells_its_target() {
     );
 }
 
+/// The put is converted to the simple PV's type, and one with no conversion
+/// fails the link as a record field's does.
+#[epics_macros_rs::epics_test]
+async fn an_out_link_keeps_the_type_of_a_simple_pv() {
+    let text = r#"record(stringout, "TEXT") { field(OUT, "DST.A NPP") }"#;
+    let db = IocBuilder::new()
+        .db_string(DB, &HashMap::new())
+        .unwrap()
+        .db_string(text, &HashMap::new())
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+        .0;
+    db.add_pv("DST.A", EpicsValue::Double(0.0)).await.unwrap();
+    let put = async |value: &str| {
+        db.put_pv("TEXT", EpicsValue::String(value.into()))
+            .await
+            .unwrap();
+        let done = db.process_record("TEXT").await.is_ok();
+        let severity = db.get_pv("TEXT.SEVR").unwrap().to_f64().unwrap();
+        (done, severity, db.get_pv("DST.A").unwrap())
+    };
+    assert_eq!(put("1.5").await, (true, 0.0, EpicsValue::Double(1.5)));
+    assert_eq!(put("abc").await, (false, 3.0, EpicsValue::Double(1.5)));
+
+    db.process_record("SRC").await.unwrap();
+    assert_eq!(db.get_pv("DST.A").unwrap(), EpicsValue::Double(7.0));
+}
+
 #[epics_macros_rs::epics_test]
 async fn an_input_link_reads_the_simple_pv_that_spells_its_target() {
     let db = IocBuilder::new()

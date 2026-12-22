@@ -9170,29 +9170,6 @@ impl RecordInstance {
         }
     }
 
-    /// Give up a claim on the slot without ever having processed under it.
-    ///
-    /// NOT a completion. `finish_cycle` (C `dbNotifyCompletion`) `leave`s the
-    /// wait-set because the record
-    /// contributed a cycle to it; an abandoned claim contributed nothing, so
-    /// the set is dropped whole. Its `pending` never reaches zero, and the
-    /// client's receiver wakes on the dropped sender — the same release C
-    /// gives a `dbNotifyCancel`.
-    ///
-    /// The caller must be the claim's owner. Nothing else can have cleared or
-    /// replaced the slot in between: [`Self::install_or_queue_notify`] and
-    /// [`Self::join_put_notify`] both refuse an occupied slot, and
-    /// [`Self::take_next_notify_restart`] will not pop while it is occupied,
-    /// so the assertion below states an invariant rather than guarding a
-    /// race.
-    pub(crate) fn abandon_put_notify(&mut self, claimed: &Arc<NotifyWaitSet>) {
-        let taken = self.notify.take();
-        debug_assert!(
-            taken.as_ref().is_some_and(|ws| Arc::ptr_eq(ws, claimed)),
-            "only the claim owner may clear the put-notify slot"
-        );
-    }
-
     /// The set in this record's slot if it can never be answered — the test
     /// half of C `dbNotifyCancel` (`dbNotify.c:385-430`), reached from
     /// `rsrvFreePutNotify` (`camessage.c:1630-1638`) when a client is torn down
@@ -9241,11 +9218,18 @@ impl RecordInstance {
     }
 
     /// Drop this record's claim on `dead` — C `restartCheck`'s
-    /// `precord->ppn = 0` (`dbNotify.c:157`) as `dbNotifyCancel` reaches it.
+    /// `precord->ppn = 0` (`dbNotify.c:157`) as `dbNotifyCancel` reaches it,
+    /// and as a put that drives no process does (`:263-264`).
+    ///
+    /// NOT a completion. `finish_cycle` (C `dbNotifyCompletion`) `leave`s the
+    /// wait-set because the record contributed a cycle to it; a cancelled or
+    /// abandoned put contributed nothing, so the set is dropped whole. Its
+    /// `pending` never reaches zero, and the client's receiver wakes on the
+    /// dropped sender — the same release C gives a `dbNotifyCancel`.
     ///
     /// The record's own slot is the authority on membership, so this is
-    /// `Arc::ptr_eq`-gated: a name the sweep carries for a record that has
-    /// since completed and taken a different notify releases nothing.
+    /// `Arc::ptr_eq`-gated: a record that has since completed, or was
+    /// cancelled, and has taken a different notify releases nothing.
     ///
     /// Returns whether the slot was freed, so the caller can promote the
     /// restart-list head (C `restartCheck`) exactly as a completion would.

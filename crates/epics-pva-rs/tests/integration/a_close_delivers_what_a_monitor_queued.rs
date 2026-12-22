@@ -521,7 +521,7 @@ fn a_connection_that_ends_takes_a_monitor_still_sending_with_it() {
                     (Some(client), None)
                 }
             };
-            let deadline = tokio::time::Instant::now() + FACT_BUDGET;
+            let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
             while alive.upgrade().is_some() {
                 assert!(
                     tokio::time::Instant::now() < deadline,

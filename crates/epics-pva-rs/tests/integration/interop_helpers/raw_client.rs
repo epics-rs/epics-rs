@@ -137,7 +137,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawClient<S> {
     /// The next message, its command and payload, `None` once `within` passes
     /// without one. `Err` is the server closing the circuit.
     pub async fn poll(&mut self, within: Duration) -> Result<Option<(u8, Vec<u8>)>, String> {
-        let deadline = tokio::time::Instant::now() + within;
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(within);
         loop {
             if let Some(message) = self.take() {
                 return Ok(Some(message));

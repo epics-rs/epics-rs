@@ -4208,23 +4208,21 @@ mod tests {
 
     #[test]
     fn a_repeated_panic_logs_one_line_an_interval() {
+        use epics_base_rs::runtime::time::deadline_after;
         let log = PanicLog::default();
         let start = std::time::Instant::now();
+        let next = deadline_after(start, PanicLog::EVERY);
         let just = std::time::Duration::from_nanos(1);
         assert_eq!(log.admit("source", "claims", start), Some(0));
         assert_eq!(log.admit("source", "claims", start), None);
-        assert_eq!(
-            log.admit("source", "claims", start + PanicLog::EVERY - just),
-            None
-        );
+        assert_eq!(log.admit("source", "claims", next - just), None);
         assert_eq!(log.admit("source", "has_pv", start), Some(0));
         assert_eq!(log.admit("other", "claims", start), Some(0));
 
-        let next = start + PanicLog::EVERY;
         assert_eq!(log.admit("source", "claims", next), Some(2));
         assert_eq!(log.admit("source", "claims", next), None);
         assert_eq!(
-            log.admit("source", "claims", next + PanicLog::EVERY),
+            log.admit("source", "claims", deadline_after(next, PanicLog::EVERY)),
             Some(1)
         );
     }

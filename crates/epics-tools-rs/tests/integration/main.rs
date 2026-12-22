@@ -2,6 +2,7 @@
 //! built as one binary: test `t` of the former binary `X` is `X::t` here, and
 //! `binary(integration) & test(/^X::/)` selects what `X` ran.
 
+mod procserv_bin;
 mod procserv_e2e;
 
 #[cfg(test)]

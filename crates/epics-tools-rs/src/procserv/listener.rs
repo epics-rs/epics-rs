@@ -5,6 +5,7 @@
 //! supervisor as a new [`super::client::IncomingClient`]. Mirrors
 //! C `acceptFactory.cc` (`acceptItemTCP` / `acceptItemUNIX`).
 
+use std::io;
 use std::net::SocketAddr;
 use std::net::TcpListener as StdTcpListener;
 use std::os::unix::net::UnixListener as StdUnixListener;
@@ -156,25 +157,34 @@ pub fn bind_endpoints(listen: &ListenConfig) -> ProcServResult<Vec<PreboundListe
 /// Bind a single [`Endpoint`] to its `std` listener form, applying UNIX
 /// permissions at bind time (as C does, pre-fork).
 fn bind_one(ep: Endpoint, readonly: bool, role: &'static str) -> ProcServResult<PreboundListener> {
-    let listener = match ep {
-        Endpoint::Tcp(addr) => {
-            let std_listener = tcp_listen(addr)?.into_std().map_err(ProcServError::Io)?;
-            // Read the real address back from the kernel while still in the
-            // fail-fast bind path (C `getsockname` right after `bind`+`listen`,
-            // `acceptFactory.cc:222`) — with port `0` this is the assigned
-            // port, and it is what gets published, not the config placeholder.
-            let bound = std_listener.local_addr().map_err(ProcServError::Io)?;
-            BoundEndpoint::Tcp(std_listener, bound)
-        }
-        Endpoint::Unix(u) => {
-            let std_listener = bind_unix(&u)?.into_std().map_err(ProcServError::Io)?;
-            BoundEndpoint::Unix(std_listener, u)
-        }
-    };
+    let endpoint = ep.to_string();
+    let listener = bind(ep).map_err(|source| ProcServError::ListenerBind {
+        role,
+        endpoint,
+        source,
+    })?;
     Ok(PreboundListener {
         listener,
         readonly,
         role,
+    })
+}
+
+fn bind(ep: Endpoint) -> io::Result<BoundEndpoint> {
+    Ok(match ep {
+        Endpoint::Tcp(addr) => {
+            let std_listener = tcp_listen(addr)?.into_std()?;
+            // Read the real address back from the kernel while still in the
+            // fail-fast bind path (C `getsockname` right after `bind`+`listen`,
+            // `acceptFactory.cc:222`) — with port `0` this is the assigned
+            // port, and it is what gets published, not the config placeholder.
+            let bound = std_listener.local_addr()?;
+            BoundEndpoint::Tcp(std_listener, bound)
+        }
+        Endpoint::Unix(u) => {
+            let std_listener = bind_unix(&u)?.into_std()?;
+            BoundEndpoint::Unix(std_listener, u)
+        }
     })
 }
 
@@ -233,21 +243,14 @@ async fn run_tcp_accept(
 /// `SO_REUSEADDR`, a restart while prior client connections linger in
 /// `TIME_WAIT` can fail `bind` with `EADDRINUSE` and abort startup. tokio's
 /// `TcpListener::bind` does not set the option, so go through `TcpSocket`.
-fn tcp_listen(bind: SocketAddr) -> ProcServResult<TcpListener> {
+fn tcp_listen(bind: SocketAddr) -> io::Result<TcpListener> {
     let socket = match bind {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
-    }
-    .map_err(|e| ProcServError::ListenerBind(format!("TCP {bind}: {e}")))?;
-    socket
-        .set_reuseaddr(true)
-        .map_err(|e| ProcServError::ListenerBind(format!("TCP {bind} SO_REUSEADDR: {e}")))?;
-    socket
-        .bind(bind)
-        .map_err(|e| ProcServError::ListenerBind(format!("TCP {bind}: {e}")))?;
-    socket
-        .listen(LISTEN_BACKLOG)
-        .map_err(|e| ProcServError::ListenerBind(format!("TCP {bind} listen: {e}")))
+    }?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(bind)?;
+    socket.listen(LISTEN_BACKLOG)
 }
 
 /// UNIX-socket accept loop on a pre-bound listener (C `acceptItemUNIX`,
@@ -310,15 +313,15 @@ async fn run_unix_accept(
 /// Bind a [`UnixEndpoint`] to a tokio [`UnixListener`]. Filesystem and
 /// abstract sockets take different paths; the abstract form is Linux-only
 /// (C errors out elsewhere, `acceptFactory.cc:294-299`).
-fn bind_unix(ep: &UnixEndpoint) -> ProcServResult<UnixListener> {
+fn bind_unix(ep: &UnixEndpoint) -> io::Result<UnixListener> {
     if ep.abstract_socket {
         bind_abstract(&ep.name)
     } else {
-        // Best-effort unlink of a stale socket — ignore "not found"
-        // (C `acceptFactory.cc:341-346`).
-        let _ = std::fs::remove_file(&ep.name);
-        let listener = UnixListener::bind(&ep.name)
-            .map_err(|e| ProcServError::ListenerBind(format!("UNIX {}: {e}", ep.name.display())))?;
+        match std::fs::remove_file(&ep.name) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+        let listener = UnixListener::bind(&ep.name)?;
         apply_unix_perms(ep);
         Ok(listener)
     }
@@ -368,30 +371,25 @@ fn apply_unix_perms(ep: &UnixEndpoint) {
 /// tokio has no direct API, so build a std listener via `bind_addr` and
 /// adopt it (`acceptFactory.cc:316-325`).
 #[cfg(target_os = "linux")]
-fn bind_abstract(name: &std::path::Path) -> ProcServResult<UnixListener> {
+fn bind_abstract(name: &std::path::Path) -> io::Result<UnixListener> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{SocketAddr as StdSocketAddr, UnixListener as StdUnixListener};
 
-    let label = || format!("UNIX abstract @{}", name.display());
-    let addr = StdSocketAddr::from_abstract_name(name.as_os_str().as_bytes())
-        .map_err(|e| ProcServError::ListenerBind(format!("{}: {e}", label())))?;
-    let std_listener = StdUnixListener::bind_addr(&addr)
-        .map_err(|e| ProcServError::ListenerBind(format!("{}: {e}", label())))?;
-    std_listener
-        .set_nonblocking(true)
-        .map_err(ProcServError::Io)?;
-    UnixListener::from_std(std_listener).map_err(ProcServError::Io)
+    let addr = StdSocketAddr::from_abstract_name(name.as_os_str().as_bytes())?;
+    let std_listener = StdUnixListener::bind_addr(&addr)?;
+    std_listener.set_nonblocking(true)?;
+    UnixListener::from_std(std_listener)
 }
 
 /// Non-Linux hosts have no abstract namespace; C exits with the same
 /// diagnostic (`acceptFactory.cc:294-298`).
 #[cfg(not(target_os = "linux"))]
-fn bind_abstract(name: &std::path::Path) -> ProcServResult<UnixListener> {
-    Err(ProcServError::ListenerBind(format!(
-        "Abstract unix sockets not supported by this host (@{})",
-        name.display()
-    )))
+fn bind_abstract(_name: &std::path::Path) -> io::Result<UnixListener> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Abstract unix sockets not supported by this host",
+    ))
 }
 
 #[cfg(test)]
@@ -437,6 +435,40 @@ mod tests {
         assert_eq!(buf[0], b'x');
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_bind_failure_carries_its_errno_and_endpoint() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let control = |ep| ListenConfig {
+            control: vec![ep],
+            log: None,
+        };
+        let failure = |listen: &ListenConfig| match bind_endpoints(listen) {
+            Err(ProcServError::ListenerBind {
+                role,
+                endpoint,
+                source,
+            }) => (role, endpoint, source.raw_os_error().unwrap()),
+            _ => panic!("not a bind failure"),
+        };
+        assert_eq!(
+            failure(&control(Endpoint::Tcp(addr))),
+            ("control", format!("TCP {addr}"), libc::EADDRINUSE)
+        );
+        // What stands at the path is not removable: C stops there too.
+        let (_, _, errno) = failure(&control(Endpoint::Unix(UnixEndpoint::filesystem(
+            dir.path().into(),
+        ))));
+        let unlink = std::fs::remove_file(dir.path()).unwrap_err();
+        assert_eq!(Some(errno), unlink.raw_os_error());
+        let log = ListenConfig {
+            control: Vec::new(),
+            log: Some(Endpoint::Tcp(addr)),
+        };
+        assert_eq!(failure(&log).0, "log");
     }
 
     /// The rewritten bind path (`TcpSocket` + `SO_REUSEADDR`, PS-23) must

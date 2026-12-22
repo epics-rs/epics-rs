@@ -24,9 +24,10 @@ mod app {
 
     use clap::{CommandFactory, FromArgMatches, Parser};
 
+    use epics_base_rs::runtime::crt_errno;
     use epics_base_rs::runtime::getopt::{Getopt, HasArg, OptName};
     use epics_tools_rs::procserv::{
-        ProcServ, ProcServConfig,
+        ProcServ, ProcServConfig, ProcServError,
         config::{ChildConfig, KeyBindings, ListenConfig, LoggingConfig},
         console,
         daemon::{DaemonParent, fork_and_go, install_signal_handlers},
@@ -532,6 +533,15 @@ mod app {
         })
     }
 
+    /// `argv[0]`, which C puts in front of what it prints on stderr.
+    fn program_name() -> String {
+        let program = std::env::args_os().next();
+        program.map_or_else(
+            || "procserv-rs".into(),
+            |program| program.to_string_lossy().into_owned(),
+        )
+    }
+
     pub fn entry() -> ExitCode {
         let args = Args::from_argv(std::env::args_os()).unwrap_or_else(|e| e.exit());
 
@@ -602,8 +612,24 @@ mod app {
             // `bind_rt` drops here, before `fork_and_go`.
             match result {
                 Ok(listeners) => listeners,
+                Err(ProcServError::ListenerBind {
+                    role,
+                    endpoint,
+                    source,
+                }) => {
+                    epics_base_rs::stderr_println!(
+                        "Caught an exception creating the initial {role} telnet port ({endpoint}): {}",
+                        crt_errno::strerror(&source)
+                    );
+                    let errno = crt_errno::errno(&source).unwrap_or(1);
+                    epics_base_rs::stderr_println!(
+                        "{}: Exiting with error code: {errno}",
+                        program_name()
+                    );
+                    return ExitCode::from(errno as u8);
+                }
                 Err(e) => {
-                    epics_base_rs::stderr_println!("procserv-rs: {e}");
+                    epics_base_rs::stderr_println!("{}: {e}", program_name());
                     return ExitCode::FAILURE;
                 }
             }

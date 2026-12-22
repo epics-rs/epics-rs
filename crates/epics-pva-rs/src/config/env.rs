@@ -1885,6 +1885,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::runtime::time::deadline_after;
 
     #[test]
     fn seed_env_overrides_writes_when_unset_and_skips_when_set_unless_replace() {
@@ -2408,7 +2409,7 @@ mod tests {
             let list = ignored.current_at(now, || Ok(map.clone()));
             let of = [2, 3].map(|index| list.iter().any(|e| e.is_peer(peer(index))));
             assert_eq!(of, [2, 3].map(|index| index == last));
-            now += super::super::IfaceMap::RECHECK;
+            now = deadline_after(now, super::super::IfaceMap::RECHECK);
         }
         for (entry, text) in [
             (&v4, "239.1.1.1:9,-1@127.0.0.1"),
@@ -2519,7 +2520,7 @@ mod tests {
                         reads.set(reads.get() + 1);
                         host()
                     };
-                    let entries = list.current_at(start + at, read);
+                    let entries = list.current_at(deadline_after(start, at), read);
                     entries.iter().any(|e| e.is_peer(peer(scope).into()))
                 })
                 .collect();

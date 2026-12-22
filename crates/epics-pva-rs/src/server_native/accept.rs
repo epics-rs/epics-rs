@@ -37,7 +37,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tracing::{debug, error, warn};
 
-use crate::error::{PvaError, PvaResult};
+#[cfg(feature = "tls")]
+use crate::error::PvaError;
+use crate::error::PvaResult;
 
 use super::peers::ConnSlot;
 use super::runtime::PvaServerConfig;

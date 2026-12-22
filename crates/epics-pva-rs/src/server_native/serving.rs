@@ -71,7 +71,7 @@ impl std::error::Error for ServeError {}
 /// pvxs's search listeners on its v4 and v6 collectors, each opened only
 /// when `EPICS_PVAS_INTF_ADDR_LIST` has an entry of its family, both on one
 /// port (`server.cpp:411-426`), and each read on its own thread from the
-/// bind until the server's [`ServeGate`] stops. At least one is bound.
+/// bind until the server's `ServeGate` stops. At least one is bound.
 pub struct SearchSockets {
     port: u16,
     v4: Option<Liveness>,

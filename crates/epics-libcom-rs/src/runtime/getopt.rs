@@ -5,7 +5,7 @@
 //! all of them. [`Getopt::respell`] rewrites the ones they disagree on into the
 //! spelling both read alike, so a tool does it once, before it parses.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::ops::Range;
 
 /// An option as the command line names it.
@@ -31,9 +31,11 @@ pub enum Token {
     OptionsEnd,
     NonOption,
     /// One option or a cluster of them. The next element to read is
-    /// `argv[next]`.
+    /// `argv[next]`. `value` is where the value attached to a short option
+    /// begins.
     Options {
         next: usize,
+        value: Option<usize>,
     },
     /// An option the tool does not have, or one whose value is missing.
     /// `letter` is where it stands in a cluster, `None` for a long option.
@@ -58,7 +60,10 @@ impl<F: Fn(OptName<'_>) -> Option<bool>> Getopt<F> {
         };
         let value_is_next = |letter| {
             if at + 1 < argv.len() {
-                Token::Options { next: at + 2 }
+                Token::Options {
+                    next: at + 2,
+                    value: None,
+                }
             } else {
                 Token::Refused { letter }
             }
@@ -72,7 +77,10 @@ impl<F: Fn(OptName<'_>) -> Option<bool>> Getopt<F> {
             return match (self.takes_value)(OptName::Long(name)) {
                 None => Token::Refused { letter: None },
                 Some(true) if !attached => value_is_next(None),
-                Some(_) => Token::Options { next: at + 1 },
+                Some(_) => Token::Options {
+                    next: at + 1,
+                    value: None,
+                },
             };
         }
 
@@ -86,14 +94,24 @@ impl<F: Fn(OptName<'_>) -> Option<bool>> Getopt<F> {
                     };
                 }
                 Some(true) if end == text.len() => return value_is_next(Some(start..end)),
-                Some(true) => break,
+                Some(true) => {
+                    return Token::Options {
+                        next: at + 1,
+                        value: Some(end),
+                    };
+                }
                 Some(false) => {}
             }
         }
-        Token::Options { next: at + 1 }
+        Token::Options {
+            next: at + 1,
+            value: None,
+        }
     }
 
-    /// `argv` with a `--` where `getopt` stops reading options.
+    /// `argv` with a `--` where `getopt` stops reading options, and with
+    /// `-F==` for `-F=`: to `getopt` the value is `=`, and clap drops one `=`
+    /// before the value.
     pub fn respell(&self, argv: &[OsString]) -> Vec<OsString> {
         let mut out = Vec::with_capacity(argv.len() + 1);
         let mut at = argv.len().min(1);
@@ -108,7 +126,15 @@ impl<F: Fn(OptName<'_>) -> Option<bool>> Getopt<F> {
                 }
                 Token::Refused { .. } => break,
                 Token::NonOption => at + 1,
-                Token::Options { next } => next,
+                Token::Options {
+                    next,
+                    value: Some(value),
+                } => {
+                    out.push(with_equals_kept(&argv[at], value));
+                    at = next;
+                    continue;
+                }
+                Token::Options { next, value: None } => next,
             };
             out.extend_from_slice(&argv[at..next]);
             at = next;
@@ -116,6 +142,20 @@ impl<F: Fn(OptName<'_>) -> Option<bool>> Getopt<F> {
         out.extend_from_slice(&argv[at..]);
         out
     }
+}
+
+fn with_equals_kept(option: &OsStr, value: usize) -> OsString {
+    let bytes = option.as_encoded_bytes();
+    let (letters, attached) = bytes.split_at(value);
+    if !attached.starts_with(b"=") {
+        return option.to_owned();
+    }
+    let mut out = letters.to_vec();
+    out.push(b'=');
+    out.extend_from_slice(attached);
+    // SAFETY: `option`'s own encoded bytes with an ASCII `=` added in front of
+    // one, which is a place they may be split.
+    unsafe { OsString::from_encoded_bytes_unchecked(out) }
 }
 
 #[cfg(test)]
@@ -156,6 +196,44 @@ mod tests {
         ] {
             assert_eq!(respell(true, argv), want);
         }
+    }
+
+    #[test]
+    fn an_equals_sign_attached_to_a_short_option_is_part_of_its_value() {
+        for (argv, want) in [
+            (&["t", "-w="][..], &["t", "-w=="][..]),
+            (&["t", "-w=1", "PV"], &["t", "-w==1", "PV"]),
+            (&["t", "-w==", "PV"], &["t", "-w===", "PV"]),
+            (&["t", "-aw=1"], &["t", "-aw==1"]),
+            (&["t", "PV", "-w=1"], &["t", "PV", "-w==1"]),
+            // Not attached, not first, or not a short option.
+            (&["t", "-w", "=1"], &["t", "-w", "=1"]),
+            (&["t", "-w1="], &["t", "-w1="]),
+            (&["t", "--wait=1"], &["t", "--wait=1"]),
+            (&["t", "-a=1"], &["t", "-a=1"]),
+            (&["t", "--", "-w=1"], &["t", "--", "-w=1"]),
+        ] {
+            assert_eq!(respell(false, argv), want);
+        }
+        assert_eq!(
+            respell(true, &["t", "PV", "-w=1"]),
+            ["t", "--", "PV", "-w=1"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_value_that_is_not_utf8_keeps_its_equals_sign_and_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+        let os = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
+        let tool = Getopt {
+            takes_value: |_: OptName<'_>| Some(true),
+            posixly_correct: false,
+        };
+        assert_eq!(
+            tool.respell(&[os(b"t"), os(b"-F=\xff"), os(b"-F\xff=")]),
+            [os(b"t"), os(b"-F==\xff"), os(b"-F\xff=")]
+        );
     }
 
     #[test]

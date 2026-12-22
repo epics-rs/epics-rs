@@ -160,7 +160,7 @@ pub fn getopt_cut(
             // the loop.
             Token::OptionsEnd => return None,
             Token::NonOption => at += 1,
-            Token::Options { next } => at = next,
+            Token::Options { next, .. } => at = next,
             Token::Refused { letter: None } => return Some(argv[..=at].to_vec()),
             Token::Refused {
                 letter: Some(range),

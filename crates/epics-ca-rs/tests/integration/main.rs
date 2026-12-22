@@ -84,6 +84,7 @@ mod cast_server_datagrams_match_softioc;
 mod channel_field_spelling;
 mod channel_filters;
 mod cli_addr_list_diagnostics;
+mod cli_attached_equals;
 mod cli_cainfo_host;
 mod cli_caput_enum_order;
 mod cli_client_exception;

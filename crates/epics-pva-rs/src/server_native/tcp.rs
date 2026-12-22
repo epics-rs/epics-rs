@@ -923,7 +923,10 @@ impl OpEndState {
         let before = self.state.fetch_or(state, Ordering::AcqRel);
         match (ending(before), ending(before | state)) {
             (false, true) => queue.ending += 1,
-            (true, false) => queue.ending -= 1,
+            (true, false) => {
+                queue.ending -= 1;
+                queue.offer();
+            }
             _ => {}
         }
     }
@@ -5150,6 +5153,88 @@ struct HostedFrames {
     /// ([`OpEndState::set`]). An `rx` entry waits for them all
     /// ([`WriterQueues::fill`]).
     ending: usize,
+    /// The bytes of `frames`.
+    bytes: usize,
+    /// The subscribers that found no room, in the order they get it. Those
+    /// that send in this pass come first, without a waker.
+    line: VecDeque<InLine>,
+}
+
+struct InLine {
+    end: Arc<OpEndState>,
+    waits: Option<std::task::Waker>,
+}
+
+impl HostedFrames {
+    fn has_room(&self) -> bool {
+        self.frames.len() < WRITER_PASS_FRAMES && self.bytes < WRITER_COALESCE_BYTES
+    }
+
+    /// Whether `end`'s subscriber may queue a frame now; if not, it is in
+    /// line for one.
+    ///
+    /// None passes one that waits, or of two sources that never run dry on a
+    /// link they fill the same one took every pass. While the op of any
+    /// subscriber has ended, only such subscribers get room: every `rx` entry
+    /// waits for them.
+    fn admit(&mut self, end: &Arc<OpEndState>, waker: &std::task::Waker) -> bool {
+        let place = self.line.iter().position(|w| Arc::ptr_eq(&w.end, end));
+        let ended = end.asked();
+        let next = if self.ending > 0 {
+            ended
+        } else {
+            let mut ahead = self.line.iter().take(place.unwrap_or(self.line.len()));
+            ahead.all(|w| w.waits.is_none())
+        };
+        if next && self.has_room() {
+            match place {
+                Some(at) if ended => drop(self.line.remove(at)),
+                Some(at) => self.line[at].waits = None,
+                None => {}
+            }
+            return true;
+        }
+        let waits = Some(waker.clone());
+        match place {
+            Some(at) if self.line[at].waits.is_some() => self.line[at].waits = waits,
+            place => {
+                place.and_then(|at| self.line.remove(at));
+                let end = end.clone();
+                self.line.push_back(InLine { end, waits });
+            }
+        }
+        false
+    }
+
+    /// End the turns of those that sent, and wake the next in line for the
+    /// room there is. Returns the first of them.
+    fn offer(&mut self) -> Option<*const OpEndState> {
+        while self.line.front().is_some_and(|w| w.waits.is_none()) {
+            self.line.pop_front();
+        }
+        if !self.has_room() {
+            return None;
+        }
+        let ending = self.ending > 0;
+        let mut next = None;
+        let may_send = self.line.iter().filter(|w| !ending || w.end.asked());
+        for one in may_send.take(WRITER_PASS_FRAMES - self.frames.len()) {
+            next = next.or(Some(Arc::as_ptr(&one.end)));
+            one.waits.iter().for_each(std::task::Waker::wake_by_ref);
+        }
+        next
+    }
+
+    /// The frames of this pass into `ready`, which leaves room for the next.
+    fn take(&mut self, ready: &mut VecDeque<Queued>) {
+        if ready.is_empty() {
+            std::mem::swap(ready, &mut self.frames);
+        } else {
+            ready.append(&mut self.frames);
+        }
+        self.bytes = 0;
+        self.offer();
+    }
 }
 
 impl std::fmt::Debug for HostQueue {
@@ -5164,36 +5249,51 @@ impl HostQueue {
     }
 
     fn push(&self, frame: Queued) {
-        self.lock().frames.push_back(frame);
+        let mut queue = self.lock();
+        queue.bytes += frame.0.len();
+        queue.frames.push_back(frame);
     }
 
     /// Ready while this writer pass's frames fit one write, by the bounds the
-    /// writer takes `rx` entries with; otherwise yields, and the writer takes
-    /// and writes them before it polls the subscriber again. A subscriber is
+    /// writer takes `rx` entries with, and none waits that came before
+    /// ([`HostedFrames::admit`]); otherwise the writer takes and writes them
+    /// before it polls the subscriber again. A subscriber is
     /// polled outside the coop budget ([`poll_unbudgeted`]), so without this a
     /// source that refills faster than the subscriber encodes ran one poll to
     /// the whole [`TxBudget`], seconds of frames held off the wire while every
     /// other task on the worker waited.
-    ///
-    /// While the op of any subscriber has ended, only such subscribers get
-    /// room: every `rx` entry waits for them, so a neighbour whose source
-    /// never runs dry must not take each pass from them.
-    async fn room(&self, end: &OpEndState) {
+    async fn room(&self, end: &Arc<OpEndState>) {
+        let mut place = Place {
+            host: self,
+            end,
+            waits: false,
+        };
         std::future::poll_fn(|cx| {
-            let HostedFrames { frames, ending } = &*self.lock();
-            let bytes: usize = frames.iter().map(|Queued(frame, _)| frame.len()).sum();
-            if frames.len() < WRITER_PASS_FRAMES
-                && bytes < WRITER_COALESCE_BYTES
-                && (*ending == 0 || end.asked())
-            {
-                std::task::Poll::Ready(())
-            } else {
-                end.needs_room.store(true, Ordering::Relaxed);
-                cx.waker().wake_by_ref();
-                std::task::Poll::Pending
+            place.waits = !self.lock().admit(end, cx.waker());
+            if !place.waits {
+                return std::task::Poll::Ready(());
             }
+            end.needs_room.store(true, Ordering::Relaxed);
+            std::task::Poll::Pending
         })
         .await
+    }
+}
+
+/// A subscriber's wait for [`HostQueue::room`]; it leaves the line when the
+/// wait is given up.
+struct Place<'a> {
+    host: &'a HostQueue,
+    end: &'a Arc<OpEndState>,
+    waits: bool,
+}
+
+impl Drop for Place<'_> {
+    fn drop(&mut self) {
+        if self.waits {
+            let mut queue = self.host.lock();
+            queue.line.retain(|w| !Arc::ptr_eq(&w.end, self.end));
+        }
     }
 }
 
@@ -5229,19 +5329,21 @@ impl SubscriberSet {
         use futures_util::StreamExt;
         let progressed = poll_unbudgeted(cx, |cx| {
             let mut progressed = false;
-            while let std::task::Poll::Ready(Some(())) = self.live.poll_next_unpin(cx) {
-                progressed = true;
+            let mut offered = None;
+            loop {
+                while let std::task::Poll::Ready(Some(())) = self.live.poll_next_unpin(cx) {
+                    progressed = true;
+                }
+                // `live` may stop short of the one offered the room; it has
+                // then arranged for the next pass itself.
+                let next = self.host.lock().offer();
+                if next.is_none() || next == offered {
+                    return std::task::Poll::Ready(progressed);
+                }
+                offered = next;
             }
-            std::task::Poll::Ready(progressed)
         }) == std::task::Poll::Ready(true);
-        {
-            let frames = &mut self.host.lock().frames;
-            if self.ready.is_empty() {
-                std::mem::swap(&mut self.ready, frames);
-            } else {
-                self.ready.append(frames);
-            }
-        }
+        self.host.lock().take(&mut self.ready);
         if progressed || !self.ready.is_empty() {
             std::task::Poll::Ready(())
         } else {
@@ -27220,44 +27322,101 @@ mod hosted_subscriber_tests {
         assert_eq!(longest_rx_run(frame).await, 8);
     }
 
-    /// The sizes of the frames one writer pass takes from a hosted
-    /// subscriber that has `frames` frames of `len` bytes ready.
-    async fn one_hosted_pass(len: usize, frames: usize) -> Vec<usize> {
+    /// One hosted subscriber for each of `frames`, with that many frames of
+    /// `len` bytes ready.
+    async fn hosted(len: usize, frames: &[usize]) -> (Vec<super::OpEnd>, super::SubscriberSet) {
         use super::{Outbound, SrvTx, TxBudget};
 
-        let (tx, mut rx, _budget, mut subscribers) = SrvTx::channel(4, TxBudget::MAX_CHARGE);
-        let (_abort, ()) = tx
-            .send_hosting(Vec::new(), |tx| {
-                let task = async move {
-                    for _ in 0..frames {
-                        if tx.send(vec![0u8; len]).await.is_err() {
-                            return;
+        let (tx, mut rx, _budget, mut subscribers) =
+            SrvTx::channel(frames.len(), TxBudget::MAX_CHARGE);
+        let mut ends = Vec::new();
+        for (mark, &frames) in frames.iter().enumerate() {
+            let (end, ()) = tx
+                .send_hosting(Vec::new(), |tx| {
+                    let task = async move {
+                        for _ in 0..frames {
+                            let _ = tx.send(vec![mark as u8; len]).await;
                         }
-                    }
-                    std::future::pending::<()>().await
-                };
-                (task, ())
-            })
-            .await;
-        let Ok(Outbound::Hosting(_, task)) = rx.try_recv() else {
-            panic!("the INIT reply carries its subscriber");
-        };
-        subscribers.adopt(task);
+                        std::future::pending::<()>().await
+                    };
+                    (task, ())
+                })
+                .await;
+            let Ok(Outbound::Hosting(_, task)) = rx.try_recv() else {
+                panic!("the INIT reply carries its subscriber");
+            };
+            subscribers.adopt(task);
+            ends.push(end);
+        }
+        (ends, subscribers)
+    }
+
+    /// Whose frames the writer takes in its next pass.
+    async fn next_pass(subscribers: &mut super::SubscriberSet) -> Vec<u8> {
         std::future::poll_fn(|cx| {
             let _ = subscribers.poll_drive(cx);
             std::task::Poll::Ready(())
         })
         .await;
         std::iter::from_fn(|| subscribers.take_frame())
-            .map(|super::Queued(frame, _)| frame.len())
+            .map(|super::Queued(frame, _)| frame.into_vec()[0])
             .collect()
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn subscribers_that_never_run_dry_take_turns() {
+        let (_ends, mut subscribers) = hosted(super::WRITER_COALESCE_BYTES, &[9; 4]).await;
+        // It is alone in line until the others are polled at all.
+        assert_eq!(next_pass(&mut subscribers).await, [0]);
+        let mut passes = Vec::new();
+        for _ in 0..12 {
+            passes.extend(next_pass(&mut subscribers).await);
+        }
+        assert_eq!(passes, [0, 1, 2, 3].repeat(3));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn those_a_full_pass_left_out_fill_the_next() {
+        let limit = super::WRITER_PASS_FRAMES;
+        let (_ends, mut subscribers) = hosted(16, &vec![1; limit + 9]).await;
+        assert_eq!(next_pass(&mut subscribers).await.len(), limit);
+        let rest: Vec<u8> = (limit as u8..).take(9).collect();
+        assert_eq!(next_pass(&mut subscribers).await, rest);
+        assert!(next_pass(&mut subscribers).await.is_empty());
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_destroyed_subscriber_leaves_its_turn_to_the_next() {
+        let (ends, mut subscribers) = hosted(super::WRITER_COALESCE_BYTES, &[9; 4]).await;
+        assert_eq!(next_pass(&mut subscribers).await, [0]);
+        ends[1].kill();
+        ends[2].kill();
+        let mut passes = Vec::new();
+        for _ in 0..3 {
+            passes.extend(next_pass(&mut subscribers).await);
+        }
+        assert_eq!(passes, [0, 3, 0]);
+    }
+
+    /// Every `rx` entry waits for it.
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_subscriber_has_the_turns_until_it_is_done() {
+        let (ends, mut subscribers) = hosted(super::WRITER_COALESCE_BYTES, &[9, 9, 9, 3]).await;
+        assert_eq!(next_pass(&mut subscribers).await, [0]);
+        ends[3].ask();
+        let mut passes = Vec::new();
+        while passes.len() < 6 {
+            passes.extend(next_pass(&mut subscribers).await);
+        }
+        assert_eq!(passes, [3, 3, 3, 0, 1, 2]);
     }
 
     /// A pass of small frames ends at [`WRITER_PASS_FRAMES`].
     #[epics_macros_rs::epics_test]
     async fn a_hosted_pass_stops_at_the_frame_limit() {
-        let pass = one_hosted_pass(16, 4 * super::WRITER_PASS_FRAMES).await;
-        assert_eq!(pass.len(), super::WRITER_PASS_FRAMES);
+        let limit = super::WRITER_PASS_FRAMES;
+        let (_ends, mut subscribers) = hosted(16, &[4 * limit]).await;
+        assert_eq!(next_pass(&mut subscribers).await.len(), limit);
     }
 
     /// A pass of large frames ends at [`WRITER_COALESCE_BYTES`], short of
@@ -27265,8 +27424,8 @@ mod hosted_subscriber_tests {
     #[epics_macros_rs::epics_test]
     async fn a_hosted_pass_stops_at_the_byte_limit() {
         let len = super::WRITER_COALESCE_BYTES / 8;
-        let pass = one_hosted_pass(len, 32).await;
-        assert_eq!(pass, [len; 8]);
+        let (_ends, mut subscribers) = hosted(len, &[32]).await;
+        assert_eq!(next_pass(&mut subscribers).await.len(), 8);
     }
 
     /// `dut` as an NTScalarArray of doubles, whose one subscription the test

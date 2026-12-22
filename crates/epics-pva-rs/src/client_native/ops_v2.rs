@@ -3132,17 +3132,20 @@ impl MonitorRequest {
     }
 }
 
-fn encode_type_and_value(desc: &FieldDesc, value: &PvField, order: ByteOrder) -> Vec<u8> {
+/// A caller's value as it goes out, or, for a value that would go out only
+/// in part, the refusal of `what`.
+fn encode_type_and_value(
+    desc: &FieldDesc,
+    value: &PvField,
+    order: ByteOrder,
+    what: &str,
+) -> PvaResult<Vec<u8>> {
+    super::request_type::goes_out_as(value, desc)
+        .map_err(|e| PvaError::InvalidValue(format!("{what}: {e}")))?;
     let mut out = Vec::new();
     encode_type_desc(desc, order, &mut out);
     encode_pv_field(value, desc, order, &mut out);
-    out
-}
-
-/// Refuses a caller's value the encoder would send only in part.
-fn value_fits(value: &PvField, desc: &FieldDesc, what: &str) -> PvaResult<()> {
-    super::request_type::goes_out_as(value, desc)
-        .map_err(|e| PvaError::InvalidValue(format!("{what}: {e}")))
+    Ok(out)
 }
 
 /// Serialize a pvRequest VALUE to its on-wire `descriptor + value`
@@ -3164,7 +3167,7 @@ fn value_fits(value: &PvField, desc: &FieldDesc, what: &str) -> PvaResult<()> {
 /// array whose elements differ in type, naming the member and the clash.
 pub fn encode_pv_request_value(req: &PvField, order: ByteOrder) -> PvaResult<Vec<u8>> {
     let (desc, value) = typed_pv_request(req)?;
-    Ok(encode_type_and_value(&desc, &value, order))
+    encode_type_and_value(&desc, &value, order, "pvRequest")
 }
 
 /// Extract the `record._options` scalar entries from a decoded pvRequest
@@ -4781,48 +4784,48 @@ pub enum RpcArg<'a> {
     },
 }
 
-impl RpcArg<'_> {
-    /// Refuses a value that its type cannot carry.
-    fn fits(&self) -> PvaResult<()> {
-        match self {
-            RpcArg::Null => Ok(()),
-            RpcArg::Typed { desc, value } => value_fits(value, desc, "RPC argument"),
-        }
-    }
-}
-
 /// Serialize the RPC DATA-phase argument — the single owner of the
 /// RPC-argument wire shape, so the null/typed distinction lives in
 /// exactly one place. pvxs `clientget.cpp:307-311`.
-fn encode_rpc_exec_arg(arg: &RpcArg<'_>, order: ByteOrder, out: &mut Vec<u8>) {
+fn encode_rpc_exec_arg(arg: &RpcArg<'_>, order: ByteOrder) -> PvaResult<Vec<u8>> {
     match arg {
         // pvxs `dataencode.cpp:30-35` — a null `FieldDesc*` is the
         // single `0xff` byte; no value body follows.
-        RpcArg::Null => out.put_u8(0xff),
-        RpcArg::Typed { desc, value } => {
-            encode_type_desc(desc, order, out);
-            encode_pv_field(value, desc, order, out);
-        }
+        RpcArg::Null => Ok(vec![0xff]),
+        RpcArg::Typed { desc, value } => encode_type_and_value(desc, value, order, "RPC argument"),
+    }
+}
+
+/// What an RPC sends, encoded before its channel is asked for, so that a
+/// value that cannot go out is refused before anything does.
+struct RpcBody<F> {
+    encode: F,
+    little: Vec<u8>,
+}
+
+impl<F: Fn(ByteOrder) -> PvaResult<Vec<u8>>> RpcBody<F> {
+    fn new(encode: F) -> PvaResult<Self> {
+        let little = encode(ByteOrder::Little)?;
+        Ok(Self { encode, little })
+    }
+
+    fn bytes(&self, order: ByteOrder) -> PvaResult<std::borrow::Cow<'_, [u8]>> {
+        Ok(match order {
+            ByteOrder::Little => (&self.little).into(),
+            ByteOrder::Big => (self.encode)(order)?.into(),
+        })
     }
 }
 
 /// One RPC frame of the op on `ioid`.
-fn rpc_frame(
-    sid: u32,
-    ioid: u32,
-    subcmd: u8,
-    order: ByteOrder,
-    body: impl FnOnce(&mut Vec<u8>),
-) -> Vec<u8> {
-    let mut payload = Vec::new();
-    payload.put_u32(sid, order);
-    payload.put_u32(ioid, order);
-    payload.put_u8(subcmd);
-    body(&mut payload);
-    let header = PvaHeader::application(false, order, Command::Rpc.code(), payload.len() as u32);
-    let mut frame = Vec::with_capacity(PvaHeader::SIZE + payload.len());
-    header.write_into(&mut frame);
-    frame.extend_from_slice(&payload);
+fn rpc_frame(sid: u32, ioid: u32, subcmd: u8, order: ByteOrder, body: &[u8]) -> Vec<u8> {
+    let len = 4 + 4 + 1 + body.len();
+    let mut frame = Vec::with_capacity(PvaHeader::SIZE + len);
+    PvaHeader::application(false, order, Command::Rpc.code(), len as u32).write_into(&mut frame);
+    frame.put_u32(sid, order);
+    frame.put_u32(ioid, order);
+    frame.put_u8(subcmd);
+    frame.extend_from_slice(body);
     frame
 }
 
@@ -4833,7 +4836,6 @@ pub async fn op_rpc(
     arg: RpcArg<'_>,
     op_timeout: Duration,
 ) -> PvaResult<RpcReply> {
-    value_fits(request_value, request_desc, "pvRequest")?;
     run_rpc(channel, request_desc, request_value, arg, op_timeout).await
 }
 
@@ -4857,10 +4859,14 @@ async fn run_rpc(
     arg: RpcArg<'_>,
     op_timeout: Duration,
 ) -> PvaResult<RpcReply> {
-    arg.fits()?;
+    let request = RpcBody::new(|order| {
+        encode_type_and_value(request_desc, request_value, order, "pvRequest")
+    })?;
+    let arg = RpcBody::new(|order| encode_rpc_exec_arg(&arg, order))?;
     requeue_on_disconnect(channel, op_timeout, || async {
-        let op = op_rpc_open_attempt(channel, request_desc, request_value).await?;
-        Ok(op.exec(arg).await?)
+        let op = op_rpc_open_attempt(channel, &request).await?;
+        let arg = arg.bytes(op.order)?;
+        Ok(op.exec(&arg).await?)
     })
     .await
 }
@@ -4873,9 +4879,9 @@ pub(crate) async fn op_rpc_open(
     request: &PvField,
     op_timeout: Duration,
 ) -> PvaResult<RpcOp> {
-    let (desc, value) = typed_pv_request(request)?;
+    let request = RpcBody::new(|order| encode_pv_request_value(request, order))?;
     requeue_on_disconnect(channel, op_timeout, || {
-        op_rpc_open_attempt(channel, &desc, &value)
+        op_rpc_open_attempt(channel, &request)
     })
     .await
 }
@@ -4883,19 +4889,17 @@ pub(crate) async fn op_rpc_open(
 /// One attempt of [`op_rpc_open`].
 async fn op_rpc_open_attempt(
     channel: &Arc<Channel>,
-    request_desc: &FieldDesc,
-    request_value: &PvField,
+    request: &RpcBody<impl Fn(ByteOrder) -> PvaResult<Vec<u8>>>,
 ) -> PvaResult<RpcOp> {
     let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
+    let request = request.bytes(order)?;
     let (ioid, init_rx, reply_rx) = server.register_ioid_twoshot(sid, Command::Rpc.code());
     let mut guard = IoidGuard::new(server.clone(), ioid);
 
     // pvxs serverget.cpp:369 calls from_wire_type_value (type+value);
     // type-only fails.
-    let init = rpc_frame(sid, ioid, QosFlags::INIT, order, |out| {
-        out.extend(encode_type_and_value(request_desc, request_value, order));
-    });
+    let init = rpc_frame(sid, ioid, QosFlags::INIT, order, &request);
     server.send_for_channel_sync(sid, init)?;
     guard.sent();
     let init_frame = await_oneshot_frame(init_rx).await?;
@@ -4943,12 +4947,12 @@ impl RpcOp {
     /// queues the frame or, once the channel is lost, answers
     /// [`RpcError::NotSent`]: it never waits for a reconnect.
     pub async fn execute(self, arg: RpcArg<'_>) -> Result<RpcReply, RpcError> {
-        arg.fits().map_err(RpcError::NotSent)?;
-        self.exec(arg).await
+        let arg = encode_rpc_exec_arg(&arg, self.order).map_err(RpcError::NotSent)?;
+        self.exec(&arg).await
     }
 
-    /// [`Self::execute`] of an argument [`RpcArg::fits`] passed.
-    async fn exec(self, arg: RpcArg<'_>) -> Result<RpcReply, RpcError> {
+    /// [`Self::execute`] of an argument encoded in the circuit's order.
+    async fn exec(self, arg: &[u8]) -> Result<RpcReply, RpcError> {
         let Self {
             server,
             sid,
@@ -4958,9 +4962,7 @@ impl RpcOp {
             mut guard,
             _channel,
         } = self;
-        let frame = rpc_frame(sid, ioid, 0x00, order, |out| {
-            encode_rpc_exec_arg(&arg, order, out);
-        });
+        let frame = rpc_frame(sid, ioid, 0x00, order, arg);
         if !server.send_for_op(ioid, frame) {
             return Err(RpcError::NotSent(PvaError::Disconnected));
         }
@@ -10705,8 +10707,7 @@ mod tests {
         // 0xff byte; clientget.cpp:307-311 omits the value body. The
         // server's decode_rpc_exec_arg reads exactly this as a
         // top-level null argument.
-        let mut out = Vec::new();
-        encode_rpc_exec_arg(&RpcArg::Null, ByteOrder::Little, &mut out);
+        let out = encode_rpc_exec_arg(&RpcArg::Null, ByteOrder::Little).unwrap();
         assert_eq!(
             out,
             vec![0xff],
@@ -10718,15 +10719,14 @@ mod tests {
     fn rpc_arg_typed_encodes_type_then_full_value() {
         let desc = FieldDesc::Scalar(ScalarType::Int);
         let value = PvField::Scalar(ScalarValue::Int(7));
-        let mut got = Vec::new();
-        encode_rpc_exec_arg(
+        let got = encode_rpc_exec_arg(
             &RpcArg::Typed {
                 desc: &desc,
                 value: &value,
             },
             ByteOrder::Little,
-            &mut got,
-        );
+        )
+        .unwrap();
         let mut want = Vec::new();
         encode_type_desc(&desc, ByteOrder::Little, &mut want);
         encode_pv_field(&value, &desc, ByteOrder::Little, &mut want);
@@ -10747,20 +10747,18 @@ mod tests {
         // a different wire shape than a present `any` whose selected
         // value is null (variant tag 0x82, then the inner any-null
         // marker). Providers can tell the two apart.
-        let mut null_arg = Vec::new();
-        encode_rpc_exec_arg(&RpcArg::Null, ByteOrder::Little, &mut null_arg);
+        let null_arg = encode_rpc_exec_arg(&RpcArg::Null, ByteOrder::Little).unwrap();
 
         let variant_desc = FieldDesc::Variant;
         let variant_null = build_put_value(&FieldDesc::Variant, "").unwrap();
-        let mut any_arg = Vec::new();
-        encode_rpc_exec_arg(
+        let any_arg = encode_rpc_exec_arg(
             &RpcArg::Typed {
                 desc: &variant_desc,
                 value: &variant_null,
             },
             ByteOrder::Little,
-            &mut any_arg,
-        );
+        )
+        .unwrap();
 
         assert_eq!(null_arg, vec![0xff]);
         assert_ne!(

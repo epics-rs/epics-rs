@@ -119,12 +119,10 @@ fn type_of<'v>(
         }
         PvField::UnionArray(_) => {
             let mut chosen = Vec::new();
-            let mut empty = true;
             for v in all() {
                 let PvField::UnionArray(a) = v else {
                     return Err(clash(v));
                 };
-                empty &= a.is_empty();
                 chosen.extend(
                     a.iter()
                         .flatten()
@@ -134,7 +132,7 @@ fn type_of<'v>(
             }
             // A union type of no members is refused by pvData peers.
             if chosen.is_empty() {
-                *as_given &= empty;
+                *as_given = false;
                 return Ok(FieldDesc::VariantArray);
             }
             FieldDesc::UnionArray {
@@ -610,6 +608,7 @@ mod tests {
             union(1, "b", int(1)),
             union(1, "b", int(2)),
             union(2, "c", int(1)),
+            PvField::UnionArray(vec![]),
             PvField::UnionArray(vec![None]),
             PvField::UnionArray(vec![None, None]),
             item(1, "b", int(1)),

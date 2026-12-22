@@ -634,8 +634,13 @@ impl NDArrayReceiver {
         self.rx.recv().await
     }
 
+    /// Refuse every array not queued yet, a blocking publish's too; those
+    /// queued are still received, then `None`.
+    pub(crate) fn close(&mut self) {
+        self.rx.close();
+    }
+
     /// Take a buffered message without waiting.
-    #[cfg(test)]
     pub(crate) fn try_recv_msg(&mut self) -> Option<ArrayMessage> {
         self.rx.try_recv().ok()
     }
@@ -705,8 +710,8 @@ pub(crate) struct SelfQueueHandle {
 
 impl SelfQueueHandle {
     /// Point every live sender at a fresh queue of `capacity` and return its
-    /// receiver. `None` once every sender is gone — there is then no producer
-    /// left to redirect, and the caller is already shutting down.
+    /// receiver. `None` once every sender is gone or the queue is closed: the
+    /// caller is then already shutting down.
     ///
     /// Publishes racing this land in one queue or the other and none is
     /// refused; the caller owns draining the old receiver until it closes,
@@ -715,8 +720,12 @@ impl SelfQueueHandle {
     /// queue to empty, losing whatever arrives in that window.
     pub(crate) fn replace_queue(&self, capacity: usize) -> Option<NDArrayReceiver> {
         let cell = self.tx.upgrade()?;
+        let mut current = cell.write();
+        if current.is_closed() {
+            return None;
+        }
         let (tx, rx) = tokio::sync::mpsc::channel(capacity.max(1));
-        *cell.write() = tx;
+        *current = tx;
         // The gate is a property of the plugin, not of the queue in front of
         // it: a QueueSize write must not reset MinCallbackTime's clock.
         Some(NDArrayReceiver {

@@ -2,7 +2,7 @@ use std::borrow::Borrow;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 
 use crate::attributes::NDAttributeList;
 use crate::error::{ADError, ADResult};
@@ -92,6 +92,88 @@ pub struct FilePluginController<W: NDFileWriter> {
     view: Option<AttributeView>,
     /// C `pNDArrayPool`, which `readFile` allocates from.
     pool: PluginPool,
+    work: Arc<FileWork>,
+}
+
+/// The frames and writes at work on the plugin's files. Each lets the port
+/// lock go for its I/O, so the lock alone does not show that one, such as a
+/// flush of many frames, is under way. MUST NOT: one starts after
+/// [`Self::end`].
+#[derive(Default)]
+struct FileWork {
+    state: Mutex<FileWorkState>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct FileWorkState {
+    running: usize,
+    ended: bool,
+}
+
+struct FileWorkGuard(Arc<FileWork>);
+
+impl Drop for FileWorkGuard {
+    fn drop(&mut self) {
+        self.0.state.lock().running -= 1;
+        self.0.idle.notify_all();
+    }
+}
+
+impl FileWork {
+    /// `None` once ended.
+    fn start(self: &Arc<Self>) -> Option<FileWorkGuard> {
+        let mut state = self.state.lock();
+        if state.ended {
+            return None;
+        }
+        state.running += 1;
+        Some(FileWorkGuard(Arc::clone(self)))
+    }
+
+    /// Refuse what has not started and wait for what has. Not to be called
+    /// with the port lock held, which that work takes again.
+    fn end(&self) {
+        let mut state = self.state.lock();
+        state.ended = true;
+        while state.running > 0 {
+            self.idle.wait(&mut state);
+        }
+    }
+}
+
+/// The files of a plugin, closed for good.
+pub trait FileEnd {
+    /// End the capture and close its file once the frames and writes at work
+    /// on it are through; from the call on no other starts. `post` is where
+    /// the close's `getAttributes` reads from.
+    fn end_file(&self, post: &mut dyn ParamPost) -> ProcessResult;
+}
+
+impl<W: NDFileWriter> FileEnd for Mutex<FilePluginController<W>> {
+    fn end_file(&self, post: &mut dyn ParamPost) -> ProcessResult {
+        let work = Arc::clone(&self.lock().work);
+        work.end();
+        let mut result = ProcessResult::empty();
+        let mut port = self.lock();
+        port.view = post.attribute_view();
+        let (ended, stopped) = stop_capture(&mut port);
+        result.param_updates.extend(ended.posts);
+        // Also one a WriteFile opened outside a capture before the mode moved
+        // from Stream.
+        let closed =
+            stopped.and_then(|()| NDPluginFileBase::close_stream_io(&mut PortIo::new(&mut port)));
+        if let Err(e) = closed {
+            port.push_error_updates(
+                &mut result.param_updates,
+                &mut result.trace,
+                false,
+                false,
+                &e,
+            );
+        }
+        result
+    }
 }
 
 impl<W: NDFileWriter> FilePluginController<W> {
@@ -143,6 +225,7 @@ impl<W: NDFileWriter> FilePluginController<W> {
             port_name: String::new(),
             view: None,
             pool: PluginPool::new(DriverPool::standalone(0)),
+            work: Arc::default(),
         }
     }
 
@@ -541,6 +624,27 @@ impl<W: NDFileWriter> FilePluginController<W> {
         }
     }
 
+    /// A write once [`FileEnd::end_file`] has closed the files: one that asks
+    /// for a file is refused.
+    fn ended_int32(
+        &self,
+        reason: usize,
+        value: i32,
+        verdict: WriteVerdict<i32>,
+    ) -> WriteOutcome<i32> {
+        let p = self.params;
+        let file = [p.write_file, p.read_file, p.capture].contains(&Some(reason));
+        if !file || value == 0 {
+            return verdict.into();
+        }
+        WriteOutcome::from(zeroed(false))
+            .print(
+                TraceMask::ERROR,
+                "NDPluginFile::writeInt32: ERROR, the IOC is ending",
+            )
+            .settled()
+    }
+
     /// Whether a capture has started since `capture`, the one a frame came
     /// in under.
     fn superseded(&self, capture: u64) -> bool {
@@ -927,6 +1031,12 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FrameCycle<W> for P 
 
 impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P {
     fn process_array(&mut self, array: &Arc<NDArray>, post: &mut dyn ParamPost) -> ProcessResult {
+        let Some(_work) = self.controller().work.start() else {
+            return ProcessResult {
+                counted: false,
+                ..ProcessResult::empty()
+            };
+        };
         let capture = self.controller().file_base.capture_id();
         let (mut proc_result, end) = self.process_frame(array, post, capture);
         // A capture started while the frame had the lock let go has posted
@@ -958,7 +1068,10 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
         verdict: WriteVerdict<i32>,
         post: &mut dyn ParamPost,
     ) -> WriteOutcome<i32> {
-        let out = act_int32(self, reason, value, verdict, post);
+        let out = match self.controller().work.start() {
+            Some(_work) => act_int32(self, reason, value, verdict, post),
+            None => self.controller().ended_int32(reason, value, verdict),
+        };
         match out.verdict {
             WriteVerdict::Refuse { .. } => out.print(
                 TraceMask::ERROR,
@@ -972,6 +1085,9 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
 
     fn store_int32(&mut self, reason: usize, mut out: WriteOutcome<i32>) -> WriteOutcome<i32> {
         let value = out.verdict.kept();
+        let Some(_work) = self.controller().work.start() else {
+            return out;
+        };
         let c = self.controller();
         let p = c.params;
         let mut updates = Vec::new();

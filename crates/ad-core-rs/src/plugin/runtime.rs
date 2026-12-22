@@ -48,10 +48,12 @@ use super::channel::{
     Admission, ArrayMessage, NDArrayOutput, NDArrayReceiver, NDArraySender, PublishOutcome,
     WeakNDArraySender, ndarray_channel, publish_each,
 };
+use super::file_controller::FileEnd;
 use super::params::PluginBaseParams;
 use super::wiring::WiringRegistry;
 
 mod delivery;
+mod exit;
 use delivery::{Delivery, Routed, SortCounters};
 
 /// Message sent through the param channel from control plane to data plane.
@@ -74,6 +76,13 @@ enum PluginParamMsg {
     /// while an older array still waits in the queue would retroactively
     /// change how that array is processed.
     Barrier(std::sync::mpsc::SyncSender<()>),
+    /// The IOC is ending ([`exit`]): the input is closed to new arrays, those
+    /// queued are processed until `drain_until` and the rest dropped, and the
+    /// loop ends. `done` is dropped, never sent, once the file is closed.
+    End {
+        drain_until: std::time::Instant,
+        done: std::sync::mpsc::SyncSender<()>,
+    },
     /// Acknowledged as soon as it is read, so every earlier `Change` has been
     /// applied but the array queue may still hold work.
     #[cfg(test)]
@@ -1544,6 +1553,12 @@ pub trait NDPluginProcess: Send + Sync + 'static {
     /// frames (e.g. NDPluginTimeSeries.cpp:132). Called once, after
     /// `register_params`, with the plugin's own pool in it.
     fn bind_pool(&mut self, _pool: PluginPool) {}
+
+    /// The files of a plugin that writes any, for the runtime to close as the
+    /// data loop ends.
+    fn file_end(&self) -> Option<&dyn FileEnd> {
+        None
+    }
 
     /// How many `(NDArrayPort, NDArrayAddr)` pairs this plugin reads as its
     /// array sources: the pair at address `a` for every `a` below this.
@@ -4112,6 +4127,9 @@ pub fn create_plugin_runtime_with_output<P: NDPluginProcess>(
 
     // Clone port handle for the data thread to write params back
     let port_handle = port_runtime.port_handle().clone();
+    if processor.file_end().is_some() {
+        exit::register(port_name, &handle_param_tx);
+    }
 
     // Shared processor (accessible from data thread)
     let array_outputs: Vec<_> = std::iter::once(output)
@@ -4619,6 +4637,11 @@ fn plugin_data_loop<P: NDPluginProcess>(
         let mut enabled = false;
         let mut blocking = blocking_callbacks;
         let mut min_callback_time = 0.0;
+        // The limit on the arrays queued before the IOC's end, and what tells
+        // the exit that this block is left.
+        let mut drain_limit: Option<std::pin::Pin<Box<epics_libcom_rs::runtime::task::Sleep>>> =
+            None;
+        let mut _done = None;
 
         loop {
             // Release held barriers once the array queue is empty AND every
@@ -4644,6 +4667,17 @@ fn plugin_data_loop<P: NDPluginProcess>(
                         // waiter is not an error.
                         Some(PluginParamMsg::Barrier(ack)) => {
                             held_barriers.push(ack);
+                        }
+                        Some(PluginParamMsg::End { drain_until, done }) => {
+                            array_rx.close();
+                            let left = drain_until
+                                .saturating_duration_since(std::time::Instant::now());
+                            drain_limit = Some(Box::pin(
+                                epics_libcom_rs::runtime::task::Sleep::until(
+                                    epics_libcom_rs::runtime::task::deadline_from_now(left),
+                                ),
+                            ));
+                            _done = Some(done);
                         }
                         #[cfg(test)]
                         Some(PluginParamMsg::Fence(ack)) => {
@@ -5147,6 +5181,65 @@ fn plugin_data_loop<P: NDPluginProcess>(
                         )
                         .await;
                 }
+                _ = async { drain_limit.as_mut().unwrap().as_mut().await }, if drain_limit.is_some() => {
+                    drain_limit = None;
+                    let mut dropped = held.drain(..).count() as i32;
+                    while array_rx.try_recv_msg().is_some() {
+                        dropped += 1;
+                    }
+                    if dropped > 0 {
+                        epics_libcom_rs::stderr_println!(
+                            "{sender_port_name}: {dropped} arrays still queued as the IOC ends \
+                             are dropped"
+                        );
+                        let out = {
+                            let guard = shared.lock();
+                            guard.dropped_arrays.fetch_add(dropped, Ordering::AcqRel);
+                            guard.dropped_arrays_only_batch(ParamBatch::new(&callbacks_gate))
+                        };
+                        out.flush(&mut callbacks_gate);
+                    }
+                }
+            }
+        }
+
+        // The frames the callback threads still have are counted before their
+        // file is closed.
+        pool.shutdown();
+        while let Some(item) = done_rx.recv().await {
+            complete_frame(
+                &shared,
+                &delivery,
+                item,
+                &mut callbacks_gate,
+                &mut scatter_cursor,
+            )
+            .await;
+        }
+        if let Some(files) = processor.file_end() {
+            let attributes = shared.lock().attributes.clone();
+            let ended = files.end_file(&mut PortPost::of(Some(&attributes)));
+            let output = {
+                let mut guard = shared.lock();
+                let port = &guard.port_handle;
+                for (mask, line) in &ended.trace {
+                    port.trace().output(port.port_name(), *mask, line);
+                }
+                guard.change_output(
+                    &callbacks_gate,
+                    ParamChangeResult::updates(ended.param_updates),
+                )
+            };
+            if let Some(output) = output {
+                output
+                    .complete(
+                        &shared,
+                        &mut callbacks_gate,
+                        &delivery,
+                        &mut scatter_cursor,
+                        SectionScope::default(),
+                    )
+                    .await;
             }
         }
     });

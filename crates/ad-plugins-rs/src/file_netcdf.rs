@@ -7,7 +7,7 @@ use ad_core_rs::error::{ADError, ADResult};
 use ad_core_rs::ndarray::{NDArray, NDDataType, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::{FileAttributes, NDFileOpenMode, NDFileWriter};
-use ad_core_rs::plugin::file_controller::{FileControl, FilePluginController};
+use ad_core_rs::plugin::file_controller::{FileControl, FileEnd, FilePluginController};
 use ad_core_rs::plugin::runtime::{NDPluginProcess, PluginAttributes, PluginPool, ProcessResult};
 
 use parking_lot::Mutex;
@@ -816,6 +816,10 @@ impl NDPluginProcess for NetcdfFileProcessor {
         let mut post = ad_core_rs::plugin::runtime::PortPost::of(self.attributes.as_ref());
         let mut ctrl = self.ctrl.lock();
         ctrl.process_array(array, &mut post)
+    }
+
+    fn file_end(&self) -> Option<&dyn FileEnd> {
+        Some(&self.ctrl)
     }
 
     fn bind_attributes(&mut self, attributes: PluginAttributes) {
@@ -2184,5 +2188,22 @@ mod tests {
         }
         drop(file);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn an_exit_closes_a_stream_file() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.nc");
+        let _plugin = crate::test_util::exit_while_streaming(
+            "NETCDF_EXIT",
+            NetcdfFileProcessor::new(),
+            &file,
+            &[],
+        );
+        let data = H5File::open(&file).unwrap().dataset(VAR_NAME).unwrap();
+        assert_eq!(data.shape().unwrap(), [3, 4, 4]);
     }
 }

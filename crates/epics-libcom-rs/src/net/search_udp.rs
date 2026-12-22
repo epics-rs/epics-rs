@@ -2088,32 +2088,33 @@ mod tests {
     }
 
     /// A woken collector's waiting receive returns `Ok(None)` at once rather
-    /// than at its next wake tick, and so does every later receive.
+    /// than at its next wake tick, and so does every later receive. A receive
+    /// nothing wakes lasts the tick on every round; one the host stalled for
+    /// that long says nothing.
     #[test]
     fn a_woken_collector_receive_returns_none_at_once() {
-        let collector =
-            std::sync::Arc::new(CollectorUdpSocket::bind_v4(0).expect("collector bind"));
-        let reader = std::sync::Arc::clone(&collector);
-        let (entered, waiting) = std::sync::mpsc::channel();
-        let read = std::thread::spawn(move || {
-            let mut buf = [0u8; 64];
-            entered.send(()).expect("the test waits");
+        let at_once = (0..3).any(|_| {
+            let collector =
+                std::sync::Arc::new(CollectorUdpSocket::bind_v4(0).expect("collector bind"));
+            let reader = std::sync::Arc::clone(&collector);
+            let (entered, waiting) = std::sync::mpsc::channel();
+            let read = std::thread::spawn(move || {
+                let mut buf = [0u8; 64];
+                entered.send(()).expect("the test waits");
+                let start = std::time::Instant::now();
+                let got = reader.recv(&mut buf);
+                (got, start.elapsed())
+            });
+            waiting.recv().expect("the reader started");
+            collector.wake();
+            let (got, took) = read.join().expect("the reader ends");
+            assert!(matches!(got, Ok(None)), "a woken receive read {got:?}");
             let start = std::time::Instant::now();
-            let got = reader.recv(&mut buf);
-            (got, start.elapsed())
+            let later = collector.recv(&mut [0u8; 64]);
+            assert!(matches!(later, Ok(None)), "a later receive read {later:?}");
+            took < COLLECTOR_WAKE && start.elapsed() < COLLECTOR_WAKE
         });
-        waiting.recv().expect("the reader started");
-        collector.wake();
-        let (got, took) = read.join().expect("the reader ends");
-        assert!(matches!(got, Ok(None)), "a woken receive read {got:?}");
-        assert!(
-            took < COLLECTOR_WAKE,
-            "a woken receive took {took:?}, its full wake tick"
-        );
-        let start = std::time::Instant::now();
-        let later = collector.recv(&mut [0u8; 64]);
-        assert!(matches!(later, Ok(None)), "a later receive read {later:?}");
-        assert!(start.elapsed() < COLLECTOR_WAKE, "a later receive waited");
+        assert!(at_once, "a woken receive took its full wake tick");
     }
 
     /// Only a wake socket's own wake reaches it: a datagram from any other

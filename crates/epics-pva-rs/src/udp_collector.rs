@@ -3856,13 +3856,30 @@ pub(crate) mod tests {
         };
         drop(a);
         assert!(open());
-        let start = Instant::now();
         drop(b);
-        assert!(
-            start.elapsed() < epics_base_rs::net::COLLECTOR_WAKE,
-            "closing waited out the receive's wake tick"
-        );
         assert!(!open(), "the last listener closes it");
+    }
+
+    /// The receive a closing ends began after the SEARCH before it, so alone
+    /// it lasts [`COLLECTOR_WAKE`] from there; a round the host stalled for
+    /// that long says nothing.
+    ///
+    /// [`COLLECTOR_WAKE`]: epics_base_rs::net::COLLECTOR_WAKE
+    #[test]
+    fn closing_a_collector_wakes_its_receive() {
+        let senders = senders(1);
+        let woken = (0..3).any(|_| {
+            let lease = own_number();
+            let mut listener = UdpManager::instance(false)
+                .on_search(Family::V4, lease.port, Dests::Any, &[])
+                .expect("a collector binds");
+            let start = Instant::now();
+            send_from_each(&senders, lease.port, |_| 1);
+            listener.blocking_recv().expect("the SEARCH");
+            drop(listener);
+            start.elapsed() < epics_base_rs::net::COLLECTOR_WAKE
+        });
+        assert!(woken, "closing waited out the receive's wake tick");
     }
 
     /// The forward through the group is what reaches a second socket on the

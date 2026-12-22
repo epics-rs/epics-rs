@@ -116,13 +116,7 @@ pub fn value_matches_descriptor(
         // `struct_id` let `value: Int` ride out under an
         // `NTScalar<Double>` descriptor of the same id.
         (PvField::Structure(s), FieldDesc::Structure { struct_id, fields }) => {
-            if &s.struct_id != struct_id {
-                return Err(ValueDescMismatch::StructureIdMismatch {
-                    desc_id: struct_id.clone(),
-                    value_id: s.struct_id.clone(),
-                });
-            }
-            structure_fields_match(s, fields)
+            structure_matches(s, struct_id, fields)
         }
         // Structure array: every present element must carry the
         // descriptor's element `struct_id`, then match its field list.
@@ -135,16 +129,8 @@ pub fn value_matches_descriptor(
         // diagnostics see `other_t`, every peer decodes `row_t`. A `None`
         // (absent) element emits a presence byte only and cannot corrupt.
         (PvField::StructureArray(items), FieldDesc::StructureArray { struct_id, fields }) => {
-            for elem in items.iter().flatten() {
-                if &elem.struct_id != struct_id {
-                    return Err(ValueDescMismatch::StructureIdMismatch {
-                        desc_id: struct_id.clone(),
-                        value_id: elem.struct_id.clone(),
-                    });
-                }
-                structure_fields_match(elem, fields)?;
-            }
-            Ok(())
+            let mut rows = items.iter().flatten();
+            rows.try_for_each(|row| structure_matches(row, struct_id, fields))
         }
         // Union: a null selector (`< 0`) encodes as the 0xFF null marker
         // and cannot corrupt. An in-range selector picks a variant whose
@@ -224,10 +210,11 @@ fn check_marked(
         };
     };
     let mut child_bit = bit + 1;
+    let mut pairing = Pairing::default();
     for (i, (name, child_desc)) in fields.iter().enumerate() {
         let span = child_desc.total_bits();
-        match field_at(s, i, name) {
-            Some(child) => check_marked(child_desc, marks, child_bit, child)?,
+        match pairing.find(fields, i, &s.fields) {
+            Some(at) => check_marked(child_desc, marks, child_bit, &s.fields[at].1)?,
             None => {
                 if marked_below(child_bit, child_bit + span) {
                     return Err(ValueDescMismatch::MissingField { name: name.clone() });
@@ -260,10 +247,12 @@ pub(crate) fn copy_marked(
         return;
     };
     let mut child_bit = bit + 1;
+    let (mut from, mut to) = (Pairing::default(), Pairing::default());
     for (i, (name, child_desc)) in fields.iter().enumerate() {
-        if let Some(d) = field_at(ds, i, name) {
-            match field_at_mut(cs, i, name) {
-                Some(c) => copy_marked(child_desc, marks, child_bit, d, c),
+        if let Some(at) = from.find(fields, i, &ds.fields) {
+            let d = &ds.fields[at].1;
+            match to.find(fields, i, &cs.fields) {
+                Some(at) => copy_marked(child_desc, marks, child_bit, d, &mut cs.fields[at].1),
                 None => {
                     let mut c = d.clone();
                     copy_marked(child_desc, marks, child_bit, d, &mut c);
@@ -275,24 +264,45 @@ pub(crate) fn copy_marked(
     }
 }
 
-/// The field named `name`, trying position `i` first: a value built from
-/// the descriptor keeps its order, so the lookup is O(1) on that path.
-fn field_at<'a>(s: &'a PvStructure, i: usize, name: &str) -> Option<&'a PvField> {
-    match s.fields.get(i) {
-        Some((n, v)) if n == name => Some(v),
-        _ => s.get_field(name),
+/// Pairs the members of one member list with another's: the nth member of a
+/// name with the nth of that name, which is the same position when both keep
+/// their type's order. A type may repeat a name, so a lookup by name alone
+/// takes one member for another.
+#[derive(Default)]
+pub(crate) struct Pairing {
+    /// Leading positions known to hold the same name in both lists.
+    same: usize,
+}
+
+impl Pairing {
+    /// The member of `there` that pairs with `here[i]`. One `Pairing` serves
+    /// one pair of lists.
+    pub(crate) fn find<A, B>(
+        &mut self,
+        here: &[(String, A)],
+        i: usize,
+        there: &[(String, B)],
+    ) -> Option<usize> {
+        while self.same <= i
+            && there
+                .get(self.same)
+                .is_some_and(|t| t.0 == here[self.same].0)
+        {
+            self.same += 1;
+        }
+        if i < self.same {
+            return Some(i);
+        }
+        let name = &here[i].0;
+        let nth = here[self.same..i].iter().filter(|m| m.0 == *name).count();
+        (self.same..there.len())
+            .filter(|&at| there[at].0 == *name)
+            .nth(nth)
     }
 }
 
-fn field_at_mut<'a>(s: &'a mut PvStructure, i: usize, name: &str) -> Option<&'a mut PvField> {
-    let hit = matches!(s.fields.get(i), Some((n, _)) if n == name);
-    if hit {
-        s.fields.get_mut(i).map(|(_, v)| v)
-    } else {
-        s.get_field_mut(name)
-    }
-}
-
+/// Whether `s` is a structure of type `struct_id`/`fields`.
+///
 /// A full value must carry the descriptor's exact member set: every
 /// descriptor field present (and fitting), and no field the descriptor
 /// does not name.
@@ -313,22 +323,34 @@ fn field_at_mut<'a>(s: &'a mut PvStructure, i: usize, name: &str) -> Option<&'a 
 /// merged against the prior complete value (`fill_unmarked_from_prior`)
 /// into a complete value *before* reaching this check — so a checked
 /// path only ever validates a structurally-complete value.
-fn structure_fields_match(
+pub(super) fn structure_matches(
     s: &PvStructure,
+    struct_id: &str,
     fields: &[(String, FieldDesc)],
 ) -> Result<(), ValueDescMismatch> {
-    for (name, child_desc) in fields {
-        match s.get_field(name) {
-            Some(child_val) => value_matches_descriptor(child_val, child_desc)?,
+    if s.struct_id != struct_id {
+        return Err(ValueDescMismatch::StructureIdMismatch {
+            desc_id: struct_id.to_string(),
+            value_id: s.struct_id.clone(),
+        });
+    }
+    let mut pairing = Pairing::default();
+    for (i, (name, child_desc)) in fields.iter().enumerate() {
+        match pairing.find(fields, i, &s.fields) {
+            Some(at) => value_matches_descriptor(&s.fields[at].1, child_desc)?,
             None => return Err(ValueDescMismatch::MissingField { name: name.clone() }),
         }
     }
-    for (name, _) in &s.fields {
-        if !fields.iter().any(|(n, _)| n == name) {
-            return Err(ValueDescMismatch::UnexpectedField { name: name.clone() });
-        }
+    if s.fields.len() == fields.len() {
+        return Ok(());
     }
-    Ok(())
+    let mut pairing = Pairing::default();
+    match (0..s.fields.len()).find(|&i| pairing.find(&s.fields, i, fields).is_none()) {
+        Some(i) => Err(ValueDescMismatch::UnexpectedField {
+            name: s.fields[i].0.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Validate a union selector and, when it selects a variant, the held
@@ -991,5 +1013,41 @@ mod tests {
             cur,
             alarmed_value(ScalarValue::Int(5), ScalarValue::Int(0), "ok")
         );
+    }
+
+    /// A type that names a member twice describes a value whose members have
+    /// those types in that order, and no other.
+    #[test]
+    fn members_of_one_name_are_checked_in_place() {
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("x".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("x".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let double = || ("x".to_string(), PvField::Scalar(ScalarValue::Double(1.5)));
+        let int = |x| ("x".to_string(), PvField::Scalar(ScalarValue::Int(x)));
+        let of = |fields| {
+            PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields,
+            })
+        };
+        assert!(value_matches_descriptor(&of(vec![double(), int(1)]), &desc).is_ok());
+        for wrong in [
+            vec![int(1), double()],
+            vec![double()],
+            vec![double(), int(1), int(1)],
+        ] {
+            assert!(value_matches_descriptor(&of(wrong), &desc).is_err());
+        }
+
+        let mut marks = crate::proto::BitSet::new();
+        marks.set(2);
+        let mut cur = of(vec![double(), int(1)]);
+        copy_marked(&desc, &marks, 0, &of(vec![double(), int(2)]), &mut cur);
+        assert_eq!(cur, of(vec![double(), int(2)]));
     }
 }

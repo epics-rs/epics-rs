@@ -131,7 +131,7 @@ pub enum TokenError {
     Base64(String),
     #[error("json decode failed: {0}")]
     Json(String),
-    #[error("unknown issuer key id: {0}")]
+    #[error("unknown issuer key id: {0:?}")]
     UnknownIssuer(String),
     #[error("invalid signature")]
     BadSignature,
@@ -397,6 +397,20 @@ mod tests {
         matches!(err, TokenError::UnknownIssuer(_))
             .then_some(())
             .expect("expected UnknownIssuer");
+    }
+
+    #[test]
+    fn an_unknown_issuer_is_quoted_in_the_error() {
+        let issuer = TokenIssuer::generate("x\nERROR forged \x1b[2J");
+        let binding = fake_binding(b"fake-cert-der");
+        let tok = issuer.issue("alice", &[], 3600, "server-a", Some(&binding));
+        let err = TokenVerifier::new()
+            .verify(&tok, Some(&binding))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            r#"unknown issuer key id: "x\nERROR forged \u{1b}[2J""#
+        );
     }
 
     #[test]

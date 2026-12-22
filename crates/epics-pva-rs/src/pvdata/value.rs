@@ -247,31 +247,35 @@ impl Value {
     /// marked field is copied in as pvxs `copyIn` copies it; a union or
     /// `any` source passes the value it holds (data.cpp:750).
     pub fn assign(&mut self, other: &Value) -> Result<(), ValueError> {
-        for path in other.iter_marked() {
-            let src_desc = other.desc_at(&path);
+        for member in other.marked_members() {
+            let src_desc = member_desc(&other.desc, &member);
             let is_node = matches!(src_desc, Some(FieldDesc::Structure { .. }));
-            let Some(dst_desc) = self.desc_at(&path) else {
+            let Some(dst_desc) = member_desc(&self.desc, &member) else {
                 if is_node {
                     continue;
                 }
-                return Err(ValueError::NoField(path));
+                return Err(ValueError::NoField(member.join(".")));
             };
-            let Some(src_field) = other.lookup_field(&path) else {
+            let Some(src_field) = member_field(&other.field, &member) else {
                 continue;
             };
             if !is_node {
                 let out = Src::of(src_desc, src_field)
-                    .and_then(|src| copy_in(dst_desc, self.lookup_field(&path), src))
+                    .and_then(|src| copy_in(dst_desc, member_field(&self.field, &member), src))
                     .map_err(|miss| match miss {
-                        Miss::NoField => ValueError::NoField(path.clone()),
+                        Miss::NoField => ValueError::NoField(member.join(".")),
                         Miss::NoConvert => ValueError::NoConvert {
-                            path: path.clone(),
+                            path: member.join("."),
                             target: dst_desc.to_string(),
                         },
                     })?;
-                let _ = self.write_field(&path, out);
+                if let Some(held) = member_field_mut(&mut self.field, &member) {
+                    *held = out;
+                }
             }
-            let _ = self.mark(&path);
+            if let Some((bit, _)) = self.desc.bit_span_of(member) {
+                self.marks.set(bit);
+            }
         }
         Ok(())
     }
@@ -284,7 +288,8 @@ impl Value {
     /// `timeStamp` structure nodes, not only scalar leaves. Use
     /// [`Self::iter_all_leaves`] for leaf-only iteration.
     pub fn iter_all(&self) -> impl Iterator<Item = String> + '_ {
-        walk_all_paths(&self.desc, "").into_iter()
+        let members = walk_members(&self.desc).into_iter();
+        members.map(|member| member.join("."))
     }
 
     /// Iterate only leaf field paths (no structure nodes), depth-first.
@@ -309,42 +314,16 @@ impl Value {
     /// mark is therefore visible here and flows through
     /// [`Self::assign`], where the previous leaf-only walk dropped it.
     pub fn iter_marked(&self) -> Vec<String> {
-        walk_all_paths(&self.desc, "")
-            .into_iter()
-            .filter(|p| self.is_marked(p))
-            .collect()
+        let marked = self.marked_members();
+        marked.map(|member| member.join(".")).collect()
     }
 
     // ── internal helpers ─────────────────────────────────────────────
 
-    /// Resolve a dotted path to the leaf [`FieldDesc`], descending only
-    /// through structure nodes. Shared traversal for the scalar and
-    /// compound copy paths.
-    fn desc_at(&self, path: &str) -> Option<&FieldDesc> {
-        let mut cur: &FieldDesc = &self.desc;
-        for seg in path.split('.').filter(|s| !s.is_empty()) {
-            match cur {
-                FieldDesc::Structure { fields, .. } => {
-                    cur = &fields.iter().find(|(n, _)| n == seg)?.1;
-                }
-                _ => return None,
-            }
-        }
-        Some(cur)
-    }
-
-    /// Resolve a dotted path to the leaf [`PvField`], descending only
-    /// through structure nodes. Used by [`Self::assign`], whose paths
-    /// always come from the descriptor's structure walk.
-    fn lookup_field(&self, path: &str) -> Option<&PvField> {
-        let mut field = &self.field;
-        for seg in path.split('.').filter(|s| !s.is_empty()) {
-            match field {
-                PvField::Structure(s) => field = s.get_field(seg)?,
-                _ => return None,
-            }
-        }
-        Some(field)
+    /// The names leading to each marked member, in bit order.
+    fn marked_members(&self) -> impl Iterator<Item = Vec<&str>> {
+        let members = walk_members(&self.desc).into_iter().zip(1..);
+        members.filter_map(|(member, bit)| self.marks.get(bit).then_some(member))
     }
 
     fn lookup_scalar(&self, path: &str) -> Result<ScalarValue, ValueError> {
@@ -442,38 +421,6 @@ impl Value {
         });
         self.desc.bit_span_of(names).map(|(bit, _)| bit)
     }
-
-    /// Replace the whole [`PvField`] at a dotted path, descending only
-    /// through structure nodes, for [`Self::assign`].
-    fn write_field(&mut self, path: &str, value: PvField) -> Result<(), ValueError> {
-        let segs: Vec<&str> = path.split('.').filter(|s| !s.is_empty()).collect();
-        Self::write_field_in(&mut self.field, &segs, value, path)
-    }
-
-    fn write_field_in(
-        field: &mut PvField,
-        segs: &[&str],
-        value: PvField,
-        full_path: &str,
-    ) -> Result<(), ValueError> {
-        if segs.is_empty() {
-            *field = value;
-            return Ok(());
-        }
-        let head = segs[0];
-        let tail = &segs[1..];
-        match field {
-            PvField::Structure(s) => {
-                for (n, f) in s.fields.iter_mut() {
-                    if n == head {
-                        return Self::write_field_in(f, tail, value, full_path);
-                    }
-                }
-                Err(ValueError::NoField(full_path.into()))
-            }
-            _ => Err(ValueError::NoField(full_path.into())),
-        }
-    }
 }
 
 impl std::fmt::Debug for Value {
@@ -540,29 +487,47 @@ fn default_scalar(t: ScalarType) -> ScalarValue {
     }
 }
 
-/// Walk every field path — structure nodes and leaves — in pvData bit
-/// order (§5.4), excluding the root. Each node's path is emitted before
-/// its descendants, matching the depth-first bit numbering in
-/// [`FieldDesc::bit_for_path`]: e.g. an `NTScalar` yields `value`,
-/// `alarm`, `alarm.severity`, …, `timeStamp`, `timeStamp.secondsPastEpoch`, …
-/// — pvxs `iall()`'s 9 descendants.
-fn walk_all_paths(desc: &FieldDesc, prefix: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    if let FieldDesc::Structure { fields, .. } = desc {
-        for (name, child) in fields {
-            let path = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}.{name}")
-            };
-            // The node itself occupies a bit before any of its children.
-            out.push(path.clone());
-            if matches!(child, FieldDesc::Structure { .. }) {
-                out.extend(walk_all_paths(child, &path));
+/// The names leading to every member, structure nodes and leaves alike, in
+/// pvData bit order (§5.4) without the root: the one at `i` has bit `i + 1`.
+/// Names and not a path, which cannot spell every name the wire allows.
+fn walk_members(desc: &FieldDesc) -> Vec<Vec<&str>> {
+    fn walk<'a>(desc: &'a FieldDesc, at: &mut Vec<&'a str>, out: &mut Vec<Vec<&'a str>>) {
+        if let FieldDesc::Structure { fields, .. } = desc {
+            for (name, child) in fields {
+                at.push(name);
+                out.push(at.clone());
+                walk(child, at, out);
+                at.pop();
             }
         }
     }
+    let mut out = Vec::new();
+    walk(desc, &mut Vec::new(), &mut out);
     out
+}
+
+/// The type of a member [`walk_members`] names.
+fn member_desc<'a>(desc: &'a FieldDesc, member: &[&str]) -> Option<&'a FieldDesc> {
+    member.iter().try_fold(desc, |desc, name| match desc {
+        FieldDesc::Structure { .. } => struct_child_desc(Some(desc), name),
+        _ => None,
+    })
+}
+
+/// What `field` holds for a member [`walk_members`] names.
+fn member_field<'a>(field: &'a PvField, member: &[&str]) -> Option<&'a PvField> {
+    member.iter().try_fold(field, |field, name| match field {
+        PvField::Structure(s) => s.get_field(name),
+        _ => None,
+    })
+}
+
+/// Mutable counterpart of [`member_field`].
+fn member_field_mut<'a>(field: &'a mut PvField, member: &[&str]) -> Option<&'a mut PvField> {
+    member.iter().try_fold(field, |field, name| match field {
+        PvField::Structure(s) => s.get_field_mut(name),
+        _ => None,
+    })
 }
 
 /// One parsed segment of a high-level value path.
@@ -2309,6 +2274,32 @@ mod tests {
         assert!(v.lookup("value->floatValue").is_none());
     }
 
+    /// A marked member is copied under any name the wire gave it, also one a
+    /// path cannot spell.
+    #[test]
+    fn assign_copies_a_member_whose_name_is_no_path() {
+        let names = ["a.b", "c[0]", "d->e", "", "plain"];
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: names
+                .map(|n| (n.to_string(), FieldDesc::Scalar(ScalarType::Int)))
+                .to_vec()
+                .into(),
+        };
+        let mut held = PvStructure::new("");
+        for (n, i) in names.into_iter().zip(1..) {
+            held.fields
+                .push((n.into(), PvField::Scalar(ScalarValue::Int(i))));
+        }
+        let mut src = Value::from_parts(desc.clone(), PvField::Structure(held), BitSet::new());
+        src.mark_all();
+        assert_eq!(src.iter_marked(), names);
+        let mut dst = Value::create_from(desc);
+        dst.assign(&src).unwrap();
+        assert_eq!(dst.field(), src.field());
+        assert_eq!(dst.iter_marked(), names);
+    }
+
     #[test]
     fn lookup_structure_array_element_field() {
         let mut elem = PvStructure::new("");
@@ -2432,7 +2423,7 @@ mod tests {
         );
         let mut dst = Value::create_from((*src.desc).clone());
         dst.assign(&src).unwrap();
-        match dst.lookup_field("value").unwrap() {
+        match dst.lookup("value").unwrap() {
             PvField::ScalarArray(v) => {
                 assert_eq!(v.len(), 2);
                 assert_eq!(v[1], ScalarValue::Double(2.5));
@@ -2457,7 +2448,7 @@ mod tests {
         };
         let mut dst = Value::create_from(dst_desc);
         dst.assign(&src).unwrap();
-        match dst.lookup_field("value").unwrap() {
+        match dst.lookup("value").unwrap() {
             PvField::ScalarArray(v) => {
                 assert_eq!(v[0], ScalarValue::Long(7));
                 assert_eq!(v[1], ScalarValue::Long(8));
@@ -2486,7 +2477,7 @@ mod tests {
         );
         let mut dst = Value::create_from((*src.desc).clone());
         dst.assign(&src).unwrap();
-        match dst.lookup_field("u").unwrap() {
+        match dst.lookup("u").unwrap() {
             PvField::Union {
                 selector, value, ..
             } => {
@@ -2533,7 +2524,7 @@ mod tests {
         };
         let mut dst = Value::create_from(dst_desc);
         dst.assign(&src).unwrap();
-        match dst.lookup_field("u").unwrap() {
+        match dst.lookup("u").unwrap() {
             PvField::Union {
                 selector,
                 variant_name,
@@ -2615,7 +2606,7 @@ mod tests {
         };
         let mut dst = Value::create_from(dst_desc);
         dst.assign(&src).unwrap();
-        match dst.lookup_field("ua").unwrap() {
+        match dst.lookup("ua").unwrap() {
             PvField::UnionArray(items) => {
                 assert_eq!(items.len(), 2);
                 let it = items[0].as_ref().expect("present element");
@@ -2640,7 +2631,7 @@ mod tests {
         );
         let mut dst = Value::create_from((*src.desc).clone());
         dst.assign(&src).unwrap();
-        match dst.lookup_field("any").unwrap() {
+        match dst.lookup("any").unwrap() {
             PvField::Variant(v) => {
                 assert_eq!(v.value, PvField::Scalar(ScalarValue::Int(99)));
             }
@@ -2665,7 +2656,7 @@ mod tests {
         );
         let mut dst = Value::create_from((*src.desc).clone());
         dst.assign(&src).unwrap();
-        match dst.lookup_field("rows").unwrap() {
+        match dst.lookup("rows").unwrap() {
             PvField::StructureArray(rows) => {
                 assert_eq!(rows.len(), 1);
                 let row = rows[0].as_ref().expect("present element");
@@ -2722,7 +2713,7 @@ mod tests {
         };
         let mut dst = Value::create_from(dst_desc);
         dst.assign(&src).unwrap();
-        match dst.lookup_field("rows").unwrap() {
+        match dst.lookup("rows").unwrap() {
             PvField::StructureArray(rows) => {
                 assert_eq!(rows.len(), 2);
                 let row = rows[0].as_ref().expect("present element");

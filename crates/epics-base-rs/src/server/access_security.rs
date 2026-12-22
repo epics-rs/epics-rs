@@ -958,13 +958,8 @@ fn report_asg_inp_refused(
     let Some(rec) = db.get_record(record) else {
         return;
     };
-    let (native, (asg, asl)) = {
-        let rec = rec.read();
-        (
-            rec.resolve_field(field),
-            (rec.common.text.asg.clone(), rec.common.asl),
-        )
-    };
+    let native = rec.read().resolve_field(field);
+    let (asg, asl) = rec.access_security(field);
     let level = config.map_or(AccessLevel::ReadWrite, |c| {
         // asCa's libca circuit names itself as `cac.cpp:176-178` does.
         let user = crate::runtime::env::user_name().unwrap_or_default();
@@ -1845,8 +1840,8 @@ impl AccessSecurityConfig {
     /// Convenience that omits the ASL gate (treats every rule as
     /// applicable). Equivalent to `check_access_asl(..., 0)` with
     /// rules typically declared at level 0/1. New code should call
-    /// [`Self::check_access_asl`] so a per-record ASL can correctly
-    /// disable a rule whose level is below the record's ASL.
+    /// [`Self::check_access_asl`] so a rule whose level is below the
+    /// field's ASL is skipped.
     pub fn check_access(
         &self,
         asg_name: impl AsRef<[u8]>,
@@ -1867,11 +1862,11 @@ impl AccessSecurityConfig {
         asg_name: impl AsRef<[u8]>,
         host: impl AsRef<[u8]>,
         user: impl AsRef<[u8]>,
-        record_asl: u8,
+        asl: u8,
         method: &str,
         authority: &str,
     ) -> AccessLevel {
-        self.check_access_method_trap(asg_name, host, user, record_asl, method, authority)
+        self.check_access_method_trap(asg_name, host, user, asl, method, authority)
             .0
     }
 
@@ -1900,7 +1895,7 @@ impl AccessSecurityConfig {
         host: impl AsRef<[u8]>,
         user: impl AsRef<[u8]>,
         roles: &[crate::types::PvString],
-        record_asl: u8,
+        asl: u8,
         method: &str,
         authority: &str,
     ) -> (AccessLevel, bool) {
@@ -1912,7 +1907,7 @@ impl AccessSecurityConfig {
             host.as_ref(),
             user.as_ref(),
             roles,
-            record_asl,
+            asl,
             method,
             authority,
         )
@@ -1923,7 +1918,7 @@ impl AccessSecurityConfig {
         asg_name: impl AsRef<[u8]>,
         host: impl AsRef<[u8]>,
         user: impl AsRef<[u8]>,
-        record_asl: u8,
+        asl: u8,
         method: &str,
         authority: &str,
     ) -> (AccessLevel, bool) {
@@ -1962,7 +1957,7 @@ impl AccessSecurityConfig {
             host.as_ref(),
             user.as_ref(),
             &[],
-            record_asl,
+            asl,
             method,
             authority,
         )
@@ -1981,7 +1976,7 @@ impl AccessSecurityConfig {
         host: &[u8],
         user: &[u8],
         roles: &[crate::types::PvString],
-        record_asl: u8,
+        asl: u8,
         method: &str,
         authority: &str,
     ) -> (AccessLevel, bool) {
@@ -2005,7 +2000,7 @@ impl AccessSecurityConfig {
             if rule_rank(rule_access(rule)) <= rule_rank(access) {
                 continue;
             }
-            if i32::from(record_asl) > rule.level {
+            if i32::from(asl) > rule.level {
                 continue;
             }
             // UAG: only consulted when the rule scopes one. An empty
@@ -2092,20 +2087,20 @@ impl AccessSecurityConfig {
             .or_else(|| self.asg.get(b"DEFAULT".as_slice()))
     }
 
-    /// Check access taking the per-record ASL into account.
+    /// Check access taking the field's ASL into account.
     ///
     /// Per epics-base `asLibRoutines.c::asCompute`: a rule with
-    /// `RULE(N, …)` only applies when the record's ASL ≤ N. The
-    /// canonical example is `RULE(0, READ) RULE(1, WRITE)` — every
-    /// record is readable, but only records with ASL ≥ 1 are
-    /// writable. Without this gate, a low-ASL record's protection
-    /// is silently equivalent to ASL 0.
+    /// `RULE(N, …)` only applies when the field's ASL ≤ N. The
+    /// canonical example is `RULE(1, READ) RULE(0, WRITE)` — every
+    /// field is readable, but only the `asl(ASL0)` ones are writable.
+    /// A record channel's group and level come from
+    /// [`RecordCell::access_security`](crate::server::record::RecordCell::access_security).
     pub fn check_access_asl(
         &self,
         asg_name: impl AsRef<[u8]>,
         host: impl AsRef<[u8]>,
         user: impl AsRef<[u8]>,
-        record_asl: u8,
+        asl: u8,
     ) -> AccessLevel {
         // Forward to the method-aware path with default scopes
         // (any method, any authority). Mirrors epics-base PR #563:
@@ -2113,7 +2108,7 @@ impl AccessSecurityConfig {
         // every authentication method and authority. New code should
         // call `check_access_method` directly when method/authority
         // negotiation is observable.
-        self.check_access_method(asg_name, host, user, record_asl, "", "")
+        self.check_access_method(asg_name, host, user, asl, "", "")
     }
 }
 

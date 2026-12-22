@@ -129,8 +129,8 @@ pub struct PvDatabaseSource {
     /// The type-state access gate is the only ACF
     /// surface on this source. The gate holds an `Arc` clone of
     /// the caller's `AcfCell` (so hot-swap via that cell is
-    /// visible) plus a per-name `(ASG, ASL)` resolver that reads
-    /// the live record's `common.text.asg` / `common.asl`. Wire-layer
+    /// visible) plus a per-name `(ASG, ASL)` resolver, which asks
+    /// `RecordCell::access_security` of the live record. Wire-layer
     /// `*_checked` ops cannot run without an `AccessChecked` minted
     /// here.
     gate: epics_base_rs::server::access_security::AccessGate,
@@ -486,15 +486,11 @@ impl PvDatabaseSource {
                 // so the name is resolved the same way every operation on
                 // it resolves it; a `$` or filter-suffixed name used to miss
                 // the record entirely and fall through to DEFAULT/ASL 0.
-                let base = match resolve_channel(&db, &pv_name) {
-                    Some((cn, _filters)) => cn.record,
-                    None => return ("DEFAULT".to_string(), 0u8),
-                };
-                if let Some(rec) = db.get_record(&base) {
-                    let inst = rec.read();
-                    return (inst.common.access_group().to_string(), inst.common.asl);
-                }
-                ("DEFAULT".to_string(), 0u8)
+                resolve_channel(&db, &pv_name)
+                    .and_then(|(cn, _filters)| {
+                        Some(db.get_record(&cn.record)?.access_security(&cn.field))
+                    })
+                    .unwrap_or_else(|| ("DEFAULT".to_string(), 0))
             })
         });
         match acl_version {
@@ -6114,76 +6110,32 @@ ASG(LOCKED) {
         assert_eq!(dur.subsec_nanos(), 123_456_789, "nanoseconds persisted");
     }
 
-    /// The per-record ASL must gate `RULE(N, …)`
-    /// rules. With `RULE(0, READ) RULE(1, WRITE)`, an ASL=0 record
-    /// must be read-only (the WRITE rule does NOT apply when
-    /// `record_asl < 1`), and an ASL=1 record must be writable.
-    /// Pre-fix every record was treated as ASL=0 by the PVA path,
-    /// so even an ASL=1 record fell under WRITE… but more subtly,
-    /// an ASL=0 record ALSO got WRITE because `record_asl=0 ≤
-    /// rule.level=1`. The fix doesn't change the equality bound;
-    /// it threads the real ASL so `RULE(N, …)` with `record_asl > N`
-    /// now skips the rule.
+    /// `RULE(0, WRITE)` reaches the fields declared `asl(ASL0)` and no
+    /// other: a channel is checked at its field's level.
     #[epics_macros_rs::epics_test]
-    async fn asl_gate_skips_rules_above_record_asl() {
-        use epics_base_rs::server::records::ai::AiRecord;
+    async fn a_put_is_checked_at_the_level_of_the_channel_s_field() {
+        use epics_base_rs::server::records::ao::AoRecord;
 
-        // RULE(2, WRITE) — only applies when record_asl ≤ 2.
-        // RULE(0, READ) — always applies.
-        let acf = parse_acf(
-            r#"
-ASG(DEFAULT) {
-    RULE(0, READ)
-    RULE(2, WRITE)
-}
-"#,
-        )
-        .unwrap();
-
+        let acf = parse_acf("ASG(DEFAULT) { RULE(1, READ) RULE(0, WRITE) }").unwrap();
         let db = Arc::new(PvDatabase::new());
-        // High-ASL record: should be locked out of WRITE because
-        // record_asl(3) > rule.level(2). Pre-fix the call site
-        // always passed 0 and the rule was always applicable.
-        db.add_record("AI:LOCKED", Box::new(AiRecord::new(0.0)))
+        db.add_record("T:AO", Box::new(AoRecord::new(0.0)))
             .await
             .unwrap();
-        // ASL is a u8; the parser clamps to 0/1 via put_common_field,
-        // but the underlying field accepts any u8 — set it directly
-        // for the test to exercise the gate above C's 0/1 range.
-        db.get_record("AI:LOCKED").unwrap().write().common.asl = 3;
-
-        db.add_record("AI:OPEN", Box::new(AiRecord::new(0.0)))
-            .await
-            .unwrap();
-        // OPEN keeps the default ASL=0; the WRITE rule applies.
-
         db.acf().store(Some(Arc::new(acf)));
         let source = PvDatabaseSource::new(db.clone());
+        let put = |name: &'static str| {
+            source.put_value_ctx(name, pv_double(77.0), make_ctx("h", "anyone", "anonymous"))
+        };
 
-        // Locked: WRITE rule skipped (record_asl 3 > rule.level 2),
-        // so only READ applies — PUT must be denied.
-        assert!(
-            source
-                .put_value_ctx(
-                    "AI:LOCKED",
-                    pv_double(1.0),
-                    make_ctx("h", "anyone", "anonymous")
-                )
-                .await
-                .is_err(),
-            "ASL=3 record must NOT match RULE(2, WRITE)",
-        );
-
-        // Open: WRITE rule applies (record_asl 0 ≤ rule.level 2),
-        // so PUT succeeds.
-        source
-            .put_value_ctx(
-                "AI:OPEN",
-                pv_double(2.0),
-                make_ctx("h", "anyone", "anonymous"),
-            )
-            .await
-            .expect("ASL=0 record must match RULE(2, WRITE)");
+        for name in ["T:AO", "T:AO.VAL"] {
+            put(name).await.expect(name);
+        }
+        for name in ["T:AO.HOPR", "T:AO.PHAS"] {
+            put(name).await.expect_err(name);
+        }
+        assert_eq!(db.get_pv("T:AO").unwrap(), EpicsValue::Double(77.0));
+        assert_eq!(db.get_pv("T:AO.HOPR").unwrap(), EpicsValue::Double(0.0));
+        assert_eq!(db.get_pv("T:AO.PHAS").unwrap(), EpicsValue::Short(0));
     }
 
     /// An external PVA PUT on a record-backed channel owes C `dbPutField`,

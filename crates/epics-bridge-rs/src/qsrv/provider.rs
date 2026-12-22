@@ -269,9 +269,7 @@ impl AcfAccessControl {
     /// Resolve (ASG name, field ASL) for a channel from the backing database.
     ///
     /// Mirrors pvxs `ioc/securityclient.cpp:25` — `asAddClient` is passed
-    /// `dbChannelFldDes(ch)->as_level` as the ASL. Our Rust model stores a
-    /// per-record `common.asl` (same approach as
-    /// `epics-ca-rs/src/server/tcp.rs:459`).
+    /// `dbChannelFldDes(ch)->as_level` as the ASL.
     /// The `DEFAULT` ASG is the fallback for a channel that genuinely has no
     /// record-level ASG — a simple PV, or a name the database does not know. It
     /// must never stand in for an ASG the code failed to look up: doing so
@@ -285,12 +283,8 @@ impl AcfAccessControl {
     async fn resolve_asg_and_asl(&self, channel: &[u8]) -> (String, u8, bool) {
         let cn = epics_base_rs::server::database::filters::parse_channel_name(channel);
         if let Some(rec) = self.db.get_record(&cn.record) {
-            let inst = rec.read();
-            return (
-                inst.common.access_group().to_string(),
-                inst.common.asl,
-                true,
-            );
+            let (asg, asl) = rec.access_security(&cn.field);
+            return (asg, asl, true);
         }
         ("DEFAULT".to_string(), 0u8, false)
     }
@@ -2385,27 +2379,18 @@ ASG(ROLE_GATED) {
         let cfg = parse_acf(acf_text).unwrap();
         let db = Arc::new(PvDatabase::new());
 
-        for name in &["AI:ASL0", "AI:ASL1", "AI:METH", "AI:AUTH", "AI:ROLE"] {
+        for name in &["AI:ASL", "AI:METH", "AI:AUTH", "AI:ROLE"] {
             db.add_record(name, Box::new(AiRecord::new(0.0)))
                 .await
                 .unwrap();
         }
 
         // Axis 4 — field ASL:
-        //   AI:ASL0 has asl=0; RULE(0, WRITE) applies → alice can write.
-        //   AI:ASL1 has asl=1; RULE(0, WRITE) is skipped (1 > 0) → alice CANNOT write.
-        //   Pre-fix: hardcoded asl=0 caused AI:ASL1 write to return true (WRONG).
+        //   VAL is asl(ASL0); RULE(0, WRITE) applies → alice can write.
+        //   HOPR is ASL1; RULE(0, WRITE) is skipped (1 > 0) → alice CANNOT write.
         {
-            let rec = db.get_record("AI:ASL0").unwrap();
-            let mut w = rec.write();
-            w.common.text.asg = "ASL_GATED".to_string();
-            w.common.asl = 0;
-        }
-        {
-            let rec = db.get_record("AI:ASL1").unwrap();
-            let mut w = rec.write();
-            w.common.text.asg = "ASL_GATED".to_string();
-            w.common.asl = 1;
+            let rec = db.get_record("AI:ASL").unwrap();
+            rec.write().common.text.asg = "ASL_GATED".to_string();
         }
         {
             let rec = db.get_record("AI:METH").unwrap();
@@ -2424,17 +2409,20 @@ ASG(ROLE_GATED) {
         let acl = AcfAccessControl::new(db.clone());
 
         // ── Axis 4: field ASL ────────────────────────────────────────────
-        // ASL=0 record: RULE(0, WRITE) applies.
-        assert!(
-            acl.can_write(b"AI:ASL0", b"alice", "h").await,
-            "ASL=0: alice should be allowed to write"
-        );
-        // ASL=1 record: RULE(0, WRITE) is skipped (epics-base asLibRoutines.c:1006:
+        for name in ["AI:ASL", "AI:ASL.VAL"] {
+            assert!(
+                acl.can_write(name.as_bytes(), b"alice", "h").await,
+                "{name} is ASL0: alice should be allowed to write"
+            );
+        }
+        // RULE(0, WRITE) is skipped for ASL1 (epics-base asLibRoutines.c:1006:
         // `if(pasgclient->level > pasgrule->level) goto next_rule`).
-        assert!(
-            !acl.can_write(b"AI:ASL1", b"alice", "h").await,
-            "ASL=1: RULE(0,WRITE) must be skipped → write denied"
-        );
+        for name in ["AI:ASL.HOPR", "AI:ASL.DESC", "AI:ASL.DESC$"] {
+            assert!(
+                !acl.can_write(name.as_bytes(), b"alice", "h").await,
+                "{name} is ASL1: RULE(0,WRITE) must be skipped → write denied"
+            );
+        }
 
         // ── Axis 1: method ───────────────────────────────────────────────
         // x509 client: METHOD("x509") rule matches → write allowed.

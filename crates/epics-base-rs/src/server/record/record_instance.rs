@@ -3758,13 +3758,32 @@ impl RecordCell {
     /// port takes the lower-case names C's `dbNameToAddr` refuses), found
     /// with no allocation. Any other name goes to [`upper_field`].
     pub(crate) fn canonical_field<'f>(&self, field: &'f str) -> Cow<'f, str> {
+        self.declaration(field)
+            .map_or_else(|| upper_field(field), |d| d.name.into())
+    }
+
+    /// The type's own declaration of `field` or the `dbCommon` one, matched
+    /// without case.
+    fn declaration(&self, field: &str) -> Option<&'static FieldDesc> {
         let named = |f: &&FieldDesc| f.name.eq_ignore_ascii_case(field);
         self.rdes
             .fields
             .iter()
             .find(named)
             .or_else(|| super::dbd_generated::DB_COMMON_FIELDS.iter().find(named))
-            .map_or_else(|| upper_field(field), |d| d.name.into())
+    }
+
+    /// The access-security group and level a channel on `field` is checked
+    /// at: C `asAddClient(.., precord->asp, pfldDes->as_level, ..)`
+    /// (`asDbLib.c:261-262`). The group is the record's, the level the
+    /// field's `.dbd` `asl(...)`; a name nothing declares has the `.dbd`
+    /// default, `ASL1`.
+    pub fn access_security(&self, field: &str) -> (String, u8) {
+        let field = field.strip_suffix('$').unwrap_or(field);
+        let asl = self
+            .declaration(field)
+            .map_or(super::Asl::Asl1, |desc| desc.asl);
+        (self.read().common.access_group().to_string(), asl.level())
     }
 
     /// A put name's field part as C `dbNameToAddr` reads it: the declared
@@ -4885,7 +4904,6 @@ enum CommonField {
     Tsel,
     Utag,
     Asg,
-    Asl,
     Desc,
     Phas,
     Evnt,
@@ -4938,7 +4956,6 @@ impl CommonField {
             "TSEL" => Self::Tsel,
             "UTAG" => Self::Utag,
             "ASG" => Self::Asg,
-            "ASL" => Self::Asl,
             "DESC" => Self::Desc,
             "PHAS" => Self::Phas,
             "EVNT" => Self::Evnt,
@@ -6601,7 +6618,6 @@ fn common_field_of(
         // 64-bit value variant so values above i64::MAX round-trip.
         CommonField::Utag => Some(EpicsValue::UInt64(common.utag)),
         CommonField::Asg => Some(EpicsValue::String(common.text.asg.clone().into())),
-        CommonField::Asl => Some(EpicsValue::Char(common.asl)),
         CommonField::Desc => Some(EpicsValue::String(common.text.desc.clone())),
         CommonField::Phas => Some(EpicsValue::Short(common.phas)),
         CommonField::Evnt => Some(EpicsValue::String(common.text.evnt.clone())),
@@ -12904,7 +12920,6 @@ mod record_cell_layout_tests {
             phas,
             prio,
             ackt,
-            asl,
             disp,
             proc_field,
             // Read every process cycle from here on.

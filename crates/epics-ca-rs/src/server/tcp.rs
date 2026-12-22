@@ -1324,17 +1324,9 @@ impl CircuitRights {
     /// permissive fallback.
     fn compute(&self, target: &ChannelTarget, id: &ClientIdentity) -> (AccessLevel, bool) {
         let (asg, asl) = match target {
-            // Simple PVs have no per-record ASL field; treat them as ASL=0
-            // so the most-restrictive rule applies. Matches the C IOC's
-            // behaviour for names that never went through `dbAddMember`.
+            // A simple PV declares no field, so its level is the lowest.
             ChannelTarget::SimplePv(_) => ("DEFAULT".to_owned(), 0),
-            ChannelTarget::RecordField { record, .. } => {
-                let instance = record.read();
-                (
-                    instance.common.access_group().to_string(),
-                    instance.common.asl,
-                )
-            }
+            ChannelTarget::RecordField { record, field } => record.access_security(field),
         };
         match self.acf.load_full() {
             // PR #641: method/authority for mTLS rules. CALC rules are
@@ -19863,6 +19855,45 @@ mod access_change_tests {
             ]
         );
         assert_eq!(db.get_pv("NM:ai.AFVL").unwrap(), before);
+    }
+
+    /// `RULE(0, WRITE)` reaches the fields declared `asl(ASL0)` and no
+    /// other: C `asAddClient` takes `asDbGetAsl` of the channel's own field
+    /// (`camessage.c`, `asDbLib.c:213-216`).
+    // RTEMS-EXEC-MODEL-ALLOW(1): runs and passes under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
+    #[tokio::test]
+    async fn a_channel_is_granted_access_at_its_field_s_level() {
+        use crate::protocol::CA_PROTO_ACCESS_RIGHTS;
+        use epics_base_rs::server::records::ao::AoRecord;
+        let db = Arc::new(PvDatabase::new());
+        let (acf, mut state, outbox, mut drain, _) = open(&db).await;
+        acf.store(Some(Arc::new(
+            parse_acf("ASG(DEFAULT) { RULE(1, READ) RULE(0, WRITE) }").unwrap(),
+        )));
+        db.add_record("FL:ao", Box::new(AoRecord::new(0.0)))
+            .await
+            .unwrap();
+        for (name, rights) in [
+            ("FL:ao", 3),
+            ("FL:ao.VAL", 3),
+            ("FL:ao.HOPR", 1),
+            ("FL:ao.PHAS", 1),
+            ("FL:ao.DESC$", 1),
+        ] {
+            let payload = pad_string(name);
+            let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+            create.cid = 0x5678;
+            create.available = CA_MINOR_VERSION as u32;
+            create.postsize = payload.len() as u16;
+            dispatch(&mut state, &db, &outbox, create, &payload).await;
+            let out = frames(&mut drain);
+            let sent = out
+                .iter()
+                .find(|f| u16::from_be_bytes([f[0], f[1]]) == CA_PROTO_ACCESS_RIGHTS)
+                .map(|f| word(f, 12));
+            assert_eq!(sent, Some(rights), "{name}");
+        }
     }
 
     /// Every frame read until `done` holds, as (command, cid word).

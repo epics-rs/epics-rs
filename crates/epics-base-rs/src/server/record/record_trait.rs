@@ -187,6 +187,16 @@ pub enum Asl {
     Asl1,
 }
 
+impl Asl {
+    /// The number a `RULE(level, ...)` is compared with.
+    pub const fn level(self) -> u8 {
+        match self {
+            Self::Asl0 => 0,
+            Self::Asl1 => 1,
+        }
+    }
+}
+
 /// The numeric base `dbGetString` renders an integer field in — C's
 /// `ctType` (`dbBase.h:63`), set by the `.dbd` `base(DECIMAL|HEX)` item
 /// (`dbLexRoutines.c:652-661`).

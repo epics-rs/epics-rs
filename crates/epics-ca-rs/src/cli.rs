@@ -297,6 +297,13 @@ pub fn name_column(name: &[u8], pad: bool) -> Vec<u8> {
     col
 }
 
+/// The name column of a line about `elems` elements, C's
+/// `pv->nElems <= 1 && fieldSeparator == ' '` (`tool_lib.c:517`): an empty
+/// array and a PV with no value yet are padded like a scalar.
+pub fn value_name_column(name: &[u8], elems: usize, separator: char) -> Vec<u8> {
+    name_column(name, elems <= 1 && separator == ' ')
+}
+
 /// `"%s...\n"` of `name` and `rest`: the name's bytes, then `rest`.
 pub fn named_line(name: &[u8], rest: std::fmt::Arguments<'_>) -> Vec<u8> {
     use std::io::Write as _;

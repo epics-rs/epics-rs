@@ -3,7 +3,7 @@ use epics_base_rs::runtime::log::erl_error;
 use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_ca_rs::cli::{
     CountPrefix, ValueFormat, ca_error_marker, format_time, format_value, format_value_segment,
-    name_column, sevr_to_str, stat_to_str, zero_dbr_snapshot, zero_dbr_value,
+    sevr_to_str, stat_to_str, value_name_column, zero_dbr_snapshot, zero_dbr_value,
 };
 use epics_ca_rs::client::{CaChannel, CaClient, enum_string_readback_dbr};
 use epics_ca_rs::copt::{self, CTool};
@@ -509,7 +509,7 @@ async fn main() {
     // C pads the PV-name column on the READ element count (`pvs[n].reqElems <=
     // 1 && fieldSeparator == ' '`, caput.c:196-198), which caput knows before
     // the put — it never depends on the value that comes back.
-    let name_col = name_column(pv_name.as_bytes(), read_elems <= 1 && sep == ' ');
+    let name_col = value_name_column(pv_name.as_bytes(), read_elems as usize, sep);
 
     // C caput.c:532-535 gates the pre-put "Old :" read+print on
     // `if (format != terse)`. Terse mode prints only the new value, so the

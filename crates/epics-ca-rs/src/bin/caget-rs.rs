@@ -3,8 +3,8 @@ use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{DBR_CLASS_NAME, DBR_LONG, PvString};
 use epics_ca_rs::cli::{
     CountPrefix, FloatFormat, FloatStyle, NO_DATA_MARKER, ValueFormat, ca_error_marker,
-    dbr_value_field_type, format_c_g, format_time, format_value, format_value_segment, name_column,
-    println_named, sevr_to_str, stat_to_str, zero_dbr_snapshot, zero_dbr_value,
+    dbr_value_field_type, format_c_g, format_time, format_value, format_value_segment,
+    println_named, sevr_to_str, stat_to_str, value_name_column, zero_dbr_snapshot, zero_dbr_value,
 };
 use epics_ca_rs::client::{
     CaClient, ReqCount, enum_cli_readback_dbr, float_as_string_readback_dbr,
@@ -690,6 +690,9 @@ fn caget_req_count(callback: bool, req_elems: u64, native: u32) -> ReqCount {
 struct PvRead {
     name: PvString,
     outcome: Result<GetResult, ReadError>,
+    /// C's `nElems` where no value came: `ca_array_get` is given the count
+    /// (`caget.c:213`), a callback get leaves it 0 (`caget.c:204`).
+    unread_elems: usize,
     timed_out: bool,
 }
 
@@ -1038,6 +1041,7 @@ async fn main() {
             PvRead {
                 name,
                 outcome,
+                unread_elems: if callback { 0 } else { elems as usize },
                 timed_out,
             }
         }));
@@ -1062,27 +1066,21 @@ async fn main() {
     // (`caget.c:274,320`); the specifiedDbr Value loop takes the second but
     // not the first (`CountPrefix::Never`). Both read it off `fmt`, which is
     // now its only carrier.
-    // Mirror C `caget.c::main` (line 260): pad the PV name column to
-    // 30 characters only when the value is a scalar AND the field
-    // separator is the default space. Custom `-F` separator and
-    // arrays both fall back to the bare PV name + sep + value shape.
-    let pad_name =
-        |is_scalar: bool, name: &PvString| name_column(name.as_bytes(), is_scalar && sep == ' ');
     for PvRead {
         name: pv_name,
         outcome: result,
+        unread_elems,
         ..
     } in &results
     {
         match result {
             Ok(GetResult::Plain(value)) => {
                 let rendered = format_value(value, &fmt, None, CountPrefix::IfRequestedOrArray);
-                let is_scalar = value.count() == 1;
                 if mode == OutputMode::Terse {
                     epics_libcom_rs::epics_println!("{rendered}");
                 } else {
                     println_named(
-                        &pad_name(is_scalar, pv_name),
+                        &value_name_column(pv_name.as_bytes(), value.count() as usize, sep),
                         format_args!("{sep}{rendered}"),
                     );
                 }
@@ -1103,11 +1101,10 @@ async fn main() {
                     enum_strings,
                     CountPrefix::IfRequestedOrArray,
                 );
-                let is_scalar = snap.value.count() == 1;
                 let ts = format_time(snap.timestamp);
                 let stat = snap.alarm.status;
                 let sevr = snap.alarm.severity;
-                let name = pad_name(is_scalar, pv_name);
+                let name = value_name_column(pv_name.as_bytes(), snap.value.count() as usize, sep);
                 if stat == 0 && sevr == 0 {
                     println_named(&name, format_args!("{sep}{ts}{value_seg}{sep}{sep}"));
                 } else {
@@ -1132,9 +1129,8 @@ async fn main() {
                 let _ = std::io::stdout().lock().write_all(&report);
             }
             Err(e) => {
-                // A failed PV never carries a value, so C's name column takes
-                // the scalar padding (`nElems == 0 <= 1`).
-                print_read_error(mode, &pad_name(true, pv_name), pv_name.as_bytes(), sep, e);
+                let name = value_name_column(pv_name.as_bytes(), *unread_elems, sep);
+                print_read_error(mode, &name, pv_name.as_bytes(), sep, e);
             }
         }
     }
@@ -1569,6 +1565,7 @@ mod tests {
         let read = |outcome| PvRead {
             name: "PV".into(),
             outcome,
+            unread_elems: 0,
             timed_out: false,
         };
         let n_conn = |reads: &[PvRead]| {

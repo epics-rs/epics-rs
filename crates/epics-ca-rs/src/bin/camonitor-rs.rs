@@ -9,7 +9,7 @@ use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{PvString, WallTime};
 use epics_ca_rs::cli::{
     CountPrefix, FloatFormat, FloatStyle, ValueFormat, format_time, format_value_segment,
-    name_column, named_line, sevr_to_str, stat_to_str,
+    named_line, sevr_to_str, stat_to_str, value_name_column,
 };
 use epics_ca_rs::client::{CaClient, ConnectionEvent, EnumReadback, MonitorHandle};
 use epics_ca_rs::copt::{self, CTool};
@@ -565,11 +565,20 @@ struct Printer {
 
 struct PrintedPv {
     name: PvString,
+    /// `nElems`: the element count of the last value, which also decides the
+    /// padding of a disconnect line (`tool_lib.c:517`).
+    elems: usize,
     /// `firstStampPrinted` (`tool_lib.c:414`).
     first_printed: bool,
     /// `-t I`'s previous event on THIS channel, one slot per source.
     prev_server: Option<SystemTime>,
     prev_client: Option<SystemTime>,
+}
+
+impl PrintedPv {
+    fn name_column(&self, sep: char) -> Vec<u8> {
+        value_name_column(self.name.as_bytes(), self.elems, sep)
+    }
 }
 
 impl Printer {
@@ -585,6 +594,7 @@ impl Printer {
                 .into_iter()
                 .map(|name| PrintedPv {
                     name,
+                    elems: 0,
                     first_printed: false,
                     prev_server: None,
                     prev_client: None,
@@ -599,12 +609,12 @@ impl Printer {
         match event {
             Event::Value(snapshot, received) => self.print_value(pv, &snapshot, received),
             Event::Disconnected(at) => {
-                let name_col = name_column(self.pvs[pv].name.as_bytes(), sep == ' ');
+                let name_col = self.pvs[pv].name_column(sep);
                 let now = format_server_timestamp(at);
                 print_line(&name_col, format_args!("{sep}{now} *** disconnected"));
             }
             Event::NotConnected => {
-                let name_col = name_column(self.pvs[pv].name.as_bytes(), sep == ' ');
+                let name_col = self.pvs[pv].name_column(sep);
                 print_line(
                     &name_col,
                     format_args!("{sep}*** Not connected (PV not found)"),
@@ -638,8 +648,8 @@ impl Printer {
             snap.enums.as_ref().map(|e| e.strings.as_slice()),
             CountPrefix::IfRequestedOrArray,
         );
-        let is_scalar = snap.value.count() == 1;
-        let name_col = name_column(pv.name.as_bytes(), is_scalar && sep == ' ');
+        pv.elems = snap.value.count() as usize;
+        let name_col = pv.name_column(sep);
         let (stat, sevr) = (snap.alarm.status, snap.alarm.severity);
         // C `tool_lib.c:500`: no alarm prints two empty alarm fields.
         let (stat_str, sevr_str) = if stat == 0 && sevr == 0 {

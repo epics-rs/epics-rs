@@ -10,10 +10,8 @@ use crate::error::{PvaError, PvaResult};
 use super::accept::HeldListener;
 use super::search::Claims;
 use super::search_engine::{ServerInterfaces, Transports};
-use super::serv_iface::tcp_bind_addresses;
 use super::source::{ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource};
 use super::udp::{SearchReplier, random_guid, serve_udp};
-use crate::sock_attach::can_ipv6;
 use crate::udp_collector::{SearchListener, SearchStop, UdpManager};
 
 // The config record moved to [`super::config`] so the protocol layer can name
@@ -71,22 +69,6 @@ where
 {
     on_started(server.report_handle());
     server.wait().await
-}
-
-/// [`super::serv_iface::bind_serv_ifaces`], registered with tokio.
-fn bind_serv_ifaces(
-    addrs: impl IntoIterator<Item = SocketAddr>,
-    port: u16,
-) -> PvaResult<(Vec<tokio::net::TcpListener>, u16)> {
-    let (listeners, port) = super::serv_iface::bind_serv_ifaces(addrs, port)?;
-    let listeners = listeners
-        .into_iter()
-        .map(|l| {
-            l.set_nonblocking(true)?;
-            tokio::net::TcpListener::from_std(l)
-        })
-        .collect::<std::io::Result<_>>()?;
-    Ok((listeners, port))
 }
 
 /// Handle to a running PVA server returned by [`PvaServer::start`].
@@ -231,14 +213,6 @@ impl PvaServer {
             &config.beacon_destinations,
             config.auto_beacon,
         )?;
-        // Empty → single `bind_ip` default; see [`tcp_bind_addresses`].
-        let tcp_bind = tcp_bind_addresses(
-            &interfaces.addrs,
-            config.bind_ip,
-            config.tcp_port,
-            can_ipv6(),
-        );
-
         // Robustness: bind the TCP listener(s) synchronously here so the
         // actually-bound port is observable to client_config() before
         // start() returns. The previous design spawned the accept task
@@ -260,9 +234,21 @@ impl PvaServer {
         // remaining bottleneck was just the TCP single-bind.
         //
         // With a multi-interface list only the FIRST listener may fall back;
-        // the others bind their own port (see [`bind_serv_ifaces`]).
-        let (mut tcp_listeners, bound_tcp_port) =
-            bind_serv_ifaces(tcp_bind.iter().copied(), config.tcp_port)?;
+        // the others bind their own port.
+        //
+        // pvxs 1.5.3 has no TLS, so its listeners have no 1.5.3 counterpart.
+        // They run the same first-byte dispatch as the plaintext ones
+        // (`run_tcp_server_on_listener`): a TLS ClientHello is upgraded; a
+        // plaintext peer is served plain unless `disable_plaintext` refuses
+        // it.
+        let (listeners, bound_tcp_port, tls_port) = config.tcp_requests(&interfaces).bind()?;
+        let tcp_listeners = listeners
+            .into_iter()
+            .map(|l| {
+                l.set_nonblocking(true)?;
+                tokio::net::TcpListener::from_std(l).map(HeldListener::new)
+            })
+            .collect::<std::io::Result<Vec<_>>>()?;
         // Single bound-port source of truth: stamp the actually-bound
         // port back onto `config` so every consumer of `config.tcp_port`
         // — the TCP-circuit SEARCH_RESPONSE (handle_tcp_search), beacons,
@@ -277,43 +263,9 @@ impl PvaServer {
         // overwriting it here is safe.
         config.tcp_port = bound_tcp_port;
 
-        // Dedicated TLS listener(s), on `tls_port` beside the plaintext ones.
-        // pvxs 1.5.3 has no TLS, so nothing here has a 1.5.3 counterpart.
-        // Without a distinct listener a deployment that sets
-        // EPICS_PVAS_TLS_PORT — or a client addressed straight at the TLS
-        // port via a name server — could not reach the server, since the
-        // Rust server otherwise only listens on `tcp_port`. The listener
-        // runs the same first-byte dispatch as the plaintext one
-        // (`run_tcp_server_on_listener`): a TLS ClientHello is upgraded; a
-        // plaintext peer is served plain unless `disable_plaintext` refuses
-        // it. `bound_tls_port` is the port advertised as the `"tls"` endpoint.
-        //
-        // Skip the extra bind when the requested TLS port resolves to the
-        // already-bound plaintext port (an explicit collision): the shared
-        // listener already serves TLS via the peek, and a second bind on the
-        // same (addr, port) would fail with AddrInUse.
-        let bound_tls_port = if config.tls.is_some() && config.tls_port != bound_tcp_port {
-            // Bound like the plaintext interfaces, no entry on a port of its
-            // own: all on `tls_port`, or on what the first falls back to, as
-            // searches and beacons name one TLS port.
-            // An interface listed with two plaintext ports has one.
-            let mut tls_bind: Vec<SocketAddr> = Vec::new();
-            for &(mut addr) in &tcp_bind {
-                addr.set_port(0);
-                if !tls_bind.contains(&addr) {
-                    tls_bind.push(addr);
-                }
-            }
-            let (tls_listeners, tls_port) = bind_serv_ifaces(tls_bind, config.tls_port)?;
-            tcp_listeners.extend(tls_listeners);
-            tls_port
-        } else {
-            // No separate TLS listener: when TLS is enabled the shared
-            // plaintext port serves it (peek dispatch), so the advertised
-            // TLS endpoint is that port. When TLS is disabled the value is
-            // inert (never advertised — see `protocol` below).
-            bound_tcp_port
-        };
+        // The port advertised as the `"tls"` endpoint: without a TLS listener
+        // the plaintext one's, which serves TLS too. Inert with TLS off.
+        let bound_tls_port = tls_port.unwrap_or(bound_tcp_port);
         // Single bound-port source of truth for the TLS endpoint, mirroring
         // the `config.tcp_port = bound_tcp_port` stamp above. Only meaningful
         // when TLS is enabled; left untouched otherwise so a disabled-TLS
@@ -357,7 +309,6 @@ impl PvaServer {
         let (udp_alive, v4_guard) = Liveness::guarded();
         let (udp_v6_alive, v6_guard) = Liveness::guarded();
         let udp_v6_alive = udp.v6.is_some().then_some(udp_v6_alive);
-        let tcp_listeners: Vec<_> = tcp_listeners.into_iter().map(HeldListener::new).collect();
         let sockets = Sockets {
             _tcp: tcp_listeners.iter().map(HeldListener::part).collect(),
             _search: udp
@@ -761,6 +712,7 @@ mod tcp_fallback_tests {
     //! single retry).
     use super::*;
     use crate::server_native::SharedSource;
+    use crate::server_native::serv_iface::tcp_bind_addresses;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     // `Duration` left this module with `PvaServerConfig` (now `super::config`);
     // the config-building tests below still spell it out.

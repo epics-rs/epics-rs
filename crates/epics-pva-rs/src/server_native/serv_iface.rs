@@ -68,6 +68,89 @@ pub(crate) fn tcp_bind_addresses(
     addrs
 }
 
+/// The addresses a server asks to listen on, by which every driver binds and
+/// [`PvaServerConfig::tcp_listeners`] answers. In each list a port of 0 is the
+/// one its first listener takes.
+pub(crate) struct TcpRequests {
+    plain: Vec<SocketAddr>,
+    port: u16,
+    tls: Vec<SocketAddr>,
+    tls_port: u16,
+}
+
+impl TcpRequests {
+    /// `interfaces` expanded already; `default` is the listener when there
+    /// are none, and its port the one an interface without a port takes.
+    /// `tls_port` is `None` without TLS. On the first plaintext listener's
+    /// port TLS needs no listener of its own, as each serves both; else each
+    /// interface has one, however many plaintext ports it is listed with.
+    pub(crate) fn new(
+        interfaces: &[SocketAddr],
+        default: SocketAddr,
+        tls_port: Option<u16>,
+    ) -> Self {
+        let port = default.port();
+        let plain = tcp_bind_addresses(interfaces, default.ip(), port, can_ipv6());
+        let shared = leading_port(&plain, port);
+        let mut tls = Vec::new();
+        if tls_port.is_some_and(|tls_port| tls_port == 0 || tls_port != shared) {
+            for &(mut addr) in &plain {
+                addr.set_port(0);
+                if !tls.contains(&addr) {
+                    tls.push(addr);
+                }
+            }
+        }
+        Self {
+            plain,
+            port,
+            tls,
+            tls_port: tls_port.unwrap_or(0),
+        }
+    }
+
+    pub(crate) fn addresses(&self) -> Vec<SocketAddr> {
+        let mut addrs = asked(&self.plain, self.port);
+        addrs.extend(asked(&self.tls, self.tls_port));
+        addrs
+    }
+
+    /// The listeners, the plaintext port, and the port of the TLS listeners
+    /// if there are any.
+    pub(crate) fn bind(self) -> PvaResult<(Vec<TcpListener>, u16, Option<u16>)> {
+        let (mut listeners, port) = bind_serv_ifaces(self.plain, self.port)?;
+        let tls_port = if self.tls.is_empty() {
+            None
+        } else {
+            let (tls, tls_port) = bind_serv_ifaces(self.tls, self.tls_port)?;
+            listeners.extend(tls);
+            Some(tls_port)
+        };
+        Ok((listeners, port, tls_port))
+    }
+}
+
+/// The port asked for the first of `addrs`: its own, else `port`.
+fn leading_port(addrs: &[SocketAddr], port: u16) -> u16 {
+    match addrs.first() {
+        Some(first) if first.port() != 0 => first.port(),
+        _ => port,
+    }
+}
+
+fn asked(addrs: &[SocketAddr], port: u16) -> Vec<SocketAddr> {
+    let port = leading_port(addrs, port);
+    addrs
+        .iter()
+        .map(|&(mut addr)| {
+            if addr.port() == 0 {
+                addr.set_port(port);
+            }
+            addr
+        })
+        .collect()
+}
+
 /// Bind one listener per address, pvxs `server.cpp:476-486`: an address
 /// keeps its own port and only a 0 takes `port`, which becomes the first
 /// listener's bound port. Returns the listeners and that port.
@@ -424,11 +507,12 @@ impl ServListeners {
             &config.beacon_destinations,
             config.auto_beacon,
         )?;
-        let addrs = tcp_bind_addresses(&interfaces.addrs, default.ip(), default.port(), can_ipv6());
-        let (listeners, port) = bind_serv_ifaces(addrs, default.port()).map_err(|e| match e {
-            PvaError::Io(e) => e,
-            e => io::Error::other(e),
-        })?;
+        let (listeners, port, _) = TcpRequests::new(&interfaces.addrs, default, None)
+            .bind()
+            .map_err(|e| match e {
+                PvaError::Io(e) => e,
+                e => io::Error::other(e),
+            })?;
         Ok(Self {
             listeners: listeners
                 .into_iter()

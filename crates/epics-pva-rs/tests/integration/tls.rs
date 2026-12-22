@@ -1295,6 +1295,108 @@ async fn an_interface_with_two_plaintext_ports_serves_tls_once() {
     server.stop();
 }
 
+/// `PvaServerConfig::tcp_listeners` names the addresses the server then
+/// listens on, for each way its ports can be given.
+#[tokio::test]
+async fn a_server_listens_where_its_config_says() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, _) = self_signed_tls();
+    let ip = |last| std::net::IpAddr::from([127, 0, 0, last]);
+    let leases = [(); 3].map(|()| named_port::HeldPort::tcp());
+    let [port, own, tls_port] = leases.each_ref().map(|lease| lease.port);
+    let both = [(ip(1), 0), (ip(2), own)];
+    let twice = [(ip(1), 0), (ip(1), own)];
+    let first_own = [(ip(1), own), (ip(2), 0)];
+    let base = || PvaServerConfig {
+        tcp_port: port,
+        tls_port,
+        ..PvaServerConfig::isolated()
+    };
+    let with_tls = || PvaServerConfig {
+        tls: Some(tls.clone()),
+        ..base()
+    };
+    type Addrs<'a> = &'a [(std::net::IpAddr, u16)];
+    let cases: [(&str, PvaServerConfig, Addrs, Addrs); 7] = [
+        (
+            "no list",
+            with_tls(),
+            &[],
+            &[(ip(1), port), (ip(1), tls_port)],
+        ),
+        ("no TLS", base(), &both, &[(ip(1), port), (ip(2), own)]),
+        (
+            "TLS",
+            with_tls(),
+            &both,
+            &[
+                (ip(1), port),
+                (ip(2), own),
+                (ip(1), tls_port),
+                (ip(2), tls_port),
+            ],
+        ),
+        (
+            "TLS alone",
+            PvaServerConfig {
+                disable_plaintext: true,
+                ..with_tls()
+            },
+            &both,
+            &[
+                (ip(1), port),
+                (ip(2), own),
+                (ip(1), tls_port),
+                (ip(2), tls_port),
+            ],
+        ),
+        (
+            "one interface twice",
+            with_tls(),
+            &twice,
+            &[(ip(1), port), (ip(1), own), (ip(1), tls_port)],
+        ),
+        (
+            "TLS on the first one's own port",
+            PvaServerConfig {
+                tls_port: own,
+                ..with_tls()
+            },
+            &first_own,
+            &[(ip(1), own), (ip(2), port)],
+        ),
+        (
+            "ports for the system to pick",
+            PvaServerConfig {
+                tcp_port: 0,
+                tls_port: 0,
+                ..with_tls()
+            },
+            &[],
+            &[(ip(1), 0), (ip(1), 0)],
+        ),
+    ];
+    for (case, cfg, interfaces, want) in cases {
+        let cfg = PvaServerConfig {
+            interfaces: interfaces
+                .iter()
+                .map(|&addr| std::net::SocketAddr::from(addr).into())
+                .collect(),
+            ..cfg
+        };
+        let want: Vec<std::net::SocketAddr> = want.iter().map(|&addr| addr.into()).collect();
+        assert_eq!(cfg.tcp_listeners().expect("interfaces"), want, "{case}");
+        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
+        for addr in want.iter().filter(|addr| addr.port() != 0) {
+            TcpStream::connect(addr)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: connect to {addr}: {e}"));
+        }
+        server.stop();
+    }
+}
+
 /// The certificates a peer presents, leaf first, and the leaf's key.
 struct Identity {
     chain: Vec<CertificateDer<'static>>,

@@ -18,8 +18,11 @@
 //! from `runtime`: routing it through the host-only module deleted the name
 //! on every embedded target even though this module compiles for all of them.
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
+
+use super::search_engine::ServerInterfaces;
+use super::serv_iface::TcpRequests;
 
 /// Default ceiling on a single inbound message
 /// ([`PvaServerConfig::max_message_size`]): **16 MiB**.
@@ -402,6 +405,33 @@ impl PvaServerConfig {
             beacon_destinations: Vec::new(),
             ..Default::default()
         }
+    }
+
+    /// The addresses a server started on this configuration asks to listen on:
+    /// a plaintext one per interface, then a TLS one per interface, with the
+    /// interfaces as this host expands them. No socket is opened.
+    ///
+    /// A port of 0 stays 0, for the system to pick. A first plaintext or TLS
+    /// address that is taken falls back to a port the system picks too, which
+    /// is not foreseen here. Without `tls` there are plaintext addresses
+    /// alone, and likewise when `tls_port` is the first one's port, where
+    /// both are served. `disable_plaintext` changes nothing: the plaintext
+    /// addresses serve TLS then.
+    pub fn tcp_listeners(&self) -> std::io::Result<Vec<SocketAddr>> {
+        let interfaces = ServerInterfaces::resolve(
+            &self.interfaces,
+            &self.beacon_destinations,
+            self.auto_beacon,
+        )?;
+        Ok(self.tcp_requests(&interfaces).addresses())
+    }
+
+    pub(crate) fn tcp_requests(&self, interfaces: &ServerInterfaces) -> TcpRequests {
+        TcpRequests::new(
+            &interfaces.addrs,
+            SocketAddr::new(self.bind_ip, self.tcp_port),
+            self.tls.is_some().then_some(self.tls_port),
+        )
     }
 
     /// Refuses TLS settings that a server would not serve; every server start

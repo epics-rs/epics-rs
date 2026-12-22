@@ -673,8 +673,8 @@ impl ChannelSource for ControlSource {
         // (subcmd 0x10), which pvxs interprets as "channel closed"
         // and reconnect-spins. Spawn a 1 Hz refresh task that holds
         // the tx alive and pushes the latest snapshot whenever a
-        // counter changes. The task exits when the receiver is
-        // dropped (downstream client unsubscribed).
+        // counter changes. The task exits when the receiver is dropped
+        // (downstream client unsubscribed), whether or not a counter moves.
         let (tx, rx) = mpsc::channel::<PvField>(4);
         let me = self.clone();
         let pv_name = name.to_vec();
@@ -686,7 +686,10 @@ impl ChannelSource for ControlSource {
             // initial via get_value.
             let mut last: Option<PvField> = None;
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    () = tx.closed() => break,
+                    _ = tick.tick() => {}
+                }
                 let snapshot = me.get_value(&pv_name).await;
                 if let Some(value) = snapshot {
                     let changed = match &last {
@@ -714,6 +717,7 @@ mod tests {
     use epics_base_rs::server::access_security::AccessLevel;
     use epics_pva_rs::client::PvaClient;
     use epics_pva_rs::server_native::source::OpErrorKind;
+    use fact_budget::FACT_BUDGET;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
     fn make_source() -> GatewayChannelSource {
@@ -741,6 +745,38 @@ mod tests {
             "UAG(operators) { ops }\nASG(DEFAULT) {\n  RULE(1, READ)\n  RULE(1, WRITE) { UAG(operators) }\n}\n",
         )
         .unwrap()
+    }
+
+    /// A monitor on a diagnostic PV that has settled leaves nothing running
+    /// once its client is gone.
+    #[epics_base_rs::epics_test]
+    async fn a_dropped_monitor_of_a_steady_diagnostic_stops_its_refresh() {
+        // No sweep moves the counter again while the test waits.
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            epics_base_rs::runtime::task::Period::new(FACT_BUDGET * 10).unwrap(),
+        );
+        let ctrl = ControlSource::new("gw", GatewayChannelSource::new(cache.clone()));
+        let unwatched = Arc::strong_count(&cache);
+        let mut updates = ctrl.subscribe(b"gw:cacheSize").await.expect("a stream");
+        cache.insert_test_connection("US:PV").await;
+        let update = epics_base_rs::runtime::task::timeout(FACT_BUDGET, updates.recv())
+            .await
+            .expect("no update of a moved counter")
+            .expect("the stream ended");
+        assert_eq!(reply_value(&update), 1);
+        assert!(Arc::strong_count(&cache) > unwatched);
+        drop(updates);
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+        while Arc::strong_count(&cache) > unwatched {
+            assert!(
+                epics_base_rs::runtime::task::Instant::now() < deadline,
+                "{} refresh tasks outlive their monitors",
+                Arc::strong_count(&cache) - unwatched
+            );
+            epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
+        }
     }
 
     fn ctx(account: &str, method: &str) -> ChannelContext {

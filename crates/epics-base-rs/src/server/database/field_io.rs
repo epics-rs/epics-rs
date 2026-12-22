@@ -3652,7 +3652,9 @@ impl PvDatabase {
     /// upstream alarm state preserved (`setStatSevr`) and the undefined
     /// control-DBR timestamp left as-is (`gatePv.cc:1594-1595`).
     ///
-    /// Returns `ChannelNotFound` for record-backed PVs.
+    /// Returns `ChannelNotFound` for record-backed PVs, and `TypeMismatch`,
+    /// changing and posting nothing, for a value with no conversion to the
+    /// PV's type.
     pub async fn post_pv_property(
         &self,
         name: impl AsRef<[u8]>,
@@ -3661,10 +3663,8 @@ impl PvDatabase {
         let name = name.as_ref();
         let simple = self.inner.simple_pvs.lock().get(name).cloned();
         if let Some(pv) = simple {
-            pv.set_metadata(metadata_from_snapshot(&snapshot));
             return pv
-                .post_property(snapshot)
-                .await
+                .refresh_property(metadata_from_snapshot(&snapshot), snapshot)
                 .map_err(|_| not_its_type(&pv));
         }
         Err(CaError::ChannelNotFound(
@@ -5987,6 +5987,69 @@ mod tests {
             db.post_pv_property("no:such:pv", again).await,
             Err(CaError::ChannelNotFound(_))
         ));
+    }
+
+    /// A property event the PV's type has no conversion for leaves the PV as
+    /// it was; one it takes is posted once, read by the labels it brings.
+    #[epics_macros_rs::epics_test]
+    async fn post_pv_property_installs_only_what_the_pv_takes() {
+        use crate::error::CaError;
+        use crate::server::snapshot::{EnumInfo, Snapshot};
+        use crate::types::{DbFieldType, WallTime};
+
+        const DBE_ALL: u16 = 1 | 2 | 4 | 8;
+        const MAJOR: u16 = 2;
+        const HIGH: u16 = 3;
+
+        let event = |label: &str, status, severity, secs| {
+            let value = EpicsValue::String(label.into());
+            let time = WallTime::from_unix(secs, 0);
+            Snapshot::new(value, status, severity, time)
+        };
+        let db = PvDatabase::new();
+        db.add_pv("gw:switch", EpicsValue::Enum(0)).await.unwrap();
+        let pv = db.find_pv("gw:switch").expect("PV exists");
+        let mut held = event("OFF", HIGH, MAJOR, 1_000_000);
+        held.enums = Some(EnumInfo::new(vec!["OFF".into(), "ON".into()]));
+        db.set_pv_metadata("gw:switch", &held).await.unwrap();
+        db.put_pv_and_post_snapshot("gw:switch", held)
+            .await
+            .unwrap();
+        let mut rx = pv
+            .add_subscriber(1, DbFieldType::Enum, DBE_ALL)
+            .expect("subscriber added");
+        let seen = || {
+            let s = pv.snapshot();
+            let labels = s.enums.expect("labels").strings.to_vec();
+            (
+                s.value,
+                s.alarm.status,
+                s.alarm.severity,
+                s.timestamp,
+                labels,
+            )
+        };
+        let before = seen();
+
+        let mut refused = event("ON", 0, 0, 2_000_000);
+        refused.enums = Some(EnumInfo::new(vec!["SHUT".into(), "OPEN".into()]));
+        let mut taken = event("OPEN", 0, 0, 2_000_000);
+        taken.enums = refused.enums.clone();
+
+        assert!(matches!(
+            db.post_pv_property("gw:switch", refused).await,
+            Err(CaError::TypeMismatch(_))
+        ));
+        assert_eq!(seen(), before);
+        assert!(rx.try_recv().is_err(), "a refused event posts nothing");
+
+        db.post_pv_property("gw:switch", taken)
+            .await
+            .expect("one of its own labels");
+        let posted = rx.try_recv().expect("the property post");
+        assert_eq!(posted.value().as_value(), Some(&EpicsValue::Enum(1)));
+        assert_eq!(seen().4, ["SHUT", "OPEN"]);
+        assert!(rx.try_recv().is_err(), "posted once");
     }
 
     /// Regression: `put_record_field_from_ca` (the CA

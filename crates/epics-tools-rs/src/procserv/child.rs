@@ -17,7 +17,7 @@
 
 use std::ffi::{CString, OsString};
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -108,10 +108,8 @@ impl ChildHandle {
     /// handle plus the receiver for [`ChildEvent`]s. The receiver is
     /// closed when the child exits and its PTY drains.
     ///
-    /// Two side tasks are spawned per child:
-    /// 1. **PTY reader** — reads from master fd, emits `Output` events
-    /// 2. **Reaper** — blocking `waitpid` on a `spawn_blocking` thread,
-    ///    emits the final `Exited` event and flips `alive` to false
+    /// One task per child owns the event stream, so `Exited` is its last
+    /// event and comes after everything the child wrote; see `spawn_pump`.
     pub fn spawn(spec: &ChildSpec) -> ProcServResult<(Self, mpsc::Receiver<ChildEvent>)> {
         // Everything the child needs after the fork — CStrings, the
         // argv pointer vector, failure messages — is allocated here,
@@ -138,11 +136,7 @@ impl ChildHandle {
 
                 let (tx, rx) = mpsc::channel::<ChildEvent>(64);
 
-                // Reader task: pump PTY-master → ChildEvent::Output.
-                spawn_reader(master_fd.clone(), tx.clone());
-
-                // Reaper task: blocking waitpid → ChildEvent::Exited.
-                spawn_reaper(child, alive.clone(), tx);
+                spawn_pump(child, master_fd.clone(), alive.clone(), tx);
 
                 Ok((
                     Self {
@@ -481,51 +475,90 @@ fn set_nonblocking(fd: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
 
-/// Reader task: pumps PTY-master into [`ChildEvent::Output`]
-/// messages until EOF / EIO (which is what we get when the child
-/// exits and its slave side closes).
-fn spawn_reader(master: Arc<PtyMaster>, tx: mpsc::Sender<ChildEvent>) -> JoinHandle<()> {
+/// More than a tty holds for its master (64 KiB of flip buffers and a line
+/// buffer of 4 KiB). What a dead child wrote is within that many bytes, whatever
+/// a grandchild goes on writing.
+const PTY_CAPACITY: usize = 128 * 1024;
+
+/// The child's event stream: its output, then its exit.
+fn spawn_pump(
+    pid: Pid,
+    master: Arc<PtyMaster>,
+    alive: Arc<AtomicBool>,
+    tx: mpsc::Sender<ChildEvent>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut reaped = tokio::task::spawn_blocking(move || waitpid(pid, None));
         let mut buf = vec![0u8; 4096];
-        let raw: RawFd = master.as_raw_fd();
-        loop {
-            let mut guard = match master.readable().await {
-                Ok(g) => g,
-                Err(e) => {
-                    tracing::debug!(error = %e, "procserv child PTY readable() ended");
-                    break;
-                }
-            };
-            match guard.try_io(|_| {
-                let n =
-                    unsafe { libc::read(raw, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-                if n < 0 {
-                    Err(io::Error::last_os_error())
-                } else {
-                    Ok(n as usize)
-                }
-            }) {
-                Ok(Ok(0)) => break, // EOF
-                Ok(Ok(n)) => {
-                    // Send a copy; the buffer is reused next iteration.
-                    let chunk = buf[..n].to_vec();
-                    if tx.send(ChildEvent::Output(chunk)).await.is_err() {
-                        break;
+        let mut open = true;
+        let status = loop {
+            tokio::select! {
+                status = &mut reaped => break status.ok(),
+                read = read_when_ready(&master, &mut buf), if open => match read {
+                    Ok(n) if n > 0 => {
+                        if tx.send(ChildEvent::Output(buf[..n].to_vec())).await.is_err() {
+                            return;
+                        }
+                    }
+                    // The child closed its terminal (EIO on Linux); it may
+                    // go on running without one.
+                    end => {
+                        tracing::debug!(?end, "procserv child PTY closed");
+                        open = false;
+                    }
+                },
+            }
+        };
+        // Preserve C's WIFEXITED/WIFSIGNALED distinction (procServ.cc:794-805):
+        // a signal death is reported as such, never folded into 128+sig.
+        let exit = match status {
+            Some(Ok(WaitStatus::Exited(_, code))) => ChildExit::Exited(code),
+            Some(Ok(WaitStatus::Signaled(_, sig, _))) => ChildExit::Signaled(sig as i32),
+            _ => ChildExit::Unknown,
+        };
+        alive.store(false, Ordering::Release);
+        let mut left = PTY_CAPACITY;
+        while open && left > 0 {
+            match read_now(&master, &mut buf) {
+                Ok(n) if n > 0 => {
+                    left = left.saturating_sub(n);
+                    if tx
+                        .send(ChildEvent::Output(buf[..n].to_vec()))
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
-                Ok(Err(e)) => {
-                    // EIO commonly means the slave end closed — child died.
-                    if e.raw_os_error() == Some(libc::EIO) {
-                        tracing::debug!("procserv child PTY EIO (slave closed)");
-                    } else {
-                        tracing::debug!(error = %e, "procserv child PTY read error");
-                    }
-                    break;
-                }
-                Err(_would_block) => continue,
+                _ => open = false,
             }
         }
+        let _ = tx.send(ChildEvent::Exited { exit }).await;
     })
+}
+
+fn read_now(master: &PtyMaster, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        // SAFETY: `buf` is writable for `buf.len()` bytes and `master` keeps
+        // its descriptor open.
+        let n = unsafe { libc::read(master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+
+async fn read_when_ready(master: &PtyMaster, buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        let mut guard = master.readable().await?;
+        if let Ok(read) = guard.try_io(|_| read_now(master, buf)) {
+            return read;
+        }
+    }
 }
 
 mod pty_master {
@@ -566,37 +599,13 @@ mod pty_master {
     }
 }
 
-/// Reaper task: blocking `waitpid` on a thread; emits the final
-/// [`ChildEvent::Exited`] then closes the channel.
-fn spawn_reaper(pid: Pid, alive: Arc<AtomicBool>, tx: mpsc::Sender<ChildEvent>) -> JoinHandle<()> {
-    tokio::task::spawn(async move {
-        let res = tokio::task::spawn_blocking(move || waitpid(pid, None))
-            .await
-            .ok();
-        // Preserve C's WIFEXITED/WIFSIGNALED distinction (procServ.cc:794-805):
-        // a signal death is reported as such, never folded into 128+sig.
-        let exit = match res {
-            Some(Ok(WaitStatus::Exited(_, code))) => ChildExit::Exited(code),
-            Some(Ok(WaitStatus::Signaled(_, sig, _))) => ChildExit::Signaled(sig as i32),
-            _ => ChildExit::Unknown,
-        };
-        alive.store(false, Ordering::Release);
-        let _ = tx.send(ChildEvent::Exited { exit }).await;
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::time::{Duration, sleep};
 
     /// Drain `rx` until the channel closes or `deadline` elapses,
-    /// collecting all output. We deliberately do NOT break on
-    /// `Exited` — the reader and reaper run in parallel, so a final
-    /// chunk of PTY output can arrive after the exit signal.
-    /// Channel closure (`None`) is the authoritative end-of-life
-    /// because both reader and reaper drop their tx clones before
-    /// returning.
+    /// collecting all output.
     async fn drain_until_closed(
         rx: &mut mpsc::Receiver<ChildEvent>,
         deadline: epics_base_rs::runtime::task::Instant,
@@ -614,6 +623,43 @@ mod tests {
             }
         }
         (output, exited)
+    }
+
+    /// `Exited` is the last event, after all that the child wrote, even when
+    /// the child was dead before the first read.
+    #[tokio::test]
+    async fn the_exit_comes_after_the_last_output() {
+        const LEN: usize = 3000;
+        let spec = ChildSpec {
+            program: PathBuf::from("/bin/sh"),
+            args: vec![
+                "-c".into(),
+                format!("printf '%0{LEN}d'; echo the end").into(),
+            ],
+            cwd: None,
+            ignore_chars: Vec::new(),
+            core_size: None,
+            child_exec: None,
+        };
+        for _ in 0..20 {
+            let (_handle, mut rx) = ChildHandle::spawn(&spec).expect("spawn");
+            let mut events = Vec::new();
+            while let Some(event) = rx.recv().await {
+                events.push(event);
+            }
+            assert!(
+                matches!(events.pop(), Some(ChildEvent::Exited { .. })),
+                "the stream ends with the exit"
+            );
+            let output: Vec<u8> = events
+                .into_iter()
+                .flat_map(|event| match event {
+                    ChildEvent::Output(bytes) => bytes,
+                    ChildEvent::Exited { .. } => panic!("two exits"),
+                })
+                .collect();
+            assert!(output.ends_with(b"the end\r\n") && output.len() > LEN);
+        }
     }
 
     #[tokio::test]

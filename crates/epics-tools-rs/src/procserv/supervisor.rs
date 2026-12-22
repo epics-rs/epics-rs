@@ -39,7 +39,7 @@ use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use epics_base_rs::runtime::task::{Instant, Sleep};
 use tokio::sync::mpsc;
@@ -261,10 +261,24 @@ struct ChildSlot {
     started_wall: SystemTime,
 }
 
+/// How long a child has to end on the kill signal before the server that ends
+/// sends it `SIGKILL`. In C it has as long as the last messages take to write.
+const KILL_GRACE: Duration = Duration::from_millis(500);
+
 impl ChildSlot {
-    fn kill(&self, kill_signal: i32) {
+    /// End the child with the server: `kill_signal`, and `SIGKILL` if it is
+    /// still there after `grace`. Returns once it is reaped.
+    async fn end(&mut self, kill_signal: i32, grace: Duration) {
         let _ = self.handle.signal(kill_signal);
-        let _ = self.handle.signal(libc::SIGKILL);
+        if tokio::time::timeout(grace, self.reaped()).await.is_err() {
+            let _ = self.handle.signal(libc::SIGKILL);
+            self.reaped().await;
+        }
+    }
+
+    /// The events of a child end once it is reaped.
+    async fn reaped(&mut self) {
+        while self.rx.recv().await.is_some() {}
     }
 }
 
@@ -398,11 +412,14 @@ impl SupervisorState {
     /// are still to be told, whatever the others do, and so has the child to die.
     async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
         let ended = self.event_loop(shutdown).await;
-        let dying = self.stop_child();
+        if self.child.is_some() {
+            self.say_child_is_shutting_down();
+        }
+        let kill_signal = self.config.child.kill_signal;
+        let child = &mut self.child;
         let gone = async {
-            if let Some(mut slot) = dying {
-                // Its events end once it is reaped.
-                while slot.rx.recv().await.is_some() {}
+            if let Some(slot) = child {
+                slot.end(kill_signal, KILL_GRACE).await;
             }
         };
         let logs = self.log.iter_mut().chain(&mut self.debug_output);
@@ -423,6 +440,7 @@ impl SupervisorState {
                 "procserv-rs: ending with a client that does not read or a child that does not die"
             );
         }
+        self.child = None;
         drop(std::mem::take(&mut self.published));
         self.accepting.shutdown().await;
         ended
@@ -659,18 +677,6 @@ impl SupervisorState {
             &messages::child_shutting_down(&now, self.gate.mode(), &info3),
             Origin::Server,
         );
-    }
-
-    /// End the child with the server.
-    ///
-    /// C teardown is two-step: the configurable `killSig` (procServ.cc:637),
-    /// then an unconditional `SIGKILL` to the group (processFactory.cc:117),
-    /// so a child that traps `killSig` does not survive the server.
-    fn stop_child(&mut self) -> Option<ChildSlot> {
-        let slot = self.child.take()?;
-        slot.kill(self.config.child.kill_signal);
-        self.say_child_is_shutting_down();
-        Some(slot)
     }
 
     /// Launch the child the gate asked for.
@@ -1042,15 +1048,16 @@ fn effective_ignore_chars(explicit: &[u8], keys: &KeyBindings) -> Vec<u8> {
 impl Drop for SupervisorState {
     fn drop(&mut self) {
         if let Some(slot) = &self.child {
-            // `run` was dropped.
-            slot.kill(self.config.child.kill_signal);
+            // `run` was dropped: nothing can wait for the child here.
+            let _ = slot.handle.signal(self.config.child.kill_signal);
+            let _ = slot.handle.signal(libc::SIGKILL);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Instant, Origin, SupervisorState, effective_ignore_chars};
+    use super::{ChildEvent, Instant, Origin, SupervisorState, effective_ignore_chars};
     use crate::procserv::config::{ChildConfig, ProcServConfig};
     use crate::procserv::endpoint::Endpoint;
     use crate::procserv::error::ProcServError;
@@ -1292,6 +1299,45 @@ mod tests {
             told = told => assert!(told < CLIENT_SEND_TIMEOUT, "{told:?}"),
             ended = ended => panic!("{ended:?}"),
         }
+    }
+
+    /// A server whose child does `on_signal` when it gets the kill signal.
+    async fn with_trap(dir: &std::path::Path, on_signal: &str) -> SupervisorState {
+        let script = format!("trap '{on_signal}' USR1; echo ready; while :; do sleep 1; done");
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/sh".into();
+        cfg.child.args = vec!["-c".into(), script.into()];
+        cfg.child.cwd = Some(dir.into());
+        cfg.child.kill_signal = libc::SIGUSR1;
+        let mut state = SupervisorState::for_test(cfg);
+        state.launch_child(false).unwrap();
+        // Anything it prints comes after its trap is set.
+        let said = state.child.as_mut().unwrap().rx.recv().await;
+        assert!(matches!(said, Some(ChildEvent::Output(_))), "{said:?}");
+        state
+    }
+
+    #[tokio::test]
+    async fn a_child_ends_by_itself_on_the_kill_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = with_trap(dir.path(), ": > cleaned; exit").await;
+
+        let grace = fact_budget::FACT_BUDGET;
+        let end = state.child.as_mut().unwrap().end(libc::SIGUSR1, grace);
+        let ended = tokio::time::timeout(grace, end).await;
+        ended.expect("the child ends");
+        assert!(dir.path().join("cleaned").exists());
+    }
+
+    #[tokio::test]
+    async fn a_child_that_stays_on_the_kill_signal_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = with_trap(dir.path(), ":").await;
+
+        let ended = state.run_until(Box::pin(std::future::ready(())));
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, ended).await;
+        assert_eq!(ended.expect("the server ends").unwrap(), 0);
+        assert!(state.child.is_none());
     }
 
     /// The log is a pipe that is full.

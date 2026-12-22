@@ -160,11 +160,14 @@ in a party-line fashion. The command keys:
 
 ### Signals and exit status
 
-`SIGTERM` stops the child with the kill signal, says so to the clients and the
-log, removes the pid and info files and exits with the last exit status of the
-child. `Ctrl-Q` and the end of `--oneshot` exit with that status too. `SIGHUP`
-opens the log file anew, for log rotation. `SIGINT` does what `SIGTERM` does,
-except with `-f`, where the console has it.
+`SIGTERM` stops the child with the kill signal, and with `SIGKILL` if it is
+still there half a second later, says so to the clients and the log, removes the
+pid and info files and exits. As with C `procServ`, the exit status is that of
+the last child that ended before the signal, 0 if none did, and what the child
+prints after the signal is not logged. `Ctrl-Q` and the end of `--oneshot` exit
+with the status of the last child too. `SIGHUP` opens the log file anew, for log
+rotation. `SIGINT` does what `SIGTERM` does, except with `-f`, where the console
+has it.
 
 ### Logging
 

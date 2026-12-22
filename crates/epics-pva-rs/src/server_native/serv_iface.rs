@@ -551,9 +551,13 @@ pub(crate) struct ServListeners {
 impl ServListeners {
     /// The listeners for `config`'s expanded interface list; `default` is
     /// the listener when that list is empty and the port an entry without
-    /// one takes, the tokio runtime's `bind_ip` and `tcp_port`.
-    pub(crate) fn bind(default: impl ToSocketAddrs, config: &PvaServerConfig) -> io::Result<Self> {
-        config.check_tls_is_served(false)?;
+    /// one takes, the tokio runtime's `bind_ip` and `tcp_port`. `config` is
+    /// left as these plain listeners serve it.
+    pub(crate) fn bind(
+        default: impl ToSocketAddrs,
+        config: &mut PvaServerConfig,
+    ) -> io::Result<Self> {
+        config.settle_without_tls()?;
         let default = default
             .to_socket_addrs()?
             .next()
@@ -862,7 +866,8 @@ pub(crate) mod tests {
         if !can_ipv6() {
             return;
         }
-        let listeners = ServListeners::bind(("0.0.0.0", 0), &PvaServerConfig::default()).unwrap();
+        let listeners =
+            ServListeners::bind(("0.0.0.0", 0), &mut PvaServerConfig::default()).unwrap();
         assert_eq!(listeners.listeners.len(), 1);
         for ip in [
             IpAddr::from(Ipv4Addr::LOCALHOST),

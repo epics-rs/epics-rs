@@ -180,7 +180,7 @@ impl PvaSockets {
     /// The search sockets are read from here, as pvxs's collector is from
     /// its constructor (`udp_collector.cpp:169`): a local unicast SEARCH is
     /// forwarded at once, and none is answered until [`BoundPva::serve`].
-    pub fn bind(config: PvaServerConfig) -> Result<Self, ServeError> {
+    pub fn bind(mut config: PvaServerConfig) -> Result<Self, ServeError> {
         let kind = DriverKind::from_env().map_err(ServeError::Driver)?;
         let (tcp_port, config_udp_port) = (config.tcp_port, config.udp_port);
         let interfaces = ServerInterfaces::resolve(
@@ -190,8 +190,9 @@ impl PvaSockets {
         )
         .map_err(ServeError::Interfaces)?;
         let search = interfaces.listen(&UdpManager::instance(true), config_udp_port);
-        let listeners = ServListeners::bind(SocketAddr::new(config.bind_ip, tcp_port), &config)
-            .map_err(|cause| ServeError::Tcp {
+        let address = SocketAddr::new(config.bind_ip, tcp_port);
+        let listeners =
+            ServListeners::bind(address, &mut config).map_err(|cause| ServeError::Tcp {
                 port: tcp_port,
                 cause,
             })?;
@@ -1065,8 +1066,9 @@ mod tests {
             0
         );
         for kind in [DriverKind::Blocking, DriverKind::Reactor] {
-            let config = isolated_config();
-            let listeners = ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &config).expect("bind");
+            let mut config = isolated_config();
+            let listeners =
+                ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &mut config).expect("bind");
             let builtin = Arc::new(SharedSource::new());
             let (server, _) =
                 driver::from_listeners(kind, listeners, test_source(), builtin, config)

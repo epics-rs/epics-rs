@@ -89,10 +89,11 @@ there is no plaintext one.
 build a `rustls::*Config`; `Ok(None)` means to run without TLS.
 `PvaClient::builder` and `PvaServerConfig::with_env` call them, and
 `PvaServerConfig::with_tls_env` for the TLS variables alone. A keychain
-that is named but cannot be loaded never means plaintext: `with_env` and
-`PvaClientBuilder::try_build` return the error, every operation of a client
-from `build()` fails with it, and the command-line tools print it and exit
-with 1.
+that is named but cannot be loaded never means plaintext where TLS can be
+served: `with_env`, or the start of the server where the variable is the shared
+one, and `PvaClientBuilder::try_build` return the error, every operation of a
+client from `build()` fails with it, and the command-line tools print it and
+exit with 1.
 
 The variable decides about a file that loads but has no certificate and key a
 server can use. In `EPICS_PVA_TLS_KEYCHAIN`, which clients share, it is a
@@ -155,6 +156,14 @@ is named, the shared one is a client's, `EPICS_PVA_TLS_DISABLE` is set, or the
 build or driver has none. It is also `PvaServerConfig::tls` on a driver that
 serves plain TCP only (`BlockingPvaServer`, `ReactorPvaServer` and
 `BoundPva`, the ones RTEMS runs).
+
+Where the keychain comes from `EPICS_PVA_TLS_KEYCHAIN`, which the host's clients
+share, and neither `disable_plaintext=true` nor `client_cert=require` is set,
+such a driver serves plaintext and logs one warning, whether or not the file
+can be loaded. So does a server built without the `tls` feature.
+`EPICS_PVAS_TLS_KEYCHAIN`, or `tls` set by hand, is an error on both.
+`PvaServerConfig::shared_tls` tells the drivers which of the two `tls` is, or
+why the shared file gave none. A server that can serve TLS does not start then.
 
 `with_env` and `with_tls_env` refuse a TLS option whose value they cannot
 read, such as `disable_plaintext=on` or `client_cert=yes`, and unknown options

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use super::search_engine::ServerInterfaces;
 use super::serv_iface::TcpRequests;
+use crate::pvxs_log;
 
 /// Default ceiling on a single inbound message
 /// ([`PvaServerConfig::max_message_size`]): **16 MiB**.
@@ -176,8 +177,21 @@ pub struct PvaServerConfig {
     /// client never sends the first byte) and is served as plain PVA.
     /// This mixed-mode dispatch lets a single port serve both TLS and
     /// plain clients, resolving the name-server collision. The native
-    /// drivers serve plain TCP only and do not start with this set.
+    /// drivers serve plain TCP only and do not start with this set, unless
+    /// it is [`Self::shared_tls`].
     pub tls: Option<std::sync::Arc<crate::auth::TlsServerConfig>>,
+    /// What [`Self::with_tls_env`] got from the `EPICS_PVA_TLS_KEYCHAIN` a
+    /// host's clients and servers share, where no option asks for client
+    /// certificates: the `tls` it set, or why there is none. A driver that
+    /// serves plain TCP only starts without it; one that serves TLS refuses to
+    /// start on an `Err`, unless `tls` is set by hand. An `Ok` set by hand
+    /// says the same of `tls` when both are the same `Arc`.
+    pub shared_tls: Option<
+        Result<
+            std::sync::Arc<crate::auth::TlsServerConfig>,
+            std::sync::Arc<crate::auth::TlsConfigError>,
+        >,
+    >,
     /// Optional override for the server's top-level access gate.
     /// When `Some`, the user source's default open gate is
     /// replaced with this gate for every wire op (GET, PUT,
@@ -364,6 +378,7 @@ impl Default for PvaServerConfig {
             monitor_queue_depth: super::source::DEFAULT_MONITOR_QUEUE_LIMIT as usize,
             disable_plaintext: false,
             tls: None,
+            shared_tls: None,
             access_gate_override: None,
             wire_byte_order: crate::proto::ByteOrder::Little,
             beacon_period: Duration::from_secs(15),
@@ -431,13 +446,16 @@ impl PvaServerConfig {
     }
 
     /// Refuses TLS settings that a server would not serve; every server start
-    /// runs it too. `driver_serves_tls` is true for `PvaServer`.
+    /// runs it too. `driver_serves_tls` is true for `PvaServer`. A driver
+    /// without TLS takes a [`Self::shared_tls`], and serves plaintext.
     pub fn check_tls_is_served(&self, driver_serves_tls: bool) -> std::io::Result<()> {
         let asked = if driver_serves_tls && self.tls.is_some() {
             return Ok(());
+        } else if driver_serves_tls && let Some(Err(e)) = &self.shared_tls {
+            return Err(tls_error(e));
         } else if self.disable_plaintext {
             "disable_plaintext=true refuses every client without TLS"
-        } else if self.tls.is_some() {
+        } else if self.tls.is_some() && !self.tls_is_shared() {
             "the server has a certificate"
         } else {
             return Ok(());
@@ -447,10 +465,33 @@ impl PvaServerConfig {
         } else {
             "this server driver serves plain TCP only"
         };
-        Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("TLS configuration: {asked}, but {missing}"),
-        ))
+        Err(tls_error(format_args!("{asked}, but {missing}")))
+    }
+
+    fn tls_is_shared(&self) -> bool {
+        match (&self.tls, &self.shared_tls) {
+            (Some(tls), Some(Ok(shared))) => std::sync::Arc::ptr_eq(tls, shared),
+            _ => false,
+        }
+    }
+
+    /// [`Self::check_tls_is_served`] for the start of a driver that serves
+    /// plain TCP only. It leaves no `tls`, which searches and beacons would
+    /// offer.
+    pub(crate) fn settle_without_tls(&mut self) -> std::io::Result<()> {
+        self.check_tls_is_served(false)?;
+        if self.tls.take().is_some() || matches!(self.shared_tls, Some(Err(_))) {
+            pvxs_log::log(
+                pvxs_log::SERVER_SETUP,
+                pvxs_log::Level::Warn,
+                format_args!(
+                    "Unable to setup TLS.  Disabled for server : {}: \
+                     this server driver serves plain TCP only",
+                    crate::config::env::SHARED_TLS_KEYCHAIN
+                ),
+            );
+        }
+        Ok(())
     }
 
     /// Apply standard EPICS_PVAS_* / EPICS_PVA_* env vars on top of an
@@ -551,22 +592,31 @@ impl PvaServerConfig {
     /// and on a certificate that has expired, with an error on the console
     /// ([`crate::auth::load_server_config`]). A TLS option whose value cannot
     /// be read is an error too.
+    ///
+    /// A shared keychain that cannot be loaded is an error here only where the
+    /// options, or a `tls` set by hand, ask for TLS. Else it is one of the start
+    /// of a server that serves TLS, and not of a driver without it, which would
+    /// not use the file ([`Self::shared_tls`]).
     pub fn with_tls_env(mut self) -> std::io::Result<Self> {
         use crate::config::env;
-        let invalid = |e: String| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("TLS configuration: {e}"),
-            )
-        };
-        let mut options = env::ServerTlsOptions::from_env().map_err(invalid)?;
+        let mut options = env::ServerTlsOptions::from_env().map_err(tls_error)?;
         self.disable_plaintext = *options
             .disable_plaintext
             .get_or_insert(self.disable_plaintext);
-        let tls =
-            crate::auth::load_server_config_with(&options).map_err(|e| invalid(e.to_string()))?;
-        if let Some(tls) = tls {
-            self.tls = Some(std::sync::Arc::new(tls));
+        let set_by_hand = self.tls.is_some() && !self.tls_is_shared();
+        let may_be_left_out = !set_by_hand
+            && options.require_client_cert != Some(true)
+            && env::server_tls_keychain_and_variable()
+                .is_some_and(|(_, variable)| variable == env::SHARED_TLS_KEYCHAIN);
+        if let Some(loaded) = crate::auth::load_server_config_with(&options).transpose() {
+            let loaded = loaded.map(std::sync::Arc::new).map_err(std::sync::Arc::new);
+            if let Err(e) = &loaded
+                && (!may_be_left_out || self.disable_plaintext)
+            {
+                return Err(tls_error(e));
+            }
+            self.tls = loaded.as_ref().ok().cloned();
+            self.shared_tls = may_be_left_out.then_some(loaded);
         }
         // Server TLS listen port: EPICS_PVAS_TLS_PORT first, then the shared
         // EPICS_PVA_TLS_PORT (pvxs config.cpp:495-501 PickOne, `tls`
@@ -580,6 +630,13 @@ impl PvaServerConfig {
         }
         Ok(self)
     }
+}
+
+fn tls_error(what: impl std::fmt::Display) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("TLS configuration: {what}"),
+    )
 }
 
 /// Identity used for per-connection authorisation.
@@ -646,6 +703,8 @@ mod tests {
     use std::sync::Arc;
 
     use crate::server_native::{SharedSource, blocking::BlockingPvaServer, serving::BoundPva};
+    #[cfg(feature = "tls")]
+    use crate::server_native::{search_engine::Transports, serv_iface::ServListeners};
 
     /// `EPICS_PVAS_IGNORE_ADDR_LIST` to the predicate and the filter the
     /// searches go through: the entry's interface, and no other.
@@ -1222,5 +1281,193 @@ mod tests {
         assert!(config.tls.is_none());
         all_serve(start_tokio(&config));
         all_serve(start_plain(&config));
+    }
+
+    /// A server the tests start by [`start_plain`] serves without the shared
+    /// keychain, offers plaintext alone, and says once why.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_shared_keychain_is_left_out_by_a_driver_without_tls() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let config = with_keychain(&dir, &server_identity(), "EPICS_PVA_TLS_KEYCHAIN");
+        assert!(config.tls.is_some());
+        all_serve(start_tokio(&config));
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let started = start_plain(&config);
+        let said = errlog.finish();
+        assert_eq!(said.len(), started.len(), "{said:?}");
+        for line in said {
+            assert!(line.contains("Disabled for server : EPICS_PVA_TLS_KEYCHAIN"));
+            assert!(line.contains("plain TCP only"), "{line}");
+        }
+        all_serve(started);
+
+        let mut served = config.clone();
+        ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &mut served).unwrap();
+        assert_eq!(Transports::of(&served, 1), Transports::Tcp(1));
+
+        let other = with_keychain(&dir, &server_identity(), "EPICS_PVA_TLS_KEYCHAIN");
+        all_refuse(
+            start_plain(&PvaServerConfig {
+                tls: other.tls,
+                ..config.clone()
+            }),
+            "plain TCP only",
+        );
+        all_refuse(
+            start_plain(&PvaServerConfig {
+                disable_plaintext: true,
+                ..config
+            }),
+            "disable_plaintext=true",
+        );
+    }
+
+    /// Keychain variables' values that cannot be loaded, each with a part of
+    /// why.
+    #[cfg(feature = "tls")]
+    fn unloadable(dir: &std::path::Path) -> Vec<(String, &'static str)> {
+        let file = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let at = |path: &str| dir.join(path).to_str().unwrap().to_owned();
+        let [cert, key] = server_identity();
+        vec![
+            (at("no-such-file.pem"), "I/O error reading"),
+            (at(""), "I/O error reading"),
+            (file("empty.pem", ""), "PKCS#12"),
+            (file("text.p12", "not a keychain"), "PKCS#12"),
+            (file("cut.pem", &cert[..cert.len() / 2]), "PEM parse error"),
+            (
+                file("two.pem", &[&server_identity()[0], &key[..]].concat()),
+                "no valid leaf certificate",
+            ),
+            #[cfg(feature = "pkcs12")]
+            (
+                format!(
+                    "{}/tests/fixtures/pkcs12/aes-sha384.p12;notThePassword",
+                    env!("CARGO_MANIFEST_DIR")
+                ),
+                "MAC verification failed",
+            ),
+        ]
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_shared_keychain_that_cannot_be_loaded_stops_only_a_driver_with_tls() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let by_hand = with_keychain(&dir, &server_identity(), "EPICS_PVA_TLS_KEYCHAIN").tls;
+        for (keychain, why) in unloadable(&dir) {
+            // SAFETY: no other thread of this process reads the environment.
+            unsafe { own_process::set_in_own_process("EPICS_PVA_TLS_KEYCHAIN", &keychain) };
+            let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+            let config = PvaServerConfig::isolated().with_env().unwrap();
+            let started = start_plain(&config);
+            let said = errlog.finish();
+            assert_eq!(said.len(), started.len(), "{keychain}: {said:?}");
+            for line in said {
+                assert!(line.contains("Disabled for server : EPICS_PVA_TLS_KEYCHAIN"));
+                assert!(line.contains("plain TCP only"), "{line}");
+            }
+            all_serve(started);
+            let path = keychain.split(';').next().unwrap();
+            for (way, refused) in start_tokio(&config) {
+                let what = refused.expect_err(&keychain);
+                assert!(what.contains(path) && what.contains(why), "{way}: {what}");
+                assert!(!what.contains("notThePassword"), "{way}: {what}");
+            }
+
+            let mut served = config.clone();
+            ServListeners::bind((Ipv4Addr::LOCALHOST, 0), &mut served).unwrap();
+            assert_eq!(Transports::of(&served, 1), Transports::Tcp(1));
+
+            let tls_only = PvaServerConfig {
+                disable_plaintext: true,
+                ..config.clone()
+            };
+            all_refuse(start_tokio(&tls_only), path);
+            all_refuse(start_plain(&tls_only), "disable_plaintext=true");
+            let with_tls = PvaServerConfig {
+                tls: by_hand.clone(),
+                ..config
+            };
+            all_serve(start_tokio(&with_tls));
+            all_refuse(start_plain(&with_tls), "plain TCP only");
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_shared_keychain_over_a_tls_set_by_hand_is_not_left_out() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let shared = with_keychain(&dir, &server_identity(), "EPICS_PVA_TLS_KEYCHAIN");
+        let by_hand = PvaServerConfig {
+            tls: shared.tls.clone(),
+            ..PvaServerConfig::isolated()
+        };
+        let config = by_hand.clone().with_env().unwrap();
+        all_serve(start_tokio(&config));
+        all_refuse(start_plain(&config), "plain TCP only");
+        // A second read of the environment is not a `tls` set by hand.
+        all_serve(start_plain(&shared.with_env().unwrap()));
+
+        for (keychain, why) in unloadable(&dir) {
+            // SAFETY: no other thread of this process reads the environment.
+            unsafe { own_process::set_in_own_process("EPICS_PVA_TLS_KEYCHAIN", &keychain) };
+            let refused = by_hand.clone().with_env().err();
+            let what = refused.expect(&keychain).to_string();
+            assert!(what.contains(why), "{what}");
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_keychain_that_cannot_be_loaded_is_an_error_where_tls_is_asked_for() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        // Once named, the server's own variable is the one that is read.
+        for (variable, options) in [
+            ("EPICS_PVA_TLS_KEYCHAIN", "client_cert=require"),
+            ("EPICS_PVA_TLS_KEYCHAIN", "disable_plaintext=true"),
+            ("EPICS_PVAS_TLS_KEYCHAIN", ""),
+        ] {
+            for (keychain, why) in unloadable(&dir) {
+                // SAFETY: no other thread of this process reads the environment.
+                unsafe {
+                    own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options);
+                    own_process::set_in_own_process(variable, &keychain);
+                }
+                let refused = PvaServerConfig::isolated().with_env().err();
+                let what = refused.expect(&keychain).to_string();
+                let path = keychain.split(';').next().unwrap();
+                assert!(what.contains(why) && what.contains(path), "{what}");
+            }
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_shared_keychain_with_options_that_ask_for_tls_is_not_left_out() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let with_root = [&server_identity()[..], &ca_only()].concat();
+        for options in ["client_cert=require", "disable_plaintext=true"] {
+            // SAFETY: no other thread of this process reads the environment.
+            unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options) };
+            let config = with_keychain(&dir, &with_root, "EPICS_PVA_TLS_KEYCHAIN");
+            all_serve(start_tokio(&config));
+            all_refuse(start_plain(&config), "plain TCP only");
+        }
     }
 }

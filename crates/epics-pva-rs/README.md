@@ -152,7 +152,8 @@ and a `PeerRegistry`. `server/` provides the IOC-facing wrapper
 client certificate. `tls` adds opt-in rustls-backed TLS for `pvas://`:
 `PvaServerConfig::with_env` and `PvaClient::builder` load the keychains
 `EPICS_PVAS_TLS_KEYCHAIN` and `EPICS_PVA_TLS_KEYCHAIN` name, and one that
-cannot be loaded is an error, never plaintext.
+cannot be loaded is an error, never plaintext, except the second on a server
+that has no TLS.
 
 ### Config (`config/`)
 Mirrors pvxs's `Config::fromEnv()` for the standard `EPICS_PVA_*` (client) and
@@ -187,7 +188,7 @@ The crate builds 8 binaries, declared in `Cargo.toml` and gated on the
 | feature | what it does |
 |---|---|
 | `client` (default) | the native client — `client_native`, the `client` re-export, `PvaServer::client_config()`, and the `pv*` binaries. Off leaves a server-only build; the wire decoder the server needs is `crate::decode`, which is always compiled |
-| `tls` (default) | `pvas://` over rustls. Off drops rustls and with it `ring`/`getrandom 0.2`, which do not build for RTEMS — and `auth::TlsServerConfig`/`TlsClientConfig` become uninhabited, so the `tls` config fields still compile and are provably `None`; a keychain the environment names is then an error |
+| `tls` (default) | `pvas://` over rustls. Off drops rustls and with it `ring`/`getrandom 0.2`, which do not build for RTEMS — and `auth::TlsServerConfig`/`TlsClientConfig` become uninhabited, so the `tls` config fields still compile and are provably `None`; a keychain the environment names is then an error, except for a server whose `EPICS_PVA_TLS_KEYCHAIN` is shared with clients, which warns and serves plaintext |
 | `pkcs12` (default) | PKCS#12 keychains in `auth::tls` (implies `tls`). Off is PEM-only. Closes the second `getrandom 0.2` path |
 | `bringup-probes` | the client-side dial-attempt counter and `client_native::server_conn::dial_attempts()` the RTEMS bring-up measurements read |
 

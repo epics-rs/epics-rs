@@ -721,10 +721,10 @@ impl BlockingPvaServer {
     pub fn bind<A: ToSocketAddrs>(
         addr: A,
         source: DynSource,
-        config: PvaServerConfig,
+        mut config: PvaServerConfig,
     ) -> io::Result<Self> {
         Self::from_listeners(
-            ServListeners::bind(addr, &config)?,
+            ServListeners::bind(addr, &mut config)?,
             source,
             Arc::new(SharedSource::new()),
             config,

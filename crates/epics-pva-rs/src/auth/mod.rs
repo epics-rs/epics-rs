@@ -28,7 +28,8 @@
 //! provably `None` and the accept/connect upgrade paths (the only code that
 //! actually touches a rustls type) are the only things that need gating.
 
-#[cfg(not(feature = "tls"))]
+// Tests too, as their dependencies turn `tls` on.
+#[cfg(any(test, not(feature = "tls")))]
 mod no_tls;
 pub mod plain;
 mod roles;

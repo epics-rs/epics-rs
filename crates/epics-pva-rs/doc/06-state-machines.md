@@ -164,16 +164,18 @@ the next op transitions back through `Searching`.
 
 ```text
 TCP read loop:
-    every 15s tick (heartbeat task):
-        if idle > op_timeout {
-            warn!(...); break
-        }
+    every 15s tick:
         send ECHO_REQUEST
+        if now - last_frame >= op_timeout: break
     on EchoRequest received:  echo back
 
     on read(n>0):  last_rx = now
+    on a whole frame:  last_frame = now
     on read(n=0): break
     on op error:  break
+
+Writer task:
+    at last_rx + idle_timeout:  warn(...); close the connection
 
 cleanup on break:
     drop channels HashMap → drops every monitor_abort → tasks aborted

@@ -146,7 +146,7 @@
 //! `Direct`. A client that unicasts or broadcasts a SEARCH to this server's
 //! port is answered; one that relies on being told we exist is not, yet.
 
-// RTEMS-EXEC-MODEL-ALLOW(22): checked - all 22 run and pass in the
+// RTEMS-EXEC-MODEL-ALLOW(24): checked - all 24 run and pass in the
 // exec-backend suite. The three inactivity-deadline tests were added to the
 // count after running them there: the deadline they exercise lives in the
 // writer task, which is the same task on both backends. So was the
@@ -2579,6 +2579,211 @@ pub(super) mod tests {
             matches!(result, Err(PvaError::Timeout)),
             "the watchdog did not close the connection at op_timeout: {result:?}"
         );
+    }
+
+    /// Hands the connection the pieces sent to it, one per read, and counts
+    /// the pieces it is done with: a read that finds none waiting comes after
+    /// everything the connection does with the one before.
+    struct Pieces {
+        rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+        read: usize,
+        consumed: tokio::sync::watch::Sender<usize>,
+    }
+
+    impl tokio::io::AsyncRead for Pieces {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            use std::task::Poll;
+            match self.rx.poll_recv(cx) {
+                Poll::Ready(Some(piece)) => {
+                    buf.put_slice(&piece);
+                    self.read += 1;
+                    Poll::Ready(Ok(()))
+                }
+                Poll::Ready(None) => Poll::Ready(Ok(())),
+                Poll::Pending => {
+                    let read = self.read;
+                    self.consumed.send_replace(read);
+                    Poll::Pending
+                }
+            }
+        }
+    }
+
+    /// A connection fed through [`Pieces`], on a [`ManualClock`].
+    struct PieceFed {
+        clock: Arc<crate::liveness_clock::ManualClock>,
+        pieces: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+        consumed: tokio::sync::watch::Receiver<usize>,
+        sent: usize,
+        conn: tokio::task::JoinHandle<PvaResult<()>>,
+    }
+
+    impl PieceFed {
+        fn start(config: PvaServerConfig) -> PieceFed {
+            let clock = Arc::new(crate::liveness_clock::ManualClock::default());
+            let (pieces, rx) = tokio::sync::mpsc::unbounded_channel();
+            let consumed = tokio::sync::watch::Sender::new(0);
+            let watching = consumed.subscribe();
+            let init = ConnInit {
+                peer_entry: PeerEntry::new(false),
+                x509_identity: None,
+                channel_invalidator: ChannelInvalidator::new(),
+                tx_limit_bytes: TX_LIMIT_FALLBACK,
+                writer_reactor: crate::test_reactor(),
+                liveness_clock: LivenessClock::Manual(clock.clone()),
+                local_port: 5075,
+                claims: Arc::new(Claims::new(test_source())),
+            };
+            let conn = tokio::spawn(handle_connection_io(
+                crate::test_reactor(),
+                test_source(),
+                Box::new(Pieces {
+                    rx,
+                    read: 0,
+                    consumed,
+                }),
+                Box::new(
+                    tokio::io::split(tokio::io::join(tokio::io::empty(), tokio::io::sink())).1,
+                ),
+                (Ipv4Addr::LOCALHOST, 1).into(),
+                config,
+                init,
+            ));
+            PieceFed {
+                clock,
+                pieces,
+                consumed: watching,
+                sent: 0,
+                conn,
+            }
+        }
+
+        /// Send one piece and wait until the connection waits for the next.
+        async fn send(&mut self, piece: &[u8]) {
+            self.pieces.send(piece.to_vec()).expect("connection reads");
+            self.sent += 1;
+            let sent = self.sent;
+            let done = self.consumed.wait_for(|&consumed| consumed == sent);
+            tokio::time::timeout(RETIRE_BOUND, done)
+                .await
+                .expect("the piece was never read")
+                .expect("the connection ended on the piece");
+        }
+
+        /// Wait until `done`, or until the connection ends.
+        async fn until(&self, what: &str, done: impl Fn(&Self) -> bool) {
+            let bound = epics_libcom_rs::runtime::time::deadline_from_now(RETIRE_BOUND);
+            while !done(self) && !self.conn.is_finished() {
+                assert!(Instant::now() < bound, "{what}");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
+
+        /// Wait until the read-stall watchdog has evaluated every tick up to
+        /// `now`.
+        async fn watched(&self, now: Duration) {
+            self.until("the watchdog never caught up with the clock", |h| {
+                h.clock.ticks().iter().any(|&at| at > now)
+            })
+            .await;
+        }
+
+        async fn ended(self) -> PvaResult<()> {
+            tokio::time::timeout(RETIRE_BOUND, self.conn)
+                .await
+                .expect("the connection stayed open")
+                .expect("connection task joined")
+        }
+    }
+
+    fn echo_request() -> Vec<u8> {
+        let mut echo = Vec::new();
+        PvaHeader::control(
+            false,
+            ByteOrder::Little,
+            crate::proto::ControlCommand::EchoRequest.code(),
+            0,
+        )
+        .write_into(&mut echo);
+        echo
+    }
+
+    /// Any bytes restart the inactivity deadline, not only those that
+    /// complete a frame: one frame spread over four idle periods keeps the
+    /// connection, and one period of silence after its last byte ends it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frame_arriving_in_pieces_outlives_the_idle_deadline() {
+        const IDLE: Duration = Duration::from_secs(40);
+        let mut h = PieceFed::start(PvaServerConfig {
+            idle_timeout: IDLE,
+            ..isolated_config()
+        });
+        h.until("no deadline was armed", |h| !h.clock.armed().is_empty())
+            .await;
+        let mut deadlines = 1;
+        let mut due = IDLE;
+        let mut now = Duration::ZERO;
+        let mut last_bytes = Duration::ZERO;
+        for byte in echo_request() {
+            now += IDLE / 2;
+            h.clock.advance(IDLE / 2);
+            if now >= due {
+                deadlines += 1;
+                h.until("the deadline was never re-armed", |h| {
+                    h.clock.armed().len() >= deadlines
+                })
+                .await;
+                assert!(
+                    !h.conn.is_finished(),
+                    "closed at {now:?}, with bytes received at {last_bytes:?}"
+                );
+                due = h.clock.armed()[deadlines - 1];
+                assert_eq!(due, last_bytes + IDLE);
+            }
+            h.send(&[byte]).await;
+            last_bytes = now;
+        }
+
+        h.clock.advance(IDLE);
+        let result = h.ended().await;
+        assert!(
+            result.is_ok(),
+            "reaping a silent peer is a deliberate close: {result:?}"
+        );
+    }
+
+    /// `op_timeout` bounds one frame, which received bytes do not extend: a
+    /// peer that sends a byte every tick and completes nothing is closed on
+    /// the tick at `op_timeout`, not on the one before.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_peer_that_never_completes_a_frame_is_closed_at_op_timeout() {
+        const OP: Duration = Duration::from_secs(60);
+        const TICK: Duration = Duration::from_secs(15);
+        let mut h = PieceFed::start(PvaServerConfig {
+            op_timeout: OP,
+            idle_timeout: OP,
+            ..isolated_config()
+        });
+        let echo = echo_request();
+        let mut now = Duration::ZERO;
+        for byte in &echo[..3] {
+            h.watched(now).await;
+            now += TICK;
+            h.clock.advance(TICK);
+            h.watched(now).await;
+            h.send(&[*byte]).await;
+        }
+        assert!(
+            !h.conn.is_finished(),
+            "closed before op_timeout, at {now:?}"
+        );
+        h.clock.advance(TICK);
+        let result = h.ended().await;
+        assert!(matches!(result, Err(PvaError::Timeout)), "{result:?}");
     }
 
     /// §4.2b without a seventh `select!` arm: a writer that ends wakes the

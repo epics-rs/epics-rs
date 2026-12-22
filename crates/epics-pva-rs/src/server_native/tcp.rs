@@ -5715,8 +5715,10 @@ pub(super) async fn handle_connection_io(
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;
     // Peer liveness, shared because the deadline and the stamp have
-    // different owners: the read loop stamps it on every completed frame,
-    // the writer task enforces the inactivity deadline against it.
+    // different owners: the read loop stamps it on every read that brings
+    // bytes, as pvxs's bufferevent restarts its read timeout
+    // (`conn.cpp:137-139`), and the writer task enforces the inactivity
+    // deadline against it.
     //
     // It cannot be a local of the read loop. That loop parks on `tx`
     // whenever the peer stops draining, so a deadline evaluated there is
@@ -5726,9 +5728,10 @@ pub(super) async fn handle_connection_io(
     // that would have noticed. The client side never had this defect; its
     // heartbeat is a separate task reading a shared `last_rx`
     // (`client_native::server_conn`), which is the split restored here.
-    let last_rx = Arc::new(std::sync::atomic::AtomicU64::new(
-        liveness_clock.now_nanos(),
-    ));
+    let last_rx = LastRx::new(liveness_clock.clone());
+    // When the peer last completed a frame, or reads last resumed: what
+    // `op_timeout` bounds, a peer that trickles one frame forever.
+    let mut last_frame = liveness_clock.now_nanos();
     // Set while the read loop is deliberately not reading (a CREATE_CHANNEL
     // resolver pause). Peer silence during such a pause is this loop's
     // doing, not the peer's, and neither watchdog has ever counted it.
@@ -5757,7 +5760,7 @@ pub(super) async fn handle_connection_io(
     let mut queues = WriterQueues::new(rx, subscribers);
     let writer_peer = peer;
     let peer_entry_writer = peer_entry.clone();
-    let last_rx_writer = last_rx.clone();
+    let last_rx_writer = last_rx.at.clone();
     let reads_paused_writer = reads_paused.clone();
     let writer_clock = liveness_clock.clone();
     let writer_task = writer_reactor.spawn(async move {
@@ -5862,19 +5865,17 @@ pub(super) async fn handle_connection_io(
     // loop (see `hb_tick` below), so it ends with the loop.
     let _writer_guard = AbortOnDrop(writer_task.abort_handle());
 
-    // `last_rx` (declared above, before the writer task that shares it) is
-    // stamped here and read by two watchdogs: the writer's inactivity
-    // deadline, and the read-stall arm below.
+    // Two watchdogs: the writer's inactivity deadline, on `last_rx`, and the
+    // read-stall arm below, on `last_frame`.
     //
-    // Both watchdogs measure peer silence *while this loop is reading*. A
+    // Both measure the peer *while this loop is reading*. A
     // CREATE_CHANNEL resolver pause (`!pending_creates.is_empty()`, the
     // gate on the socket arm) is the loop's own choice — the peer's frames
-    // sit unread in the socket — so neither counts it, and the stamp
-    // restarts when reads resume. One of the two now lives in the writer
-    // task and reads the gate from `reads_paused` instead of from
-    // `pending_creates` directly. libevent runs a bufferevent's read
-    // timeout only while `EV_READ` is enabled, which is the bound pvxs's
-    // connection timeout rides on.
+    // sit unread in the socket — so neither counts it, and both stamps
+    // restart when reads resume. The writer task reads the gate from
+    // `reads_paused`. libevent runs a bufferevent's read timeout only while
+    // `EV_READ` is enabled, which is the bound pvxs's connection timeout
+    // rides on.
 
     // Server-side echo heartbeat as a deadline arm of the read loop rather
     // than a per-connection task: send ECHO_REQUEST every 15 s, and stop
@@ -5901,7 +5902,7 @@ pub(super) async fn handle_connection_io(
     // it must keep watching after `hb_stopped`, or a connection whose
     // writer has gone and whose peer then wedges mid-frame would never be
     // reclaimed.
-    // On `liveness_clock`, as the `last_rx` stamps it compares are.
+    // On `liveness_clock`, as the `last_frame` stamps it compares are.
     let mut op_deadline_tick = liveness_clock.interval(Period::at_least(
         (op_timeout / 2).min(Duration::from_secs(15)),
         OP_DEADLINE_TICK_FLOOR,
@@ -6133,11 +6134,11 @@ pub(super) async fn handle_connection_io(
                 // does.
                 let mut reserve =
                     std::pin::pin!((!pending_creates.is_empty()).then(|| cc_req_tx.reserve()));
-                let mut read = std::pin::pin!(
-                    pending_creates
-                        .is_empty()
-                        .then(|| read_frame(&mut reader, &mut rx))
-                );
+                let mut read = std::pin::pin!(pending_creates.is_empty().then(|| read_frame(
+                    &mut reader,
+                    &mut rx,
+                    &last_rx
+                )));
                 let (inv_open, hb_live) = (!inv_closed, !hb_stopped);
                 std::future::poll_fn(|cx| {
                     use futures_util::Stream;
@@ -6482,7 +6483,8 @@ pub(super) async fn handle_connection_io(
                     if pending_creates.is_empty() {
                         // Reads resume. The pause was this loop's choice, not
                         // peer silence, so the watchdog clocks restart here.
-                        last_rx.store(liveness_clock.now_nanos(), Ordering::Relaxed);
+                        last_rx.stamp();
+                        last_frame = liveness_clock.now_nanos();
                     }
                     continue;
                 }
@@ -6570,14 +6572,11 @@ pub(super) async fn handle_connection_io(
                 }
                 LoopWake::Deadline => {
                     // Read-stall bound, moved out of `read_frame` (see the
-                    // ticker's construction above). `last_rx` stamps every
-                    // completed frame, so this fires only when the peer has
-                    // sent no complete frame for `op_timeout` while the loop
-                    // was reading — a wedged or byte-trickling circuit, never
-                    // a resolver pause.
-                    let elapsed = liveness_clock
-                        .now_nanos()
-                        .saturating_sub(last_rx.load(Ordering::Relaxed));
+                    // ticker's construction above): the peer has sent no
+                    // complete frame for `op_timeout` while the loop was
+                    // reading — a wedged or byte-trickling circuit, never a
+                    // resolver pause.
+                    let elapsed = liveness_clock.now_nanos().saturating_sub(last_frame);
                     if pending_creates.is_empty() && Duration::from_nanos(elapsed) >= op_timeout {
                         return Err(PvaError::Timeout);
                     }
@@ -6592,7 +6591,7 @@ pub(super) async fn handle_connection_io(
             // bytes_in counter (header + payload). Drives
             // PvaServer::report() throughput diagnostics.
             peer_entry.touch_rx(PvaHeader::SIZE + frame.payload.len());
-            last_rx.store(liveness_clock.now_nanos(), Ordering::Relaxed);
+            last_frame = liveness_clock.now_nanos();
             if frame.header.flags.is_control() {
                 // A peer may re-negotiate the connection byte order mid-stream
                 // with another SET_BYTE_ORDER control frame. pvxs latches
@@ -7101,9 +7100,27 @@ fn non_monitor_op_state(intro: Arc<FieldDesc>, kind: OpKind, mask: BitSet) -> Op
     }
 }
 
+/// When the peer last sent bytes, on `clock`.
+struct LastRx {
+    clock: crate::liveness_clock::LivenessClock,
+    at: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl LastRx {
+    fn new(clock: crate::liveness_clock::LivenessClock) -> Self {
+        let at = Arc::new(std::sync::atomic::AtomicU64::new(clock.now_nanos()));
+        Self { clock, at }
+    }
+
+    fn stamp(&self) {
+        self.at.store(self.clock.now_nanos(), Ordering::Relaxed);
+    }
+}
+
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
+    last_rx: &LastRx,
 ) -> PvaResult<Frame> {
     loop {
         // Role-aware parse (`rx` was built for `PeerRole::Server`): a
@@ -7122,6 +7139,7 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         if rx.read_from(reader).await?.is_none() {
             return Err(PvaError::Protocol("client closed".into()));
         }
+        last_rx.stamp();
     }
 }
 
@@ -25444,7 +25462,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(DEFAULT_MAX_MESSAGE_SIZE as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(DEFAULT_MAX_MESSAGE_SIZE));
-        let err = read_frame(&mut reader, &mut rx)
+        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect_err("an over-cap header must be refused");
         let msg = err.to_string();
@@ -25467,7 +25485,7 @@ mod inbound_message_cap_tests {
         wire.extend_from_slice(&[0u8; 16]);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
-        let frame = read_frame(&mut reader, &mut rx)
+        let frame = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect("a message exactly at the cap must be admitted");
         assert_eq!(frame.payload.len(), cap);
@@ -25479,7 +25497,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(cap as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
-        let err = read_frame(&mut reader, &mut rx)
+        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect_err("one byte over the cap must be refused");
         assert!(err.to_string().contains("exceeds max_message_size"));
@@ -25493,7 +25511,7 @@ mod inbound_message_cap_tests {
         let wire = header_announcing(DEFAULT_MAX_MESSAGE_SIZE as u32 + 1);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, None);
-        let err = read_frame(&mut reader, &mut rx)
+        let err = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect_err("the stream ends after the header, so this cannot succeed");
         // The refusal must be the *stream ending*, not the cap.

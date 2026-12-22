@@ -12364,7 +12364,7 @@ mod non_graceful_disconnect_teardown_tests {
                 peer,
                 &mut batch,
                 &mut ready,
-                &mut Vec::new(),
+                &mut crate::server::udp::Deferred::new(Arc::default(), peer.ip()),
             );
             let replied = !ready.is_empty() || batch.shape_trailing().is_some();
             assert_eq!(replied, found, "UDP SEARCH {name:?}");

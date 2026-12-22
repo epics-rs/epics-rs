@@ -680,7 +680,6 @@ impl Drop for ServListeners {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::net::IpAddr;
 
     fn addrs(list: &[&str]) -> Vec<SocketAddr> {
         list.iter().map(|a| a.parse().unwrap()).collect()
@@ -858,7 +857,7 @@ pub(crate) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn the_default_listener_takes_v4_and_v6_peers() {
-        use std::net::TcpStream;
+        use std::net::{IpAddr, TcpStream};
 
         if !can_ipv6() {
             return;

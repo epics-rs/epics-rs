@@ -879,6 +879,7 @@ mod tests {
 
     /// The start itself says it, as the address may have gone since the list
     /// was read, and only of a group that nothing else in the list outdoes.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_start_says_once_which_group_opens_it_on_every_interface() {
         if own_process::rerun_with_env(&[("EPICS_PVAS_INTF_ADDR_LIST", "")]) {
@@ -931,7 +932,7 @@ mod tests {
     /// Every way to start a server that serves plain TCP only.
     fn start_plain(config: &PvaServerConfig) -> Started {
         let any = (Ipv4Addr::LOCALHOST, 0);
-        let mut started = vec![
+        Vec::from([
             (
                 "blocking",
                 BlockingPvaServer::bind(any, no_pvs(), config.clone())
@@ -944,15 +945,18 @@ mod tests {
                     .map(drop)
                     .map_err(|e| e.to_string()),
             ),
-        ];
-        #[cfg(unix)]
-        started.push((
-            "reactor",
-            crate::server_native::reactor::ReactorPvaServer::bind(any, no_pvs(), config.clone())
+            #[cfg(unix)]
+            (
+                "reactor",
+                crate::server_native::reactor::ReactorPvaServer::bind(
+                    any,
+                    no_pvs(),
+                    config.clone(),
+                )
                 .map(drop)
                 .map_err(|e| e.to_string()),
-        ));
-        started
+            ),
+        ])
     }
 
     // RTEMS-EXEC-MODEL-ALLOW(1): not built on the exec backend, which has none

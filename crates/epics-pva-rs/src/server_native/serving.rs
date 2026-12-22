@@ -1371,7 +1371,11 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{kind:?} {end:?}: the search port is held: {e}"));
             true
         };
-        for kind in [DriverKind::Blocking, DriverKind::Reactor] {
+        for kind in [
+            DriverKind::Blocking,
+            #[cfg(unix)]
+            DriverKind::Reactor,
+        ] {
             for end in [
                 Shutdown,
                 Drop,

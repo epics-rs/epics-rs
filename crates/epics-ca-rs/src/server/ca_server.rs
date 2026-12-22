@@ -1262,7 +1262,8 @@ impl CaServer {
         // read. With the capability above now the tokio runtime on both
         // backends, neither does, and the endpoint needs no arm of its own.
         if let Some(addr) = self.introspection_addr {
-            let state = crate::server::introspection::IntrospectionState::new(tcp_port);
+            let state = crate::server::introspection::IntrospectionState::new(tcp_port)
+                .with_stats(self.stats.clone());
             // Share the drain flag so POST /drain triggers the same
             // graceful-shutdown path as SIGTERM.
             let state = state.with_drain(drain.clone());

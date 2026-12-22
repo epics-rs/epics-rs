@@ -175,6 +175,7 @@ mod swait_remote_input;
 mod the_ca_server_start_prints_rsrvs_bind_lines;
 mod the_ca_servers_set_tcp_nodelay_on_the_accepted_socket;
 mod the_client_count_misses_no_client;
+mod the_introspection_endpoint_reports_the_server;
 mod tls_end_to_end;
 mod tls_helpers;
 mod tls_server_setup;

@@ -11,9 +11,12 @@
 //!
 //! Routes:
 //! - `GET /healthz`   — 200 OK if the server is up. Smoke for probes.
-//! - `GET /info`      — JSON: port, uptime, build version
+//! - `GET /info`      — JSON: port, uptime, build version, client and
+//!   channel counts
 //! - `GET /clients`   — JSON list of currently-connected peer addrs
-//! - `GET /queues`    — JSON: configured per-client caps and limits
+//! - `GET /queues`    — JSON: configured per-client caps and limits, 0 for
+//!   none
+//! - `POST /drain`, `POST /reload-acf`, `POST /reload-tls`
 //!
 //! Anything else returns 404. The endpoint is bind-protected: bind to
 //! `127.0.0.1:<port>` for IOC-local probes, or `0.0.0.0:<port>` if
@@ -26,25 +29,24 @@
 // exec-backend suite on the tokio driver.
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
 
-/// Live-updating snapshot the HTTP handlers read from. Concurrent
-/// writers (the TCP listener task) just bump the atomic counters; the
-/// peer list is mutex-guarded but only touched on connect/disconnect.
+use super::rate_limit::RateLimitConfig;
+use super::stats::ServerStats;
+use super::tcp::ServerCaps;
+
+/// What the HTTP handlers read from.
 pub struct IntrospectionState {
     /// CA TCP listener port.
     pub ca_port: u16,
     /// Server start instant — used for `uptime_secs`.
     pub started: Instant,
-    pub clients_active: AtomicU64,
-    pub channels_active: AtomicU64,
-    pub peers: Mutex<Vec<SocketAddr>>,
-    /// Configured limits, surfaced verbatim by /queues.
+    /// The server's own counters, for /info and /clients.
+    pub stats: Arc<ServerStats>,
+    /// Configured limits, surfaced verbatim by /queues. 0 is no limit.
     pub max_channels_per_client: u64,
     pub max_subs_per_channel: u64,
     pub rate_limit_msgs_per_sec: u64,
@@ -71,16 +73,17 @@ pub struct IntrospectionState {
 
 impl IntrospectionState {
     pub fn new(ca_port: u16) -> Arc<Self> {
+        let caps = ServerCaps::from_env();
+        let rate = RateLimitConfig::from_env();
+        let limit = |cap: Option<usize>| cap.map_or(0, |n| n as u64);
         Arc::new(Self {
             ca_port,
             started: Instant::now(),
-            clients_active: AtomicU64::new(0),
-            channels_active: AtomicU64::new(0),
-            peers: Mutex::new(Vec::new()),
-            max_channels_per_client: 0,
-            max_subs_per_channel: 0,
-            rate_limit_msgs_per_sec: 0,
-            rate_limit_burst: 0,
+            stats: Arc::default(),
+            max_channels_per_client: limit(caps.channels_per_client),
+            max_subs_per_channel: limit(caps.subs_per_channel),
+            rate_limit_msgs_per_sec: rate.msgs_per_sec,
+            rate_limit_burst: rate.burst,
             drain: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             reload_acf: None,
             reload_tls: None,
@@ -109,6 +112,16 @@ impl IntrospectionState {
                 "IntrospectionState::with_reload_token: Arc already shared; ignoring \
                  (configure builders BEFORE sharing the Arc)"
             );
+        }
+        self
+    }
+
+    /// Report this server's clients and channels.
+    pub fn with_stats(mut self: Arc<Self>, stats: Arc<ServerStats>) -> Arc<Self> {
+        if let Some(inner) = Arc::get_mut(&mut self) {
+            inner.stats = stats;
+        } else {
+            tracing::warn!("IntrospectionState::with_stats: Arc already shared; ignoring");
         }
         self
     }
@@ -146,28 +159,6 @@ impl IntrospectionState {
             tracing::warn!("IntrospectionState::with_reload_tls: Arc already shared; ignoring");
         }
         self
-    }
-
-    pub async fn add_peer(&self, peer: SocketAddr) {
-        self.clients_active.fetch_add(1, Ordering::AcqRel);
-        let mut p = self.peers.lock().await;
-        p.push(peer);
-    }
-
-    pub async fn remove_peer(&self, peer: SocketAddr) {
-        self.clients_active.fetch_sub(1, Ordering::AcqRel);
-        let mut p = self.peers.lock().await;
-        if let Some(idx) = p.iter().position(|&a| a == peer) {
-            p.swap_remove(idx);
-        }
-    }
-
-    pub fn add_channel(&self) {
-        self.channels_active.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub fn remove_channel(&self) {
-        self.channels_active.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -323,7 +314,7 @@ async fn handle_request(stream: TcpStream, state: Arc<IntrospectionState>) -> st
     let (status, body) = match (method, path) {
         ("GET", "/healthz") => (200, "{\"status\":\"ok\"}".to_string()),
         ("GET", "/info") => (200, render_info(&state)),
-        ("GET", "/clients") => (200, render_clients(&state).await),
+        ("GET", "/clients") => (200, render_clients(&state)),
         ("GET", "/queues") => (200, render_queues(&state)),
         ("POST", route) if matches!(route, "/drain" | "/reload-acf" | "/reload-tls") => {
             // Authn. When reload_token is configured, every
@@ -456,15 +447,14 @@ fn render_info(state: &IntrospectionState) -> String {
         uptime,
         now,
         env!("CARGO_PKG_VERSION"),
-        state.clients_active.load(Ordering::Acquire),
-        state.channels_active.load(Ordering::Acquire),
+        state.stats.active_clients(),
+        state.stats.active_channels(),
     )
 }
 
-async fn render_clients(state: &IntrospectionState) -> String {
-    let peers = state.peers.lock().await;
+fn render_clients(state: &IntrospectionState) -> String {
     let mut s = String::from("{\"clients\":[");
-    for (i, p) in peers.iter().enumerate() {
+    for (i, p) in state.stats.peers().iter().enumerate() {
         if i > 0 {
             s.push(',');
         }
@@ -508,17 +498,19 @@ mod tests {
     #[test]
     fn render_info_contains_expected_fields() {
         let s = IntrospectionState::new(5064);
-        s.clients_active.store(3, Ordering::Release);
+        s.stats
+            .connects_total
+            .store(3, std::sync::atomic::Ordering::Release);
         let body = render_info(&s);
         assert!(body.contains("\"ca_port\":5064"));
         assert!(body.contains("\"clients\":3"));
         assert!(body.contains("\"version\":"));
     }
 
-    #[epics_macros_rs::epics_test]
-    async fn render_clients_handles_empty() {
+    #[test]
+    fn render_clients_handles_empty() {
         let s = IntrospectionState::new(5064);
-        assert_eq!(render_clients(&s).await, "{\"clients\":[]}");
+        assert_eq!(render_clients(&s), "{\"clients\":[]}");
     }
 
     #[tokio::test]

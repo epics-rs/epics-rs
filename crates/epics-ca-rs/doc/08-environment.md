@@ -268,7 +268,7 @@ mode).
 
 `host:port` to bind the HTTP introspection endpoint. When set, the
 server exposes `/healthz`, `/info`, `/clients`, `/queues` (GET) and
-`/drain`, `/reload-acf` (POST) for external supervisors (Kubernetes
+`/drain`, `/reload-acf`, `/reload-tls` (POST) for external supervisors (Kubernetes
 probes, oncall dashboards). Plain JSON, no auth — bind to
 `127.0.0.1:<port>` for IOC-local access or to a private interface
 for facility tooling.

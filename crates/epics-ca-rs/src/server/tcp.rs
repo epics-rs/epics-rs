@@ -174,10 +174,10 @@ fn parse_opt_cap(raw: Option<String>) -> Option<usize> {
 pub(crate) struct ServerCaps {
     /// `EPICS_CAS_MAX_CHANNELS`, per circuit. Default-unbounded (C
     /// `claim_ciu_action` parity); opt-in only.
-    channels_per_client: Option<usize>,
+    pub(crate) channels_per_client: Option<usize>,
     /// `EPICS_CAS_MAX_SUBS_PER_CHAN`. Default-unbounded (C `event_add_action`
     /// parity); opt-in only.
-    subs_per_channel: Option<usize>,
+    pub(crate) subs_per_channel: Option<usize>,
     /// `EPICS_CAS_MAX_SUBSCRIBERS_PER_PV`, carried by each circuit's
     /// `EventUser`.
     subscribers_per_pv: usize,

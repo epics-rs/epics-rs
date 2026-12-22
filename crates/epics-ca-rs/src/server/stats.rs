@@ -1,11 +1,12 @@
 //! Live server telemetry counters, shared by the async server front-end and
 //! the `std::net` blocking driver's monitor path.
 //!
-//! [`ServerStats`] is pure atomics (no runtime dependency), so it lives in its
-//! own module rather than the host-only `super::ca_server` orchestrator — the
-//! RTEMS blocking driver (`server::blocking`) threads the same counters through
-//! the shared `tcp`/`monitor` delivery logic.
+//! [`ServerStats`] has no runtime dependency, so it lives in its own module
+//! rather than the host-only `super::ca_server` orchestrator — the RTEMS
+//! blocking driver (`server::blocking`) threads the same counters through the
+//! shared `tcp`/`monitor` delivery logic.
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -58,6 +59,8 @@ pub struct ServerStats {
     /// `caServer::subscriptionEventsProcessed()` counter; the CA gateway
     /// derives `serverEventRate` from its delta (same C site).
     pub subscription_events_processed: std::sync::atomic::AtomicU64,
+    /// The clients [`Self::active_clients`] counts.
+    peers: parking_lot::Mutex<Vec<SocketAddr>>,
 }
 
 impl ServerStats {
@@ -69,6 +72,11 @@ impl ServerStats {
             .disconnects_total
             .load(std::sync::atomic::Ordering::Relaxed);
         c.saturating_sub(d)
+    }
+
+    /// The address of every client being served, in no particular order.
+    pub fn peers(&self) -> Vec<SocketAddr> {
+        self.peers.lock().clone()
     }
 
     /// Number of channels currently open across all clients.
@@ -110,17 +118,26 @@ impl ServerStats {
 /// the whole design: a client that was refused because its thread could not be
 /// created was never served and must not be counted, and one whose thread
 /// panics or whose task is aborted must still give the slot back.
-pub(crate) struct ClientSlot(Arc<ServerStats>);
+pub(crate) struct ClientSlot {
+    stats: Arc<ServerStats>,
+    peer: SocketAddr,
+}
 
 impl ClientSlot {
-    pub(crate) fn take(stats: Arc<ServerStats>) -> Self {
+    pub(crate) fn take(stats: Arc<ServerStats>, peer: SocketAddr) -> Self {
+        stats.peers.lock().push(peer);
         stats.connects_total.fetch_add(1, Ordering::AcqRel);
-        Self(stats)
+        Self { stats, peer }
     }
 }
 
 impl Drop for ClientSlot {
     fn drop(&mut self) {
-        self.0.disconnects_total.fetch_add(1, Ordering::AcqRel);
+        let mut peers = self.stats.peers.lock();
+        if let Some(at) = peers.iter().position(|p| *p == self.peer) {
+            peers.swap_remove(at);
+        }
+        drop(peers);
+        self.stats.disconnects_total.fetch_add(1, Ordering::AcqRel);
     }
 }

@@ -740,7 +740,7 @@ impl BlockingCaServer {
                         let _lease = lease;
                         // Held for the whole client: its `Drop` returns the
                         // slot however this job ends, panic included.
-                        let _slot = ClientSlot::take(stats.clone());
+                        let _slot = ClientSlot::take(stats.clone(), peer);
                         let state =
                             ClientState::new(tcp_port, db.clone(), Some(stats.clone()), caps);
                         if let Err(e) =
@@ -2987,7 +2987,7 @@ mod tests {
     fn a_panicking_client_still_returns_its_slot() {
         let stats = Arc::new(ServerStats::default());
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _slot = ClientSlot::take(stats.clone());
+            let _slot = ClientSlot::take(stats.clone(), ([127, 0, 0, 1], 5064).into());
             assert_eq!(stats.active_clients(), 1);
             panic!("client thread blew up");
         }));

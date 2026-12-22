@@ -113,6 +113,28 @@ async fn caget_still_prints_every_value_when_all_connect() {
     assert_eq!(out.status.code(), Some(0));
 }
 
+/// `-s` prints the client status in place of the PV blocks, behind the same
+/// barrier (`cainfo.c:228-232`): a missing PV is reported, not passed over.
+#[tokio::test(flavor = "multi_thread")]
+async fn cainfo_status_mode_connects_its_pvs_first() {
+    let port = server_with_ai("R916:STAT:A", 2.0).await;
+
+    let out = run_tool(CAINFO, port, &["-w", "0.5", "-s", "1", "R916:STAT:MISSING"]).await;
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "Channel connect timed out: 'R916:STAT:MISSING' not found.\n"
+    );
+    assert_eq!(out.status.code(), Some(1));
+
+    let bound = fact_budget::FACT_BUDGET.as_secs().to_string();
+    let out = run_tool(CAINFO, port, &["-w", &bound, "-s", "1", "R916:STAT:A"]).await;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Client Diagnostics"), "{stdout}");
+    assert!(!stdout.contains("State:"), "{stdout}");
+    assert_eq!(out.status.code(), Some(0));
+}
+
 /// `cainfo` gates the same way (`cainfo.c:228-232`): a missing PV means the
 /// per-PV block never prints — not even a `State: never connected` stanza,
 /// and not the connected PV's block.

@@ -160,15 +160,6 @@ async fn main() {
 
     let client = CaClient::new().await.expect("failed to create CA client");
 
-    // C `cainfo.c:77-78`: in `ca_client_status` mode, print only the
-    // client status dump (the Rust equivalent is `diagnostics()`) and
-    // skip the per-PV block entirely.
-    if stat_mode {
-        epics_libcom_rs::epics_println!("--- Client Diagnostics ---");
-        epics_libcom_rs::epics_println!("{}", client.diagnostics());
-        return;
-    }
-
     let timeout = epics_ca_rs::cli::timeout_duration(ca_timeout);
     // C `cainfo.c:228-232`: `connect_pvs` gates the ENTIRE per-PV print
     // phase (`if (!result) result = cainfo(pvs, nPvs)`). One PV that fails
@@ -181,6 +172,15 @@ async fn main() {
         Ok(channels) => channels,
         Err(e) => e.exit(),
     };
+
+    // C `cainfo.c:77-78`: in `ca_client_status` mode, print only the
+    // client status dump (the Rust equivalent is `diagnostics()`) and
+    // skip the per-PV block entirely.
+    if stat_mode {
+        epics_libcom_rs::epics_println!("--- Client Diagnostics ---");
+        epics_libcom_rs::epics_println!("{}", client.diagnostics());
+        return;
+    }
 
     let mut failed = false;
     for (pv_name, ch) in pv_names.iter().zip(&channels) {

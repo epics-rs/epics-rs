@@ -1330,6 +1330,237 @@ async fn a_put_granted_after_its_op_opened_forwards_only_its_marked_leaves() {
     }
 }
 
+/// A put of the alarm alone reaches the upstream's put handler as that: the
+/// `value` its client did not send arrives unmarked, on an op whose first put
+/// was granted and on one a later ACF granted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_alarm_only_put_reaches_the_upstream_without_a_value() {
+    use epics_base_rs::server::access_security::parse_acf;
+    const PV: &str = "GW:ALARM:PV";
+    let desc = || FieldDesc::Structure {
+        struct_id: "epics:nt/NTScalar:1.0".into(),
+        fields: vec![
+            ("value".into(), FieldDesc::Scalar(ScalarType::Double)),
+            (
+                "alarm".into(),
+                FieldDesc::Structure {
+                    struct_id: "alarm_t".into(),
+                    fields: vec![
+                        ("severity".into(), FieldDesc::Scalar(ScalarType::Int)),
+                        ("status".into(), FieldDesc::Scalar(ScalarType::Int)),
+                        ("message".into(), FieldDesc::Scalar(ScalarType::String)),
+                    ]
+                    .into(),
+                },
+            ),
+        ]
+        .into(),
+    };
+    let reading = |value: f64, severity: i32, message: &str| {
+        let mut alarm = PvStructure::new("alarm_t");
+        alarm.set("severity", PvField::Scalar(ScalarValue::Int(severity)));
+        alarm.set("status", PvField::Scalar(ScalarValue::Int(0)));
+        alarm.set(
+            "message",
+            PvField::Scalar(ScalarValue::String(message.into())),
+        );
+        let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+        s.set("value", PvField::Scalar(ScalarValue::Double(value)));
+        s.set("alarm", PvField::Structure(alarm));
+        PvField::Structure(s)
+    };
+    let refused = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
+    let granted = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\n";
+
+    let pv = SharedPV::new();
+    pv.open(desc(), reading(42.0, 0, "")).unwrap();
+    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    pv.on_put(move |_, put| {
+        let marked: Vec<&str> = ["value", "alarm.severity", "alarm.status", "alarm.message"]
+            .into_iter()
+            .filter(|path| put.is_marked(path))
+            .collect();
+        let _ = sent.send((marked, put.get_as::<i32>("alarm.severity").ok()));
+        Ok(())
+    });
+    let source = SharedSource::new();
+    source.add(PV, pv);
+    let (_us, us_addr) = spawn_upstream_source(source);
+    let upstream = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    let alice = peer(
+        SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+        "alice",
+    );
+    let mut alarm = epics_pva_rs::proto::BitSet::new();
+    for leaf in ["alarm.severity", "alarm.message"] {
+        alarm.set(desc().bit_for_path(leaf).unwrap());
+    }
+    for (severity, opened_under) in [(1, granted), (2, refused)] {
+        gw.source()
+            .set_acf(Some(parse_acf(opened_under).unwrap()))
+            .await;
+        let mut session = alice.pvput_open(PV, None).await.expect("the put op opens");
+        gw.source().set_acf(Some(parse_acf(granted).unwrap())).await;
+        session
+            .put(&reading(0.0, severity, "from alice"), &alarm)
+            .await
+            .expect("the put is granted");
+        assert_eq!(
+            tokio::time::timeout(FACT_BUDGET, arrived.recv()).await,
+            Ok(Some((
+                vec!["alarm.severity", "alarm.message"],
+                Some(severity)
+            ))),
+            "opened under {opened_under}"
+        );
+    }
+}
+
+/// An upstream enum with a tag beside it that refuses every read and takes
+/// every put, handing on the leaves each one marks.
+struct UnreadableUpstream(tokio::sync::mpsc::UnboundedSender<Vec<&'static str>>);
+
+impl UnreadableUpstream {
+    const PV: &'static str = "GW:UNREADABLE:PV";
+    const LEAVES: [&'static str; 3] = ["value.index", "value.choices", "tag"];
+
+    fn desc() -> FieldDesc {
+        let value = FieldDesc::Structure {
+            struct_id: "enum_t".into(),
+            fields: vec![
+                ("index".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("choices".into(), FieldDesc::ScalarArray(ScalarType::String)),
+            ]
+            .into(),
+        };
+        FieldDesc::Structure {
+            struct_id: "test:enum/1.0".into(),
+            fields: vec![
+                ("value".into(), value),
+                ("tag".into(), FieldDesc::Scalar(ScalarType::String)),
+            ]
+            .into(),
+        }
+    }
+}
+
+impl ChannelSource for UnreadableUpstream {
+    fn list_pvs(&self) -> Vec<RecordName> {
+        vec![Self::PV.into()]
+    }
+    async fn has_pv(&self, n: &[u8]) -> bool {
+        n == Self::PV.as_bytes()
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(Self::desc())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        None
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err(OpError::failed("a PUT arrives with its marks"))
+    }
+    async fn put_delta_checked(
+        &self,
+        _: AccessChecked,
+        desc: Arc<FieldDesc>,
+        changed: epics_pva_rs::proto::BitSet,
+        _: &PvField,
+        _: ChannelContext,
+    ) -> Result<(), OpError> {
+        let covers = |path: &str| {
+            let above = path.match_indices('.').map(|(end, _)| &path[..end]);
+            changed.get(0)
+                || (above.chain([path])).any(|at| changed.get(desc.bit_for_path(at).unwrap()))
+        };
+        let _ = (self.0).send(
+            Self::LEAVES
+                .into_iter()
+                .filter(|leaf| covers(leaf))
+                .collect(),
+        );
+        Ok(())
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+}
+
+/// Every way a put goes through the gateway writes the leaves its client sent
+/// and no other, over an upstream whose value nobody can read to fill in the
+/// rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_to_an_unreadable_upstream_writes_only_what_its_client_sent() {
+    use epics_base_rs::server::access_security::parse_acf;
+    const PV: &str = UnreadableUpstream::PV;
+    let (sent, mut arrived) = tokio::sync::mpsc::unbounded_channel();
+    let (_us, us_addr) = spawn_upstream_source(UnreadableUpstream(sent));
+    let upstream = PvaClient::builder()
+        .server_addr(us_addr)
+        .timeout(FACT_BUDGET)
+        .build();
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(Arc::new(upstream))).unwrap();
+    let alice = peer(
+        SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+        "alice",
+    );
+    alice.pvget(PV).await.expect_err("nobody reads this PV");
+
+    let source = gw.source();
+    let set_acf = async |right: &str| {
+        let acf = format!("ASG(DEFAULT) {{\n RULE(1, {right})\n}}\n");
+        source.set_acf(Some(parse_acf(&acf).unwrap())).await;
+    };
+    let mut index = PvStructure::new("enum_t");
+    index.set("index", PvField::Scalar(ScalarValue::Int(2)));
+    let mut whole = PvStructure::new("test:enum/1.0");
+    whole.set("value", PvField::Structure(index));
+    let whole = PvField::Structure(whole);
+    let mut index_alone = epics_pva_rs::proto::BitSet::new();
+    index_alone.set(
+        UnreadableUpstream::desc()
+            .bit_for_path("value.index")
+            .unwrap(),
+    );
+
+    let mut arrives = async |way: &str| {
+        assert_eq!(
+            tokio::time::timeout(FACT_BUDGET, arrived.recv()).await,
+            Ok(Some(vec!["value.index"])),
+            "{way}"
+        );
+    };
+    for opened_with in ["WRITE", "READ"] {
+        set_acf(opened_with).await;
+        let mut op = alice.pvput_open(PV, None).await.expect("the put op opens");
+        set_acf("WRITE").await;
+        op.put(&whole, &index_alone).await.expect("a put on an op");
+        arrives(&format!("a put on an op opened with {opened_with}")).await;
+    }
+    let ctx = alice_with(None);
+    let checked = (source.access())
+        .check(PV, &ctx.creds.host, "alice", &ctx.creds.method, "")
+        .await;
+    let put = source.put_value_checked(checked, whole.clone(), ctx);
+    put.await.expect("a one-shot put of alice");
+    arrives("a one-shot put of alice").await;
+    let put = source.put_value(PV.as_bytes(), whole);
+    put.await.expect("a one-shot put of nobody");
+    arrives("a one-shot put of nobody").await;
+}
+
 /// A gateway source whose own upstream user is `gateway`, over an upstream
 /// serving [`IDENTITY_PV`] with `acf`; the PV takes a PUT and answers an RPC.
 async fn source_of_user_gateway(acf: Option<&str>) -> (PvaServer, SharedPV, GatewayChannelSource) {

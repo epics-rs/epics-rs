@@ -242,7 +242,9 @@ fn parse_bind(spec: &str, default_port: u16) -> Result<BindEndpoint, String> {
     }
     let addr = epics_pva_rs::cli::resolve_host_ipv4(rest)?;
     let iface = epics_pva_rs::config::IfaceMap::current()
-        .normalize(SocketAddr::new(IpAddr::V4(addr), port), iface);
+        .normalize(SocketAddr::new(IpAddr::V4(addr), port), iface)
+        // What is still an address is held by no interface: the join is on 0.0.0.0.
+        .filter(|iface| iface.parse::<IpAddr>().is_err());
     Ok(BindEndpoint { addr, port, iface })
 }
 

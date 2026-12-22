@@ -889,13 +889,15 @@ mod tests {
             ..Registry::default()
         }));
         let two = Ipv4Addr::new(127, 0, 0, 2);
-        let mut scoped = blind
-            .on_search(Family::V4, 0, Dests::Only(vec![two.into()]), &[])
-            .expect("a collector binds 127.0.0.2");
-        let port = scoped.port();
+        // The wildcard picks the number: one free on 127.0.0.2 alone may be
+        // somebody's on another address.
         let mut wildcard = UdpManager::instance(false)
-            .on_search(Family::V4, port, Dests::Any, &[])
-            .expect("the wildcard co-binds");
+            .on_search(Family::V4, 0, Dests::Any, &[])
+            .expect("the wildcard binds");
+        let port = wildcard.port();
+        let mut scoped = blind
+            .on_search(Family::V4, port, Dests::Only(vec![two.into()]), &[])
+            .expect("127.0.0.2 co-binds");
         let senders = senders(1);
         let (mut got_scoped, mut got_wildcard) = (Vec::new(), Vec::new());
         let until = deadline();

@@ -279,8 +279,8 @@ pub fn server_from_env() -> Result<Option<TlsConfig>, TlsError> {
 /// - `EPICS_CA_TLS_CLIENT_KEY`    — client private key (required when CERT is set)
 ///
 /// Returns `Ok(None)` when none of them is set (TLS disabled). A client
-/// certificate or key without the roots is an error, so that a client asked
-/// for TLS never dials plaintext.
+/// certificate or key without the roots is an error, and so is a file that
+/// cannot be used; `CaClient::new` returns it rather than dial plaintext.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn client_from_env() -> Result<Option<TlsConfig>, TlsError> {
     match (

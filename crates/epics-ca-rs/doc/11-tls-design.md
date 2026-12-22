@@ -127,12 +127,17 @@ to draw attention to the non-standard nature.
 EPICS_CA_TLS_ROOTS_FILE=/etc/epics/server-ca.pem    # required (server CA bundle)
 EPICS_CA_TLS_CLIENT_CERT=/etc/epics/me.crt          # optional → mTLS
 EPICS_CA_TLS_CLIENT_KEY=/etc/epics/me.key           # required when CERT is set
+EPICS_CA_TLS_SERVER_NAME=ioc.example.com            # optional: the name in the server certificate
 caget-rs MOTOR:X:VAL
 ```
 
 `CaClient::new()` reads these automatically. `CaClient::new_with_config(...)`
-takes precedence (the explicit code path). `client_from_env()` refuses a
-client certificate or key without `EPICS_CA_TLS_ROOTS_FILE`.
+takes precedence (the explicit code path). Set the roots or none of the
+variables above. Any of them without the roots, a certificate without its
+key, a file that cannot be read or holds no certificate, and a server name
+that is no DNS name or IP address are errors: `CaClient::new()` fails, and
+no plaintext client starts. An unusable `CaClientConfig` fails
+`new_with_config()` the same way.
 
 ### Client: programmatic API
 
@@ -155,8 +160,9 @@ To disable TLS again:
 - **Build-time**: drop the `experimental-rust-tls` feature.
 - **Runtime (server)**: unset all `EPICS_CAS_TLS_*` env vars and don't
   pass `--tls-*` flags. The server falls back to plaintext.
-- **Runtime (client)**: unset `EPICS_CA_TLS_ROOTS_FILE`. Without it,
-  the client doesn't attempt TLS regardless of what the server offers.
+- **Runtime (client)**: unset the four `EPICS_CA_TLS_*` variables above.
+  Without them the client doesn't attempt TLS regardless of what the
+  server offers.
 
 ## Goals
 

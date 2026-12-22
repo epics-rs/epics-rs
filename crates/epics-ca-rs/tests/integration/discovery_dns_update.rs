@@ -9,7 +9,7 @@
 #![cfg(all(feature = "discovery-dns-update", tokio_backend))]
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,8 +19,10 @@ use epics_base_rs::runtime::task::Period;
 use epics_ca_rs::discovery::{DnsRegistration, DnsUpdater, TsigAlgo, TsigKey};
 use epics_ca_rs::server::CaServer;
 use fact_budget::FACT_BUDGET;
-use hickory_proto::op::{Message, MessageType, ResponseCode};
+use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::rr::rdata::{A, SRV};
 use hickory_proto::rr::{DNSClass, RData, Record};
+use named_port::HeldPort;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
@@ -61,6 +63,12 @@ impl DnsServer {
         server
     }
 
+    fn updates(&self) -> usize {
+        let requests = self.requests.lock().unwrap();
+        let updates = requests.iter().filter(|r| r.op_code() == OpCode::Update);
+        updates.count()
+    }
+
     /// The zone, one `name type rdata` line per record, sorted.
     fn records(&self) -> Vec<String> {
         let mut lines: Vec<String> = self.zone.lock().unwrap().iter().map(line).collect();
@@ -85,11 +93,22 @@ async fn serve(
         let mut body = vec![0u8; len.into()];
         conn.read_exact(&mut body).await.expect("read a request");
         let request = Message::from_vec(&body).expect("decode a request");
-        let code = answer(&request);
-        if code == Some(ResponseCode::NoError) {
-            apply(&mut zone.lock().unwrap(), request.name_servers());
-        }
         let mut reply = Message::new();
+        let mut code = answer(&request);
+        if code == Some(ResponseCode::NoError) {
+            let mut zone = zone.lock().unwrap();
+            if request.op_code() == OpCode::Update {
+                code = Some(update(&mut zone, &request));
+            } else {
+                let asked = request.queries()[0].clone();
+                let of_name = zone.iter().filter(|r| r.name() == asked.name());
+                if of_name.clone().next().is_none() {
+                    code = Some(ResponseCode::NXDomain);
+                }
+                let found = of_name.filter(|r| r.record_type() == asked.query_type());
+                reply.add_answers(found.cloned());
+            }
+        }
         reply
             .set_id(request.id())
             .set_message_type(MessageType::Response)
@@ -104,10 +123,19 @@ async fn serve(
     }
 }
 
-/// The UPDATE section, RFC 2136 2.5: class IN adds a record, class NONE
-/// deletes the one with that rdata.
-fn apply(zone: &mut Vec<Record>, updates: &[Record]) {
-    for update in updates {
+/// RFC 2136. The only prerequisite any test sends is "RRset does not exist"
+/// (2.4.3); an update of class IN adds a record, and one of class NONE deletes
+/// the record with that rdata (2.5).
+fn update(zone: &mut Vec<Record>, request: &Message) -> ResponseCode {
+    for absent in request.answers() {
+        assert_eq!((absent.dns_class(), absent.data()), (DNSClass::NONE, None));
+        let same =
+            |r: &Record| (r.name(), r.record_type()) == (absent.name(), absent.record_type());
+        if zone.iter().any(same) {
+            return ResponseCode::YXRRSet;
+        }
+    }
+    for update in request.name_servers() {
         zone.retain(|r| !(r.name() == update.name() && r.data() == update.data()));
         match update.dns_class() {
             DNSClass::IN => zone.push(update.clone()),
@@ -115,6 +143,7 @@ fn apply(zone: &mut Vec<Record>, updates: &[Record]) {
             class => panic!("no test sends an update of class {class}"),
         }
     }
+    ResponseCode::NoError
 }
 
 /// The log lines and the counters of this thread, on which a
@@ -227,6 +256,31 @@ fn registration(server: &DnsServer) -> DnsRegistration {
     }
 }
 
+const INSTANCE: &str = "motor-ioc._epics-ca._tcp.test.local.";
+
+fn srv(weight: u16, port: u16, host: &str) -> Record {
+    let srv = SRV::new(0, weight, port, host.parse().unwrap());
+    Record::from_rdata(INSTANCE.parse().unwrap(), 60, RData::SRV(srv))
+}
+
+fn address(host: &str, address: Ipv4Addr) -> Record {
+    Record::from_rdata(host.parse().unwrap(), 60, RData::A(A(address)))
+}
+
+/// The ports of the SRV records in the zone, with their hosts.
+fn srvs(dns: &DnsServer) -> Vec<(u16, String)> {
+    let zone = dns.zone.lock().unwrap();
+    let mut srvs: Vec<_> = zone
+        .iter()
+        .filter_map(|r| match r.data() {
+            Some(RData::SRV(srv)) => Some((srv.port(), srv.target().to_string())),
+            _ => None,
+        })
+        .collect();
+    srvs.sort();
+    srvs
+}
+
 fn is_delete(request: &Message) -> bool {
     request
         .name_servers()
@@ -281,7 +335,8 @@ async fn a_registration_is_one_update_and_its_delete_empties_the_zone() {
             "motor-ioc._epics-ca._tcp.test.local. TXT ",
         ]
     );
-    for request in dns.requests.lock().unwrap().iter() {
+    let requests = std::mem::take(&mut *dns.requests.lock().unwrap());
+    for request in requests.iter().filter(|r| r.op_code() == OpCode::Update) {
         assert_eq!(request.name_servers().len(), 3, "records in one UPDATE");
         for record in request.name_servers() {
             if let Some(RData::TXT(txt)) = record.data() {
@@ -297,6 +352,280 @@ async fn a_registration_is_one_update_and_its_delete_empties_the_zone() {
         seen.logged(&["INFO", "unregistered on shutdown"])
     })
     .await;
+}
+
+/// An IOC that crashed on one port and came back on another. Beside its old
+/// record are ones that are not its own to delete.
+#[tokio::test]
+async fn a_registration_replaces_the_srv_record_of_an_earlier_run_only() {
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let udp = || UdpSocket::bind("0.0.0.0:0").unwrap();
+    let port = |s: &UdpSocket| s.local_addr().unwrap().port();
+    let (sibling, ended, own) = (udp(), HeldPort::udp(), udp());
+    let (sibling_port, ended_port, own_port) = (port(&sibling), ended.port, port(&own));
+    dns.zone.lock().unwrap().extend([
+        address("motor-host.test.local.", Ipv4Addr::LOCALHOST),
+        srv(0, ended_port, "Motor-Host.test.local."),
+        srv(0, ended_port, "other-host.test.local."),
+        srv(0, sibling_port, "motor-host.test.local."),
+        // Entered by hand: no IOC writes a weight.
+        srv(5, ended_port, "motor-host.test.local."),
+    ]);
+
+    let _updater = DnsUpdater::register(DnsRegistration {
+        port: own_port,
+        ..registration(&dns)
+    })
+    .await
+    .unwrap();
+
+    until("the delete", &Seen::default(), || {
+        dns.requests.lock().unwrap().iter().any(is_delete)
+    })
+    .await;
+    let zone = dns.records();
+    let expected =
+        |weight, port, host| format!("{INSTANCE} SRV 0 {weight} {port} {host}.test.local.");
+    for kept in [
+        expected(0, own_port, "motor-host"),
+        expected(0, ended_port, "other-host"),
+        expected(0, sibling_port, "motor-host"),
+        expected(5, ended_port, "motor-host"),
+    ] {
+        assert!(zone.contains(&kept), "{kept} not in {zone:#?}");
+    }
+    assert_eq!(srvs(&dns).len(), 4, "{zone:#?}");
+}
+
+/// The host's name may stand for another machine than the one this runs on, or
+/// for several; the port of the old record may be in use there.
+#[tokio::test]
+async fn an_srv_record_stays_unless_its_host_is_this_machine() {
+    // TEST-NET-1 (RFC 5737), no machine's address.
+    let elsewhere = Ipv4Addr::new(192, 0, 2, 1);
+    let ended_port = {
+        let ended = UdpSocket::bind("0.0.0.0:0").unwrap();
+        ended.local_addr().unwrap().port()
+    };
+    for addresses in [
+        vec![],
+        vec![elsewhere],
+        vec![Ipv4Addr::LOCALHOST, elsewhere],
+    ] {
+        let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+        let host = "motor-host.test.local.";
+        dns.zone.lock().unwrap().push(srv(0, ended_port, host));
+        let hosts = addresses.iter().map(|a| address(host, *a));
+        dns.zone.lock().unwrap().extend(hosts);
+
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let _updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+        until("the old record is judged", &seen, || {
+            seen.logged(&["INFO", "kept an SRV record", &ended_port.to_string()])
+        })
+        .await;
+
+        assert_eq!(srvs(&dns), [(ended_port, host.into())], "{addresses:?}");
+    }
+}
+
+/// Listening on one address of the machine, not the one its host's name has.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn an_ioc_on_another_address_of_this_machine_keeps_its_record() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let sibling = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = sibling.local_addr().unwrap().port();
+    let host = "motor-host.test.local.";
+    let records = [
+        address(host, Ipv4Addr::new(127, 0, 0, 2)),
+        srv(0, port, host),
+    ];
+    dns.zone.lock().unwrap().extend(records);
+
+    let _updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+
+    until("the record is kept", &seen, || {
+        seen.logged(&["INFO", "kept an SRV record", &port.to_string()])
+    })
+    .await;
+}
+
+/// IOCs that start while the records of their ports are judged, which takes a
+/// while at so many addresses.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_port_can_be_bound_while_its_record_is_judged() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let host = "motor-host.test.local.";
+    let leases: Vec<HeldPort> = (0..20).map(|_| HeldPort::udp()).collect();
+    let ports: Vec<u16> = leases.iter().map(|lease| lease.port).collect();
+    let addresses = (1..=250).map(|n| address(host, Ipv4Addr::new(127, 0, 0, n)));
+    dns.zone.lock().unwrap().extend(addresses);
+    let old = ports.iter().map(|port| srv(0, *port, host));
+    dns.zone.lock().unwrap().extend(old);
+
+    let judged = Arc::new(AtomicBool::new(false));
+    let iocs = std::thread::spawn({
+        let judged = judged.clone();
+        move || {
+            while !judged.load(Ordering::Relaxed) {
+                for port in &ports {
+                    UdpSocket::bind(("0.0.0.0", *port))?;
+                }
+            }
+            std::io::Result::Ok(())
+        }
+    });
+    let _updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    until("the records are judged", &seen, || {
+        iocs.is_finished()
+            || seen.logged(&["INFO", "kept an SRV record"])
+            || count(&dns, is_delete) > 0
+    })
+    .await;
+    judged.store(true, Ordering::Relaxed);
+    iocs.join().unwrap().expect("an IOC binds its port");
+}
+
+/// The IOC of the old record comes up again while that is being deleted. Its
+/// registration changes nothing in the zone, where the record still is.
+#[tokio::test]
+async fn an_ioc_that_takes_its_port_during_the_delete_keeps_its_record() {
+    let ended = HeldPort::udp();
+    let port = ended.port;
+    let restarted = Mutex::new(None);
+    let dns = DnsServer::start(move |request| {
+        if is_delete(request) {
+            restarted
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| UdpSocket::bind(("0.0.0.0", port)).unwrap());
+        }
+        Some(ResponseCode::NoError)
+    })
+    .await;
+    let host = "motor-host.test.local.";
+    let records = [address(host, Ipv4Addr::LOCALHOST), srv(0, port, host)];
+    dns.zone.lock().unwrap().extend(records);
+
+    let _updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+
+    until("the delete", &Seen::default(), || {
+        count(&dns, is_delete) == 1
+    })
+    .await;
+    until("the record is back", &Seen::default(), || {
+        srvs(&dns).contains(&(port, host.to_owned()))
+    })
+    .await;
+}
+
+/// There is no telling any more whether an IOC has taken the port meanwhile.
+#[tokio::test]
+async fn a_shutdown_that_overtakes_the_delete_leaves_the_record() {
+    let ended = HeldPort::udp();
+    let port = ended.port;
+    let names_old_record = move |request: &Message, class| {
+        request.name_servers().iter().any(|r| {
+            r.dns_class() == class
+                && matches!(r.data(), Some(RData::SRV(srv)) if srv.port() == port)
+        })
+    };
+    let late = Arc::new(AtomicBool::new(false));
+    let dns = DnsServer::start_polled({
+        let late = late.clone();
+        move |request| match names_old_record(request, DNSClass::NONE) {
+            true if !late.load(Ordering::Relaxed) => Poll::Pending,
+            _ => Poll::Ready(Some(ResponseCode::NoError)),
+        }
+    })
+    .await;
+    let host = "motor-host.test.local.";
+    let records = [address(host, Ipv4Addr::LOCALHOST), srv(0, port, host)];
+    dns.zone.lock().unwrap().extend(records);
+    let updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    until("the delete", &Seen::default(), || {
+        count(&dns, is_delete) == 1
+    })
+    .await;
+
+    updater.shutdown().await;
+    late.store(true, Ordering::Relaxed);
+    dns.ask_again.notify_waiters();
+
+    // One on a new connection, and one behind the delete.
+    until("the record is added back", &Seen::default(), || {
+        count(&dns, |r| names_old_record(r, DNSClass::IN)) == 2
+    })
+    .await;
+    until("only the old record is left", &Seen::default(), || {
+        srvs(&dns) == [(port, host.to_owned())]
+    })
+    .await;
+}
+
+/// A server may take UPDATEs from hosts it does not answer lookups of.
+#[tokio::test]
+async fn a_failed_lookup_does_not_stop_the_registration() {
+    for (failure, logged) in [(Some(ResponseCode::Refused), "(rcode 5)"), (None, "closed")] {
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let dns = DnsServer::start(move |request| match request.op_code() {
+            OpCode::Query => failure,
+            _ => Some(ResponseCode::NoError),
+        })
+        .await;
+
+        let _updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+
+        assert!(seen.logged(&["INFO", "DNS UPDATE: registered"]));
+        assert_eq!(dns.records().len(), 3);
+        until("the failed lookup is logged", &seen, || {
+            seen.logged(&["WARN", "earlier run", logged])
+        })
+        .await;
+    }
+}
+
+/// Two IOCs under one instance name, on two hosts, share the PTR record.
+#[tokio::test]
+async fn the_ptr_record_stays_until_the_last_ioc_of_the_name_is_gone() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let register = |host: &str| {
+        DnsUpdater::register(DnsRegistration {
+            host: host.into(),
+            txt: vec![("host".into(), host.into())],
+            ..registration(&dns)
+        })
+    };
+    let first = register("a").await.unwrap();
+    let second = register("b").await.unwrap();
+    assert_eq!(dns.records().len(), 5);
+
+    drop(first);
+    until("the first unregisters", &seen, || {
+        seen.logged(&["INFO", "unregistered on shutdown"])
+    })
+    .await;
+    assert_eq!(
+        dns.records(),
+        [
+            "_epics-ca._tcp.test.local. PTR motor-ioc._epics-ca._tcp.test.local.",
+            "motor-ioc._epics-ca._tcp.test.local. SRV 0 0 5064 b.test.local.",
+            "motor-ioc._epics-ca._tcp.test.local. TXT host=b",
+        ]
+    );
+
+    drop(second);
+    until("the zone is empty", &seen, || dns.records().is_empty()).await;
 }
 
 /// Whatever stops an attempt at boot, the IOC is registered once it goes away.
@@ -339,11 +668,8 @@ async fn a_registration_that_fails_at_boot_is_tried_until_the_server_takes_it() 
             seen.logged(&["INFO", "DNS UPDATE: registered"])
         })
         .await;
-        let refreshes = dns.requests.lock().unwrap().len() + 2;
-        until("two refreshes", &seen, || {
-            dns.requests.lock().unwrap().len() >= refreshes
-        })
-        .await;
+        let refreshes = dns.updates() + 2;
+        until("two refreshes", &seen, || dns.updates() >= refreshes).await;
         assert_eq!(dns.records().len(), 3);
         assert_eq!(seen.count(REGISTERED), 1);
     }
@@ -411,8 +737,10 @@ async fn a_register_call_dropped_during_its_attempt_unregisters() {
     let received = Arc::new(Notify::new());
     let dns = DnsServer::start({
         let received = received.clone();
-        move |_| {
-            received.notify_one();
+        move |request| {
+            if request.op_code() == OpCode::Update {
+                received.notify_one();
+            }
             Some(ResponseCode::NoError)
         }
     })
@@ -451,6 +779,7 @@ async fn an_unsigned_refusal_of_a_signed_update_names_the_code() {
 
     assert!(seen.logged(&["WARN", "registration failed", "(rcode 9)"]));
     let requests = dns.requests.lock().unwrap();
+    assert_eq!(requests[0].op_code(), OpCode::Update);
     assert!(!requests[0].signature().is_empty(), "the UPDATE is signed");
 }
 

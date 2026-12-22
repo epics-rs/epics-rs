@@ -116,15 +116,52 @@ lets the IOC do it itself:
 
 - on startup, the server sends an authenticated `UPDATE` message
   adding `SRV` / `PTR` / `TXT` records;
+- once registered, it looks up the instance name and deletes the `SRV`
+  record that an earlier run of this IOC left: one for the same host, on
+  a port nothing there holds any more. To find out, it sends an empty UDP
+  datagram to the port at each address of the machine, which refuses it
+  when nothing holds the port. An address where every port is silent, such
+  as one in a VRF, does not count unless the host's `A` records name it, so
+  an IOC that listens only there needs a host name with that address. A
+  record that stays because its port may be in use is logged. Records of
+  other IOCs at that name stay, and one that takes such a port during the
+  delete gets its record back.
+  The old record stays too when the lookup fails, which is logged, when the
+  IOC stops before the delete is done, or when the host's `A` records are
+  missing or are not addresses of the machine the IOC runs on, as in a
+  container: the IOC cannot tell then whether the port is still in use;
 - an `UPDATE` that fails, because the DNS server cannot be reached or
   refuses it, is logged with the server's response code and sent again
   every `keepalive` interval until the server takes it. Only settings
   that no server could take, such as an instance name that is not a DNS
   name, stop the registration for good;
-- a background keepalive task refreshes them every `keepalive`
-  interval so a dead IOC's records age out naturally;
-- on graceful shutdown the `Drop` impl sends a `DELETE` UPDATE so
-  the zone snaps back immediately.
+- a background keepalive task adds the records again every `keepalive`
+  interval, so records that the zone lost come back. So does one that two
+  IOCs have in common, such as an empty `TXT` at a shared instance name,
+  after the first of them to stop has deleted it;
+- on graceful shutdown the IOC's `SRV` and `TXT` records are deleted, and
+  the `PTR` record too unless another IOC is still registered under the
+  same instance name. Dropping a `DnsUpdater` sends these deletes without
+  waiting for them, so call `DnsUpdater::shutdown().await` before the
+  process exits. It returns once the server has answered, or after 2
+  seconds, when the records may still be in the zone; the log says which.
+  An `UPDATE` that the server has not answered yet may be applied later, so
+  the deletes are also sent after it on its own connection. If the IOC has
+  exited before the server gets to them, BIND deletes the `SRV` and `TXT`
+  records but closes the connection before it reaches the `PTR` record's
+  delete. A client that finds this `PTR` record logs that the name has no
+  `SRV` record and goes on; the next IOC to stop under the name deletes it.
+  An IOC restarted while the DNS server hangs can lose its new records until
+  the next `keepalive` (30 seconds by default), if the server then serves the
+  new IOC's connection before those of the old one.
+
+An IOC that crashes, or whose host dies, leaves its records in the zone:
+DNS does not expire them, since a TTL only limits how long a client may
+cache an answer. Until they are gone, a discovering client sends its
+searches to that address as well, and gets no answer from it. The IOC's
+next registration deletes the old `SRV` record, within the limits above,
+but not one for another host, nor a `TXT` record with other values: after
+such a change, delete them by hand (`nsupdate`).
 
 ```bash
 softioc-rs --pv MOTOR:X:VAL:double:0.0 \
@@ -145,7 +182,7 @@ let reg = DnsRegistration {
     port: 5064,
     txt: vec![("version".into(), "4.13".into())],
     ttl: Duration::from_secs(60),
-    keepalive: Duration::from_secs(30),
+    keepalive: Period::from_secs(NonZeroU64::new(30).unwrap()),
     tsig: Some(key),
 };
 CaServer::builder().register_dns_update(reg).build().await?;
@@ -175,10 +212,11 @@ zone "facility.local" {
 
 ### Choosing TTL and keepalive
 
-Pick a `ttl` long enough that the keepalive can refresh well
-before expiry — `keepalive < ttl/2` is the rule. The defaults
-(60 s TTL, 30 s keepalive) are conservative; for stable facilities
-bumping to `ttl=600 keepalive=200` reduces UPDATE traffic.
+The two are independent. `ttl` is how long clients and resolvers may keep
+using an address after the IOC has moved or gone. `keepalive` is how long
+records stay missing after the zone lost them, and how soon a failed
+registration is tried again. The defaults are 60 s and 30 s; for stable
+facilities, `ttl=600 keepalive=200` reduces DNS traffic.
 
 ### When dynamic UPDATE is NOT a fit
 
@@ -187,7 +225,8 @@ bumping to `ttl=600 keepalive=200` reduces UPDATE traffic.
   enable secure dynamic updates or fall back to the static zone
   snippet.
 - Stateless / single-shot IOCs that come and go faster than the
-  TTL — better served by mDNS (no zone churn at all).
+  TTL, or are killed without a graceful shutdown — better served by
+  mDNS (no zone churn, and nothing left behind).
 - Air-gapped clusters with no DNS server reachable. Static
   `EPICS_CA_ADDR_LIST` is fine; keep things simple.
 

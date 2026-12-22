@@ -7,10 +7,13 @@
 //! - `<instance>._epics-ca._tcp.<zone> SRV  0 0 <port> <host>.<zone>`
 //! - `<instance>._epics-ca._tcp.<zone> TXT  "k=v" "k=v" ...`
 //!
-//! A background task refreshes those records every `keepalive`
-//! period so they don't age out of the zone, and the `Drop` impl
-//! sends DELETE updates so a graceful shutdown removes the records
-//! immediately.
+//! Once these are in the zone, a second UPDATE deletes the SRV record that an
+//! earlier run of the IOC left there for a port it no longer serves. DNS never
+//! expires a record by itself: a TTL only limits caching.
+//!
+//! A background task adds the records again every `keepalive` period, which
+//! restores any that the zone lost, and the `Drop` impl sends DELETE updates
+//! so a graceful shutdown removes the records immediately.
 //!
 //! Authentication is via TSIG (RFC 2845) — a shared symmetric key
 //! the DNS admin issues from `tsig-keygen -a hmac-sha256 epics-key`.
@@ -21,15 +24,21 @@
 
 #![cfg(feature = "discovery-dns-update")]
 
-use std::net::SocketAddr;
+use std::convert::Infallible;
+use std::io::ErrorKind;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU64;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use epics_base_rs::runtime::task::Period;
+use epics_base_rs::net::IfaceMap;
+use epics_base_rs::runtime::task::{
+    Elapsed, Instant, Period, deadline_from_now, sleep, timeout_at,
+};
 
-use futures_util::StreamExt;
+use futures_util::future::join_all;
+use futures_util::{FutureExt, StreamExt};
 use hickory_client::client::AsyncClient;
 use hickory_client::error::ClientError;
 use hickory_client::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode, UpdateMessage};
@@ -45,7 +54,7 @@ use hickory_proto::rr::dnssec::tsig::TSigner;
 use hickory_proto::xfer::DnsMultiplexer;
 
 use super::tsig::{TsigAlgo, TsigKey};
-use tokio::net::TcpStream as TokioTcpStream;
+use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
 
 impl TsigAlgo {
     fn to_proto(self) -> TsigAlgorithm {
@@ -77,13 +86,29 @@ pub struct DnsRegistration {
     pub txt: Vec<(String, String)>,
     /// TTL on every record we add.
     pub ttl: Duration,
-    /// How often to refresh the records to keep them fresh.
+    /// How often to add the records again, in case the zone lost them or the
+    /// last attempt failed.
     pub keepalive: Period,
     /// Optional TSIG key for authenticated UPDATE.
     pub tsig: Option<TsigKey>,
 }
 
 const DEFAULT_KEEPALIVE: Period = Period::from_secs(NonZeroU64::new(30).unwrap());
+
+/// Long enough for TCP to send a lost SYN again, which it does after 1 s.
+const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
+
+/// For the server to take a connection, and again to answer a message on it.
+const STEP_BOUND: Duration = Duration::from_secs(5);
+
+/// How many connections a server that answers none of them is given.
+const MAX_UNANSWERED: usize = 16;
+
+/// A port of this machine that nothing holds refuses a datagram at once.
+const REFUSAL_BOUND: Duration = Duration::from_secs(1);
+
+/// A peer that died without closing its connection is found out by this.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(15);
 
 impl Default for DnsRegistration {
     fn default() -> Self {
@@ -134,6 +159,70 @@ impl DnsUpdater {
         let _ = attempted_rx.await;
         Ok(updater)
     }
+
+    /// Deletes the IOC's records, also while an attempt to register them is
+    /// under way. Returns once the server has answered, or after 2 seconds, when
+    /// it may still have the records; the log says what became of them.
+    ///
+    /// Dropping the guard deletes them too, but without waiting, so a process
+    /// that then exits may leave its records in the zone.
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(deadline_from_now(SHUTDOWN_BOUND));
+        let _ = self.task.await;
+    }
+}
+
+async fn run(
+    registration: Registration,
+    reg: DnsRegistration,
+    attempted_tx: tokio::sync::oneshot::Sender<()>,
+    shutdown_rx: tokio::sync::oneshot::Receiver<Instant>,
+) {
+    let mut open = Open::default();
+    let (registered_tx, registered_rx) = tokio::sync::oneshot::channel();
+    let registered = keep_registered(
+        &registration,
+        &reg,
+        &mut open.additions,
+        attempted_tx,
+        registered_tx,
+    );
+    let stale = async {
+        // After the registration, which must not depend on a server that
+        // takes UPDATEs also answering lookups.
+        let _ = registered_rx.await;
+        if let Err(e) = registration
+            .delete_stale(&mut open.deletion, &mut open.doubtful)
+            .await
+        {
+            tracing::warn!(error = %e,
+                "DNS UPDATE: cannot delete the SRV record of an earlier run");
+        }
+        open.doubtful.clear();
+    };
+    // Raced as a whole, so that no wait in it can hold up the deletes.
+    let by = tokio::select! {
+        (never, ()) = async { tokio::join!(registered, stale) } => match never {},
+        by = shutdown_rx => by.ok(),
+    };
+    match registration.unregister(open, by).await {
+        Ok(()) => tracing::info!(zone = %reg.zone, instance = %reg.instance,
+            "DNS UPDATE: unregistered on shutdown"),
+        Err(e) => tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed"),
+    }
+}
+
+/// What a shutdown has to settle before the records are as they should be.
+#[derive(Default)]
+struct Open {
+    /// Our records' additions that the server may still apply: it has neither
+    /// answered them nor closed their connections.
+    additions: Vec<Sent>,
+    /// The deletion of earlier runs' records, if it is still unanswered.
+    deletion: Option<Sent>,
+    /// The records in it, until it is known that no IOC came up on their ports
+    /// meanwhile, whose records they then are.
+    doubtful: Vec<Record>,
 }
 
 /// Every attempt to register is made here, so that only an UPDATE the server
@@ -142,22 +231,21 @@ async fn keep_registered(
     registration: Registration,
     reg: DnsRegistration,
     attempted_tx: tokio::sync::oneshot::Sender<()>,
-    mut shutdown_rx: tokio::sync::oneshot::Receiver<()>,
-) {
+    registered_tx: tokio::sync::oneshot::Sender<()>,
+) -> Infallible {
     let mut attempted_tx = Some(attempted_tx);
-    let mut registered = false;
+    let mut registered_tx = Some(registered_tx);
     loop {
-        let attempt = registration.register().await;
-        let first = attempt.is_ok() && !registered;
-        match attempt {
-            Ok(()) if registered => {}
+        match registration.register(unanswered).await {
             Ok(()) => {
-                registered = true;
-                tracing::info!(zone = %reg.zone, instance = %reg.instance,
-                    server = %reg.server, "DNS UPDATE: registered");
-                metrics::counter!("ca_server_dns_update_register_total").increment(1);
+                if let Some(first) = registered_tx.take() {
+                    let _ = first.send(());
+                    tracing::info!(zone = %reg.zone, instance = %reg.instance,
+                        server = %reg.server, "DNS UPDATE: registered");
+                    metrics::counter!("ca_server_dns_update_register_total").increment(1);
+                }
             }
-            Err(e) if registered => {
+            Err(e) if registered_tx.is_none() => {
                 tracing::warn!(error = %e, "DNS UPDATE refresh failed");
                 metrics::counter!("ca_server_dns_update_refresh_failures_total").increment(1);
             }
@@ -169,12 +257,6 @@ async fn keep_registered(
         if let Some(tx) = attempted_tx.take() {
             let _ = tx.send(());
         }
-        // After the registration, which must not depend on a server that
-        // takes UPDATEs also answering lookups.
-        if first && let Err(e) = registration.delete_stale().await {
-            tracing::warn!(error = %e,
-                "DNS UPDATE: cannot delete the SRV record of an earlier run");
-        }
         // Counted from the end of an attempt, which may take longer than this.
         tokio::select! {
             _ = epics_base_rs::runtime::task::sleep(reg.keepalive.get()) => {}
@@ -182,7 +264,7 @@ async fn keep_registered(
         }
     }
     // Best-effort delete on shutdown.
-    if let Err(e) = registration.send(UpdateOp::Delete).await {
+    if let Err(e) = registration.unregister().await {
         tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed");
     } else {
         tracing::info!(zone = %reg.zone, instance = %reg.instance,
@@ -205,17 +287,13 @@ impl Drop for DnsUpdater {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-enum UpdateOp {
-    Add,
-    Delete,
-}
-
 /// A [`DnsRegistration`] whose names, key and TXT strings DNS can carry.
 struct Registration {
     server: SocketAddr,
     zone: Name,
-    records: [Record; 3],
+    srv: Record,
+    txt: Record,
+    ptr: Record,
     signer: Option<Arc<CodeKeepingSigner>>,
 }
 
@@ -258,29 +336,200 @@ impl Registration {
         let registration = Self {
             server: reg.server,
             zone,
-            records: [
-                Record::from_rdata(instance_fqdn.clone(), ttl, srv),
-                Record::from_rdata(instance_fqdn, ttl, txt),
-                Record::from_rdata(svc_type, ttl, ptr),
-            ],
+            srv: Record::from_rdata(instance_fqdn.clone(), ttl, srv),
+            txt: Record::from_rdata(instance_fqdn, ttl, txt),
+            ptr: Record::from_rdata(svc_type, ttl, ptr),
             signer,
         };
         // A TXT string over 255 bytes is found only by encoding it.
         registration
-            .update(UpdateOp::Add)
+            .addition()
             .to_vec()
             .map_err(|e| ClientError::from(format!("bad registration: {e}")))?;
         Ok(registration)
     }
 
-    fn update(&self, op: UpdateOp) -> Message {
-        let mut records = self.records.clone();
-        if let UpdateOp::Delete = op {
-            // "Delete An RR From An RRset": this rdata only (RFC 2136 2.5.4).
-            for record in &mut records {
-                record.set_dns_class(DNSClass::NONE).set_ttl(0);
+    async fn register(&self, unanswered: &mut Vec<Sent>) -> Result<(), ClientError> {
+        unanswered.retain_mut(|sent| sent.reply().now_or_never().is_none());
+        if unanswered.len() == MAX_UNANSWERED {
+            return Err(self.failed(format!(
+                "the last {MAX_UNANSWERED} UPDATEs are unanswered, sending no more until one is"
+            )));
+        }
+        let connection = self.connect(None).await?;
+        unanswered.push(Sent::new(connection, self.addition()));
+        // It stays there if this is where the attempt is given up.
+        let sent = unanswered.last_mut().expect("pushed above");
+        let answer = by_deadline(None, sent.reply()).await;
+        let reply = answer.map_err(|_| self.failed(NO_ANSWER))?;
+        unanswered.pop();
+        self.accepted(reply.map_err(|e| self.failed(e))?)
+    }
+
+    /// Without `by`, each step has its own bound.
+    async fn unregister(&self, mut open: Open, by: Option<Instant>) -> Result<(), ClientError> {
+        let doubtful = &open.doubtful;
+        let mut unanswered: Vec<_> = open
+            .additions
+            .iter_mut()
+            .chain(&mut open.deletion)
+            .collect();
+        // The server gets these after the UPDATEs, however late it reads them
+        // and even if this process is gone by then.
+        let _behind: Vec<_> = unanswered
+            .iter()
+            .flat_map(|sent| self.farewell(doubtful).map(|m| sent.connection.send(m)))
+            .collect();
+        // On a new connection too: the ones above may never be read.
+        let deleted = self.delete(doubtful, by).await;
+        if unanswered.is_empty() {
+            return deleted;
+        }
+        let replies = join_all(unanswered.iter_mut().map(|sent| sent.reply()));
+        if by_deadline(by, replies).await.is_err() {
+            let so_far = match deleted {
+                Ok(()) => "the records are deleted".to_owned(),
+                Err(e) => e.to_string(),
+            };
+            return Err(ClientError::from(format!(
+                "{so_far}; an earlier UPDATE is still unanswered, \
+                 and so are the deletes sent after it on its connection"
+            )));
+        }
+        // For a server that applies the messages of a connection out of order,
+        // which RFC 7766 6.2.1.1 allows.
+        self.delete(doubtful, by).await
+    }
+
+    async fn delete(&self, doubtful: &[Record], by: Option<Instant>) -> Result<(), ClientError> {
+        let [own, shared] = self.farewell(doubtful);
+        self.accepted(self.ask(own, by).await?)?;
+        let reply = self.ask(shared, by).await?;
+        match reply.response_code() {
+            ResponseCode::YXRRSet => Ok(()),
+            _ => self.accepted(reply),
+        }
+    }
+
+    /// Deletes our records and puts the `doubtful` ones back. The PTR record
+    /// belongs to the instance name, which another IOC may be registered under
+    /// too, so it goes only with the name's last SRV record.
+    fn farewell(&self, doubtful: &[Record]) -> [Message; 2] {
+        let mut own = self.update();
+        own.add_updates([deletion(&self.srv), deletion(&self.txt)]);
+        own.add_updates(doubtful.iter().cloned());
+
+        let mut shared = self.update();
+        // "RRset does not exist" (RFC 2136 2.4.3).
+        let mut no_srv = Record::with(self.srv.name().clone(), RecordType::SRV, 0);
+        no_srv.set_dns_class(DNSClass::NONE);
+        shared.add_pre_requisite(no_srv);
+        shared.add_update(deletion(&self.ptr));
+        let reply = self.ask(shared).await?;
+        match reply.response_code() {
+            ResponseCode::YXRRSet => Ok(()),
+            _ => self.accepted(reply),
+        }
+    }
+
+    /// Deletes the SRV records at our instance name that point at our host, on
+    /// a port that nothing there holds any more. The rest are other IOCs'.
+    async fn delete_stale(
+        &self,
+        unanswered: &mut Option<Sent>,
+        doubtful: &mut Vec<Record>,
+    ) -> Result<(), ClientError> {
+        let Some(RData::SRV(own)) = self.srv.data() else {
+            unreachable!("made from SRV rdata")
+        };
+        let mut records = self.lookup(self.srv.name(), RecordType::SRV).await?;
+        records.retain(|record| match record.data() {
+            Some(RData::SRV(srv)) => {
+                record.name() == self.srv.name()
+                    && srv.port() != own.port()
+                    && *srv == SRV::new(0, 0, srv.port(), own.target().clone())
+            }
+            _ => false,
+        });
+        if records.is_empty() {
+            return Ok(());
+        }
+        let mut addresses = Vec::new();
+        for record in self.lookup(own.target(), RecordType::A).await? {
+            if let Some(RData::A(address)) = record.data() {
+                addresses.push(address.0);
             }
         }
+        let (kept, stale) = if addresses.is_empty() {
+            (records, Vec::new())
+        } else {
+            // An IOC may listen on another address of this machine only.
+            let interfaces = IfaceMap::new().map_err(ClientError::from)?.all();
+            let interfaces = interfaces.iter().map(|interface| interface.ip);
+            addresses = with_refusing(addresses, interfaces).await;
+            by_port_held(records, &addresses).await
+        };
+        for record in &kept {
+            tracing::info!(%record, "DNS UPDATE: kept an SRV record whose port may be in use");
+        }
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let mut update = self.update();
+        update.add_updates(stale.iter().map(deletion));
+        let connection = self.connect(None).await?;
+        *doubtful = stale;
+        let sent = unanswered.insert(Sent::new(connection, update));
+        // Unbounded, since the records are open until then. The registration is
+        // kept meanwhile, and a shutdown settles them.
+        let reply = sent.reply().await;
+        *unanswered = None;
+        let deleted = match reply {
+            Ok(reply) => {
+                self.accepted(reply)?;
+                Ok(())
+            }
+            // It may have been applied all the same.
+            Err(e) => Err(self.failed(e)),
+        };
+
+        // An IOC binds its port before it registers, so one whose record this
+        // has deleted holds the port by now.
+        let (live, gone) = by_port_held(doubtful.clone(), &addresses).await;
+        if !live.is_empty() {
+            let mut update = self.update();
+            update.add_updates(live);
+            self.accepted(self.ask(update, None).await?)?;
+        }
+        deleted?;
+        for record in &gone {
+            tracing::info!(%record, "DNS UPDATE: deleted the SRV record of an earlier run");
+        }
+        Ok(())
+    }
+
+    async fn lookup(&self, name: &Name, of: RecordType) -> Result<Vec<Record>, ClientError> {
+        let mut lookup = Message::new();
+        // The host may be in a zone that the server only resolves.
+        lookup.set_recursion_desired(true);
+        lookup.add_query(Query::query(name.clone(), of));
+        let mut reply = self.ask(lookup).await?;
+        let answers = reply.take_answers();
+        match reply.response_code() {
+            ResponseCode::NXDomain => Ok(Vec::new()),
+            _ => self.accepted(reply).map(|()| answers),
+        }
+    }
+
+    fn addition(&self) -> Message {
+        let mut update = self.update();
+        update.add_updates([self.srv.clone(), self.txt.clone(), self.ptr.clone()]);
+        update
+    }
+
+    /// An UPDATE that changes nothing yet. The server applies one whole or not
+    /// at all (RFC 2136 3.7).
+    fn update(&self) -> Message {
         let mut zone_section = Query::new();
         zone_section
             .set_name(self.zone.clone())
@@ -295,17 +544,16 @@ impl Registration {
             .set_recursion_desired(false)
             .set_edns(edns);
         update.add_zone(zone_section);
-        update.add_updates(records);
         update
     }
 
-    /// Sends one UPDATE, which the server applies whole or not at all (RFC
-    /// 2136 3.7), so `Ok` means every record of `op` is in the zone or out of
-    /// it.
-    async fn send(&self, op: UpdateOp) -> Result<(), ClientError> {
-        let reply = exchange(self.server, self.signer.clone(), self.update(op))
+    async fn ask(&self, message: Message) -> Result<Message, ClientError> {
+        exchange(self.server, self.signer.clone(), message)
             .await
-            .map_err(|e| ClientError::from(format!("DNS server {}: {e}", self.server)))?;
+            .map_err(|e| ClientError::from(format!("DNS server {}: {e}", self.server)))
+    }
+
+    fn accepted(&self, reply: Message) -> Result<(), ClientError> {
         match reply.response_code() {
             ResponseCode::NoError => Ok(()),
             code => Err(ClientError::from(format!(
@@ -315,6 +563,94 @@ impl Registration {
             ))),
         }
     }
+}
+
+/// The host's addresses, and those of this machine's `interfaces` but the ones
+/// that never refuse a port, at which every port would look held.
+async fn with_refusing(
+    mut host: Vec<Ipv4Addr>,
+    interfaces: impl Iterator<Item = Ipv4Addr>,
+) -> Vec<Ipv4Addr> {
+    let others: Vec<_> = interfaces.filter(|ip| !host.contains(ip)).collect();
+    let silent = join_all(others.iter().map(async |ip| {
+        // More than one port, since another process may be given one before it
+        // is asked.
+        let asked = (0..3).map(async |_| {
+            let free = UdpSocket::bind((*ip, 0)).await?.local_addr()?;
+            refuses(*ip, free.port()).await
+        });
+        never_refuses(&join_all(asked).await)
+    }))
+    .await;
+    let refusing = others.iter().zip(silent).filter(|(_, silent)| !silent);
+    host.extend(refusing.map(|(ip, _)| ip));
+    host
+}
+
+/// Whether what came of asking an address for ports that nothing holds shows
+/// that it refuses none. An error that is not about the address, such as no
+/// file descriptor left, shows nothing.
+fn never_refuses(asked: &[std::io::Result<bool>]) -> bool {
+    asked.iter().all(|refused| match refused {
+        Ok(refused) => !refused,
+        Err(e) => matches!(
+            e.kind(),
+            ErrorKind::AddrNotAvailable
+                | ErrorKind::HostUnreachable
+                | ErrorKind::NetworkUnreachable
+                | ErrorKind::PermissionDenied
+        ),
+    })
+}
+
+/// The SRV records whose port something at one of `addresses` holds, or may
+/// hold, and the rest.
+async fn by_port_held(records: Vec<Record>, addresses: &[Ipv4Addr]) -> (Vec<Record>, Vec<Record>) {
+    let held = join_all(records.iter().map(async |record| {
+        let Some(RData::SRV(srv)) = record.data() else {
+            return true;
+        };
+        for address in addresses {
+            if !matches!(refuses(*address, srv.port()).await, Ok(true)) {
+                return true;
+            }
+        }
+        false
+    }))
+    .await;
+    let (held, free): (Vec<_>, Vec<_>) = records.into_iter().zip(held).partition(|(_, held)| *held);
+    let records = |of: Vec<(Record, bool)>| of.into_iter().map(|(record, _)| record).collect();
+    (records(held), records(free))
+}
+
+/// Whether nothing holds a UDP port of this machine. False as well when
+/// `address` is another machine's, as it is for an IOC in a container, or for
+/// one of two hosts behind one name.
+///
+/// Binding the port would tell too, but an IOC that starts at that moment could
+/// then not bind it. An empty datagram means nothing to a CA server.
+async fn refuses(address: Ipv4Addr, port: u16) -> std::io::Result<bool> {
+    let answer = async {
+        let socket = UdpSocket::bind((address, 0)).await?;
+        socket.connect((address, port)).await?;
+        socket.send(&[]).await?;
+        socket.recv(&mut [0]).await
+    };
+    match timeout_at(deadline_from_now(REFUSAL_BOUND), answer).await {
+        Ok(Err(e)) => match e.kind() {
+            // Windows calls it a reset.
+            ErrorKind::ConnectionRefused | ErrorKind::ConnectionReset => Ok(true),
+            _ => Err(e),
+        },
+        Ok(Ok(_)) | Err(_) => Ok(false),
+    }
+}
+
+/// "Delete An RR From An RRset": the one with this rdata (RFC 2136 2.5.4).
+fn deletion(record: &Record) -> Record {
+    let mut record = record.clone();
+    record.set_dns_class(DNSClass::NONE).set_ttl(0);
+    record
 }
 
 async fn exchange(
@@ -360,8 +696,80 @@ impl MessageFinalizer for CodeKeepingSigner {
         });
         Ok((records, verifier))
     }
+
+    /// Lookups are signed too: the key may be what selects the view of the
+    /// zone that the UPDATEs change.
+    fn should_finalize_message(&self, _: &Message) -> bool {
+        true
+    }
 }
 
 fn parse_or_err(s: &str) -> Result<Name, ClientError> {
     Name::from_str(s).map_err(|e| ClientError::from(format!("bad name {s:?}: {e}")))
+}
+
+// RTEMS-EXEC-MODEL-ALLOW(2): the module is built for the tokio backend only
+// (discovery/mod.rs), and the port probe is tokio::net.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use named_port::HeldPort;
+
+    const HOST: Ipv4Addr = Ipv4Addr::LOCALHOST;
+    /// No interface has it, so it cannot be bound, like one in a VRF.
+    const UNBINDABLE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+    /// Can be bound, but no datagram can be sent to it.
+    const SILENT: Ipv4Addr = Ipv4Addr::new(127, 255, 255, 255);
+
+    async fn is_kept(port: u16, host: &[Ipv4Addr], interfaces: &[Ipv4Addr]) -> bool {
+        let srv = SRV::new(0, 0, port, Name::from_str("motor-host.").unwrap());
+        let record = Record::from_rdata(Name::root(), 60, RData::SRV(srv));
+        let addresses = with_refusing(host.to_vec(), interfaces.iter().copied()).await;
+        let (kept, stale) = by_port_held(vec![record], &addresses).await;
+        assert_eq!(kept.len() + stale.len(), 1);
+        !kept.is_empty()
+    }
+
+    #[tokio::test]
+    async fn an_interface_that_never_refuses_a_port_keeps_no_ended_record() {
+        let ended = HeldPort::udp();
+        assert!(!is_kept(ended.port, &[HOST], &[HOST, UNBINDABLE, SILENT]).await);
+        // The host's own addresses may be another machine's.
+        for host in [UNBINDABLE, SILENT] {
+            assert!(is_kept(ended.port, &[HOST, host], &[HOST, host]).await);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_port_held_on_an_interface_beside_one_that_never_refuses_keeps_its_record() {
+        let other = Ipv4Addr::new(127, 0, 0, 9);
+        let lease = HeldPort::udp();
+        let port = lease.port;
+        let _live = UdpSocket::bind((other, port)).await.unwrap();
+        assert!(is_kept(port, &[HOST], &[HOST, UNBINDABLE, SILENT, other]).await);
+        assert!(!is_kept(port, &[HOST], &[HOST, UNBINDABLE, SILENT]).await);
+    }
+
+    #[test]
+    fn an_address_never_refuses_only_if_each_answer_says_so() {
+        let silent = || Ok(false);
+        let failed = |kind: ErrorKind| Err(std::io::Error::from(kind));
+        for of_the_address in [
+            silent(),
+            failed(ErrorKind::AddrNotAvailable),
+            failed(ErrorKind::PermissionDenied),
+        ] {
+            assert!(never_refuses(&[silent(), of_the_address, silent()]));
+        }
+        for of_something_else in [
+            Ok(true),
+            failed(ErrorKind::AddrInUse),
+            failed(ErrorKind::OutOfMemory),
+            #[cfg(unix)]
+            Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+        ] {
+            assert!(!never_refuses(&[silent(), of_something_else, silent()]));
+        }
+    }
 }

@@ -235,8 +235,11 @@ requests get `ECA_ALLOCMEM`.
 
 Path to a JSON-Lines audit log. When set, the server appends one
 line per security-relevant event (connect, disconnect,
-create_chan, caput, ACF deny). Pair with `logrotate` for retention.
-Unset disables audit.
+create_chan, caput, ACF deny). Pair with `logrotate` for retention:
+each line goes to the file that has the path then, so no `postrotate`
+step is needed. The console says when lines cannot be written and when
+they can again, with the number lost; `ca_server_audit_drops_total`
+counts them. Unset disables audit.
 
 ### `EPICS_CAS_AUDIT` (rust-only)
 

@@ -25,6 +25,8 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use crate::log_file::LogFile;
+
 /// Where audit events go. The bundled implementations cover the two
 /// common cases (file with append-write, stderr) but a custom `Sink`
 /// can wrap an HTTP shipper, syslog, or similar.
@@ -46,14 +48,22 @@ pub enum AuditSink {
 ///
 /// Holding the handle behind this type instead of exposing the mutex means a
 /// caller cannot put a runtime-bound handle back into the variant.
-pub struct AuditFile(Arc<Mutex<std::fs::File>>);
+pub struct AuditFile(Arc<Mutex<LogFile>>);
 
 impl AuditFile {
-    /// Adopt an already-open file. Synchronous, so a caller that opened the
-    /// file itself (`CaServer`'s `EPICS_CAS_AUDIT_FILE` handling) needs no
-    /// runtime to build the sink.
+    /// Append to the file at `path`, created if missing. Each event goes to
+    /// the file `path` names then, so `logrotate` needs no `postrotate` step.
+    /// Synchronous, so that a server under construction can build the sink.
+    pub fn open(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let file = LogFile::open("audit log", path.as_ref())?;
+        Ok(Self(Arc::new(Mutex::new(file))))
+    }
+
+    /// Adopt an already-open file. It has no path to follow: after a
+    /// rotation, events still go to the file that was moved. Use
+    /// [`Self::open`] for a file that is rotated.
     pub fn from_std(file: std::fs::File) -> Self {
-        Self(Arc::new(Mutex::new(file)))
+        Self(Arc::new(Mutex::new(LogFile::adopt("audit log", file))))
     }
 }
 
@@ -70,19 +80,13 @@ pub trait AuditWriter {
 }
 
 impl AuditSink {
-    /// Open a file in append mode. Each call appends; the file is
-    /// neither truncated nor rotated — pair with `logrotate` or
+    /// [`AuditFile::open`], off the calling task. The file is neither
+    /// truncated nor rotated here — pair with `logrotate` or
     /// systemd-journald via stderr.
     pub async fn file(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref().to_path_buf();
-        let f = epics_base_rs::runtime::fs::blocking(move || {
-            std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(path)
-        })
-        .await?;
-        Ok(AuditSink::File(AuditFile::from_std(f)))
+        let file = epics_base_rs::runtime::fs::blocking(move || AuditFile::open(path)).await?;
+        Ok(AuditSink::File(file))
     }
 
     pub async fn write(&self, line: &str) {
@@ -100,16 +104,15 @@ impl AuditSink {
                 // an await, so the "never interleave mid-line" invariant is
                 // unchanged: two concurrent events still serialise on this one
                 // mutex, now on the blocking worker instead of on the task.
-                let mut bytes = line.as_bytes().to_vec();
-                bytes.push(b'\n');
-                let handle = handle.clone();
-                let _ = epics_base_rs::runtime::fs::blocking(move || {
-                    use std::io::Write as _;
-                    let mut f = handle.lock().unwrap_or_else(|e| e.into_inner());
-                    f.write_all(&bytes)?;
-                    f.flush()
+                let (handle, line) = (handle.clone(), line.to_owned());
+                let written = epics_base_rs::runtime::fs::blocking(move || {
+                    let mut file = handle.lock().unwrap_or_else(|e| e.into_inner());
+                    file.append(&line)
                 })
                 .await;
+                if written.is_err() {
+                    count_drop();
+                }
             }
             AuditSink::Stderr => {
                 epics_libcom_rs::stderr_println!("{line}");
@@ -268,8 +271,8 @@ fn push_kv(s: &mut String, k: &str, v: &str) {
 /// Convenience handle. The server wraps this in an Arc and clones it
 /// to per-connection tasks. Internally a bounded mpsc decouples the
 /// hot caller path from the sink: a slow disk drops audit lines
-/// (counted in `ca_server_audit_drops_total`) instead of blocking the
-/// CA connection. The `Option` at the call sites lets the hot path
+/// instead of blocking the CA connection. `ca_server_audit_drops_total`
+/// counts those and the ones the file did not take. The `Option` at the call sites lets the hot path
 /// skip work when no logger is configured.
 #[derive(Clone)]
 pub struct AuditLogger {
@@ -320,9 +323,13 @@ impl AuditLogger {
         // count it — losing a line under sustained overload is
         // strictly better than pinning a CA connection.
         if self.tx.try_send(line).is_err() {
-            metrics::counter!("ca_server_audit_drops_total").increment(1);
+            count_drop();
         }
     }
+}
+
+fn count_drop() {
+    metrics::counter!("ca_server_audit_drops_total").increment(1);
 }
 
 #[cfg(test)]

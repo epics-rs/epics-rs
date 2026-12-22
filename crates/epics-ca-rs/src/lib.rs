@@ -156,6 +156,7 @@ pub mod estdlib;
 #[cfg(all(feature = "client", not(epics_embedded_target)))]
 pub mod hostname;
 pub(crate) mod iocinf;
+mod log_file;
 pub mod observability;
 pub mod protocol;
 #[cfg(tokio_backend)]

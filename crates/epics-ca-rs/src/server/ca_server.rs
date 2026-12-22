@@ -1445,16 +1445,10 @@ fn audit_from_env(
     if let Some(path) = epics_base_rs::runtime::env::get("EPICS_CAS_AUDIT_FILE") {
         if !path.is_empty() {
             // Opened synchronously because this runs during server
-            // construction, before any runtime is guaranteed. The handle stays
-            // a `std::fs::File`: `AuditSink` writes it through the filesystem
-            // seam, so no runtime is needed here or at any later write.
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&path)
-            {
-                Ok(f) => {
-                    let sink = crate::audit::AuditSink::File(crate::audit::AuditFile::from_std(f));
+            // construction, before any runtime is guaranteed.
+            match crate::audit::AuditFile::open(&path) {
+                Ok(file) => {
+                    let sink = crate::audit::AuditSink::File(file);
                     return Some(crate::audit::AuditLogger::new(reactor, sink));
                 }
                 Err(e) => {

@@ -172,6 +172,7 @@ mod softioc_verbose_brackets_the_script_and_iocinit;
 mod stress_load;
 mod subscription_callbacks_run_in_wire_order;
 mod swait_remote_input;
+mod the_audit_log_follows_its_file;
 mod the_ca_server_start_prints_rsrvs_bind_lines;
 mod the_ca_servers_set_tcp_nodelay_on_the_accepted_socket;
 mod the_client_count_misses_no_client;

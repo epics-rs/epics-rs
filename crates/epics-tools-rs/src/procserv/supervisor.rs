@@ -570,23 +570,9 @@ impl SupervisorState {
                 self.send_to_all(&bytes, Origin::Child).await;
             }
             ChildEvent::Exited { exit } => {
-                let pid = match self.child.take() {
-                    Some(slot) => {
-                        let pid = slot.handle.pid();
-                        // C ~processClass SIGKILLs the child's whole process
-                        // group on every death to reap grandchildren the
-                        // child spawned, before the next launch
-                        // (processFactory.cc:117). Hardcoded SIGKILL,
-                        // independent of killSig. The pgid equals the
-                        // (now-reaped) leader pid and stays valid while any
-                        // group member survives.
-                        let _ = slot.handle.signal(libc::SIGKILL);
-                        pid
-                    }
-                    // An exit event implies a child existed; default the pid
-                    // only to keep the arm total.
-                    None => 0,
-                };
+                // An exit event implies a child existed; the default is there
+                // only to keep the expression total.
+                let pid = self.child.take().map_or(0, |slot| slot.handle.pid());
                 // C updates childExitCode only under WIFEXITED
                 // (procServ.cc:798); a signal death leaves the prior value.
                 if let ChildExit::Exited(code) = exit {

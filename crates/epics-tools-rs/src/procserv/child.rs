@@ -19,14 +19,13 @@ use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use epics_base_rs::runtime::crt_errno::errno_text;
 use nix::errno::Errno;
 use nix::pty::ForkptyResult;
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
-use nix::sys::signal::Signal;
+use nix::sys::signal::{Signal, kill};
 use nix::sys::wait::{WaitStatus, waitpid};
 use nix::unistd::Pid;
 use tokio::sync::mpsc;
@@ -89,18 +88,17 @@ impl ChildSpec {
 /// Handle to a running child process. Cloning is cheap (Arcs inside).
 #[derive(Clone)]
 pub struct ChildHandle {
-    pid: Pid,
+    tree: Arc<ProcessTree>,
     master: Arc<PtyMaster>,
     /// Filter applied to outbound bytes (matches C `--ignore` flag).
     ignore_chars: Arc<Vec<u8>>,
-    alive: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for ChildHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ChildHandle")
-            .field("pid", &self.pid.as_raw())
-            .field("alive", &self.alive.load(Ordering::Relaxed))
+            .field("pid", &self.pid())
+            .field("alive", &self.is_alive())
             .finish()
     }
 }
@@ -128,7 +126,7 @@ impl ChildHandle {
 
         match result {
             ForkptyResult::Parent { child, master } => {
-                let alive = Arc::new(AtomicBool::new(true));
+                let tree = Arc::new(ProcessTree::new(child));
                 set_nonblocking(&master)
                     .map_err(|e| ProcServError::Forkpty(format!("set O_NONBLOCK: {e}")))?;
                 let master_fd = Arc::new(
@@ -138,14 +136,13 @@ impl ChildHandle {
 
                 let (tx, rx) = mpsc::channel::<ChildEvent>(64);
 
-                spawn_pump(child, master_fd.clone(), alive.clone(), tx);
+                spawn_pump(tree.clone(), master_fd.clone(), tx);
 
                 Ok((
                     Self {
-                        pid: child,
+                        tree,
                         master: master_fd,
                         ignore_chars: Arc::new(spec.ignore_chars.clone()),
-                        alive,
                     },
                     rx,
                 ))
@@ -168,7 +165,7 @@ impl ChildHandle {
     /// write — matches C procServ's `--ignore` flag handled in
     /// `processClass::Send`.
     pub async fn write_stdin(&self, bytes: &[u8]) -> ProcServResult<()> {
-        if !self.alive.load(Ordering::Acquire) {
+        if !self.is_alive() {
             return Err(ProcServError::ChildExited(None));
         }
 
@@ -212,10 +209,9 @@ impl ChildHandle {
         Ok(())
     }
 
-    /// Send a signal to the child's process tree. Negative pid means
-    /// "all processes in pgid", which is what we want — `setsid`
-    /// makes the child its own group leader so we can signal the
-    /// whole tree of grandchildren too.
+    /// Send a signal to the child's process tree, while the child is not
+    /// reaped: `ESRCH` after that. What the child leaves behind is killed as
+    /// it is reaped, so there is nobody to signal then.
     ///
     /// Falling back to the bare pid on `ESRCH` is the one place this port
     /// diverges from C. `forkpty` returns in the parent the moment `fork`
@@ -231,7 +227,8 @@ impl ChildHandle {
     pub fn signal(&self, signo: i32) -> ProcServResult<()> {
         let sig = Signal::try_from(signo)
             .map_err(|e| ProcServError::Config(format!("invalid signal {signo}: {e}")))?;
-        signal_process_tree(self.pid, sig)
+        self.tree
+            .signal(sig)
             .map_err(|e| ProcServError::Io(io::Error::other(e.to_string())))?;
         Ok(())
     }
@@ -240,26 +237,82 @@ impl ChildHandle {
     /// (`Action::evaluate(child_alive=…)`) consults this each
     /// keystroke.
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        !*self.tree.reaped()
     }
 
     /// PID of the child (for info-file rendering).
     pub fn pid(&self) -> i32 {
-        self.pid.as_raw()
+        self.tree.leader.as_raw()
     }
 }
 
-/// Signal the process tree rooted at `pid`: its process group if it has one,
-/// otherwise the process itself.
+/// The process group of a child, and the one owner of the signals to it.
 ///
-/// The single owner of that rule — every signal any caller sends to a child
-/// goes through here, so the pre-`setsid` window cannot be got wrong at one
-/// call site and right at another.
-fn signal_process_tree(pid: Pid, sig: Signal) -> nix::Result<()> {
-    let pgid = Pid::from_raw(-pid.as_raw());
-    match nix::sys::signal::kill(pgid, sig) {
-        Err(Errno::ESRCH) => nix::sys::signal::kill(pid, sig),
-        other => other,
+/// Until the child is reaped its pid is its own, and so is the group of that
+/// number; from then on both can be another process's. The lock makes the check
+/// and the signal one step for [`Self::reap`].
+struct ProcessTree {
+    leader: Pid,
+    reaped: Mutex<bool>,
+}
+
+impl ProcessTree {
+    fn new(leader: Pid) -> Self {
+        Self {
+            leader,
+            reaped: Mutex::new(false),
+        }
+    }
+
+    fn reaped(&self) -> MutexGuard<'_, bool> {
+        self.reaped.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn group(&self) -> Pid {
+        Pid::from_raw(-self.leader.as_raw())
+    }
+
+    /// Signal the group if there is one yet, otherwise the child itself.
+    fn signal(&self, sig: Signal) -> nix::Result<()> {
+        let reaped = self.reaped();
+        if *reaped {
+            return Err(Errno::ESRCH);
+        }
+        match kill(self.group(), sig) {
+            Err(Errno::ESRCH) => kill(self.leader, sig),
+            other => other,
+        }
+    }
+
+    /// Wait for the end of the child, kill what it leaves behind as C
+    /// `~processClass` does (`processFactory.cc:117`), and reap it.
+    fn reap(&self) -> nix::Result<WaitStatus> {
+        let ended = wait_unreaped(self.leader);
+        let mut reaped = self.reaped();
+        *reaped = true;
+        ended?;
+        let _ = kill(self.group(), Signal::SIGKILL);
+        waitpid(self.leader, None)
+    }
+}
+
+/// Wait for the end of the child `pid` and leave it to be reaped.
+fn wait_unreaped(pid: Pid) -> nix::Result<()> {
+    loop {
+        // SAFETY: an all-zero `siginfo_t` is a valid one for `waitid` to fill.
+        let ended = unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            libc::waitid(
+                libc::P_PID,
+                pid.as_raw() as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            )
+        };
+        match Errno::result(ended) {
+            Err(Errno::EINTR) => {}
+            ended => return ended.map(drop),
+        }
     }
 }
 
@@ -478,13 +531,12 @@ const PTY_CAPACITY: usize = 128 * 1024;
 
 /// The child's event stream: its output, then its exit.
 fn spawn_pump(
-    pid: Pid,
+    tree: Arc<ProcessTree>,
     master: Arc<PtyMaster>,
-    alive: Arc<AtomicBool>,
     tx: mpsc::Sender<ChildEvent>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut reaped = tokio::task::spawn_blocking(move || waitpid(pid, None));
+        let mut reaped = tokio::task::spawn_blocking(move || tree.reap());
         let mut buf = vec![0u8; 4096];
         let mut open = true;
         let status = loop {
@@ -512,7 +564,6 @@ fn spawn_pump(
             Some(Ok(WaitStatus::Signaled(_, sig, _))) => ChildExit::Signaled(sig as i32),
             _ => ChildExit::Unknown,
         };
-        alive.store(false, Ordering::Release);
         let mut left = PTY_CAPACITY;
         while open && left > 0 {
             match read_now(&master, &mut buf) {
@@ -786,7 +837,7 @@ mod tests {
     /// leader, exactly as a `forkpty` child is between `fork` returning in
     /// the parent and `setsid` running in the child. `kill(-pid)` alone
     /// therefore fails with `ESRCH` and the signal is lost, which is how an
-    /// operator's `^X` went missing under load; `signal_process_tree` must
+    /// operator's `^X` went missing under load; `ProcessTree::signal` must
     /// deliver it.
     #[test]
     fn signal_reaches_a_child_that_is_not_yet_a_group_leader() {
@@ -804,13 +855,35 @@ mod tests {
             "a Command child must not be a process-group leader"
         );
 
-        signal_process_tree(pid, Signal::SIGKILL).expect("signal must reach the child");
+        ProcessTree::new(pid)
+            .signal(Signal::SIGKILL)
+            .expect("signal must reach the child");
 
         let status = child.wait().expect("wait");
         assert_eq!(
             std::os::unix::process::ExitStatusExt::signal(&status),
             Some(9),
             "the child must have died of the signal we sent, got: {status:?}"
+        );
+    }
+
+    /// The process here stands for the next one with the pid of a reaped child.
+    #[test]
+    fn a_reaped_child_is_not_signalled_by_its_pid() {
+        let mut other = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn");
+        let tree = ProcessTree::new(Pid::from_raw(other.id() as i32));
+        *tree.reaped() = true;
+        assert_eq!(tree.signal(Signal::SIGTERM), Err(Errno::ESRCH));
+
+        other.kill().expect("kill");
+        let status = other.wait().expect("wait");
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(9),
+            "{status:?}"
         );
     }
 

@@ -139,12 +139,14 @@ TransportCommand::CreateChannel
    │
    ▼ TCP connect to server_addr
 TcpStream::connect              ─────▶   accept(), keepalive on
+VERSION                          ◀─────  greeting, sent unasked
 VERSION+HOST+CLIENT_NAME         ─────▶  set the circuit minor
-                                          state.hostname = peer.ip()
-                                          (or client-supplied if env)
-CREATE_CHAN(cid, pvname)         ─────▶  alloc sid, look up PV
-                                          send ACCESS_RIGHTS, CREATE_CHAN
+                                          host = the name claimed; the peer's
+                                          IP under asCheckClientIP = 1, the
+                                          certificate's identity over mTLS
+CREATE_CHAN(cid, pvname)         ─────▶  look up PV, alloc sid
                                           insert ChannelEntry
+                                          send ACCESS_RIGHTS, CREATE_CHAN
 ACCESS_RIGHTS(cid, bits)         ◀─────
 CREATE_CHAN(cid, sid, type, n)   ◀─────
    │
@@ -168,7 +170,8 @@ ch.get_with_timeout(t)
    ▼ with_snapshot → ChannelSnapshotPublic {sid, native_type, writer, ...}
    │ writer.io.register_read(...) → ioid
    ▼
-READ_NOTIFY(sid, dbr, n, ioid)   ─────▶  channel_access[sid] check
+READ_NOTIFY(sid, dbr, n, ioid)   ─────▶  the channel's access level
+                                          (ChannelRights) grants read?
                                           encode_dbr_into(frame, snapshot)
 READ_NOTIFY(ECA_NORMAL, payload) ◀─────
    │
@@ -188,12 +191,15 @@ hands the waiter `Err(CaError::ServerError(eca_status))`, or
 Identical structure with `WRITE_NOTIFY` replacing `READ_NOTIFY`.
 Special cases:
 
-- `put_nowait` uses `CA_PROTO_WRITE` (cmd=4). Server does **not** send
-  any reply; the client registers nothing in the circuit's `CircuitIo`.
-- `put` with `data_type ∈ {DBR_PUT_ACKT, DBR_PUT_ACKS}` is routed by
-  the server to the record's ACKT/ACKS field via
-  `db.put_record_field_from_ca` — never to the channel's normal write
-  path.
+- `put_nowait` uses `CA_PROTO_WRITE` (cmd=4). The server sends nothing
+  back for a write that succeeds, and `CA_PROTO_ERROR` for one that is
+  denied (`ECA_NOWTACCESS`) or fails (`ECA_PUTFAIL`); the client
+  registers nothing in the circuit's `CircuitIo`.
+- `put` with `data_type ∈ {DBR_PUT_ACKT, DBR_PUT_ACKS}` passes the same
+  access check and put log as any other write. The server then
+  acknowledges the record's alarm (`channel_io::put_alarm_ack`, C
+  `putAckt`/`putAcks`) instead of writing the channel's field; a simple
+  PV refuses it.
 
 ## Subscribe sequence
 
@@ -224,6 +230,10 @@ ch.unsubscribe (drop MonitorHandle)
 EVENT_CANCEL(sid, sub_id)          ────▶ cancel_subscription_reply
 EVENT_ADD(empty payload)            ◀──── (stored EVENT_ADD header echoed)
 ```
+
+On a channel the client may not read, the monitor is installed but
+disabled: the client gets one `EVENT_ADD` with `ECA_NORDACCESS`, and
+values once an access change grants read.
 
 ### Coalescing under load
 
@@ -257,15 +267,16 @@ resets the count and, if flow control is on, sends `EVENTS_ON` at once.
 Application backlog never counts.
 
 On the server, `EVENTS_OFF` calls `flow_ctrl_on()` on the circuit's
-`EventUser`. While it is on, `EventUser::poll_next` suspends the
-circuit's consumer, and a post replaces its monitor's last queued
-entry when it has one. `EVENTS_ON` (`flow_ctrl_off()`) wakes the consumer, which sends
-the queued backlog, the last entry per monitor carrying the newest
-value.
+`EventUser`. While it is on, a post replaces its monitor's last queued
+entry when it has one, and `EventUser::poll_next` suspends the
+circuit's consumer once no monitor has more than one entry queued (C
+`event_read`, `dbEvent.c:947`). `EVENTS_ON` (`flow_ctrl_off()`) wakes the
+consumer, which sends the queued backlog, the last entry per monitor
+carrying the newest value.
 
-The combined effect: under EVENTS_OFF the server's TCP write rate goes
-to zero, but no events are lost from the perspective of "the next
-delivered value will be current". This matches libca behaviour.
+The combined effect: under EVENTS_OFF the server's monitor updates stop
+while its replies go on, and no events are lost from the perspective of
+"the next delivered value will be current". This matches libca behaviour.
 
 ## Beacon anomaly path
 
@@ -273,8 +284,10 @@ delivered value will be current". This matches libca behaviour.
 Client                                    Server
 ──────                                    ──────
                                           (server starts up after restart)
-                                          beacon_id = 0..1..2..  fast ramp 20ms→15s
-                                          UDP broadcast to 5065
+                                          beacon_id = 0, 0, 1, 2 ... while the
+                                          period doubles, 20 ms → 15 s
+                                          (again after an iocPause ends)
+                                          UDP to each beacon address, port 5065
             ┌─────────────────────────┐
             │ local CA repeater       │ ◀── beacon
             │ fan-out to subscribers  │
@@ -335,27 +348,48 @@ Code: `client/mod.rs::handle_disconnect`.
 
 ```
 TCP listener.accept()
+     │  IOC paused: held until iocRun
+     │  draining:   closed
+     ▼ ServedClient::new: takes the client's slot and gauge,
+     │                    broadcast ServerConnectionEvent::Connected(peer)
+     ▼ TCP_NODELAY, keepalive (15 s idle, 5 s probe interval)
+spawn the client's task
      │
-     ▼ enable keepalive(15/5/3)
-     ▼ broadcast ServerConnectionEvent::Connected(peer)
+     ▼ TLS handshake, when the server has TLS (EPICS_CAS_TLS_HANDSHAKE_TMO)
+     ▼ handle_client: fix the host identity, audit "connect",
+     │                queue the VERSION greeting, start run_circuit_writer
      ▼
-spawn handle_client(stream, peer)
+loop: wait for the first of
+     │   an ACF reload              → re-send ACCESS_RIGHTS that changed
+     │   a destroyed PV             → SERVER_DISCONN
+     │   a parked read or a postponed request that can go on
+     │   the writer failing
+     │   received bytes (EPICS_CAS_INACTIVITY_TMO, only when set)
      │
-     │  inactivity timeout: read with EPICS_CAS_INACTIVITY_TMO (only when set)
-     │  accumulated buffer: capped at 1 MB
-     │
-     │  CREATE_CHAN check: < EPICS_CAS_MAX_CHANNELS    (only when set)
+     │  received, unparsed bytes: capped at accumulation_ceiling(), one
+     │     largest body (16 MiB by default) + 24 B + 64 KiB
+     │  per request: room for its reply first, then gates, then dispatch
+     │  CREATE_CHAN check: < EPICS_CAS_MAX_CHANNELS      (only when set)
      │  EVENT_ADD check:   < EPICS_CAS_MAX_SUBS_PER_CHAN (only when set)
+     │     over either: CA_PROTO_ERROR(ECA_ALLOCMEM), circuit closed
      │
-     ▼
-loop: read frame → dispatch → reply
-     │
-     ▼ on EOF / error / inactivity / overflow
+     ▼ peer closed / error / inactivity / overflow / rate limit, or the IOC
+     │ paused with every request received so far served
 cleanup:
-   for each subscription: task.abort(); pv.remove_subscriber
+   stop the writer
+   cancel_all_subscriptions: each ChannelMonitor's drop takes its
+      subscriber off the PV or record
+   drop the put-callback and monitor consumers
+   audit "disconnect" with the reason (CircuitEnd)
+     ▼
+ServedClient's drop: frees the slot and gauge, then
 broadcast ServerConnectionEvent::Disconnected(peer)
-beacon_reset.notify_one()    ← so clients see departure quickly
 ```
+
+`ServedClient` belongs to the client's task, so a failed TLS handshake, a
+panic and an aborted server send `Disconnected` too. Neither an accept nor
+a disconnect touches the beacon period; only
+`CaServer::trigger_beacon_anomaly` and `beacon_anomaly_handle` restart it.
 
 ## Reasoning about correctness
 
@@ -388,9 +422,10 @@ A few invariants worth explicitly stating:
    waiter.
 
 5. **No leaks across IOC restart**: `c_ca_tools::ManagedIoc`'s `Drop`
-   (test harness) plus `pv.remove_subscriber` in cleanup ensures both
-   sides release resources promptly. Observable as `Disconnections == Reconnections`
-   in `CaDiagnostics` after a soak run.
+   (test harness) plus the drop of each `ChannelMonitor`, which removes
+   its subscriber, ensures both sides release resources promptly.
+   Observable as `Disconnections == Reconnections` in `CaDiagnostics`
+   after a soak run.
 
 These invariants are exercised by the `stress_load` and
 `interop_rust_client_c_ioc` test suites (see

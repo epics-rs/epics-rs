@@ -582,8 +582,7 @@ pub struct CaServer {
     /// UDP search responders, bound at construction. See
     /// [`udp::BoundUdp`].
     udp: crate::server::udp::BoundUdp,
-    /// Shared stats counter — incremented by a task spawned in
-    /// `start()` that subscribes to `conn_events`. Surfaced via
+    /// Counted by each client's `ServedClient`. Surfaced via
     /// [`Self::stats`] and the `casr` iocsh command.
     stats: Arc<ServerStats>,
     acf_reload: AcfReload,
@@ -993,8 +992,8 @@ impl CaServer {
         self.db.get_pv(name)
     }
 
-    /// Run the server (UDP + TCP + beacon + scan scheduler).
-    /// This function runs indefinitely.
+    /// Run the server (UDP + TCP + beacon) until a part of it fails or the
+    /// process is asked to end.
     pub async fn run(&self) -> CaResult<()> {
         self.while_running(self.run_until(std::future::pending()))
             .await

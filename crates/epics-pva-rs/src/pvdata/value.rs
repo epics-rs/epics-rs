@@ -1275,8 +1275,7 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
     }
 }
 
-/// An `any` holding `src`, whose elements an undeclared array's first one
-/// types: the rest must convert into it.
+/// An `any` holding `src`, refused where `src` has no type.
 fn any_of(src: Src<'_>) -> Result<VariantValue, Miss> {
     let ty = src.ty().ok_or(Miss::NoConvert)?;
     Ok(VariantValue {

@@ -3134,8 +3134,7 @@ fn pv_field_to_epics(field: &PvField) -> Option<EpicsValue> {
     match field {
         PvField::Scalar(sv) => Some(scalar_to_epics(sv)),
         PvField::ScalarArray(items) => {
-            let element = items.first()?.scalar_type();
-            TypedScalarArray::from_scalar_values(items, element).map(|t| typed_array_to_epics(&t))
+            TypedScalarArray::from_untyped(items).map(|t| typed_array_to_epics(&t))
         }
         // the PVA wire decoder delivers a decoded scalar array
         // as the refcount-shared `ScalarArrayTyped` form, not the
@@ -8167,6 +8166,19 @@ ASG(PLAIN) {
                 pv_field_to_epics(&PvField::ScalarArrayTyped(typed)),
                 "{element:?}"
             );
+        }
+        let mixed = |last| PvField::ScalarArray(vec![ScalarValue::Int(1), last]);
+        for convert in [
+            pv_field_to_epics,
+            crate::leaf_convert::pv_leaf_to_epics_value,
+        ] {
+            let doubles = EpicsValue::DoubleArray(vec![1.0, 2.5].into());
+            assert_eq!(
+                convert(&mixed(ScalarValue::Double(2.5))),
+                Some(doubles),
+                "each element is kept"
+            );
+            assert_eq!(convert(&mixed(ScalarValue::String("a".into()))), None);
         }
     }
 

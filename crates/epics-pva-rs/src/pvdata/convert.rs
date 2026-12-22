@@ -30,6 +30,7 @@ use std::borrow::Cow;
 
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoll_errno, strtoull_errno};
 
+use super::own_type::nearest_element_type;
 use super::scalar::{ScalarType, ScalarValue};
 use super::structure::PvField;
 
@@ -126,9 +127,7 @@ pub fn kind(f: &PvField) -> Kind {
     match f {
         PvField::Scalar(sv) => scalar_type_kind(sv.scalar_type()),
         PvField::ScalarArrayTyped(a) => scalar_type_kind(a.scalar_type()),
-        PvField::ScalarArray(v) => v
-            .first()
-            .map_or(Kind::Null, |sv| scalar_type_kind(sv.scalar_type())),
+        PvField::ScalarArray(v) => nearest_element_type(v).map_or(Kind::Null, scalar_type_kind),
         PvField::Structure(_)
         | PvField::StructureArray(_)
         | PvField::Union { .. }

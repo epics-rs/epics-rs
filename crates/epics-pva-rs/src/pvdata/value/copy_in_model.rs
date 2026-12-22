@@ -43,14 +43,16 @@ impl Gen<'_> {
         }
     }
 
+    fn scalar_type(&mut self) -> ScalarType {
+        [ScalarType::Int, ScalarType::Double, ScalarType::String][self.pick(3)]
+    }
+
     fn ty(&mut self, depth: usize) -> FieldDesc {
-        let scalar =
-            |g: &mut Self| [ScalarType::Int, ScalarType::Double, ScalarType::String][g.pick(3)];
         let kinds = if depth == 0 { 4 } else { 8 };
         match self.pick(kinds) {
-            0 => FieldDesc::Scalar(scalar(self)),
+            0 => FieldDesc::Scalar(self.scalar_type()),
             1 => FieldDesc::Variant,
-            2 => FieldDesc::ScalarArray(scalar(self)),
+            2 => FieldDesc::ScalarArray(self.scalar_type()),
             3 => FieldDesc::VariantArray,
             4 => self.structure(depth - 1),
             5 => match self.structure(depth - 1) {
@@ -141,7 +143,12 @@ impl Gen<'_> {
         match d {
             FieldDesc::Scalar(t) => PvField::Scalar(self.scalar(*t)),
             FieldDesc::ScalarArray(t) => {
-                PvField::ScalarArray(items(self).map(|_| self.scalar(*t)).collect())
+                let mixed = self.mistyped > 0 && self.pick(4) == 1;
+                let item = |g: &mut Self| {
+                    let t = if mixed { g.scalar_type() } else { *t };
+                    g.scalar(t)
+                };
+                PvField::ScalarArray(items(self).map(|_| item(self)).collect())
             }
             FieldDesc::Structure { struct_id, fields } => {
                 PvField::Structure(self.row(struct_id, fields, depth))
@@ -176,28 +183,78 @@ impl Gen<'_> {
 
 // ---- the model ----
 
-fn row_type(s: &PvStructure) -> Option<FieldDesc> {
-    let mut fields = Vec::new();
-    for (n, v) in &s.fields {
-        fields.push((n.clone(), own_type(v)?));
-    }
-    Some(FieldDesc::Structure {
-        struct_id: s.struct_id.clone(),
-        fields: fields.into(),
-    })
-}
-
 /// The type a value has by itself; a union does not say what else it could
 /// have held.
 fn own_type(v: &PvField) -> Option<FieldDesc> {
-    match v {
+    common_type(&[v])
+}
+
+/// The one type of what an array's elements hold at one place.
+fn common_type(held: &[&PvField]) -> Option<FieldDesc> {
+    let kind = |v: &PvField| match v {
+        PvField::ScalarArrayTyped(_) => std::mem::discriminant(&PvField::ScalarArray(Vec::new())),
+        v => std::mem::discriminant(v),
+    };
+    let first = held.first()?;
+    if held.iter().any(|v| matches!(v, PvField::Variant(_))) {
+        return Some(FieldDesc::Variant);
+    }
+    if held.iter().any(|v| kind(v) != kind(first)) {
+        return None;
+    }
+    let scalar_type = || {
+        let types: Vec<_> = held
+            .iter()
+            .flat_map(|v| match v {
+                PvField::Scalar(x) => vec![x.scalar_type()],
+                PvField::ScalarArray(x) => x.iter().map(ScalarValue::scalar_type).collect(),
+                PvField::ScalarArrayTyped(x) => vec![x.scalar_type()],
+                _ => unreachable!(),
+            })
+            .collect();
+        let first = *types.first()?;
+        if types.iter().all(|t| *t == first) {
+            return Some(first);
+        }
+        // The other two of the three are numbers.
+        (!types.contains(&ScalarType::String)).then_some(ScalarType::Double)
+    };
+    let row_type = || {
+        let rows: Vec<_> = held
+            .iter()
+            .flat_map(|v| match v {
+                PvField::Structure(s) => vec![s],
+                PvField::StructureArray(rows) => rows.iter().flatten().collect(),
+                _ => unreachable!(),
+            })
+            .collect();
+        let first = rows.first()?;
+        let mut fields = Vec::new();
+        for (i, (n, _)) in first.fields.iter().enumerate() {
+            let mut held = Vec::new();
+            for s in &rows {
+                let at = paired(&names(&first.fields), i, &names(&s.fields))?;
+                held.push(&s.fields[at].1);
+            }
+            fields.push((n.clone(), common_type(&held)?));
+        }
+        let alike = |s: &&PvStructure| {
+            s.struct_id == first.struct_id && s.fields.len() == first.fields.len()
+        };
+        rows.iter().all(|s| alike(s)).then(|| FieldDesc::Structure {
+            struct_id: first.struct_id.clone(),
+            fields: fields.into(),
+        })
+    };
+    match first {
         PvField::Null | PvField::Union { .. } | PvField::UnionArray(_) => None,
-        PvField::Scalar(x) => Some(FieldDesc::Scalar(x.scalar_type())),
-        PvField::ScalarArray(x) => Some(FieldDesc::ScalarArray(x.first()?.scalar_type())),
-        PvField::ScalarArrayTyped(x) => Some(FieldDesc::ScalarArray(x.scalar_type())),
-        PvField::Structure(s) => row_type(s),
-        PvField::StructureArray(rows) => Some(array_of(row_type(rows.iter().flatten().next()?)?)),
-        PvField::Variant(_) => Some(FieldDesc::Variant),
+        PvField::Variant(_) => unreachable!(),
+        PvField::Scalar(_) => scalar_type().map(FieldDesc::Scalar),
+        PvField::ScalarArray(_) | PvField::ScalarArrayTyped(_) => {
+            scalar_type().map(FieldDesc::ScalarArray)
+        }
+        PvField::Structure(_) => row_type(),
+        PvField::StructureArray(_) => row_type().map(array_of),
         PvField::VariantArray(_) => Some(FieldDesc::VariantArray),
     }
 }
@@ -1086,6 +1143,73 @@ fn check_any(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// Whether `b` says what `a` does, a number in whatever type holds it. What
+/// an `any` with a type holds is [`check_any`]'s.
+fn says(a: &PvField, b: &PvField) -> bool {
+    let scalar = |a: &ScalarValue, b: &ScalarValue| match (a, b) {
+        (ScalarValue::Int(a), ScalarValue::Double(b)) => f64::from(*a) == *b,
+        (a, b) => a == b,
+    };
+    let array = |v: &PvField| match v {
+        PvField::ScalarArray(x) => Some(x.clone()),
+        PvField::ScalarArrayTyped(x) => Some(x.to_scalar_values()),
+        _ => None,
+    };
+    if let (Some(a), Some(b)) = (array(a), array(b)) {
+        return a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| scalar(a, b));
+    }
+    if let (Some(a), Some(b)) = (elements(a), elements(b)) {
+        return a.len() == b.len() && a.iter().zip(&b).all(|(a, b)| says(a, b));
+    }
+    let is_none = |v: &PvField| match v {
+        PvField::Variant(any) => any.value == PvField::Null,
+        PvField::Union { value, .. } => **value == PvField::Null,
+        v => *v == PvField::Null,
+    };
+    if is_none(a) || is_none(b) {
+        return is_none(a) && is_none(b);
+    }
+    match (a, b) {
+        (PvField::Scalar(a), PvField::Scalar(b)) => scalar(a, b),
+        (PvField::Structure(a), PvField::Structure(b)) => {
+            let (here, there) = (names(&a.fields), names(&b.fields));
+            let same = |(i, (_, v)): (usize, &(String, PvField))| {
+                paired(&here, i, &there).is_some_and(|k| says(v, &b.fields[k].1))
+            };
+            a.struct_id == b.struct_id
+                && here.len() == there.len()
+                && a.fields.iter().enumerate().all(same)
+        }
+        (PvField::Variant(a), PvField::Variant(b)) => a.desc.is_some() || says(&a.value, &b.value),
+        // Beside an `any`, the same member of another row goes out as one,
+        // which holds what a union selects.
+        (PvField::Union { value, .. }, PvField::Variant(b)) => says(value, &b.value),
+        (a, PvField::Variant(b)) => says(a, &b.value),
+        _ => false,
+    }
+}
+
+fn check_untyped(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
+    let mut g = Gen {
+        choices: choices.iter(),
+        mistyped,
+    };
+    let d = g.ty(3);
+    let value = g.value(&d, 3);
+    let has_type = value == PvField::Null || own_type(&value).is_some();
+    let any = PvField::Variant(Box::new(VariantValue { desc: None, value }));
+    let mut out = Vec::new();
+    if encode_pv_field(&any, &FieldDesc::Variant, ByteOrder::Little, &mut out).is_err() {
+        prop_assert!(on_wire(&any, &FieldDesc::Variant).is_none(), "{:?}", any);
+        return Ok(());
+    }
+    prop_assert!(has_type, "sent without a type: {:?}", any);
+    let mut cur = Cursor::new(&out[..]);
+    let back = decode_pv_field(&FieldDesc::Variant, &mut cur, ByteOrder::Little).unwrap();
+    prop_assert!(says(&any, &back), "{:?} arrives as {:?}", any, back);
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(20_000) })]
 
@@ -1110,6 +1234,14 @@ proptest! {
         mistyped in 2usize..12,
     ) {
         check_any(&choices, mistyped)?;
+    }
+
+    #[test]
+    fn an_any_without_a_type_arrives_as_the_value_it_holds(
+        choices in proptest::collection::vec(any::<u8>(), 0..160),
+        mistyped in 2usize..12,
+    ) {
+        check_untyped(&choices, mistyped)?;
     }
 
     #[test]

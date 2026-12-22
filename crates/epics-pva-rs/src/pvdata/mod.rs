@@ -4,6 +4,7 @@
 pub(crate) mod cpp_cast;
 mod field;
 pub(crate) mod monitor_squash;
+mod own_type;
 mod pv_array;
 mod rpc_reply;
 mod scalar;

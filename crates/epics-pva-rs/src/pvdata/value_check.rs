@@ -34,8 +34,8 @@ pub enum ValueDescMismatch {
     MissingField { name: String },
     #[error("value carries field `{name}` not present in the descriptor")]
     UnexpectedField { name: String },
-    #[error("an `any` holds a value whose type is neither given nor to be told from it")]
-    UntypedAny,
+    #[error("an `any` holds a value without its type: {0}")]
+    UntypedAny(String),
 }
 
 /// Whether an `any` that goes out as the type given may hold the value.
@@ -376,8 +376,8 @@ fn check_any(any: &VariantValue, held: AnyRule) -> Result<(), ValueDescMismatch>
         return Ok(());
     }
     match any.value_type() {
-        Some(desc) => held(&any.value, &desc),
-        None => Err(ValueDescMismatch::UntypedAny),
+        Ok(desc) => held(&any.value, &desc),
+        Err(why) => Err(ValueDescMismatch::UntypedAny(why)),
     }
 }
 
@@ -399,7 +399,7 @@ fn scalar_type_of(v: &ScalarValue) -> super::ScalarType {
     }
 }
 
-fn value_label(v: &PvField) -> &'static str {
+pub(super) fn value_label(v: &PvField) -> &'static str {
     match v {
         PvField::Scalar(_) => "Scalar",
         PvField::ScalarArray(_) => "ScalarArray",

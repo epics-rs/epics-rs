@@ -92,6 +92,16 @@ fn cases() -> Vec<(VariantValue, VariantValue)> {
             },
         ),
         (
+            untyped(PvField::ScalarArray(vec![
+                ScalarValue::Int(1),
+                ScalarValue::Double(2.5),
+            ])),
+            VariantValue {
+                desc: Some(FieldDesc::ScalarArray(ScalarType::Double)),
+                value: PvField::scalar_array_double(vec![1.0, 2.5]),
+            },
+        ),
+        (
             untyped(point()),
             VariantValue {
                 desc: Some(point_t),
@@ -198,23 +208,25 @@ async fn a_pv_request_keeps_its_values() {
     }
 }
 
-/// An empty array of no type says nothing of what it is an array of.
+/// An empty array of no type says nothing of what it is an array of, and no
+/// type holds both a number and a string.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_that_tells_no_type_is_refused_before_it_is_sent() {
     let (_server, kept, client) = serve();
     client.pvget("PV").await.expect("get");
     kept.take();
-    let none = holding(untyped(PvField::ScalarArray(Vec::new())));
-    for refused in [
-        client.pvrpc("PV", &desc(), &none).await.map(|_| ()),
-        client.pvput_pv_field("PV", &none).await,
-        client
-            .pvget_pv_field_with_request_value("PV", &none)
-            .await
-            .map(|_| ()),
-    ] {
-        let e = refused.expect_err("the value has no type").to_string();
-        assert!(e.contains("any"), "{e}");
-        assert_eq!(kept.take(), None);
+    let mixed = vec![ScalarValue::Int(1), ScalarValue::String("a".into())];
+    for (items, why) in [(Vec::new(), "without elements"), (mixed, "int and string")] {
+        let none = holding(untyped(PvField::ScalarArray(items)));
+        let request = client.pvget_pv_field_with_request_value("PV", &none);
+        for (refused, why) in [
+            (client.pvrpc("PV", &desc(), &none).await.map(|_| ()), why),
+            (request.await.map(|_| ()), why),
+            (client.pvput_pv_field("PV", &none).await, "any"),
+        ] {
+            let e = refused.expect_err("the value has no type").to_string();
+            assert!(e.contains("any") && e.contains(why), "{e}");
+            assert_eq!(kept.take(), None);
+        }
     }
 }

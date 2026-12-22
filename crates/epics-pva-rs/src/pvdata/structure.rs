@@ -4,6 +4,7 @@ use std::borrow::Cow;
 use std::fmt;
 
 use super::field::FieldDesc;
+use super::own_type::{nearest_element_type, own_type, structure_type};
 use super::scalar::ScalarValue;
 use super::typed_array::TypedScalarArray;
 
@@ -76,11 +77,11 @@ pub struct VariantValue {
 }
 
 impl VariantValue {
-    /// The type the value has here, unless it gives none.
-    pub(crate) fn value_type(&self) -> Option<Cow<'_, FieldDesc>> {
+    /// The type the value has here, or why it has none.
+    pub(crate) fn value_type(&self) -> Result<Cow<'_, FieldDesc>, String> {
         match &self.desc {
-            Some(d) => Some(Cow::Borrowed(d)),
-            None => self.value.wire_descriptor().map(Cow::Owned),
+            Some(d) => Ok(Cow::Borrowed(d)),
+            None => own_type(&self.value).map(Cow::Owned),
         }
     }
 
@@ -251,9 +252,11 @@ impl PvField {
     /// [`FieldDesc`] alongside the value rather than rely on this
     /// recovery:
     ///
-    /// - `ScalarArray` with no elements falls back to `Double`.
-    /// - `StructureArray` with no elements yields `struct_id=""` and
-    ///   no fields.
+    /// - An untyped `ScalarArray` falls back to its first element's type
+    ///   where no type holds every element, and to `Double` with none.
+    /// - `StructureArray` falls back to its first element's type where the
+    ///   elements are of different types, and yields `struct_id=""` and no
+    ///   fields with none.
     /// - `Union` reports only the currently-selected variant — sibling
     ///   variants in the original descriptor are not recoverable.
     /// - `UnionArray` returns an **empty** variants list. The per-item
@@ -271,9 +274,7 @@ impl PvField {
         match self {
             Self::Scalar(v) => FieldDesc::Scalar(v.scalar_type()),
             Self::ScalarArray(arr) => FieldDesc::ScalarArray(
-                arr.first()
-                    .map(|v| v.scalar_type())
-                    .unwrap_or(super::ScalarType::Double),
+                nearest_element_type(arr).unwrap_or(super::ScalarType::Double),
             ),
             Self::ScalarArrayTyped(arr) => FieldDesc::ScalarArray(arr.scalar_type()),
             Self::Structure(s) => FieldDesc::Structure {
@@ -285,8 +286,9 @@ impl PvField {
                     .collect(),
             },
             Self::StructureArray(arr) => {
-                // Recover the element schema from the first PRESENT
-                // element; null (`None`) elements carry no schema.
+                if let Ok(desc) = own_type(self) {
+                    return desc;
+                }
                 let (struct_id, fields) = arr
                     .iter()
                     .flatten()
@@ -330,40 +332,27 @@ impl PvField {
     /// encoder so a bare value never advertises a degraded/wrong
     /// schema on the wire — see `encode.rs` `FieldDesc::Variant`.
     ///
+    /// Mixed numbers in one place of an array are of the type that holds
+    /// each of them exactly: `double` where one of them is a real number,
+    /// else `long` or `ulong`. One place that holds an `any` in some element
+    /// is an `any` in all.
+    ///
     /// `None` cases (cannot be reconstructed from the value alone):
-    /// - empty untyped `ScalarArray` (no element type),
-    /// - empty `StructureArray` (no element schema),
+    /// - an untyped `ScalarArray` that is empty, or whose elements no one
+    ///   type holds,
+    /// - a `StructureArray` that is empty, or whose elements are of
+    ///   different types,
     /// - `Union` (sibling variants unknown),
     /// - `UnionArray` (variant list / selector indices unknown),
     /// - bare `Null`,
     /// - any `Structure`/`StructureArray` that *contains* a `None`
     ///   field (the loss propagates).
     ///
-    /// Faithful cases: scalars, non-empty/typed scalar arrays,
+    /// Faithful cases: scalars, the other scalar and structure arrays,
     /// fully-recoverable structures, and `Variant` and `VariantArray`
     /// (whose `FieldDesc` is complete on its own).
     pub fn wire_descriptor(&self) -> Option<FieldDesc> {
-        Some(match self {
-            Self::Scalar(v) => FieldDesc::Scalar(v.scalar_type()),
-            // Empty untyped array has no recoverable element type.
-            Self::ScalarArray(arr) => FieldDesc::ScalarArray(arr.first()?.scalar_type()),
-            Self::ScalarArrayTyped(arr) => FieldDesc::ScalarArray(arr.scalar_type()),
-            Self::Structure(s) => s.wire_descriptor()?,
-            // Wire-faithful schema needs a present element to read
-            // it from; an all-null (or empty) array cannot supply one.
-            Self::StructureArray(arr) => match arr.iter().flatten().next()?.wire_descriptor()? {
-                FieldDesc::Structure { struct_id, fields } => {
-                    FieldDesc::StructureArray { struct_id, fields }
-                }
-                _ => return None,
-            },
-            // Sibling variants / per-item selector indices are not
-            // recoverable from a bare value.
-            Self::Union { .. } | Self::UnionArray(_) => return None,
-            Self::Variant(_) => FieldDesc::Variant,
-            Self::VariantArray(_) => FieldDesc::VariantArray,
-            Self::Null => return None,
-        })
+        own_type(self).ok()
     }
 }
 
@@ -384,15 +373,7 @@ impl PvStructure {
 
     /// [`PvField::wire_descriptor`] of the structure.
     pub(crate) fn wire_descriptor(&self) -> Option<FieldDesc> {
-        let fields = self
-            .fields
-            .iter()
-            .map(|(n, f)| Some((n.clone(), f.wire_descriptor()?)))
-            .collect::<Option<Vec<_>>>()?;
-        Some(FieldDesc::Structure {
-            struct_id: self.struct_id.clone(),
-            fields: fields.into(),
-        })
+        structure_type(self).ok()
     }
 
     pub fn get_field(&self, name: &str) -> Option<&PvField> {
@@ -529,6 +510,90 @@ mod tests {
         assert!(
             nested.wire_descriptor().is_none(),
             "lossy field makes the whole structure lossy"
+        );
+    }
+
+    #[test]
+    fn mixed_elements_take_the_type_that_holds_each_exactly() {
+        use crate::pvdata::{ScalarType, VariantValue};
+        use ScalarValue::*;
+        let array = |items: &[ScalarValue]| PvField::ScalarArray(items.to_vec());
+        let row = |id: &str, fields: Vec<(&str, PvField)>| {
+            let mut s = PvStructure::new(id);
+            s.fields = fields.into_iter().map(|(n, v)| (n.into(), v)).collect();
+            Some(s)
+        };
+        let scalar = |v: ScalarValue| PvField::Scalar(v);
+
+        let past_f64 = (1i64 << 53) + 1;
+        for (items, want) in [
+            (vec![Int(1), Double(2.5)], Some(ScalarType::Double)),
+            (vec![Float(0.5), UShort(7)], Some(ScalarType::Double)),
+            (vec![Float(0.5), Double(0.1)], Some(ScalarType::Double)),
+            (
+                vec![Double(0.5), Long(past_f64 - 1)],
+                Some(ScalarType::Double),
+            ),
+            (vec![Double(0.5), Long(past_f64)], None),
+            (vec![ULong(u64::MAX), Double(0.5)], None),
+            (vec![Byte(-1), UInt(u32::MAX)], Some(ScalarType::Long)),
+            (vec![Long(1), ULong(1)], Some(ScalarType::Long)),
+            (vec![Long(1), ULong(u64::MAX)], Some(ScalarType::ULong)),
+            (vec![Long(-1), ULong(u64::MAX)], None),
+            (vec![Int(1), String("2".into())], None),
+            (vec![Boolean(true), Int(1)], None),
+        ] {
+            let desc = array(&items).wire_descriptor();
+            assert_eq!(desc, want.map(FieldDesc::ScalarArray), "{items:?}");
+        }
+
+        let desc = |rows: Vec<Option<PvStructure>>| PvField::StructureArray(rows).wire_descriptor();
+        let of = |fields: Vec<(&str, FieldDesc)>| {
+            let fields = fields.into_iter().map(|(n, d)| (n.to_string(), d));
+            Some(FieldDesc::StructureArray {
+                struct_id: "s".into(),
+                fields: fields.collect(),
+            })
+        };
+        let double = || FieldDesc::Scalar(ScalarType::Double);
+        let doubles = || FieldDesc::ScalarArray(ScalarType::Double);
+        // Each member by what all the rows hold there, in any order.
+        assert_eq!(
+            desc(vec![
+                None,
+                row("s", vec![("x", scalar(Int(1))), ("a", array(&[]))]),
+                row(
+                    "s",
+                    vec![("a", array(&[Double(2.0)])), ("x", scalar(Double(1.5)))]
+                ),
+            ]),
+            of(vec![("x", double()), ("a", doubles())])
+        );
+        let any = PvField::Variant(Box::new(VariantValue::scalar(Int(2))));
+        let x = || row("s", vec![("x", scalar(Int(1)))]);
+        for rows in [
+            vec![x(), row("s", vec![("x", any.clone())])],
+            vec![row("s", vec![("x", any)]), x()],
+        ] {
+            assert_eq!(desc(rows), of(vec![("x", FieldDesc::Variant)]));
+        }
+        for other in [
+            row("t", vec![("x", scalar(Int(1)))]),
+            row("s", vec![("y", scalar(Int(1)))]),
+            row("s", vec![]),
+            row("s", vec![("x", array(&[Int(1)]))]),
+            row("s", vec![("x", scalar(String("1".into())))]),
+        ] {
+            assert_eq!(desc(vec![x(), other.clone()]), None, "{other:?}");
+        }
+
+        let why = |value| VariantValue { desc: None, value }.value_type().unwrap_err();
+        assert_eq!(
+            why(PvField::StructureArray(vec![
+                x(),
+                row("s", vec![("x", scalar(String("1".into())))]),
+            ])),
+            "x: no type holds each of an array's elements exactly, which are int and string"
         );
     }
 

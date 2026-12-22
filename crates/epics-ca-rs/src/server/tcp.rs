@@ -653,8 +653,9 @@ pub(crate) enum Blocked {
     PutNotify(PutNotifyWait, AdmittedPut),
     /// A cleared channel's answered put-callback reply is not staged yet
     /// ([`PutNotifySlot::flush`]). The CLEAR_CHANNEL is served; its reply,
-    /// held here, is written once that one is.
-    Flush(PutNotifyWait, Vec<u8>),
+    /// held here, is written once that one is. It closes as
+    /// [`InFlightPutNotify::settled`] does.
+    Flush(tokio::sync::watch::Receiver<()>, Vec<u8>),
 }
 
 /// Where a postponed request picks up once its [`Blocked`] signals.
@@ -672,7 +673,10 @@ impl Blocked {
     pub(crate) async fn signalled(&mut self) {
         match self {
             Self::Pv(blocked) => blocked.signalled().await,
-            Self::PutNotify(wait, _) | Self::Flush(wait, _) => wait.signalled().await,
+            Self::PutNotify(wait, _) => wait.signalled().await,
+            Self::Flush(settled, _) => {
+                let _ = settled.changed().await;
+            }
         }
     }
 
@@ -741,16 +745,15 @@ impl PutNotifySlot {
     /// answered with that the circuit's event consumer has not staged yet,
     /// which the CLEAR_CHANNEL reply must not overtake. `None` once it is
     /// staged, or while the put-callback is unanswered: C's flush waits only
-    /// on labor already queued (`dbEvent.c:647`).
-    fn flush(&self) -> Option<PutNotifyWait> {
+    /// on labor already queued (`dbEvent.c:647`). It has no time limit, as
+    /// `db_sync_event` has none: [`PUT_NOTIFY_BLOCK_TIMEOUT`] bounds a wait
+    /// for a put that may never complete, and this one has.
+    fn flush(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         let slot = self.inner.lock();
         let reg = slot.as_ref()?;
         let owed =
             reg.completion.replied.load(Ordering::Acquire) && reg.settled.has_changed().is_ok();
-        owed.then(|| PutNotifyWait {
-            settled: reg.settled.clone(),
-            deadline: deadline_after(reg.busy_since, PUT_NOTIFY_BLOCK_TIMEOUT),
-        })
+        owed.then(|| reg.settled.clone())
     }
 
     /// C `write_notify_action`'s serialisation block (`camessage.c:1660-1706`),
@@ -4246,8 +4249,8 @@ pub(crate) async fn dispatch_message(
                 // (`camessage.c:1889`, `:1906`, `:1911`): a WRITE_NOTIFY
                 // answered first goes out first, and nothing read after the
                 // CLEAR_CHANNEL is answered ahead of it.
-                if let Some(wait) = entry.put_notify_slot.flush() {
-                    return Ok(Dispatched::Postponed(Blocked::Flush(wait, frame)));
+                if let Some(settled) = entry.put_notify_slot.flush() {
+                    return Ok(Dispatched::Postponed(Blocked::Flush(settled, frame)));
                 }
                 writer.push(frame);
             }
@@ -10397,6 +10400,35 @@ mod put_notify_serialize_tests {
         });
         serialize(&slot, &outbox);
         assert!(slot.inner.lock().is_none());
+    }
+
+    /// An answered put-callback whose reply is still queued holds its
+    /// channel's CLEAR_CHANNEL reply until that reply is staged, however long
+    /// ago the put was made.
+    #[test]
+    fn a_clear_waits_for_the_reply_of_a_put_that_took_longer_than_the_wait() {
+        use super::Blocked;
+        use futures_util::FutureExt;
+
+        let (completion, settled) = PutNotifyCompletion::new(None);
+        let slot = PutNotifySlot::default();
+        slot.install(InFlightPutNotify {
+            completion: completion.clone(),
+            reply: reply_shape(0x55),
+            busy_since: Instant::now() - PUT_NOTIFY_BLOCK_TIMEOUT - Duration::from_secs(1),
+            settled,
+        });
+        assert!(slot.flush().is_none(), "an unanswered put holds nothing");
+
+        let reply = completion.claim().expect("the put completes");
+        let mut blocked = Blocked::Flush(slot.flush().expect("its reply is queued"), Vec::new());
+        assert!(
+            blocked.signalled().now_or_never().is_none(),
+            "the CLEAR_CHANNEL reply overtakes the put-callback's"
+        );
+        drop(reply);
+        assert!(blocked.signalled().now_or_never().is_some());
+        assert!(slot.flush().is_none(), "a staged reply holds nothing");
     }
 
     /// `claim` hands out the reply and the put-log bracket together, once —

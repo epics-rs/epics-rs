@@ -63,7 +63,7 @@
 //! here — that work belongs in `client_native::server_conn` / `server_native::tcp`,
 //! which can decide per-target whether to upgrade the socket.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -202,15 +202,8 @@ pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let Some(keychain) = crate::config::env::server_tls_keychain() else {
         return Ok(None);
     };
-    // pvxs (`ossl.cpp:223-229`, `tls` `b3a10bf0`) splits the keychain spec
-    // at the first `;`: the path precedes it, the PKCS#12 password follows. The
-    // inline suffix is the pvxs source of truth and takes precedence;
-    // the non-pvxs EPICS_PVAS/PVA_TLS_KEYCHAIN_PASSWORD env var is a
-    // Rust-only fallback consulted only when the spec carries no `;`.
-    // (PEM keys in our pipeline are unencrypted, so the password is
-    // harmless there.)
-    let (path, inline_password) = crate::config::env::split_keychain_spec(&keychain);
-    let password = inline_password.or_else(crate::config::env::server_tls_keychain_password);
+    let (path, password) =
+        keychain_spec(keychain, crate::config::env::server_tls_keychain_password);
     // PVAS-priority fallback (pvxs `config.cpp:483`, `tls` `b3a10bf0`):
     // server reads `EPICS_PVAS_TLS_OPTIONS` first, then shared
     // `EPICS_PVA_TLS_OPTIONS`. Reading only the shared form silently dropped
@@ -227,18 +220,11 @@ fn server_config(
     password: Option<&OsStr>,
     require_client_cert: bool,
 ) -> Result<TlsServerConfig, TlsConfigError> {
-    let Keychain {
-        certs,
-        key,
-        ca_certs,
-    } = load_keychain(path, password)?;
-    let key = key.ok_or_else(|| TlsConfigError::NoKey(path.to_path_buf()))?;
-    let mut certs = certs.into_iter().chain(ca_certs);
-    let leaf = certs
-        .next()
-        .ok_or_else(|| TlsConfigError::NoCert(path.to_path_buf()))?;
+    let Keychain { identity, others } = load_keychain(path, password)?;
+    let Identity { leaf, key } =
+        identity.ok_or_else(|| TlsConfigError::NoKey(path.to_path_buf()))?;
     validate_leaf_cert(&leaf, path, false)?;
-    let CaCerts { all, roots } = CaCerts::sort(path, certs);
+    let CaCerts { all, roots } = CaCerts::sort(path, others);
     let trust_roots = Arc::new(roots);
 
     // As pvxs `ossl.cpp:346` (`tls` `b3a10bf0`), a client is always asked for
@@ -278,7 +264,25 @@ fn server_config(
     })
 }
 
+/// The file a keychain variable names and the password to open it with.
+///
+/// pvxs `ossl.cpp:223-229` (`tls` `b3a10bf0`) takes the password from the
+/// value itself; the `*_TLS_KEYCHAIN_PASSWORD` variables are ours, for a value
+/// that has none.
+fn keychain_spec(
+    value: impl AsRef<OsStr>,
+    password_variable: fn() -> Option<OsString>,
+) -> (PathBuf, Option<OsString>) {
+    let (path, inline_password) = crate::config::env::split_keychain_spec(value);
+    (path, inline_password.or_else(password_variable))
+}
+
 /// Load a client-side TLS configuration from environment variables.
+///
+/// `EPICS_PVA_TLS_KEYCHAIN` gives the root CAs to verify servers with and, if
+/// it holds a private key, the certificate to show a server that asks for
+/// one. `EPICS_PVA_TLS_CA_KEYCHAIN`, which pvxs does not have, names further
+/// root CAs.
 ///
 /// Returns `Ok(None)` when no client cert / CA is configured (in which case
 /// callers can still build a `webpki_roots`-rooted client config) or when
@@ -287,86 +291,87 @@ pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {
     if tls_disabled() {
         return Ok(None);
     }
-    let mut roots = RootCertStore::empty();
-    if let Some(ca_path) = epics_base_rs::runtime::env::get("EPICS_PVA_TLS_CA_KEYCHAIN") {
-        // PVA-466: expand $(VAR) / ${VAR} in path env.
-        let ca_path = crate::config::env::expand_dollar_vars(&ca_path);
-        // pvxs splits the keychain spec at the first `;`
-        // (`ossl.cpp:223-229`, `tls` `b3a10bf0`):
-        // inline password wins; the env var is the non-pvxs fallback.
-        let (path, inline_password) = crate::config::env::split_keychain_spec(&ca_path);
-        let password = inline_password.or_else(crate::config::env::client_tls_keychain_password);
-        // A CA keychain may have no private key (PEM cert-only or a
-        // PKCS#12 trust store) — that is fine, we only want the certs.
-        let kc = load_keychain(&path, password.as_deref())?;
-        roots = CaCerts::sort(&path, kc.certs.into_iter().chain(kc.ca_certs)).roots;
+    let named = |variable| {
+        let value = epics_base_rs::runtime::env::get(variable)?;
+        Some(keychain_spec(
+            crate::config::env::expand_dollar_vars(&value),
+            crate::config::env::client_tls_keychain_password,
+        ))
+    };
+    client_config(
+        named("EPICS_PVA_TLS_KEYCHAIN"),
+        named("EPICS_PVA_TLS_CA_KEYCHAIN"),
+    )
+    .map(Some)
+}
+
+fn client_config(
+    keychain: Option<(PathBuf, Option<OsString>)>,
+    ca_keychain: Option<(PathBuf, Option<OsString>)>,
+) -> Result<TlsClientConfig, TlsConfigError> {
+    let mut trust_roots = RootCertStore::empty();
+    if let Some((path, password)) = ca_keychain {
+        let keychain = load_keychain(&path, password.as_deref())?;
+        let mut certs = keychain.others;
+        certs.extend(keychain.identity.map(|identity| identity.leaf));
+        let CaCerts { roots, .. } = CaCerts::sort(&path, certs);
         if roots.is_empty() {
-            return Err(TlsConfigError::Verifier(format!(
-                "EPICS_PVA_TLS_CA_KEYCHAIN: {path:?} has no root CA certificate"
-            )));
+            return Err(no_root_for_servers(&path));
+        }
+        trust_roots.roots.extend(roots.roots);
+    }
+    let mut identity = None;
+    if let Some((path, password)) = keychain {
+        let keychain = load_keychain(&path, password.as_deref())?;
+        let CaCerts { all, roots } = CaCerts::sort(&path, keychain.others);
+        trust_roots.roots.extend(roots.roots);
+        if trust_roots.is_empty() {
+            return Err(no_root_for_servers(&path));
+        }
+        if let Some(Identity { leaf, key }) = keychain.identity {
+            validate_leaf_cert(&leaf, &path, true)?;
+            identity = Some((std::iter::once(leaf).chain(all).collect(), key));
         }
     }
 
-    let trust_roots = Arc::new(roots);
+    let trust_roots = Arc::new(trust_roots);
     let builder = ClientConfig::builder().with_root_certificates(trust_roots.clone());
-
-    let mut config = if let Some(keychain) =
-        epics_base_rs::runtime::env::get("EPICS_PVA_TLS_KEYCHAIN")
-    {
-        // PVA-466: expand $(VAR) / ${VAR} in path env.
-        let keychain = crate::config::env::expand_dollar_vars(&keychain);
-        // pvxs splits the keychain spec at the first `;`
-        // (`ossl.cpp:223-229`, `tls` `b3a10bf0`):
-        // inline password wins; the env var is the non-pvxs fallback.
-        let (path, inline_password) = crate::config::env::split_keychain_spec(&keychain);
-        let password = inline_password.or_else(crate::config::env::client_tls_keychain_password);
-        let Keychain {
-            certs,
-            key,
-            ca_certs,
-        } = load_keychain(&path, password.as_deref())?;
-        let key = key.ok_or_else(|| TlsConfigError::NoKey(path.to_path_buf()))?;
-        // pvxs `ossl.cpp:255-266` (`tls` `b3a10bf0`) — config-time sanity
-        // check on the loaded client identity leaf: reject a CA cert
-        // (EXFLAG_CA) or a cert whose extendedKeyUsage forbids the SSL Client
-        // role.
-        if let Some(leaf) = certs.first() {
-            validate_leaf_cert(leaf, &path, true)?;
-        }
-        // Present leaf + carried CA chain (see server-side rationale).
-        let chain: Vec<CertificateDer<'static>> = certs.into_iter().chain(ca_certs).collect();
-        builder
-            .with_client_auth_cert(chain, key)
-            .map_err(TlsConfigError::Rustls)?
-    } else {
-        builder.with_no_client_auth()
+    let mut config = match identity {
+        Some((chain, key)) => builder.with_client_auth_cert(chain, key)?,
+        None => builder.with_no_client_auth(),
     };
     if let Some(key_log) = ssl_key_log() {
         config.key_log = key_log;
     }
 
-    Ok(Some(TlsClientConfig {
+    Ok(TlsClientConfig {
         config: Arc::new(config),
         trust_roots,
-    }))
+    })
+}
+
+fn no_root_for_servers(path: &Path) -> TlsConfigError {
+    TlsConfigError::Verifier(format!(
+        "{path:?} has no root CA certificate to verify a server with"
+    ))
 }
 
 // ─── Keychain loading (PEM or PKCS#12) ──────────────────────────────────
 
-/// A loaded keychain, split the way pvxs's `PKCS12_parse` splits one:
-/// the leaf certificate(s) + private key, plus a separate CA stack.
+/// A loaded keychain, split the way pvxs's `PKCS12_parse` splits one.
 #[derive(Debug)]
 struct Keychain {
-    /// Leaf certificate(s). For a PEM bundle this is the whole cert
-    /// list (leaf first, intermediates after); for PKCS#12 it is just
-    /// the cert that matches the private key.
-    certs: Vec<CertificateDer<'static>>,
-    /// Private key, when the keychain carries one. `None` for a
-    /// cert-only PEM file or a PKCS#12 trust store.
-    key: Option<PrivateKeyDer<'static>>,
-    /// CA certificates the keychain carried (PKCS#12 only; empty for
-    /// PEM, where intermediates stay inside `certs`).
-    ca_certs: Vec<CertificateDer<'static>>,
+    /// `None` for a keychain without a private key: a list of CAs to trust.
+    identity: Option<Identity>,
+    /// Every certificate but the leaf.
+    others: Vec<CertificateDer<'static>>,
+}
+
+#[derive(Debug)]
+struct Identity {
+    /// The certificate `key` belongs to.
+    leaf: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
 }
 
 /// The certificates a keychain holds beside its leaf, sorted as pvxs
@@ -380,7 +385,7 @@ struct CaCerts {
 }
 
 impl CaCerts {
-    fn sort(path: &Path, certs: impl Iterator<Item = CertificateDer<'static>>) -> Self {
+    fn sort(path: &Path, certs: Vec<CertificateDer<'static>>) -> Self {
         let mut all = Vec::new();
         let mut roots = RootCertStore::empty();
         for der in certs {
@@ -513,13 +518,13 @@ fn is_pem(bytes: &[u8]) -> bool {
 
 fn load_pem_keychain(path: &Path, bytes: &[u8]) -> Result<Keychain, TlsConfigError> {
     let mut reader = BufReader::new(bytes);
-    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+    let mut others: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|source| TlsConfigError::Pem {
             path: path.to_path_buf(),
             source,
         })?;
-    if certs.is_empty() {
+    if others.is_empty() {
         return Err(TlsConfigError::NoCert(path.to_path_buf()));
     }
 
@@ -529,11 +534,12 @@ fn load_pem_keychain(path: &Path, bytes: &[u8]) -> Result<Keychain, TlsConfigErr
         source,
     })?;
 
-    Ok(Keychain {
-        certs,
+    // A PEM bundle with a key starts with the certificate the key is for.
+    let identity = key.map(|key| Identity {
+        leaf: others.remove(0),
         key,
-        ca_certs: Vec::new(),
-    })
+    });
+    Ok(Keychain { identity, others })
 }
 
 /// Parse a PKCS#12 keychain, splitting leaf cert / key / CA stack the
@@ -628,9 +634,6 @@ fn load_pkcs12_keychain(
             cert_bags.push((der, bag.local_key_id()));
         }
     }
-    if cert_bags.is_empty() {
-        return Err(TlsConfigError::NoCert(path.to_path_buf()));
-    }
 
     // Mixed-encryption keychain: the outer SafeContents decrypted with
     // the classic primitives (so `bags()` succeeded) but the
@@ -642,37 +645,48 @@ fn load_pkcs12_keychain(
     // correct: it never invents a key that is not there.)
     if key.is_none() {
         if let Ok(kc) = load_pkcs12_pbes2::load(path, bytes, pkcs12_password) {
-            if kc.key.is_some() {
+            if kc.identity.is_some() {
                 return Ok(kc);
             }
         }
     }
 
-    // Identify the leaf index — pure logic, see `select_leaf_index`.
-    let leaf_idx = select_leaf_index(&cert_bags, key_local_id.as_deref()).map_err(|reason| {
-        TlsConfigError::Pkcs12 {
-            path: path.to_path_buf(),
-            reason,
-        }
-    })?;
+    pair_key(path, key, key_local_id.as_deref(), cert_bags)
+}
 
-    // Split: the identified leaf first, every other cert is a CA.
-    let mut certs: Vec<CertificateDer<'static>> = Vec::new();
-    let mut ca_certs: Vec<CertificateDer<'static>> = Vec::new();
-    for (idx, (der, _)) in cert_bags.into_iter().enumerate() {
-        let cert = CertificateDer::from(der);
-        if idx == leaf_idx {
-            certs.push(cert);
-        } else {
-            ca_certs.push(cert);
-        }
+/// Find the certificate `key` belongs to among a PKCS#12 keychain's. Without
+/// a key there is none to find.
+#[cfg(feature = "pkcs12")]
+fn pair_key(
+    path: &Path,
+    key: Option<PrivateKeyDer<'static>>,
+    key_local_id: Option<&[u8]>,
+    cert_bags: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+) -> Result<Keychain, TlsConfigError> {
+    if cert_bags.is_empty() {
+        return Err(TlsConfigError::NoCert(path.to_path_buf()));
     }
-
-    Ok(Keychain {
-        certs,
+    let leaf = match key {
+        Some(key) => {
+            let leaf = select_leaf_index(&cert_bags, key_local_id).map_err(|reason| {
+                TlsConfigError::Pkcs12 {
+                    path: path.to_path_buf(),
+                    reason,
+                }
+            })?;
+            Some((leaf, key))
+        }
+        None => None,
+    };
+    let mut others: Vec<_> = cert_bags
+        .into_iter()
+        .map(|(der, _)| CertificateDer::from(der))
+        .collect();
+    let identity = leaf.map(|(leaf, key)| Identity {
+        leaf: others.remove(leaf),
         key,
-        ca_certs,
-    })
+    });
+    Ok(Keychain { identity, others })
 }
 
 /// Pick the leaf certificate's index among a PKCS#12 keychain's cert
@@ -781,10 +795,10 @@ fn bmp_password(password: &str) -> Vec<u8> {
 /// 4. Walk every `SafeBag`: `certBag` → X.509 cert DER;
 ///    `pkcs8ShroudedKeyBag` → PBES2-encrypted `EncryptedPrivateKeyInfo`,
 ///    decrypted to a PKCS#8 `PrivateKeyInfo`; `keyBag` → plain PKCS#8.
-/// 5. Pair leaf vs. CA with the shared [`select_leaf_index`] logic.
+/// 5. Pair the key to its certificate with [`pair_key`].
 #[cfg(feature = "pkcs12")]
 mod load_pkcs12_pbes2 {
-    use super::{Keychain, TlsConfigError, select_leaf_index};
+    use super::{Keychain, TlsConfigError, pair_key};
     use std::path::Path;
 
     use der::asn1::{Any, ObjectIdentifier, OctetString, SetOfVec};
@@ -792,7 +806,7 @@ mod load_pkcs12_pbes2 {
     // `digest` traits, re-exported by `sha2` — the PKCS#12 MAC KDF
     // (RFC 7292 Appendix B) is generic over the hash via these.
     use rc_sha2::digest;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::pki_types::PrivateKeyDer;
 
     /// `id-data` — an unencrypted content blob (RFC 5652).
     const ID_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.1");
@@ -1284,31 +1298,7 @@ mod load_pkcs12_pbes2 {
             }
         }
 
-        if cert_bags.is_empty() {
-            return Err(TlsConfigError::NoCert(path.to_path_buf()));
-        }
-
-        // Reuse the classic path's leaf/CA pairing logic verbatim so
-        // both encodings split the keychain identically.
-        let leaf_idx = select_leaf_index(&cert_bags, key_local_id.as_deref())
-            .map_err(|reason| err(path, reason))?;
-
-        let mut certs: Vec<CertificateDer<'static>> = Vec::new();
-        let mut ca_certs: Vec<CertificateDer<'static>> = Vec::new();
-        for (idx, (der, _)) in cert_bags.into_iter().enumerate() {
-            let cert = CertificateDer::from(der);
-            if idx == leaf_idx {
-                certs.push(cert);
-            } else {
-                ca_certs.push(cert);
-            }
-        }
-
-        Ok(Keychain {
-            certs,
-            key,
-            ca_certs,
-        })
+        pair_key(path, key, key_local_id.as_deref(), cert_bags)
     }
 }
 
@@ -1635,8 +1625,7 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pbes2-raw-pass.p12");
         let kc = load_keychain(&fixture, Some(OsStr::from_bytes(b"p\xff")))
             .expect("raw-byte password opens the PBES2 bags");
-        assert_eq!(kc.certs.len(), 1);
-        assert!(kc.key.is_some());
+        assert!(kc.identity.is_some() && kc.others.is_empty());
         let Err(err) = load_keychain(&fixture, Some(OsStr::new("pÿ"))) else {
             panic!("the Latin-1 text must not open the PBES2 bags");
         };
@@ -1830,11 +1819,10 @@ mod tests {
 
         // Correct password -> leaf cert + key extracted.
         let kc = load_keychain(&path, Some(OsStr::new("secret123"))).expect("load p12");
-        assert_eq!(kc.certs.len(), 1, "one leaf cert expected");
-        assert!(kc.key.is_some(), "private key must be extracted");
-        assert!(matches!(kc.key, Some(PrivateKeyDer::Pkcs8(_))));
+        let identity = kc.identity.expect("private key must be extracted");
+        assert!(matches!(identity.key, PrivateKeyDer::Pkcs8(_)));
         // Self-signed leaf, no separate CA chain.
-        assert!(kc.ca_certs.is_empty());
+        assert!(kc.others.is_empty());
     }
 
     #[test]
@@ -1885,11 +1873,8 @@ mod tests {
         let (_dir, path) = write_temp(&p12);
 
         let kc = load_keychain(&path, Some(OsStr::new("pw"))).expect("load p12 w/ CA");
-        assert_eq!(kc.certs.len(), 1, "exactly one leaf");
-        assert_eq!(kc.ca_certs.len(), 1, "exactly one CA cert");
-        assert!(kc.key.is_some());
-        // Leaf and CA must be distinct certs.
-        assert_ne!(kc.certs[0].as_ref(), kc.ca_certs[0].as_ref());
+        assert_eq!(kc.others.len(), 1, "exactly one CA cert");
+        assert_ne!(kc.identity.unwrap().leaf, kc.others[0]);
     }
 
     /// PVA item #3: a PKCS#12 written with OpenSSL 3.x defaults (PBES2
@@ -1905,14 +1890,15 @@ mod tests {
         let (_dir, path) = write_temp(&p12);
 
         let kc = load_keychain(&path, Some(OsStr::new("pbes2-pw"))).expect("load PBES2 p12");
-        assert_eq!(kc.certs.len(), 1, "one leaf cert from PBES2 keychain");
-        assert!(kc.key.is_some(), "PBES2-shrouded private key must decrypt");
-        assert!(matches!(kc.key, Some(PrivateKeyDer::Pkcs8(_))));
-        assert!(kc.ca_certs.is_empty(), "self-signed leaf — no CA stack");
+        let identity = kc
+            .identity
+            .expect("PBES2-shrouded private key must decrypt");
+        assert!(matches!(identity.key, PrivateKeyDer::Pkcs8(_)));
+        assert!(kc.others.is_empty(), "self-signed leaf — no CA stack");
     }
 
-    /// PBES2 keychain with a CA: the leaf goes to `certs`, the CA to
-    /// `ca_certs`, same split as the classic path.
+    /// PBES2 keychain with a CA: the leaf goes to `identity`, the CA to
+    /// `others`, same split as the classic path.
     #[test]
     #[cfg(feature = "pkcs12")]
     #[ignore = "needs the openssl CLI (3.x, with the legacy provider); runs in --profile interop"]
@@ -1941,10 +1927,8 @@ mod tests {
         let (_dir, path) = write_temp(&p12);
 
         let kc = load_keychain(&path, Some(OsStr::new("pw"))).expect("load PBES2 p12 w/ CA");
-        assert_eq!(kc.certs.len(), 1, "exactly one leaf");
-        assert_eq!(kc.ca_certs.len(), 1, "exactly one CA cert");
-        assert!(kc.key.is_some());
-        assert_ne!(kc.certs[0].as_ref(), kc.ca_certs[0].as_ref());
+        assert_eq!(kc.others.len(), 1, "exactly one CA cert");
+        assert_ne!(kc.identity.unwrap().leaf, kc.others[0]);
     }
 
     /// A wrong password on a PBES2 keychain must be rejected with a
@@ -2371,6 +2355,41 @@ mod tests {
         files.iter().map(|bytes| write_temp(bytes)).collect()
     }
 
+    /// A keychain without a key, in each format this build reads.
+    fn ca_keychains(cas: &[&Party]) -> Vec<(tempfile::TempDir, PathBuf)> {
+        let pem: String = cas.iter().map(|ca| ca.cert.pem()).collect();
+        let mut files = vec![pem.into_bytes()];
+        #[cfg(feature = "pkcs12")]
+        files.push(keyless_p12(cas));
+        files.iter().map(|bytes| write_temp(bytes)).collect()
+    }
+
+    /// What `openssl pkcs12 -export -legacy -nokeys` writes.
+    #[cfg(feature = "pkcs12")]
+    fn keyless_p12(cas: &[&Party]) -> Vec<u8> {
+        use der::{Decode, Encode};
+
+        let password = bmp_password("");
+        let bags: Vec<_> = cas
+            .iter()
+            .map(|ca| p12::SafeBag {
+                bag: p12::SafeBagKind::CertBag(p12::CertBag::X509(ca.der().to_vec())),
+                attributes: Vec::new(),
+            })
+            .collect();
+        let certs = p12::EncryptedData::from_safe_bags(&bags, &password).unwrap();
+        let certs = p12::ContentInfo::EncryptedData(certs).to_der();
+        let auth_safe = vec![der::asn1::Any::from_der(&certs).unwrap()]
+            .to_der()
+            .unwrap();
+        p12::PFX {
+            version: 3,
+            mac_data: Some(p12::MacData::new(&auth_safe, &password)),
+            auth_safe: p12::ContentInfo::Data(auth_safe),
+        }
+        .to_der()
+    }
+
     /// A client that trusts `server_root` and answers a request for a
     /// certificate with `identity` and the certificates `sent_along`.
     fn client_of(server_root: &Party, identity: &Party, sent_along: &[&Party]) -> ClientConfig {
@@ -2473,9 +2492,107 @@ mod tests {
         }
     }
 
+    /// The keychain `pvxcert` writes, and any with its CA in it: the client
+    /// needs no second file to trust the servers under the same root.
+    #[test]
+    fn a_client_trusts_the_root_in_its_own_keychain() {
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Site Issuing CA");
+        let own = issuing.leaf("ioc");
+        let alice = issuing.leaf("alice");
+        let (_dir, server) = keychains(&own, &[&issuing, &site]).remove(0);
+        let server = server_config(&server, None, true).unwrap();
+
+        for (_dir, path) in keychains(&alice, &[&issuing, &site]) {
+            let client = client_config(Some((path, None)), None).unwrap();
+            let chain = handshake(&server.config, (*client.config).clone()).unwrap();
+            assert_eq!(
+                server.peer_credentials(&chain.unwrap()).unwrap().account,
+                "alice"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_keychain_of_cas_only_authenticates_servers() {
+        let site = Party::root("Site Root");
+        let other = Party::root("Other Root");
+        let own = site.leaf("ioc");
+        let (_dir, server) = keychains(&own, &[&site]).remove(0);
+        let server = server_config(&server, None, false).unwrap();
+
+        for trusted in [&[&site][..], &[&other, &site]] {
+            for (_dir, path) in ca_keychains(trusted) {
+                let client = client_config(Some((path, None)), None).unwrap();
+                let shown = handshake(&server.config, (*client.config).clone());
+                assert_eq!(shown, Ok(None), "no key, so no client certificate");
+            }
+        }
+        for (_dir, path) in ca_keychains(&[&other]) {
+            let client = client_config(Some((path, None)), None).unwrap();
+            handshake(&server.config, (*client.config).clone())
+                .expect_err("Other Root did not issue this server");
+        }
+    }
+
+    #[test]
+    fn the_ca_keychain_adds_to_the_client_keychain() {
+        let site = Party::root("Site Root");
+        let other = Party::root("Other Root");
+        let alice = other.leaf("alice");
+        let servers = [&site, &other].map(|root| {
+            let (_dir, path) = keychains(&root.leaf("ioc"), &[root]).remove(0);
+            server_config(&path, None, false).unwrap()
+        });
+        for (_dir, path) in keychains(&alice, &[&other]) {
+            let (_ca_dir, ca_path) = ca_keychains(&[&site]).remove(0);
+            let client = client_config(Some((path, None)), Some((ca_path, None))).unwrap();
+            assert_eq!(client.trust_roots.len(), 2);
+            for server in &servers {
+                let config = ClientConfig::builder()
+                    .with_root_certificates(client.trust_roots.clone())
+                    .with_no_client_auth();
+                handshake(&server.config, config).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn the_ca_keychain_may_hold_the_key_of_its_root() {
+        let site = Party::root("Site Root");
+        let (_dir, server) = keychains(&site.leaf("ioc"), &[&site]).remove(0);
+        let server = server_config(&server, None, false).unwrap();
+        for (_dir, path) in keychains(&site, &[]) {
+            let client = client_config(None, Some((path, None))).unwrap();
+            let shown = handshake(&server.config, (*client.config).clone());
+            assert_eq!(shown, Ok(None), "a CA is no client certificate");
+        }
+    }
+
+    #[test]
+    fn a_client_keychain_without_any_root_is_refused() {
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Site Issuing CA");
+        let alice = issuing.leaf("alice");
+        let (_ca_dir, ca_path) = ca_keychains(&[&site]).remove(0);
+        for (_dir, path) in keychains(&alice, &[&issuing]) {
+            let Err(err) = client_config(Some((path.clone(), None)), None) else {
+                panic!("no server could ever be verified");
+            };
+            assert!(err.to_string().contains("no root CA certificate"), "{err}");
+            client_config(Some((path, None)), Some((ca_path.clone(), None))).unwrap();
+        }
+        for (_dir, path) in ca_keychains(&[&issuing]) {
+            assert!(client_config(None, Some((path, None))).is_err());
+        }
+    }
+
     /// Subjects of the certificates `CaCerts::sort` sends along and trusts.
     fn sorted(certs: &[&Party]) -> (Vec<String>, Vec<String>) {
-        let sorted = CaCerts::sort(Path::new("keychain"), certs.iter().map(|cert| cert.der()));
+        let sorted = CaCerts::sort(
+            Path::new("keychain"),
+            certs.iter().map(|cert| cert.der()).collect(),
+        );
         (
             sorted
                 .all

@@ -20,16 +20,27 @@ consulted in the source tree.
 
 ## Auth
 
-| Variable | Default | Where |
-|----------|---------|-------|
-| `EPICS_PVA_AUTH_METHOD` | `ca` | client preferred method when both offered (`auth/mod.rs`) |
-| `EPICS_PVA_TLS_CERT` | unset | client cert path for mTLS (`auth/tls.rs::client_from_env`) |
-| `EPICS_PVA_TLS_KEY` | unset | client key path |
-| `EPICS_PVA_TLS_CA` | unset | extra trust bundle |
-| `EPICS_PVAS_TLS_CERT` | unset | server cert path (`auth/tls.rs::server_from_env`) |
-| `EPICS_PVAS_TLS_KEY` | unset | server key path |
-| `EPICS_PVAS_TLS_CLIENT_CERT` | `none` / `optional` / `require` | mTLS client-cert policy |
-| `EPICS_PVA_TLS_DISABLE` | `NO` | when `YES`, client falls back to plaintext even if cert is configured |
+`PvaServerConfig::with_env` and `PvaClient::builder` load these through
+`auth::load_server_config` and `auth::load_client_config`. A keychain is a PEM
+or PKCS#12 file. One that is named but cannot be loaded is an error, never a
+plaintext server or client; so is any named keychain in a build without the
+`tls` feature, and a server keychain where the server has no TLS (RTEMS).
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `EPICS_PVA_TLS_KEYCHAIN` | unset | client: the root CAs to trust and, when the file holds a private key, the certificate to present. Append `;password` for an encrypted PKCS#12 file |
+| `EPICS_PVA_TLS_CA_KEYCHAIN` | unset | client: further root CAs to trust; a private key beside them is not used |
+| `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | unset | password for a client keychain named without `;password` |
+| `EPICS_PVAS_TLS_KEYCHAIN` | `EPICS_PVA_TLS_KEYCHAIN` | server: certificate, private key, and the root CAs its clients' certificates must lead to |
+| `EPICS_PVAS_TLS_KEYCHAIN_PASSWORD` | `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | password for a server keychain named without `;password` |
+| `EPICS_PVAS_TLS_OPTIONS` | `EPICS_PVA_TLS_OPTIONS` | server options, separated by whitespace: `client_cert=optional` (default) or `client_cert=require`; `disable_plaintext=true` refuses connections without TLS |
+| `EPICS_PVAS_TLS_PORT` | `EPICS_PVA_TLS_PORT`, else 5076 | server TLS port, besides the TCP port, which serves TLS too |
+| `EPICS_PVAS_TLS_HANDSHAKE_TMO` | 10 (s) | server limit for one TLS handshake |
+| `EPICS_PVA_TLS_DISABLE` | `NO` | `YES`, `1` or `TRUE`: ignore every keychain above, server and client |
+| `SSLKEYLOGFILE` | unset | file that receives the TLS session secrets, for debugging |
+
+An empty value counts as set: `EPICS_PVAS_TLS_KEYCHAIN=` runs a server without
+TLS on a host whose `EPICS_PVA_TLS_KEYCHAIN` is meant for clients only.
 
 ## Tracing / log
 

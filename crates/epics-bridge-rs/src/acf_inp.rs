@@ -385,11 +385,7 @@ impl InpClient for PvaInpClient {
             .client
             .pvmonitor_handle(
                 name,
-                move |_, value| {
-                    if let Some(reading) = nt_reading(value) {
-                        sink.post(InpEvent::Reading(reading));
-                    }
-                },
+                move |_, value| sink.post(InpEvent::Reading(nt_reading(value))),
                 on_conn,
             )
             .await;
@@ -403,10 +399,21 @@ impl InpClient for PvaInpClient {
     }
 }
 
-/// An NT update as an input reading: `value`, or an NTEnum's `value.index`,
-/// with `alarm.severity`, `NO_ALARM` when the structure has no alarm.
+/// An NT update as an input reading: [`nt_number`], or INVALID when it holds
+/// no number, so no rule goes on matching by the number before it (p4p
+/// `_var_update` clears the old value first, `asLib/__init__.py:182-192`).
 #[cfg(feature = "pva-gateway")]
-fn nt_reading(update: &epics_pva_rs::pvdata::PvField) -> Option<InpReading> {
+fn nt_reading(update: &epics_pva_rs::pvdata::PvField) -> InpReading {
+    nt_number(update).unwrap_or(InpReading {
+        value: 0.0,
+        severity: AlarmSeverity::Invalid,
+    })
+}
+
+/// `value`, or an NTEnum's `value.index`, with `alarm.severity`, `NO_ALARM`
+/// when the structure has no alarm.
+#[cfg(feature = "pva-gateway")]
+fn nt_number(update: &epics_pva_rs::pvdata::PvField) -> Option<InpReading> {
     use epics_pva_rs::pvdata::{PvField, convert};
     let PvField::Structure(root) = update else {
         return None;
@@ -541,6 +548,8 @@ pub(crate) mod recording {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pva-gateway")]
+    use epics_base_rs::server::access_security::AccessLevel;
     use epics_base_rs::server::access_security::{InpReading, parse_acf};
     use epics_base_rs::server::record::AlarmSeverity;
 
@@ -733,22 +742,22 @@ mod tests {
         let double = |v| PvField::Scalar(ScalarValue::Double(v));
         assert_eq!(
             nt_reading(&nt(double(2.5), Some(2))),
-            Some(InpReading {
+            InpReading {
                 value: 2.5,
                 severity: AlarmSeverity::Major
-            })
+            }
         );
         assert_eq!(
             nt_reading(&nt(double(1.0), None)),
-            Some(InpReading {
+            InpReading {
                 value: 1.0,
                 severity: AlarmSeverity::NoAlarm
-            }),
+            },
             "no alarm field reads as NO_ALARM"
         );
         assert_eq!(
-            nt_reading(&nt(double(1.0), Some(7))).map(|r| r.severity),
-            Some(AlarmSeverity::Invalid),
+            nt_reading(&nt(double(1.0), Some(7))).severity,
+            AlarmSeverity::Invalid,
             "an out-of-range severity is INVALID"
         );
         let mut choice = PvStructure::new("enum_t");
@@ -756,16 +765,32 @@ mod tests {
             .fields
             .push(("index".into(), PvField::Scalar(ScalarValue::Int(3))));
         assert_eq!(
-            nt_reading(&nt(PvField::Structure(choice), Some(0))).map(|r| r.value),
-            Some(3.0),
+            nt_reading(&nt(PvField::Structure(choice), Some(0))).value,
+            3.0,
             "an NTEnum reads as its index"
         );
-        let text = PvField::Scalar(ScalarValue::String("x".into()));
-        assert_eq!(
-            nt_reading(&nt(text, Some(0))),
-            None,
-            "no number, no reading"
-        );
+    }
+
+    /// A rule granted by a string input's number stops granting when the
+    /// string no longer holds one, and grants again once it does.
+    #[cfg(feature = "pva-gateway")]
+    #[test]
+    fn a_grant_ends_when_its_pva_input_stops_being_a_number() {
+        use epics_pva_rs::pvdata::{PvField, ScalarValue};
+        let config = parse_acf(
+            "ASG(DEFAULT) { INPA(\"x\") RULE(1, READ) RULE(1, WRITE) { CALC(\"A=1\") } }",
+        )
+        .unwrap();
+        let level_after = |text: &str| {
+            let update = nt(PvField::Scalar(ScalarValue::String(text.into())), Some(0));
+            config.deliver_input(b"DEFAULT", 0, InpEvent::Reading(nt_reading(&update)));
+            config.check_access_asl("DEFAULT", "h", "u", 1)
+        };
+        assert_eq!(level_after("0"), AccessLevel::Read);
+        assert_eq!(level_after("1"), AccessLevel::ReadWrite);
+        assert_eq!(level_after("off"), AccessLevel::Read);
+        assert_eq!(level_after("1"), AccessLevel::ReadWrite);
+        assert_eq!(level_after(""), AccessLevel::Read);
     }
 
     /// A monitored input posts each update with its severity, and the

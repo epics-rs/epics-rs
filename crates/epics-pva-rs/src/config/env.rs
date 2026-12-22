@@ -2153,6 +2153,21 @@ mod tests {
         }
     }
 
+    /// The text the server reports for an endpoint reads back as it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_link_local_endpoint_reads_back_from_its_text() {
+        for token in [
+            "[fe80::1%lo]:45990",
+            "[fe80::1%lo]",
+            "[fe80::1]:45990@down0",
+        ] {
+            let ep = Endpoint::parse(token, 0).unwrap();
+            let text = sock_endpoint_text(&ep);
+            assert_eq!(Endpoint::parse(&text, 0), Ok(ep), "{text}");
+        }
+    }
+
     /// The `%scope` of a v6 group or link-local address names its interface
     /// as `@iface` does, which wins when both do; a link-local address has it
     /// as its scope too.

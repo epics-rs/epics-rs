@@ -8,11 +8,14 @@
 use std::io;
 use std::net::SocketAddr;
 use std::net::TcpListener as StdTcpListener;
+use std::os::fd::{AsRawFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 
-use tokio::net::{TcpListener, TcpSocket, UnixListener};
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener};
 use tokio::sync::mpsc;
 
 use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
@@ -33,6 +36,23 @@ const LISTEN_BACKLOG: u32 = 1024;
 /// listener (unlike C's `remakeConnection` teardown, `acceptFactory.cc:396`)
 /// and just pause briefly so a stuck error doesn't busy-spin (PS-35).
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// A bound TCP port. It is shut down and not only closed: a child that was
+/// just forked has a copy until it runs its program, and the port with it.
+struct TcpPort(StdTcpListener);
+
+impl AsRawFd for TcpPort {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
+    }
+}
+
+impl Drop for TcpPort {
+    fn drop(&mut self) {
+        // SAFETY: a call on the descriptor that `self.0` owns.
+        unsafe { libc::shutdown(self.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+}
 
 /// The node of a bound filesystem socket, removed with this as in C
 /// (`acceptFactory.cc:331-335`), unless the path names another socket by then:
@@ -85,7 +105,7 @@ enum BoundEndpoint {
     /// The `SocketAddr` is read back from the kernel right after the bind
     /// (C `getsockname`, `acceptFactory.cc:222`), so a `:0` config carries
     /// the real assigned port from the moment the listener exists.
-    Tcp(StdTcpListener, SocketAddr),
+    Tcp(TcpPort, SocketAddr),
     Unix(UnixBound),
 }
 
@@ -200,13 +220,13 @@ fn bind_one(ep: Endpoint, readonly: bool, role: &'static str) -> ProcServResult<
 fn bind(ep: Endpoint) -> io::Result<BoundEndpoint> {
     Ok(match ep {
         Endpoint::Tcp(addr) => {
-            let std_listener = tcp_listen(addr)?.into_std()?;
+            let port = TcpPort(tcp_listen(addr)?.into_std()?);
             // Read the real address back from the kernel while still in the
             // fail-fast bind path (C `getsockname` right after `bind`+`listen`,
             // `acceptFactory.cc:222`) — with port `0` this is the assigned
             // port, and it is what gets published, not the config placeholder.
-            let bound = std_listener.local_addr()?;
-            BoundEndpoint::Tcp(std_listener, bound)
+            let bound = port.0.local_addr()?;
+            BoundEndpoint::Tcp(port, bound)
         }
         Endpoint::Unix(u) => BoundEndpoint::Unix(bind_unix(u)?),
     })
@@ -218,26 +238,32 @@ fn bind(ep: Endpoint) -> io::Result<BoundEndpoint> {
 ///
 /// The listener was bound earlier by [`bind_endpoints`] (so a bind failure
 /// already fail-fasted in the foreground process, PS-49); here it is just
-/// re-adopted into the current runtime via `from_std`.
+/// registered with the current runtime.
 ///
 /// `readonly`: when true, every accepted client is read-only —
 /// matches C procServ's `--readonly` deployment for sites that want
 /// only log-style viewers (separate listening port for observers
 /// vs operators).
 async fn run_tcp_accept(
-    std_listener: StdTcpListener,
+    port: TcpPort,
     readonly: bool,
     out: mpsc::Sender<IncomingClient>,
 ) -> ProcServResult<()> {
-    std_listener
-        .set_nonblocking(true)
-        .map_err(ProcServError::Io)?;
-    let listener = TcpListener::from_std(std_listener).map_err(ProcServError::Io)?;
-    let bind = listener.local_addr().map_err(ProcServError::Io)?;
+    port.0.set_nonblocking(true)?;
+    let bind = port.0.local_addr()?;
+    // SAFETY: the `AsyncFd` owns the open socket, and nothing below takes it
+    // out or replaces it.
+    let port = unsafe { AsyncFd::register_with_interest(port, Interest::READABLE) }
+        .map_err(io::Error::from)?;
     tracing::info!(addr = %bind, readonly, "procserv-rs: TCP listener accepted");
 
     loop {
-        match listener.accept().await {
+        let accepted = port.async_io(Interest::READABLE, |port| port.0.accept());
+        let accepted = accepted.await.and_then(|(stream, peer)| {
+            stream.set_nonblocking(true)?;
+            Ok((TcpStream::from_std(stream)?, peer))
+        });
+        match accepted {
             Ok((stream, peer)) => {
                 let inc = IncomingClient {
                     stream: ClientStream::Tcp(stream),
@@ -439,7 +465,7 @@ mod tests {
         let std_l = listener.into_std().unwrap();
 
         let (tx, mut rx) = mpsc::channel(4);
-        let server = tokio::spawn(async move { run_tcp_accept(std_l, false, tx).await });
+        let server = tokio::spawn(async move { run_tcp_accept(TcpPort(std_l), false, tx).await });
 
         // Give the listener a moment to bind.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -502,6 +528,35 @@ mod tests {
     /// `TIME_WAIT` effect of `SO_REUSEADDR` itself is OS/timing-dependent
     /// and not deterministically unit-testable; the accept test below
     /// exercises the full `run_tcp` path end-to-end.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_port_given_up_is_free_while_a_forked_child_has_a_copy() {
+        let bind = |addr| bind_one(Endpoint::Tcp(addr), false, "control");
+        for accepts in [false, true] {
+            let port = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = port.local_addr().unwrap();
+            let BoundEndpoint::Tcp(bound, _) = &port.listener else {
+                unreachable!()
+            };
+            let _copy = bound.0.try_clone().unwrap();
+
+            let (tx, mut rx) = mpsc::channel(1);
+            let accepting = port.accept(tx);
+            let _client = if accepts {
+                let accepting = tokio::spawn(accepting);
+                let far = std::net::TcpStream::connect(addr).unwrap();
+                let near = rx.recv().await.unwrap();
+                accepting.abort();
+                assert!(accepting.await.is_err());
+                Some((far, near))
+            } else {
+                drop(accepting);
+                None
+            };
+            bind(addr).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn tcp_listen_binds_via_reuseaddr_path() {
         let bind = "127.0.0.1:0".parse::<SocketAddr>().unwrap();

@@ -4905,7 +4905,7 @@ mod tests {
         let resolver = PvaLinkResolver::new(crate::test_reactor());
         let client = PvaClient::builder()
             .server_addr(server.tcp_addr())
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(fact_budget::FACT_BUDGET)
             .build();
         let (mut got, mut want) = (Vec::new(), Vec::new());
         for ((name, _, value, landed), pv) in cases.into_iter().zip(pvs) {

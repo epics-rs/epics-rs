@@ -9017,7 +9017,7 @@ mod tests {
         rt.block_on(async {
             let client = PvaClient::builder()
                 .server_addr(addr)
-                .timeout(Duration::from_secs(5))
+                .timeout(fact_budget::FACT_BUDGET)
                 .build();
             let value = async |pv: &str| match client.pvget(pv).await.expect("read") {
                 PvField::Structure(s) => s.get_field("value").cloned(),
@@ -9138,7 +9138,7 @@ mod tests {
         rt.block_on(async {
             let client = PvaClient::builder()
                 .server_addr(addr)
-                .timeout(Duration::from_secs(5))
+                .timeout(fact_budget::FACT_BUDGET)
                 .build();
             let seen = |pv: &'static str| {
                 let values = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));

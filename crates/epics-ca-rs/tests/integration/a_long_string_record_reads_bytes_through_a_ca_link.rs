@@ -75,10 +75,11 @@ async fn a_byte_array_is_text_and_a_scalar_byte_its_digits() {
             .await
             .unwrap();
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while {
+        loop {
             db.process_record("TEXT").await.unwrap();
-            text(&db, "TEXT") != sent
-        } {
+            if text(&db, "TEXT") == sent {
+                break;
+            }
             assert!(
                 std::time::Instant::now() < deadline,
                 "{:?} reads {:?}",

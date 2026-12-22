@@ -441,7 +441,7 @@ fn assert_a_queued_clients_leaving_writes_nothing(
 ) {
     assert_a_queued_put_callback_is_dropped(addr, db, |b, _sid| {
         drop(b);
-        let deadline = Instant::now() + READ_TIMEOUT;
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(READ_TIMEOUT);
         while stats.disconnects_total.load(Ordering::Acquire) == 0 {
             assert!(Instant::now() < deadline, "B's circuit was never torn down");
             thread::sleep(Duration::from_millis(1));

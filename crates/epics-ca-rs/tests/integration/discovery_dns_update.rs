@@ -1568,6 +1568,48 @@ fn a_bad_zone_is_quoted_in_the_error() {
     }
 }
 
+/// Each last label is the longest one that leaves the full name at 255 bytes,
+/// the root's one included.
+#[test]
+fn a_name_of_256_bytes_is_refused() {
+    let name = |last| {
+        format!(
+            "{}{}",
+            format!("{}.", "i".repeat(63)).repeat(3),
+            "i".repeat(last)
+        )
+    };
+    let base = || DnsRegistration {
+        zone: "test.local.".into(),
+        instance: "motor-ioc".into(),
+        host: "motor-host".into(),
+        ..Default::default()
+    };
+    for (what, last, registration) in [
+        (
+            "instance name",
+            35,
+            &(|last| DnsRegistration {
+                instance: name(last),
+                ..base()
+            }) as &dyn Fn(usize) -> DnsRegistration,
+        ),
+        ("host name", 50, &|last| DnsRegistration {
+            host: name(last),
+            ..base()
+        }),
+        ("host name", 61, &|last| DnsRegistration {
+            host: name(last) + ".",
+            ..base()
+        }),
+    ] {
+        registration(last).check().unwrap();
+        let error = registration(last + 1).check().unwrap_err().to_string();
+        let named = error.contains(&format!("bad {what}"));
+        assert!(named && error.contains("exceed 255: 256"), "{error}");
+    }
+}
+
 /// The third is 1 once it is cut to 32 bits.
 #[test]
 fn a_ttl_that_does_not_fit_is_refused() {

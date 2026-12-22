@@ -358,7 +358,9 @@ impl Registration {
             return Err(bad_zone("it is empty".into()));
         }
         let zone = Name::from_str(&reg.zone).map_err(bad_zone)?;
-        let svc_type = Name::from_str(&format!("_epics-ca._tcp.{}", reg.zone)).map_err(bad_zone)?;
+        let svc_type = Name::from_str(&format!("_epics-ca._tcp.{}", reg.zone))
+            .and_then(fits)
+            .map_err(bad_zone)?;
         let instance_fqdn = instance_fqdn(reg, &zone)
             .map_err(|e| ClientError::from(format!("bad instance name {:?}: {e}", reg.instance)))?;
         let host_fqdn = if reg.host.ends_with('.') {
@@ -366,6 +368,7 @@ impl Registration {
         } else {
             Name::from_str(&format!("{}.{}", reg.host, reg.zone))
         }
+        .and_then(fits)
         .map_err(|e| ClientError::from(format!("bad host name {:?}: {e}", reg.host)))?;
 
         let signer = match &reg.tsig {
@@ -945,11 +948,21 @@ impl MessageFinalizer for CodeKeepingSigner {
     }
 }
 
+/// hickory counts no byte for the root, so it takes a name of 256 bytes, and
+/// sends it if its end can be compressed.
+fn fits(name: Name) -> ProtoResult<Name> {
+    match name.len() + 1 {
+        ..=255 => Ok(name),
+        len => Err(ProtoErrorKind::DomainNameTooLong(len).into()),
+    }
+}
+
 /// The name that the zone snippet gives the instance, in `zone`.
 fn instance_fqdn(reg: &DnsRegistration, zone: &Name) -> Result<Name, String> {
     let labels = labels(&instance_name(&reg.instance))?;
     let fqdn = Name::from_labels(labels)
         .and_then(|name| name.append_domain(zone))
+        .and_then(fits)
         .map_err(|e| e.to_string())?;
     // hickory reads most plain names as the same name in lower case, and that is
     // how they are registered. It reads others as another name, or refuses them.

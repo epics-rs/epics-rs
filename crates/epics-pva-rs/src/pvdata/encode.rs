@@ -2485,6 +2485,9 @@ pub fn fill_unmarked_from_prior(
 /// `bit_offset` uses the same depth-first numbering as
 /// [`fill_unmarked_from_prior`] / `decode_pv_field_with_bitset`. Returns
 /// `None` when the whole subtree is unmarked (nothing to apply).
+///
+/// Members of one name are told apart by their order, so an unmarked one
+/// that stands before a marked one of its name is kept, as `PvField::Null`.
 pub fn prune_to_marked(
     desc: &FieldDesc,
     bitset: &crate::proto::BitSet,
@@ -2518,6 +2521,7 @@ pub fn prune_to_marked(
             let mut out = PvStructure::new(struct_id);
             let mut child_bit = bit_offset + 1;
             let mut pairing = Pairing::default();
+            let mut dropped = false;
             for (i, (name, child_desc)) in fields.iter().enumerate() {
                 // Borrow this child's decoded value; only marked leaves
                 // below are cloned into the pruned output, so the cost is
@@ -2535,8 +2539,17 @@ pub fn prune_to_marked(
                         &default_child
                     }
                 };
-                if let Some(kept) = prune_to_marked(child_desc, bitset, child_bit, decoded_child) {
-                    out.fields.push((name.clone(), kept));
+                match prune_to_marked(child_desc, bitset, child_bit, decoded_child) {
+                    Some(kept) => {
+                        if dropped {
+                            let before = fields[..i].iter().filter(|m| m.0 == *name).count();
+                            let there = out.fields.iter().filter(|m| m.0 == *name).count();
+                            let unsent = (there..before).map(|_| (name.clone(), PvField::Null));
+                            out.fields.extend(unsent);
+                        }
+                        out.fields.push((name.clone(), kept));
+                    }
+                    None => dropped = true,
                 }
                 child_bit += child_desc.total_bits();
             }
@@ -5642,6 +5655,8 @@ mod tests {
     /// place when a type names it twice.
     #[test]
     fn a_marked_member_of_a_repeated_name_is_its_own() {
+        let mut first = crate::proto::BitSet::new();
+        first.set(1);
         let int = |x| PvField::Scalar(ScalarValue::Int(x));
         let desc = FieldDesc::Structure {
             struct_id: String::new(),
@@ -5678,7 +5693,14 @@ mod tests {
             prune_to_marked(&desc, &second, 0, &pair(1, 2)),
             Some(PvField::Structure(PvStructure {
                 struct_id: String::new(),
-                fields: vec![("x".into(), int(2))],
+                fields: vec![("x".into(), PvField::Null), ("x".into(), int(2))],
+            }))
+        );
+        assert_eq!(
+            prune_to_marked(&desc, &first, 0, &pair(1, 2)),
+            Some(PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields: vec![("x".into(), int(1))],
             }))
         );
     }

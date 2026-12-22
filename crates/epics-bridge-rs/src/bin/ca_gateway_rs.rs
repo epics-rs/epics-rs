@@ -37,7 +37,8 @@ struct Args {
     #[arg(long)]
     pvlist: Option<PathBuf>,
 
-    /// Path to .access ACF file. It governs the served PVs and the
+    /// Path to .access ACF file (default: gateway.access in the working
+    /// directory, if there is one). It governs the served PVs and the
     /// gateway's own stat and control PVs. Without one every read is
     /// allowed and every put refused.
     #[arg(long)]
@@ -60,7 +61,9 @@ struct Args {
     #[arg(long)]
     putlog_all: bool,
 
-    /// Path to a command file processed when the gateway receives SIGUSR1 (Unix).
+    /// Path to a command file processed when the gateway receives SIGUSR1
+    /// (Unix) (default: gateway.command in the working directory, if there
+    /// is one when the gateway starts).
     #[arg(long)]
     command: Option<PathBuf>,
 

@@ -266,7 +266,9 @@ pub struct GatewayConfig {
     pub pvlist_path: Option<PathBuf>,
     /// Inline pvlist content (alternative to file).
     pub pvlist_content: Option<String>,
-    /// Path to `.access` (ACF) file.
+    /// Path to `.access` (ACF) file. `None` reads `gateway.access` in the
+    /// working directory if there is one, and otherwise allows every read
+    /// and refuses every put.
     pub access_path: Option<PathBuf>,
     /// Optional path to put-event log file.
     pub putlog_path: Option<PathBuf>,
@@ -277,7 +279,9 @@ pub struct GatewayConfig {
     /// (every attempt, with outcome). Ignored when `putlog_path` is `None`.
     pub putlog_scope: PutLogScope,
     /// Optional path to a command file processed on SIGUSR1 (Unix only).
-    /// Each non-comment line is a [`super::command::GatewayCommand`].
+    /// Each non-comment line is a [`super::command::GatewayCommand`]. `None`
+    /// reads `gateway.command` in the working directory if there is one when
+    /// the gateway starts.
     pub command_path: Option<PathBuf>,
     /// Path to the R1/R2/R3 report file. Defaults to `gateway.report`,
     /// matching C ca-gateway: its report file is initialised to
@@ -400,6 +404,8 @@ impl GatewayConfig {
         if self.pvlist_path.is_none() && self.pvlist_content.is_none() {
             self.pvlist_path = present("gateway.pvlist");
         }
+        self.access_path = self.access_path.or_else(|| present("gateway.access"));
+        self.command_path = self.command_path.or_else(|| present("gateway.command"));
         self
     }
 }
@@ -602,6 +608,12 @@ impl GatewayServer {
     /// [`Self::build`] with the default files looked for in `dir`.
     async fn build_in(dir: &std::path::Path, config: GatewayConfig) -> BridgeResult<Self> {
         let config = config.with_default_files(dir);
+        tracing::info!(
+            pvlist = ?config.pvlist_path,
+            access = ?config.access_path,
+            command = ?config.command_path,
+            "ca-gateway-rs: configuration files"
+        );
 
         // Load .pvlist
         let pvlist = if let Some(path) = &config.pvlist_path {
@@ -1888,6 +1900,55 @@ mod tests {
             .expect("the work's match reached the lane");
         };
         tokio::join!(work, release).0
+    }
+
+    /// The `gateway.access` and `gateway.command` in the working directory
+    /// are read when none is configured, as C's are
+    /// (gateResources.cc:313-327), and only then.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_default_access_and_command_files_are_read_unless_configured() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, content: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            Some(path)
+        };
+        write("gateway.access", "ASG(DEFAULT) { RULE(1,WRITE) }");
+        let default_commands = write("gateway.command", "AS\n");
+        let denying = write("other.access", "ASG(DEFAULT) { RULE(1,NONE) }");
+        let other_commands = write("other.command", "R1\n");
+        for (access_path, command_path, rights, commands) in [
+            (None, None, (true, true), &default_commands),
+            (
+                denying,
+                other_commands.clone(),
+                (false, false),
+                &other_commands,
+            ),
+        ] {
+            let gw = GatewayServer::build_in(
+                dir.path(),
+                GatewayConfig {
+                    access_path,
+                    command_path,
+                    server_port: Some(0),
+                    report_path: None,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let access = gw.access.load();
+            assert_eq!(
+                (
+                    access.can_read(b"DEFAULT", 1, b"u", b"h"),
+                    access.can_write(b"DEFAULT", 1, b"u", b"h"),
+                ),
+                rights
+            );
+            assert_eq!(&gw.config.command_path, commands);
+        }
     }
 
     /// A reload matches the cached names on the pvlist's match lane, as a

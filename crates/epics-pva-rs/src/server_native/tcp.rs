@@ -5241,8 +5241,9 @@ impl WriteBatch {
     }
 
     /// Write the frames to `w`, giving up once `stall_after`, when given,
-    /// passes with no byte taken; once they have left for the socket
-    /// buffer, and not before, return their bytes.
+    /// passes with no byte taken, or once a [`SinceProgress`] beneath `w`
+    /// does; once they have left for the socket buffer, and not before,
+    /// return their bytes.
     async fn write_to(
         &mut self,
         w: &mut (impl tokio::io::AsyncWrite + Unpin),
@@ -5250,25 +5251,16 @@ impl WriteBatch {
     ) -> Result<std::io::Result<()>, Stalled> {
         let res = match stall_after {
             None => self.wire.write_to(w).await,
-            Some(after) => {
-                let mut w = SinceProgress {
-                    w,
-                    after,
-                    stall: None,
-                    armed: false,
-                    stalled: false,
-                };
-                let res = self.wire.write_to(&mut w).await;
-                if w.stalled {
-                    return Err(Stalled);
-                }
-                res
-            }
+            Some(after) => self.wire.write_to(&mut SinceProgress::new(w, after)).await,
         };
-        if res.is_ok() {
-            self.held = None;
+        match res {
+            Ok(()) => {
+                self.held = None;
+                Ok(Ok(()))
+            }
+            Err(e) if e.get_ref().is_some_and(|e| e.is::<Stalled>()) => Err(Stalled),
+            Err(e) => Ok(Err(e)),
         }
-        Ok(res)
     }
 
     fn push(&mut self, Queued(frame, bytes): Queued) {
@@ -5298,20 +5290,39 @@ impl WriteBatch {
 #[derive(Debug)]
 struct Stalled;
 
-/// `w`, whose writes and flush fail once `after` passes with none of them
-/// getting on: pvxs's bufferevent write timeout (`serverconn.cpp:85`) runs
-/// only while nothing leaves.
-struct SinceProgress<'a, W> {
-    w: &'a mut W,
+impl std::fmt::Display for Stalled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the peer took nothing for the whole send timeout")
+    }
+}
+
+impl std::error::Error for Stalled {}
+
+/// `w`, whose writes and flush fail with [`Stalled`] once `after` passes with
+/// none of them getting on: pvxs's bufferevent write timeout
+/// (`serverconn.cpp:85`) runs only while nothing leaves.
+///
+/// It belongs where the bytes leave, so beneath TLS: a flush there moves
+/// ciphertext and still reports only that it is not done.
+pub(super) struct SinceProgress<W> {
+    w: W,
     after: Duration,
     stall: Option<epics_base_rs::runtime::task::Sleep>,
     /// Whether `stall` runs from the write that last found no room; a write
     /// that takes bytes stops it.
     armed: bool,
-    stalled: bool,
 }
 
-impl<W: tokio::io::AsyncWrite + Unpin> SinceProgress<'_, W> {
+impl<W> SinceProgress<W> {
+    pub(super) fn new(w: W, after: Duration) -> Self {
+        Self {
+            w,
+            after,
+            stall: None,
+            armed: false,
+        }
+    }
+
     fn judge<T>(
         &mut self,
         cx: &mut std::task::Context<'_>,
@@ -5332,8 +5343,11 @@ impl<W: tokio::io::AsyncWrite + Unpin> SinceProgress<'_, W> {
                 }
                 let stall = self.stall.as_mut().expect("armed above");
                 if std::pin::Pin::new(stall).poll(cx).is_ready() {
-                    self.stalled = true;
-                    return Poll::Ready(Err(std::io::ErrorKind::TimedOut.into()));
+                    self.armed = false;
+                    return Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        Stalled,
+                    )));
                 }
             }
             Poll::Ready(_) => {}
@@ -5342,14 +5356,24 @@ impl<W: tokio::io::AsyncWrite + Unpin> SinceProgress<'_, W> {
     }
 }
 
-impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<'_, W> {
+impl<W: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for SinceProgress<W> {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.get_mut().w).poll_read(cx, buf)
+    }
+}
+
+impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<W> {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let polled = std::pin::Pin::new(&mut *this.w).poll_write(cx, buf);
+        let polled = std::pin::Pin::new(&mut this.w).poll_write(cx, buf);
         this.judge(cx, polled, |n| *n > 0)
     }
 
@@ -5359,7 +5383,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<'
         bufs: &[std::io::IoSlice<'_>],
     ) -> std::task::Poll<std::io::Result<usize>> {
         let this = self.get_mut();
-        let polled = std::pin::Pin::new(&mut *this.w).poll_write_vectored(cx, bufs);
+        let polled = std::pin::Pin::new(&mut this.w).poll_write_vectored(cx, bufs);
         this.judge(cx, polled, |n| *n > 0)
     }
 
@@ -5372,7 +5396,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<'
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
         let this = self.get_mut();
-        let polled = std::pin::Pin::new(&mut *this.w).poll_flush(cx);
+        let polled = std::pin::Pin::new(&mut this.w).poll_flush(cx);
         this.judge(cx, polled, |()| true)
     }
 
@@ -5380,7 +5404,7 @@ impl<W: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for SinceProgress<'
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut *self.get_mut().w).poll_shutdown(cx)
+        std::pin::Pin::new(&mut self.get_mut().w).poll_shutdown(cx)
     }
 }
 
@@ -5779,7 +5803,8 @@ pub(super) async fn handle_connection_io(
     //    Where this task writes the socket itself, a write that takes no
     //    byte for `send_timeout` breaks the task, closes the mpsc, and
     //    fails fast; a reply that keeps moving is never cut off. Where a
-    //    driver's pump writes the socket, the pump judges the stall.
+    //    driver's pump writes the socket, the pump judges the stall, and
+    //    beneath TLS a `SinceProgress` does.
     let send_tmo = config.send_timeout;
     let stall_after = writer_raw.writer_owns_stall().then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
@@ -26106,6 +26131,68 @@ mod tx_byte_budget_tests {
         let done = tokio::time::timeout(4 * STALL, batch.write_to(&mut Keeps, Some(STALL))).await;
         assert!(matches!(done, Ok(Err(Stalled))), "{done:?}");
         assert_eq!(budget.sem.available_permits(), 0, "the bytes never left");
+    }
+
+    /// The same bound for a TLS peer, judged by the ciphertext that leaves:
+    /// the whole batch is in rustls after one write, and its flush says
+    /// nothing until the last of it is gone.
+    #[cfg(all(feature = "tls", tokio_backend))]
+    #[tokio::test(start_paused = true)]
+    async fn a_tls_write_stalls_only_while_no_ciphertext_leaves() {
+        use crate::frame_tx::CircuitWrite;
+        use tokio::io::AsyncReadExt;
+        const STALL: Duration = Duration::from_millis(500);
+        const CAP: usize = 1024;
+        // Taken CAP bytes per 50 ms, the frame takes four times STALL.
+        const LEN: usize = 40 * CAP;
+
+        for reads in [true, false] {
+            let (near, far) = tokio::io::duplex(CAP);
+            let (acceptor, connector, name) = crate::frame_tx::test_tls();
+            let (near, far) = tokio::join!(
+                acceptor.accept(SinceProgress::new(near, STALL)),
+                connector.connect(name, far)
+            );
+            let (read, mut write) = super::super::accept::split_tls(near.expect("accepted"));
+            let (mut wire, _) = far.expect("connected").into_inner();
+
+            let (tx, rx, _budget, subscribers) = SrvTx::channel(8, LEN);
+            tx.send(vec![7u8; LEN]).await.expect("a frame");
+            let mut queues = WriterQueues::new(rx, subscribers);
+            let mut batch = WriteBatch::default();
+            let first = queues.rx.try_recv().ok();
+            queues.fill(first, &mut batch).await;
+
+            let stall_after = write.writer_owns_stall().then_some(STALL);
+            let started = tokio::time::Instant::now();
+            // The circuit goes with the write, so its end ends the reader.
+            let write = async move {
+                let _read = read;
+                let write = batch.write_to(&mut write, stall_after);
+                let done = tokio::time::timeout(20 * STALL, write).await;
+                (done.expect("the write went on"), started.elapsed())
+            };
+            let reader = async {
+                let mut buf = [0u8; CAP];
+                while reads && wire.read(&mut buf).await.expect("read") != 0 {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            };
+            let ((done, waited), ()) = tokio::join!(write, reader);
+            if reads {
+                assert!(matches!(done, Ok(Ok(()))), "{done:?} after {waited:?}");
+                assert!(
+                    waited > 3 * STALL,
+                    "the write outlasts STALL, or it proves nothing"
+                );
+            } else {
+                assert!(matches!(done, Err(Stalled)), "{done:?} after {waited:?}");
+                assert!(
+                    (STALL..STALL + Duration::from_millis(20)).contains(&waited),
+                    "stalled after {waited:?}"
+                );
+            }
+        }
     }
 
     /// The writer-death path: closing the budget (what

@@ -88,8 +88,8 @@ impl CircuitWrite for epics_base_rs::runtime::readiness::WriteHalf {
     }
 }
 
-/// A split stream: TLS on either end, and the tests' in-memory pipes. TLS
-/// keeps ciphertext until a flush, so the writer task writes every frame.
+/// A split stream: TLS, and the tests' in-memory pipes. TLS keeps ciphertext
+/// until a flush, so the writer task writes every frame.
 impl<T: AsyncWrite + Send> CircuitWrite for tokio::io::WriteHalf<T> {
     fn writer_owns_stall(&self) -> bool {
         true
@@ -99,6 +99,37 @@ impl<T: AsyncWrite + Send> CircuitWrite for tokio::io::WriteHalf<T> {
     fn try_write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
         Err(std::io::ErrorKind::WouldBlock.into())
     }
+}
+
+/// Both ends of a TLS handshake for a server name of its own.
+#[cfg(all(test, feature = "tls", tokio_backend))]
+pub(crate) fn test_tls() -> (
+    tokio_rustls::TlsAcceptor,
+    tokio_rustls::TlsConnector,
+    rustls::pki_types::ServerName<'static>,
+) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![der.clone()], key.into())
+        .unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(der).unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    (
+        std::sync::Arc::new(server).into(),
+        std::sync::Arc::new(client).into(),
+        "localhost".try_into().unwrap(),
+    )
 }
 
 /// A part at most this long is copied into the batch's contiguous run.
@@ -317,28 +348,8 @@ mod tests {
     async fn a_tls_stream_keeps_no_part_of_a_written_batch() {
         use tokio::io::AsyncReadExt;
 
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
-        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
-        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_no_client_auth()
-            .with_single_cert(vec![der.clone()], key.into())
-            .unwrap();
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(der).unwrap();
-        let client = rustls::ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-
         let (near, far) = tokio::io::duplex(1024);
-        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server));
-        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client));
-        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let (acceptor, connector, name) = test_tls();
         let (near, far) = tokio::join!(acceptor.accept(near), connector.connect(name, far));
         let (mut near, mut far) = (near.unwrap(), far.unwrap());
 

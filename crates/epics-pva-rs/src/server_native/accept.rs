@@ -18,12 +18,20 @@
 //!
 //! Moved verbatim from `tcp.rs:2428-2727`; no behaviour changed.
 
+#[cfg(feature = "tls")]
+use std::io;
 use std::net::SocketAddr;
+#[cfg(feature = "tls")]
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+#[cfg(feature = "tls")]
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use epics_base_rs::runtime::accept::AcceptBackoff;
+#[cfg(feature = "tls")]
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpListener;
 use tracing::{debug, error, warn};
 
@@ -34,8 +42,75 @@ use super::runtime::PvaServerConfig;
 use super::search::Claims;
 use super::search_engine::serves_plaintext;
 use super::source::{ChannelInvalidator, DynSource};
+#[cfg(feature = "tls")]
+use super::tcp::SinceProgress;
 use super::tcp::{ConnInit, handle_connection_io};
 use crate::liveness_clock::LivenessClock;
+
+/// The write half of an accepted TLS stream. Its stall is judged beneath
+/// TLS, by the [`SinceProgress`] its type requires, so the writer task above
+/// judges none.
+#[cfg(feature = "tls")]
+pub(super) struct TlsWriteHalf<S>(
+    tokio::io::WriteHalf<tokio_rustls::server::TlsStream<SinceProgress<S>>>,
+);
+
+#[cfg(feature = "tls")]
+pub(super) fn split_tls<S>(
+    tls: tokio_rustls::server::TlsStream<SinceProgress<S>>,
+) -> (
+    tokio::io::ReadHalf<tokio_rustls::server::TlsStream<SinceProgress<S>>>,
+    TlsWriteHalf<S>,
+)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (r, w) = tokio::io::split(tls);
+    (r, TlsWriteHalf(w))
+}
+
+#[cfg(feature = "tls")]
+impl<S: AsyncRead + AsyncWrite + Unpin + Send> crate::frame_tx::CircuitWrite for TlsWriteHalf<S> {
+    fn writer_owns_stall(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "client")]
+    fn try_write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.try_write(buf)
+    }
+}
+
+#[cfg(feature = "tls")]
+impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsWriteHalf<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
 
 /// Run the TCP listener forever. Backwards-compat wrapper that
 /// drops per-peer stats — equivalent to calling
@@ -299,6 +374,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                         // and the `_` arm below is already exhaustive.
                         #[cfg(feature = "tls")]
                         (Some(a), true) => {
+                            let stream = SinceProgress::new(stream, cfg.send_timeout);
                             match tokio::time::timeout(cfg.tls_handshake_timeout, a.accept(stream))
                                 .await
                             {
@@ -307,7 +383,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                                         let chain = tls_stream.get_ref().1.peer_certificates()?;
                                         tls.peer_credentials(chain)
                                     });
-                                    let (r, w) = tokio::io::split(tls_stream);
+                                    let (r, w) = split_tls(tls_stream);
                                     handle_connection_io(
                                         conn_reactor,
                                         src,

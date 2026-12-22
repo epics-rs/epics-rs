@@ -227,12 +227,10 @@ fn channel_names(value: &PvField) -> Vec<String> {
 }
 
 /// Query one server's `server` PV and print either its info or its
-/// hosted-channel list. A failing server reports the error to stderr
-/// but does NOT fail the command: pvxs `pvxlist` query mode catches the
-/// per-server exception, prints `From <server> : <error>`, and never
-/// updates the process return code (`tools/list.cpp:162-194`), returning
-/// 0 unconditionally after the wait (`:200-205`). Only invalid
-/// invocation (a parse error, handled in `main`) is a command failure.
+/// hosted-channel list. A failing server is reported on stderr and does NOT
+/// fail the command: pvxs `pvxlist` query mode catches the per-server
+/// exception, address parsing included, prints `From <server> : <error>`,
+/// and never updates the process return code (`tools/list.cpp:158-194`).
 async fn query_server(client: &PvaClient, raw: &str, addr: SocketAddr, info: bool, verbose: bool) {
     let op = if info { "info" } else { "channels" };
     let (desc, value) = build_server_query(op);
@@ -460,15 +458,6 @@ async fn main() {
 
     // Query mode — enumerate hosted channels of each named server.
     let default_port = epics_pva_rs::config::server_port();
-    let mut addrs: Vec<(String, SocketAddr)> = Vec::with_capacity(args.servers.len());
-    for raw in &args.servers {
-        match parse_server_addr(raw, default_port) {
-            Ok(addr) => addrs.push((raw.clone(), addr)),
-            Err(e) => {
-                epics_pva_rs::cli::usage_error(format_args!("pvlist-rs: {e}"));
-            }
-        }
-    }
 
     // Query mode shares discovery's `-w` policy: `pvxlist -w 0 SERVER`
     // waits indefinitely for the server RPCs (`tools/list.cpp:154-203`),
@@ -488,15 +477,24 @@ async fn main() {
     // the shared `client` timeout bounds the whole batch to one wait
     // window instead of `N * -w`.
     //
-    // Per-server RPC failures are reported by `query_server` but do not
-    // fail the command — pvxs query mode returns 0 unconditionally
-    // (`:200-205`), so `pvlist-rs good bad` still prints `good`'s
-    // channels and exits 0. Only invalid invocation (the parse loop
-    // above) is a command failure.
+    // A server that cannot be queried, or an argument that names none, is
+    // reported and does not fail the command — pvxs query mode returns 0
+    // unconditionally (`:200-205`), so `pvlist-rs good bad` still prints
+    // `good`'s channels and exits 0.
+    //
+    // Every name is resolved before the first query starts: the resolver
+    // blocks this task, and the time it takes would come out of `-w`.
+    let mut servers = Vec::with_capacity(args.servers.len());
+    for raw in &args.servers {
+        match parse_server_addr(raw, default_port) {
+            Ok(addr) => servers.push((raw, addr)),
+            Err(e) => epics_libcom_rs::stderr_println!("pvlist-rs: from {raw}: {e}"),
+        }
+    }
     join_all(
-        addrs
-            .iter()
-            .map(|(raw, addr)| query_server(&client, raw, *addr, args.info, args.verbose)),
+        servers
+            .into_iter()
+            .map(|(raw, addr)| query_server(&client, raw, addr, args.info, args.verbose)),
     )
     .await;
 }

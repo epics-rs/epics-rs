@@ -12742,22 +12742,23 @@ impl RecordInstance {
     /// half of the rule [`crate::server::pv::ProcessVariable::destroy`]
     /// states for simple PVs, so one sweep in a server closes both kinds of
     /// channel; and the one place a record lets go of the records its links
-    /// resolved to, so a destroyed record keeps no other alive. Returns
-    /// `true` for the call that performed the transition.
-    pub(crate) fn destroy(&mut self) -> bool {
-        let first = !self.destroyed;
+    /// resolved to, so a destroyed record keeps no other alive. Returns the
+    /// put-notify it ended.
+    #[must_use = "the ended set's other records are owed a restart check"]
+    pub(crate) fn destroy(&mut self) -> Option<Arc<NotifyWaitSet>> {
         self.destroyed = true;
         self.subscribers.clear();
         self.set_subscribers_watched();
         self.notify_restart_list.clear();
-        if let Some(ws) = self.notify.take() {
+        let ended = self.notify.take();
+        if let Some(ws) = &ended {
             ws.abandon();
         }
         for entry in self.parsed_inputs.iter_mut().flatten() {
             entry.release_target();
         }
         self.release_link_addrs();
-        first
+        ended
     }
 
     /// Drop every link target handle that names `cell` — the other half of
@@ -15409,7 +15410,7 @@ mod mlis_tests {
         assert!(inst.subscribers.spilled() && inst.unwatched());
         let _again = attach(&mut inst, "VAL", EventMask::VALUE);
         assert!(!inst.unwatched());
-        inst.destroy();
+        let _ = inst.destroy();
         assert!(inst.unwatched());
     }
 
@@ -15885,7 +15886,7 @@ mod link_cache_fact_tests {
         );
 
         lend(&mut inst);
-        inst.destroy();
+        let _ = inst.destroy();
         assert!(inst.parsed_out.out_target().is_none(), "destroy");
     }
 }

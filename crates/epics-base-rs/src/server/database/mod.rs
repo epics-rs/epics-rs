@@ -1272,7 +1272,7 @@ impl<T> Drop for MapReadGuard<'_, T> {
 impl Drop for PvDatabaseInner {
     fn drop(&mut self) {
         for rec in self.records.lock.get_mut().values() {
-            rec.write().destroy();
+            let _ = rec.write().destroy();
         }
     }
 }
@@ -4022,7 +4022,10 @@ impl PvDatabase {
     fn destroy_record(&self, rec: &RecordCell, name: &[u8]) {
         let scan = rec.read().common.scan;
         self.delete_from_scan_list(scan, name);
-        rec.write().destroy();
+        let ended = rec.write().destroy();
+        if let Some(set) = ended {
+            self.cancel_notify(&set);
+        }
         self.signal_destroyed();
     }
 

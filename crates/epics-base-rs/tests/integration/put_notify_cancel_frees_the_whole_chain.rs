@@ -255,3 +255,45 @@ record(ao, "X") {}
         assert!(!putter.join().unwrap(), "{put_to} is still active");
     }
 }
+
+/// A record removed at run time ends the set it is on, as a client that
+/// leaves does: a put queued behind another record of that set is next, also
+/// where a link's put started the set and no client is there to cancel it.
+#[epics_macros_rs::epics_test]
+async fn removing_a_record_hands_on_the_others_of_its_set() {
+    let db = IocBuilder::new()
+        .register_record_type("busy", || Box::new(BusyRecord::default()))
+        .db_string(
+            r#"
+record(ao, "SRC") { field(OUT,"F.PROC PP") }
+record(fanout, "F") { field(LNK1,"C") field(LNK2,"B") }
+record(calcout, "C") { field(CALC,"A") field(ODLY,"1000") }
+record(busy, "B") { field(ZNAM,"Done") field(ONAM,"Busy") }
+"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap()
+        .0;
+    let b = db.get_record("B").unwrap();
+    db.put_record_field_from_ca_no_notify("B", "VAL", EpicsValue::Double(1.0))
+        .await
+        .unwrap();
+    let link_put = db
+        .put_link_notify("SRC", "OUT", EpicsValue::Double(1.0))
+        .await
+        .expect("SRC has an output link");
+    assert!(b.read().has_notify(), "B withholds the callback at VAL=1");
+    let queued = db
+        .put_record_field_from_ca("B", "VAL", EpicsValue::Double(0.0))
+        .await
+        .unwrap();
+    assert!(!queued.is_sync(), "queued behind the link's put");
+
+    assert!(db.remove_record("C").await);
+    assert!(link_put.await.is_err(), "C never completes");
+    answered(queued).await;
+    assert_eq!(b.read().record.get_field("VAL"), Some(EpicsValue::Enum(0)));
+}

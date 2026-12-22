@@ -9905,7 +9905,7 @@ impl PvDatabase {
     /// for every record `set` was on. The set holds none of them any more
     /// ([`NotifyWaitSet::is_live`]), so nothing is taken out of a slot here and
     /// no record is locked: any thread may cancel, whatever it holds.
-    fn cancel_notify(&self, set: &NotifyWaitSet) {
+    pub(super) fn cancel_notify(&self, set: &NotifyWaitSet) {
         for name in set.joined_records() {
             self.spawn_notify_restart(&name);
         }

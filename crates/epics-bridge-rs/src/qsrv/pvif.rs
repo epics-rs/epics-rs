@@ -1099,6 +1099,15 @@ pub fn snapshot_to_pv_structure(
 // PvStructure → EpicsValue extraction (for put path)
 // ---------------------------------------------------------------------------
 
+/// The leaf a put to an NTScalar, NTScalarArray or NTEnum writes, `value` or
+/// its `index`: `None` when the client sent none, whatever else it marked.
+pub(crate) fn sent_leaf(nt: &PvStructure) -> Option<&PvField> {
+    match nt.get_field("value")? {
+        PvField::Structure(value) => value.get_field("index"),
+        leaf => Some(leaf),
+    }
+}
+
 /// Extract the primary value from a PvStructure (for put operations).
 ///
 /// For NTScalar: extracts "value" scalar field.

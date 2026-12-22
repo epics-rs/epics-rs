@@ -100,7 +100,7 @@ does not want one does not compile it:
 | `client` (default) | the full client: `client-core` plus the host-only UDP discovery stack — beacon monitor, repeater registration, `discovery`, reverse-DNS peer names |
 | `client-core` | the client a record link needs and nothing else — search, virtual circuit, subscriptions, the CA link resolver. The configuration an RTEMS target builds |
 | `discovery` | mDNS + DNS-SD announcement and lookup |
-| `discovery-dns-update` | RFC 2136 dynamic DNS registration, TSIG-signed |
+| `discovery-dns-update` | RFC 2136 dynamic DNS registration, TSIG-signed when a key is configured |
 | `experimental-rust-tls` | CA over TLS (not an EPICS protocol feature) |
 | `cap-tokens` | Ed25519 capability-token identity |
 | `observability` | bundled Prometheus exporter + `tracing-subscriber` init |

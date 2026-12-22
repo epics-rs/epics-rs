@@ -114,8 +114,8 @@ Editing the zone file every time an IOC is added or moved is
 operationally painful. The `discovery-dns-update` cargo feature
 lets the IOC do it itself:
 
-- on startup, the server sends an authenticated `UPDATE` message
-  adding `SRV` / `PTR` / `TXT` records;
+- on startup, the server sends an `UPDATE` message adding `SRV` / `PTR` /
+  `TXT` records, signed if a TSIG key is configured;
 - once registered, it looks up the instance name and deletes the `SRV`
   record that an earlier run of this IOC left: one for the same host, on
   a port nothing there holds any more. To find out, it sends an empty UDP
@@ -130,11 +130,12 @@ lets the IOC do it itself:
   IOC stops before the delete is done, or when the host's `A` records are
   missing or are not addresses of the machine the IOC runs on, as in a
   container: the IOC cannot tell then whether the port is still in use;
-- an `UPDATE` that fails, because the DNS server cannot be reached or
-  refuses it, is logged with the server's response code and sent again
-  every `keepalive` interval until the server takes it. Only settings
-  that no server could take, such as an instance name that is not a DNS
-  name, stop the registration for good;
+- an `UPDATE` that fails is logged, with the response code if the DNS
+  server refused it, or else with the reason, such as a refused
+  connection. A registration is then tried again every `keepalive`
+  interval until the server takes it; a delete is not. Only settings that
+  no server could take, such as an instance name that is not a DNS name,
+  stop the registration for good;
 - a background keepalive task adds the records again every `keepalive`
   interval, so records that the zone lost come back. So does one that two
   IOCs have in common, such as an empty `TXT` at a shared instance name,

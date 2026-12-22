@@ -101,6 +101,7 @@ mod cli_non_finite;
 mod cli_option_order;
 mod cli_repeated_options;
 mod cli_tcp_port_fallback;
+mod cli_trailing_values;
 mod cli_undefined_time;
 mod cli_usage_errors;
 mod cli_value_format;

@@ -314,9 +314,8 @@ struct Args {
     /// `nPvs < 1` after the getopt loop (`caput.c:457-461`).
     pv_name: Option<std::ffi::OsString>,
 
-    /// Positional values. In `-a` mode the first element is the
-    /// count, the rest are the values. Negative numeric values are
-    /// allowed via `--`.
+    /// Values to write, everything after the PV name. In `-a` mode the first
+    /// is the count.
     #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
     values: Vec<String>,
 }

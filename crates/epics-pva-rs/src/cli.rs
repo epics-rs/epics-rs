@@ -5,6 +5,8 @@
 
 use std::time::Duration;
 
+use epics_libcom_rs::runtime::getopt::{Getopt, OptName};
+
 /// Parse the command line, exiting the way the C tools exit.
 ///
 /// clap's own `Error::exit` uses 2 for a usage error. No pvAccess tool
@@ -39,11 +41,12 @@ pub enum UsageErrorStyle {
 /// [`parse_or_exit`] for a tool that follows a different upstream
 /// family — see [`UsageErrorStyle`].
 pub fn parse_or_exit_styled<T: clap::Parser>(style: UsageErrorStyle) -> T {
+    let cmd = <T as clap::CommandFactory>::command();
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let argv = getopt(&cmd).respell(&argv);
     match T::try_parse_from(&argv) {
         Ok(args) => args,
         Err(e) => {
-            let cmd = <T as clap::CommandFactory>::command();
             match (style == UsageErrorStyle::PvTools)
                 .then(|| c_option_error(&e, &cmd, &argv))
                 .flatten()
@@ -55,6 +58,27 @@ pub fn parse_or_exit_styled<T: clap::Parser>(style: UsageErrorStyle) -> T {
             }
             std::process::exit(i32::from(e.use_stderr()));
         }
+    }
+}
+
+/// The options of `cmd` as `getopt` knows them.
+///
+/// A command whose values trail the PV name is C's
+/// `putenv("POSIXLY_CORRECT=")` (`pvput.cpp:274`): the values may begin
+/// with `-`.
+fn getopt(cmd: &clap::Command) -> Getopt<impl Fn(OptName<'_>) -> Option<bool>> {
+    Getopt {
+        takes_value: |name: OptName<'_>| {
+            cmd.get_arguments()
+                .find(|a| match name {
+                    OptName::Short(letter) => a.get_short() == Some(letter),
+                    OptName::Long(name) => a.get_long() == Some(name),
+                })
+                .map(|a| a.get_action().takes_values())
+        },
+        posixly_correct: cmd
+            .get_positionals()
+            .any(clap::Arg::is_trailing_var_arg_set),
     }
 }
 

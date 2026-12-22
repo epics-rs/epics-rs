@@ -101,6 +101,7 @@ use epics_base_rs::types::c_parse;
 
 use crate::cli::IntStyle;
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::getopt::{Getopt, OptName, Token};
 
 /// C's "last occurrence wins" for a value-taking option: the getopt loop
 /// overwrites its variable on each pass, so the final assignment is the one
@@ -151,84 +152,60 @@ pub fn getopt_cut(
     argv: &[std::ffi::OsString],
     terminals: &[char],
 ) -> Option<Vec<std::ffi::OsString>> {
-    /// getopt reads a cluster letter by letter, so a loop that stops in the
-    /// middle of one has PROCESSED the letters before it. `text` is the
-    /// token, `offset` the byte where the stopping letter starts and `taken`
-    /// the byte after it; the token is replaced by the letters getopt got
-    /// through and then the one it stopped on, each on its own. That is what
-    /// lets a caller drop the offending option by dropping the last element,
-    /// with no notion of a cut inside a token at all.
-    fn split_cluster(read: &mut Vec<std::ffi::OsString>, text: &str, offset: usize, taken: usize) {
-        read.pop();
-        if offset > 0 {
-            read.push(std::ffi::OsString::from(&text[..1 + offset]));
-        }
-        read.push(std::ffi::OsString::from(format!(
-            "-{}",
-            &text[1 + offset..1 + taken]
-        )));
-    }
-
-    let mut read: Vec<std::ffi::OsString> = Vec::with_capacity(argv.len());
-    let mut rest = argv.iter();
-    let arg0 = rest.next()?;
-    read.push(arg0.clone());
-
-    while let Some(token) = rest.next() {
-        read.push(token.clone());
-        let text = token.to_string_lossy();
-        if text == "--" {
+    let tool = getopt(spec, terminals);
+    let mut at = 1;
+    while at < argv.len() {
+        match tool.token(argv, at) {
             // Nothing after this is an option, so nothing after this can stop
             // the loop.
-            return None;
-        }
-        let Some(body) = text.strip_prefix('-').filter(|body| !body.is_empty()) else {
-            // A non-option. GNU getopt permutes it to the end and reads on,
-            // which is why `caget PV -X` still refuses `-X`.
-            continue;
-        };
-
-        if let Some(long) = body.strip_prefix('-') {
-            let name = long.split('=').next().unwrap_or(long);
-            let Some(arg) = spec.get_arguments().find(|a| a.get_long() == Some(name)) else {
-                return Some(read); // Refused, as C refuses every long option.
-            };
-            if matches!(arg.get_action(), clap::ArgAction::Help) {
-                // It displays and leaves, so it leaves from where it stands.
-                return Some(read);
-            }
-            if !long.contains('=') && takes_a_value(arg) {
-                let Some(value) = rest.next() else {
-                    return Some(read); // getopt `':'`, the value is missing.
-                };
-                read.push(value.clone());
-            }
-            continue;
-        }
-
-        for (offset, letter) in body.char_indices() {
-            let taken = offset + letter.len_utf8();
-            let arg = spec.get_arguments().find(|a| a.get_short() == Some(letter));
-            if terminals.contains(&letter) || arg.is_none() {
-                split_cluster(&mut read, &text, offset, taken);
-                return Some(read);
-            }
-            if arg.is_some_and(takes_a_value) {
-                if taken == body.len() {
-                    // getopt takes the next argv element whatever it looks
-                    // like, so `softIoc -d -h` loads a file called `-h`.
-                    let Some(value) = rest.next() else {
-                        // getopt `':'`, the value is missing.
-                        split_cluster(&mut read, &text, offset, taken);
-                        return Some(read);
-                    };
-                    read.push(value.clone());
+            Token::OptionsEnd => return None,
+            Token::NonOption => at += 1,
+            Token::Options { next } => at = next,
+            Token::Refused { letter: None } => return Some(argv[..=at].to_vec()),
+            Token::Refused {
+                letter: Some(range),
+            } => {
+                // getopt has PROCESSED the letters before the one it stopped
+                // on, so each side of the stop is a token of its own: a caller
+                // drops the offending option by dropping the last element.
+                let mut read = argv[..at].to_vec();
+                let text = argv[at].to_string_lossy();
+                if range.start > 1 {
+                    read.push(text[..range.start].into());
                 }
-                break;
+                read.push(format!("-{}", &text[range]).into());
+                return Some(read);
             }
         }
     }
     None
+}
+
+/// The options of `spec` as `getopt` knows them, the `terminals` left out.
+///
+/// A spec whose values trail the PV name is C's `putenv("POSIXLY_CORRECT=")`
+/// (`caput.c:286`): the values may begin with `-`.
+fn getopt(
+    spec: &clap::Command,
+    terminals: &[char],
+) -> Getopt<impl Fn(OptName<'_>) -> Option<bool>> {
+    Getopt {
+        takes_value: |name: OptName<'_>| {
+            let mut options = spec.get_arguments();
+            match name {
+                OptName::Short(letter) if terminals.contains(&letter) => None,
+                OptName::Short(letter) => options.find(|a| a.get_short() == Some(letter)),
+                // clap's own help displays and leaves from where it stands.
+                OptName::Long(name) => options
+                    .find(|a| a.get_long() == Some(name))
+                    .filter(|a| !matches!(a.get_action(), clap::ArgAction::Help)),
+            }
+            .map(takes_a_value)
+        },
+        posixly_correct: spec
+            .get_positionals()
+            .any(clap::Arg::is_trailing_var_arg_set),
+    }
 }
 
 /// Every option a C tool declares must survive two things `getopt(3)` cannot
@@ -942,6 +919,7 @@ impl CTool {
     {
         assert_repeatable(&cmd);
         let argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
+        let argv = getopt(&cmd, &[]).respell(&argv);
         let error = match cmd.clone().try_get_matches_from(&argv) {
             Ok(matches) => {
                 return Parsed {

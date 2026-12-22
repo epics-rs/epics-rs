@@ -90,6 +90,14 @@ impl MatchLane {
     /// asked for meanwhile waits behind it.
     #[cfg(all(test, tokio_backend))]
     pub(crate) fn hold(&self) -> Held {
+        let (held, holding) = self.queue_hold();
+        holding.recv().expect("the hold runs");
+        held
+    }
+
+    /// A hold at the lane's tail, and what tells that it has the thread.
+    #[cfg(all(test, tokio_backend))]
+    fn queue_hold(&self) -> (Held, std::sync::mpsc::Receiver<()>) {
         let (release, held) = std::sync::mpsc::channel::<()>();
         let (started, holding) = std::sync::mpsc::channel::<()>();
         self.0
@@ -98,11 +106,11 @@ impl MatchLane {
                 let _ = held.recv();
             })
             .expect("the lane's thread starts");
-        holding.recv().expect("the hold runs");
-        Held {
+        let held = Held {
             _release: release,
             lane: self.0,
-        }
+        };
+        (held, holding)
     }
 }
 
@@ -314,6 +322,15 @@ impl Held {
     /// The matches waiting behind the hold.
     pub(crate) fn waiting(&self) -> usize {
         self.lane.queue_depth().0
+    }
+
+    /// Let the matches waiting now run and no later one: the hold returned
+    /// was queued behind them before this one ended.
+    pub(crate) fn pass_waiting(self) -> Held {
+        let (next, holding) = MatchLane(self.lane).queue_hold();
+        drop(self);
+        holding.recv().expect("the next hold runs");
+        next
     }
 }
 

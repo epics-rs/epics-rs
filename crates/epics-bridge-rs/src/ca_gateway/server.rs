@@ -3337,8 +3337,7 @@ mod tests {
         });
         until_waiting(&admitting, "the search's admission").await;
         reload(&gw, "GW:.* ALLOW\nGW:present ALLOW First 1\n").await;
-        drop(admitting);
-        let conforming = MatchLane::ca_gateway().hold();
+        let conforming = admitting.pass_waiting();
         until_waiting(&conforming, "the subscribed search's re-match").await;
         let second = reload(&gw, "GW:.* ALLOW\nGW:present ALLOW Second 1\n");
         past_the_lane(conforming, 1, second).await;

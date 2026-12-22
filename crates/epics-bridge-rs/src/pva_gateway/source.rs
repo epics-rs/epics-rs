@@ -2852,10 +2852,15 @@ ASG(LOCKED) {
             .collect()
     }
 
-    /// The GET, PUT, MONITOR and RPC frames the upstream has received.
+    /// The bytes of operation frames the upstream has received.
     #[cfg(tokio_backend)]
-    fn upstream_ops(us: &epics_pva_rs::server_native::PvaServer) -> u64 {
-        us.report().peers.iter().map(|(_, p)| p.ops_init).sum()
+    fn upstream_op_bytes(us: &epics_pva_rs::server_native::PvaServer) -> u64 {
+        us.report()
+            .peers
+            .iter()
+            .flat_map(|(_, p)| &p.channels_detail)
+            .map(|channel| channel.rx)
+            .sum()
     }
 
     /// A downstream server over `src`, and a client of it for `account`.
@@ -2915,7 +2920,7 @@ ASG(LOCKED) {
             .pvput_open("US:W", None)
             .await
             .expect("bob's PUT op opens");
-        let ops = upstream_ops(&us);
+        let before = upstream_op_bytes(&us);
         let (value, changed) = nt_double(5.0);
         let refused = op
             .put(&value, &changed)
@@ -2928,8 +2933,8 @@ ASG(LOCKED) {
             "{refused}"
         );
         assert_eq!(
-            upstream_ops(&us),
-            ops,
+            upstream_op_bytes(&us),
+            before,
             "bob's refused put reached the upstream"
         );
         assert!(

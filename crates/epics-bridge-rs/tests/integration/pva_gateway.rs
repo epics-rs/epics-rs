@@ -1132,9 +1132,7 @@ async fn a_put_session_forwards_only_its_marked_leaves_on_one_upstream_op() {
         .filter(|(account, ..)| account == "alice")
         .map(|(_, _, created, ops)| (created, ops))
         .collect();
-    // Every PUT frame counts: one INIT, then one per put. A put op per put
-    // would count two frames per put.
-    assert_eq!(ops, [(1, 3)], "one upstream channel, one put op");
+    assert_eq!(ops, [(1, 1)], "one upstream channel, one put op");
 }
 
 /// The gateway ACF gates every PUT on a put op: a user it does not let

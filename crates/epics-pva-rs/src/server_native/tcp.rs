@@ -6665,6 +6665,9 @@ pub(super) async fn handle_connection_io(
                 cred: &cred,
                 ready_tx: &park_ready_tx,
             };
+            if is_op_init(&frame) {
+                peer_entry.op_init();
+            }
             // Application messages
             match Command::from_code(frame.header.command) {
                 Some(Command::CreateChannel) => {
@@ -6690,7 +6693,6 @@ pub(super) async fn handle_connection_io(
                     handle_destroy_channel(&frame, &mut channels, &teardown).await?;
                 }
                 Some(Command::Get) => {
-                    peer_entry.op_init();
                     handle_op(
                         &reactor,
                         &frame,
@@ -6711,7 +6713,6 @@ pub(super) async fn handle_connection_io(
                     .await?;
                 }
                 Some(Command::Put) => {
-                    peer_entry.op_init();
                     handle_op(
                         &reactor,
                         &frame,
@@ -6732,7 +6733,6 @@ pub(super) async fn handle_connection_io(
                     .await?;
                 }
                 Some(Command::Monitor) => {
-                    peer_entry.op_init();
                     handle_op(
                         &reactor,
                         &frame,
@@ -6753,7 +6753,6 @@ pub(super) async fn handle_connection_io(
                     .await?;
                 }
                 Some(Command::Rpc) => {
-                    peer_entry.op_init();
                     handle_op(
                         &reactor,
                         &frame,
@@ -6855,6 +6854,18 @@ pub(super) async fn handle_connection_io(
     }
     .await;
     conn_result
+}
+
+/// True for a frame that opens an operation: a GET, PUT, MONITOR or RPC with
+/// the INIT bit in the subcommand behind its SID and IOID.
+fn is_op_init(frame: &Frame) -> bool {
+    matches!(
+        Command::from_code(frame.header.command),
+        Some(Command::Get | Command::Put | Command::Monitor | Command::Rpc)
+    ) && frame
+        .payload
+        .get(8)
+        .is_some_and(|subcmd| subcmd & 0x08 != 0)
 }
 
 /// The connection's channel table. Dropping it closes every channel still
@@ -27241,6 +27252,41 @@ mod hosted_subscriber_tests {
             stream.write_all(&gets).unwrap();
             let want: Vec<_> = ioids.map(|ioid| (ioid, 0x00, true)).collect();
             assert_eq!(get_replies(&mut stream), want, "every GET");
+        }
+
+        /// The report's `ops_init` counts operations, not the frames they take.
+        #[cfg(tokio_backend)]
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_report_counts_an_operation_once_however_many_frames_it_takes() {
+            let (server, mut stream) = tokio_serve(Arc::new(LoopDut::default()), isolated_config());
+            let sid = create_channel(&mut stream);
+            let codec = PvaCodec::new();
+            let req = build_pv_request_value_only(false);
+            stream
+                .write_all(&codec.build_get_init(sid, 1, &req))
+                .unwrap();
+            next(&mut stream, Command::Get);
+            for _ in 0..3 {
+                stream.write_all(&codec.build_get(sid, 1)).unwrap();
+                next(&mut stream, Command::Get);
+            }
+            stream
+                .write_all(&codec.build_monitor_init(sid, 2, &req, None))
+                .unwrap();
+            next(&mut stream, Command::Monitor);
+            stream
+                .write_all(&codec.build_monitor_start(sid, 2))
+                .unwrap();
+            stream
+                .write_all(&codec.build_monitor_pause(sid, 2))
+                .unwrap();
+            stream.write_all(&codec.build_get(sid, 1)).unwrap();
+            next(&mut stream, Command::Get);
+            let report = server
+                .downcast_ref::<crate::server_native::PvaServer>()
+                .unwrap()
+                .report();
+            assert_eq!(report.peers[0].1.ops_init, 2, "one GET and one MONITOR");
         }
 
         fn creates_written_together(driver: Driver) {

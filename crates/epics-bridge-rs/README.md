@@ -104,11 +104,11 @@ CLI options:
 | Option | Description |
 |--------|-------------|
 | `--pvlist <FILE>` | Path to `.pvlist` access list |
-| `--access <FILE>` | Path to `.access` ACF file |
+| `--access <FILE>` | Path to `.access` ACF file, which governs the served PVs and the gateway's own stat and control PVs; without one every read is allowed and every put refused |
 | `--preload <FILE>` | Pre-subscribe upstream PVs (one per line) |
 | `--putlog <FILE>` | Put-event audit log file |
 | `--port <N>` | CA server port; omitted takes `EPICS_CAS_SERVER_PORT`, then `EPICS_CA_SERVER_PORT`, then 5064; 0 binds an ephemeral port |
-| `--read-only` | Reject all client puts |
+| `--read-only` | Reject all client puts, those to the control PVs too |
 | `--no-stats` | Disable `gateway:*` stats PVs |
 | `--stats-prefix <S>` | Stats PV namespace, `:` added (default the host name, falling back to `gateway`) |
 | `--heartbeat-interval <N>` | Heartbeat counter period (s; 0 = disable) |

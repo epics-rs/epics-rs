@@ -198,9 +198,9 @@ fn control_write_hook(trigger: ControlTrigger, flags: Arc<ControlFlags>) -> Writ
 /// (stats disabled). Returns the shared [`ControlFlags`] the owner task
 /// drains (and the hooks raise into).
 ///
-/// Registered with a permissive (default) access decision, matching the
-/// other Rust stat PVs; site ACLs can still gate them through the
-/// `.pvlist`/ACF that governs every served name.
+/// They carry no access check of their own: `GatewayServer::build` puts them
+/// under the `.pvlist`/ACF check of a served PV
+/// (`UpstreamManager::guard_own_pvs`).
 pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<ControlFlags>> {
     if prefix.is_empty() {
         return None;

@@ -56,7 +56,8 @@ use epics_base_rs::runtime::sync::broadcast;
 use epics_base_rs::runtime::task::TaskHandle;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::pv::{
-    ProcessVariable, PvWrite, WriteContext, WriteDone, WriteForward, WriteHook,
+    AccessDecision, AccessHook, ProcessVariable, PvWrite, WriteContext, WriteDone, WriteForward,
+    WriteHook,
 };
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::AlarmAck;
@@ -76,7 +77,7 @@ use crate::error::{BridgeError, BridgeResult};
 #[cfg(tokio_backend)]
 use crate::match_lane::MatchLane;
 
-use super::access::AccessSlot;
+use super::access::{AccessConfig, AccessSlot, WritePermit};
 use super::cache::{Attachments, CacheTimeouts, Expiry, GwPvEntry, Open, PvCache, UpstreamState};
 use super::putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 use super::pvlist::{PolicyHost, PvList, PvListMatch};
@@ -244,6 +245,20 @@ struct PvAcl {
     asg: Option<Vec<u8>>,
     /// Resolved access security level (paired with `asg`).
     asl: i32,
+}
+
+impl PvAcl {
+    fn group(&self) -> &[u8] {
+        self.asg.as_deref().unwrap_or(b"DEFAULT")
+    }
+}
+
+/// One of the gateway's own PVs, a stat or a control flag. `acl` is what the
+/// pvlist served admits its name as, `None` if it does not admit it.
+#[cfg(tokio_backend)]
+struct OwnPv {
+    name: RecordName,
+    acl: Arc<ArcSwapOption<PvAcl>>,
 }
 
 /// Shared, hot-swappable per-PV ACL. The subscription record owns one
@@ -1033,6 +1048,50 @@ struct WriteHookEnv {
     /// transitions in the forwarding task. Mirrors C++ ca-gateway's
     /// `gateServer::generateBeaconAnomaly`.
     beacon_anomaly: Arc<super::beacon::BeaconAnomaly>,
+}
+
+impl WriteHookEnv {
+    /// The permit the gateway's policy gives `user@host` to write a PV the
+    /// pvlist admits as `acl`. A read-only gateway gives none (C
+    /// `setWriteAccess`, gateVc.cc:1620-1626), and with rules loaded none to
+    /// a client that never sent `CLIENT_NAME`.
+    fn permit(
+        &self,
+        access: &AccessConfig,
+        acl: &PvAcl,
+        user: &[u8],
+        host: &[u8],
+    ) -> Option<WritePermit> {
+        if self.read_only {
+            return None;
+        }
+        if user.is_empty() && access.has_rules() {
+            return None;
+        }
+        let permit = access.can_write_trap(acl.group(), acl.asl, user, host);
+        permit.allowed.then_some(permit)
+    }
+
+    /// The rights a client is told: the policy's to the PV admitted as `acl`,
+    /// and `source`'s, the ones what serves the PV has.
+    fn rights(
+        &self,
+        acl: Option<&PvAcl>,
+        user: &[u8],
+        host: &[u8],
+        source: AccessRights,
+    ) -> AccessDecision {
+        let access = self.access.load();
+        let read = source.read
+            && acl
+                .groups()
+                .all(|(asg, asl)| access.can_read(asg, asl, user, host));
+        let write = source.write && self.permit(&access, acl, user, host).is_some();
+        AccessDecision {
+            read: read && source.read,
+            write: self.permit(acl, user, host).is_some() && source.write,
+        }
+    }
 }
 
 /// Configuration handed to `UpstreamManager::new`. Groups the
@@ -2226,8 +2285,9 @@ pub struct UpstreamManager {
     /// Held by [`Self::reload`] while it stores a pvlist and conforms every
     /// cached name to it, and by `subscribe_admitted` while it
     /// conforms its name to the served list, so neither applies a list the
-    /// other has replaced.
-    conforming: tokio::sync::Mutex<()>,
+    /// other has replaced. It holds the gateway's own PVs, which a reload
+    /// conforms with them.
+    conforming: tokio::sync::Mutex<Vec<OwnPv>>,
     /// Budget for the lazy-resolution `wait_connected` gate in
     /// `ensure_subscribed`. Sourced from `CacheTimeouts::connect_timeout`
     /// so the connect-timeout policy has ONE owner shared with the cache
@@ -2358,7 +2418,7 @@ impl UpstreamManager {
                 stats: cfg.stats,
                 beacon_anomaly: cfg.beacon_anomaly,
             },
-            conforming: tokio::sync::Mutex::new(()),
+            conforming: tokio::sync::Mutex::new(Vec::new()),
             connect_timeout: cfg.connect_timeout,
             metadata_seed_timeout: Duration::from_millis(500),
             cache_mode: cfg.cache_mode,
@@ -2618,16 +2678,9 @@ impl UpstreamManager {
         // live `.pvlist` ASG/ASL, so the CA server gates downstream reads
         // through `can_read` instead of granting every shadow PV a
         // permissive read.
-        let access_hook = build_access_hook(acl.clone(), self.write_env.access.clone(), {
+        let access_hook = build_access_hook(acl.clone(), self.write_env.clone(), {
             let channel = channel.clone();
-            // C `setWriteAccess` (gateVc.cc:1620-1626): a read-only gateway's
-            // vc never has write access, so its clients are told so.
-            let read_only = self.write_env.read_only;
-            move || {
-                let mut rights = channel.access_rights();
-                rights.write &= !read_only;
-                rights
-            }
+            move || channel.access_rights()
         });
         // The hooks are bound before the PV is ever inserted into
         // `simple_pvs`, so a downstream client cannot race a CREATE_CHAN +
@@ -2980,6 +3033,41 @@ impl UpstreamManager {
         self.release(served_name, Some(upstream_name)).await
     }
 
+    /// Put every PV the shadow database holds, which before the gateway
+    /// serves are its own stat and control PVs, under the access check a
+    /// served PV has, its name's ASG/ASL kept live by [`Self::reload`]: C
+    /// gives each an `asclient` of its pvlist entry (gateStat.cc:123-131).
+    pub(crate) async fn guard_own_pvs(&self) {
+        let mut own = self.conforming.lock().await;
+        let pvlist = self.pvlist();
+        for name in self.shadow_db.all_simple_pv_names() {
+            let Some(pv) = self.shadow_db.find_pv(&name) else {
+                continue;
+            };
+            let acl = Arc::new(ArcSwapOption::from(
+                own_acl(&pvlist, &name).await.map(Arc::new),
+            ));
+            pv.set_access_hook({
+                let (acl, env) = (acl.clone(), self.write_env.clone());
+                Arc::new(move |user: &[u8], host: &[u8]| {
+                    let source = AccessRights {
+                        read: true,
+                        write: true,
+                    };
+                    env.rights(acl.load().as_deref(), user, host, source)
+                })
+            });
+            pv.set_write_hook(guard_own_write(
+                name.clone(),
+                Arc::downgrade(&pv),
+                pv.write_hook(),
+                acl.clone(),
+                self.write_env.clone(),
+            ));
+            own.push(OwnPv { name, acl });
+        }
+    }
+
     /// Serve `pvlist` and conform every cached name to it, C
     /// `gateServer::newAs`'s two-part pv_list walk (gateServer.cc): a name
     /// it no longer admits is pruned, as `pv->death()` + `list->remove()`,
@@ -2994,8 +3082,16 @@ impl UpstreamManager {
         let mut reloaded = Reloaded::default();
         let mut access = None;
         {
-            let _order = self.conforming.lock().await;
+            let own = self.conforming.lock().await;
             self.write_env.pvlist.store(pvlist.clone());
+            for pv in own.iter() {
+                let next = own_acl(&pvlist, &pv.name).await;
+                if pv.acl.load().as_deref() != next.as_ref() {
+                    pv.acl.store(next.map(Arc::new));
+                    let change = AccessChange(Some(self.access_notifier.clone()));
+                    access = AccessChange::fold(access, Some(change));
+                }
+            }
             let cached = self.cache.read().await.names();
             for name in cached {
                 let admitted = MatchLane::ca_gateway()
@@ -3179,18 +3275,12 @@ impl UpstreamManager {
 
 /// build the per-PV access hook the CA server's
 /// `compute_access` consults to report read/write rights and gate
-/// downstream reads. Symmetric to [`build_write_hook`]: it captures the
-/// same single [`AccessSlot`] and the PV's `.pvlist` ASG/ASL,
+/// downstream reads. Symmetric to [`build_write_hook`]: it reads the
+/// same single policy, [`WriteHookEnv::rights`], and the PV's `.pvlist` ASG/ASL,
 /// so a downstream `caget`/`camonitor` is gated by the same `can_read`
 /// the operator configured for `caput` — closing the gap where an ACF
 /// read deny still let reads through because the read path never
 /// consulted ACF.
-///
-/// `read` comes straight from `can_read`. `write` mirrors the write
-/// hook's empty-`user` guard: a client that never sent `CLIENT_NAME`
-/// (no identity) is reported write-denied whenever rules are loaded, so
-/// the access-rights report matches what the write hook will actually
-/// enforce.
 ///
 /// `upstream` answers the upstream IOC's `ca_write_access(chID)`/
 /// `ca_read_access(chID)` at the time of the call: the channel's own state,
@@ -3204,26 +3294,47 @@ impl UpstreamManager {
 /// `asclient->readAccess() && vc->readAccess()`.
 fn build_access_hook(
     acl: PvAclCell,
-    access: Arc<AccessSlot>,
+    env: WriteHookEnv,
     upstream: impl Fn() -> AccessRights + Send + Sync + 'static,
-) -> epics_base_rs::server::pv::AccessHook {
-    Arc::new(move |user: &[u8], host: &[u8]| {
-        let cfg = access.load();
-        // Load the live `.pvlist` identity each call so a reloaded
-        // ASG/ASL is enforced immediately.
-        let pv_acl = acl.load();
-        let asg_ref = pv_acl.asg.as_deref().unwrap_or(b"DEFAULT");
-        let asl = pv_acl.asl;
-        let upstream = upstream();
-        let local_read = cfg.can_read(asg_ref, asl, user, host);
-        let read = local_read && upstream.read;
-        let local_write = if user.is_empty() && cfg.has_rules() {
-            false
-        } else {
-            cfg.can_write(asg_ref, asl, user, host)
-        };
-        let write = local_write && upstream.write;
-        epics_base_rs::server::pv::AccessDecision { read, write }
+) -> AccessHook {
+    Arc::new(move |user: &[u8], host: &[u8]| env.rights(Some(&acl.load()), user, host, upstream()))
+}
+
+/// What `pvlist` admits the gateway's own PV `name` as.
+#[cfg(tokio_backend)]
+fn guard_own(
+    served: &ProcessVariable,
+    own: &Arc<ProcessVariable>,
+    acl: PvAclCell,
+    env: &WriteHookEnv,
+) {
+    let source = || AccessRights {
+        read: true,
+        write: true,
+    };
+    served.set_access_hook(build_access_hook(acl.clone(), env.clone(), source));
+    let own = own.clone();
+    let target = Arc::new(WriteTarget {
+        served_name: served.name.clone(),
+        pv_name: own.name.to_string(),
+        acl,
+        env: env.clone(),
+    });
+    served.set_write_hook(Arc::new(move |put: PvWrite, ctx: WriteContext| {
+        let (own, target) = (own.clone(), target.clone());
+        Box::pin(async move {
+            let old = async { Some(format_value_for_audit(&own.get(), 256)) };
+            let client_write = ClientWrite::new(target, ctx.clone(), &put, old).await;
+            client_write.admit().await?;
+            let taken = match own.write_hook() {
+                Some(write) => write(put, ctx).await,
+                None => Err(DbStatus::CAS_APP_NO_SUPPORT),
+            };
+            client_write
+                .log(WriteAudit::Forwarded { ok: taken.is_ok() })
+                .await;
+            taken
+        })
     })
 }
 
@@ -3249,17 +3360,9 @@ fn put_callback_ended(done: WriteDone, result: CaResult<()>) {
 /// alias) used to read the prior cached value for the putlog `old=`
 /// field; `pv_name` is the upstream PV name written to the putlog.
 ///
-/// Pipeline (matches C ca-gateway `gatePvData::putCB` ordering):
-/// 1. Read-only mode → reject (+ denial putlog only in `AllWrites` scope)
-/// 2. Host-based DENY (pvlist `FROM host`) → reject (+ `AllWrites` putlog)
-/// 3. ACF `can_write_trap(asg, asl, user, host)` → reject (+ `AllWrites`
-///    putlog) on deny; on grant, carry the matched rule's `TRAPWRITE` mask
-///    forward
-/// 4. Putlog the attempt: `TrapWrite` (C contract, `gateVc.cc:236`) logs a
-///    granted write only when its rule carried `TRAPWRITE`
-/// 5. Return the [`WriteForward`] that sends it upstream over the shared
-///    channel; `AllWrites` logs its outcome (Ok/Failed) and the put-count
-///    stat counts its success.
+/// A write [`ClientWrite::admit`] lets through goes upstream over the shared
+/// channel by the [`WriteForward`] returned, and [`ClientWrite::record`]
+/// takes its outcome.
 fn build_write_hook(
     served_name: RecordName,
     pv_name: String,
@@ -3268,126 +3371,27 @@ fn build_write_hook(
     env: WriteHookEnv,
     reactor: epics_base_rs::runtime::task::Reactor,
 ) -> WriteHook {
+    let target = Arc::new(WriteTarget {
+        served_name,
+        pv_name,
+        acl,
+        env,
+    });
     Arc::new(move |write: PvWrite, ctx: WriteContext| {
-        let served_name = served_name.clone();
-        let pv_name = pv_name.clone();
+        let target = target.clone();
         let channel = channel.clone();
-        let acl = acl.clone();
-        let env = env.clone();
         let reactor = reactor.clone();
         Box::pin(async move {
-            // value/old are logged ONLY on the opt-in `AllWrites`
-            // (`--putlog-all`) audit line; the default C `TrapWrite` line
-            // is `timestamp user@host pv` with no value and no old
-            // (gateVc.cc:240). Compute them only for that scope so the
-            // default path neither formats the value nor does the async
-            // cache read for an `old=` field it will never write.
-            let audit_data = env.putlog.is_some() && env.putlog_scope == PutLogScope::AllWrites;
-
-            // Bound the audit-log value so a client putting a 1M
-            // element waveform doesn't allocate a 25MB String per
-            // put and write a multi-megabyte putlog line. 256 chars
-            // is enough for scalars, NTScalar, and a leading slice
-            // of array values; full fidelity would belong in a
-            // separate binary trace if ever needed.
-            let (PvWrite::Value(new_value) | PvWrite::AlarmAck(_, new_value)) = &write;
-            let value_str = if audit_data {
-                format_value_for_audit(new_value, 256)
-            } else {
-                String::new()
+            let mut old_is_string = false;
+            let old = async {
+                let (old, is_string) = cached_old_for_audit(&target.env, &target.served_name).await;
+                old_is_string = is_string;
+                Some(old)
             };
+            let client_write = ClientWrite::new(target.clone(), ctx, &write, old).await;
+            client_write.admit().await?;
 
-            // Prior cached value for the audit `old=` field. C ca-gateway
-            // logs `vc->eventData()` — the virtual connection's cached
-            // monitor value — as the put's `old` value
-            // (gateResources.cc:486-492). Read once up-front, keyed by
-            // `served_name` (the cache key, upstream.rs:232/547), so every
-            // `AllWrites` log path (denial branches + forward outcome)
-            // records the same pre-put value.
-            let old_str = if audit_data {
-                cached_old_for_audit(&env, &served_name).await
-            } else {
-                String::new()
-            };
-
-            // 1. read-only mode — gateway-wide flag. Every refusal here is
-            // `write()`'s S_cas_noWrite (gateVc.cc:1463).
-            if env.read_only {
-                env.stats.record_readonly_reject();
-                log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
-                return Err(DbStatus::CAS_NO_WRITE);
-            }
-
-            // 2. pvlist host-based DENY. `load_full` is wait-free.
-            let pvlist = env.pvlist.load_full();
-            // The identity is the SOCKET, never `ctx.host` — that field is
-            // the name the client claims in CA `HOST_NAME`, so using it here
-            // let a client pick which DENY row applied to its own writes,
-            // and disagreed with the search/create path
-            // (`server.rs`) which has always used the peer address. C pins
-            // this to the socket too, with `getClientHostName` commented out
-            // (`gateServer.cc:1523-1530`). `PolicyHost` is constructible
-            // only from a peer, so the two points cannot drift apart again.
-            //
-            // An unparseable peer is DENY: a blacklist cannot be shown not
-            // to apply to a peer we cannot establish.
-            let Some(policy_host) = PolicyHost::from_peer_str(&ctx.peer) else {
-                tracing::warn!(
-                    peer = %ctx.peer, pv = %pv_name,
-                    "pvlist DENY FROM: peer address unparseable, refusing the put"
-                );
-                env.stats.record_readonly_reject();
-                log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
-                return Err(DbStatus::CAS_NO_WRITE);
-            };
-            if pvlist.is_host_denied(&served_name, &policy_host) {
-                env.stats.record_readonly_reject();
-                log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
-                return Err(DbStatus::CAS_NO_WRITE);
-            }
-
-            // 3. AccessConfig — the actual ACF access-rights check.
-            // Empty `user` (CA client never sent CLIENT_NAME) is a
-            // protocol-violation signal: refuse the put unless the ACF
-            // is in the explicit allow-all configuration. This blocks
-            // a malformed/adversarial client that fires WRITE_NOTIFY
-            // before HOST_NAME/CLIENT_NAME from being matched as
-            // "anonymous" against UAG groups.
-            let access = env.access.load_full();
-            if ctx.user.is_empty() && access.has_rules() {
-                env.stats.record_readonly_reject();
-                log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
-                return Err(DbStatus::CAS_NO_WRITE);
-            }
-            // Load the live `.pvlist` identity per put so a reloaded
-            // ASG/ASL gates the write immediately.
-            let pv_acl = acl.load();
-            let asg_ref = pv_acl.asg.as_deref().unwrap_or(b"DEFAULT");
-            let asl = pv_acl.asl;
-            // Keep the matched rule's TRAPWRITE mask alongside the
-            // allow/deny so step 5 can reproduce C's trap-scoped put log
-            // instead of re-deriving (and discarding) it. `permit.trap`
-            // is false for any denied write (base-rs `NoAccess` ⇒ no mask).
-            let permit = access.can_write_trap(asg_ref, asl, &ctx.user, &ctx.host);
-            if !permit.allowed {
-                env.stats.record_readonly_reject();
-                log_denial(&env, &ctx, &pv_name, &value_str, &old_str).await;
-                return Err(DbStatus::CAS_NO_WRITE);
-            }
-
-            // 4. C logs the trapped attempt before the write
-            // (gateVc.cc:236-263).
-            emit_putlog(
-                &env,
-                &ctx,
-                &pv_name,
-                &value_str,
-                &old_str,
-                WriteAudit::Attempted { trap: permit.trap },
-            )
-            .await;
-
-            // 5. Forward upstream as the client asked: a plain write with
+            // Forward upstream as the client asked: a plain write with
             // `ca_array_put`, a put callback with `ca_array_put_callback`,
             // answered when upstream answers (gatePv.cc:1100-1135,
             // gateVc.cc:1497-1514). An alarm acknowledgement goes as the
@@ -3397,13 +3401,6 @@ fn build_write_hook(
             // thread.
             let forward: WriteForward = Box::new(move |done| {
                 Box::pin(async move {
-                    let outcome = SentWrite {
-                        env,
-                        ctx,
-                        pv_name,
-                        value_str,
-                        old_str,
-                    };
                     let ack_type = |ack| match ack {
                         AlarmAck::Transient => DBR_PUT_ACKT,
                         AlarmAck::Severity => DBR_PUT_ACKS,
@@ -3415,13 +3412,13 @@ fn build_write_hook(
                                 channel.put_as_dbr_nowait(ack_type(*ack), levels).await
                             }
                         };
-                        reactor.spawn(outcome.record(sent.is_ok()));
+                        reactor.spawn(client_write.record(sent.is_ok()));
                         return sent;
                     };
                     match &write {
                         PvWrite::Value(value) => answer_when_upstream_does(
                             channel.put_with_completion(value).await,
-                            outcome,
+                            client_write,
                             done,
                             &reactor,
                         ),
@@ -3429,7 +3426,7 @@ fn build_write_hook(
                             channel
                                 .put_as_dbr_with_completion(ack_type(*ack), levels)
                                 .await,
-                            outcome,
+                            client_write,
                             done,
                             &reactor,
                         ),
@@ -3441,52 +3438,112 @@ fn build_write_hook(
     })
 }
 
-/// Answer `done` when the put callback `issued` sent upstream completes.
-fn answer_when_upstream_does(
-    issued: CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static>,
-    outcome: SentWrite,
-    done: WriteDone,
-    reactor: &epics_base_rs::runtime::task::Reactor,
-) -> CaResult<()> {
-    let completion = match issued {
-        Ok(completion) => completion,
-        Err(e) => {
-            reactor.spawn(outcome.record(false));
-            return Err(e);
-        }
-    };
-    reactor.spawn(async move {
-        let result = completion.await;
-        outcome.record(result.is_ok()).await;
-        put_callback_ended(done, result);
-    });
-    Ok(())
+/// What every write to one served PV reads, shared by them all. A reload
+/// stores to `acl` and to the cells of `env`, never to a copy of theirs.
+struct WriteTarget {
+    served_name: RecordName,
+    /// The name the put log has.
+    pv_name: String,
+    acl: PvAclCell,
+    env: WriteHookEnv,
 }
 
-/// A write the hook sent upstream, for the put log and the put count once
-/// its outcome is known.
-struct SentWrite {
-    env: WriteHookEnv,
+/// A client's write to a PV of the gateway: [`Self::admit`] owns every check
+/// it must pass, and it and [`Self::log`] every line it leaves in the put log.
+struct ClientWrite {
+    target: Arc<WriteTarget>,
     ctx: WriteContext,
-    pv_name: String,
     value_str: String,
     old_str: String,
 }
 
-impl SentWrite {
+impl ClientWrite {
+    /// `old` is read only for the scope that logs it: the default C
+    /// `TrapWrite` line is `timestamp user@host pv` (gateVc.cc:240).
+    async fn new(
+        target: Arc<WriteTarget>,
+        ctx: WriteContext,
+        write: &PvWrite,
+        old: impl std::future::Future<Output = Option<String>>,
+    ) -> Self {
+        let env = &target.env;
+        let _unlogged = env.unlogged.clone().read_owned().await;
+        let (value_str, old_str) = if env.audits_every_write() {
+            let (PvWrite::Value(value) | PvWrite::AlarmAck(_, value)) = write;
+            (
+                format_value_for_audit(value, 256),
+                old.await.unwrap_or_else(|| "?".to_string()),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        Self {
+            target,
+            ctx,
+            value_str,
+            old_str,
+        }
+    }
+
+    /// Refuse the write as C `write()`'s S_cas_noWrite (gateVc.cc:1463)
+    /// unless the pvlist's `DENY FROM` rows and [`WriteHookEnv::permit`]
+    /// allow it to the served name.
+    async fn admit(&self) -> Result<(), DbStatus> {
+        let WriteTarget { acl, env, .. } = &*self.target;
+        let permit = {
+            // Before the rules: a reload stores it after them, and a new group
+            // unknown to the old rules would be judged as DEFAULT.
+            let acl = acl.load();
+            env.permit(&env.access.load(), &acl, &self.ctx.user, &self.ctx.host)
+                .filter(|_| !self.host_denied())
+        };
+        let Some(permit) = permit else {
+            env.stats.record_readonly_reject();
+            self.log(WriteAudit::Denied).await;
+            return Err(DbStatus::CAS_NO_WRITE);
+        };
+        // C logs the trapped attempt before the write (gateVc.cc:236-263).
+        self.log(WriteAudit::Attempted { trap: permit.trap }).await;
+        Ok(())
+    }
+
+    /// Whether a `DENY FROM` row bars the writer from the served name. The
+    /// identity is the socket, never `ctx.host`, which is what the client
+    /// claims in CA `HOST_NAME`, as C (`gateServer.cc:1523-1530`): a claimed
+    /// name would let a client pick the row applied to it. A blacklist cannot
+    /// be shown not to apply to a peer that does not parse, so it bars it.
+    fn host_denied(&self) -> bool {
+        let Some(policy_host) = PolicyHost::from_peer_str(&self.ctx.peer) else {
+            tracing::warn!(
+                peer = %self.ctx.peer, pv = %self.target.pv_name,
+                "pvlist DENY FROM: peer address unparseable, refusing the put"
+            );
+            return true;
+        };
+        let WriteTarget {
+            served_name, env, ..
+        } = &*self.target;
+        env.pvlist.load().is_host_denied(served_name, &policy_host)
+    }
+
+    /// The upstream outcome of the write, for the put log and the put count.
     async fn record(self, ok: bool) {
+        self.log(WriteAudit::Forwarded { ok }).await;
+        if ok {
+            self.target.env.stats.record_put();
+        }
+    }
+
+    async fn log(&self, audit: WriteAudit) {
         emit_putlog(
-            &self.env,
+            &self.target.env,
             &self.ctx,
-            &self.pv_name,
+            &self.target.pv_name,
             &self.value_str,
             &self.old_str,
-            WriteAudit::Forwarded { ok },
+            audit,
         )
         .await;
-        if ok {
-            self.env.stats.record_put();
-        }
     }
 }
 
@@ -3610,14 +3667,6 @@ async fn emit_putlog(
     }
 }
 
-/// Emit a put-audit line for a rejected write. Thin wrapper over
-/// [`emit_putlog`] with [`WriteAudit::Denied`] so the four rejection
-/// branches stay uniform; the scope gate (denials log only in
-/// `AllWrites`) lives in [`putlog_outcome`].
-async fn log_denial(env: &WriteHookEnv, ctx: &WriteContext, pv: &str, value: &str, old: &str) {
-    emit_putlog(env, ctx, pv, value, old, WriteAudit::Denied).await;
-}
-
 /// Render an `EpicsValue` for the put-audit log, truncating to at
 /// most `max_len` characters with an ellipsis suffix when needed.
 /// Putlog lines are shipped to disk synchronously per put, so a
@@ -3687,7 +3736,8 @@ fn format_value_for_audit(v: &EpicsValue, max_len: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ca_gateway::access::AccessConfig;
+    #[cfg(tokio_backend)]
+    use epics_base_rs::types::DBR_TIME_DOUBLE;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     /// `gdd_to_log_string` prints a real as `%g` (gateResources.cc:229).
@@ -3969,6 +4019,13 @@ mod tests {
         }
     }
 
+    fn env_with(access: Arc<AccessSlot>) -> WriteHookEnv {
+        WriteHookEnv {
+            access,
+            ..dummy_env()
+        }
+    }
+
     /// Boundary coverage for the put-audit `old=` source
     /// ([`cached_old_for_audit`]): cache miss, entry-without-snapshot, and
     /// entry-with-snapshot. Mirrors C ca-gateway's `?` for a NULL
@@ -4181,7 +4238,11 @@ ASG(DEFAULT) {
             asg: Some(b"DEFAULT".to_vec()),
             asl: 0,
         }));
-        let hook = build_access_hook(acl, access, upstream_flags(&upstream_write, &upstream_read));
+        let hook = build_access_hook(
+            acl,
+            env_with(access),
+            upstream_flags(&upstream_write, &upstream_read),
+        );
 
         // Privileged user: read granted, write denied (no WRITE rule).
         let alice = hook(b"alice", b"host1");
@@ -4210,7 +4271,11 @@ ASG(DEFAULT) {
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(true));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl { asg: None, asl: 0 }));
-        let hook = build_access_hook(acl, access, upstream_flags(&upstream_write, &upstream_read));
+        let hook = build_access_hook(
+            acl,
+            env_with(access),
+            upstream_flags(&upstream_write, &upstream_read),
+        );
         let d = hook(b"anyone", b"anywhere");
         assert!(d.read && d.write, "allow-all must grant read and write");
     }
@@ -4225,7 +4290,11 @@ ASG(DEFAULT) {
         let upstream_write = Arc::new(AtomicBool::new(false));
         let upstream_read = Arc::new(AtomicBool::new(true));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl { asg: None, asl: 0 }));
-        let hook = build_access_hook(acl, access, upstream_flags(&upstream_write, &upstream_read));
+        let hook = build_access_hook(
+            acl,
+            env_with(access),
+            upstream_flags(&upstream_write, &upstream_read),
+        );
 
         let d = hook(b"alice", b"host1");
         assert!(d.read, "read must still be granted by allow-all");
@@ -4252,7 +4321,11 @@ ASG(DEFAULT) {
         let upstream_write = Arc::new(AtomicBool::new(true));
         let upstream_read = Arc::new(AtomicBool::new(false));
         let acl = Arc::new(ArcSwap::from_pointee(PvAcl { asg: None, asl: 0 }));
-        let hook = build_access_hook(acl, access, upstream_flags(&upstream_write, &upstream_read));
+        let hook = build_access_hook(
+            acl,
+            env_with(access),
+            upstream_flags(&upstream_write, &upstream_read),
+        );
 
         let d = hook(b"alice", b"host1");
         assert!(
@@ -4296,7 +4369,7 @@ ASG(NewGroup) {
         }));
         let hook = build_access_hook(
             acl.clone(),
-            access,
+            env_with(access),
             upstream_flags(&upstream_write, &upstream_read),
         );
 

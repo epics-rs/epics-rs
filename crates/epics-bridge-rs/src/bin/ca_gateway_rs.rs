@@ -36,7 +36,9 @@ struct Args {
     #[arg(long)]
     pvlist: Option<PathBuf>,
 
-    /// Path to .access ACF file
+    /// Path to .access ACF file. It governs the served PVs and the
+    /// gateway's own stat and control PVs. Without one every read is
+    /// allowed and every put refused.
     #[arg(long)]
     access: Option<PathBuf>,
 
@@ -106,7 +108,7 @@ struct Args {
     #[arg(long)]
     cport: Option<u16>,
 
-    /// Read-only mode: reject all puts.
+    /// Read-only mode: reject all puts, those to the control PVs too.
     #[arg(long)]
     read_only: bool,
 

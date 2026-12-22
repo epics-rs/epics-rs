@@ -804,6 +804,7 @@ impl GatewayServer {
 
         // Pre-register stats PVs in shadow database so downstream can read them
         server.stats.publish_initial(&server.shadow_db).await;
+        server.upstream.guard_own_pvs().await;
 
         // Install lazy search resolver: when an unknown name is searched
         // for, check the .pvlist and (if allowed) subscribe upstream.
@@ -2216,7 +2217,8 @@ mod tests {
 
     /// A gateway serving `pvlist` over an in-process upstream server hosting
     /// `hosted`, missing a connect after `connect_timeout`, and that server.
-    /// Its process is the test's own.
+    /// Its process is the test's own. It has no stat PVs, which a reload
+    /// would match on the lane some of these tests hold.
     #[cfg(tokio_backend)]
     async fn gateway_over(
         port: u16,
@@ -2242,6 +2244,7 @@ mod tests {
                 connect_timeout,
                 ..Default::default()
             },
+            stats_prefix: String::new(),
             ..Default::default()
         })
         .await
@@ -3713,5 +3716,115 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(1)).await;
             subscribed = gw.upstream.is_subscribed("GW:present");
         }
+    }
+
+    const OPERATOR_ACF: &str = "UAG(Operators) { raw-e2e }\n\
+        ASG(DEFAULT) { RULE(1, READ) }\n\
+        ASG(Operators) { RULE(1, READ) RULE(1, WRITE) { UAG(Operators) } }\n\
+        ASG(Hidden) { RULE(1, NONE) }\n";
+
+    /// A gateway of no upstream PV under `acf`, none being no access file.
+    #[cfg(tokio_backend)]
+    async fn gateway_under(pvlist: &str, acf: Option<&str>, read_only: bool) -> GatewayServer {
+        let gw = GatewayServer::build(GatewayConfig {
+            pvlist_content: Some(pvlist.to_string()),
+            server_port: Some(0),
+            read_only,
+            ..Default::default()
+        })
+        .await
+        .expect("gateway");
+        if let Some(acf) = acf {
+            let acf = AccessConfig::from_string(acf).expect("ACF parses");
+            gw.access.store(acf).await;
+        }
+        gw
+    }
+
+    /// A client stops the gateway with `quitFlag` only where the access file
+    /// and pvlist grant it the write; refused, it is told so and the gateway
+    /// goes on serving.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_control_pv_takes_a_put_only_from_a_client_granted_write() {
+        use epics_ca_rs::protocol::{
+            CA_PROTO_ECHO, CA_PROTO_WRITE_NOTIFY, ECA_NORMAL, ECA_NOWTACCESS,
+        };
+        use tokio::task::block_in_place;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let quit = async |pvlist: &str, acf: Option<&str>, read_only: bool| {
+            let gw = gateway_under(pvlist, acf, read_only).await;
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+            let stop = gw.shutdown_handle();
+            let served = tokio::spawn(gw.run());
+            let status = block_in_place(|| {
+                let mut circuit = raw_ca::connect_and_handshake(addr);
+                let sid = raw_ca::create_channel(&mut circuit, 1, "gateway:quitFlag");
+                circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE_NOTIFY, sid, 7, 1.0));
+                let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, "the put's answer");
+                let status = u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]]);
+                if status != ECA_NORMAL {
+                    circuit.send(&epics_ca_rs::protocol::CaHeader::new(CA_PROTO_ECHO).to_bytes());
+                    circuit.expect(CA_PROTO_ECHO, "the gateway still serves");
+                }
+                status
+            });
+            if status != ECA_NORMAL {
+                assert!(!served.is_finished(), "a refused put stopped the gateway");
+                stop.request();
+            }
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+                .await
+                .expect("the gateway stops")
+                .expect("run does not panic")
+                .expect("run ends cleanly");
+            status
+        };
+        let operators = "gateway:.* ALLOW Operators 1\n";
+        let everyone = "gateway:.* ALLOW\n";
+
+        assert_eq!(quit(everyone, None, false).await, ECA_NOWTACCESS);
+        assert_eq!(
+            quit(everyone, Some(OPERATOR_ACF), false).await,
+            ECA_NOWTACCESS
+        );
+        assert_eq!(
+            quit(operators, Some(OPERATOR_ACF), true).await,
+            ECA_NOWTACCESS
+        );
+        assert_eq!(quit(operators, Some(OPERATOR_ACF), false).await, ECA_NORMAL);
+    }
+
+    /// Every PV the gateway publishes about itself is under the access file,
+    /// in the group the pvlist served gives it, before a reload and after.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_gateways_own_pvs_follow_the_access_rules_through_a_reload() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let gw = gateway_under("gateway:.* ALLOW Hidden 1\n", Some(OPERATOR_ACF), false).await;
+        let rights = |user: &[u8]| {
+            let mut all: Vec<(bool, bool)> = Vec::new();
+            for name in gw.shadow_db.all_simple_pv_names() {
+                let pv = gw.shadow_db.find_pv(&name).expect("a published PV");
+                let hook = pv.access_hook().expect("an access check on every PV");
+                let decision = hook(user, b"localhost");
+                all.push((decision.read, decision.write));
+            }
+            all.sort_unstable();
+            all.dedup();
+            all
+        };
+        assert_eq!(rights(b"raw-e2e"), [(false, false)]);
+
+        reload(&gw, "gateway:.* ALLOW Operators 1\n").await;
+        assert_eq!(rights(b"raw-e2e"), [(true, true)]);
+        assert_eq!(rights(b"someone"), [(true, false)]);
+
+        reload(&gw, "PV:.* ALLOW\n").await;
+        assert_eq!(rights(b"raw-e2e"), [(false, false)]);
     }
 }

@@ -276,7 +276,8 @@ pub struct GatewayConfig {
     /// C ca-gateway contract — only granted writes whose matched ACF rule
     /// carries `TRAPWRITE` are logged (`gateVc.cc:236`).
     /// [`PutLogScope::AllWrites`] opts into the broader fail-loud audit
-    /// (every attempt, with outcome). Ignored when `putlog_path` is `None`.
+    /// (every attempt, with outcome), for which a client that may read a PV
+    /// is told it may write it. Ignored when `putlog_path` is `None`.
     pub putlog_scope: PutLogScope,
     /// Optional path to a command file processed on SIGUSR1 (Unix only).
     /// Each non-comment line is a [`super::command::GatewayCommand`]. `None`
@@ -3811,11 +3812,22 @@ mod tests {
     /// A gateway of no upstream PV under `acf`, none being no access file.
     #[cfg(tokio_backend)]
     async fn gateway_under(pvlist: &str, acf: Option<&str>, read_only: bool) -> GatewayServer {
-        let gw = GatewayServer::build(GatewayConfig {
+        let config = GatewayConfig {
             pvlist_content: Some(pvlist.to_string()),
-            server_port: Some(0),
             read_only,
             ..Default::default()
+        };
+        gateway_of(config, acf).await
+    }
+
+    /// The gateway `config` describes, on ports of its own, under `acf`,
+    /// none being no access file.
+    #[cfg(tokio_backend)]
+    async fn gateway_of(config: GatewayConfig, acf: Option<&str>) -> GatewayServer {
+        let gw = GatewayServer::build(GatewayConfig {
+            server_port: Some(0),
+            report_path: None,
+            ..config
         })
         .await
         .expect("gateway");
@@ -3824,6 +3836,94 @@ mod tests {
             gw.access.store(acf).await;
         }
         gw
+    }
+
+    /// `--putlog-all` records the put a read-only gateway or the access file
+    /// refuses, and counts it, as it records the one granted; the default
+    /// scope records neither, and the client is refused under both.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_put_log_of_every_write_records_the_refused_ones() {
+        use epics_ca_rs::protocol::{
+            CA_PROTO_WRITE_NOTIFY, ECA_NORMAL, ECA_NOWTACCESS, ECA_PUTFAIL,
+        };
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let refused = Some(("gateway:quitFlag 1 old=0 DENIED", 1));
+        let granted = Some(("gateway:quitFlag 1 old=0 OK", 0));
+        for (scope, asg, read_only, status, logged) in [
+            (
+                PutLogScope::AllWrites,
+                "Operators",
+                true,
+                ECA_PUTFAIL,
+                refused,
+            ),
+            (
+                PutLogScope::AllWrites,
+                "DEFAULT",
+                false,
+                ECA_PUTFAIL,
+                refused,
+            ),
+            (
+                PutLogScope::AllWrites,
+                "Operators",
+                false,
+                ECA_NORMAL,
+                granted,
+            ),
+            (
+                PutLogScope::TrapWrite,
+                "DEFAULT",
+                false,
+                ECA_NOWTACCESS,
+                None,
+            ),
+        ] {
+            let case = format!("{scope:?} {asg} read-only: {read_only}");
+            let dir = tempfile::tempdir().unwrap();
+            let putlog = dir.path().join("put.log");
+            let config = GatewayConfig {
+                pvlist_content: Some(format!("gateway:.* ALLOW {asg} 1\n")),
+                read_only,
+                putlog_path: Some(putlog.clone()),
+                putlog_scope: scope,
+                ..Default::default()
+            };
+            let gw = gateway_of(config, Some(OPERATOR_ACF)).await;
+            let stats = gw.stats.clone();
+            let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+            let stop = gw.shutdown_handle();
+            let served = tokio::spawn(gw.run());
+            let answered = tokio::task::block_in_place(|| {
+                let mut circuit = raw_ca::connect_and_handshake(addr);
+                let sid = raw_ca::create_channel(&mut circuit, 1, "gateway:quitFlag");
+                circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE_NOTIFY, sid, 7, 1.0));
+                let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, "the put's answer");
+                u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]])
+            });
+            stop.request();
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+                .await
+                .expect("the gateway stops")
+                .expect("run does not panic")
+                .expect("run ends cleanly");
+
+            assert_eq!(answered, status, "{case}");
+            let log = std::fs::read_to_string(&putlog).unwrap_or_default();
+            let rejects = stats
+                .read_only_rejects
+                .load(std::sync::atomic::Ordering::Relaxed);
+            match logged {
+                Some((line, counted)) => {
+                    assert!(log.trim_end().ends_with(line), "{case}: {log:?}");
+                    assert_eq!((log.lines().count(), rejects), (1, counted), "{case}");
+                }
+                None => assert_eq!(log, "", "{case}"),
+            }
+        }
     }
 
     /// A client stops the gateway with `quitFlag` only where the access file

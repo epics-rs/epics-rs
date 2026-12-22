@@ -24,7 +24,7 @@
 //! | `<prefix>totalEvents` | Long | Cumulative event count |
 //! | `<prefix>heartbeat` | Long | Incrementing heartbeat counter |
 //! | `<prefix>putCount` | Long | Cumulative put count (for putlog) |
-//! | `<prefix>readOnlyRejects` | Long | Puts rejected because read_only=true |
+//! | `<prefix>readOnlyRejects` | Long | Puts the access check refused after the client was granted the write (all of them under `--putlog-all`) |
 //! | `<prefix>perHostConnections` | Long | Distinct downstream client hosts |
 //!
 //! C++ ca-gateway compatibility aliases — kept so dashboards
@@ -147,7 +147,7 @@ pub struct Stats {
     pub total_events: AtomicU64,
     /// Cumulative put count.
     pub put_count: AtomicU64,
-    /// Puts rejected because gateway is in read-only mode.
+    /// Puts [`Self::record_readonly_reject`] counted.
     pub read_only_rejects: AtomicU64,
     /// Heartbeat counter.
     pub heartbeat: AtomicU64,
@@ -279,7 +279,9 @@ impl Stats {
         self.loop_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record a put that was rejected by read-only mode.
+    /// Record a put the access check refused: under a put log of every write
+    /// each one, else only one a reload refuses before its client has been
+    /// told of the change, as the CA server answers the others itself.
     pub fn record_readonly_reject(&self) {
         self.read_only_rejects.fetch_add(1, Ordering::Relaxed);
     }

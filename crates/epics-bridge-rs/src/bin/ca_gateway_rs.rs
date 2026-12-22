@@ -58,6 +58,11 @@ struct Args {
     /// Broaden `--putlog` to a fail-loud audit: record every client write
     /// attempt — including access-denied and upstream-failed writes — with
     /// its `OK`/`DENIED`/`FAILED` outcome. Not the C ca-gateway contract.
+    ///
+    /// A client told it may not write sends no put, so one that may read a
+    /// PV is told it may write it too; its put is refused with
+    /// `ECA_PUTFAIL` and logged `DENIED`. A client that may not read is
+    /// still told it may do neither, and nothing of it is logged.
     #[arg(long)]
     putlog_all: bool,
 

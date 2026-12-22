@@ -1072,8 +1072,19 @@ impl WriteHookEnv {
         permit.allowed.then_some(permit)
     }
 
+    /// Whether the put log records each write a client attempts, whatever
+    /// becomes of it.
+    fn audits_every_write(&self) -> bool {
+        self.putlog.is_some() && self.putlog_scope == PutLogScope::AllWrites
+    }
+
     /// The rights a client is told: the policy's to the PV admitted as `acl`,
     /// and `source`'s, the ones what serves the PV has.
+    ///
+    /// A client told it may not write sends no put, and the CA server hands
+    /// none on, so under [`Self::audits_every_write`] one that may read is
+    /// told it may write: [`ClientWrite::admit`] refuses its put and logs it.
+    /// One that may not read is not, since the CA server lets a writer read.
     fn rights(
         &self,
         acl: Option<&PvAcl>,
@@ -1088,8 +1099,8 @@ impl WriteHookEnv {
                 .all(|(asg, asl)| access.can_read(asg, asl, user, host));
         let write = source.write && self.permit(&access, acl, user, host).is_some();
         AccessDecision {
-            read: read && source.read,
-            write: self.permit(acl, user, host).is_some() && source.write,
+            read,
+            write: write || (read && self.audits_every_write()),
         }
     }
 }
@@ -4288,6 +4299,48 @@ ASG(DEFAULT) {
         );
         let d = hook(b"anyone", b"anywhere");
         assert!(d.read && d.write, "allow-all must grant read and write");
+    }
+
+    /// Under a put log of every write a client that may read the PV is told
+    /// it may write it, whoever refuses the write, so that it sends the put
+    /// the log is to record; one that may not read is told neither. Under
+    /// any other put log, or none, it is told what it may do.
+    #[test]
+    fn an_audit_of_every_write_tells_a_reader_it_may_write() {
+        const NO_WRITE: &str = "ASG(DEFAULT) { RULE(1, READ) }";
+        const NOTHING: &str = "ASG(DEFAULT) { RULE(1, NONE) }";
+        const BOTH: &str = "ASG(DEFAULT) { RULE(1, WRITE) }";
+        let dir = tempfile::tempdir().unwrap();
+        let putlog = Some(Arc::new(PutLog::new(dir.path().join("put.log"))));
+        let up = |read, write| AccessRights { read, write };
+        for (acf, upstream, told, audited) in [
+            (BOTH, up(true, true), (true, true), (true, true)),
+            (NO_WRITE, up(true, true), (true, false), (true, true)),
+            (BOTH, up(true, false), (true, false), (true, true)),
+            (NOTHING, up(true, true), (false, false), (false, false)),
+            (BOTH, up(false, false), (false, false), (false, false)),
+        ] {
+            for (putlog, scope, want) in [
+                (&putlog, PutLogScope::AllWrites, audited),
+                (&None, PutLogScope::AllWrites, told),
+                (&putlog, PutLogScope::TrapWrite, told),
+            ] {
+                let access = AccessConfig::from_string(acf).expect("ACF parses");
+                let env = WriteHookEnv {
+                    putlog: putlog.clone(),
+                    putlog_scope: scope,
+                    ..env_with(Arc::new(AccessSlot::new(access)))
+                };
+                let acl = Arc::new(ArcSwap::from_pointee(PvAcl { asg: None, asl: 0 }));
+                let decision = build_access_hook(acl, env, move || upstream)(b"u", b"h");
+                assert_eq!(
+                    (decision.read, decision.write),
+                    want,
+                    "{acf} {scope:?} logged: {}",
+                    putlog.is_some()
+                );
+            }
+        }
     }
 
     /// when upstream write-access is denied (e.g. upstream IOC

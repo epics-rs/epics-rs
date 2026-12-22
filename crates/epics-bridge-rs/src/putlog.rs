@@ -33,7 +33,9 @@
 //!   record *every* client write attempt with the put value, the cached
 //!   `old=` value, and its outcome (`OK` / `FAILED` / `DENIED`), including
 //!   access-denied and upstream-failed writes — a fail-loud superset that
-//!   is not the C contract:
+//!   is not the C contract. A client is told it may write each PV it may
+//!   read, since it would send no put otherwise; one that may not read the
+//!   PV is refused by the CA server, unlogged:
 //!
 //!   ```text
 //!   Apr 09 14:35:22 guest@1.2.3.4 PRESSURE:cmd 100.0 old=? DENIED

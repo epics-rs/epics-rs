@@ -107,6 +107,7 @@ CLI options:
 | `--access <FILE>` | Path to `.access` ACF file (default: `gateway.access` in the working directory, if there is one), which governs the served PVs and the gateway's own stat and control PVs; without one every read is allowed and every put refused |
 | `--preload <FILE>` | Pre-subscribe upstream PVs (one per line) |
 | `--putlog <FILE>` | Put-event audit log file |
+| `--putlog-all` | Log every write attempt with its outcome; a client is told it may write each PV it may read, and a refused put ends `ECA_PUTFAIL` |
 | `--port <N>` | CA server port; omitted takes `EPICS_CAS_SERVER_PORT`, then `EPICS_CA_SERVER_PORT`, then 5064; 0 binds an ephemeral port |
 | `--read-only` | Reject all client puts, those to the control PVs too |
 | `--no-stats` | Disable `gateway:*` stats PVs |

@@ -120,8 +120,8 @@ EPICS_CA_USE_SHELL_VARS=YES caget-rs '${DETECTOR}:VAL'
 ### `EPICS_CAS_INTF_ADDR_LIST` (libca)
 
 Whitespace-separated IPv4 addresses to bind UDP responder sockets on.
-Default: `0.0.0.0` (one socket on all interfaces). Each entry spawns
-a separate UDP responder task — use this on multi-NIC IOCs that need
+Default: `0.0.0.0` (one socket on all interfaces). Each entry gets
+UDP responder threads of its own — use this on multi-NIC IOCs that need
 to answer searches from multiple subnets reliably.
 
 ```bash

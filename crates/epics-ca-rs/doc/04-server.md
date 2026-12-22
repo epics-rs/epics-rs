@@ -327,19 +327,20 @@ goes straight to the outbox, as pcas answers on the stream.
 `EPICS_CAS_INTF_ADDR_LIST` (default: `0.0.0.0`): a socket on the
 interface's own address and, for a listed address, a second one on its
 broadcast address, except on Windows. Multicast groups in the list are
-joined on the interface sockets. `run_udp_search_responder` runs one task
-per responder, which answers SEARCH requests from either socket. A reply
-always leaves through the interface's own socket, as C's does
-(`cast_server.c:127`), so it carries an address the server listens on. The
-first responder to end ends the server.
+joined on the interface sockets. `run_udp_search_responder` runs one thread
+per socket, C's `CAS-UDP` and `CAS-UDP2`: a search storm then costs the
+circuits no worker of the runtime. A lookup that has to wait goes on as a
+task there and hands its answer back. A reply always leaves through the
+interface's own socket, as C's does (`cast_server.c:127`), so it carries an
+address the server listens on. The first thread to end ends the server.
 
 ```rust
 loop {
-    let (len, src) = socket.recv_from(&mut buf).await?;
+    let (len, src) = socket.recv_from(&mut buf)?;
     if ignore_addrs.contains(src.ip()) { continue; }
     for each framed CA_PROTO_SEARCH in buf {
         let pv_name = parse_payload(...);
-        if db.has_name(&pv_name).await {
+        if db.has_name(&pv_name) {
             send_search_reply(...);                  // VERSION + SEARCH + 8B
         } else if hdr.data_type == CA_DO_REPLY {
             send_not_found(...);                     // NOT_FOUND header

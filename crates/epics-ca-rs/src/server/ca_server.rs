@@ -1326,9 +1326,6 @@ impl CaServer {
             });
         }
 
-        // Spawn UDP responder as its own task so its waker isn't multiplexed
-        // through a select! branch (which can drop/replace wakers between polls
-        // and miss edge-triggered epoll events).
         let ignore_addrs = udp_cfg.ignore_addrs.clone();
         let udp_reactor = seam_reactor.clone();
         let udp_handle = started.spawn(async move {

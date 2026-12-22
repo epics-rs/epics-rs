@@ -195,7 +195,7 @@ const CAS_TCP_PRIORITY: ThreadPriority =
 /// traffic from every client on the subnet, and a search storm the server did
 /// not ask for must not be able to starve an accept, a command dispatch or a
 /// monitor send.
-const CAS_UDP_PRIORITY: ThreadPriority =
+pub(super) const CAS_UDP_PRIORITY: ThreadPriority =
     ThreadPriority::Custom(ThreadPriority::CaServerLow.value() - 4);
 
 /// The EPICS priority the `CAS-beacon` sender runs at: `threadPrios[3]`

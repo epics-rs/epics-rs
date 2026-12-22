@@ -1,9 +1,11 @@
 // The responder binder below is the one both drivers serve from: it binds
 // `std::net` sockets through `runtime::socket`, which builds on every target.
-// The async front-end wraps them for its `tokio::net` recv loops; the blocking
-// driver (`server::blocking_serving`) runs a thread per socket. The
-// decode/shape logic (`SearchReplyBatch`, `parse_search_datagram`,
-// `shape_search_reply_dg`) further down is shared the same way.
+// Both run a thread per socket: the async driver the ones below, the blocking
+// driver its own (`server::blocking_serving`). The decode/shape logic
+// (`SearchReplyBatch`, `parse_search_datagram`, `shape_search_reply_dg`)
+// further down is shared the same way.
+#[cfg(tokio_backend)]
+use futures_util::StreamExt;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 #[cfg(tokio_backend)]
@@ -13,9 +15,13 @@ use crate::protocol::*;
 #[cfg(tokio_backend)]
 use crate::server::pause;
 use epics_base_rs::error::CaResult;
-use epics_base_rs::net::{PortOrigin, PortUse, port_held};
 #[cfg(tokio_backend)]
-use epics_base_rs::net::{enable_so_rxq_ovfl_for_socket, recv_from_with_drop_count_socket};
+use epics_base_rs::net::enable_so_rxq_ovfl_for_socket;
+#[cfg(all(tokio_backend, not(unix)))]
+use epics_base_rs::net::recv_from_with_drop_count_socket;
+#[cfg(all(tokio_backend, unix))]
+use epics_base_rs::net::udp_rx;
+use epics_base_rs::net::{PortOrigin, PortUse, port_held};
 use epics_base_rs::server::database::{NameSearch, PvDatabase};
 
 /// Decide the UDP responder sockets to open: one `(bind_ip,
@@ -308,8 +314,10 @@ fn bind_responder_set(
     Ok(SetBind::Bound(BoundUdp { responders, port }))
 }
 
-/// Run the recv loops of responders already bound by
-/// [`bind_udp_responders`].
+/// Serve the responders already bound by [`bind_udp_responders`], each socket on
+/// a thread of its own, until the call's future is dropped. As a task, the loop
+/// would hold a worker of `reactor` for as long as a search storm keeps the
+/// socket's queue from emptying, and with it circuits, timers and the exit.
 ///
 /// `ignore_addrs` filters out source addresses that should never receive
 /// search replies (EPICS_CAS_IGNORE_ADDR_LIST).
@@ -325,23 +333,30 @@ pub async fn run_udp_search_responder(
     tcp_port: u16,
     ignore_addrs: Vec<Ipv4Addr>,
 ) -> CaResult<()> {
-    // Every interface's responder, aborted with the call's future: C ends
-    // `cast_server` with the thread.
-    let mut responders = epics_base_rs::runtime::task::TaskSet::new();
-    for responder in bound.responders {
-        responders.spawn(
-            reactor,
-            run_single_responder(db.clone(), responder, tcp_port, ignore_addrs.clone()),
-        );
+    let mut serving = futures_util::stream::FuturesUnordered::new();
+    for BoundResponder {
+        bind_ip,
+        socket,
+        bcast,
+    } in bound.responders
+    {
+        let responder = Arc::new(SearchResponder {
+            reply: socket.clone(),
+            db: db.clone(),
+            bind_ip,
+            tcp_port,
+            ignore_addrs: ignore_addrs.clone(),
+            udp_rl: UdpRateLimiter::from_env(),
+            reactor: reactor.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        });
+        serving.push(responder.clone().start(socket, "CAS-UDP")?);
+        if let Some(bcast) = bcast {
+            serving.push(responder.start(bcast, "CAS-UDP2")?);
+        }
     }
     // None returns while it serves, so the first to end has failed.
-    match responders.join_next().await {
-        Some(Ok(result)) => result,
-        Some(Err(e)) => Err(epics_base_rs::error::CaError::Io(std::io::Error::other(
-            e.to_string(),
-        ))),
-        None => Ok(()),
-    }
+    serving.next().await.unwrap_or(Ok(()))
 }
 
 /// What `rsrv_init` prints when an interface bound to a specific address has
@@ -508,76 +523,110 @@ fn bind_single_responder(
     })
 }
 
-#[cfg(tokio_backend)]
-async fn run_single_responder(
-    db: Arc<PvDatabase>,
-    responder: BoundResponder,
-    tcp_port: u16,
-    ignore_addrs: Vec<Ipv4Addr>,
-) -> CaResult<()> {
-    let BoundResponder {
-        bind_ip,
-        socket,
-        bcast,
-    } = responder;
-    let socket = reactor_socket(&socket, bind_ip)?;
-    let bcast = bcast.map(|b| reactor_socket(&b, bind_ip)).transpose()?;
-    let responder = SearchResponder {
-        reply: socket.clone(),
-        db,
-        bind_ip,
-        tcp_port,
-        ignore_addrs,
-        udp_rl: UdpRateLimiter::from_env(),
-    };
-    let primary = responder.recv_loop(&socket, "CAS-UDP");
-
-    match bcast {
-        Some(bsock) => {
-            let secondary = responder.recv_loop(&bsock, "CAS-UDP2");
-            // First task to error wins; the other is dropped when this
-            // future returns. tokio::try_join is `Drop` on cancel, so the
-            // surviving loop's recv() future cancels cleanly.
-            tokio::try_join!(primary, secondary).map(|_| ())
-        }
-        None => primary.await,
-    }
-}
-
 /// What the two receive loops of one interface share.
 #[cfg(tokio_backend)]
 struct SearchResponder {
     /// The interface's own socket, which answers whichever of the two was
     /// read (C `reply_sock = conf->udp`, `cast_server.c:127`).
-    reply: Arc<UdpSocket>,
+    reply: Arc<std::net::UdpSocket>,
     db: Arc<PvDatabase>,
     bind_ip: Ipv4Addr,
     tcp_port: u16,
     ignore_addrs: Vec<Ipv4Addr>,
     udp_rl: UdpRateLimiter,
+    /// The server's, for the lookups that wait.
+    reactor: epics_base_rs::runtime::task::Reactor,
+    /// The same, for what a lookup's first poll spawns or times.
+    runtime: tokio::runtime::Handle,
 }
 
-/// A bound responder socket on the reactor: a descriptor of its own, since
-/// `run` may start more than once over the same [`BoundUdp`].
+/// Where a search thread waits, on a runtime of its own. A wait ends with
+/// `None` once the service is over.
 #[cfg(tokio_backend)]
-fn reactor_socket(socket: &std::net::UdpSocket, bind_ip: Ipv4Addr) -> CaResult<Arc<UdpSocket>> {
-    let own = socket.try_clone()?;
-    own.set_nonblocking(true)?;
-    let socket = UdpSocket::from_std(own)?;
-    // pvxs `udp_collector.cpp::UDPCollector::UDPCollector` parity
-    // (commit a064677e3625): opt the kernel into SO_RXQ_OVFL so each
-    // recvmsg surfaces the per-socket dropped-datagram counter as a
-    // cmsg. No-op on non-Linux. Diagnostic-only; failure to enable
-    // is logged at trace and the responder continues normally.
-    if let Err(e) = enable_so_rxq_ovfl_for_socket(&socket) {
-        tracing::trace!(
-            target: "epics_ca_rs::server::udp",
-            %bind_ip,
-            error = %e,
-            "SO_RXQ_OVFL enable failed (non-fatal)"
-        );
+struct Waits {
+    runtime: tokio::runtime::Runtime,
+    over: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+}
+
+#[cfg(tokio_backend)]
+impl Waits {
+    fn on<T>(&mut self, work: impl Future<Output = T>) -> Option<T> {
+        self.runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = &mut self.over => None,
+                done = work => Some(done),
+            }
+        })
     }
-    Ok(Arc::new(socket))
+
+    fn unless_over(&mut self) -> Option<()> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        matches!(self.over.try_recv(), Err(TryRecvError::Empty)).then_some(())
+    }
+}
+
+/// A responder socket as its search thread waits on it: for datagrams alone.
+/// The room a reply leaves behind is an event too, and tokio's socket asks for
+/// it, so that each reply would wake a thread for nothing.
+#[cfg(tokio_backend)]
+struct SearchSocket {
+    #[cfg(unix)]
+    socket: tokio::io::unix::AsyncFd<Arc<std::net::UdpSocket>>,
+    #[cfg(not(unix))]
+    socket: UdpSocket,
+}
+
+#[cfg(tokio_backend)]
+impl SearchSocket {
+    /// `socket`, which does not block, on the runtime this is called in.
+    fn new(socket: &Arc<std::net::UdpSocket>, bind_ip: Ipv4Addr) -> std::io::Result<Self> {
+        let own = UdpSocket::from_std(socket.try_clone()?)?;
+        // pvxs `udp_collector.cpp::UDPCollector::UDPCollector` parity
+        // (commit a064677e3625): opt the kernel into SO_RXQ_OVFL so each
+        // recvmsg surfaces the per-socket dropped-datagram counter as a
+        // cmsg. No-op on non-Linux. Diagnostic-only; failure to enable
+        // is logged at trace and the responder continues normally.
+        if let Err(e) = enable_so_rxq_ovfl_for_socket(&own) {
+            tracing::trace!(
+                target: "epics_ca_rs::server::udp",
+                %bind_ip,
+                error = %e,
+                "SO_RXQ_OVFL enable failed (non-fatal)"
+            );
+        }
+        #[cfg(unix)]
+        let own = {
+            let datagrams = tokio::io::Interest::READABLE;
+            // SAFETY: the `AsyncFd` holds the socket, so its descriptor stays
+            // open, and gives it out by `&` alone, so it stays the same one.
+            unsafe { tokio::io::unix::AsyncFd::register_with_interest(socket.clone(), datagrams) }?
+        };
+        Ok(Self { socket: own })
+    }
+
+    /// A datagram already queued.
+    fn queued(&self, buf: &mut [u8]) -> Option<(usize, SocketAddr)> {
+        #[cfg(unix)]
+        let read = |socket: &Arc<std::net::UdpSocket>| socket.recv_from(buf);
+        #[cfg(unix)]
+        let read = self.socket.try_io(tokio::io::Interest::READABLE, read);
+        #[cfg(not(unix))]
+        let read = self.socket.try_recv_from(buf);
+        read.ok()
+    }
+
+    /// The next datagram and the count of those the socket dropped.
+    async fn next(&self, buf: &mut [u8]) -> std::io::Result<(usize, SocketAddr, u32)> {
+        #[cfg(unix)]
+        {
+            let read = |socket: &Arc<std::net::UdpSocket>| udp_rx::recv(socket, buf);
+            let datagram = self.socket.async_io(tokio::io::Interest::READABLE, read);
+            datagram.await.map(|d| (d.len, d.src, d.drops))
+        }
+        #[cfg(not(unix))]
+        recv_from_with_drop_count_socket(&self.socket, buf).await
+    }
 }
 
 /// Build and configure the per-bind UDP socket. Centralised so the
@@ -730,7 +779,7 @@ fn bind_responder_socket(
 // traffic and emitted duplicate replies. C `caservertask.c:634-666`
 // has no such per-group socket — it joins every `casMCastAddrList`
 // group on the single `conf->udp` socket of each interface entry.
-// `run_single_responder` now owns the joins for both specific and
+// `bind_single_responder` now owns the joins for both specific and
 // wildcard interfaces, matching C.
 
 /// Cross-datagram accumulator for the UDP SEARCH responder: the reply
@@ -759,21 +808,16 @@ impl SearchReplyBatch {
     /// Shape the trailing (post-last-flush) batch into its on-wire bytes,
     /// or `None` when empty. The blocking responder
     /// (`crate::server::blocking`) calls this to emit the final datagram
-    /// after [`parse_search_datagram`] returns; the async responder does the
-    /// equivalent through `flush_send_buf`. Encapsulates the private batch
+    /// after [`parse_search_datagram`] returns. Encapsulates the private batch
     /// fields so the shaping stays in one place.
     pub(crate) fn shape_trailing(&self) -> Option<Vec<u8>> {
         shape_search_reply_dg(&self.send_buf, self.last_version)
     }
 
     /// Shape the current batch into its on-wire datagram (or `None` when
-    /// empty), then reset the batch to empty. The blocking responder
-    /// (`crate::server::blocking`) calls this to flush at a coalescing-group
-    /// boundary — a recv-queue drain (FIONREAD == 0), a peer change, or
-    /// shutdown — which is byte-equivalent to the async responder's
-    /// `flush_send_buf` (shape + `send_buf.clear()`) followed by the
-    /// peer-change `last_version` reset (`recv_loop`,
-    /// udp.rs:846-849). Resetting the whole batch keeps the invariant "a
+    /// empty), then reset the batch to empty. Both responders call this to
+    /// flush at a coalescing-group boundary — a recv-queue drain, a peer change,
+    /// or shutdown. Resetting the whole batch keeps the invariant "a
     /// non-empty batch's `client_*` echo state belongs to its own replies"
     /// true by construction for the next group.
     pub(crate) fn take_reply(&mut self) -> Option<Vec<u8>> {
@@ -873,7 +917,7 @@ impl DeferredSearch {
 /// Parse one inbound UDP datagram's CA messages (VERSION + SEARCH),
 /// appending SEARCH-reply bytes to `batch`. This is the shared
 /// decode/respond core of the CA UDP name-search responder: the async
-/// reactor front-end (`recv_loop`) and the blocking thread-per-client
+/// driver (`SearchResponder::serve`) and the blocking thread-per-client
 /// front-end (`crate::server::blocking`, the embedded-target server) both
 /// call it, so a search reply is byte-identical on either path.
 ///
@@ -1130,193 +1174,221 @@ impl SearchResponder {
         allowed
     }
 
-    /// `role` is C's own name for the thread this loop replaces: `CAS-UDP`
-    /// for an interface's primary socket, `CAS-UDP2` for its broadcast
-    /// secondary (`caservertask.c:723`, `:733`). It is the watchdog row's
-    /// name, so the two sockets of one interface are told apart in the report.
-    async fn recv_loop(&self, socket: &UdpSocket, role: &'static str) -> CaResult<()> {
-        let Self {
-            reply,
-            db,
-            bind_ip,
-            tcp_port,
-            ..
-        } = self;
+    /// Read `socket` on a thread of its own until the returned future is
+    /// dropped. The future ends when the thread does.
+    ///
+    /// `role` is C's own name for the thread: `CAS-UDP` for an interface's
+    /// primary socket, `CAS-UDP2` for its broadcast secondary
+    /// (`caservertask.c:723`, `:733`).
+    fn start(
+        self: Arc<Self>,
+        socket: Arc<std::net::UdpSocket>,
+        role: &'static str,
+    ) -> CaResult<impl Future<Output = CaResult<()>> + Send + use<>> {
+        use epics_base_rs::runtime::task::{StackSizeClass, spawn_thread_without_runtime};
+        let (stop, over) = tokio::sync::oneshot::channel();
+        let (ends, ended) = tokio::sync::oneshot::channel();
+        spawn_thread_without_runtime(
+            role.to_string(),
+            crate::server::blocking::CAS_UDP_PRIORITY,
+            StackSizeClass::Medium,
+            move || {
+                let _ = ends.send(self.serve(&socket, role, over));
+            },
+        )?;
+        Ok(async move {
+            let _stop: tokio::sync::oneshot::Sender<std::convert::Infallible> = stop;
+            ended.await.unwrap_or_else(|_| {
+                Err(epics_base_rs::error::CaError::Io(std::io::Error::other(
+                    format!("{role} thread panicked"),
+                )))
+            })
+        })
+    }
+
+    fn serve(
+        &self,
+        socket: &Arc<std::net::UdpSocket>,
+        role: &str,
+        over: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+    ) -> CaResult<()> {
         // C's UDP name-search thread registers with the watchdog through the same
         // `casAttachThreadToClient` its TCP siblings use — `cast_server.c:151`
         // builds a `client` for the datagram socket and attaches this thread to
         // it. Unbounded: the loop parks in `recv_from`, and an IOC nobody is
         // searching for is quiet rather than wedged.
         let _watched = epics_base_rs::runtime::taskwd::taskwd_insert(
-            format!("{role} {bind_ip}"),
+            format!("{role} {}", self.bind_ip),
             epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
             None,
         );
-        // 64 KB receive buffer — IPv4 maximum datagram size. The previous
-        // 4 KB cap silently truncated bursts of multi-PV searches in
-        // active facilities (each search message is ~24 bytes inc. PV
-        // name; 4 KB held ~150 PVs while a typical site burst is many
-        // hundreds, especially during gateway restart storms). 64 KB
-        // matches the kernel ceiling without risking truncation.
-        // Heap-allocated because 64 KB on the per-task stack is large
-        // and the `Box<[u8]>` cost is amortized over the listener's
-        // lifetime — one allocation, reused on every recv.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        for used in [socket, &self.reply] {
+            used.set_nonblocking(true)?;
+        }
+        let socket = {
+            let _entered = runtime.enter();
+            SearchSocket::new(socket, self.bind_ip)?
+        };
+        match self.answer_searches(&socket, &mut Waits { runtime, over }) {
+            None => Ok(()),
+            Some(never) => match never {},
+        }
+    }
+
+    /// Reply to a search that waited, giving its place back after.
+    fn answer(&self, place: WaitingPlace, waits: &mut Waits) -> Option<()> {
+        let (peer, dg) = place.reply(self.tcp_port);
+        self.send(peer, &dg, waits)
+    }
+
+    /// Send a reply, waiting only where the socket has no room for it. On
+    /// failure, log at warn level instead of silently discarding
+    /// (`caserverio.c:214-222` `errlogPrintf` parity).
+    fn send(&self, peer: SocketAddr, dg: &[u8], waits: &mut Waits) -> Option<()> {
+        let mut sent = self.reply.send_to(dg, peer);
+        if matches!(&sent, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock) {
+            sent = waits.on(async {
+                let reply = UdpSocket::from_std(self.reply.try_clone()?)?;
+                reply.send_to(dg, peer).await
+            })?;
+        }
+        if let Err(e) = sent {
+            tracing::warn!(
+                target: "epics_ca_rs::server::udp",
+                bind_ip = %self.bind_ip,
+                dst = %peer,
+                payload_len = dg.len(),
+                error = %e,
+                "CA server UDP SEARCH-reply batch send failed"
+            );
+            metrics::counter!("ca_server_udp_search_reply_send_failures_total").increment(1);
+        }
+        Some(())
+    }
+
+    /// Ends with `None`, once the service is over.
+    fn answer_searches(
+        &self,
+        socket: &SearchSocket,
+        waits: &mut Waits,
+    ) -> Option<std::convert::Infallible> {
+        enum Next {
+            Datagram(std::io::Result<(usize, SocketAddr, u32)>),
+            Answer((SocketAddr, Vec<u8>)),
+        }
+        let bind_ip = &self.bind_ip;
+        // IPv4's largest datagram, so that no burst of searches is cut.
         let mut buf = vec![0u8; 64 * 1024];
 
         // Tracks the previously-observed SO_RXQ_OVFL counter for this
         // socket. Logged on transitions only — pvxs `udp_collector.cpp:55-67`.
         let mut prev_drops: u32 = 0;
 
-        // secondary buffer for peek-and-drain across queued
-        // inbounds. Heap-allocated once and reused on every iteration.
-        let mut peek_buf = vec![0u8; 64 * 1024];
+        // C sends one datagram for all that a client asked in a row: it holds
+        // the replies until the queue is empty or another client's datagram
+        // comes (`cast_server.c:205-214`, `:266-281`).
+        let mut batch = SearchReplyBatch::default();
+        let mut held_for: Option<SocketAddr> = None;
 
-        // The searches resolving on their own ([`DeferredSearch`]), ended with
-        // this loop so none replies from a responder that stopped.
-        let mut resolving = tokio::task::JoinSet::new();
+        let mut ready: Vec<Vec<u8>> = Vec::new();
+        let mut deferred = Vec::new();
+        let (found, mut answers) = tokio::sync::mpsc::unbounded_channel::<(SocketAddr, Vec<u8>)>();
 
         loop {
-            while resolving.try_join_next().is_some() {}
-            // C `cast_server.c:171-179`: a UDP recv error never exits the cast
-            // server thread — it logs and sleeps 1 s, then keeps receiving. On
-            // Windows, `WSAECONNRESET` (os error 10054) surfaces here whenever an
-            // earlier send from this socket drew an ICMP port-unreachable
-            // (KB263823); on Linux a connected-socket ICMP shows as
-            // `ECONNREFUSED`. Propagating the error instead killed the SEARCH
-            // responder for the rest of the server's life.
-            let (len, src, drops) = match recv_from_with_drop_count_socket(socket, &mut buf).await {
-                Ok(v) => v,
-                Err(e) => {
-                    tracing::warn!(
-                        target: "epics_ca_rs::server::udp",
-                        %bind_ip,
-                        "CAS: UDP recv error: {e}"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    continue;
+            // Here and not only in a wait: with datagrams queued there is none.
+            waits.unless_over()?;
+            while let Ok(place) = answers.try_recv() {
+                self.answer(place, waits)?;
+            }
+            let queued = socket.queued(&mut buf);
+            if let Some(peer) = held_for
+                && queued.is_none_or(|(_, src)| src != peer)
+            {
+                held_for = None;
+                if let Some(dg) = batch.take_reply() {
+                    self.send(peer, &dg, waits)?;
+                }
+            }
+            let (len, src) = match queued {
+                Some(datagram) => datagram,
+                None => {
+                    let next = waits.on(async {
+                        tokio::select! {
+                            biased;
+                            Some(place) = answers.recv() => Next::Found(place),
+                            datagram = socket.next(&mut buf) => Next::Datagram(datagram),
+                        }
+                    })?;
+                    match next {
+                        Next::Found(place) => {
+                            self.answer(place, waits)?;
+                            continue;
+                        }
+                        // C `cast_server.c:171-179`: a UDP recv error never exits
+                        // the cast server thread — it logs and sleeps 1 s, then
+                        // keeps receiving. On Windows, `WSAECONNRESET` (os error
+                        // 10054) surfaces here whenever an earlier send from this
+                        // socket drew an ICMP port-unreachable (KB263823); on
+                        // Linux a connected-socket ICMP shows as `ECONNREFUSED`.
+                        Next::Datagram(Err(e)) => {
+                            tracing::warn!(
+                                target: "epics_ca_rs::server::udp",
+                                %bind_ip,
+                                "CAS: UDP recv error: {e}"
+                            );
+                            waits.on(tokio::time::sleep(std::time::Duration::from_secs(1)))?;
+                            continue;
+                        }
+                        Next::Datagram(Ok((len, src, drops))) => {
+                            if drops != 0 && drops != prev_drops {
+                                tracing::debug!(
+                                    target: "epics_ca_rs::server::udp",
+                                    %bind_ip,
+                                    prev = prev_drops,
+                                    drops,
+                                    "CA server UDP search responder buffer overflow"
+                                );
+                            }
+                            prev_drops = drops;
+                            (len, src)
+                        }
+                    }
                 }
             };
-            if drops != 0 && drops != prev_drops {
-                tracing::debug!(
-                    target: "epics_ca_rs::server::udp",
-                    %bind_ip,
-                    prev = prev_drops,
-                    drops,
-                    "CA server UDP search responder buffer overflow"
-                );
-            }
-            prev_drops = drops;
-
             if !self.admits(&src) {
                 continue;
             }
-
-            // per-(src, batch) state that survives across queued
-            // same-src inbounds. Pre-fix Rust created a fresh send_buf
-            // per inbound and flushed immediately, so a search storm of
-            // N small datagrams from the same client yielded N reply
-            // datagrams. C `cast_server.c:266-281` only flushes when
-            // FIONREAD reports the recv queue is drained OR the peer
-            // changes. Mirror that: accumulate same-src replies across
-            // peeked inbounds; flush on peer change or queue drain.
-            let mut current_src = src;
-            // Owned copy of the current inbound so subsequent
-            // `try_recv_from(&mut peek_buf)` peeks don't conflict with
-            // the parse borrow. Reused via `clear()` + `extend_from_slice`.
-            let mut current_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-            current_buf.extend_from_slice(&buf[..len]);
-            // Reply batch + per-datagram VERSION-echo state, persisted across
-            // this inbound and any same-source datagrams drained below, so a
-            // search storm of N same-peer datagrams yields ONE outbound — C
-            // `cast_server.c:266-281` accumulates into one `cas_send_dg_msg`.
-            let mut batch = SearchReplyBatch::default();
-            'parse: loop {
-                let mut ready: Vec<Vec<u8>> = Vec::new();
-                let mut deferred = Vec::new();
+            held_for = Some(src);
+            {
+                // Not in a wait: a lookup may block its thread, which a runtime
+                // allows only outside `block_on`.
+                let _entered = self.runtime.enter();
                 parse_search_datagram(
-                    &current_buf,
-                    db,
-                    *tcp_port,
-                    current_src,
+                    &buf[..len],
+                    &self.db,
+                    self.tcp_port,
+                    src,
                     &mut batch,
                     &mut ready,
                     &mut deferred,
                 );
-                // Send this datagram's over-threshold batches to its peer. C
-                // `cas_send_dg_msg` flushes each full batch as it is built
-                // (`caserverio.c:280-294`); the trailing partial batch is flushed
-                // by the peer-change / queue-drain logic below.
-                for dg in ready.drain(..) {
-                    send_reply_dg(reply, current_src, &dg, bind_ip).await;
-                }
-                for search in deferred {
-                    let (reply, bind_ip) = (reply.clone(), *bind_ip);
-                    resolving.spawn(async move {
-                        if let Some((peer, dg)) = search.resolve().await {
-                            send_reply_dg(&reply, peer, &dg, &bind_ip).await;
+            }
+            for dg in ready.drain(..) {
+                self.send(src, &dg, waits)?;
+            }
+            for search in deferred.drain(..) {
+                let found = found.clone();
+                self.reactor.spawn(async move {
+                    tokio::select! {
+                        () = found.closed() => {}
+                        answer = search.resolve() => if let Some(answer) = answer {
+                            let _ = found.send(answer);
                         }
-                    });
-                }
-                // peek for queued inbounds. C `cast_server.c:266-281`
-                // calls `socket_ioctl(FIONREAD, &nchars)` after each
-                // `camessage()` and ONLY flushes `cas_send_dg_msg` when
-                // `nchars == 0` or the peer changes. Mirror that — drain
-                // queued same-src inbounds into the same `send_buf` so a
-                // search storm of N small same-peer datagrams yields ONE
-                // outbound, not N. Different-src peeks flush the current
-                // batch and start a fresh one for the new src.
-                //
-                // a queued datagram that is rejected (ignore-list,
-                // rate limit) must NOT restart the parser
-                // over the *previous* datagram's bytes still sitting in
-                // `current_buf`, and must NOT leave `current_src` pointing
-                // at the rejected peer. C `cast_server.c` always overwrites
-                // `client->recv.buf` with `recvfrom` before `camessage()`
-                // runs, and an ignored datagram sets `status = -1` so the
-                // whole parse + `client->addr` update is skipped. Mirror
-                // that: drain-and-discard rejected datagrams in this inner
-                // loop without touching `current_src` / `current_buf`;
-                // only an accepted datagram performs the peer-change flush,
-                // replaces `current_buf`, and re-enters `'parse`.
-                let next_datagram = loop {
-                    match socket.try_recv_from(&mut peek_buf) {
-                        Ok((peek_len, peek_src)) => {
-                            // A rejection discards the datagram without
-                            // changing peer state — C skips `camessage()`
-                            // for `casIgnoreAddrs` hits via `status = -1`.
-                            if !self.admits(&peek_src) {
-                                continue;
-                            }
-                            break Some((peek_len, peek_src));
-                        }
-                        Err(_) => break None, // recv queue drained
                     }
-                };
-                match next_datagram {
-                    Some((peek_len, peek_src)) => {
-                        if peek_src != current_src {
-                            // Peer change: flush current batch to the old
-                            // src, then reset batch state for the new src.
-                            flush_send_buf(reply, current_src, &mut batch, bind_ip).await;
-                            current_src = peek_src;
-                            batch.last_version = None;
-                        }
-                        // Replace `current_buf` with the accepted
-                        // datagram's bytes BEFORE re-entering `'parse` so
-                        // the parser never reprocesses the previous
-                        // datagram under a new `current_src`.
-                        current_buf.clear();
-                        current_buf.extend_from_slice(&peek_buf[..peek_len]);
-                        continue 'parse;
-                    }
-                    None => break 'parse, // recv queue drained
-                }
-            } // 'parse
-            // flush the accumulated SEARCH replies as a single outbound
-            // datagram. `cas_send_dg_msg` does the same after each batch is
-            // fully parsed.
-            if !batch.send_buf.is_empty() {
-                flush_send_buf(reply, current_src, &mut batch, bind_ip).await;
+                });
             }
         }
     }
@@ -1324,9 +1396,8 @@ impl SearchResponder {
 
 /// Shape the final on-wire bytes of one accumulated SEARCH-reply batch —
 /// the pure, I/O-free core of `cas_send_dg_msg` (`caserverio.c:185-201`).
-/// Shared by the async responder (`flush_send_buf`) and the blocking
-/// thread-per-client responder (`crate::server::blocking`), so a reply is
-/// byte-identical on either front-end.
+/// Shared by the responders of both drivers, so a reply is byte-identical on
+/// either.
 ///
 /// If the last VERSION's minor is CA_V411, the seeded VERSION placeholder
 /// at bytes 0..16 is patched with the final header (cid = its `m_cid`,
@@ -1360,39 +1431,6 @@ pub(crate) fn shape_search_reply_dg(
         // Defensive: nothing past the placeholder, nothing to send.
         None
     }
-}
-
-/// Send one already-shaped reply datagram to `src`. On failure, log at warn
-/// level instead of silently discarding (`caserverio.c:214-222`
-/// `errlogPrintf` parity).
-#[cfg(tokio_backend)]
-async fn send_reply_dg(socket: &UdpSocket, src: SocketAddr, payload: &[u8], bind_ip: &Ipv4Addr) {
-    if let Err(e) = socket.send_to(payload, src).await {
-        tracing::warn!(
-            target: "epics_ca_rs::server::udp",
-            %bind_ip,
-            dst = %src,
-            payload_len = payload.len(),
-            error = %e,
-            "CA server UDP SEARCH-reply batch send failed"
-        );
-        metrics::counter!("ca_server_udp_search_reply_send_failures_total").increment(1);
-    }
-}
-
-/// Shape the batch's trailing `send_buf` and send it as one datagram, then
-/// clear the batch buffer. The async responder's flush path.
-#[cfg(tokio_backend)]
-async fn flush_send_buf(
-    socket: &UdpSocket,
-    src: SocketAddr,
-    batch: &mut SearchReplyBatch,
-    bind_ip: &Ipv4Addr,
-) {
-    if let Some(payload) = shape_search_reply_dg(&batch.send_buf, batch.last_version) {
-        send_reply_dg(socket, src, &payload, bind_ip).await;
-    }
-    batch.send_buf.clear();
 }
 
 /// Per-source-IP cap on the UDP search responder. Mitigates

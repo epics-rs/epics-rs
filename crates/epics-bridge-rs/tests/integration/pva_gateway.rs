@@ -385,6 +385,22 @@ async fn wait_until(what: &str, cond: impl Fn() -> bool) {
     }
 }
 
+/// Ends `upstream` and waits until its port can be bound again:
+/// `PvaServer::wait` returns before the listener is closed, and a server
+/// started meanwhile falls back to another port.
+async fn end_upstream(upstream: PvaServer) {
+    let addr = upstream.tcp_addr();
+    upstream.stop();
+    upstream.wait().await.expect("the upstream ends");
+    wait_until("the ended upstream still holds its port", || {
+        let probe = tokio::net::TcpSocket::new_v4().unwrap();
+        #[cfg(unix)]
+        probe.set_reuseaddr(true).unwrap();
+        probe.bind(addr).is_ok()
+    })
+    .await;
+}
+
 /// when `control_prefix` is set, downstream clients should be
 /// able to `pvget <prefix>:cacheSize` and read the live cache entry
 /// count without that name being forwarded upstream.
@@ -2007,8 +2023,9 @@ async fn every_monitor_resumes_after_an_upstream_restart() {
         .await
         .expect("the gateway source serves a monitor");
 
-    drop(us);
-    let _us = serve(on_held(), 2.0);
+    end_upstream(us).await;
+    let us = serve(on_held(), 2.0);
+    assert_eq!(us.tcp_addr(), us_addr, "the restarted upstream moved");
 
     let first = tokio::time::timeout(FACT_BUDGET, stream.recv())
         .await
@@ -2800,14 +2817,15 @@ async fn an_upstream_restart_closes_a_put_session_and_a_reopened_one_reaches_it(
         .unwrap_or_else(|_| panic!("{what}"));
     };
     edge(true, "the downstream channel never connected").await;
-    drop(us);
+    end_upstream(us).await;
     edge(
         false,
         "the upstream loss never closed the downstream channel",
     )
     .await;
 
-    let (_us, pv) = start();
+    let (us, pv) = start();
+    assert_eq!(us.tcp_addr(), us_addr, "the restarted upstream moved");
     edge(true, "the downstream channel never reconnected").await;
 
     let closed = session.put(&nt_double_value(4.0), &changed).await;

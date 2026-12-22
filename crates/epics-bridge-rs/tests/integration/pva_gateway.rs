@@ -1330,6 +1330,211 @@ async fn a_put_granted_after_its_op_opened_forwards_only_its_marked_leaves() {
     }
 }
 
+/// A gateway source whose own upstream user is `gateway`, over an upstream
+/// serving [`IDENTITY_PV`] with `acf`; the PV takes a PUT and answers an RPC.
+async fn source_of_user_gateway(acf: Option<&str>) -> (PvaServer, SharedPV, GatewayChannelSource) {
+    use epics_base_rs::server::access_security::{AccessGate, new_acf_cell, parse_acf};
+    let pv = SharedPV::build_mailbox();
+    pv.open(nt_double_desc(), nt_double_value(0.0)).unwrap();
+    pv.on_rpc(|_, desc, value| Ok::<_, String>((desc, value)));
+    let upstream = SharedSource::new();
+    upstream.add(IDENTITY_PV, pv.clone());
+    if let Some(acf) = acf {
+        let gate = AccessGate::required(
+            new_acf_cell(Some(parse_acf(acf).unwrap())),
+            Arc::new(|_| Box::pin(async { ("DEFAULT".to_string(), 1) })),
+        );
+        assert!(upstream.set_access_gate(gate).is_ok());
+    }
+    let (us, us_addr) = spawn_upstream_source(upstream);
+    let client = PvaClient::builder()
+        .server_addr(us_addr)
+        .user("gateway")
+        .timeout(FACT_BUDGET)
+        .build();
+    let cache = ChannelCache::new(
+        test_reactor(),
+        Arc::new(client),
+        Period::new(FACT_BUDGET).unwrap(),
+    );
+    (us, pv, GatewayChannelSource::new(cache))
+}
+
+const IDENTITY_PV: &str = "GW:IDENTITY:PV";
+
+async fn checked_for(source: &GatewayChannelSource, ctx: &ChannelContext) -> AccessChecked {
+    let creds = &ctx.creds;
+    source
+        .access()
+        .check(IDENTITY_PV, &creds.host, &creds.account, &creds.method, "")
+        .await
+}
+
+/// What a peer without an account of its own, or a call without a peer,
+/// puts or calls goes upstream as `anonymous`: an upstream that grants the
+/// right to the gateway's user alone refuses it, and one without an ACF takes
+/// it. The upstream asks READ for an RPC, so that needs an ACF of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anonymous_put_or_rpc_goes_upstream_without_the_gateways_rights() {
+    let gateway_writes = "UAG(gw) {gateway}\n\
+                          ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(gw) }\n}\n";
+    let gateway_only = "UAG(gw) {gateway}\nASG(DEFAULT) {\n RULE(1, WRITE) { UAG(gw) }\n}\n";
+    for (acf, puts, rpcs) in [
+        (Some(gateway_writes), false, true),
+        (Some(gateway_only), false, false),
+        (None, true, true),
+    ] {
+        let (us, pv, source) = source_of_user_gateway(acf).await;
+        let name = IDENTITY_PV.as_bytes();
+        let mut next = 0.0;
+        let mut value = || {
+            next += 1.0;
+            nt_double_value(next)
+        };
+        let mut outcomes: Vec<(String, bool, bool)> = Vec::new();
+
+        let sent = value();
+        let put = source.put_value(name, sent.clone()).await.is_ok();
+        assert_eq!(pv.current() == Some(sent), put, "ACF {acf:?}: put, no peer");
+        outcomes.push(("put, no peer".into(), put, puts));
+        let rpc = source.rpc(name, nt_double_desc(), value()).await.is_ok();
+        outcomes.push(("rpc, no peer".into(), rpc, rpcs));
+
+        for (account, method) in [("anonymous", "anonymous"), ("", "anonymous"), ("", "ca")] {
+            let who = format!("{account:?} by {method}");
+            let ctx = ctx_from("127.0.0.1:1234", account, method);
+            let checked = checked_for(&source, &ctx).await;
+
+            let sent = value();
+            let put = source
+                .put_value_checked(checked.clone(), sent.clone(), ctx.clone())
+                .await
+                .is_ok();
+            assert_eq!(pv.current() == Some(sent), put, "ACF {acf:?}: put, {who}");
+            outcomes.push((format!("put, {who}"), put, puts));
+
+            let sent = value();
+            let op = source
+                .open_put(checked.clone(), Arc::new(nt_double_desc()), ctx.clone())
+                .await;
+            let put = match op {
+                Ok(sink) => sink
+                    .expect("the gateway has no ACF, so the peer gets an op")
+                    .put(checked.clone(), whole(), &sent, ctx.clone())
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            assert_eq!(pv.current() == Some(sent), put, "ACF {acf:?}: op, {who}");
+            outcomes.push((format!("put op, {who}"), put, puts));
+
+            let rpc = source
+                .rpc_checked(checked, nt_double_desc(), value(), ctx)
+                .await
+                .is_ok();
+            outcomes.push((format!("rpc, {who}"), rpc, rpcs));
+        }
+        assert!(
+            outcomes.iter().all(|(_, taken, due)| taken == due),
+            "ACF {acf:?}, (what, taken, must be): {outcomes:?}"
+        );
+        let accounts = upstream_accounts(&us);
+        assert!(
+            accounts
+                .iter()
+                .all(|(account, method, ..)| account == "anonymous" && method == "anonymous"),
+            "ACF {acf:?}: {accounts:?}"
+        );
+        assert_eq!(accounts.len(), 1, "anonymous peers share one connection");
+    }
+}
+
+/// Over the wire: a client that logs in at the gateway as `anonymous` puts
+/// and calls upstream as `anonymous`, and what it reads the gateway reads on
+/// its own connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_anonymous_client_reaches_the_upstream_as_anonymous() {
+    let gateway_writes = "UAG(gw) {gateway}\n\
+                          ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(gw) }\n}\n";
+    for (acf, written) in [(Some(gateway_writes), 0.0), (None, 5.0)] {
+        let (us, pv, source) = source_of_user_gateway(acf).await;
+        let (_gw, gw_addr) = spawn_upstream_source(source);
+        let client = PvaClient::builder()
+            .server_addr(gw_addr)
+            .timeout(FACT_BUDGET)
+            .build()
+            .with_anonymous_identity(epics_pva_rs::client::AssertedIdentity {
+                downstream_method: "anonymous".into(),
+                downstream_authority: String::new(),
+            });
+
+        client.pvget(IDENTITY_PV).await.expect("READ is granted");
+        let logins = || {
+            let mut logins: Vec<(String, String)> = upstream_accounts(&us)
+                .into_iter()
+                .map(|(account, method, ..)| (account, method))
+                .collect();
+            logins.sort();
+            logins
+        };
+        let gateways = ("gateway".to_string(), "ca".to_string());
+        assert_eq!(logins(), std::slice::from_ref(&gateways), "ACF {acf:?}");
+
+        let put = client.pvput(IDENTITY_PV, "5").await;
+        assert_eq!(put.is_ok(), acf.is_none(), "ACF {acf:?}: {put:?}");
+        let value = pv.current();
+        assert_eq!(value, Some(nt_double_value(written)), "ACF {acf:?}");
+        client
+            .pvrpc(IDENTITY_PV, &nt_double_desc(), &nt_double_value(1.0))
+            .await
+            .expect("the upstream asks READ for an RPC");
+        let anonymous = ("anonymous".to_string(), "anonymous".to_string());
+        assert_eq!(logins(), [anonymous, gateways], "ACF {acf:?}");
+    }
+}
+
+/// The changed bitset marking a whole value.
+fn whole() -> epics_pva_rs::proto::BitSet {
+    let mut changed = epics_pva_rs::proto::BitSet::new();
+    changed.set(0);
+    changed
+}
+
+/// A peer that logs in as another user on its open connection puts as that
+/// user on an op it opened before: the upstream grants WRITE to alice alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_op_puts_as_the_user_its_peer_is_logged_in_as() {
+    let alice_only = "UAG(ops) {alice}\n\
+                      ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE) { UAG(ops) }\n}\n";
+    let (_us, pv, source) = source_of_user_gateway(Some(alice_only)).await;
+    let alice = ctx_from("127.0.0.1:1234", "alice", "ca");
+    let mut op = source
+        .open_put(
+            checked_for(&source, &alice).await,
+            Arc::new(nt_double_desc()),
+            alice.clone(),
+        )
+        .await
+        .expect("alice's op opens")
+        .expect("the gateway has no ACF, so alice gets an op");
+    let mut put = async |ctx: &ChannelContext, v: f64| {
+        let checked = checked_for(&source, ctx).await;
+        op.put(checked, whole(), &nt_double_value(v), ctx.clone())
+            .await
+    };
+
+    put(&alice, 1.0).await.expect("alice may write");
+    for (account, method) in [("bob", "ca"), ("", "anonymous")] {
+        let other = ctx_from("127.0.0.1:1234", account, method);
+        put(&other, 2.0)
+            .await
+            .expect_err("the upstream grants this user no WRITE");
+        assert_eq!(pv.current(), Some(nt_double_value(1.0)), "{account:?}");
+    }
+    put(&alice, 3.0).await.expect("alice, logged in again, may");
+    assert_eq!(pv.current(), Some(nt_double_value(3.0)));
+}
+
 /// Every PUT on a put op through an audited gateway records its row.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_put_session_audits_every_put() {

@@ -50,7 +50,9 @@ fn value(v: f64) -> PvField {
 /// What the upstream holds for one PV.
 #[derive(Default)]
 struct Held {
-    control: Option<ChannelControl>,
+    /// The channels the gateway opened: the one it holds for its peers, then
+    /// the one of a put's own client.
+    channels: Vec<ChannelControl>,
     monitor: Option<mpsc::Sender<PvField>>,
     put: Option<oneshot::Sender<()>>,
     get: Option<oneshot::Sender<()>>,
@@ -117,7 +119,7 @@ impl ChannelSource for Upstream {
 
     fn notify_channel_open(&self, name: &[u8], _: &ChannelContext, channel: &ChannelControl) {
         let pv = String::from_utf8_lossy(name).into_owned();
-        self.with(&pv, |held| held.control = Some(channel.clone()));
+        self.with(&pv, |held| held.channels.push(channel.clone()));
     }
 }
 
@@ -330,7 +332,8 @@ const READ_REVOKED: &str =
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Case {
-    DisconnectDuringPut,
+    HeldChannelLostDuringPut,
+    PutChannelLost,
     RightsChangeDuringMonitor,
     UpstreamFinishDuringReconnect,
     DestroyDuringGet,
@@ -338,8 +341,9 @@ enum Case {
 }
 
 impl Case {
-    const ALL: [Case; 5] = [
-        Case::DisconnectDuringPut,
+    const ALL: [Case; 6] = [
+        Case::HeldChannelLostDuringPut,
+        Case::PutChannelLost,
         Case::RightsChangeDuringMonitor,
         Case::UpstreamFinishDuringReconnect,
         Case::DestroyDuringGet,
@@ -348,7 +352,8 @@ impl Case {
 
     fn expected(self) -> &'static [Seen] {
         match self {
-            Case::DisconnectDuringPut => &[Seen::PutFailed, Seen::Destroyed],
+            Case::HeldChannelLostDuringPut => &[Seen::Destroyed],
+            Case::PutChannelLost => &[Seen::PutFailed],
             Case::RightsChangeDuringMonitor => &[Seen::Finish],
             Case::UpstreamFinishDuringReconnect => &[Seen::Finish, Seen::Destroyed],
             Case::DestroyDuringGet => &[Seen::Echo],
@@ -359,9 +364,10 @@ impl Case {
     /// The frame the upstream's act ends the case with, if any.
     fn last(self) -> Option<Seen> {
         match self {
-            Case::DisconnectDuringPut | Case::UpstreamFinishDuringReconnect => {
+            Case::HeldChannelLostDuringPut | Case::UpstreamFinishDuringReconnect => {
                 Some(Seen::Destroyed)
             }
+            Case::PutChannelLost => Some(Seen::PutFailed),
             Case::RightsChangeDuringMonitor | Case::UpdateThenRevoke => Some(Seen::Finish),
             Case::DestroyDuringGet => None,
         }
@@ -384,7 +390,7 @@ impl Case {
         }
         let mut wire = Wire::connect(gw, pv);
         match self {
-            Case::DisconnectDuringPut => {
+            Case::HeldChannelLostDuringPut | Case::PutChannelLost => {
                 wire.start_put();
                 wait_for(upstream, pv, |h| h.put.is_some());
             }
@@ -405,9 +411,17 @@ impl Case {
         let (up, src, name) = (upstream.clone(), source.clone(), pv.to_owned());
         rt.block_on(rt.spawn(async move {
             match self {
-                Case::DisconnectDuringPut => {
-                    let control = up.with(&name, |h| h.control.clone());
-                    control.expect("upstream channel").close();
+                Case::HeldChannelLostDuringPut | Case::PutChannelLost => {
+                    let channels = up.with(&name, |h| h.channels.clone());
+                    let [held, put] = &channels[..] else {
+                        panic!("{} upstream channels", channels.len());
+                    };
+                    let lost = if self == Case::PutChannelLost {
+                        put
+                    } else {
+                        held
+                    };
+                    lost.close();
                 }
                 Case::RightsChangeDuringMonitor => {
                     src.set_acf(Some(parse_acf(READ_REVOKED).expect("acf")))
@@ -416,11 +430,11 @@ impl Case {
                     let _ = monitor.expect("monitor").send(value(POSTED)).await;
                 }
                 Case::UpstreamFinishDuringReconnect => {
-                    let control = up.with(&name, |h| {
+                    let held = up.with(&name, |h| {
                         drop(h.monitor.take());
-                        h.control.take()
+                        h.channels.first().cloned()
                     });
-                    control.expect("upstream channel").close();
+                    held.expect("upstream channel").close();
                 }
                 Case::DestroyDuringGet => {
                     let get = up.with(&name, |h| h.get.take());

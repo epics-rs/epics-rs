@@ -867,6 +867,12 @@ impl<'a> Parser<'a> {
         prefix: &str,
         out: &mut PvRequestExpr,
     ) -> Result<(), PvRequestParseError> {
+        // pvxs `name_validate` (type.cpp:194-215).
+        if self.strict && segments(&name).any(|n| n.starts_with(|c: char| c.is_ascii_digit())) {
+            return Err(PvRequestParseError::InvalidIdent {
+                pos: self.pos - name.len(),
+            });
+        }
         let joined = join_path(prefix, &name);
         // Look ahead: a `{` opens a member group, a `[` opens a
         // per-field option bracket; anything else ends the entry.
@@ -2476,6 +2482,31 @@ mod tests {
         let dotted = PvRequestExpr::parse_pvxs_compat("field(.value)").unwrap();
         let plain = PvRequestExpr::parse_pvxs_compat("field(value)").unwrap();
         assert_eq!(dotted.to_field_desc(), plain.to_field_desc());
+    }
+
+    /// A field name does not start with a digit in pvxs; the key of an option
+    /// may (`pvxget -r` checked for each).
+    #[test]
+    fn pvxs_compat_refuses_a_field_name_that_starts_with_a_digit() {
+        for (request, pos) in [
+            ("1a", 0),
+            ("field(7)", 6),
+            ("field(value,2b)", 12),
+            ("field( a.1b)", 7),
+            ("field(.1a)", 6),
+        ] {
+            assert_eq!(
+                PvRequestExpr::parse_pvxs_compat(request),
+                Err(PvRequestParseError::InvalidIdent { pos }),
+                "{request}"
+            );
+        }
+        for request in ["_1", "field(a1.b2)", "field(a.)", "record[1a=2b]"] {
+            assert!(
+                PvRequestExpr::parse_pvxs_compat(request).is_ok(),
+                "{request}"
+            );
+        }
     }
 
     /// pvxs `PVRParser::lex` (clientreq.cpp:146-147) skips only the literal

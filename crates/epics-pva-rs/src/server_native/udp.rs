@@ -241,21 +241,16 @@ async fn run_beacons(
         );
         let ifmap = crate::config::IfaceMap::for_endpoints(dests.iter().map(|d| &d.ep));
         for dest in &mut dests {
-            let ep = &dest.ep;
-            let result = match ep.addr {
-                SocketAddr::V4(_) => {
-                    super::beacon::mcast_prep(&v4, ep, ep.addr, &ifmap);
-                    v4.send_to(&beacon, ep.addr).await.map(|_| ())
-                }
-                SocketAddr::V6(_) => match &v6 {
-                    Some(s6) => {
-                        super::beacon::mcast_prep(&**s6, ep, ep.addr, &ifmap);
-                        s6.send_to(&beacon, ep.addr).await.map(|_| ())
-                    }
-                    None => Err(super::beacon::no_v6_socket()),
-                },
+            let sock = match dest.ep.addr {
+                SocketAddr::V4(_) => Ok(&v4),
+                SocketAddr::V6(_) => v6.as_deref().ok_or_else(super::beacon::no_v6_socket),
             };
-            dest.sent(result);
+            let to = sock.and_then(|s| Ok((s, super::beacon::egress(s, &dest.ep, &ifmap)?)));
+            let sent = match to {
+                Ok((sock, to)) => sock.send_to(&beacon, to).await.map(|_| ()),
+                Err(e) => Err(e),
+            };
+            dest.sent(sent);
         }
         tokio::time::sleep(cycle.period()).await;
     }

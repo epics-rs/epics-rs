@@ -6609,10 +6609,8 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_frame_a_dead_circuit_refuses_is_not_counted() {
         let (conn, _sock) = validated_circuit().await;
-        conn.close();
-        // The reader empties the SID map as it exits; register after that
-        // so the map still holds the channel when the sends are refused.
         register(&conn, 1, &ChanStat::new("PROBE"));
+        conn.close();
         tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             while !conn.channel_reports(false).is_empty() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
@@ -6620,6 +6618,8 @@ pub(crate) mod tests {
         })
         .await
         .expect("the reader did not exit after close");
+        // The reader empties the SID map as it exits; register after that
+        // so the map still holds the channel when the sends are refused.
         let stats = ChanStat::new("DEAD:PV");
         register(&conn, 7, &stats);
 

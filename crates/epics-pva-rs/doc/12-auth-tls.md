@@ -96,6 +96,12 @@ client's: `load_server_config()` logs a warning and gives `Ok(None)`, and the
 server runs without TLS. In `EPICS_PVAS_TLS_KEYCHAIN`, or with
 `client_cert=require`, it is an error.
 
+`load_client_config()` does the same for an `EPICS_PVA_TLS_KEYCHAIN` that
+loads but leaves the client without a root CA to verify a server with: one
+warning, and a client without TLS. An `EPICS_PVA_TLS_CA_KEYCHAIN` without a
+root CA is an error, and a client given its TLS by
+`PvaClientBuilder::with_tls` never goes without.
+
 A server that asks for TLS it cannot serve does not start. That is
 `disable_plaintext` on a server without TLS, whatever the reason: no keychain
 is named, the shared one is a client's, `EPICS_PVA_TLS_DISABLE` is set, or the

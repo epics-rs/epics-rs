@@ -1526,6 +1526,21 @@ fn a_client_keychain_in_the_environment_still_reaches_a_plaintext_server() {
     assert_eq!(read_in_plaintext(PvaClient::builder), 6.5);
 }
 
+/// A client on a host whose `EPICS_PVA_TLS_KEYCHAIN` is set up for its IOC.
+#[test]
+fn a_server_keychain_in_the_environment_still_reaches_a_plaintext_server() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let ioc = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    name_keychain(
+        "EPICS_PVA_TLS_KEYCHAIN",
+        &dir,
+        &[ioc.cert.pem(), ioc.key_pair.serialize_pem()],
+    );
+    assert_eq!(read_in_plaintext(PvaClient::builder), 6.5);
+}
+
 /// An IOC on a host whose `EPICS_PVA_TLS_KEYCHAIN` is set up for clients.
 #[test]
 fn a_client_keychain_in_the_environment_leaves_a_server_in_plaintext() {

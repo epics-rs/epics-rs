@@ -300,7 +300,8 @@ fn keychain_spec(
 /// root CAs.
 ///
 /// Returns `Ok(None)` when both are unset or empty, or TLS is explicitly
-/// disabled.
+/// disabled. So it does, with a warning, for an `EPICS_PVA_TLS_KEYCHAIN` that
+/// loads but leaves the client without a root CA to verify a server with.
 pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {
     let spec = |value| keychain_spec(value, crate::config::env::client_tls_keychain_password);
     let keychain = crate::config::env::client_tls_keychain().map(spec);
@@ -308,13 +309,13 @@ pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {
     if keychain.is_none() && ca_keychain.is_none() {
         return Ok(None);
     }
-    client_config(keychain, ca_keychain).map(Some)
+    client_config(keychain, ca_keychain)
 }
 
 fn client_config(
     keychain: Option<(PathBuf, Option<OsString>)>,
     ca_keychain: Option<(PathBuf, Option<OsString>)>,
-) -> Result<TlsClientConfig, TlsConfigError> {
+) -> Result<Option<TlsClientConfig>, TlsConfigError> {
     let mut trust_roots = RootCertStore::empty();
     if let Some((path, password)) = ca_keychain {
         let keychain = load_keychain(&path, password.as_deref())?;
@@ -322,7 +323,9 @@ fn client_config(
         certs.extend(keychain.identity.map(|identity| identity.leaf));
         let CaCerts { roots, .. } = CaCerts::sort(&path, certs);
         if roots.is_empty() {
-            return Err(no_root_for_servers(&path));
+            return Err(TlsConfigError::Verifier(format!(
+                "{path:?} has no root CA certificate to verify a server with"
+            )));
         }
         trust_roots.roots.extend(roots.roots);
     }
@@ -332,7 +335,17 @@ fn client_config(
         let CaCerts { all, roots } = CaCerts::sort(&path, keychain.others);
         trust_roots.roots.extend(roots.roots);
         if trust_roots.is_empty() {
-            return Err(no_root_for_servers(&path));
+            // The normal keychain of a host's servers, which must not keep
+            // the clients beside them from the servers without TLS.
+            pvxs_log::log(
+                pvxs_log::CLIENT_SETUP,
+                pvxs_log::Level::Warn,
+                format_args!(
+                    "Unable to setup TLS.  Disabled for client : {SHARED_TLS_KEYCHAIN}: \
+                     {path:?} has no root CA certificate to verify a server with"
+                ),
+            );
+            return Ok(None);
         }
         if let Some(Identity { leaf, key }) = keychain.identity {
             match validate_leaf_cert(&leaf, &path, true) {
@@ -359,16 +372,10 @@ fn client_config(
         config.key_log = key_log;
     }
 
-    Ok(TlsClientConfig {
+    Ok(Some(TlsClientConfig {
         config: Arc::new(config),
         trust_roots,
-    })
-}
-
-fn no_root_for_servers(path: &Path) -> TlsConfigError {
-    TlsConfigError::Verifier(format!(
-        "{path:?} has no root CA certificate to verify a server with"
-    ))
+    }))
 }
 
 // ─── Keychain loading (PEM or PKCS#12) ──────────────────────────────────
@@ -2566,7 +2573,7 @@ mod tests {
         let server = server_config(&server, None, true).unwrap();
 
         for (_dir, path) in keychains(&alice, &[&issuing, &site]) {
-            let client = client_config(Some((path, None)), None).unwrap();
+            let client = client_config(Some((path, None)), None).unwrap().unwrap();
             let chain = handshake(&server.config, (*client.config).clone()).unwrap();
             assert_eq!(
                 server.peer_credentials(&chain.unwrap()).unwrap().account,
@@ -2585,13 +2592,13 @@ mod tests {
 
         for trusted in [&[&site][..], &[&other, &site]] {
             for (_dir, path) in ca_keychains(trusted) {
-                let client = client_config(Some((path, None)), None).unwrap();
+                let client = client_config(Some((path, None)), None).unwrap().unwrap();
                 let shown = handshake(&server.config, (*client.config).clone());
                 assert_eq!(shown, Ok(None), "no key, so no client certificate");
             }
         }
         for (_dir, path) in ca_keychains(&[&other]) {
-            let client = client_config(Some((path, None)), None).unwrap();
+            let client = client_config(Some((path, None)), None).unwrap().unwrap();
             handshake(&server.config, (*client.config).clone())
                 .expect_err("Other Root did not issue this server");
         }
@@ -2608,7 +2615,9 @@ mod tests {
         });
         for (_dir, path) in keychains(&alice, &[&other]) {
             let (_ca_dir, ca_path) = ca_keychains(&[&site]).remove(0);
-            let client = client_config(Some((path, None)), Some((ca_path, None))).unwrap();
+            let client = client_config(Some((path, None)), Some((ca_path, None)))
+                .unwrap()
+                .unwrap();
             assert_eq!(client.trust_roots.len(), 2);
             for server in &servers {
                 let config = ClientConfig::builder()
@@ -2631,7 +2640,9 @@ mod tests {
         let suites = || {
             files.iter().flat_map(|(_dir, path)| {
                 let server = server_config(path, None, true).unwrap().config;
-                let client = client_config(Some((path.clone(), None)), None).unwrap();
+                let client = client_config(Some((path.clone(), None)), None)
+                    .unwrap()
+                    .unwrap();
                 [server.crypto_provider(), client.config.crypto_provider()]
                     .map(|provider| provider.cipher_suites.len())
             })
@@ -2652,7 +2663,7 @@ mod tests {
         let (_dir, server) = keychains(&site.leaf("ioc"), &[&site]).remove(0);
         let server = server_config(&server, None, false).unwrap();
         for (_dir, path) in keychains(&site, &[]) {
-            let client = client_config(None, Some((path, None))).unwrap();
+            let client = client_config(None, Some((path, None))).unwrap().unwrap();
             let shown = handshake(&server.config, (*client.config).clone());
             assert_eq!(shown, Ok(None), "a CA is no client certificate");
         }
@@ -2666,27 +2677,37 @@ mod tests {
         params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
         let ioc = site.issue(params);
         for (_dir, path) in keychains(&ioc, &[&site]) {
-            let client = client_config(Some((path.clone(), None)), None).unwrap();
+            let client = client_config(Some((path.clone(), None)), None)
+                .unwrap()
+                .unwrap();
             let server = |require| server_config(&path, None, require).unwrap().config;
             let shown = handshake(&server(false), (*client.config).clone());
             assert_eq!(shown, Ok(None));
             handshake(&server(true), (*client.config).clone())
                 .expect_err("the server wants a client certificate");
         }
-        for (_dir, path) in keychains(&ioc, &[]) {
-            let refused = client_config(Some((path, None)), None).err().unwrap();
-            assert!(refused.to_string().contains("no root CA"), "{refused}");
-        }
     }
 
-    /// What `load_server_config` makes of `path`: whether there is TLS, and
-    /// the warnings about it.
-    fn server_on(variable: &str, path: &Path) -> (Result<bool, TlsConfigError>, Vec<String>) {
+    /// What `load` makes of `path`: whether there is TLS, and the warnings
+    /// about it.
+    fn tls_on<T>(
+        load: fn() -> Result<Option<T>, TlsConfigError>,
+        variable: &str,
+        path: &Path,
+    ) -> (Result<bool, TlsConfigError>, Vec<String>) {
         // SAFETY: no other thread of the child reads the environment.
         unsafe { own_process::set_in_own_process(variable, path) };
         let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-        let loaded = load_server_config().map(|config| config.is_some());
+        let loaded = load().map(|config| config.is_some());
         (loaded, errlog.finish())
+    }
+
+    fn server_on(variable: &str, path: &Path) -> (Result<bool, TlsConfigError>, Vec<String>) {
+        tls_on(load_server_config, variable, path)
+    }
+
+    fn client_on(variable: &str, path: &Path) -> (Result<bool, TlsConfigError>, Vec<String>) {
+        tls_on(load_client_config, variable, path)
     }
 
     /// Keychains that load but have nothing to identify a server with: CAs
@@ -2784,20 +2805,52 @@ mod tests {
     }
 
     #[test]
-    fn a_client_keychain_without_any_root_is_refused() {
+    fn a_shared_keychain_without_a_root_leaves_the_client_without_tls() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_CA_KEYCHAIN", None::<&str>)]) {
+            return;
+        }
         let site = Party::root("Site Root");
         let issuing = site.intermediate("Site Issuing CA");
-        let alice = issuing.leaf("alice");
-        let (_ca_dir, ca_path) = ca_keychains(&[&site]).remove(0);
-        for (_dir, path) in keychains(&alice, &[&issuing]) {
-            let Err(err) = client_config(Some((path.clone(), None)), None) else {
-                panic!("no server could ever be verified");
+        let mut params = named("ioc", rcgen::IsCa::ExplicitNoCa);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let mut files = keychains(&issuing.leaf("alice"), &[&issuing]);
+        files.extend(keychains(&site.issue(params), &[]));
+        files.extend(ca_keychains(&[&issuing]));
+        for (_dir, path) in &files {
+            let (loaded, warned) = client_on("EPICS_PVA_TLS_KEYCHAIN", path);
+            assert!(!loaded.unwrap(), "{path:?}");
+            let [line] = &warned[..] else {
+                panic!("one warning, not {warned:?}");
             };
-            assert!(err.to_string().contains("no root CA certificate"), "{err}");
-            client_config(Some((path, None)), Some((ca_path.clone(), None))).unwrap();
+            assert!(line.contains("Disabled for client"), "{line}");
+            assert!(line.contains("EPICS_PVA_TLS_KEYCHAIN"), "{line}");
         }
+        let (_ca_dir, ca_path) = ca_keychains(&[&site]).remove(0);
+        for (_dir, path) in &files {
+            client_on("EPICS_PVA_TLS_KEYCHAIN", path).0.unwrap();
+            let (loaded, warned) = client_on("EPICS_PVA_TLS_CA_KEYCHAIN", &ca_path);
+            assert!(loaded.unwrap(), "{path:?}");
+            assert_eq!(warned, [""; 0]);
+        }
+    }
+
+    #[test]
+    fn a_ca_keychain_without_a_root_is_refused() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_KEYCHAIN", None::<&str>)]) {
+            return;
+        }
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Site Issuing CA");
+        let (_dir, with_root) = ca_keychains(&[&site]).remove(0);
         for (_dir, path) in ca_keychains(&[&issuing]) {
-            assert!(client_config(None, Some((path, None))).is_err());
+            for shared in [Path::new(""), &with_root] {
+                // SAFETY: no other thread of the child reads the environment.
+                unsafe { own_process::set_in_own_process("EPICS_PVA_TLS_KEYCHAIN", shared) };
+                let (loaded, warned) = client_on("EPICS_PVA_TLS_CA_KEYCHAIN", &path);
+                let refused = loaded.unwrap_err().to_string();
+                assert!(refused.contains("no root CA certificate"), "{refused}");
+                assert_eq!(warned, [""; 0]);
+            }
         }
     }
 

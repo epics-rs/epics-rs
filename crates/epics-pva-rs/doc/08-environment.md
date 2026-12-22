@@ -35,6 +35,10 @@ server runs without TLS, as if no keychain were named, and logs one warning.
 The same file is an error when `EPICS_PVAS_TLS_KEYCHAIN` names it or the server
 options say `client_cert=require`.
 
+A client does likewise when the file loads but has no root CA to verify a server
+with, and `EPICS_PVA_TLS_CA_KEYCHAIN` names none. That variable is for root CAs
+alone, so a file without one is an error there.
+
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `EPICS_PVA_TLS_KEYCHAIN` | unset | client: the root CAs to trust and, when the file holds a private key, the certificate to present, unless its `extendedKeyUsage` is for servers only. Append `;password` for an encrypted PKCS#12 file |

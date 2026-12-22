@@ -694,7 +694,7 @@ mod tests {
         source.add("LO:MCAST:PV", pv);
         let _server = bound.start(source).expect("start");
         client.send_to(&tagged(3), group).await.unwrap();
-        let answers_the_last = tokio::time::timeout(Duration::from_secs(10), async {
+        let answers_the_last = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
             loop {
                 let n = client.recv(&mut buf).await.unwrap();
                 let mut reply = Cursor::new(&buf[..n]);
@@ -1029,6 +1029,8 @@ mod tests {
     // under test: production `udp` has no forward-frame call of its own
     // any more, so a `pub(crate) use` at module scope would be an unused
     // import in a non-test build.
+    use crate::server_native::SharedSource;
+    use crate::server_native::search_engine::ReplyFrom;
     use crate::server_native::search_engine::try_build_forward_frame;
     use crate::server_native::source::OpError;
     use epics_base_rs::types::RecordName;
@@ -1056,8 +1058,14 @@ mod tests {
             transports: Transports::Tcp(5076),
             guid: [0u8; 12],
         };
-        let replies =
-            process_search_datagram(Some(&replier), &[], frame, udp_src, reply_iface_ip, origin);
+        let replies = process_search_datagram(
+            Some(&replier),
+            &[],
+            frame,
+            udp_src,
+            reply_iface_ip.into(),
+            origin,
+        );
         for reply in replies {
             socket
                 .send_to(&reply.bytes, reply.dest)
@@ -1141,7 +1149,7 @@ mod tests {
             &[],
             &frame,
             udp_src,
-            Ipv4Addr::new(192, 168, 9, 10), // NIC the SEARCH arrived on
+            Ipv4Addr::new(192, 168, 9, 10).into(), // NIC the SEARCH arrived on
             Origin::Direct,
         );
 
@@ -1150,33 +1158,11 @@ mod tests {
             outputs,
             vec![SearchReply {
                 dest: SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9999)),
-                iface_hint: Some(Ipv4Addr::new(192, 168, 9, 10)),
+                from: Ipv4Addr::new(192, 168, 9, 10).into(),
                 bytes: golden,
             }],
             "the decoder must return the announced reply dest, the arrival NIC, \
              and byte-identical SEARCH_RESPONSE bytes"
-        );
-
-        // The `reply_iface_ip = UNSPECIFIED` sentinel — set on ORIGIN_TAG
-        // packets whose peeled origDest was `isAny()` — must resolve to
-        // "no NIC pin" rather than travel on as an address.
-        let outputs = process_search_datagram(
-            Some(&replier),
-            &[],
-            &frame,
-            udp_src,
-            Ipv4Addr::UNSPECIFIED,
-            Origin::Direct,
-        );
-        assert!(
-            matches!(
-                outputs.as_slice(),
-                [SearchReply {
-                    iface_hint: None,
-                    ..
-                }]
-            ),
-            "the UNSPECIFIED sentinel must resolve to `iface_hint: None`, got {outputs:?}"
         );
 
         // `ignore_addrs` reads the sender: a direct SEARCH's UDP source, a
@@ -1189,7 +1175,7 @@ mod tests {
                 &[ignored],
                 &frame,
                 src,
-                Ipv4Addr::UNSPECIFIED,
+                Ipv4Addr::UNSPECIFIED.into(),
                 origin,
             )
             .is_empty()
@@ -1201,6 +1187,44 @@ mod tests {
             forwarder,
             (forwarder.ip(), forwarder.port())
         ));
+    }
+
+    /// A link-local peer is reached on one interface only: the sender's own,
+    /// or for an address the SEARCH announces the one it came in on. An
+    /// address of wider scope names none.
+    #[test]
+    fn a_reply_to_a_link_local_peer_names_its_interface() {
+        let replier = SearchReplier {
+            claims: Arc::new(Claims::new(Arc::new(SharedSource::new()) as DynSource)),
+            reactor: crate::server_native::blocking::tests::harness_reactor(),
+            transports: Transports::Tcp(5075),
+            guid: [0; 12],
+        };
+        let from = ReplyFrom {
+            ip: std::net::Ipv6Addr::UNSPECIFIED.into(),
+            ifindex: 7,
+        };
+        for (announced, dest) in [
+            ("::", "[fe80::1%7]:9999"),
+            ("fe80::9", "[fe80::9%7]:9999"),
+            ("fd00::9", "[fd00::9]:9999"),
+        ] {
+            let mut frame =
+                PvaCodec { big_endian: false }.build_search(1, 1, "ANY:PV", [0; 4], 9999, true);
+            frame[PvaHeader::SIZE + 4] |= 0x01; // MustReply
+            let announced: std::net::Ipv6Addr = announced.parse().unwrap();
+            frame[PvaHeader::SIZE + 8..][..16].copy_from_slice(&announced.octets());
+            let replies = process_search_datagram(
+                Some(&replier),
+                &[],
+                &frame,
+                "[fe80::1%7]:40000".parse().unwrap(),
+                from,
+                Origin::Direct,
+            );
+            let to: Vec<_> = replies.iter().map(|r| (r.dest, r.from)).collect();
+            assert_eq!(to, [(dest.parse().unwrap(), from)], "announced {announced}");
+        }
     }
 
     /// `FromOriginTag` origin + isAny() reply addr in the SEARCH

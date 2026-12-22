@@ -25,7 +25,7 @@ use epics_base_rs::runtime::task::{StackSizeClass, ThreadPriority, enter_ioc_thr
 use epics_base_rs::runtime::worker_pool::ThreadCharge;
 
 use crate::proto::{Command, PvaHeader};
-use crate::server_native::search_engine::Origin;
+use crate::server_native::search_engine::{Origin, ReplyFrom};
 
 /// The collectors' band, pvxs's `PVXUDP` at `epicsThreadPriorityCAServerLow-4`
 /// (`udp_collector.cpp:93`).
@@ -128,9 +128,7 @@ pub struct Search {
     pub frame: Arc<[u8]>,
     pub src: SocketAddr,
     pub(crate) origin: Origin,
-    /// The address the reply leaves from, pvxs `replySrc`; `0.0.0.0` leaves
-    /// it to the routing table.
-    pub(crate) reply_from: Ipv4Addr,
+    pub(crate) reply_from: ReplyFrom,
 }
 
 impl Search {
@@ -323,28 +321,34 @@ impl SearchListener {
     /// `UDPManager::Search::reply` does, leaving from `from` where Linux
     /// lets it be named (`udp_collector.cpp:514-518`) and as the routing
     /// table chooses otherwise. `from` may have left this host since the
-    /// interfaces were read; the reply then goes out as the routing table
-    /// chooses, and they are read again.
+    /// interfaces were read, or its interface may have no route to `dest`;
+    /// the reply then goes out as the routing table chooses, and the
+    /// interfaces are read again.
     pub(crate) fn reply(
         &self,
         bytes: &[u8],
         dest: SocketAddr,
-        from: Option<Ipv4Addr>,
+        from: ReplyFrom,
     ) -> io::Result<usize> {
         let socket = &self.listener.collector.socket;
         #[cfg(target_os = "linux")]
-        if let Some((dest, src)) = crate::server_native::search_engine::reply_pin(dest, from) {
-            return match crate::server_native::search_engine::send_from_v4(
+        if !from.is_any() {
+            return match crate::server_native::search_engine::send_from(
                 socket.socket(),
                 bytes,
                 dest,
-                src,
+                from,
             ) {
                 // A kernel before Linux 5.4 says EINVAL. A `dest` that is at
-                // fault gives either as well, which the second send then
-                // reports.
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EINVAL)) => {
-                    let sent = socket.send_to(bytes, dest.into())?;
+                // fault gives any of these as well, which the second send
+                // then reports.
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENETUNREACH | libc::EINVAL | libc::ENODEV)
+                    ) =>
+                {
+                    let sent = socket.send_to(bytes, dest)?;
                     self.listener
                         .collector
                         .ifaces_stale
@@ -609,12 +613,10 @@ enum Arrival {
     /// To an address of the interface it arrived on, pvxs `Forwarding`.
     #[cfg(not(epics_embedded_target))]
     Unicast(Ipv4Addr),
-    /// To a broadcast or group, answered from this address, pvxs
-    /// `Broadcast`.
-    #[cfg(not(epics_embedded_target))]
-    Broadcast(Ipv4Addr),
-    /// With no destination to tell: on the IPv6 socket, or one the build or
-    /// the OS reports none for.
+    /// To a broadcast or group, or on the IPv6 socket, answered from here,
+    /// pvxs `Broadcast`.
+    Direct(ReplyFrom),
+    /// With no destination to tell: the build or the OS reports none.
     Unknown,
 }
 
@@ -700,13 +702,52 @@ impl HostRoutes {
         }
         Some(match self.ifaces.classify(dest, datagram.ifindex) {
             DestClass::Unicast(ip) => Arrival::Unicast(ip),
-            DestClass::Broadcast(ip) => Arrival::Broadcast(ip),
+            DestClass::Broadcast(ip) => Arrival::Direct(ip.into()),
         })
     }
 }
 
+/// The interface a datagram came in on, 0 where nothing says.
+fn came_in_on(datagram: &CollectedDatagram) -> u32 {
+    match (datagram.ifindex, datagram.src) {
+        (0, SocketAddr::V6(src)) => src.scope_id(),
+        (index, _) => index,
+    }
+}
+
+/// How a datagram on a socket without `HostRoutes` arrived. One on the IPv6
+/// socket is answered from the interface it came in on, and from the address
+/// it was sent to unless that is a group.
+fn unrouted(datagram: &CollectedDatagram) -> Arrival {
+    let SocketAddr::V6(src) = datagram.src else {
+        return Arrival::Unknown;
+    };
+    Arrival::Direct(ReplyFrom {
+        ip: datagram
+            .dest
+            .filter(|dest| !dest.is_multicast())
+            .unwrap_or(Ipv6Addr::UNSPECIFIED.into()),
+        ifindex: match datagram.ifindex {
+            0 => src.scope_id(),
+            index => index,
+        },
+    })
+}
+
 impl Routes {
-    fn route(&mut self, raw: &[u8], datagram: &CollectedDatagram) -> Routed {
+    /// `HostRoutes::lacks_address_of`; where no routes are kept, no answer
+    /// depends on it.
+    fn lacks_address_of(&self, raw: &[u8], datagram: &CollectedDatagram) -> bool {
+        #[cfg(not(epics_embedded_target))]
+        return (self.host.as_ref()).is_some_and(|host| host.lacks_address_of(raw, datagram));
+        #[cfg(epics_embedded_target)]
+        {
+            let _ = (raw, datagram);
+            false
+        }
+    }
+
+    fn route(&self, raw: &[u8], datagram: &CollectedDatagram) -> Routed {
         let src = datagram.src;
         // A multicast source is forged; answering it would amplify
         // (`udp_collector.cpp:261-265`).
@@ -727,10 +768,10 @@ impl Routes {
                 }
                 host.arrival(datagram)
             }
-            None => Some(Arrival::Unknown),
+            None => Some(unrouted(datagram)),
         };
         #[cfg(epics_embedded_target)]
-        let arrival = Some(Arrival::Unknown);
+        let arrival = Some(unrouted(datagram));
         let Some(arrival) = arrival else {
             return Routed::Drop;
         };
@@ -767,13 +808,12 @@ impl Routes {
                     return crate::server_native::search_engine::origin_tag_forward(raw, src, ip)
                         .map_or(Routed::Drop, Routed::Forward);
                 }
+                Arrival::Direct(from) => (Origin::Direct, from),
                 #[cfg(not(epics_embedded_target))]
-                Arrival::Broadcast(ip) => (Origin::Direct, ip),
+                Arrival::Group => (Origin::Forwarded, Ipv4Addr::UNSPECIFIED.into()),
                 #[cfg(not(epics_embedded_target))]
-                Arrival::Group => (Origin::Forwarded, Ipv4Addr::UNSPECIFIED),
-                #[cfg(not(epics_embedded_target))]
-                Arrival::Tagged(ip) => (Origin::FromOriginTag, ip),
-                Arrival::Unknown => (Origin::Direct, Ipv4Addr::UNSPECIFIED),
+                Arrival::Tagged(ip) => (Origin::FromOriginTag, ip.into()),
+                Arrival::Unknown => (Origin::Direct, Ipv4Addr::UNSPECIFIED.into()),
             };
             let search = Search {
                 frame: Arc::from(raw),
@@ -993,7 +1033,7 @@ mod tests {
             };
             assert_eq!(dest, Some(IpAddr::V4(Ipv4Addr::LOCALHOST)));
             assert_eq!(search.origin, Origin::FromOriginTag);
-            assert_eq!(search.reply_from, Ipv4Addr::LOCALHOST);
+            assert_eq!(search.reply_from, Ipv4Addr::LOCALHOST.into());
             assert_eq!(search_id(&search.frame), 7);
         }
 
@@ -1031,7 +1071,7 @@ mod tests {
             let Routed::Search(search, _) = routes.route(&search_frame(1), &to_host) else {
                 panic!("not an address of the last reading");
             };
-            assert_eq!(search.reply_from, Ipv4Addr::new(127, 0, 0, 9));
+            assert_eq!(search.reply_from, Ipv4Addr::new(127, 0, 0, 9).into());
             let host = routes.host.as_mut().expect("the interfaces");
             host.read = Instant::now().checked_sub(IFACE_RECHECK);
             assert!(matches!(
@@ -1124,6 +1164,36 @@ mod tests {
             assert_eq!(search.origin, Origin::Direct);
         }
 
+        /// The address the search was sent to and the interface it came in on
+        /// answer it; a group answers from no address of its own, and a build
+        /// that reports no interface leaves the sender's.
+        #[test]
+        fn a_search_on_the_v6_socket_is_answered_where_it_arrived() {
+            let mut routes = Routes {
+                port: PORT,
+                host: None,
+            };
+            let host: IpAddr = "fe80::2".parse().unwrap();
+            let all: IpAddr = "ff02::1".parse().unwrap();
+            let any = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+            let src: SocketAddr = "[fe80::1%7]:40000".parse().unwrap();
+            for (dest, ifindex, from) in [
+                (Some(host), 7, (host, 7)),
+                (Some(all), 7, (any, 7)),
+                (None, 0, (any, 7)),
+            ] {
+                let datagram = CollectedDatagram {
+                    dest,
+                    ..arrived(src, any, ifindex)
+                };
+                let Routed::Search(search, _) = routes.route(&search_frame(5), &datagram) else {
+                    panic!("a v6 SEARCH is delivered");
+                };
+                let ReplyFrom { ip, ifindex } = search.reply_from;
+                assert_eq!((ip, ifindex), from, "sent to {dest:?}");
+            }
+        }
+
         #[test]
         fn forged_and_v4_mapped_sources_are_dropped() {
             let (mut routes, lo) = v4();
@@ -1145,6 +1215,108 @@ mod tests {
                 ),
                 Routed::Drop
             ));
+        }
+    }
+
+    /// Replies on interfaces of the tests' own.
+    #[cfg(target_os = "linux")]
+    mod on_the_wire {
+        use super::*;
+        use crate::server_native::search::Claims;
+        use crate::server_native::search_engine::{SearchReplier, Transports, answer_search};
+        use crate::server_native::source::DynSource;
+        use crate::test_netns::{self, CLIENT, SERVER, on};
+        use std::net::UdpSocket;
+        use std::time::Duration;
+
+        /// Search `to` from `client`, answering what `listener` is sent as a
+        /// server does, until `client` has the answer to this one; from where.
+        /// A link just set up may drop the first ones sent.
+        fn answer_to(
+            listener: &mut SearchListener,
+            client: &UdpSocket,
+            to: SocketAddr,
+            seq: u32,
+        ) -> SocketAddr {
+            let replier = SearchReplier {
+                claims: Arc::new(Claims::new(
+                    Arc::new(crate::server_native::SharedSource::new()) as DynSource,
+                )),
+                reactor: crate::test_reactor(),
+                transports: Transports::Tcp(5075),
+                guid: [0; 12],
+            };
+            let port = client.local_addr().expect("the client's address").port();
+            let codec = PvaCodec { big_endian: false };
+            let search =
+                PvaCodec::search_frame_unicast_copy(&codec.build_discover_search(seq, port));
+            let mut buf = [0u8; 1024];
+            let until = deadline();
+            loop {
+                assert!(Instant::now() < until, "no answer from {to}");
+                client
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .expect("a read timeout");
+                client.send_to(&search, to).expect("send a SEARCH");
+                while let Some(search) = listener.try_recv() {
+                    answer_search(listener, &search, &[], Some(&replier));
+                }
+                while let Ok((n, from)) = client.recv_from(&mut buf) {
+                    assert_eq!(buf[3], Command::SearchResponse.code());
+                    if buf[..n][PvaHeader::SIZE + 12..][..4] == seq.to_le_bytes() {
+                        return from;
+                    }
+                }
+            }
+        }
+
+        fn v6_listener() -> SearchListener {
+            UdpManager::instance(false)
+                .on_search(Family::V6, 0, Dests::Any, &[])
+                .expect("a collector binds")
+        }
+
+        /// Two clients of one address and port, each on its own link to a
+        /// server of one address: only the interface tells one's search from
+        /// the other's. The client whose link still stands is answered after
+        /// the other's link went down.
+        #[epics_macros_rs::epics_test]
+        async fn a_link_local_search_is_answered_on_the_interface_it_came_in_on() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::twin_links();
+            let mut listener = v6_listener();
+            let first = UdpSocket::bind(on(CLIENT, "c0", 0)).expect("a client on c0");
+            let port = first.local_addr().expect("its address").port();
+            let second = UdpSocket::bind(on(CLIENT, "c1", port)).expect("a client on c1");
+            let mut answered = |client, link, seq| {
+                let to = on(SERVER, link, listener.port()).into();
+                assert_eq!(answer_to(&mut listener, client, to, seq), to);
+            };
+            answered(&first, "c0", 1);
+            answered(&second, "c1", 2);
+            test_netns::ip("link set s0 down\n");
+            answered(&second, "c1", 3);
+        }
+
+        /// The client connects to the address an answer came from, so that is
+        /// the one it asked, not the one the routing table would choose.
+        #[epics_macros_rs::epics_test]
+        async fn a_v6_search_is_answered_from_the_address_it_was_sent_to() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::ip(
+                "addr add fd00::2/64 dev lo nodad\n\
+                 addr add fd00::3/64 dev lo nodad\n",
+            );
+            let mut listener = v6_listener();
+            let client = UdpSocket::bind("[::1]:0").expect("a client");
+            for (seq, to) in ["fd00::2", "fd00::3", "::1"].iter().enumerate() {
+                let to = SocketAddr::new(to.parse().expect("an address"), listener.port());
+                assert_eq!(answer_to(&mut listener, &client, to, seq as u32), to);
+            }
         }
     }
 
@@ -1364,12 +1536,12 @@ mod tests {
         let mut buf = [0u8; 8];
         let pinned = Ipv4Addr::new(127, 0, 0, 2);
         listener
-            .reply(b"pinned", to, Some(pinned))
+            .reply(b"pinned", to, pinned.into())
             .expect("a pinned send");
         let (n, from) = client.recv_from(&mut buf).expect("the pinned reply");
         assert_eq!((&buf[..n], from.ip()), (&b"pinned"[..], IpAddr::V4(pinned)));
         listener
-            .reply(b"routed", to, None)
+            .reply(b"routed", to, Ipv4Addr::UNSPECIFIED.into())
             .expect("an unpinned send");
         let (n, from) = client.recv_from(&mut buf).expect("the routed reply");
         assert_eq!(
@@ -1399,7 +1571,7 @@ mod tests {
                 .load(Ordering::Acquire)
         };
         listener
-            .reply(b"held", to, Some(Ipv4Addr::new(127, 0, 0, 2)))
+            .reply(b"held", to, Ipv4Addr::new(127, 0, 0, 2).into())
             .expect("a pinned send");
         assert!(!stale(), "a source of this host");
         // The second is refused with EINVAL by every kernel, as any address
@@ -1408,21 +1580,18 @@ mod tests {
             (Ipv4Addr::new(192, 0, 2, 1), libc::ENETUNREACH),
             (Ipv4Addr::new(224, 0, 0, 1), libc::EINVAL),
         ] {
-            let SocketAddr::V4(to_v4) = to else {
-                unreachable!("bound to IPv4")
-            };
             let socket = &listener.listener.collector.socket;
-            let refused = crate::server_native::search_engine::send_from_v4(
+            let refused = crate::server_native::search_engine::send_from(
                 socket.socket(),
                 b"pin",
-                to_v4,
-                gone,
+                to,
+                gone.into(),
             );
             assert_eq!(refused.unwrap_err().raw_os_error(), Some(errno));
             let was = &listener.listener.collector.ifaces_stale;
             was.store(false, Ordering::Release);
             listener
-                .reply(b"gone", to, Some(gone))
+                .reply(b"gone", to, gone.into())
                 .expect("sent as the routing table chooses");
             assert!(stale(), "the interfaces are read again");
         }

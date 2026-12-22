@@ -22,8 +22,6 @@
 //! Nothing here names a socket type, a runtime, or an address enumerator.
 
 use std::io::{self, Cursor};
-#[cfg(target_os = "linux")]
-use std::net::SocketAddrV4;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -255,76 +253,128 @@ pub(crate) fn filter_inbound(peer: SocketAddr, ignore_addrs: &[(IpAddr, u16)]) -
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SearchReply {
     pub(crate) dest: SocketAddr,
-    /// The address to send from; `None` lets the OS route, as for a SEARCH
-    /// forwarded under a wildcard ORIGIN_TAG, which names no interface.
-    pub(crate) iface_hint: Option<Ipv4Addr>,
+    pub(crate) from: ReplyFrom,
     pub(crate) bytes: Vec<u8>,
 }
 
-/// The source a [`SearchReply`] leaves with: `iface_hint` when the
-/// decode named one (`udp_collector.cpp:514-518` pins a tagged SEARCH's
-/// reply to the tag's address). The one wildcard collector has no per-NIC
-/// socket to pin with, so the source goes in an `IP_PKTINFO` control message
-/// ([`send_from_v4`]).
-///
-/// Only Linux does this. Elsewhere the OS picks the source from the route to
-/// `dest`, which differs from the hint only for a multi-homed host replying
-/// to a peer that its routing table reaches through another NIC.
-#[cfg(target_os = "linux")]
-pub(crate) fn reply_pin(
-    dest: SocketAddr,
-    iface_hint: Option<Ipv4Addr>,
-) -> Option<(SocketAddrV4, Ipv4Addr)> {
-    match (iface_hint, dest) {
-        (Some(src), SocketAddr::V4(dest)) => Some((dest, src)),
-        _ => None,
+/// Where a SEARCH reply leaves from, pvxs `replySrc` and `srcIface`: an
+/// unspecified `ip` and an `ifindex` of 0 leave each to the routing table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReplyFrom {
+    pub(crate) ip: IpAddr,
+    /// 0 under every v4 `ip`, where pvxs names the interface: Linux takes a
+    /// v4 peer with no route through it as on-link there, and the reply is
+    /// lost without an error.
+    pub(crate) ifindex: u32,
+}
+
+impl From<Ipv4Addr> for ReplyFrom {
+    fn from(ip: Ipv4Addr) -> Self {
+        Self {
+            ip: ip.into(),
+            ifindex: 0,
+        }
     }
 }
 
+impl ReplyFrom {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_any(self) -> bool {
+        self.ip.is_unspecified() && self.ifindex == 0
+    }
+
+    /// `ip` as a reply from here reaches it: a link-local address is one of
+    /// this interface's.
+    fn reach(self, ip: IpAddr, port: u16) -> SocketAddr {
+        let mut addr = SocketAddr::new(ip, port);
+        if let SocketAddr::V6(v6) = &mut addr
+            && v6.ip().is_unicast_link_local()
+        {
+            v6.set_scope_id(self.ifindex);
+        }
+        addr
+    }
+}
+
+/// Send `bytes` to `dest` from `from`, named in an `IP_PKTINFO` or
+/// `IPV6_PKTINFO` control message as pvxs's `sendtox` does: the one wildcard
+/// collector has no per-interface socket to send from.
+///
+/// Only Linux does this. Elsewhere the OS picks the source from the route to
+/// `dest`, which differs only for a multi-homed host replying to a peer that
+/// its routing table reaches through another interface.
 #[cfg(target_os = "linux")]
-pub(crate) fn send_from_v4<S: std::os::fd::AsFd>(
+pub(crate) fn send_from<S: std::os::fd::AsFd>(
     socket: &S,
     bytes: &[u8],
-    dest: SocketAddrV4,
-    src: Ipv4Addr,
+    dest: SocketAddr,
+    from: ReplyFrom,
+) -> io::Result<usize> {
+    match from.ip {
+        IpAddr::V4(src) => send_with(
+            socket,
+            bytes,
+            dest,
+            (libc::IPPROTO_IP, libc::IP_PKTINFO),
+            libc::in_pktinfo {
+                ipi_ifindex: from.ifindex as libc::c_int,
+                ipi_spec_dst: libc::in_addr {
+                    s_addr: u32::from(src).to_be(),
+                },
+                ipi_addr: libc::in_addr { s_addr: 0 },
+            },
+        ),
+        IpAddr::V6(src) => send_with(
+            socket,
+            bytes,
+            dest,
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO),
+            libc::in6_pktinfo {
+                ipi6_addr: libc::in6_addr {
+                    s6_addr: src.octets(),
+                },
+                ipi6_ifindex: from.ifindex,
+            },
+        ),
+    }
+}
+
+/// `sendmsg` with one control message, `info` under its `(level, type)`.
+#[cfg(target_os = "linux")]
+fn send_with<S: std::os::fd::AsFd, T: Copy>(
+    socket: &S,
+    bytes: &[u8],
+    dest: SocketAddr,
+    (level, kind): (libc::c_int, libc::c_int),
+    info: T,
 ) -> io::Result<usize> {
     use std::mem::{size_of, zeroed};
     use std::os::fd::AsRawFd;
 
+    let addr = socket2::SockAddr::from(dest);
     // SAFETY: every pointer handed to `sendmsg` points at a local that
-    // outlives the call, and `cmsg_space` is the `CMSG_SPACE` of the one
-    // `in_pktinfo` this fills.
+    // outlives the call, and `cmsg_space` is the `CMSG_SPACE` of the one `T`
+    // this fills, written unaligned because `CMSG_DATA` promises none.
     unsafe {
-        let mut addr: libc::sockaddr_in = zeroed();
-        addr.sin_family = libc::AF_INET as libc::sa_family_t;
-        addr.sin_port = dest.port().to_be();
-        addr.sin_addr.s_addr = u32::from(*dest.ip()).to_be();
         let mut iov = libc::iovec {
             iov_base: bytes.as_ptr() as *mut libc::c_void,
             iov_len: bytes.len(),
         };
-        let cmsg_space = libc::CMSG_SPACE(size_of::<libc::in_pktinfo>() as u32) as usize;
+        let cmsg_space = libc::CMSG_SPACE(size_of::<T>() as u32) as usize;
         // u64 elements give the control buffer the alignment `cmsghdr` needs.
         let mut control = vec![0u64; cmsg_space.div_ceil(size_of::<u64>())];
         let mut msg: libc::msghdr = zeroed();
-        msg.msg_name = &mut addr as *mut _ as *mut libc::c_void;
-        msg.msg_namelen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        msg.msg_name = addr.as_ptr() as *mut libc::c_void;
+        msg.msg_namelen = addr.len();
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = cmsg_space as _;
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        (*cmsg).cmsg_level = libc::IPPROTO_IP;
-        (*cmsg).cmsg_type = libc::IP_PKTINFO;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::in_pktinfo>() as u32) as _;
-        let info = libc::in_pktinfo {
-            ipi_ifindex: 0,
-            ipi_spec_dst: libc::in_addr {
-                s_addr: u32::from(src).to_be(),
-            },
-            ipi_addr: libc::in_addr { s_addr: 0 },
-        };
-        std::ptr::write(libc::CMSG_DATA(cmsg) as *mut libc::in_pktinfo, info);
+        (*cmsg).cmsg_level = level;
+        (*cmsg).cmsg_type = kind;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<T>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut T, info);
         let n = libc::sendmsg(socket.as_fd().as_raw_fd(), &msg, libc::MSG_DONTWAIT);
         if n < 0 {
             Err(io::Error::last_os_error())
@@ -450,21 +500,16 @@ pub(crate) fn answer_search(
         search.reply_from,
         search.origin,
     );
-    for SearchReply {
-        dest,
-        iface_hint,
-        bytes,
-    } in replies
-    {
-        if let Err(e) = listener.reply(&bytes, dest, iface_hint) {
-            debug!(%dest, ?iface_hint, "SEARCH reply: {e}");
+    for SearchReply { dest, from, bytes } in replies {
+        if let Err(e) = listener.reply(&bytes, dest, from) {
+            debug!(%dest, ?from, "SEARCH reply: {e}");
         }
     }
 }
 
 /// Process one SEARCH datagram: drain it for chained PVA messages (pvxs
 /// `udp_collector.cpp::process_one` L329) and reply to each SEARCH that
-/// matches a hosted PV. Replies leave from `reply_iface_ip` (with OS
+/// matches a hosted PV. Replies leave from `reply_from` (with OS
 /// fallback), to the SEARCH payload's announced reply addr when present.
 ///
 /// **I/O-free.** It decides *what* to send and returns it; the caller owns
@@ -491,7 +536,7 @@ pub(crate) fn process_search_datagram(
     ignore_addrs: &[(IpAddr, u16)],
     frame: &[u8],
     udp_src: SocketAddr,
-    reply_iface_ip: Ipv4Addr,
+    reply_from: ReplyFrom,
     origin: Origin,
 ) -> Vec<SearchReply> {
     let mut out_dgs: Vec<SearchReply> = Vec::new();
@@ -519,7 +564,7 @@ pub(crate) fn process_search_datagram(
                 // sentinel arrives via ORIGIN_TAG (the forwarder is
                 // not the original requester).
                 let reply_dest = match req.reply_addr {
-                    Some(ip) => SocketAddr::new(ip, req.reply_port),
+                    Some(ip) => reply_from.reach(ip, req.reply_port),
                     None => {
                         // Any forwarded origin (tagged ORIGIN_TAG or
                         // untagged local forward) cannot reply to the
@@ -539,10 +584,13 @@ pub(crate) fn process_search_datagram(
                             // out, as they were already sent before.
                             return out_dgs;
                         }
-                        // Direct origin: keep the UDP source's IP
-                        // but use the announced reply port (pvxs
+                        // Direct origin: keep the UDP source, a
+                        // link-local one's interface with it, but use the
+                        // announced reply port (pvxs
                         // `replyDest.setPort(port)`).
-                        SocketAddr::new(udp_src.ip(), req.reply_port)
+                        let mut sender = udp_src;
+                        sender.set_port(req.reply_port);
+                        sender
                     }
                 };
 
@@ -572,21 +620,9 @@ pub(crate) fn process_search_datagram(
                             req.byte_order,
                             transport.protocol,
                         );
-                        // `reply_iface_ip = UNSPECIFIED` is the sentinel
-                        // we set on FromOriginTag packets whose peeled
-                        // origDest was the all-zeros isAny() — there's no
-                        // useful NIC pin so go straight to OS routing
-                        // instead of paying the AddrNotAvailable round-trip.
-                        // Resolved to `None` here so the field the caller reads
-                        // means one thing: a NIC to send from.
-                        let iface_hint = if reply_iface_ip.is_unspecified() {
-                            None
-                        } else {
-                            Some(reply_iface_ip)
-                        };
                         out_dgs.push(SearchReply {
                             dest: reply_dest,
-                            iface_hint,
+                            from: reply_from,
                             bytes: resp,
                         });
                     }
@@ -1212,7 +1248,7 @@ mod tests {
                 &[],
                 &wire,
                 "127.0.0.1:5076".parse().unwrap(),
-                Ipv4Addr::LOCALHOST,
+                Ipv4Addr::LOCALHOST.into(),
                 Origin::Direct,
             );
             assert!(out.is_empty(), "length {len:#x}");

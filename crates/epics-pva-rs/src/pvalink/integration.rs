@@ -1722,23 +1722,30 @@ fn pvfield_to_epics_value(field: &PvField) -> Option<EpicsValue> {
             // wrapper or the `enum_t` directly.
             if s.struct_id == "enum_t" {
                 if let Some(PvField::Scalar(sv)) = s.get_field("index") {
-                    let index = match scalar_to_epics(sv) {
-                        EpicsValue::Enum(v) => v,
-                        other => other.to_f64().map(|f| f as u16).unwrap_or(0),
+                    let Some(ScalarValue::Long(index)) = crate::pvdata::coerce_scalar(
+                        sv,
+                        crate::pvdata::ScalarType::Long,
+                        crate::pvdata::ScalarCopy::Out,
+                    ) else {
+                        return None;
                     };
-                    // pvxs `pvaGetValue` reads the sibling `choices` string[]
-                    // alongside `index` (`pvxs/ioc/pvalink_lset.cpp:344-356`)
-                    // so a later type-aware `put_field` can store the label on
-                    // a DBR_STRING target or the index on a numeric one. The
-                    // resolver boundary is dbrType-blind, so carry both
-                    // through `EnumWithChoices`; an absent/empty `choices`
-                    // makes the string-target path fall back to the "%u" index
-                    // form.
                     let choices = match s.get_field("choices").and_then(pvfield_to_epics_value) {
                         Some(EpicsValue::StringArray(choices)) => choices.to_vec(),
                         _ => Vec::new(),
                     };
-                    return Some(EpicsValue::EnumWithChoices { index, choices });
+                    // The resolver does not know the target's type, so an
+                    // index with a choice carries both: a string target takes
+                    // the label, a numeric one the index. Any other index
+                    // goes as the number it is, whose text a string target
+                    // takes (`pvxs/ioc/pvalink_lset.cpp:335-356`).
+                    return Some(match u16::try_from(index) {
+                        Ok(index) if usize::from(index) < choices.len() => {
+                            EpicsValue::EnumWithChoices { index, choices }
+                        }
+                        _ => {
+                            i32::try_from(index).map_or(EpicsValue::Int64(index), EpicsValue::Long)
+                        }
+                    });
                 }
             }
             for (name, sub) in &s.fields {

@@ -1037,14 +1037,10 @@ async fn dial_ready(target: SocketAddr, tcp_timeout: Duration) -> PvaResult<(Dyn
     Ok((Box::new(reader), Box::new(writer)))
 }
 
-/// The circuit's two halves on two blocking pump threads.
-async fn dial_blocking(
-    target: SocketAddr,
-    tcp_timeout: Duration,
-) -> PvaResult<(DynRead, DynWrite)> {
-    use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner, drive_socket_blocking};
+/// How [`dial_blocking`]'s two pumps time a circuit.
+fn circuit_pumps(tcp_timeout: Duration) -> epics_base_rs::runtime::blocking_io::PumpConfig {
+    use epics_base_rs::runtime::blocking_io::{PumpConfig, SendStallOwner};
 
-    let stream = dial_stream(target, tcp_timeout).await?;
     // `read_timeout` keeps `PumpConfig`'s effectively-infinite default, and
     // that is load-bearing rather than a default taken for lack of a better
     // value. `reader_pump` ends the connection when its `SO_RCVTIMEO` expires,
@@ -1056,15 +1052,24 @@ async fn dial_blocking(
     // parked reader here is `ReaderPumpGuard`'s `shutdown`, driven by the
     // cancellation token the reader task's own deadline fires — the same
     // mechanism the server driver relies on for the same reason.
-    let (reader, writer) = drive_socket_blocking(
+    PumpConfig {
+        send_timeout: tcp_timeout,
+        stall_owner: SendStallOwner::PumpSinceProgress,
+        ..PumpConfig::default()
+    }
+}
+
+/// The circuit's two halves on two blocking pump threads.
+async fn dial_blocking(
+    target: SocketAddr,
+    tcp_timeout: Duration,
+) -> PvaResult<(DynRead, DynWrite)> {
+    let stream = dial_stream(target, tcp_timeout).await?;
+    let (reader, writer) = epics_base_rs::runtime::blocking_io::drive_socket_blocking(
         &PVA_CIRCUIT_POOL,
         stream,
         &target.to_string(),
-        &PumpConfig {
-            send_timeout: tcp_timeout,
-            stall_owner: SendStallOwner::PumpSinceProgress,
-            ..PumpConfig::default()
-        },
+        &circuit_pumps(tcp_timeout),
     )
     .map_err(|e| cannot_dial(target, e))?;
     Ok((Box::new(reader), Box::new(writer)))
@@ -4762,45 +4767,40 @@ pub(crate) mod tests {
         }
     }
 
-    /// The blocking transport keeps a frame that is still moving after
-    /// `tcp_timeout`, as pvxs's bufferevent write timeout runs only while no
-    /// byte leaves.
-    ///
-    /// Linux only: Windows and macOS refuse writes for longer than
-    /// `tcp_timeout` while a reader that keeps pace still gets bytes.
-    #[cfg(target_os = "linux")]
+    /// The blocking transport ends a circuit only when no byte has left for
+    /// `tcp_timeout`, as pvxs's bufferevent write timeout does. The pump's own
+    /// tests in `blocking_io` hold what each rule does with a slow peer.
+    #[test]
+    fn the_blocking_writers_limit_runs_from_the_last_progress() {
+        use epics_base_rs::runtime::blocking_io::SendStallOwner;
+        let tcp_timeout = Duration::from_millis(1234);
+        let pumps = circuit_pumps(tcp_timeout);
+        assert_eq!(pumps.stall_owner, SendStallOwner::PumpSinceProgress);
+        assert_eq!(pumps.send_timeout, tcp_timeout);
+    }
+
+    /// A frame several times what the socket buffers hold leaves in as many
+    /// writes as it takes, whole and in order.
     #[epics_macros_rs::epics_test]
-    async fn the_blocking_writer_keeps_a_frame_that_keeps_moving() {
+    async fn the_blocking_writer_delivers_a_frame_its_socket_cannot_hold() {
         use std::io::Read;
         use tokio::io::AsyncWriteExt;
 
-        let tcp_timeout = Duration::from_millis(500);
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr = listener.local_addr().unwrap();
-        let (_reader, mut writer) = dial_blocking(addr, tcp_timeout).await.unwrap();
+        let (_reader, mut writer) = dial_blocking(addr, fact_budget::FACT_BUDGET).await.unwrap();
         let (mut peer, _) = listener.accept().unwrap();
-        // Several times what the socket buffers hold, and drained at a pace
-        // that takes several `tcp_timeout`s for the whole of it.
-        let frame = vec![7u8; 24 * 1024 * 1024];
-        let len = frame.len();
-        let (drained_tx, drained) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut got = 0;
-            while got < len {
-                std::thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
-                match peer.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => got += n,
-                }
-            }
-            let _ = drained_tx.send(got);
+        let frame: Vec<u8> = (0..6u32 << 20).flat_map(u32::to_le_bytes).collect();
+        let drained = std::thread::spawn(move || {
+            let mut got = Vec::new();
+            peer.read_to_end(&mut got).map(|_| got)
         });
         writer.write_all(&frame).await.unwrap();
-        let got = drained
-            .recv_timeout(fact_budget::FACT_BUDGET)
-            .expect("the drain ends");
-        assert_eq!(got, len, "the writer gave up on a frame that kept moving");
+        writer.shutdown().await.unwrap();
+        drop(writer);
+        let got = drained.join().unwrap().unwrap();
+        assert_eq!(got.len(), frame.len());
+        assert!(got == frame, "the frame arrived changed");
     }
 
     /// Each write a circuit makes reaches the wire without a later one

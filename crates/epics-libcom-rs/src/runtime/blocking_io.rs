@@ -1118,18 +1118,52 @@ fn write_frame(
     // `drive_socket_blocking`. Idempotent, so the writer pump paying for it once
     // per frame costs an `ioctl` next to the `poll` and `send` it already makes.
     own_blocking_mode(sock)?;
-    // `impl Write for &TcpStream`: rebind so `write`/`flush` have a mutable
-    // place to borrow, without needing `&mut TcpStream` from the caller.
+    write_by_deadline(sock, frame, send_timeout, stall, held)?;
+    // `impl Write for &TcpStream`: rebind so `flush` has a mutable place to
+    // borrow, without needing `&mut TcpStream` from the caller.
     let mut sock = sock;
-    let mut deadline = deadline_from_now(send_timeout);
+    sock.flush()
+}
+
+/// What [`write_by_deadline`] writes to, and whose clock times it: a socket,
+/// or a test's peer.
+trait FrameSink {
+    fn deadline(&self, after: Duration) -> Instant;
+    fn wait_writable(&self, deadline: Instant) -> io::Result<bool>;
+    fn write_some(&self, buf: &[u8]) -> io::Result<usize>;
+}
+
+impl FrameSink for TcpStream {
+    fn deadline(&self, after: Duration) -> Instant {
+        deadline_from_now(after)
+    }
+
+    fn wait_writable(&self, deadline: Instant) -> io::Result<bool> {
+        wait_writable(self, deadline)
+    }
+
+    fn write_some(&self, buf: &[u8]) -> io::Result<usize> {
+        write_some(self, buf)
+    }
+}
+
+/// [`write_frame`]'s loop.
+fn write_by_deadline(
+    sink: &impl FrameSink,
+    frame: &[u8],
+    send_timeout: Duration,
+    stall: SendStallOwner,
+    held: impl Fn() -> bool,
+) -> io::Result<()> {
+    let mut deadline = sink.deadline(send_timeout);
     let mut off = 0;
     while off < frame.len() {
         // The one gate, ahead of every syscall, so every way round the loop is
         // bounded — a stalled peer, a trickling one, and an `Interrupted`
         // storm alike.
-        if !wait_writable(sock, deadline)? {
+        if !sink.wait_writable(deadline)? {
             if stall == SendStallOwner::Caller && held() {
-                deadline = deadline_from_now(send_timeout);
+                deadline = sink.deadline(send_timeout);
                 continue;
             }
             return Err(io::Error::new(
@@ -1137,7 +1171,7 @@ fn write_frame(
                 "send deadline expired with the frame incomplete",
             ));
         }
-        match write_some(sock, &frame[off..]) {
+        match sink.write_some(&frame[off..]) {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::WriteZero,
@@ -1147,7 +1181,7 @@ fn write_frame(
             Ok(n) => {
                 off += n;
                 if stall == SendStallOwner::PumpSinceProgress {
-                    deadline = deadline_from_now(send_timeout);
+                    deadline = sink.deadline(send_timeout);
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
@@ -1157,7 +1191,7 @@ fn write_frame(
             Err(e) => return Err(e),
         }
     }
-    sock.flush()
+    Ok(())
 }
 
 /// Who decides that a peer which stopped draining has ended the connection.
@@ -1534,6 +1568,7 @@ pub fn circuit_roster(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
     use std::net::{TcpListener, TcpStream as StdTcpStream};
     use std::thread;
     #[cfg(unix)]
@@ -1805,6 +1840,84 @@ mod tests {
             started.elapsed()
         );
         drop(server);
+    }
+
+    /// A peer that takes `chunk` bytes at the end of each wait of `pause`, for
+    /// `rounds` waits and then none, on a clock only its own waits move.
+    struct PacedPeer {
+        now: Cell<Instant>,
+        pause: Duration,
+        rounds: Cell<usize>,
+        chunk: usize,
+        taken: RefCell<Vec<u8>>,
+    }
+
+    impl FrameSink for PacedPeer {
+        fn deadline(&self, after: Duration) -> Instant {
+            crate::runtime::time::deadline_after(self.now.get(), after)
+        }
+
+        fn wait_writable(&self, deadline: Instant) -> io::Result<bool> {
+            let room = crate::runtime::time::deadline_after(self.now.get(), self.pause);
+            let ready = self.rounds.get() > 0 && room < deadline;
+            self.now.set(if ready { room } else { deadline });
+            Ok(ready)
+        }
+
+        fn write_some(&self, buf: &[u8]) -> io::Result<usize> {
+            self.rounds.set(self.rounds.get() - 1);
+            let n = buf.len().min(self.chunk);
+            self.taken.borrow_mut().extend_from_slice(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    /// Which peer a frame's limit ends: from the last progress, one that takes
+    /// nothing for the whole of it; from the frame's start, also one that keeps
+    /// taking and needs longer than it for the frame.
+    #[test]
+    fn a_frame_that_keeps_moving_outlasts_the_limit_only_from_the_last_progress() {
+        const LIMIT: Duration = Duration::from_millis(500);
+        const CHUNK: usize = 16;
+        const CHUNKS: usize = 10;
+        let frame: Vec<u8> = (0..(CHUNKS * CHUNK) as u8).collect();
+        // The outcome, the chunks taken and the time gone.
+        let write = |stall, pause, rounds| {
+            let start = Instant::now();
+            let peer = PacedPeer {
+                now: Cell::new(start),
+                pause,
+                rounds: Cell::new(rounds),
+                chunk: CHUNK,
+                taken: RefCell::default(),
+            };
+            let done = write_by_deadline(&peer, &frame, LIMIT, stall, || false);
+            let taken = peer.taken.into_inner();
+            assert_eq!(taken, frame[..taken.len()]);
+            (
+                done.map_err(|e| e.kind()),
+                taken.len() / CHUNK,
+                peer.now.get() - start,
+            )
+        };
+        let stalled = Err(io::ErrorKind::TimedOut);
+        let pause = LIMIT * 9 / 10;
+
+        let since_progress = SendStallOwner::PumpSinceProgress;
+        assert_eq!(
+            write(since_progress, pause, CHUNKS),
+            (Ok(()), CHUNKS, pause * CHUNKS as u32)
+        );
+        assert_eq!(
+            write(since_progress, pause, 3),
+            (stalled, 3, pause * 3 + LIMIT)
+        );
+        assert_eq!(write(since_progress, LIMIT, CHUNKS), (stalled, 0, LIMIT));
+
+        assert_eq!(
+            write(SendStallOwner::Pump, pause, CHUNKS),
+            (stalled, 1, LIMIT)
+        );
     }
 
     /// Run from the last progress, the deadline still ends a peer that stops

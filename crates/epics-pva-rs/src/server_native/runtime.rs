@@ -296,10 +296,14 @@ impl PvaServer {
             // Bound like the plaintext interfaces, no entry on a port of its
             // own: all on `tls_port`, or on what the first falls back to, as
             // searches and beacons name one TLS port.
-            let tls_bind = tcp_bind.iter().map(|&(mut addr)| {
+            // An interface listed with two plaintext ports has one.
+            let mut tls_bind: Vec<SocketAddr> = Vec::new();
+            for &(mut addr) in &tcp_bind {
                 addr.set_port(0);
-                addr
-            });
+                if !tls_bind.contains(&addr) {
+                    tls_bind.push(addr);
+                }
+            }
             let (tls_listeners, tls_port) = bind_serv_ifaces(tls_bind, config.tls_port)?;
             tcp_listeners.extend(tls_listeners);
             tls_port

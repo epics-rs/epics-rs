@@ -1270,6 +1270,31 @@ async fn every_interface_serves_tls_on_the_port_the_first_fell_back_to() {
     server.stop();
 }
 
+/// An interface listed with two plaintext ports has one TLS listener.
+#[tokio::test]
+async fn an_interface_with_two_plaintext_ports_serves_tls_once() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let (_lease, (server, second)) = named_port::on_a_named_port(|second| {
+        let addrs = [0, second].map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        let tls_lease = named_port::HeldPort::tcp();
+        let cfg = PvaServerConfig {
+            interfaces: addrs.map(Into::into).to_vec(),
+            tls_port: tls_lease.port,
+            tls: Some(tls.clone()),
+            ..PvaServerConfig::isolated()
+        };
+        let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).ok()?;
+        Some((server, second))
+    });
+    RawClient::connect(server.tcp_addr()).await;
+    RawClient::connect(([127, 0, 0, 1], second).into()).await;
+    let tls_addr = server.tls_addr().expect("a TLS server");
+    assert!(![server.tcp_addr().port(), second].contains(&tls_addr.port()));
+    assert_serves_tls(tls_addr, &connector).await;
+    server.stop();
+}
+
 /// The certificates a peer presents, leaf first, and the leaf's key.
 struct Identity {
     chain: Vec<CertificateDer<'static>>,

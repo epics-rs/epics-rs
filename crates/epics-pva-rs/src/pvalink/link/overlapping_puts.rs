@@ -29,6 +29,8 @@ struct Target {
     puts: Vec<BitSet>,
     /// The puts whose INIT asked `block`.
     blocks: BTreeSet<usize>,
+    /// What each put's INIT asked of `process`.
+    process: Vec<PvField>,
     /// The puts whose handler may store its DATA and return.
     let_go: BTreeSet<usize>,
     /// Those whose handler may store its DATA, and returns once let go.
@@ -103,10 +105,12 @@ impl ChannelSource for Source {
     ) -> Result<(), OpError> {
         let request = ctx.pv_request.expect("a link's put has a request");
         let block = extract_field(&request, "record._options.block");
+        let process = extract_field(&request, "record._options.process").clone();
         let mut nth = 0;
         self.target.send_modify(|t| {
             nth = t.puts.len();
             t.puts.push(changed.clone());
+            t.process.push(process);
             if *block == PvField::Scalar(ScalarValue::Boolean(true)) {
                 t.blocks.insert(nth);
             }
@@ -152,6 +156,7 @@ impl Puts {
             refused_from: usize::MAX,
             puts: Vec::new(),
             blocks: BTreeSet::new(),
+            process: Vec::new(),
             let_go: BTreeSet::new(),
             stores: BTreeSet::new(),
             kept: BTreeSet::new(),

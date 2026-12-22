@@ -119,15 +119,17 @@ type View = (
 /// of them, a forward's with a forward, its values, options and writers'
 /// waits with it, and wait for another's reply; so they do with one not in
 /// their way that no write is left in and that would leave nothing to send.
-/// Once a DATA is out, those left waiting have a put of their own. It asks
+/// Once a DATA is out, those left waiting have a put of their own. A write
+/// whose own value does not convert leaves the build with its error, and what
+/// is left sends, takes over and asks as if that had never been there: one
+/// none is left for sends nothing, takes nothing over and ends its put. It asks
 /// `block` if a writer waits for a write in it, and sends per leaf the newest
-/// value, of those taken over and of its writes that convert and are no empty
+/// value, of those taken over and of its writes that are no empty
 /// array, and of what the readback marked nothing else but every leaf for a
 /// forward, and the `value` of an NTScalar target and of an NTScalarArray
 /// member it writes in, each under the values still on their way to it; if
-/// any goes and a reply came since its INIT, it asks again. A write whose own
-/// value does not convert leaves with its error, and a build none is left
-/// for sends nothing, takes nothing over and ends its put; a reply answers
+/// its INIT asked something else, or any goes back and a reply came since, it
+/// asks again. A reply answers
 /// its own DATA's writes; a disconnect drops a non-retry write, a detach its
 /// link's; a DATA's lost binding leaves its retry writes a put, whatever the
 /// monitor saw; a put refused before its DATA ends the waits of the writes
@@ -505,31 +507,47 @@ impl Model {
         marked: bool,
         lost: bool,
     ) -> MBuild {
-        let (Some(asks), Some(next)) = (self.request(op), self.next()) else {
+        if self.request(op).is_none() {
             return MBuild::Ended;
         }
-        let mut carries: Vec<MValue> = (over.iter())
-            .flat_map(|at| self.datas[at].carries.clone())
-            .collect();
-        let mut failed: Vec<(usize, MWrite)> = Vec::new();
-        for (link, w) in &going {
-            let Some(value) = w
-                .value
-                .as_ref()
-                .filter(|v| *v != EMPTY && w.field != "nope")
-            else {
-                continue;
+        let mut carries: Vec<MValue>;
+        let (asks, MNext { going, over, links }) = loop {
+            let (Some(asks), Some(next)) = (self.request(op), self.next()) else {
+                return self.sent_none();
             };
-            if value.starts_with(BAD) {
-                failed.push((*link, w.clone()));
-                continue;
+            carries = (next.over.iter())
+                .flat_map(|at| self.datas[at].carries.clone())
+                .collect();
+            let mut failed: Vec<(usize, MWrite)> = Vec::new();
+            for (link, w) in &next.going {
+                let Some(value) = w
+                    .value
+                    .as_ref()
+                    .filter(|v| *v != EMPTY && w.field != "nope")
+                else {
+                    continue;
+                };
+                if value.starts_with(BAD) {
+                    failed.push((*link, w.clone()));
+                    continue;
+                }
+                failed.retain(|(_, f)| f.field != w.field);
+                carries.push(MValue {
+                    order: w.order,
+                    value: value.clone(),
+                    leaves: leaves(w.field),
+                    stored: Leaves::new(),
+                });
             }
-            failed.retain(|(_, f)| f.field != w.field);
-            carries.push(MValue {
-                order: w.order,
-                value: value.clone(),
-                leaves: leaves(w.field),
-            });
+            if failed.is_empty() {
+                break (asks, next);
+            }
+            for (link, w) in &failed {
+                self.drop_taken(*link, &Outcome::Unconverted(w.value.clone().unwrap()));
+            }
+        };
+        if (asks.proc, asks.block) != (asked.proc, asked.block) {
+            return MBuild::Asked;
         }
         carries.sort_by_key(|c| std::cmp::Reverse(c.order));
         let (mut written, mut stored) = (Values::new(), Leaves::new());
@@ -580,13 +598,6 @@ impl Model {
             })
             .collect();
         on_the_way.retain(|leaf, _| back.contains(leaf));
-        let stands = failed.len() == going.len();
-        for (link, w) in &failed {
-            self.drop_taken(*link, &Outcome::Unconverted(w.value.clone().unwrap()));
-        }
-        if stands {
-            return self.sent_none();
-        }
         if let Some(value) = sent.values().find(|v| v.starts_with(UNSENDABLE)) {
             for (link, _) in &going {
                 self.drop_taken(*link, &Outcome::Unconverted(value.clone()));

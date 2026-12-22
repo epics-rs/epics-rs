@@ -1151,11 +1151,11 @@ impl Outbox {
     /// the wire in build order.
     ///
     /// Each write is converted alone, and one whose own value the target
-    /// cannot take leaves with its own error, the rest going out without
-    /// it. A DATA that does not encode ends every write new in it with the
-    /// error, as they would fail each later DATA too. A build that leaves
-    /// none to send ends the put. pvxs's builder throwing for one link has
-    /// used up every link's `put_queue`.
+    /// cannot take leaves with its own error: what goes out, what that
+    /// replaces and what it asks are the rest's. A DATA that does not encode
+    /// ends every write new in it with the error, as they would fail each
+    /// later DATA too. A build that leaves none to send ends the put. pvxs's
+    /// builder throwing for one link has used up every link's `put_queue`.
     fn build<P: PutWire>(
         &mut self,
         op: &Arc<ChannelPut>,
@@ -1165,91 +1165,39 @@ impl Outbox {
     ) -> Build<P::Sent> {
         // Read once: a binding that ends meanwhile adds writes this DATA
         // has not.
-        let Some(next) = self.next(op) else {
+        let Some(mut next) = self.next(op) else {
             return Build::Ended;
         };
-        if (next.asks.proc, next.asks.block) != (asked.proc, asked.block) {
-            return Build::Asked;
-        }
-        let intro = put.intro().clone();
-        let forward = next.going.iter().any(|(_, w)| w.is_forward())
-            || next.superseded.iter().any(|u| u.forward);
-        let going_back = |marks: &BitSet| {
-            if forward {
-                BitSet::all_set(intro.total_bits())
-            } else {
-                put_values(&intro, marks)
+        let filled = loop {
+            let filled = next.fill(&mut put);
+            if filled.unconverted.is_empty() {
+                break filled;
             }
+            for (link, why) in filled.unconverted {
+                put_error(pv_name, &why);
+                self.end_taken(&[link], Err(why));
+            }
+            next = match self.next(op) {
+                Some(next) => next,
+                None => return self.sent_none(),
+            };
         };
-        let again = || next.superseded.iter().flat_map(|u| &u.carries);
-        let mut fields = BitSet::new();
-        (next.going.iter())
-            .filter_map(|(_, w)| w.bits(&intro))
-            .flatten()
-            .for_each(|bit| fields.set(bit));
-        again().for_each(|c| fields.union_with(&c.bits));
-        let may_go_back = going_back(&fields);
-        let mut present = put.present_marks();
-        mark_members(&intro, 0, &mut present);
-        // The readback may be older than those on their way to what may go
-        // back.
-        let beside = next.beside.iter().flat_map(|u| &u.carries);
-        let live = next.beside.iter().chain(&next.superseded);
-        let mut returns: Vec<Carried> = (beside.chain(live.flat_map(|u| &u.returns)))
-            .filter(|c| meet(&c.bits, &may_go_back))
-            .cloned()
-            .collect();
-        returns.sort_unstable_by_key(|c| c.wrote.order);
-        returns.dedup_by(|same, c| {
-            let one = same.wrote.order == c.wrote.order;
-            if one {
-                c.bits.union_with(&same.bits);
-            }
-            one
-        });
-        for c in &returns {
-            c.lay(&mut put);
-            present.union_with(&c.bits);
-        }
-        let Assigned {
-            carries,
-            unconverted,
-        } = assign_writes(&next.going, again(), &mut put);
-        let mut marks = BitSet::new();
-        carries.iter().for_each(|c| marks.union_with(&c.bits));
-        let mut back = BitSet::new();
-        (going_back(&marks).iter())
-            .filter(|&bit| present.get(bit) && !marks.get(bit))
-            .for_each(|bit| back.set(bit));
-        if !back.is_empty() && next.asks.replies != asked.replies {
+        if (next.asks.proc, next.asks.block) != (asked.proc, asked.block)
             // A write answered since may be newer than the readback.
+            || filled.goes_back && next.asks.replies != asked.replies
+        {
             return Build::Asked;
         }
-        returns.retain_mut(|c| {
-            let kept = c.bits.clone();
-            (kept.iter().filter(|&bit| !back.get(bit))).for_each(|bit| c.bits.clear(bit));
-            !c.bits.is_empty()
-        });
-        marks.union_with(&back);
         let going: Vec<LinkSerial> = next.going.iter().map(|&(link, _)| link).collect();
         let superseded: Vec<Data> = next.superseded.iter().map(|u| u.data.clone()).collect();
-        let mut links = next.links;
-        // With nothing new to send, the DATAs it was to replace stand.
-        let stands = unconverted.len() == going.len();
-        for (link, why) in unconverted {
-            put_error(pv_name, &why);
-            links.retain(|l| *l != link);
-            self.end_taken(&[link], Err(why));
-        }
-        if stands {
-            return self.sent_none();
-        }
+        let links = next.links;
         let data = Data {
             on: put.life(),
             at: self.built + 1,
         };
+        let intro = put.intro().clone();
         let ending: Vec<OpLife> = superseded.iter().map(|s| s.on.clone()).collect();
-        match put.send(&marks, &ending) {
+        match put.send(&filled.marks, &ending) {
             Ok(sent) => {
                 self.built = data.at;
                 for link in links {
@@ -1263,10 +1211,10 @@ impl Outbox {
                 self.unanswered.push(Unanswered {
                     data: data.clone(),
                     intro,
-                    marks,
-                    carries,
-                    returns,
-                    forward,
+                    marks: filled.marks,
+                    carries: filled.carries,
+                    returns: filled.returns,
+                    forward: filled.forward,
                     proc: asked.proc,
                     block: asked.block,
                 });
@@ -1460,22 +1408,15 @@ fn mark_members(desc: &FieldDesc, at: usize, marks: &mut BitSet) {
     }
 }
 
-struct Assigned {
-    /// The values the DATA carries.
-    carries: Vec<Carried>,
-    /// The links whose own value did not convert, and why.
-    unconverted: Vec<(LinkSerial, PvaError)>,
-}
-
 /// Assign `going`, in write order, and beneath them what of `again` they
 /// leave to `put`: a newer one goes over what it has in common with an
-/// older. A value of `going` that did not convert is not reported once a newer
-/// one took its field.
+/// older. The values assigned, and the links of `going` whose own did not
+/// convert, but for one whose field a newer one took.
 fn assign_writes<'a>(
     going: &[(LinkSerial, &Write)],
     again: impl Iterator<Item = &'a Carried>,
     put: &mut impl PutWire,
-) -> Assigned {
+) -> (Vec<Carried>, Vec<(LinkSerial, PvaError)>) {
     let mut laid: Vec<(Carried, bool)> = Vec::new();
     let mut failed: Vec<(usize, LinkSerial, PvaError)> = Vec::new();
     for &(link, w) in going {
@@ -1506,10 +1447,9 @@ fn assign_writes<'a>(
             over.union_with(&c.bits);
         }
     }
-    Assigned {
-        carries: laid.into_iter().map(|(c, _)| c).collect(),
-        unconverted: failed.into_iter().map(|(_, link, e)| (link, e)).collect(),
-    }
+    let carries = laid.into_iter().map(|(c, _)| c).collect();
+    let unconverted = failed.into_iter().map(|(_, link, e)| (link, e)).collect();
+    (carries, unconverted)
 }
 
 struct Slot {

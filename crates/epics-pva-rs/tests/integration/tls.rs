@@ -1397,6 +1397,36 @@ async fn a_server_listens_where_its_config_says() {
     }
 }
 
+/// `[fe80::1%lo]`, without a port of its own, serves plaintext and TLS.
+#[tokio::test]
+async fn a_link_local_interface_serves_plaintext_and_tls() {
+    let nics = epics_base_rs::net::all_external().unwrap_or_default();
+    let Some((name, mut addr)) = nics.into_iter().find_map(|nic| {
+        let ip = nic.v6.filter(std::net::Ipv6Addr::is_unicast_link_local)?;
+        let addr = std::net::SocketAddrV6::new(ip, 0, 0, nic.index);
+        std::net::TcpListener::bind(addr)
+            .ok()
+            .map(|_| (nic.name, addr))
+    }) else {
+        epics_base_rs::stderr_println!("skipped: this host has no link-local IPv6 address");
+        return;
+    };
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let interface = format!("[{}%{name}]", addr.ip());
+    let cfg = PvaServerConfig {
+        interfaces: vec![epics_pva_rs::config::Endpoint::parse(&interface, 0).unwrap()],
+        tls: Some(tls),
+        ..PvaServerConfig::isolated()
+    };
+    let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect(&interface);
+    addr.set_port(server.tcp_addr().port());
+    RawClient::connect(addr.into()).await;
+    addr.set_port(server.tls_addr().expect("a TLS server").port());
+    assert_serves_tls(addr.into(), &connector).await;
+    server.stop();
+}
+
 /// The certificates a peer presents, leaf first, and the leaf's key.
 struct Identity {
     chain: Vec<CertificateDer<'static>>,

@@ -3,7 +3,7 @@
 //! std sockets so every driver — tokio, blocking, reactor — binds the same set.
 
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
@@ -21,11 +21,11 @@ use crate::udp_collector::SearchStop;
 /// list.
 ///
 /// `EPICS_PVAS_INTF_ADDR_LIST` (`interfaces`) is the address set the
-/// server binds to; when empty it falls back to `bind_ip`, which pvxs
+/// server binds to; when empty it falls back to `default`, which pvxs
 /// does not have: its empty list is `0.0.0.0` (`config.cpp:166-168`).
 /// One listener is bound per specific address, in list order, so each
 /// interface is constrained at the kernel. A listed entry with no port
-/// takes `port`, the server's resolved TCP port, as pvxs writes it into
+/// takes `default`'s, the server's resolved TCP port, as pvxs writes it into
 /// every interface string (`config.cpp:166-168`). A multicast entry is a
 /// search group, never a TCP listener (`server.cpp:413-418`). Any wildcard
 /// entry, of either family, becomes the wildcard listeners after the
@@ -37,20 +37,19 @@ use crate::udp_collector::SearchStop;
 /// bind, and pvxs fails the same way.
 pub(crate) fn tcp_bind_addresses(
     interfaces: &[SocketAddr],
-    bind_ip: IpAddr,
-    port: u16,
+    default: SocketAddr,
     can_ipv6: bool,
 ) -> Vec<SocketAddr> {
     let mut addrs: Vec<SocketAddr> = interfaces
         .iter()
         .filter(|a| !a.ip().is_multicast() && !a.ip().is_unspecified())
         .map(|a| match a.port() {
-            0 => SocketAddr::new(a.ip(), port),
+            0 => with_port(*a, default.port()),
             _ => *a,
         })
         .collect();
     let bind_any = match interfaces {
-        [] => bind_ip.is_unspecified(),
+        [] => default.ip().is_unspecified(),
         _ => interfaces.iter().any(|a| a.ip().is_unspecified()),
     };
     if bind_any {
@@ -63,9 +62,15 @@ pub(crate) fn tcp_bind_addresses(
         }
     }
     if addrs.is_empty() {
-        addrs.push(SocketAddr::new(bind_ip, 0));
+        addrs.push(with_port(default, 0));
     }
     addrs
+}
+
+/// `addr` on `port`, still on the interface its scope names.
+fn with_port(mut addr: SocketAddr, port: u16) -> SocketAddr {
+    addr.set_port(port);
+    addr
 }
 
 /// The addresses a server asks to listen on, by which every driver binds and
@@ -90,12 +95,12 @@ impl TcpRequests {
         tls_port: Option<u16>,
     ) -> Self {
         let port = default.port();
-        let plain = tcp_bind_addresses(interfaces, default.ip(), port, can_ipv6());
+        let plain = tcp_bind_addresses(interfaces, default, can_ipv6());
         let shared = leading_port(&plain, port);
         let mut tls = Vec::new();
         if tls_port.is_some_and(|tls_port| tls_port == 0 || tls_port != shared) {
-            for &(mut addr) in &plain {
-                addr.set_port(0);
+            for &addr in &plain {
+                let addr = with_port(addr, 0);
                 if !tls.contains(&addr) {
                     tls.push(addr);
                 }
@@ -142,11 +147,9 @@ fn asked(addrs: &[SocketAddr], port: u16) -> Vec<SocketAddr> {
     let port = leading_port(addrs, port);
     addrs
         .iter()
-        .map(|&(mut addr)| {
-            if addr.port() == 0 {
-                addr.set_port(port);
-            }
-            addr
+        .map(|&addr| match addr.port() {
+            0 => with_port(addr, port),
+            _ => addr,
         })
         .collect()
 }
@@ -203,7 +206,7 @@ pub(crate) fn bind_serv_ifaces_with(
 /// Whether a socket on `a` and one on `b`, on one port, cannot both listen:
 /// the same address, or either one a wildcard.
 fn addresses_overlap(a: &SocketAddr, b: &SocketAddr) -> bool {
-    a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified()
+    with_port(*a, 0) == with_port(*b, 0) || a.ip().is_unspecified() || b.ip().is_unspecified()
 }
 
 /// One pass over the set; on failure, the index of the address that failed.
@@ -623,6 +626,7 @@ impl Drop for ServListeners {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
 
     fn addrs(list: &[&str]) -> Vec<SocketAddr> {
         list.iter().map(|a| a.parse().unwrap()).collect()
@@ -716,6 +720,49 @@ mod tests {
         let (r, tried) = bind_counting(&["127.0.0.1:0", "0.0.0.0:0"], 0, |_, _| {});
         assert_eq!(io_kind(r), io::ErrorKind::AddrInUse);
         assert_eq!(tried.len(), 1, "{tried:?}");
+    }
+
+    /// A link-local address is bound on the interface it is asked on, however
+    /// that is written and whichever listener it is for.
+    #[test]
+    fn a_link_local_address_is_bound_on_its_interface() {
+        let nics = epics_base_rs::net::all_external().unwrap_or_default();
+        let Some((name, addr)) = nics.into_iter().find_map(|nic| {
+            let ip = nic.v6.filter(Ipv6Addr::is_unicast_link_local)?;
+            let addr = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 0, 0, nic.index));
+            TcpListener::bind(addr).ok().map(|_| (nic.name, addr))
+        }) else {
+            epics_libcom_rs::stderr_println!("skipped: this host has no link-local IPv6 address");
+            return;
+        };
+        let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
+        let SocketAddr::V6(v6) = addr else {
+            unreachable!("{addr}")
+        };
+        let (ip, index) = (v6.ip(), v6.scope_id());
+        let written = [
+            format!("[{ip}%{name}]"),
+            format!("{ip}%{name}"),
+            format!("{ip}%{index}"),
+            format!("[{ip}%{name}]:0"),
+            format!("[{ip}%{index}]:0"),
+            format!("[{ip}]@{name}"),
+        ];
+        let cases = written.iter().map(|entry| (Some(entry), any));
+        for (entry, default) in cases.chain([(None, addr)]) {
+            let interfaces: Vec<_> = entry
+                .iter()
+                .map(|entry| crate::config::Endpoint::parse(entry, 0).unwrap())
+                .collect();
+            let interfaces = ServerInterfaces::resolve(&interfaces, &[], false).unwrap();
+            let requests = TcpRequests::new(&interfaces.listeners, default, Some(0));
+            assert_eq!(requests.addresses(), [addr, addr], "{entry:?}");
+            let (mut listeners, tls) = requests.bind().unwrap();
+            listeners.extend(tls.unwrap().0);
+            let bound: Vec<_> = listeners.iter().map(|l| l.local_addr().unwrap()).collect();
+            assert_eq!(bound.len(), 2, "{entry:?}");
+            assert!(bound.iter().all(|&b| with_port(b, 0) == addr), "{bound:?}");
+        }
     }
 
     /// The unconfigured server takes both families on one port, as

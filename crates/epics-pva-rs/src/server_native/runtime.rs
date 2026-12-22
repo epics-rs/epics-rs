@@ -1519,7 +1519,7 @@ mod tcp_fallback_tests {
     fn tcp_bind_addresses_empty_list_uses_bind_ip() {
         let bind_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
         assert_eq!(
-            tcp_bind_addresses(&[], bind_ip, 5075, true),
+            tcp_bind_addresses(&[], SocketAddr::new(bind_ip, 5075), true),
             vec![SocketAddr::new(bind_ip, 0)]
         );
     }
@@ -1529,7 +1529,7 @@ mod tcp_fallback_tests {
     #[test]
     fn tcp_bind_addresses_loopback_only_binds_loopback_only() {
         let lo = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 5075);
-        let addrs = tcp_bind_addresses(&[lo], IpAddr::V4(Ipv4Addr::UNSPECIFIED), 5075, true);
+        let addrs = tcp_bind_addresses(&[lo], (Ipv4Addr::UNSPECIFIED, 5075).into(), true);
         assert_eq!(addrs, vec![lo]);
         assert!(
             addrs.iter().all(|a| a.ip().is_loopback()),
@@ -1546,8 +1546,7 @@ mod tcp_fallback_tests {
         let b = SocketAddr::new(Ipv4Addr::new(192, 168, 1, 5).into(), 6000);
         let addrs = tcp_bind_addresses(
             &[SocketAddr::new(a, 0), b],
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            5300,
+            (Ipv4Addr::UNSPECIFIED, 5300).into(),
             true,
         );
         assert_eq!(addrs, vec![SocketAddr::new(a, 5300), b]);
@@ -1563,8 +1562,7 @@ mod tcp_fallback_tests {
                 SocketAddr::new(Ipv4Addr::new(224, 0, 2, 3).into(), 0),
                 SocketAddr::new(lo, 0),
             ],
-            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            5382,
+            (Ipv4Addr::UNSPECIFIED, 5382).into(),
             true,
         );
         assert_eq!(addrs, vec![SocketAddr::new(lo, 5382)]);
@@ -1602,7 +1600,7 @@ mod tcp_fallback_tests {
         ];
         for (interfaces, bind_ip, can_ipv6, want) in cases {
             assert_eq!(
-                tcp_bind_addresses(interfaces, bind_ip, 5075, can_ipv6),
+                tcp_bind_addresses(interfaces, SocketAddr::new(bind_ip, 5075), can_ipv6),
                 want,
                 "{interfaces:?} can_ipv6={can_ipv6}"
             );

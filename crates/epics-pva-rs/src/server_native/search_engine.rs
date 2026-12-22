@@ -979,11 +979,14 @@ impl ServerInterfaces {
         let mut derived = Vec::new();
         for ep in interfaces {
             if !ep.addr.ip().is_multicast() {
-                out.addrs.push(ep.addr);
+                out.addrs.push(match ep.iface.as_deref() {
+                    Some(name) => ifmap.scope_link_local(ep.addr, name),
+                    None => ep.addr,
+                });
                 continue;
             }
             let addr = match ep.iface.as_deref() {
-                Some(name) => ifmap.address_of(name).ok_or_else(|| {
+                Some(name) => ifmap.bind_address_of(name).ok_or_else(|| {
                     // libevent's `evutil_gai_strerror(EAI_NONAME)` text.
                     io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -991,11 +994,11 @@ impl ServerInterfaces {
                     )
                 })?,
                 None => match ep.addr {
-                    SocketAddr::V4(_) => Ipv4Addr::UNSPECIFIED.into(),
-                    SocketAddr::V6(_) => Ipv6Addr::UNSPECIFIED.into(),
+                    SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
+                    SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
                 },
             };
-            derived.push(SocketAddr::new(addr, 0));
+            derived.push(addr);
         }
         out.addrs.extend(derived);
         // pvxs `removeDups`: first appearance kept.
@@ -1515,6 +1518,42 @@ mod tests {
             err.to_string(),
             "Error resolving \"<>\" : nodename nor servname provided, or not known"
         );
+    }
+
+    /// A link-local address names its interface wherever that came from; one
+    /// of any other kind needs none.
+    #[test]
+    fn a_link_local_interface_is_listed_with_its_scope() {
+        let map = IfaceMap::from_ifaces(vec![crate::config::iface::Iface {
+            name: "v6only".into(),
+            index: 7,
+            v4: Vec::new(),
+            bcast: Vec::new(),
+            v6: Some("fe80::7".parse().unwrap()),
+        }]);
+        let v6 = |ip: &str, port, scope| {
+            SocketAddr::V6(std::net::SocketAddrV6::new(
+                ip.parse().unwrap(),
+                port,
+                0,
+                scope,
+            ))
+        };
+        let scoped = crate::config::Endpoint {
+            addr: v6("fe80::1", 0, 3),
+            ttl: -1,
+            iface: Some("v6only".into()),
+        };
+        for (entry, want) in [
+            (vec![scoped], v6("fe80::1", 0, 3)),
+            (intf(&["[fe80::1]@v6only"]), v6("fe80::1", 0, 7)),
+            (intf(&["[fe80::1]:9@v6only"]), v6("fe80::1", 9, 7)),
+            (intf(&["[fd00::1]@v6only"]), v6("fd00::1", 0, 0)),
+            (intf(&["[ff02::42:1]@v6only"]), v6("fe80::7", 0, 7)),
+        ] {
+            let got = ServerInterfaces::new(&entry, &[], false, &map).unwrap();
+            assert_eq!(got.addrs, [want]);
+        }
     }
 
     /// pvxs `Config::expand` (`config.cpp:497-509`) for

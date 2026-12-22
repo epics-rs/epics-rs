@@ -114,6 +114,25 @@ impl IfaceMap {
         i.v4.first().map(|&v4| v4.into()).or(i.v6.map(IpAddr::V6))
     }
 
+    /// [`Self::address_of`] to bind, with a port of 0: a link-local v6 one
+    /// with its interface as the scope, as pvxs's `SockAddr` has it.
+    pub(crate) fn bind_address_of(&self, name: &str) -> Option<SocketAddr> {
+        let addr = SocketAddr::new(self.address_of(name)?, 0);
+        Some(self.scope_link_local(addr, name))
+    }
+
+    /// `addr` on the interface `name` if it is a link-local v6 address that
+    /// names none itself: no such address binds without its interface.
+    pub(crate) fn scope_link_local(&self, mut addr: SocketAddr, name: &str) -> SocketAddr {
+        if let SocketAddr::V6(v6) = &mut addr
+            && v6.ip().is_unicast_link_local()
+            && v6.scope_id() == 0
+        {
+            v6.set_scope_id(self.index_of(name));
+        }
+        addr
+    }
+
     /// What pvxs puts in `IP_MULTICAST_IF` and `imr_interface` for `name`:
     /// its v4 address, `INADDR_ANY` when it is unknown or v6-only
     /// (`config.cpp:101-106`, `evhelper.cpp:584-592`).

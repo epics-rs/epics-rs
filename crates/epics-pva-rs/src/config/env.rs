@@ -1594,12 +1594,12 @@ impl Config {
         if !groups.is_empty() {
             let map = super::iface::IfaceMap::current();
             for ep in groups {
-                let ip = match &ep.iface {
-                    Some(name) => map.address_of(name),
-                    None if ep.addr.is_ipv6() => Some(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)),
-                    None => Some(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                let addr = match &ep.iface {
+                    Some(name) => map.bind_address_of(name),
+                    None if ep.addr.is_ipv6() => Some((std::net::Ipv6Addr::UNSPECIFIED, 0).into()),
+                    None => Some((Ipv4Addr::UNSPECIFIED, 0).into()),
                 };
-                slots.push(ip.map(|ip| Endpoint::from(SocketAddr::new(ip, 0))));
+                slots.push(addr.map(Endpoint::from));
             }
         }
         if self.auto_beacon {

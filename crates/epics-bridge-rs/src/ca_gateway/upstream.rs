@@ -561,8 +561,15 @@ impl Follower {
         if let Some(event) = flood_event(&self.flood) {
             return Some((Some(Ok(event.clone())), false));
         }
-        let (_, event, first) = self.monitor.as_mut()?.taken.take()?;
+        let listening = self.monitor.as_mut()?;
+        let (_, event, first) = listening.taken.take()?;
+        listening.fed |= matches!(event, Some(Ok(_)));
         Some((event, first))
+    }
+
+    /// Whether its subscription's first event was handed on.
+    fn fed(&self) -> bool {
+        self.monitor.as_ref().is_some_and(|m| m.fed)
     }
 
     /// The monitor's next delivery, and whether it is a first one
@@ -755,6 +762,8 @@ type Delivery = (Option<Arrival>, Option<CaResult<Snapshot>>, bool);
 struct Listening {
     next: Armed<(MonitorHandle, Option<(Arrival, CaResult<Snapshot>)>, bool)>,
     taken: Option<Delivery>,
+    /// Whether an event of it was handed on.
+    fed: bool,
 }
 
 #[cfg(tokio_backend)]
@@ -762,6 +771,7 @@ fn listen(monitor: MonitorHandle) -> Listening {
     Listening {
         next: Armed::new(next_of(monitor, true)),
         taken: None,
+        fed: false,
     }
 }
 
@@ -797,10 +807,20 @@ async fn wants_changed(wants: Arc<Attachments>) -> Arc<Attachments> {
     wants
 }
 
-/// A property event's control get in flight, and whether that event was
-/// life 0's initial one.
+/// Which property event a control get follows.
 #[cfg(tokio_backend)]
-type Refresh = (Armed<CaResult<Snapshot>>, bool);
+#[derive(Clone, Copy, PartialEq)]
+enum Trigger {
+    /// Life 0's first ([`PvTask::initial_property`]).
+    Initial,
+    /// Another first one ([`Delivery`]).
+    First,
+    Change,
+}
+
+/// A property event's control get in flight.
+#[cfg(tokio_backend)]
+type Refresh = (Armed<CaResult<Snapshot>>, Trigger);
 
 /// The waits of a [`PvTask`] that are not its monitors' or its refresh's.
 #[cfg(tokio_backend)]
@@ -836,10 +856,11 @@ enum Input {
     Connection(Result<ConnectionEvent, broadcast::error::RecvError>),
     /// A value delivery, and whether it is a first one ([`Delivery`]).
     Value(Option<CaResult<Snapshot>>, bool),
-    Property(Option<CaResult<Snapshot>>),
+    /// A property delivery, and whether it is a first one ([`Delivery`]).
+    Property(Option<CaResult<Snapshot>>, bool),
     /// A log delivery, and whether it is a first one ([`Delivery`]).
     Log(Option<CaResult<Snapshot>>, bool),
-    Refreshed(CaResult<Snapshot>, bool),
+    Refreshed(CaResult<Snapshot>, Trigger),
     Retry,
     WantsChanged,
     ValueReleased,
@@ -1337,8 +1358,9 @@ impl Monitor {
     /// Whether the downstream monitors `open` hold this monitor open.
     fn wanted(self, open: &Open) -> bool {
         match self {
-            Self::Value => open.monitors > 0,
-            Self::Property => open.property > 0,
+            // Any of them may show metadata: the property monitor keeps the
+            // PV's to what upstream has now.
+            Self::Value | Self::Property => open.monitors > 0,
             Self::Log => open.log > 0,
         }
     }
@@ -1393,8 +1415,9 @@ struct PvTask {
     /// it, and no store or property post has moved them apart since.
     /// Written only by [`Self::step_log`].
     log_in_step: bool,
-    /// Whether every `DBE_ALARM` monitor holds the alarm the shadow PV
-    /// stores: a log monitor's event stores it past them.
+    /// Whether every `DBE_ALARM` monitor holds the alarm and the metadata
+    /// the shadow PV stores: a log monitor's event and a property monitor's
+    /// store them past them.
     alarm_in_step: bool,
     /// The control get the last property event triggered; the property
     /// monitor is not read again until it ends.
@@ -1475,11 +1498,11 @@ impl PvTask {
                     self.value.monitor = None;
                     self.value.back_off();
                 }
-                Input::Property(result) => self.property_event(result),
+                Input::Property(result, first) => self.property_event(result, first),
                 Input::Log(result, first) => self.log_event(result, first).await,
-                Input::Refreshed(result, initial) => {
+                Input::Refreshed(result, trigger) => {
                     self.refresh = None;
-                    Box::pin(self.property_refreshed((result, initial))).await;
+                    Box::pin(self.property_refreshed((result, trigger))).await;
                 }
                 Input::Retry => Box::pin(self.retry()).await,
                 Input::WantsChanged => Box::pin(self.follow_wants()).await,
@@ -1520,15 +1543,15 @@ impl PvTask {
             if self.property.reading()
                 && self.refresh.is_none()
                 && !round.property
-                && let Poll::Ready((event, _)) = self.property.poll_event(due, Wait::Property)
+                && let Poll::Ready((event, first)) = self.property.poll_event(due, Wait::Property)
             {
                 round.property = true;
-                return Poll::Ready(Input::Property(event));
+                return Poll::Ready(Input::Property(event, first));
             }
-            if let Some((get, initial)) = &mut self.refresh
+            if let Some((get, trigger)) = &mut self.refresh
                 && let Poll::Ready(result) = get.poll(due, Wait::Refresh)
             {
-                return Poll::Ready(Input::Refreshed(result, *initial));
+                return Poll::Ready(Input::Refreshed(result, *trigger));
             }
             if let Some((_, sleep)) = retry
                 && sleep.poll(due, Wait::Retry).is_ready()
@@ -1972,7 +1995,7 @@ impl PvTask {
     /// `DBR_CTRL_*` [`class_get`], whose answer [`Self::property_refreshed`]
     /// posts. Life 0's initial event (see `initial_property`) is skipped when
     /// it carries the metadata the PV has.
-    fn property_event(&mut self, result: Option<CaResult<Snapshot>>) {
+    fn property_event(&mut self, result: Option<CaResult<Snapshot>>, first: bool) {
         let event = match result {
             None => {
                 self.property.monitor = None;
@@ -1985,6 +2008,11 @@ impl PvTask {
             Some(Ok(event)) => event,
         };
         let initial = self.life.armed() == Some(0) && std::mem::take(&mut self.initial_property);
+        let trigger = match (initial, first) {
+            (true, _) => Trigger::Initial,
+            (false, true) => Trigger::First,
+            (false, false) => Trigger::Change,
+        };
         let held =
             |pv: &Arc<ProcessVariable>| same_metadata(&pv.metadata(), &ctrl_metadata(&event));
         if initial && self.life.shadow().is_some_and(held) {
@@ -2000,21 +2028,25 @@ impl PvTask {
             drop(channel);
             reply?.await
         };
-        self.refresh = Some((Armed::new(get), initial));
+        self.refresh = Some((Armed::new(get), trigger));
     }
 
     /// `setPvData` and `propertyEventMask()` posting for the control get a
     /// property event triggered. The decoded CTRL snapshot carries the
     /// upstream status/severity and an undefined (control-DBR) timestamp;
     /// the shadow takes its metadata and posts it to downstream property
-    /// subscribers without inventing a wall-clock time.
-    async fn property_refreshed(&mut self, (result, initial): (CaResult<Snapshot>, bool)) {
+    /// subscribers without inventing a wall-clock time. Metadata that moved
+    /// before the subscription's first event was shown old to every monitor
+    /// opened meanwhile, so the stored value is posted with it, by the value
+    /// monitor's first event when that is still to come. The `DBE_LOG`
+    /// monitors are passed by: to an archiver it would be a second sample.
+    async fn property_refreshed(&mut self, (result, trigger): (CaResult<Snapshot>, Trigger)) {
         match result {
             Ok(meta) => {
                 // On a pending life it readies the PV instead, unless it is
                 // life 0's initial event: a pending PV takes that one's
                 // metadata and posts nothing.
-                let meta = if initial {
+                let meta = if trigger == Trigger::Initial {
                     Some(meta)
                 } else {
                     self.offer(meta, true)
@@ -2022,15 +2054,27 @@ impl PvTask {
                 if let Some(meta) = meta {
                     match self.life.shadow().cloned() {
                         Some(pv) => {
-                            // The post moves the `DBE_LOG | DBE_PROPERTY`
-                            // monitors to the control snapshot, whose time
-                            // is undefined, while the store keeps its own.
-                            let held = same_reading(&pv.snapshot(), &meta);
-                            pv.set_metadata(ctrl_metadata(&meta));
-                            pv.post_property(meta).await;
-                            self.step_log(
-                                self.log_in_step && (held || self.open().log_property == 0),
-                            );
+                            let now = ctrl_metadata(&meta);
+                            let missed =
+                                trigger != Trigger::Change && !same_metadata(&pv.metadata(), &now);
+                            pv.set_metadata(now);
+                            if missed && self.value.fed() {
+                                pv.post_snapshot(
+                                    pv.snapshot(),
+                                    EventMask::VALUE | EventMask::ALARM | EventMask::PROPERTY,
+                                );
+                                self.alarm_in_step = true;
+                            } else {
+                                // The post moves the `DBE_LOG | DBE_PROPERTY`
+                                // monitors to the control snapshot, whose time
+                                // is undefined, while the store keeps its own.
+                                let held = same_reading(&pv.snapshot(), &meta);
+                                self.alarm_in_step &= !missed;
+                                pv.post_property(meta).await;
+                                self.step_log(
+                                    self.log_in_step && (held || self.open().log_property == 0),
+                                );
+                            }
                         }
                         None => tracing::debug!(
                             pv = %self.name,
@@ -6711,6 +6755,161 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
+    /// No-cache, a monitor opened after upstream changed the units, a limit
+    /// or an enum's states has an event after the PV took them, once each,
+    /// whichever upstream monitor is read first; where nothing changed it has
+    /// none for it. A `DBE_LOG` one has the value event alone.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_monitor_shows_the_metadata_of_now() {
+        use epics_base_rs::server::event_queue::EventReader;
+        use epics_base_rs::server::snapshot::EnumInfo;
+        use epics_ca_rs::protocol::{DBE_ALARM, DBE_VALUE};
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        async fn next(rx: &mut EventReader) -> EpicsValue {
+            let event = tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv()).await;
+            let event = event.expect("an event").expect("a live monitor");
+            event.value().as_value().expect("a value").clone()
+        }
+        async fn takes(rx: &mut EventReader, last: &EpicsValue) -> usize {
+            let mut taken = 1;
+            while next(rx).await != *last {
+                taken += 1;
+            }
+            taken
+        }
+        let limited = |limit: f64| {
+            let mut ctrl = in_units(1.0, "mm");
+            ctrl.control.as_mut().expect("limits").upper_ctrl_limit = limit;
+            ctrl
+        };
+        let states = |state: &str| {
+            let time = std::time::SystemTime::UNIX_EPOCH;
+            let mut ctrl = Snapshot::new(EpicsValue::Enum(0), 0, 0, time);
+            ctrl.enums = Some(EnumInfo::new(vec![state.into(), "on".into()]));
+            ctrl
+        };
+        let (real, real_next) = (EpicsValue::Double(1.0), EpicsValue::Double(2.0));
+        let (state, state_next) = (EpicsValue::Enum(0), EpicsValue::Enum(1));
+        let metadata = [
+            ("units", in_units(1.0, "mm"), in_units(1.0, "cm")),
+            ("limit", limited(1.0), limited(2.0)),
+            ("states", states("closed"), states("shut")),
+            ("kept", in_units(1.0, "mm"), in_units(1.0, "mm")),
+        ];
+        let name = |what: &str, value_first: bool| format!("NOW:{what}:{value_first}");
+        let mut server = CaServer::builder().port(port).tcp_port(0);
+        for (what, before, _) in &metadata {
+            for value_first in [true, false] {
+                server = server.pv(&name(what, value_first), before.value.clone());
+            }
+        }
+        let server = server.build().await.expect("CA server");
+        let upstream_db = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mut mgr =
+            pinned_manager_full(db.clone(), cache, CacheMode::NoCache, NO_CONNECT_DEADLINE).await;
+        mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+
+        for (what, before, now) in &metadata {
+            for value_first in [true, false] {
+                let name = name(what, value_first);
+                let changed = *what != "kept";
+                let (first, last) = match before.value {
+                    EpicsValue::Enum(_) => (&state, &state_next),
+                    _ => (&real, &real_next),
+                };
+                let stamped = |value: &EpicsValue, severity: u16| {
+                    let time = std::time::SystemTime::now();
+                    Snapshot::new(value.clone(), severity, severity, time)
+                };
+                let set_metadata = async |ctrl: &Snapshot| {
+                    let set = upstream_db.set_pv_metadata(&name, ctrl).await;
+                    set.expect("upstream metadata");
+                };
+                let upstream = upstream_db.find_pv(&name).expect("upstream PV");
+                upstream.set_snapshot(stamped(first, 0));
+                set_metadata(before).await;
+                let (release, held) = epics_base_rs::runtime::sync::oneshot::channel();
+                let gate = if value_first {
+                    &mgr.prop_gate
+                } else {
+                    &mgr.value_gate
+                };
+                *gate.lock() = Some(held);
+                mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                    .await
+                    .expect("upstream connects");
+                let pv = db.find_pv(&name).expect("shadow PV");
+                until("the connect read readies the PV", || !pv.is_pending()).await;
+                let shows = |ctrl: &Snapshot| same_metadata(&pv.metadata(), &ctrl_metadata(ctrl));
+                assert!(shows(before), "{name}");
+                set_metadata(now).await;
+
+                let all = DBE_VALUE | DBE_ALARM | DBE_PROPERTY;
+                let mut readers: Vec<_> = [DBE_VALUE, DBE_ALARM, all, DBE_LOG]
+                    .into_iter()
+                    .zip(1..)
+                    .map(|(mask, sid)| shadow_monitor(&db, &name, sid, mask))
+                    .collect();
+                let open = open_monitor(&db, &name, DBE_VALUE);
+                let armed = || upstream.subscriber_count() == 2;
+                until("both upstream monitors are armed", armed).await;
+                let mut before_release = 0;
+                if value_first {
+                    // The stored value, then the value monitor's first event.
+                    for _ in 0..2 {
+                        assert_eq!(next(&mut readers[0]).await, *first, "{name}");
+                        before_release += 1;
+                    }
+                } else {
+                    until("the PV takes the metadata of now", || shows(now)).await;
+                }
+                release.send(()).expect("the monitor is held");
+                until("the PV takes the metadata of now", || shows(now)).await;
+                upstream_caught_up(&mgr, &name).await;
+                upstream.set_snapshot(stamped(last, 2));
+                let mut taken = Vec::new();
+                for rx in &mut readers {
+                    taken.push(takes(rx, last).await);
+                }
+                taken[0] += before_release;
+                let expected = match (changed, value_first) {
+                    (true, true) => [4, 3, 4, 3],
+                    // The property event is the third class's own.
+                    (true, false) => [3, 3, 4, 3],
+                    (false, _) => [3, 2, 3, 3],
+                };
+                assert_eq!(taken, expected, "{name}");
+
+                drop((readers, open));
+                until("the last monitor drops them", || {
+                    upstream.subscriber_count() == 0
+                })
+                .await;
+                if changed {
+                    set_metadata(before).await;
+                }
+                let mut reopened = shadow_monitor(&db, &name, 9, DBE_VALUE);
+                let _open = open_monitor(&db, &name, DBE_VALUE);
+                until("the reopened monitor arms them", armed).await;
+                until("a reopened monitor's metadata follows", || shows(before)).await;
+                upstream_caught_up(&mgr, &name).await;
+                upstream.set_snapshot(stamped(first, 0));
+                let taken = takes(&mut reopened, first).await;
+                let events = if changed { 3..=4 } else { 3..=3 };
+                assert!(events.contains(&taken), "{name} reopened: {taken}");
+            }
+        }
+        mgr.shutdown().await;
+    }
+
     /// Life 0's initial property event reads the metadata anew when it does
     /// not carry what the PV has, as where it changed between the connect's
     /// control get and the monitor.
@@ -6731,7 +6930,7 @@ ASG(NewGroup) {
             });
             task.initial_property = true;
             task.refresh = None;
-            task.property_event(Some(Ok(in_units(1.0, "mm"))));
+            task.property_event(Some(Ok(in_units(1.0, "mm"))), true);
             assert_eq!(task.refresh.is_some(), reads, "over {held:?}");
             assert!(!task.initial_property, "over {held:?}");
         }
@@ -6784,7 +6983,7 @@ ASG(NewGroup) {
         // alone while the property monitor is held.
         mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
         // Upstream monitors while alive: the value and property ones, which
-        // no-cache arms for a downstream DBE_PROPERTY monitor.
+        // no-cache arms for a downstream monitor.
         let armed = 2;
         let release_prop = start_late.then(|| {
             let (release_prop, release) = epics_base_rs::runtime::sync::oneshot::channel();
@@ -8290,7 +8489,7 @@ ASG(NewGroup) {
     }
 
     /// No-cache, a monitor left on the PV a reload moved an alias away from
-    /// counts for that PV alone: the new target's value monitor follows the
+    /// counts for that PV alone: the new target's monitors follow the
     /// monitors of the PV the name's next request registers.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
@@ -8327,8 +8526,8 @@ ASG(NewGroup) {
             .await
             .expect("the alias subscribes");
         let left = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
-        until("the monitor arms the old target's", || {
-            old.subscriber_count() == 1
+        until("the monitor arms the old target's two", || {
+            old.subscriber_count() == 2
         })
         .await;
 
@@ -8338,7 +8537,7 @@ ASG(NewGroup) {
         )
         .expect("a pvlist");
         mgr.reload(Arc::new(moved)).await;
-        until("the old target's is dropped", || {
+        until("the old target's are dropped", || {
             old.subscriber_count() == 0
         })
         .await;
@@ -8346,8 +8545,8 @@ ASG(NewGroup) {
             .await
             .expect("the next request subscribes the new target");
         let monitor = open_monitor(&db, "GW:alias", epics_ca_rs::protocol::DBE_VALUE);
-        until("the new PV's monitor arms the new target's", || {
-            new.subscriber_count() == 1
+        until("the new PV's monitor arms the new target's two", || {
+            new.subscriber_count() == 2
         })
         .await;
 
@@ -8968,8 +9167,8 @@ ASG(NewGroup) {
         );
 
         let first = open_monitor(&db, name, epics_ca_rs::protocol::DBE_VALUE);
-        until("the first monitor must arm the upstream monitor", || {
-            upstream.subscriber_count() == 1
+        until("the first monitor must arm the upstream monitors", || {
+            upstream.subscriber_count() == 2
         })
         .await;
 
@@ -8978,13 +9177,13 @@ ASG(NewGroup) {
         upstream_caught_up(&mgr, name).await;
         assert_eq!(
             upstream.subscriber_count(),
-            1,
-            "a second monitor, and one of two closing, leave the monitor armed"
+            2,
+            "a second monitor, and one of two closing, leave the monitors armed"
         );
 
         drop(second);
         until(
-            "the last monitor closing must drop the upstream monitor",
+            "the last monitor closing must drop the upstream monitors",
             || upstream.subscriber_count() == 0,
         )
         .await;
@@ -9774,7 +9973,7 @@ ASG(NewGroup) {
         let (mut both, _both) = log_property_monitor(&task, "LOG:prop", 2);
         let undefined = std::time::SystemTime::UNIX_EPOCH;
         let ctrl = Snapshot::new(EpicsValue::Double(0.0), 0, 0, undefined);
-        task.property_refreshed((Ok(ctrl), false)).await;
+        task.property_refreshed((Ok(ctrl), Trigger::Change)).await;
         task.log_event(Some(Ok(stamped(0))), true).await;
         assert_eq!(
             taken_stamped(&mut both),
@@ -10173,7 +10372,7 @@ ASG(NewGroup) {
         let mut value = shadow_monitor(&db, name, 2, DBE_VALUE);
         let _monitor = open_monitor(&db, name, DBE_VALUE);
         until("the first monitor arms upstream", || {
-            upstream.subscriber_count() == 1
+            upstream.subscriber_count() == 2
         })
         .await;
         upstream.set_snapshot(major(1.0));
@@ -10247,7 +10446,7 @@ ASG(NewGroup) {
         let mut value = shadow_monitor(&db, name, 2, DBE_VALUE);
         let _monitor = open_monitor(&db, name, DBE_VALUE);
         until("the revived life's monitor arms upstream", || {
-            upstream.subscriber_count() == 1
+            upstream.subscriber_count() == 2
         })
         .await;
         upstream.set_snapshot(no_alarm(8.0));

@@ -3741,7 +3741,7 @@ mod tests {
     /// Ten thousand channels, each with a monitor, opened by ten circuits at
     /// once and closed half by CLEAR_CHANNEL and half by the circuits' end:
     /// each PV counts exactly the channels and monitors open on it, so it is
-    /// `Active` while one is, and no-cache holds its upstream monitor open
+    /// `Active` while one is, and no-cache holds its upstream monitors open
     /// exactly as long. C counts a vc's channels as cas creates and destroys
     /// them (gateVc.cc `addChan` / `removeChan`); the connection-event
     /// broadcast these counts came from lost thousands of events a storm.
@@ -3820,9 +3820,10 @@ mod tests {
             vec![all; PVS],
             "every channel and monitor open"
         );
-        until("each PV's monitors hold its upstream monitor", async || {
-            upstream_monitors() == vec![1; PVS]
-        })
+        until(
+            "each PV's monitors hold its upstream monitors",
+            async || upstream_monitors() == vec![2; PVS],
+        )
         .await;
 
         let hard_closed = circuits.split_off(CIRCUITS as usize / 2);
@@ -3855,7 +3856,7 @@ mod tests {
             counts().await == vec![(PvState::Inactive, 0, 0); PVS]
         })
         .await;
-        until("no monitor holds an upstream monitor open", async || {
+        until("no monitor holds the upstream monitors open", async || {
             upstream_monitors() == vec![0; PVS]
         })
         .await;

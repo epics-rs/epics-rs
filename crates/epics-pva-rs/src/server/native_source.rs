@@ -1934,13 +1934,11 @@ impl ChannelSource for PvDatabaseSource {
                 None => None,
             };
             let Some((cn, PvEntry::Record(rec), filters)) = entry else {
-                let prior = self.get_value_checked(checked.clone(), ctx.clone()).await;
-                let merged = match prior {
-                    Some(prior) => {
-                        fill_unmarked_from_prior(&desc, &changed, 0, delta.clone(), &prior)
-                    }
-                    None => delta.clone(),
-                };
+                let prior = self
+                    .get_value_checked(checked.clone(), ctx.clone())
+                    .await
+                    .unwrap_or_else(|| default_value_for(&desc));
+                let merged = fill_unmarked_from_prior(&desc, &changed, 0, delta.clone(), &prior);
                 return self.put_value_checked(checked, merged, ctx).await;
             };
             let opts = put_options_from_ctx(&ctx);

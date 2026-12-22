@@ -668,3 +668,56 @@ async fn a_put_dropped_while_its_reply_settles_does_not_stall_the_next() {
     drop(session);
     drop(client);
 }
+
+/// Serves a PV that is written and never read, and hands on what each PUT
+/// gave it.
+struct WriteOnly(mpsc::UnboundedSender<PvField>);
+
+impl epics_pva_rs::server_native::ChannelSource for WriteOnly {
+    fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+        vec!["PS:WRITEONLY".into()]
+    }
+    async fn has_pv(&self, name: &[u8]) -> bool {
+        name == b"PS:WRITEONLY"
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(desc())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        None
+    }
+    async fn put_value(
+        &self,
+        _: &[u8],
+        value: PvField,
+    ) -> Result<(), epics_pva_rs::server_native::source::OpError> {
+        let _ = self.0.send(value);
+        Ok(())
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn subscribe(
+        &self,
+        _: &[u8],
+    ) -> Option<epics_pva_rs::server_native::MonitorStream<PvField>> {
+        None
+    }
+}
+
+/// A field a put leaves unmarked is its type's default to a source with no
+/// value to read, not what the put before it on the same op sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_put_to_a_source_without_a_value_carries_nothing_of_the_put_before() {
+    let (tx, mut puts) = mpsc::unbounded_channel();
+    let server =
+        epics_pva_rs::server_native::PvaServer::isolated(std::sync::Arc::new(WriteOnly(tx)))
+            .expect("isolated server");
+    let client = server.client_config();
+    let mut session = client.pvput_open("PS:WRITEONLY", None).await.unwrap();
+
+    session.put(&value(7.0, 3), &bits(&[1])).await.unwrap();
+    assert_eq!(puts.recv().await, Some(value(7.0, 0)));
+    session.put(&value(9.0, 3), &bits(&[3])).await.unwrap();
+    assert_eq!(puts.recv().await, Some(value(0.0, 3)));
+}

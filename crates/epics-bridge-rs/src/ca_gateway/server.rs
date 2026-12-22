@@ -3616,7 +3616,7 @@ mod tests {
         .await
         .expect("gateway");
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
-        let cache = gw.cache.clone();
+        let (cache, shadow_db) = (gw.cache.clone(), gw.shadow_db.clone());
         let stop = gw.shutdown_handle();
         let served = tokio::spawn(gw.run());
 
@@ -3638,6 +3638,7 @@ mod tests {
             block_in_place(|| payload_double(&circuit.expect(CA_PROTO_EVENT_ADD, what)))
         };
 
+        block_in_place(|| find(&shadow_db, name));
         let (mut value, _) = monitor(DBE_VALUE);
         let (first_log, _) = monitor(DBE_LOG);
         until(
@@ -4570,6 +4571,17 @@ mod tests {
         tokio::runtime::Handle::current().block_on(shadow_db.has_name_from(name, None))
     }
 
+    /// Search for `name` until answered, as a client does: the upstream may
+    /// connect only after the search that asked for it was given up.
+    #[cfg(tokio_backend)]
+    fn find(shadow_db: &PvDatabase, name: &str) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !searched(shadow_db, name) {
+            assert!(std::time::Instant::now() < deadline, "{name} is not found");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     /// The type and count `name` is created with on `circuit`, and its value
     /// as it is on the wire; `None` where the create is refused.
     #[cfg(tokio_backend)]
@@ -4703,7 +4715,10 @@ mod tests {
             beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
                 for (name, shape) in &names {
                     let expected = channel_on(direct, name);
-                    assert_eq!(searched(shadow_db, name), expected.is_some(), "{name}");
+                    match expected {
+                        Some(_) => find(shadow_db, name),
+                        None => assert!(!searched(shadow_db, name), "{name}"),
+                    }
                     let served = channel_on(through, name);
                     assert_eq!(served, expected, "{name}, reversed: {reversed}");
                     if let Some(shape) = shape {
@@ -4753,7 +4768,7 @@ mod tests {
                     let plain = format!("A:{field}$");
                     assert_eq!(put_text(direct, &plain, "before"), ECA_NORMAL);
                     let name = format!("{prefix}:{field}$");
-                    assert!(searched(shadow_db, &name), "{name}");
+                    find(shadow_db, &name);
                     assert_eq!(
                         put_text(through, &name, text),
                         ECA_NORMAL,
@@ -4797,7 +4812,7 @@ mod tests {
             };
             let gw = gateway_of(config, None).await;
             for name in names {
-                assert!(gw.shadow_db.has_name_from(name, None).await, "{name}");
+                tokio::task::block_in_place(|| find(&gw.shadow_db, name));
                 assert_eq!(holds(&gw, name).await, both, "{name}");
             }
             let mut cached = gw.cache.read().await.names();
@@ -4854,12 +4869,15 @@ mod tests {
                 ..Default::default()
             };
             beside_its_ioc(config, &ioc, |shadow_db, through, _| {
-                let puts = ["A:so.VAL", "A:so.VAL$"].map(|name| {
-                    let served = searched(shadow_db, name);
-                    assert_eq!(created_on(through, name).is_some(), served, "{rules}{name}");
-                    served.then(|| put_text(through, name, ""))
-                });
-                assert_eq!(puts, want, "{rules}");
+                for (name, want) in ["A:so.VAL", "A:so.VAL$"].into_iter().zip(want) {
+                    match want {
+                        Some(_) => find(shadow_db, name),
+                        None => assert!(!searched(shadow_db, name), "{rules}{name}"),
+                    }
+                    let served = created_on(through, name).is_some();
+                    let put = served.then(|| put_text(through, name, ""));
+                    assert_eq!(put, want, "{rules}{name}");
+                }
             })
             .await;
         }
@@ -4889,7 +4907,7 @@ mod tests {
             for name in ["A:wf.VAL[3:1]", "A:wf.VAL[9:9]", "A:so.VAL$[7:2]"] {
                 let of_ioc = channel_on(direct, name).expect(name);
                 assert_eq!(of_ioc.1, 0, "{name}");
-                assert!(searched(shadow_db, name), "{name}");
+                find(shadow_db, name);
                 for client in ["first", "second"] {
                     assert_eq!(
                         channel_on(through, name).as_ref(),
@@ -4908,6 +4926,7 @@ mod tests {
                 circuit.send(&subscribe);
                 circuit.expect(CA_PROTO_EVENT_ADD, "the empty value").len()
             };
+            find(shadow_db, "A:late");
             assert_eq!([subscribed(direct), subscribed(through)], [16, 16]);
             let late = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
             tokio::runtime::Handle::current()
@@ -4920,6 +4939,7 @@ mod tests {
             for name in ["A:late", "A:late.[0:1]"] {
                 let of_ioc = channel_on(direct, name).expect(name);
                 assert_ne!(of_ioc.1, 0, "{name}");
+                find(shadow_db, name);
                 assert_eq!(channel_on(through, name), Some(of_ioc), "{name}");
             }
         })
@@ -4954,7 +4974,7 @@ mod tests {
         beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
             let here = tokio::runtime::Handle::current();
             for name in ["A:wf", "A:so.VAL$", "A:grown"] {
-                assert!(searched(shadow_db, name), "{name}");
+                find(shadow_db, name);
             }
             for stored in [vec![], vec![1], vec![1, 2, 3], vec![1, 2, 3, 4]] {
                 let value = EpicsValue::LongArray(stored.clone().into());
@@ -5016,7 +5036,7 @@ mod tests {
             };
             beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
                 let name = "A:so.VAL$";
-                assert!(searched(shadow_db, name));
+                find(shadow_db, name);
                 let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
                     let (sid, dbr, native) = created_on(circuit, name).expect(name);
                     [0, 1, 2, 5, 6, 7, native].map(|count| {
@@ -5066,7 +5086,7 @@ mod tests {
             }
         };
         beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
-            assert!(searched(shadow_db, "A:wf"));
+            find(shadow_db, "A:wf");
             for mask in [DBE_VALUE, DBE_PROPERTY] {
                 let [of_ioc, of_gateway] = [&mut *direct, &mut *through].map(|circuit| {
                     let (sid, ..) = created_on(circuit, "A:wf").expect("A:wf");
@@ -5173,7 +5193,7 @@ mod tests {
                     if cache_mode == CacheMode::Cached && !units && mask == DBE_PROPERTY {
                         continue;
                     }
-                    assert!(searched(shadow_db, &name), "{case}");
+                    find(shadow_db, &name);
                     let sids = [&mut *direct, &mut *through].map(|circuit| {
                         let (sid, ..) = created_on(circuit, &name).expect(&name);
                         read_on(circuit, sid, time, 1);
@@ -5229,7 +5249,7 @@ mod tests {
         };
         beside_its_ioc(config, &ioc, |shadow_db, through, _| {
             let mut double = |name: &str| {
-                assert!(searched(shadow_db, name), "{name}");
+                find(shadow_db, name);
                 let (_, dbr, count) = created_on(through, name).expect(name);
                 assert_eq!((dbr, count), (DOUBLE, 1), "{name}");
             };

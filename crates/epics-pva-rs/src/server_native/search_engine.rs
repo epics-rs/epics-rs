@@ -34,7 +34,7 @@ use crate::proto::PvaHeader;
 use crate::proto::{ByteOrder, ip_to_bytes};
 
 use super::search::{Claims, SearchRequest, build_search_response_proto, parse_search_request};
-use crate::udp_collector::{Dests, Family, Group, SearchListener, UdpManager};
+use crate::udp_collector::{Dest, Family, Group, SearchListener, Takes, UdpManager};
 use epics_base_rs::runtime::task::Reactor;
 /// Generate a 12-byte server GUID from the platform's entropy source.
 ///
@@ -1067,22 +1067,32 @@ impl ServerInterfaces {
 
     /// What pvxs's listeners on the v4 collector take (`server.cpp:411-437`):
     /// everything under [`Self::any`], else each listed address, its
-    /// broadcasts on `ifaces`, and each joined group.
+    /// broadcasts on `ifaces`, and each joined group on the interface it is
+    /// joined on, where one alone has the address that names it.
     #[cfg(not(epics_embedded_target))]
-    pub(crate) fn v4_dests(&self, ifaces: &[epics_base_rs::net::IfaceInfo]) -> Dests {
+    pub(crate) fn v4_dests(&self, ifaces: &[epics_base_rs::net::IfaceInfo]) -> Takes {
         if self.any() {
-            return Dests::Any;
+            return Takes::Any;
         }
         let listed = self.v4();
-        let mut dests: Vec<IpAddr> = listed.iter().map(|&a| a.into()).collect();
+        let mut dests: Vec<Dest> = listed.iter().copied().map(Dest::anywhere).collect();
         dests.extend(
             ifaces
                 .iter()
                 .filter(|i| listed.contains(&i.ip))
-                .filter_map(|i| i.broadcast.map(IpAddr::V4)),
+                .filter_map(|i| i.broadcast.map(Dest::anywhere)),
         );
-        dests.extend(self.groups.iter().map(|&(group, _)| IpAddr::V4(group)));
-        Dests::Only(dests)
+        dests.extend(self.groups.iter().map(|&(group, joined)| {
+            let mut at = ifaces.iter().filter(|i| i.ip == joined).map(|i| i.index);
+            Dest {
+                ip: group.into(),
+                ifindex: match (at.next(), at.next()) {
+                    (Some(index), None) => index,
+                    _ => 0,
+                },
+            }
+        }));
+        Takes::Only(dests)
     }
 
     /// What pvxs's listeners on its `[::]` collector take, `None` when no
@@ -1090,27 +1100,29 @@ impl ServerInterfaces {
     /// defaults `IPV6_V6ONLY` off (`udp_collector.cpp:124-151`) yet answers
     /// no v4 sender, its reply going from a v6 address (`:299-313`); this one
     /// is v6-only (see [`epics_base_rs::net::search_udp::CollectorUdpSocket`]).
-    pub(crate) fn v6(&self) -> Option<Dests> {
-        let v6: Vec<Ipv6Addr> = self
+    pub(crate) fn v6(&self) -> Option<Takes> {
+        let mut dests: Vec<Dest> = self
             .addrs
             .iter()
-            .filter_map(|a| match a.ip() {
-                IpAddr::V6(v6) => Some(v6),
-                IpAddr::V4(_) => None,
+            .filter_map(|a| match a {
+                SocketAddr::V6(a) => Some(Dest {
+                    ip: (*a.ip()).into(),
+                    ifindex: a.scope_id(),
+                }),
+                SocketAddr::V4(_) => None,
             })
             .collect();
-        if v6.is_empty() && self.groups_v6.is_empty() {
+        if dests.is_empty() && self.groups_v6.is_empty() {
             return None;
         }
-        if v6.contains(&Ipv6Addr::UNSPECIFIED) {
-            return Some(Dests::Any);
+        if dests.iter().any(|d| d.ip.is_unspecified()) {
+            return Some(Takes::Any);
         }
-        Some(Dests::Only(
-            v6.into_iter()
-                .chain(self.groups_v6.iter().map(|&(g, _)| g))
-                .map(IpAddr::V6)
-                .collect(),
-        ))
+        dests.extend(self.groups_v6.iter().map(|&(group, ifindex)| Dest {
+            ip: group.into(),
+            ifindex,
+        }));
+        Some(Takes::Only(dests))
     }
 
     /// pvxs's v4 search listeners on `manager`'s collector on `port`, its
@@ -1119,8 +1131,8 @@ impl ServerInterfaces {
         #[cfg(not(epics_embedded_target))]
         let dests = self.v4_dests(&epics_base_rs::net::IfaceMap::new()?.all());
         #[cfg(epics_embedded_target)]
-        let dests = Dests::Any;
-        manager.on_search(Family::V4, port, dests, &self.joins())
+        let dests = Takes::Any;
+        manager.on_search_of(Family::V4, port, dests, &self.joins())
     }
 
     fn joins(&self) -> Vec<Group> {
@@ -1150,7 +1162,7 @@ impl ServerInterfaces {
         let v6 = self.v6();
         if !self.has_v4() {
             let dests = v6.ok_or_else(|| io::Error::other("no search interface to bind"))?;
-            let v6 = manager.on_search(Family::V6, port, dests, &joins)?;
+            let v6 = manager.on_search_of(Family::V6, port, dests, &joins)?;
             return Ok(SearchListeners {
                 port: v6.port(),
                 v4: None,
@@ -1170,7 +1182,7 @@ impl ServerInterfaces {
             };
             #[cfg(test)]
             BEFORE_V6_BIND.with_borrow_mut(|hook| hook.as_mut().map(|h| h(bound)));
-            match manager.on_search(Family::V6, bound, dests, &joins) {
+            match manager.on_search_of(Family::V6, bound, dests, &joins) {
                 Ok(v6) => {
                     return Ok(SearchListeners {
                         v4: Some(v4),
@@ -1608,13 +1620,21 @@ mod tests {
             broadcast: Some(bcast),
             up_non_loopback: true,
         };
+        let takes = |ifindex| {
+            let mut dests = [Ipv4Addr::LOCALHOST, nic, bcast, group].map(Dest::anywhere);
+            dests[3].ifindex = ifindex;
+            Takes::Only(dests.to_vec())
+        };
+        assert_eq!(got.v4_dests(std::slice::from_ref(&d0)), takes(2));
+        let twin = epics_base_rs::net::IfaceInfo {
+            index: 3,
+            broadcast: None,
+            ..d0.clone()
+        };
         assert_eq!(
-            got.v4_dests(&[d0]),
-            Dests::Only(
-                [Ipv4Addr::LOCALHOST, nic, bcast, group]
-                    .map(IpAddr::V4)
-                    .to_vec()
-            )
+            got.v4_dests(&[d0, twin]),
+            takes(0),
+            "an address of two interfaces names neither"
         );
     }
 
@@ -1704,11 +1724,11 @@ mod tests {
         } else {
             Vec::new()
         };
-        let only = |dest: Ipv6Addr| Some(Dests::Only(vec![IpAddr::V6(dest)]));
-        let cases: [(&[&str], bool, bool, Option<Dests>, Vec<Ipv4Addr>); 5] = [
+        let only = |dest: Ipv6Addr| Some(Takes::Only(vec![Dest::anywhere(dest)]));
+        let cases: [(&[&str], bool, bool, Option<Takes>, Vec<Ipv4Addr>); 5] = [
             (&[], true, true, None, vec![any]),
             (&["127.0.0.1"], true, false, None, vec![Ipv4Addr::LOCALHOST]),
-            (&["[::]"], false, false, Some(Dests::Any), linux_any.clone()),
+            (&["[::]"], false, false, Some(Takes::Any), linux_any.clone()),
             (
                 &["::1"],
                 false,
@@ -1720,7 +1740,7 @@ mod tests {
                 &["0.0.0.0", "[::]"],
                 true,
                 true,
-                Some(Dests::Any),
+                Some(Takes::Any),
                 [vec![any], linux_any].concat(),
             ),
         ];
@@ -1731,6 +1751,28 @@ mod tests {
             assert_eq!(got.v6(), listen, "{list:?}");
             assert_eq!(got.bcast_ifaces(), bcast, "{list:?}");
         }
+    }
+
+    #[test]
+    fn a_v6_address_or_group_is_listened_for_on_its_interface() {
+        let (ip, group) = ("fe80::1".parse().unwrap(), "ff02::42".parse().unwrap());
+        let got = ServerInterfaces {
+            addrs: vec![std::net::SocketAddrV6::new(ip, 0, 0, 3).into()],
+            groups_v6: vec![(group, 4), (group, 0)],
+            ..ServerInterfaces::default()
+        };
+        let dest = |ip: Ipv6Addr, ifindex| Dest {
+            ip: ip.into(),
+            ifindex,
+        };
+        assert_eq!(
+            got.v6(),
+            Some(Takes::Only(vec![
+                dest(ip, 3),
+                dest(group, 4),
+                dest(group, 0)
+            ]))
+        );
     }
 
     /// A v6 group entry joins on its `@iface` index, else 0, and adds the

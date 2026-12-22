@@ -59,7 +59,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -328,9 +328,7 @@ fn client_config(
 ) -> Result<Option<TlsClientConfig>, TlsConfigError> {
     let mut trust_roots = RootCertStore::empty();
     if let Some((path, password)) = ca_keychain {
-        let keychain = load_keychain(&path, password.as_deref())?;
-        let mut certs = keychain.others;
-        certs.extend(keychain.identity.map(|identity| identity.leaf));
+        let certs = load_ca_certs(&path, password.as_deref())?;
         let CaCerts { roots, .. } = CaCerts::sort(&path, certs);
         if roots.is_empty() {
             return Err(TlsConfigError::Verifier(format!(
@@ -636,12 +634,30 @@ fn is_ca(cert: &X509Certificate<'_>, self_signed: bool) -> bool {
     }
 }
 
+fn load_keychain(path: &Path, password: Option<&OsStr>) -> Result<Keychain, TlsConfigError> {
+    read_keychain(path, password, true)?.into_keychain(path)
+}
+
+/// The certificates of a keychain that identifies nobody.
+fn load_ca_certs(
+    path: &Path,
+    password: Option<&OsStr>,
+) -> Result<Vec<CertificateDer<'static>>, TlsConfigError> {
+    let contents = read_keychain(path, password, false)?;
+    Ok(contents.certs.into_iter().map(|(cert, _)| cert).collect())
+}
+
 /// Read `path` and parse it as either a PEM bundle or a PKCS#12
 /// keychain. The format is auto-detected from the content: a file
 /// containing a `-----BEGIN` marker is treated as PEM, anything else
 /// is handed to the PKCS#12 parser. `password` is only consulted for
-/// PKCS#12 input.
-fn load_keychain(path: &Path, password: Option<&OsStr>) -> Result<Keychain, TlsConfigError> {
+/// PKCS#12 input. Without `with_key` a private key is passed over, whether
+/// or not it could be read.
+fn read_keychain(
+    path: &Path,
+    password: Option<&OsStr>,
+    with_key: bool,
+) -> Result<Contents, TlsConfigError> {
     let mut file = File::open(path).map_err(|source| TlsConfigError::Io {
         path: path.to_path_buf(),
         source,
@@ -653,12 +669,11 @@ fn load_keychain(path: &Path, password: Option<&OsStr>) -> Result<Keychain, TlsC
             source,
         })?;
 
-    let contents = if is_pem(&bytes) {
-        pem_contents(path, &bytes)
+    if is_pem(&bytes) {
+        pem_contents(path, &bytes, with_key)
     } else {
-        pkcs12_contents(path, &bytes, password)
-    }?;
-    contents.into_keychain(path)
+        pkcs12_contents(path, &bytes, password, with_key)
+    }
 }
 
 /// True iff `bytes` looks like PEM — i.e. contains a `-----BEGIN`
@@ -669,39 +684,70 @@ fn is_pem(bytes: &[u8]) -> bool {
     bytes.windows(11).any(|w| w == b"-----BEGIN ")
 }
 
-fn pem_contents(path: &Path, bytes: &[u8]) -> Result<Contents, TlsConfigError> {
+fn pem_contents(path: &Path, bytes: &[u8], with_key: bool) -> Result<Contents, TlsConfigError> {
+    use rustls_pemfile::Item;
+
     let refuse = |source| TlsConfigError::Pem {
         path: path.to_path_buf(),
         source,
     };
-    let certs = rustls_pemfile::certs(&mut BufReader::new(bytes))
-        .map(|cert| Ok((cert.map_err(refuse)?, None)))
-        .collect::<Result<_, TlsConfigError>>()?;
-    let key = rustls_pemfile::private_key(&mut BufReader::new(bytes)).map_err(refuse)?;
-    if key.is_none()
-        && let Some(label) = unread_pem_key(bytes)
-    {
-        return Err(refuse(std::io::Error::other(format!(
-            "a key in the form {label:?} cannot be read"
-        ))));
+    let mut contents = Contents::default();
+    let mut unread_key = None;
+    for (label, section) in pem_sections(bytes) {
+        let is_key = label.contains("PRIVATE KEY");
+        if is_key && !with_key {
+            continue;
+        }
+        let item = rustls_pemfile::read_one_from_slice(section).map_err(|e| refuse(e.into()))?;
+        let key: PrivateKeyDer<'static> = match item.map(|(item, _)| item) {
+            Some(Item::X509Certificate(cert)) => {
+                contents.certs.push((cert, None));
+                continue;
+            }
+            Some(Item::Pkcs1Key(key)) => key.into(),
+            Some(Item::Pkcs8Key(key)) => key.into(),
+            Some(Item::Sec1Key(key)) => key.into(),
+            // `rustls_pemfile` has no name for the label, such as
+            // `ENCRYPTED PRIVATE KEY`.
+            None if is_key => {
+                unread_key.get_or_insert(label);
+                continue;
+            }
+            _ => continue,
+        };
+        contents.key.get_or_insert((key, None));
     }
-    Ok(Contents {
-        certs,
-        key: key.map(|key| (key, None)),
-    })
+    match unread_key {
+        Some(label) if contents.key.is_none() => Err(refuse(std::io::Error::other(format!(
+            "a key in the form {label:?} cannot be read"
+        )))),
+        _ => Ok(contents),
+    }
 }
 
-/// The label of a private key that `rustls_pemfile` passes over because it
-/// has no name for the label, such as `ENCRYPTED PRIVATE KEY`.
-fn unread_pem_key(bytes: &[u8]) -> Option<String> {
-    bytes
-        .split(|byte| matches!(byte, b'\n' | b'\r'))
-        .filter_map(|line| {
-            let label = line.trim_ascii_end().strip_prefix(b"-----BEGIN ")?;
-            Some(String::from_utf8_lossy(label.strip_suffix(b"-----")?))
+/// The label of each section of a PEM file, and the file from there to the
+/// next section.
+fn pem_sections(bytes: &[u8]) -> Vec<(String, &[u8])> {
+    const BEGIN: &[u8] = b"-----BEGIN ";
+    let starts: Vec<usize> = (0..bytes.len())
+        .filter(|&at| at == 0 || matches!(bytes[at - 1], b'\n' | b'\r'))
+        .filter(|&at| bytes[at..].starts_with(BEGIN))
+        .collect();
+    let ends = starts.iter().skip(1).copied().chain([bytes.len()]);
+    starts
+        .iter()
+        .zip(ends)
+        .map(|(&start, end)| {
+            let section = &bytes[start..end];
+            let line = section[BEGIN.len()..]
+                .split(|byte| matches!(byte, b'\n' | b'\r'))
+                .next()
+                .unwrap_or_default();
+            let label = String::from_utf8_lossy(line);
+            let label = label.trim_end_matches(|c: char| c == '-' || c.is_whitespace());
+            (label.to_string(), section)
         })
-        .find(|label| label.contains("PRIVATE KEY"))
-        .map(|label| label.into_owned())
+        .collect()
 }
 
 /// PKCS#12 keychains, read as OpenSSL's `PKCS12_parse` does. The digest of
@@ -921,15 +967,16 @@ mod pkcs12 {
         path: &Path,
         bytes: &[u8],
         password: Option<&OsStr>,
+        with_key: bool,
     ) -> Result<Contents, TlsConfigError> {
         let raw = password.unwrap_or_default().as_encoded_bytes();
-        open(bytes, raw).map_err(|reason| TlsConfigError::Pkcs12 {
+        open(bytes, raw, with_key).map_err(|reason| TlsConfigError::Pkcs12 {
             path: path.to_path_buf(),
             reason,
         })
     }
 
-    fn open(bytes: &[u8], raw_password: &[u8]) -> Result<Contents, String> {
+    fn open(bytes: &[u8], raw_password: &[u8], with_key: bool) -> Result<Contents, String> {
         let pfx =
             Pfx::from_der(bytes).map_err(|e| format!("not a valid PKCS#12 structure: {e}"))?;
         if pfx.auth_safe.content_type != DATA {
@@ -979,6 +1026,9 @@ mod pkcs12 {
             for bag in Vec::<SafeBag>::from_der(&safe_contents)
                 .map_err(|e| format!("SafeContents decode failed: {e}"))?
             {
+                if !with_key && matches!(bag.bag_id, KEY_BAG | SHROUDED_KEY_BAG) {
+                    continue;
+                }
                 contents.take(&bag, &mut password)?;
             }
         }
@@ -1198,6 +1248,7 @@ fn pkcs12_contents(
     path: &Path,
     _bytes: &[u8],
     _password: Option<&OsStr>,
+    _with_key: bool,
 ) -> Result<Contents, TlsConfigError> {
     Err(TlsConfigError::Pkcs12Disabled(path.to_path_buf()))
 }
@@ -2858,6 +2909,56 @@ mod tests {
             let client = client_config(None, Some((path, None))).unwrap().unwrap();
             let shown = handshake(&server.config, (*client.config).clone());
             assert_eq!(shown, Ok(None), "a CA is no client certificate");
+        }
+    }
+
+    #[test]
+    fn a_key_in_the_ca_keychain_is_not_read() {
+        // An X25519 key, which signs nothing.
+        const NO_SIGNER: &str = "-----BEGIN PRIVATE KEY-----\n\
+            MC4CAQAwBQYDK2VuBCIEIAcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcH\n\
+            -----END PRIVATE KEY-----\n";
+        const WITH_HEADERS: &str = "-----BEGIN RSA PRIVATE KEY-----\n\
+            Proc-Type: 4,ENCRYPTED\nDEK-Info: AES-256-CBC,00\n\nAAAA\n\
+            -----END RSA PRIVATE KEY-----\n";
+        let site = Party::root("Site Root");
+        let another = rcgen::KeyPair::generate().unwrap();
+        let mut files: Vec<_> = [
+            another.serialize_pem(),
+            another
+                .serialize_pem()
+                .replace("PRIVATE KEY", "ENCRYPTED PRIVATE KEY"),
+            WITH_HEADERS.to_string(),
+            NO_SIGNER.to_string(),
+        ]
+        .iter()
+        .map(|key| write_temp((key.clone() + &site.cert.pem()).as_bytes()))
+        .collect();
+        #[cfg(feature = "pkcs12")]
+        {
+            let no_signer = rustls_pemfile::private_key(&mut NO_SIGNER.as_bytes());
+            for (bag_id, bag_value) in [
+                (
+                    "1.2.840.113549.1.12.10.1.1",
+                    no_signer.unwrap().unwrap().secret_der().to_vec(),
+                ),
+                ("1.2.840.113549.1.12.10.1.2", vec![0x30, 0]),
+            ] {
+                let bag = p12::OtherBag {
+                    bag_id: bag_id.parse().unwrap(),
+                    bag_value,
+                };
+                let key = safe_bag(p12::SafeBagKind::OtherBagKind(bag), None);
+                let bags = [key, cert_bag(&site.der(), None)];
+                files.push(write_temp(&legacy_p12(&bags, &bmp_password(""))));
+            }
+        }
+        let (_dir, server) = keychains(&site.leaf("ioc"), &[&site]).remove(0);
+        let server = server_config(&server, None, false).unwrap();
+        for (_dir, path) in files {
+            let client = client_config(None, Some((path, None))).unwrap().unwrap();
+            let shown = handshake(&server.config, (*client.config).clone());
+            assert_eq!(shown, Ok(None));
         }
     }
 

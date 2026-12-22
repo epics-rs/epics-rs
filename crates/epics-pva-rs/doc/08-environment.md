@@ -44,7 +44,7 @@ alone, so a file without one is an error there.
 | Variable | Default | Meaning |
 |----------|---------|---------|
 | `EPICS_PVA_TLS_KEYCHAIN` | unset | client: the root CAs to trust and, when the file holds a private key, the certificate to present, unless its `extendedKeyUsage` is for servers only. Append `;password` for an encrypted PKCS#12 file |
-| `EPICS_PVA_TLS_CA_KEYCHAIN` | unset | client: further root CAs to trust; a private key beside them is not used |
+| `EPICS_PVA_TLS_CA_KEYCHAIN` | unset | client: further root CAs to trust; a private key beside them is not read, whatever its form |
 | `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | unset | password for a client keychain named without `;password` |
 | `EPICS_PVAS_TLS_KEYCHAIN` | `EPICS_PVA_TLS_KEYCHAIN` | server: certificate, private key, and the root CAs its clients' certificates must lead to |
 | `EPICS_PVAS_TLS_KEYCHAIN_PASSWORD` | `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | password for a server keychain named without `;password` |

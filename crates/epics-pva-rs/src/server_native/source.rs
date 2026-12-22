@@ -917,16 +917,12 @@ impl ChannelControl {
     /// drops the monitor with its INIT.
     pub(crate) fn adopt_monitor(&self, queue: Arc<dyn SealQueue>) {
         let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
-        let ChannelMonitors::Open(queues) = &mut *monitors else {
-            return false;
-        };
-        if let Some(queue) = queue {
+        if let ChannelMonitors::Open(queues) = &mut *monitors {
             if queues.len() == queues.capacity() {
                 queues.retain(|q| q.strong_count() > 0);
             }
             queues.push(Arc::downgrade(&queue));
         }
-        true
     }
 
     /// The channel's server id on its connection.
@@ -941,7 +937,10 @@ impl ChannelControl {
     ///
     /// The channel's monitors take nothing more from here on: a source that
     /// drops them next has not ended their streams, so the client sees a
-    /// disconnect and searches for the name again.
+    /// disconnect and searches for the name again. Close a name's channels
+    /// before serving it with another type: an operation the source opens
+    /// after its channel closed is dropped unanswered, and the client gets the
+    /// new type on the channel it connects next.
     pub fn close(&self) {
         let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
         if let ChannelMonitors::Open(queues) =
@@ -952,6 +951,13 @@ impl ChannelControl {
             }
             let _ = self.0.close.send(self.clone());
         }
+    }
+
+    /// Whether [`Self::close`] was called: the channel's DESTROY_CHANNEL is
+    /// queued or sent.
+    pub(crate) fn is_closed(&self) -> bool {
+        let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*monitors, ChannelMonitors::Closed)
     }
 }
 

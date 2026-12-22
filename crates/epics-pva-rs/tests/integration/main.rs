@@ -16,6 +16,7 @@ mod a_channel_speaks_the_type_it_attached_to;
 mod a_client_close_disconnects_its_monitors;
 mod a_client_starts_no_thread_per_circuit_or_socket;
 mod a_close_delivers_what_a_monitor_queued;
+mod a_closed_channel_answers_no_request;
 mod a_closed_client_finishes_its_callbacks;
 mod a_connect_watcher_alone_follows_its_server_restart;
 mod a_cp_pva_link_processes_its_record_once_the_ioc_is_built;

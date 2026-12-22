@@ -1381,7 +1381,7 @@ async fn answer_intro_waiters(
         let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
         match (request, desc.clone()) {
             (IntroRequest::GetField, desc) => {
-                reply_get_field(&chan_tx, ioid, desc.as_deref(), enc.order).await;
+                reply_get_field(&ch, &chan_tx, ioid, desc.as_deref(), enc.order).await;
             }
             (IntroRequest::Init(init), Some(desc)) => {
                 open_op(
@@ -1398,7 +1398,7 @@ async fn answer_intro_waiters(
                 .await?;
             }
             (IntroRequest::Init(init), None) => {
-                refuse_untyped_init(&chan_tx, &init, enc.order).await?;
+                refuse_untyped_init(&ch, &chan_tx, &init, enc.order).await?;
             }
         }
     }
@@ -1409,6 +1409,7 @@ async fn answer_intro_waiters(
 /// an op its source never connected, from the setup op's destructor
 /// (servermon.cpp:394, serverget.cpp:179).
 async fn refuse_untyped_init(
+    ch: &ChannelMut<'_>,
     chan_tx: &ChannelTx,
     init: &OpInit,
     order: ByteOrder,
@@ -1417,7 +1418,8 @@ async fn refuse_untyped_init(
         OpKind::Monitor => monitor_create_implied(),
         _ => OpError::failed("Op Create implied error"),
     };
-    send_chan_op_error(
+    refuse_init(
+        ch,
         chan_tx,
         init.kind,
         init.ioid,
@@ -3549,8 +3551,6 @@ impl MonitorSubscriberArgs {
     /// path when the op takes whole frames (a 1:1 mask, no pipeline window,
     /// no server filter chain) and the source offers one, else the decoded
     /// path; a subscription the source did not open is pvxs's implied error.
-    /// One it opened on a channel it has closed is dropped without an answer,
-    /// as the DESTROY_CHANNEL on its way ends the parked op.
     fn open(
         &self,
         control: &ChannelControl,
@@ -8249,6 +8249,26 @@ impl ReplyEncoding<'_> {
     }
 }
 
+/// Create the op an INIT asked for on `ch` and give the reply that says so,
+/// or neither on a channel its source has closed ([`refuse_init`]).
+fn accept_init(
+    ch: &mut ChannelMut<'_>,
+    payload: FrameBuf,
+    op: OpState,
+    ioid: u32,
+    subcmd: u8,
+    enc: &mut ReplyEncoding<'_>,
+) -> Option<Vec<u8>> {
+    if ch.control.is_closed() {
+        return None;
+    }
+    let (kind, intro) = (op.kind, op.intro.clone());
+    ch.insert_op(ioid, op);
+    Some(init_reply_frame(
+        payload, ch, kind, ioid, subcmd, &intro, enc,
+    ))
+}
+
 fn init_reply_frame(
     mut payload: FrameBuf,
     ch: &mut ChannelState,
@@ -8359,7 +8379,8 @@ async fn answer_put_open(
     flush_remote_log(&opened.log, ioid, enc.order, chan_tx).await;
     match opened.opened {
         Err(e) => {
-            send_chan_op_error(
+            refuse_init(
+                ch,
                 chan_tx,
                 OpKind::Put,
                 ioid,
@@ -8373,18 +8394,9 @@ async fn answer_put_open(
             op.intro = intro;
             op.mask = mask;
             op.put_sink = sink.map(OpPutSink::new);
-            let intro = op.intro.clone();
-            ch.insert_op(ioid, op);
-            let buf = init_reply_frame(
-                chan_tx.frame(),
-                ch,
-                OpKind::Put,
-                ioid,
-                subcmd,
-                &intro,
-                &mut enc,
-            );
-            let _ = chan_tx.send(buf).await;
+            if let Some(buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {
+                let _ = chan_tx.send(buf).await;
+            }
             Ok(())
         }
     }
@@ -8471,7 +8483,8 @@ async fn answer_monitor_open(
     let opened = match outcome.opened {
         Ok(opened) => opened,
         Err(e) => {
-            return send_chan_op_error(
+            return refuse_init(
+                ch,
                 &chan_tx,
                 OpKind::Monitor,
                 ioid,
@@ -8482,23 +8495,13 @@ async fn answer_monitor_open(
             .await;
         }
     };
-    let intro = op.intro.clone();
-    ch.insert_op(
-        ioid,
-        OpState {
-            monitor_wm: opened.wm_levels,
-            ..op
-        },
-    );
-    let buf = init_reply_frame(
-        chan_tx.frame(),
-        ch,
-        OpKind::Monitor,
-        ioid,
-        subcmd,
-        &intro,
-        &mut enc,
-    );
+    let op = OpState {
+        monitor_wm: opened.wm_levels,
+        ..op
+    };
+    let Some(buf) = accept_init(ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) else {
+        return Ok(());
+    };
     // The subscriber rides `rx` behind its INIT reply. Install the end guard
     // + start-control in the same synchronous step as the hand-off (teardown
     // invariant: task-hosted <=> end-installed), so a DESTROY-before-START
@@ -8615,7 +8618,8 @@ async fn open_op(
                 //
                 // Pre-fix Rust silently fell back to all-fields, leaking
                 // fields the client didn't request.
-                send_chan_op_error(
+                refuse_init(
+                    &ch,
                     chan_tx,
                     kind,
                     ioid,
@@ -8685,7 +8689,8 @@ async fn open_op(
     if kind == OpKind::Monitor
         && let Some(MonitorPipelineRequest::Reject(msg)) = &pipeline_req
     {
-        send_chan_op_error(
+        refuse_init(
+            &ch,
             chan_tx,
             kind,
             ioid,
@@ -8762,7 +8767,8 @@ async fn open_op(
                 match epics_base_rs::server::database::filters::try_parse_filter_chain(&j) {
                     Ok(chain) => Arc::new(chain),
                     Err(e) => {
-                        send_chan_op_error(
+                        refuse_init(
+                            &ch,
                             chan_tx,
                             kind,
                             ioid,
@@ -8940,19 +8946,11 @@ async fn open_op(
         };
     }
 
-    ch.insert_op(ioid, op);
-    let buf = init_reply_frame(
-        chan_tx.frame(),
-        &mut ch,
-        kind,
-        ioid,
-        subcmd,
-        &intro,
-        &mut enc,
-    );
     // Attribute the op INIT reply to the channel (pvxs
     // `chan->statTx += enqueueTxBody(cmd)`, serverget.cpp:124).
-    let _ = chan_tx.send(buf).await;
+    if let Some(buf) = accept_init(&mut ch, chan_tx.frame(), op, ioid, subcmd, &mut enc) {
+        let _ = chan_tx.send(buf).await;
+    }
     Ok(())
 }
 
@@ -9144,7 +9142,7 @@ async fn handle_op(
             match channel_intro(reactor, &mut ch, park) {
                 std::task::Poll::Ready(Some(intro)) => intro,
                 std::task::Poll::Ready(None) => {
-                    return refuse_untyped_init(&chan_tx, &init, order).await;
+                    return refuse_untyped_init(&ch, &chan_tx, &init, order).await;
                 }
                 std::task::Poll::Pending => {
                     ch.park_for_intro(ioid, IntroRequest::Init(init));
@@ -9825,7 +9823,7 @@ async fn handle_get_field(
     let chan_tx = ChannelTx::new(tx.clone(), ch.stat.clone());
     match channel_intro(reactor, &mut ch, park) {
         std::task::Poll::Ready(desc) => {
-            reply_get_field(&chan_tx, ioid, desc.as_deref(), order).await;
+            reply_get_field(&ch, &chan_tx, ioid, desc.as_deref(), order).await;
         }
         std::task::Poll::Pending => ch.park_for_intro(ioid, IntroRequest::GetField),
     }
@@ -9834,13 +9832,18 @@ async fn handle_get_field(
 
 /// Answer a GET_FIELD. A source without a descriptor is an error with no
 /// type word (pvxs `serverintrospect.cpp:38-42`, `:70-72`, `:83-87`): a
-/// made-up type would have the client decode later values against it.
+/// made-up type would have the client decode later values against it. A
+/// closed channel gives none of these, as with an INIT ([`refuse_init`]).
 async fn reply_get_field(
+    ch: &ChannelState,
     chan_tx: &ChannelTx,
     ioid: u32,
     desc: Option<&FieldDesc>,
     order: ByteOrder,
 ) {
+    if ch.control.is_closed() {
+        return;
+    }
     let mut payload = chan_tx.frame();
     payload.put_u32(ioid, order);
     match desc {
@@ -9856,11 +9859,15 @@ async fn reply_get_field(
     let _ = chan_tx.send(buf).await;
 }
 
-/// Per-channel op error reply. pvxs charges every error reply to the
+/// Refuse an INIT on `ch`; [`accept_init`] is the other answer one can get.
+/// A channel its source has closed gives neither: the DESTROY_CHANNEL on its
+/// way makes the client connect and ask again, where an error would end its
+/// op for good. pvxs charges every error reply to the
 /// owning channel's counter too (the reply leaves via the same
 /// `enqueueTxBody` → `chan->statTx` primitive as the success reply),
 /// so any error path on a resolved channel must go through `chan_tx`.
-async fn send_chan_op_error(
+async fn refuse_init(
+    ch: &ChannelState,
     chan_tx: &ChannelTx,
     kind: OpKind,
     ioid: u32,
@@ -9868,13 +9875,15 @@ async fn send_chan_op_error(
     status: Status,
     order: ByteOrder,
 ) -> PvaResult<()> {
-    let buf = build_op_error_frame(kind, ioid, subcmd, status, order);
-    let _ = chan_tx.send(buf).await;
+    if !ch.control.is_closed() {
+        let buf = build_op_error_frame(kind, ioid, subcmd, status, order);
+        let _ = chan_tx.send(buf).await;
+    }
     Ok(())
 }
 
 /// Encode a single op error reply frame (`kind` command, `ioid`,
-/// `subcmd`, error `Status`), shared by [`send_chan_op_error`] and
+/// `subcmd`, error `Status`), shared by [`refuse_init`] and
 /// [`ExecFinishGuard::reply_error`] so the two cannot drift on framing.
 fn build_op_error_frame(
     kind: OpKind,

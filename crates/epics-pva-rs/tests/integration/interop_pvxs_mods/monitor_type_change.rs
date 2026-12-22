@@ -1,12 +1,15 @@
-//! A PV that takes another type while pvxmonitor creates its channel:
-//! pvxmonitor prints values of the new type only.
+//! A PV that takes another type while pvxmonitor creates its channel or opens
+//! its monitor: pvxmonitor prints values of the new type only, and no error.
+//! A refused INIT is final for it (`clientmon.cpp:628-630,667-675`), so the
+//! server leaves that INIT to the DESTROY_CHANNEL, after which pvxs connects
+//! again.
 
 #![cfg(tokio_backend)]
 
 use super::interop_helpers::{
     DropChild, PVXMONITOR, PvxsLogs, pvxs_command, require_pvxs, rerun_pvxs,
 };
-use crate::a_channel_speaks_the_type_it_attached_to::{Changing, How, NEW, PV};
+use crate::a_channel_speaks_the_type_it_attached_to::{Changing, During, How, NEW, PV};
 
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use epics_pva_rs::server_native::PvaServer;
@@ -18,12 +21,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// What pvxmonitor prints until it shows [`NEW`]: stdout, stderr.
-fn monitored(pvxmonitor: &Path, dir: &Path, how: How) -> (String, String) {
-    let logs = PvxsLogs::in_dir(dir, &format!("{how:?}"));
+fn monitored(pvxmonitor: &Path, dir: &Path, during: During, how: How) -> (String, String) {
+    let logs = PvxsLogs::in_dir(dir, &format!("{during:?}-{how:?}"));
     let read = |path: &Path| std::fs::read_to_string(path).unwrap_or_default();
     rerun_pvxs(
         || {
-            let server = PvaServer::isolated(Arc::new(Changing::new(how))).expect("server");
+            let server = PvaServer::isolated(Arc::new(Changing::new(during, how))).expect("server");
             let child = pvxs_command(Path::new("stdbuf"))
                 .arg("-oL")
                 .arg(pvxmonitor)
@@ -52,12 +55,12 @@ fn monitored(pvxmonitor: &Path, dir: &Path, how: How) -> (String, String) {
     )
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn interop_pvxmonitor_follows_a_type_changed_during_the_create() {
+async fn pvxmonitor_shows_only_the_new_type(during: During) {
     let pvxmonitor = require_pvxs(PVXMONITOR);
     let dir = tempfile::tempdir().expect("tempdir");
     for how in [How::Reopened, How::Replaced] {
-        let (out, err) = tokio::task::block_in_place(|| monitored(&pvxmonitor, dir.path(), how));
+        let (out, err) =
+            tokio::task::block_in_place(|| monitored(&pvxmonitor, dir.path(), during, how));
         let values: Vec<&str> = out
             .lines()
             .map(str::trim)
@@ -68,5 +71,21 @@ async fn interop_pvxmonitor_follows_a_type_changed_during_the_create() {
             [format!("value string = \"{NEW}\"")],
             "{how:?}\n{out}\n{err}"
         );
+        assert!(!err.contains("rror"), "{how:?}\n{out}\n{err}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interop_pvxmonitor_follows_a_type_changed_during_the_create() {
+    pvxmonitor_shows_only_the_new_type(During::Create).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interop_pvxmonitor_follows_a_type_changed_before_its_open() {
+    pvxmonitor_shows_only_the_new_type(During::BeforeOpen).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interop_pvxmonitor_follows_a_type_changed_around_its_open() {
+    pvxmonitor_shows_only_the_new_type(During::AroundOpen).await;
 }

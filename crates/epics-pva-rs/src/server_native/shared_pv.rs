@@ -799,11 +799,13 @@ impl AttachedChannels {
             && self.closing.is_empty()
     }
 
-    /// The channels the caller must now close.
-    fn close(&mut self) -> Vec<ChannelControl> {
-        let open: Vec<_> = self.open.drain().collect();
-        self.closing.extend(open.iter().cloned());
-        open
+    /// Closes every channel, so that none open on this opening of the PV is
+    /// left when the lock that guards this set lets the next one in.
+    fn close(&mut self) {
+        for channel in self.open.drain() {
+            channel.close();
+            self.closing.insert(channel);
+        }
     }
 }
 
@@ -1042,20 +1044,14 @@ impl SharedPV {
     /// `"open() first"` afterwards (`:443-469`).
     ///
     /// The channels are the ones [`Self::attach_channel`] was given
-    /// (pvxs `sharedpv.cpp:407-414`), so none keeps negotiating against the
-    /// descriptor it captured at CREATE_CHANNEL once the PV reopens on
-    /// another type. A client that asks again reattaches: withdraw the name
-    /// with [`SharedSource::remove`] to keep it out.
+    /// (pvxs `sharedpv.cpp:407-414`), so none is served from two openings,
+    /// which may be of two types. A client that asks again reattaches:
+    /// withdraw the name with [`SharedSource::remove`] to keep it out.
     pub fn close(&self) {
-        let channels = {
-            let mut g = self.inner.lock();
-            g.state = PvState::Closed;
-            g.subscribers.clear();
-            g.channels.close()
-        };
-        for channel in channels {
-            channel.close();
-        }
+        let mut g = self.inner.lock();
+        g.state = PvState::Closed;
+        g.subscribers.clear();
+        g.channels.close();
     }
 
     /// Type descriptor (None while closed).
@@ -1907,21 +1903,17 @@ impl SharedSource {
     /// dynamic IOC topologies where PVs come and go at runtime.
     pub fn remove(&self, name: impl AsRef<[u8]>) -> Option<SharedPV> {
         let name = name.as_ref();
-        let (removed, orphans) = {
+        let removed = {
             let mut pvs = self.pvs.lock();
-            let removed = pvs.remove(name);
-            let orphans: Vec<ChannelControl> = self
-                .channels
-                .lock()
-                .iter()
-                .filter(|(_, (opened, _))| opened.as_bytes() == name)
-                .map(|(channel, _)| channel.clone())
-                .collect();
-            (removed, orphans)
+            // Under `pvs`, so that no channel of this PV is open once another
+            // takes the name.
+            for (channel, (opened, _)) in self.channels.lock().iter() {
+                if opened.as_bytes() == name {
+                    channel.close();
+                }
+            }
+            pvs.remove(name)
         };
-        for channel in orphans {
-            channel.close();
-        }
         // pvxs `Server::removePV` bumps `beaconChange` unconditionally
         // (src/server.cpp:188-189): the `StaticSource::remove` it delegates to
         // returns without throwing when the name is absent
@@ -2788,6 +2780,87 @@ mod tests {
         src.notify_channel_open(b"dut", &ctx, &ch);
         assert_eq!(closed.try_recv(), Ok(ch));
         assert_eq!(first.load(Ordering::SeqCst), 0);
+    }
+
+    /// In each round one thread withdraws the PV, another serves it again with
+    /// the other type as soon as it can, and by the time that type shows,
+    /// every channel attached before the round is marked closed. The channels
+    /// are many so that closing them takes a while.
+    fn another_type_shows_after_the_closed_mark(
+        withdraw: fn(&SharedSource),
+        serve: fn(&SharedSource, FieldDesc, PvField) -> bool,
+    ) {
+        const ROUNDS: usize = 200;
+        let types = [ScalarValue::Int(1), ScalarValue::Double(1.0)].map(nt_scalar);
+        let round = |n: usize| types[n % 2].clone();
+        let src = &SharedSource::new();
+        let (desc, value) = round(0);
+        let pv = SharedPV::build_mailbox();
+        pv.open(desc, value).unwrap();
+        src.add("dut", pv);
+        let ctx = channel_context();
+        let start = &std::sync::Barrier::new(3);
+        let unmarked: usize = std::thread::scope(|s| {
+            s.spawn(|| {
+                for _ in 1..ROUNDS {
+                    start.wait();
+                    withdraw(src);
+                }
+            });
+            s.spawn(|| {
+                for (desc, value) in (1..ROUNDS).map(round) {
+                    start.wait();
+                    while !serve(src, desc.clone(), value.clone()) {}
+                }
+            });
+            let unmarked_after = |n| {
+                let channels: Vec<_> = (0..256).map(channel).collect();
+                for (ch, _) in &channels {
+                    src.notify_channel_open(b"dut", &ctx, ch);
+                }
+                start.wait();
+                let shown = || src.get("dut").and_then(|pv| pv.introspection());
+                while shown().as_ref() != Some(&round(n).0) {}
+                let unmarked = channels.iter().filter(|(ch, _)| !ch.is_closed()).count();
+                for (ch, _) in &channels {
+                    src.notify_channel_close(b"dut", &ctx, ch);
+                }
+                unmarked
+            };
+            (1..ROUNDS).map(unmarked_after).sum()
+        });
+        assert_eq!(unmarked, 0, "open channels whose name changed type");
+    }
+
+    #[test]
+    fn close_marks_the_channels_before_the_pv_can_open_again() {
+        another_type_shows_after_the_closed_mark(
+            |src| src.get("dut").unwrap().close(),
+            |src, desc, value| src.get("dut").unwrap().open(desc, value).is_ok(),
+        );
+    }
+
+    #[test]
+    fn remove_marks_the_channels_before_the_name_can_be_added_again() {
+        another_type_shows_after_the_closed_mark(
+            |src| drop(src.remove("dut")),
+            |src, desc, value| {
+                let pv = SharedPV::build_mailbox();
+                pv.open(desc, value).unwrap();
+                src.try_add("dut", pv).is_ok()
+            },
+        );
+    }
+
+    fn nt_scalar(value: ScalarValue) -> (FieldDesc, PvField) {
+        let id = "epics:nt/NTScalar:1.0";
+        let desc = FieldDesc::Structure {
+            struct_id: id.into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(value.scalar_type()))].into(),
+        };
+        let mut s = crate::pvdata::PvStructure::new(id);
+        s.fields.push(("value".into(), PvField::Scalar(value)));
+        (desc, PvField::Structure(s))
     }
 
     #[test]
@@ -4136,5 +4209,289 @@ mod tests {
             update_marks(rx.try_recv().unwrap()),
             paths(&["value", "timeStamp.secondsPastEpoch"])
         );
+    }
+    /// One name and two PVs that serve it in turn, in any order of events,
+    /// against a model of what must follow.
+    mod walk {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Copy, Debug)]
+        enum Act {
+            Add(usize),
+            Remove,
+            Open(usize, ScalarType),
+            Close(usize),
+            Post(usize, ScalarType),
+            Subscribe(usize),
+            /// CREATE_CHANNEL finds the name.
+            Create,
+            /// The n-th channel, if it is a created one, attaches.
+            Attach(usize),
+            /// A client PUTs through the n-th channel, if it is open.
+            Put(usize),
+            /// The n-th channel is gone.
+            Drop(usize),
+        }
+
+        fn act() -> impl Strategy<Value = Act> {
+            let ty = || prop_oneof![Just(ScalarType::Int), Just(ScalarType::String)];
+            prop_oneof![
+                2 => (0..2usize).prop_map(Act::Add),
+                1 => Just(Act::Remove),
+                2 => (0..2usize, ty()).prop_map(|(k, ty)| Act::Open(k, ty)),
+                1 => (0..2usize).prop_map(Act::Close),
+                2 => (0..2usize, ty()).prop_map(|(k, ty)| Act::Post(k, ty)),
+                1 => (0..2usize).prop_map(Act::Subscribe),
+                3 => Just(Act::Create),
+                4 => (0..8usize).prop_map(Act::Attach),
+                2 => (0..8usize).prop_map(Act::Put),
+                1 => (0..8usize).prop_map(Act::Drop),
+            ]
+        }
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Stage {
+            Created,
+            /// Attached to a PV; `open` until that PV closes.
+            Attached {
+                pv: usize,
+                open: bool,
+            },
+            Refused,
+        }
+
+        struct Channel {
+            control: ChannelControl,
+            closes: Closes,
+            told: bool,
+            stage: Stage,
+            must_be_closed: bool,
+            /// The type it read first.
+            ty: Option<FieldDesc>,
+        }
+
+        impl Channel {
+            fn attached(&self, k: usize) -> bool {
+                matches!(self.stage, Stage::Attached { pv, .. } if pv == k)
+            }
+            fn open_on(&self, k: usize) -> bool {
+                self.stage == Stage::Attached { pv: k, open: true }
+            }
+        }
+
+        #[derive(Default)]
+        struct Model {
+            served: Option<usize>,
+            value: [Option<ScalarValue>; 2],
+            subscriptions: [Vec<(MonitorRing<MonitorUpdate>, Vec<ScalarValue>)>; 2],
+            channels: Vec<Channel>,
+            callbacks: Vec<(usize, &'static str)>,
+        }
+
+        impl Model {
+            fn posted(&mut self, k: usize, value: &ScalarValue) {
+                self.value[k] = Some(value.clone());
+                for (_, want) in &mut self.subscriptions[k] {
+                    want.push(value.clone());
+                }
+            }
+
+            fn closed(&mut self, k: usize) {
+                self.value[k] = None;
+                for (mut ring, _) in self.subscriptions[k].drain(..) {
+                    assert!(matches!(ring.try_recv(), Err(TryRecvError::Disconnected)));
+                }
+                for ch in self.channels.iter_mut().filter(|ch| ch.open_on(k)) {
+                    ch.stage = Stage::Attached { pv: k, open: false };
+                    ch.must_be_closed = true;
+                }
+            }
+        }
+
+        fn scalar(ty: ScalarType, n: i32) -> ScalarValue {
+            match ty {
+                ScalarType::Int => ScalarValue::Int(n),
+                _ => ScalarValue::String(n.to_string().into()),
+            }
+        }
+
+        fn scalar_of(v: &PvField) -> ScalarValue {
+            match v {
+                PvField::Structure(s) => match s.get_field("value") {
+                    Some(PvField::Scalar(v)) => v.clone(),
+                    other => panic!("no scalar value: {other:?}"),
+                },
+                other => panic!("not a structure: {other:?}"),
+            }
+        }
+
+        type Callbacks = Arc<Mutex<Vec<(usize, &'static str)>>>;
+
+        /// A mailbox that opens for its first channel, if it is not open, and
+        /// closes after its last.
+        fn on_demand(k: usize, callbacks: &Callbacks) -> SharedPV {
+            let pv = SharedPV::build_mailbox();
+            let log = callbacks.clone();
+            pv.on_first_connect(move |p| {
+                log.lock().push((k, "first"));
+                let (desc, value) = nt_scalar(ScalarValue::Int(-1));
+                let _ = p.open(desc, value);
+            });
+            let log = callbacks.clone();
+            pv.on_last_disconnect(move |p| {
+                log.lock().push((k, "last"));
+                p.close();
+            });
+            pv
+        }
+
+        fn walk(acts: Vec<Act>) {
+            let src = SharedSource::new();
+            let ctx = channel_context();
+            let callbacks = Callbacks::default();
+            let pvs = [0, 1].map(|k| on_demand(k, &callbacks));
+            let mut m = Model::default();
+            for (n, act) in (1..).zip(acts) {
+                match act {
+                    Act::Add(k) => {
+                        let added = src.try_add("dut", pvs[k].clone()).is_ok();
+                        assert_eq!(added, m.served.is_none());
+                        m.served.get_or_insert(k);
+                    }
+                    Act::Remove => {
+                        assert_eq!(src.remove("dut").is_some(), m.served.is_some());
+                        if let Some(k) = m.served.take() {
+                            for ch in m.channels.iter_mut().filter(|ch| ch.attached(k)) {
+                                ch.must_be_closed = true;
+                            }
+                        }
+                    }
+                    Act::Open(k, ty) => {
+                        let (desc, value) = nt_scalar(scalar(ty, n));
+                        assert_eq!(pvs[k].open(desc, value).is_ok(), m.value[k].is_none());
+                        m.value[k].get_or_insert(scalar(ty, n));
+                    }
+                    Act::Close(k) => {
+                        pvs[k].close();
+                        m.closed(k);
+                    }
+                    Act::Post(k, ty) => {
+                        let fits = m.value[k].as_ref().is_some_and(|v| v.scalar_type() == ty);
+                        let posted = pvs[k].try_post_checked(nt_scalar(scalar(ty, n)).1);
+                        assert_eq!(posted.is_ok(), fits);
+                        if fits {
+                            m.posted(k, &scalar(ty, n));
+                        }
+                    }
+                    Act::Subscribe(k) => {
+                        let seeded = pvs[k].subscribe_seeded(1000);
+                        let seed = seeded.as_ref().map(|(seed, _)| scalar_of(&seed.value));
+                        assert_eq!(seed, m.value[k]);
+                        m.subscriptions[k].extend(seeded.map(|(_, ring)| (ring, vec![])));
+                    }
+                    Act::Create => {
+                        if src.get("dut").is_some() {
+                            let (control, closes) = channel(n as u32);
+                            m.channels.push(Channel {
+                                control,
+                                closes,
+                                told: false,
+                                stage: Stage::Created,
+                                must_be_closed: false,
+                                ty: None,
+                            });
+                        }
+                    }
+                    Act::Attach(at) => {
+                        let first = |k| !m.channels.iter().any(|ch| ch.open_on(k));
+                        let first = m.served.filter(|k| first(*k));
+                        let Some(ch) = m.channels.get_mut(at) else {
+                            continue;
+                        };
+                        if ch.stage != Stage::Created {
+                            continue;
+                        }
+                        src.notify_channel_open(b"dut", &ctx, &ch.control);
+                        ch.must_be_closed = m.served.is_none();
+                        ch.stage = match m.served {
+                            Some(pv) => Stage::Attached { pv, open: true },
+                            None => Stage::Refused,
+                        };
+                        if let Some(k) = first {
+                            m.callbacks.push((k, "first"));
+                            m.value[k].get_or_insert(ScalarValue::Int(-1));
+                        }
+                    }
+                    Act::Put(at) => {
+                        let Some(ch) = m.channels.get(at) else {
+                            continue;
+                        };
+                        let (Some(desc), false) = (&ch.ty, ch.must_be_closed) else {
+                            continue;
+                        };
+                        let k = m.served.expect("an open channel's name is served");
+                        let ty = m.value[k].as_ref().expect("its PV is open").scalar_type();
+                        let mut changed = crate::proto::BitSet::new();
+                        changed.set(desc.bit_for_path("value").unwrap());
+                        src.get("dut")
+                            .unwrap()
+                            .put_delta(desc, &changed, nt_scalar(scalar(ty, n)).1)
+                            .expect("a PUT of the channel's type");
+                        m.posted(k, &scalar(ty, n));
+                    }
+                    Act::Drop(at) => {
+                        if at >= m.channels.len() {
+                            continue;
+                        }
+                        let ch = m.channels.swap_remove(at);
+                        if ch.stage != Stage::Created {
+                            src.notify_channel_close(b"dut", &ctx, &ch.control);
+                        }
+                        if let Stage::Attached { pv: k, .. } = ch.stage
+                            && !m.channels.iter().any(|ch| ch.attached(k))
+                        {
+                            m.callbacks.push((k, "last"));
+                            m.closed(k);
+                        }
+                    }
+                }
+                check(&src, &pvs, &mut m);
+                assert_eq!(*callbacks.lock(), m.callbacks);
+            }
+        }
+
+        fn check(src: &SharedSource, pvs: &[SharedPV; 2], m: &mut Model) {
+            for (k, pv) in pvs.iter().enumerate() {
+                assert_eq!(pv.current().map(|v| scalar_of(&v)), m.value[k]);
+                assert_eq!(pv.subscriber_count(), m.subscriptions[k].len());
+                for (ring, want) in &mut m.subscriptions[k] {
+                    for want in want.drain(..) {
+                        assert_eq!(scalar_of(&ring.try_recv().unwrap().value), want);
+                    }
+                    assert!(matches!(ring.try_recv(), Err(TryRecvError::Empty)));
+                }
+            }
+            for ch in &mut m.channels {
+                ch.told |= ch.closes.try_recv().is_ok();
+                assert_eq!(ch.told, ch.must_be_closed);
+                assert_eq!(ch.control.is_closed(), ch.must_be_closed);
+                if let (Stage::Attached { .. }, false) = (ch.stage, ch.must_be_closed) {
+                    let now = src.get("dut").and_then(|pv| pv.introspection());
+                    let now = now.expect("an open channel has a type");
+                    assert_eq!(*ch.ty.get_or_insert_with(|| now.clone()), now);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(512))]
+            /// A channel not told to close reads and writes one type from its
+            /// attach on.
+            #[test]
+            fn an_open_channel_keeps_one_type(acts in proptest::collection::vec(act(), 0..60)) {
+                walk(acts);
+            }
+        }
     }
 }

@@ -56,7 +56,7 @@ fn fixture(pv_name: &str) -> (PvaServer, PvaClient) {
     let addr = server.tcp_addr();
     let client = PvaClient::builder()
         .server_addr(addr)
-        .timeout(Duration::from_secs(3))
+        .timeout(fact_budget::FACT_BUDGET)
         .build();
     (server, client)
 }
@@ -65,7 +65,7 @@ async fn next_event(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<MonitorConnEvent>,
     what: &str,
 ) -> MonitorConnEvent {
-    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+    tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv())
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
         .unwrap_or_else(|| panic!("the connection-event channel closed before {what}"))
@@ -272,7 +272,7 @@ async fn a_removed_shared_pv_lets_its_monitor_reach_the_next_one() {
     let server = PvaServer::isolated(source.clone()).expect("test PVA server must start");
     let client = PvaClient::builder()
         .server_addr(server.tcp_addr())
-        .timeout(Duration::from_secs(3))
+        .timeout(fact_budget::FACT_BUDGET)
         .build();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let (value_tx, mut value_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -321,7 +321,7 @@ async fn close_disconnects_the_channels_of_every_server_of_the_source() {
     for server in &servers {
         let client = PvaClient::builder()
             .server_addr(server.tcp_addr())
-            .timeout(Duration::from_secs(3))
+            .timeout(fact_budget::FACT_BUDGET)
             .build();
         let (tx, mut edges) = tokio::sync::mpsc::unbounded_channel();
         let down = tx.clone();
@@ -347,7 +347,7 @@ async fn close_disconnects_the_channels_of_every_server_of_the_source() {
 }
 
 async fn next_edge(rx: &mut tokio::sync::mpsc::UnboundedReceiver<bool>, what: &str) -> bool {
-    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+    tokio::time::timeout(fact_budget::FACT_BUDGET, rx.recv())
         .await
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
         .expect("the watcher is held")

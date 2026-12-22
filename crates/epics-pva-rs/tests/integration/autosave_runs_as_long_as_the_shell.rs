@@ -68,7 +68,7 @@ impl Ioc {
     /// task goes.
     async fn saves_no_more(self) {
         put(&self.db, AFTER_THE_RUN).await;
-        let late = Instant::now() + Duration::from_secs(20);
+        let late = Instant::now() + fact_budget::FACT_BUDGET;
         // The task's thread holds the manager until it ends.
         while Arc::strong_count(&self.autosave) > 1 {
             assert_ne!(saved(&self.file), Some(AFTER_THE_RUN));
@@ -101,7 +101,7 @@ fn put_until_saved(shell: &IocShell, file: PathBuf) {
         vec![],
         "putUntilSaved",
         move |_: &[ArgValue], ctx: &CommandContext| {
-            let late = Instant::now() + Duration::from_secs(20);
+            let late = Instant::now() + fact_budget::FACT_BUDGET;
             let mut value = INITIAL;
             while saved(&file).is_none_or(|v| v <= INITIAL) {
                 if Instant::now() > late {

@@ -74,7 +74,7 @@ use epics_ca_rs::client::{
     AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle, ReqCount,
 };
 #[cfg(tokio_backend)]
-use epics_ca_rs::client::{Arrival, DbrType};
+use epics_ca_rs::client::{Arrival, DbrType, channel_name_is_creatable};
 use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::AccessRightsNotifier;
@@ -2899,6 +2899,18 @@ impl UpstreamManager {
         upstream_name: &[u8],
         acl: PvAcl,
     ) -> BridgeResult<Created> {
+        // `Limits` counts names, so none may be of any length: a search carries
+        // up to 64 KB, and a missed name is held several times.
+        if ![served_name, upstream_name]
+            .into_iter()
+            .all(channel_name_is_creatable)
+        {
+            return Err(BridgeError::PutRejected(format!(
+                "no CA client can create a channel of this name: {} bytes, upstream {}",
+                served_name.len(),
+                upstream_name.len()
+            )));
+        }
         // The upstream CA client names a channel in text.
         let Ok(upstream_name) = std::str::from_utf8(upstream_name) else {
             return Err(BridgeError::PutRejected(format!(
@@ -8570,6 +8582,51 @@ ASG(NewGroup) {
             _ => panic!("the name is served"),
         };
         assert!(Arc::ptr_eq(&channel, &served));
+
+        mgr.shutdown().await;
+    }
+
+    /// A name longer than a CA client can create, asked for or upstream, holds
+    /// neither slot nor entry; the longest one a client can does.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_no_client_can_create_is_not_held() {
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = limited(
+            Arc::new(PvDatabase::new()),
+            cache.clone(),
+            Duration::from_millis(100),
+            Limits {
+                creating: 2,
+                missed: 2,
+            },
+        )
+        .await;
+        let (longest, longer) = ([b'L'; 1007], [b'L'; 1008]);
+        for (served, upstream) in [
+            (&longer[..], &longer[..]),
+            (&longer[..], &b"short"[..]),
+            (&b"short"[..], &longer[..]),
+        ] {
+            assert!(
+                mgr.ensure_subscribed(served, upstream, None, 0)
+                    .await
+                    .is_err()
+            );
+            assert!(mgr.slots.map.lock().is_empty());
+            assert_eq!(cache.read().await.len(), 0);
+        }
+        assert!(
+            mgr.ensure_subscribed(&longest, &longest, None, 0)
+                .await
+                .is_err(),
+            "upstream lacks the name"
+        );
+        assert!(matches!(
+            mgr.slots.map.lock().get(&longest[..]),
+            Some(Slot::Missed { .. })
+        ));
+        assert_eq!(cache.read().await.len(), 1);
 
         mgr.shutdown().await;
     }

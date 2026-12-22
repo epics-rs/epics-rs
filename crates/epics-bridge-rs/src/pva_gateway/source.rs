@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
-use epics_base_rs::runtime::task::Reactor;
+use epics_base_rs::runtime::task::{Reactor, TaskHandle};
 use epics_base_rs::server::access_security::{AccessSecurityConfig, AcfPairCell, AsgMap};
 // `AccessLevel` is referenced only by the `#[cfg(test)]` `acl_level`
 // introspection helper, so the import is gated to match.
@@ -1427,8 +1427,6 @@ fn plain_value(update: epics_pva_rs::server_native::MonitorUpdate) -> Option<PvF
     (!update.type_changed && !update.rights_changed).then(|| update.value.into_owned())
 }
 
-/// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
-/// has no upstream counterpart and is refused here, as the CA gateway does.
 /// p4p's put audit line (`pvxs_gw.cpp` `GWSource::auditPush`):
 /// `<local time> <method>/<account>@<peer> <dsname> as <usname>`, then
 /// ` -> <value>` when the PUT carries a non-compound `value`, shown as pvxs
@@ -1633,6 +1631,9 @@ impl PutSink for GatewayPutSink {
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
         Box::pin(async move {
+            let (putlog, reactor) = (self.putlog.clone(), self.policy.reactor.clone());
+            let value_marked = (self.desc.bit_for_path("value"))
+                .is_some_and(|bit| changed.get(bit) || changed.get(0));
             let mut held = None;
             loop {
                 refuse_unwritable(&checked, &ctx)?;
@@ -1641,21 +1642,6 @@ impl PutSink for GatewayPutSink {
                     Some(lease) => lease,
                     None => held.insert(self.identities.client_for(&ctx)?),
                 };
-                if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap()) {
-                    let value_marked = self
-                        .desc
-                        .bit_for_path("value")
-                        .is_some_and(|bit| changed.get(bit) || changed.get(0));
-                    let line = audit_line(
-                        checked.pv_name(),
-                        &name,
-                        value_marked.then_some(delta),
-                        &ctx,
-                    );
-                    if let Err(e) = putlog.write_record(line.as_bytes()).await {
-                        tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
-                    }
-                }
                 let call = PutCall {
                     checked: &checked,
                     ctx: &ctx,
@@ -1668,7 +1654,13 @@ impl PutSink for GatewayPutSink {
                         Ok(session) => session,
                         Err(now) => break now,
                     };
-                    match session.put(delta, &changed).await {
+                    let logged = || {
+                        let putlog = putlog.clone().filter(|_| checked.rule_was_trap())?;
+                        let value = value_marked.then_some(delta);
+                        let line = audit_line(checked.pv_name(), &name, value, &ctx);
+                        Some(write_put_log(&reactor, putlog, line))
+                    };
+                    match put_and_log(session, delta, &changed, logged).await {
                         Err(PutError::NotSent(_)) if !reopened => {
                             self.session = None;
                             reopened = true;
@@ -1679,6 +1671,42 @@ impl PutSink for GatewayPutSink {
             }
         })
     }
+}
+
+/// Puts `delta` on `session`; `logged` starts the put log's line once the put
+/// is sent, and the line is written when this returns.
+async fn put_and_log(
+    session: &mut PutSession,
+    delta: &PvField,
+    changed: &epics_pva_rs::proto::BitSet,
+    logged: impl FnOnce() -> Option<TaskHandle<()>>,
+) -> Result<(), PutError> {
+    session.read_past_unanswered().await?;
+    let mut put = std::pin::pin!(session.put(delta, changed));
+    // The first poll sends the put or fails.
+    let first = std::future::poll_fn(|cx| Poll::Ready(put.as_mut().poll(cx))).await;
+    let line = match first {
+        Poll::Ready(Err(PutError::NotSent(_) | PutError::FixValue(_))) => None,
+        _ => logged(),
+    };
+    let result = match first {
+        Poll::Ready(result) => result,
+        Poll::Pending => put.await,
+    };
+    if let Some(line) = line {
+        let _ = line.await;
+    }
+    result
+}
+
+/// Writes `line` in a task of its own: a put the client gives up while it is
+/// written was sent all the same.
+fn write_put_log(reactor: &Reactor, putlog: Arc<PutLog>, line: String) -> TaskHandle<()> {
+    reactor.spawn(async move {
+        if let Err(e) = putlog.write_record(line.as_bytes()).await {
+            tracing::warn!(path = %putlog.path().display(), error = %e, "pva-gateway: put log write failed");
+        }
+    })
 }
 
 fn get_denied() -> OpError {
@@ -1706,6 +1734,8 @@ fn answerable(name: &[u8]) -> bool {
     !name.is_empty() && !name.contains(&b'\n')
 }
 
+/// Upstream `PvaClient` names are text: a downstream name that is not UTF-8
+/// has no upstream counterpart and is refused here, as the CA gateway does.
 fn upstream_name(name: &[u8]) -> Option<&str> {
     std::str::from_utf8(name).ok()
 }
@@ -3946,7 +3976,7 @@ ASG(LOCKED) {
     /// A put that waits for the upstream to open its op again is made once on
     /// the upstream name a pvlist moves it to meanwhile, and never on the old
     /// one; it is refused when that name is of another type. The put log names
-    /// each upstream it was meant for.
+    /// the upstream it was sent to, and no other.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_put_waiting_for_its_reopened_op_follows_the_pvlist() {
@@ -3992,8 +4022,39 @@ ASG(LOCKED) {
                 .lines()
                 .map(|line| line.split_once(" GW as ").expect("a GW line").1)
                 .collect();
-            let moved = format!("{moved_to} -> double = 5");
-            assert_eq!(targets, ["LATE -> double = 5", &moved]);
+            let sent: &[&str] = if made { &["NEW -> double = 5"] } else { &[] };
+            assert_eq!(targets, sent);
+        }
+    }
+
+    /// A put its client gives up as soon as it is sent is in the put log.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sent_put_its_client_drops_is_in_the_put_log() {
+        let (_upstream, _us, mut src) = late_ops(0);
+        let log = tempfile::NamedTempFile::new().unwrap();
+        src.putlog = Some(Arc::new(PutLog::new(log.path().to_owned())));
+        let trapped = "ASG(DEFAULT) {\n RULE(1, WRITE, TRAPWRITE)\n}\n";
+        src.set_acf(Some(parse_acf(trapped).unwrap())).await;
+        let ctx = make_ctx("h", "alice", "ca");
+        let checked = check(&src, "NEW", &ctx).await;
+        let mut op = src
+            .open_put(checked.clone(), double_desc(), ctx.clone())
+            .await
+            .expect("alice's op opens")
+            .expect("a session of its own");
+        let (value, changed) = nt_double(5.0);
+        let mut put = op.put(checked, changed, &value, ctx);
+        let first = std::future::poll_fn(|cx| Poll::Ready(put.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the upstream's answer takes a turn");
+        drop(put);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !std::fs::read_to_string(log.path())
+            .unwrap()
+            .ends_with("NEW as NEW -> double = 5\n")
+        {
+            assert!(Instant::now() < deadline, "the put is not in the log");
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 

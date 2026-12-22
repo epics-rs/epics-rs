@@ -65,7 +65,8 @@ use epics_pva_rs::nt::NTScalar;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
-    AccessChecked, ChannelContext, ChannelSource, MonitorStream, OpError,
+    AccessChecked, ChannelContext, ChannelSource, MonitorOpen, MonitorOptions, MonitorStream,
+    MonitorUpdate, OpError, RightsChanges, SubscriptionSeed, plain_monitor_updates,
 };
 use tokio::sync::mpsc;
 
@@ -477,6 +478,39 @@ impl ControlSource {
     }
 }
 
+impl ControlSource {
+    /// The values a diagnostic PV takes after `last`, read once a second
+    /// until the monitor is dropped, whether or not one changes. The stream
+    /// stays open while none does: the server ends a monitor whose stream
+    /// closes, and pvxs then reconnects in a loop.
+    fn changes_after(&self, name: &[u8], mut last: PvField) -> MonitorStream<PvField> {
+        let (tx, rx) = mpsc::channel::<PvField>(4);
+        let me = self.clone();
+        let pv_name = name.to_vec();
+        self.reactor.spawn(async move {
+            let mut tick = epics_base_rs::runtime::task::interval(
+                epics_base_rs::runtime::task::Period::from_secs(std::num::NonZeroU64::MIN),
+            );
+            tick.tick().await; // the first is immediate
+            loop {
+                tokio::select! {
+                    () = tx.closed() => break,
+                    _ = tick.tick() => {}
+                }
+                if let Some(value) = me.get_value(&pv_name).await
+                    && value != last
+                {
+                    if tx.send(value.clone()).await.is_err() {
+                        break;
+                    }
+                    last = value;
+                }
+            }
+        });
+        MonitorStream::Channel(rx)
+    }
+}
+
 impl ChannelSource for ControlSource {
     fn list_pvs(&self) -> Vec<RecordName> {
         let mut out: Vec<RecordName> = self.diag_pv_names().into_iter().map(Into::into).collect();
@@ -672,45 +706,31 @@ impl ChannelSource for ControlSource {
         if !self.is_diag(name) {
             return None;
         }
-        // Control PVs are snapshots, but a `pvmonitor` against one of
-        // them needs a live channel — without one the server emits
-        // the initial value, sees rx close, and sends MONITOR FINISH
-        // (subcmd 0x10), which pvxs interprets as "channel closed"
-        // and reconnect-spins. Spawn a 1 Hz refresh task that holds
-        // the tx alive and pushes the latest snapshot whenever a
-        // counter changes. The task exits when the receiver is dropped
-        // (downstream client unsubscribed), whether or not a counter moves.
-        let (tx, rx) = mpsc::channel::<PvField>(4);
-        let me = self.clone();
-        let pv_name = name.to_vec();
-        self.reactor.spawn(async move {
-            let mut tick = epics_base_rs::runtime::task::interval(
-                epics_base_rs::runtime::task::Period::from_secs(std::num::NonZeroU64::MIN),
-            );
-            tick.tick().await; // skip the immediate fire — server emits
-            // initial via get_value.
-            let mut last: Option<PvField> = None;
-            loop {
-                tokio::select! {
-                    () = tx.closed() => break,
-                    _ = tick.tick() => {}
-                }
-                let snapshot = me.get_value(&pv_name).await;
-                if let Some(value) = snapshot {
-                    let changed = match &last {
-                        Some(prev) => prev != &value,
-                        None => true,
-                    };
-                    if changed {
-                        if tx.send(value.clone()).await.is_err() {
-                            break;
-                        }
-                        last = Some(value);
-                    }
-                }
-            }
-        });
-        Some(MonitorStream::Channel(rx))
+        let current = self.get_value(name).await?;
+        Some(self.changes_after(name, current))
+    }
+
+    /// One read is both the monitor's initial value and what its updates
+    /// change from.
+    async fn subscribe_seeded(
+        &self,
+        checked: AccessChecked,
+        _ctx: ChannelContext,
+        _opts: MonitorOptions,
+    ) -> MonitorOpen<MonitorUpdate> {
+        let name = checked.pv_name();
+        if !self.is_diag(name) || !checked.allows_read() {
+            return Ok(None);
+        }
+        let Some(current) = self.get_value(name).await else {
+            return Ok(None);
+        };
+        Ok(Some(SubscriptionSeed {
+            updates: plain_monitor_updates(self.changes_after(name, current.clone())),
+            initial: Some(current.into()),
+            on_start: None,
+            rights: RightsChanges::Polled,
+        }))
     }
 }
 
@@ -782,6 +802,36 @@ mod tests {
             );
             epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(5)).await;
         }
+    }
+
+    /// A monitor's first update is the first change after its initial value,
+    /// however many refreshes found none.
+    #[cfg(tokio_backend)]
+    #[tokio::test(start_paused = true)]
+    async fn a_diagnostic_monitor_does_not_repeat_its_initial_value() {
+        let cache = make_cache();
+        let ctrl = ControlSource::new("gw", GatewayChannelSource::new(cache.clone()));
+        let opts = MonitorOptions::default();
+        let seeded = ctrl
+            .subscribe_seeded(checked("gw:cacheSize").await, ctx("ops", "ca"), opts)
+            .await
+            .expect("opened")
+            .expect("a diagnostic PV");
+        assert_eq!(
+            reply_value(&seeded.initial.expect("an initial value").value),
+            0
+        );
+        let mut seeded = seeded.updates;
+        let mut plain = ctrl.subscribe(b"gw:cacheSize").await.expect("a stream");
+        // not-a-wait: virtual time, three refreshes.
+        tokio::time::sleep(std::time::Duration::from_millis(3500)).await;
+        cache.insert_test_connection("US:PV").await;
+        let first = seeded.recv().await.expect("the stream ended");
+        assert_eq!(reply_value(&first.value), 1);
+        assert_eq!(
+            reply_value(&plain.recv().await.expect("the stream ended")),
+            1
+        );
     }
 
     fn ctx(account: &str, method: &str) -> ChannelContext {

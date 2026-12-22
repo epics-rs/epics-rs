@@ -170,7 +170,8 @@ struct Args {
     #[arg(long = "dns-update-tsig-key", value_name = "FILE")]
     dns_update_tsig_key: Option<String>,
 
-    /// TTL in seconds applied to every record we add (default: 60).
+    /// TTL in seconds applied to every record we add (default: 60), up to
+    /// 2147483647.
     #[arg(long = "dns-update-ttl", value_name = "SECONDS")]
     dns_update_ttl: Option<u64>,
 

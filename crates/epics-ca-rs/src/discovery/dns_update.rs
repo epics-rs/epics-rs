@@ -94,7 +94,7 @@ pub struct DnsRegistration {
     pub port: u16,
     /// TXT records (key=value).
     pub txt: Vec<(String, String)>,
-    /// TTL on every record we add.
+    /// TTL on every record we add, in whole seconds and up to 2147483647.
     pub ttl: Duration,
     /// How often to add the records again, in case the zone lost them or the
     /// last attempt failed.
@@ -110,6 +110,9 @@ const SHUTDOWN_BOUND: Duration = Duration::from_secs(2);
 
 /// For the server to take a connection, and again to answer a message on it.
 const STEP_BOUND: Duration = Duration::from_secs(5);
+
+/// A resolver takes a higher one as 0 (RFC 2181 8).
+const MAX_TTL: u32 = i32::MAX as u32;
 
 /// How many connections a server that answers none of them is given.
 const MAX_UNANSWERED: usize = 16;
@@ -138,7 +141,7 @@ impl Default for DnsRegistration {
 
 impl DnsRegistration {
     /// Refuses, with the reason, what [`DnsUpdater::register`] would refuse:
-    /// names, a key or TXT strings that DNS cannot carry. Sends nothing.
+    /// names, a key, TXT strings or a TTL that DNS cannot carry. Sends nothing.
     pub fn check(&self) -> Result<(), std::io::Error> {
         match Registration::new(self) {
             Ok(_) => Ok(()),
@@ -386,7 +389,13 @@ impl Registration {
             None => None,
         };
 
-        let ttl = reg.ttl.as_secs() as u32;
+        let ttl = reg.ttl.as_secs();
+        let ttl = u32::try_from(ttl)
+            .ok()
+            .filter(|&ttl| ttl <= MAX_TTL)
+            .ok_or_else(|| {
+                ClientError::from(format!("bad TTL of {ttl} s: DNS takes up to {MAX_TTL}"))
+            })?;
         let mut txt_strs: Vec<String> = reg.txt.iter().map(|(k, v)| format!("{k}={v}")).collect();
         if txt_strs.is_empty() {
             // TXT rdata is one string or more (RFC 1035 3.3.14, RFC 6763 6.1).

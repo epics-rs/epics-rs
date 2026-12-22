@@ -1568,6 +1568,25 @@ fn a_bad_zone_is_quoted_in_the_error() {
     }
 }
 
+/// The third is 1 once it is cut to 32 bits.
+#[test]
+fn a_ttl_that_does_not_fit_is_refused() {
+    for (seconds, taken) in [
+        (0x7fff_ffff, true),
+        (0x8000_0000, false),
+        (0x1_0000_0001, false),
+    ] {
+        let checked = DnsRegistration {
+            ttl: Duration::from_secs(seconds),
+            ..Default::default()
+        }
+        .check();
+        let named = format!("bad TTL of {seconds} s");
+        assert_eq!(checked.is_ok(), taken, "{checked:?}");
+        assert!(checked.err().is_none_or(|e| e.to_string().contains(&named)));
+    }
+}
+
 /// A server whose startup is cancelled during the first attempt.
 #[tokio::test]
 async fn a_register_call_dropped_during_its_attempt_unregisters() {

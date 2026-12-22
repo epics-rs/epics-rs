@@ -561,6 +561,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-pva-rs",
+        "tests/integration/a_pvalink_reads_an_integer_with_its_value.rs",
+    ),
+    (
+        "epics-pva-rs",
         "tests/integration/a_string_record_reads_the_choice_of_a_pva_enum.rs",
     ),
     (

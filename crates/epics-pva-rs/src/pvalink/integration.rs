@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use crate::pvdata::{PvField, ScalarValue};
+use crate::pvdata::{PvField, ScalarValue, TypedScalarArray};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     LinkForward, LinkForwardRefused, LinkHolder, LinkOpen, LinkPutOp, LinkRef, LinkSet,
@@ -1706,7 +1706,6 @@ fn pvfield_to_epics_value(field: &PvField) -> Option<EpicsValue> {
     // INP pvalink pointed at an NTNDArray reported no usable value.
     // Idempotent on plain scalars/arrays/structures.
     match field.deref_selected() {
-        PvField::Scalar(sv) => Some(scalar_to_epics(sv)),
         PvField::Structure(s) => {
             // NTEnum (`pvxs/ioc/pvalink_lset.cpp:331`, gated on
             // `value.id()=="enum_t"`): the value lives in the `index`
@@ -1755,248 +1754,23 @@ fn pvfield_to_epics_value(field: &PvField) -> Option<EpicsValue> {
             }
             None
         }
-        PvField::ScalarArray(arr) => {
-            // `pvxs/ioc/pvalink_lset.cpp:287` handles every pvData
-            // scalar-array variant (signed/unsigned 8/16/32/64-bit,
-            // float32/float64, bool, string). Mirror that coverage so
-            // an INP pvalink can read any waveform the upstream serves.
-            // Mixed-element arrays are unusual on the wire — pvData
-            // ScalarArray is homogeneous — but if a producer hands us a
-            // Vec<ScalarValue> of mixed variants we filter to the
-            // first-element kind and quietly drop the others (matches
-            // pvxs's "skip type-mismatched elements" behaviour).
-            let first = arr.first()?;
-            match first {
-                ScalarValue::Double(_) => Some(EpicsValue::DoubleArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::Double(d) = s {
-                                Some(*d)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                ScalarValue::Float(_) => Some(EpicsValue::FloatArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::Float(f) = s {
-                                Some(*f)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                ScalarValue::Int(_) => Some(EpicsValue::LongArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::Int(i) = s {
-                                Some(*i)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                // a remote `long[]` is 64-bit per element;
-                // preserve the full width as `Int64Array` instead of
-                // truncating each element to i32.
-                ScalarValue::Long(_) => Some(EpicsValue::Int64Array(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::Long(l) = s {
-                                Some(*l)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                ScalarValue::Short(_) => Some(EpicsValue::ShortArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::Short(v) = s {
-                                Some(*v)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                ScalarValue::UShort(_) => Some(EpicsValue::ShortArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::UShort(v) = s {
-                                Some(*v as i16)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                // a remote `uint[]` is unsigned 32-bit and the
-                // link advertises DBF_ULONG metadata; the prior
-                // `LongArray` (i32) mapping sign-cast every element
-                // above i32::MAX, contradicting that metadata. Preserve
-                // the unsigned value losslessly as `Int64Array`, the
-                // same width-preserving contract `long[] => Int64Array`
-                // / `ulong[] => UInt64Array` use here (pvxs routes
-                // DBR_ULONG arrays through `ArrayType::UInt32`,
-                // `pvxs/ioc/pvalink_lset.cpp:287-328`).
-                ScalarValue::UInt(_) => Some(EpicsValue::Int64Array(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::UInt(v) = s {
-                                Some(*v as i64)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                // a remote `ulong[]` is 64-bit per element;
-                // preserve the full width as `UInt64Array` instead of
-                // truncating each element to i32.
-                ScalarValue::ULong(_) => Some(EpicsValue::UInt64Array(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::ULong(v) = s {
-                                Some(*v)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                // pvData `pvByte` is signed 8-bit; widen to Short so the
-                // negative range survives the DBF_CHAR-as-signed gap.
-                ScalarValue::Byte(_) => Some(EpicsValue::ShortArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::Byte(v) = s {
-                                Some(*v as i16)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                // pvData `pvUByte` is unsigned 8-bit — maps to DBF_CHAR
-                // (also stored as u8). Keep the raw octets.
-                ScalarValue::UByte(_) => Some(EpicsValue::CharArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::UByte(v) = s {
-                                Some(*v)
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                ScalarValue::String(_) => Some(EpicsValue::StringArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::String(v) = s {
-                                Some(v.clone())
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-                ScalarValue::Boolean(_) => Some(EpicsValue::LongArray(
-                    arr.iter()
-                        .filter_map(|s| {
-                            if let ScalarValue::Boolean(v) = s {
-                                Some(if *v { 1 } else { 0 })
-                            } else {
-                                None
-                            }
-                        })
-                        .collect(),
-                )),
-            }
+        // A boolean has no DBF type; a record reads it as 1 or 0.
+        PvField::Scalar(ScalarValue::Boolean(v)) => Some(EpicsValue::Long(i32::from(*v))),
+        PvField::ScalarArrayTyped(TypedScalarArray::Boolean(a)) => Some(EpicsValue::LongArray(
+            a.iter().map(|v| i32::from(*v)).collect(),
+        )),
+        PvField::ScalarArray(a) if matches!(a.first(), Some(ScalarValue::Boolean(_))) => {
+            Some(EpicsValue::LongArray(
+                a.iter()
+                    .map(|v| i32::from(matches!(v, ScalarValue::Boolean(true))))
+                    .collect(),
+            ))
         }
-        // also support `ScalarArrayTyped` — the wire decoder
-        // produces typed arrays (`TypedScalarArray::Double(Arc<[f64]>)`
-        // etc.) for performance, and an INP pvalink that read a
-        // typed-fast-path waveform previously hit the catch-all and
-        // returned `None`. Map each variant onto its `EpicsValue`
-        // counterpart.
-        PvField::ScalarArrayTyped(arr) => {
-            use crate::pvdata::TypedScalarArray;
-            match arr {
-                TypedScalarArray::Double(a) => Some(EpicsValue::DoubleArray(a.to_shared())),
-                TypedScalarArray::Float(a) => Some(EpicsValue::FloatArray(a.to_shared())),
-                TypedScalarArray::Int(a) => Some(EpicsValue::LongArray(a.to_shared())),
-                // a remote `long[]` is 64-bit per element;
-                // preserve the full width as `Int64Array`.
-                TypedScalarArray::Long(a) => Some(EpicsValue::Int64Array(a.to_shared())),
-                TypedScalarArray::Short(a) => Some(EpicsValue::ShortArray(a.to_shared())),
-                TypedScalarArray::UShort(a) => Some(EpicsValue::ShortArray(
-                    a.iter().map(|v| *v as i16).collect(),
-                )),
-                // unsigned 32-bit; widen losslessly to `Int64Array`
-                // to agree with the link's DBF_ULONG metadata (same
-                // reasoning as the generic `uint[]` arm above).
-                TypedScalarArray::UInt(a) => Some(EpicsValue::Int64Array(
-                    a.iter().map(|v| *v as i64).collect(),
-                )),
-                // a remote `ulong[]` is 64-bit per element;
-                // preserve the full width as `UInt64Array`.
-                TypedScalarArray::ULong(a) => Some(EpicsValue::UInt64Array(a.to_shared())),
-                TypedScalarArray::Byte(a) => Some(EpicsValue::ShortArray(
-                    a.iter().map(|v| *v as i16).collect(),
-                )),
-                TypedScalarArray::UByte(a) => Some(EpicsValue::CharArray(a.to_shared())),
-                TypedScalarArray::String(a) => Some(EpicsValue::StringArray(a.to_shared())),
-                TypedScalarArray::Boolean(a) => Some(EpicsValue::LongArray(
-                    a.iter().map(|v| if *v { 1 } else { 0 }).collect(),
-                )),
-            }
+        PvField::ScalarArray(a) if a.is_empty() => None,
+        leaf @ (PvField::Scalar(_) | PvField::ScalarArray(_) | PvField::ScalarArrayTyped(_)) => {
+            crate::leaf_convert::pv_leaf_to_epics_value(leaf)
         }
         _ => None,
-    }
-}
-
-fn scalar_to_epics(sv: &ScalarValue) -> EpicsValue {
-    match sv {
-        ScalarValue::Double(v) => EpicsValue::Double(*v),
-        ScalarValue::Float(v) => EpicsValue::Float(*v),
-        // a remote PVA `long` / `ulong` is 64-bit. Mapping it
-        // to `EpicsValue::Long` (i32) silently drops the upper 32
-        // bits before the local database can coerce it to the
-        // destination field type. Preserve the full width as
-        // `EpicsValue::Int64` / `EpicsValue::UInt64` — the same
-        // typed-conversion contract QSRV uses (`convert.rs`
-        // `DbFieldType::Int64 => EpicsValue::Int64`,
-        // `DbFieldType::UInt64 => EpicsValue::UInt64`). The owning
-        // record's coercion then narrows if its field is 32-bit.
-        ScalarValue::Long(v) => EpicsValue::Int64(*v),
-        ScalarValue::Int(v) => EpicsValue::Long(*v),
-        ScalarValue::Short(v) => EpicsValue::Short(*v),
-        ScalarValue::Byte(v) => EpicsValue::Char(*v as u8),
-        ScalarValue::ULong(v) => EpicsValue::UInt64(*v),
-        // a remote PVA `uint` is unsigned 32-bit and the link
-        // advertises DBF_ULONG metadata (`link.rs` `ScalarValue::UInt
-        // => LinkDbfType::ULong`, mirroring pvxs `pvaGetDBFtype`
-        // `TypeCode::UInt32 => DBF_ULONG`, `pvxs/ioc/pvalink_lset.cpp:222`).
-        // Carrying it as `EpicsValue::Long` (i32) sign-casts any value
-        // above i32::MAX (e.g. 0x8000_0000 → -2147483648), so the
-        // record would consume a negative value the unsigned metadata
-        // never promised. Widen losslessly to `Int64`, matching the
-        // `Long => Int64` / `ULong => UInt64` width-preserving contract
-        // above; the owning record narrows to its field type.
-        ScalarValue::UInt(v) => EpicsValue::Int64(*v as i64),
-        ScalarValue::UShort(v) => EpicsValue::Short(*v as i16),
-        // DBF_CHAR is signed (pvByte). Widen UByte to Short so the
-        // unsigned 128..255 range survives the cross-protocol hop.
-        ScalarValue::UByte(v) => EpicsValue::Short(*v as i16),
-        ScalarValue::Boolean(v) => EpicsValue::Long(if *v { 1 } else { 0 }),
-        ScalarValue::String(s) => EpicsValue::String(s.clone()),
     }
 }
 
@@ -2396,14 +2170,10 @@ mod tests {
         );
     }
 
-    /// string / float / short / char / typed-array shapes the
-    /// previous best-effort converter dropped now round-trip through
-    /// `EpicsValue`. The pvData `pvByte` (signed 8-bit) widens to
-    /// `ShortArray` to preserve the negative range.
+    /// Every pvData scalar-array type arrives in the `EpicsValue` array of
+    /// its own width and sign, in the untyped and the wire-decoded form.
     #[test]
     fn pvfield_array_conversions_cover_pvxs_shapes() {
-        use crate::pvdata::TypedScalarArray;
-
         // Untyped (Vec<ScalarValue>) variants.
         assert_eq!(
             pvfield_to_epics_value(&PvField::ScalarArray(vec![
@@ -2424,15 +2194,21 @@ mod tests {
                 ScalarValue::UByte(0x55),
                 ScalarValue::UByte(0xFF),
             ])),
-            Some(EpicsValue::CharArray(vec![0x55, 0xFF].into()))
+            Some(EpicsValue::UCharArray(vec![0x55, 0xFF].into()))
         );
-        // pvByte → ShortArray (signed widen).
+        assert_eq!(
+            pvfield_to_epics_value(&PvField::ScalarArray(vec![
+                ScalarValue::UShort(40_000),
+                ScalarValue::UShort(1),
+            ])),
+            Some(EpicsValue::UShortArray(vec![40_000, 1].into()))
+        );
         assert_eq!(
             pvfield_to_epics_value(&PvField::ScalarArray(vec![
                 ScalarValue::Byte(-1),
                 ScalarValue::Byte(2),
             ])),
-            Some(EpicsValue::ShortArray(vec![-1, 2].into()))
+            Some(EpicsValue::CharArray(vec![0xFF, 2].into()))
         );
         assert_eq!(
             pvfield_to_epics_value(&PvField::ScalarArray(vec![
@@ -2457,9 +2233,15 @@ mod tests {
         );
         assert_eq!(
             pvfield_to_epics_value(&PvField::ScalarArrayTyped(TypedScalarArray::UByte(
-                vec![1u8, 2, 3].into()
+                vec![200u8, 2, 3].into()
             ))),
-            Some(EpicsValue::CharArray(vec![1, 2, 3].into()))
+            Some(EpicsValue::UCharArray(vec![200, 2, 3].into()))
+        );
+        assert_eq!(
+            pvfield_to_epics_value(&PvField::ScalarArrayTyped(TypedScalarArray::UShort(
+                vec![40_000u16, 1].into()
+            ))),
+            Some(EpicsValue::UShortArray(vec![40_000, 1].into()))
         );
     }
 
@@ -2472,8 +2254,6 @@ mod tests {
     /// contract QSRV uses.
     #[test]
     fn ex_r8_inp_long_ulong_preserve_full_width() {
-        use crate::pvdata::TypedScalarArray;
-
         // A `ulong` value whose upper 32 bits are non-zero — i32
         // truncation would lose it entirely.
         let big_u: u64 = 0x1234_5678_9ABC_DEF0;
@@ -2530,46 +2310,53 @@ mod tests {
     }
 
     /// A remote PVA `uint` / `uint[]` is unsigned 32-bit, and the link
-    /// advertises DBF_ULONG metadata. The INP conversion previously
-    /// carried it as `EpicsValue::Long` / `LongArray` (i32), sign-casting
-    /// any value above i32::MAX to a negative number — contradicting the
-    /// unsigned metadata. It must now widen losslessly to `Int64` /
-    /// `Int64Array` (pvxs maps `TypeCode::UInt32 => DBF_ULONG` and routes
-    /// the arrays through `ArrayType::UInt32`,
-    /// `pvxs/ioc/pvalink_lset.cpp:222`, `:287-328`).
+    /// advertises DBF_ULONG metadata: pvxs maps `TypeCode::UInt32 =>
+    /// DBF_ULONG` and routes the arrays through `ArrayType::UInt32`
+    /// (`pvxs/ioc/pvalink_lset.cpp:222`, `:287-328`).
     #[test]
     fn inp_uint_preserves_unsigned_value_above_i32_max() {
-        use crate::pvdata::TypedScalarArray;
-
-        // 0x8000_0000 = 2147483648: the smallest u32 that overflows i32.
+        // 0x8000_0000: the smallest u32 that overflows i32.
         let big: u32 = 0x8000_0000;
-        let big_i: i64 = 2_147_483_648;
-
-        // Scalar `uint` → `Int64` (positive, not the sign-cast -2147483648).
         assert_eq!(
             pvfield_to_epics_value(&PvField::Scalar(ScalarValue::UInt(big))),
-            Some(EpicsValue::Int64(big_i)),
-            "remote uint scalar above i32::MAX must stay unsigned, not sign-cast negative"
+            Some(EpicsValue::ULong(big)),
         );
-
-        // Untyped `uint[]` → `Int64Array`.
         assert_eq!(
             pvfield_to_epics_value(&PvField::ScalarArray(vec![
                 ScalarValue::UInt(big),
                 ScalarValue::UInt(1),
             ])),
-            Some(EpicsValue::Int64Array(vec![big_i, 1].into())),
-            "remote uint[] above i32::MAX must stay unsigned per element"
+            Some(EpicsValue::ULongArray(vec![big, 1].into())),
         );
-
-        // Typed-fast-path `uint[]` → `Int64Array`.
         assert_eq!(
             pvfield_to_epics_value(&PvField::ScalarArrayTyped(TypedScalarArray::UInt(
                 vec![big, 2].into()
             ))),
-            Some(EpicsValue::Int64Array(vec![big_i, 2].into())),
-            "typed remote uint[] above i32::MAX must stay unsigned per element"
+            Some(EpicsValue::ULongArray(vec![big, 2].into())),
         );
+    }
+
+    /// A boolean has no DBF type, and an untyped array of no elements names
+    /// none.
+    #[test]
+    fn inp_boolean_reads_as_one_or_zero() {
+        let (t, f) = (ScalarValue::Boolean(true), ScalarValue::Boolean(false));
+        assert_eq!(
+            pvfield_to_epics_value(&PvField::Scalar(t.clone())),
+            Some(EpicsValue::Long(1))
+        );
+        let ones = Some(EpicsValue::LongArray(vec![1, 0].into()));
+        assert_eq!(
+            pvfield_to_epics_value(&PvField::ScalarArray(vec![t, f])),
+            ones
+        );
+        assert_eq!(
+            pvfield_to_epics_value(&PvField::ScalarArrayTyped(TypedScalarArray::Boolean(
+                vec![true, false].into()
+            ))),
+            ones
+        );
+        assert_eq!(pvfield_to_epics_value(&PvField::ScalarArray(vec![])), None);
     }
 
     // ---- B3: monitor-notification forwarder wiring ----
@@ -5040,6 +4827,111 @@ mod tests {
             s.get_field("value"),
             Some(&PvField::Scalar(ScalarValue::Int(3)))
         );
+    }
+
+    #[cfg(tokio_backend)]
+    /// An unsigned OUT write lands as the number written, above the signed
+    /// range of its width too, in a channel of its own type and in one that
+    /// converts it: pvxs stages it by its unsigned `ArrayType`
+    /// (`ioc/pvalink_lset.cpp:634-645`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn out_unsigned_lands_with_its_value() {
+        use crate::client::PvaClient;
+        use crate::nt::NTScalar;
+        use crate::pvalink::link::PvaLink;
+        use crate::pvdata::ScalarType;
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        macro_rules! of {
+            ($pva:ident, $one:ident, $many:ident, $v:expr) => {
+                (
+                    ScalarType::$pva,
+                    EpicsValue::$one($v),
+                    EpicsValue::$many(vec![$v, 1].into()),
+                    ScalarValue::$pva($v),
+                    ScalarValue::$pva(1),
+                    $v as f64,
+                    $v.to_string(),
+                )
+            };
+        }
+        let mut cases = Vec::new();
+        for (own, one, many, v, unit, real, text) in [
+            of!(UByte, UChar, UCharArray, 200u8),
+            of!(UShort, UShort, UShortArray, 40_000u16),
+            of!(UInt, ULong, ULongArray, 3_000_000_000u32),
+            of!(ULong, UInt64, UInt64Array, 1u64 << 63),
+        ] {
+            for (channel, v, unit) in [
+                (own, v, unit),
+                (
+                    ScalarType::Double,
+                    ScalarValue::Double(real),
+                    ScalarValue::Double(1.0),
+                ),
+                (
+                    ScalarType::String,
+                    ScalarValue::String(text.into()),
+                    ScalarValue::String("1".into()),
+                ),
+            ] {
+                let name = format!("{own:?}:{channel:?}");
+                cases.push((
+                    name.clone(),
+                    NTScalar::new(channel),
+                    one.clone(),
+                    vec![v.clone()],
+                ));
+                cases.push((
+                    format!("{name}[]"),
+                    NTScalar::array(channel),
+                    many.clone(),
+                    vec![v, unit],
+                ));
+            }
+        }
+
+        let source = SharedSource::new();
+        let pvs: Vec<_> = cases
+            .iter()
+            .map(|(name, nt, ..)| {
+                let pv = SharedPV::build_mailbox();
+                pv.open(nt.build(), nt.create()).unwrap();
+                source.add(name.as_str(), pv.clone());
+                pv
+            })
+            .collect();
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server starts");
+        let resolver = PvaLinkResolver::new(crate::test_reactor());
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(std::time::Duration::from_secs(3))
+            .build();
+        let (mut got, mut want) = (Vec::new(), Vec::new());
+        for ((name, _, value, landed), pv) in cases.into_iter().zip(pvs) {
+            let cfg = resolver.out_cfg_for(&name);
+            let link = Arc::new(PvaLink::for_test_with_client(
+                PvaLinkConfig::clone(&cfg),
+                client.clone(),
+            ));
+            resolver.registry.insert_for_test(&cfg, link.clone());
+            LinkSet::put_value(&resolver, lref(name.as_bytes()), value, LinkPutOp::Plain)
+                .await
+                .unwrap();
+            link.put_landed().await;
+            let Some(PvField::Structure(s)) = pv.current() else {
+                panic!("{name} holds no structure");
+            };
+            let held = match s.get_field("value") {
+                Some(PvField::Scalar(v)) => vec![v.clone()],
+                Some(PvField::ScalarArray(v)) => v.clone(),
+                Some(PvField::ScalarArrayTyped(t)) => t.to_scalar_values(),
+                other => panic!("{name} holds {other:?}"),
+            };
+            got.push((name.clone(), held));
+            want.push((name, landed));
+        }
+        assert_eq!(got, want);
     }
 
     #[cfg(tokio_backend)]

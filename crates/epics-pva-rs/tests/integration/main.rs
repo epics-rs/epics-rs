@@ -26,6 +26,7 @@ mod a_polling_loop_backs_off_like_a_monitor;
 mod a_put_resolves_after_its_monitor_callback;
 mod a_put_resolves_beside_its_own_monitor_future;
 mod a_pvalink_put_skips_an_absent_field;
+mod a_pvalink_reads_an_integer_with_its_value;
 mod a_ready_put_reply_is_not_held_behind_a_slow_put;
 mod a_string_record_reads_the_choice_of_a_pva_enum;
 mod a_text_put_into_a_structured_value_is_refused;

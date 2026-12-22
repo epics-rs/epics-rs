@@ -53,7 +53,9 @@ use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
 use super::search::Claims;
 use super::search_engine::Transports;
-use super::source::{ChannelControl, ChannelInvalidator, DynSource, MonitorStream, OpError};
+use super::source::{
+    ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorStream, OpError,
+};
 use crate::liveness_clock::LivenessClock;
 
 // The accept loop moved to `super::accept` (RTEMS phase 6 item 7 stage A);
@@ -8890,63 +8892,24 @@ async fn handle_op(
                         return;
                     }
                 };
-                // source-side mismatch gate. A flat read the opened type
-                // does not fit is refused as its tree would be, by the tree
-                // gate.
-                use crate::server_native::source::FlatRead;
-                let read = match read {
-                    FlatRead::Flat(v) if v.fits(&intro_t) => FlatRead::Flat(v),
-                    other => FlatRead::Tree(other.into_tree()),
-                };
-                let mismatch = match &read {
-                    FlatRead::Flat(_) => None,
-                    FlatRead::Tree(read) => {
-                        crate::pvdata::value_matches_descriptor(&read.value, &intro_t).err()
+                let buf = match read_reply(
+                    &tx_clone,
+                    OpKind::Get,
+                    ioid,
+                    subcmd,
+                    &intro_t,
+                    &mask_t,
+                    read,
+                    order,
+                ) {
+                    Ok(buf) => buf,
+                    Err(status) => {
+                        exec_fin_guard
+                            .reply_error(&tx_clone, OpKind::Get, ioid, subcmd, status, order)
+                            .await;
+                        return;
                     }
                 };
-                if let Some(e) = mismatch {
-                    exec_fin_guard
-                        .reply_error(
-                            &tx_clone,
-                            OpKind::Get,
-                            ioid,
-                            subcmd,
-                            Status::error(format!(
-                                "source value does not match opened descriptor: {e}"
-                            )),
-                            order,
-                        )
-                        .await;
-                    return;
-                }
-                let mut payload = tx_clone.frame();
-                payload.put_u32(ioid, order);
-                payload.put_u8(subcmd);
-                Status::ok().write_into(order, &mut payload);
-                // pvxs `serverget.cpp:104`: `to_wire_valid(R, value, &pvMask)`
-                // — the leaves the source assigned into the reply value, not
-                // every leaf the request selected.
-                match &read {
-                    FlatRead::Flat(v) => {
-                        let changed = v.wire_changed(&mask_t);
-                        changed.write_into(order, &mut payload);
-                        v.encode_with_bitset(&changed, order, &mut payload);
-                    }
-                    FlatRead::Tree(read) => {
-                        let changed =
-                            source_read_changed_bitset(&intro_t, &mask_t, read.marked.as_ref());
-                        changed.write_into(order, &mut payload);
-                        crate::pvdata::encode::encode_pv_field_with_bitset(
-                            &read.value,
-                            &intro_t,
-                            &changed,
-                            0,
-                            order,
-                            &mut payload,
-                        );
-                    }
-                }
-                let buf = payload.seal(true, order, Command::Get.code());
                 // Successful GET data reply: a last_request op is cleaned up by
                 // the completion owner (pvxs serverget.cpp:112-114). Every
                 // error path above returned before reaching here.
@@ -9045,22 +9008,24 @@ async fn handle_op(
                             return;
                         }
                     };
-                    let mut payload = tx_clone.frame();
-                    payload.put_u32(ioid, order);
-                    payload.put_u8(subcmd);
-                    Status::ok().write_into(order, &mut payload);
-                    let changed =
-                        source_read_changed_bitset(&intro_t, &mask_t, read.marked.as_ref());
-                    changed.write_into(order, &mut payload);
-                    crate::pvdata::encode::encode_pv_field_with_bitset(
-                        &read.value,
+                    let buf = match read_reply(
+                        &tx_clone,
+                        OpKind::Put,
+                        ioid,
+                        subcmd,
                         &intro_t,
-                        &changed,
-                        0,
+                        &mask_t,
+                        FlatRead::Tree(read),
                         order,
-                        &mut payload,
-                    );
-                    let buf = payload.seal(true, order, Command::Put.code());
+                    ) {
+                        Ok(buf) => buf,
+                        Err(status) => {
+                            exec_fin_guard
+                                .reply_error(&tx_clone, OpKind::Put, ioid, subcmd, status, order)
+                                .await;
+                            return;
+                        }
+                    };
                     // Successful PUT/Get readback reply (subcmd & 0x40): a
                     // last_request op is cleaned up by the completion owner;
                     // every error path above returned before reaching here.
@@ -9733,6 +9698,62 @@ fn read_changed_bitset(intro: &FieldDesc, mask: &BitSet, marked: Option<&[String
         // wire form (`to_wire_valid`, dataencode.cpp:414-439).
         None => crate::pvdata::encode::canonical_changed_bitset(intro, mask),
     }
+}
+
+/// The success frame that carries a source's read: a GET's, and a PUT's
+/// readback (`subcmd & 0x40`), which pvxs sends through one call
+/// (`serverget.cpp:103-104`). `Err` is the refusal for a read the op's opened
+/// type does not fit, which the encoder would coerce or send as defaults.
+#[allow(clippy::too_many_arguments)]
+fn read_reply(
+    tx: &ChannelTx,
+    kind: OpKind,
+    ioid: u32,
+    subcmd: u8,
+    intro: &Arc<FieldDesc>,
+    mask: &BitSet,
+    read: FlatRead,
+    order: ByteOrder,
+) -> Result<Vec<u8>, Status> {
+    let read = match read {
+        FlatRead::Flat(v) if v.fits(intro) => FlatRead::Flat(v),
+        other => {
+            let read = other.into_tree();
+            crate::pvdata::value_matches_descriptor(&read.value, intro).map_err(|e| {
+                Status::error(format!(
+                    "source value does not match opened descriptor: {e}"
+                ))
+            })?;
+            FlatRead::Tree(read)
+        }
+    };
+    let mut payload = tx.frame();
+    payload.put_u32(ioid, order);
+    payload.put_u8(subcmd);
+    Status::ok().write_into(order, &mut payload);
+    // pvxs `serverget.cpp:104`: `to_wire_valid(R, value, &pvMask)` — the
+    // leaves the source assigned into the reply value, not every leaf the
+    // request selected.
+    match &read {
+        FlatRead::Flat(v) => {
+            let changed = v.wire_changed(mask);
+            changed.write_into(order, &mut payload);
+            v.encode_with_bitset(&changed, order, &mut payload);
+        }
+        FlatRead::Tree(read) => {
+            let changed = source_read_changed_bitset(intro, mask, read.marked.as_ref());
+            changed.write_into(order, &mut payload);
+            crate::pvdata::encode::encode_pv_field_with_bitset(
+                &read.value,
+                intro,
+                &changed,
+                0,
+                order,
+                &mut payload,
+            );
+        }
+    }
+    Ok(payload.seal(true, order, kind.command().code()))
 }
 
 /// Build a complete MONITOR data frame (header + payload) for a single value
@@ -24275,12 +24296,12 @@ mod r14_tests {
 mod flat_get_tests {
     //! The GET reply frames a flat read as it frames the same read as a
     //! tree, and refuses a flat read its opened type does not fit as it
-    //! refuses the tree.
+    //! refuses the tree. A PUT readback frames and refuses as a GET does.
 
     use super::*;
     use crate::pvdata::flat::{FlatType, FlatValue};
     use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
-    use crate::server_native::source::{FlatRead, SourceRead};
+    use crate::server_native::source::SourceRead;
     use std::collections::HashMap;
     use std::net::SocketAddr;
 
@@ -24359,6 +24380,15 @@ mod flat_get_tests {
 
     /// The reply frame one GET EXEC on `source` sends.
     async fn get_reply(source: FlatSource) -> Vec<u8> {
+        read_reply_of(OpKind::Get, 0x00, source).await
+    }
+
+    /// The reply frame one PUT readback on `source` sends.
+    async fn put_readback_reply(source: FlatSource) -> Vec<u8> {
+        read_reply_of(OpKind::Put, 0x40, source).await
+    }
+
+    async fn read_reply_of(kind: OpKind, subcmd: u8, source: FlatSource) -> Vec<u8> {
         let (order, sid, ioid) = (ByteOrder::Little, 1u32, 100u32);
         let peer: SocketAddr = "127.0.0.1:9001".parse().unwrap();
         let intro = Arc::new(source.intro.clone());
@@ -24366,7 +24396,7 @@ mod flat_get_tests {
         let source: DynSource = Arc::new(source);
         let mut channels = ChannelTable::new();
         let mut ops: HashMap<u32, OpState> = HashMap::new();
-        ops.insert(ioid, non_monitor_op_state(intro.clone(), OpKind::Get, mask));
+        ops.insert(ioid, non_monitor_op_state(intro.clone(), kind, mask));
         channels.insert(
             sid,
             ChannelState::detached(ChannelOpen {
@@ -24384,9 +24414,14 @@ mod flat_get_tests {
         let mut payload = Vec::new();
         payload.put_u32(sid, order);
         payload.put_u32(ioid, order);
-        payload.put_u8(0x00);
+        payload.put_u8(subcmd);
         let frame = Frame {
-            header: PvaHeader::application(false, order, Command::Get.code(), payload.len() as u32),
+            header: PvaHeader::application(
+                false,
+                order,
+                kind.command().code(),
+                payload.len() as u32,
+            ),
             payload: payload.into(),
         };
         let (mon_fin_tx, _mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
@@ -24399,7 +24434,7 @@ mod flat_get_tests {
             &mut channels,
             order,
             &fixed_out_order(order),
-            OpKind::Get,
+            kind,
             &PvaServerConfig::default(),
             &mut crate::pvdata::encode::EncodeTypeCache::new(),
             &mut TypeCache::new(),
@@ -24414,8 +24449,8 @@ mod flat_get_tests {
             },
         )
         .await
-        .expect("GET EXEC ok");
-        rx.recv().await.expect("GET reply").to_vec()
+        .expect("EXEC ok");
+        rx.recv().await.expect("a reply").to_vec()
     }
 
     #[epics_macros_rs::epics_test]
@@ -24464,6 +24499,34 @@ mod flat_get_tests {
         .await;
         assert!(refused(&tree_reply), "{tree_reply:?}");
         assert_eq!(flat_reply, tree_reply);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_put_readback_is_refused_and_framed_as_a_get_is() {
+        for (value, fits) in [
+            (ScalarValue::Double(2.5), true),
+            (ScalarValue::Int(2), false),
+        ] {
+            let mut read = FlatValue::new(FlatType::new(Arc::new(intro())));
+            read.set("value", PvField::Scalar(value));
+            let source = || FlatSource {
+                intro: intro(),
+                tree: SourceRead::from(read.to_tree()),
+                flat: None,
+            };
+            let get = get_reply(source()).await;
+            let readback = put_readback_reply(source()).await;
+            let status = |reply: &[u8]| {
+                let mut cur = std::io::Cursor::new(&reply[PvaHeader::SIZE + 5..]);
+                Status::decode(&mut cur, ByteOrder::Little).expect("a status")
+            };
+            assert_eq!(status(&readback).is_success(), fits, "{readback:?}");
+            assert_eq!(
+                readback[PvaHeader::SIZE + 5..],
+                get[PvaHeader::SIZE + 5..],
+                "the readback's status and body are the GET's"
+            );
+        }
     }
 }
 

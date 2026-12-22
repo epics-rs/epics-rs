@@ -106,7 +106,7 @@ that cannot be bound exits with its errno (98 for a port in use).
 | `--restrict` | Restrict the log port to localhost | off |
 | `--unixpath <PATH>` | UNIX-domain socket path (`-P unix:<path>` reaches the same listener) | — |
 | `-f, --foreground` | Do not daemonize | off |
-| `-d, --debug` | Keep child in foreground + debug-level logging (also `PROCSERV_DEBUG` env) | off |
+| `-d, --debug` | Stay in the foreground, without a console unless `-f` is given: what the clients see goes to stdout as well, debug-level messages to stderr (also `PROCSERV_DEBUG` env) | off |
 | `-q, --quiet` | Suppress the no-log-file warning when daemonizing | off |
 | `-L, --logfile <PATH>` | Log file (`-` logs to stdout) | — |
 | `-S, --logstamp[=FMT]` | Timestamp each log line (FMT attached with `=`) | off |

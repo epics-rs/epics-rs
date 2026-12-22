@@ -216,3 +216,33 @@ fn a_child_that_cannot_start_says_why_on_the_console() {
         "{stdout}"
     );
 }
+
+#[test]
+fn debug_alone_copies_the_output_to_stdout_and_leaves_stdin_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let options = ["-d", "-L", "log", "--oneshot", "--holdoff", "0", "0"];
+    let mut server = procserv(&[&options[..], &["/bin/sh", "-c", "echo hi; cat"]].concat())
+        .current_dir(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let typed = server.stdin.take().unwrap();
+    (&typed).write_all(b"typed\n").unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let mut line = String::new();
+    while line != "hi\r\n" {
+        line.clear();
+        assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "it ended early");
+    }
+
+    let pid = nix::unistd::Pid::from_raw(server.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::SIGTERM).unwrap();
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    server.wait().unwrap();
+    assert!(!rest.contains("typed"), "{rest}");
+    let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+    assert!(log.ends_with(&rest), "{log}\n---\n{rest}");
+}

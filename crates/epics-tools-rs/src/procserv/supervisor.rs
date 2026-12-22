@@ -74,6 +74,7 @@ pub struct ProcServ {
     /// the binary, which owns the `inFgMode && logFile != "-"` gate.
     console: Option<IncomingClient>,
     log: Option<LogFile>,
+    debug_output: Option<LogFile>,
     shutdown: Shutdown,
 }
 
@@ -91,6 +92,7 @@ impl ProcServ {
             prebound: None,
             console: None,
             log: None,
+            debug_output: None,
             shutdown: Box::pin(std::future::pending()),
         })
     }
@@ -99,6 +101,13 @@ impl ProcServ {
     /// the background, where it could still say that it did not open.
     pub fn with_log(mut self, log: Option<LogFile>) -> Self {
         self.log = log;
+        self
+    }
+
+    /// Write everything that goes to the clients to `output` as well, as
+    /// `--debug` does on stdout (C `debugFD`, `procServ.cc:750`).
+    pub fn with_debug_output(mut self, output: LogFile) -> Self {
+        self.debug_output = Some(output);
         self
     }
 
@@ -141,6 +150,7 @@ impl ProcServ {
     /// - the future of [`Self::with_shutdown`] resolves
     pub async fn run(self) -> ProcServResult<i32> {
         let mut state = SupervisorState::bootstrap(self.config, self.prebound, self.log).await?;
+        state.debug_output = self.debug_output;
         // C adds the console connection to the same list the accept items
         // feed (`AddConnection`, `procServ.cc:568`), before the loop that
         // launches the first child — so the greeting and the launch are on
@@ -172,6 +182,7 @@ struct SupervisorState {
     holdoff: Option<Sleep>,
     restart_tracker: RestartTracker,
     log: Option<LogFile>,
+    debug_output: Option<LogFile>,
     /// SIGHUP stream. A hangup means "reopen the log file" (logrotate),
     /// NOT shutdown — C `OnSigHup` → `openLogFile()`
     /// (`procServ.cc:641-645`). The supervisor owns this rather than the
@@ -331,6 +342,7 @@ impl SupervisorState {
             child: None,
             restart_tracker: RestartTracker::new(),
             log,
+            debug_output: None,
             sighup,
             child_exit_code: 0,
             proc_started: Local::now(),
@@ -868,10 +880,10 @@ impl SupervisorState {
             // `Disconnected` remove for the same id is a no-op.
             self.clients.remove(&id);
         }
-        if let Some(log) = &mut self.log
-            && let Err(e) = log.write_chunk(bytes).await
-        {
-            tracing::warn!(error = %e, "procserv-rs: log write failed");
+        for log in self.log.iter_mut().chain(&mut self.debug_output) {
+            if let Err(e) = log.write_chunk(bytes).await {
+                tracing::warn!(error = %e, "procserv-rs: log write failed");
+            }
         }
     }
 
@@ -895,6 +907,7 @@ impl SupervisorState {
             child: None,
             restart_tracker: RestartTracker::new(),
             log: None,
+            debug_output: None,
             sighup,
             child_exit_code: 0,
             proc_started: Local::now(),

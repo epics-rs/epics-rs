@@ -140,6 +140,8 @@ mod app {
 
         args.debug |= std::env::var_os("PROCSERV_DEBUG").is_some();
         let quiet = args.quiet;
+        // `--debug` alone stays in the foreground, but without a console.
+        let has_console = args.foreground;
 
         // On stderr: stdout carries the child's output under `--logfile -`.
         let _ = tracing_subscriber::fmt()
@@ -260,12 +262,20 @@ mod app {
         // terminal becomes a client — UNLESS the log goes to stdout
         // (`--logfile -`), where the child's output already lands on the
         // terminal and a console client would double it.
-        let attach_console = foreground
-            && cfg
-                .logging
-                .log_path
-                .as_deref()
-                .is_none_or(|p| p.as_os_str() != "-");
+        let logs_to_stdout = cfg
+            .logging
+            .log_path
+            .as_deref()
+            .is_some_and(|p| p.as_os_str() == "-");
+        let attach_console = has_console && !logs_to_stdout;
+        let debug_output = if foreground && !has_console && !logs_to_stdout {
+            LogFile::new(&LoggingConfig {
+                log_path: Some("-".into()),
+                ..LoggingConfig::default()
+            })
+        } else {
+            None
+        };
 
         runtime.block_on(async move {
             // The `TtyGuard` must outlive the session: dropping it restores
@@ -290,7 +300,7 @@ mod app {
             // and dropped inside `install_signal_handlers`, never aborting
             // the already-daemonized child. Matches C's unchecked sigaction
             // (procServ.cc:496-509).
-            let shutdown = install_signal_handlers(foreground).await;
+            let shutdown = install_signal_handlers(has_console).await;
 
             let server = match ProcServ::new(cfg) {
                 Ok(s) => {
@@ -298,6 +308,10 @@ mod app {
                         let reason = shutdown.wait().await.ok();
                         tracing::info!(?reason, "procserv-rs: shutdown signal");
                     });
+                    let s = match debug_output {
+                        Some(output) => s.with_debug_output(output),
+                        None => s,
+                    };
                     match console {
                         Some(c) => s.with_console(c),
                         None => s,

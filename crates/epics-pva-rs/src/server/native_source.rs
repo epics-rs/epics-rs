@@ -12,6 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::channel_shape::{ChannelShape, ChannelValue};
 use crate::nt::NTScalar;
+use crate::pvdata::convert::enum_index;
 use crate::pvdata::flat::{FlatType, FlatValue};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
 use crate::server_native::search_work::poll_now;
@@ -34,7 +35,7 @@ use epics_base_rs::server::database::{
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::{alarm_condition_string, alarm_status};
 use epics_base_rs::server::snapshot::Snapshot;
-use epics_base_rs::types::{EpicsValue, WallTime};
+use epics_base_rs::types::{DbFieldType, EpicsValue, WallTime};
 
 /// Shared, mutable ACF cell — an alias for the base type, so the PVA server,
 /// the CA server and the gateway all share one cell type. Lock-free:
@@ -2964,7 +2965,15 @@ fn record_put_value(
     filters: &FilterChain,
 ) -> Result<(EpicsValue, bool), OpError> {
     use epics_base_rs::server::database::char_view::pva_char_request;
-    let epics = put_payload_to_epics(value)?;
+    let leaf = extract_put_value_leaf(value)
+        .ok_or_else(|| OpError::failed("PUT missing 'value' field"))?;
+    if ChannelAddr::field_type_of(db, rec, &cn.field) == Some(DbFieldType::Enum)
+        && let Some(states) = enum_put_value(leaf)?
+    {
+        return Ok((states, false));
+    }
+    let epics = pv_field_to_epics(leaf)
+        .ok_or_else(|| OpError::failed("PUT value not representable as EpicsValue"))?;
     // A char array is the `int8_t[]` only a `$` channel serves.
     let chars = match &epics {
         EpicsValue::CharArray(_) | EpicsValue::UCharArray(_) if !cn.string_view => None,
@@ -2995,12 +3004,30 @@ fn record_put_value(
     Ok((epics, false))
 }
 
-/// Decode a record PUT payload down to the [`EpicsValue`] the field takes.
-fn put_payload_to_epics(value: &PvField) -> Result<EpicsValue, OpError> {
-    let scalar = extract_put_value_leaf(value)
-        .ok_or_else(|| OpError::failed("PUT missing 'value' field"))?;
-    pv_field_to_epics(scalar)
-        .ok_or_else(|| OpError::failed("PUT value not representable as EpicsValue"))
+/// A PUT to an enum, judged before any cast. `None` is text, which the target
+/// looks up among its states, or no value at all.
+fn enum_put_value(leaf: &PvField) -> Result<Option<EpicsValue>, OpError> {
+    let states = |items: &[ScalarValue]| {
+        let states: Result<Vec<u16>, _> = items.iter().map(enum_index).collect();
+        states.map(|s| EpicsValue::EnumArray(s.into()))
+    };
+    let put = match leaf {
+        PvField::Scalar(v) if v.scalar_type() != ScalarType::String => {
+            enum_index(v).map(EpicsValue::Enum)
+        }
+        PvField::ScalarArrayTyped(a) if a.scalar_type() != ScalarType::String => {
+            states(&a.to_scalar_values())
+        }
+        PvField::ScalarArray(items)
+            if items
+                .first()
+                .is_some_and(|v| v.scalar_type() != ScalarType::String) =>
+        {
+            states(items)
+        }
+        _ => return Ok(None),
+    };
+    put.map(Some).map_err(|e| OpError::failed(e.to_string()))
 }
 
 /// Extract the value leaf of a PUT `PvField`: the `value` member of an
@@ -3050,7 +3077,8 @@ fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
     };
     if let Some(PvField::Structure(alarm)) = part("alarm") {
         if let Some(sev) = scalar_field_i64(alarm, "severity") {
-            held.alarm.severity = sev as u16;
+            held.alarm.severity = u16::try_from(sev)
+                .map_err(|_| OpError::failed(format!("no alarm severity {sev}")))?;
         }
         // A class the held condition already has says nothing new about it.
         if let Some(class) = scalar_field_i64(alarm, "status")
@@ -3087,9 +3115,14 @@ fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
 /// array nor an array for a scalar.
 fn put_held_value(held: &mut Snapshot, leaf: &PvField) -> Result<(), OpError> {
     let no_convert = || OpError::failed("PUT value has no conversion to the PV's type");
-    let value = match leaf {
-        PvField::Scalar(b @ ScalarValue::Boolean(_)) => scalar_to_epics(b),
-        leaf => crate::leaf_convert::pv_leaf_to_epics_value(leaf).ok_or_else(no_convert)?,
+    let states = match held.value.db_field_type() {
+        DbFieldType::Enum => enum_put_value(leaf)?,
+        _ => None,
+    };
+    let value = match (states, leaf) {
+        (Some(states), _) => states,
+        (None, PvField::Scalar(b @ ScalarValue::Boolean(_))) => scalar_to_epics(b),
+        (None, leaf) => crate::leaf_convert::pv_leaf_to_epics_value(leaf).ok_or_else(no_convert)?,
     };
     if value.is_array() != held.value.is_array() {
         return Err(no_convert());
@@ -9910,6 +9943,26 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
                 Some(epics_base_rs::types::DbFieldType::String),
                 "{name}"
             );
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn field_type_of_is_the_type_its_address_reads() {
+        use epics_base_rs::server::record::FieldDeclaration as _;
+        let db = every_type().await;
+        for name in db.all_record_names() {
+            let rec = db.get_record(&name).unwrap();
+            let fields = rec.read().record.field_list();
+            let fields = fields.iter().map(|f| f.name).chain([
+                "RTYP", "VERS", "MLOK", "TIME", "NAME", "UTAG", "SEVR", "SCAN", "NOPE", "",
+            ]);
+            for field in fields {
+                assert_eq!(
+                    ChannelAddr::field_type_of(&db, &rec, field),
+                    ChannelAddr::of(&db, &rec, field).map(|a| a.field_type()),
+                    "{name:?}.{field}"
+                );
+            }
         }
     }
 

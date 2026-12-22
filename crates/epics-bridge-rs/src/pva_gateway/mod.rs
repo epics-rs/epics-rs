@@ -62,6 +62,7 @@
 
 pub mod channel_cache;
 pub mod control;
+mod descriptors;
 pub mod error;
 // The two files that stand a downstream `epics_pva_rs::server_native::PvaServer`,
 // and only those two. `PvaServer` and its `runtime` are the reactor-bound PVA

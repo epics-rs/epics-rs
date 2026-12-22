@@ -44,6 +44,7 @@ use epics_pva_rs::server_native::source::{
 };
 
 use super::channel_cache::{ChannelCache, Subscribed, Wait};
+use super::descriptors::{Descriptors, Opening, Share};
 use super::error::GwError;
 use crate::acf_inp::{InpClient, PolicyPublisher};
 use crate::match_lane::{LaneSearch, SearchLane};
@@ -175,19 +176,44 @@ impl NamedIdentity {
     }
 }
 
-/// One named identity's upstream client, and the token each lease of it
-/// holds.
+/// One named identity's upstream client.
 struct IdentitySlot {
     client: Arc<PvaClient>,
-    in_flight: Arc<()>,
-    used: Instant,
+    user: Arc<User>,
+}
+
+/// What each lease of a slot holds.
+struct User {
+    /// When a lease last began or ended.
+    used: Mutex<Instant>,
+    share: Share,
+    /// Each PUT op of the identity holds it while it is open.
+    put_ops: Arc<()>,
 }
 
 impl IdentitySlot {
     fn idle(&self) -> bool {
-        Arc::strong_count(&self.in_flight) == 1
+        Arc::strong_count(&self.user) == 1
+    }
+
+    /// Since when no lease holds it, if none does.
+    fn idle_since(&self) -> Option<Instant> {
+        self.idle().then(|| *self.user.used.lock())
+    }
+
+    fn count(&self) {
+        let connected = || {
+            let connections = self.client.report_zeroed(false).connections;
+            let alive = connections.iter().filter(|c| c.alive);
+            alive.map(|c| c.peer).collect()
+        };
+        self.user.share.count(connected);
     }
 }
+
+/// How long after its last request, and with no PUT op open, an identity's
+/// client is closed.
+const GONE_AFTER: Duration = Duration::from_secs(30);
 
 /// At most `max` named identities' clients. A new identity takes the slot
 /// of the least recently used idle one; a slot with a lease alive is never
@@ -195,10 +221,14 @@ impl IdentitySlot {
 ///
 /// Bounds remote-controllable resource growth: a downstream client that
 /// presents distinct identity keys on every connection can force at most
-/// `max` upstream connections rather than an unlimited number.
+/// `max` upstream clients rather than an unlimited number.
 struct IdentityPool {
     slots: HashMap<NamedIdentity, IdentitySlot>,
     max: usize,
+    /// [`GONE_AFTER`].
+    gone_after: Duration,
+    /// Whether a task runs [`Self::sweep`]: one does while there are slots.
+    swept: bool,
 }
 
 impl IdentityPool {
@@ -206,6 +236,8 @@ impl IdentityPool {
         Self {
             slots: HashMap::new(),
             max: max.max(1),
+            gone_after: GONE_AFTER,
+            swept: false,
         }
     }
 
@@ -214,13 +246,7 @@ impl IdentityPool {
     /// leased slots alone are that many.
     fn evict_idle(&mut self, below: usize, evicted: &mut Vec<Arc<PvaClient>>) -> bool {
         while self.slots.len() >= below {
-            let Some(lru) = self
-                .slots
-                .iter()
-                .filter(|(_, slot)| slot.idle())
-                .min_by_key(|(_, slot)| slot.used)
-                .map(|(key, _)| key.clone())
-            else {
+            let Some((_, lru)) = self.longest_idle(|_| true) else {
                 return false;
             };
             evicted.extend(self.slots.remove(&lru).map(|slot| slot.client));
@@ -228,11 +254,56 @@ impl IdentityPool {
         true
     }
 
+    fn longest_idle(&self, of: fn(&IdentitySlot) -> bool) -> Option<(Instant, NamedIdentity)> {
+        let slots = self.slots.iter().filter(|(_, slot)| of(slot));
+        slots
+            .filter_map(|(key, slot)| Some((slot.idle_since()?, key)))
+            .min_by_key(|(since, _)| *since)
+            .map(|(since, key)| (since, key.clone()))
+    }
+
     /// The idle slots over `max`.
     fn trim(&mut self) -> Vec<Arc<PvaClient>> {
         let mut evicted = Vec::new();
         self.evict_idle(self.max + 1, &mut evicted);
         evicted
+    }
+
+    /// Takes out the clients whose identity is gone by `now`, and counts the
+    /// connections of the others.
+    fn sweep(&mut self, now: Instant) -> Vec<Arc<PvaClient>> {
+        let gone = |slot: &IdentitySlot| {
+            Arc::strong_count(&slot.user.put_ops) == 1
+                && (slot.idle_since())
+                    .is_some_and(|since| now.saturating_duration_since(since) >= self.gone_after)
+        };
+        let gone = self.slots.extract_if(|_, slot| gone(slot));
+        let gone = gone.map(|(_, slot)| slot.client).collect();
+        self.slots.values().for_each(IdentitySlot::count);
+        gone
+    }
+}
+
+/// Runs [`IdentityPool::sweep`] until the pool is empty or gone.
+async fn sweep_identities(pool: Weak<Mutex<IdentityPool>>) {
+    loop {
+        let Some(every) = pool.upgrade().map(|pool| pool.lock().gone_after / 3) else {
+            return;
+        };
+        epics_base_rs::runtime::task::sleep(every).await;
+        let Some(pool) = pool.upgrade() else {
+            return;
+        };
+        let (gone, swept) = {
+            let mut pool = pool.lock();
+            let gone = pool.sweep(Instant::now());
+            pool.swept = !pool.slots.is_empty();
+            (gone, pool.swept)
+        };
+        close_evicted(gone);
+        if !swept {
+            return;
+        }
     }
 }
 
@@ -242,20 +313,104 @@ fn close_evicted(evicted: Vec<Arc<PvaClient>>) {
     }
 }
 
+/// The connections that the users of several pools have, and those pools.
+struct Users {
+    descriptors: Descriptors,
+    pools: Mutex<Vec<Weak<Mutex<IdentityPool>>>>,
+    /// When everybody's were counted last for one who needs a connection.
+    all_counted: Mutex<Option<Instant>>,
+}
+
+/// How often everybody's connections are counted at the limit: often enough
+/// to find those a server took with it, and not at each refused request.
+const COUNT_ALL_EVERY: Duration = Duration::from_secs(1);
+
+/// The process's: every gateway in it opens from one descriptor table.
+static USERS: Users = Users::new(Descriptors::of_the_process());
+
+impl Users {
+    const fn new(descriptors: Descriptors) -> Self {
+        Self {
+            descriptors,
+            pools: Mutex::new(Vec::new()),
+            all_counted: Mutex::new(None),
+        }
+    }
+
+    fn pool(&self, max: usize) -> Arc<Mutex<IdentityPool>> {
+        let pool = Arc::new(Mutex::new(IdentityPool::new(max)));
+        let mut pools = self.pools.lock();
+        pools.retain(|pool| pool.strong_count() > 0);
+        pools.push(Arc::downgrade(&pool));
+        pool
+    }
+
+    fn pools(&self) -> Vec<Arc<Mutex<IdentityPool>>> {
+        self.pools.lock().iter().filter_map(Weak::upgrade).collect()
+    }
+
+    /// Counts the connections of the users who opened ops since they were
+    /// counted last, and at times everybody's, some of which may be lost.
+    fn count(&self) {
+        let now = Instant::now();
+        let all = {
+            let mut last = self.all_counted.lock();
+            let recent = |last| now.saturating_duration_since(last) < COUNT_ALL_EVERY;
+            let due = !last.is_some_and(recent);
+            if due {
+                *last = Some(now);
+            }
+            due
+        };
+        for pool in self.pools() {
+            let pool = pool.lock();
+            let slots = pool.slots.values();
+            slots
+                .filter(|slot| all || slot.user.share.uncounted())
+                .for_each(IdentitySlot::count);
+        }
+    }
+
+    /// Closes the client of the user idle the longest of those who have a
+    /// connection. False when there is none.
+    fn close_longest_idle(&self) -> bool {
+        let connected = |slot: &IdentitySlot| slot.user.share.held() > 0;
+        loop {
+            let pools = self.pools();
+            let idle = pools.iter().filter_map(|pool| {
+                let (since, user) = pool.lock().longest_idle(connected)?;
+                Some((since, user, pool))
+            });
+            let Some((_, user, pool)) = idle.min_by_key(|(since, ..)| *since) else {
+                return false;
+            };
+            let closed = {
+                let mut pool = pool.lock();
+                let idle = pool.slots.get(&user).is_some_and(IdentitySlot::idle);
+                idle.then(|| pool.slots.remove(&user)).flatten()
+            };
+            if let Some(slot) = closed {
+                slot.client.close();
+                return true;
+            }
+        }
+    }
+}
+
 /// One request's use of an identity's upstream client, held while the
 /// request is in flight.
 struct UpstreamLease {
     client: Arc<PvaClient>,
     /// A named identity's hold on its slot.
-    _slot: Option<SlotHold>,
+    slot: Option<SlotHold>,
 }
 
 /// Keeps a slot of the pool from eviction, so no request is ended by
 /// another identity's arrival.
 struct SlotHold {
-    /// The slot's token, taken when the hold ends.
-    in_flight: Option<Arc<()>>,
-    pool: Arc<Mutex<IdentityPool>>,
+    /// Taken when the hold ends.
+    user: Option<Arc<User>>,
+    of: UpstreamIdentities,
 }
 
 impl std::ops::Deref for UpstreamLease {
@@ -266,38 +421,108 @@ impl std::ops::Deref for UpstreamLease {
     }
 }
 
+impl UpstreamLease {
+    fn user(&self) -> Option<&User> {
+        self.slot.as_ref()?.user.as_deref()
+    }
+
+    /// What `open` gives, which opens an op on `name`, once there is room for
+    /// the connection it may make.
+    async fn opened<T>(
+        &self,
+        name: &str,
+        open: impl Future<Output = Result<T, PvaError>>,
+    ) -> Result<T, OpError> {
+        let room = self.room(name)?;
+        let opened = open.await;
+        if let Some(room) = room
+            && !matches!(opened, Err(PvaError::Timeout))
+        {
+            room.ended();
+        }
+        opened.map_err(upstream_op_error)
+    }
+
+    /// Room for the connection that an op on `name` may make, to be held
+    /// until the op is open. `None` for the anonymous client's. The clients
+    /// of idle users are closed for it; when none is idle the op is refused
+    /// at once.
+    fn room(&self, name: &str) -> Result<Option<Opening<'_>>, OpError> {
+        let (Some(user), Some(slot)) = (self.user(), &self.slot) else {
+            return Ok(None);
+        };
+        let gateways = slot.of.cache.server_of(name);
+        if let Some(opening) = user.share.open(gateways) {
+            return Ok(Some(opening));
+        }
+        let users = slot.of.users;
+        users.count();
+        let to = self.connected_to(name).or(gateways);
+        loop {
+            if let Some(opening) = user.share.open(to) {
+                return Ok(Some(opening));
+            }
+            if !users.close_longest_idle() {
+                return Err(OpError::failed(format!(
+                    "no upstream connection to spare for this user: the gateway may have {} \
+                     for its users, and each one is in use",
+                    users.descriptors.limit().unwrap_or(usize::MAX)
+                )));
+            }
+        }
+    }
+
+    /// The server its own client has the channel `name` on.
+    fn connected_to(&self, name: &str) -> Option<SocketAddr> {
+        let connections = self.client.report_zeroed(false).connections;
+        let mut alive = connections.iter().filter(|c| c.alive);
+        let has = alive.find(|c| c.channels.iter().any(|channel| channel.name == name));
+        has.map(|c| c.peer)
+    }
+}
+
 impl Drop for SlotHold {
     /// A slot left over `max` by a shrink goes when its last hold ends.
     fn drop(&mut self) {
-        drop(self.in_flight.take());
-        let evicted = self.pool.lock().trim();
+        if let Some(user) = self.user.take() {
+            *user.used.lock() = Instant::now();
+        }
+        let evicted = self.of.pool.lock().trim();
         close_evicted(evicted);
     }
 }
 
 /// The per-identity upstream clients every PUT and RPC goes through: the
-/// anonymous one, and at most the pool's capacity of named ones. The pool is
-/// the named ones' only owner and closes a client only once it evicts it,
-/// which it does only to an idle one: a PUT op whose session that ends
-/// reopens through the pool.
+/// anonymous one, and at most the pool's capacity of named ones, whose
+/// connections are limited by [`Descriptors`]. The pool is the named ones'
+/// only owner and closes a client only once it took it out, which it does
+/// only to an idle one: a PUT op whose session that ends reopens through the
+/// pool.
 #[derive(Clone)]
 struct UpstreamIdentities {
-    /// The gateway's own client, which every identity client derives from.
-    /// It carries the gateway's rights, so no PUT or RPC goes through it.
-    base: Arc<PvaClient>,
+    /// Its client is the gateway's own, which every identity client derives
+    /// from. That carries the gateway's rights, so no PUT or RPC goes through
+    /// it.
+    cache: Arc<ChannelCache>,
     /// The one client of [`UpstreamIdentity::Anonymous`], built at its first
     /// use and kept: outside the pool, so named users with requests in
     /// flight cannot shut an anonymous one out.
     anonymous: Arc<OnceLock<Arc<PvaClient>>>,
     pool: Arc<Mutex<IdentityPool>>,
+    users: &'static Users,
+    /// The longest a client makes a connection: its TCP timeout to connect,
+    /// and the same for the server's first answer.
+    dial: Duration,
 }
 
 impl UpstreamIdentities {
-    fn new(base: Arc<PvaClient>) -> Self {
+    fn new(cache: Arc<ChannelCache>, users: &'static Users) -> Self {
         Self {
-            base,
+            dial: 2 * cache.client().config().enforced_tcp_timeout(),
+            cache,
             anonymous: Arc::default(),
-            pool: Arc::new(Mutex::new(IdentityPool::new(256))),
+            pool: users.pool(256),
+            users,
         }
     }
 
@@ -332,14 +557,18 @@ impl UpstreamIdentities {
     /// The client a PUT or RPC without a peer goes through.
     fn anonymous(&self) -> UpstreamLease {
         let client = self.anonymous.get_or_init(|| {
-            Arc::new(self.base.with_anonymous_identity(AssertedIdentity {
-                downstream_method: "anonymous".to_string(),
-                downstream_authority: String::new(),
-            }))
+            Arc::new(
+                self.cache
+                    .client()
+                    .with_anonymous_identity(AssertedIdentity {
+                        downstream_method: "anonymous".to_string(),
+                        downstream_authority: String::new(),
+                    }),
+            )
         });
         UpstreamLease {
             client: client.clone(),
-            _slot: None,
+            slot: None,
         }
     }
 
@@ -347,7 +576,7 @@ impl UpstreamIdentities {
     #[cfg(tokio_backend)]
     fn clients(&self) -> Vec<Arc<PvaClient>> {
         let pool = self.pool.lock();
-        std::iter::once(&self.base)
+        std::iter::once(self.cache.client())
             .chain(self.anonymous.get())
             .chain(pool.slots.values().map(|slot| &slot.client))
             .cloned()
@@ -361,35 +590,40 @@ impl UpstreamIdentities {
         let leased = {
             let mut pool = self.pool.lock();
             let max = pool.max;
-            if let Some(slot) = pool.slots.get_mut(&identity) {
-                slot.used = Instant::now();
-                Ok((slot.client.clone(), slot.in_flight.clone()))
+            if let Some(slot) = pool.slots.get(&identity) {
+                *slot.user.used.lock() = Instant::now();
+                Ok((slot.client.clone(), slot.user.clone()))
             } else if !pool.evict_idle(max, &mut evicted) {
                 Err(OpError::failed(format!(
                     "upstream identity pool full: each of its {max} identities has a \
                      request in flight"
                 )))
             } else {
-                let client = Arc::new(identity.client(&self.base));
-                let in_flight = Arc::new(());
-                pool.slots.insert(
-                    identity,
-                    IdentitySlot {
-                        client: client.clone(),
-                        in_flight: in_flight.clone(),
-                        used: Instant::now(),
-                    },
-                );
-                Ok((client, in_flight))
+                let client = Arc::new(identity.client(self.cache.client()));
+                let user = Arc::new(User {
+                    used: Mutex::new(Instant::now()),
+                    share: Share::new(&self.users.descriptors, self.dial),
+                    put_ops: Arc::default(),
+                });
+                let slot = IdentitySlot {
+                    client: client.clone(),
+                    user: user.clone(),
+                };
+                pool.slots.insert(identity, slot);
+                if !std::mem::replace(&mut pool.swept, true) {
+                    let sweeping = sweep_identities(Arc::downgrade(&self.pool));
+                    drop(self.cache.reactor().spawn(sweeping));
+                }
+                Ok((client, user))
             }
         };
         close_evicted(evicted);
-        let (client, in_flight) = leased?;
+        let (client, user) = leased?;
         Ok(UpstreamLease {
             client,
-            _slot: Some(SlotHold {
-                in_flight: Some(in_flight),
-                pool: self.pool.clone(),
+            slot: Some(SlotHold {
+                user: Some(user),
+                of: self.clone(),
             }),
         })
     }
@@ -1232,7 +1466,7 @@ impl GatewayChannelSource {
     pub(crate) fn under(cache: Arc<ChannelCache>, policy: &ServerPolicy) -> Self {
         let policy = Arc::clone(&policy.policy);
         policy.rights.serve(&cache);
-        let identities = UpstreamIdentities::new(cache.client().clone());
+        let identities = UpstreamIdentities::new(cache.clone(), &USERS);
         let searching = LaneHold::new(&policy, &cache);
         Self {
             cache,
@@ -1408,10 +1642,8 @@ impl GatewayChannelSource {
                 let opened = |upstream: String| {
                     let client = &client;
                     async move {
-                        client
-                            .pvrpc_open(&upstream, pv_request, Duration::MAX)
-                            .await
-                            .map_err(upstream_op_error)
+                        let open = client.pvrpc_open(&upstream, pv_request, Duration::MAX);
+                        client.opened(&upstream, open).await
                     }
                 };
                 let op = self.policy.follow(&mut call, opened).await?;
@@ -1702,6 +1934,8 @@ struct OpenPut {
     name: String,
     client: Weak<PvaClient>,
     session: PutSession,
+    /// A named identity's [`User::put_ops`].
+    _op: Option<Arc<()>>,
 }
 
 impl OpenPut {
@@ -1710,14 +1944,13 @@ impl OpenPut {
         name: String,
         pv_request: Option<&PvField>,
     ) -> Result<Self, OpError> {
-        let session = lease
-            .pvput_open(&name, pv_request)
-            .await
-            .map_err(upstream_op_error)?;
+        let open = lease.pvput_open(&name, pv_request);
+        let session = lease.opened(&name, open).await?;
         Ok(Self {
             name,
             client: Arc::downgrade(&lease.client),
             session,
+            _op: lease.user().map(|user| user.put_ops.clone()),
         })
     }
 }
@@ -3546,7 +3779,6 @@ ASG(LOCKED) {
 
     /// A source whose upstream client is pinned at `upstream`, and whose
     /// channel admission would wait out a whole fact budget.
-    #[cfg(tokio_backend)]
     fn source_pinned_at(upstream: SocketAddr) -> GatewayChannelSource {
         let client = PvaClient::builder()
             .server_addr(upstream)
@@ -3953,13 +4185,15 @@ ASG(LOCKED) {
     /// opens a PUT op of a `LATE` PV, gives the type of `UNTYPED`, opens a
     /// channel of `HELD`, or answers a put to or an RPC of `SLOW`; anything
     /// else it answers at once. `asked` counts the waits, and `made` holds the
-    /// PV of each GET, put and RPC as it is made.
+    /// PV of each GET, put and RPC as it is made, `puts` each put's account and
+    /// value.
     #[cfg(tokio_backend)]
     #[derive(Clone)]
     struct LateOps {
         asked: tokio::sync::watch::Sender<usize>,
         answers: Arc<tokio::sync::Semaphore>,
         made: Arc<Mutex<Vec<String>>>,
+        puts: Arc<Mutex<Vec<(String, PvField)>>>,
     }
 
     #[cfg(tokio_backend)]
@@ -4004,6 +4238,7 @@ ASG(LOCKED) {
             asked: Default::default(),
             answers: Arc::new(tokio::sync::Semaphore::new(permits)),
             made: Default::default(),
+            puts: Default::default(),
         });
         let us = PvaServer::start(upstream.clone(), PvaServerConfig::isolated()).unwrap();
         let src = source_pinned_at(us.tcp_addr());
@@ -4032,10 +4267,12 @@ ASG(LOCKED) {
             &'a mut self,
             _: AccessChecked,
             _: epics_pva_rs::proto::BitSet,
-            _: &'a PvField,
-            _: ChannelContext,
+            value: &'a PvField,
+            ctx: ChannelContext,
         ) -> Pin<Box<dyn Future<Output = Result<(), OpError>> + Send + 'a>> {
-            Box::pin(async {
+            Box::pin(async move {
+                let put = (ctx.creds.account.to_string(), value.clone());
+                self.1.puts.lock().push(put);
                 self.1.make(&self.0).await;
                 Ok(())
             })
@@ -6490,6 +6727,342 @@ ASG(DEFAULT) {
         assert!(Arc::ptr_eq(&alice.client, &again.client));
     }
 
+    /// `src` with its users' connections counted by `users`.
+    fn counted_by(mut src: GatewayChannelSource, users: &'static Users) -> GatewayChannelSource {
+        src.identities = UpstreamIdentities::new(src.cache.clone(), users);
+        src
+    }
+
+    fn leased(src: &GatewayChannelSource, account: &str) -> UpstreamLease {
+        let user = make_ctx("h", account, "ca");
+        src.identities.client_for(&user).unwrap()
+    }
+
+    /// An identity's client goes once its last request ended [`GONE_AFTER`]
+    /// ago, not before, and not while a request or a PUT op of it is open.
+    #[epics_base_rs::epics_test]
+    async fn an_identity_is_gone_a_while_after_its_last_request() {
+        let src = make_source();
+        let _in_flight = leased(&src, "alice");
+        let op = leased(&src, "bob").user().unwrap().put_ops.clone();
+        let carol = leased(&src, "carol");
+        let begun = Instant::now();
+        while Instant::now() == begun {
+            std::hint::spin_loop();
+        }
+        drop(carol);
+        let sweep_gone_after = |since| {
+            let at = epics_base_rs::runtime::time::deadline_after(since, GONE_AFTER);
+            let gone = src.identities.pool.lock().sweep(at);
+            close_evicted(gone);
+            pooled(&src)
+        };
+        let ended = Instant::now();
+        assert_eq!(sweep_gone_after(begun), ["alice", "bob", "carol"]);
+        assert_eq!(sweep_gone_after(ended), ["alice", "bob"]);
+        drop(op);
+        assert_eq!(sweep_gone_after(ended), ["alice"]);
+    }
+
+    async fn all_gone(src: &GatewayChannelSource) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !pooled(src).is_empty() {
+            assert!(Instant::now() < deadline, "still held: {:?}", pooled(src));
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// The pool is swept while it has an identity, again after it was empty.
+    #[epics_base_rs::epics_test]
+    async fn identities_gone_are_closed_without_another_request() {
+        let src = make_source();
+        src.identities.pool.lock().gone_after = Duration::from_millis(15);
+        for _ in 0..2 {
+            drop((leased(&src, "alice"), leased(&src, "bob")));
+            all_gone(&src).await;
+        }
+    }
+
+    /// At the connection limit, which all pools share, a user's op closes the
+    /// client of the user idle the longest, passing over one without a
+    /// connection. When every one is in use the op is refused, and none of an
+    /// anonymous peer is. One user's ops to servers yet unknown count as one.
+    #[epics_base_rs::epics_test]
+    async fn a_user_over_the_connection_limit_takes_the_longest_idle_ones_or_is_refused() {
+        static TWO: Users = Users::new(Descriptors::limited(|| Some(2)));
+        let (one, other) = (
+            counted_by(make_source(), &TWO),
+            counted_by(make_source(), &TWO),
+        );
+        drop(leased(&other, "unconnected"));
+        let (alice, bob) = (leased(&other, "alice"), leased(&one, "bob"));
+        let alices = ["X", "Y", "Z"].map(|name| alice.room(name).unwrap());
+        let _bobs = bob.room("X").unwrap();
+        let carol = leased(&one, "carol");
+        let refused = carol.room("X").err().expect("each connection is in use");
+        assert!(
+            refused.to_string().contains("no upstream connection"),
+            "{refused}"
+        );
+        assert!(one.identities.anonymous().room("X").unwrap().is_none());
+
+        // Counted still, as the connection her op would have made.
+        std::mem::forget(alices);
+        drop(alice);
+        let _carols = carol.room("X").unwrap().expect("alice's");
+        assert_eq!(pooled(&other), ["unconnected"]);
+        assert_eq!(pooled(&one), ["bob", "carol"]);
+        assert!(leased(&other, "dave").room("X").is_err());
+    }
+
+    /// The connection a user's client goes on making for an op that gave up
+    /// counts until the client is closed: another user's op has it only then.
+    #[epics_base_rs::epics_test]
+    async fn a_connection_in_the_making_counts_after_its_op_gave_up() {
+        use futures_util::future::{Either, select};
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        // It takes the connection and never speaks.
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        server.set_nonblocking(true).unwrap();
+        let src = counted_by(source_pinned_at(server.local_addr().unwrap()), &ONE);
+        let (alice, bob) = (leased(&src, "alice"), leased(&src, "bob"));
+        let dialed = async {
+            loop {
+                if let Ok((socket, _)) = server.accept() {
+                    return socket;
+                }
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        let open = OpenPut::open(&alice, "X".to_owned(), None);
+        let socket = match select(Box::pin(open), Box::pin(dialed)).await {
+            Either::Left((opened, _)) => panic!("opened: {:?}", opened.err()),
+            Either::Right((socket, _)) => socket,
+        };
+        assert!(bob.room("X").is_err(), "alice's is in the making");
+
+        drop(alice);
+        assert!(bob.room("X").unwrap().is_some());
+        socket.set_nonblocking(true).unwrap();
+        let mut said = [0; 512];
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !matches!(std::io::Read::read(&mut &socket, &mut said), Ok(0)) {
+            assert!(Instant::now() < deadline, "alice's client is closed");
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+        }
+    }
+
+    /// A connection lost since it was counted is another user's to make,
+    /// though its user has a request running and no sweep has come.
+    #[epics_base_rs::epics_test]
+    async fn a_lost_connection_is_given_to_another_user() {
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        let src = counted_by(make_source(), &ONE);
+        let (alice, bob) = (leased(&src, "alice"), leased(&src, "bob"));
+        alice.room("X").unwrap().unwrap().ended();
+        let lost = SocketAddr::from(([127, 0, 0, 1], 1));
+        alice.user().unwrap().share.count(|| vec![lost]);
+        assert!(bob.room("X").unwrap().is_some());
+    }
+
+    /// An op that failed leaves no connection in the making, one that timed
+    /// out may.
+    #[epics_base_rs::epics_test]
+    async fn only_an_op_that_timed_out_leaves_its_connection_in_the_making() {
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        let src = counted_by(make_source(), &ONE);
+        let (alice, bob) = (leased(&src, "alice"), leased(&src, "bob"));
+        let failing = |with: PvaError| alice.opened("X", async { Err::<(), _>(with) });
+        failing(PvaError::Disconnected).await.unwrap_err();
+        bob.room("X").unwrap().unwrap().ended();
+        failing(PvaError::Timeout).await.unwrap_err();
+        assert!(bob.room("X").is_err());
+    }
+
+    /// The PUT ops of a user on their way to one server count as the one
+    /// connection they share, however many and whatever their PVs: another
+    /// user's idle client is not closed for them, and neither that user's ops
+    /// nor a third's are refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn ops_of_one_user_to_one_server_count_as_one_connection() {
+        static THREE: Users = Users::new(Descriptors::limited(|| Some(3)));
+        const LATE: [&str; 5] = ["LATE:0", "LATE:1", "LATE:2", "LATE:3", "LATE:4"];
+        let (upstream, us, src) = late_ops(0);
+        let src = counted_by(src, &THREE);
+        for pv in LATE {
+            let admitted = src.cache.admit_connection(pv, fact_budget::FACT_BUDGET);
+            admitted.await.expect("the upstream has it");
+        }
+        let open = |user: &str, pv: &'static str| {
+            let (src, ctx) = (src.clone(), make_ctx("h", user, "ca"));
+            tokio::spawn(async move {
+                let checked = check(&src, pv, &ctx).await;
+                let opened = src.open_put(checked, double_desc(), ctx).await;
+                opened.map(|op| op.expect("a session of its own"))
+            })
+        };
+        drop(open("bob", "PV").await.unwrap().expect("bob's op"));
+        let alices = LATE.map(|pv| open("alice", pv));
+        upstream.asked_reaches(LATE.len()).await;
+        assert_eq!(pooled(&src), ["alice", "bob"]);
+        let _in_use = ["bob", "carol"].map(|user| leased(&src, user));
+        drop(open("bob", "PV").await.unwrap().expect("bob's next op"));
+        drop(open("carol", "PV").await.unwrap().expect("carol's op"));
+        assert!(open("dave", "PV").await.unwrap().is_err(), "a fourth user");
+        // The gateway has no channel to `PV` that tells its server.
+        drop(open("bob", "PV").await.unwrap().expect("bob's third op"));
+
+        upstream.answers.add_permits(LATE.len());
+        for opened in alices {
+            opened.await.unwrap().expect("each of alice's ops opens");
+        }
+        let of_alice = |account: &String| account == "alice";
+        let accounts = upstream_accounts(&us);
+        assert_eq!(accounts.iter().filter(|a| of_alice(a)).count(), 1);
+    }
+
+    /// A PUT op whose server restarted makes no connection of its own while
+    /// other users have all there are: its next put is refused unmade, and the
+    /// one after they left is made.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_op_whose_server_restarted_connects_only_when_there_is_room() {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        let held = named_port::HeldPort::tcp();
+        let serve = || {
+            let (source, pv) = (SharedSource::new(), SharedPV::build_mailbox());
+            pv.open(double_desc().as_ref().clone(), nt_double(1.0).0)
+                .unwrap();
+            source.add("US:W", pv.clone());
+            let config = PvaServerConfig {
+                tcp_port: held.port,
+                ..PvaServerConfig::isolated()
+            };
+            (PvaServer::start(Arc::new(source), config).unwrap(), pv)
+        };
+        let addr = SocketAddr::from(([127, 0, 0, 1], held.port));
+        let src = counted_by(source_pinned_at(addr), &ONE);
+        // No sweep counts the connections for bob.
+        src.identities.pool.lock().gone_after = Duration::from_secs(3600);
+        let (first, _) = serve();
+        let ctx = make_ctx("h", "alice", "ca");
+        let checked = check(&src, "US:W", &ctx).await;
+        let opened = src.open_put(checked.clone(), double_desc(), ctx.clone());
+        let mut op = opened.await.unwrap().expect("a session of its own");
+        let (value, changed) = nt_double(5.0);
+        let (_alice_in_use, bob) = (leased(&src, "alice"), leased(&src, "bob"));
+        assert!(bob.room("US:W").is_err(), "alice has the connection");
+
+        drop(first);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let bobs = loop {
+            match bob.room("US:W") {
+                Ok(bobs) => break bobs,
+                Err(e) => assert!(Instant::now() < deadline, "alice's is lost: {e}"),
+            }
+            epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+        };
+        let (us, pv) = serve();
+        let admitted = (src.cache).admit_connection("US:W", fact_budget::FACT_BUDGET);
+        admitted.await.expect("the gateway finds the new server");
+        let refused = op
+            .put(checked.clone(), changed.clone(), &value, ctx.clone())
+            .await
+            .expect_err("a put without a connection");
+        assert!(
+            refused.to_string().contains("no upstream connection"),
+            "{refused}"
+        );
+        assert!(!upstream_accounts(&us).contains(&"alice".to_owned()));
+        assert_eq!(pv.current(), Some(nt_double(1.0).0));
+
+        bobs.unwrap().ended();
+        op.put(checked, changed, &value, ctx)
+            .await
+            .expect("alice's put once there is room");
+        assert_eq!(pv.current(), Some(value));
+    }
+
+    /// Two users with one connection between them, whose clients close all the
+    /// while: each put that was answered well reached the upstream once, in
+    /// order and as its user's, and no other did.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn puts_while_clients_close_are_made_once_and_as_their_user() {
+        static ONE: Users = Users::new(Descriptors::limited(|| Some(1)));
+        let (upstream, _us, src) = late_ops(0);
+        let src = counted_by(src, &ONE);
+        src.identities.pool.lock().gone_after = Duration::from_millis(3);
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        let putting = ["alice", "bob"].map(|user| {
+            let src = src.clone();
+            tokio::spawn(async move {
+                let ctx = make_ctx("h", user, "ca");
+                let checked = check(&src, "PV", &ctx).await;
+                let mut made = Vec::new();
+                let mut refused = 0;
+                while made.len() < 60 {
+                    assert!(Instant::now() < deadline, "{user} made {}", made.len());
+                    let opened = src.open_put(checked.clone(), double_desc(), ctx.clone());
+                    let Ok(Some(mut op)) = opened.await else {
+                        refused += 1;
+                        tokio::task::yield_now().await;
+                        continue;
+                    };
+                    for _ in 0..3 {
+                        let (value, changed) = nt_double((made.len() + refused) as f64);
+                        match op.put(checked.clone(), changed, &value, ctx.clone()).await {
+                            Ok(()) => made.push((user.to_string(), value)),
+                            Err(_) => refused += 1,
+                        }
+                        // not-a-wait: pacing, so that clients expire between puts
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                }
+                made
+            })
+        });
+        for putting in putting {
+            let made = putting.await.unwrap();
+            let user = &made[0].0;
+            let mut arrived = upstream.puts.lock().clone();
+            arrived.retain(|(account, _)| account == user);
+            assert_eq!(arrived, made);
+        }
+        all_gone(&src).await;
+    }
+
+    /// A user who left gives their upstream connection back, one with a PUT
+    /// op open keeps it, and one who comes back has a new one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_user_who_left_has_no_upstream_connection() {
+        let (us, _pv) = writable_upstream("US:W");
+        let src = source_pinned_at(us.tcp_addr());
+        src.identities.pool.lock().gone_after = Duration::from_millis(60);
+        let (_ds, client) = serve_downstream(src);
+        let bob = client("bob");
+        let mut bobs = bob.pvput_open("US:W", None).await.expect("bob's op");
+        for _ in 0..2 {
+            let (value, changed) = nt_double(5.0);
+            let alice = client("alice");
+            let mut op = alice.pvput_open("US:W", None).await.expect("alice's op");
+            op.put(&value, &changed).await.expect("alice's put");
+            assert!(upstream_accounts(&us).iter().any(|a| a == "alice"));
+            drop(op);
+            let deadline =
+                epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while upstream_accounts(&us).iter().any(|a| a == "alice") {
+                assert!(Instant::now() < deadline, "alice's connection is kept");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert!(upstream_accounts(&us).iter().any(|a| a == "bob"));
+            bobs.put(&value, &changed).await.expect("bob's put");
+        }
+    }
+
     /// A full pool whose every identity has a lease alive refuses a new
     /// identity at once and keeps the busy ones.
     #[tokio::test]
@@ -6517,7 +7090,7 @@ ASG(DEFAULT) {
     async fn anonymous_peers_share_one_client_that_is_not_the_gateways() {
         let src = make_source();
         let anonymous = src.identities.anonymous().client.clone();
-        assert!(!Arc::ptr_eq(&anonymous, &src.identities.base));
+        assert!(!Arc::ptr_eq(&anonymous, src.identities.cache.client()));
         for (host, account, method) in [
             ("h1", "anonymous", "anonymous"),
             ("h2", "", "anonymous"),

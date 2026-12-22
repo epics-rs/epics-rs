@@ -3063,6 +3063,21 @@ impl ChannelCache {
         self.downstream.connected(upstream)
     }
 
+    /// The server `upstream`'s channel is connected to now, if it is held.
+    pub(crate) fn server_of(&self, upstream: &str) -> Option<std::net::SocketAddr> {
+        if !self.connected(upstream) {
+            return None;
+        }
+        // A connected channel tells it at the first poll; one just lost would
+        // be waited for.
+        let asked = std::pin::pin!(self.client.pvconnect(upstream));
+        let mut once = std::task::Context::from_waker(std::task::Waker::noop());
+        match asked.poll(&mut once) {
+            std::task::Poll::Ready(told) => told.ok(),
+            std::task::Poll::Pending => None,
+        }
+    }
+
     /// Admit a channel by upstream CONNECTION only (no monitor): hold it,
     /// opening it on first ask, and wait for it to connect, until
     /// `connect_timeout` after the upstream was last seen down. Every
@@ -4325,7 +4340,6 @@ mod tests {
         ));
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.into(),
-            req_key: pv_request_key(None),
             fanout,
             monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(true),
@@ -6414,7 +6428,6 @@ mod tests {
         let task = crate::test_reactor().spawn(std::future::pending::<()>());
         Arc::new(UpstreamEntry {
             pv_name: "X".into(),
-            req_key: pv_request_key(None),
             fanout: Arc::new(Fanout::new(Arc::default())),
             monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
@@ -6481,7 +6494,6 @@ mod tests {
         });
         let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
-            req_key: pv_request_key(None),
             fanout: Arc::new(Fanout::new(Arc::default())),
             monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
@@ -6502,7 +6514,6 @@ mod tests {
             let task = crate::test_reactor().spawn(std::future::pending::<()>());
             UpstreamEntry {
                 pv_name: "X".into(),
-                req_key: pv_request_key(None),
                 fanout: Arc::new(Fanout::new(Arc::default())),
                 monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
                 drop_poke: parking_lot::Mutex::new(drop_poke),

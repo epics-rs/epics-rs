@@ -46,61 +46,66 @@ pub enum FieldDesc {
 /// The members of a structure (or of a structure array's element), shared:
 /// a clone copies no member. Beside the list it keeps the number of `BitSet`
 /// positions a structure of these members spans — its own bit plus every
-/// descendant's, pvxs `FieldDesc::size()` — and the memory one value of it
-/// takes. Both are taken once here and the list cannot be changed
-/// afterwards, so they can never disagree with the members.
+/// descendant's, pvxs `FieldDesc::size()`. It is taken once here and the list
+/// cannot be changed afterwards, so it can never disagree with the members.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct StructFields {
     /// `None` when there are no members, so an empty structure allocates
     /// nothing.
-    fields: Option<Arc<Vec<(String, FieldDesc)>>>,
+    fields: Option<Arc<[(String, FieldDesc)]>>,
     bits: usize,
-    value_bytes: usize,
 }
 
 impl StructFields {
     pub fn into_vec(self) -> Vec<(String, FieldDesc)> {
-        self.fields.map(Arc::unwrap_or_clone).unwrap_or_default()
+        self.to_vec()
     }
 
     /// [`FieldDesc::value_bytes`] of a structure `struct_id` of these members.
+    /// Reads every member, so it is asked for only where it is charged.
     pub(crate) fn value_bytes(&self, struct_id: &str) -> usize {
-        self.value_bytes.saturating_add(struct_id.len())
+        self.iter().fold(struct_id.len(), |sum, (name, c)| {
+            sum.saturating_add(size_of::<(String, PvField)>())
+                .saturating_add(name.len())
+                .saturating_add(c.value_bytes())
+        })
     }
 }
 
 impl Default for StructFields {
     fn default() -> Self {
-        Vec::new().into()
+        Self {
+            fields: None,
+            bits: 1,
+        }
     }
 }
 
 impl From<Vec<(String, FieldDesc)>> for StructFields {
     fn from(fields: Vec<(String, FieldDesc)>) -> Self {
-        let bits = 1 + fields.iter().map(|(_, c)| c.total_bits()).sum::<usize>();
-        let value_bytes = fields.iter().fold(0usize, |sum, (name, c)| {
-            sum.saturating_add(size_of::<(String, PvField)>())
-                .saturating_add(name.len())
-                .saturating_add(c.value_bytes())
-        });
-        Self {
-            fields: (!fields.is_empty()).then(|| Arc::new(fields)),
-            bits,
-            value_bytes,
-        }
+        fields.into_iter().collect()
     }
 }
 
 impl FromIterator<(String, FieldDesc)> for StructFields {
     fn from_iter<I: IntoIterator<Item = (String, FieldDesc)>>(iter: I) -> Self {
-        Vec::from_iter(iter).into()
+        let iter = iter.into_iter();
+        if iter.size_hint().1 == Some(0) {
+            return Self::default();
+        }
+        let fields: Arc<[_]> = iter.collect();
+        let bits = 1 + fields.iter().map(|(_, c)| c.total_bits()).sum::<usize>();
+        Self {
+            fields: (!fields.is_empty()).then_some(fields),
+            bits,
+        }
     }
 }
 
 impl std::ops::Deref for StructFields {
     type Target = [(String, FieldDesc)];
     fn deref(&self) -> &Self::Target {
-        self.fields.as_ref().map_or(&[], |f| f.as_slice())
+        self.fields.as_deref().unwrap_or_default()
     }
 }
 

@@ -363,6 +363,31 @@ fn structure_elements_of_no_bytes_are_paid_for() {
     refused(&desc, &array(50, &[0x01]), &mut cache);
 }
 
+/// An element that is a null or an empty array costs its peer one or two
+/// bytes, so it may not cost a walk of the type it is an array of.
+#[test]
+fn an_array_without_elements_does_not_read_its_type() {
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut cache = TypeCache::new();
+        let wide = define(&mut cache, 0, &structure_of("", 60_000, &[0x22])).unwrap();
+        let FieldDesc::Structure { struct_id, fields } = wide else {
+            unreachable!()
+        };
+        let inner = FieldDesc::StructureArray { struct_id, fields };
+        let desc = FieldDesc::StructureArray {
+            struct_id: String::new(),
+            fields: vec![("i".to_string(), inner)].into(),
+        };
+        accepted(&desc, &array(500_000, &[0x01, 0x00]), &mut cache);
+        accepted(&desc, &array(500_000, &[0x01, 0x01, 0x00]), &mut cache);
+        done.send(()).unwrap();
+    });
+    finished
+        .recv_timeout(fact_budget::FACT_BUDGET)
+        .expect("each empty array read all of its type");
+}
+
 #[test]
 fn union_elements_of_no_bytes_are_paid_for() {
     let mut cache = TypeCache::new();

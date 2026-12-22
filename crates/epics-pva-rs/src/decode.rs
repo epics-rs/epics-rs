@@ -876,7 +876,7 @@ pub fn flatten_type_cache_markers(
             // DATA value follow-up to value-flatten, so no introspection
             // capture is needed.
             if any_after(&frame.payload, 4, is_cache_marker) {
-                rewrite_after_status(frame, order, cache, 4, 1);
+                rewrite_after_status(frame, order, cache, 4);
             }
             None
         }
@@ -892,9 +892,7 @@ pub fn flatten_type_cache_markers(
                 }) {
                     return None;
                 }
-                let d = rewrite_after_status(frame, order, cache, 5, 1)?
-                    .into_iter()
-                    .next()?;
+                let d = rewrite_after_status(frame, order, cache, 5)?;
                 return crate::pvdata::encode::desc_contains_variant(&d).then_some((ioid, d));
             }
             // MONITOR FINISH (MONITOR-specific) ends the op. It may still
@@ -924,13 +922,20 @@ pub fn flatten_type_cache_markers(
                 return None; // RPC INIT carries no type descriptor
             }
             // RPC DATA: ioid+subcmd+status+type+full_value. The type is in
-            // the frame; flatten it, then walk the fully-present value.
-            flatten_rpc_data_value(frame, order, cache);
+            // the frame; flatten it, then walk the fully-present value. A
+            // long value is walked, not searched: that skips its arrays.
+            if frame.payload.len() > RPC_SEARCH_MAX || any_after(&frame.payload, 5, is_cache_marker)
+            {
+                flatten_rpc_data_value(frame, order, cache);
+            }
             None
         }
         _ => None,
     }
 }
+
+/// Longest RPC reply that is searched for a cache marker before it is read.
+const RPC_SEARCH_MAX: usize = 4096;
 
 /// Whether a byte of `payload` after its `prefix_len` fixed bytes is one
 /// `hit` accepts. A descriptor reads the type cache only through a
@@ -941,7 +946,7 @@ pub fn flatten_type_cache_markers(
 fn any_after(payload: &[u8], prefix_len: usize, hit: impl Fn(u8) -> bool) -> bool {
     payload
         .get(prefix_len..)
-        .is_some_and(|tail| tail.iter().any(|&b| hit(b)))
+        .is_some_and(|tail| crate::pvdata::encode::any_byte(tail, hit))
 }
 
 fn is_cache_marker(b: u8) -> bool {
@@ -954,21 +959,20 @@ fn is_variant_code(b: u8) -> bool {
 }
 
 /// Rewrite a frame whose layout is `prefix_len` fixed bytes, then a
-/// `Status`, then `desc_count` type descriptors, then an arbitrary tail.
+/// `Status`, then a type descriptor, then an arbitrary tail.
 ///
 /// The fixed prefix, the `Status` bytes, and the tail are copied verbatim;
-/// each descriptor is decoded against `cache` (resolving 0xFD/0xFE markers)
-/// and re-emitted inline. Returns the decoded descriptors in wire order so
-/// the caller can capture an op's introspection. Returns `None` when the
-/// frame is short, the status is non-success (descriptors absent), or a
-/// descriptor fails to resolve — in which case the frame is left untouched.
+/// the descriptor is decoded against `cache` (resolving 0xFD/0xFE markers)
+/// and re-emitted inline. Returns the decoded descriptor so the caller can
+/// capture an op's introspection. Returns `None` when the frame is short, the
+/// status is non-success (descriptor absent), or the descriptor fails to
+/// resolve — in which case the frame is left untouched.
 fn rewrite_after_status(
     frame: &mut Frame,
     order: ByteOrder,
     cache: &mut crate::pvdata::encode::TypeCache,
     prefix_len: usize,
-    desc_count: u8,
-) -> Option<Vec<FieldDesc>> {
+) -> Option<FieldDesc> {
     if frame.payload.len() < prefix_len {
         return None;
     }
@@ -980,31 +984,14 @@ fn rewrite_after_status(
     if !status.is_success() {
         return None;
     }
-    let descs_start = cur.position() as usize;
-
-    // Decode + re-emit each descriptor inline, capturing it so the caller
-    // can record the op's introspection.
-    let mut inline = Vec::new();
-    let mut descs = Vec::with_capacity(desc_count as usize);
-    for _ in 0..desc_count {
-        let d = crate::pvdata::encode::decode_type_desc_cached(&mut cur, order, cache).ok()?;
-        crate::pvdata::encode::encode_type_desc(&d, order, &mut inline);
-        descs.push(d);
+    let start = cur.position() as usize;
+    let desc = crate::pvdata::encode::decode_type_desc_cached(&mut cur, order, cache).ok()?;
+    let end = cur.position() as usize;
+    let wire = &frame.payload[start..end];
+    if let Some(inline) = crate::pvdata::encode::spelled_out(&desc, wire, order) {
+        splice(frame, start, end, &inline);
     }
-    let descs_end = cur.position() as usize;
-
-    // Fast path: if the descriptor region already had no markers the
-    // flattened bytes are byte-identical; skip the realloc.
-    if inline.as_slice() != &frame.payload[descs_start..descs_end] {
-        let mut rebuilt =
-            Vec::with_capacity(descs_start + inline.len() + (frame.payload.len() - descs_end));
-        rebuilt.extend_from_slice(&frame.payload[..descs_start]);
-        rebuilt.extend_from_slice(&inline);
-        rebuilt.extend_from_slice(&frame.payload[descs_end..]);
-        frame.header.payload_length = rebuilt.len() as u32;
-        frame.payload = rebuilt.into();
-    }
-    Some(descs)
+    Some(desc)
 }
 
 /// Flatten 0xFD/0xFE markers embedded in `any` payloads of a

@@ -527,8 +527,8 @@ impl TypeCache {
         };
     }
 
-    /// Bind the peer's `0xFD` definition of `key`, returning the metrics of
-    /// `desc` as the message goes on using it.
+    /// Bind the peer's `0xFD` definition of `key`; `own` is the total of `desc`
+    /// alone, which shares what the slot holds from then on.
     ///
     /// pvxs uses `std::map::emplace` (dataencode.cpp:91-95), which is a no-op
     /// when the slot is already bound: a duplicate `0xFD` is consumed and
@@ -537,15 +537,21 @@ impl TypeCache {
         &mut self,
         key: u16,
         desc: &FieldDesc,
-        metrics: TreeMetrics,
-    ) -> Result<TreeMetrics, DecodeError> {
+        own: &mut TreeTotal,
+    ) -> Result<(), DecodeError> {
         if self.slots.contains_key(&key) {
-            return Ok(metrics);
+            return Ok(());
         }
+        let metrics = TreeMetrics {
+            height: own.height,
+            nodes: own.below + 1,
+            text: own.text,
+            copy: clone_bytes(desc),
+        };
         let held = self
             .held
             .saturating_add(size_of::<CachedType>())
-            .saturating_add(metrics.owned);
+            .saturating_add(metrics.memory() - own.shared);
         if held > MAX_HELD_BYTES {
             return Err(decode_err!(
                 "type cache would hold more than {MAX_HELD_BYTES} bytes of descriptors"
@@ -555,17 +561,19 @@ impl TypeCache {
         self.held = held;
         self.slots
             .insert(key, CachedType::new_with_metrics(desc.clone(), metrics));
-        Ok(metrics.copied())
+        own.shared = metrics.memory() - metrics.copy;
+        Ok(())
     }
 
-    /// The type a `0xFE` reference to `key` stands for.
-    fn resolve(&mut self, key: u16) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
+    /// The type a `0xFE` reference to `key` stands for, added to `tree`.
+    fn resolve(&mut self, key: u16, tree: &mut TreeTotal) -> Result<FieldDesc, DecodeError> {
         let slot = self
             .slots
             .get(&key)
             .ok_or_else(|| decode_err!("typecache miss for slot {key}"))?;
         self.message.charge(slot.metrics.copy)?;
-        Ok((slot.desc.clone(), slot.metrics.copied()))
+        tree.add(&slot.metrics.shared_total())?;
+        Ok(slot.desc.clone())
     }
 }
 
@@ -717,76 +725,35 @@ const MAX_FIELD_TEXT: usize = 64 * MAX_FIELD_NODES as usize;
 /// What one member adds to its parent's list.
 const MEMBER_BYTES: usize = size_of::<(String, FieldDesc)>();
 
-/// Resolved-tree accounting threaded up through the cached descriptor
-/// decode. `height` is the subtree's nesting depth in edges (a scalar leaf
-/// is 0, a struct is `1 + max child height`) and bounds consumer recursion
-/// — clone, drop, re-encode — against the per-task stack; `nodes` is the
-/// subtree's `FieldDesc` count and `text` its name and id bytes, which bound
-/// a value of the type and its inline encoding. The decode enforces the
-/// `MAX_FIELD_*` limits as each composite is assembled, so they hold by
-/// construction on every descriptor the decoder returns — including one
-/// spliced in from the cache, which the recursion-`depth` guard never saw.
+/// What a slot's type measures. `height` is its nesting depth in edges (a
+/// scalar leaf is 0, a struct is `1 + max child height`) and bounds consumer
+/// recursion — clone, drop, re-encode — against the per-task stack; `nodes` is
+/// its `FieldDesc` count and `text` its name and id bytes, which bound a value
+/// of the type and its inline encoding.
 #[derive(Debug, Clone, Copy)]
 struct TreeMetrics {
     height: u32,
     nodes: u32,
     text: usize,
-    /// Heap memory a clone allocates: a structure shares its members, a
-    /// union copies them.
+    /// Heap memory a clone allocates ([`clone_bytes`]).
     copy: usize,
-    /// Heap memory of this descriptor that no type-cache slot already holds.
-    owned: usize,
 }
 
 impl TreeMetrics {
-    /// A scalar / variant / fixed leaf: no edges below it, one node.
-    const LEAF: Self = Self {
-        height: 0,
-        nodes: 1,
-        text: 0,
-        copy: 0,
-        owned: 0,
-    };
-
-    /// A structure or union before its members.
-    fn composite(struct_id: &str) -> Result<Self, DecodeError> {
-        let id = struct_id.len();
-        let m = Self {
-            text: id,
-            copy: id,
-            owned: id,
-            ..Self::LEAF
-        };
-        check_field_metrics(&m)?;
-        Ok(m)
+    /// Heap memory a decode of the type's inline encoding takes. It is more
+    /// than that encoding is long.
+    fn memory(&self) -> usize {
+        (self.nodes as usize - 1) * MEMBER_BYTES + self.text
     }
 
-    /// Fold one member in and re-check the limits, so an exponential `0xFE`
-    /// expansion is refused at the first member that breaches one.
-    fn add_member(&mut self, name: &str, child: &Self) -> Result<(), DecodeError> {
-        self.nodes = self.nodes.saturating_add(child.nodes);
-        self.height = self.height.max(child.height.saturating_add(1));
-        self.text = self.text.saturating_add(name.len() + child.text);
-        self.owned = self
-            .owned
-            .saturating_add(MEMBER_BYTES + name.len() + child.owned);
-        check_field_metrics(self)
-    }
-
-    /// Heap memory a decode of this descriptor's inline encoding would take
-    /// beyond what this one took. It is more than that encoding is long.
-    fn shared(&self) -> usize {
-        (self.nodes as usize - 1)
-            .saturating_mul(MEMBER_BYTES)
-            .saturating_add(self.text)
-            .saturating_sub(self.owned)
-    }
-
-    /// The metrics of a clone of a descriptor some slot holds.
-    fn copied(self) -> Self {
-        Self {
-            owned: self.copy,
-            ..self
+    /// The total of a clone of the slot's descriptor.
+    fn shared_total(&self) -> TreeTotal {
+        TreeTotal {
+            level: 0,
+            height: self.height,
+            below: self.nodes - 1,
+            text: self.text,
+            shared: self.memory() - self.copy,
         }
     }
 
@@ -794,18 +761,19 @@ impl TreeMetrics {
     /// hostile tree cannot itself overflow the stack.
     fn measure(desc: &FieldDesc) -> Self {
         let mut m = Self {
+            height: 0,
             nodes: 0,
-            ..Self::LEAF
+            text: 0,
+            copy: clone_bytes(desc),
         };
-        // (node, edge-depth-from-root, a clone of the root copies the node);
-        // the root sits at depth 0.
-        let mut stack = vec![(desc, 0u32, true)];
-        while let Some((d, lvl, copied)) = stack.pop() {
+        // (node, edge-depth-from-root); the root sits at depth 0.
+        let mut stack = vec![(desc, 0u32)];
+        while let Some((d, lvl)) = stack.pop() {
             m.nodes = m.nodes.saturating_add(1);
             m.height = m.height.max(lvl);
-            let (id, members, shared): (&str, &[(String, FieldDesc)], bool) = match d {
+            let (id, members): (&str, &[(String, FieldDesc)]) = match d {
                 FieldDesc::Structure { struct_id, fields }
-                | FieldDesc::StructureArray { struct_id, fields } => (struct_id, fields, true),
+                | FieldDesc::StructureArray { struct_id, fields } => (struct_id, fields),
                 FieldDesc::Union {
                     struct_id,
                     variants,
@@ -813,43 +781,114 @@ impl TreeMetrics {
                 | FieldDesc::UnionArray {
                     struct_id,
                     variants,
-                } => (struct_id, variants, false),
+                } => (struct_id, variants),
                 _ => continue,
             };
             m.text += id.len();
-            if copied {
-                m.copy += id.len();
-            }
             for (name, c) in members {
                 m.text += name.len();
-                if copied && !shared {
-                    m.copy += MEMBER_BYTES + name.len();
-                }
-                stack.push((c, lvl + 1, copied && !shared));
+                stack.push((c, lvl + 1));
             }
         }
         m
     }
 }
 
-/// Enforce the resolved-descriptor limits on a composite.
-fn check_field_metrics(m: &TreeMetrics) -> Result<(), DecodeError> {
-    if m.nodes > MAX_FIELD_NODES {
-        return Err(decode_err!(
-            "FieldDesc node count exceeds MAX_FIELD_NODES ({MAX_FIELD_NODES}) — type-cache expansion too large"
-        ));
+/// Heap memory a clone of `desc` allocates: a structure shares its members, a
+/// union copies them.
+fn clone_bytes(desc: &FieldDesc) -> usize {
+    match desc {
+        FieldDesc::Structure { struct_id, .. } | FieldDesc::StructureArray { struct_id, .. } => {
+            struct_id.len()
+        }
+        FieldDesc::Union {
+            struct_id,
+            variants,
+        }
+        | FieldDesc::UnionArray {
+            struct_id,
+            variants,
+        } => variants.iter().fold(struct_id.len(), |sum, (name, c)| {
+            sum + MEMBER_BYTES + name.len() + clone_bytes(c)
+        }),
+        _ => 0,
     }
-    if m.text > MAX_FIELD_TEXT {
-        return Err(decode_err!(
-            "FieldDesc names and ids exceed MAX_FIELD_TEXT ({MAX_FIELD_TEXT}) bytes"
-        ));
+}
+
+/// The measurements of a descriptor being decoded, summed over the whole of
+/// it as each node arrives. The decode enforces the `MAX_FIELD_*` limits on
+/// the sum, so they hold by construction on every descriptor the decoder
+/// returns — including one spliced in from the cache, which the
+/// recursion-`depth` guard never saw.
+#[derive(Default)]
+struct TreeTotal {
+    /// Edges from the root down to the node being decoded.
+    level: u32,
+    height: u32,
+    /// Nodes other than the root.
+    below: u32,
+    text: usize,
+    /// Of [`TreeMetrics::memory`], what a type-cache slot already holds.
+    shared: usize,
+}
+
+impl TreeTotal {
+    /// Go down to the `n` members of a composite.
+    fn enter(&mut self, struct_id: &str, n: usize) -> Result<(), DecodeError> {
+        self.text += struct_id.len();
+        self.level += 1;
+        if n > 0 {
+            self.height = self.height.max(self.level);
+        }
+        self.check()
     }
-    if m.height > MAX_FIELD_DEPTH {
-        return Err(decode_err!(
-            "FieldDesc nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH}) after type-cache expansion"
-        ));
+
+    fn leave(&mut self) {
+        self.level -= 1;
     }
-    Ok(())
+
+    fn member(&mut self, name: &str) -> Result<(), DecodeError> {
+        self.below += 1;
+        self.text += name.len();
+        self.check()
+    }
+
+    /// Splice in a descriptor that has a total of its own, as the node being
+    /// decoded. An exponential `0xFE` expansion is refused here, at the first
+    /// reference that breaches a limit.
+    fn add(&mut self, own: &Self) -> Result<(), DecodeError> {
+        self.height = self.height.max(self.level + own.height);
+        self.below += own.below;
+        self.text += own.text;
+        self.shared += own.shared;
+        self.check()
+    }
+
+    #[inline]
+    fn check(&self) -> Result<(), DecodeError> {
+        if self.below < MAX_FIELD_NODES
+            && self.text <= MAX_FIELD_TEXT
+            && self.height <= MAX_FIELD_DEPTH
+        {
+            return Ok(());
+        }
+        Err(self.refusal())
+    }
+
+    #[cold]
+    fn refusal(&self) -> DecodeError {
+        if self.below >= MAX_FIELD_NODES {
+            decode_err!(
+                "FieldDesc node count exceeds MAX_FIELD_NODES ({MAX_FIELD_NODES}) — type-cache expansion too large"
+            )
+        } else if self.text > MAX_FIELD_TEXT {
+            decode_err!("FieldDesc names and ids exceed MAX_FIELD_TEXT ({MAX_FIELD_TEXT}) bytes")
+        } else {
+            decode_err!(
+                "FieldDesc nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH}) after type-cache expansion"
+            )
+        }
+    }
 }
 
 /// Policy for the EPICS base pvData / pvAccessCPP bounded-string descriptor
@@ -892,21 +931,25 @@ pub fn decode_field_desc_cached(
     cache: &mut TypeCache,
 ) -> Result<(String, FieldDesc), DecodeError> {
     cache.open(cur.get_ref().len());
-    let (name, desc, _) =
-        decode_field_desc_cached_at_depth(cur, order, cache, BoundedStringPolicy::Interop, 0)?;
+    let name = decode_string(cur, order)?.unwrap_or_default();
+    let policy = BoundedStringPolicy::Interop;
+    let desc =
+        decode_type_desc_cached_at_depth(cur, order, cache, policy, 0, &mut Default::default())?;
     Ok((name, desc))
 }
 
-fn decode_field_desc_cached_at_depth(
+fn decode_member(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
     depth: u32,
-) -> Result<(String, FieldDesc, TreeMetrics), DecodeError> {
+    tree: &mut TreeTotal,
+) -> Result<(String, FieldDesc), DecodeError> {
     let name = decode_string(cur, order)?.unwrap_or_default();
-    let (desc, metrics) = decode_type_desc_cached_at_depth(cur, order, cache, policy, depth)?;
-    Ok((name, desc, metrics))
+    tree.member(&name)?;
+    let desc = decode_type_desc_cached_at_depth(cur, order, cache, policy, depth, tree)?;
+    Ok((name, desc))
 }
 
 /// Decode just the type-tag portion of a descriptor (no cache).
@@ -984,7 +1027,7 @@ pub fn decode_type_desc_cached_with_policy(
     policy: BoundedStringPolicy,
 ) -> Result<FieldDesc, DecodeError> {
     cache.open(cur.get_ref().len());
-    decode_type_desc_cached_at_depth(cur, order, cache, policy, 0).map(|(d, _)| d)
+    decode_type_desc_cached_at_depth(cur, order, cache, policy, 0, &mut Default::default())
 }
 
 fn decode_type_desc_cached_at_depth(
@@ -993,7 +1036,8 @@ fn decode_type_desc_cached_at_depth(
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
     depth: u32,
-) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
+    tree: &mut TreeTotal,
+) -> Result<FieldDesc, DecodeError> {
     if depth > MAX_FIELD_DEPTH {
         return Err(decode_err!(
             "FieldDesc nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})"
@@ -1004,21 +1048,21 @@ fn decode_type_desc_cached_at_depth(
         0xFD => {
             // define new cache slot, then full inline descriptor.
             let key = cur.get_u16(order)?;
-            let (desc, metrics) =
-                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1)?;
-            let metrics = cache.define(key, &desc, metrics)?;
-            Ok((desc, metrics))
+            let mut own = TreeTotal::default();
+            let desc =
+                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1, &mut own)?;
+            cache.define(key, &desc, &mut own)?;
+            tree.add(&own)?;
+            Ok(desc)
         }
-        // The slot was bounded when defined, so the referencing composite
-        // only re-checks its running total.
         0xFE => {
             let key = cur.get_u16(order)?;
-            cache.resolve(key)
+            cache.resolve(key, tree)
         }
         TAG_STRUCTURE => {
-            decode_structure_body_cached_at_depth(cur, order, cache, policy, depth + 1)
+            decode_structure_body_cached_at_depth(cur, order, cache, policy, depth + 1, tree)
         }
-        TAG_UNION => decode_union_body_cached_at_depth(cur, order, cache, policy, depth + 1),
+        TAG_UNION => decode_union_body_cached_at_depth(cur, order, cache, policy, depth + 1, tree),
         TAG_STRUCTURE_ARRAY => {
             // pvxs decodes the StructA element through a full recursive
             // `from_wire`, which accepts `0xFD` (FULL_WITH_ID) / `0xFE`
@@ -1030,13 +1074,13 @@ fn decode_type_desc_cached_at_depth(
             // Recurse so a marker resolves, then lift the resolved
             // Structure to its array form. The literal-`0x80` element is
             // the same byte stream (tag + body) decoded by the same arm.
-            // Lifting Structure→StructureArray is the same node shape, so the
-            // element's metrics carry through unchanged.
-            let (elem, metrics) =
-                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1)?;
+            // Lifting Structure→StructureArray is the same node shape, so
+            // `tree` counts the element as this node.
+            let elem =
+                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1, tree)?;
             match elem {
                 FieldDesc::Structure { struct_id, fields } => {
-                    Ok((FieldDesc::StructureArray { struct_id, fields }, metrics))
+                    Ok(FieldDesc::StructureArray { struct_id, fields })
                 }
                 other => Err(decode_err!(
                     "structure-array element resolved to a non-structure descriptor ({other:?})"
@@ -1047,26 +1091,23 @@ fn decode_type_desc_cached_at_depth(
             // Same as StructA — recurse (accepting `0xFD`/`0xFE` cache
             // markers), then require the resolved element to be a plain
             // Union.
-            let (elem, metrics) =
-                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1)?;
+            let elem =
+                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1, tree)?;
             match elem {
                 FieldDesc::Union {
                     struct_id,
                     variants,
-                } => Ok((
-                    FieldDesc::UnionArray {
-                        struct_id,
-                        variants,
-                    },
-                    metrics,
-                )),
+                } => Ok(FieldDesc::UnionArray {
+                    struct_id,
+                    variants,
+                }),
                 other => Err(decode_err!(
                     "union-array element resolved to a non-union descriptor ({other:?})"
                 )),
             }
         }
-        TAG_VARIANT => Ok((FieldDesc::Variant, TreeMetrics::LEAF)),
-        TAG_VARIANT_ARRAY => Ok((FieldDesc::VariantArray, TreeMetrics::LEAF)),
+        TAG_VARIANT => Ok(FieldDesc::Variant),
+        TAG_VARIANT_ARRAY => Ok(FieldDesc::VariantArray),
         // EPICS base pvData/pvAccessCPP serializes a `BoundedString` as the
         // `0x83` tag followed by `writeSize(maxLength)` and deserializes it
         // back into a `BoundedString` whose value is a normal string with a
@@ -1082,7 +1123,7 @@ fn decode_type_desc_cached_at_depth(
             // tag (normalized toward pvxs by construction).
             BoundedStringPolicy::Interop => {
                 decode_size_nonnull(cur, order, "bounded string size")?;
-                Ok((FieldDesc::Scalar(ScalarType::String), TreeMetrics::LEAF))
+                Ok(FieldDesc::Scalar(ScalarType::String))
             }
             // Strict pvxs: reject the tag (also rejects the legacy Rust-only
             // `0x83` that pre-interop builds emitted).
@@ -1093,12 +1134,12 @@ fn decode_type_desc_cached_at_depth(
         b if b & 0x08 != 0 => {
             let scalar = ScalarType::from_array_type_code(b)
                 .ok_or_else(|| decode_err!("unknown scalar array tag 0x{b:02X}"))?;
-            Ok((FieldDesc::ScalarArray(scalar), TreeMetrics::LEAF))
+            Ok(FieldDesc::ScalarArray(scalar))
         }
         b => {
             let scalar = ScalarType::from_type_code(b)
                 .ok_or_else(|| decode_err!("unknown type tag 0x{b:02X}"))?;
-            Ok((FieldDesc::Scalar(scalar), TreeMetrics::LEAF))
+            Ok(FieldDesc::Scalar(scalar))
         }
     }
 }
@@ -1115,25 +1156,48 @@ fn decode_structure_body_cached_at_depth(
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
     depth: u32,
-) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
+    tree: &mut TreeTotal,
+) -> Result<FieldDesc, DecodeError> {
     let struct_id = decode_string(cur, order)?.unwrap_or_default();
     let n = decode_size_nonnull(cur, order, "structure field count")? as usize;
-    let mut fields = Vec::new();
-    let mut metrics = TreeMetrics::composite(&struct_id)?;
-    for _ in 0..n {
-        room_for_next(&mut fields, n);
-        let (name, desc, child) =
-            decode_field_desc_cached_at_depth(cur, order, cache, policy, depth)?;
-        metrics.add_member(&name, &child)?;
-        fields.push((name, desc));
+    tree.enter(&struct_id, n)?;
+    let fields = decode_members(n, || decode_member(cur, order, cache, policy, depth, tree))?;
+    tree.leave();
+    Ok(FieldDesc::Structure { struct_id, fields })
+}
+
+/// Most members a composite is given room for before they are read.
+const MEMBERS_AT_ONCE: usize = 64;
+
+/// The `n` members of a composite, each from `read`. A list of the usual
+/// length is allocated once, at that length.
+fn decode_members<L: FromIterator<(String, FieldDesc)>>(
+    n: usize,
+    mut read: impl FnMut() -> Result<(String, FieldDesc), DecodeError>,
+) -> Result<L, DecodeError> {
+    if n > MEMBERS_AT_ONCE {
+        let mut members = Vec::new();
+        for _ in 0..n {
+            room_for_next(&mut members, n);
+            members.push(read()?);
+        }
+        return Ok(members.into_iter().collect());
     }
-    Ok((
-        FieldDesc::Structure {
-            struct_id,
-            fields: fields.into(),
-        },
-        metrics,
-    ))
+    // A map of a range has a length `collect` relies on, a `Result` has not:
+    // after an error the rest of the list, which is dropped, is filled up.
+    let mut outcome = Ok(());
+    let list = (0..n)
+        .map(|_| {
+            if outcome.is_ok() {
+                match read() {
+                    Ok(member) => return member,
+                    Err(e) => outcome = Err(e),
+                }
+            }
+            (String::new(), FieldDesc::Variant)
+        })
+        .collect();
+    outcome.map(|()| list)
 }
 
 // Union twin of [`decode_structure_body_cached_at_depth`] — decodes into
@@ -1144,28 +1208,17 @@ fn decode_union_body_cached_at_depth(
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
     depth: u32,
-) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
+    tree: &mut TreeTotal,
+) -> Result<FieldDesc, DecodeError> {
     let struct_id = decode_string(cur, order)?.unwrap_or_default();
     let n = decode_size_nonnull(cur, order, "union variant count")? as usize;
-    let mut variants = Vec::new();
-    let mut metrics = TreeMetrics::composite(&struct_id)?;
-    for _ in 0..n {
-        room_for_next(&mut variants, n);
-        let (name, desc, child) =
-            decode_field_desc_cached_at_depth(cur, order, cache, policy, depth)?;
-        metrics.add_member(&name, &child)?;
-        metrics.copy = metrics
-            .copy
-            .saturating_add(MEMBER_BYTES + name.len() + child.copy);
-        variants.push((name, desc));
-    }
-    Ok((
-        FieldDesc::Union {
-            struct_id,
-            variants,
-        },
-        metrics,
-    ))
+    tree.enter(&struct_id, n)?;
+    let variants = decode_members(n, || decode_member(cur, order, cache, policy, depth, tree))?;
+    tree.leave();
+    Ok(FieldDesc::Union {
+        struct_id,
+        variants,
+    })
 }
 
 // ── ScalarValue encode/decode ────────────────────────────────────────────
@@ -2032,6 +2085,27 @@ pub(crate) fn desc_contains_variant(desc: &FieldDesc) -> bool {
     }
 }
 
+/// Whether `hit` accepts a byte of `bytes`. It looks at them a block at a time,
+/// so that the test compiles to vector instructions.
+pub(crate) fn any_byte(bytes: &[u8], hit: impl Fn(u8) -> bool) -> bool {
+    let any = |block: &[u8]| block.iter().fold(false, |found, &b| found | hit(b));
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    blocks.iter().any(|block| any(block)) || any(tail)
+}
+
+/// The type descriptor `wire`, which was read as `desc`, written out inline;
+/// `None` when it is that already. Only a cache marker, a null or long size
+/// and a bounded string are written another way than they were read, and each
+/// begins with a byte of its own.
+pub(crate) fn spelled_out(desc: &FieldDesc, wire: &[u8], order: ByteOrder) -> Option<Vec<u8>> {
+    if !any_byte(wire, |b| b >= 0xFD || b == TAG_BOUNDED_STRING) {
+        return None;
+    }
+    let mut inline = Vec::new();
+    encode_type_desc(desc, order, &mut inline);
+    (inline != wire).then_some(inline)
+}
+
 /// Copy-on-write accumulator for value-region marker flattening. Holds the
 /// frame payload and the source position up to which bytes are already
 /// accounted for; emits nothing until the first rewrite, then copies the
@@ -2063,12 +2137,9 @@ impl<'a> ValueCow<'a> {
         self.dirty = true;
     }
 
-    /// Replace the type descriptor `src[start..end]` with `desc` written out,
-    /// unless it holds no marker and so is that already.
+    /// Replace the type descriptor `src[start..end]` with `desc` written out.
     fn spell_out(&mut self, desc: &FieldDesc, start: usize, end: usize, order: ByteOrder) {
-        let mut inline = Vec::new();
-        encode_type_desc(desc, order, &mut inline);
-        if inline.as_slice() != &self.src[start..end] {
+        if let Some(inline) = spelled_out(desc, &self.src[start..end], order) {
             self.replace(start, end, &inline);
         }
     }
@@ -2215,12 +2286,14 @@ fn walk_value_present(
         FieldDesc::StructureArray { struct_id, fields } => {
             let n =
                 decode_slots::<Option<PvStructure>>(cur, order, cache, "structure array length")?;
-            let element_bytes = fields.value_bytes(struct_id);
+            let mut element_bytes = None;
             for _ in 0..n {
                 match cur.get_u8()? {
                     0x00 => {}
                     0x01 => {
-                        cache.message.charge(element_bytes)?;
+                        cache.message.charge(
+                            *element_bytes.get_or_insert_with(|| fields.value_bytes(struct_id)),
+                        )?;
                         walk_members(fields, cur, order, cache, cow, depth + 1)?;
                     }
                     other => {
@@ -2601,16 +2674,17 @@ fn check_value_depth(depth: u32) -> Result<(), DecodeError> {
 }
 
 /// Decode a type that a value of it follows, charging the message for the
-/// memory that value takes.
+/// memory that value takes. With it comes the memory it shares with a slot.
 fn decode_value_type(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
     cache: &mut TypeCache,
-) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
-    let (desc, metrics) =
-        decode_type_desc_cached_at_depth(cur, order, cache, BoundedStringPolicy::Interop, 0)?;
+) -> Result<(FieldDesc, usize), DecodeError> {
+    let mut tree = TreeTotal::default();
+    let policy = BoundedStringPolicy::Interop;
+    let desc = decode_type_desc_cached_at_depth(cur, order, cache, policy, 0, &mut tree)?;
     cache.message.charge(desc.value_bytes())?;
-    Ok((desc, metrics))
+    Ok((desc, tree.shared))
 }
 
 /// Decode the type an `any` carries, which the message also pays for spelled
@@ -2620,8 +2694,8 @@ fn decode_any_type(
     order: ByteOrder,
     cache: &mut TypeCache,
 ) -> Result<FieldDesc, DecodeError> {
-    let (desc, metrics) = decode_value_type(cur, order, cache)?;
-    cache.message.charge(metrics.shared())?;
+    let (desc, shared) = decode_value_type(cur, order, cache)?;
+    cache.message.charge(shared)?;
     Ok(desc)
 }
 
@@ -2694,7 +2768,7 @@ fn decode_pv_field_at_depth(
         FieldDesc::StructureArray { struct_id, fields } => {
             let n =
                 decode_slots::<Option<PvStructure>>(cur, order, cache, "structure array length")?;
-            let element_bytes = fields.value_bytes(struct_id);
+            let mut element_bytes = None;
             let mut out = Vec::new();
             for _ in 0..n {
                 room_for_next(&mut out, n);
@@ -2710,7 +2784,9 @@ fn decode_pv_field_at_depth(
                         out.push(None);
                     }
                     0x01 => {
-                        cache.message.charge(element_bytes)?;
+                        cache.message.charge(
+                            *element_bytes.get_or_insert_with(|| fields.value_bytes(struct_id)),
+                        )?;
                         out.push(Some(decode_structure_at_depth(
                             struct_id,
                             fields,
@@ -3097,6 +3173,53 @@ mod tests {
             out.starts_with(&desc_bytes),
             "explicit `any` must lead with the canonical descriptor"
         );
+    }
+
+    #[test]
+    fn a_byte_is_found_at_every_place() {
+        for len in 0..200 {
+            let mut bytes = vec![0u8; len];
+            assert!(!any_byte(&bytes, |b| b == 7), "{len}");
+            for at in 0..len {
+                bytes[at] = 7;
+                assert!(any_byte(&bytes, |b| b == 7), "{at} of {len}");
+                bytes[at] = 0;
+            }
+        }
+    }
+
+    /// A type is written out again when the peer wrote it in any other way
+    /// than we do, and only then.
+    #[test]
+    fn a_type_is_spelled_out_unless_it_is_already() {
+        let plain = [&[TAG_STRUCTURE, 0, 1, 1, b'a'][..], &[0x60]].concat();
+        let read_as = |wire: &[u8]| {
+            let mut cache = TypeCache::new();
+            cache.insert(7, CachedType::new(FieldDesc::Scalar(ScalarType::String)));
+            let mut cur = Cursor::new(wire);
+            let desc = decode_type_desc_cached(&mut cur, ByteOrder::Little, &mut cache).unwrap();
+            assert_eq!(cur.position() as usize, wire.len());
+            spelled_out(&desc, wire, ByteOrder::Little)
+        };
+        assert_eq!(read_as(&plain), None);
+        for (what, wire) in [
+            ("reference", &[TAG_STRUCTURE, 0, 1, 1, b'a', 0xFE, 7, 0][..]),
+            (
+                "definition",
+                &[TAG_STRUCTURE, 0, 1, 1, b'a', 0xFD, 8, 0, 0x60],
+            ),
+            ("null id", &[TAG_STRUCTURE, 0xFF, 1, 1, b'a', 0x60]),
+            (
+                "long size",
+                &[TAG_STRUCTURE, 0, 0xFE, 1, 0, 0, 0, 1, b'a', 0x60],
+            ),
+            (
+                "bounded",
+                &[TAG_STRUCTURE, 0, 1, 1, b'a', TAG_BOUNDED_STRING, 9],
+            ),
+        ] {
+            assert_eq!(read_as(wire).as_ref(), Some(&plain), "{what}");
+        }
     }
 
     /// A present UnionArray/VariantArray element that selects no real

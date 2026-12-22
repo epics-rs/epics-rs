@@ -57,6 +57,7 @@ use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::listener::{PreboundListener, bind_endpoints};
 use crate::procserv::menu::{Action, scan as menu_scan};
 use crate::procserv::messages;
+use crate::procserv::outlet::LAST_WORDS;
 use crate::procserv::restart::{Due, LaunchGate, RestartTracker};
 use crate::procserv::sidecar::{
     InfoSnapshot, LogFile, SideFile, render_procserv_info_env, stamp_lines,
@@ -281,6 +282,10 @@ struct ChildSlot {
 /// sends it `SIGKILL`. In C it has as long as the last messages take to write.
 const KILL_GRACE: Duration = Duration::from_millis(500);
 
+/// A client that does not read delays the end of the process by
+/// [`CLIENT_SEND_TIMEOUT`], the last messages on stderr included.
+const STOP_LIMIT: Duration = CLIENT_SEND_TIMEOUT.saturating_sub(LAST_WORDS);
+
 impl ChildSlot {
     /// Wait until the child that has the kill signal is reaped, and send it
     /// `SIGKILL` if it is still there after `grace`.
@@ -430,8 +435,8 @@ impl SupervisorState {
     /// server can start, and what that one needs is given up before anything is
     /// waited for.
     ///
-    /// The log and each client have [`CLIENT_SEND_TIMEOUT`] to take what they
-    /// are still to be told, whatever the others do, and so has the child to die.
+    /// The log and each client have [`STOP_LIMIT`] to take what they are still
+    /// to be told, whatever the others do, and so has the child to die.
     async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
         let ended = self.event_loop(shutdown).await;
         if let Some(slot) = &self.child {
@@ -453,7 +458,7 @@ impl SupervisorState {
                 client.handle.close().await;
             });
         }
-        if tokio::time::timeout(CLIENT_SEND_TIMEOUT, async {
+        if tokio::time::timeout(STOP_LIMIT, async {
             tokio::join!(gone, deliver_to_logs(logs), closing.join_all())
         })
         .await
@@ -1087,7 +1092,6 @@ mod tests {
     use crate::procserv::error::{ProcServError, ProcServResult};
     use crate::procserv::restart::{RestartMode, RestartPolicy};
     use std::time::Duration;
-    use tokio::sync::mpsc;
 
     use crate::procserv::config::KeyBindings;
 
@@ -1138,15 +1142,19 @@ mod tests {
     /// typing into the IOC shell work without a separate telnet session.
     #[tokio::test]
     async fn console_client_joins_the_roster_and_the_party_line() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
         use crate::procserv::console::ConsoleStream;
 
         let mut state = SupervisorState::for_test(min_config());
-        let (keystrokes_tx, keystrokes_rx) = mpsc::channel::<Vec<u8>>(4);
-        let (screen_tx, mut screen_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (terminal, near) = tokio::net::UnixStream::pair().unwrap();
+        let near = near.into_std().unwrap();
+        near.set_nonblocking(false).unwrap();
+        let (mut screen_rx, mut keyboard) = terminal.into_split();
 
         state.handle_new_client(IncomingClient {
-            stream: ClientStream::Console(ConsoleStream::from_channels(keystrokes_rx, screen_tx)),
+            stream: ClientStream::Console(ConsoleStream::over(near.into()).unwrap()),
             peer: ClientPeer::Console,
             readonly: false,
         });
@@ -1162,17 +1170,12 @@ mod tests {
         // (C writes it from the `clientItem` constructor).
         let mut screen = Vec::new();
         let banner = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match screen_rx.recv().await {
-                    Some(chunk) => {
-                        screen.extend_from_slice(&chunk);
-                        if String::from_utf8_lossy(&screen).contains("@@@ Welcome to procServ") {
-                            return true;
-                        }
-                    }
-                    None => return false,
+            while screen_rx.read_buf(&mut screen).await.unwrap() > 0 {
+                if String::from_utf8_lossy(&screen).contains("@@@ Welcome to procServ") {
+                    return true;
                 }
             }
+            false
         })
         .await;
         assert_eq!(
@@ -1185,10 +1188,7 @@ mod tests {
         // Keystrokes reach the supervisor's inbound — the same channel a
         // telnet client's bytes arrive on, so the menu keys and the
         // child's stdin work from the terminal.
-        keystrokes_tx
-            .send(b"dbl\r".to_vec())
-            .await
-            .expect("console read task is alive");
+        keyboard.write_all(b"dbl\r").await.unwrap();
         let typed = tokio::time::timeout(Duration::from_secs(2), state.inbound_rx.recv())
             .await
             .expect("keystrokes must reach the supervisor within 2s")
@@ -1205,6 +1205,8 @@ mod tests {
     /// (C procServ.cc:566-570), so the operator sees that launch.
     #[tokio::test]
     async fn the_console_sees_the_first_launch() {
+        use std::io::Read;
+
         use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
         use crate::procserv::console::ConsoleStream;
 
@@ -1212,19 +1214,18 @@ mod tests {
         cfg.restart_mode = RestartMode::OneShot;
         let any_port = Endpoint::Tcp("127.0.0.1:0".parse().unwrap());
         cfg.listen.control.push(any_port);
-        let (_keystrokes, keystrokes_rx) = mpsc::channel::<Vec<u8>>(4);
-        let (screen_tx, mut screen_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (near, mut terminal) = std::os::unix::net::UnixStream::pair().unwrap();
         let console = IncomingClient {
-            stream: ClientStream::Console(ConsoleStream::from_channels(keystrokes_rx, screen_tx)),
+            stream: ClientStream::Console(ConsoleStream::over(near.into()).unwrap()),
             peer: ClientPeer::Console,
             readonly: false,
         };
         let server = super::ProcServ::new(cfg).unwrap().with_console(console);
         assert_eq!(server.run().await.unwrap(), 0);
         let mut screen = Vec::new();
-        while let Some(chunk) = screen_rx.recv().await {
-            screen.extend_from_slice(&chunk);
-        }
+        terminal.set_nonblocking(true).unwrap();
+        let more = terminal.read_to_end(&mut screen).unwrap_err();
+        assert_eq!(more.kind(), std::io::ErrorKind::WouldBlock);
         let screen = String::from_utf8_lossy(&screen);
         let seen: Vec<_> = ["is SHUT DOWN", "Restarting child", "The PID of new child"]
             .map(|line| screen.find(line))

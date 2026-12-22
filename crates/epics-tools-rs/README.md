@@ -38,6 +38,7 @@ C states the same restriction outside its code, as
 | `endpoint` | `acceptFactory.cc` spec parsing | one `-P`/`-l` spec string → one `Endpoint` |
 | `client` | `clientFactory.cc` | a connected peer, its `readonly` flag and its mpsc |
 | `console` | `procServ.cc:566-569` | the launching terminal joined to the party line in foreground mode |
+| `outlet` | — | what waits for a terminal that does not read, and this process's stderr behind it |
 | `telnet` | libtelnet | `IAC WILL ECHO` / `IAC DO LINEMODE`, and nothing else |
 | `menu` | `clientItem::processInput` | the stateless command-key cascade |
 | `messages` | procServ's `@@@` console text | every string ported byte-for-byte, so `manage-procs` and telnet front-ends still recognise the output |
@@ -157,6 +158,12 @@ in a party-line fashion. The command keys:
   key. `Ctrl-]` is what the C docs suggest for it, and caret notation
   cannot express it — the escape covers `^A`..`^Z` alone, so `^]` parses
   to a literal `^`. Pass the raw byte: `--logoutcmd=$'\x1d'`.
+
+With `-f` the launching terminal is a client too. When it stops reading (`^S`,
+a stalled ssh session) the child, the other clients and the log go on without
+it: 1 MiB waits for it, and what is over that is missing on this terminal. In its
+place stands `@@@ N bytes of output are missing here`. C `procServ` waits for the
+terminal, and with it the child and all clients.
 
 ### Signals and exit status
 

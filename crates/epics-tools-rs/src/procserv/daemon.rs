@@ -260,7 +260,7 @@ pub enum ShutdownReason {
 /// The signals that stop the server or make it open its log anew.
 const HELD: [Signal; 3] = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP];
 
-/// The signals of [`HELD`], kept from before the first socket until the server
+/// The signals of `HELD`, kept from before the first socket until the server
 /// has its handlers: tokio's cannot be there before the fork, where C has its
 /// own (`procServ.cc:474-509`).
 ///

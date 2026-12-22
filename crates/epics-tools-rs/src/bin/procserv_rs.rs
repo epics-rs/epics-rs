@@ -34,6 +34,7 @@ mod app {
         daemon::{DaemonParent, HeldSignals, fork_and_go, install_signal_handlers},
         endpoint::{Endpoint, UnixEndpoint, parse_endpoint},
         listener::bind_endpoints,
+        outlet::DetachedStderr,
         restart::RestartPolicy,
         sidecar::LogFile,
     };
@@ -179,6 +180,13 @@ mod app {
         }
 
         let held_signals = HeldSignals::hold(has_console);
+        // Its threads are to hold the signals too. Dropped last, after all that
+        // may still say something.
+        let _stderr = foreground.then(|| {
+            DetachedStderr::detach().inspect_err(|e| {
+                tracing::warn!(error = %e, "procserv-rs: a terminal that does not read can stop the server")
+            })
+        });
 
         // Bind every control + log listener in THIS (foreground) process,
         // before daemonizing, so a bind failure (EADDRINUSE, abstract socket

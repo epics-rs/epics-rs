@@ -216,7 +216,7 @@ fn a_server_starts_while_the_last_one_waits_for_its_child() {
     assert!(std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok());
 }
 
-fn until(condition: impl Fn() -> bool) {
+fn until(mut condition: impl FnMut() -> bool) {
     let start = std::time::Instant::now();
     while !condition() {
         assert!(start.elapsed() < FACT_BUDGET);
@@ -530,17 +530,121 @@ fn a_parent_that_ignores_sigchld_hides_no_exit_status() {
 }
 
 /// Under `-L -`, on a terminal stopped by ^S or a pipe that nobody reads.
-#[test]
-fn sigterm_ends_it_while_stdout_takes_nothing() {
-    use std::os::fd::{AsFd, AsRawFd};
+/// Until it takes nothing more.
+fn fill(fd: &impl std::os::fd::AsFd) {
+    use std::os::fd::AsRawFd;
 
     use nix::fcntl::{FcntlArg, OFlag, fcntl};
 
-    let (_unread, stdout) = std::io::pipe().unwrap();
-    let mode = |flags| fcntl(stdout.as_raw_fd(), FcntlArg::F_SETFL(flags));
+    let mode = |flags| fcntl(fd.as_fd().as_raw_fd(), FcntlArg::F_SETFL(flags));
     mode(OFlag::O_NONBLOCK).unwrap();
-    while nix::unistd::write(stdout.as_fd(), b".").is_ok() {}
+    while nix::unistd::write(fd, b".").is_ok() {}
     mode(OFlag::empty()).unwrap();
+}
+
+/// A terminal that no process started here has the reader's end of.
+fn terminal() -> nix::pty::OpenptyResult {
+    use std::os::fd::AsRawFd;
+
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+
+    let pty = nix::pty::openpty(None, None).unwrap();
+    for end in [&pty.master, &pty.slave] {
+        fcntl(end.as_raw_fd(), FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC)).unwrap();
+    }
+    pty
+}
+
+/// `command` with all three streams on `terminal`.
+fn on_terminal(mut command: Command, terminal: std::os::fd::OwnedFd) -> std::process::Child {
+    let stream = || terminal.try_clone().unwrap();
+    command.stdin(stream()).stdout(stream()).stderr(stream());
+    command.spawn().unwrap()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_terminal_that_does_not_read_misses_output_and_nobody_else_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let pty = terminal();
+    let script = "stty -echo; echo ready; while read x; do seq 3000000; echo done; done";
+    let mut command = procserv(&["-f", "-L", "log", "-p", "pid", "unix:s", "/bin/sh", "-c"]);
+    command.arg(script).current_dir(&dir);
+    let mut server = on_terminal(command, pty.slave);
+    let running = Daemon(server.id() as i32);
+    let logged = || std::fs::read(dir.path().join("log")).unwrap_or_default();
+    until(|| logged().ends_with(b"ready\r\n"));
+
+    let mut client = UnixStream::connect(dir.path().join("s")).unwrap();
+    client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+    client.write_all(b"\n").unwrap();
+    let printed: String = (1..=3_000_000).map(|n| format!("{n}\r\n")).collect();
+    let printed = printed + "done\r\n";
+    let mut seen = Vec::new();
+    let mut piece = [0; 1 << 16];
+    while !seen.ends_with(b"\r\ndone\r\n") {
+        let n = client.read(&mut piece).unwrap();
+        assert_ne!(n, 0);
+        seen.extend_from_slice(&piece[..n]);
+    }
+    assert!(seen.ends_with(printed.as_bytes()));
+    until(|| logged().ends_with(printed.as_bytes()));
+
+    let status = std::fs::read_to_string(format!("/proc/{}/status", running.0)).unwrap();
+    let most = status.split("VmHWM:").nth(1).unwrap();
+    let most: usize = most.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(most * 1024 < printed.len(), "{most} kB");
+
+    let mut terminal = std::fs::File::from(pty.master);
+    let mut screen = Vec::new();
+    while !String::from_utf8_lossy(&screen).contains("bytes of output are missing here") {
+        let n = terminal.read(&mut piece).unwrap();
+        screen.extend_from_slice(&piece[..n]);
+    }
+    running.signal(nix::sys::signal::Signal::SIGTERM);
+    // To the end of the terminal, which has the server's last words.
+    while let Ok(n @ 1..) = terminal.read(&mut piece) {
+        screen.extend_from_slice(&piece[..n]);
+    }
+    let screen = String::from_utf8_lossy(&screen);
+    let after = screen.split(" bytes of output are missing here").nth(1);
+    assert!(after.unwrap().contains("is shutting down"), "{after:?}");
+    assert_eq!(server.wait().unwrap().code(), Some(0));
+}
+
+#[test]
+fn sigterm_ends_it_while_the_terminal_takes_nothing() {
+    let args = [
+        &["-f", "-d"][..],
+        &["-f", "-L", "no/log"],
+        &["-d", "-L", "log"],
+    ];
+    let servers = args.map(|args| {
+        let dir = tempfile::tempdir().unwrap();
+        let pty = terminal();
+        fill(&pty.slave);
+        let mut command = procserv(args);
+        command
+            .args(["-p", "pid", "unix:s", "/bin/cat"])
+            .current_dir(&dir);
+        (on_terminal(command, pty.slave), dir, pty.master)
+    });
+    for (server, dir, _) in &servers {
+        until(|| dir.path().join("pid").exists());
+        let pid = nix::unistd::Pid::from_raw(server.id() as i32);
+        nix::sys::signal::kill(pid, nix::sys::signal::SIGTERM).unwrap();
+    }
+    for (mut server, dir, _unread) in servers {
+        until(|| server.try_wait().unwrap().is_some());
+        assert_eq!(server.wait().unwrap().code(), Some(0));
+        assert!(!dir.path().join("pid").exists());
+    }
+}
+
+#[test]
+fn sigterm_ends_it_while_stdout_takes_nothing() {
+    let (_unread, stdout) = std::io::pipe().unwrap();
+    fill(&stdout);
 
     let dir = tempfile::tempdir().unwrap();
     let mut server = procserv(&["-f", "-L", "-", "-p", "pid", "unix:s", "/bin/sh", "-c"])

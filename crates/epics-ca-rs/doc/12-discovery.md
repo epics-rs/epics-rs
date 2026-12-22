@@ -139,12 +139,12 @@ lets the IOC do it itself:
   IOC stops before the delete is done, or when the host's `A` records are
   missing or are not addresses of the machine the IOC runs on, as in a
   container: the IOC cannot tell then whether the port is still in use;
-- an `UPDATE` that fails is logged, with the response code if the DNS server
-  refused it, or else with the reason, such as a refused connection, and
-  with what to check. A registration is then tried again every `keepalive`
-  interval until the server takes it; a delete is not. The IOC's console,
-  where `softioc-rs` shows nothing of the log, says once that the
-  registration fails, why and what to check, and once that it works again.
+- an `UPDATE` that fails is logged at INFO, with the response code if the DNS
+  server refused it, or else with the reason, such as a refused connection,
+  and with what to check. A registration is then tried again every
+  `keepalive` interval until the server takes it; a delete is not. The IOC's
+  console says once that the registration fails, why and what to check, and
+  once that it works again.
   In between it says more only when the server does something else: it gives
   no answer, for whatever reason, it answers with another response code, or
   its answer is not valid, such as one with a wrong signature. Only settings

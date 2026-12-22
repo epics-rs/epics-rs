@@ -5,7 +5,7 @@
 
 use fact_budget::FACT_BUDGET;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ExitStatus, Stdio};
@@ -13,6 +13,7 @@ use std::time::Duration;
 
 struct Ioc {
     process: Child,
+    port: u16,
     /// The port its beacons go to.
     _repeater: named_port::HeldPort,
 }
@@ -78,17 +79,26 @@ fn on_a_terminal(args: &[&str]) -> (Ioc, File) {
             Ok(())
         });
     }
-    let ioc = Ioc {
+    let mut ioc = Ioc {
         process: command.spawn().unwrap(),
+        port: 0,
         _repeater: repeater,
     };
     let mut console = Vec::new();
     let mut read = [0; 4096];
-    while !String::from_utf8_lossy(&console).contains("iocRun: All initialization complete") {
+    loop {
         let n = master.read(&mut read).unwrap();
         console.extend_from_slice(&read[..n]);
+        let text = String::from_utf8_lossy(&console);
+        let port = text.split_once("TCP on port ").and_then(|(_, rest)| {
+            let (port, _) = rest.split_once(',')?;
+            port.parse().ok()
+        });
+        if let (Some(port), true) = (port, text.contains("iocRun: All initialization complete")) {
+            ioc.port = port;
+            return (ioc, master);
+        }
     }
-    (ioc, master)
 }
 
 #[test]
@@ -98,6 +108,25 @@ fn a_softioc_without_a_shell_outlives_its_terminal() {
     // absence-window: an IOC that runs on shows nothing to wait for.
     let ended = ioc.ended(Duration::from_millis(500));
     assert_eq!(ended, None, "it died with its terminal");
+}
+
+/// A bad client makes the server warn on the closed terminal.
+#[test]
+fn it_serves_on_after_a_warning_its_terminal_cannot_take() {
+    use crate::softioc_shows_its_warnings::{BAD_VERSION, VERSION_AND_ECHO};
+
+    let (ioc, terminal) = on_a_terminal(&["-S"]);
+    drop(terminal);
+    let answer = |request: &[u8]| {
+        let mut circuit = std::net::TcpStream::connect(("127.0.0.1", ioc.port)).unwrap();
+        circuit.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        circuit.write_all(request).unwrap();
+        // CA_PROTO_VERSION comes first, whatever was sent.
+        let mut read = [0u8; 32];
+        circuit.read_exact(&mut read).map(|()| read[17])
+    };
+    answer(&BAD_VERSION).expect_err("a bad VERSION ends the circuit");
+    assert_eq!(answer(&VERSION_AND_ECHO).expect("an echo"), 23);
 }
 
 #[test]

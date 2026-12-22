@@ -172,6 +172,7 @@ mod softioc_outlives_its_terminal;
 mod softioc_pini_order;
 mod softioc_prompt_ioc_init_starts_the_ca_server;
 mod softioc_resolves_a_ca_link;
+mod softioc_shows_its_warnings;
 mod softioc_spawn_verdict;
 mod softioc_undeclared_json_link_type;
 mod softioc_verbose_brackets_the_script_and_iocinit;

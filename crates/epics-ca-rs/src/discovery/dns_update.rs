@@ -252,7 +252,7 @@ async fn run(
         Ok(()) => tracing::info!(zone = %reg.zone, instance = %reg.instance,
             "DNS UPDATE: unregistered on shutdown"),
         Err(e) => {
-            tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed");
+            tracing::info!(error = %e, "DNS UPDATE delete on shutdown failed");
             errlog_sev_vprintf(
                 ErrlogSevEnum::Major,
                 format_args!(
@@ -278,7 +278,8 @@ struct Open {
 }
 
 /// Every attempt to register is made here, so that only an UPDATE the server
-/// took is logged and counted as a registration.
+/// took is logged and counted as a registration. A failure is logged at INFO:
+/// [`Registration::register`] warns of it, once and not at every retry.
 async fn keep_registered(
     registration: &Registration,
     reg: &DnsRegistration,
@@ -299,11 +300,11 @@ async fn keep_registered(
                 }
             }
             Err(e) if registered_tx.is_none() => {
-                tracing::warn!(error = %e, "DNS UPDATE refresh failed");
+                tracing::info!(error = %e, "DNS UPDATE refresh failed");
                 metrics::counter!("ca_server_dns_update_refresh_failures_total").increment(1);
             }
             Err(e) => {
-                tracing::warn!(error = %e, retry_in = ?reg.keepalive.get(),
+                tracing::info!(error = %e, retry_in = ?reg.keepalive.get(),
                     "DNS UPDATE registration failed");
             }
         }

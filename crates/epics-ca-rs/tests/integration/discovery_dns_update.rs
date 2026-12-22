@@ -1286,7 +1286,7 @@ async fn a_registration_that_fails_at_boot_is_tried_until_the_server_takes_it() 
             dns.requests.lock().unwrap().len() >= 2
         })
         .await;
-        assert!(seen.logged(&["WARN", "registration failed", &server, logged]));
+        assert!(seen.logged(&["INFO", "registration failed", &server, logged]));
         assert!(!seen.logged(&["DNS UPDATE: registered"]));
         assert_eq!(seen.count(REGISTERED), 0);
 
@@ -1302,8 +1302,7 @@ async fn a_registration_that_fails_at_boot_is_tried_until_the_server_takes_it() 
     }
 }
 
-/// `softioc-rs` shows nothing of the log. Each phase below lasts for several
-/// attempts.
+/// Each phase below lasts for several attempts.
 #[tokio::test]
 async fn the_console_says_each_change_of_a_registration_once() {
     if own_process::rerun_with_env::<&str>(&[]) {
@@ -2479,7 +2478,7 @@ async fn an_unsigned_refusal_of_a_signed_update_names_the_code() {
     .await
     .unwrap();
 
-    assert!(seen.logged(&["WARN", "registration failed", "(rcode 9)"]));
+    assert!(seen.logged(&["INFO", "registration failed", "(rcode 9)"]));
     let requests = dns.requests.lock().unwrap();
     assert_eq!(requests[0].op_code(), OpCode::Update);
     assert!(!requests[0].signature().is_empty(), "the UPDATE is signed");
@@ -2527,7 +2526,7 @@ async fn a_refused_delete_at_shutdown_is_logged_with_its_code() {
     drop(DnsUpdater::register(registration(&dns)).await.unwrap());
 
     until("the refused delete is logged", &seen, || {
-        seen.logged(&["WARN", "delete on shutdown failed", "(rcode 5)"])
+        seen.logged(&["INFO", "delete on shutdown failed", "(rcode 5)"])
     })
     .await;
     assert!(!seen.logged(&["unregistered on shutdown"]));
@@ -2635,7 +2634,7 @@ async fn no_record_comes_back_from_a_registration_that_shutdown_overtook() {
         updater.shutdown().await;
 
         assert_eq!(dns.records(), [""; 0], "{state}: after the shutdown");
-        assert!(seen.logged(&["WARN", "records are deleted", "still unanswered"]));
+        assert!(seen.logged(&["INFO", "records are deleted", "still unanswered"]));
         assert!(!seen.logged(&["unregistered on shutdown"]));
         let (adds, deletes) = (count(&dns, is_add), count(&dns, is_delete));
         late.store(true, Ordering::Relaxed);
@@ -2688,7 +2687,7 @@ async fn a_server_that_answers_nothing_is_sent_sixteen_updates_and_no_more() {
     .await
     .unwrap();
     until("an attempt that sends nothing", &seen, || {
-        seen.logged(&["WARN", "registration failed", "sending no more"])
+        seen.logged(&["INFO", "registration failed", "sending no more"])
     })
     .await;
     assert_eq!(count(&dns, is_add), 16);
@@ -2729,6 +2728,6 @@ async fn a_server_that_never_answers_holds_shutdown_for_two_seconds() {
         let took = begun.elapsed();
         let bound = Duration::from_secs(2)..Duration::from_millis(2100);
         assert!(bound.contains(&took), "{state}: {took:?}");
-        assert!(seen.logged(&["WARN", "delete on shutdown failed", "no answer in time"]));
+        assert!(seen.logged(&["INFO", "delete on shutdown failed", "no answer in time"]));
     }
 }

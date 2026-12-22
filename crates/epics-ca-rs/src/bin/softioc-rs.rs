@@ -1144,6 +1144,10 @@ impl Failure {
 #[cfg(tokio_backend)]
 #[epics_base_rs::epics_main(worker_threads = 1)]
 async fn main() -> std::process::ExitCode {
+    // WARN and up: at INFO every client that connects prints a line.
+    epics_base_rs::runtime::log::install_console_subscriber_from(
+        epics_base_rs::runtime::log::ErrlogSevEnum::Minor,
+    );
     let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
     // C's `case 'h'` (`softMain.cpp:165-168`) is the one arm that returns
     // from the loop before clap could have judged the rest of the line.

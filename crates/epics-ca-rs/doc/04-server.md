@@ -117,6 +117,12 @@ Record scanning is not the server's: the IOC core runs it
 interactive control. It ends with the shell, or with the server's error if
 the server ends before it is serving.
 
+The server reports through `tracing`, so a program without a subscriber shows
+none of it. `softioc-rs` prints WARN and ERROR on stderr. A client can cause
+some of these lines, so each place in the code that prints one has 200 lines at
+once and then one a second; the console says when lines are held back and how
+many.
+
 ## TCP listener (`tcp.rs::serve_tcp`)
 
 `bind_tcp_listeners` binds one listener per `EPICS_CAS_INTF_ADDR_LIST`

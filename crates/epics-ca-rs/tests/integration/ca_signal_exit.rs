@@ -413,9 +413,13 @@ pub(crate) mod registered_in_dns {
         /// Just before the next message on the connection.
         WithTheNext,
         Never,
+        /// Not taken: the answer is REFUSED.
+        RefusedAfter(Duration),
+        /// Not taken: the connection is closed.
+        ClosedAfter(Duration),
     }
 
-    /// A DNS server that refuses nothing.
+    /// A DNS server.
     pub(crate) struct Dns {
         pub(crate) addr: SocketAddr,
         arrived: Receiver<Message>,
@@ -441,20 +445,17 @@ pub(crate) mod registered_in_dns {
             }
         }
 
-        fn wait_for_an_add(&self) {
-            while records(
-                &self.arrived.recv_timeout(FACT_BUDGET).unwrap(),
-                DNSClass::IN,
-            )
-            .is_empty()
-            {}
+        pub(crate) fn wait_for_an_add(&self) {
+            while !is_an_add(&self.arrived.recv_timeout(FACT_BUDGET).unwrap()) {}
         }
 
         /// The records each UPDATE deleted after the last one that added any.
         pub(crate) fn withdrawn(&self) -> Vec<Vec<RecordType>> {
             let taken: Vec<_> = self.taken.try_iter().collect();
-            let adds = |message: &Message| !records(message, DNSClass::IN).is_empty();
-            let last_add = taken.iter().rposition(adds).expect("no record was added");
+            let last_add = taken
+                .iter()
+                .rposition(is_an_add)
+                .expect("no record was added");
             let deletes = taken[last_add..].iter();
             let deletes = deletes.map(|message| records(message, DNSClass::NONE));
             deletes.filter(|types| !types.is_empty()).collect()
@@ -480,23 +481,41 @@ pub(crate) mod registered_in_dns {
                     std::thread::sleep(delay);
                     held.push(message);
                     for message in held.drain(..) {
-                        let (id, op) = (message.id(), message.op_code());
+                        let answer = answer_to(&message, ResponseCode::NoError);
                         // Before the answer, so all that a client had answered
                         // is here once it is gone.
                         let _ = taken.send(message);
-                        let answer = Message::error_msg(id, op, ResponseCode::NoError);
-                        let answer = answer.to_vec().unwrap();
-                        let len = u16::try_from(answer.len()).unwrap().to_be_bytes();
-                        let _ = conn.write_all(&[&len[..], &answer].concat());
+                        let _ = conn.write_all(&answer);
                     }
                 }
                 Answer::WithTheNext => held.push(message),
                 Answer::Never => {}
+                Answer::RefusedAfter(delay) => {
+                    // not-a-wait: the time the server takes
+                    std::thread::sleep(delay);
+                    let _ = conn.write_all(&answer_to(&message, ResponseCode::Refused));
+                }
+                Answer::ClosedAfter(delay) => {
+                    // not-a-wait: the time the server takes
+                    std::thread::sleep(delay);
+                    return;
+                }
             }
         }
     }
 
+    fn answer_to(message: &Message, code: ResponseCode) -> Vec<u8> {
+        let answer = Message::error_msg(message.id(), message.op_code(), code);
+        let answer = answer.to_vec().unwrap();
+        let len = u16::try_from(answer.len()).unwrap().to_be_bytes();
+        [&len[..], &answer].concat()
+    }
+
     /// The types of the records an UPDATE adds (`IN`) or deletes (`NONE`).
+    pub(crate) fn is_an_add(message: &Message) -> bool {
+        !records(message, DNSClass::IN).is_empty()
+    }
+
     fn records(message: &Message, class: DNSClass) -> Vec<RecordType> {
         let updates = message.name_servers().iter();
         let updates = updates.filter(|record| record.dns_class() == class);
@@ -1003,7 +1022,7 @@ pub(crate) mod registered_in_dns {
     fn check_while_registering(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
         for late in [true, false] {
             let dns = Dns::start(move |message| match late {
-                true if records(message, DNSClass::IN).is_empty() => Answer::After(Duration::ZERO),
+                true if !is_an_add(message) => Answer::After(Duration::ZERO),
                 true => Answer::WithTheNext,
                 false => Answer::Never,
             });

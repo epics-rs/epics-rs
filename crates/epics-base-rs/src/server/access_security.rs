@@ -37,6 +37,9 @@ pub struct AccessChecked {
     /// to honour `TRAPWRITE` / `NOTRAPWRITE`.
     rule_was_trap: bool,
     stamp: PolicyStamp,
+    /// The phase a [`AccessGate::paired`] gate checked with, for
+    /// [`AcfPairCell::pair_of`]; `None` for any other gate.
+    pair: Option<std::sync::Arc<AsPhase>>,
     // Private nominal type; external crates cannot construct
     // `AccessSeal` and therefore cannot fabricate `AccessChecked`
     // via struct literal.
@@ -80,20 +83,20 @@ impl AccessChecked {
     /// Whether `gate` still decides by the policy this check was made
     /// under, as its own check cache judges an entry.
     pub fn is_current(&self, gate: &AccessGate) -> bool {
-        self.stamp == gate.stamp(gate.config().as_ref())
+        self.stamp == gate.stamp(gate.phase().as_deref())
     }
 }
 
 /// What a check's result depends on besides its key: the gate's
 /// `acl_version`, the ASG-field-change generation ([`asg_change_generation`]
 /// — the resolver reads `record.ASG`, and the `INP*` watcher bumps it after
-/// publishing a state), and the identity of the ACF config `Arc` (so a cell
-/// swap that forgot to bump the version still differs), 0 with none.
+/// publishing a state), and which phase of the cell it read (so a cell swap
+/// that forgot to bump the version still differs), 0 with no cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PolicyStamp {
     acl_version: u64,
     asg_generation: u64,
-    cfg_ident: usize,
+    phase: u64,
 }
 
 /// Per-source access policy holder. Wraps an optional
@@ -198,6 +201,14 @@ pub type AsgAslResolver = std::sync::Arc<
         + Sync,
 >;
 
+/// The ASG and ASL of every PV of a source, as data replaced together with
+/// the ACF whose groups it names: a gateway's pvlist. An [`AcfPairCell`]
+/// publishes the two as one.
+pub trait AsgMap: std::any::Any + Send + Sync {
+    /// The ASG and ASL `pv_name` is checked by.
+    fn asg_asl(&self, pv_name: &[u8]) -> (String, u8);
+}
+
 /// The shared Access Security policy cell — one per server, cloned into every
 /// [`AccessGate`] built from it.
 ///
@@ -250,11 +261,32 @@ struct AcfShared {
 /// C's `firstTime` (`asDbLib.c:42`) and `asActive` (`asLibRoutines.c:44`)
 /// with the policy they gate, as one state of one cell. Every combination is
 /// reachable and means one thing.
+#[derive(Clone)]
 struct AsPhase {
+    /// Which phase of the process this is: never used again, as the address of
+    /// a dropped one is.
+    number: u64,
+    /// The number of its cell's first phase, which every later one keeps.
+    cell: u64,
     /// C `firstTime`: no `asInit` has run on this cell since it was made or
     /// shut down.
     first_time: bool,
     active: AsActive,
+    /// What the cell of an [`AcfPairCell`] holds beside its policy, `None` in
+    /// any other. Only that type's stores replace it.
+    map: Option<std::sync::Arc<dyn AsgMap>>,
+}
+
+/// Never written once it is published, whatever its map holds: an
+/// [`AccessChecked`] with one is as unwind-safe as any other.
+impl std::panic::RefUnwindSafe for AsPhase {}
+
+impl std::fmt::Debug for AsPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AsPhase")
+            .field("number", &self.number)
+            .finish_non_exhaustive()
+    }
 }
 
 /// C `asActive` with the policy it stands for.
@@ -276,6 +308,30 @@ impl AsPhase {
         match &self.active {
             AsActive::Policy(policy) => Some(policy),
             AsActive::No | AsActive::Cleared => None,
+        }
+    }
+
+    fn next_number() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// This phase as the next of its cell.
+    fn next(self) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            number: Self::next_number(),
+            ..self
+        })
+    }
+}
+
+impl AsActive {
+    /// What [`AcfCell::store`] of `value` makes of this.
+    fn storing(&self, value: Option<std::sync::Arc<AccessSecurityConfig>>) -> Self {
+        match (self, value) {
+            (_, Some(policy)) => AsActive::Policy(policy),
+            (AsActive::No, None) => AsActive::No,
+            (AsActive::Policy(_) | AsActive::Cleared, None) => AsActive::Cleared,
         }
     }
 }
@@ -316,6 +372,28 @@ fn load_ident(policy: Option<&std::sync::Arc<AccessSecurityConfig>>) -> usize {
 }
 
 impl AcfCell {
+    fn holding(
+        policy: Option<std::sync::Arc<AccessSecurityConfig>>,
+        map: Option<std::sync::Arc<dyn AsgMap>>,
+    ) -> Self {
+        let number = AsPhase::next_number();
+        let phase = AsPhase {
+            number,
+            cell: number,
+            first_time: true,
+            active: AsActive::No.storing(policy),
+            map,
+        };
+        Self(std::sync::Arc::new(AcfShared {
+            phase: arc_swap::ArcSwap::from_pointee(phase),
+            transition: Default::default(),
+            served: Default::default(),
+            served_cv: Default::default(),
+            served_notify: tokio::sync::Notify::new(),
+            watchers: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
     /// Snapshot the current policy as an owned `Option<Arc<..>>`.
     pub fn load_full(&self) -> Option<std::sync::Arc<AccessSecurityConfig>> {
         self.0.phase.load().policy().cloned()
@@ -331,14 +409,9 @@ impl AcfCell {
     /// but leaves access security on, so a later `asInit` reloads the file.
     pub fn store(&self, value: Option<std::sync::Arc<AccessSecurityConfig>>) {
         self.transition(|phase| {
-            let active = match (&phase.active, value) {
-                (_, Some(policy)) => AsActive::Policy(policy),
-                (AsActive::No, None) => AsActive::No,
-                (AsActive::Policy(_) | AsActive::Cleared, None) => AsActive::Cleared,
-            };
             Some(AsPhase {
-                first_time: phase.first_time,
-                active,
+                active: phase.active.storing(value),
+                ..phase.clone()
             })
         });
         notify_asg_field_changed();
@@ -351,7 +424,7 @@ impl AcfCell {
         let Some(next) = next(&self.0.phase.load()) else {
             return false;
         };
-        self.0.phase.store(std::sync::Arc::new(next));
+        self.0.phase.store(next.next());
         true
     }
 
@@ -366,8 +439,8 @@ impl AcfCell {
     ) -> bool {
         let replaced = self.transition(|phase| match &phase.active {
             AsActive::Policy(p) if std::sync::Arc::ptr_eq(p, from) => Some(AsPhase {
-                first_time: phase.first_time,
                 active: AsActive::Policy(std::sync::Arc::new(derived)),
+                ..AsPhase::clone(phase)
             }),
             _ => None,
         });
@@ -394,10 +467,11 @@ impl AcfCell {
         let source = self.0.transition.lock();
         let phase = self.0.phase.load();
         let start = if phase.first_time {
-            self.0.phase.store(std::sync::Arc::new(AsPhase {
+            let next = AsPhase {
                 first_time: false,
-                active: phase.active.clone(),
-            }));
+                ..AsPhase::clone(&phase)
+            };
+            self.0.phase.store(next.next());
             AsInitStart::First
         } else if matches!(phase.active, AsActive::No) {
             AsInitStart::NotActive
@@ -410,10 +484,11 @@ impl AcfCell {
     /// C `asShutdown` (`asDbLib.c:157-164`) for this cell: the policy freed
     /// and `firstTime` TRUE again. The source stays, as C's `pacf` does.
     pub(crate) fn shut_down(&self) {
-        self.transition(|_| {
+        self.transition(|phase| {
             Some(AsPhase {
                 first_time: true,
                 active: AsActive::No,
+                ..phase.clone()
             })
         });
         notify_asg_field_changed();
@@ -479,17 +554,110 @@ impl AcfCell {
 /// is [`PvDatabase::acf`](crate::server::database::PvDatabase::acf), which
 /// every server and shell of that database is handed.
 pub fn new_acf_cell(initial: Option<AccessSecurityConfig>) -> AcfCell {
-    AcfCell(std::sync::Arc::new(AcfShared {
-        phase: arc_swap::ArcSwap::from_pointee(AsPhase {
-            first_time: true,
-            active: initial.map_or(AsActive::No, |c| AsActive::Policy(std::sync::Arc::new(c))),
-        }),
-        transition: Default::default(),
-        served: Default::default(),
-        served_cv: Default::default(),
-        served_notify: tokio::sync::Notify::new(),
-        watchers: std::sync::atomic::AtomicBool::new(false),
-    }))
+    AcfCell::holding(initial.map(std::sync::Arc::new), None)
+}
+
+/// An [`AcfCell`] that publishes with each ACF the `M` naming the group of
+/// every PV: a reload of both is one store, and a check through
+/// [`AccessGate::paired`] applies the two it found published together.
+pub struct AcfPairCell<M> {
+    cell: AcfCell,
+    /// [`AsPhase::cell`] of every phase of `cell`.
+    id: u64,
+    map: std::marker::PhantomData<fn() -> M>,
+}
+
+impl<M> Clone for AcfPairCell<M> {
+    fn clone(&self) -> Self {
+        Self {
+            cell: self.cell.clone(),
+            id: self.id,
+            map: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<M: AsgMap> AcfPairCell<M> {
+    pub fn new(acf: Option<std::sync::Arc<AccessSecurityConfig>>, map: std::sync::Arc<M>) -> Self {
+        let cell = AcfCell::holding(acf, Some(map));
+        let id = cell.0.phase.load().cell;
+        Self {
+            cell,
+            id,
+            map: std::marker::PhantomData,
+        }
+    }
+
+    /// The cell of the ACF. A policy stored there, or derived from the one it
+    /// holds, keeps the map.
+    pub fn acf(&self) -> &AcfCell {
+        &self.cell
+    }
+
+    /// The pair in force.
+    pub fn load(&self) -> AcfPair<M> {
+        AcfPair {
+            phase: self.cell.0.phase.load_full(),
+            map: std::marker::PhantomData,
+        }
+    }
+
+    /// The pair `checked` was made with, whatever is in force by now; the
+    /// pair in force for a check no [`AccessGate::paired`] gate of this cell
+    /// made.
+    pub fn pair_of(&self, checked: &AccessChecked) -> AcfPair<M> {
+        match &checked.pair {
+            Some(phase) if phase.cell == self.id => AcfPair {
+                phase: phase.clone(),
+                map: std::marker::PhantomData,
+            },
+            _ => self.load(),
+        }
+    }
+
+    /// [`AcfCell::store`] of `acf`, with `map` in the same store.
+    pub fn store(&self, acf: Option<std::sync::Arc<AccessSecurityConfig>>, map: std::sync::Arc<M>) {
+        self.cell.transition(|phase| {
+            Some(AsPhase {
+                active: phase.active.storing(acf),
+                map: Some(map),
+                ..*phase
+            })
+        });
+        notify_asg_field_changed();
+    }
+
+    /// Replace the map and keep the ACF, signalled as [`Self::store`] is.
+    pub fn store_map(&self, map: std::sync::Arc<M>) {
+        self.cell.transition(|phase| {
+            Some(AsPhase {
+                map: Some(map),
+                ..phase.clone()
+            })
+        });
+        notify_asg_field_changed();
+    }
+}
+
+/// An ACF and the map published with it, as one [`AcfPairCell::load`] found
+/// them.
+pub struct AcfPair<M> {
+    phase: std::sync::Arc<AsPhase>,
+    map: std::marker::PhantomData<fn() -> M>,
+}
+
+impl<M: AsgMap> AcfPair<M> {
+    pub fn acf(&self) -> Option<&std::sync::Arc<AccessSecurityConfig>> {
+        self.phase.policy()
+    }
+
+    pub fn map(&self) -> &M {
+        self.phase
+            .map
+            .as_deref()
+            .and_then(|map| (map as &dyn std::any::Any).downcast_ref())
+            .expect("an AcfPairCell<M> is made with an M and stores no other map")
+    }
 }
 
 /// `db`'s policy cell with its watchers running ([`start_acf_watchers`]),
@@ -1013,14 +1181,21 @@ enum AccessGateInner {
     /// policy attached" — the gate then issues permissive tokens
     /// (level = `ReadWrite`) so legacy behaviour is preserved when
     /// the operator hasn't loaded an ACF file.
-    Required {
-        acf: AcfCell,
-        resolver: AsgAslResolver,
-    },
+    Required { acf: AcfCell, groups: PvGroups },
     /// Always-permissive. Used by sources that have no security
     /// boundary by design (composite test fixtures, ControlSource
     /// for gateway diagnostic PVs, etc.).
     Open,
+}
+
+/// Where an [`AccessGateInner::Required`] gate finds a PV's ASG and ASL.
+#[derive(Clone)]
+enum PvGroups {
+    /// A resolver of the gate's own, whatever its cell holds.
+    Resolver(AsgAslResolver),
+    /// The map in the phase the check reads its policy from: the cell is an
+    /// [`AcfPairCell`]'s.
+    InCell,
 }
 
 impl AccessGate {
@@ -1047,8 +1222,27 @@ impl AccessGate {
         resolver: AsgAslResolver,
         acl_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
     ) -> Self {
+        Self::over(acf, PvGroups::Resolver(resolver), acl_version)
+    }
+
+    /// Build a gate whose every check applies one pair `cell` held: its ACF,
+    /// by the ASG and ASL its map names. [`AcfPairCell::pair_of`] gives that
+    /// pair back for the check. Allocates a fresh `acl_version` counter.
+    pub fn paired<M: AsgMap>(cell: &AcfPairCell<M>) -> Self {
+        Self::over(
+            cell.acf().clone(),
+            PvGroups::InCell,
+            std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        )
+    }
+
+    fn over(
+        acf: AcfCell,
+        groups: PvGroups,
+        acl_version: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
         Self {
-            inner: AccessGateInner::Required { acf, resolver },
+            inner: AccessGateInner::Required { acf, groups },
             acl_version: AclVersionSource::Atomic(acl_version),
             check_cache: std::sync::Arc::new(parking_lot::RwLock::new(HashMap::new())),
         }
@@ -1115,20 +1309,29 @@ impl AccessGate {
         }
     }
 
-    /// The ACF config this gate decides by: `None` for an `Open` gate or an
-    /// unattached cell.
-    fn config(&self) -> Option<std::sync::Arc<AccessSecurityConfig>> {
+    /// The phase of its cell this gate decides by, `None` for an `Open` gate.
+    fn phase(&self) -> Option<std::sync::Arc<AsPhase>> {
         match &self.inner {
             AccessGateInner::Open => None,
-            AccessGateInner::Required { acf, .. } => acf.load_full(),
+            AccessGateInner::Required { acf, .. } => Some(acf.0.phase.load_full()),
         }
     }
 
-    fn stamp(&self, cfg: Option<&std::sync::Arc<AccessSecurityConfig>>) -> PolicyStamp {
+    fn is_paired(&self) -> bool {
+        matches!(
+            self.inner,
+            AccessGateInner::Required {
+                groups: PvGroups::InCell,
+                ..
+            }
+        )
+    }
+
+    fn stamp(&self, phase: Option<&AsPhase>) -> PolicyStamp {
         PolicyStamp {
             acl_version: self.acl_version(),
             asg_generation: asg_change_generation(),
-            cfg_ident: cfg.map_or(0, |cfg| std::sync::Arc::as_ptr(cfg) as usize),
+            phase: phase.map_or(0, |phase| phase.number),
         }
     }
 
@@ -1160,12 +1363,20 @@ impl AccessGate {
         authority: &str,
     ) -> AccessChecked {
         let pv_name = pv_name.into();
-        let cfg = self.config();
+        let phase = self.phase();
         // Stamped BEFORE the compute, so a change racing it invalidates the
         // result instead of being lost.
-        let stamp = self.stamp(cfg.as_ref());
-        let (level, rule_was_trap) = match (&self.inner, cfg) {
-            (AccessGateInner::Required { resolver, .. }, Some(cfg)) => {
+        let stamp = self.stamp(phase.as_deref());
+        let pair = if self.is_paired() {
+            phase.clone()
+        } else {
+            None
+        };
+        let policy = phase
+            .as_deref()
+            .and_then(|phase| Some((phase, phase.policy()?)));
+        let (level, rule_was_trap) = match (&self.inner, policy) {
+            (AccessGateInner::Required { groups, .. }, Some((in_force, cfg))) => {
                 let key = CheckKey {
                     pv_name: pv_name.clone(),
                     host: host.to_string(),
@@ -1182,10 +1393,18 @@ impl AccessGate {
                         level: hit.level,
                         rule_was_trap: hit.rule_was_trap,
                         stamp,
+                        pair,
                         _seal: AccessSeal,
                     };
                 }
-                let (asg, asl) = resolver(pv_name.clone()).await;
+                let (asg, asl) = match groups {
+                    PvGroups::Resolver(resolver) => resolver(pv_name.clone()).await,
+                    PvGroups::InCell => in_force
+                        .map
+                        .as_ref()
+                        .expect("a paired gate's cell is an AcfPairCell's, which holds a map")
+                        .asg_asl(&pv_name),
+                };
                 let (level, rule_was_trap) =
                     cfg.compute_for_name(&asg, host, user.as_ref(), roles, asl, method, authority);
                 let mut cache = self.check_cache.write();
@@ -1212,6 +1431,7 @@ impl AccessGate {
             level,
             rule_was_trap,
             stamp,
+            pair,
             _seal: AccessSeal,
         }
     }
@@ -1269,7 +1489,7 @@ ASG(DEFAULT) {
 
     /// The gate's check cache must not outlive its policy: a cell swap
     /// (ACF reload) has to miss even when the caller forgets the
-    /// `bump_acl_version` convention — the config-`Arc` identity stamp
+    /// `bump_acl_version` convention — the phase number in the stamp
     /// is what closes that path. The pre-swap repeat exercises the hit
     /// path against the same policy.
     #[epics_macros_rs::epics_test]
@@ -1339,6 +1559,125 @@ ASG(DEFAULT) {
                 .await
                 .is_current(&gate)
         );
+    }
+
+    /// Every PV in one group.
+    struct AllIn(&'static str);
+
+    impl AsgMap for AllIn {
+        fn asg_asl(&self, _pv_name: &[u8]) -> (String, u8) {
+            (self.0.to_string(), 0)
+        }
+    }
+
+    /// An ACF whose group `writable` alone may write, of the two `AllIn`s
+    /// the pair tests use.
+    fn writable_group(writable: &str) -> Option<Arc<AccessSecurityConfig>> {
+        let read_only = if writable == "ONE" { "TWO" } else { "ONE" };
+        let acf = format!(
+            "ASG(DEFAULT)\nASG({writable}) {{\n RULE(1, READ)\n RULE(1, WRITE)\n}}\n\
+             ASG({read_only}) {{\n RULE(1, READ)\n}}\n"
+        );
+        Some(Arc::new(parse_acf(&acf).unwrap()))
+    }
+
+    async fn check_x(gate: &AccessGate) -> AccessChecked {
+        gate.check("x", "h", "u", "anonymous", "").await
+    }
+
+    /// Both pairs grant READ and no WRITE; the ACF of either with the map of
+    /// the other grants WRITE.
+    #[epics_macros_rs::epics_test]
+    async fn a_check_racing_a_pair_store_never_sees_one_half_new() {
+        const RELOADS: usize = 20_000;
+        let pairs = [("ONE", "TWO"), ("TWO", "ONE")]
+            .map(|(writable, group)| (writable_group(writable), Arc::new(AllIn(group))));
+        let [(acf, map), _] = &pairs;
+        let cell = AcfPairCell::new(acf.clone(), map.clone());
+        let gate = AccessGate::paired(&cell);
+        let reloads = std::thread::spawn(move || {
+            for (acf, map) in pairs.iter().cycle().skip(1).take(RELOADS) {
+                cell.store(acf.clone(), map.clone());
+            }
+        });
+        while !reloads.is_finished() {
+            assert_eq!(check_x(&gate).await.level(), AccessLevel::Read);
+        }
+        reloads.join().unwrap();
+    }
+
+    /// Whatever changes the ACF of a pair alone leaves its map.
+    #[epics_macros_rs::epics_test]
+    async fn the_map_of_a_pair_outlives_every_change_of_its_acf() {
+        let first = writable_group("TWO");
+        let cell = AcfPairCell::new(first.clone(), Arc::new(AllIn("ONE")));
+        let gate = AccessGate::paired(&cell);
+        assert_eq!(check_x(&gate).await.level(), AccessLevel::Read);
+
+        let derived = AccessSecurityConfig::clone(&writable_group("ONE").unwrap());
+        assert!(cell.acf().replace_derived(first.as_ref().unwrap(), derived));
+        assert_eq!(check_x(&gate).await.level(), AccessLevel::ReadWrite);
+
+        cell.acf().store(first);
+        assert_eq!(check_x(&gate).await.level(), AccessLevel::Read);
+
+        drop(cell.acf().begin_as_init());
+        assert_eq!(check_x(&gate).await.level(), AccessLevel::Read);
+
+        cell.acf().shut_down();
+        assert_eq!(cell.load().map().0, "ONE");
+        cell.acf().store(writable_group("ONE"));
+        assert_eq!(check_x(&gate).await.level(), AccessLevel::ReadWrite);
+    }
+
+    /// A new map alone re-decides a cached check, by the ACF in force.
+    #[epics_macros_rs::epics_test]
+    async fn a_new_map_alone_ends_the_checks_made_by_the_old_one() {
+        let cell = AcfPairCell::new(writable_group("ONE"), Arc::new(AllIn("ONE")));
+        let gate = AccessGate::paired(&cell);
+        let checked = check_x(&gate).await;
+        assert_eq!(checked.level(), AccessLevel::ReadWrite);
+
+        cell.store_map(Arc::new(AllIn("TWO")));
+        assert!(!checked.is_current(&gate));
+        assert_eq!(check_x(&gate).await.level(), AccessLevel::Read);
+    }
+
+    /// `pair_of` a check is the pair that decided it, from the check cache
+    /// or not; the pair in force stands in for a check that no pair of this
+    /// cell decided.
+    #[epics_macros_rs::epics_test]
+    async fn a_check_gives_back_the_pair_it_was_made_with() {
+        let cell = AcfPairCell::new(writable_group("ONE"), Arc::new(AllIn("ONE")));
+        let paired = AccessGate::paired(&cell);
+        let computed = check_x(&paired).await;
+        let cached = check_x(&paired).await;
+        let resolver: AsgAslResolver = Arc::new(|_pv| Box::pin(async { ("ONE".to_string(), 0u8) }));
+        let resolved = check_x(&AccessGate::required(cell.acf().clone(), resolver)).await;
+        let of_another = AcfPairCell::new(None, Arc::new(AllIn("OTHER")));
+        let foreign = check_x(&AccessGate::paired(&of_another)).await;
+        let open = check_x(&AccessGate::open()).await;
+
+        cell.store(writable_group("TWO"), Arc::new(AllIn("TWO")));
+        for (checked, group) in [
+            (&computed, "ONE"),
+            (&cached, "ONE"),
+            (&resolved, "TWO"),
+            (&foreign, "TWO"),
+            (&open, "TWO"),
+        ] {
+            let pair = cell.pair_of(checked);
+            assert_eq!(pair.map().0, group);
+            let write = pair.acf().unwrap().check_access(group, "h", "u");
+            assert_eq!(write, AccessLevel::ReadWrite);
+        }
+    }
+
+    /// A check crosses `catch_unwind` whatever gate made it.
+    #[test]
+    fn a_check_is_unwind_safe() {
+        fn unwind_safe<T: std::panic::UnwindSafe + std::panic::RefUnwindSafe>() {}
+        unwind_safe::<AccessChecked>();
     }
 }
 

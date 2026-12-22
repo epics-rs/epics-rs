@@ -2083,6 +2083,17 @@ pub trait HeldUpstream: Send + Sync {
     /// not served to that peer.
     fn upstream_name(&self, name: &[u8], peer: SocketAddr) -> Option<RecordName>;
 
+    /// [`Self::upstream_name`] of the PV of `checked`, as it was when
+    /// `checked` was made: an upstream whose ACF and names change together
+    /// must not answer one by the old and the other by the new.
+    fn upstream_name_checked(
+        &self,
+        checked: &epics_pva_rs::server_native::source::AccessChecked,
+        peer: SocketAddr,
+    ) -> Option<RecordName> {
+        self.upstream_name(checked.pv_name().as_bytes(), peer)
+    }
+
     /// One GET of upstream PV `name`.
     fn read(&self, name: RecordName) -> UpstreamRead;
 }
@@ -2141,11 +2152,11 @@ impl<S: ChannelSource> GetHoldoff<S> {
     /// The upstream PV a GET of `name` by `ctx`'s peer reads, if the inner
     /// source admits that GET now.
     async fn admit(&self, name: &RecordName, ctx: &ChannelContext) -> Option<RecordName> {
-        let upstream = self.upstream.upstream_name(name.as_bytes(), ctx.peer)?;
-        self.inner
+        let checked = self
+            .inner
             .revalidate_read(name.as_bytes(), ctx.clone())
             .await?;
-        Some(upstream)
+        self.upstream.upstream_name_checked(&checked, ctx.peer)
     }
 
     /// The upstream GET a GET joins or issues, answered only while the inner
@@ -4466,6 +4477,99 @@ mod tests {
         );
         assert_eq!((a, b, c), (Some(2.0), Some(2.0), Some(2.0)));
         assert_eq!(reads(&layer, "PV"), 2);
+    }
+
+    /// A gateway source whose pvlist is replaced before and after each check
+    /// it makes, over counted upstream reads.
+    #[derive(Clone)]
+    struct Reloading {
+        src: GatewayChannelSource,
+        upstream: CountingUpstream,
+    }
+
+    impl Reloading {
+        fn send_gw_n_to(&self, ioc: &str) {
+            let list = format!(".* ALLOW\nGW:N ALIAS {ioc}\n");
+            let list = crate::pvlist::parse_pvlist(list, crate::pvlist::PvListSyntax::P4P).unwrap();
+            self.src.set_pvlist(Some(Arc::new(list)));
+        }
+    }
+
+    impl HeldUpstream for Reloading {
+        fn upstream_name(&self, name: &[u8], peer: SocketAddr) -> Option<RecordName> {
+            HeldUpstream::upstream_name(&self.src, name, peer)
+        }
+
+        fn upstream_name_checked(
+            &self,
+            checked: &AccessChecked,
+            peer: SocketAddr,
+        ) -> Option<RecordName> {
+            self.src.upstream_name_checked(checked, peer)
+        }
+
+        fn read(&self, name: RecordName) -> UpstreamRead {
+            self.upstream.read(name)
+        }
+    }
+
+    impl ChannelSource for Reloading {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            self.upstream.list_pvs()
+        }
+        async fn has_pv(&self, name: &[u8]) -> bool {
+            self.upstream.has_pv(name).await
+        }
+        async fn get_introspection(&self, name: &[u8]) -> Option<FieldDesc> {
+            self.upstream.get_introspection(name).await
+        }
+        async fn get_value(&self, name: &[u8]) -> Option<PvField> {
+            self.upstream.get_value(name).await
+        }
+        async fn put_value(&self, name: &[u8], value: PvField) -> Result<(), OpError> {
+            self.upstream.put_value(name, value).await
+        }
+        async fn is_writable(&self, name: &[u8]) -> bool {
+            self.upstream.is_writable(name).await
+        }
+        async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
+            self.upstream.subscribe(name).await
+        }
+        async fn revalidate_read(&self, name: &[u8], ctx: ChannelContext) -> Option<AccessChecked> {
+            self.send_gw_n_to("US:CHECKED");
+            let checked = self.src.revalidate_read(name, ctx).await;
+            self.send_gw_n_to("US:AFTER");
+            checked
+        }
+    }
+
+    /// A GET reads the upstream PV of the pvlist that admitted it, not of the
+    /// one a reload put in force just before or after.
+    #[tokio::test]
+    async fn a_held_get_reads_what_the_pvlist_of_its_check_names() {
+        use crate::pva_gateway::ChannelCache;
+        use epics_base_rs::runtime::task::Period;
+
+        let client = Arc::new(epics_pva_rs::client::PvaClient::builder().build());
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            client,
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let source = Reloading {
+            src: GatewayChannelSource::new(cache),
+            upstream: CountingUpstream::new(),
+        };
+        source.send_gw_n_to("US:BEFORE");
+        let layer = GetHoldoffLayer::new(
+            Duration::ZERO,
+            crate::test_reactor(),
+            Arc::new(source.clone()),
+        )
+        .layer(source.clone());
+        assert_eq!(get_from(&layer, "GW:N", test_ctx()).await, Some(1.0));
+        let reads = source.upstream.reads.lock().clone();
+        assert_eq!(reads, HashMap::from([(RecordName::from("US:CHECKED"), 1)]));
     }
 
     #[tokio::test]

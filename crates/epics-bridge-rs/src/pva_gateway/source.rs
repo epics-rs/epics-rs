@@ -23,11 +23,10 @@ use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwapOption;
 use parking_lot::Mutex;
 
 use epics_base_rs::runtime::task::Reactor;
-use epics_base_rs::server::access_security::AccessSecurityConfig;
+use epics_base_rs::server::access_security::{AccessSecurityConfig, AcfPairCell, AsgMap};
 // `AccessLevel` is referenced only by the `#[cfg(test)]` `acl_level`
 // introspection helper, so the import is gated to match.
 #[cfg(test)]
@@ -36,7 +35,6 @@ use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
 use epics_pva_rs::client_native::ops_v2::PutError;
 use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply, value_matches_descriptor};
-use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelControl, ChannelSource, FlatRead, MonitorStream, OpError,
     PutSink, SourceRead,
@@ -75,25 +73,33 @@ async fn get_upstream(client: &PvaClient, name: &str) -> Result<SourceRead, OpEr
         .map_err(upstream_op_error)
 }
 
-/// The ASG and ASL the gateway's ACF check uses for `name`. With no pvlist,
-/// and for a name the pvlist refuses, that is p4p's implicit `.* ALLOW`: the
-/// `DEFAULT` group at the pvlist's default level. The group is text, as
-/// p4p's syntax keeps no word that is not UTF-8.
-fn asg_asl(pvlist: Option<&PvList>, name: &[u8]) -> (String, u8) {
-    let m = pvlist
-        .and_then(|list| list.match_name(name))
-        .unwrap_or_else(|| PvListMatch {
-            resolved_name: name.into(),
-            asg: None,
-            asl: super::policy::PVLIST_SYNTAX.default_asl,
-            is_alias: false,
-        });
-    let asl = m.asl.clamp(0, u8::MAX.into()) as u8;
-    let asg = m.asg.map_or_else(
-        || "DEFAULT".to_string(),
-        |g| String::from_utf8_lossy(&g).into_owned(),
-    );
-    (asg, asl)
+/// The pvlist (p4p's per-server `pvlist`): which names each peer is answered
+/// for, the upstream name each forwards to, and the ASG/ASL of its ACF check.
+/// `None` serves every name unchanged.
+struct ServedNames(Option<Arc<PvList>>);
+
+impl AsgMap for ServedNames {
+    /// With no pvlist, and for a name the pvlist refuses, this is p4p's
+    /// implicit `.* ALLOW`: the `DEFAULT` group at the pvlist's default level.
+    /// The group is text, as p4p's syntax keeps no word that is not UTF-8.
+    fn asg_asl(&self, name: &[u8]) -> (String, u8) {
+        let m = self
+            .0
+            .as_ref()
+            .and_then(|list| list.match_name(name))
+            .unwrap_or_else(|| PvListMatch {
+                resolved_name: name.into(),
+                asg: None,
+                asl: super::policy::PVLIST_SYNTAX.default_asl,
+                is_alias: false,
+            });
+        let asl = m.asl.clamp(0, u8::MAX.into()) as u8;
+        let asg = m.asg.map_or_else(
+            || "DEFAULT".to_string(),
+            |g| String::from_utf8_lossy(&g).into_owned(),
+        );
+        (asg, asl)
+    }
 }
 
 /// Who a downstream PUT or RPC is to the upstream.
@@ -504,25 +510,21 @@ fn monitor_refusal(error: GwError) -> OpError {
 /// serving one downstream share one, as p4p's handlers for a server share
 /// its access engine, so one watcher and one gate version cover them all.
 struct SourcePolicy {
-    /// Gateway-side ACF. When set, every downstream GET / PUT / MONITOR is
-    /// gated through it BEFORE the upstream forward. `None` gates nothing
-    /// here, and the upstream IOC's ACF sees each peer only on a PUT or
-    /// RPC: reads reach it under the gateway's identity, so it cannot
-    /// refuse one peer a read it grants the gateway.
-    acf: AcfCell,
-    /// The pvlist (p4p's per-server `pvlist`): which names each peer is
-    /// answered for, the upstream name each forwards to, and the ASG/ASL
-    /// of its ACF check. `None` serves every name unchanged.
-    pvlist: Arc<ArcSwapOption<PvList>>,
-    /// Where SEARCH and CREATE_CHANNEL admission match `pvlist`.
+    /// Gateway-side ACF, with the pvlist it is enforced with. When set, every
+    /// downstream GET / PUT / MONITOR is gated through the ACF BEFORE the
+    /// upstream forward. `None` gates nothing here, and the upstream IOC's
+    /// ACF sees each peer only on a PUT or RPC: reads reach it under the
+    /// gateway's identity, so it cannot refuse one peer a read it grants the
+    /// gateway. An operation takes both from one load of the cell.
+    access: AcfPairCell<ServedNames>,
+    /// Where SEARCH and CREATE_CHANNEL admission match the pvlist.
     matching: SearchLane,
     /// Upstream names never forwarded: the gateway's own status PVs, which
     /// p4p bans on its clients so they never search for them (`gw.py:674-676`).
     banned: BannedNames,
-    /// Type-state-enforced access gate over `acf`, resolving ASG/ASL
-    /// through `pvlist` on every check.
+    /// Type-state-enforced access gate over `access`.
     gate: epics_base_rs::server::access_security::AccessGate,
-    /// Every ACF reaches the `INP*` watcher here before `acf` takes it.
+    /// Every ACF reaches the `INP*` watcher here before `access` takes it.
     publisher: PolicyPublisher,
     /// The pvlists of the stores not yet in force, each under its store's
     /// number: [`Self::enforce`] takes them.
@@ -597,10 +599,8 @@ impl SourcePolicy {
         inputs: Option<Arc<dyn InpClient>>,
         banned: BannedNames,
     ) -> Self {
-        let cell: AcfCell = epics_base_rs::server::access_security::new_acf_cell(None);
-        cell.store(acf.clone());
-        let pvlist = Arc::new(ArcSwapOption::new(pvlist));
-        let gate = Self::build_gate(cell.clone(), Arc::clone(&pvlist));
+        let access = AcfPairCell::new(acf.clone(), Arc::new(ServedNames(pvlist)));
+        let gate = epics_base_rs::server::access_security::AccessGate::paired(&access);
         let publisher = PolicyPublisher::new(acf);
         let rights = Arc::new(PolicyRights {
             gate: gate.clone(),
@@ -613,8 +613,7 @@ impl SourcePolicy {
             });
         }
         Self {
-            acf: cell,
-            pvlist,
+            access,
             matching: SearchLane::pva_gateway(),
             banned,
             gate,
@@ -624,18 +623,6 @@ impl SourcePolicy {
             rights,
             reactor: reactor.clone(),
         }
-    }
-
-    fn build_gate(
-        acf: AcfCell,
-        pvlist: Arc<ArcSwapOption<PvList>>,
-    ) -> epics_base_rs::server::access_security::AccessGate {
-        use epics_base_rs::server::access_security::{AccessGate, AsgAslResolver};
-        let resolver: AsgAslResolver = Arc::new(move |pv_name| {
-            let resolved = asg_asl(pvlist.load().as_deref(), &pv_name);
-            Box::pin(async move { resolved })
-        });
-        AccessGate::required(acf, resolver)
     }
 
     /// Hand `acf`, with `pvlist` when given, to the gate once `acf`'s
@@ -684,13 +671,14 @@ impl SourcePolicy {
 
     /// Put the ACF of the store numbered `store` in force, with the newest
     /// pvlist that came with it or with a store it superseded. One that came
-    /// with a later store waits for that store's ACF.
+    /// with a later store waits for that store's ACF. The lock orders the
+    /// pvlists put in force here and in [`Self::set_pvlist`].
     fn enforce(&self, store: u64, acf: Option<Arc<AccessSecurityConfig>>) {
-        self.acf.store(acf);
         let mut waiting = self.waiting_pvlists.lock();
         let due = waiting.partition_point(|(of, _)| *of <= store);
-        if let Some((_, pvlist)) = waiting.drain(..due).next_back() {
-            self.pvlist.store(Some(pvlist));
+        match waiting.drain(..due).next_back() {
+            Some((_, pvlist)) => self.access.store(acf, Arc::new(ServedNames(Some(pvlist)))),
+            None => self.access.acf().store(acf),
         }
     }
 
@@ -698,7 +686,7 @@ impl SourcePolicy {
         {
             let mut waiting = self.waiting_pvlists.lock();
             waiting.clear();
-            self.pvlist.store(pvlist);
+            self.access.store_map(Arc::new(ServedNames(pvlist)));
         }
         self.rights.changed();
     }
@@ -710,13 +698,36 @@ impl SourcePolicy {
         self.upstream_for(name, peer.map(PolicyHost::from_peer).as_ref())
     }
 
-    /// [`Self::upstream_of`] for `host`, matched on one load of the pvlist.
+    /// [`Self::upstream_of`] for `host`.
     fn upstream_for<'a>(&self, name: &'a [u8], host: Option<&PolicyHost>) -> Option<Cow<'a, str>> {
+        self.upstream_in(self.access.load().map(), name, host)
+    }
+
+    /// The upstream name the PV of `checked` forwards to for `peer`, by the
+    /// pvlist of the pair `checked` was made with: a reload since then must
+    /// not send what the old ACF granted to a name of the new pvlist.
+    fn upstream_of_check<'a>(
+        &self,
+        checked: &'a AccessChecked,
+        peer: Option<SocketAddr>,
+    ) -> Option<Cow<'a, str>> {
+        self.upstream_in(
+            self.access.pair_of(checked).map(),
+            checked.pv_name().as_bytes(),
+            peer.map(PolicyHost::from_peer).as_ref(),
+        )
+    }
+
+    fn upstream_in<'a>(
+        &self,
+        names: &ServedNames,
+        name: &'a [u8],
+        host: Option<&PolicyHost>,
+    ) -> Option<Cow<'a, str>> {
         if !answerable(name) {
             return None;
         }
-        let pvlist = self.pvlist.load();
-        let Some(list) = pvlist.as_deref() else {
+        let Some(list) = &names.0 else {
             return self.unlisted(name);
         };
         let m = match host {
@@ -731,7 +742,8 @@ impl SourcePolicy {
         if !self.publisher.is_served() || !answerable(name) {
             return Searched::Refused;
         }
-        let Some(list) = self.pvlist.load_full() else {
+        let access = self.access.load();
+        let Some(list) = &access.map().0 else {
             return self
                 .unlisted(name)
                 .map_or(Searched::Refused, Searched::Upstream);
@@ -750,7 +762,7 @@ impl SourcePolicy {
         if !answerable(name) {
             return None;
         }
-        let Some(list) = self.pvlist.load_full() else {
+        let Some(list) = self.access.load().map().0.clone() else {
             return self.unlisted(name);
         };
         self.forwarded(&self.matching.match_name(list, name, peer).await?)
@@ -776,13 +788,27 @@ impl SourcePolicy {
         peer: Option<SocketAddr>,
     ) -> Result<Cow<'a, str>, OpError> {
         upstream_name_op(name)?;
-        self.upstream_of(name, peer).ok_or_else(|| {
-            OpError::denied(format!(
-                "PV '{}' is not served by this gateway",
-                String::from_utf8_lossy(name)
-            ))
-        })
+        self.upstream_of(name, peer).ok_or_else(|| not_served(name))
     }
+
+    /// [`Self::upstream_of_check`], failing with the refusal.
+    fn upstream_of_check_op<'a>(
+        &self,
+        checked: &'a AccessChecked,
+        peer: Option<SocketAddr>,
+    ) -> Result<Cow<'a, str>, OpError> {
+        let name = checked.pv_name().as_bytes();
+        upstream_name_op(name)?;
+        self.upstream_of_check(checked, peer)
+            .ok_or_else(|| not_served(name))
+    }
+}
+
+fn not_served(name: &[u8]) -> OpError {
+    OpError::denied(format!(
+        "PV '{}' is not served by this gateway",
+        String::from_utf8_lossy(name)
+    ))
 }
 
 impl GatewayChannelSource {
@@ -868,7 +894,8 @@ impl GatewayChannelSource {
         ctx: ChannelContext,
     ) -> Result<SourceRead, OpError> {
         let name = self
-            .upstream_of(checked.pv_name(), Some(ctx.peer))
+            .policy
+            .upstream_of_check(&checked, Some(ctx.peer))
             .ok_or_else(OpError::not_found)?;
         if !checked.allows_read() {
             return Err(OpError::not_found());
@@ -913,7 +940,7 @@ impl GatewayChannelSource {
         self.policy.store(cfg.map(Arc::new), None).await;
     }
 
-    // No accessor hands out the `AcfCell`: a direct cell write would skip
+    // No accessor hands out the policy's cell: a direct write would skip
     // `PolicyRights::changed` and the INP publisher, leaving monitors on
     // the old policy and the watcher serving inputs the gate no longer
     // reads. Every policy mutation flows through `SourcePolicy::store` or
@@ -932,10 +959,11 @@ impl GatewayChannelSource {
     /// in a non-test build is the policy's gate.
     #[cfg(test)]
     async fn acl_level(&self, pv: &str, ctx: &ChannelContext) -> AccessLevel {
-        match self.policy.acf.load_full() {
+        let access = self.policy.access.load();
+        match access.acf() {
             None => AccessLevel::ReadWrite,
             Some(cfg) => {
-                let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), pv.as_bytes());
+                let (asg, asl) = access.map().asg_asl(pv.as_bytes());
                 cfg.check_access_method(
                     &asg,
                     &ctx.creds.host,
@@ -1291,9 +1319,7 @@ impl PutSink for GatewayPutSink {
             if !checked.allows_read() {
                 return Err(OpError::denied("Get permission denied by gateway"));
             }
-            let name = self
-                .policy
-                .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
+            let name = self.policy.upstream_of_check_op(&checked, Some(ctx.peer))?;
             let lease = self.identities.client_for(&ctx)?;
             let result = match self.session(name.clone(), &lease).await?.get().await {
                 Err(PutError::NotSent(_)) => {
@@ -1320,9 +1346,7 @@ impl PutSink for GatewayPutSink {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
         Box::pin(async move {
             refuse_unwritable(&checked, &ctx)?;
-            let name = self
-                .policy
-                .upstream_of_op(checked.pv_name().as_bytes(), Some(ctx.peer))?;
+            let name = self.policy.upstream_of_check_op(&checked, Some(ctx.peer))?;
             let lease = self.identities.client_for(&ctx)?;
             if let Some(putlog) = self.putlog.as_ref().filter(|_| checked.rule_was_trap()) {
                 let value_marked = self
@@ -1491,7 +1515,6 @@ impl ChannelSource for GatewayChannelSource {
     /// fails the per-event ACL re-check, so its monitors end like a revoked
     /// READ.
     async fn revalidate_read(&self, pv_name: &[u8], ctx: ChannelContext) -> Option<AccessChecked> {
-        self.upstream_of(pv_name, Some(ctx.peer))?;
         let checked = self
             .policy
             .gate
@@ -1504,7 +1527,11 @@ impl ChannelSource for GatewayChannelSource {
                 &ctx.creds.authority,
             )
             .await;
-        checked.allows_read().then_some(checked)
+        if !checked.allows_read() {
+            return None;
+        }
+        self.policy.upstream_of_check(&checked, Some(ctx.peer))?;
+        Some(checked)
     }
 
     /// [`Self::await_introspection`] for a caller that cannot wait: `None`
@@ -1562,7 +1589,7 @@ impl ChannelSource for GatewayChannelSource {
             );
             return Err(super::error::put_denied());
         }
-        let name = self.upstream_of_op(name, None)?;
+        let name = self.policy.upstream_of_check_op(&checked, None)?;
         // No monitor-gated preflight. The PUT forwards through the anonymous
         // client, which connects on demand and surfaces the upstream error
         // itself — exactly as `put_value_checked` does. pva2pva forwards
@@ -1594,7 +1621,7 @@ impl ChannelSource for GatewayChannelSource {
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
         refuse_unwritable(&checked, &ctx)?;
-        let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
+        let name = self.policy.upstream_of_check_op(&checked, Some(ctx.peer))?;
         // no shared-cache preflight. The earlier
         // `self.cache.lookup(...)` confirmed existence but warmed the
         // *shared* client's pool and opened an upstream monitor under
@@ -1717,7 +1744,8 @@ impl ChannelSource for GatewayChannelSource {
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn PutSink>>, OpError> {
         let name = self
-            .upstream_of_op(checked.pv_name(), Some(ctx.peer))?
+            .policy
+            .upstream_of_check_op(&checked, Some(ctx.peer))?
             .into_owned();
         if !checked.allows_write() {
             return Ok(None);
@@ -1764,7 +1792,7 @@ impl ChannelSource for GatewayChannelSource {
             );
             return Err(super::error::rpc_denied());
         }
-        let name = self.upstream_of_op(checked.pv_name(), Some(ctx.peer))?;
+        let name = self.policy.upstream_of_check_op(&checked, Some(ctx.peer))?;
         // no shared-cache preflight (see put_value_checked).
         // The RPC runs through the per-credential client, which resolves
         // existence and returns the upstream error itself.
@@ -1864,7 +1892,7 @@ impl ChannelSource for GatewayChannelSource {
         checked: AccessChecked,
         ctx: ChannelContext,
     ) -> Option<PvField> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let name = self.policy.upstream_of_check(&checked, Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
@@ -1922,7 +1950,7 @@ impl ChannelSource for GatewayChannelSource {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<PvField>> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let name = self.policy.upstream_of_check(&checked, Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
@@ -1947,7 +1975,7 @@ impl ChannelSource for GatewayChannelSource {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::RawMonitorEvent>> {
-        let name = self.upstream_of(checked.pv_name(), Some(ctx.peer))?;
+        let name = self.policy.upstream_of_check(&checked, Some(ctx.peer))?;
         if !checked.allows_read() {
             return None;
         }
@@ -1982,7 +2010,7 @@ impl ChannelSource for GatewayChannelSource {
     ) -> epics_pva_rs::server_native::source::MonitorOpen<
         epics_pva_rs::server_native::source::MonitorUpdate,
     > {
-        let Some(name) = self.upstream_of(checked.pv_name(), Some(ctx.peer)) else {
+        let Some(name) = self.policy.upstream_of_check(&checked, Some(ctx.peer)) else {
             return Ok(None);
         };
         if !checked.allows_read() {
@@ -2039,7 +2067,7 @@ impl ChannelSource for GatewayChannelSource {
     ) -> epics_pva_rs::server_native::source::MonitorOpen<
         epics_pva_rs::server_native::RawMonitorEvent,
     > {
-        let Some(name) = self.upstream_of(checked.pv_name(), Some(ctx.peer)) else {
+        let Some(name) = self.policy.upstream_of_check(&checked, Some(ctx.peer)) else {
             return Ok(None);
         };
         if !checked.allows_read() {
@@ -2155,20 +2183,21 @@ impl ServerPolicy {
         method: &str,
         authority: &str,
     ) -> Option<AccessTest> {
-        self.policy.upstream_for(name, Some(host))?;
-        let (asg, asl) = asg_asl(self.policy.pvlist.load().as_deref(), name);
         let checked = self
             .policy
             .gate
             .check_with_roles(name, host.as_str(), user, roles, method, authority)
             .await;
+        let access = self.policy.access.pair_of(&checked);
+        self.policy.upstream_in(access.map(), name, Some(host))?;
+        let (asg, asl) = access.map().asg_asl(name);
         Some(AccessTest { asg, asl, checked })
     }
 
     /// The ACF the server enforces, read-only.
     #[cfg(tokio_backend)]
     pub(crate) fn acf(&self) -> Option<Arc<AccessSecurityConfig>> {
-        self.policy.acf.load_full()
+        self.policy.access.acf().load_full()
     }
 
     /// The gate the server checks every operation of its proxies with.
@@ -2206,6 +2235,16 @@ impl super::middleware::HeldUpstream for GatewayChannelSource {
         peer: SocketAddr,
     ) -> Option<epics_base_rs::types::RecordName> {
         GatewayChannelSource::upstream_name(self, name, Some(peer))
+    }
+
+    fn upstream_name_checked(
+        &self,
+        checked: &AccessChecked,
+        peer: SocketAddr,
+    ) -> Option<epics_base_rs::types::RecordName> {
+        self.policy
+            .upstream_of_check(checked, Some(peer))
+            .map(|n| epics_base_rs::types::RecordName::from(n.as_ref()))
     }
 
     /// Through the gateway's own upstream client, under no peer's identity.
@@ -2435,7 +2474,8 @@ mod tests {
         let ctx = make_ctx("h", "u", "anonymous");
         let checked = check(&src, "SWAP:PV", &ctx).await;
         src.policy
-            .acf
+            .access
+            .acf()
             .store(Some(Arc::new(parse_acf("ASG(DEFAULT)\n").unwrap())));
 
         let decoded = src
@@ -2935,25 +2975,42 @@ ASG(LOCKED) {
         epics_pva_rs::server_native::PvaServer,
         epics_pva_rs::server_native::SharedPV,
     ) {
-        use epics_pva_rs::pvdata::{PvStructure, ScalarType, ScalarValue};
-        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
-        let pv = SharedPV::build_mailbox();
-        let mut value = PvStructure::new("epics:nt/NTScalar:1.0");
-        value
-            .fields
-            .push(("value".into(), PvField::Scalar(ScalarValue::Double(1.0))));
-        pv.open(
-            FieldDesc::Structure {
-                struct_id: "epics:nt/NTScalar:1.0".into(),
-                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
-            },
-            PvField::Structure(value),
-        )
-        .unwrap();
-        let source = SharedSource::new();
-        source.add(name, pv.clone());
-        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let (server, [pv]) = writable_upstreams([name]);
         (server, pv)
+    }
+
+    /// The type of [`nt_double`]'s value.
+    #[cfg(tokio_backend)]
+    fn double_desc() -> Arc<FieldDesc> {
+        Arc::new(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![(
+                "value".into(),
+                FieldDesc::Scalar(epics_pva_rs::pvdata::ScalarType::Double),
+            )]
+            .into(),
+        })
+    }
+
+    /// [`writable_upstream`] of each of `names`, each PV 1.0 at first.
+    #[cfg(tokio_backend)]
+    fn writable_upstreams<const N: usize>(
+        names: [&str; N],
+    ) -> (
+        epics_pva_rs::server_native::PvaServer,
+        [epics_pva_rs::server_native::SharedPV; N],
+    ) {
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        let source = SharedSource::new();
+        let pvs = names.map(|name| {
+            let pv = SharedPV::build_mailbox();
+            pv.open(double_desc().as_ref().clone(), nt_double(1.0).0)
+                .unwrap();
+            source.add(name, pv.clone());
+            pv
+        });
+        let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        (server, pvs)
     }
 
     /// The accounts of the connections the upstream holds.
@@ -4968,7 +5025,8 @@ ASG(DEFAULT) {
 
         /// The list `src` enforces.
         fn list_of(src: &GatewayChannelSource) -> Arc<PvList> {
-            src.policy.pvlist.load_full().expect("the model's pvlist")
+            let access = src.policy.access.load();
+            access.map().0.clone().expect("the model's pvlist")
         }
 
         /// SEARCH every name searched so far from every requester, each

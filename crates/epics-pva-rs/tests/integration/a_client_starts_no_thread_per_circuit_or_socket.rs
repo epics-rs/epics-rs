@@ -179,37 +179,42 @@ async fn a_client_starts_no_thread_per_circuit_or_socket() {
         clients.push(client);
     }
 
-    let names: Vec<String> = thread_report()
-        .into_iter()
-        .map(|t| t.name().to_string())
-        .filter(|n| n.starts_with("PVAC"))
-        .collect();
-    let count = |prefix: &str| names.iter().filter(|n| n.starts_with(prefix)).count();
-    for per_socket in ["PVAC-reader", "PVAC-writer", "PVAC-UDP"] {
-        assert_eq!(count(per_socket), 0, "{per_socket} threads in {names:?}");
-    }
-    assert_eq!(
-        count("PVACTASK"),
-        clients.len(),
-        "one task thread per client: {names:?}"
-    );
-    assert_eq!(
-        count("PVACPOLL"),
-        1,
-        "one poller for the process: {names:?}"
-    );
     let families = if std::net::UdpSocket::bind("[::]:0").is_ok() {
         2
     } else {
         1
     };
-    let collectors = thread_report()
-        .into_iter()
-        .filter(|t| t.name() == "PVXUDP")
-        .count();
-    assert_eq!(
-        collectors,
-        2 * families,
-        "one collector thread per family for the shared client and for the other"
-    );
+    let expected = [
+        ("PVACTASK", clients.len(), "one task thread per client"),
+        ("PVACPOLL", 1, "one poller for the process"),
+        (
+            "PVXUDP",
+            2 * families,
+            "one collector thread per family for the shared client and for the other",
+        ),
+    ];
+    let count =
+        |names: &[String], prefix: &str| names.iter().filter(|n| n.starts_with(prefix)).count();
+    // A thread is in the report from when it runs, not from its start.
+    let start = std::time::Instant::now();
+    let names = loop {
+        let names: Vec<String> = thread_report()
+            .into_iter()
+            .map(|t| t.name().to_string())
+            .collect();
+        if start.elapsed() > FACT_BUDGET
+            || expected
+                .iter()
+                .all(|(name, threads, _)| count(&names, name) >= *threads)
+        {
+            break names;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    for (name, threads, what) in expected {
+        assert_eq!(count(&names, name), threads, "{what}: {names:?}");
+    }
+    for per_socket in ["PVAC-reader", "PVAC-writer", "PVAC-UDP"] {
+        assert_eq!(count(&names, per_socket), 0, "{per_socket}: {names:?}");
+    }
 }

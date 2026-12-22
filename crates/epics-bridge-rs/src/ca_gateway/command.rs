@@ -349,8 +349,8 @@ impl CommandHandler {
         }
     }
 
-    /// Collect one [`PvReportEntry`] per cached PV, resolving each PV's AS
-    /// group / level / alias target from the current pvlist match (the
+    /// Collect one [`PvReportEntry`] per cached upstream PV, resolving each
+    /// PV's AS group / level / alias target from the current pvlist match (the
     /// cache entry itself does not store ASG/ASL — it is a property of the
     /// matched rule, re-derived here as the report is built).
     async fn collect_pv_report(&self) -> Vec<PvReportEntry> {
@@ -358,6 +358,9 @@ impl CommandHandler {
         let entries = self.cache.read().await.entries();
         let mut out = Vec::with_capacity(entries.len());
         for (name, entry) in entries {
+            if entry.read().await.follows_own {
+                continue;
+            }
             let admitted = MatchLane::ca_gateway()
                 .match_name(pvlist.clone(), &name, None)
                 .await;

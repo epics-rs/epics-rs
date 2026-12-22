@@ -227,6 +227,10 @@ pub struct GwPvEntry {
     /// Upstream PV name (after alias resolution).
     pub name: RecordName,
     upstream: UpstreamState,
+    /// Whether the name is served from one of the gateway's own PVs, so there
+    /// is no PV upstream: no statistic counts it and no report lists it, as C
+    /// keeps its stats out of its `pv_list`.
+    pub(crate) follows_own: bool,
     pub attachments: Arc<Attachments>,
     /// The event data, C vc `event_data`: the current life's last value
     /// event, or the no-cache connect read before one. `None` before
@@ -252,6 +256,7 @@ impl GwPvEntry {
         Self {
             name: name.into(),
             upstream: UpstreamState::Connecting,
+            follows_own: false,
             attachments: Arc::default(),
             cached: None,
             state_since: Instant::now(),
@@ -483,7 +488,8 @@ impl PvCache {
         self.entries.keys().cloned().collect()
     }
 
-    /// Count entries by state.
+    /// Count entries by state, but for the ones serving a PV of the gateway's
+    /// own.
     ///
     /// snapshots the per-entry Arcs first so the outer cache
     /// `&self` borrow (and therefore any caller-held outer
@@ -496,7 +502,8 @@ impl PvCache {
         let entries: Vec<Arc<RwLock<GwPvEntry>>> = self.entries.values().cloned().collect();
         let mut count = 0;
         for entry in entries {
-            if entry.read().await.state() == state {
+            let entry = entry.read().await;
+            if !entry.follows_own && entry.state() == state {
                 count += 1;
             }
         }
@@ -526,6 +533,9 @@ impl PvCache {
         let mut vc = 0;
         for entry in entries {
             let guard = entry.read().await;
+            if guard.follows_own {
+                continue;
+            }
             if guard.subscriber_count() > 0 {
                 vc += 1;
             }
@@ -538,6 +548,12 @@ impl PvCache {
             }
         }
         (connecting, active, inactive, dead, disconnect, vc)
+    }
+
+    /// How many entries [`Self::count_states`] counts.
+    pub(crate) async fn count_pvs(&self) -> usize {
+        let (connecting, active, inactive, dead, disconnect, _) = self.count_states().await;
+        connecting + active + inactive + dead + disconnect
     }
 }
 

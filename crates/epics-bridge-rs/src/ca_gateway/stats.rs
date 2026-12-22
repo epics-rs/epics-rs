@@ -393,8 +393,8 @@ impl Stats {
         self.per_host.lock().await.len()
     }
 
-    /// Pre-register all stats PVs in the shadow database with placeholder values.
-    /// Called once during gateway build.
+    /// Publish all stats PVs in `db` with placeholder values. Called once
+    /// during gateway build.
     pub async fn publish_initial(&self, db: &PvDatabase) {
         let p = &self.prefix;
         if p.is_empty() {

@@ -573,6 +573,9 @@ pub struct GatewayServer {
     access: Arc<AccessSlot>,
     cache: Arc<RwLock<PvCache>>,
     shadow_db: Arc<PvDatabase>,
+    /// The stat and control PVs, which `upstream` serves out of `shadow_db`
+    /// under the names the pvlist maps to them.
+    own_db: Arc<PvDatabase>,
     upstream: Arc<UpstreamManager>,
     downstream: Arc<DownstreamServer>,
     stats: Arc<Stats>,
@@ -793,7 +796,8 @@ impl GatewayServer {
         // and shutdown via `caput` — the cross-platform alternative to
         // SIGUSR1 (gateServer.cc:1877-2102). The receiver is drained by a
         // single control owner in `run()`; `None` when stats are disabled.
-        let control_flags = super::control::publish_control_pvs(&shadow_db, &stats_prefix).await;
+        let own_db = Arc::new(PvDatabase::new());
+        let control_flags = super::control::publish_control_pvs(&own_db, &stats_prefix).await;
 
         let commands = CommandHandler::new(
             cache.clone(),
@@ -814,6 +818,7 @@ impl GatewayServer {
             access,
             cache,
             shadow_db,
+            own_db,
             upstream,
             downstream,
             stats,
@@ -826,9 +831,8 @@ impl GatewayServer {
             lookup_gates: Arc::default(),
         };
 
-        // Pre-register stats PVs in shadow database so downstream can read them
-        server.stats.publish_initial(&server.shadow_db).await;
-        server.upstream.guard_own_pvs().await;
+        server.stats.publish_initial(&server.own_db).await;
+        server.upstream.serve_own(server.own_db.clone());
 
         // Install lazy search resolver: when an unknown name is searched
         // for, check the .pvlist and (if allowed) subscribe upstream.
@@ -958,12 +962,11 @@ impl GatewayServer {
     /// existent upstream connection state (`Inactive`/`Active`) — a
     /// disconnected shadow PV answers does-not-exist without being removed.
     ///
-    /// The host-scoped `.pvlist` admission (1) applies to the gateway's own
-    /// stat / heartbeat / control PVs too, not just cached shadow PVs: C
-    /// runs `findEntry` on every name before its stat-prefix branch
-    /// (gateServer.cc:1564-1573), so under a restrictive `.pvlist` that
-    /// omits the stat prefix those PVs answer does-not-exist as in C. They
-    /// skip only the connection-state check (2), having no upstream entry.
+    /// Both apply to the gateway's own stat / heartbeat / control PVs, served
+    /// by shadow PVs like any other: C runs `findEntry` on every name before
+    /// its stat-prefix branch (gateServer.cc:1564-1573), so under a
+    /// restrictive `.pvlist` that omits the stat prefix those PVs answer
+    /// does-not-exist as in C.
     ///
     /// Called once during build().
     async fn install_existence_gate(&self) {
@@ -975,7 +978,6 @@ impl GatewayServer {
         let upstream = Arc::downgrade(&self.upstream);
         #[cfg(test)]
         let gates = self.lookup_gates.clone();
-        let stat_prefix: Arc<[u8]> = self.stats.prefix().as_bytes().into();
         let reactor = Reactor::current().expect("the CA gateway is built on its reactor");
         let admitting = Arc::new(Admitting::new(matching, reactor));
 
@@ -991,7 +993,6 @@ impl GatewayServer {
                 let cache = cache.clone();
                 let upstream = upstream.clone();
                 let admitting = admitting.clone();
-                let stat_prefix = stat_prefix.clone();
                 #[cfg(test)]
                 let gates = gates.clone();
                 Box::pin(async move {
@@ -1022,20 +1023,13 @@ impl GatewayServer {
                         return false;
                     };
                     upstream.conformed_after(&admitted_on).await;
-                    // Stat / heartbeat / control PVs are published straight
-                    // into the shadow DB under the stat prefix and never
-                    // enter the upstream cache. They carry no upstream
-                    // connection state, so once `.pvlist`-admitted they
-                    // exist unconditionally (C's stat branch returns
-                    // `pverExistsHere` directly once findEntry passes,
-                    // gateServer.cc:1586-1616). Any other PV without an
-                    // entry is one whose subscription is being retired.
+                    // A PV without an entry is one whose subscription is
+                    // being retired.
                     let Some(entry) = cache.read().await.get(&name) else {
-                        return !stat_prefix.is_empty()
-                            && name.as_bytes().starts_with(&stat_prefix);
+                        return false;
                     };
-                    // Gateway-managed shadow PV: additionally require an
-                    // existent upstream connection state. C `pvExistTest`
+                    // Additionally require an existent upstream connection
+                    // state. C `pvExistTest`
                     // replies `pverExistsHere` only for `gatePvInactive` /
                     // `gatePvActive`; `gatePvDisconnect` (and Connecting /
                     // Dead) reply `pverDoesNotExistHere`
@@ -1089,7 +1083,9 @@ impl GatewayServer {
         Ok(count)
     }
 
-    /// Access the shadow database (for stats publication, testing).
+    /// The database served downstream: the shadow PVs of the names clients
+    /// asked for and the pvlist admits. A stat or control PV is in it once a
+    /// client asked for it, and a PV put in it by other means is not served.
     pub fn shadow_database(&self) -> &Arc<PvDatabase> {
         &self.shadow_db
     }
@@ -1195,7 +1191,6 @@ impl GatewayServer {
         let cache = self.cache.clone();
         let upstream = self.upstream.clone();
         let stats = self.stats.clone();
-        let shadow_db = self.shadow_db.clone();
         let timeouts = self.config.timeouts;
         let cleanup_interval = self.config.cleanup_interval;
         let stats_interval = self.config.stats_interval;
@@ -1226,13 +1221,13 @@ impl GatewayServer {
         let cache_for_stats = cache.clone();
         let upstream_for_stats = upstream.clone();
         let stats_for_refresh = stats.clone();
-        let db_for_stats = shadow_db.clone();
+        let db_for_stats = self.own_db.clone();
         let _stats = AbortOnDrop(reactor.spawn(async move {
             let mut tick = epics_base_rs::runtime::task::interval(stats_interval);
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let cache_size = cache_for_stats.read().await.len();
+                let cache_size = cache_for_stats.read().await.count_pvs().await;
                 let upstream_count = upstream_for_stats.subscription_count();
                 stats_for_refresh
                     .refresh(&cache_for_stats, &db_for_stats, cache_size, upstream_count)
@@ -1243,7 +1238,7 @@ impl GatewayServer {
         // Heartbeat task
         let _heartbeat = heartbeat_interval.map(|period| {
             let stats_hb = stats.clone();
-            let db_hb = shadow_db.clone();
+            let db_hb = self.own_db.clone();
             AbortOnDrop(reactor.spawn(async move {
                 let mut tick = epics_base_rs::runtime::task::interval(period);
                 tick.tick().await;
@@ -1265,7 +1260,7 @@ impl GatewayServer {
                 reactor,
                 flags,
                 self.commands.clone(),
-                self.shadow_db.clone(),
+                self.own_db.clone(),
                 self.config.command_path.clone(),
                 quit.clone(),
             ))
@@ -2221,10 +2216,7 @@ mod tests {
     /// gateway's own stat / heartbeat / control PVs too. C runs
     /// `gateAs::findEntry` (gateAs.h:270-276) on every name before its
     /// stat-prefix branch (gateServer.cc:1564-1573), so a stat PV not
-    /// admitted by `.pvlist` answers does-not-exist. Pre-fix the gate's
-    /// cache-miss path returned `true` unconditionally — stat PVs live in
-    /// `simple_pvs` and never in the upstream cache, so the gate always
-    /// cache-misses on them and leaked them past a restrictive pvlist.
+    /// admitted by `.pvlist` answers does-not-exist.
     // Same reason as `build_with_minimal_config`: the gateway builds a name-servers-only
     // upstream `CaClient` with no name server under this feature.
     #[cfg(tokio_backend)]
@@ -2235,9 +2227,8 @@ mod tests {
         let peer: SocketAddr = "192.0.2.5:5064".parse().unwrap();
 
         // Restrictive pvlist: only `PV.*` is allowed; the `gateway:` stat
-        // prefix is NOT. `build()` publishes the stat PVs into the shadow
-        // DB, so `gateway:heartbeat` is in `simple_pvs` but must not be
-        // advertised under this pvlist.
+        // prefix is NOT, so the `gateway:heartbeat` that `build()` publishes
+        // must not be advertised under this pvlist.
         let config = GatewayConfig {
             pvlist_content: Some("PV.* ALLOW\n".to_string()),
             stats_prefix: "gateway".to_string(),
@@ -2246,10 +2237,9 @@ mod tests {
             ..Default::default()
         };
         let server = GatewayServer::build(config).await.unwrap();
-        // Registered in the shadow DB (gate-independent lookup).
         assert!(
-            server.shadow_db.find_pv("gateway:heartbeat").is_some(),
-            "build() must register the stat PV in the shadow DB"
+            server.own_db.find_pv("gateway:heartbeat").is_some(),
+            "build() must publish the stat PV"
         );
         // But hidden by the restrictive pvlist that omits the stat prefix.
         assert!(
@@ -2302,8 +2292,7 @@ mod tests {
 
     /// A gateway serving `pvlist` over an in-process upstream server hosting
     /// `hosted`, missing a connect after `connect_timeout`, and that server.
-    /// Its process is the test's own. It has no stat PVs, which a reload
-    /// would match on the lane some of these tests hold.
+    /// Its process is the test's own.
     #[cfg(tokio_backend)]
     async fn gateway_over(
         port: u16,
@@ -2329,7 +2318,6 @@ mod tests {
                 connect_timeout,
                 ..Default::default()
             },
-            stats_prefix: String::new(),
             ..Default::default()
         })
         .await
@@ -4119,10 +4107,13 @@ mod tests {
             return;
         }
         let gw = gateway_under("gateway:.* ALLOW Hidden 1\n", Some(OPERATOR_ACF), false).await;
+        for name in gw.own_db.all_simple_pv_names() {
+            assert!(gw.shadow_db.has_name_from(&name, None).await, "{name}");
+        }
         let rights = |user: &[u8]| {
             let mut all: Vec<(bool, bool)> = Vec::new();
-            for name in gw.shadow_db.all_simple_pv_names() {
-                let pv = gw.shadow_db.find_pv(&name).expect("a published PV");
+            for name in gw.own_db.all_simple_pv_names() {
+                let pv = gw.shadow_db.find_pv(&name).expect("a served PV");
                 let hook = pv.access_hook().expect("an access check on every PV");
                 let decision = hook(user, b"localhost");
                 all.push((decision.read, decision.write));
@@ -4138,7 +4129,9 @@ mod tests {
         assert_eq!(rights(b"someone"), [(true, false)]);
 
         reload(&gw, "PV:.* ALLOW\n").await;
-        assert_eq!(rights(b"raw-e2e"), [(false, false)]);
+        for name in gw.own_db.all_simple_pv_names() {
+            assert!(!gw.shadow_db.has_name_from(&name, None).await, "{name}");
+        }
     }
 
     /// A pvlist alias of one of the gateway's own PVs is that PV under the
@@ -4156,7 +4149,7 @@ mod tests {
             MY:TOTAL ALIAS gateway:vctotal\n\
             MY:QUIT ALIAS gateway:quitFlag Operators 1\n";
         let gw = gateway_under(pvlist, Some(OPERATOR_ACF), false).await;
-        let db = gw.shadow_db.clone();
+        let db = gw.own_db.clone();
         let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
         let served = tokio::spawn(gw.run());
 
@@ -4204,7 +4197,7 @@ mod tests {
         let gw = gateway_under("MY:X ALIAS gateway:fd\n", Some(OPERATOR_ACF), false).await;
         let set = async |name: &str, value: f64| {
             let value = epics_base_rs::types::EpicsValue::Double(value);
-            gw.shadow_db.put_pv_and_post(name, value).await.unwrap();
+            gw.own_db.put_pv_and_post(name, value).await.unwrap();
         };
         set("gateway:fd", 7.0).await;
         set("gateway:load", 0.5).await;
@@ -4239,11 +4232,130 @@ mod tests {
         };
         assert_eq!(gw.upstream.cleanup(&idle).await, ["MY:X"]);
         assert_eq!(holds(&gw, "MY:X").await, (false, false, false));
-        assert!(gw.shadow_db.find_pv("gateway:load").is_some());
+        assert!(gw.own_db.find_pv("gateway:load").is_some());
     }
 
-    /// A preload line may name one of the gateway's own PVs: it is served
-    /// already, and nothing searches upstream for it.
+    /// A pvlist that maps the name of one of the gateway's own PVs elsewhere
+    /// is what a client of the name gets, as for any name: the value, and the
+    /// PV its put goes to (C looks the real name up among its stats,
+    /// gateServer.cc:1564-1586).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_pv_name_the_pvlist_maps_elsewhere_serves_its_target() {
+        use epics_base_rs::types::EpicsValue;
+        use epics_ca_rs::protocol::{CA_PROTO_WRITE_NOTIFY, ECA_NORMAL};
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let plain = "gateway:.* ALLOW Operators 1\n";
+        let (gw, upstream) = gateway_over(port, &[("GW:present", 5.0)], plain, Duration::MAX).await;
+        let acf = AccessConfig::from_string(OPERATOR_ACF).expect("ACF parses");
+        gw.access.store(acf).await;
+        for (name, value) in [("gateway:active", 11.0), ("gateway:fd", 12.0)] {
+            let value = EpicsValue::Double(value);
+            gw.own_db.put_pv_and_post(name, value).await.unwrap();
+        }
+        let raised = || {
+            let flags = gw.control_flags.as_ref().expect("control PVs");
+            flags.quit.load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let downstream = gw.downstream.clone();
+        tokio::spawn(async move { downstream.run().await });
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let put = |name: &str, value: f64| {
+            tokio::task::block_in_place(|| {
+                let mut circuit = raw_ca::connect_and_handshake(addr);
+                let sid = raw_ca::create_channel(&mut circuit, 1, name);
+                circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE_NOTIFY, sid, 7, value));
+                let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, "the put's answer");
+                u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]])
+            })
+        };
+        until_served(&gw, "gateway:active", 11.0).await;
+
+        reload(
+            &gw,
+            "gateway:active ALIAS GW:present\n\
+             gateway:load ALIAS gateway:fd\n\
+             gateway:quitFlag ALIAS GW:present Operators 1\n",
+        )
+        .await;
+        until_served(&gw, "gateway:active", 5.0).await;
+        until_served(&gw, "gateway:load", 12.0).await;
+        until_served(&gw, "gateway:quitFlag", 5.0).await;
+        assert_eq!(put("gateway:quitFlag", 6.0), ECA_NORMAL);
+        assert_eq!(
+            upstream.get("GW:present").await.unwrap(),
+            EpicsValue::Double(6.0)
+        );
+        assert!(!raised(), "a put to another PV raised the flag");
+
+        reload(&gw, plain).await;
+        until_served(&gw, "gateway:active", 11.0).await;
+        until_served(&gw, "gateway:quitFlag", 0.0).await;
+        assert_eq!(put("gateway:quitFlag", 1.0), ECA_NORMAL);
+        assert!(raised(), "a put to the flag raises it");
+        assert_eq!(
+            upstream.get("GW:present").await.unwrap(),
+            EpicsValue::Double(6.0)
+        );
+    }
+
+    /// The gateway's statistics and reports are about the PVs it serves from
+    /// upstream, whatever clients watch of its own (C keeps its stats out of
+    /// `pv_list` and `vc_list`).
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn watching_the_gateways_own_pvs_changes_no_count_and_no_report() {
+        use crate::ca_gateway::command::GatewayCommand;
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let config = GatewayConfig {
+            pvlist_content: Some("gateway:.* ALLOW\nMY:FD ALIAS gateway:fd\n".to_string()),
+            stats_interval: Period::from_millis(NonZeroU64::new(20).unwrap()),
+            ..Default::default()
+        };
+        let gw = gateway_of(config, None).await;
+        let commands = gw.commands.clone();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let stop = gw.shutdown_handle();
+        let served = tokio::spawn(gw.run());
+        tokio::task::block_in_place(|| {
+            for name in [
+                "gateway:pvtotal",
+                "gateway:vctotal",
+                "gateway:active",
+                "gateway:inactive",
+            ] {
+                let mut circuit = raw_ca::connect_and_handshake(addr);
+                raw_ca::create_channel(&mut circuit, 1, "MY:FD");
+                let sid = raw_ca::create_channel(&mut circuit, 2, name);
+                circuit.send(&raw_ca::event_add_frame_with_mask(sid, 3, DBE_VALUE));
+                // The third is of a refresh begun with both channels open.
+                for _ in 0..3 {
+                    let event = circuit.expect(CA_PROTO_EVENT_ADD, name);
+                    assert_eq!(raw_ca::payload_double(&event), 0.0, "{name}");
+                }
+            }
+        });
+        for report in [GatewayCommand::ReportFull, GatewayCommand::ReportSummary] {
+            let report = commands.dispatch(report).await.expect("a report");
+            assert!(!report.contains("MY:FD"), "{report}");
+        }
+        stop.request();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the gateway stops")
+            .expect("run does not panic")
+            .expect("run ends cleanly");
+    }
+
+    /// A preload line may name one of the gateway's own PVs: it is served,
+    /// and nothing searches upstream for it.
     #[cfg(tokio_backend)]
     #[tokio::test]
     async fn a_preload_of_an_own_pv_connects_nothing() {
@@ -4253,7 +4365,7 @@ mod tests {
         let gw = gateway_under(".* ALLOW\n", None, false).await;
         assert!(gw.upstream.subscribe(b"gateway:heartbeat").await.unwrap());
         assert_eq!(gw.upstream.subscription_count(), 0);
-        assert!(gw.cache.read().await.get("gateway:heartbeat").is_none());
+        assert!(gw.shadow_db.has_name_from("gateway:heartbeat", None).await);
     }
 
     /// A client reads the units and the precision of the gateway's own PVs,
@@ -4311,9 +4423,9 @@ mod tests {
             "gateway:clientEventRate",
             "gateway:quitFlag",
         ] {
-            assert!(gw.shadow_db.find_pv(name).is_some(), "{name}");
+            assert!(gw.own_db.find_pv(name).is_some(), "{name}");
         }
-        for name in gw.shadow_db.all_simple_pv_names() {
+        for name in gw.own_db.all_simple_pv_names() {
             let name = name.to_string();
             if !name.ends_with(".DESC") {
                 let (_, desc) = read(&format!("{name}.DESC")).await;

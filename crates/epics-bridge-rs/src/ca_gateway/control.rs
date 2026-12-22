@@ -98,7 +98,7 @@ pub struct ControlFlags {
     report2: AtomicBool,
     report3: AtomicBool,
     new_as: AtomicBool,
-    quit: AtomicBool,
+    pub(super) quit: AtomicBool,
     quit_server: AtomicBool,
     /// Whether the end the owner asked for is `quitServerFlag`'s.
     ends_server: AtomicBool,
@@ -223,9 +223,8 @@ fn control_write_hook(trigger: ControlTrigger, flags: Arc<ControlFlags>) -> Writ
 /// (stats disabled). Returns the shared [`ControlFlags`] the owner task
 /// drains (and the hooks raise into).
 ///
-/// They carry no access check of their own: `GatewayServer::build` puts them
-/// under the `.pvlist`/ACF check of a served PV
-/// (`UpstreamManager::guard_own_pvs`).
+/// They carry no access check of their own: a gateway's clients reach them
+/// through served PVs, which have it (`UpstreamManager::serve_own`).
 pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<ControlFlags>> {
     if prefix.is_empty() {
         return None;

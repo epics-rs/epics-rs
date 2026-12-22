@@ -1,7 +1,7 @@
 //! What `ca-gateway-rs` does as a process on its control flags and signals.
 #![cfg(all(feature = "ca-gateway-bin", tokio_backend, unix))]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, ExitStatus, Stdio};
@@ -96,7 +96,8 @@ impl Gateway {
         let mut circuit = raw_ca::connect_and_handshake(addr);
         let sid = raw_ca::create_channel(&mut circuit, 1, flag);
         circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE, sid, 1, 1.0));
-        circuit.expect_closed("the gateway quits");
+        let closed = circuit.stream().read_to_end(&mut Vec::new());
+        closed.expect("the gateway quits");
     }
 
     fn signal(&self, signal: libc::c_int) {

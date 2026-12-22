@@ -255,17 +255,6 @@ impl PvAcl {
     }
 }
 
-/// One of the gateway's own PVs, a stat or a control flag.
-#[cfg(tokio_backend)]
-struct OwnPv {
-    pv: Arc<ProcessVariable>,
-    /// The PV's write hook behind the checks [`guard_own`] puts before it.
-    write: Option<WriteHook>,
-    /// What the pvlist served admits the PV's name as, `None` if it does not
-    /// admit it.
-    acl: Arc<ArcSwapOption<PvAcl>>,
-}
-
 /// Shared, hot-swappable per-PV ACL. The subscription record owns one
 /// `Arc`; the read/write hook closures each capture a clone and `load()`
 /// the current value, so a reload that calls `UpstreamManager::update_acl`
@@ -290,7 +279,7 @@ struct Parked {
 /// channel is reused across the gateway's lifetime.
 struct UpstreamSubscription {
     /// The PV the name is served from: `channel`'s upstream one, or with no
-    /// channel the gateway's own, which the name is an alias of.
+    /// channel one of the gateway's own.
     upstream: RecordName,
     channel: Option<Arc<CaChannel>>,
     /// Live `.pvlist` ASG/ASL for this shadow PV, shared by-`Arc` with
@@ -1094,7 +1083,7 @@ impl WriteHookEnv {
     /// One that may not read is not, since the CA server lets a writer read.
     fn rights(
         &self,
-        acl: Option<&PvAcl>,
+        acl: &PvAcl,
         user: &[u8],
         host: &[u8],
         source: AccessRights,
@@ -2305,8 +2294,10 @@ pub struct UpstreamManager {
     /// conforms its name to the served list, so neither applies a list the
     /// other has replaced.
     conforming: tokio::sync::Mutex<()>,
-    /// The gateway's own PVs by name, set once by [`Self::guard_own_pvs`].
-    own: std::sync::OnceLock<HashMap<RecordName, OwnPv>>,
+    /// The gateway's own PVs, a stat or a control flag each, set once by
+    /// [`Self::serve_own`]. No server serves this database: a client reaches
+    /// one of them only through the shadow PV that follows it.
+    own: std::sync::OnceLock<Arc<PvDatabase>>,
     /// Budget for the lazy-resolution `wait_connected` gate in
     /// `ensure_subscribed`. Sourced from `CacheTimeouts::connect_timeout`
     /// so the connect-timeout policy has ONE owner shared with the cache
@@ -2569,13 +2560,7 @@ impl UpstreamManager {
                 String::from_utf8_lossy(upstream_name)
             )));
         };
-        let own = self
-            .own
-            .get()
-            .and_then(|own| own.get(upstream_name.as_bytes()));
-        if own.is_some_and(|own| *own.pv.name == *served_name) {
-            return Ok(Created::Served);
-        }
+        let own = self.own.get().and_then(|own| own.find_pv(upstream_name));
         let shown = String::from_utf8_lossy(served_name);
         // A name whose connect missed answers from the channel it kept, and
         // one whose upstream went down from its subscription's: a dead or
@@ -2619,6 +2604,7 @@ impl UpstreamManager {
                 let mut state = entry.write().await;
                 state.set_upstream(UpstreamState::Connecting);
                 state.clear_event_data();
+                state.follows_own = own.is_some();
                 state.attachments.clone()
             };
             (entry, attachments)
@@ -2858,35 +2844,31 @@ impl UpstreamManager {
         Ok(Created::Served)
     }
 
-    /// Serve `served_name`, an alias of the gateway's own PV `own`, by a
-    /// shadow PV following it, where C attaches the alias to the stat itself
-    /// (gateServer.cc:1747-1768): it is conformed, evicted and ended as any
-    /// other served name.
+    /// Serve `served_name`, which the pvlist maps to the gateway's own PV
+    /// `own`, by a shadow PV following it, where C attaches the name to the
+    /// stat itself (gateServer.cc:1747-1768): it is conformed, evicted and
+    /// ended as any other served name.
     async fn follow_own(
         &self,
         turn: CreateTurn,
         served_name: &[u8],
-        own: &OwnPv,
+        own: Arc<ProcessVariable>,
         acl: PvAcl,
         entry: &RwLock<GwPvEntry>,
         attachments: Arc<Attachments>,
     ) -> BridgeResult<Created> {
         let refused = |e: &dyn std::fmt::Display| {
-            BridgeError::PutRejected(format!("alias of {} not served: {e}", own.pv.name))
+            BridgeError::PutRejected(format!("{} not served: {e}", own.name))
         };
         // Subscribed before the value it starts from is read, so no update
         // falls between them.
-        let mut updates = PvSubscription::subscribe(own.pv.clone())
+        let mut updates = PvSubscription::subscribe(own.clone())
             .await
             .map_err(|e| refused(&format_args!("{e:?}")))?;
-        let pv = ProcessVariable::from_snapshot(served_name, own.pv.snapshot());
-        pv.set_metadata(own.pv.metadata());
+        let pv = ProcessVariable::from_snapshot(served_name, own.snapshot());
+        pv.set_metadata(own.metadata());
         let acl: PvAclCell = Arc::new(ArcSwap::from_pointee(acl));
-        let admitted = {
-            let acl = acl.clone();
-            move || Some(acl.load_full())
-        };
-        guard_own(&pv, &own.pv, own.write.clone(), admitted, &self.write_env);
+        guard_own(&pv, &own, acl.clone(), &self.write_env);
         pv.set_attach_hook(attachments.hook());
         let pv = turn
             .shadow
@@ -2900,7 +2882,7 @@ impl UpstreamManager {
         }));
         let shadow = turn.shadow.clone();
         turn.live(UpstreamSubscription {
-            upstream: own.pv.name.clone(),
+            upstream: own.name.clone(),
             channel: None,
             acl,
             task,
@@ -3132,31 +3114,13 @@ impl UpstreamManager {
         self.release(served_name, Some(upstream_name)).await
     }
 
-    /// Put every PV the shadow database holds, which before the gateway
-    /// serves are its own stat and control PVs, under the access check a
-    /// served PV has, its name's ASG/ASL kept live by [`Self::reload`]: C
-    /// gives each an `asclient` of its pvlist entry (gateStat.cc:123-131).
-    pub(crate) async fn guard_own_pvs(&self) {
-        let pvlist = self.pvlist();
-        let mut own = HashMap::new();
-        for name in self.shadow_db.all_simple_pv_names() {
-            let Some(pv) = self.shadow_db.find_pv(&name) else {
-                continue;
-            };
-            let acl = Arc::new(ArcSwapOption::from(
-                own_acl(&pvlist, &name).await.map(Arc::new),
-            ));
-            let write = pv.write_hook();
-            let admitted = {
-                let acl = acl.clone();
-                move || acl.load_full()
-            };
-            guard_own(&pv, &pv, write.clone(), admitted, &self.write_env);
-            own.insert(name, OwnPv { pv, write, acl });
-        }
+    /// Serve the stat and control PVs `own` holds under every name the pvlist
+    /// maps to one of them, their own names included, each through a create
+    /// ([`Self::follow_own`]).
+    pub(crate) fn serve_own(&self, own: Arc<PvDatabase>) {
         assert!(
             self.own.set(own).is_ok(),
-            "the gateway's own PVs are guarded once, before it serves"
+            "the gateway's own PVs are handed over once, before it serves"
         );
     }
 
@@ -3176,14 +3140,6 @@ impl UpstreamManager {
         {
             let _order = self.conforming.lock().await;
             self.write_env.pvlist.store(pvlist.clone());
-            for (name, own) in self.own.get().into_iter().flatten() {
-                let next = own_acl(&pvlist, name).await;
-                if own.acl.load().as_deref() != next.as_ref() {
-                    own.acl.store(next.map(Arc::new));
-                    let change = AccessChange(Some(self.access_notifier.clone()));
-                    access = AccessChange::fold(access, Some(change));
-                }
-            }
             let cached = self.cache.read().await.names();
             for name in cached {
                 let admitted = MatchLane::ca_gateway()
@@ -3389,10 +3345,12 @@ fn build_access_hook(
     env: WriteHookEnv,
     upstream: impl Fn() -> AccessRights + Send + Sync + 'static,
 ) -> AccessHook {
-    Arc::new(move |user: &[u8], host: &[u8]| env.rights(Some(&acl.load()), user, host, upstream()))
+    Arc::new(move |user: &[u8], host: &[u8]| env.rights(&acl.load(), user, host, upstream()))
 }
 
-/// What `pvlist` admits the gateway's own PV `name` as.
+/// Put `served`, a shadow PV following the gateway's own PV `own`, behind the
+/// access check and the put log of any served PV, in front of `own`'s write
+/// hook.
 #[cfg(tokio_backend)]
 fn guard_own(
     served: &ProcessVariable,

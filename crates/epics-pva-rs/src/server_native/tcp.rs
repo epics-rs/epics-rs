@@ -1531,8 +1531,8 @@ impl MonitorFinishGuard {
     /// be gone from `channels` before that INIT is dispatched. Signalling from
     /// `Drop` instead — after the frame is already with the writer — leaves the
     /// client's re-INIT racing the OS scheduler for the few instructions
-    /// between the two; `biased` in [`handle_connection_io`] orders the two
-    /// queues but cannot order a signal that has not been queued yet.
+    /// between the two; [`FinishedOps`] orders the two queues but cannot order
+    /// a signal that has not been queued yet.
     ///
     /// And [`apply_monitor_finish`] removes the op, dropping the
     /// `OpState::monitor_end` that ends this very task — so an await
@@ -1698,8 +1698,8 @@ impl ExecFinishGuard {
     ///
     /// Here the body travels on the writer mpsc while the transition travels
     /// on `exec_fin_tx`, so the same order has to be built rather than
-    /// inherited: queue the transition first, and let the read loop drain that
-    /// queue ahead of the socket (`biased` in [`handle_connection_io`]).
+    /// inherited: queue the transition first, and let the read loop apply it
+    /// before it dispatches the client's next frame ([`FinishedOps`]).
     ///
     /// The reservation is what makes that safe to do from a *spawned* task.
     /// [`poll_inline_or_spawn`] promotes this body to a task the moment any
@@ -6058,12 +6058,62 @@ impl ArmWakers {
     }
 }
 
+/// The end of an operation, queued by the task that sent its last reply.
+enum OpFinished {
+    Monitor(MonitorFinished),
+    Exec(ExecFinished),
+}
+
+impl OpFinished {
+    async fn apply(self, channels: &mut ChannelTable) {
+        match self {
+            Self::Monitor(fin) => apply_monitor_finish(channels, fin),
+            Self::Exec(fin) => apply_exec_finish(channels, fin).await,
+        }
+    }
+}
+
+/// The ends queued for the read loop, their only consumer.
+///
+/// Every end queued before a frame was read is applied before that frame is
+/// dispatched. A guard queues its op's end ahead of the reply
+/// ([`ExecFinishGuard::reply`]), so what a client sends on that reply finds
+/// the op idle, or its IOID free. Polling these queues ahead of the socket
+/// does not give that: a task on another thread can queue the end, and the
+/// client answer its reply, between the two polls of one pass.
+struct FinishedOps {
+    monitor: mpsc::UnboundedReceiver<MonitorFinished>,
+    exec: mpsc::UnboundedReceiver<ExecFinished>,
+}
+
+impl FinishedOps {
+    fn poll(&mut self, arms: &ArmWakers) -> std::task::Poll<OpFinished> {
+        use std::task::Poll::{Pending, Ready};
+        if let Ready(Some(fin)) = arms.poll(Arm::MonitorFinished, |cx| self.monitor.poll_recv(cx)) {
+            return Ready(OpFinished::Monitor(fin));
+        }
+        if let Ready(Some(fin)) = arms.poll(Arm::ExecFinished, |cx| self.exec.poll_recv(cx)) {
+            return Ready(OpFinished::Exec(fin));
+        }
+        Pending
+    }
+
+    /// Call between reading a frame and dispatching it.
+    async fn apply_queued(&mut self, channels: &mut ChannelTable) {
+        while let Ok(fin) = self.monitor.try_recv() {
+            OpFinished::Monitor(fin).apply(channels).await;
+        }
+        while let Ok(fin) = self.exec.try_recv() {
+            OpFinished::Exec(fin).apply(channels).await;
+        }
+    }
+}
+
 /// What ended one pass of the connection loop.
 enum LoopWake<'a> {
     WriterClosed,
     Created(Option<CreateChannelCompletion>),
-    MonitorFinished(Option<MonitorFinished>),
-    ExecFinished(Option<ExecFinished>),
+    Finished(OpFinished),
     ParkReady(Option<ParkReady>),
     Permit(Result<mpsc::Permit<'a, CreateChannelRequest>, mpsc::error::SendError<()>>),
     Invalidated(Option<Arc<[RecordName]>>),
@@ -6076,7 +6126,7 @@ enum LoopWake<'a> {
 pub(super) async fn handle_connection_io(
     reactor: epics_base_rs::runtime::task::Reactor,
     source: DynSource,
-    mut reader: SrvRead,
+    reader: SrvRead,
     mut writer_raw: SrvWrite,
     peer: SocketAddr,
     config: PvaServerConfig,
@@ -6092,6 +6142,9 @@ pub(super) async fn handle_connection_io(
         local_port,
         claims,
     } = init;
+    #[cfg(test)]
+    let reader: SrvRead = Box::new(super::read_race::RacedRead::new(peer, reader));
+    let mut reader = reader;
     let op_timeout = config.op_timeout;
     let idle_timeout = config.idle_timeout;
     // Peer liveness, shared because the deadline and the stamp have
@@ -6428,12 +6481,16 @@ pub(super) async fn handle_connection_io(
     // start-control / abort finalizers `DESTROY_REQUEST` runs. Unbounded
     // so the guard's sync `Drop` never loses a signal; the queue holds at
     // most one entry per live op.
-    let (mon_fin_tx, mut mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
+    let (mon_fin_tx, mon_fin_rx) = mpsc::unbounded_channel::<MonitorFinished>();
     // a spawned GET/PUT/RPC data-phase task signals
     // here when its response is sent so the owner can return the op to `Idle`
     // (see [`ExecFinished`]/[`apply_exec_finish`]). Same unbounded-so-Drop-
     // never-loses rationale as `mon_fin_tx`.
-    let (exec_fin_tx, mut exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
+    let (exec_fin_tx, exec_fin_rx) = mpsc::unbounded_channel::<ExecFinished>();
+    let mut finished = FinishedOps {
+        monitor: mon_fin_rx,
+        exec: exec_fin_rx,
+    };
     // Descriptor answers for ops parked in `ChannelState::parked`, sent by
     // the waiting tasks back to this loop — the only owner of the channel
     // table, so the only place a parked INIT can be replayed or refused.
@@ -6490,16 +6547,8 @@ pub(super) async fn handle_connection_io(
             // handler lets the read loop keep dispatching other frames while
             // has_pv() runs in the background.
             //
-            // Completions are polled ahead of the socket: a signal a task has
-            // already queued is APPLIED before the next frame is dispatched. It is
-            // the read-loop half of the ordering [`ExecFinishGuard::reply`] builds
-            // — the guard queues the transition before the reply that provokes the
-            // client's next frame, and this keeps a frame that is readable in the
-            // same poll from overtaking it. Without the pair, `begin_exec` sees an
-            // op still marked `Executing` and drops the frame with no reply at all
-            // (pvxs cannot: `doReply` transitions at `serverget.cpp:112-115` and
-            // enqueues at `:124`, on the loop that reads frames). Every completion
-            // source is finite per in-flight op, so the socket arm cannot starve.
+            // Completions are polled ahead of the socket. Each is finite per
+            // in-flight op, so the socket arm cannot starve.
             //
             // Publish whether the next park is this loop's own choice before
             // taking it: a CREATE_CHANNEL resolver pause leaves the peer's
@@ -6534,14 +6583,8 @@ pub(super) async fn handle_connection_io(
                     if let Ready(cc) = arms.poll(Arm::Created, |cx| cc_rx.poll_recv(cx)) {
                         return Ready(LoopWake::Created(cc));
                     }
-                    if let Ready(fin) =
-                        arms.poll(Arm::MonitorFinished, |cx| mon_fin_rx.poll_recv(cx))
-                    {
-                        return Ready(LoopWake::MonitorFinished(fin));
-                    }
-                    if let Ready(fin) = arms.poll(Arm::ExecFinished, |cx| exec_fin_rx.poll_recv(cx))
-                    {
-                        return Ready(LoopWake::ExecFinished(fin));
+                    if let Ready(fin) = finished.poll(&arms) {
+                        return Ready(LoopWake::Finished(fin));
                     }
                     if let Ready(ready) =
                         arms.poll(Arm::ParkReady, |cx| park_ready_rx.poll_recv(cx))
@@ -6733,33 +6776,8 @@ pub(super) async fn handle_connection_io(
                     let _ = tx.send(buf).await;
                     continue;
                 }
-                LoopWake::MonitorFinished(fin_opt) => {
-                    // a MONITOR subscriber task ended. Remove its op
-                    // through the owner — dropping the `OpState` fires
-                    // `monitor_start_ctl` (terminal `notify_monitor_start(false)`)
-                    // and `monitor_end` (already-ended task), identical to
-                    // DESTROY_REQUEST — gated on the op-instance id so a stale
-                    // signal cannot evict a re-INIT'd op that reused the ioid.
-                    //
-                    // Ordering: the guard enqueues this signal just before the
-                    // FINISH frame, so the op is already removed by the time any
-                    // legitimate re-INIT of the same ioid is read, and that
-                    // re-INIT is accepted as fresh rather than rejected on the
-                    // duplicate-INIT fatal path.
-                    if let Some(fin) = fin_opt {
-                        apply_monitor_finish(&mut channels, fin);
-                    }
-                    continue;
-                }
-                LoopWake::ExecFinished(exec_opt) => {
-                    // a GET/PUT/RPC data-phase task sent
-                    // its response and ended. Return the op to `Idle` through the
-                    // owner so a later explicit re-EXEC is accepted, gated on the
-                    // op-instance id so a stale signal cannot flip a re-INIT'd op
-                    // (a `lastRequest` op was already removed and is a no-op here).
-                    if let Some(fin) = exec_opt {
-                        apply_exec_finish(&mut channels, fin).await;
-                    }
+                LoopWake::Finished(fin) => {
+                    fin.apply(&mut channels).await;
                     continue;
                 }
                 LoopWake::ParkReady(None) => continue,
@@ -6969,6 +6987,7 @@ pub(super) async fn handle_connection_io(
                 // pvxs gets from resolving inline. Every other arm stays live.
                 LoopWake::Frame(frame_result) => frame_result?,
             };
+            finished.apply_queued(&mut channels).await;
             // bytes_in counter (header + payload). Drives
             // PvaServer::report() throughput diagnostics.
             peer_entry.touch_rx(PvaHeader::SIZE + frame.payload.len());

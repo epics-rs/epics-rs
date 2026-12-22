@@ -68,6 +68,8 @@ pub mod runtime;
 // `unix` only, so Windows keeps `accept` and `blocking`.
 #[cfg(unix)]
 pub mod reactor;
+#[cfg(test)]
+mod read_race;
 pub mod search;
 // One UDP datagram's worth of SEARCH decode on top of [`search`]: chained
 // message drain, ORIGIN_TAG forward decision, reply-destination resolution,

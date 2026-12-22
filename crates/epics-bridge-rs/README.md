@@ -130,7 +130,7 @@ Working skeleton with:
 - ✅ 5-state FSM PV cache with timeout-based cleanup
 - ✅ Upstream client (subscribe/get/put) wired to `epics-ca-rs`
 - ✅ Downstream server hosting a shadow `PvDatabase`
-- ✅ Lazy on-demand search resolution via `PvDatabase::set_search_resolver` hook (no preload required)
+- ✅ Lazy on-demand search resolution via `PvDatabase::set_whole_name_resolver` hook (no preload required)
 - ✅ Per-host connection tracking via `CaServer::connection_events` broadcast
 - ✅ SIGUSR1 signal handler for runtime command file processing (Unix)
 - ✅ Statistics PVs published by the gateway itself

@@ -431,6 +431,14 @@ pub enum PvEntry {
 /// resolver may take some time (TCP search, upstream connect handshake);
 /// the caller (UDP search responder, TCP CREATE_CHANNEL handler) will
 /// `.await` it.
+///
+/// On a search the name is the channel's as the client spelled it, `$`
+/// modifier and filter suffix included. On a create it is the name without
+/// them, `X` for `X$` and `X.VAL` for `X.VAL[0:1]`, whose PV the server
+/// applies them to; a resolver installed by
+/// [`PvDatabase::set_whole_name_resolver`] is asked about the whole name
+/// there too.
+///
 /// The second argument is the downstream client's socket address when
 /// the lookup originates from a CA/PVA search or channel-create on
 /// behalf of an identified peer (`None` for host-less internal lookups:
@@ -498,7 +506,7 @@ impl std::future::Future for NameSearch {
 /// (`gateServer.cc:1516-1637`) — without removing the PV object, so its
 /// cached value stays available for diagnostics and re-admission.
 ///
-/// The first argument is the filter-suffix-stripped record path (the
+/// The first argument is the name the PV is registered under (the
 /// same key the simple-PV map and the gateway cache use); the second is
 /// the requesting peer (`None` for host-less internal lookups). The gate
 /// governs **only** simple PVs — records and aliases are never
@@ -512,6 +520,12 @@ pub type ExistenceGate = Arc<
         + Send
         + Sync,
 >;
+
+struct InstalledResolver {
+    resolver: Arc<SearchResolver>,
+    /// Installed by [`PvDatabase::set_whole_name_resolver`].
+    whole_names: bool,
+}
 
 /// Internal state of [`PvDatabase`].
 ///
@@ -527,7 +541,7 @@ pub type ExistenceGate = Arc<
 /// `&str` and reads `inner.records` directly, unless one of:
 /// - the function is itself an alias-management primitive
 ///   (`add_record`, `remove_record`, `add_alias`,
-///   `find_entry_no_resolve`, `has_name_no_resolve`,
+///   `channel_entry_no_resolve`, `has_name_no_resolve`,
 ///   `get_record_no_resolve`, `all_record_names`), OR
 /// - the name has been normalised to canonical earlier in the
 ///   same scope (the `let canonical_owned; let name: &str = ...`
@@ -1002,7 +1016,7 @@ struct PvDatabaseInner {
     /// Whole-value replace: the only writer stores a complete new value, so
     /// an [`ArcSwapOption`] store IS the mutation and no writer gate is
     /// needed. Readers take the `Arc` with no lock at all (§3 row L8g).
-    search_resolver: ArcSwapOption<SearchResolver>,
+    search_resolver: ArcSwapOption<InstalledResolver>,
     /// Optional per-request gate consulted before a *cached* simple PV is
     /// advertised as existing (e.g. CA gateway host/state admission). See
     /// [`ExistenceGate`]. `None` for a plain IOC (short-circuit unchanged).
@@ -2025,7 +2039,24 @@ impl PvDatabase {
     /// fails to find a name. Used by proxy/gateway implementations to
     /// lazily populate PVs on first search.
     pub async fn set_search_resolver(&self, resolver: SearchResolver) {
-        self.inner.search_resolver.store(Some(Arc::new(resolver)));
+        self.install_resolver(resolver, false);
+    }
+
+    /// [`Self::set_search_resolver`] for a proxy, whose upstream tells `X.VAL$`
+    /// from `X.VAL`: the resolver is asked about a channel's whole name on a
+    /// create as well, and registers the PV serving it
+    /// [`ProcessVariable::under_whole_name`].
+    pub async fn set_whole_name_resolver(&self, resolver: SearchResolver) {
+        self.install_resolver(resolver, true);
+    }
+
+    fn install_resolver(&self, resolver: SearchResolver, whole_names: bool) {
+        let resolver = Arc::new(resolver);
+        let installed = InstalledResolver {
+            resolver,
+            whole_names,
+        };
+        self.inner.search_resolver.store(Some(Arc::new(installed)));
     }
 
     /// Remove the previously installed search resolver, if any.
@@ -2036,7 +2067,10 @@ impl PvDatabase {
     /// The installed search resolver, the same `Arc` while it stays
     /// installed.
     pub fn search_resolver(&self) -> Option<Arc<SearchResolver>> {
-        self.inner.search_resolver.load_full()
+        let installed = self.inner.search_resolver.load();
+        installed
+            .as_ref()
+            .map(|installed| installed.resolver.clone())
     }
 
     /// Install the per-request existence gate (see [`ExistenceGate`]).
@@ -2059,16 +2093,14 @@ impl PvDatabase {
         &self.inner.acf
     }
 
-    /// The installed [`ExistenceGate`] and the record path it decides `name`
-    /// by, when `name` is a cached simple PV; `None` when no gate decides it.
+    /// The installed [`ExistenceGate`] and the registered name it decides
+    /// `name` by, when `name` is a cached simple PV; `None` when no gate
+    /// decides it.
     pub fn existence_gate_for(&self, name: &[u8]) -> Option<(Arc<ExistenceGate>, RecordName)> {
         let gate = self.inner.existence_gate.load_full()?;
-        // Strip the channel-filter suffix exactly as the lookups do
-        // (CA-FR-8) so the gate sees the same record-path key the
-        // simple-PV map and the gateway cache are keyed on.
-        let record_path = RecordName::from(filters::split_channel_name(name).record_path);
-        let known = self.inner.simple_pvs.lock().contains_key(&record_path);
-        known.then_some((gate, record_path))
+        let record_path = filters::split_channel_name(name).record_path;
+        let (registered, _) = self.simple_pv_of(name, &record_path)?;
+        Some((gate, registered.into()))
     }
 
     /// The database debugger, or `None` when nothing is being debugged.
@@ -4027,27 +4059,11 @@ impl PvDatabase {
     }
 
     /// Internal: synchronous lookup without invoking the search resolver.
-    async fn find_entry_no_resolve(&self, name: &[u8]) -> Option<PvEntry> {
-        // a channel name may carry a `.{"arr":...}` filter
-        // suffix. Strip it before lookup — the suffix is a per-channel
-        // filter spec, not part of the PV identity. `split_channel_name`
-        // is the single owner of "channel name → record_path" and is
-        // idempotent on an already-stripped name. Without this a
-        // filtered SimplePv (`SP.{"arr":...}`) never matches
-        // `simple_pvs` (keyed by the bare PV name) and even a filtered
-        // record fails when the JSON contains a `.` (e.g.
-        // `{"dbnd":{"d":0.5}}`), because the bare `parse_pv_name` last-dot
-        // split would tear the suffix apart instead of removing it.
-        let record_path = filters::split_channel_name(name).record_path;
-        let (base, _field) = parse_pv_name(&record_path);
+    /// `record_path` is `name` without its channel modifiers.
+    fn channel_entry_no_resolve(&self, name: &[u8], record_path: &[u8]) -> Option<PvEntry> {
+        let (base, _field) = parse_pv_name(record_path);
 
-        let simple = self
-            .inner
-            .simple_pvs
-            .lock()
-            .get(record_path.as_slice())
-            .cloned();
-        if let Some(pv) = simple {
+        if let Some((_, pv)) = self.simple_pv_of(name, record_path) {
             return Some(PvEntry::Simple(pv));
         }
         if let Some(rec) = self.inner.records.read().get(base) {
@@ -4340,7 +4356,8 @@ impl PvDatabase {
     /// a simple PV, or a channel [`Self::channel_test`] finds.
     pub fn has_name_no_resolve(&self, name: &[u8]) -> bool {
         // A filtered simple PV (`SP.{"arr":...}`) answers by its base name.
-        self.simple_pv_named(&filters::split_channel_name(name).record_path)
+        self.simple_pv_of(name, &filters::split_channel_name(name).record_path)
+            .is_some()
             || self.channel_test(name)
     }
 
@@ -4381,6 +4398,23 @@ impl PvDatabase {
         self.inner.simple_pvs.lock().contains_key(name)
     }
 
+    /// The simple PV the channel `name` is served by, and the name that PV is
+    /// registered under: the PV with that whole name
+    /// ([`ProcessVariable::under_whole_name`]), or the PV at `record_path`,
+    /// `name` without its modifiers, which are then the server's to apply.
+    pub(crate) fn simple_pv_of<'a>(
+        &self,
+        name: &'a [u8],
+        record_path: &'a [u8],
+    ) -> Option<(&'a [u8], Arc<ProcessVariable>)> {
+        let pvs = self.inner.simple_pvs.lock();
+        if let Some(pv) = pvs.get(name).filter(|pv| pv.has_whole_name()) {
+            return Some((name, pv.clone()));
+        }
+        let pv = pvs.get(record_path).filter(|pv| !pv.has_whole_name())?;
+        Some((record_path, pv.clone()))
+    }
+
     /// The simple PV registered as `name`.
     pub(crate) fn simple_pv_bytes(&self, name: &[u8]) -> Option<Arc<ProcessVariable>> {
         self.inner.simple_pvs.lock().get(name).cloned()
@@ -4393,9 +4427,11 @@ impl PvDatabase {
     /// search side, `dbChannelTest`, runs neither.
     pub(crate) fn resolve_channel_create(&self, name: &[u8]) -> bool {
         // A filtered channel (`REC.{"dbnd":{"d":0.5}}`) resolves to its
-        // underlying PV, as in `find_entry_no_resolve`.
+        // underlying PV, as in `find_entry_from`.
         let record_path = filters::split_channel_name(name).record_path;
-        if self.simple_pv_named(&record_path) {
+        // One under its whole name is `db_channel_create`'s to tell.
+        let simple = self.simple_pv_bytes(&record_path);
+        if simple.is_some_and(|pv| !pv.has_whole_name()) {
             return true;
         }
         let (base, explicit_field) = match record_path.iter().rposition(|&b| b == b'.') {
@@ -4439,7 +4475,19 @@ impl PvDatabase {
         peer: Option<std::net::SocketAddr>,
     ) -> Option<PvEntry> {
         let name = name.as_ref();
-        if let Some(entry) = self.find_entry_no_resolve(name).await {
+        let record_path = filters::split_channel_name(name).record_path;
+        self.find_channel_entry(name, &record_path, peer).await
+    }
+
+    /// The entry the channel `name` is served by, `record_path` being `name`
+    /// without the modifiers the caller applies to a local PV.
+    pub(crate) async fn find_channel_entry(
+        &self,
+        name: &[u8],
+        record_path: &[u8],
+        peer: Option<std::net::SocketAddr>,
+    ) -> Option<PvEntry> {
+        if let Some(entry) = self.channel_entry_no_resolve(name, record_path) {
             // A cached simple PV must still pass the per-request
             // existence gate (CA gateway host/state admission). When the
             // gate denies it, answer does-not-exist for this requester
@@ -4447,17 +4495,22 @@ impl PvDatabase {
             // re-runs `gateAs::findEntry`/cache-state on every
             // `pvExistTest` (gateServer.cc:1516-1637). Records/aliases
             // bypass the gate (see `existence_gate_for`).
-            if matches!(entry, PvEntry::Simple(_))
-                && let Some((gate, record_path)) = self.existence_gate_for(name)
-                && !gate(record_path, peer, Lookup::Create).await
+            if let PvEntry::Simple(pv) = &entry
+                && let Some(gate) = self.inner.existence_gate.load_full()
+                && !gate(pv.name.clone(), peer, Lookup::Create).await
             {
                 return None;
             }
             return Some(entry);
         }
-        let resolver = self.search_resolver()?;
-        if resolver(name.into(), peer, Lookup::Create).await {
-            return self.find_entry_no_resolve(name).await;
+        let installed = self.inner.search_resolver.load_full()?;
+        let asked = if installed.whole_names {
+            name
+        } else {
+            record_path
+        };
+        if (installed.resolver)(asked.into(), peer, Lookup::Create).await {
+            return self.channel_entry_no_resolve(name, record_path);
         }
         None
     }
@@ -4492,9 +4545,9 @@ impl PvDatabase {
     /// unless the name is a record or alias.
     pub fn search(&self, name: &[u8], peer: Option<std::net::SocketAddr>) -> NameSearch {
         let record_path = filters::split_channel_name(name).record_path;
-        if self.simple_pv_named(&record_path) {
+        if let Some((registered, _)) = self.simple_pv_of(name, &record_path) {
             return match self.inner.existence_gate.load_full() {
-                Some(gate) => NameSearch::Deciding(gate(record_path.into(), peer, Lookup::Search)),
+                Some(gate) => NameSearch::Deciding(gate(registered.into(), peer, Lookup::Search)),
                 None => NameSearch::Answered(true),
             };
         }
@@ -5786,6 +5839,186 @@ mod tests {
             (r1.is_ok() && r2.is_err()) || (r1.is_err() && r2.is_ok()),
             "exactly one of the racing inserts must succeed: r1={r1:?} r2={r2:?}",
         );
+    }
+
+    /// A PV under its whole name serves the channel spelled that way as it
+    /// stands, and no other spelling; an ordinary PV and a record take the
+    /// `$` and the filter of any.
+    #[epics_macros_rs::epics_test]
+    async fn a_pv_under_its_whole_name_serves_that_spelling_alone() {
+        use crate::types::DbFieldType::{Char, Double, String as Text};
+        let db = PvDatabase::new();
+        let text = |s: &str| EpicsValue::String(s.into());
+        let chars = |n: usize| EpicsValue::CharArray(vec![0; n].into());
+        for (name, value) in [
+            ("W.VAL", text("plain")),
+            ("W.DESC$", chars(41)),
+            ("W.VAL$[0:1]", chars(2)),
+            ("L.VAL$", chars(100)),
+        ] {
+            db.add_simple_pv(ProcessVariable::new(name, value).under_whole_name())
+                .unwrap();
+        }
+        db.add_simple_pv(ProcessVariable::new("P.VAL", text("own")))
+            .unwrap();
+        db.add_pv("D", EpicsValue::Double(1.0)).await.unwrap();
+        let mut record = crate::server::records::lso::LsoRecord::new("long");
+        record.sizv = 100;
+        db.add_record("R", Box::new(record)).await.unwrap();
+
+        let created = async |name: &str| {
+            let channel = channel_io::channel_create(&db, name.as_bytes(), None).await;
+            let channel = channel.ok()?;
+            let count = channel.final_element_count;
+            Some((channel.native_type, count, channel.filter_suffix.is_some()))
+        };
+        for (name, want) in [
+            ("W.VAL", Some((Text, 1, false))),
+            ("W.VAL$", None),
+            ("W.VAL[0:1]", None),
+            ("W", None),
+            ("W.DESC$", Some((Char, 41, false))),
+            ("W.DESC", None),
+            ("W.DESC$[0:1]", None),
+            ("W.VAL$[0:1]", Some((Char, 2, false))),
+            ("L.VAL$", Some((Char, 100, false))),
+            ("P.VAL", Some((Text, 1, false))),
+            ("P.VAL[0:1]", Some((Text, 1, true))),
+            ("D", Some((Double, 1, false))),
+            ("D$", None),
+            ("R.VAL", Some((Text, 1, false))),
+            ("R.VAL$", Some((Char, 100, false))),
+            ("R.VAL$[0:1]", Some((Char, 2, true))),
+        ] {
+            assert_eq!(created(name).await, want, "{name}");
+            let hosted = db.has_name_no_resolve(name.as_bytes());
+            assert_eq!(hosted, want.is_some(), "{name}");
+        }
+    }
+
+    /// A proxy's hooks are asked about the channel the client named, on a
+    /// create as on a search: to its upstream `X.VAL$` is not `X.VAL`.
+    #[epics_macros_rs::epics_test]
+    async fn the_hooks_see_a_channel_name_as_the_client_spelled_it() {
+        let db = PvDatabase::new();
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = |lookup: Lookup, hook: &'static str| (hook, lookup == Lookup::Create);
+        db.set_whole_name_resolver(Arc::new({
+            let asked = asked.clone();
+            move |name, _, lookup| {
+                asked.lock().push((seen(lookup, "resolver"), name));
+                Box::pin(async { false })
+            }
+        }))
+        .await;
+        db.set_existence_gate(Arc::new({
+            let asked = asked.clone();
+            move |name, _, lookup| {
+                asked.lock().push((seen(lookup, "gate"), name));
+                Box::pin(async { true })
+            }
+        }))
+        .await;
+        let spelled = [
+            "X.VAL",
+            "X.VAL$",
+            "X.VAL$[0:1]",
+            "X.VAL{\"arr\":{\"s\":1}}",
+            "X$",
+        ];
+        for hook in ["resolver", "gate"] {
+            for name in spelled {
+                assert_eq!(db.has_name_from(name, None).await, hook == "gate");
+                let created = channel_io::channel_create(&db, name.as_bytes(), None).await;
+                assert_eq!(created.is_ok(), hook == "gate", "{name}");
+                let want = [false, true].map(|create| ((hook, create), name.into()));
+                assert_eq!(std::mem::take(&mut *asked.lock()), want, "{name}");
+            }
+            if hook == "resolver" {
+                for name in spelled {
+                    let pv = ProcessVariable::new(name, EpicsValue::Double(1.0));
+                    db.add_simple_pv(pv.under_whole_name()).unwrap();
+                }
+            }
+        }
+    }
+
+    /// A resolver that registers a plain PV under the name it is asked about
+    /// is asked once on a create, for the PV the channel's `$` and filter are
+    /// applied to, whether or not a search came first.
+    #[epics_macros_rs::epics_test]
+    async fn a_resolver_of_plain_pvs_is_asked_for_the_pv_behind_a_channel() {
+        for searched in [false, true] {
+            let db = PvDatabase::new();
+            let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            db.set_search_resolver(Arc::new({
+                let (db, asked) = (Arc::downgrade(&db.inner), asked.clone());
+                move |name: RecordName, _, lookup| {
+                    asked.lock().push((lookup, name.clone()));
+                    let db = PvDatabase {
+                        inner: db.upgrade().unwrap(),
+                    };
+                    let pv = ProcessVariable::new(name, EpicsValue::String("text".into()));
+                    Box::pin(async move { db.add_simple_pv(pv).is_ok() })
+                }
+            }))
+            .await;
+            for (name, base) in [
+                ("A", "A"),
+                ("B$", "B"),
+                ("C.VAL", "C.VAL"),
+                ("D.VAL[0:1]", "D.VAL"),
+                ("E.{\"arr\":{\"s\":0}}", "E"),
+                ("F.VAL$", "F.VAL"),
+            ] {
+                let mut want = vec![(Lookup::Create, base.into())];
+                if searched {
+                    db.has_name_from(name, None).await;
+                    want.insert(0, (Lookup::Search, name.into()));
+                    want.truncate(if name == base { 1 } else { 2 });
+                }
+                let created = channel_io::channel_create(&db, name.as_bytes(), None).await;
+                // `$` after a field is a record's: the PV `F.VAL` alone serves
+                // no `F.VAL$`, the one a search registered does.
+                let served = searched || name != "F.VAL$";
+                assert_eq!(created.is_ok(), served, "{name}");
+                assert_eq!(std::mem::take(&mut *asked.lock()), want, "{name}");
+            }
+        }
+    }
+
+    /// A plain PV serves names it is not registered under, and the gate is
+    /// asked about the one given: on a search, a create, and the re-check of
+    /// a channel ([`PvDatabase::existence_gate_for`]).
+    #[epics_macros_rs::epics_test]
+    async fn the_gate_judges_the_name_given_not_the_one_registered() {
+        let db = PvDatabase::new();
+        db.add_pv("P", EpicsValue::String("text".into()))
+            .await
+            .unwrap();
+        db.set_existence_gate(Arc::new(|name, _, _| {
+            Box::pin(async move { !name.contains(&b'[') })
+        }))
+        .await;
+        for (name, admitted) in [
+            ("P", true),
+            ("P.{\"arr\":{\"s\":0}}", true),
+            ("P.[0:0]", false),
+            ("P$", true),
+            ("P.VAL$[0:0]", false),
+        ] {
+            // A search peels no `$`, so only a create finds those by `P`.
+            if !name.contains('$') {
+                assert_eq!(db.has_name_from(name, None).await, admitted, "{name}");
+            }
+            let created = channel_io::channel_create(&db, name.as_bytes(), None).await;
+            assert_eq!(created.is_ok(), admitted, "{name}");
+            if let Some((gate, asked)) = db.existence_gate_for(name.as_bytes()) {
+                assert_eq!(gate(asked, None, Lookup::Create).await, admitted, "{name}");
+            } else {
+                assert!(name.contains(".VAL"), "{name} is gated");
+            }
+        }
     }
 
     #[epics_macros_rs::epics_test]

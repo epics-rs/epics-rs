@@ -1349,6 +1349,8 @@ pub struct ProcessVariable {
     writes: Arc<WriteIo>,
     /// The element count the PV was declared with; see [`Self::no_elements`].
     declared_elements: u32,
+    /// See [`Self::under_whole_name`].
+    whole_name: bool,
 }
 
 /// What [`ProcessVariable::forward_write`] does with a write, decided under
@@ -1415,6 +1417,7 @@ impl ProcessVariable {
     pub fn new(name: impl Into<RecordName>, initial: EpicsValue) -> Self {
         Self {
             declared_elements: initial.count() as u32,
+            whole_name: false,
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
             subscribers: SubscriberList::default(),
@@ -1450,6 +1453,21 @@ impl ProcessVariable {
     pub fn with_no_elements(mut self, n: u32) -> Self {
         self.declared_elements = n;
         self
+    }
+
+    /// This PV answering to its own name only, spelled whole: a proxy's PV for
+    /// the upstream channel `X.VAL$`, whose `$` or filter the upstream has
+    /// applied. None is applied to it here, and the PV `X.VAL` answers no
+    /// `X.VAL$` or `X.VAL[0:1]`, each a channel of its own upstream.
+    pub fn under_whole_name(mut self) -> Self {
+        self.whole_name = true;
+        self
+    }
+
+    /// Whether the PV answers to its whole name only
+    /// ([`Self::under_whole_name`]).
+    pub fn has_whole_name(&self) -> bool {
+        self.whole_name
     }
 
     /// C `dbAddr.no_elements`: what a channel to this PV advertises at create

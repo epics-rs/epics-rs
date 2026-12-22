@@ -109,6 +109,19 @@ pub(crate) fn db_channel_create_unreported(
     raw: &[u8],
 ) -> Result<DbChannel, ChannelCreateError> {
     let name = parse_channel_name(raw);
+    let registered = db.simple_pv_of(raw, &name.record_path);
+    if registered.is_some_and(|(_, pv)| pv.has_whole_name()) {
+        return Ok(DbChannel {
+            name: ChannelName {
+                record: raw.into(),
+                record_path: raw.to_vec(),
+                string_view: false,
+                json_suffix: None,
+                ..name
+            },
+            chain: FilterChain::new(),
+        });
+    }
     // An undotted `REC$` is the port's record-level long string, which C
     // refuses (see `split_channel_name`); its `$` is the caller's to judge.
     let probe = if name.string_view && !raw.contains(&b'.') {

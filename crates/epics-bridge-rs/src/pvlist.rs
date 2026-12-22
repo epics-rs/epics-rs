@@ -61,6 +61,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::Path;
 
+use epics_base_rs::server::database::filters::parse_channel_name;
 use epics_base_rs::types::RecordName;
 use parking_lot::Mutex;
 use regex::bytes::{Regex, RegexSet, RegexSetBuilder};
@@ -105,6 +106,7 @@ pub struct PvListSyntax {
     pub empty_file: EmptyFile,
     pub host_lookup: HostLookup,
     pub empty_upstream: EmptyUpstream,
+    pub channel_modifiers: ChannelModifiers,
 }
 
 impl PvListSyntax {
@@ -122,6 +124,7 @@ impl PvListSyntax {
         empty_file: EmptyFile::NoRules,
         host_lookup: HostLookup::AToIpAddr,
         empty_upstream: EmptyUpstream::Served,
+        channel_modifiers: ChannelModifiers::Judged,
     };
     /// p4p's: `asl = int(parts[n] if len(parts)>n else '0')`
     /// (`asLib/pvlist.py`).
@@ -138,6 +141,7 @@ impl PvListSyntax {
         empty_file: EmptyFile::AllowAll,
         host_lookup: HostLookup::GetHostByName,
         empty_upstream: EmptyUpstream::Refused,
+        channel_modifiers: ChannelModifiers::PartOfName,
     };
 }
 
@@ -231,6 +235,104 @@ impl EmptyUpstream {
     fn serves(self, upstream: &[u8]) -> bool {
         self == Self::Served || !upstream.is_empty()
     }
+}
+
+/// Whether the rules for `X.VAL` hold for `X.VAL$` and `X.VAL[0:1]`, the same
+/// field through a modifier its IOC applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelModifiers {
+    /// They do, where ca-gateway's hold only if their patterns match the
+    /// modifier too (`gateAs.cc:386-410`): a DENY of `X.VAL` there serves
+    /// `X.VAL$`. A rule matching the longer name as well decides as
+    /// ca-gateway's.
+    Judged,
+    /// They do not: p4p matches the name as it stands, and a PVA name has no
+    /// such modifier of its own.
+    PartOfName,
+}
+
+impl ChannelModifiers {
+    fn spellings(self, name: &[u8]) -> Spellings<'_> {
+        if self == Self::PartOfName {
+            return Spellings {
+                path: name,
+                string: None,
+                filtered: None,
+            };
+        }
+        let ChannelParts {
+            path,
+            string,
+            filter,
+        } = ChannelParts::of(name);
+        Spellings {
+            path,
+            string: string.then(|| &name[..name.len() - filter.len()]),
+            filtered: (!filter.is_empty()).then_some(name),
+        }
+    }
+}
+
+/// A channel name as its IOC reads it.
+struct ChannelParts<'a> {
+    /// The record, and the field if named.
+    path: &'a [u8],
+    /// Whether the field is asked for as a string, by a `$`.
+    string: bool,
+    /// The `[range]` and `{json}` at the end, also one that
+    /// [`parse_channel_name`] refuses: an IOC may read it (C takes `[0x0:1]`),
+    /// and it is the same field then.
+    filter: &'a [u8],
+}
+
+impl<'a> ChannelParts<'a> {
+    fn of(name: &'a [u8]) -> Self {
+        let dot = name.iter().position(|b| *b == b'.').unwrap_or(name.len());
+        let filter = name[dot..].iter().position(|b| matches!(b, b'[' | b'{'));
+        let (field, filter) = name.split_at(filter.map_or(name.len(), |at| dot + at));
+        let path = &field[..parse_channel_name(field).record_path.len()];
+        Self {
+            path,
+            string: path.len() < field.len() && field.ends_with(b"$"),
+            filter,
+        }
+    }
+}
+
+/// The names a rule can know one channel by, each a prefix of the next.
+struct Spellings<'a> {
+    /// `X.VAL`
+    path: &'a [u8],
+    /// `X.VAL$`
+    string: Option<&'a [u8]>,
+    /// `X.VAL[0:1]`, `X.VAL$[0:1]`
+    filtered: Option<&'a [u8]>,
+}
+
+impl<'a> Spellings<'a> {
+    fn iter(&self) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+        [Some(self.path), self.string, self.filtered]
+            .into_iter()
+            .flatten()
+    }
+}
+
+/// The channel an ALIAS to `target` gives `name`, which its rule knows as
+/// `spelled`: `target`'s field, with the modifiers of `target` and those of
+/// `name` that `spelled` leaves out.
+fn with_modifiers(target: &[u8], name: &[u8], spelled: &[u8]) -> Vec<u8> {
+    let (to, asked) = (ChannelParts::of(target), ChannelParts::of(name));
+    let string = to.string || (asked.string && spelled.len() == asked.path.len());
+    let dotted = target[to.path.len()..].starts_with(b".") || name.contains(&b'.');
+    let dot = dotted && !to.path.contains(&b'.');
+    [
+        to.path,
+        if dot { b"." } else { b"" },
+        if string { b"$" } else { b"" },
+        to.filter,
+        asked.filter,
+    ]
+    .concat()
 }
 
 /// Where a file breaks into lines and a line into words.
@@ -833,6 +935,15 @@ impl PvListEntry {
         matches!(self, Self::Allow { .. } | Self::Alias { .. })
     }
 
+    fn group(&self) -> Option<AsGroup> {
+        match self {
+            Self::Allow { asg, asl, .. } | Self::Alias { asg, asl, .. } => {
+                Some((asg.clone(), *asl))
+            }
+            Self::Deny { .. } => None,
+        }
+    }
+
     /// What this rule grants `name`: `None` for a name its pattern does not
     /// match, and for one whose ALIAS target p4p raises expanding.
     fn grant(&self, name: &[u8]) -> Option<PvListMatch> {
@@ -1066,11 +1177,15 @@ pub struct PvList {
     decisions: DecisionCache,
 }
 
+/// The access security group and level a rule gives a name.
+pub(crate) type AsGroup = (Option<Vec<u8>>, i32);
+
 /// What a pvlist decides for a name whatever the client's host: the
 /// host-less decision, and the hosts a `DENY FROM` rule refuses the name to.
 #[derive(Debug)]
 struct NameDecision {
     admitted: Option<PvListMatch>,
+    limits: Vec<AsGroup>,
     denied_from: Vec<String>,
 }
 
@@ -1096,7 +1211,12 @@ impl NameDecision {
             m.resolved_name.len() + m.asg.as_ref().map_or(0, Vec::len)
         });
         let denied_from: usize = self.denied_from.iter().map(String::len).sum();
-        std::mem::size_of::<(Box<[u8]>, Self)>() + name.len() + admitted + denied_from
+        let limits: usize = self
+            .limits
+            .iter()
+            .map(|(asg, _)| std::mem::size_of::<AsGroup>() + asg.as_ref().map_or(0, Vec::len))
+            .sum();
+        std::mem::size_of::<(Box<[u8]>, Self)>() + name.len() + admitted + limits + denied_from
     }
 }
 
@@ -1387,22 +1507,38 @@ impl PvList {
         self.decisions.get(name, |decision| decision.answer(host))
     }
 
+    /// The groups that must grant an access to `name` besides the one it is
+    /// matched with: those of the rules for the field it spells, where they
+    /// say nothing of `name` itself and it has a rule of its own. No match
+    /// while the decision on `name` is kept.
+    #[cfg(all(feature = "ca-gateway", tokio_backend))]
+    pub(crate) fn limits(&self, name: &[u8]) -> Vec<AsGroup> {
+        self.with_decision(name, |decision| decision.limits.clone())
+    }
+
     fn with_decision<R>(&self, name: &[u8], read: impl Fn(&NameDecision) -> R) -> R {
         self.decisions.read(name, || self.decide(name), read)
     }
 
     fn decide(&self, name: &[u8]) -> NameDecision {
+        let spellings = self.syntax.channel_modifiers.spellings(name);
+        let (admitted, limits) = self.admit(name, &spellings).unzip();
         NameDecision {
-            admitted: self.admit(name),
-            denied_from: self.hosts_denying(name),
+            admitted,
+            limits: limits.unwrap_or_default(),
+            denied_from: self.hosts_denying(&spellings),
         }
     }
 
-    /// The hosts of every `DENY FROM` rule matching `name`. Untargeted DENY
-    /// rules are [`Self::admit`]'s, under the `EVALUATION ORDER`.
-    fn hosts_denying(&self, name: &[u8]) -> Vec<String> {
-        self.host_denies
-            .matching(&self.entries, name)
+    /// The hosts of every `DENY FROM` rule matching a spelling. Untargeted
+    /// DENY rules are [`Self::admit`]'s, under the `EVALUATION ORDER`.
+    fn hosts_denying(&self, spellings: &Spellings<'_>) -> Vec<String> {
+        let rules: BTreeSet<usize> = spellings
+            .iter()
+            .flat_map(|spelled| self.host_denies.matching(&self.entries, spelled))
+            .collect();
+        rules
+            .into_iter()
             .filter_map(|rule| match &self.entries[rule] {
                 PvListEntry::Deny { from_hosts, .. } => Some(from_hosts),
                 _ => None,
@@ -1412,7 +1548,7 @@ impl PvList {
             .collect()
     }
 
-    fn admit(&self, name: &[u8]) -> Option<PvListMatch> {
+    fn admit(&self, name: &[u8], spellings: &Spellings<'_>) -> Option<(PvListMatch, Vec<AsGroup>)> {
         // The rule nearest the BOTTOM of the file wins, among ALLOW and
         // ALIAS rules and among global DENY rules each: C ca-gateway inserts
         // every parsed rule at the head of its allow or deny `tsSLList`
@@ -1422,17 +1558,50 @@ impl PvList {
         // last rule first. Host-targeted DENY FROM rules do not participate
         // here. Under ALLOW, DENY a matching DENY refuses the name whatever
         // ALLOW matches; under DENY, ALLOW the ALLOW decides alone.
+        let last = |index: &RuleIndex, spelled| index.matching(&self.entries, spelled).next();
         if self.order == EvaluationOrder::AllowDeny
-            && self.denies.matching(&self.entries, name).next().is_some()
+            && spellings.iter().any(|s| last(&self.denies, s).is_some())
         {
             return None;
         }
-        let rule = self.grants.matching(&self.entries, name).next()?;
-        let granted = self.entries[rule].grant(name)?;
+        // Each longer spelling needs what the shorter one is granted, so that
+        // no rule for `X.VAL` is escaped by spelling it `X.VAL$`. Of the two
+        // rules, one that matches both spellings yields to the other; where
+        // neither does, the longer one's own decides, within what the other
+        // grants.
+        let matches = |rule: usize, s: &[u8]| self.entries[rule].pattern().is_match(s);
+        let mut rule = last(&self.grants, spellings.path)?;
+        let mut limits = Vec::new();
+        for longer in spellings.iter().skip(1) {
+            let own = last(&self.grants, longer);
+            if own.is_none() && spellings.string == Some(longer) {
+                return None;
+            }
+            let Some(own) = own.filter(|own| *own != rule) else {
+                continue;
+            };
+            if !matches(rule, longer) {
+                let mut shorter = spellings.iter().take_while(|s| s.len() < longer.len());
+                if shorter.any(|s| matches(own, s)) {
+                    continue;
+                }
+                limits.extend(self.entries[rule].group());
+            }
+            rule = own;
+        }
+        let spelled = spellings.iter().find(|s| matches(rule, s))?;
+        let mut granted = self.entries[rule].grant(spelled)?;
+        let modifiers = &name[spelled.len()..];
+        if !granted.is_alias {
+            granted.resolved_name = name.into();
+        } else if !modifiers.is_empty() {
+            granted.resolved_name = with_modifiers(&granted.resolved_name, name, spelled).into();
+        }
+        limits.retain(|limit| *limit != (granted.asg.clone(), granted.asl));
         self.syntax
             .empty_upstream
             .serves(&granted.resolved_name)
-            .then_some(granted)
+            .then_some((granted, limits))
     }
 
     /// Host-aware name admission for downstream CA search/create
@@ -3376,7 +3545,7 @@ mod tests {
     /// `re_syntax_options` 0, each answer probed against glibc.
     #[test]
     fn ca_patterns_read_as_gnu_regcomp_syntax_0() {
-        let served: [(&str, &[u8], bool); 33] = [
+        let served: [(&str, &[u8], bool); 32] = [
             ("*SECRET", b"*SECRET", true),
             ("*SECRET", b"SECRET", false),
             (r"\(*a\)", b"*a", true),
@@ -3390,7 +3559,6 @@ mod tests {
             ("A^B", b"AB", false),
             ("a$b", b"a$b", true),
             (r"x\(^a\)", b"x^a", false),
-            ("a$$", b"a$", true),
             ("^^a", b"^a", true),
             (r"\(a$\)[^x]b", b"a\nb", true),
             (r"S:\d", b"S:d", true),
@@ -3419,6 +3587,11 @@ mod tests {
                 want,
                 "{pattern} on {name:?}"
             );
+        }
+        // `a$` is served where `a` is granted as well.
+        for (pattern, want) in [("a$$", true), ("a$", false)] {
+            let list = parse_ca(format!("a ALLOW\n{pattern} ALLOW")).unwrap();
+            assert_eq!(list.match_name(b"a$").is_some(), want, "{pattern}");
         }
         for refused in [
             r"abc\",
@@ -4129,6 +4302,204 @@ mod tests {
                 assert_eq!(list.match_name_for_host(name, host), want, "{text}{name:?}");
             }
             assert_eq!(list.match_name(name), admitted, "{text}{name:?}");
+        }
+    }
+
+    /// What a rule for `X.VAL` says holds for `X.VAL$` and for a filter on
+    /// either: a rule of the longer name's own, which does not match the
+    /// shorter, is added to it and not put in its place. p4p's rules match
+    /// the name alone.
+    #[test]
+    fn a_rule_for_a_field_holds_for_every_spelling_of_it() {
+        const NAMES: [&str; 4] = ["X.VAL", "X.VAL$", "X.VAL[0:1]", "X.VAL$[0:1]"];
+        let host = PolicyHost::for_test("10.0.0.1");
+        let served = |list: &PvList| {
+            NAMES.map(|name| {
+                let granted = list.match_name_for_host(name, &host)?;
+                assert_eq!(granted.resolved_name, name, "an ALLOW passes the name on");
+                let limits = list.with_decision(name.as_bytes(), |d| d.limits.clone());
+                let groups = std::iter::once(granted.asg)
+                    .chain(limits.into_iter().map(|(asg, _)| asg))
+                    .map(|asg| String::from_utf8(asg.unwrap_or_default()).unwrap());
+                Some(groups.collect::<Vec<_>>().join("+"))
+            })
+        };
+        let (no, any) = (None, Some(""));
+        let (rw, ro) = (Some("RW"), Some("RO"));
+        for (text, want, p4p) in [
+            (".* ALLOW", [any; 4], [any; 4]),
+            (r"X\.VAL ALLOW", [any, no, any, no], [any, no, no, no]),
+            (r"X\.VAL\$ ALLOW", [no; 4], [no, any, no, no]),
+            (r"X\.VAL\$? ALLOW", [any; 4], [any, any, no, no]),
+            (".* ALLOW\nX\\.VAL DENY", [no; 4], [no, any, any, any]),
+            (
+                ".* ALLOW\nX\\.VAL\\$ DENY",
+                [any, no, any, no],
+                [any, no, any, any],
+            ),
+            (
+                ".* ALLOW\nX\\.VAL.0:1. DENY",
+                [any, any, no, any],
+                [any, any, no, any],
+            ),
+            (
+                ".* ALLOW\nX\\.VAL DENY FROM 10.0.0.1",
+                [no; 4],
+                [no, any, any, any],
+            ),
+            (
+                ".* ALLOW\nX\\.VAL\\$ DENY FROM 10.0.0.1",
+                [any, no, any, no],
+                [any, no, any, any],
+            ),
+            (
+                "EVALUATION ORDER DENY, ALLOW\nX\\.VAL DENY\n.* ALLOW",
+                [any; 4],
+                [no, any, any, any],
+            ),
+            (".* ALLOW RW\nX\\.VAL ALLOW RO", [ro; 4], [ro, rw, rw, rw]),
+            (
+                ".* ALLOW RW\nX\\.VAL\\$ ALLOW RO",
+                [rw, ro, rw, ro],
+                [rw, ro, rw, rw],
+            ),
+            (
+                ".* ALLOW RO\nX\\.VAL\\$ ALLOW RW",
+                [ro, rw, ro, rw],
+                [ro, rw, ro, ro],
+            ),
+            (
+                "X\\.VAL ALLOW RO\n.*\\$ ALLOW RW",
+                [ro, Some("RW+RO"), ro, Some("RW+RO")],
+                [ro, rw, no, no],
+            ),
+            (
+                "X\\.VAL ALLOW RW\nX\\.VAL\\$ ALLOW RO",
+                [rw, Some("RO+RW"), rw, Some("RO+RW")],
+                [rw, ro, no, no],
+            ),
+            (
+                "X\\.VAL ALLOW A\nX\\.VAL\\$ ALLOW B\nX\\.VAL.*] ALLOW C",
+                [Some("A"), Some("B+A"), Some("C+A"), Some("C+A+B")],
+                [Some("A"), Some("B"), Some("C"), Some("C")],
+            ),
+            (
+                "X\\.VAL ALLOW RO\nX\\.VAL\\$ ALLOW RO",
+                [ro; 4],
+                [ro, ro, no, no],
+            ),
+        ] {
+            let want = want.map(|asg| asg.map(str::to_string));
+            assert_eq!(served(&parse_ca(text).unwrap()), want, "{text}");
+            // The Python dialect spells these patterns the same.
+            if !text.starts_with("EVALUATION") {
+                let p4p = p4p.map(|asg| asg.map(str::to_string));
+                assert_eq!(served(&parse_p4p(text).unwrap()), p4p, "p4p: {text}");
+            }
+        }
+    }
+
+    /// The rules for a field hold under a filter that only the IOC reads.
+    #[test]
+    fn a_rule_for_a_field_holds_under_a_range_the_gateway_does_not_read() {
+        let host = PolicyHost::for_test("10.0.0.1");
+        let asg = |rules: &str, name: &str| {
+            let list = parse_ca(rules).unwrap();
+            let granted = list.match_name_for_host(name, &host)?;
+            Some(String::from_utf8(granted.asg.unwrap_or_default()).unwrap())
+        };
+        for name in [
+            "X.VAL[0x0:1]",
+            "X.VAL[0:99999999999999999999]",
+            "X.VAL$[0x0:1]",
+            "X.VAL{\"dbnd\":{abs:0x1}}",
+        ] {
+            assert_eq!(asg(".* ALLOW", name), Some("".into()), "{name}");
+            for deny in ["X\\.VAL DENY", "X\\.VAL DENY FROM 10.0.0.1"] {
+                assert_eq!(asg(&format!(".* ALLOW\n{deny}"), name), None, "{name}");
+            }
+            let read_only = ".* ALLOW RW\nX\\.VAL ALLOW RO";
+            assert_eq!(asg(read_only, name), Some("RO".into()), "{name}");
+        }
+        let odd = "A\\.B-C ALLOW";
+        assert_eq!(asg(odd, "A.B-C"), Some("".into()), "no IOC's name");
+    }
+
+    /// An ALIAS sends the client's `$` and filter upstream on the target.
+    #[test]
+    fn an_alias_target_keeps_the_modifiers_of_the_name() {
+        for (text, cases) in [
+            (
+                r"X:\(.*\) ALIAS A:\1",
+                &[
+                    ("X:r.VAL$", Some("A:r.VAL$")),
+                    ("X:r.VAL$[0:1]", Some("A:r.VAL$[0:1]")),
+                    ("X:r[0:1]", Some("A:r[0:1]")),
+                    ("X:r$", Some("A:r$")),
+                ][..],
+            ),
+            (
+                ".* ALLOW\nX:s ALIAS A:r.VAL",
+                &[
+                    ("X:s", Some("A:r.VAL")),
+                    ("X:s$", Some("A:r.VAL$")),
+                    ("X:s.[0:1]", Some("A:r.VAL[0:1]")),
+                    ("X:s.$", Some("A:r.VAL$")),
+                    ("X:s.VAL$", Some("X:s.VAL$")),
+                ],
+            ),
+            (
+                ".* ALLOW\nX:s\\.VAL ALIAS A:r",
+                &[
+                    ("X:s.VAL", Some("A:r")),
+                    ("X:s.VAL$", Some("A:r.$")),
+                    ("X:s.VAL[0:1]", Some("A:r.[0:1]")),
+                ],
+            ),
+            (
+                r"X:s.* ALIAS A:r.DESC$",
+                &[
+                    ("X:s", Some("A:r.DESC$")),
+                    ("X:s$", Some("A:r.DESC$")),
+                    ("X:s.VAL$[0:1]", Some("A:r.DESC$[0:1]")),
+                ],
+            ),
+            (
+                ".* ALLOW\nX:s.V ALIAS A:r.VAL\nX:s.V\\$ ALIAS A:r.DESC$",
+                &[
+                    ("X:s.V", Some("A:r.VAL")),
+                    ("X:s.V$", Some("A:r.DESC$")),
+                    ("X:s.V$[0:1]", Some("A:r.DESC$[0:1]")),
+                    ("X:s.V[0:1]", Some("A:r.VAL[0:1]")),
+                ],
+            ),
+            (
+                "X:s ALIAS A:r.VAL",
+                &[("X:s", Some("A:r.VAL")), ("X:s$", None)],
+            ),
+            (
+                ".* ALLOW\nX:s\\(\\.VAL\\)? ALIAS A:r$",
+                &[
+                    ("X:s.VAL$", Some("A:r.$")),
+                    ("X:s.$", Some("A:r.$")),
+                    ("X:s$", Some("A:r$")),
+                    ("X:s.VAL[0:1]", Some("A:r.$[0:1]")),
+                ],
+            ),
+            (
+                ".* ALLOW\nX:s ALIAS A:r.VAL[0:1]",
+                &[
+                    ("X:s", Some("A:r.VAL[0:1]")),
+                    ("X:s$", Some("A:r.VAL$[0:1]")),
+                    ("X:s.{}", Some("A:r.VAL[0:1]{}")),
+                ],
+            ),
+        ] {
+            let list = parse_ca(text).unwrap();
+            for (name, want) in cases {
+                let granted = list.match_name(name).map(|m| m.resolved_name);
+                assert_eq!(granted, want.map(Into::into), "{text}: {name}");
+            }
         }
     }
 

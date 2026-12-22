@@ -910,7 +910,7 @@ impl GatewayServer {
     /// This implements the equivalent of C++ ca-gateway's
     /// `gateServer::pvExistTest()` (gateServer.cc:1484), but at a
     /// different layer: C++ overrides `caServer::pvExistTest`, while
-    /// epics-rs hooks `PvDatabase::set_search_resolver`. The effect is
+    /// epics-rs hooks `PvDatabase::set_whole_name_resolver`. The effect is
     /// the same — when a downstream client searches for an unknown
     /// name, the gateway is given a chance to consult the `.pvlist`,
     /// subscribe upstream, and report whether the name became
@@ -999,7 +999,7 @@ impl GatewayServer {
             },
         );
 
-        self.shadow_db.set_search_resolver(resolver).await;
+        self.shadow_db.set_whole_name_resolver(resolver).await;
     }
 
     /// Install the per-request existence gate into the shadow PvDatabase.
@@ -1523,6 +1523,11 @@ impl GatewayServer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(tokio_backend)]
+    use epics_ca_rs::protocol::{
+        CA_PROTO_CREATE_CH_FAIL, CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_WRITE_NOTIFY,
+        ECA_NORMAL,
+    };
     use epics_ca_rs::protocol::{DBE_ALARM, DBE_LOG, DBE_PROPERTY, DBE_VALUE};
 
     #[test]
@@ -4452,6 +4457,354 @@ mod tests {
                 None => assert_eq!(log, "", "{case}"),
             }
         }
+    }
+
+    /// An IOC on `port` whose string channels each have a long spelling.
+    #[cfg(tokio_backend)]
+    async fn ioc_of_strings(port: u16) -> Arc<epics_ca_rs::server::CaServer> {
+        const RECORDS: &str = r#"
+            record(stringout, "A:so") { field(VAL, "plain") field(DESC, "a text") }
+            record(stringout, "A:rev") { field(VAL, "plain") }
+            record(lso, "A:lso") { field(SIZV, "100") }
+            record(ai, "A:ai") { field(INP, "A:so CP") }
+            record(waveform, "A:wf") { field(FTVL, "LONG") field(NELM, "4") }
+        "#;
+        let ioc = epics_ca_rs::server::CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .db_string(RECORDS, &std::collections::HashMap::new())
+            .expect("the records load");
+        let ioc = Arc::new(ioc.build().await.expect("CA server"));
+        tokio::spawn({
+            let ioc = ioc.clone();
+            async move { ioc.run().await }
+        });
+        ioc
+    }
+
+    /// Whether a client's search of `name` is answered, by a thread that may
+    /// block.
+    #[cfg(tokio_backend)]
+    fn searched(shadow_db: &PvDatabase, name: &str) -> bool {
+        tokio::runtime::Handle::current().block_on(shadow_db.has_name_from(name, None))
+    }
+
+    /// The type and count `name` is created with on `circuit`, and its value
+    /// as it is on the wire; `None` where the create is refused.
+    #[cfg(tokio_backend)]
+    fn channel_on(circuit: &mut raw_ca::Circuit, name: &str) -> Option<(u16, u16, Vec<u8>)> {
+        let (sid, dbr, count) = created_on(circuit, name)?;
+        let mut read = epics_ca_rs::protocol::CaHeader::new(CA_PROTO_READ_NOTIFY);
+        (read.data_type, read.count, read.cid) = (dbr, count, sid);
+        circuit.send(&read.to_bytes());
+        let reply = circuit.expect(CA_PROTO_READ_NOTIFY, name);
+        Some((dbr, count, reply[16..].to_vec()))
+    }
+
+    /// The server id, type and count `name` is created with on `circuit`.
+    #[cfg(tokio_backend)]
+    fn created_on(circuit: &mut raw_ca::Circuit, name: &str) -> Option<(u32, u16, u16)> {
+        circuit.send(&raw_ca::create_chan_frame(1, name));
+        let answers = [CA_PROTO_CREATE_CHAN, CA_PROTO_CREATE_CH_FAIL];
+        let reply = circuit.expect_absent_before(
+            |_| false,
+            |frame| answers.contains(&raw_ca::cmmd_of(frame)),
+            name,
+        );
+        let half = |at: usize| u16::from_be_bytes([reply[at], reply[at + 1]]);
+        let sid = u32::from(half(12)) << 16 | u32::from(half(14));
+        (raw_ca::cmmd_of(&reply) == CA_PROTO_CREATE_CHAN).then(|| (sid, half(4), half(6)))
+    }
+
+    /// The status of a put of `text` as characters to `name` on `circuit`.
+    #[cfg(tokio_backend)]
+    fn put_text(circuit: &mut raw_ca::Circuit, name: &str, text: &str) -> u32 {
+        let (sid, ..) = created_on(circuit, name).expect(name);
+        let count = text.len() as u32 + 1;
+        let mut write = epics_ca_rs::protocol::CaHeader::new(CA_PROTO_WRITE_NOTIFY);
+        (write.data_type, write.cid) = (epics_base_rs::types::DbFieldType::Char as u16, sid);
+        let mut payload = text.as_bytes().to_vec();
+        payload.resize(epics_ca_rs::protocol::align8(count as usize), 0);
+        write
+            .set_payload_size(
+                payload.len(),
+                count,
+                epics_ca_rs::protocol::CA_MINOR_VERSION,
+            )
+            .expect("modern peer");
+        circuit.send(&[write.to_bytes().to_vec(), payload].concat());
+        let reply = circuit.expect(CA_PROTO_WRITE_NOTIFY, name);
+        u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]])
+    }
+
+    /// `run` with a circuit to a gateway of `config` over `ioc` and one to
+    /// `ioc` itself, the gateway stopped after.
+    #[cfg(tokio_backend)]
+    async fn beside_its_ioc(
+        config: GatewayConfig,
+        ioc: &epics_ca_rs::server::CaServer,
+        run: impl FnOnce(&PvDatabase, &mut raw_ca::Circuit, &mut raw_ca::Circuit),
+    ) {
+        let acf = "ASG(DEFAULT) { RULE(1, READ) RULE(1, WRITE) }\n\
+                   ASG(Look) { RULE(1, READ) }\n";
+        let gw = gateway_of(config, Some(acf)).await;
+        let shadow_db = gw.shadow_db.clone();
+        let [through, direct] = [gw.tcp_port(), ioc.tcp_port()]
+            .map(|port| std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+        let stop = gw.shutdown_handle();
+        let served = tokio::spawn(gw.run());
+        tokio::task::block_in_place(|| {
+            let mut through = raw_ca::connect_and_handshake(through);
+            let mut direct = raw_ca::connect_and_handshake(direct);
+            run(&shadow_db, &mut through, &mut direct);
+        });
+        stop.request();
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the gateway stops")
+            .expect("run does not panic")
+            .expect("run ends cleanly");
+    }
+
+    /// `X.VAL`, `X.VAL$` and a filter on either are channels of their own
+    /// upstream (C passes the name on, gatePv.cc:300), so each is served with
+    /// the type, count and value the IOC gives it, whichever was opened
+    /// first; one the IOC refuses is refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_spelling_of_a_field_is_served_as_the_ioc_serves_it() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        const TEXT: u16 = epics_base_rs::types::DbFieldType::String as u16;
+        const CHARS: u16 = epics_base_rs::types::DbFieldType::Char as u16;
+        const LONG: u16 = epics_base_rs::types::DbFieldType::Long as u16;
+        let ioc = ioc_of_strings(port).await;
+        let long = "0123456789".repeat(6);
+        ioc.database()
+            .put_pv(
+                "A:lso.VAL",
+                epics_base_rs::types::EpicsValue::String(long.as_str().into()),
+            )
+            .await
+            .expect("the long text");
+        let mut names = vec![
+            ("A:so", Some((TEXT, 1))),
+            ("A:so.VAL", Some((TEXT, 1))),
+            ("A:so.VAL$", Some((CHARS, 40))),
+            ("A:so.VAL$[1:3]", Some((CHARS, 3))),
+            ("A:so.VAL{\"arr\":{\"s\":0}}", Some((TEXT, 1))),
+            ("A:so.DESC", Some((TEXT, 1))),
+            ("A:so.DESC$", Some((CHARS, 41))),
+            ("A:lso.VAL", Some((TEXT, 1))),
+            ("A:lso.VAL$", Some((CHARS, 100))),
+            ("A:ai.INP$", None),
+            ("A:ai.VAL", None),
+            ("A:ai.VAL$", None),
+            ("A:wf.VAL", Some((LONG, 4))),
+            ("A:wf.VAL[1:2]", Some((LONG, 2))),
+        ];
+        for reversed in [false, true] {
+            if reversed {
+                names.reverse();
+            }
+            let config = GatewayConfig {
+                pvlist_content: Some(".* ALLOW\n".into()),
+                ..Default::default()
+            };
+            beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+                for (name, shape) in &names {
+                    let expected = channel_on(direct, name);
+                    assert_eq!(searched(shadow_db, name), expected.is_some(), "{name}");
+                    let served = channel_on(through, name);
+                    assert_eq!(served, expected, "{name}, reversed: {reversed}");
+                    if let Some(shape) = shape {
+                        let served = served.map(|(dbr, count, _)| (dbr, count));
+                        assert_eq!(served, Some(*shape), "{name}");
+                    }
+                    if *name == "A:lso.VAL$" {
+                        let (.., value) = expected.expect("the IOC serves it");
+                        assert_eq!(&value[..61], format!("{long}\0").as_bytes());
+                    }
+                }
+            })
+            .await;
+        }
+    }
+
+    /// A text put as characters to `X.VAL$` is stored as the IOC stores it
+    /// when it comes straight, and logged under the name it has upstream.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_text_put_to_a_long_spelling_is_stored_whole() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let long = "0123456789".repeat(6);
+        let dir = tempfile::tempdir().unwrap();
+        let putlog = dir.path().join("put.log");
+        let config = GatewayConfig {
+            pvlist_content: Some(".* ALLOW\nX:\\(.*\\) ALIAS A:\\1\n".into()),
+            putlog_path: Some(putlog.clone()),
+            putlog_scope: PutLogScope::AllWrites,
+            ..Default::default()
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            for (field, text) in [
+                ("so.VAL", ""),
+                ("so.VAL", "abc"),
+                ("so.DESC", ""),
+                ("so.DESC", "abc"),
+                ("lso.VAL", ""),
+                ("lso.VAL", long.as_str()),
+            ] {
+                for prefix in ["A", "X"] {
+                    let plain = format!("A:{field}$");
+                    assert_eq!(put_text(direct, &plain, "before"), ECA_NORMAL);
+                    let name = format!("{prefix}:{field}$");
+                    assert!(searched(shadow_db, &name), "{name}");
+                    assert_eq!(
+                        put_text(through, &name, text),
+                        ECA_NORMAL,
+                        "{name} {text:?}"
+                    );
+                    let (.., stored) = channel_on(direct, &plain).expect("served");
+                    let stored = stored.split(|byte| *byte == 0).next().unwrap();
+                    assert_eq!(stored, text.as_bytes(), "{name}");
+                    let log = std::fs::read_to_string(&putlog).unwrap();
+                    let last = log.lines().last().expect("the put is logged");
+                    assert!(last.contains(&format!(" {plain} ")), "{name}: {last}");
+                    assert!(last.ends_with(" OK"), "{name}: {last}");
+                }
+            }
+        })
+        .await;
+    }
+
+    /// The two spellings are two PVs of the gateway: each in its cache, its
+    /// report and its access rule, and a reload that denies one drops it
+    /// alone, unless the rule names the field, which is both.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_spellings_of_a_field_are_two_pvs_side_by_side() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let _ioc = ioc_of_strings(port).await;
+        let names = ["A:so.VAL", "A:so.VAL$"];
+        let both = (true, true, true);
+        let none = (false, false, false);
+        for (rule, plain, long) in [
+            ("A:so\\.VAL\\$ DENY\n", both, none),
+            ("A:so\\.VAL DENY\n", none, none),
+        ] {
+            let config = GatewayConfig {
+                pvlist_content: Some(".* ALLOW\nA:so\\.VAL\\$ ALLOW Text 1\n".into()),
+                ..Default::default()
+            };
+            let gw = gateway_of(config, None).await;
+            for name in names {
+                assert!(gw.shadow_db.has_name_from(name, None).await, "{name}");
+                assert_eq!(holds(&gw, name).await, both, "{name}");
+            }
+            let mut cached = gw.cache.read().await.names();
+            cached.sort();
+            assert_eq!(cached, names.map(RecordName::from));
+            let report = gw
+                .commands
+                .dispatch(crate::ca_gateway::command::GatewayCommand::ReportSummary)
+                .await
+                .expect("a report");
+            assert!(report.contains("A:so.VAL asg=DEFAULT level=1"), "{report}");
+            assert!(report.contains("A:so.VAL$ asg=Text level=1"), "{report}");
+
+            reload(&gw, &format!(".* ALLOW\n{rule}")).await;
+            assert_eq!(holds(&gw, names[0]).await, plain, "{rule}");
+            assert_eq!(holds(&gw, names[1]).await, long, "{rule}");
+            for (name, held) in names.into_iter().zip([plain, long]) {
+                let served = gw.shadow_db.has_name_from(name, None).await;
+                assert_eq!(served, held == both, "{rule}{name}: a search");
+                let entry = gw.shadow_db.find_entry_from(name, None).await;
+                assert_eq!(entry.is_some(), held == both, "{rule}{name}: a create");
+            }
+        }
+    }
+
+    /// Where the field and its long spelling each have a rule of their own, a
+    /// put to the long one needs the write from both, before a reload and
+    /// after it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_long_spelling_with_its_own_rule_is_written_where_both_rules_grant_it() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let (yes, no) = (ECA_NORMAL, epics_ca_rs::protocol::ECA_NOWTACCESS);
+        for (field, long, want) in [
+            ("ALLOW", "ALLOW", [yes, yes]),
+            ("ALLOW", "ALLOW Look 1", [yes, no]),
+            ("ALLOW Look 1", "ALLOW", [no, no]),
+        ] {
+            let rules = format!("A:so\\.VAL {field}\nA:so\\.VAL\\$ {long}\n");
+            let config = GatewayConfig {
+                pvlist_content: Some(rules.clone()),
+                ..Default::default()
+            };
+            beside_its_ioc(config, &ioc, |shadow_db, through, _| {
+                let puts = ["A:so.VAL", "A:so.VAL$"].map(|name| {
+                    assert!(searched(shadow_db, name), "{rules}{name}");
+                    put_text(through, name, "")
+                });
+                assert_eq!(puts, want, "{rules}");
+            })
+            .await;
+        }
+    }
+
+    /// The gateway applies a filter to a PV of its own itself, whichever of
+    /// the two names is opened first, under an alias as well. An alias spelled
+    /// with a `$` serves the PV it names.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_filter_on_an_own_pv_needs_no_plain_channel_first() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        const DOUBLE: u16 = epics_base_rs::types::DbFieldType::Double as u16;
+        let ioc = ioc_of_strings(port).await;
+        let config = GatewayConfig {
+            pvlist_content: Some(
+                ".* ALLOW\nMY:\\(.*\\) ALIAS gateway:\\1\nMY:tot\\$ ALIAS gateway:vctotal\n".into(),
+            ),
+            stats_prefix: "gateway".into(),
+            ..Default::default()
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, _| {
+            let mut double = |name: &str| {
+                assert!(searched(shadow_db, name), "{name}");
+                let (_, dbr, count) = created_on(through, name).expect(name);
+                assert_eq!((dbr, count), (DOUBLE, 1), "{name}");
+            };
+            for own in ["gateway:vctotal", "MY:vctotal", "gateway:pvtotal"] {
+                for filter in [".{\"dbnd\":{\"abs\":1}}", ".[0:0]", ""] {
+                    double(&format!("{own}{filter}"));
+                }
+            }
+            double("MY:tot$");
+        })
+        .await;
     }
 
     /// A client stops the gateway with `quitFlag` only where the access file

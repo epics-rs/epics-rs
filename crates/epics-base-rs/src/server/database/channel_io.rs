@@ -159,21 +159,19 @@ pub async fn channel_create(
     //
     // The `$` long-string modifier (C dbChannel.c:486-505) is peeled
     // there too, after the suffix and before the `record.FIELD`
-    // split — including for a bare `REC$` with no explicit `.FIELD`,
-    // which used to leave `$` on the record key so `find_entry_from`
-    // missed the record entirely. `long_string` makes every delivery
-    // path convert the value to DBR_CHAR with a NUL terminator.
-    let parsed_channel = crate::server::database::filters::parse_channel_name(pv_name);
-    let filter_suffix = parsed_channel.json_suffix;
-    let long_string = parsed_channel.string_view;
-    let record_path = parsed_channel.record_path.as_slice();
-    let field = parsed_channel.field.clone();
+    // split — including for a bare `REC$` with no explicit `.FIELD`.
+    // `long_string` makes every delivery path convert the value to
+    // DBR_CHAR with a NUL terminator.
+    let spelled = crate::server::database::filters::parse_channel_name(pv_name);
 
     // thread the connection peer into the search
     // resolver so the CA gateway applies host-scoped `.pvlist`
     // `DENY FROM host` admission on CREATE_CHANNEL (parity with C
     // `pvExistTest` → `gateAs::findEntry(pvname, hostname)`).
-    let Some(entry) = db.find_entry_from(record_path, peer).await else {
+    let Some(entry) = db
+        .find_channel_entry(pv_name, &spelled.record_path, peer)
+        .await
+    else {
         return Err(CreateRefusal::NotFound);
     };
 
@@ -191,6 +189,12 @@ pub async fn channel_create(
             return Err(CreateRefusal::Channel(e));
         }
     };
+    // As resolved, not as spelled: a PV under its whole name leaves no
+    // modifier to apply here.
+    let long_string = channel.name.string_view;
+    let record_path = channel.name.record_path.as_slice();
+    let field = channel.name.field.clone();
+    let filter_suffix = channel.name.json_suffix.clone();
 
     let (dbr_type, element_count, target, long_string_mode) = match entry {
         PvEntry::Simple(pv) => {

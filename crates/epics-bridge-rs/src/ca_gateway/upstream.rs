@@ -67,7 +67,7 @@ use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::AlarmAck;
 use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
-    DBR_PUT_ACKS, DBR_PUT_ACKT, DbFieldType, EpicsValue, PvString, RecordName,
+    DBR_PUT_ACKS, DBR_PUT_ACKT, DbFieldType, EpicsValue, PvString, RecordName, native_type_for_dbr,
 };
 use epics_ca_rs::client::{
     AccessRights, CaChannel, CaClient, ConnectionEvent, MonitorHandle, ReqCount,
@@ -234,11 +234,31 @@ fn shadow_pv(
 /// sent when this resolves, once the upstream circuit's send backlog allows.
 async fn class_get(
     channel: &CaChannel,
-    class: fn(&DbFieldType) -> u16,
+    class: impl FnOnce(&DbFieldType) -> u16,
 ) -> CaResult<impl std::future::Future<Output = CaResult<Snapshot>> + Send + 'static> {
     channel
         .get_with_completion(class(&channel.native_field_type()?), ReqCount::Autosize(0))
         .await
+}
+
+/// The upstream type of the one get that answers a read asked as `dbr_type`
+/// of a `native` channel: the control type where the answer shows metadata,
+/// as C reads (gatePv.cc:943-1000), else the time type. The string of an enum
+/// or a real shows its state or its precision, so upstream makes it, but not
+/// an array's: at 40 bytes an element it may be more than upstream sends.
+fn read_type(dbr_type: u16, native: &DbFieldType, elements: impl FnOnce() -> u32) -> u16 {
+    let as_string = native_type_for_dbr(dbr_type).is_ok_and(|asked| asked == DbFieldType::String);
+    let shown = matches!(
+        native,
+        DbFieldType::Enum | DbFieldType::Float | DbFieldType::Double
+    );
+    if as_string && shown && elements() == 1 {
+        return DbFieldType::String.time_dbr_type();
+    }
+    match DbrClass::from_dbr_type(dbr_type) {
+        Some(DbrClass::Gr | DbrClass::Ctrl) if !as_string => native.ctrl_dbr_type(),
+        _ => native.time_dbr_type(),
+    }
 }
 
 /// The shadow metadata a `DBR_CTRL_*` get carries (C `setPvData`).
@@ -2877,29 +2897,29 @@ impl UpstreamManager {
         // In no-cache mode (C `-no_cache`), serve each downstream GET
         // from a FRESH upstream fetch instead of the shadow snapshot:
         // install a read hook that forwards to the shared upstream
-        // channel with a metadata-bearing `DBR_TIME_*` [`class_get`].
-        // C `-no_cache` reads issue `ca_array_get_callback(eventType(), ...)`
-        // with `eventType()` a `DBR_TIME_*` class, and `getTimeCB` decodes
-        // the event's status/severity/timestamp into `setEventData`
-        // (`gatePv.cc:976`, `:1789-1794`); requesting the `DBR_TIME_*`
-        // variant here makes the fresh value travel WITH its upstream
-        // alarm/timestamp, so the server read path never grafts a fresh
-        // value onto a stale/default shadow snapshot. It captures the same
-        // `Arc<CaChannel>` the write hook reuses, so a GET costs one
-        // upstream get with no fresh CREATE_CHAN. Cached mode installs no
-        // read hook — GETs serve the monitor-fed shadow value. Mirrors
-        // `gateVc.cc:1361-1369` forwarding the read to the IOC.
+        // channel with a [`class_get`] of the [`read_type`] that brings all
+        // the answer shows. What it read, without the metadata, is the event
+        // data, as `getTimeCB` and `getCB` store it (`gatePv.cc:1732-1736`,
+        // `:1789-1794`). It captures the same `Arc<CaChannel>` the write hook
+        // reuses, so a GET costs one upstream get with no fresh CREATE_CHAN. Cached mode
+        // installs no read hook — GETs serve the monitor-fed shadow value.
+        // Mirrors `gateVc.cc:1361-1369` forwarding the read to the IOC.
         if self.cache_mode.is_no_cache() {
             let (ch, entry) = (channel.clone(), entry.clone());
-            pv.set_read_hook(Arc::new(move || {
+            pv.set_read_hook(Arc::new(move |dbr_type| {
                 let (ch, entry) = (ch.clone(), entry.clone());
                 Box::pin(async move {
-                    let snapshot = class_get(&ch, DbFieldType::time_dbr_type).await?.await?;
+                    let class = |native: &DbFieldType| {
+                        read_type(dbr_type, native, || channel_elements(&ch))
+                    };
+                    let mut read = class_get(&ch, class).await?.await?;
+                    let metadata = (read.display.take(), read.control.take(), read.enums.take());
                     let mut entry = entry.write().await;
                     if entry.upstream() == UpstreamState::Connected {
-                        entry.set_event_data(snapshot.clone());
+                        entry.set_event_data(read.clone());
                     }
-                    Ok(snapshot)
+                    (read.display, read.control, read.enums) = metadata;
+                    Ok(read)
                 })
             }));
         }
@@ -5464,7 +5484,7 @@ ASG(NewGroup) {
         .expect("ensure_subscribed returns")
         .expect("ensure_subscribed connects to the hosted upstream");
         let shadow = db.find_pv(served).expect("shadow PV registered");
-        let held = tokio::time::timeout(bound, shadow.read_snapshot())
+        let held = tokio::time::timeout(bound, shadow.read_snapshot(DBR_TIME_DOUBLE))
             .await
             .expect("the first upstream event readies the shadow")
             .expect("shadow alive");
@@ -7041,7 +7061,7 @@ ASG(NewGroup) {
         monitors(1, "the first life's monitor").await;
 
         let parked_get = |pv: Arc<epics_base_rs::server::pv::ProcessVariable>| {
-            tokio::spawn(async move { pv.read_snapshot().await })
+            tokio::spawn(async move { pv.read_snapshot(DBR_TIME_DOUBLE).await })
         };
         events.send(ConnectionEvent::Disconnected).unwrap();
         until("the death removes the PV", || db.find_pv(name).is_none()).await;
@@ -7640,7 +7660,7 @@ ASG(NewGroup) {
             .expect("upstream connects");
         let pv = db.find_pv(name).expect("registered at the connect");
         assert!(pv.read_snapshot_local().is_none(), "no value yet");
-        let mut get = Box::pin(pv.read_snapshot());
+        let mut get = Box::pin(pv.read_snapshot(DBR_TIME_DOUBLE));
         let early = std::future::poll_fn(|cx| std::task::Poll::Ready(get.as_mut().poll(cx))).await;
         assert!(early.is_pending(), "answered before the first event");
 
@@ -7726,7 +7746,7 @@ ASG(NewGroup) {
         // A GET asked before the value event is released is answered by what
         // readies the PV: the value event, or the property event's control
         // get, whose snapshot carries no IOC time.
-        let mut get = Box::pin(pv.read_snapshot());
+        let mut get = Box::pin(pv.read_snapshot(DBR_TIME_DOUBLE));
         let early = std::future::poll_fn(|cx| std::task::Poll::Ready(get.as_mut().poll(cx))).await;
         assert!(early.is_pending(), "readied by the initial property event");
 
@@ -8030,7 +8050,11 @@ ASG(NewGroup) {
                     && let Some(pv) = db.find_pv("Alias")
                     && !pv.is_pending()
                 {
-                    break pv.read_snapshot().await.expect("a cached read").value;
+                    break pv
+                        .read_snapshot(DBR_TIME_DOUBLE)
+                        .await
+                        .expect("a cached read")
+                        .value;
                 }
                 tokio::task::yield_now().await;
             }
@@ -8095,7 +8119,11 @@ ASG(NewGroup) {
 
         let served = db.find_pv("Alias").expect("the name is served");
         until("the new shadow PV is readied", || !served.is_pending()).await;
-        let value = served.read_snapshot().await.expect("a cached read").value;
+        let value = served
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("a cached read")
+            .value;
         assert_eq!(value, EpicsValue::Double(2.0));
         mgr.shutdown().await;
     }
@@ -8192,7 +8220,11 @@ ASG(NewGroup) {
         assert!(old.is_destroyed(), "the old target's PV is ended");
         let pv = db.find_pv("GW:alias").expect("the new target's shadow PV");
         until("the new shadow PV is readied", || !pv.is_pending()).await;
-        let value = pv.read_snapshot().await.expect("a cached read").value;
+        let value = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("a cached read")
+            .value;
         assert_eq!(value, EpicsValue::Double(2.0));
 
         let served = mgr
@@ -8465,7 +8497,10 @@ ASG(NewGroup) {
         // override — proving the GET goes upstream, not to the cache.
         pv.set(EpicsValue::Double(SENTINEL));
 
-        let read = pv.read_snapshot().await.expect("no-cache GET forwards");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("no-cache GET forwards");
         assert_eq!(
             read.value,
             EpicsValue::Double(UPSTREAM),
@@ -8521,12 +8556,186 @@ ASG(NewGroup) {
         })
         .await;
         upstream_pv.set(EpicsValue::Double(5.0));
-        let read = pv.read_snapshot().await.expect("the read forwards");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("the read forwards");
         assert_eq!(read.value, EpicsValue::Double(5.0));
         let entry = cache.read().await.get(name).expect("its entry");
         let stored = entry.read().await.cached.clone().expect("event data");
         assert_eq!(stored.value, EpicsValue::Double(5.0));
         mgr.shutdown().await;
+    }
+
+    /// A read is answered with the units, limits and states upstream has now
+    /// where its type shows them, not those of the connect. Without the cache
+    /// it is one upstream get, of a control type only for a type that shows
+    /// metadata; with it, none.
+    #[cfg(tokio_backend)]
+    async fn a_read_shows_the_metadata_of_now(port: u16, mode: CacheMode) {
+        use epics_base_rs::server::pv::PvMetadata;
+        use epics_base_rs::server::snapshot::{ControlInfo, DisplayInfo, EnumInfo};
+        use epics_base_rs::types::*;
+
+        let real = EpicsValue::Double(1.25);
+        let state = EpicsValue::Enum(1);
+        let text = EpicsValue::String("txt".into());
+        let reals = EpicsValue::DoubleArray(vec![1.25, 2.5].into());
+        let states = EpicsValue::EnumArray(vec![1, 0].into());
+        let long = EpicsValue::Long(7);
+        let string = |s: &str| EpicsValue::String(s.into());
+        // The value and precision a string is made of are upstream's.
+        let reads = [
+            (&real, DBR_DOUBLE, DBR_TIME_DOUBLE, real.clone()),
+            (&real, DBR_STS_FLOAT, DBR_TIME_DOUBLE, real.clone()),
+            (&real, DBR_TIME_DOUBLE, DBR_TIME_DOUBLE, real.clone()),
+            (&real, DBR_GR_DOUBLE, DBR_CTRL_DOUBLE, real.clone()),
+            (&real, DBR_CTRL_LONG, DBR_CTRL_DOUBLE, real.clone()),
+            (&real, DBR_STRING, DBR_TIME_STRING, string("1.2500")),
+            (&real, DBR_CTRL_STRING, DBR_TIME_STRING, string("1.2500")),
+            (&state, DBR_ENUM, DBR_TIME_ENUM, state.clone()),
+            (&state, DBR_GR_ENUM, DBR_CTRL_ENUM, state.clone()),
+            (&state, DBR_CTRL_ENUM, DBR_CTRL_ENUM, state.clone()),
+            (&state, DBR_TIME_STRING, DBR_TIME_STRING, string("shut")),
+            (&state, DBR_GR_STRING, DBR_TIME_STRING, string("shut")),
+            (&text, DBR_CTRL_STRING, DBR_TIME_STRING, text.clone()),
+            (&long, DBR_STRING, DBR_TIME_LONG, long.clone()),
+            (&long, DBR_GR_LONG, DBR_CTRL_LONG, long.clone()),
+            (&reals, DBR_CTRL_DOUBLE, DBR_CTRL_DOUBLE, reals.clone()),
+            (&reals, DBR_CTRL_STRING, DBR_TIME_DOUBLE, reals.clone()),
+            (&states, DBR_TIME_STRING, DBR_TIME_ENUM, states.clone()),
+        ];
+        let metadata = |value: &EpicsValue, units: &str, limit: f64, state: &str| {
+            let mut ctrl = Snapshot::new(value.clone(), 0, 0, std::time::SystemTime::UNIX_EPOCH);
+            ctrl.display = Some(DisplayInfo {
+                units: units.into(),
+                precision: limit as i16,
+                upper_disp_limit: limit,
+                ..Default::default()
+            });
+            ctrl.control = Some(ControlInfo {
+                upper_ctrl_limit: limit,
+                ..Default::default()
+            });
+            ctrl.enums = Some(EnumInfo::new(vec!["on".into(), state.into()]));
+            ctrl
+        };
+        let shown = |meta: PvMetadata| {
+            let units = meta.display.as_ref().map(|d| d.units.to_string());
+            let limit = meta.display.map(|d| d.upper_disp_limit);
+            let control = meta.control.map(|c| c.upper_ctrl_limit);
+            (units, limit, control, meta.enums.map(|e| e.strings))
+        };
+        // An enum's control type shows its states alone, a string's nothing.
+        let now = |value: &EpicsValue| {
+            let mut now = ctrl_metadata(&metadata(value, "cm", 4.0, "shut"));
+            let native = value.dbr_type();
+            if matches!(native, DbFieldType::Enum | DbFieldType::String) {
+                (now.display, now.control) = (None, None);
+            }
+            if native != DbFieldType::Enum {
+                now.enums = None;
+            }
+            shown(now)
+        };
+
+        let name = |value: &EpicsValue| format!("NOW:{:?}:{}", value.dbr_type(), value.count());
+        let values = [&real, &state, &text, &reals, &states, &long];
+        let server = CaServer::builder().port(port).tcp_port(0);
+        let server = values.iter().fold(server, |server, value| {
+            server.pv(&name(value), (*value).clone())
+        });
+        let server = server.build().await.expect("CA server");
+        let upstream_db = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        for value in values {
+            let name = name(value);
+            upstream_db
+                .set_pv_metadata(&name, &metadata(value, "mm", 2.0, "closed"))
+                .await
+                .expect("upstream metadata");
+            let upstream = upstream_db.find_pv(&name).expect("upstream PV");
+            let (held, asked) = (Arc::downgrade(&upstream), asked.clone());
+            upstream.set_read_hook(Arc::new(move |dbr_type| {
+                asked.lock().push(dbr_type);
+                let read = held.upgrade().map(|pv| pv.snapshot());
+                Box::pin(async move { read.ok_or(CaError::Shutdown) })
+            }));
+        }
+
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mut mgr = pinned_manager_full(db.clone(), cache, mode, NO_CONNECT_DEADLINE).await;
+        mgr.metadata_seed_timeout = fact_budget::FACT_BUDGET;
+        for value in values {
+            let name = name(value);
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                .await
+                .expect("upstream connects");
+            let pv = db.find_pv(&name).expect("shadow PV");
+            until("the PV is ready", || !pv.is_pending()).await;
+            let upstream = upstream_db.find_pv(&name).expect("upstream PV");
+            if mode == CacheMode::Cached {
+                until("the monitors are armed", || {
+                    upstream.subscriber_count() == 2
+                })
+                .await;
+            }
+            upstream_db
+                .post_pv_property(&name, metadata(value, "cm", 4.0, "shut"))
+                .await
+                .expect("upstream property event");
+            if mode == CacheMode::Cached {
+                until("the metadata follows", || {
+                    shown(pv.metadata()) == now(value)
+                })
+                .await;
+            }
+        }
+        for (value, dbr_type, upstream_type, read_value) in reads {
+            let what = format!("{} of {}", dbr_type, name(value));
+            let pv = db.find_pv(name(value)).expect("shadow PV");
+            asked.lock().clear();
+            let read = pv.read_snapshot(dbr_type).await.expect("reads");
+            let shows = matches!(
+                DbrClass::from_dbr_type(dbr_type),
+                Some(DbrClass::Gr | DbrClass::Ctrl)
+            ) && native_type_for_dbr(dbr_type).expect("a type") != DbFieldType::String;
+            if mode == CacheMode::Cached {
+                assert_eq!(*asked.lock(), [0u16; 0], "{what}");
+                assert_eq!(read.value, *value, "{what}");
+            } else {
+                assert_eq!(*asked.lock(), [upstream_type], "{what}");
+                assert_eq!(read.value, read_value, "{what}");
+            }
+            if mode == CacheMode::Cached || shows {
+                assert_eq!(shown(ctrl_metadata(&read)), now(value), "{what}");
+            }
+        }
+        mgr.shutdown().await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_read_shows_the_metadata_of_now() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        a_read_shows_the_metadata_of_now(port, CacheMode::NoCache).await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_cached_read_shows_the_metadata_of_now() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        a_read_shows_the_metadata_of_now(port, CacheMode::Cached).await;
     }
 
     /// A shutdown withdraws every shadow PV its subscriptions registered, so
@@ -8617,7 +8826,10 @@ ASG(NewGroup) {
 
         pv.set(EpicsValue::Double(SENTINEL));
 
-        let read = pv.read_snapshot().await.expect("cached GET never errors");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("cached GET never errors");
         assert_eq!(
             read.value,
             EpicsValue::Double(SENTINEL),
@@ -8645,7 +8857,7 @@ ASG(NewGroup) {
         let (release, released) = tokio::sync::watch::channel(false);
         let upstream = server.database().find_pv(name).expect("upstream PV");
         let held = Arc::downgrade(&upstream);
-        upstream.set_read_hook(Arc::new(move || {
+        upstream.set_read_hook(Arc::new(move |_| {
             let mut released = released.clone();
             let held = held.clone();
             Box::pin(async move {

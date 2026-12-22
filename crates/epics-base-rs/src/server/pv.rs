@@ -446,18 +446,13 @@ pub type AccessHook = Arc<dyn Fn(&[u8], &[u8]) -> AccessDecision + Send + Sync>;
 /// `ca_array_get_callback()` to the IOC (`gateVc.cc:1361-1369`) rather
 /// than returning `vc->eventData()`.
 ///
-/// The hook returns a full [`Snapshot`], not a bare value: C `-no_cache`
-/// reads issue `ca_array_get_callback(eventType(), ...)` with `eventType()`
-/// a `DBR_TIME_*` class, and `getTimeCB` decodes the event's status,
-/// severity, and timestamp into `setEventData` before the GET completes
-/// (`gatePv.cc:976`, `:1789-1794`). The hook therefore owns producing the
-/// fresh value *together with* its upstream alarm/timestamp so the read
-/// path never synthesizes metadata by grafting a fresh value onto an
-/// unrelated cached snapshot. Property metadata (display/control/enum) is
-/// not carried by a `DBR_TIME_*` event in either C or here; the consumer
-/// overlays the shadow's last-known property metadata for those fields
-/// (a separate upstream path feeds them, as C splits value/time from the
-/// property monitor).
+/// The hook is given the DBR type the client asked for and returns a full
+/// [`Snapshot`] with all an answer of that type shows: the fresh value
+/// *together with* its upstream alarm, the timestamp for the types that carry
+/// one, and the display/control/enum metadata for a `DBR_GR_*` or
+/// `DBR_CTRL_*`, as C ca-gateway reads its control type for those and its
+/// time type for the others (`gatePv.cc:943-1000`). What the snapshot leaves
+/// `None` is filled from the PV's own metadata.
 ///
 /// The hook is async (it performs an upstream get) and fallible: on
 /// `Err` the server surfaces the failure to the client (`ECA_GETFAIL`)
@@ -470,7 +465,9 @@ pub type AccessHook = Arc<dyn Fn(&[u8], &[u8]) -> AccessDecision + Send + Sync>;
 /// `None` (the default) leaves the read path byte-for-byte unchanged for
 /// every record-backed and cached PV — the hook is purely additive.
 pub type ReadHook = Arc<
-    dyn Fn()
+    dyn Fn(
+            u16,
+        )
             -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Snapshot, CaError>> + Send>>
         + Send
         + Sync,
@@ -1837,10 +1834,9 @@ impl ProcessVariable {
     /// (`CA_PROTO_READ` / `CA_PROTO_READ_NOTIFY`).
     ///
     /// When a [`ReadHook`] is installed (the CA gateway's no-cache mode),
-    /// the snapshot is fetched fresh through the hook — value *and* its
-    /// upstream alarm status/severity and IOC timestamp together — and the
-    /// shadow's last-known property metadata (display/control/enum) is
-    /// overlaid for the fields a `DBR_TIME_*` event does not carry; on hook
+    /// the snapshot is fetched fresh through the hook, for the DBR type the
+    /// client asked for, and the shadow's last-known property metadata
+    /// (display/control/enum) is overlaid for what it does not carry; on hook
     /// error the failure propagates so the server can answer `ECA_GETFAIL`,
     /// matching C ca-gateway forwarding each read to the IOC under
     /// `-no_cache` (`gateVc.cc:1361-1369`, `gatePv.cc:976`/`:1789-1794`).
@@ -1855,23 +1851,13 @@ impl ProcessVariable {
     ///
     /// A [`Self::pending`] PV parks the read until [`Self::make_ready`], and
     /// fails it if the PV is destroyed first.
-    pub async fn read_snapshot(&self) -> Result<Snapshot, CaError> {
+    pub async fn read_snapshot(&self, dbr_type: u16) -> Result<Snapshot, CaError> {
         self.until_ready().await?;
         match self.read_hook() {
             Some(hook) => {
-                // The hook issues a metadata-bearing upstream GET
-                // (`DbrClass::Time`), so the returned snapshot already
-                // carries the fresh value WITH its upstream alarm
-                // status/severity and IOC timestamp — mirroring C
-                // `getTimeCB` decoding the `DBR_TIME_*` event before
-                // `setEventData`. A `DBR_TIME_*` event does not carry
-                // display/control/enum metadata, so overlay the shadow's
-                // last-known property metadata for those absent fields only
-                // (a separate upstream path feeds it, exactly as C splits
-                // the value/time path from the property monitor). Never
-                // graft the fresh value onto the stored snapshot's
+                // Never graft the fresh value onto the stored snapshot's
                 // alarm/time, which may be stale or the bare-PV default.
-                let mut snap = hook().await?;
+                let mut snap = hook(dbr_type).await?;
                 self.apply_metadata(&mut snap);
                 Ok(snap)
             }
@@ -3199,6 +3185,8 @@ mod metadata_tests {
 #[cfg(test)]
 mod read_hook_tests {
     use super::*;
+    use crate::server::snapshot::DbrClass;
+    use crate::types::DBR_TIME_DOUBLE;
 
     fn pv() -> Arc<ProcessVariable> {
         Arc::new(ProcessVariable::new("g:pv", EpicsValue::Double(1.0)))
@@ -3210,7 +3198,10 @@ mod read_hook_tests {
     #[epics_macros_rs::epics_test]
     async fn read_snapshot_without_hook_equals_snapshot() {
         let pv = pv();
-        let read = pv.read_snapshot().await.expect("no-hook read never errors");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("no-hook read never errors");
         let stored = pv.snapshot();
         assert_eq!(read.value, stored.value);
         assert_eq!(read.value, EpicsValue::Double(1.0));
@@ -3224,7 +3215,7 @@ mod read_hook_tests {
         let pv = pv();
         // Stored shadow value is a sentinel the hook must override.
         pv.set(EpicsValue::Double(999.0));
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(42.0),
@@ -3234,7 +3225,10 @@ mod read_hook_tests {
                 ))
             })
         }));
-        let read = pv.read_snapshot().await.expect("hook returns Ok");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("hook returns Ok");
         assert_eq!(
             read.value,
             EpicsValue::Double(42.0),
@@ -3242,13 +3236,49 @@ mod read_hook_tests {
         );
     }
 
+    /// The hook reads for the type asked, and what it brings of the metadata
+    /// wins over the PV's own.
+    #[epics_macros_rs::epics_test]
+    async fn read_snapshot_asks_the_hook_for_the_type_and_keeps_its_metadata() {
+        let pv = pv();
+        let units = |units: &str| {
+            Some(DisplayInfo {
+                units: units.into(),
+                ..Default::default()
+            })
+        };
+        pv.set_metadata(PvMetadata {
+            display: units("mm"),
+            ..Default::default()
+        });
+        pv.set_read_hook(Arc::new(move |dbr_type| {
+            Box::pin(async move {
+                let value = EpicsValue::Double(f64::from(dbr_type));
+                let mut snap = Snapshot::new(value, 0, 0, std::time::UNIX_EPOCH);
+                if DbrClass::from_dbr_type(dbr_type) == Some(DbrClass::Ctrl) {
+                    snap.display = units("cm");
+                }
+                Ok(snap)
+            })
+        }));
+        let ctrl_double = DbFieldType::Double.ctrl_dbr_type();
+        for (asked, shown) in [(DBR_TIME_DOUBLE, "mm"), (ctrl_double, "cm")] {
+            let read = pv.read_snapshot(asked).await.expect("hook returns Ok");
+            assert_eq!(read.value, EpicsValue::Double(f64::from(asked)));
+            assert_eq!(read.display.expect("metadata").units, shown);
+        }
+    }
+
     /// A hook failure propagates so the server can answer `ECA_GETFAIL`,
     /// matching C ca-gateway forwarding each read to the IOC.
     #[epics_macros_rs::epics_test]
     async fn read_snapshot_propagates_hook_error() {
         let pv = pv();
-        pv.set_read_hook(Arc::new(|| Box::pin(async { Err(CaError::Disconnected) })));
-        let err = pv.read_snapshot().await.expect_err("hook error propagates");
+        pv.set_read_hook(Arc::new(|_| Box::pin(async { Err(CaError::Disconnected) })));
+        let err = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect_err("hook error propagates");
         assert!(matches!(err, CaError::Disconnected));
     }
 
@@ -3272,7 +3302,7 @@ mod read_hook_tests {
     #[test]
     fn read_snapshot_local_with_hook_is_none() {
         let pv = pv();
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(42.0),
@@ -3295,7 +3325,7 @@ mod read_hook_tests {
     async fn snapshot_ignores_read_hook() {
         let pv = pv();
         pv.set(EpicsValue::Double(7.0));
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(42.0),
@@ -3330,7 +3360,7 @@ mod read_hook_tests {
         });
         // The hook returns a Time-class snapshot (value + alarm + time,
         // no display/control/enum), exactly as `get_with_metadata(Time)`.
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(5.0),
@@ -3340,7 +3370,10 @@ mod read_hook_tests {
                 ))
             })
         }));
-        let read = pv.read_snapshot().await.expect("hook returns Ok");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("hook returns Ok");
         assert_eq!(read.value, EpicsValue::Double(5.0));
         assert_eq!(
             read.display
@@ -3369,12 +3402,15 @@ mod read_hook_tests {
         pv.set_snapshot(Snapshot::new(EpicsValue::Double(1.0), 7, 1, shadow_time));
         // The fresh upstream GET reports a different value, alarm, and time.
         let upstream_time = WallTime::from_unix(2_000, 0);
-        pv.set_read_hook(Arc::new(move || {
+        pv.set_read_hook(Arc::new(move |_| {
             Box::pin(
                 async move { Ok(Snapshot::new(EpicsValue::Double(5.0), 17, 2, upstream_time)) },
             )
         }));
-        let read = pv.read_snapshot().await.expect("hook returns Ok");
+        let read = pv
+            .read_snapshot(DBR_TIME_DOUBLE)
+            .await
+            .expect("hook returns Ok");
         assert_eq!(read.value, EpicsValue::Double(5.0), "fresh upstream value");
         assert_eq!(
             read.alarm.status, 17,
@@ -3474,7 +3510,7 @@ mod destruction_tests {
             read: true,
             write: false,
         }));
-        pv.set_read_hook(Arc::new(|| {
+        pv.set_read_hook(Arc::new(|_| {
             Box::pin(async {
                 Ok(Snapshot::new(
                     EpicsValue::Double(9.0),
@@ -3541,6 +3577,7 @@ mod destruction_tests {
 #[cfg(test)]
 mod pending_tests {
     use super::*;
+    use crate::types::DBR_TIME_DOUBLE;
     use std::future::Future;
     use std::task::Poll;
 
@@ -3575,7 +3612,7 @@ mod pending_tests {
     async fn a_get_waits_for_make_ready() {
         let pv = pending();
         assert!(pv.read_snapshot_local().is_none(), "no sync answer");
-        let mut read = std::pin::pin!(pv.read_snapshot());
+        let mut read = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
         assert!(poll_once(read.as_mut()).await.is_pending());
 
         make_ready_sent(&pv, first(9.0)).await;
@@ -3996,7 +4033,7 @@ mod pending_tests {
     #[epics_macros_rs::epics_test]
     async fn a_destroy_ends_a_parked_get() {
         let pv = pending();
-        let mut read = std::pin::pin!(pv.read_snapshot());
+        let mut read = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
         assert!(poll_once(read.as_mut()).await.is_pending());
 
         assert!(pv.destroy());

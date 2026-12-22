@@ -409,16 +409,18 @@ pub fn get_full_snapshot(
 /// CA gateway's no-cache mode installs that hook to forward each
 /// downstream read to a fresh upstream fetch. For a PV without a read
 /// hook — every record-backed and cached PV — this is exactly
-/// `get_full_snapshot` wrapped in `Ok`. The `Err` propagates an upstream
+/// `get_full_snapshot` wrapped in `Ok`. The hook reads for `dbr_type`, the
+/// type the client asked for. The `Err` propagates an upstream
 /// get failure so the GET handler can answer `ECA_GETFAIL`, matching C
 /// ca-gateway forwarding the read to the IOC under `-no_cache`
 /// (`gateVc.cc:1361-1369`).
 pub async fn get_read_snapshot(
     db: &PvDatabase,
     target: &ChannelTarget,
+    dbr_type: u16,
 ) -> Result<Option<crate::server::snapshot::Snapshot>, crate::error::CaError> {
     match target {
-        ChannelTarget::SimplePv(pv) => pv.read_snapshot().await.map(Some),
+        ChannelTarget::SimplePv(pv) => pv.read_snapshot(dbr_type).await.map(Some),
         ChannelTarget::RecordField { record, field } => {
             Ok(record_field_snapshot_scan_locked(db, record, field, false))
         }

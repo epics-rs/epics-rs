@@ -4370,10 +4370,11 @@ pub(crate) async fn dispatch_message(
                     return Err(read_has_no_completion_owner());
                 };
                 let db = Arc::clone(db);
+                let dbr_type = read.hdr.data_type;
                 state
                     .parked_reads
                     .park(reactor, read.hdr.cid, read, async move {
-                        get_read_snapshot(&db, &target).await
+                        get_read_snapshot(&db, &target, dbr_type).await
                     });
             }
         },
@@ -21623,7 +21624,7 @@ mod circuit_writer_tests {
         let first = Arc::new(tokio::sync::Notify::new());
         db.find_pv("BIG").expect("pv").set_read_hook({
             let (fetched, first) = (fetched.clone(), first.clone());
-            Arc::new(move || {
+            Arc::new(move |_| {
                 let nth = fetched.fetch_add(1, Ordering::SeqCst);
                 let (value, first) = (value.clone(), first.clone());
                 Box::pin(async move {

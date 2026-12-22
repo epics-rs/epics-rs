@@ -2584,7 +2584,8 @@ mod tests {
         if pv.is_pending() {
             return None;
         }
-        match pv.read_snapshot().await.ok()?.value {
+        let asked = epics_base_rs::types::DBR_TIME_DOUBLE;
+        match pv.read_snapshot(asked).await.ok()?.value {
             epics_base_rs::types::EpicsValue::Double(v) => Some(v),
             _ => None,
         }

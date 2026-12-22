@@ -146,13 +146,17 @@ enum MBuild {
         at: u64,
         assigned: Assigned,
     },
-    /// No write converted.
+    /// No write converted, or their DATA did not encode.
     Unconverted,
+    /// Its circuit was lost before its DATA went out.
+    Lost,
 }
 
 const VALUES: [&str; 5] = ["1", "2", "3", "4", "5"];
 /// Values no field takes.
 const BAD: [&str; 3] = ["bad1", "bad2", "bad3"];
+/// A value a field takes that its DATA does not encode.
+const UNSENDABLE: &str = "unsendable";
 /// An empty array, which assigns a scalar field nothing.
 const EMPTY: &str = "empty";
 
@@ -399,7 +403,7 @@ impl Model {
         Some((proc, block))
     }
 
-    fn build(&mut self, op: usize, asked: (ProcMode, bool), circuit: usize) -> MBuild {
+    fn build(&mut self, op: usize, asked: (ProcMode, bool), circuit: usize, lost: bool) -> MBuild {
         match self.request(op) {
             None => return MBuild::Ended,
             Some(request) if request != asked => return MBuild::Asked,
@@ -435,6 +439,19 @@ impl Model {
         if going.is_empty() {
             self.holder = None;
             return MBuild::Unconverted;
+        }
+        if assigned.values().any(|v| v == UNSENDABLE) {
+            let why = Outcome::Unconverted(UNSENDABLE.into());
+            for (link, _) in &going {
+                let (mut w, _) = self.links.get_mut(link).unwrap().taken.take().unwrap();
+                Self::end(&mut self.waiters, &mut w, &why);
+            }
+            self.tidy();
+            self.holder = None;
+            return MBuild::Unconverted;
+        }
+        if lost {
+            return MBuild::Lost;
         }
         self.built += 1;
         let at = self.built;
@@ -629,6 +646,8 @@ pub(super) struct FakeOp {
     intro: Arc<FieldDesc>,
     life: OpLife,
     assigned: Assigned,
+    /// Its circuit is lost by the time it sends.
+    lost: bool,
 }
 
 impl FakeOp {
@@ -646,6 +665,7 @@ impl FakeOp {
             intro,
             life,
             assigned: Assigned::new(),
+            lost: false,
         }
     }
 }
@@ -676,6 +696,12 @@ impl PutWire for &mut FakeOp {
     }
 
     fn send(self) -> PvaResult<()> {
+        if self.assigned.values().any(|v| v == UNSENDABLE) {
+            return Err(PvaError::InvalidValue(UNSENDABLE.into()));
+        }
+        if self.lost {
+            return Err(PvaError::Disconnected);
+        }
         Ok(())
     }
 }
@@ -1102,6 +1128,7 @@ impl Driver {
             let value = match rng.below(10) {
                 0 => EMPTY,
                 1 | 2 => BAD[rng.below(BAD.len())],
+                3 => UNSENDABLE,
                 _ => VALUES[rng.below(VALUES.len())],
             };
             let proc = [ProcMode::Default, ProcMode::Npp, ProcMode::Pp][rng.below(3)];
@@ -1188,15 +1215,19 @@ impl Driver {
         self.trace
             .push(format!("op {op_id}: INIT on circuit {circuit}"));
         let mut fake = FakeOp::on(self.circuits[circuit].life.clone());
+        fake.lost = rng.one_in(8);
         let built = self
             .channel
             .outbox
             .lock()
             .build(&op, asked, &mut fake, "PV");
-        let model = self.model.build(op_id, asked, circuit);
+        let model = self.model.build(op_id, asked, circuit, fake.lost);
         self.trace.push(format!("  {model:?}"));
         match (built, model) {
-            (Build::Asked, MBuild::Asked) => self.tasks[i].phase = Phase::Fresh,
+            (Build::Asked, MBuild::Asked)
+            | (Build::Unsent(PvaError::Disconnected), MBuild::Lost) => {
+                self.tasks[i].phase = Phase::Fresh
+            }
             (Build::Ended, MBuild::Ended | MBuild::Unconverted) => {
                 self.tasks[i].phase = Phase::Parked(state)
             }

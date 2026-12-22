@@ -667,8 +667,10 @@ impl Outbox {
     ///
     /// Each write is converted alone, and one whose own value the target
     /// cannot take leaves with its own error, the rest going out without
-    /// it; a build that leaves none to send ends the put. pvxs's builder
-    /// throwing for one link has used up every link's `put_queue`.
+    /// it; a build that leaves none to send ends the put. A DATA that does
+    /// not encode ends the put and every write in it with the error, as
+    /// they would fail each later DATA too. pvxs's builder throwing for one
+    /// link has used up every link's `put_queue`.
     fn build<P: PutWire>(
         &mut self,
         op: &Arc<ChannelPut>,
@@ -689,11 +691,8 @@ impl Outbox {
         for (link, why) in unconverted {
             put_error(pv_name, &why);
             links.retain(|l| *l != link);
-            if let Some((mut write, _)) = self.writes.get_mut(&link).and_then(|w| w.taken.take()) {
-                write.end(&Err(why));
-            }
+            self.end_taken(&[link], Err(why));
         }
-        self.writes.retain(|_, w| !w.is_empty());
         if links.is_empty() {
             self.end_put();
             return Build::Ended;
@@ -722,8 +721,24 @@ impl Outbox {
                 self.latest.push(data.clone());
                 Build::Sent(sent, data)
             }
-            Err(e) => Build::Unsent(e),
+            Err(e) if is_disconnect(&e) => Build::Unsent(e),
+            Err(e) => {
+                put_error(pv_name, &e);
+                self.end_taken(&links, Err(e));
+                self.end_put();
+                Build::Ended
+            }
         }
+    }
+
+    /// The writes a put took of `links` leave with `result`.
+    fn end_taken(&mut self, links: &[LinkSerial], result: PvaResult<()>) {
+        for link in links {
+            if let Some((mut write, _)) = self.writes.get_mut(link).and_then(|w| w.taken.take()) {
+                write.end(&result);
+            }
+        }
+        self.writes.retain(|_, w| !w.is_empty());
     }
 
     /// A reply on `answered`'s binding, with `result`, completes every
@@ -860,9 +875,9 @@ enum Build<S> {
     /// INIT.
     Asked,
     /// Its put has ended, or has no write to send: the build itself ends one
-    /// none of whose writes converted.
+    /// none of whose writes converted or whose DATA does not encode.
     Ended,
-    /// No DATA went out, for no write's own fault: they stay.
+    /// The circuit was lost before the DATA went out: its writes stay.
     Unsent(PvaError),
 }
 
@@ -6181,6 +6196,100 @@ mod tests {
         );
         assert!(queued(&link).is_empty());
         assert_eq!(obs.lock().unwrap().put_datas, 0);
+    }
+
+    #[cfg(tokio_backend)]
+    /// A value the target's union cannot take ends its write with the error,
+    /// printed once, and leaves the channel to the writes after it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_value_the_union_cannot_take_ends_its_write() {
+        use crate::pvdata::{FieldDesc, PvStructure, ScalarType, ScalarValue, VariantValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let points = |id: &str| FieldDesc::StructureArray {
+            struct_id: id.into(),
+            fields: vec![("x".into(), FieldDesc::ScalarArray(ScalarType::Int))].into(),
+        };
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                (
+                    "value".into(),
+                    FieldDesc::Union {
+                        struct_id: String::new(),
+                        variants: vec![("points".into(), points(""))],
+                    },
+                ),
+                ("other".into(), FieldDesc::Scalar(ScalarType::Double)),
+            ]
+            .into(),
+        };
+        let mut initial = PvStructure::new("");
+        initial.fields.push((
+            "value".into(),
+            PvField::Union {
+                selector: -1,
+                variant_name: String::new(),
+                value: Box::new(PvField::Null),
+            },
+        ));
+        let zero = PvField::Scalar(ScalarValue::Double(0.0));
+        initial.fields.push(("other".into(), zero));
+        let pv = SharedPV::build_mailbox();
+        pv.open(desc, PvField::Structure(initial)).unwrap();
+        let source = SharedSource::new();
+        source.add("BAD:ENCODE", pv.clone());
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = PvaClient::builder()
+            .server_addr(server.tcp_addr())
+            .timeout(fact_budget::FACT_BUDGET)
+            .build();
+        let config = PvaLinkConfig {
+            retry: true,
+            ..PvaLinkConfig::defaults_for("BAD:ENCODE", LinkDirection::Out)
+        };
+        let link = PvaLink::for_test_with_client(config, client);
+        let other = PvaLinkConfig {
+            field: "other".into(),
+            ..link.config().clone()
+        };
+
+        let mut point = PvStructure::new("point_t");
+        let word = PvField::ScalarArray(vec![ScalarValue::String("abc".into())]);
+        point.fields.push(("x".into(), word));
+        let value = PvField::Variant(Box::new(VariantValue {
+            desc: Some(points("point_t")),
+            value: PvField::StructureArray(vec![Some(point)]),
+        }));
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let waited = tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            link.write_pv_field_with_block(own(), &value, true),
+        )
+        .await
+        .expect("the wait ended");
+        link.put_landed().await;
+        let lines = put_errors(&link, errlog);
+        let Err(PvaLinkError::Pva(why @ PvaError::InvalidValue(_))) = &waited else {
+            panic!("{waited:?}");
+        };
+        assert_eq!(
+            lines,
+            [format!(
+                "BAD:ENCODE PVA link put ERROR: {}\n",
+                put_what(why)
+            )]
+        );
+
+        tokio::time::timeout(
+            fact_budget::FACT_BUDGET,
+            link.put_out_str(new_link(), &other, "3", true),
+        )
+        .await
+        .expect("the wait ended")
+        .expect("no write is left to fail this one's DATA");
+        assert_eq!(struct_double(&pv.current().unwrap(), "other"), 3.0);
+        assert!(queued(&link).is_empty());
     }
 
     #[cfg(tokio_backend)]

@@ -1797,14 +1797,7 @@ impl ChannelSource for PvDatabaseSource {
                 return Err(OpError::failed(format!("PUT: no such PV '{name}'")));
             };
             match channel_entry(&db, &cn).await {
-                Some(PvEntry::Simple(pv)) => {
-                    let prior = pv.snapshot();
-                    let snap = pv_field_to_snapshot(&value, &prior).ok_or_else(|| {
-                        OpError::failed("PUT value not representable as EpicsValue")
-                    })?;
-                    pv.set_snapshot(snap);
-                    Ok(())
-                }
+                Some(PvEntry::Simple(pv)) => pv.update_snapshot(|held| put_mailbox(held, &value)),
                 // A record-backed channel is an EXTERNAL client put, so it
                 // owes C `dbPutField` (`dbAccess.c:1242-1282`), not `dbPut`:
                 // the DISP/no-mod gates, the field write, the device write,
@@ -1914,7 +1907,10 @@ impl ChannelSource for PvDatabaseSource {
     /// (`singlesource.cpp:363-364`), which `dbNotify.c:233-252` answers with
     /// neither a write nor a process; a non-blocking one whose unmarked
     /// `value` is a numeric array writes nothing (`putArray` of a null array)
-    /// and still post-processes. A mailbox `SharedPV` keeps the merge.
+    /// and still post-processes.
+    ///
+    /// A mailbox PV takes the marked fields alone, as `SharedPV::post`
+    /// assigns them (`sharedpv.cpp:417-431`).
     fn put_delta_checked(
         &self,
         checked: epics_base_rs::server::access_security::AccessChecked,
@@ -1923,23 +1919,22 @@ impl ChannelSource for PvDatabaseSource {
         delta: &PvField,
         ctx: crate::server_native::ChannelContext,
     ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
-        use crate::pvdata::encode::{default_value_for, fill_unmarked_from_prior};
+        use crate::pvdata::encode::{default_value_for, prune_to_marked};
         let db = self.db.clone();
         async move {
             if !checked.allows_write() {
                 return Err(crate::server_native::source::put_denied(&checked, &ctx));
             }
-            let entry = match resolve_channel(&db, checked.pv_name()) {
-                Some((cn, filters)) => channel_entry(&db, &cn).await.map(|e| (cn, e, filters)),
-                None => None,
-            };
-            let Some((cn, PvEntry::Record(rec), filters)) = entry else {
-                let prior = self
-                    .get_value_checked(checked.clone(), ctx.clone())
-                    .await
-                    .unwrap_or_else(|| default_value_for(&desc));
-                let merged = fill_unmarked_from_prior(&desc, &changed, 0, delta.clone(), &prior);
-                return self.put_value_checked(checked, merged, ctx).await;
+            let name = checked.pv_name();
+            let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
+            let (cn, filters) = resolve_channel(&db, name).ok_or_else(no_such_pv)?;
+            let rec = match channel_entry(&db, &cn).await.ok_or_else(no_such_pv)? {
+                PvEntry::Record(rec) => rec,
+                PvEntry::Simple(pv) => {
+                    let marked = prune_to_marked(&desc, &changed, 0, delta)
+                        .unwrap_or_else(|| PvField::Structure(PvStructure::new("")));
+                    return pv.update_snapshot(|held| put_mailbox(held, &marked));
+                }
             };
             let opts = put_options_from_ctx(&ctx);
             // `delta` is decoded against `desc`, so `value` is marked when any
@@ -2938,44 +2933,40 @@ fn scalar_field_i64(s: &PvStructure, field: &str) -> Option<i64> {
     }
 }
 
-/// Build a full `Snapshot` from a mailbox PUT's NT structure: value plus
-/// any explicitly-supplied `alarm` (severity/status) and `timeStamp`
-/// (secondsPastEpoch/nanoseconds/userTag). Sub-fields the client did not
-/// supply carry over from `prior` (which, after the delta merge, already
-/// reflects the last posted value for unmarked members).
-fn pv_field_to_snapshot(value: &PvField, prior: &Snapshot) -> Option<Snapshot> {
-    let leaf = extract_put_value_leaf(value)?;
-    let epics = pv_field_to_epics(leaf)?;
-    let mut snap = prior.clone();
-    snap.value = epics;
-    if let PvField::Structure(s) = value {
-        if let Some(PvField::Structure(alarm)) = s.get_field("alarm") {
-            if let Some(sev) = scalar_field_i64(alarm, "severity") {
-                snap.alarm.severity = sev as u16;
-            }
-            if let Some(status) = scalar_field_i64(alarm, "status") {
-                snap.alarm.status = status as u16;
-            }
+/// Assign to a mailbox PV's `held` snapshot the fields present in `put`: the
+/// value, `alarm` (severity/status) and `timeStamp`. The rest stays.
+fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
+    if let Some(leaf) = extract_put_value_leaf(put) {
+        held.value = pv_field_to_epics(leaf)
+            .ok_or_else(|| OpError::failed("PUT value not representable as EpicsValue"))?;
+    }
+    let PvField::Structure(put) = put else {
+        return Ok(());
+    };
+    if let Some(PvField::Structure(alarm)) = put.get_field("alarm") {
+        if let Some(sev) = scalar_field_i64(alarm, "severity") {
+            held.alarm.severity = sev as u16;
         }
-        if let Some(PvField::Structure(ts)) = s.get_field("timeStamp") {
-            if let (Some(secs), nanos) = (
-                scalar_field_i64(ts, "secondsPastEpoch"),
-                scalar_field_i64(ts, "nanoseconds").unwrap_or(0),
-            ) {
-                if secs >= 0 {
-                    let nanos = nanos.clamp(0, 999_999_999) as u32;
-                    // Inject the exact wire integers; a `SystemTime` would
-                    // round `nanos` to 100 ns on Windows, dropping the low
-                    // nsec a PVA PUT's `timeStamp.nanoseconds` carries.
-                    snap.timestamp = WallTime::from_unix(secs as u64, nanos);
-                }
-            }
-            if let Some(tag) = scalar_field_i64(ts, "userTag") {
-                snap.user_tag = tag as i32;
-            }
+        if let Some(status) = scalar_field_i64(alarm, "status") {
+            held.alarm.status = status as u16;
         }
     }
-    Some(snap)
+    if let Some(PvField::Structure(ts)) = put.get_field("timeStamp") {
+        let secs = scalar_field_i64(ts, "secondsPastEpoch");
+        let nanos = scalar_field_i64(ts, "nanoseconds");
+        // The exact wire integers: a `SystemTime` rounds `nanos` to 100 ns
+        // on Windows.
+        held.timestamp = WallTime::from_unix(
+            secs.map_or(held.timestamp.unix_secs(), |s| s.max(0) as u64),
+            nanos.map_or(held.timestamp.subsec_nanos(), |n| {
+                n.clamp(0, 999_999_999) as u32
+            }),
+        );
+        if let Some(tag) = scalar_field_i64(ts, "userTag") {
+            held.user_tag = tag as i32;
+        }
+    }
+    Ok(())
 }
 
 fn pv_field_to_epics(field: &PvField) -> Option<EpicsValue> {
@@ -3138,6 +3129,10 @@ fn scalar_to_epics(v: &ScalarValue) -> EpicsValue {
         ScalarValue::String(s) => EpicsValue::String(s.clone()),
     }
 }
+
+#[cfg(test)]
+#[path = "mailbox_put_tests.rs"]
+mod mailbox_put_tests;
 
 #[cfg(test)]
 #[path = "post_ring_alloc_tests.rs"]

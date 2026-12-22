@@ -19,7 +19,7 @@ use std::pin::Pin;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use epics_pva_rs::client_native::context::PvaClient;
+use epics_pva_rs::client_native::context::{PvaClient, PvaClientBuilder};
 use epics_pva_rs::client_native::ops_v2::{
     MonitorConnEvent, MonitorEventMask, MonitorTermination, SubscriptionHandle,
 };
@@ -31,15 +31,15 @@ use epics_pva_rs::pvdata::encode::{encode_pv_field_with_bitset, encode_type_desc
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use fact_budget::FACT_BUDGET;
 
-const ORDER: ByteOrder = ByteOrder::Little;
+pub(crate) const ORDER: ByteOrder = ByteOrder::Little;
 /// Every channel's SID, on every circuit.
-const SID: u32 = 42;
+pub(crate) const SID: u32 = 42;
 /// The SID of [`barrier`]'s channel, which no client channel waits for.
 const BARRIER_SID: u32 = 0xB0;
-const PV: &str = "UNANSWERED:PV";
+pub(crate) const PV: &str = "UNANSWERED:PV";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Seen {
+pub(crate) enum Seen {
     Circuit,
     Init { cmd: u8, ioid: u32 },
     Exec { ioid: u32 },
@@ -47,12 +47,12 @@ enum Seen {
     Barrier,
 }
 
-enum Poke {
+pub(crate) enum Poke {
     Send(Vec<u8>),
     CloseCircuit,
 }
 
-fn app_frame(cmd: Command, payload: Vec<u8>) -> Vec<u8> {
+pub(crate) fn app_frame(cmd: Command, payload: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::new();
     PvaHeader::application(true, ORDER, cmd.code(), payload.len() as u32).write_into(&mut out);
     out.extend_from_slice(&payload);
@@ -155,14 +155,20 @@ async fn serve_conn(
     }
 }
 
-struct Rig {
-    client: PvaClient,
+pub(crate) struct Rig {
+    pub(crate) client: PvaClient,
     seen: mpsc::UnboundedReceiver<Seen>,
     pokes: mpsc::UnboundedSender<Poke>,
 }
 
 impl Rig {
-    async fn start() -> Self {
+    pub(crate) async fn start() -> Self {
+        Self::start_with(|builder| builder).await
+    }
+
+    pub(crate) async fn start_with(
+        configure: impl FnOnce(PvaClientBuilder) -> PvaClientBuilder,
+    ) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind scripted server");
@@ -174,10 +180,7 @@ impl Rig {
                 let _ = serve_conn(sock, &mut poked, &seen_tx).await;
             }
         });
-        let client = PvaClient::builder()
-            .server_addr(addr)
-            .timeout(FACT_BUDGET)
-            .build();
+        let client = configure(PvaClient::builder().server_addr(addr).timeout(FACT_BUDGET)).build();
         Self {
             client,
             seen,
@@ -185,11 +188,11 @@ impl Rig {
         }
     }
 
-    fn poke(&self, poke: Poke) {
+    pub(crate) fn poke(&self, poke: Poke) {
         assert!(self.pokes.send(poke).is_ok(), "the server stopped");
     }
 
-    async fn next(&mut self, what: &str) -> Seen {
+    pub(crate) async fn next(&mut self, what: &str) -> Seen {
         tokio::time::timeout(FACT_BUDGET, self.seen.recv())
             .await
             .unwrap_or_else(|_| panic!("{what}: the server saw nothing more"))
@@ -197,7 +200,7 @@ impl Rig {
     }
 
     /// The ioid of the next op, whose request is the next frame.
-    async fn opened(&mut self, what: &str, cmd: Command) -> u32 {
+    pub(crate) async fn opened(&mut self, what: &str, cmd: Command) -> u32 {
         loop {
             match self.next(what).await {
                 Seen::Circuit => {}
@@ -209,7 +212,7 @@ impl Rig {
 
     /// Asserts that the client's next frame is the one DESTROY_REQUEST for
     /// `ioid`.
-    async fn assert_destroyed_once(&mut self, what: &str, ioid: u32) {
+    pub(crate) async fn assert_destroyed_once(&mut self, what: &str, ioid: u32) {
         assert_eq!(
             self.next(what).await,
             Seen::Destroy { sid: SID, ioid },
@@ -220,7 +223,7 @@ impl Rig {
 
     /// Asserts that the client has queued no frame the server has not
     /// recorded.
-    async fn assert_quiet(&mut self, what: &str) {
+    pub(crate) async fn assert_quiet(&mut self, what: &str) {
         self.poke(barrier());
         assert_eq!(self.next(what).await, Seen::Barrier, "{what}");
     }
@@ -234,7 +237,7 @@ fn nt_value(value: f64) -> PvField {
     PvField::Structure(s)
 }
 
-fn pv_type() -> FieldDesc {
+pub(crate) fn pv_type() -> FieldDesc {
     FieldDesc::Structure {
         struct_id: "epics:nt/NTScalar:1.0".into(),
         fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
@@ -440,7 +443,7 @@ async fn a_late_reply_to_a_destroyed_op_is_dropped() {
     }
 }
 
-fn marked_value(value: f64) -> Vec<u8> {
+pub(crate) fn marked_value(value: f64) -> Vec<u8> {
     let mut changed = BitSet::new();
     changed.set(1);
     let mut body = changed.encode(ORDER);

@@ -2817,6 +2817,17 @@ impl MonitorOp {
         }
     }
 
+    /// Return `credits` of a pipelined op's window. A stopped op still does,
+    /// for the updates queued before its STOP (`clientmon.cpp:438`). `false`
+    /// when nothing went out.
+    fn ack(&self, credits: u32) -> bool {
+        let stage = self.stage.lock();
+        matches!(*stage, MonStage::Idle | MonStage::Running) && {
+            let frame = self.codec().build_monitor_ack(self.sid, self.ioid, credits);
+            self.server.send_for_channel_sync(self.sid, frame).is_ok()
+        }
+    }
+
     /// The server ended the op (FINISH), or took it with its channel or
     /// circuit: there is nothing to destroy (`clientmon.cpp:743-753`).
     fn ended_by_server(&self) {
@@ -4177,7 +4188,6 @@ where
             sink,
             intro,
             order,
-            codec,
             op: Arc::clone(&op),
             state: state.clone(),
             ack_at: flow.ack_at,
@@ -4262,7 +4272,6 @@ struct Running<S> {
     sink: S,
     intro: Arc<FieldDesc>,
     order: ByteOrder,
-    codec: PvaCodec,
     op: Arc<MonitorOp>,
     state: Option<Arc<SubscriptionState>>,
     ack_at: u32,
@@ -4291,10 +4300,7 @@ impl<S: FrameSink> Running<S> {
             Ok(step) => step,
             Err(e) => return Some(Err(td.invalid(e))),
         };
-        let MonitorOp {
-            server, sid, ioid, ..
-        } = &*self.op;
-        server.count_chan_rx(*sid, frame);
+        self.op.server.count_chan_rx(self.op.sid, frame);
         let (srv_squash, last) = match step {
             FrameStep::Delivered { srv_squash, last } => (srv_squash, last),
             FrameStep::End(end) => return Some(end),
@@ -4316,10 +4322,7 @@ impl<S: FrameSink> Running<S> {
             return Some(td.finished(Finish::InStream));
         }
         if self.acking && self.events_since_ack >= self.ack_at {
-            let ack = self
-                .codec
-                .build_monitor_ack(*sid, *ioid, self.events_since_ack);
-            if server.send_for_channel_sync(*sid, ack).is_ok() {
+            if self.op.ack(self.events_since_ack) {
                 if let Some(s) = &self.state {
                     s.stats.lock().n_acks += 1;
                 }

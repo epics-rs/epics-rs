@@ -55,6 +55,7 @@ mod cli_unknown_iface;
 mod client_threads_take_pvxs_bands;
 mod create_channel_backpressure;
 mod destroy_channel;
+mod frames_crossing_an_ops_end;
 mod get_destroy_request;
 mod get_exec_after_init_reply;
 mod get_field_destroy_request;

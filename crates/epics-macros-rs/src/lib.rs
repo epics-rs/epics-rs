@@ -2482,7 +2482,10 @@ pub fn derive_nt_table(input: TokenStream) -> TokenStream {
                 }
                 let __value_struct = match __s.get_field("value") {
                     ::std::option::Option::Some(__rt::PvField::Structure(v)) => v,
-                    _ => return Err(__rt::missing("value")),
+                    ::std::option::Option::Some(_) => {
+                        return Err(__rt::wrong_type("value", "expected a structure of columns"));
+                    }
+                    ::std::option::Option::None => return Err(__rt::missing("value")),
                 };
                 #(
                     let #col_idents: #col_tys = {

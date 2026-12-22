@@ -132,9 +132,9 @@ impl Alarm {
             }
         };
         Ok(Self {
-            severity: get_i32(s, "severity").unwrap_or(0),
-            status: get_i32(s, "status").unwrap_or(0),
-            message: get_str(s, "message").unwrap_or_default(),
+            severity: read_scalar(s, "severity", ScalarType::Int, get_i32)?,
+            status: read_scalar(s, "status", ScalarType::Int, get_i32)?,
+            message: read_scalar(s, "message", ScalarType::String, get_str)?,
         })
     }
 }
@@ -192,9 +192,9 @@ impl TimeStamp {
             }
         };
         Ok(Self {
-            seconds_past_epoch: get_i64(s, "secondsPastEpoch").unwrap_or(0),
-            nanoseconds: get_i32(s, "nanoseconds").unwrap_or(0),
-            user_tag: get_i32(s, "userTag").unwrap_or(0),
+            seconds_past_epoch: read_scalar(s, "secondsPastEpoch", ScalarType::Long, get_i64)?,
+            nanoseconds: read_scalar(s, "nanoseconds", ScalarType::Int, get_i32)?,
+            user_tag: read_scalar(s, "userTag", ScalarType::Int, get_i32)?,
         })
     }
 }
@@ -380,6 +380,21 @@ pub mod __rt {
         }
         out
     }
+}
+
+/// Scalar member `name`, which `get` takes for a `ty`.
+fn read_scalar<T>(
+    s: &PvStructure,
+    name: &str,
+    ty: ScalarType,
+    get: fn(&PvStructure, &str) -> Option<T>,
+) -> Result<T, TypedNTError> {
+    get(s, name).ok_or_else(|| match s.get_field(name) {
+        None => __rt::missing(name),
+        Some(other) => {
+            __rt::wrong_type(name, &format!("expected {ty}, got {}", other.descriptor()))
+        }
+    })
 }
 
 fn get_i32(s: &PvStructure, name: &str) -> Option<i32> {
@@ -757,14 +772,13 @@ impl TypedNT for EnumValue {
         }
         let value_struct = match s.get_field("value") {
             Some(PvField::Structure(v)) => v,
-            _ => return Err(TypedNTError::MissingField("value".into())),
+            Some(_) => return Err(__rt::wrong_type("value", "expected enum_t structure")),
+            None => return Err(__rt::missing("value")),
         };
-        let index = get_i32(value_struct, "index").unwrap_or(0);
-        let choices = match value_struct.get_field("choices") {
-            Some(_) => read_array(value_struct, "choices")?,
-            None => ::std::vec::Vec::new(),
-        };
-        Ok(Self { index, choices })
+        Ok(Self {
+            index: read_scalar(value_struct, "index", ScalarType::Int, get_i32)?,
+            choices: read_array(value_struct, "choices")?,
+        })
     }
 }
 

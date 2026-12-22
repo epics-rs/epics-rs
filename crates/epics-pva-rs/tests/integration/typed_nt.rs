@@ -19,7 +19,7 @@ use std::time::Duration;
 use epics_pva_rs::nt::derive::{NTScalar, NTTable};
 use epics_pva_rs::nt::typed::EnumValue;
 use epics_pva_rs::nt::{Alarm, NTScalar as NTScalarBuilder, TypedNT, meta};
-use epics_pva_rs::pvdata::{FieldDesc, ScalarType};
+use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 #[cfg(tokio_backend)]
 use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
 // PVA listener tests run in parallel: PvaServer::start now binds
@@ -97,7 +97,7 @@ fn typed_nt_value_carries_mandatory_metadata() {
         },
     };
     let f = pos.to_pv_field();
-    let epics_pva_rs::pvdata::PvField::Structure(s) = &f else {
+    let PvField::Structure(s) = &f else {
         panic!("expected structure value, got {f:?}");
     };
     assert_eq!(s.struct_id, "epics:nt/NTScalar:1.0");
@@ -333,7 +333,7 @@ fn typed_nt_table_value_carries_mandatory_metadata() {
         intensity: vec![0.1, 0.2, 0.3],
     };
     let f = scan.to_pv_field();
-    let epics_pva_rs::pvdata::PvField::Structure(s) = &f else {
+    let PvField::Structure(s) = &f else {
         panic!("expected structure value, got {f:?}");
     };
     let names: Vec<&str> = s.fields.iter().map(|(n, _)| n.as_str()).collect();
@@ -423,7 +423,7 @@ async fn an_array_read_from_a_server_decodes_to_its_type() {
 #[test]
 fn an_array_of_another_element_type_is_a_type_error() {
     use epics_pva_rs::nt::TypedNTError;
-    use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue, TypedScalarArray};
+    use epics_pva_rs::pvdata::TypedScalarArray;
     let read = |value: PvField| {
         let mut s = PvStructure::new("epics:nt/NTScalarArray:1.0");
         s.fields.push(("value".into(), value));
@@ -446,4 +446,70 @@ fn an_array_of_another_element_type_is_a_type_error() {
         <Vec<f64>>::from_pv_field(&empty),
         Err(TypedNTError::MissingField(name)) if name == "value"
     ));
+}
+
+/// `f` with the member at `path` replaced, or removed.
+fn with_member(f: &PvField, path: &[&str], value: Option<PvField>) -> PvField {
+    let PvField::Structure(s) = f else {
+        panic!("{path:?} is not in {f:?}");
+    };
+    let mut s = s.clone();
+    let i = s.fields.iter().position(|(n, _)| n == path[0]).unwrap();
+    match (&path[1..], value) {
+        ([], None) => {
+            s.fields.remove(i);
+        }
+        ([], Some(v)) => s.fields[i].1 = v,
+        (rest, v) => s.fields[i].1 = with_member(&s.fields[i].1, rest, v),
+    }
+    PvField::Structure(s)
+}
+
+/// A member that is absent or of another type is an error naming it, not
+/// the member's default: `long severity = 3` is not NO_ALARM.
+#[test]
+fn a_missing_or_mistyped_member_is_an_error() {
+    use epics_pva_rs::nt::{TimeStamp, TypedNTError};
+
+    fn refuses<T: TypedNT + std::fmt::Debug>(whole: &PvField, path: &[&str], other: PvField) {
+        let leaf = *path.last().unwrap();
+        T::from_pv_field(whole).expect("the unaltered value reads");
+        let absent = T::from_pv_field(&with_member(whole, path, None));
+        assert!(
+            matches!(&absent, Err(TypedNTError::MissingField(n)) if n == leaf),
+            "{path:?} absent: {absent:?}"
+        );
+        let mistyped = T::from_pv_field(&with_member(whole, path, Some(other)));
+        assert!(
+            matches!(&mistyped, Err(TypedNTError::WrongType { field, .. }) if field == leaf),
+            "{path:?} mistyped: {mistyped:?}"
+        );
+    }
+
+    let long = PvField::Scalar(ScalarValue::Long(3));
+    let string = PvField::Scalar(ScalarValue::String("3".into()));
+    let alarm = Alarm::default().to_pv_field();
+    refuses::<Alarm>(&alarm, &["severity"], long.clone());
+    refuses::<Alarm>(&alarm, &["status"], long.clone());
+    refuses::<Alarm>(&alarm, &["message"], long.clone());
+    let time = TimeStamp::default().to_pv_field();
+    refuses::<TimeStamp>(&time, &["secondsPastEpoch"], string.clone());
+    refuses::<TimeStamp>(&time, &["nanoseconds"], long.clone());
+    refuses::<TimeStamp>(&time, &["userTag"], long.clone());
+    let choice = EnumValue {
+        index: 1,
+        choices: vec!["off".into(), "on".into()],
+    }
+    .to_pv_field();
+    refuses::<EnumValue>(&choice, &["value"], long.clone());
+    refuses::<EnumValue>(&choice, &["value", "index"], long.clone());
+    refuses::<EnumValue>(&choice, &["value", "choices"], long.clone());
+    let scan = ScanResult {
+        timestamp: vec![1.0],
+        position: vec![2.0],
+        intensity: vec![3.0],
+    }
+    .to_pv_field();
+    refuses::<ScanResult>(&scan, &["value"], long.clone());
+    refuses::<ScanResult>(&scan, &["value", "position"], long);
 }

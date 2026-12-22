@@ -188,8 +188,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                 // including an unwind out of a source callback deep in the
                 // connection body. No arm below touches `active` by hand.
                 let limit = config.max_connections;
-                let Some(slot) = ConnSlot::within(limit, peers.clone(), active.clone(), peer)
-                else {
+                let Some(slot) = ConnSlot::within(limit, peers.clone(), active.clone()) else {
                     warn!(?peer, "rejecting connection: max_connections={limit}");
                     drop(stream);
                     continue;
@@ -197,7 +196,6 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                 let src = source.clone();
                 let cfg = config.clone();
                 let acceptor = tls_acceptor.clone();
-                let peers_for_task = peers.clone();
                 let conn_invalidator = channel_invalidator.clone();
                 let conn_claims = claims.clone();
                 let conn_reactor = reactor.clone();
@@ -206,7 +204,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                     // declared first so it drops last: every `return` below
                     // and any panic unwinding out of the connection body
                     // passes through this drop.
-                    let _slot = slot;
+                    let mut slot = slot;
                     stream.set_nodelay(true).ok();
                     // Enable OS-level TCP keepalive so half-open connections
                     // (NAT timeout, dead client) are detected within ~30s
@@ -301,8 +299,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                     // so PvaServer::report() can surface it. Deferred to
                     // here (post-peek) so the `tls` flag reflects the
                     // actual protocol, not the server config.
-                    let peer_entry = crate::server_native::peers::PeerEntry::new(is_tls_client);
-                    peers_for_task.insert(peer, peer_entry.clone());
+                    let peer_entry = slot.register(peer, is_tls_client);
 
                     let result = match (acceptor, is_tls_client) {
                         // cap the TLS handshake — a peer
@@ -405,6 +402,9 @@ mod tests {
     use super::*;
     use source_guard::{Comments, production};
 
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    use crate::server_native::blocking::tests::eventually;
+
     /// The invariant as source inspection: the accept loop releases a
     /// connection's slot and peer entry ONLY through [`ConnSlot::drop`].
     ///
@@ -421,7 +421,7 @@ mod tests {
             prod.contains("ConnSlot::within"),
             "production slice no longer covers the slot guard"
         );
-        for token in ["fetch_", "peers.remove", "peers_for_task.remove"] {
+        for token in ["fetch_", "peers.remove", "peers.insert"] {
             assert_eq!(
                 prod.matches(token).count(),
                 0,
@@ -472,6 +472,47 @@ mod tests {
             let (_, served) = connect(at);
             assert!(!served, "a third connection was served at {at}");
         }
+        server.stop();
+    }
+
+    /// One client port may hold a connection to each interface.
+    #[cfg(all(tokio_backend, target_os = "linux"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_client_port_on_two_interfaces_is_two_connections() {
+        use std::io::Read;
+
+        let addrs = [[127, 0, 0, 1], [127, 0, 0, 2]].map(|ip| SocketAddr::from((ip, 0)));
+        let config = PvaServerConfig {
+            interfaces: addrs.map(Into::into).to_vec(),
+            ..PvaServerConfig::isolated()
+        };
+        let source = Arc::new(crate::server_native::SharedSource::new());
+        let server = crate::server_native::PvaServer::start(source, config).expect("start");
+        let port = server.report().tcp_port;
+        let connect_from = |from: SocketAddr, to: SocketAddr| {
+            let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+                .expect("socket");
+            sock.set_reuse_address(true).expect("SO_REUSEADDR");
+            sock.bind(&from.into()).expect("bind");
+            sock.connect(&SocketAddr::new(to.ip(), port).into())
+                .expect("connect");
+            let mut sock = std::net::TcpStream::from(sock);
+            sock.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .expect("read timeout");
+            sock.read_exact(&mut [0]).expect("served");
+            sock
+        };
+        let first = connect_from(addrs[0], addrs[0]);
+        let from = first.local_addr().expect("local_addr");
+        let second = connect_from(from, addrs[1]);
+        let peers = || server.report().peers.into_iter().map(|(peer, _)| peer);
+        assert_eq!(peers().collect::<Vec<_>>(), [from, from]);
+
+        drop(first);
+        eventually("the first is out of the report", || peers().count() < 2);
+        assert_eq!(peers().collect::<Vec<_>>(), [from], "the second is not");
+        drop(second);
+        eventually("the second is out too", || peers().count() == 0);
         server.stop();
     }
 

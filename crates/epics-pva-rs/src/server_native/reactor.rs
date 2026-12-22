@@ -261,7 +261,7 @@ impl ConnSlot {
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
-        self.peers.remove(self.peer);
+        self.peers.remove(self.peer, &self.entry);
         self.table.release(self.id);
     }
 }

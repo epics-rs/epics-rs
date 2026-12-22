@@ -173,7 +173,7 @@ use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, Work
 use tracing::{debug, warn};
 
 use super::config::PvaServerConfig;
-use super::peers::{ConnSlot, PeerEntry, PeerRegistry};
+use super::peers::{ConnSlot, PeerRegistry};
 use super::search::Claims;
 use super::search_engine::{
     SearchReplier, ServerInterfaces, Transports, answer_search, random_guid,
@@ -1040,9 +1040,8 @@ impl BlockingPvaServer {
             Err(e) => return Err(e.into()),
         };
 
-        let peer_entry = PeerEntry::new(false);
-        self.peers.insert(peer, peer_entry.clone());
-        let slot = ConnSlot::new(self.peers.clone(), self.active.clone(), peer);
+        let mut slot = ConnSlot::new(self.peers.clone(), self.active.clone());
+        let peer_entry = slot.register(peer, false);
 
         let source = self.source.clone();
         let config = self.config.clone();
@@ -1273,6 +1272,7 @@ pub(super) mod tests {
     };
     use crate::pvdata::encode::encode_type_desc;
     use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+    use crate::server_native::peers::PeerEntry;
     use crate::server_native::search::build_search_response_proto;
     use crate::server_native::source::{ChannelSource, MonitorStream, OpError};
     use crate::server_native::{SharedPV, SharedSource};

@@ -233,12 +233,14 @@ impl PeerEntry {
     }
 }
 
-/// Concurrent map of `SocketAddr → Arc<PeerEntry>`. The accept loop
-/// inserts on connect and removes on disconnect; the
+/// The [`PeerEntry`] of every open connection, with its peer's address. The
+/// accept loop inserts on connect and removes on disconnect; the
 /// `PvaServer::report()` reader snapshots without blocking writers.
 #[derive(Debug, Default)]
 pub struct PeerRegistry {
-    inner: parking_lot::RwLock<HashMap<SocketAddr, Arc<PeerEntry>>>,
+    /// By the peer's address and the entry's own: one client address may hold
+    /// a connection to each of the server's.
+    inner: parking_lot::RwLock<HashMap<(SocketAddr, usize), Arc<PeerEntry>>>,
 }
 
 impl PeerRegistry {
@@ -246,12 +248,16 @@ impl PeerRegistry {
         Arc::new(Self::default())
     }
 
-    pub(crate) fn insert(&self, peer: SocketAddr, entry: Arc<PeerEntry>) {
-        self.inner.write().insert(peer, entry);
+    fn key(peer: SocketAddr, entry: &Arc<PeerEntry>) -> (SocketAddr, usize) {
+        (peer, Arc::as_ptr(entry).addr())
     }
 
-    pub(crate) fn remove(&self, peer: SocketAddr) {
-        self.inner.write().remove(&peer);
+    pub(crate) fn insert(&self, peer: SocketAddr, entry: Arc<PeerEntry>) {
+        self.inner.write().insert(Self::key(peer, &entry), entry);
+    }
+
+    pub(crate) fn remove(&self, peer: SocketAddr, entry: &Arc<PeerEntry>) {
+        self.inner.write().remove(&Self::key(peer, entry));
     }
 
     /// Snapshot the registry into a Vec of (peer, snapshot) pairs.
@@ -268,7 +274,7 @@ impl PeerRegistry {
     pub fn snapshot_zeroed(&self, zero: bool) -> Vec<(SocketAddr, PeerSnapshot)> {
         let g = self.inner.read();
         g.iter()
-            .map(|(addr, e)| {
+            .map(|((addr, _), e)| {
                 let mut snap = PeerSnapshot::from(e.as_ref());
                 if zero {
                     // `swap(0)` captures the exact pre-reset byte counts
@@ -316,22 +322,17 @@ impl PeerRegistry {
 pub(crate) struct ConnSlot {
     peers: Arc<PeerRegistry>,
     active: Arc<AtomicUsize>,
-    peer: SocketAddr,
+    entry: Option<(SocketAddr, Arc<PeerEntry>)>,
 }
 
 impl ConnSlot {
     /// Count one connection in `active` while fewer than `limit` are, in one
     /// step: a server's listeners accept in parallel.
-    ///
-    /// The guard owns the peer entry under `peer` whether it is registered
-    /// yet or not — [`PeerRegistry::remove`] of an absent peer is a no-op, so
-    /// the accept side may register the entry after the guard exists.
     #[cfg(tokio_backend)]
     pub(crate) fn within(
         limit: usize,
         peers: Arc<PeerRegistry>,
         active: Arc<AtomicUsize>,
-        peer: SocketAddr,
     ) -> Option<Self> {
         active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
@@ -341,28 +342,34 @@ impl ConnSlot {
         Some(Self {
             peers,
             active,
-            peer,
+            entry: None,
         })
     }
 
     /// Count a connection its caller has already admitted.
-    pub(crate) fn new(
-        peers: Arc<PeerRegistry>,
-        active: Arc<AtomicUsize>,
-        peer: SocketAddr,
-    ) -> Self {
+    pub(crate) fn new(peers: Arc<PeerRegistry>, active: Arc<AtomicUsize>) -> Self {
         active.fetch_add(1, Ordering::AcqRel);
         Self {
             peers,
             active,
-            peer,
+            entry: None,
         }
+    }
+
+    /// Put the connection in the report.
+    pub(crate) fn register(&mut self, peer: SocketAddr, is_tls: bool) -> Arc<PeerEntry> {
+        let entry = PeerEntry::new(is_tls);
+        self.peers.insert(peer, entry.clone());
+        self.entry = Some((peer, entry.clone()));
+        entry
     }
 }
 
 impl Drop for ConnSlot {
     fn drop(&mut self) {
-        self.peers.remove(self.peer);
+        if let Some((peer, entry)) = &self.entry {
+            self.peers.remove(*peer, entry);
+        }
         self.active.fetch_sub(1, Ordering::AcqRel);
     }
 }
@@ -522,8 +529,8 @@ mod tests {
         let active = Arc::new(AtomicUsize::new(0));
         let peer: SocketAddr = "127.0.0.1:65002".parse().expect("peer");
 
-        peers.insert(peer, PeerEntry::new(false));
-        let slot = ConnSlot::new(peers.clone(), active.clone(), peer);
+        let mut slot = ConnSlot::new(peers.clone(), active.clone());
+        slot.register(peer, false);
         let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
             let _slot = slot;
             panic!("a source callback panicked");
@@ -533,20 +540,29 @@ mod tests {
         assert!(peers.is_empty(), "and the peer entry with it");
     }
 
-    /// Boundary: the refusal path, where the guard exists but the peer entry
-    /// was never registered. `PeerRegistry::remove` of an absent peer is what
-    /// lets the accept loop build the guard before it knows whether it will
-    /// keep the connection.
+    /// One client address may have a connection to each of the server's
+    /// addresses, and one more refused before it is reported.
     #[test]
-    fn a_slot_for_an_unregistered_peer_still_releases_the_place() {
+    fn a_slot_takes_only_its_own_connection_out_of_the_report() {
         let peers = PeerRegistry::new();
         let active = Arc::new(AtomicUsize::new(0));
         let peer: SocketAddr = "127.0.0.1:65003".parse().expect("peer");
-        let slot = ConnSlot::new(peers.clone(), active.clone(), peer);
+        let slot = || ConnSlot::new(peers.clone(), active.clone());
+        let (mut first, mut second, refused) = (slot(), slot(), slot());
+        first.register(peer, false);
+        second.register(peer, true).touch_rx(64);
+        assert_eq!(peers.len(), 2);
+
+        drop(refused);
+        assert_eq!(peers.len(), 2);
+        drop(first);
+        let left = peers.snapshot();
+        assert_eq!(left.len(), 1);
+        assert_eq!((left[0].0, left[0].1.bytes_in), (peer, 64));
         assert_eq!(active.load(Ordering::Acquire), 1);
-        drop(slot);
-        assert_eq!(active.load(Ordering::Acquire), 0);
+        drop(second);
         assert!(peers.is_empty());
+        assert_eq!(active.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -564,7 +580,7 @@ mod tests {
         assert_eq!(*a, addr);
         assert_eq!(s.channels, 1);
         assert_eq!(s.bytes_in, 64);
-        reg.remove(addr);
+        reg.remove(addr, &entry);
         assert!(reg.is_empty());
     }
 
@@ -590,7 +606,7 @@ mod tests {
         y.add_tx(10);
         e.touch_rx(100);
         e.touch_tx(40);
-        reg.insert(addr, e);
+        reg.insert(addr, e.clone());
 
         // report(false): credentials + per-channel detail + non-zero bytes.
         let s = &reg.snapshot()[0].1;
@@ -631,8 +647,7 @@ mod tests {
         );
 
         // channel_closed drops the per-channel report entry + live count.
-        reg.snapshot(); // no-op read
-        e_close(&reg, addr, 1);
+        e.channel_closed(1);
         let s = &reg.snapshot()[0].1;
         assert_eq!(s.channels, 1, "closing SID 1 drops the live count");
         let names: Vec<&str> = s.channels_detail.iter().map(|c| c.name.as_str()).collect();
@@ -641,11 +656,6 @@ mod tests {
             vec!["Y:PV"],
             "closed channel drops out of the report"
         );
-    }
-
-    /// Helper: close a channel via the registry's live entry.
-    fn e_close(reg: &PeerRegistry, addr: SocketAddr, sid: u32) {
-        reg.inner.read().get(&addr).unwrap().channel_closed(sid);
     }
 
     /// A MONITOR's `maxQueue`/`nSquash` reach the server report through its

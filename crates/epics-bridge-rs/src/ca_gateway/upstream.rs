@@ -1022,6 +1022,13 @@ struct WatchGate {
     release: epics_base_rs::runtime::sync::oneshot::Receiver<()>,
 }
 
+/// The rights the upstream gave the gateway last, as C's vc holds them
+/// (`setReadAccess`/`setWriteAccess`, gateVc.cc:1614-1626): what a client's
+/// rights are computed from. Not read off the channel, whose rights can
+/// change and change back with no event to wake the clients told the ones
+/// between.
+type UpstreamRights = Arc<parking_lot::Mutex<AccessRights>>;
+
 /// The channel's current rights, for a receiver that lagged: the events it
 /// lost may be the ones that said so. `None` while disconnected.
 async fn current_rights(channel: &CaChannel) -> Option<AccessRights> {
@@ -1294,7 +1301,8 @@ struct PvTask {
     /// Bound on each life's control get (`metadata_seed_timeout`); zero
     /// skips it.
     ctrl_timeout: Duration,
-    shown: AccessRights,
+    /// Written only by [`Self::access`].
+    rights: UpstreamRights,
     /// Cached mode: a revival registers pending and its monitors' first
     /// event readies it.
     cached: bool,
@@ -1514,16 +1522,19 @@ impl PvTask {
         match event {
             Ok(ConnectionEvent::Disconnected) => self.death().await,
             Ok(ConnectionEvent::Connected) => self.revive(&channel).await,
-            Ok(ConnectionEvent::AccessRightsChanged { .. }) => self.access(&channel),
+            Ok(ConnectionEvent::AccessRightsChanged { read, write }) => {
+                self.access(AccessRights { read, write });
+            }
             Ok(ConnectionEvent::NativeTypeChanged { .. }) => {}
-            // The lost events may have been a death or a revival.
+            // The lost events may have been a death or a revival, never the
+            // last rights: a connect or a disconnect sends its own, so they
+            // are among the events the receiver keeps.
             Err(broadcast::error::RecvError::Lagged(_)) => {
                 if channel.info().await.is_ok() {
                     self.revive(&channel).await;
                 } else {
                     self.death().await;
                 }
-                self.access(&channel);
             }
             Err(broadcast::error::RecvError::Closed) => return false,
         }
@@ -1997,16 +2008,15 @@ impl PvTask {
 
     /// C accessCB (gatePv.cc:1851-1852) updates BOTH read and write from
     /// ca_read_access/ca_write_access; postAccessRights re-pushes when the
-    /// computed level changed on either bit. The hook reads the channel
-    /// itself, so this only wakes downstream clients when either bit
-    /// flipped; a lag loses nothing the hook reads.
-    fn access(&mut self, channel: &CaChannel) {
-        let now = channel.access_rights();
-        if (now.read, now.write) != (self.shown.read, self.shown.write) {
-            self.shown = now;
-            if let Some(n) = self.notifier.load_full() {
-                n.notify();
-            }
+    /// computed level changed on either bit. A client is only ever told
+    /// rights [`UpstreamRights`] held, so waking the clients at each change
+    /// of it leaves none on an earlier state.
+    fn access(&self, now: AccessRights) {
+        let before = std::mem::replace(&mut *self.rights.lock(), now);
+        if (now.read, now.write) != (before.read, before.write)
+            && let Some(n) = self.notifier.load_full()
+        {
+            n.notify();
         }
     }
 }
@@ -2777,9 +2787,10 @@ impl UpstreamManager {
         // live `.pvlist` ASG/ASL, so the CA server gates downstream reads
         // through `can_read` instead of granting every shadow PV a
         // permissive read.
+        let rights = UpstreamRights::new(parking_lot::Mutex::new(initial_rights));
         let access_hook = build_access_hook(acl.clone(), self.write_env.clone(), {
-            let channel = channel.clone();
-            move || channel.access_rights()
+            let rights = rights.clone();
+            move || *rights.lock()
         });
         // The hooks are bound before the PV is ever inserted into
         // `simple_pvs`, so a downstream client cannot race a CREATE_CHAN +
@@ -2841,18 +2852,6 @@ impl UpstreamManager {
             }
         };
 
-        // When the IOC's access changes (e.g. ASG protection lockout), the
-        // C gateway's accessCB (gatePv.cc:1851-1852) calls setWriteAccess +
-        // postAccessRights, and postAccessRights loops the downstream
-        // channels posting CA_PROTO_ACCESS_RIGHTS (gateVc.cc:1624-1638).
-        // The access hook reads the channel, so only the second half is
-        // left: when an upstream bit actually flips, fire the downstream
-        // access-rights notifier so connected clients re-run the access
-        // hook (which ANDs the per-PV ACL with the upstream rights) and
-        // re-push CA_PROTO_ACCESS_RIGHTS where the computed level changed.
-        // Gated on an observed transition so a no-op callback does not wake
-        // every client; the downstream side applies the further
-        // `oldaccess != access` filter.
         #[cfg(test)]
         let gate = self.watch_gate.lock().take();
         #[cfg(test)]
@@ -2879,7 +2878,7 @@ impl UpstreamManager {
             notifier: self.access_notifier.clone(),
             beacon_anomaly: self.write_env.beacon_anomaly.clone(),
             ctrl_timeout: self.metadata_seed_timeout,
-            shown: initial_rights,
+            rights,
             cached,
             stats: self.write_env.stats.clone(),
             event_mask: self.event_mask,
@@ -3451,11 +3450,7 @@ impl UpstreamManager {
 /// consulted ACF.
 ///
 /// `upstream` answers the upstream IOC's `ca_write_access(chID)`/
-/// `ca_read_access(chID)` at the time of the call: the channel's own state,
-/// not a copy a separate task keeps, so a shadow PV revived from a monitor
-/// event already reports every rights change the stream carried ahead of
-/// that event (C applies `accessCB` and the event in one callback thread,
-/// in stream order). The decisions are
+/// `ca_read_access(chID)` as [`UpstreamRights`] holds them. The decisions are
 /// `local_acf_write && upstream.write` and `local_acf_read && upstream.read`,
 /// matching C `gateVcChan::writeAccess`/`readAccess` (gateVc.cc:341/326):
 /// `asclient->writeAccess() && vc->writeAccess()` /
@@ -4843,9 +4838,7 @@ ASG(NewGroup) {
 
     /// An upstream rights change on a live circuit, outside any window,
     /// reaches a downstream client as CA_PROTO_ACCESS_RIGHTS — C accessCB
-    /// → postAccessRights (gatePv.cc:1851-1852, gateVc.cc:1624-1638). The
-    /// watcher wakes on the upstream event and reads the channel's rights,
-    /// so the event must not be announced before those rights are readable.
+    /// → postAccessRights (gatePv.cc:1851-1852, gateVc.cc:1624-1638).
     // Same in-process `CaServer` gate as the test above.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
@@ -4926,6 +4919,113 @@ ASG(NewGroup) {
             "the downstream client was never told WRITE was revoked"
         );
 
+        mgr.shutdown().await;
+    }
+
+    /// A client that connects after the upstream took its rights away and
+    /// before it gave them back, all while the PV's task was busy, ends with
+    /// the rights the upstream gave last, and its monitor posts.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_connected_between_a_revoke_and_a_grant_ends_with_the_grant() {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let bound = fact_budget::FACT_BUDGET;
+        let (served, name) = ("GW:flip:pv", "AS:flip:pv");
+        let upstream = Arc::new(
+            CaServer::builder()
+                .port(up)
+                .tcp_port(0)
+                .pv(name, EpicsValue::Double(1.0))
+                .build()
+                .await
+                .expect("upstream CA server"),
+        );
+        // An ACF reload would wake the gateway's clients too: it is announced
+        // to every server of the process.
+        let granted = Arc::new(AtomicBool::new(true));
+        upstream
+            .database()
+            .find_pv(name)
+            .expect("upstream PV")
+            .set_access_hook({
+                let granted = granted.clone();
+                Arc::new(move |_user, _host| {
+                    let granted = granted.load(Ordering::SeqCst);
+                    AccessDecision {
+                        read: granted,
+                        write: granted,
+                    }
+                })
+            });
+        tokio::spawn({
+            let server = upstream.clone();
+            async move { server.run().await }
+        });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = Arc::new(pinned_manager(db.clone()).await);
+        let (held, release) = mgr.hold_watcher();
+        let create = tokio::spawn({
+            let mgr = mgr.clone();
+            async move {
+                mgr.ensure_subscribed(served.as_bytes(), name.as_bytes(), None, 0)
+                    .await
+            }
+        });
+        let gateway_channel = tokio::time::timeout(bound, held)
+            .await
+            .expect("the create registers its PV")
+            .expect("gate sender kept");
+        let set_upstream = async |to: bool| {
+            granted.store(to, Ordering::SeqCst);
+            upstream.notify_access_change();
+            until("the gateway's channel has the upstream's rights", || {
+                let now = gateway_channel.access_rights();
+                (now.read, now.write) == (to, to)
+            })
+            .await;
+        };
+        let downstream = Arc::new(
+            CaServer::from_parts(db, down, Some(0), None, None)
+                .await
+                .expect("downstream CA server"),
+        );
+        mgr.install_access_notifier(downstream.access_rights_notifier());
+        tokio::spawn(async move { downstream.run().await });
+
+        set_upstream(false).await;
+        let client = CaClient::new().await.expect("downstream client");
+        let (channel, mut events) = client.create_channel_with_events(served, 0);
+        next_rights(&mut events).await;
+        let mut monitor = channel.subscribe().await.expect("downstream monitor");
+        set_upstream(true).await;
+        release.send(()).expect("the create is waiting");
+        tokio::time::timeout(bound, create)
+            .await
+            .expect("the create returns")
+            .expect("join")
+            .expect("the create subscribes");
+
+        upstream
+            .put(name, EpicsValue::Double(2.0))
+            .await
+            .expect("upstream put");
+        tokio::time::timeout(bound, async {
+            loop {
+                let update = monitor.recv().await.expect("monitor open");
+                if update.is_ok_and(|s| s.value == EpicsValue::Double(2.0)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the client's monitor never posted after the upstream's grant");
+        let told = channel.access_rights();
+        assert_eq!((told.read, told.write), (true, true));
         mgr.shutdown().await;
     }
 
@@ -6622,10 +6722,10 @@ ASG(NewGroup) {
             notifier: Arc::new(ArcSwapOption::empty()),
             beacon_anomaly: Arc::new(super::super::beacon::BeaconAnomaly::new()),
             ctrl_timeout: Duration::ZERO,
-            shown: AccessRights {
+            rights: UpstreamRights::new(parking_lot::Mutex::new(AccessRights {
                 read: true,
                 write: true,
-            },
+            })),
             cached: true,
             stats: Arc::new(Stats::new(String::new())),
             event_mask: epics_ca_rs::protocol::DBE_VALUE | epics_ca_rs::protocol::DBE_ALARM,

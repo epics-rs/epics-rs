@@ -1032,6 +1032,7 @@ mod sseq_val_per_process_monitor;
 mod sseq_val_timestamp_lags_restamp;
 mod sseq_value_pair_monitor;
 mod stamp_after_link_writes;
+mod stamp_follows_the_outputs;
 mod stamp_mode_follows_tse_tsel_puts;
 mod stamp_request_hands_the_stamp_to_the_record;
 mod stamp_request_stamps_a_queued_read;

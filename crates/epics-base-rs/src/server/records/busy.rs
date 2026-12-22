@@ -516,6 +516,10 @@ impl Record for BusyRecord {
         true
     }
 
+    fn stamp_point(&self) -> crate::server::record::StampPoint {
+        crate::server::record::StampPoint::AfterLinkWrites
+    }
+
     /// C `busyRecord.c::myCallbackFunc` (:107-124), boRecord's verbatim — the
     /// HIGH timer's own body and the only writer of the one-shot's
     /// `prec->val = 0`.

@@ -8458,7 +8458,11 @@ impl PvDatabase {
                 // link-write / notify awaits below (parking_lot guards are
                 // `!Send`).
                 guard.release();
-                let tsel = self.cycle_tsel(rec, visited);
+                let tsel = if rec.process_plan().stamp_point.is_late() {
+                    super::TselStamp::Withheld
+                } else {
+                    self.cycle_tsel(rec, visited)
+                };
                 let holds_pact_until_continuation = process_actions
                     .iter()
                     .any(|a| matches!(a, crate::server::record::ProcessAction::ReprocessAfter(_)));
@@ -8768,8 +8772,7 @@ impl PvDatabase {
                     inst.evaluate_alarms();
                 }
 
-                // calcout, scalcout and acalcout stamp after `checkAlarms`; none
-                // skips the stamp.
+                // calcout stamps after `checkAlarms`; it never skips the stamp.
                 if let Some(begun) = stamp_after_alarms {
                     instance.stamp_time_begun(begun, tsel);
                 }
@@ -9470,7 +9473,10 @@ impl PvDatabase {
             self.apply_pact_exit(name, cycle_end.take());
             return ControlFlow::Break(Ok(()));
         }
-        let push_alarm = dispatched.alarm;
+        // C raises a bad SELN's alarm in the link walk, ahead of the stamp.
+        if let Some((stat, sevr)) = dispatched.alarm {
+            crate::server::recgbl::rec_gbl_set_sevr(&mut guard.hold().common, stat, sevr);
+        }
 
         if plan.works_before_monitor {
             // What `process()` marked by hand, its own alarm reset
@@ -9506,9 +9512,6 @@ impl PvDatabase {
         // Segment E (guarded): commit alarms, build the snapshot, resolve the
         // FLNK target, and store the epilogue's results. Re-acquire the data lock.
         let instance = guard.hold();
-        if let Some((stat, sevr)) = push_alarm {
-            crate::server::recgbl::rec_gbl_set_sevr(&mut instance.common, stat, sevr);
-        }
         // A pass past the write: C's code after `if (!pact && prec->pact)
         // return`, from the record as it now is. A hand-off above ended
         // the pass there, and its completing pass asks the same.
@@ -10886,14 +10889,28 @@ impl PvDatabase {
 
         // This pass IS C's `process()` re-entry, so it runs the whole
         // `recGblGetTimeStampSimm` again — TSEL read included, before the guard.
-        let tsel = self.cycle_tsel(rec, visited);
+        let stamp_point = rec.process_plan().stamp_point;
+        let tsel = if stamp_point == StampPoint::AfterLinkWrites {
+            super::TselStamp::Withheld
+        } else {
+            self.cycle_tsel(rec, visited)
+        };
 
         let (call, pact_exit, after_write) = {
             // Phase 1 — first write guard, confined to this scope so the
             // (!Send) parking_lot guard is released before the async OUT
             // writes below. Yields the output work plus the put-notify
             // source fields those writes consume.
-            let (out_info, skip_out, device_writes, sim_output, src_putf, src_notify, plan) = {
+            let (
+                out_info,
+                skip_out,
+                device_writes,
+                sim_output,
+                src_putf,
+                src_notify,
+                plan,
+                stamp_after_outputs,
+            ) = {
                 let mut instance = rec.write();
 
                 // UDF update before alarm evaluation (C parity — see the
@@ -10936,8 +10953,10 @@ impl PvDatabase {
                 // aiRecord.c:156/164), and BEFORE the output stage — C
                 // `aoRecord.c:190` stamps the record ahead of `writeValue` so a
                 // downstream TSEL fetch sees this cycle's time.
-                let alarms_first = rec.process_plan().stamp_point == StampPoint::AfterAlarms;
-                let stamp_late = if alarms_first {
+                let stamp_late = if matches!(
+                    stamp_point,
+                    StampPoint::AfterAlarms | StampPoint::AfterLinkWrites
+                ) {
                     Some(begun)
                 } else {
                     instance.stamp_time_begun(begun, tsel);
@@ -10952,9 +10971,13 @@ impl PvDatabase {
 
                 // Evaluate alarms
                 instance.evaluate_alarms();
-                if let Some(begun) = stamp_late {
-                    instance.stamp_time_begun(begun, tsel);
-                }
+                let stamp_after_outputs = match stamp_late {
+                    Some(begun) if stamp_point == StampPoint::AfterAlarms => {
+                        instance.stamp_time_begun(begun, tsel);
+                        None
+                    }
+                    pending => pending,
+                };
 
                 // ---- Output stage. C `process()` performs the record's output
                 // BEFORE `monitor()`, and `monitor()` is where `recGblResetAlarms`
@@ -11052,6 +11075,7 @@ impl PvDatabase {
                     src_putf,
                     src_notify,
                     rec.process_plan(),
+                    stamp_after_outputs,
                 )
             };
 
@@ -11078,9 +11102,14 @@ impl PvDatabase {
                 rec.write().record.after_output_decision();
             }
             self.dispatch_multi_output_values(rec, src, skip_out, plan, visited);
+            let stamp_after_outputs =
+                stamp_after_outputs.map(|begun| (begun, self.cycle_tsel(rec, visited)));
 
             // Phase 3 — fresh write guard for the alarm commit + monitor tail.
             let mut instance = rec.write();
+            if let Some((begun, tsel)) = stamp_after_outputs {
+                instance.stamp_time_begun(begun, tsel);
+            }
 
             // This pass runs C's code past `writeValue` (`boRecord.c:257`), so
             // the record answers from the VAL it holds now — a put during the

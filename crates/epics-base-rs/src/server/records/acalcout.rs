@@ -1658,7 +1658,7 @@ impl Record for AcalcoutRecord {
         spill: RPVT, PAVL, PAA, POAV);
 
     fn stamp_point(&self) -> crate::server::record::StampPoint {
-        crate::server::record::StampPoint::AfterAlarms
+        crate::server::record::StampPoint::AfterLinkWrites
     }
 
     fn acts_before_process(&self) -> bool {

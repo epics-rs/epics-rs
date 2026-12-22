@@ -2420,13 +2420,14 @@ pub enum StampPoint {
     /// `aoRecord.c:190`).
     #[default]
     BeforeAlarms,
-    /// After `checkAlarms`, before the outputs: calcout, scalcout and
-    /// acalcout (`calcoutRecord.c:244/249`), so a failed TSEL read's LINK
-    /// alarm loses an equal-severity tie to the record's own limit alarm.
+    /// After `checkAlarms`, before the outputs: calcout
+    /// (`calcoutRecord.c:244/249`), so a failed TSEL read's LINK alarm loses
+    /// an equal-severity tie to the record's own limit alarm.
     AfterAlarms,
-    /// After every link put of `process()`, before `monitor()`
-    /// (`tableRecord.c:594`, `scanparmRecord.c:263`). A cycle that returns a
-    /// failed put's status leaves before it and does not move TIME.
+    /// After every output of `process()`, the device write included, before
+    /// `monitor()` (`tableRecord.c:594`, `scanparmRecord.c:263`,
+    /// `sCalcoutRecord.c:439`). A cycle that returns a failed put's status,
+    /// or before its outputs, does not move TIME.
     AfterLinkWrites,
     /// After `monitor()` and `recGblFwdLink`: sseq's `asyncFinish`
     /// (`sseqRecord.c:474`, `:499`, `:501`), so the VAL event carries the

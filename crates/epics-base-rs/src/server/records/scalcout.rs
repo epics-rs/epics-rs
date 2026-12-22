@@ -1064,7 +1064,7 @@ impl Record for ScalcoutRecord {
         spill: RPVT, EGU, HOPR, LOPR, HIHI, LOLO, HIGH, LOW, HHSV, LLSV, HSV, LSV, HYST, STRS);
 
     fn stamp_point(&self) -> crate::server::record::StampPoint {
-        crate::server::record::StampPoint::AfterAlarms
+        crate::server::record::StampPoint::AfterLinkWrites
     }
 
     /// PAA..PLL, the `SPC_DBADDR` fields, are each one string.

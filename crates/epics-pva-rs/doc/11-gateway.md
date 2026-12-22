@@ -231,6 +231,43 @@ holding a newline, a deliberate deviation: no EPICS name carries either,
 and p4p's answers for them turn on its regex quirks (the pattern it joins
 from no `DENY`, a single grant's empty match, `$` before a final newline).
 
+The ACF is C's, and its rules also take p4p's words:
+
+| rule | grants |
+|------|--------|
+| `READ` | GET and MONITOR |
+| `PUT` | PUT, and reads |
+| `RPC` | RPC, and reads |
+| `WRITE` | PUT and RPC, and reads |
+| `UNCACHED` | nothing by itself: `asTest` reports it, but `record._options.cache` false still shares the upstream subscription |
+
+What the matching rules grant adds up. The `control_acf` takes the same
+words, a control RPC needing `RPC` or `WRITE`. Every other server and the
+CA gateway ignore a rule with `PUT`, `RPC` or `UNCACHED`, as C does.
+
+In a rule with `PUT`, `RPC` or `UNCACHED` every clause must hold, as in
+p4p: `UAG(ops) UAG(beamline)` asks for a user in both groups,
+`UAG(ops,beamline)` for one in either. A rule with one of C's words takes
+the names of all its `UAG`s as one list, and so of its `HAG`s, and only
+its last `CALC`, as C does.
+
+A `UAG` or `HAG` must be defined above a rule with one of C's words that
+names it, as in C. A rule with `PUT`, `RPC` or `UNCACHED` takes groups from
+anywhere in the file, as p4p does; one that is defined nowhere has no
+members, and a `CALC` that does not compile grants nothing. Each is logged.
+
+Reads differ from p4p, whose gateway lets every client read each name the
+pvlist admits and accepts `READ` for compatibility alone. Here a client no
+rule lets read gets no GET or MONITOR, as from an IOC with that ACF. To
+have p4p's reads, add this line to each ASG:
+
+```text
+RULE(1,READ)
+```
+
+A load logs one line naming the groups without a rule that lets every
+client read.
+
 A PUT granted by an ACF `TRAPWRITE` rule writes one line in p4p's
 format (`pvxs_gw.cpp`) before it is forwarded, with `-> value` when the
 PUT carries a scalar or array `value`:

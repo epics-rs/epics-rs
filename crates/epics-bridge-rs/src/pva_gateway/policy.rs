@@ -4,7 +4,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use epics_base_rs::server::access_security::{AS_OFFLOAD, AccessSecurityConfig, parse_acf};
+use epics_base_rs::server::access_security::{AS_OFFLOAD, AccessSecurityConfig, parse_p4p_acf};
 use parking_lot::Mutex;
 
 use super::channel_cache::ChannelCache;
@@ -91,7 +91,12 @@ impl GatewayPolicy {
     /// of the threads that serve.
     pub async fn load(files: PolicyFiles) -> GwResult<Self> {
         let acf = match files.access.clone() {
-            Some(path) => Some(Arc::new(off_thread(move || read_acf(&path)).await?)),
+            Some(path) => {
+                let shown = path.display().to_string();
+                let acf = off_thread(move || read_acf(&path)).await?;
+                warn_of_closed_reads(&shown, &acf);
+                Some(Arc::new(acf))
+            }
             None => None,
         };
         let pvlist = match files.pvlist.clone() {
@@ -196,11 +201,31 @@ async fn off_thread<T: Send + 'static>(
         .await
 }
 
-fn read_acf(path: &Path) -> GwResult<AccessSecurityConfig> {
+pub(super) fn read_acf(path: &Path) -> GwResult<AccessSecurityConfig> {
     let fail = |e: &dyn Display| GwError::Other(format!("ACF '{}': {e}", path.display()));
     let text = std::fs::read(path).map_err(|e| fail(&e))?;
     let text = String::from_utf8(text).map_err(|e| fail(&e))?;
-    parse_acf(&text).map_err(|e| fail(&e))
+    parse_p4p_acf(&text).map_err(|e| fail(&e))
+}
+
+/// p4p lets every client read; here a group's rules decide. One line for the
+/// whole file names the groups an ACF written for p4p may count on.
+fn warn_of_closed_reads(path: &str, acf: &AccessSecurityConfig) {
+    let mut closed: Vec<_> = acf
+        .asg
+        .iter()
+        .filter(|(_, group)| !group.lets_everyone_read())
+        .map(|(name, _)| String::from_utf8_lossy(name))
+        .collect();
+    if closed.is_empty() {
+        return;
+    }
+    closed.sort();
+    tracing::warn!(
+        "pva-gateway: in ACF '{path}', ASG {} have no rule that lets every client \
+         read, as p4p's gateway does without one; add RULE(1,READ) where all may",
+        closed.join(", ")
+    );
 }
 
 fn read_pvlist(path: &Path) -> GwResult<PvList> {
@@ -243,7 +268,7 @@ mod tests {
         );
         let gated = GatewayPolicy {
             acf: Some(Arc::new(
-                parse_acf("ASG(DEFAULT) { RULE(1, READ) }").unwrap(),
+                parse_p4p_acf("ASG(DEFAULT) { RULE(1, READ) }").unwrap(),
             )),
             ..Default::default()
         };
@@ -264,7 +289,7 @@ mod tests {
                 access: Some("gw.acf".into()),
                 pvlist: None,
             },
-            acf: Some(Arc::new(parse_acf(text).unwrap())),
+            acf: Some(Arc::new(parse_p4p_acf(text).unwrap())),
             pvlist: None,
         };
         let reading = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n \
@@ -290,6 +315,65 @@ mod tests {
             );
         });
         assert!(!none.contains("INP*"), "{none}");
+    }
+
+    /// A load says once which groups let nobody read without a condition, and
+    /// a file whose groups all do says nothing.
+    #[test]
+    fn a_load_names_the_groups_that_do_not_let_everybody_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.acf");
+        let said_loading = |acf: &str| {
+            std::fs::write(&path, acf).unwrap();
+            let files = PolicyFiles {
+                access: Some(path.clone()),
+                pvlist: None,
+            };
+            logged(|| {
+                let load = GatewayPolicy::load(files);
+                epics_base_rs::runtime::task::block_on_sync(load)
+                    .expect("a thread that may block")
+                    .expect("the ACF loads");
+            })
+        };
+        let closed = "UAG(ops) { alice }\nHAG(here) { h }\n\
+                      ASG(DEFAULT) { RULE(1, UNCACHED) }\n\
+                      ASG(HAGGED) { RULE(1, READ) { HAG(here) } }\n\
+                      ASG(CALCED) { INPA(x) RULE(1, READ) { CALC(\"A=1\") } }\n\
+                      ASG(PUTS) { RULE(1, PUT) }\n\
+                      ASG(READS) { RULE(1, READ) RULE(1, WRITE) { UAG(ops) } }\n\
+                      ASG(UAGGED) { RULE(1, WRITE) { UAG(ops) } }\n";
+        let said = said_loading(closed);
+        assert_eq!(said.lines().count(), 1, "{said}");
+        assert!(
+            said.contains("WARN")
+                && said.contains("gw.acf")
+                && said.contains("ASG CALCED, DEFAULT, HAGGED, UAGGED ")
+                && said.contains("RULE(1,READ)"),
+            "{said}"
+        );
+        let open = "ASG(DEFAULT) { RULE(1, RPC) }\nASG(RO) { RULE(0, READ) }\n";
+        assert_eq!(said_loading(open), "");
+    }
+
+    /// An ACF loads whose rule in p4p's words names a group defined later or
+    /// never, or has a CALC that does not compile.
+    #[tokio::test]
+    async fn a_file_written_for_p4p_does_not_stop_the_gateway() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.acf");
+        for rule in ["UAG(SPECIAL)", "UAG(NEVER)", "CALC(\"A=\")"] {
+            let acf = format!(
+                "ASG(DEFAULT) {{ RULE(1, READ) RULE(1, PUT) {{ {rule} }} }}\n\
+                 UAG(SPECIAL) {{ root }}\n"
+            );
+            std::fs::write(&path, &acf).unwrap();
+            let files = PolicyFiles {
+                access: Some(path.clone()),
+                pvlist: None,
+            };
+            GatewayPolicy::load(files).await.expect(&acf);
+        }
     }
 
     /// p4p's `readnproc` exits over a pvlist whose `DENY FROM` host does not

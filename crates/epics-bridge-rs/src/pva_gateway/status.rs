@@ -1143,8 +1143,8 @@ fn permission_desc() -> FieldDesc {
     }
 }
 
-/// The rights the gateway would grant: a PUT and an RPC each need WRITE
-/// here, and nothing bypasses the cache.
+/// The rights the ACF grants. `uncached` is the grant alone: reads here
+/// share an upstream subscription with it or without.
 fn permission_value(
     pv: &str,
     user: &str,
@@ -1168,9 +1168,9 @@ fn permission_value(
     );
     set(&mut v, "asg", asg);
     set(&mut v, "asl", i32::from(asl));
-    set(&mut v, "permission.put", checked.allows_write());
-    set(&mut v, "permission.rpc", checked.allows_write());
-    set(&mut v, "permission.uncached", false);
+    set(&mut v, "permission.put", checked.allows_put());
+    set(&mut v, "permission.rpc", checked.allows_rpc());
+    set(&mut v, "permission.uncached", checked.allows_uncached());
     set(&mut v, "permission.audit", checked.rule_was_trap());
     v
 }
@@ -1299,6 +1299,35 @@ mod tests {
             oprx: op / 2.0,
             trtx: tr,
             trrx: tr / 2.0,
+        }
+    }
+
+    /// `asTest` says what the ACF grants, each of p4p's words on its own.
+    #[epics_base_rs::epics_test]
+    async fn as_test_reports_each_of_p4ps_rights() {
+        let desc = |field: &str| format!("permission.{field}");
+        for (rules, granted) in [
+            ("RULE(1, PUT, TRAPWRITE)", [true, false, false, true]),
+            ("RULE(1, RPC)", [false, true, false, false]),
+            ("RULE(1, UNCACHED)", [false, false, true, false]),
+            ("RULE(1, WRITE)", [true, true, false, false]),
+        ] {
+            let acf = epics_base_rs::server::access_security::parse_p4p_acf(format!(
+                "ASG(DEFAULT) {{ {rules} }}"
+            ))
+            .unwrap();
+            let cell = epics_base_rs::server::access_security::new_acf_cell(Some(acf));
+            let gate = epics_base_rs::server::access_security::AccessGate::required(
+                cell,
+                Arc::new(|_| Box::pin(async { ("DEFAULT".to_string(), 0u8) })),
+            );
+            let checked = gate.check("PV", "h", "u", "ca", "").await;
+            let host = PolicyHost::from_peer(([127, 0, 0, 1], 1).into());
+            let answer = permission_value("PV", "u", &host, &[], "DEFAULT", 0, &checked);
+            let said = ["put", "rpc", "uncached", "audit"].map(|field| {
+                answer.lookup(&desc(field)) == Some(&PvField::Scalar(ScalarValue::Boolean(true)))
+            });
+            assert_eq!(said, granted, "{rules}");
         }
     }
 

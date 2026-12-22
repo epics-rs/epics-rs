@@ -5,12 +5,55 @@ use epics_libcom_rs::cfmt::CFloat;
 use crate::error::{CaError, CaResult};
 use crate::server::pv::SubscribeRefused;
 
+mod p4p;
+
 /// Access level for a channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessLevel {
     NoAccess,
     Read,
     ReadWrite,
+}
+
+/// p4p's permission mask: what C's access levels allow, and what p4p's words
+/// allow on their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Rights(u8);
+
+impl Rights {
+    const NONE: Self = Self(0);
+    const READ: Self = Self(1);
+    const PUT: Self = Self(2);
+    const RPC: Self = Self(4);
+    const UNCACHED: Self = Self(8);
+    const WRITE: Self = Self::READ.and(Self::PUT).and(Self::RPC);
+
+    const fn and(self, more: Self) -> Self {
+        Self(self.0 | more.0)
+    }
+
+    const fn allow(self, asked: Self) -> bool {
+        self.0 & asked.0 == asked.0
+    }
+
+    fn of(level: AccessLevel) -> Self {
+        match level {
+            AccessLevel::NoAccess => Self::NONE,
+            AccessLevel::Read => Self::READ,
+            AccessLevel::ReadWrite => Self::WRITE,
+        }
+    }
+
+    /// `ReadWrite` only with both a PUT's right and an RPC's.
+    fn level(self) -> AccessLevel {
+        if self.allow(Self::WRITE) {
+            AccessLevel::ReadWrite
+        } else if self.allow(Self::READ) {
+            AccessLevel::Read
+        } else {
+            AccessLevel::NoAccess
+        }
+    }
 }
 
 /// Opaque proof that an access check has been performed.
@@ -30,8 +73,8 @@ pub enum AccessLevel {
 #[derive(Debug, Clone)]
 pub struct AccessChecked {
     pv_name: crate::types::RecordName,
-    level: AccessLevel,
-    /// Write-trap mask of the rule that resolved `level`. C
+    rights: Rights,
+    /// Write-trap mask of the rule that resolved `rights`. C
     /// `asComputePvt` stores this as `pasgclient->trapMask`
     /// (`asLibRoutines.c:1048`); put-logging listeners consult it
     /// to honour `TRAPWRITE` / `NOTRAPWRITE`.
@@ -57,17 +100,33 @@ impl AccessChecked {
 
     /// Resolved access level for `(peer, asg, asl)`.
     pub fn level(&self) -> AccessLevel {
-        self.level
+        self.rights.level()
     }
 
     /// True iff the level grants at least READ.
     pub fn allows_read(&self) -> bool {
-        !matches!(self.level, AccessLevel::NoAccess)
+        self.rights.allow(Rights::READ)
     }
 
     /// True iff the level grants WRITE.
     pub fn allows_write(&self) -> bool {
-        matches!(self.level, AccessLevel::ReadWrite)
+        self.rights.allow(Rights::WRITE)
+    }
+
+    /// Whether a PUT is allowed: by WRITE, or by p4p's `PUT`
+    /// ([`parse_p4p_acf`]).
+    pub fn allows_put(&self) -> bool {
+        self.rights.allow(Rights::PUT)
+    }
+
+    /// Whether an RPC is allowed: by WRITE, or by p4p's `RPC`.
+    pub fn allows_rpc(&self) -> bool {
+        self.rights.allow(Rights::RPC)
+    }
+
+    /// Whether p4p's `UNCACHED` is granted, which WRITE does not imply.
+    pub fn allows_uncached(&self) -> bool {
+        self.rights.allow(Rights::UNCACHED)
     }
 
     /// True iff the ACF rule that resolved this access level carried
@@ -176,7 +235,7 @@ struct CheckKey {
 #[derive(Clone, Copy)]
 struct CachedCheck {
     stamp: PolicyStamp,
-    level: AccessLevel,
+    rights: Rights,
     rule_was_trap: bool,
 }
 
@@ -1375,7 +1434,7 @@ impl AccessGate {
         let policy = phase
             .as_deref()
             .and_then(|phase| Some((phase, phase.policy()?)));
-        let (level, rule_was_trap) = match (&self.inner, policy) {
+        let (rights, rule_was_trap) = match (&self.inner, policy) {
             (AccessGateInner::Required { groups, .. }, Some((in_force, cfg))) => {
                 let key = CheckKey {
                     pv_name: pv_name.clone(),
@@ -1390,7 +1449,7 @@ impl AccessGate {
                 {
                     return AccessChecked {
                         pv_name,
-                        level: hit.level,
+                        rights: hit.rights,
                         rule_was_trap: hit.rule_was_trap,
                         stamp,
                         pair,
@@ -1405,8 +1464,15 @@ impl AccessGate {
                         .expect("a paired gate's cell is an AcfPairCell's, which holds a map")
                         .asg_asl(&pv_name),
                 };
-                let (level, rule_was_trap) =
-                    cfg.compute_for_name(&asg, host, user.as_ref(), roles, asl, method, authority);
+                let asker = p4p::Asker {
+                    host: host.as_bytes(),
+                    user: user.as_ref(),
+                    roles,
+                    asl,
+                    method,
+                    authority,
+                };
+                let (rights, rule_was_trap) = cfg.rights_for(asg.as_bytes(), &asker);
                 let mut cache = self.check_cache.write();
                 if cache.len() >= CHECK_CACHE_CAP {
                     cache.clear();
@@ -1415,20 +1481,20 @@ impl AccessGate {
                     key,
                     CachedCheck {
                         stamp,
-                        level,
+                        rights,
                         rule_was_trap,
                     },
                 );
-                (level, rule_was_trap)
+                (rights, rule_was_trap)
             }
             // An `Open` gate and an unattached ACF cell both grant
             // `ReadWrite`; neither resolved through an ACF rule, so the
             // trap mask is `false` (no `TRAPWRITE` rule applied).
-            _ => (AccessLevel::ReadWrite, false),
+            _ => (Rights::WRITE, false),
         };
         AccessChecked {
             pv_name,
-            level,
+            rights,
             rule_was_trap,
             stamp,
             pair,
@@ -1807,6 +1873,8 @@ pub struct AccessSecurityGroup {
     /// inspection and to feed `CALC` rule evaluation; the link
     /// values are not resolved by this crate (see `AccessRule::calc`).
     pub inp: Vec<AsgInp>,
+    /// The rules p4p's words make, which [`parse_p4p_acf`] alone reads.
+    p4p_rules: Vec<p4p::Rule>,
     /// What `asCa.c` has delivered for [`Self::inp`] and the rule results
     /// computed from it. Shared by clones, so a HAG refresh keeps it and only
     /// a reloaded file starts afresh, as C's `asInit` builds a new `ASG`.
@@ -1905,6 +1973,19 @@ impl AccessSecurityGroup {
             .iter()
             .filter(|inp| (inp.index as usize) < crate::calc::CALC_NARGS)
             .fold(0, |bits, inp| bits | 1u32 << inp.index)
+    }
+
+    /// Whether a rule lets every client read without a condition.
+    pub fn lets_everyone_read(&self) -> bool {
+        let cs = |rule: &AccessRule| {
+            let scoped = [&rule.uag, &rule.hag, &rule.method, &rule.authority]
+                .iter()
+                .any(|names| !names.is_empty());
+            rule_access(rule) != AccessLevel::NoAccess && !scoped && rule.calc.is_none()
+        };
+        let p4ps =
+            |rule: &p4p::Rule| rule.word.rights().allow(Rights::READ) && rule.conditions.is_empty();
+        self.rules.iter().any(cs) || self.p4p_rules.iter().any(p4ps)
     }
 
     /// The published state.
@@ -2111,7 +2192,7 @@ impl AccessSecurityConfig {
         for name in names.into_iter().filter(|n| only.is_none_or(|o| o == *n)) {
             let asg = &self.asg[name];
             push_all(out, &[b"ASG(", name, b")"]);
-            let braced = !asg.inp.is_empty() || !asg.rules.is_empty();
+            let braced = !(asg.inp.is_empty() && asg.rules.is_empty() && asg.p4p_rules.is_empty());
             out.extend_from_slice(if braced { b" {\n" } else { b"\n" });
             let state = asg.state();
             let inp_bad = state.bad(asg.declared());
@@ -2167,6 +2248,9 @@ impl AccessSecurityConfig {
                 if braced {
                     out.extend_from_slice(b"\t}\n");
                 }
+            }
+            for rule in asg.p4p_rules.iter().filter(|rule| !rule.is_dead()) {
+                rule.dump(&state, inp_bad, out);
             }
             if braced {
                 out.extend_from_slice(b"}\n");
@@ -2238,18 +2322,45 @@ impl AccessSecurityConfig {
         method: &str,
         authority: &str,
     ) -> (AccessLevel, bool) {
-        let Some(asg) = self.asg_or_default(asg_name.as_ref()) else {
-            return (AccessLevel::NoAccess, false);
-        };
-        self.compute_rules(
-            asg,
-            host.as_ref(),
-            user.as_ref(),
+        let asker = p4p::Asker {
+            host: host.as_ref(),
+            user: user.as_ref(),
             roles,
             asl,
             method,
             authority,
-        )
+        };
+        let (rights, trap) = self.rights_for(asg_name.as_ref(), &asker);
+        (rights.level(), trap)
+    }
+
+    /// What C's rules grant and what p4p's words add to it: neither kind
+    /// changes what the other decides.
+    fn rights_for(&self, asg_name: &[u8], asker: &p4p::Asker) -> (Rights, bool) {
+        let Some(asg) = self.asg_or_default(asg_name) else {
+            return (Rights::NONE, false);
+        };
+        let (level, mut trap) = self.compute_rules(
+            asg,
+            asker.host,
+            asker.user,
+            asker.roles,
+            asker.asl,
+            asker.method,
+            asker.authority,
+        );
+        let mut rights = Rights::of(level);
+        if !asg.p4p_rules.is_empty() {
+            let state = asg.state.load();
+            let bad = state.bad(asg.declared());
+            for rule in &asg.p4p_rules {
+                if rule.holds(self, &state, bad, asker) {
+                    rights = rights.and(rule.word.rights());
+                    trap |= rule.trap;
+                }
+            }
+        }
+        (rights, trap)
     }
 
     pub fn check_access_method_trap(
@@ -2271,9 +2382,6 @@ impl AccessSecurityConfig {
         // bypassing `parse_acf`; fail CLOSED rather than open.
         // Never grant ReadWrite on an ASG-lookup miss. C resolves every miss
         // to the always-present empty `DEFAULT` ⇒ `asNOACCESS`.
-        let Some(asg) = self.asg_or_default(asg_name.as_ref()) else {
-            return (AccessLevel::NoAccess, false);
-        };
         // C `asComputePvt` (asLibRoutines.c:983) initialises
         // `access = asNOACCESS` and only ever *raises* it on a matching
         // RULE. An ASG with no RULE statements (`ASG(LOCKED)`)
@@ -2291,15 +2399,7 @@ impl AccessSecurityConfig {
         // matching rule's `trapMask` only on the lines that also raise
         // `access` (`asLibRoutines.c:986`, `:1042`). A `NoAccess`
         // outcome therefore always carries `trap = false`.
-        self.compute_rules(
-            asg,
-            host.as_ref(),
-            user.as_ref(),
-            &[],
-            asl,
-            method,
-            authority,
-        )
+        self.compute_for_name(asg_name, host, user, &[], asl, method, authority)
     }
 
     /// The single rule-matching loop — C `asComputePvt`
@@ -2344,45 +2444,10 @@ impl AccessSecurityConfig {
             }
             // UAG: only consulted when the rule scopes one. An empty
             // UAG list means "any user" — including an empty username.
-            // a `role/<name>` member matches when the client
-            // holds that role (QSRV local-group-derived credentials);
-            // a plain member matches the account string.
-            let user_match = rule.uag.is_empty()
-                || rule.uag.iter().any(|g| {
-                    self.uag
-                        .get(g)
-                        .map(|members| {
-                            members.iter().any(|m| {
-                                // a member matches the account
-                                // string exactly (this also covers a
-                                // caller that pre-expands roles into
-                                // synthesised `role/<name>` credential
-                                // strings and passes them as `user`), OR
-                                // a `role/<name>` member matches when the
-                                // client's `roles` slice carries that role.
-                                m.as_slice() == user
-                                    || matches!(
-                                        m.strip_prefix(b"role/"),
-                                        Some(role) if roles.iter().any(|r| r.as_bytes() == role)
-                                    )
-                            })
-                        })
-                        .unwrap_or(false)
-                });
-            if !user_match {
+            if !rule.uag.is_empty() && !self.any_has_user(&rule.uag, user, roles) {
                 continue;
             }
-            // HAG: host comparison is case-insensitive. C stores
-            // every HAG host lowercased (`asHagAddHost`) and lowercases
-            // the connecting client's host before `asComputePvt`.
-            let host_match = rule.hag.is_empty()
-                || rule.hag.iter().any(|g| {
-                    self.hag
-                        .get(g)
-                        .map(|members| members.iter().any(|m| m.eq_ignore_ascii_case(host)))
-                        .unwrap_or(false)
-                });
-            if !host_match {
+            if !rule.hag.is_empty() && !self.any_has_host(&rule.hag, host) {
                 continue;
             }
             let method_match = rule.method.is_empty()
@@ -2416,6 +2481,39 @@ impl AccessSecurityConfig {
             trap = rule.trap;
         }
         (access, trap)
+    }
+
+    /// A plain member matches the account string exactly (which also covers a
+    /// caller that pre-expands roles into `role/<name>` credential strings and
+    /// passes them as `user`); a `role/<name>` member also matches a client
+    /// that holds that role (QSRV local-group-derived credentials).
+    fn any_has_user(
+        &self,
+        groups: &[Vec<u8>],
+        user: &[u8],
+        roles: &[crate::types::PvString],
+    ) -> bool {
+        let is_member = |m: &Vec<u8>| {
+            m.as_slice() == user
+                || matches!(
+                    m.strip_prefix(b"role/"),
+                    Some(role) if roles.iter().any(|r| r.as_bytes() == role)
+                )
+        };
+        groups
+            .iter()
+            .filter_map(|g| self.uag.get(g))
+            .any(|members| members.iter().any(is_member))
+    }
+
+    /// Host comparison is case-insensitive: C stores every HAG host lowercased
+    /// (`asHagAddHost`) and lowercases the connecting client's host before
+    /// `asComputePvt`.
+    fn any_has_host(&self, groups: &[Vec<u8>], host: &[u8]) -> bool {
+        groups
+            .iter()
+            .filter_map(|g| self.hag.get(g))
+            .any(|members| members.iter().any(|m| m.eq_ignore_ascii_case(host)))
     }
 
     /// `asg_name`'s group, or `DEFAULT` for a name the file does not declare
@@ -3226,6 +3324,8 @@ struct AcfScanner<'a> {
     pos: usize,
     /// 1-based, counting every `\n` consumed.
     line: u32,
+    /// Whether a RULE may use p4p's words.
+    p4p: bool,
     /// asLib.y `yyWarned`: only a parse's first warning prints.
     warned: bool,
     /// The line that warning printed.
@@ -3256,6 +3356,7 @@ impl<'a> AcfScanner<'a> {
             src: content,
             pos: 0,
             line: 1,
+            p4p: false,
             warned: false,
             warning: None,
             said: Vec::new(),
@@ -3279,6 +3380,15 @@ impl<'a> AcfScanner<'a> {
             self.warning = Some(warning);
         }
         self.warned = true;
+    }
+
+    /// What a rule in p4p's words is short of, which C has no words for.
+    fn warn_of_rule(&mut self, asg: &[u8], rule: &p4p::Rule, what: String) {
+        self.said.push(format!(
+            "{} {}: {what}",
+            crate::runtime::log::ERL_WARNING,
+            rule.shown(asg),
+        ));
     }
 
     /// asLib.y `yyerror(what)` at the current line: said, and the parse
@@ -3497,6 +3607,17 @@ pub fn parse_acf(content: impl AsRef<[u8]>) -> CaResult<AccessSecurityConfig> {
     parse_acf_reporting(content.as_ref(), &|line| crate::stderr_println!("{line}"))
 }
 
+/// [`parse_acf`] for a PVA gateway: a RULE may also grant p4p's `PUT`, `RPC`
+/// and `UNCACHED`, which C, and so [`parse_acf`], ignores with a warning. Such
+/// a rule never fails the load, as it does not fail C's: a group that the
+/// whole file does not define has no members, and a CALC that does not compile
+/// grants nothing.
+pub fn parse_p4p_acf(content: impl AsRef<[u8]>) -> CaResult<AccessSecurityConfig> {
+    let mut sc = AcfScanner::new(content.as_ref());
+    sc.p4p = true;
+    parse_scanned(sc, &|line| crate::stderr_println!("{line}"))
+}
+
 /// [`parse_acf`] with asLib.y's `yyerror` and `yywarn` lines handed to
 /// `report`, in order: C's `fprintf(stderr)` there is the calling thread's
 /// stderr, which `asInit 2> f` swaps. The `Err` carries each error again,
@@ -3505,7 +3626,10 @@ pub(crate) fn parse_acf_reporting(
     content: &[u8],
     report: &dyn Fn(&str),
 ) -> CaResult<AccessSecurityConfig> {
-    let mut sc = AcfScanner::new(content);
+    parse_scanned(AcfScanner::new(content), report)
+}
+
+fn parse_scanned(mut sc: AcfScanner, report: &dyn Fn(&str)) -> CaResult<AccessSecurityConfig> {
     let parsed = parse_acf_in(&mut sc);
     if let Err(SyntaxError { line }) = parsed {
         sc.line = line;
@@ -3611,6 +3735,8 @@ fn parse_acf_in(sc: &mut AcfScanner) -> Parse<AccessSecurityConfig> {
             }
             b"ASG" => {
                 let name = read_paren_name(sc)?;
+                // Nor do rules in p4p's words fill DEFAULT, for C knows none:
+                // the later block counts, as p4p takes a name's last one.
                 let taken = |g: &AccessSecurityGroup| {
                     name != b"DEFAULT" || !g.rules.is_empty() || !g.inp.is_empty()
                 };
@@ -3621,7 +3747,9 @@ fn parse_acf_in(sc: &mut AcfScanner) -> Parse<AccessSecurityConfig> {
                     sc.refuse(duplicate("Access Security Group", &name));
                     None
                 } else {
-                    config.asg.entry(name.clone()).or_default();
+                    config
+                        .asg
+                        .insert(name.clone(), AccessSecurityGroup::default());
                     Some(name)
                 };
                 sc.skip_ws_comments();
@@ -3634,7 +3762,34 @@ fn parse_acf_in(sc: &mut AcfScanner) -> Parse<AccessSecurityConfig> {
         }
     }
 
+    if sc.p4p {
+        warn_of_undefined_groups(sc, &config);
+    }
     Ok(config)
+}
+
+/// Names the groups that rules in p4p's words count on and the whole file does
+/// not define: C's rules were refused for one as they were read.
+fn warn_of_undefined_groups(sc: &mut AcfScanner, config: &AccessSecurityConfig) {
+    let mut asgs: Vec<_> = config.asg.iter().collect();
+    asgs.sort_by_key(|(name, _)| *name);
+    for (asg, group) in asgs {
+        for rule in group.p4p_rules.iter().filter(|rule| !rule.is_dead()) {
+            for condition in &rule.conditions {
+                let (kind, names, defined) = match condition {
+                    p4p::Condition::Uag(names) => ("User", names, &config.uag),
+                    p4p::Condition::Hag(names) => ("Host", names, &config.hag),
+                    _ => continue,
+                };
+                for name in names.iter().filter(|name| !defined.contains_key(*name)) {
+                    let name = String::from_utf8_lossy(name);
+                    let what =
+                        format!("no {kind} Access Group '{name}' defined: it has no members");
+                    sc.warn_of_rule(asg, rule, what);
+                }
+            }
+        }
+    }
 }
 
 /// Each member a group already holds, once per repeat: the entries C
@@ -3977,6 +4132,8 @@ fn is_acf_number(run: &[u8]) -> bool {
 enum RuleTarget {
     /// The ASG and index of the rule `asAsgAddRule` made.
     Made(Vec<u8>, usize),
+    /// The same of a rule in p4p's words, among those of its ASG.
+    P4ps(Vec<u8>, usize),
     /// An unsupported access keyword. C warns that it ignores the RULE, and
     /// upstream `aslibtest.c` expects the rest of the file to load, so no
     /// clause of it acts or fails.
@@ -3986,15 +4143,28 @@ enum RuleTarget {
     Refused,
 }
 
+/// The rule a [`RuleTarget`] names.
+enum RuleMade<'a> {
+    Cs(&'a mut AccessRule),
+    P4ps(&'a mut p4p::Rule),
+}
+
 impl RuleTarget {
     fn rule<'a>(
         &self,
         asgs: &'a mut HashMap<Vec<u8>, AccessSecurityGroup>,
-    ) -> Option<&'a mut AccessRule> {
-        let RuleTarget::Made(asg, index) = self else {
-            return None;
-        };
-        asgs.get_mut(asg)?.rules.get_mut(*index)
+    ) -> Option<RuleMade<'a>> {
+        match self {
+            RuleTarget::Made(asg, index) => {
+                let rule = asgs.get_mut(asg)?.rules.get_mut(*index)?;
+                Some(RuleMade::Cs(rule))
+            }
+            RuleTarget::P4ps(asg, index) => {
+                let rule = asgs.get_mut(asg)?.p4p_rules.get_mut(*index)?;
+                Some(RuleMade::P4ps(rule))
+            }
+            RuleTarget::Ignored | RuleTarget::Refused => None,
+        }
     }
 }
 
@@ -4114,6 +4284,19 @@ fn parse_rule(
             }
             None => RuleTarget::Refused,
         }
+    } else if let Some(word) = p4p::Word::of(&access_str).filter(|_| sc.p4p) {
+        match asg {
+            Some(asg) => {
+                let rules = &mut config
+                    .asg
+                    .get_mut(asg)
+                    .expect("parse_acf adds the ASG first")
+                    .p4p_rules;
+                rules.push(p4p::Rule::new(level_num as i32, word));
+                RuleTarget::P4ps(asg.to_vec(), rules.len() - 1)
+            }
+            None => RuleTarget::Refused,
+        }
     } else {
         sc.warn(
             "Ignoring RULE that contains an unsupported keyword",
@@ -4129,11 +4312,11 @@ fn parse_rule(
         sc.next();
         let log_opt = read_string(sc)?;
         match log_opt.as_slice() {
-            b"TRAPWRITE" => {
-                if let Some(rule) = target.rule(&mut config.asg) {
-                    rule.trap = true;
-                }
-            }
+            b"TRAPWRITE" => match target.rule(&mut config.asg) {
+                Some(RuleMade::Cs(rule)) => rule.trap = true,
+                Some(RuleMade::P4ps(rule)) => rule.trap = true,
+                None => {}
+            },
             b"NOTRAPWRITE" => {}
             _ => sc.error("Log options must be TRAPWRITE or NOTRAPWRITE"),
         }
@@ -4157,12 +4340,15 @@ fn parse_rule(
         }
         items += 1;
         let name = match read_token(sc) {
-            // `asAsgRuleUagAdd` / `asAsgRuleHagAdd`, one name at a time.
+            // `asAsgRuleUagAdd` / `asAsgRuleHagAdd`, one name at a time. p4p
+            // resolves a rule's groups once it has the whole file.
             Some(Token::Keyword(kw)) if kw == b"UAG" || kw == b"HAG" => {
                 expect(sc, b'(')?;
+                let of_users = kw == b"UAG";
+                let mut names = Vec::new();
                 loop {
                     let name = read_string(sc)?;
-                    let (kind, defined) = if kw == b"UAG" {
+                    let (kind, defined) = if of_users {
                         ("User", &config.uag)
                     } else {
                         ("Host", &config.hag)
@@ -4172,13 +4358,8 @@ fn parse_rule(
                             "No {kind} Access Group named '{}' defined",
                             String::from_utf8_lossy(&name)
                         ));
-                    } else if let Some(rule) = target.rule(&mut config.asg) {
-                        if kw == b"UAG" {
-                            &mut rule.uag
-                        } else {
-                            &mut rule.hag
-                        }
-                        .push(name);
+                    } else {
+                        names.push(name);
                     }
                     sc.skip_ws_comments();
                     match sc.next() {
@@ -4187,21 +4368,46 @@ fn parse_rule(
                         _ => return Err(sc.reject()),
                     }
                 }
+                match target.rule(&mut config.asg) {
+                    Some(RuleMade::Cs(rule)) if of_users => rule.uag.extend(names),
+                    Some(RuleMade::Cs(rule)) => rule.hag.extend(names),
+                    Some(RuleMade::P4ps(rule)) => rule.conditions.push(if of_users {
+                        p4p::Condition::Uag(names)
+                    } else {
+                        p4p::Condition::Hag(names)
+                    }),
+                    None => {}
+                }
                 continue;
             }
             // `CALC("<expr>")` — C `asLib.y:294-299`. The *last* CALC
             // clause wins, as C `asAsgRuleCalc` overwrites.
             Some(Token::Keyword(kw)) if kw == b"CALC" => {
                 let expr = read_paren_name(sc)?;
-                if let Some(rule) = target.rule(&mut config.asg) {
-                    match compile_rule_calc(&expr) {
+                match target.rule(&mut config.asg) {
+                    Some(RuleMade::Cs(rule)) => match compile_rule_calc(&expr) {
                         Ok((compiled, used)) => {
                             rule.calc = Some(expr);
                             rule.calc_compiled = Some(compiled);
                             rule.inp_used = used;
                         }
                         Err(why) => sc.refuse(why),
+                    },
+                    Some(RuleMade::P4ps(rule)) => {
+                        rule.conditions.push(match compile_rule_calc(&expr) {
+                            Ok((compiled, used)) => p4p::Condition::Calc(p4p::Calc {
+                                text: expr,
+                                compiled,
+                                used,
+                            }),
+                            Err(why) => {
+                                let asg = asg.expect("the rule was made in it");
+                                sc.warn_of_rule(asg, rule, format!("{why}: it grants nothing"));
+                                p4p::Condition::Never
+                            }
+                        })
                     }
+                    None => {}
                 }
                 continue;
             }
@@ -4217,12 +4423,17 @@ fn parse_rule(
                     skip_generic_block(sc)?;
                 }
                 match target.rule(&mut config.asg) {
-                    Some(rule) => if kw == b"METHOD" {
+                    Some(RuleMade::Cs(rule)) => if kw == b"METHOD" {
                         &mut rule.method
                     } else {
                         &mut rule.authority
                     }
                     .extend(items),
+                    Some(RuleMade::P4ps(rule)) => rule.conditions.push(if kw == b"METHOD" {
+                        p4p::Condition::Method(items)
+                    } else {
+                        p4p::Condition::Authority(items)
+                    }),
                     None if matches!(target, RuleTarget::Refused) => no_rule_to_disable(sc, &kw),
                     None => {}
                 }
@@ -4243,7 +4454,8 @@ fn parse_rule(
             &name,
         );
         match target.rule(&mut config.asg) {
-            Some(rule) => rule.ignore = true,
+            Some(RuleMade::Cs(rule)) => rule.ignore = true,
+            Some(RuleMade::P4ps(rule)) => rule.conditions.push(p4p::Condition::Never),
             None if matches!(target, RuleTarget::Refused) => no_rule_to_disable(sc, &name),
             None => {}
         }
@@ -4314,6 +4526,282 @@ mod tests {
             )
         });
         (said.into_inner().unwrap(), parsed.is_err())
+    }
+
+    /// The rights `rules` give everybody at ASL 0, read by `parse`: READ, PUT,
+    /// RPC and UNCACHED as `rpux`, `-` for one not given, `+t` when a PUT is
+    /// logged.
+    fn rights(rules: &str, parse: impl Fn(String) -> CaResult<AccessSecurityConfig>) -> String {
+        given(&parse(format!("ASG(DEFAULT) {{ {rules} }}")).unwrap(), b"u")
+    }
+
+    fn given(cfg: &AccessSecurityConfig, user: &[u8]) -> String {
+        given_from(cfg, b"10.0.0.1", user)
+    }
+
+    fn given_from(cfg: &AccessSecurityConfig, host: &[u8], user: &[u8]) -> String {
+        let asker = p4p::Asker {
+            host,
+            user,
+            roles: &[],
+            asl: 0,
+            method: "ca",
+            authority: "",
+        };
+        let (rights, trap) = cfg.rights_for(b"DEFAULT", &asker);
+        let given = [
+            (Rights::READ, 'r'),
+            (Rights::PUT, 'p'),
+            (Rights::RPC, 'c'),
+            (Rights::UNCACHED, 'u'),
+        ];
+        let mut said: String = given
+            .into_iter()
+            .map(|(right, c)| if rights.allow(right) { c } else { '-' })
+            .collect();
+        if trap {
+            said += "+t";
+        }
+        said
+    }
+
+    /// Each word grants what p4p's does, and reads where it lets the client
+    /// ask for anything; what the rules that match grant adds up, and a PUT is
+    /// logged when one of p4p's words traps it.
+    #[test]
+    fn p4ps_words_grant_their_own_rights() {
+        for (rules, expected) in [
+            ("RULE(1, PUT)", "rp--"),
+            ("RULE(1, RPC)", "r-c-"),
+            ("RULE(1, UNCACHED)", "---u"),
+            ("RULE(1, WRITE)", "rpc-"),
+            ("RULE(1, PUT) RULE(1, RPC)", "rpc-"),
+            ("RULE(1, WRITE) RULE(1, UNCACHED)", "rpcu"),
+            ("RULE(1, READ) RULE(1, UNCACHED)", "r--u"),
+            ("RULE(1, PUT, TRAPWRITE)", "rp--+t"),
+            ("RULE(1, PUT) RULE(1, PUT, TRAPWRITE)", "rp--+t"),
+            ("RULE(1, PUT, TRAPWRITE) RULE(1, WRITE)", "rpc-+t"),
+            ("RULE(1, WRITE) RULE(1, PUT, TRAPWRITE)", "rpc-+t"),
+            ("RULE(1, WRITE, TRAPWRITE) RULE(1, UNCACHED)", "rpcu+t"),
+            ("RULE(1, PUT) { METHOD(\"x509\") }", "----"),
+        ] {
+            assert_eq!(rights(rules, parse_p4p_acf), expected, "{rules}");
+        }
+    }
+
+    /// Without p4p's words both parsers give one answer, C's: the first of the
+    /// strongest rules that match decides whether a put is logged.
+    #[test]
+    fn cs_words_mean_the_same_to_both_parsers() {
+        for (rules, expected) in [
+            ("RULE(1, NONE, TRAPWRITE)", "----"),
+            ("RULE(1, READ)", "r---"),
+            ("RULE(1, READ, TRAPWRITE) RULE(1, WRITE)", "rpc-"),
+            ("RULE(1, WRITE) RULE(1, WRITE, TRAPWRITE)", "rpc-"),
+            ("RULE(1, WRITE, TRAPWRITE) RULE(1, WRITE)", "rpc-+t"),
+        ] {
+            assert_eq!(rights(rules, parse_p4p_acf), expected, "{rules}");
+            assert_eq!(rights(rules, parse_acf), expected, "{rules}");
+        }
+    }
+
+    /// C knows none of p4p's words, so only [`parse_p4p_acf`] grants by them:
+    /// for every other server such a rule warns and is ignored.
+    #[test]
+    fn p4ps_words_are_ignored_outside_a_pva_gateway() {
+        for word in ["PUT", "RPC", "UNCACHED"] {
+            let rule = format!("RULE(1, {word}, TRAPWRITE)");
+            assert_eq!(rights(&rule, parse_acf), "----", "{word}");
+            let acf = format!("ASG(DEFAULT) {{ {rule} }}");
+            let warning = warned(&acf).expect("a warning");
+            assert!(warning.contains("unsupported keyword"), "{warning}");
+            let dump = |cfg: AccessSecurityConfig| cfg.dump_rules(None);
+            let dumped = dump(parse_p4p_acf(&acf).unwrap());
+            let dumped = String::from_utf8(dumped).unwrap();
+            assert!(
+                dumped.contains(&format!("RULE(1,{word},TRAPWRITE)")),
+                "{dumped}"
+            );
+        }
+    }
+
+    /// What the parse of `acf` for a PVA gateway said, once it loaded.
+    fn p4p_said(acf: &str) -> Vec<String> {
+        let mut sc = AcfScanner::new(acf.as_bytes());
+        sc.p4p = true;
+        let said = std::sync::Mutex::new(Vec::new());
+        parse_scanned(sc, &|line| said.lock().unwrap().push(line.to_owned())).unwrap();
+        let plain = |line: String| line.replacen(crate::runtime::log::ERL_WARNING, "WARNING", 1);
+        said.into_inner().unwrap().into_iter().map(plain).collect()
+    }
+
+    /// p4p asks a rule's conditions one after another, so two UAGs let in who
+    /// is in both, and a CALC does not replace the one before it. The names
+    /// inside one stay any of, and so do all of a rule in C's words.
+    #[test]
+    fn every_condition_of_a_rule_in_p4ps_words_must_hold() {
+        let groups = "UAG(OPS) {both, ops} UAG(BL) {both, bl} \
+                      HAG(NEAR) {10.0.0.1, 10.0.0.2} HAG(DESK) {10.0.0.2}";
+        let users: [&[u8]; 3] = [b"both", b"ops", b"bl"];
+        let let_in = |word: &str, conditions: &str| {
+            let rule = format!("RULE(1, {word}) {{ {conditions} }}");
+            let acf = format!("ASG(DEFAULT) {{ INPA(a) INPB(b) {rule} }} {groups}");
+            let acf = match word {
+                "WRITE" => format!("{groups} ASG(DEFAULT) {{ INPA(a) INPB(b) {rule} }}"),
+                _ => acf,
+            };
+            let cfg = parse_p4p_acf(&acf).unwrap();
+            cfg.deliver_input(b"DEFAULT", 0, InpEvent::Reading(ok(1.0)));
+            cfg.deliver_input(b"DEFAULT", 1, InpEvent::Reading(ok(0.0)));
+            let mut found = Vec::new();
+            for (host, at) in [(&b"10.0.0.1"[..], "near"), (b"10.0.0.2", "desk")] {
+                for user in users {
+                    if given_from(&cfg, host, user) != "----" {
+                        found.push(format!("{}@{at}", String::from_utf8_lossy(user)));
+                    }
+                }
+            }
+            found.join(" ")
+        };
+        let all = "both@near ops@near bl@near both@desk ops@desk bl@desk";
+        for (conditions, p4ps, cs) in [
+            ("UAG(OPS, BL)", all, all),
+            ("UAG(OPS) UAG(BL)", "both@near both@desk", all),
+            ("HAG(NEAR, DESK)", all, all),
+            ("HAG(NEAR) HAG(DESK)", "both@desk ops@desk bl@desk", all),
+            (
+                "UAG(OPS) HAG(DESK) UAG(BL)",
+                "both@desk",
+                "both@desk ops@desk bl@desk",
+            ),
+            ("CALC(\"A\") CALC(\"A\")", all, all),
+            ("CALC(\"A\") CALC(\"B\")", "", ""),
+            ("CALC(\"B\") CALC(\"A\")", "", all),
+            (
+                "CALC(\"A\") UAG(BL)",
+                "both@near bl@near both@desk bl@desk",
+                "both@near bl@near both@desk bl@desk",
+            ),
+            ("METHOD(\"ca\", \"x509\")", all, all),
+            ("METHOD(\"x509\") METHOD(\"ca\")", "", all),
+        ] {
+            for word in ["PUT", "RPC", "UNCACHED"] {
+                assert_eq!(let_in(word, conditions), p4ps, "{word} {conditions}");
+            }
+            assert_eq!(let_in("WRITE", conditions), cs, "WRITE {conditions}");
+        }
+    }
+
+    /// The report shows each condition as the file has it.
+    #[test]
+    fn a_rule_in_p4ps_words_is_reported_condition_by_condition() {
+        let rule = "RULE(1, PUT) { UAG(OPS, BL) CALC(\"A\") HAG(H) UAG(BL) CALC(\"!A\") }";
+        let cfg = parse_p4p_acf(format!("ASG(G) {{ INPA(a) {rule} }}")).unwrap();
+        cfg.deliver_input(b"G", 0, InpEvent::Reading(ok(1.0)));
+        let dumped = String::from_utf8(cfg.dump_rules(Some(b"G"))).unwrap();
+        let expected = "\tRULE(1,PUT,NOTRAPWRITE) {\n\t\tUAG(OPS,BL)\n\t\tCALC(\"A\") result=TRUE\n\
+                        \t\tHAG(H)\n\t\tUAG(BL)\n\t\tCALC(\"!A\") result=FALSE\n\t}\n}\n";
+        assert!(dumped.ends_with(expected), "{dumped}");
+    }
+
+    /// p4p takes a file's groups in any order, and one that no line defines
+    /// has no members: it does not widen the rule that names it. C's own words
+    /// keep C's check.
+    #[test]
+    fn a_rule_in_p4ps_words_takes_groups_defined_later_or_never() {
+        let uag = "no User Access Group";
+        let hag = "no Host Access Group";
+        for (scope, groups, u, others, short_of) in [
+            ("UAG(OPS)", "UAG(OPS) {u}", "rp--", "----", vec![]),
+            (
+                "UAG(OPS) HAG(H)",
+                "UAG(OPS) {u} HAG(H) {h}",
+                "rp--",
+                "----",
+                vec![],
+            ),
+            ("UAG(OPS)", "", "----", "----", vec![(uag, "OPS")]),
+            (
+                "UAG(OPS, NO)",
+                "UAG(OPS) {u}",
+                "rp--",
+                "----",
+                vec![(uag, "NO")],
+            ),
+            (
+                "UAG(OPS) HAG(NO)",
+                "UAG(OPS) {u}",
+                "----",
+                "----",
+                vec![(hag, "NO")],
+            ),
+            (
+                "HAG(NO, H)",
+                "HAG(H) {h}",
+                "rp--",
+                "rp--",
+                vec![(hag, "NO")],
+            ),
+        ] {
+            let acf = format!("ASG(DEFAULT) {{ RULE(1, PUT) {{ {scope} }} }} {groups}");
+            let cfg = parse_p4p_acf(&acf).unwrap();
+            let of = |user: &[u8]| given(&cfg, user);
+            assert_eq!((of(b"u"), of(b"v")), (u.into(), others.into()), "{acf}");
+            let expected: Vec<_> = short_of
+                .iter()
+                .map(|(what, name)| {
+                    format!(
+                        "WARNING ASG(DEFAULT) RULE(1,PUT): {what} '{name}' defined: \
+                         it has no members"
+                    )
+                })
+                .collect();
+            assert_eq!(p4p_said(&acf), expected, "{acf}");
+            let cs = acf.replace("PUT", "WRITE");
+            assert!(
+                parse_p4p_acf(&cs).is_err() && parse_acf(&cs).is_err(),
+                "{cs}"
+            );
+            assert!(parse_acf(&acf).is_ok(), "{acf}");
+        }
+    }
+
+    /// p4p reads a CALC it cannot compile as false. C's words keep C's check.
+    #[test]
+    fn a_rule_in_p4ps_words_whose_calc_does_not_compile_grants_nothing() {
+        for calc in ["A=", "A:=1;1", "é"] {
+            let rules = format!("RULE(1, READ) RULE(1, RPC) {{ UAG(NO) CALC(\"{calc}\") }}");
+            assert_eq!(rights(&rules, parse_p4p_acf), "r---", "{calc}");
+            let said = p4p_said(&format!("ASG(G) {{ {rules} }}"));
+            assert_eq!(said.len(), 1, "{said:?}");
+            assert!(
+                said[0].starts_with("WARNING ASG(G) RULE(1,RPC): ")
+                    && said[0].contains("CALC expression")
+                    && said[0].ends_with("it grants nothing"),
+                "{said:?}"
+            );
+            let cs = format!("ASG(G) {{ RULE(1, WRITE) {{ CALC(\"{calc}\") }} }}");
+            assert!(parse_p4p_acf(&cs).is_err(), "{cs}");
+        }
+    }
+
+    /// To C an ASG(DEFAULT) of rules in p4p's words alone is still empty, so a
+    /// second one loads; it is the one that counts, as p4p's last does.
+    #[test]
+    fn a_default_of_p4ps_words_alone_gives_way_to_the_next() {
+        let of = |acf: &str| given(&parse_p4p_acf(acf).unwrap(), b"u");
+        assert_eq!(
+            of("ASG(DEFAULT) { RULE(1, PUT) } ASG(DEFAULT) { RULE(1, READ) }"),
+            "r---"
+        );
+        assert_eq!(of("ASG(DEFAULT) { RULE(1, PUT) } ASG(DEFAULT)"), "----");
+        for first in ["RULE(1, READ) RULE(1, PUT)", "INPA(X) RULE(1, PUT)"] {
+            let acf = format!("ASG(DEFAULT) {{ {first} }} ASG(DEFAULT) {{ RULE(1, READ) }}");
+            assert!(
+                parse_p4p_acf(&acf).is_err() && parse_acf(&acf).is_err(),
+                "{acf}"
+            );
+        }
     }
 
     /// asLib.y `yyerror`, against `ascheck` and softIoc R7.0.10 on the same

@@ -820,7 +820,8 @@ impl Right {
     fn given_by(self, checked: &AccessChecked) -> bool {
         match self {
             Self::Get | Self::Readback => checked.allows_read(),
-            Self::Put | Self::Rpc => checked.allows_write(),
+            Self::Put => checked.allows_put(),
+            Self::Rpc => checked.allows_rpc(),
         }
     }
 
@@ -2499,7 +2500,7 @@ impl ChannelSource for GatewayChannelSource {
         _desc: Arc<FieldDesc>,
         ctx: ChannelContext,
     ) -> Result<Option<Box<dyn PutSink>>, OpError> {
-        if !checked.allows_write() {
+        if !checked.allows_put() {
             return match self.policy.upstream_of_check(&checked, Some(ctx.peer)) {
                 Some(_) => Ok(None),
                 None => Err(not_served(checked.pv_name().as_bytes())),
@@ -2508,13 +2509,13 @@ impl ChannelSource for GatewayChannelSource {
         let mut call = self.policy.forward(checked, Some(&ctx), Right::Put)?;
         match self.opened_put(&mut call, ctx.pv_request.clone()).await {
             Ok(sink) => Ok(Some(Box::new(sink))),
-            Err(_) if !call.checked.allows_write() => Ok(None),
+            Err(_) if !call.checked.allows_put() => Ok(None),
             Err(e) => Err(e),
         }
     }
 
     /// Credential-aware RPC. RPC is treated as WRITE-class for ACF: a
-    /// peer without write access is refused at the gateway with a
+    /// peer with neither WRITE nor RPC is refused at the gateway with a
     /// gateway-identifying error (so an unauthorised caller cannot
     /// trigger archiver-control / state-change RPCs on the upstream
     /// IOC). pva2pva classifies `createChannelRPC` write-class — it
@@ -3007,7 +3008,7 @@ mod tests {
     #[cfg(tokio_backend)]
     use crate::match_lane::MatchLane;
     use epics_base_rs::runtime::task::Period;
-    use epics_base_rs::server::access_security::parse_acf;
+    use epics_base_rs::server::access_security::{parse_acf, parse_p4p_acf};
     use epics_pva_rs::server_native::source::OpErrorKind;
 
     /// The upstream client names text, so a non-UTF-8 downstream name is
@@ -6349,6 +6350,83 @@ ASG(DEFAULT) {
             err.message, "RPC permission denied by gateway",
             "read-only RPC must be ACL-denied at the gateway: {err:?}",
         );
+    }
+
+    /// p4p's PUT and RPC each give their own right and reads, WRITE both, and
+    /// UNCACHED neither; the operation not granted is refused here.
+    #[epics_base_rs::epics_test]
+    async fn p4ps_put_and_rpc_rules_give_one_right_each() {
+        let src = make_source();
+        let ctx = make_ctx("h", "alice", "ca");
+        for (rules, get, put, rpc) in [
+            ("RULE(1, PUT)", true, true, false),
+            ("RULE(1, RPC)", true, false, true),
+            ("RULE(1, WRITE)", true, true, true),
+            ("RULE(1, UNCACHED)", false, false, false),
+        ] {
+            let acf = parse_p4p_acf(format!("ASG(DEFAULT) {{ {rules} }}")).unwrap();
+            src.set_acf(Some(acf)).await;
+            let checked = check(&src, "PV", &ctx).await;
+            let given = [Right::Get, Right::Put, Right::Rpc].map(|r| r.given_by(&checked));
+            assert_eq!(given, [get, put, rpc], "{rules}");
+            assert_eq!(checked.allows_write(), put && rpc, "{rules}");
+            let value = PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(1.0));
+            if !put {
+                let opened = src
+                    .open_put(checked.clone(), Arc::new(FieldDesc::Variant), ctx.clone())
+                    .await;
+                assert!(opened.unwrap().is_none(), "{rules}");
+                let refused = src
+                    .put_value_checked(checked.clone(), value.clone(), ctx.clone())
+                    .await
+                    .expect_err(rules);
+                assert_eq!(refused.message, "Put permission denied by gateway");
+            }
+            if !rpc {
+                let refused = src
+                    .rpc_checked(checked, value.descriptor(), value, ctx.clone())
+                    .await
+                    .expect_err(rules);
+                assert_eq!(refused.message, "RPC permission denied by gateway");
+            }
+        }
+    }
+
+    /// A user with PUT alone puts and one with RPC alone calls, each upstream
+    /// under their own name, and the put `TRAPWRITE` marks is logged.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_put_rule_puts_and_an_rpc_rule_calls_upstream() {
+        let (us, pv) = writable_upstream("US:W");
+        pv.on_rpc_async(|_pv, desc, value| async move { Ok((desc, value)) });
+        let mut src = source_pinned_at(us.tcp_addr());
+        let log = tempfile::NamedTempFile::new().unwrap();
+        src.putlog = Some(Arc::new(PutLog::new(log.path().to_owned())));
+        let acf = "UAG(puts) { alice }\nUAG(calls) { bob }\nASG(DEFAULT) {\n \
+                   RULE(1, PUT, TRAPWRITE) { UAG(puts) }\n RULE(1, RPC) { UAG(calls) }\n}\n";
+        src.set_acf(Some(parse_p4p_acf(acf).unwrap())).await;
+
+        let alice = make_ctx("h", "alice", "ca");
+        let checked = check(&src, "US:W", &alice).await;
+        let opened = src.open_put(checked.clone(), double_desc(), alice.clone());
+        let mut op = opened.await.expect("a PUT op").expect("a sink");
+        let (value, changed) = nt_double(5.0);
+        op.put(checked, changed, &value, alice)
+            .await
+            .expect("a PUT");
+        assert_eq!(pv.current(), Some(value.clone()));
+        let logged = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(logged.lines().count(), 1, "{logged}");
+        assert!(logged.contains("ca/alice@"), "{logged}");
+
+        let bob = make_ctx("h", "bob", "ca");
+        let checked = check(&src, "US:W", &bob).await;
+        src.rpc_checked(checked, value.descriptor(), value, bob)
+            .await
+            .expect("an RPC");
+        let mut accounts = upstream_accounts(&us);
+        accounts.sort();
+        assert_eq!(accounts, ["alice", "bob"]);
     }
 
     /// BUG 3 regression: the ctx-less `put_value` path must apply the

@@ -671,11 +671,11 @@ impl ChannelSource for ControlSource {
         // Authorization: the writable control surface is gated by the
         // configured control ACF. No policy configured ⇒ closed (the
         // safe default; reproduces the original deny-all). With a
-        // policy, the caller must hold WRITE under the control ASG —
+        // policy, the caller must hold WRITE or RPC under the control ASG —
         // evaluated through the same AccessGate the proxied namespace
         // uses, so there is no bespoke host/account allow-list. The
         // passed `checked` was minted by this source's permissive
-        // (diagnostic) gate, so it is NOT consulted for the WRITE
+        // (diagnostic) gate, so it is NOT consulted for this
         // decision; the control gate is the sole authority.
         let granted = match &self.control_gate {
             None => false,
@@ -689,7 +689,7 @@ impl ChannelSource for ControlSource {
                     &ctx.creds.authority,
                 )
                 .await
-                .allows_write(),
+                .allows_rpc(),
         };
         if !granted {
             tracing::warn!(
@@ -697,11 +697,11 @@ impl ChannelSource for ControlSource {
                 account = %ctx.creds.account,
                 method = %ctx.creds.method,
                 host = %ctx.creds.host,
-                "pva-gateway: control RPC denied — no WRITE grant under the control ACF"
+                "pva-gateway: control RPC denied — no WRITE or RPC grant under the control ACF"
             );
             return Err(OpError::denied(format!(
                 "control RPC '{name}' denied: {account}/{method} from {host} \
-                 holds no WRITE grant under the gateway control ACF",
+                 holds no WRITE or RPC grant under the gateway control ACF",
                 account = ctx.creds.account,
                 method = ctx.creds.method,
                 host = ctx.creds.host,
@@ -1068,8 +1068,37 @@ mod tests {
         );
         assert!(
             err.message
-                .contains("no WRITE grant under the gateway control ACF")
+                .contains("no WRITE or RPC grant under the gateway control ACF")
         );
+    }
+
+    /// A control RPC needs an RPC's right: WRITE or p4p's RPC, and not PUT.
+    #[epics_base_rs::epics_test]
+    async fn a_control_rpc_takes_a_rule_granting_rpc() {
+        for (word, runs) in [
+            ("WRITE", true),
+            ("RPC", true),
+            ("PUT", false),
+            ("READ", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let acf = dir.path().join("control.acf");
+            std::fs::write(&acf, format!("ASG(DEFAULT) {{ RULE(1, {word}) }}\n")).unwrap();
+            let acf = super::super::policy::read_acf(&acf).unwrap();
+            let ctrl = ControlSource::new("gw", make_source()).with_control_acf(acf);
+            let ran = ctrl
+                .rpc_checked(
+                    checked("gw:flush").await,
+                    FieldDesc::Structure {
+                        struct_id: String::new(),
+                        fields: vec![].into(),
+                    },
+                    PvField::Structure(PvStructure::new("")),
+                    ctx("ops", "ca"),
+                )
+                .await;
+            assert_eq!(ran.is_ok(), runs, "{word}");
+        }
     }
 
     #[tokio::test]

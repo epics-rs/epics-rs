@@ -367,31 +367,21 @@ impl GwPvEntry {
         since.elapsed()
     }
 
-    /// What the cache reaper does with the entry now, C `connectCleanup` +
-    /// `inactiveDeadCleanup`: a `Connecting` entry past `connect_timeout` is
-    /// demoted to `Dead`, so a later search can reuse the channel it kept
-    /// once the IOC appears, and evicted only after `dead_timeout`; an
-    /// `Inactive`, `Dead` or `Disconnect` one is evicted past its timeout.
-    /// An `Active` PV is never evicted. Decided on `open`, the counts
-    /// held ([`Attachments::hold`]) while what it decides is done.
-    pub(crate) fn expiry(&self, open: &Open, timeouts: &CacheTimeouts) -> Option<Expiry> {
-        let elapsed = self.time_in_state_with(open);
-        let (timeout, expiry) = match self.state_with(open) {
-            PvState::Connecting => (timeouts.connect_timeout, Expiry::ConnectTimedOut),
-            PvState::Inactive => (timeouts.inactive_timeout, Expiry::Evict),
-            PvState::Dead => (timeouts.dead_timeout, Expiry::Evict),
-            PvState::Disconnect => (timeouts.disconnect_timeout, Expiry::Evict),
-            PvState::Active => return None,
+    /// Whether the entry is past its state's timeout, C `connectCleanup` +
+    /// `inactiveDeadCleanup`; an `Active` PV never is. A create that misses
+    /// makes its entry `Dead` itself, so an expired `Connecting` one has its
+    /// create still running or ended without a miss. Decided on `open`, the
+    /// counts held ([`Attachments::hold`]) while what it decides is done.
+    pub(crate) fn expired(&self, open: &Open, timeouts: &CacheTimeouts) -> bool {
+        let timeout = match self.state_with(open) {
+            PvState::Connecting => timeouts.connect_timeout,
+            PvState::Inactive => timeouts.inactive_timeout,
+            PvState::Dead => timeouts.dead_timeout,
+            PvState::Disconnect => timeouts.disconnect_timeout,
+            PvState::Active => return false,
         };
-        (elapsed > timeout).then_some(expiry)
+        self.time_in_state_with(open) > timeout
     }
-}
-
-/// What has come due for a cache entry.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Expiry {
-    ConnectTimedOut,
-    Evict,
 }
 
 /// Timeout configuration for cache cleanup.
@@ -744,21 +734,20 @@ mod tests {
             inactive_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
-        let expiry = |e: &GwPvEntry| e.attachments.hold(|open| e.expiry(open, &timeouts));
-        assert_eq!(expiry(&dead), Some(Expiry::Evict));
-        assert_eq!(expiry(&active), None);
+        let expired = |e: &GwPvEntry| e.attachments.hold(|open| e.expired(open, &timeouts));
+        assert!(expired(&dead));
+        assert!(!expired(&active));
     }
 
-    /// A `Connecting` entry past `connect_timeout` is demoted, not evicted.
     #[test]
-    fn a_connecting_entry_past_its_timeout_is_demoted() {
+    fn a_connecting_entry_expires_past_its_timeout() {
         let stuck = GwPvEntry::new_connecting("STUCK");
-        let demote = CacheTimeouts {
+        let past = CacheTimeouts {
             connect_timeout: Duration::ZERO,
             ..CacheTimeouts::default()
         };
         let open = stuck.attachments.open();
-        assert_eq!(stuck.expiry(&open, &demote), Some(Expiry::ConnectTimedOut));
-        assert_eq!(stuck.expiry(&open, &CacheTimeouts::default()), None);
+        assert!(stuck.expired(&open, &past));
+        assert!(!stuck.expired(&open, &CacheTimeouts::default()));
     }
 }

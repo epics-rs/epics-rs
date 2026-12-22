@@ -2769,51 +2769,38 @@ mod tests {
         until_serving(&gw, "GW:alias", 2.0, true).await;
     }
 
-    /// A connect completing while the reaper is busy with another entry is
-    /// not demoted after it: the reaper decides and applies each entry's
-    /// transition under that entry's lock, so a create's `Connected` lands
-    /// before the decision or after the demotion, never between them.
+    /// A cleanup pass over a name still connecting past `connect_timeout`
+    /// leaves it its entry, which counts it once it connects.
     #[cfg(tokio_backend)]
-    #[tokio::test]
-    async fn a_connect_completing_during_a_cleanup_pass_is_not_demoted() {
-        let gw = GatewayServer::build(GatewayConfig {
-            server_port: Some(0),
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-        {
-            let mut cache = gw.cache.write().await;
-            cache.get_or_create("PV:a");
-            cache.get_or_create("PV:b");
-        }
-        let (connecting, busy) = {
-            let cache = gw.cache.read().await;
-            let order = cache.names();
-            (
-                cache.get(&order[0]).expect("first"),
-                cache.get(&order[1]).expect("second"),
-            )
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cleanup_pass_leaves_a_running_create_its_entry() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
         };
-        let held = busy.write().await;
-        let upstream = gw.upstream.clone();
-        let reaper = tokio::spawn(async move {
-            let timeouts = CacheTimeouts {
-                connect_timeout: Duration::ZERO,
-                ..Default::default()
-            };
-            upstream.cleanup(&timeouts).await
+        let (gw, upstream) = gateway_over(port, &[], "GW:.* ALLOW\n", Duration::MAX).await;
+        let search = tokio::spawn({
+            let db = gw.shadow_db.clone();
+            async move { db.has_name_from("GW:x", None).await }
         });
-        // The reaper takes the first entry and waits on the second.
-        tokio::task::yield_now().await;
-        connecting
-            .write()
+        until("the create runs", async || {
+            gw.cache.read().await.get("GW:x").is_some()
+        })
+        .await;
+        let past = CacheTimeouts {
+            connect_timeout: Duration::ZERO,
+            ..Default::default()
+        };
+        assert!(gw.upstream.cleanup(&past).await.is_empty());
+        upstream
+            .add_pv("GW:x", epics_base_rs::types::EpicsValue::Double(1.0))
             .await
-            .set_upstream(crate::ca_gateway::UpstreamState::Connected);
-        drop(held);
-        reaper.await.expect("the pass ends");
+            .unwrap();
+        assert!(search.await.expect("the search ends"), "GW:x is served");
+        let entry = gw.cache.read().await.get("GW:x").expect("its entry");
         assert_eq!(
-            connecting.read().await.state(),
+            entry.read().await.state(),
             crate::ca_gateway::PvState::Inactive
         );
     }

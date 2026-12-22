@@ -44,6 +44,7 @@
 // suite (the cache, and a bare broadcast channel; never the upstream client).
 // The others take gate (3); see the comment on `manager_construct`.
 
+#[cfg(tokio_backend)]
 use std::collections::HashMap;
 use std::sync::Arc;
 #[cfg(tokio_backend)]
@@ -84,8 +85,8 @@ use crate::error::{BridgeError, BridgeResult};
 #[cfg(tokio_backend)]
 use crate::match_lane::MatchLane;
 
-use super::access::{AccessConfig, AccessSlot, WritePermit};
-use super::cache::{Attachments, CacheTimeouts, Expiry, GwPvEntry, Open, PvCache, UpstreamState};
+use super::access::{AccessConfig, AccessSlot, Configuration, WritePermit};
+use super::cache::{Attachments, CacheTimeouts, GwPvEntry, Open, PvCache, UpstreamState};
 use super::putlog::{PutLog, PutLogLine, PutLogScope, PutOutcome};
 use super::pvlist::{AsGroup, PolicyHost, PvList, PvListMatch};
 use super::server::CacheMode;
@@ -2166,7 +2167,11 @@ enum Slot {
     },
     Live(UpstreamSubscription),
     /// Its connect missed, and the channel kept goes on searching.
-    Missed(Parked),
+    Missed {
+        kept: Parked,
+        /// Which miss it was, the first missed the oldest.
+        nth: u64,
+    },
     /// Its shadow PV went as it came here, and its subscription's task is
     /// stopping; `done` closes once that is gone.
     Ending {
@@ -2177,8 +2182,9 @@ enum Slot {
 /// What a name's slot is told.
 #[cfg(tokio_backend)]
 enum Event<'a> {
-    /// A create of the name from `upstream`.
-    Create(&'a [u8]),
+    /// A create of the name from an upstream PV, and whether that is one of
+    /// the gateway's own, which takes no lookup.
+    Create(&'a [u8], bool),
     /// The running create's end.
     Created(Made),
     /// An end of what the name holds of an upstream other than `keep`, or
@@ -2217,16 +2223,115 @@ enum Step {
     Create(CreateTurn, Option<Arc<CaChannel>>),
     /// The asker runs the end of the name's subscription.
     End(EndTurn, UpstreamSubscription),
+    /// As many creates run as may for a name to be looked up: this one is not.
+    Full,
     /// The name holds nothing now.
     Gone,
+    /// The missed names were full: this one, the oldest, left for the new.
+    Displaced(RecordName),
     Idle,
+}
+
+/// The most names the gateway holds that no client can have open.
+#[cfg(tokio_backend)]
+#[derive(Clone, Copy)]
+struct Limits {
+    /// Names whose create runs, past which no other is looked up.
+    creating: usize,
+    /// Names whose connect missed.
+    missed: usize,
+}
+
+#[cfg(tokio_backend)]
+impl Limits {
+    /// A name being connected holds about 25 KB for up to `connect_timeout`,
+    /// a missed one about 3.5 KB for `dead_timeout`.
+    const GATEWAY: Self = Self {
+        creating: 32_768,
+        missed: 32_768,
+        idle: 100_000,
+    };
+}
+
+#[cfg(tokio_backend)]
+mod names {
+    use std::collections::BTreeMap;
+
+    use super::{HashMap, RecordName, Slot};
+
+    /// The slots by served name. A slot moves in and out only by
+    /// [`Self::put`] and [`Self::take`], so the counts are those of the map.
+    #[derive(Default)]
+    pub(super) struct Names {
+        map: HashMap<RecordName, Slot>,
+        creating: usize,
+        missed: BTreeMap<u64, RecordName>,
+    }
+
+    impl std::ops::Deref for Names {
+        type Target = HashMap<RecordName, Slot>;
+
+        fn deref(&self) -> &Self::Target {
+            &self.map
+        }
+    }
+
+    impl Names {
+        pub(super) fn creating(&self) -> usize {
+            self.creating
+        }
+
+        pub(super) fn missed(&self) -> usize {
+            self.missed.len()
+        }
+
+        /// The `nth` of the next miss.
+        pub(super) fn next_miss(&self) -> u64 {
+            self.missed.last_key_value().map_or(0, |(nth, _)| nth + 1)
+        }
+
+        pub(super) fn take(&mut self, name: &[u8]) -> Option<(RecordName, Slot)> {
+            let (name, slot) = self.map.remove_entry(name)?;
+            match &slot {
+                Slot::Creating { .. } => self.creating -= 1,
+                Slot::Missed { nth, .. } => {
+                    self.missed.remove(nth);
+                }
+                Slot::Live(_) | Slot::Ending { .. } => {}
+            }
+            Some((name, slot))
+        }
+
+        pub(super) fn drop_oldest_missed(&mut self) -> Option<RecordName> {
+            let (_, oldest) = self.missed.first_key_value()?;
+            let oldest = oldest.clone();
+            self.take(&oldest).map(|(name, _)| name)
+        }
+
+        /// Hold `slot` for `name`, which holds none.
+        pub(super) fn put(&mut self, name: RecordName, slot: Slot) {
+            match &slot {
+                Slot::Creating { .. } => self.creating += 1,
+                Slot::Missed { nth, .. } => {
+                    self.missed.insert(*nth, name.clone());
+                }
+                Slot::Live(_) | Slot::Ending { .. } => {}
+            }
+            self.map.insert(name, slot);
+        }
+    }
 }
 
 /// The names' upstream lifecycles, by served name, each moved only by
 /// [`Slots::transition`].
 #[cfg(tokio_backend)]
 struct Slots {
-    map: parking_lot::Mutex<HashMap<RecordName, Slot>>,
+    map: parking_lot::Mutex<names::Names>,
+    limits: Limits,
+    /// The log says once that names were not looked up, and once that missed
+    /// ones left early.
+    full: std::sync::Once,
+    displaced: std::sync::Once,
     db: Arc<PvDatabase>,
     reactor: epics_base_rs::runtime::task::Reactor,
     /// Test-only hold on the next end, its task over and the name not yet
@@ -2246,9 +2351,16 @@ impl Slot {
 
 #[cfg(tokio_backend)]
 impl Slots {
-    fn new(db: Arc<PvDatabase>, reactor: epics_base_rs::runtime::task::Reactor) -> Arc<Self> {
+    fn new(
+        db: Arc<PvDatabase>,
+        reactor: epics_base_rs::runtime::task::Reactor,
+        limits: Limits,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            map: parking_lot::Mutex::new(HashMap::new()),
+            map: parking_lot::Mutex::default(),
+            limits,
+            full: std::sync::Once::new(),
+            displaced: std::sync::Once::new(),
             db,
             reactor,
             #[cfg(test)]
@@ -2260,14 +2372,19 @@ impl Slots {
     /// upstream and waits out any other create or end; a create's end makes
     /// the slot live, missed or absent; a release ends a live subscription
     /// and waits out an end; only an end's own turn leaves its slot absent.
+    /// No name is looked up while as many creates run as may; one of the
+    /// gateway's own, or whose kept channel has connected, needs no lookup.
+    /// A miss past the names kept takes the place of the oldest.
     /// A subscription's shadow PV goes in the step that ends it, so a lookup
     /// finds the PV of a name that is served or none, and asks for a create
     /// that waits the end out.
     fn transition(self: &Arc<Self>, name: &[u8], event: Event<'_>) -> Step {
-        let mut map = self.map.lock();
-        let (key, held) = map.remove_entry(name).unzip();
+        let mut names = self.map.lock();
+        let (key, held) = names.take(name).unzip();
+        let full = names.creating() >= self.limits.creating;
         let (next, step) = match (held, event) {
-            (None, Event::Create(upstream)) => {
+            (None, Event::Create(_, false)) if full => (None, Step::Full),
+            (None, Event::Create(upstream, _)) => {
                 let creating = Slot::Creating {
                     upstream: upstream.into(),
                     done: watch::Sender::new(false),
@@ -2277,7 +2394,7 @@ impl Slots {
                     Step::Create(CreateTurn::new(self, name), None),
                 )
             }
-            (Some(Slot::Creating { upstream, done }), Event::Create(asked)) => {
+            (Some(Slot::Creating { upstream, done }), Event::Create(asked, _)) => {
                 let step = if *upstream == *asked {
                     Step::Join(done.subscribe())
                 } else {
@@ -2285,7 +2402,7 @@ impl Slots {
                 };
                 (Some(Slot::Creating { upstream, done }), step)
             }
-            (Some(Slot::Live(sub)), Event::Create(asked)) => {
+            (Some(Slot::Live(sub)), Event::Create(asked, _)) => {
                 let step = if *sub.upstream != *asked {
                     Step::OtherUpstream
                 } else if sub.shadow.holds() {
@@ -2295,12 +2412,17 @@ impl Slots {
                 };
                 (Some(Slot::Live(sub)), step)
             }
-            (Some(Slot::Missed(kept)), Event::Create(asked))
+            (Some(Slot::Missed { kept, nth }), Event::Create(asked, _))
                 if *kept.upstream == *asked && kept.channel.native_field_type().is_err() =>
             {
-                (Some(Slot::Missed(kept)), Step::Unconnected)
+                (Some(Slot::Missed { kept, nth }), Step::Unconnected)
             }
-            (Some(Slot::Missed(kept)), Event::Create(asked)) => {
+            (Some(Slot::Missed { kept, nth }), Event::Create(asked, false))
+                if full && *kept.upstream != *asked =>
+            {
+                (Some(Slot::Missed { kept, nth }), Step::Full)
+            }
+            (Some(Slot::Missed { kept, .. }), Event::Create(asked, _)) => {
                 let reuse = (*kept.upstream == *asked).then_some(kept.channel);
                 let creating = Slot::Creating {
                     upstream: asked.into(),
@@ -2311,7 +2433,7 @@ impl Slots {
                     Step::Create(CreateTurn::new(self, name), reuse),
                 )
             }
-            (Some(Slot::Ending { done }), Event::Create(_) | Event::Release(_)) => {
+            (Some(Slot::Ending { done }), Event::Create(..) | Event::Release(_)) => {
                 let step = Step::Wait(done.subscribe());
                 (Some(Slot::Ending { done }), step)
             }
@@ -2320,7 +2442,17 @@ impl Slots {
                     done.send_replace(true);
                     (Some(Slot::Live(sub)), Step::Idle)
                 }
-                Made::Missed(kept) => (Some(Slot::Missed(kept)), Step::Idle),
+                Made::Missed(kept) => {
+                    let nth = names.next_miss();
+                    let step = if names.missed() < self.limits.missed {
+                        Step::Idle
+                    } else {
+                        names
+                            .drop_oldest_missed()
+                            .map_or(Step::Idle, Step::Displaced)
+                    };
+                    (Some(Slot::Missed { kept, nth }), step)
+                }
                 Made::Nothing(shadow) => {
                     shadow.end(&self.db);
                     (None, Step::Idle)
@@ -2333,7 +2465,7 @@ impl Slots {
                 let step = Step::End(EndTurn::new(self, name), sub);
                 (Some(Slot::ending()), step)
             }
-            (Some(Slot::Missed(kept)), Event::Release(keep))
+            (Some(Slot::Missed { kept, .. }), Event::Release(keep))
                 if keep.is_none_or(|keep| *kept.upstream != *keep) =>
             {
                 (None, Step::Gone)
@@ -2343,7 +2475,7 @@ impl Slots {
             (held, _) => (held, Step::Idle),
         };
         if let Some(next) = next {
-            map.insert(key.unwrap_or_else(|| name.into()), next);
+            names.put(key.unwrap_or_else(|| name.into()), next);
         }
         step
     }
@@ -2404,13 +2536,18 @@ impl CreateTurn {
         self.tell(Made::Live(sub));
     }
 
-    fn missed(mut self, kept: Parked) {
-        self.tell(Made::Missed(kept));
+    /// The oldest missed name, if this one took its place.
+    fn missed(mut self, kept: Parked) -> Option<RecordName> {
+        match self.tell(Made::Missed(kept)) {
+            Step::Displaced(oldest) => Some(oldest),
+            _ => None,
+        }
     }
 
-    fn tell(&mut self, made: Made) {
-        if let Some(name) = self.name.take() {
-            self.slots.transition(&name, Event::Created(made));
+    fn tell(&mut self, made: Made) -> Step {
+        match self.name.take() {
+            Some(name) => self.slots.transition(&name, Event::Created(made)),
+            None => Step::Idle,
         }
     }
 }
@@ -2625,7 +2762,7 @@ impl UpstreamManager {
             },
         ));
         Ok(Self {
-            slots: Slots::new(cfg.shadow_db.clone(), reactor.clone()),
+            slots: Slots::new(cfg.shadow_db.clone(), reactor.clone(), Limits::GATEWAY),
             reactor,
             client,
             cache: cfg.cache.clone(),
@@ -2778,10 +2915,10 @@ impl UpstreamManager {
         // gateServer.cc:1618-1637; `life()`, gatePv.cc:532-560). A fresh
         // connect here would answer its search one upstream search later.
         let (turn, parked) = loop {
-            match self
-                .slots
-                .transition(served_name, Event::Create(upstream_name.as_bytes()))
-            {
+            match self.slots.transition(
+                served_name,
+                Event::Create(upstream_name.as_bytes(), own.is_some()),
+            ) {
                 Step::Served => return Ok(Created::Served),
                 Step::OtherUpstream => return Ok(Created::OtherUpstream),
                 Step::Unconnected => {
@@ -2798,8 +2935,20 @@ impl UpstreamManager {
                     };
                 }
                 Step::Wait(done) => over(done).await,
+                Step::Full => {
+                    self.slots.full.call_once(|| {
+                        tracing::warn!(
+                            names = self.slots.limits.creating,
+                            "ca-gateway-rs: the most names there may be are being looked up; \
+                             a search for another goes unanswered until one is done"
+                        )
+                    });
+                    return Err(BridgeError::PutRejected(format!(
+                        "too many names being looked up: {shown}"
+                    )));
+                }
                 Step::Create(turn, parked) => break (turn, parked),
-                Step::End(..) | Step::Gone | Step::Idle => {
+                Step::End(..) | Step::Gone | Step::Displaced(..) | Step::Idle => {
                     unreachable!("a create is handed no end")
                 }
             }
@@ -2869,9 +3018,9 @@ impl UpstreamManager {
             Ok(rights) => rights,
             Err(e) => {
                 // C `connectCleanup` → `death()` (gateServer.cc:1294-1370):
-                // the entry stays for the cache reaper to demote to Dead and
-                // evict, and the channel goes on searching until then. The
-                // creates that joined this one propagate the same miss.
+                // the entry stays, dead, for the cache reaper to evict, and
+                // the channel goes on searching until then. The creates that
+                // joined this one propagate the same miss.
                 tracing::info!(
                     pv = upstream_name,
                     served = served_name,
@@ -2879,10 +3028,24 @@ impl UpstreamManager {
                     "ca-gateway-rs: upstream did not connect within connect_timeout; \
                      treating search as a miss"
                 );
-                turn.missed(Parked {
-                    upstream: upstream_name.into(),
-                    channel,
-                });
+                let displaced = {
+                    let mut cache = self.cache.write().await;
+                    entry.write().await.set_upstream(UpstreamState::Dead);
+                    let displaced = turn.missed(Parked {
+                        upstream: upstream_name.into(),
+                        channel,
+                    });
+                    displaced.map(|oldest| cache.remove(oldest))
+                };
+                if displaced.is_some() {
+                    self.slots.displaced.call_once(|| {
+                        tracing::warn!(
+                            names = self.slots.limits.missed,
+                            "ca-gateway-rs: the most names there may be are kept that did not \
+                             connect; the oldest goes for each new one"
+                        )
+                    });
+                }
                 return Err(BridgeError::PutRejected(format!(
                     "upstream PV did not connect: {upstream_name}"
                 )));
@@ -3495,25 +3658,22 @@ impl UpstreamManager {
     /// cache entry's expiry decided and applied under its own lock and its
     /// attachments', so no transition lands on a state it was not decided
     /// from and no channel opens between an idle PV's judgment and its
-    /// retirement, as C reaps on the thread that creates channels. A
-    /// `Connecting` entry past `connect_timeout` is demoted to `Dead`, so
-    /// the channel it kept goes on searching until `dead_timeout`; an
-    /// expired `Inactive`, `Dead` or `Disconnect` one is retired with its
-    /// subscription. The names evicted.
+    /// retirement, as C reaps on the thread that creates channels. An
+    /// expired `Inactive`, `Dead` or `Disconnect` entry is retired with its
+    /// subscription, and so is a `Connecting` one, unless its create still
+    /// runs. The names evicted.
     pub async fn cleanup(&self, timeouts: &CacheTimeouts) -> Vec<RecordName> {
         let mut evicted = Vec::new();
         let mut ends = Vec::new();
         {
             let mut cache = self.cache.write().await;
             for (name, entry) in cache.entries() {
-                let mut entry = entry.write().await;
+                let entry = entry.write().await;
                 let attachments = entry.attachments.clone();
-                let retired = attachments.hold(|open| match entry.expiry(open, timeouts)? {
-                    Expiry::ConnectTimedOut => {
-                        entry.set_upstream(UpstreamState::Dead);
-                        None
-                    }
-                    Expiry::Evict => Some(self.retire(&mut cache, &name, None)),
+                let retired = attachments.hold(|open| {
+                    entry
+                        .expired(open, timeouts)
+                        .then(|| self.retire(&mut cache, &name, None))
                 });
                 match retired {
                     Some(Retired::Ending(end)) => {
@@ -8147,7 +8307,7 @@ ASG(NewGroup) {
         let search = || mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0);
         assert!(search().await.is_err(), "upstream lacks the name");
         let kept = match mgr.slots.map.lock().get(name.as_bytes()) {
-            Some(Slot::Missed(kept)) => kept.channel.clone(),
+            Some(Slot::Missed { kept, .. }) => kept.channel.clone(),
             _ => panic!("the missed name keeps its channel"),
         };
         let boot = async || {
@@ -8177,6 +8337,394 @@ ASG(NewGroup) {
         })
         .await;
         assert!(!pv.is_destroyed(), "a replayed death removed it");
+
+        mgr.shutdown().await;
+    }
+
+    /// A create of a name from an IOC's PV.
+    #[cfg(tokio_backend)]
+    fn lookup(upstream: &[u8]) -> Event<'_> {
+        Event::Create(upstream, false)
+    }
+
+    /// A manager holding at most `limits`.
+    #[cfg(tokio_backend)]
+    async fn limited(
+        db: Arc<PvDatabase>,
+        cache: Arc<RwLock<PvCache>>,
+        connect_timeout: Duration,
+        limits: Limits,
+    ) -> UpstreamManager {
+        let mut mgr = pinned_manager_full(db, cache, CacheMode::Cached, connect_timeout).await;
+        Arc::get_mut(&mut mgr.slots).expect("no turn yet").limits = limits;
+        mgr
+    }
+
+    /// As many creates run as may, no more, and each of a create's ends
+    /// gives its place back.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_create_starts_past_the_limit_until_one_ends() {
+        if named_port::rerun_holding_ports(
+            [named_port::HeldPort::closed_udp],
+            own_process::ca_search,
+        )
+        .is_none()
+        {
+            return;
+        }
+        let mgr = limited(
+            Arc::new(PvDatabase::new()),
+            Arc::new(RwLock::new(PvCache::new())),
+            NO_CONNECT_DEADLINE,
+            Limits {
+                creating: 2,
+                missed: 10,
+            },
+        )
+        .await;
+        let ask = |name: &str| {
+            mgr.slots
+                .transition(name.as_bytes(), lookup(name.as_bytes()))
+        };
+        let run = |name| match ask(name) {
+            Step::Create(turn, _) => turn,
+            _ => panic!("{name}: a place is free"),
+        };
+        let channel = |name| Arc::new(mgr.client.create_channel(name));
+        let ends: [(&str, &dyn Fn(CreateTurn)); 3] = [
+            ("live", &|turn| {
+                let shadow = turn.shadow.clone();
+                turn.live(UpstreamSubscription {
+                    upstream: b"A".as_slice().into(),
+                    channel: Some(channel("A")),
+                    acl: Arc::new(ArcSwap::from_pointee(PvAcl::default())),
+                    task: AbortOnDrop(mgr.slots.reactor.spawn(std::future::pending())),
+                    shadow,
+                })
+            }),
+            ("missed", &|turn| {
+                turn.missed(Parked {
+                    upstream: b"A".as_slice().into(),
+                    channel: channel("A"),
+                });
+            }),
+            ("dropped", &|turn| drop(turn)),
+        ];
+        for (how, end) in ends {
+            let (a, b) = (run("A"), run("B"));
+            assert!(matches!(ask("C"), Step::Full), "{how}: a third create runs");
+            assert!(!mgr.slots.map.lock().contains_key(b"C".as_slice()));
+            assert!(
+                matches!(ask("A"), Step::Join(_)),
+                "{how}: a running create is joined at the limit"
+            );
+            end(a);
+            let c = run("C");
+            assert!(matches!(ask("D"), Step::Full), "{how}: one place came back");
+            drop((b, c));
+            mgr.release(b"A", None).await;
+            assert!(mgr.slots.map.lock().is_empty());
+        }
+        mgr.shutdown().await;
+    }
+
+    /// A name refused for the limit leaves nothing behind and is looked up
+    /// when asked again once a create has gone, also one that was cancelled,
+    /// whose entry the reaper takes. One still running is not the reaper's,
+    /// nor is a name served.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_refused_for_the_limit_is_served_when_asked_again() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let upstream_db = Arc::new(PvDatabase::new());
+        for name in ["Here:1", "Here:2"] {
+            upstream_db
+                .add_pv(name, EpicsValue::Double(1.0))
+                .await
+                .expect("upstream hosts the PV");
+        }
+        let upstream = CaServer::from_parts(upstream_db.clone(), port, Some(0), None, None)
+            .await
+            .expect("upstream CA server");
+        tokio::spawn(async move { upstream.run().await });
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = Arc::new(
+            limited(
+                Arc::new(PvDatabase::new()),
+                cache.clone(),
+                NO_CONNECT_DEADLINE,
+                Limits {
+                    creating: 1,
+                    missed: 1,
+                },
+            )
+            .await,
+        );
+        mgr.ensure_subscribed(b"Here:1", b"Here:1", None, 0)
+            .await
+            .expect("upstream has the name");
+
+        let missing = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.ensure_subscribed(b"Ghost", b"Ghost", None, 0).await }
+        });
+        until("the missing name is looked up", || {
+            cache.try_read().is_ok_and(|c| c.get("Ghost").is_some())
+        })
+        .await;
+        assert!(
+            mgr.ensure_subscribed(b"Here:2", b"Here:2", None, 0)
+                .await
+                .is_err(),
+            "looked up past the limit"
+        );
+        assert!(cache.read().await.get("Here:2").is_none());
+        mgr.ensure_subscribed(b"Here:1", b"Here:1", None, 0)
+            .await
+            .expect("a served name is answered at the limit");
+        let past = CacheTimeouts {
+            connect_timeout: Duration::ZERO,
+            ..CacheTimeouts::default()
+        };
+        assert!(mgr.cleanup(&past).await.is_empty(), "the create runs");
+
+        missing.abort();
+        let _ = missing.await;
+        assert_eq!(mgr.cleanup(&past).await, ["Ghost"]);
+        mgr.ensure_subscribed(b"Here:2", b"Here:2", None, 0)
+            .await
+            .expect("its place came back");
+
+        mgr.shutdown().await;
+    }
+
+    /// At the limit a name is served that takes no lookup: the gateway's own,
+    /// and a missed one from the channel it kept, once that has connected. A
+    /// missed one that now maps to another PV is refused and keeps its own.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_that_takes_no_lookup_is_served_at_the_limit() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let upstream_db = Arc::new(PvDatabase::new());
+        let upstream = CaServer::from_parts(upstream_db.clone(), port, Some(0), None, None)
+            .await
+            .expect("upstream CA server");
+        tokio::spawn(async move { upstream.run().await });
+        let mgr = limited(
+            Arc::new(PvDatabase::new()),
+            Arc::new(RwLock::new(PvCache::new())),
+            Duration::from_millis(100),
+            Limits {
+                creating: 1,
+                missed: 1,
+            },
+        )
+        .await;
+        let ask = || mgr.ensure_subscribed(b"Late", b"Late", None, 0);
+        assert!(ask().await.is_err(), "upstream lacks the name");
+        let kept = || match mgr.slots.map.lock().get(b"Late".as_slice()) {
+            Some(Slot::Missed { kept, .. }) => kept.channel.clone(),
+            _ => panic!("the missed name keeps its channel"),
+        };
+        let channel = kept();
+        upstream_db
+            .add_pv("Late", EpicsValue::Double(1.0))
+            .await
+            .expect("the IOC boots");
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("the kept channel connects");
+
+        let Step::Create(other, _) = mgr.slots.transition(b"A", lookup(b"A")) else {
+            panic!("a place is free");
+        };
+        let own = Arc::new(PvDatabase::new());
+        own.add_pv("gw:stat", EpicsValue::Long(1))
+            .await
+            .expect("the gateway's own PV");
+        mgr.serve_own(own);
+        mgr.ensure_subscribed(b"gw:stat", b"gw:stat", None, 0)
+            .await
+            .expect("the gateway's own is served");
+        assert!(
+            mgr.ensure_subscribed(b"Late", b"Moved", None, 0)
+                .await
+                .is_err(),
+            "looked up past the limit"
+        );
+        assert!(Arc::ptr_eq(&channel, &kept()));
+        ask().await.expect("served from the kept channel");
+        drop(other);
+        let served = match mgr.slots.map.lock().get(b"Late".as_slice()) {
+            Some(Slot::Live(sub)) => sub.channel.clone().expect("its channel"),
+            _ => panic!("the name is served"),
+        };
+        assert!(Arc::ptr_eq(&channel, &served));
+
+        mgr.shutdown().await;
+    }
+
+    /// Past the missed names kept, the oldest goes for each new one, with its
+    /// channel and entry: neither one whose create runs again from the channel
+    /// it kept, nor one served, however old. One gone is looked up as new.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_oldest_missed_name_goes_for_a_new_one() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let upstream_db = Arc::new(PvDatabase::new());
+        let upstream = CaServer::from_parts(upstream_db.clone(), port, Some(0), None, None)
+            .await
+            .expect("upstream CA server");
+        tokio::spawn(async move { upstream.run().await });
+        let boot = async |name: &str| {
+            upstream_db
+                .add_pv(name, EpicsValue::Double(1.0))
+                .await
+                .expect("the IOC boots");
+        };
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = Arc::new(
+            limited(
+                Arc::new(PvDatabase::new()),
+                cache.clone(),
+                Duration::from_millis(100),
+                Limits {
+                    creating: 10,
+                    missed: 2,
+                },
+            )
+            .await,
+        );
+        let miss = async |name: &str| {
+            let asked = mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0);
+            assert!(asked.await.is_err(), "upstream lacks {name}");
+        };
+        let kept = |name: &str| match mgr.slots.map.lock().get(name.as_bytes()) {
+            Some(Slot::Missed { kept, .. }) => Some(Arc::downgrade(&kept.channel)),
+            _ => None,
+        };
+        let held = async || {
+            let cache = cache.read().await;
+            let mut held = Vec::new();
+            for (name, entry) in cache.entries() {
+                held.push((name.to_string(), entry.read().await.state()));
+            }
+            held.sort_by(|a, b| a.0.cmp(&b.0));
+            held
+        };
+        use crate::ca_gateway::PvState::{Dead, Inactive};
+        let dead = |names: &[&str]| -> Vec<_> {
+            names.iter().map(|name| (name.to_string(), Dead)).collect()
+        };
+
+        miss("Late").await;
+        assert_eq!(held().await, dead(&["Late"]));
+        miss("Ghost:1").await;
+        assert_eq!(held().await, dead(&["Ghost:1", "Late"]));
+
+        boot("Late").await;
+        let channel = kept("Late").and_then(|kept| kept.upgrade());
+        channel
+            .expect("its channel searches on")
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("the kept channel connects");
+        let (reached, release) = mgr.hold_watcher();
+        let search = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { mgr.ensure_subscribed(b"Late", b"Late", None, 0).await }
+        });
+        reached.await.expect("the create runs from it");
+        let ghost = kept("Ghost:1").expect("missed");
+        miss("Ghost:2").await;
+        assert!(ghost.upgrade().is_some(), "two are kept");
+        miss("Ghost:3").await;
+        assert!(ghost.upgrade().is_none(), "the oldest keeps no channel");
+        let _ = release.send(());
+        search
+            .await
+            .expect("the create ends")
+            .expect("Late is served");
+        miss("Ghost:4").await;
+        let mut want = dead(&["Ghost:3", "Ghost:4"]);
+        want.push(("Late".into(), Inactive));
+        assert_eq!(held().await, want);
+
+        boot("Ghost:1").await;
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while mgr
+            .ensure_subscribed(b"Ghost:1", b"Ghost:1", None, 0)
+            .await
+            .is_err()
+        {
+            assert!(std::time::Instant::now() < deadline, "looked up as new");
+        }
+        assert!(held().await.contains(&("Ghost:1".into(), Inactive)));
+
+        mgr.shutdown().await;
+    }
+
+    /// Names missed, displaced and asked again on several threads at once
+    /// each have an entry exactly while they have a slot.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn racing_misses_leave_an_entry_for_each_slot_and_no_other() {
+        if named_port::rerun_holding_ports(
+            [named_port::HeldPort::closed_udp],
+            own_process::ca_search,
+        )
+        .is_none()
+        {
+            return;
+        }
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mgr = Arc::new(
+            limited(
+                Arc::new(PvDatabase::new()),
+                cache.clone(),
+                Duration::from_micros(10),
+                Limits {
+                    creating: 3,
+                    missed: 2,
+                },
+            )
+            .await,
+        );
+        let racers: Vec<_> = (0..8_usize)
+            .map(|racer| {
+                let mgr = mgr.clone();
+                tokio::spawn(async move {
+                    for round in 0..500 {
+                        let name = format!("Ghost:{}", (racer + round) % 5);
+                        let asked = mgr.ensure_subscribed(name.as_bytes(), b"Ghost", None, 0);
+                        assert!(asked.await.is_err(), "upstream lacks {name}");
+                    }
+                })
+            })
+            .collect();
+        for racer in racers {
+            racer.await.expect("a racer");
+        }
+        let mut slots: Vec<_> = mgr.slots.map.lock().keys().cloned().collect();
+        let mut entries = cache.read().await.names();
+        slots.sort();
+        entries.sort();
+        assert_eq!(slots, entries);
+        assert_eq!(slots.len(), 2, "as many as are kept");
 
         mgr.shutdown().await;
     }
@@ -8498,7 +9046,7 @@ ASG(NewGroup) {
         );
         assert!(matches!(
             mgr.slots.map.lock().get(b"Alias".as_slice()),
-            Some(Slot::Missed(_))
+            Some(Slot::Missed { .. })
         ));
 
         let moved = PvListMatch {
@@ -10844,11 +11392,14 @@ ASG(NewGroup) {
             Wait,
             Create,
             End,
+            Full,
             Gone,
+            Displaced,
             Idle,
         }
 
-        /// The rules, here where a kept channel never connects.
+        /// The rules, here where a kept channel never connects and no limit
+        /// is reached.
         fn rule(model: Model, told: Told) -> (Model, Next) {
             use Model::*;
             match (model, told) {
@@ -10887,7 +11438,7 @@ ASG(NewGroup) {
                 Some(Slot::Live(sub)) => {
                     Model::Live(upstream_of(&sub.upstream), sub.shadow.holds())
                 }
-                Some(Slot::Missed(kept)) => Model::Missed(upstream_of(&kept.upstream)),
+                Some(Slot::Missed { kept, .. }) => Model::Missed(upstream_of(&kept.upstream)),
                 Some(Slot::Ending { .. }) => Model::Ending,
             }
         }
@@ -10901,7 +11452,9 @@ ASG(NewGroup) {
                 Step::Wait(_) => Next::Wait,
                 Step::Create(..) => Next::Create,
                 Step::End(..) => Next::End,
+                Step::Full => Next::Full,
                 Step::Gone => Next::Gone,
+                Step::Displaced(_) => Next::Displaced,
                 Step::Idle => Next::Idle,
             }
         }
@@ -11007,7 +11560,7 @@ ASG(NewGroup) {
                     (&Role::Create { upstream, .. }, At::Enter) => {
                         let asked = UPSTREAMS[upstream].as_bytes();
                         let running = self.model;
-                        match self.tell(Told::Create(upstream), Event::Create(asked))? {
+                        match self.tell(Told::Create(upstream), lookup(asked))? {
                             Step::Served => {
                                 prop_assert_eq!(self.served_from(), Some(upstream));
                                 return Ok(None);
@@ -11024,7 +11577,11 @@ ASG(NewGroup) {
                                 self.shadows.push(turn.shadow.clone());
                                 At::Connect(turn)
                             }
-                            Step::End(..) | Step::Gone | Step::Idle => {
+                            Step::End(..)
+                            | Step::Full
+                            | Step::Gone
+                            | Step::Displaced(_)
+                            | Step::Idle => {
                                 unreachable!("checked by the rule")
                             }
                         }
@@ -11043,7 +11600,7 @@ ASG(NewGroup) {
                                 turn.missed(Parked {
                                     upstream: UPSTREAMS[upstream].into(),
                                     channel,
-                                })
+                                });
                             })?;
                             return Ok(None);
                         }
@@ -11211,7 +11768,7 @@ ASG(NewGroup) {
             let db = Arc::new(PvDatabase::new());
             let mut world = World {
                 client,
-                slots: Slots::new(db.clone(), reactor),
+                slots: Slots::new(db.clone(), reactor, Limits::GATEWAY),
                 db,
                 model: Model::Absent,
                 actors: Vec::new(),
@@ -11321,8 +11878,7 @@ ASG(NewGroup) {
                 std::thread::spawn(move || {
                     for round in 0..25_000 {
                         let name: RecordName = format!("R{racer}:{round}").as_bytes().into();
-                        let Step::Create(turn, _) =
-                            mgr.slots.transition(&name, Event::Create(&name))
+                        let Step::Create(turn, _) = mgr.slots.transition(&name, lookup(&name))
                         else {
                             unreachable!("a fresh name has no create running");
                         };

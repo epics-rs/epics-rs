@@ -10,8 +10,8 @@ use epics_base_rs::server::database::sync_driver_wait;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::{
     CycleMarks, CyclePostMask, DelayedCallback, DelayedCallbackOutcome, FieldDesc, FieldIx,
-    FieldMetadataOverride, PostTable, ProcessAction, ProcessOutcome, Record, declared_post_table,
-    declared_set,
+    FieldMetadataOverride, PostTable, ProcessAction, ProcessActions, ProcessOutcome, Record,
+    declared_post_table, declared_set,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
 
@@ -182,6 +182,10 @@ pub struct ScalerRecord {
     /// posts, taken by [`Record::take_process_posted_fields`].
     #[state]
     process_posts: u128,
+
+    /// The COUT put in flight is a finish edge's, so the COUTP put follows it.
+    #[state]
+    coutp_follows: bool,
 }
 
 impl ScalerRecord {
@@ -254,6 +258,7 @@ impl Default for ScalerRecord {
             side_effect_posts: &[],
             fire_fwd_link: false,
             process_posts: 0,
+            coutp_follows: false,
         }
     }
 }
@@ -918,18 +923,14 @@ impl Record for ScalerRecord {
         // and `:463` after its `:371` store, so a `COUT`/`COUTP` target
         // processed inside the put sees the count already cleared. That is why
         // the `:371` store is NOT deferred the way `sseq`'s `busy` clear is —
-        // C makes it BEFORE these puts, not after them.
+        // C makes it BEFORE these puts, not after them. COUTP's is read once
+        // COUT's put is done, whose chain may have restarted the count.
         if just_started_user_count || just_finished_user_count {
+            self.coutp_follows = just_finished_user_count;
             actions.push(ProcessAction::WriteDbLink {
                 link_field: "COUT",
                 value: EpicsValue::Short(self.cnt),
             });
-            if just_finished_user_count {
-                actions.push(ProcessAction::WriteDbLink {
-                    link_field: "COUTP",
-                    value: EpicsValue::Short(self.cnt),
-                });
-            }
         }
 
         // C scalerRecord.c:470-481 — "done counting?": the stamp, `do_alarm`,
@@ -972,6 +973,24 @@ impl Record for ScalerRecord {
         }
 
         Ok(cycle_outcome(emit, actions))
+    }
+
+    /// The finish edge's COUTP put, once COUT's is done (`scalerRecord.c:457-463`).
+    fn set_out_link_write_status(
+        &mut self,
+        link_field: &'static str,
+        _value: &EpicsValue,
+        _status: epics_base_rs::error::DbResult,
+        _dpvt: &mut epics_base_rs::server::device_support::Dpvt,
+    ) -> ProcessActions {
+        if link_field != "COUT" || !std::mem::take(&mut self.coutp_follows) {
+            return ProcessActions::new();
+        }
+        vec![ProcessAction::WriteDbLink {
+            link_field: "COUTP",
+            value: EpicsValue::Short(self.cnt),
+        }]
+        .into()
     }
 
     /// C's `special()` COUTP put (`scalerRecord.c:623-624`), handed to the

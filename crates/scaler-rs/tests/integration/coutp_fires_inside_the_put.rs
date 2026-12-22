@@ -25,16 +25,17 @@
 //! The `COUT` link (`:457`) is the negative control: C writes THAT one from
 //! `process()`, after arming, so its target must still see `SS == COUNTING`.
 
-// RTEMS-EXEC-MODEL-ALLOW(5): checked, not waived — all 5 ran and passed
+// RTEMS-EXEC-MODEL-ALLOW(6): checked, not waived — all 6 ran and passed
 // on the exec backend (measured on this tree:
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p scaler-rs
-// --all-features`, 112/112). scaler-rs became a census subject when its
+// --all-features`, 157/157). scaler-rs became a census subject when its
 // `build.rs` began deriving `tokio_backend`; nothing here builds a CA
 // server, and the reactor these obtain comes from `#[tokio::test]`
 // itself, which the backend does not remove.
 
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::event_queue::EventReader;
+use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::server::records::calc::CalcRecord;
@@ -249,4 +250,33 @@ async fn r10_64_a_plain_process_cycle_fires_no_special_link() {
         "an idle process cycle makes no COUTP put at all — TRIGP was never \
          processed, so its VAL is still its initial 0"
     );
+}
+
+/// `:457` and `:463` both read `&pscal->cnt`: a COUT chain that starts the
+/// next count is what COUTP then sends.
+#[tokio::test]
+async fn the_finish_edge_sends_coutp_the_cnt_couts_chain_left() {
+    let (db, _) = IocBuilder::new()
+        .register_record_type("scaler", || {
+            let mut rec = ScalerRecord::default();
+            rec.nch = 16;
+            Box::new(rec)
+        })
+        .db_string(
+            r#"
+record(calc, "TRIGP") {}
+record(calcout, "RESTART") { field(CALC, "A=0") field(OOPT, "When Non-zero") field(OUT, "SCAL.CNT") }
+record(scaler, "SCAL") { field(FREQ, "1e7") field(TP, "1") field(COUT, "RESTART.A PP") field(COUTP, "TRIGP.A") }
+"#,
+            &std::collections::HashMap::new(),
+        )
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+
+    caput(&db, "SCAL", "CNT", EpicsValue::Short(1)).await;
+    caput(&db, "SCAL", "CNT", EpicsValue::Short(0)).await;
+    let read = |pv| db.get_pv(pv).unwrap().to_f64().unwrap();
+    assert_eq!([read("SCAL.CNT"), read("TRIGP.A")], [1.0, 1.0]);
 }

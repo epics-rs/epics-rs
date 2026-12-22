@@ -8423,7 +8423,7 @@ impl PvDatabase {
                 // `ReprocessAfter` for a delayed re-entry, and the record's own
                 // `dbPutLink`s made inside `process()`.
                 if let ControlFlow::Break(e) =
-                    self.run_process_actions(name, rec, process_actions, visited)
+                    self.run_process_actions(name, rec, process_actions, visited, &mut Ok(()))
                 {
                     cycle_status.record(Err(e.status));
                     self.return_from_process(name, rec, e.pact, cycle_end.take());
@@ -8833,10 +8833,13 @@ impl PvDatabase {
                 //
                 // The cycle drives no outputs when the type has no output stage
                 // (`ProcessPlan::output_stage`: C `calcRecord.c::process` has no
-                // OUT lines) or IVOA vetoes them on an INVALID cycle.
+                // OUT lines), when its only outputs are link pairs and none is
+                // wired, or when IVOA vetoes them on an INVALID cycle.
                 let nsev = instance.common.nsev;
-                let skip_out = !plan.output_stage || ivoa_skips_output(instance, nsev, true);
-                if skip_out && plan.output_stage {
+                let no_output =
+                    !plan.output_stage || plan.outputs_are_pairs && !instance.holds_a_pair_output();
+                let skip_out = no_output || ivoa_skips_output(instance, nsev, true);
+                if skip_out && !no_output {
                     cycle_status.write_skipped();
                 }
 
@@ -10373,16 +10376,20 @@ impl PvDatabase {
             .set_resolved_out_target(link_field, target);
     }
 
-    /// A record's `WriteDbLink`, C `dbPutLink` on `link_field`: its status,
-    /// once the actions the record answered it with have run.
+    /// A record's `WriteDbLink`, C `dbPutLink` on `link_field`: its status and
+    /// the actions the record answers it with, the caller's to run next.
+    /// `returned` takes the status on a [`ProcessStatusRule::status_links`]
+    /// link.
+    ///
+    /// [`ProcessStatusRule::status_links`]: crate::server::record::ProcessStatusRule::status_links
     fn write_db_link_action(
         &self,
-        record_name: &[u8],
         rec: InFrame<'_>,
         link_field: &'static str,
         value: EpicsValue,
         visited: &mut ProcStack,
-    ) -> ControlFlow<Returned, DbResult> {
+        returned: &mut DbResult,
+    ) -> (DbResult, crate::server::record::ProcessActions) {
         // 1. Get the record's stored link for the field
         // and the source PUTF for processTarget propagation.
         let (parsed, src_putf, src_notify) = {
@@ -10413,15 +10420,15 @@ impl PvDatabase {
                     &mut inst.dpvt,
                 )
             };
-            self.run_process_actions(record_name, rec, more, visited)?;
             // The status, though, is an empty CONSTANT link's: 0
             // (`dbConstPutValue`).
-            return ControlFlow::Continue(Ok(()));
+            Self::fold_status(rec, link_field, Ok(()), returned);
+            return (Ok(()), more);
         };
         // 2. Write to the linked PV — DB *or*
         // external CA / pva. A record's `process()`
         // emits `WriteDbLink` to drive an OUT-link field
-        // (transform `OUTn`, throttle/scaler `COUTP`, epid
+        // (sseq `LNKn`, throttle/scaler `COUTP`, epid
         // `TRIG`/`OUTL`); that field may resolve to a CA/PVA
         // link, which C `dbPutLink` routes through the link
         // set's `putValue` identically to a DB link
@@ -10450,8 +10457,21 @@ impl PvDatabase {
             inst.record
                 .set_out_link_write_status(link_field, &value, status, &mut inst.dpvt)
         };
-        self.run_process_actions(record_name, rec, more, visited)?;
-        ControlFlow::Continue(status)
+        Self::fold_status(rec, link_field, status, returned);
+        (status, more)
+    }
+
+    /// A `dbPutLink` whose status C's `process()` keeps to return.
+    fn fold_status(
+        rec: InFrame<'_>,
+        link_field: &'static str,
+        put: DbResult,
+        returned: &mut DbResult,
+    ) {
+        // A success is looked up only when it would clear a failure.
+        if (put.is_err() || returned.is_err()) && Self::is_status_link(rec, link_field) {
+            *returned = put;
+        }
     }
 
     /// [`Self::execute_process_actions_in`] for the actions a record's
@@ -10468,23 +10488,7 @@ impl PvDatabase {
         visited: &mut ProcStack,
     ) -> ControlFlow<Returned, DbResult> {
         let mut status = Ok(());
-        for action in actions {
-            match action {
-                crate::server::record::ProcessAction::WriteDbLink { link_field, value } => {
-                    // A success is looked up only when it would clear a failure.
-                    match self.write_db_link_action(record_name, rec, link_field, value, visited)? {
-                        Err(e) if Self::is_status_link(rec, link_field) => status = Err(e),
-                        Ok(()) if status.is_err() && Self::is_status_link(rec, link_field) => {
-                            status = Ok(())
-                        }
-                        _ => {}
-                    }
-                }
-                other => {
-                    self.run_process_actions(record_name, rec, [other], visited)?;
-                }
-            }
-        }
+        self.run_process_actions(record_name, rec, actions, visited, &mut status)?;
         ControlFlow::Continue(status)
     }
 
@@ -10537,12 +10541,16 @@ impl PvDatabase {
         actions: impl IntoIterator<Item = crate::server::record::ProcessAction>,
         visited: &mut ProcStack,
     ) {
-        let _ = self.run_process_actions(record_name, rec, actions, visited);
+        let _ = self.run_process_actions(record_name, rec, actions, visited, &mut Ok(()));
     }
 
     /// [`Self::execute_process_actions_in`] inside a `process()` cycle:
     /// `Break` is a failed [`ProcessAction::WriteDbLinkOrReturn`], whose
     /// status `process()` returned; the actions after it do not run.
+    ///
+    /// What the record answers an action with runs ahead of the rest of the
+    /// list, from this frame: a record that makes each put from the answer to
+    /// the one before (scanparm, table) costs no stack per put.
     ///
     /// [`ProcessAction::WriteDbLinkOrReturn`]: crate::server::record::ProcessAction::WriteDbLinkOrReturn
     fn run_process_actions(
@@ -10551,10 +10559,18 @@ impl PvDatabase {
         rec: InFrame<'_>,
         actions: impl IntoIterator<Item = crate::server::record::ProcessAction>,
         visited: &mut ProcStack,
+        returned: &mut DbResult,
     ) -> ControlFlow<Returned> {
         use crate::server::record::ProcessAction;
 
-        for action in actions {
+        let mut actions = actions.into_iter();
+        let mut answers = Answers::default();
+        // Set, only what the record answered the failed put with is left.
+        let mut returned_from = None;
+        while let Some(action) = answers.next().or_else(|| match returned_from {
+            None => actions.next(),
+            Some(_) => None,
+        }) {
             match action {
                 ProcessAction::ReadDbLink {
                     link_field,
@@ -10564,32 +10580,37 @@ impl PvDatabase {
                     // C `dbGetLink` -> `setLinkAlarm`) belongs to ONE owner, so
                     // an input link cannot fail silently on one stage and
                     // loudly on another.
-                    let more =
-                        self.read_link_for_record(rec, link_field, Some(target_field), visited);
-                    self.run_process_actions(record_name, rec, more, visited)?;
+                    answers.push(self.read_link_for_record(
+                        rec,
+                        link_field,
+                        Some(target_field),
+                        visited,
+                    ));
                 }
                 ProcessAction::GetLink { link_field } => {
-                    let more = self.read_link_for_record(rec, link_field, None, visited);
-                    self.run_process_actions(record_name, rec, more, visited)?;
+                    answers.push(self.read_link_for_record(rec, link_field, None, visited));
                 }
                 // A pre-process action (the record asks for the target BEFORE it
                 // decides), so it is a no-op if it reaches the post-process
                 // stage — the resolve here would be too late to change anything.
                 ProcessAction::ResolveOutTarget { .. } => {}
                 ProcessAction::WriteDbLink { link_field, value } => {
-                    let _ =
-                        self.write_db_link_action(record_name, rec, link_field, value, visited)?;
+                    let (_, more) =
+                        self.write_db_link_action(rec, link_field, value, visited, returned);
+                    answers.push(more);
                 }
                 ProcessAction::WriteDbLinkOrReturn {
                     link_field,
                     value,
                     pact,
                 } => {
-                    if let Err(status) =
-                        self.write_db_link_action(record_name, rec, link_field, value, visited)?
-                    {
-                        return ControlFlow::Break(Returned { status, pact });
+                    let (put, more) =
+                        self.write_db_link_action(rec, link_field, value, visited, returned);
+                    if let Err(status) = put {
+                        returned_from = Some(Returned { status, pact });
+                        answers = Answers::default();
                     }
+                    answers.push(more);
                 }
                 ProcessAction::DeviceCommand { command, ref args } => {
                     let mut instance = rec.write();
@@ -10740,7 +10761,10 @@ impl PvDatabase {
                 }
             }
         }
-        ControlFlow::Continue(())
+        match returned_from {
+            Some(returned_from) => ControlFlow::Break(returned_from),
+            None => ControlFlow::Continue(()),
+        }
     }
 
     /// Complete an asynchronous record's post-process steps.
@@ -14248,6 +14272,30 @@ fn runs_in_link_stage(a: &crate::server::record::ProcessAction) -> bool {
             | crate::server::record::ProcessAction::PutInLinkStage { .. }
             | crate::server::record::ProcessAction::Trace { .. }
     )
+}
+
+/// The actions a record answered its reads and puts with, still to run: those
+/// of the latest answer first.
+#[derive(Default)]
+struct Answers(Vec<std::vec::IntoIter<crate::server::record::ProcessAction>>);
+
+impl Answers {
+    fn push(&mut self, more: crate::server::record::ProcessActions) {
+        if !more.is_empty() {
+            self.0.push(more.into_iter());
+        }
+    }
+
+    fn next(&mut self) -> Option<crate::server::record::ProcessAction> {
+        let latest = self.0.last_mut()?;
+        let action = latest.next();
+        // Dropped with its last action, so an answer to that action takes its
+        // place instead of piling up on it.
+        if latest.as_slice().is_empty() {
+            self.0.pop();
+        }
+        action
+    }
 }
 
 /// A failed [`ProcessAction::WriteDbLinkOrReturn`]: the status C's

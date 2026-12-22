@@ -9,8 +9,9 @@ use epics_base_rs::server::record::{RecordFields, record_impl};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use super::dbd_generated;
-use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::error::{CaError, CaResult, DbResult};
 use epics_base_rs::server::database::AsyncDbHandle;
+use epics_base_rs::server::device_support::Dpvt;
 use epics_base_rs::server::record::{
     ConstantInitLink, CycleHooks, CycleMarks, CyclePostMask, CycleValue, FieldDesc, FieldIx,
     FieldMetadataOverride, InputLinkRequest, LinkRead, LinkReadAs, PostStage, ProcessAction,
@@ -76,6 +77,24 @@ const LOAD_LINKS: [(&str, &str); 11] = [
 /// The writes only GO makes, after [`LOAD_LINKS`] (`scanparmRecord.c:208-214`).
 const GO_LINKS: [(&str, &str); 2] = [("OAQT", "AQT"), ("OSC", "SC")];
 
+/// The `dbPutLink` in flight. C reads each put's field, and GO and LOAD, after
+/// the chains of the puts ahead of it, so each put is made once the one before
+/// has reported.
+#[derive(Clone, Copy, Default)]
+enum InFlight {
+    #[default]
+    None,
+    /// Entry `at` of [`LOAD_LINKS`], or of [`GO_LINKS`] with `go`; `last` when
+    /// a failure of it returns from `process()`.
+    Group {
+        go: bool,
+        at: usize,
+        last: bool,
+    },
+    Ogo,
+    Oload,
+}
+
 #[derive(Default, RecordFields)]
 #[record(
     type = "scanparm",
@@ -131,6 +150,8 @@ pub struct ScanparmRecord {
     #[state]
     name: String,
     #[state]
+    in_flight: InFlight,
+    #[state]
     process_posts: u128,
     #[state]
     monitor_posts: u128,
@@ -160,46 +181,105 @@ impl ScanparmRecord {
         }
     }
 
-    /// C's `if (plink->value.pv_link.pvname && pvname[0]) dbPutLink(..)`:
-    /// the value goes out only through a link that names something.
-    fn put_link(&self, actions: &mut Vec<ProcessAction>, link: &'static str, value: EpicsValue) {
-        if !self.link_text(link).as_ref().is_empty() {
-            actions.push(ProcessAction::WriteDbLink {
-                link_field: link,
-                value,
-            });
-        }
+    /// C's `plink->value.pv_link.pvname && pvname[0]`: only a link that names
+    /// something is put through.
+    fn names_a_target(&self, link: &str) -> bool {
+        !self.link_text(link).as_ref().is_empty()
     }
 
-    /// One of `process()`'s put groups, then C's `if (status) return(status);`
-    /// (`scanparmRecord.c:206`, `:219`): `status` is the last put the group
-    /// made, so only that one returns, and it returns ahead of `pact = TRUE`.
-    fn put_group(&self, actions: &mut Vec<ProcessAction>, links: &[(&'static str, &str)]) {
-        let mut puts = links
-            .iter()
-            .filter(|(link, _)| !self.link_text(link).as_ref().is_empty())
-            .map(|&(link, field)| {
-                let value = self.get_field(field).expect("a declared scanparm field");
-                (link, value)
-            })
-            .peekable();
-        while let Some((link_field, value)) = puts.next() {
-            actions.push(if puts.peek().is_some() {
-                ProcessAction::WriteDbLink { link_field, value }
-            } else {
-                ProcessAction::WriteDbLinkOrReturn {
-                    link_field,
-                    value,
-                    pact: ReturnPact::Clear,
-                }
-            });
+    /// `process()`'s put group from entry `from` on, then what follows it.
+    /// `if (status) return(status);` (`scanparmRecord.c:206`, `:219`) reads the
+    /// last put the group made, so only that one returns, and it returns ahead
+    /// of `pact = TRUE`.
+    fn group_from(&mut self, go: bool, from: usize) -> Vec<ProcessAction> {
+        let links: &[_] = if go { &GO_LINKS } else { &LOAD_LINKS };
+        let mut due = (from..links.len()).filter(|&at| self.names_a_target(links[at].0));
+        let Some(at) = due.next() else {
+            return if go { self.start() } else { self.go_group() };
+        };
+        let last = due.next().is_none();
+        let (link_field, field) = links[at];
+        let value = self.get_field(field).expect("a declared scanparm field");
+        self.in_flight = InFlight::Group { go, at, last };
+        vec![if last {
+            ProcessAction::WriteDbLinkOrReturn {
+                link_field,
+                value,
+                pact: ReturnPact::Clear,
+            }
+        } else {
+            ProcessAction::WriteDbLink { link_field, value }
+        }]
+    }
+
+    /// The writes only GO makes, past a LOAD group that did not return (:208-220).
+    fn go_group(&mut self) -> Vec<ProcessAction> {
+        if self.go == 0 {
+            return self.start();
         }
+        let puts = self.group_from(true, 0);
+        if !debug() {
+            return puts;
+        }
+        let mut actions = vec![ProcessAction::Trace {
+            prefix: "scanparm(",
+            suffix: "):process:starting scan",
+        }];
+        actions.extend(puts);
+        actions
+    }
+
+    /// `if (psr->go)`: OGO's put and the clear after it (:248-254).
+    fn start(&mut self) -> Vec<ProcessAction> {
+        if self.go == 0 {
+            return self.loaded();
+        }
+        if self.names_a_target("OGO") {
+            self.in_flight = InFlight::Ogo;
+            return vec![ProcessAction::WriteDbLink {
+                link_field: "OGO",
+                value: EpicsValue::Short(self.go),
+            }];
+        }
+        self.started()
+    }
+
+    /// GO clears right after its own put, posted with a bare DBE_VALUE, so
+    /// OLOAD's target reads it already 0 (:252-262).
+    fn started(&mut self) -> Vec<ProcessAction> {
+        let mut actions = vec![clear("GO")];
+        actions.extend(self.loaded());
+        actions
+    }
+
+    /// `if (psr->load)`: OLOAD's put and the clear after it (:256-262).
+    fn loaded(&mut self) -> Vec<ProcessAction> {
+        if self.load == 0 {
+            return Vec::new();
+        }
+        if self.names_a_target("OLOAD") {
+            self.in_flight = InFlight::Oload;
+            return vec![ProcessAction::WriteDbLink {
+                link_field: "OLOAD",
+                value: EpicsValue::Short(self.load),
+            }];
+        }
+        vec![clear("LOAD")]
     }
 
     /// `(ep - sp) / (np - 1)`, the step size `init_record` and `process()`
     /// both derive.
     fn step_size(&self) -> f64 {
         (self.ep - self.sp) / f64::from(self.np - 1)
+    }
+}
+
+/// `field = 0; db_post_events(&field, DBE_VALUE)`, at its place among the puts.
+fn clear(field: &'static str) -> ProcessAction {
+    ProcessAction::PutInLinkStage {
+        field,
+        value: CycleValue::Short(0),
+        post: PostStage::Output,
     }
 }
 
@@ -299,41 +379,42 @@ impl Record for ScanparmRecord {
         }
         self.step = self.step_size();
 
-        let mut actions = Vec::new();
-        if self.act == 0 && (self.load != 0 || self.go != 0) {
-            self.put_group(&mut actions, &LOAD_LINKS);
-            if self.go != 0 {
-                // After the LOAD group, so a group that returns skips it (:206-211).
-                if debug() {
-                    actions.push(ProcessAction::Trace {
-                        prefix: "scanparm(",
-                        suffix: "):process:starting scan",
-                    });
-                }
-                self.put_group(&mut actions, &GO_LINKS);
-            }
-        }
-
-        // Each of GO and LOAD clears right after its own put, posted with a
-        // bare DBE_VALUE, so OLOAD's target reads GO already 0 (:248-262).
-        if self.go != 0 {
-            self.put_link(&mut actions, "OGO", EpicsValue::Short(self.go));
-            actions.push(ProcessAction::PutInLinkStage {
-                field: "GO",
-                value: CycleValue::Short(0),
-                post: PostStage::Output,
-            });
-        }
-        if self.load != 0 {
-            self.put_link(&mut actions, "OLOAD", EpicsValue::Short(self.load));
-            actions.push(ProcessAction::PutInLinkStage {
-                field: "LOAD",
-                value: CycleValue::Short(0),
-                post: PostStage::Output,
-            });
-        }
-
+        let actions = if self.act == 0 && (self.load != 0 || self.go != 0) {
+            self.group_from(false, 0)
+        } else {
+            self.start()
+        };
         Ok(ProcessOutcome::complete_with(actions))
+    }
+
+    fn set_link_type(&mut self, link_field: &str, link_type: LinkType) {
+        let Some(bit) = output_bit(link_field) else {
+            return;
+        };
+        if link_type == LinkType::Constant {
+            self.wired &= !bit;
+        } else {
+            self.wired |= bit;
+        }
+    }
+
+    /// Makes what follows the put `InFlight` names; past a failed last put
+    /// of a group the framework returns, and nothing follows.
+    fn set_out_link_write_status(
+        &mut self,
+        _link_field: &'static str,
+        _value: &EpicsValue,
+        status: DbResult,
+        _dpvt: &mut Dpvt,
+    ) -> ProcessActions {
+        match std::mem::take(&mut self.in_flight) {
+            InFlight::Group { last: true, .. } if status.is_err() => Vec::new(),
+            InFlight::Group { go, at, .. } => self.group_from(go, at + 1),
+            InFlight::Ogo => self.started(),
+            InFlight::Oload => vec![clear("LOAD")],
+            InFlight::None => Vec::new(),
+        }
+        .into()
     }
 
     /// `recGblGetTimeStamp` follows the OGO and OLOAD puts (`scanparmRecord.c:263`),

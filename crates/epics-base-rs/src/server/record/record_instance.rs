@@ -1084,9 +1084,11 @@ impl ProcessPlan {
         multi_input_is_db_get_link: true,
         multi_inputs_read_native: true,
         dispatches_generic_multi_output: false,
+        picks_multi_output_buffer: false,
         has_multi_input_links: false,
         narrows_input_links: false,
         output_stage: false,
+        outputs_are_pairs: false,
         fetches_dol_closed_loop: false,
         soft_channel_skips_convert: true,
         has_goto_continue: false,
@@ -1125,9 +1127,11 @@ impl ProcessPlan {
             multi_input_is_db_get_link,
             multi_inputs_read_native,
             dispatches_generic_multi_output,
+            picks_multi_output_buffer,
             has_multi_input_links,
             narrows_input_links,
             output_stage,
+            outputs_are_pairs,
             fetches_dol_closed_loop,
             soft_channel_skips_convert,
             has_goto_continue,
@@ -1160,9 +1164,11 @@ impl ProcessPlan {
             && multi_input_is_db_get_link == p.multi_input_is_db_get_link
             && multi_inputs_read_native == p.multi_inputs_read_native
             && dispatches_generic_multi_output == p.dispatches_generic_multi_output
+            && picks_multi_output_buffer == p.picks_multi_output_buffer
             && has_multi_input_links == p.has_multi_input_links
             && narrows_input_links == p.narrows_input_links
             && output_stage == p.output_stage
+            && outputs_are_pairs == p.outputs_are_pairs
             && fetches_dol_closed_loop == p.fetches_dol_closed_loop
             && soft_channel_skips_convert == p.soft_channel_skips_convert
             && has_goto_continue == p.has_goto_continue
@@ -1185,11 +1191,11 @@ impl ProcessPlan {
         let simm = field_desc_of(record, "SIMM")
             .is_some()
             .then(|| SimmBlock::of(record));
-        let output_stage = record.can_device_write()
+        let other_output = record.can_device_write()
             || field_desc_of(record, "OUT").is_some()
             || field_desc_of(record, "OEVT").is_some()
             || crate::server::database::multi_output_dispatch_owned(rtype)
-            || record.declares_multi_output_links()
+            || record.declares_output_time_input_links()
             // An INPUT type's simulation substitutes its read and
             // returns before the body; only an output type's SIOL write
             // reaches this stage.
@@ -1224,9 +1230,15 @@ impl ProcessPlan {
             dispatches_generic_multi_output: !crate::server::database::multi_output_dispatch_owned(
                 rtype,
             ) && record.declares_multi_output_links(),
+            picks_multi_output_buffer: record.declares_multi_output_links()
+                && record.picks_multi_output_buffer(),
             has_multi_input_links: !record.multi_input_links().is_empty(),
             narrows_input_links: record.narrows_input_links(),
-            output_stage,
+            output_stage: other_output || record.declares_multi_output_links(),
+            outputs_are_pairs: record.declares_multi_output_links()
+                && !other_output
+                && !record.redecides_after_output()
+                && field_desc_of(record, "IVOA").is_none(),
             fetches_dol_closed_loop: record.fetches_dol_closed_loop(),
             soft_channel_skips_convert: record.soft_channel_skips_convert(),
             has_goto_continue: record.has_goto_continue(),
@@ -1682,7 +1694,7 @@ mod link_cache {
     /// `dbPutFieldLink` re-parses. Never filled by a read, so a reader needs
     /// only `&self` and the record's read lock.
     #[derive(Debug, Default)]
-    pub(crate) struct LinkSlots(Vec<LinkSlot>, SimlLset);
+    pub(crate) struct LinkSlots(Vec<LinkSlot>, SimlLset, OutputsSet);
 
     /// Whether SIML's slot holds a link with `dbConst_lset` — the steady
     /// cycle's one SIML question ([`super::RecordInstance::siml_has_const_lset`]),
@@ -1699,6 +1711,42 @@ mod link_cache {
             SimlLset {
                 slot: u8::MAX,
                 const_lset: true,
+            }
+        }
+    }
+
+    /// Which slots are output links and which of those hold one, a bit a slot,
+    /// kept as [`SimlLset`] is: a record with no output wired is told so
+    /// without its table of outputs being walked
+    /// ([`LinkSlots::holds_an_output`]).
+    #[derive(Debug, Default)]
+    struct OutputsSet {
+        outputs: u64,
+        set: u64,
+    }
+
+    impl OutputsSet {
+        /// An output past the last bit has none to follow it by, so its type
+        /// always reads as one with an output set.
+        fn add(&mut self, i: usize, link: &ParsedLink) {
+            match 1u64.checked_shl(i as u32) {
+                Some(bit) => {
+                    self.outputs |= bit;
+                    self.follow(i, link);
+                }
+                None => {
+                    self.outputs = 0;
+                    self.set = u64::MAX;
+                }
+            }
+        }
+
+        fn follow(&mut self, i: usize, link: &ParsedLink) {
+            let bit = 1u64.checked_shl(i as u32).unwrap_or(0) & self.outputs;
+            if matches!(link, ParsedLink::None) {
+                self.set &= !bit;
+            } else {
+                self.set |= bit;
             }
         }
     }
@@ -1733,15 +1781,31 @@ mod link_cache {
         text: PvString,
     }
 
-    /// The first eight bytes of a field name, zero-padded: with the length, a
-    /// name of eight bytes or fewer IS its key, and a longer one is also
-    /// compared by name on a key match.
+    /// Eight bytes of a field name, by loads of a fixed width that overlap in
+    /// a shorter one: with the length, a name of eight bytes or fewer IS its
+    /// key, and a longer one is also compared by name on a key match.
     #[inline(always)]
     fn field_key(field: &str) -> u64 {
-        let mut b = [0u8; 8];
-        let n = field.len().min(8);
-        b[..n].copy_from_slice(&field.as_bytes()[..n]);
-        u64::from_le_bytes(b)
+        let b = field.as_bytes();
+        if let Some(b) = b.first_chunk::<8>() {
+            u64::from_le_bytes(*b)
+        } else if let (Some(a), Some(z)) = (b.first_chunk::<4>(), b.last_chunk::<4>()) {
+            u64::from(u32::from_le_bytes(*a)) | u64::from(u32::from_le_bytes(*z)) << 32
+        } else if let (Some(a), Some(z)) = (b.first(), b.last()) {
+            u64::from(*a) | u64::from(b[b.len() / 2]) << 8 | u64::from(*z) << 16
+        } else {
+            0
+        }
+    }
+
+    impl LinkSlot {
+        /// Whether this is the slot of `field`, whose [`field_key`] is `key`.
+        #[inline(always)]
+        fn is(&self, key: u64, field: &str) -> bool {
+            self.key == key
+                && self.field.len() == field.len()
+                && (field.len() <= 8 || self.field == field)
+        }
     }
 
     /// An unset link — most declared links — shares one allocation, and a
@@ -1962,10 +2026,14 @@ mod link_cache {
             let mut slots = LinkSlots::default();
             for (field, ftype) in fields {
                 let text = super::link_text_of(record, field).unwrap_or_default();
+                let parsed = parse(text.as_bytes(), ftype);
+                if ftype == LinkFieldType::Out {
+                    slots.2.add(slots.0.len(), &parsed);
+                }
                 slots.0.push(LinkSlot {
                     key: field_key(field),
                     field,
-                    parsed: parse(text.as_bytes(), ftype),
+                    parsed,
                     #[cfg(debug_assertions)]
                     text,
                 });
@@ -1986,6 +2054,7 @@ mod link_cache {
             if usize::from(self.1.slot) == i {
                 self.1.const_lset = has_const_lset(parsed);
             }
+            self.2.follow(i, parsed);
             std::mem::swap(&mut self.0[i].parsed, parsed);
             SlotWrite(i)
         }
@@ -2005,11 +2074,15 @@ mod link_cache {
         #[inline(always)]
         pub(super) fn position(&self, field: &str) -> Option<usize> {
             let key = field_key(field);
-            self.0.iter().position(|e| {
-                e.key == key
-                    && e.field.len() == field.len()
-                    && (field.len() <= 8 || e.field == field)
-            })
+            self.0.iter().position(|slot| slot.is(key, field))
+        }
+
+        /// [`Self::position`], trying slot `near` first.
+        pub(super) fn position_near(&self, near: usize, field: &str) -> Option<usize> {
+            match self.0.get(near) {
+                Some(slot) if slot.is(field_key(field), field) => Some(near),
+                _ => self.position(field),
+            }
         }
 
         pub(super) fn at(&self, i: usize) -> &Arc<ParsedLink> {
@@ -2119,12 +2192,99 @@ mod link_cache {
                     })
                     .into(),
                 SimlLset::default(),
+                OutputsSet::default(),
             );
             assert_eq!(slots.position("ABCDEFGH1"), Some(0));
             assert_eq!(slots.position("ABCDEFGH2"), Some(1));
             assert_eq!(slots.position("OUT"), Some(2));
             assert_eq!(slots.position("OUTA"), None);
             assert_eq!(slots.position("ABCDEFGH"), None);
+        }
+
+        #[test]
+        fn a_slot_is_found_by_its_own_name_at_every_length() {
+            let names = [
+                "A",
+                "B",
+                "AB",
+                "BA",
+                "ABA",
+                "ABB",
+                "ABCD",
+                "ABXCD",
+                "ABYCD",
+                "ABCDEF",
+                "ABCEDF",
+                "ABCDEFG",
+                "ABCEEFG",
+                "ABCDEFGH",
+                "ABCDEFGI",
+                "ABCDEFGHI",
+                "ABCDEFGHJ",
+            ];
+            let slots = LinkSlots(
+                names
+                    .map(|field| LinkSlot {
+                        key: field_key(field),
+                        field,
+                        parsed: parse(b"", LinkFieldType::In),
+                        #[cfg(debug_assertions)]
+                        text: PvString::new(),
+                    })
+                    .into(),
+                SimlLset::default(),
+                OutputsSet::default(),
+            );
+            for (i, name) in names.into_iter().enumerate() {
+                assert_eq!(slots.position(name), Some(i), "{name}");
+                assert_eq!(slots.position_near(i, name), Some(i), "{name}");
+                assert_eq!(slots.position_near(0, name), Some(i), "{name}");
+            }
+            for name in ["", "C", "AA", "AAA", "ABDD", "ABZCD", "ABCDEFGHK"] {
+                assert_eq!(slots.position(name), None, "{name}");
+            }
+        }
+
+        #[test]
+        fn the_outputs_set_follow_every_slot_write() {
+            use crate::server::record::Record as _;
+            let set_text = |text: &str| crate::types::EpicsValue::String(text.into());
+            let mut asub = crate::server::records::asub_record::ASubRecord::default();
+            asub.put_field("INPA", set_text("SRC")).unwrap();
+            asub.put_field("OUTA", set_text(" \t")).unwrap();
+            let mut slots = LinkSlots::of(&asub);
+            assert_eq!(slots.field(slots.first_output()), "OUTA");
+            assert!(!slots.holds_an_output(), "an input and a blank output");
+
+            let mut write = |field: &str, text: &[u8]| {
+                let ftype = match field.starts_with("OUT") {
+                    true => LinkFieldType::Out,
+                    false => LinkFieldType::In,
+                };
+                let i = slots.position(field).unwrap();
+                let _ = slots.swap(i, &mut parse(text, ftype));
+                slots.holds_an_output()
+            };
+            assert!(!write("INPB", b"SRC"), "an input");
+            assert!(write("OUTU", b"DST"));
+            assert!(write("OUTB", b"DST"));
+            assert!(write("OUTU", b""), "OUTB is still set");
+            assert!(!write("OUTB", b" "));
+            assert!(write("OUTU", b"DST"));
+            let i = slots.position("OUTU").unwrap();
+            let mut removed = removed(&slots.0[i].parsed).unwrap();
+            let _ = slots.swap(i, &mut removed);
+            assert!(slots.holds_an_output(), "a removed link is still one");
+        }
+
+        #[test]
+        fn an_output_past_the_last_bit_always_reads_as_set() {
+            let mut outputs = OutputsSet::default();
+            outputs.add(63, &ParsedLink::None);
+            assert_eq!(outputs.set, 0);
+            outputs.add(64, &ParsedLink::None);
+            outputs.follow(63, &ParsedLink::None);
+            assert_ne!(outputs.set, 0);
         }
 
         /// The SIML gate follows every slot write: a DB link is read, a
@@ -2160,6 +2320,7 @@ mod link_cache {
                     })
                     .into(),
                 SimlLset::default(),
+                OutputsSet::default(),
             );
             let cycle = slots.cycle_slots();
             assert_eq!(LinkSlots::cycle_slot(cycle, CycleLink::Dol), Some(1));
@@ -2323,7 +2484,7 @@ pub(crate) struct ProcessPlan {
     pub(crate) multi_inputs_read_native: bool,
     /// This type declares generic multi-output pairs
     /// ([`Record::multi_output_links`]) for the pre-commit output stage to
-    /// drive — scalcout, acalcout, aSub, epid. `false` makes
+    /// drive — scalcout, acalcout, aSub, epid, transform. `false` makes
     /// `dispatch_multi_output_values` and the record lock it takes disappear,
     /// rather than acquiring the lock to re-derive the answer from the
     /// record's type name every cycle.
@@ -2333,6 +2494,8 @@ pub(crate) struct ProcessPlan {
     /// `dispatch_multi_output`, and `multi_output_dispatch_owned` excludes
     /// them from the generic block, so no type can answer `true` to both.
     pub(crate) dispatches_generic_multi_output: bool,
+    /// [`Record::picks_multi_output_buffer`] of a type with such pairs.
+    pub(crate) picks_multi_output_buffer: bool,
     /// This type declares [`Record::multi_input_links`] at all. `false` — every
     /// type but calc, calcout, sel, sub, aSub and the sCalc/aCalc family — makes
     /// the cycle's read of which links are wired a constant instead of a
@@ -2349,6 +2512,11 @@ pub(crate) struct ProcessPlan {
     /// (`calcRecord.c` has no such lines): the cycle skips it, and with it the
     /// guard boundary the stage's link writes would need.
     pub(crate) output_stage: bool,
+    /// All the stage does for the type is put its
+    /// [`multi_output_links`](Record::multi_output_links) — no IVOV to store,
+    /// nothing decided after them — so a cycle with none of them wired
+    /// ([`RecordInstance::holds_a_pair_output`]) skips it too.
+    pub(crate) outputs_are_pairs: bool,
     /// Six per-type answers the cycle asked the record for through the
     /// vtable every process; each is a literal in every implementation, so
     /// they are read once here. See the `Record` method of the same name.
@@ -6881,9 +7049,11 @@ impl<'a> RecordLinks<'a> {
     /// The link stored in `field`; `None` for a field that is not one of
     /// the record's links.
     pub(crate) fn stored(self, field: &str) -> Option<&'a Arc<ParsedLink>> {
-        if let Some(link) = self.slots.parse_of(field) {
-            return Some(link);
-        }
+        self.slots.parse_of(field).or_else(|| self.common(field))
+    }
+
+    /// The parse of a `dbCommon` link the type keeps no slot for.
+    fn common(self, field: &str) -> Option<&'a Arc<ParsedLink>> {
         match field {
             "INP" => Some(self.inp.shared()),
             "OUT" => Some(self.out.shared()),
@@ -8187,6 +8357,50 @@ impl RecordInstance {
     /// keeps past a swap of the field.
     pub(crate) fn stored_link_shared(&self, field: &str) -> Option<&Arc<ParsedLink>> {
         self.record_links().stored(field)
+    }
+
+    /// [`Self::stored_link_shared`] for a walk along a row of link fields:
+    /// `next` is the slot the field is expected in, and is left at the one
+    /// after it.
+    pub(crate) fn stored_link_in_row(
+        &self,
+        next: &mut usize,
+        field: &str,
+    ) -> Option<&Arc<ParsedLink>> {
+        let links = self.record_links();
+        match links.slots.position_near(*next, field) {
+            Some(slot) => {
+                *next = slot + 1;
+                Some(links.slots.at(slot))
+            }
+            None => links.common(field),
+        }
+    }
+
+    /// Whether any link a
+    /// [`multi_output_links`](Record::multi_output_links) pair can name takes
+    /// a put: an output with a slot, or the `OUT` a type leaves to the
+    /// framework, where a constant one does nothing with it.
+    #[inline(always)]
+    pub(crate) fn holds_a_pair_output(&self) -> bool {
+        let holds = self.link_slots.holds_an_output() || !self.parsed_out.is_constant();
+        debug_assert!(
+            holds
+                || self.record.multi_output_links().iter().all(|(field, _)| {
+                    self.stored_link(field)
+                        .is_none_or(crate::server::recgbl::simm::is_constant)
+                }),
+            "{}: a multi_output_links pair names a set link that is no output",
+            self.name
+        );
+        holds
+    }
+
+    /// The first output link's slot, where a walk along the outputs starts to
+    /// look ([`Self::stored_link_in_row`]).
+    #[inline]
+    pub(crate) fn first_output_slot(&self) -> usize {
+        self.link_slots.first_output()
     }
 
     pub(crate) fn record_links(&self) -> RecordLinks<'_> {
@@ -13808,8 +14022,6 @@ mod metadata_tests {
         // `process` leaves VAL at 0 (already 0), settling the monitor gate.
         e.process().await;
         assert_eq!(e.inst().record.get_field("VAL"), Some(EpicsValue::Long(0)));
-        // VAL is the status; with no OUTx wired there is no pair to drive.
-        assert!(e.inst().record.multi_output_links().is_empty());
 
         // A client caput lands on VAL (DBF_LONG, not process-passive: it posts
         // but does not itself process, leaving VAL non-zero — exactly how the

@@ -1056,6 +1056,10 @@ impl Record for EpidRecord {
         true
     }
 
+    fn picks_multi_output_buffer(&self) -> bool {
+        false
+    }
+
     fn multi_output_links(&self) -> &[(&'static str, &'static str)] {
         // C `epidRecord.c:195-202`: on a UDF-gated cycle `process()`
         // returns before `do_pid` writes the output — suppress the

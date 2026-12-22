@@ -1,7 +1,7 @@
 use crate::error::{CaError, CaResult};
 use crate::server::record::{
-    AlarmSeverity, CyclePostMask, FieldMetadataOverride, ParsedLink, ProcessAction, ProcessContext,
-    ProcessOutcome, Record, parse_link_v2, parse_output_link_v2,
+    AlarmSeverity, CyclePostMask, FieldMetadataOverride, ParsedLink, ProcessContext,
+    ProcessOutcome, Record, parse_link_v2,
 };
 use crate::server::record::{RecordFields, record_impl};
 use crate::types::EpicsValue;
@@ -154,8 +154,8 @@ pub struct TransformRecord {
     /// (`special`, `:682`), and so does [`Self::recompile`].
     #[state]
     cmts: [String; NUM_CHANNELS],
-    /// INPA..INPP / OUTA..OUTP. Private with `inp_linked` / `out_linked`:
-    /// [`Self::put_field`] is their one writer.
+    /// INPA..INPP. Private with `inp_linked`: [`Self::put_field`] is their
+    /// one writer.
     #[state]
     inp_links: [PvString; NUM_CHANNELS],
     #[state]
@@ -163,9 +163,6 @@ pub struct TransformRecord {
     /// Bit `i` set when `inp_links[i]` is not C's CONSTANT ([`Self::no_inlink`]).
     #[state]
     inp_linked: u16,
-    /// Bit `i` set when `out_links[i]` is not C's CONSTANT ([`Self::no_outlink`]).
-    #[state]
-    out_linked: u16,
     pub copt: i16, // calc option: 0=Conditional (calc only an unlinked, unchanged channel), 1=Always. Gates CALC-eval, NOT the OUTx write.
     pub ivla: i16, // 0=Ignore error, 1=Do Nothing
     pub prec: i16,
@@ -251,7 +248,6 @@ impl Default for TransformRecord {
             inp_links: Default::default(),
             out_links: Default::default(),
             inp_linked: 0,
-            out_linked: 0,
             copt: 0,
             ivla: 0,
             prec: 0,
@@ -420,17 +416,10 @@ impl TransformRecord {
         self.inp_linked & 1 << i == 0
     }
 
-    /// C's `if (plink->type != CONSTANT)` on OUTx (`transformRecord.c:606`),
-    /// negated. An OUT field parses under the OUT modifier mask.
-    fn no_outlink(&self, i: usize) -> bool {
-        self.out_linked & 1 << i == 0
-    }
-
-    /// The bit `i` of `mask` [`Self::no_inlink`]/[`Self::no_outlink`] read:
-    /// C's `plink->type == CONSTANT`, the one test every one of this record's
-    /// three link decisions is written in: `no_inlink`
-    /// (`transformRecord.c:571`), "has an input link" (`:535`), "has an
-    /// output link" (`:606`).
+    /// The bit `i` of `inp_linked` that [`Self::no_inlink`] reads: C's
+    /// `plink->type == CONSTANT`, of `no_inlink` (`transformRecord.c:571`) and
+    /// "has an input link" (`:535`). The third such test, "has an output link"
+    /// (`:606`), is the put owner's: a constant link takes a put as a no-op.
     ///
     /// A link field is CONSTANT when it is EMPTY *or* holds a literal number:
     /// dbStatic gives `field(INPA,"5")` the type CONSTANT, not PV_LINK. Reading
@@ -439,11 +428,11 @@ impl TransformRecord {
     /// default Conditional mode its CLCx was then never evaluated at all:
     /// `field(INPA,"2")` + `field(CLCA,"A+1")` sat at 2 forever. A
     /// `{const:…}` link is a `JSON_LINK`, so it counts as a link.
-    fn set_linked(mask: &mut u16, i: usize, parsed: &ParsedLink) {
+    fn set_inp_linked(&mut self, i: usize, parsed: &ParsedLink) {
         if parsed.is_constant_type() {
-            *mask &= !(1 << i);
+            self.inp_linked &= !(1 << i);
         } else {
-            *mask |= 1 << i;
+            self.inp_linked |= 1 << i;
         }
     }
 
@@ -793,7 +782,7 @@ impl TransformRecord {
                 EpicsValue::String(s) => {
                     self.inp_links[idx] = s;
                     let parsed = parse_link_v2(&self.inp_links[idx]);
-                    Self::set_linked(&mut self.inp_linked, idx, &parsed);
+                    self.set_inp_linked(idx, &parsed);
                     return Ok(());
                 }
                 _ => return Err(CaError::TypeMismatch(name.into())),
@@ -803,8 +792,6 @@ impl TransformRecord {
             match value {
                 EpicsValue::String(s) => {
                     self.out_links[idx] = s;
-                    let parsed = parse_output_link_v2(&self.out_links[idx]);
-                    Self::set_linked(&mut self.out_linked, idx, &parsed);
                     return Ok(());
                 }
                 _ => return Err(CaError::TypeMismatch(name.into())),
@@ -1126,18 +1113,21 @@ impl Record for TransformRecord {
         // passthrough / fan-out (empty CLCx) must therefore drive its OUTx
         // even in the default Conditional mode; the prior COPT/CLCx gate
         // here silently dropped it.
-        let mut actions = Vec::new();
-        for i in 0..NUM_CHANNELS {
-            if self.no_outlink(i) {
-                continue;
-            }
-            actions.push(ProcessAction::WriteDbLink {
-                link_field: OUT_FIELD_NAMES[i],
-                value: EpicsValue::Double(self.vals[i]),
-            });
-        }
+        //
+        // The loop is the framework's, over [`Self::multi_output_links`].
+        Ok(ProcessOutcome::complete())
+    }
 
-        Ok(ProcessOutcome::complete_with(actions))
+    fn declares_multi_output_links(&self) -> bool {
+        true
+    }
+
+    fn picks_multi_output_buffer(&self) -> bool {
+        false
+    }
+
+    fn multi_output_links(&self) -> &[(&'static str, &'static str)] {
+        &OUTPUT_LINKS
     }
 
     /// C reads `ptran->inpa..inpp` off the record and copies nothing; the generic
@@ -1360,12 +1350,25 @@ static OAV_FIELD_NAMES: [&str; NUM_CHANNELS] = [
     "ONV", "OOV", "OPV",
 ];
 
-/// OUTA..OUTP field names, indexed by channel 0..15. Used by
-/// `process()` to name the per-channel OUT link for a `WriteDbLink`
-/// action — `ProcessAction::link_field` requires a `&'static str`.
-static OUT_FIELD_NAMES: [&str; NUM_CHANNELS] = [
-    "OUTA", "OUTB", "OUTC", "OUTD", "OUTE", "OUTF", "OUTG", "OUTH", "OUTI", "OUTJ", "OUTK", "OUTL",
-    "OUTM", "OUTN", "OUTO", "OUTP",
+/// `OUTA..OUTP` -> `A..P`, the pairs of C's output loop
+/// (`transformRecord.c:602-614`).
+static OUTPUT_LINKS: [(&str, &str); NUM_CHANNELS] = [
+    ("OUTA", "A"),
+    ("OUTB", "B"),
+    ("OUTC", "C"),
+    ("OUTD", "D"),
+    ("OUTE", "E"),
+    ("OUTF", "F"),
+    ("OUTG", "G"),
+    ("OUTH", "H"),
+    ("OUTI", "I"),
+    ("OUTJ", "J"),
+    ("OUTK", "K"),
+    ("OUTL", "L"),
+    ("OUTM", "M"),
+    ("OUTN", "N"),
+    ("OUTO", "O"),
+    ("OUTP", "P"),
 ];
 
 /// INPA..INPP field names, indexed by channel 0..15 — the link-field spelling
@@ -1434,11 +1437,11 @@ mod tests {
         assert!(!TransformRecord::is_link_status_field("INPA"));
     }
 
-    /// `no_inlink`/`no_outlink` follow every INPx/OUTx put: in Conditional
+    /// `no_inlink` follows every INPx put: in Conditional
     /// mode a constant-seeded channel recalcs each cycle and a linked one does
     /// not (C `transformRecord.c:571`), and a runtime put repoints it.
     #[test]
-    fn link_put_repoints_no_inlink_and_no_outlink() {
+    fn link_put_repoints_no_inlink() {
         let mut rec = TransformRecord::new();
         rec.put_field("INPA", EpicsValue::String("2".into()))
             .unwrap();
@@ -1463,14 +1466,6 @@ mod tests {
         assert!(rec.no_inlink(0));
         cycle(&mut rec);
         assert_eq!(rec.get_field("A"), Some(EpicsValue::Double(4.0)));
-
-        assert!(rec.no_outlink(1));
-        rec.put_field("OUTB", EpicsValue::String("SINK:PV".into()))
-            .unwrap();
-        assert!(!rec.no_outlink(1));
-        rec.put_field("OUTB", EpicsValue::String("5".into()))
-            .unwrap();
-        assert!(rec.no_outlink(1));
     }
 
     /// VERS is the code-version constant (C `transformRecord.c:92 #define

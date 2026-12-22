@@ -6553,8 +6553,13 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         }
     }
 
-    /// Return multi-output link field pairs: (link_field, value_field).
-    /// Override in transform to return OUTA..OUTP → A..P mappings.
+    /// Return multi-output link field pairs: (link_field, value_field), in
+    /// the order C puts them.
+    ///
+    /// The pairs are walked by index, and each link and value is read when its
+    /// own put is due, because the chain of an earlier put may change them. So
+    /// lend a fixed table with the unset links in it — they are skipped — and
+    /// not a list a put to a link field can shift.
     fn multi_output_links(&self) -> &[(&'static str, &'static str)] {
         &[]
     }
@@ -6565,9 +6570,9 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// `multi_output_links` is a per-CYCLE answer: `scalcout` withholds its
     /// pair while its own put-callback is in flight, `aSub` while the
     /// subroutine returned non-zero, `acalcout` and `epid` while the cycle
-    /// computed nothing. Every one of them therefore answers `&[]` at
-    /// construction and on most cycles, so the engine cannot settle "does
-    /// this type have multi-outputs" by asking it. This is that settled
+    /// computed nothing. Such a type may answer `&[]` at construction and on
+    /// most cycles, so the engine cannot settle "does this type have
+    /// multi-outputs" by asking it. This is that settled
     /// answer, carried by `ProcessPlan`, so a record type with no such table
     /// never takes its own lock once a cycle to be told so.
     ///
@@ -6604,6 +6609,13 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     ) -> EpicsValue {
         let _ = (link_field, target);
         staged
+    }
+
+    /// Whether [`Self::multi_output_buffer`] switches on the target at all,
+    /// asked once a type. A type that puts the staged value whatever the
+    /// target is answers `false`, and its puts look no target up first.
+    fn picks_multi_output_buffer(&self) -> bool {
+        true
     }
 
     /// The buffer to put on an OUT link the record drives itself, chosen from

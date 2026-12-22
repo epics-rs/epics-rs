@@ -397,6 +397,47 @@ async fn a_failed_start_put_returns() {
     assert_eq!(f(&db, "S:flnk"), 0.0);
 }
 
+/// Each `dbPutLink` is handed `&psr->field` (:157-200), and `if (psr->go)`
+/// follows the LOAD group (:208): the chain of OPRE's put moves SP and starts
+/// the scan a put to LOAD did not ask for.
+#[epics_base_rs::epics_test]
+async fn a_put_sends_what_the_chains_ahead_of_it_left() {
+    // oracle: S:sp 7, S:sc 1, S:go 1, S:load 1, P.GO 0, P.LOAD 0.
+    sscan_rs::register_sscan_dbd();
+    let db = ioc(&format!(
+        r#"{TARGETS}{}
+record(calcout, "C:sp") {{ field(CALC, "7") field(OUT, "P.SP") field(FLNK, "C:go") }}
+record(calcout, "C:go") {{ field(CALC, "1") field(OUT, "P.GO") }}
+"#,
+        scanparm("S:mpts NPP", "S:busy NPP")
+    )
+    .replace("\"S:pre\") {}", "\"S:pre\") { field(FLNK, \"C:sp\") }"))
+    .await;
+    put(&db, "LOAD", 1.0).await;
+    let read = ["S:sp", "S:sc", "S:go", "S:load", "P.GO", "P.LOAD"].map(|pv| f(&db, pv));
+    assert_eq!(read, [7.0, 1.0, 1.0, 1.0, 0.0, 0.0]);
+}
+
+/// A GO group whose last chain takes GO back starts nothing (:248).
+#[epics_base_rs::epics_test]
+async fn a_go_taken_back_by_a_put_of_its_group_starts_nothing() {
+    // oracle: S:sc 1, S:go 0, P.GO 0.
+    sscan_rs::register_sscan_dbd();
+    let db = ioc(&format!(
+        r#"{TARGETS}{}
+record(calcout, "C:go") {{ field(CALC, "0") field(OUT, "P.GO") }}
+"#,
+        scanparm("S:mpts NPP", "S:busy NPP")
+    )
+    .replace("\"S:sc\") {}", "\"S:sc\") { field(FLNK, \"C:go\") }"))
+    .await;
+    put(&db, "GO", 1.0).await;
+    assert_eq!(
+        ["S:sc", "S:go", "P.GO"].map(|pv| f(&db, pv)),
+        [1.0, 0.0, 0.0]
+    );
+}
+
 /// STAT and SEVR of P.
 fn alarm(db: &PvDatabase) -> (u16, u16) {
     let rec = db.get_record("P").unwrap();

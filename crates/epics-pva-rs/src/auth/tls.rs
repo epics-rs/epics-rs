@@ -167,6 +167,15 @@ fn ssl_key_log() -> Option<Arc<dyn rustls::KeyLog>> {
         .clone()
 }
 
+/// The provider the application installed, or ring. rustls's own default,
+/// which its `builder()`s take, installs one for the whole process, and
+/// panics where another crate links a second provider in.
+fn crypto_provider() -> Arc<CryptoProvider> {
+    CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::ring::default_provider()))
+}
+
 /// Load a server-side TLS configuration from environment variables.
 ///
 /// Returns `Ok(None)` when TLS is not configured (neither
@@ -209,9 +218,11 @@ fn server_config(
     // As pvxs `ossl.cpp:346` (`tls` `b3a10bf0`), a client is always asked for
     // a certificate and one it gives is verified; `require` only decides what
     // happens to a client that gives none.
-    let builder = ServerConfig::builder();
+    let provider = crypto_provider();
+    let builder = ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?;
     let builder = if !trust_roots.is_empty() {
-        let verifier = WebPkiClientVerifier::builder(trust_roots.clone());
+        let verifier = WebPkiClientVerifier::builder_with_provider(trust_roots.clone(), provider);
         let verifier = if require_client_cert {
             verifier
         } else {
@@ -305,7 +316,9 @@ fn client_config(
     }
 
     let trust_roots = Arc::new(trust_roots);
-    let builder = ClientConfig::builder().with_root_certificates(trust_roots.clone());
+    let builder = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(trust_roots.clone());
     let mut config = match identity {
         Some((chain, key)) => builder.with_client_auth_cert(chain, key)?,
         None => builder.with_no_client_auth(),
@@ -480,12 +493,11 @@ mod pkcs12 {
     use der::asn1::{Any, ObjectIdentifier, OctetString, SetOfVec};
     use der::{Decode, Encode, Sequence};
     use rc_hmac::{EagerHash, Hmac, KeyInit as _, Mac as _};
-    use rustls::ServerConfig;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use spki::AlgorithmIdentifierOwned;
     use x509_parser::prelude::{FromDer as _, X509Certificate};
 
-    use super::{Identity, Keychain, TlsConfigError};
+    use super::{Identity, Keychain, TlsConfigError, crypto_provider};
 
     const fn oid(dotted: &str) -> ObjectIdentifier {
         ObjectIdentifier::new_unwrap(dotted)
@@ -658,9 +670,7 @@ mod pkcs12 {
 
     /// The DER `SubjectPublicKeyInfo` of a private key.
     fn public_key(key: &PrivateKeyDer<'static>) -> Result<Vec<u8>, rustls::Error> {
-        let builder = ServerConfig::builder();
-        let key = builder
-            .crypto_provider()
+        let key = crypto_provider()
             .key_provider
             .load_private_key(key.clone_key())?;
         key.public_key()
@@ -2325,6 +2335,33 @@ mod tests {
                 handshake(&server.config, config).unwrap();
             }
         }
+    }
+
+    /// rustls's own default is chosen once for the whole process, and is a
+    /// panic where a second provider is linked in.
+    #[test]
+    fn the_application_chooses_the_crypto_provider() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_TLS_DISABLE", None::<&str>)]) {
+            return;
+        }
+        let site = Party::root("Site Root");
+        let files = keychains(&site.leaf("ioc"), &[&site]);
+        let suites = || {
+            files.iter().flat_map(|(_dir, path)| {
+                let server = server_config(path, None, true).unwrap().config;
+                let client = client_config(Some((path.clone(), None)), None).unwrap();
+                [server.crypto_provider(), client.config.crypto_provider()]
+                    .map(|provider| provider.cipher_suites.len())
+            })
+        };
+        let mut chosen = rustls::crypto::ring::default_provider();
+        assert!(suites().all(|count| count == chosen.cipher_suites.len()));
+
+        chosen.cipher_suites.truncate(1);
+        chosen
+            .install_default()
+            .expect("loading a keychain has chosen for the application");
+        assert!(suites().all(|count| count == 1));
     }
 
     #[test]

@@ -18,7 +18,7 @@
 use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -65,8 +65,7 @@ pub enum ChildEvent {
 /// [`crate::procserv::config::ChildConfig`] this module needs.
 #[derive(Debug, Clone)]
 pub struct ChildSpec {
-    /// The positional command — presented as `argv[0]` to the child, and
-    /// the exec target unless [`Self::child_exec`] overrides it.
+    /// As [`crate::procserv::config::ChildConfig::program`].
     pub program: PathBuf,
     pub args: Vec<OsString>,
     pub cwd: Option<PathBuf>,
@@ -74,11 +73,15 @@ pub struct ChildSpec {
     /// `RLIMIT_CORE` soft limit to set in the child before `exec`
     /// (`--coresize`). `None` ⇒ leave the inherited limit untouched.
     pub core_size: Option<u64>,
-    /// Override executable to `exec` instead of [`Self::program`]
-    /// (`--exec`). `None` ⇒ exec `program`. `argv[0]` stays `program`
-    /// regardless, so a different binary runs under the original
-    /// command line.
+    /// As [`crate::procserv::config::ChildConfig::child_exec`].
     pub child_exec: Option<PathBuf>,
+}
+
+impl ChildSpec {
+    /// The file executed, which the child also gets as its `argv[0]`.
+    pub(crate) fn argv0(&self) -> &Path {
+        self.child_exec.as_deref().unwrap_or(&self.program)
+    }
 }
 
 /// Handle to a running child process. Cloning is cheap (Arcs inside).
@@ -359,19 +362,15 @@ impl ChildExecImage {
             Some(p) => Some(cstr(p.as_os_str().as_encoded_bytes(), "chdir path")?),
             None => None,
         };
-        // argv[0] presented to the child is always the positional command
-        // (`spec.program`), so a `--exec` override runs a different binary
-        // under the original command line. C `childExec` (procServ.cc:62,
-        // 459-462); C's argv[0]-is-the-prior-token quirk is not reproduced.
-        let arg0 = cstr(spec.program.as_os_str().as_encoded_bytes(), "program name")?;
-        // The binary actually exec'd: the `--exec` override if set, else the
-        // command itself. `execvp` PATH-searches a slashless name, like C.
-        let exec = match &spec.child_exec {
-            Some(exe) => cstr(exe.as_os_str().as_encoded_bytes(), "exec path")?,
-            None => arg0.clone(),
-        };
-        let mut argv: Vec<CString> = Vec::with_capacity(1 + spec.args.len());
-        argv.push(arg0);
+        let exec = cstr(spec.argv0().as_os_str().as_encoded_bytes(), "executable")?;
+        let mut argv: Vec<CString> = Vec::with_capacity(2 + spec.args.len());
+        argv.push(exec.clone());
+        if spec.child_exec.is_some() {
+            argv.push(cstr(
+                spec.program.as_os_str().as_encoded_bytes(),
+                "command",
+            )?);
+        }
         for a in &spec.args {
             argv.push(cstr(a.as_encoded_bytes(), "argument")?);
         }
@@ -386,7 +385,7 @@ impl ChildExecImage {
         };
         let exec_fail = format!(
             "procserv child: execvp({}) failed, errno=",
-            spec.child_exec.as_ref().unwrap_or(&spec.program).display()
+            spec.argv0().display()
         )
         .into_bytes();
 
@@ -900,17 +899,16 @@ mod tests {
         }
     }
 
-    /// `child_exec` (`--exec`) runs a different binary than the positional
-    /// command while presenting argv[0] = the command (C `childExec`,
-    /// procServ.cc:459-462). `program` is a bare display name (not a real
-    /// binary) and `child_exec` is `/bin/sh`: the shell must run (proving
-    /// the exec target is `/bin/sh`, not the name) and `echo $0` must print
-    /// the display name (proving argv[0]).
+    /// `--exec /bin/sh st.cmd a` runs `/bin/sh st.cmd a`: the command is the
+    /// executable's first argument (C procServ.cc:458-462).
     #[tokio::test]
-    async fn child_exec_runs_override_binary_with_command_as_argv0() {
+    async fn child_exec_gets_the_command_as_its_first_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("st.cmd");
+        std::fs::write(&script, "echo \"script=${0##*/} arg=$1\"\n").unwrap();
         let spec = ChildSpec {
-            program: PathBuf::from("ioc-display-name"),
-            args: vec!["-c".into(), "echo $0".into()],
+            program: script,
+            args: vec!["a".into()],
             cwd: None,
             ignore_chars: Vec::new(),
             core_size: None,
@@ -921,8 +919,8 @@ mod tests {
         let (output, _exited) = drain_until_closed(&mut rx, deadline).await;
         let text = String::from_utf8_lossy(&output);
         assert!(
-            text.contains("ioc-display-name"),
-            "child_exec should run /bin/sh with argv[0]=program; got {text:?}"
+            text.contains("script=st.cmd arg=a"),
+            "/bin/sh must run the command as its script; got {text:?}"
         );
     }
 

@@ -144,12 +144,12 @@ pub fn child_shutting_down(now: &str, mode: RestartMode, info3: &[u8]) -> Vec<u8
 
 /// The restart announcement — C `processFactory` (processFactory.cc:66-72):
 /// printed just before a (re)launch, naming the child and, when the
-/// display name differs from the executable, the executable too. C prints
+/// display name differs from the child's `argv[0]`, that too. C prints
 /// this even on the first launch, where it reaches only the log.
-pub fn restarting_child(name: &str, command: &str) -> String {
+pub fn restarting_child(name: &str, argv0: &str) -> String {
     let mut s = format!("@@@ Restarting child \"{name}\"{NL}");
-    if name != command {
-        s.push_str(&format!("@@@    (as {command}){NL}"));
+    if name != argv0 {
+        s.push_str(&format!("@@@    (as {argv0}){NL}"));
     }
     s
 }

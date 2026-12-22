@@ -722,21 +722,7 @@ impl SupervisorState {
     /// single publish site — it runs before the first spawn, so the child still
     /// inherits `PROCSERV_INFO` via `execvp`.
     async fn respawn_child(&mut self) -> ProcServResult<()> {
-        // C `processFactory` announces the (re)launch BEFORE forking
-        // (processFactory.cc:66-72), naming the executable when it differs
-        // from the display name. C prints this on the first launch too,
-        // where it reaches only the log (no clients yet) — a server-origin
-        // `send_to_all` does the same here. This is the single
-        // restart-announce site, matching C where every relaunch routes
-        // through processFactory.
-        let command = self.config.child.program.display().to_string();
-        self.send_to_all(
-            messages::restarting_child(&self.config.child.name, &command).as_bytes(),
-            Origin::Server,
-        )
-        .await;
-
-        // Spawn — child inherits the env var. The child's stdin ignore set
+        // The child's stdin ignore set
         // is the operator's explicit `--ignore` list PLUS the always-active
         // command keys, so a kill/toggle/logout keystroke triggers its
         // action but never reaches the child (C auto-appends these to
@@ -753,6 +739,24 @@ impl SupervisorState {
             core_size: self.config.child.core_size,
             child_exec: self.config.child.child_exec.clone(),
         };
+
+        // C `processFactory` announces the (re)launch BEFORE forking
+        // (processFactory.cc:66-72), naming the argv[0] when that differs
+        // from the display name. C prints this on the first launch too,
+        // where it reaches only the log (no clients yet) — a server-origin
+        // `send_to_all` does the same here. This is the single
+        // restart-announce site, matching C where every relaunch routes
+        // through processFactory.
+        self.send_to_all(
+            messages::restarting_child(
+                &self.config.child.name,
+                &spec.argv0().display().to_string(),
+            )
+            .as_bytes(),
+            Origin::Server,
+        )
+        .await;
+
         let (handle, rx) = ChildHandle::spawn(&spec)?;
 
         // A child is now running, so any holdoff that was waiting to

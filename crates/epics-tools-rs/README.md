@@ -119,7 +119,7 @@ that cannot be bound exits with its errno (98 for a port in use).
 | `-o, --oneshot` | Exit the supervisor when the child exits | off |
 | `-c, --chdir <DIR>` | `chdir` before exec'ing child | — |
 | `-n, --name <NAME>` | Display name in banners | command |
-| `-e, --exec <PATH>` | Executable to run instead of the command | command |
+| `-e, --exec <PATH>` | Executable to run with the command and its arguments as arguments | the command |
 | `--max-restarts <N>` | Max restarts inside `--restart-window` | unlimited |
 | `--restart-window <SEC>` | Sliding window for `--max-restarts` | 600 |
 | `-C, --coresize <BYTES>` | Child `RLIMIT_CORE` soft limit | inherit |

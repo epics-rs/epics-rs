@@ -1734,14 +1734,8 @@ fn pvfield_to_epics_value(field: &PvField) -> Option<EpicsValue> {
                     // through `EnumWithChoices`; an absent/empty `choices`
                     // makes the string-target path fall back to the "%u" index
                     // form.
-                    let choices = match s.get_field("choices") {
-                        Some(PvField::ScalarArray(arr)) => arr
-                            .iter()
-                            .filter_map(|sv| match sv {
-                                ScalarValue::String(s) => Some(s.clone()),
-                                _ => None,
-                            })
-                            .collect(),
+                    let choices = match s.get_field("choices").and_then(pvfield_to_epics_value) {
+                        Some(EpicsValue::StringArray(choices)) => choices.to_vec(),
                         _ => Vec::new(),
                     };
                     return Some(EpicsValue::EnumWithChoices { index, choices });

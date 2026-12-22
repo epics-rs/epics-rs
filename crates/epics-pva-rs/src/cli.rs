@@ -183,19 +183,15 @@ pub fn client_or_exit(
 }
 
 /// Default PVA CLI timeout in seconds when a user-supplied `-w`
-/// is missing or non-finite. Matches `pvget-rs` default of 5.0 s
+/// is missing or not a number. Matches `pvget-rs` default of 5.0 s
 /// (epics-base `pvget` likewise defaults to 5 s, vs CA tools' 1 s).
 pub const DEFAULT_CLI_TIMEOUT_SECS: f64 = 5.0;
 
 /// Convert a user-supplied timeout (CLI `-w`) into a
-/// `std::time::Duration`. `Duration::from_secs_f64` panics on NaN /
-/// infinity / negative values; clap parses those literally as f64
-/// so this guard clamps to [`DEFAULT_CLI_TIMEOUT_SECS`] for any
-/// non-finite-or-non-positive input. Mirrors the
-/// `epics_ca_rs::cli::timeout_duration` analog (epics-base 1655d68e
-/// — defensive handling of pathological floats in tool timeouts).
+/// `std::time::Duration`: any NaN or non-positive value is
+/// [`DEFAULT_CLI_TIMEOUT_SECS`], and an infinite one never expires.
 pub fn timeout_duration(secs: f64) -> Duration {
-    let s = if secs.is_finite() && secs > 0.0 {
+    let s = if secs > 0.0 {
         secs
     } else {
         DEFAULT_CLI_TIMEOUT_SECS
@@ -205,10 +201,9 @@ pub fn timeout_duration(secs: f64) -> Duration {
 
 /// The single owner of every `-w` second → [`Duration`] conversion in the
 /// CLI helpers. `Duration::from_secs_f64` panics above `u64::MAX` seconds,
-/// and the `is_finite() && > 0.0` guards each helper applies do not exclude
-/// that range — `pvget -w 1e300` passed every guard and then aborted the
-/// tool. pvxs's tools hand `-w` to `epicsEvent::wait(double)`, which simply
-/// blocks for a duration no run will outlive, so an out-of-range `-w`
+/// which the `> 0.0` guard each helper applies lets through. pvxs's tools
+/// hand `-w` to `epicsEvent::wait(double)`, which simply blocks for a
+/// duration no run will outlive, so an out-of-range or infinite `-w`
 /// saturates to the runtime's one "never",
 /// [`epics_libcom_rs::runtime::time::FAR_FUTURE`] (~30 years), rather than
 /// panicking. Values the callers have already rejected (NaN, negative)
@@ -292,12 +287,12 @@ impl TimeoutPolicy {
 /// neither a 5 s wait (the prior `timeout_duration` behavior) nor
 /// pvxlist's no-deadline wait.
 ///
-/// Maps a finite, strictly-positive `-w` to that bounded duration and
-/// any non-positive / non-finite value to `Duration::ZERO`, which the
-/// client operation path (`tokio::time::timeout`) treats as an immediate
+/// Maps a strictly-positive `-w` to that duration, an infinite one to no
+/// deadline, and any NaN or non-positive value to `Duration::ZERO`, which
+/// the client operation path (`tokio::time::timeout`) treats as an immediate
 /// timeout — the `tryWait()` analogue.
 pub fn wait_timeout_duration(secs: f64) -> Duration {
-    if secs.is_finite() && secs > 0.0 {
+    if secs > 0.0 {
         secs_to_duration(secs)
     } else {
         Duration::ZERO
@@ -562,10 +557,6 @@ mod tests {
             DEFAULT_CLI_TIMEOUT_SECS
         );
         assert_eq!(
-            timeout_duration(f64::INFINITY).as_secs_f64(),
-            DEFAULT_CLI_TIMEOUT_SECS
-        );
-        assert_eq!(
             timeout_duration(f64::NEG_INFINITY).as_secs_f64(),
             DEFAULT_CLI_TIMEOUT_SECS
         );
@@ -623,7 +614,7 @@ mod tests {
     /// — NOT the 5 s clamp and NOT pvxlist's no-deadline wait.
     #[test]
     fn wait_timeout_duration_maps_nonpositive_to_immediate() {
-        for secs in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for secs in [0.0, -1.0, f64::NAN, f64::NEG_INFINITY] {
             assert_eq!(wait_timeout_duration(secs), Duration::ZERO, "secs={secs}");
         }
     }
@@ -643,9 +634,11 @@ mod tests {
     #[test]
     fn out_of_range_w_saturates_instead_of_panicking() {
         use epics_libcom_rs::runtime::time::FAR_FUTURE;
-        for huge in [1e300, 1e19] {
+        for huge in [1e300, 1e19, f64::INFINITY] {
             assert_eq!(timeout_duration(huge), FAR_FUTURE, "-w {huge}");
             assert_eq!(wait_timeout_duration(huge), FAR_FUTURE, "-w {huge}");
+        }
+        for huge in [1e300, 1e19] {
             assert_eq!(
                 TimeoutPolicy::wait_or_forever(huge),
                 TimeoutPolicy::Finite(FAR_FUTURE),

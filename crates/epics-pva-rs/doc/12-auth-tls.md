@@ -125,6 +125,10 @@ build or driver has none. It is also `PvaServerConfig::tls` on a driver that
 serves plain TCP only (`BlockingPvaServer`, `ReactorPvaServer` and
 `BoundPva`, the ones RTEMS runs).
 
+`with_env` and `with_tls_env` refuse a TLS option whose value they cannot
+read, such as `disable_plaintext=on` or `client_cert=yes`: the server would be
+less strict than its site asked. pvxs logs and ignores one.
+
 ## Threading
 
 TLS handshake is synchronous-async (`tokio_rustls::TlsConnector` /

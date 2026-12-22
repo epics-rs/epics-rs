@@ -30,6 +30,12 @@ pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     refuse(env::server_tls_keychain())
 }
 
+pub(crate) fn load_server_config_with(
+    _options: &env::ServerTlsOptions,
+) -> Result<Option<TlsServerConfig>, TlsConfigError> {
+    load_server_config()
+}
+
 /// `Ok(None)` when the environment names no client keychain, an error when it
 /// does.
 pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {

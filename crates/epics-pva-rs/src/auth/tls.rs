@@ -84,7 +84,7 @@ use x509_parser::prelude::{
     FromDer as _, GeneralName, ParsedExtension, X509Certificate, X509Version,
 };
 
-use crate::config::env::SHARED_TLS_KEYCHAIN;
+use crate::config::env::{SHARED_TLS_KEYCHAIN, ServerTlsOptions};
 use crate::pvxs_log;
 
 #[derive(Debug, thiserror::Error)]
@@ -201,6 +201,13 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 /// an `EPICS_PVA_TLS_KEYCHAIN` that loads but holds no certificate and key a
 /// server can use, unless the options say `client_cert=require`.
 pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
+    let options = ServerTlsOptions::from_env().map_err(TlsConfigError::Verifier)?;
+    load_server_config_with(&options)
+}
+
+pub(crate) fn load_server_config_with(
+    options: &ServerTlsOptions,
+) -> Result<Option<TlsServerConfig>, TlsConfigError> {
     // PVAS-priority fallback (pvxs `config.cpp:479`, `tls` `b3a10bf0`):
     // server reads `EPICS_PVAS_TLS_KEYCHAIN` first, then shared
     // `EPICS_PVA_TLS_KEYCHAIN`. Reading only the server-specific form left a
@@ -211,13 +218,7 @@ pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     };
     let (path, password) =
         keychain_spec(keychain, crate::config::env::server_tls_keychain_password);
-    // PVAS-priority fallback (pvxs `config.cpp:483`, `tls` `b3a10bf0`):
-    // server reads `EPICS_PVAS_TLS_OPTIONS` first, then shared
-    // `EPICS_PVA_TLS_OPTIONS`. Reading only the shared form silently dropped
-    // a server-only `client_cert=require`, accepting certless clients
-    // (fail-open).
-    let options = crate::config::env::server_tls_options();
-    let require_client_cert = options.contains("client_cert=require");
+    let require_client_cert = options.require_client_cert == Some(true);
 
     match server_config(&path, password.as_deref(), require_client_cert) {
         // The normal keychain of a host's clients, which must not keep the

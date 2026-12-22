@@ -41,9 +41,13 @@ pub use plain::{authnz_default_host, authnz_default_user, osd_get_roles, posix_g
 pub use x509::X509Credentials;
 
 #[cfg(not(feature = "tls"))]
+pub(crate) use no_tls::load_server_config_with;
+#[cfg(not(feature = "tls"))]
 pub use no_tls::{
     TlsClientConfig, TlsConfigError, TlsServerConfig, load_client_config, load_server_config,
 };
+#[cfg(feature = "tls")]
+pub(crate) use tls::load_server_config_with;
 #[cfg(feature = "tls")]
 pub use tls::{
     TlsClientConfig, TlsConfigError, TlsServerConfig, load_client_config, load_server_config,

@@ -927,38 +927,84 @@ fn named_keychain(variables: &[&'static str]) -> Option<(OsString, &'static str)
 /// option tokens like `client_cert=require`, not a path). Empty when neither
 /// set.
 pub fn server_tls_options() -> String {
-    getenv("EPICS_PVAS_TLS_OPTIONS")
-        .or_else(|| getenv("EPICS_PVA_TLS_OPTIONS"))
+    server_tls_options_and_variable().0
+}
+
+fn server_tls_options_and_variable() -> (String, &'static str) {
+    ["EPICS_PVAS_TLS_OPTIONS", "EPICS_PVA_TLS_OPTIONS"]
+        .into_iter()
+        .find_map(|variable| Some((getenv(variable)?, variable)))
         .unwrap_or_default()
 }
 
-/// Presence-aware `disable_plaintext` flag parsed from the server TLS
-/// options (`EPICS_PVAS_TLS_OPTIONS` → `EPICS_PVA_TLS_OPTIONS`, see
-/// [`server_tls_options`]).
-///
-/// Mirrors `parseTLSOptions` (`config.cpp:435-465` on the personal fork
-/// branch `fork/fix/tls-peer-identity-and-downgrade` `6547f25`, the only tree
-/// that has `disable_plaintext` at all): the option string is
-/// whitespace-split into `key=value` tokens (`split_into`,
-/// `config.cpp:224-239`, `tls` `b3a10bf0`) and the flag is set ONLY for the
-/// exact value `true` / `false`; an unknown value is ignored and a later
-/// token wins over an earlier one. Returns `None` when no
-/// `disable_plaintext=` token is present, so
-/// [`crate::server_native::PvaServerConfig::with_env`] preserves a
-/// caller-supplied value rather than forcing it to the default — the same
-/// `PickOne`-style presence rule the port helpers use.
-pub fn server_tls_disable_plaintext_opt() -> Option<bool> {
-    let mut out = None;
-    for tok in server_tls_options().split_ascii_whitespace() {
-        match tok.split_once('=') {
-            Some(("disable_plaintext", "true")) => out = Some(true),
-            Some(("disable_plaintext", "false")) => out = Some(false),
-            // Unknown value (or some other key) — pvxs logs + ignores,
-            // leaving the field unchanged.
-            _ => {}
+/// What [`server_tls_options`] says; `None` where it says nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ServerTlsOptions {
+    pub(crate) require_client_cert: Option<bool>,
+    pub(crate) disable_plaintext: Option<bool>,
+}
+
+impl ServerTlsOptions {
+    /// `parseTLSOptions` (`config.cpp:435-465`, `tls` `b3a10bf0`): `key=value`
+    /// tokens between whitespace, the later of two counts, and a key it does
+    /// not know is logged and ignored. A value it does not know pvxs ignores
+    /// too; here it is an error, as each option is a protection someone asked
+    /// for.
+    ///
+    /// `disable_plaintext` is on no branch of upstream pvxs. It takes `true`
+    /// and `false`, and what pvxs's `parse_bool` (`config.cpp:276-287`) takes:
+    /// `YES`, `NO`, `1` and `0`.
+    pub(crate) fn from_env() -> Result<Self, String> {
+        let (options, variable) = server_tls_options_and_variable();
+        let mut read = Self::default();
+        for option in options.split_ascii_whitespace() {
+            let (key, value) = option.split_once('=').unwrap_or((option, ""));
+            let is = |spellings: &[&str]| spellings.iter().any(|s| value.eq_ignore_ascii_case(s));
+            let (setting, known, expected) = match key {
+                "client_cert" => (
+                    &mut read.require_client_cert,
+                    match value {
+                        "require" => Some(true),
+                        "optional" => Some(false),
+                        _ => None,
+                    },
+                    "require or optional",
+                ),
+                "disable_plaintext" => (
+                    &mut read.disable_plaintext,
+                    match value {
+                        _ if is(&["true", "yes", "1"]) => Some(true),
+                        _ if is(&["false", "no", "0"]) => Some(false),
+                        _ => None,
+                    },
+                    "true or false",
+                ),
+                _ => {
+                    crate::pvxs_log::log(
+                        crate::pvxs_log::CONFIG,
+                        crate::pvxs_log::Level::Warn,
+                        format_args!("{variable}: ignore unknown TLS option key {option}"),
+                    );
+                    continue;
+                }
+            };
+            *setting =
+                Some(known.ok_or_else(|| {
+                    format!("{variable}: the value of `{option}` is not {expected}")
+                })?);
         }
+        Ok(read)
     }
-    out
+}
+
+/// `disable_plaintext` in the server TLS options
+/// (`EPICS_PVAS_TLS_OPTIONS` → `EPICS_PVA_TLS_OPTIONS`, see
+/// [`server_tls_options`]); `None` when they do not name it. Options that
+/// cannot be read, which
+/// [`with_tls_env`](crate::server_native::PvaServerConfig::with_tls_env)
+/// refuses, count as `true`.
+pub fn server_tls_disable_plaintext_opt() -> Option<bool> {
+    ServerTlsOptions::from_env().map_or(Some(true), |options| options.disable_plaintext)
 }
 
 /// Non-pvxs fallback password for a client-side TLS keychain.
@@ -2532,52 +2578,93 @@ mod tests {
         assert_eq!(server_tls_options(), "client_cert=require \u{FFFD}");
     }
 
-    /// `disable_plaintext` is parsed out of the server TLS options the way
-    /// `parseTLSOptions` does (config.cpp:453-460 on the fork branch
-    /// `fork/fix/tls-peer-identity-and-downgrade` `6547f25`): `true` /
-    /// `false` set the flag, an unknown value is ignored, and an absent key
-    /// yields `None` so `with_env` preserves the caller value.
-    fn disable_plaintext_is(pvas: Option<&str>, want: Option<bool>) {
-        if own_process::rerun_with_env(&[
-            ("EPICS_PVAS_TLS_OPTIONS", pvas),
-            ("EPICS_PVA_TLS_OPTIONS", None),
-        ]) {
+    /// What `EPICS_PVAS_TLS_OPTIONS=value` says, and what the log says of it.
+    fn tls_options(value: &str) -> (Result<ServerTlsOptions, String>, Vec<String>) {
+        // SAFETY: no other thread of the child reads the environment.
+        unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", value) };
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        (ServerTlsOptions::from_env(), errlog.finish())
+    }
+
+    fn options(client: Option<bool>, plaintext: Option<bool>) -> ServerTlsOptions {
+        ServerTlsOptions {
+            require_client_cert: client,
+            disable_plaintext: plaintext,
+        }
+    }
+
+    #[test]
+    fn tls_options_that_can_be_read() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
             return;
         }
-        assert_eq!(
-            server_tls_disable_plaintext_opt(),
-            want,
-            "EPICS_PVAS_TLS_OPTIONS={pvas:?}"
-        );
+        let (on, off) = (Some(true), Some(false));
+        for (value, want) in [
+            ("", options(None, None)),
+            ("client_cert=require", options(on, None)),
+            ("client_cert=optional", options(off, None)),
+            ("disable_plaintext=true", options(None, on)),
+            ("disable_plaintext=True", options(None, on)),
+            ("disable_plaintext=yes", options(None, on)),
+            ("disable_plaintext=YES", options(None, on)),
+            ("disable_plaintext=1", options(None, on)),
+            ("disable_plaintext=false", options(None, off)),
+            ("disable_plaintext=no", options(None, off)),
+            ("disable_plaintext=0", options(None, off)),
+            (
+                "client_cert=require\t disable_plaintext=yes",
+                options(on, on),
+            ),
+            // The later one counts, as in pvxs.
+            (
+                "client_cert=require client_cert=optional",
+                options(off, None),
+            ),
+            (
+                "disable_plaintext=no disable_plaintext=yes",
+                options(None, on),
+            ),
+        ] {
+            assert_eq!(tls_options(value), (Ok(want), Vec::new()), "{value:?}");
+        }
     }
 
     #[test]
-    fn disable_plaintext_without_options_is_none() {
-        disable_plaintext_is(None, None);
+    fn a_tls_option_value_that_cannot_be_read_is_an_error() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        for option in [
+            "disable_plaintext=on",
+            "disable_plaintext=",
+            "disable_plaintext",
+            "client_cert=yes",
+            "client_cert=required",
+            "client_cert=Require",
+            "client_cert",
+            "client_cert=require,disable_plaintext=true",
+        ] {
+            let value = format!("{option} client_cert=optional disable_plaintext=no");
+            let refused = tls_options(&value).0.expect_err(option);
+            assert!(refused.contains(&format!("`{option}`")), "{refused}");
+            assert!(refused.contains("EPICS_PVAS_TLS_OPTIONS"), "{refused}");
+            assert_eq!(server_tls_disable_plaintext_opt(), Some(true), "{option}");
+        }
     }
 
     #[test]
-    fn disable_plaintext_without_its_key_is_none() {
-        disable_plaintext_is(Some("client_cert=require"), None);
-    }
-
-    #[test]
-    fn disable_plaintext_true_beside_other_tokens() {
-        disable_plaintext_is(
-            Some("client_cert=require disable_plaintext=true"),
-            Some(true),
-        );
-    }
-
-    #[test]
-    fn disable_plaintext_false() {
-        disable_plaintext_is(Some("disable_plaintext=false"), Some(false));
-    }
-
-    /// pvxs logs and leaves the field unchanged.
-    #[test]
-    fn disable_plaintext_unknown_value_is_ignored() {
-        disable_plaintext_is(Some("disable_plaintext=maybe"), None);
+    fn a_tls_option_key_that_is_not_known_is_logged_and_ignored() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        for option in ["disable-plaintext=yes", "no_client_cert=require", "tls"] {
+            let (read, logged) = tls_options(option);
+            assert_eq!(read, Ok(options(None, None)), "{option}");
+            let [line] = &logged[..] else {
+                panic!("one warning, not {logged:?}");
+            };
+            assert!(line.contains(option), "{line}");
+        }
     }
 
     /// server TLS keychain resolves PVAS-first, then shared PVA (pvxs

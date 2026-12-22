@@ -77,6 +77,7 @@ use epics_ca_rs::client::{Arrival, DbrType};
 use epics_ca_rs::protocol::{DBE_LOG, DBE_PROPERTY, ECA_DISCONN, ECA_DISCONNCHID};
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::AccessRightsNotifier;
+use futures_util::FutureExt;
 use tokio::sync::{RwLock, watch};
 
 use crate::error::{BridgeError, BridgeResult};
@@ -3703,22 +3704,45 @@ fn build_write_hook(
                         PvWrite::AlarmAck(AlarmAck::Transient, levels) => (DBR_PUT_ACKT, levels),
                         PvWrite::AlarmAck(AlarmAck::Severity, levels) => (DBR_PUT_ACKS, levels),
                     };
+                    // C has a native value there whatever was read
+                    // (gatePv.cc:1732-1736, :1789-1794). The get goes ahead
+                    // of the put on its circuit, to be answered before it.
+                    let get = if old_is_string
+                        && channel
+                            .native_field_type()
+                            .is_ok_and(|native| native != DbFieldType::String)
+                    {
+                        // Boxed, or the task of every put has room for it.
+                        let get = class_get(&channel, DbFieldType::time_dbr_type).await;
+                        get.ok().map(Box::pin)
+                    } else {
+                        None
+                    };
+                    let replaced = async move { get?.await.ok() };
                     let Some(done) = done else {
                         let sent = channel.put_as_dbr_nowait(dbr_type, value).await;
-                        reactor.spawn(client_write.record(sent.is_ok()));
+                        let ok = sent.is_ok();
+                        reactor.spawn(async move {
+                            client_write.record(ok, replaced.await).await;
+                        });
                         return sent;
                     };
                     let completion = match channel.put_as_dbr_with_completion(dbr_type, value).await
                     {
                         Ok(completion) => completion,
                         Err(e) => {
-                            reactor.spawn(client_write.record(false));
+                            reactor.spawn(async move {
+                                client_write.record(false, replaced.await).await;
+                            });
                             return Err(e);
                         }
                     };
                     reactor.spawn(async move {
                         let result = completion.await;
-                        client_write.record(result.is_ok()).await;
+                        // The client waits, and a get the put has passed
+                        // may answer the new value.
+                        let replaced = replaced.now_or_never().flatten();
+                        client_write.record(result.is_ok(), replaced).await;
                         put_callback_ended(done, result);
                     });
                     Ok(())
@@ -3824,7 +3848,11 @@ impl ClientWrite {
     }
 
     /// The upstream outcome of the write, for the put log and the put count.
-    async fn record(self, ok: bool) {
+    /// `replaced`, if upstream was asked, is the value it replaced.
+    async fn record(mut self, ok: bool, replaced: Option<Snapshot>) {
+        if let Some(replaced) = replaced {
+            self.old_str = format_value_for_audit(&replaced.value, 256);
+        }
         self.log(WriteAudit::Forwarded { ok }).await;
         if ok {
             self.target.env.stats.record_put();
@@ -3851,15 +3879,17 @@ impl ClientWrite {
 /// `served_name` the cache and forwarding task register under
 /// (upstream.rs:547/944). Returns `"?"` when there is no event data
 /// ([`crate::ca_gateway::cache::GwPvEntry::cached`]), matching C's
-/// `old_value == NULL` → `acOldVal = "?"` (gateResources.cc:476-480).
-async fn cached_old_for_audit(env: &WriteHookEnv, key: &[u8]) -> String {
+/// `old_value == NULL` → `acOldVal = "?"` (gateResources.cc:476-480). Says
+/// too whether it is a string, as a read answered with one leaves it.
+async fn cached_old_for_audit(env: &WriteHookEnv, key: &[u8]) -> (String, bool) {
     let entry = env.cache.read().await.get(key);
     if let Some(entry) = entry
         && let Some(snap) = &entry.read().await.cached
     {
-        return format_value_for_audit(&snap.value, 256);
+        let is_string = matches!(snap.value, EpicsValue::String(_));
+        return (format_value_for_audit(&snap.value, 256), is_string);
     }
-    "?".to_string()
+    ("?".to_string(), false)
 }
 
 /// What happened to a client write, for the put-audit decision. The
@@ -3927,8 +3957,9 @@ fn putlog_outcome(scope: PutLogScope, audit: WriteAudit) -> Option<PutLogDecisio
 }
 
 /// Emit (or suppress) the put-audit line for one write event via the
-/// single [`putlog_outcome`] owner. `old` is the prior cached value the
-/// caller read up-front (see [`cached_old_for_audit`]). Errors from the
+/// single [`putlog_outcome`] owner. `old` is the event data
+/// ([`cached_old_for_audit`]), or what [`build_write_hook`] asked upstream
+/// for where that is a string. Errors from the
 /// log write itself are surfaced via `tracing` so a disk-full putlog
 /// doesn't silently disappear the audit trail.
 async fn emit_putlog(
@@ -4326,11 +4357,11 @@ mod tests {
         let env = dummy_env();
 
         // (a) no cache entry under the key → "?" (C: old_value == NULL).
-        assert_eq!(cached_old_for_audit(&env, b"GW:MISS").await, "?");
+        assert_eq!(cached_old_for_audit(&env, b"GW:MISS").await.0, "?");
 
         // (b) entry exists but no monitor value cached yet → "?".
         env.cache.write().await.get_or_create("GW:PV");
-        assert_eq!(cached_old_for_audit(&env, b"GW:PV").await, "?");
+        assert_eq!(cached_old_for_audit(&env, b"GW:PV").await.0, "?");
 
         // (c) entry with a cached snapshot → rendered value.
         {
@@ -4343,7 +4374,7 @@ mod tests {
                 std::time::SystemTime::now(),
             ));
         }
-        assert_eq!(cached_old_for_audit(&env, b"GW:PV").await, "24.8");
+        assert_eq!(cached_old_for_audit(&env, b"GW:PV").await.0, "24.8");
     }
 
     /// The connect budget for a manager whose upstream is a hosted server
@@ -8763,6 +8794,196 @@ ASG(NewGroup) {
         let entry = cache.read().await.get(name).expect("its entry");
         let stored = entry.read().await.cached.clone().expect("event data");
         assert_eq!(stored.value, EpicsValue::Double(5.0));
+        mgr.shutdown().await;
+    }
+
+    /// The `old=` of a put is the native value it replaces, as C's, whatever
+    /// was read last: `caput` reads an enum as `DBR_GR_ENUM`, then as
+    /// `DBR_TIME_STRING`. Upstream is asked for it once, and only then.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_put_after_a_string_read_logs_the_native_value_it_replaced() {
+        use epics_base_rs::server::database::channel_io;
+        use epics_base_rs::server::pv::{PutStarted, PvMetadata};
+        use epics_base_rs::server::snapshot::{DisplayInfo, EnumInfo};
+        use epics_base_rs::types::*;
+
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let text = |s: &str| EpicsValue::String(s.into());
+        let server = CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .pv("OLD:enum", EpicsValue::Enum(0))
+            .pv("OLD:real", EpicsValue::Double(0.0))
+            .pv("OLD:text", text(""))
+            .pv("ASK:enum", EpicsValue::Enum(0))
+            .pv("ASK:real", EpicsValue::Double(0.0))
+            .pv("ASK:text", text(""))
+            .pv("LATE:enum", EpicsValue::Enum(1))
+            .build()
+            .await
+            .expect("CA server");
+        let upstream_db = server.database().clone();
+        tokio::spawn(async move { server.run().await });
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        // A put overtakes the read a hook answers, so these only count.
+        for name in ["ASK:enum", "ASK:real", "ASK:text"] {
+            let upstream = upstream_db.find_pv(name).expect("upstream PV");
+            let (held, asked) = (Arc::downgrade(&upstream), asked.clone());
+            upstream.set_read_hook(Arc::new(move |dbr_type| {
+                asked.lock().push(dbr_type);
+                let read = held.upgrade().map(|pv| pv.snapshot());
+                Box::pin(async move { read.ok_or(CaError::Shutdown) })
+            }));
+        }
+
+        let dir = tempfile::tempdir().expect("a directory");
+        let log = dir.path().join("put.log");
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mut mgr =
+            pinned_manager_full(db.clone(), cache, CacheMode::NoCache, NO_CONNECT_DEADLINE).await;
+        mgr.write_env.putlog = Some(Arc::new(PutLog::new(log.clone())));
+        mgr.write_env.putlog_scope = PutLogScope::AllWrites;
+        for name in [
+            "OLD:enum",
+            "OLD:real",
+            "OLD:text",
+            "ASK:enum",
+            "ASK:real",
+            "ASK:text",
+            "LATE:enum",
+        ] {
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                .await
+                .expect("subscribes");
+            let pv = db.find_pv(name).expect("shadow PV");
+            until("the PV is ready", || !pv.is_pending()).await;
+        }
+
+        let state = EpicsValue::Enum;
+        let real = EpicsValue::Double;
+        let caput = [DBR_GR_ENUM, DBR_TIME_STRING].as_slice();
+        let named = ["open", "shut", "spare", "spare"];
+        let swapped = ["shut", "open", "spare", "spare"];
+        let logged = || {
+            let log = std::fs::read_to_string(&log).unwrap_or_default();
+            Vec::from_iter(log.lines().map(str::to_string))
+        };
+        let put = async |pv, value: EpicsValue, notify| {
+            let started = channel_io::put(
+                &db,
+                &channel_io::ChannelTarget::SimplePv(pv),
+                channel_io::LongStringMode::Plain,
+                value,
+                notify,
+                || WriteContext {
+                    peer: "127.0.0.1:40000".into(),
+                    ..Default::default()
+                },
+            )
+            .await;
+            match started.expect("the put is taken") {
+                PutStarted::Posted(end) if notify => Some(end),
+                PutStarted::Started(_) if !notify => None,
+                _ => panic!("the put is not forwarded"),
+            }
+        };
+        let mut lines = 0;
+        for (name, states, now, reads, old, asks) in [
+            ("enum", named, state(1), caput, "1", Some(DBR_TIME_ENUM)),
+            // The state just read bears the name another had.
+            (
+                "enum",
+                swapped,
+                state(0),
+                &caput[1..],
+                "0",
+                Some(DBR_TIME_ENUM),
+            ),
+            ("enum", named, state(3), caput, "3", Some(DBR_TIME_ENUM)),
+            ("enum", named, state(1), &[DBR_TIME_ENUM], "1", None),
+            (
+                "real",
+                named,
+                real(1.2567),
+                &[DBR_STRING],
+                "1.2567",
+                Some(DBR_TIME_DOUBLE),
+            ),
+            (
+                "real",
+                named,
+                real(1.2567),
+                &[DBR_CTRL_DOUBLE],
+                "1.2567",
+                None,
+            ),
+            ("text", named, text("txt"), &[DBR_STRING], "txt", None),
+        ] {
+            for (kind, notify) in [("OLD", false), ("OLD", true), ("ASK", false), ("ASK", true)] {
+                let name = &format!("{kind}:{name}");
+                let what = format!("{name} {now:?} read as {reads:?}, callback {notify}");
+                let upstream = upstream_db.find_pv(name).expect("upstream PV");
+                upstream.set_metadata(PvMetadata {
+                    enums: Some(EnumInfo::new(states.map(Into::into).to_vec())),
+                    display: Some(DisplayInfo {
+                        precision: 1,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+                upstream.set(now.clone());
+                let pv = db.find_pv(name).expect("shadow PV");
+                for dbr_type in reads {
+                    pv.read_snapshot(*dbr_type).await.expect("reads");
+                }
+                asked.lock().clear();
+                let new = match now {
+                    EpicsValue::Enum(_) => state(2),
+                    EpicsValue::Double(_) => real(3.0),
+                    _ => text("new"),
+                };
+                put(pv, new.clone(), notify).await;
+                until("upstream has the new value", || {
+                    upstream.snapshot().value == new
+                })
+                .await;
+                lines += 1;
+                until("the put is logged", || logged().len() == lines).await;
+                let line = logged().pop().expect("its line");
+                if kind == "OLD" {
+                    assert!(line.ends_with(&format!(" old={old} OK")), "{what}: {line}");
+                } else {
+                    let asks = Vec::from_iter(asks);
+                    until("upstream is asked", || asked.lock().len() >= asks.len()).await;
+                    assert_eq!(*asked.lock(), asks, "{what}");
+                }
+            }
+        }
+
+        // The client's callback comes with upstream's, whatever the get does.
+        let pv = db.find_pv("LATE:enum").expect("shadow PV");
+        let upstream = upstream_db.find_pv("LATE:enum").expect("upstream PV");
+        upstream.set_metadata(PvMetadata {
+            enums: Some(EnumInfo::new(named.map(Into::into).to_vec())),
+            ..Default::default()
+        });
+        pv.read_snapshot(DBR_TIME_STRING).await.expect("reads");
+        upstream.set_read_hook(Arc::new(|_| Box::pin(std::future::pending())));
+        let end = put(pv, state(2), true).await.expect("a put callback");
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, end).await;
+        assert!(matches!(ended, Ok(Ok(()))), "{ended:?}");
+        assert!(
+            logged()
+                .pop()
+                .expect("its line")
+                .ends_with(" 2 old=shut OK")
+        );
         mgr.shutdown().await;
     }
 

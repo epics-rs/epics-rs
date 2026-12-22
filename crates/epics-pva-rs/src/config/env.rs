@@ -2806,7 +2806,14 @@ mod tests {
             "auto_addr_list must be cleared after expand"
         );
         // pvxs `expandAddrList` adds them with port 0 (`config.cpp:304`).
-        let want: Vec<SocketAddr> = expand_addr_list(&[Ipv4Addr::UNSPECIFIED], 0);
+        // and `removeDups` follows (`config.cpp:636`): two addresses in one
+        // subnet give one broadcast address twice.
+        let mut want: Vec<SocketAddr> = Vec::new();
+        for addr in expand_addr_list(&[Ipv4Addr::UNSPECIFIED], 0) {
+            if !want.contains(&addr) {
+                want.push(addr);
+            }
+        }
         let got: Vec<SocketAddr> = c.address_list.iter().map(|e| e.addr).collect();
         assert_eq!(
             got, want,

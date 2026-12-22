@@ -224,9 +224,9 @@ impl AsyncUdpV4 {
     ) -> io::Result<Self> {
         let ifaces = select_ifaces(map, only);
         let mut sockets = Vec::with_capacity(ifaces.len() * 2);
-        for info in ifaces {
+        for info in &ifaces {
             sockets.push(bind_one_at(
-                &info,
+                info,
                 info.ip,
                 port,
                 port_use,
@@ -234,13 +234,14 @@ impl AsyncUdpV4 {
                 broadcast,
                 false,
             )?);
-            sockets.extend(bind_bcast_rx(
-                &info,
+            bind_bcast_rx(
+                &mut sockets,
+                info,
                 port,
                 port_use,
                 PortOrigin::Configured,
                 broadcast,
-            )?);
+            )?;
         }
         if sockets.is_empty() {
             return Err(io::Error::new(
@@ -380,24 +381,25 @@ impl AsyncUdpV4 {
                     io::Error::new(io::ErrorKind::Other, "could not read chosen UDP port")
                 })?;
             let mut sockets = vec![first];
-            let mut dropped = 0usize;
-            // A NIC is dropped when either of its sockets fails the chosen port,
-            // so a held broadcast address retries the bundle as a held unicast
-            // one does.
-            let mut drop_nic = |info: &IfaceInfo, e: io::Error| {
-                dropped += 1;
+            let mut bind_failed = |info: &IfaceInfo, e: io::Error| {
                 tracing::debug!(
                     target: "epics_base_rs::net",
                     iface = %info.ip,
                     port = chosen_port,
                     error = %e,
-                    "dropping NIC: same-port bind failed"
+                    "same-port bind failed"
                 );
                 last_drop = Some((info.ip, e));
             };
-            match bind_bcast_rx(first_info, chosen_port, port_use, origin, broadcast) {
-                Ok(rx) => sockets.extend(rx),
-                Err(e) => drop_nic(first_info, e),
+            if let Err(e) = bind_bcast_rx(
+                &mut sockets,
+                first_info,
+                chosen_port,
+                port_use,
+                origin,
+                broadcast,
+            ) {
+                bind_failed(first_info, e);
             }
             for info in iter {
                 // The caller's role, not the number: an `Exclusive` bundle's
@@ -414,19 +416,20 @@ impl AsyncUdpV4 {
                 )
                 .and_then(|nic| {
                     sockets.push(nic);
-                    sockets.extend(bind_bcast_rx(
-                        info,
-                        chosen_port,
-                        port_use,
-                        origin,
-                        broadcast,
-                    )?);
-                    Ok(())
+                    bind_bcast_rx(&mut sockets, info, chosen_port, port_use, origin, broadcast)
                 });
                 if let Err(e) = bound {
-                    drop_nic(info, e);
+                    bind_failed(info, e);
                 }
             }
+            // A NIC is dropped when either of its addresses is not bound at
+            // the chosen port, so a held broadcast address retries the bundle
+            // as a held unicast one does.
+            let covered = |info: &&IfaceInfo| {
+                bound_at(&sockets, info.ip, false)
+                    && bcast_rx_addr(info).is_none_or(|bcast| bound_at(&sockets, bcast, true))
+            };
+            let dropped = total_nics - up_first.iter().filter(covered).count();
             if dropped == 0 {
                 return Ok(Self::from_sockets(sockets));
             }
@@ -1257,36 +1260,50 @@ fn select_ifaces(map: &IfaceMap, only: Option<&[Ipv4Addr]>) -> Vec<IfaceInfo> {
 /// broadcast address are delivered ONLY to a socket bound to the broadcast
 /// address itself or to INADDR_ANY. Mirror EPICS-base rsrv
 /// (`caservertask.c:671-709`) and bind a second RX-only socket to each NIC's
-/// [`IfaceInfo::rx_broadcast`] so PVA/CA SEARCH bursts sent to e.g.
+/// [`bcast_rx_addr`] so PVA/CA SEARCH bursts sent to e.g.
 /// `192.168.1.255:5076` reach the responder; pvxs instead takes them on its
-/// wildcard collector (`udp_collector.cpp:140-151`). Windows: Winsock delivers subnet broadcasts to the
-/// unicast-bound socket, so the extra bind is unnecessary and skipped.
-/// Loopback has no broadcast. A failure is the caller's: pvxs's broadcast
-/// listener rides the collector's one wildcard socket, whose failed bind
-/// throws (`udp_collector.cpp:151`).
-#[cfg(not(target_os = "windows"))]
+/// wildcard collector (`udp_collector.cpp:140-151`). A failure is the
+/// caller's: pvxs's broadcast listener rides the collector's one wildcard
+/// socket, whose failed bind throws (`udp_collector.cpp:151`).
+///
+/// Two addresses in one subnet share a broadcast address, which one bundle
+/// can bind only once per port. It belongs to the first NIC that bound it, so
+/// one that could not leaves it to the next.
 fn bind_bcast_rx(
+    sockets: &mut Vec<NicSocket>,
     info: &IfaceInfo,
     port: u16,
     port_use: PortUse,
     origin: PortOrigin,
     broadcast: bool,
-) -> io::Result<Option<NicSocket>> {
-    let Some(bcast) = info.rx_broadcast() else {
-        return Ok(None);
-    };
-    bind_one_at(info, bcast, port, port_use, origin, broadcast, true).map(Some)
+) -> io::Result<()> {
+    if let Some(bcast) = bcast_rx_addr(info)
+        && !bound_at(sockets, bcast, true)
+    {
+        sockets.push(bind_one_at(
+            info, bcast, port, port_use, origin, broadcast, true,
+        )?);
+    }
+    Ok(())
 }
 
-#[cfg(target_os = "windows")]
-fn bind_bcast_rx(
-    _info: &IfaceInfo,
-    _port: u16,
-    _port_use: PortUse,
-    _origin: PortOrigin,
-    _broadcast: bool,
-) -> io::Result<Option<NicSocket>> {
-    Ok(None)
+/// The broadcast address `info` needs a socket of its own on: none on
+/// loopback, which has no broadcast, nor on Windows, where Winsock delivers
+/// subnet broadcasts to the unicast-bound socket.
+fn bcast_rx_addr(info: &IfaceInfo) -> Option<Ipv4Addr> {
+    if cfg!(windows) {
+        None
+    } else {
+        info.rx_broadcast()
+    }
+}
+
+/// Whether one of `sockets` is bound to `ip` in the role `rx_only_bcast` says:
+/// one NIC's own address can be another's broadcast address.
+fn bound_at(sockets: &[NicSocket], ip: Ipv4Addr, rx_only_bcast: bool) -> bool {
+    sockets.iter().any(|n| {
+        n.rx_only_bcast == rx_only_bcast && n.sock.local_addr().is_ok_and(|a| a.ip() == ip)
+    })
 }
 
 /// Bind to an arbitrary IPv4 address while keeping the NIC metadata
@@ -1335,8 +1352,10 @@ fn bind_one_at(
     sock.set_nonblocking(true)?;
     let bind_addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(bind_ip, port));
     #[cfg(test)]
-    tests::BEFORE_BIND
-        .with_borrow_mut(|hook| hook.as_mut().map(|h| h(bind_ip, port, rx_only_bcast)));
+    tests::BEFORE_BIND.with_borrow_mut(|hook| {
+        hook.as_mut()
+            .map(|h| h(&sock, bind_ip, port, rx_only_bcast))
+    });
     port_use.bind(&sock, bind_addr, origin)?;
     let std_sock: std::net::UdpSocket = sock.into();
     let tokio_sock = UdpSocket::from_std(std_sock)?;
@@ -1376,11 +1395,11 @@ mod tests {
     use super::*;
     use crate::net::fanout::port_held;
 
-    type BindHook = Box<dyn FnMut(Ipv4Addr, u16, bool)>;
+    type BindHook = Box<dyn FnMut(&Socket, Ipv4Addr, u16, bool)>;
 
     thread_local! {
-        /// Called with each address and port `bind_one_at` is about to bind,
-        /// and whether it is a broadcast-RX socket.
+        /// Called with each socket `bind_one_at` is about to bind, its
+        /// address and port, and whether it is a broadcast-RX socket.
         pub(super) static BEFORE_BIND: std::cell::RefCell<Option<BindHook>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -1389,16 +1408,19 @@ mod tests {
     // broadcasts to the unicast socket and rsrv binds no broadcast socket on
     // WIN32 (caservertask.c:670-710), so there is no such bind to hold.
 
-    /// The broadcast-capable NICs, in the order the ephemeral bundle binds them.
+    /// The broadcast addresses the ephemeral bundle binds, in its order.
     #[cfg(not(windows))]
     fn bcast_nics() -> Vec<Ipv4Addr> {
         let map = IfaceMap::new().expect("iface map");
         let mut ifaces = select_ifaces(&map, None);
         ifaces.sort_by_key(|i| !i.up_non_loopback);
-        ifaces
-            .into_iter()
-            .filter_map(|i| i.rx_broadcast())
-            .collect()
+        let mut bcasts = Vec::new();
+        for bcast in ifaces.iter().filter_map(bcast_rx_addr) {
+            if !bcasts.contains(&bcast) {
+                bcasts.push(bcast);
+            }
+        }
+        bcasts
     }
 
     /// A held NIC address fails a fixed-port bind rather than leaving that
@@ -1435,7 +1457,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let log = seen.clone();
         let mut held = Vec::new();
-        BEFORE_BIND.set(Some(Box::new(move |bcast, port, rx_only_bcast| {
+        BEFORE_BIND.set(Some(Box::new(move |_, bcast, port, rx_only_bcast| {
             if !rx_only_bcast {
                 return;
             }
@@ -1494,7 +1516,7 @@ mod tests {
         let held_port = std::rc::Rc::new(std::cell::Cell::new(None));
         let log = held_port.clone();
         let mut held = None;
-        BEFORE_BIND.set(Some(Box::new(move |ip, port, rx_only_bcast| {
+        BEFORE_BIND.set(Some(Box::new(move |_, ip, port, rx_only_bcast| {
             if held.is_some() {
                 return;
             }
@@ -2069,6 +2091,142 @@ mod tests {
             drops, 0,
             "freshly-bound socket must report 0 drops; got {drops}"
         );
+    }
+
+    /// The interfaces of this thread while it lives: `PORT_NIC`, on which an
+    /// ephemeral bundle picks its port, then `FIRST` and `SECOND` in one
+    /// subnet, as `ip addr add` twice on one NIC gives.
+    #[cfg(target_os = "linux")]
+    struct SharedSubnet {
+        /// The port of each attempt to bind the shared broadcast address.
+        tries: std::rc::Rc<std::cell::RefCell<Vec<u16>>>,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SharedSubnet {
+        const PORT_NIC: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+        const FIRST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 5);
+        const SECOND: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 6);
+        const BCAST: Ipv4Addr = Ipv4Addr::new(203, 0, 113, 255);
+        const NICS: [Ipv4Addr; 3] = [Self::PORT_NIC, Self::FIRST, Self::SECOND];
+
+        /// `binds` says of each bind, by its address, whether the host has
+        /// that address.
+        fn new(mut binds: impl FnMut(Ipv4Addr) -> bool + 'static) -> Self {
+            let nic = |ip: Ipv4Addr| IfaceInfo {
+                index: 2,
+                name: "d0".to_string(),
+                ip,
+                netmask: Ipv4Addr::new(255, 255, 255, 0),
+                broadcast: Some(Ipv4Addr::from(u32::from(ip) | 0xff)),
+                up_non_loopback: true,
+            };
+            crate::net::iface_map::TEST_IFACES.set(Some(Self::NICS.map(nic).to_vec()));
+            let tries = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let log = tries.clone();
+            BEFORE_BIND.set(Some(Box::new(move |sock, ip, port, _| {
+                if ip == Self::BCAST {
+                    log.borrow_mut().push(port);
+                }
+                sock.set_freebind(binds(ip)).expect("IP_FREEBIND");
+            })));
+            Self { tries }
+        }
+
+        /// The NICs `bundle` has a socket on the shared broadcast address for.
+        fn owners(bundle: &AsyncUdpV4) -> Vec<Ipv4Addr> {
+            let on_bcast = |n: &&NicSocket| n.sock.local_addr().unwrap().ip() == Self::BCAST;
+            bundle
+                .ifaces()
+                .iter()
+                .filter(on_bcast)
+                .map(|n| n.iface_ip)
+                .collect()
+        }
+
+        fn ephemeral() -> AsyncUdpV4 {
+            AsyncUdpV4::bind_ephemeral_same_port_on_interfaces(
+                &Self::NICS,
+                PortUse::Exclusive,
+                true,
+            )
+            .expect("bundle")
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for SharedSubnet {
+        fn drop(&mut self) {
+            BEFORE_BIND.take();
+            crate::net::iface_map::TEST_IFACES.take();
+        }
+    }
+
+    // RTEMS-EXEC-MODEL-ALLOW(4): the shared-broadcast tests, for the reason at
+    // the head of this file.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_shared_broadcast_passes_on_when_the_first_address_does_not_bind() {
+        let _nics = SharedSubnet::new(|ip| ip != SharedSubnet::FIRST);
+        let bundle = SharedSubnet::ephemeral();
+        assert_eq!(SharedSubnet::owners(&bundle), [SharedSubnet::SECOND]);
+    }
+
+    /// The bundle then lacks nothing, so it keeps its port.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_shared_broadcast_passes_on_when_its_first_bind_fails() {
+        let mut refused = false;
+        let nics = SharedSubnet::new(move |ip| {
+            ip != SharedSubnet::BCAST || std::mem::replace(&mut refused, true)
+        });
+        let bundle = SharedSubnet::ephemeral();
+        assert_eq!(SharedSubnet::owners(&bundle), [SharedSubnet::SECOND]);
+        let port = bundle.local_addrs()[0].port();
+        assert_eq!(*nics.tries.borrow(), [port, port]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_shared_broadcast_is_bound_once_by_every_constructor() {
+        let nics = SharedSubnet::new(|_| true);
+        let once = |bundle: AsyncUdpV4| {
+            assert_eq!(SharedSubnet::owners(&bundle), [SharedSubnet::FIRST]);
+            assert_eq!(nics.tries.take(), [bundle.local_addrs()[0].port()]);
+        };
+        let (_holder, port) = crate::net::fanout::held_fanout_port();
+        once(AsyncUdpV4::bind(port, PortUse::Shared, true).expect("bind"));
+        once(
+            AsyncUdpV4::bind_on_interfaces(&SharedSubnet::NICS, port, PortUse::Shared, true)
+                .expect("bind_on_interfaces"),
+        );
+        once(SharedSubnet::ephemeral());
+    }
+
+    /// A /32 whose address is another NIC's broadcast address: neither one's
+    /// socket there stands in for the other's, whichever is bound first.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_nic_and_the_broadcast_at_its_address_need_a_socket_each() {
+        let nics = SharedSubnet::new(|_| true);
+        crate::net::iface_map::TEST_IFACES.with_borrow_mut(|ifaces| {
+            let last = ifaces.as_mut().unwrap().last_mut().unwrap();
+            (last.ip, last.netmask) = (SharedSubnet::BCAST, Ipv4Addr::BROADCAST);
+        });
+        let (_holder, port) = crate::net::fanout::held_fanout_port();
+        for owners in [
+            [SharedSubnet::FIRST, SharedSubnet::BCAST],
+            [SharedSubnet::BCAST, SharedSubnet::FIRST],
+        ] {
+            let only = [SharedSubnet::PORT_NIC, owners[0], owners[1]];
+            let shared = AsyncUdpV4::bind_on_interfaces(&only, port, PortUse::Shared, true);
+            assert_eq!(SharedSubnet::owners(&shared.expect("shared")), owners);
+            nics.tries.take();
+            AsyncUdpV4::bind_ephemeral_same_port_on_interfaces(&only, PortUse::Exclusive, true)
+                .expect("exclusive");
+            // Only one of the two can bind, so no attempt is complete.
+            assert_eq!(nics.tries.take().len(), 2 * AsyncUdpV4::BUNDLE_ATTEMPTS);
+        }
     }
 
     /// A socket whose read fails is passed over for the rest: a datagram

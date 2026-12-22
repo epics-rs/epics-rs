@@ -181,6 +181,11 @@ pub fn getopt_cut(
     None
 }
 
+/// `argv` as [`Getopt::respell`] writes it for clap, by the options of `spec`.
+pub fn respell(spec: &clap::Command, argv: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    getopt(spec, &[]).respell(argv)
+}
+
 /// The options of `spec` as `getopt` knows them, the `terminals` left out.
 ///
 /// A spec whose values trail the PV name is C's `putenv("POSIXLY_CORRECT=")`
@@ -919,7 +924,7 @@ impl CTool {
     {
         assert_repeatable(&cmd);
         let argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
-        let argv = getopt(&cmd, &[]).respell(&argv);
+        let argv = respell(&cmd, &argv);
         let error = match cmd.clone().try_get_matches_from(&argv) {
             Ok(matches) => {
                 return Parsed {

@@ -277,6 +277,8 @@ impl Args {
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
+        let argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
+        let argv = copt::respell(&Self::command(), &argv);
         let matches = Self::command()
             .mut_args(|a| {
                 // The rule is getopt's `:`, so it is about an OPTION's
@@ -1943,6 +1945,21 @@ mod tests {
             Args::from_argv(["softIoc", "-q"]).is_err(),
             "a refused option must not become the st.cmd name"
         );
+    }
+
+    /// Attached to a short option, an `=` is part of the value to getopt.
+    #[test]
+    fn an_equals_attached_to_a_short_option_is_part_of_its_value() {
+        let args = Args::from_argv(["softIoc", "-m=a", "-d=x.db", "-D=y.dbd", "-a=z.acf", "-x="])
+            .expect("every option has a value");
+        assert_eq!(args.macros, ["=a"]);
+        assert_eq!(args.db_files, ["=x.db"]);
+        assert_eq!(args.dbd, ["=y.dbd"]);
+        assert_eq!(args.acf, ["=z.acf"]);
+        assert_eq!(args.exit_prefix, ["="]);
+        let args = Args::from_argv(["softIoc", "-dx.db", "--mdns=name"]).unwrap();
+        assert_eq!(args.db_files, ["x.db"]);
+        assert_eq!(args.mdns.as_deref(), Some("name"));
     }
 
     /// C's getopt names the OPTION LETTER in both of its diagnostics, and

@@ -210,6 +210,15 @@ pub async fn install_signal_handlers(in_fg_mode: bool) -> ShutdownSignal {
         }
     }
 
+    // Ignored, as a parent can leave it, a dead child is gone before
+    // `child::ProcessTree::reap` has its exit status and its group.
+    // SAFETY: disposition-only (SIG_DFL); no userspace handler.
+    unsafe {
+        if let Err(e) = signal(Signal::SIGCHLD, SigHandler::SigDfl) {
+            tracing::error!(error = %e, "procserv-rs: unable to reset SIGCHLD; continuing");
+        }
+    }
+
     // C `procServ.cc:503-509`: in foreground mode both SIGINT and
     // SIGQUIT are SIG_IGN, so the console's ^C / ^\ belong to the
     // operator's session and never reach the supervisor as a shutdown.

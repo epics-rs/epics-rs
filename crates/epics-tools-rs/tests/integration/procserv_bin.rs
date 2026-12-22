@@ -259,3 +259,17 @@ fn a_time_format_is_that_of_strftime() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("<XYZ>@@@ Current time: XYZ "), "{stdout}");
 }
+
+#[test]
+fn a_parent_that_ignores_sigchld_hides_no_exit_status() {
+    let options = ["-f", "-q", "--oneshot", "--holdoff", "0", "0"];
+    let mut server = procserv(&[&options[..], &["/bin/sh", "-c", "exit 5"]].concat());
+    // SAFETY: `signal` is async-signal-safe.
+    unsafe {
+        server.pre_exec(|| {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    assert_eq!(server.status().unwrap().code(), Some(5));
+}

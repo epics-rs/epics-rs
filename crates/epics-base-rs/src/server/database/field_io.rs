@@ -3438,6 +3438,7 @@ impl PvDatabase {
                 if alarm {
                     set_empty_request_alarm(&mut instance);
                 }
+                instance.record.on_put(field);
                 Ok(())
             }
             Ok(PutRequest::Write(v)) => {

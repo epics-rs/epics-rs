@@ -4238,7 +4238,8 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         Ok(())
     }
 
-    /// Hook called after a successful put_field.
+    /// Hook called after a successful put_field, and after a put that succeeds
+    /// with nothing to store: C's `dbPut` runs `special()` for that one too.
     fn on_put(&mut self, _field: &str) {}
 
     /// Whether a put to `field` names a subroutine that must resolve in the

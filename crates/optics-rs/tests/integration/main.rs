@@ -26,6 +26,7 @@ mod orient_reads_monitor_vars;
 mod pf4_runs_the_c_states;
 mod record_seam_gate;
 mod sncqxbpm_runs_the_c_states;
+mod table_acts_on_a_put_of_no_elements;
 mod table_init_counts_a_pva_limit_axis;
 mod table_init_reads_its_motors;
 mod table_init_reads_only_what_c_reads;

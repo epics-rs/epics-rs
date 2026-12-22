@@ -51,6 +51,7 @@ use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 use super::config::PvaServerConfig;
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
 use super::search::Claims;
+use super::search_engine::Transports;
 use super::source::{ChannelControl, ChannelInvalidator, DynSource, MonitorStream, OpError};
 use crate::liveness_clock::LivenessClock;
 
@@ -7951,29 +7952,23 @@ async fn handle_tcp_search(
         ));
     };
 
-    // Default protocol on TCP is "tcp" (or "tls" when TLS is in use); it
-    // names the transport advertised back in the SEARCH_RESPONSE.
-    let protocol: &'static str = if config.tls.is_some() { "tls" } else { "tcp" };
-    // Port advertised for `protocol`: a TLS server steers the client to its
-    // TLS listener (`config.tls_port`, stamped to the bound port at start()),
-    // as pvxs-tls does; plain TCP names the port this connection came in on,
-    // as pvxs 1.5.3 does (`iface->bind_addr.port()`, serverchan.cpp:241).
-    let advertised_port = if config.tls.is_some() {
-        config.tls_port
+    // Plaintext is on the port this connection came in on, as pvxs names it
+    // (`iface->bind_addr.port()`, serverchan.cpp:241), unless that is the TLS
+    // listener.
+    let tcp_port = if config.tls.is_some() && local_port == config.tls_port {
+        config.tcp_port
     } else {
         local_port
     };
-    // Match WITHOUT the UDP protocol gate. pvxs `handle_SEARCH` parses the
-    // SEARCH protocol strings into `foundtcp` but never consults it before
-    // calling every source's `onSearch` (serverchan.cpp:184-244): on an
-    // established circuit the transport was already negotiated at connect
-    // time, so a SEARCH payload's protocol list (e.g. `["tls"]` arriving on
-    // a plaintext TCP circuit) must NOT suppress matches. The byte-exact
-    // protocol gate stays on the v4/v6 UDP responders (a broadcast SEARCH
-    // must not pull `found=1` from a server that does not speak the
-    // requested transport). pvxs fills `Search::source` from the TCP peer
-    // (serverchan.cpp:197-222), so a source can still scope advertisement
-    // by the established peer endpoint.
+    let transports = Transports::of(config, tcp_port);
+    // A circuit already has its transport, so a SEARCH on it that offers none
+    // of the server's still learns of its names, unlike a broadcast one:
+    // pvxs reads `foundtcp` and calls every `onSearch` all the same
+    // (serverchan.cpp:184-244). It fills `Search::source` from the TCP peer
+    // (serverchan.cpp:197-222).
+    let transport = transports
+        .answer(&req.protocols)
+        .unwrap_or(transports.announced());
     let matched = claims.of(&req, peer, reactor);
     // pvxs `serverchan.cpp:230-231`: emit the response only when
     // there's a match OR MustReply was set. Skip otherwise to
@@ -7982,10 +7977,10 @@ async fn handle_tcp_search(
         let response = super::search::build_search_response_proto(
             config.guid,
             req.seq,
-            advertised_port,
+            transport.port,
             &matched,
             req.byte_order,
-            protocol,
+            transport.protocol,
         );
         let _ = tx.send(response).await;
     }

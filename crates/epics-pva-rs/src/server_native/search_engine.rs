@@ -334,6 +334,92 @@ pub(crate) fn send_from_v4<S: std::os::fd::AsFd>(
     }
 }
 
+/// Whether a server of `config` serves a plaintext peer: `disable_plaintext`
+/// closes that only on a server that has TLS to serve instead.
+pub(crate) fn serves_plaintext(config: &super::config::PvaServerConfig) -> bool {
+    config.tls.is_none() || !config.disable_plaintext
+}
+
+/// The transports a server accepts circuits on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Transports {
+    Tcp(u16),
+    Tls(u16),
+    Both { tcp: u16, tls: u16 },
+}
+
+/// A transport and its port, as SEARCH replies and beacons name them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Transport {
+    pub(crate) protocol: &'static str,
+    pub(crate) port: u16,
+}
+
+impl Transports {
+    /// Those of a server of `config` whose plaintext port is `tcp`.
+    pub(crate) fn of(config: &super::config::PvaServerConfig, tcp: u16) -> Self {
+        let tls = config.tls_port;
+        match (config.tls.is_some(), serves_plaintext(config)) {
+            (false, _) => Self::Tcp(tcp),
+            (true, true) => Self::Both { tcp, tls },
+            (true, false) => Self::Tls(tls),
+        }
+    }
+
+    fn tcp(self) -> Option<Transport> {
+        match self {
+            Self::Tcp(port) | Self::Both { tcp: port, .. } => Some(Transport {
+                protocol: "tcp",
+                port,
+            }),
+            Self::Tls(_) => None,
+        }
+    }
+
+    fn tls(self) -> Option<Transport> {
+        match self {
+            Self::Tls(port) | Self::Both { tls: port, .. } => Some(Transport {
+                protocol: "tls",
+                port,
+            }),
+            Self::Tcp(_) => None,
+        }
+    }
+
+    /// Where a client whose SEARCH offers `offered` connects: TLS if it
+    /// offers it, plaintext if not, and nowhere on a server without
+    /// plaintext.
+    pub(crate) fn answer(self, offered: &[Vec<u8>]) -> Option<Transport> {
+        self.tls()
+            .filter(|tls| tls.offered_in(offered))
+            .or(self.tcp())
+    }
+
+    /// What names the server to everyone: a beacon, or the reply a
+    /// MustReply SEARCH gets from a server with no answer for it.
+    pub(crate) fn announced(self) -> Transport {
+        match self {
+            Self::Tcp(port) | Self::Both { tcp: port, .. } => Transport {
+                protocol: "tcp",
+                port,
+            },
+            Self::Tls(port) => Transport {
+                protocol: "tls",
+                port,
+            },
+        }
+    }
+}
+
+impl Transport {
+    /// Compared as the raw bytes a peer sent, as pvxs does
+    /// (`udp_collector.cpp:414-418`): neither an empty list nor an entry that
+    /// is not UTF-8 stands for any transport.
+    fn offered_in(&self, offered: &[Vec<u8>]) -> bool {
+        offered.iter().any(|p| p == self.protocol.as_bytes())
+    }
+}
+
 /// What a started server answers a SEARCH with: pvxs's search listeners and
 /// `onSearch`, which exist only from `Server::Pvt::start`
 /// (`server.cpp:555-599`). A bound collector reads without one.
@@ -342,10 +428,8 @@ pub(crate) struct SearchReplier {
     pub(crate) claims: Arc<Claims>,
     /// Where what a SEARCH answer leaves behind runs.
     pub(crate) reactor: Reactor,
-    /// The port advertised for `protocol`.
-    pub(crate) tcp_port: u16,
+    pub(crate) transports: Transports,
     pub(crate) guid: [u8; 12],
-    pub(crate) protocol: &'static str,
 }
 
 /// Answer one SEARCH a collector delivered, from that collector's socket;
@@ -412,9 +496,8 @@ pub(crate) fn process_search_datagram(
     let Some(SearchReplier {
         claims,
         reactor,
-        tcp_port,
+        transports,
         guid,
-        protocol,
     }) = replier
     else {
         return out_dgs;
@@ -467,13 +550,11 @@ pub(crate) fn process_search_datagram(
                     reply_dest
                 };
                 if filter_inbound(sender, ignore_addrs) {
-                    // Protocol-gated match set, shared with the v6 UDP and
-                    // TCP-circuit responders. See `search_matched_cids`.
                     // The requester endpoint is the resolved reply
                     // destination (pvxs fills Search::source from
                     // msg.replyDest, src/server.cpp:674-704).
-                    let matched_cids =
-                        search_matched_cids(claims, &req, protocol, reply_dest, reactor);
+                    let (transport, matched_cids) =
+                        search_matched_cids(claims, &req, *transports, reply_dest, reactor);
                     // pvxs `src/server.cpp:715-717`: when `nreply==0` AND the
                     // SEARCH header did not set `MustReply`, drop the
                     // SEARCH silently. Honouring `MustReply` even with
@@ -484,10 +565,10 @@ pub(crate) fn process_search_datagram(
                         let resp = build_search_response_proto(
                             *guid,
                             req.seq,
-                            *tcp_port,
+                            transport.port,
                             &matched_cids,
                             req.byte_order,
-                            protocol,
+                            transport.protocol,
                         );
                         // `reply_iface_ip = UNSPECIFIED` is the sentinel
                         // we set on FromOriginTag packets whose peeled
@@ -528,53 +609,28 @@ pub(crate) fn process_search_datagram(
     out_dgs
 }
 
-/// The CIDs in `req` whose names this server will answer, gated by the
-/// advertised transport protocol — the match rule shared by the v4 UDP
-/// and v6 UDP SEARCH responders (the TCP-circuit responder calls the
-/// ungated [`Claims::of`] directly, mirroring pvxs
-/// `serverchan.cpp` which does not re-gate on an established circuit).
+/// The CIDs in a UDP SEARCH `req` this server claims, and the transport its
+/// reply names. A client is sent only to a transport it offered (pvxs
+/// `udp_collector.cpp:411-441` queues a SEARCH's names only under a protocol
+/// it knows), so a SEARCH that offers none of the server's claims nothing;
+/// MustReply still gets it a `found=0` reply (`server.cpp:715-717`).
 ///
-/// pvxs `udp_collector.cpp:411-441` starts `protoTCP=false`, sets it true
-/// only when a parsed protocol string equals "tcp", and queues a SEARCH's
-/// PV names exclusively `if(protoTCP && …)`. A request advertising a
-/// protocol the server does not speak — including an *empty* protocol list
-/// (`nproto==0`, which never sets `protoTCP`) — therefore matches nothing.
-/// This is what stops a TLS-only client from getting `found=1` off a
-/// tcp-only server, and what makes a zero-protocol UDP SEARCH produce no
-/// claims (only a `MustReply` header then forces a `found=0` reply, pvxs
-/// `src/server.cpp:715-717`). `searchable` (not `has_pv`) keeps non-advertised
-/// built-in sources (e.g. the `server` PV) out of broadcast SEARCH
-/// answers; a direct TCP connect still resolves them.
-///
-/// Returns an empty vec on protocol mismatch, so each responder's
-/// `found`/`MustReply` decision is identical regardless of family.
-///
-/// `requester` is the SEARCH's resolved reply destination (UDP) or the
-/// established peer (TCP circuit); it is forwarded to
+/// `requester` is the SEARCH's resolved reply destination; it is forwarded to
 /// [`ChannelSource::claims`](crate::server_native::ChannelSource::claims) so a source can scope
 /// advertisement by client endpoint (pvxs `Search::source()`).
 pub(crate) fn search_matched_cids(
     claims: &Claims,
     req: &SearchRequest,
-    protocol: &str,
+    transports: Transports,
     requester: SocketAddr,
     reactor: &Reactor,
-) -> Vec<u32> {
-    // Byte-exact protocol gate (pvxs udp_collector.cpp:414-418 compares
-    // the raw wire string to "tcp"). pvxs `protoTCP` starts false and is
-    // only raised by a matching entry, so an *empty* list (`nproto==0`)
-    // matches nothing — it is NOT a wildcard. A non-empty list with no
-    // entry equal to our protocol likewise does not match, including a
-    // present-but-undecodable (e.g. invalid-UTF-8) protocol, which must
-    // not collapse to a wildcard.
-    let protocol_ok = req
-        .protocols
-        .iter()
-        .any(|p| p.as_slice() == protocol.as_bytes());
-    if !protocol_ok {
-        return Vec::new();
+) -> (Transport, Vec<u32>) {
+    match transports.answer(&req.protocols) {
+        Some(transport) if transport.offered_in(&req.protocols) => {
+            (transport, claims.of(req, requester, reactor))
+        }
+        _ => (transports.announced(), Vec::new()),
     }
-    claims.of(req, requester, reactor)
 }
 
 /// How a SEARCH packet reached us. Mirrors pvxs `udp_collector.cpp`'s

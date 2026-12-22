@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::error::{PvaError, PvaResult};
 
 use super::search::Claims;
-use super::search_engine::ServerInterfaces;
+use super::search_engine::{ServerInterfaces, Transports};
 use super::serv_iface::tcp_bind_addresses;
 use super::source::{ChannelInvalidator, ChannelSource, ChannelSourceObj, DynSource};
 use super::udp::{SearchReplier, random_guid, serve_udp};
@@ -705,16 +705,6 @@ impl BoundPvaServer {
         let channel_invalidator = ChannelInvalidator::new();
         dyn_source.set_channel_invalidator(channel_invalidator.clone());
 
-        let protocol: &'static str = if config.tls.is_some() { "tls" } else { "tcp" };
-        // The port advertised for `protocol` in SEARCH replies / beacons.
-        // pvxs returns `tls_port` for a protoTLS reply and `tcp_port`
-        // otherwise (src/server.cpp:849-857); on a TLS server clients are
-        // therefore steered to the dedicated TLS listener bound above.
-        let advertised_tcp_port = if config.tls.is_some() {
-            bound_tls_port
-        } else {
-            bound_tcp_port
-        };
         // pvxs's search listeners and beacon timer (`server.cpp:555-599`).
         // A send fails only when the responders have ended, which
         // `udp_handle` reports.
@@ -723,9 +713,8 @@ impl BoundPvaServer {
             claims: claims.clone(),
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("PvaServer::start runs on the runtime it spawns its server on"),
-            tcp_port: advertised_tcp_port,
+            transports: Transports::of(&config, bound_tcp_port),
             guid,
-            protocol,
         }));
         // One accept loop per bound interface, supervised by a single
         // task so the `PvaServer` keeps its single-handle shape (Drop /

@@ -10,6 +10,7 @@ use std::time::Duration;
 use epics_base_rs::net::{McastSocket, mcast_prep_v4, mcast_prep_v6};
 use tracing::{debug, warn};
 
+use super::search_engine::{Transport, Transports};
 use crate::config::Endpoint;
 use crate::proto::{ByteOrder, Command, PvaHeader, WriteExt, encode_string_into, ip_to_bytes};
 
@@ -79,10 +80,15 @@ impl BeaconCycle {
         &mut self,
         beacon_change: u64,
         guid: [u8; 12],
-        tcp_port: u16,
-        protocol: &str,
+        transport: Transport,
     ) -> Vec<u8> {
-        let beacon = build_beacon(guid, tcp_port, self.seq, beacon_change as u16, protocol);
+        let beacon = build_beacon(
+            guid,
+            transport.port,
+            self.seq,
+            beacon_change as u16,
+            transport.protocol,
+        );
         self.seq = self.seq.wrapping_add(1);
         self.emitted = self.emitted.saturating_add(1);
         beacon
@@ -136,11 +142,6 @@ pub(crate) fn build_beacon(
     let addr = ip_to_bytes(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     payload.extend_from_slice(&addr);
     payload.put_u16(tcp_port, order);
-    // beacons advertise the runtime transport. Pre-fix
-    // Rust hard-coded "tcp" even when SEARCH_RESPONSE said "tls",
-    // making discovery inconsistent across the two announcement
-    // channels. pvxs `src/server.cpp:727, 765` keeps both
-    // consistent.
     encode_string_into(protocol, order, &mut payload);
     payload.put_u8(0xFF); // null serverStatus marker (matches pvxs)
     let header = PvaHeader::application(true, order, Command::Beacon.code(), payload.len() as u32);
@@ -231,7 +232,7 @@ pub struct BeaconSender {
     v6: Option<std::net::UdpSocket>,
     cycle: BeaconCycle,
     guid: [u8; 12],
-    tcp_port: u16,
+    transport: Transport,
 }
 
 impl BeaconSender {
@@ -268,7 +269,7 @@ impl BeaconSender {
                 config.beacon_burst_count,
             ),
             guid: config.guid,
-            tcp_port: config.tcp_port,
+            transport: Transports::Tcp(config.tcp_port).announced(),
         })
     }
 
@@ -280,9 +281,9 @@ impl BeaconSender {
         let _ =
             epics_base_rs::runtime::task::enter_ioc_thread(super::blocking::PVA_SERVER_PRIORITY);
         loop {
-            let beacon =
-                self.cycle
-                    .frame(self.source.beacon_change(), self.guid, self.tcp_port, "tcp");
+            let beacon = self
+                .cycle
+                .frame(self.source.beacon_change(), self.guid, self.transport);
             let ifmap = crate::config::IfaceMap::for_endpoints(self.dests.iter());
             for ep in &self.dests {
                 let result = match ep.addr {
@@ -311,6 +312,10 @@ impl BeaconSender {
 mod tests {
     use super::*;
 
+    fn tcp(port: u16) -> Transport {
+        Transports::Tcp(port).announced()
+    }
+
     /// The burst runs at `beacon_period`, then the long period; the
     /// sequence advances by one per frame and wraps.
     #[test]
@@ -320,7 +325,7 @@ mod tests {
         let seq = |b: &[u8]| b[8 + 12 + 1];
         let mut periods = Vec::new();
         for want in 0..3u8 {
-            let b = cycle.frame(0, [0; 12], 5075, "tcp");
+            let b = cycle.frame(0, [0; 12], tcp(5075));
             assert_eq!(seq(&b), want);
             periods.push(cycle.period());
         }
@@ -365,8 +370,8 @@ mod tests {
     fn the_change_count_is_the_absolute_beacon_change() {
         let mut cycle = BeaconCycle::new(Duration::ZERO, Duration::ZERO, 0);
         let change = |b: &[u8]| u16::from_be_bytes([b[8 + 14], b[8 + 15]]);
-        assert_eq!(change(&cycle.frame(2, [0; 12], 1, "tcp")), 2);
-        assert_eq!(change(&cycle.frame(0x1_0005, [0; 12], 1, "tcp")), 5);
+        assert_eq!(change(&cycle.frame(2, [0; 12], tcp(1))), 2);
+        assert_eq!(change(&cycle.frame(0x1_0005, [0; 12], tcp(1))), 5);
     }
 
     /// A v6 group gets the endpoint's TTL as hops and its interface's

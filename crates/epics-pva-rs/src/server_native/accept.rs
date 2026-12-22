@@ -32,6 +32,7 @@ use crate::error::{PvaError, PvaResult};
 use super::peers::ConnSlot;
 use super::runtime::PvaServerConfig;
 use super::search::Claims;
+use super::search_engine::serves_plaintext;
 use super::source::{ChannelInvalidator, DynSource};
 use super::tcp::{ConnInit, handle_connection_io};
 use crate::liveness_clock::LivenessClock;
@@ -270,12 +271,8 @@ pub(crate) async fn serve_listener(
                     // refusal on the CLIENT (it drops a plaintext SEARCH
                     // reply, src/client.cpp:944); the Rust server unifies TLS +
                     // plaintext on each listener via the peek above, so the
-                    // equivalent server-side guarantee lives here. Gated on
-                    // `acceptor.is_some()` so a misconfigured server with no
-                    // TLS identity does not refuse every connection (a server
-                    // cannot be TLS-only without TLS). A TLS ClientHello
-                    // (`is_tls_client`) is served normally below.
-                    if cfg.disable_plaintext && acceptor.is_some() && !is_tls_client {
+                    // equivalent server-side guarantee lives here.
+                    if !is_tls_client && !serves_plaintext(&cfg) {
                         debug!(
                             ?peer,
                             "refusing plaintext connection: disable_plaintext set (TLS required)"

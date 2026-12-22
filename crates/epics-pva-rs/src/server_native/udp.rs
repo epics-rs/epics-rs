@@ -38,7 +38,7 @@ use super::search::{Claims, SearchRequest, parse_search_request};
 // resolving, including this module's own tests.
 pub use super::search_engine::random_guid;
 pub(crate) use super::search_engine::{
-    SearchListeners, SearchReplier, ServerInterfaces, answer_search,
+    SearchListeners, SearchReplier, ServerInterfaces, Transports, answer_search,
 };
 use crate::udp_collector::{SearchListener, UdpManager};
 
@@ -131,9 +131,11 @@ pub async fn run_udp_responder_with_config(
         claims: Arc::new(Claims::new(source)),
         reactor: epics_base_rs::runtime::task::Reactor::current()
             .expect("the UDP responder is awaited on the server's reactor"),
-        tcp_port,
+        transports: match protocol {
+            "tls" => Transports::Tls(tcp_port),
+            _ => Transports::Tcp(tcp_port),
+        },
         guid,
-        protocol,
     }));
     serve_udp(
         bound,
@@ -231,8 +233,7 @@ async fn run_beacons(
         let beacon = cycle.frame(
             serve.claims.source().beacon_change(),
             serve.guid,
-            serve.tcp_port,
-            serve.protocol,
+            serve.transports.announced(),
         );
         let ifmap = crate::config::IfaceMap::for_endpoints(dests.iter());
         for ep in &dests {
@@ -1041,9 +1042,8 @@ mod tests {
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source.clone())),
             reactor: crate::test_reactor(),
-            tcp_port: 5076,
+            transports: Transports::Tcp(5076),
             guid: [0u8; 12],
-            protocol: "tcp",
         };
         let replies =
             process_search_datagram(Some(&replier), &[], frame, udp_src, reply_iface_ip, origin);
@@ -1121,9 +1121,8 @@ mod tests {
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source)),
             reactor: crate::server_native::blocking::tests::harness_reactor(),
-            tcp_port: 5075,
+            transports: Transports::Tcp(5075),
             guid,
-            protocol: "tcp",
         };
 
         let outputs = process_search_datagram(
@@ -1542,22 +1541,20 @@ mod tests {
         let denied: SocketAddr = "192.168.1.1:5076".parse().unwrap();
 
         assert_eq!(
-            search_matched_cids(&claims, &req, "tcp", allowed, &reactor),
+            search_matched_cids(&claims, &req, Transports::Tcp(5075), allowed, &reactor).1,
             vec![7],
             "the scoped source must claim the PV for the allowed requester"
         );
         assert!(
-            search_matched_cids(&claims, &req, "tcp", denied, &reactor).is_empty(),
+            search_matched_cids(&claims, &req, Transports::Tcp(5075), denied, &reactor)
+                .1
+                .is_empty(),
             "the scoped source must NOT claim the PV for a different requester"
         );
     }
 
-    /// The shared SEARCH match rule gates on the advertised protocol:
-    /// a matching protocol (or an empty/legacy list) yields the searchable
-    /// CIDs, a mismatched one yields nothing. This is the single rule the
-    /// v4 UDP, v6 UDP, and TCP-circuit responders all call — the v6 path
-    /// previously skipped it and would answer a TLS-only client off a
-    /// tcp-only server.
+    /// A UDP SEARCH is told of a name only on a transport it offered, TLS
+    /// first where both are on offer.
     #[test]
     fn search_matched_cids_gates_on_protocol() {
         use crate::pvdata::{FieldDesc, PvField, ScalarType};
@@ -1620,55 +1617,37 @@ mod tests {
             consumed: 0,
         };
 
-        // Server speaks "tcp". Matching protocol → searchable CID returned.
-        assert_eq!(
-            search_matched_cids(
-                &claims,
-                &req(vec![b"tcp".to_vec()]),
-                "tcp",
-                requester,
-                &reactor
-            ),
-            vec![7]
-        );
-        // Client asks for "tls" only → no match off a tcp server.
-        assert!(
-            search_matched_cids(
-                &claims,
-                &req(vec![b"tls".to_vec()]),
-                "tcp",
-                requester,
-                &reactor
-            )
-            .is_empty()
-        );
-        // Empty protocol list (`nproto==0`) → never raises pvxs
-        // `protoTCP`, so no names are queued and nothing matches. The
-        // caller still answers a `MustReply` probe with `found=0`, but
-        // the match set itself is empty. Regression for the bug where an
-        // empty list was treated as a "tcp" wildcard, letting malformed
-        // zero-protocol UDP SEARCHes pull a `found=1` off the server.
-        assert!(
-            search_matched_cids(&claims, &req(vec![]), "tcp", requester, &reactor).is_empty(),
-            "empty protocol list must not be treated as a wildcard match"
-        );
-        // A protocol entry that is not valid UTF-8 must compare as raw
-        // bytes (≠ "tcp") and therefore NOT match — pvxs preserves the
-        // wire bytes (serverconn.cpp SearchOp) rather than collapsing a
-        // failed-decode entry into a wildcard. Regression for the bug
-        // where a non-UTF-8 protocol downgraded to an empty list and
-        // matched every tcp server.
-        assert!(
-            search_matched_cids(
-                &claims,
-                &req(vec![vec![0xff, 0xfe]]),
-                "tcp",
-                requester,
-                &reactor
-            )
-            .is_empty(),
-            "non-UTF-8 protocol must not be treated as a wildcard match"
-        );
+        let ask = |transports: Transports, offered: &[&[u8]]| {
+            let offered = offered.iter().map(|p| p.to_vec()).collect();
+            let (transport, cids) =
+                search_matched_cids(&claims, &req(offered), transports, requester, &reactor);
+            (transport.protocol, transport.port, cids)
+        };
+        let plain = Transports::Tcp(5075);
+        let both = Transports::Both {
+            tcp: 5075,
+            tls: 5076,
+        };
+        let secure = Transports::Tls(5076);
+        let found = |protocol, port| (protocol, port, vec![7]);
+        assert_eq!(ask(plain, &[b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(plain, &[b"tls", b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(both, &[b"tcp"]), found("tcp", 5075));
+        assert_eq!(ask(both, &[b"tcp", b"tls"]), found("tls", 5076));
+        assert_eq!(ask(both, &[b"tls"]), found("tls", 5076));
+        assert_eq!(ask(secure, &[b"tcp", b"tls"]), found("tls", 5076));
+
+        // Neither an empty list nor an entry that is not UTF-8 is a wildcard.
+        for (transports, offered) in [
+            (plain, &[b"tls".as_slice()][..]),
+            (plain, &[]),
+            (plain, &[&[0xff, 0xfe]]),
+            (both, &[]),
+            (secure, &[b"tcp"]),
+        ] {
+            let (_, _, cids) = ask(transports, offered);
+            assert_eq!(cids, [0u32; 0], "{transports:?} asked for {offered:?}");
+        }
     }
 
     /// `try_build_forward_frame` rewrites the first SEARCH's reply

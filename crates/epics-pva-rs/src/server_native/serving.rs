@@ -19,7 +19,7 @@ use super::config::PvaServerConfig;
 use super::driver::{self, BeaconSender, DriverKind, PvaServerDriver};
 use super::report::{Liveness, LivenessGuard, Running, ServerReportHandle, pvxs_config_text};
 use super::search::Claims;
-use super::search_engine::{SearchListeners, SearchReplier, ServerInterfaces};
+use super::search_engine::{SearchListeners, SearchReplier, ServerInterfaces, Transports};
 use super::serv_iface::{ServListeners, ServeGate};
 use super::shared_pv::SharedSource;
 use super::source::DynSource;
@@ -393,9 +393,8 @@ impl BoundPva {
         starting.open(SearchReplier {
             claims: self.claims.clone(),
             reactor: self.server.bound_reactor(reactor),
-            tcp_port: self.server.tcp_port(),
+            transports: Transports::Tcp(self.server.tcp_port()),
             guid: self.server.guid(),
-            protocol: "tcp",
         });
         let (udp_alive, udp_v6_alive) = match &self.search {
             Ok(search) => {

@@ -28,9 +28,12 @@ use tokio::sync::Mutex;
 
 use epics_pva_rs::auth::{TlsClientConfig, TlsServerConfig};
 use epics_pva_rs::client_native::context::PvaClient;
+use epics_pva_rs::proto::{Command, WriteExt, encode_string_into};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServerConfig};
+
+use crate::interop_helpers_raw_client::{ORDER, RawClient, message};
 
 /// Server-side hook invoked once a peer's credentials are resolved.
 type AuthCompleteHook = Arc<
@@ -934,6 +937,144 @@ async fn pva_tls_nameserver_mixed_mode_listener() {
     }
 
     server.stop();
+}
+
+/// A SEARCH for `HAS:PV` offering `offered`, then one for a name nobody has
+/// that asks for a reply all the same: with that reply in, an answer to the
+/// first is in too.
+fn searches(offered: &[&str], reply_port: u16) -> [Vec<u8>; 2] {
+    [(1u32, 0u8, "HAS:PV"), (2, 1, "NO:PV")].map(|(seq, must_reply, name)| {
+        let mut p = Vec::new();
+        p.put_u32(seq, ORDER);
+        p.put_u8(must_reply);
+        p.extend_from_slice(&[0; 3 + 16]);
+        p.put_u16(reply_port, ORDER);
+        p.put_u8(offered.len() as u8);
+        for proto in offered {
+            encode_string_into(proto, ORDER, &mut p);
+        }
+        p.put_u16(1, ORDER);
+        p.put_u32(seq, ORDER);
+        encode_string_into(name, ORDER, &mut p);
+        message(Command::Search, &p)
+    })
+}
+
+/// Read a reply to [`searches`] into `told`; whether it was the last.
+fn read_reply(frame: &[u8], told: &mut Option<(String, u16)>) -> bool {
+    use epics_pva_rs::decode::{decode_search_response, try_parse_frame};
+
+    let (frame, _) = try_parse_frame(frame).unwrap().unwrap();
+    let reply = decode_search_response(&frame).unwrap();
+    assert_eq!(reply.found, reply.seq == 1);
+    if reply.found {
+        let old = told.replace((reply.protocol, reply.server_addr.port()));
+        assert_eq!(old, None, "answered twice");
+    }
+    !reply.found
+}
+
+/// The transport and port a UDP SEARCH offering `offered` is told of.
+async fn told_over_udp(server: &PvaServer, offered: &[&str]) -> Option<(String, u16)> {
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let responder = (std::net::Ipv4Addr::LOCALHOST, server.report().udp_port);
+    for frame in searches(offered, udp.local_addr().unwrap().port()) {
+        udp.send_to(&frame, responder).await.unwrap();
+    }
+    let mut told = None;
+    let mut buf = [0; 2048];
+    loop {
+        let got = tokio::time::timeout(FACT_BUDGET, udp.recv(&mut buf)).await;
+        let len = got.expect("no UDP reply").unwrap();
+        if read_reply(&buf[..len], &mut told) {
+            return told;
+        }
+    }
+}
+
+/// The same over a plaintext circuit to `addr`.
+async fn told_over_tcp(addr: std::net::SocketAddr, offered: &[&str]) -> Option<(String, u16)> {
+    let mut circuit = RawClient::connect(addr).await;
+    for frame in searches(offered, 0) {
+        circuit.write(&frame).await;
+    }
+    let mut told = None;
+    loop {
+        let reply = circuit.next(Command::SearchResponse).await;
+        if read_reply(&message(Command::SearchResponse, &reply), &mut told) {
+            return told;
+        }
+    }
+}
+
+/// A client is sent to TLS only if its SEARCH offered it: one without TLS
+/// drops a `tls` reply and never connects.
+#[tokio::test]
+async fn a_search_is_told_of_a_transport_its_client_has() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (cert, key) = generate_self_signed();
+    let server_cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .expect("server tls config");
+    let server_tls = Arc::new(TlsServerConfig {
+        config: Arc::new(server_cfg),
+        require_client_cert: false,
+        trust_roots: Arc::new(RootCertStore::empty()),
+    });
+    let source = Arc::new(StaticSource::new());
+    source.put("HAS:PV", 1.5).await;
+    let start = |disable_plaintext| {
+        let cfg = PvaServerConfig {
+            tls: Some(server_tls.clone()),
+            disable_plaintext,
+            ..PvaServerConfig::isolated()
+        };
+        PvaServer::start(source.clone(), cfg).expect("server start")
+    };
+
+    let server = start(false);
+    let report = server.report();
+    let tcp = Some(("tcp".to_string(), report.tcp_port));
+    let tls = Some(("tls".to_string(), report.tls_port));
+    assert_ne!(report.tcp_port, report.tls_port);
+    for (offered, want) in [
+        (&["tcp"][..], &tcp),
+        (&["tls"], &tls),
+        (&["tcp", "tls"], &tls),
+    ] {
+        assert_eq!(&told_over_udp(&server, offered).await, want, "{offered:?}");
+        // The TLS listener takes a plaintext circuit too.
+        for addr in [server.tcp_addr(), server.tls_addr().unwrap()] {
+            let told = told_over_tcp(addr, offered).await;
+            assert_eq!(&told, want, "{offered:?} on {addr}");
+        }
+    }
+
+    let client = PvaClient::builder()
+        .timeout(FACT_BUDGET)
+        .name_servers(vec![server.tcp_addr()])
+        .addr_list(Vec::new())
+        .auto_addr_list(false)
+        .build();
+    client
+        .pvget("HAS:PV")
+        .await
+        .expect("a client without TLS finds the PV through a TLS server");
+    server.stop();
+
+    let secure = start(true);
+    let tls = Some(("tls".to_string(), secure.report().tls_port));
+    assert_eq!(told_over_udp(&secure, &["tcp"]).await, None);
+    assert_eq!(told_over_udp(&secure, &["tcp", "tls"]).await, tls);
+    // Over TLS a client has shown that it can use the one transport there is.
+    for offered in [&["tcp"][..], &["tls"], &[]] {
+        let sock = TcpStream::connect(secure.tls_addr().unwrap()).await;
+        let circuit = connector.connect(server_name(), sock.unwrap()).await;
+        let circuit = RawClient::over(circuit.expect("TLS handshake")).await;
+        assert_eq!(told_over_tcp(circuit, offered).await, tls, "{offered:?}");
+    }
+    secure.stop();
 }
 
 /// The certificates a peer presents, leaf first, and the leaf's key.

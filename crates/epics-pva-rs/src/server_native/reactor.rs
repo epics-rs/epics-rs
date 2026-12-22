@@ -99,7 +99,7 @@ use super::blocking::{
 use super::config::PvaServerConfig;
 use super::peers::{PeerEntry, PeerRegistry};
 use super::search::Claims;
-use super::search_engine::{SearchReplier, random_guid};
+use super::search_engine::{SearchReplier, Transports, random_guid};
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
@@ -457,9 +457,8 @@ impl ReactorPvaServer {
         let replier = SearchReplier {
             claims: self.claims.clone(),
             reactor: self.conn_reactor(reactor),
-            tcp_port: self.config.tcp_port,
+            transports: Transports::Tcp(self.config.tcp_port),
             guid: self.config.guid,
-            protocol: "tcp",
         };
         handle_udp_search_blocking(listener, &self.config.ignore_addrs, || {
             (!self.shutdown.load(Ordering::Acquire)).then_some(&replier)

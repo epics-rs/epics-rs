@@ -70,9 +70,13 @@ the client's certificate, the authority that of the root in
 | Refuse plaintext | `PvaServerConfig::disable_plaintext`, or `EPICS_PVAS_TLS_OPTIONS=disable_plaintext=true` |
 | Disable | `EPICS_PVA_TLS_DISABLE=YES`, server and client |
 
-When the server is configured with TLS, beacons advertise `proto =
-"tls"` and search responses set the same; clients that built without
-TLS skip these on search.
+A server with TLS answers a search that offers `tls` with `tls` and
+the TLS port, and one that offers only `tcp` with `tcp` and the
+plaintext port. A UDP search finds nothing when it offers neither, or
+only `tcp` to a server with `disable_plaintext`; the same search over
+a connection to the server is answered with the transport its beacons
+name. Beacons name the plaintext port, and the TLS port only when
+there is no plaintext one.
 
 ### Loading
 
@@ -95,10 +99,17 @@ threads — the TLS handshake is per-accept, not per-server.
 
 ## Mixed environments
 
-A server with TLS serves plaintext and TLS clients on its TCP port,
-telling them apart by the first byte a client sends, and listens on
-`PvaServerConfig::tls_port` too. `disable_plaintext` turns the
-plaintext clients away.
+A server with TLS serves plaintext and TLS clients at once: both on
+`tcp_port`, which looks at a client's first byte to tell them apart,
+and TLS alone on `tls_port` when that is another port. An interface whose
+TCP port is `tls_port` serves both on that one port, so `tls_port = tcp_port`
+needs a single port open in a firewall. If `tls_port` is taken on any
+interface, the server logs a warning and serves TLS on one free port of every
+interface, which its search replies name. With `disable_plaintext` both ports serve
+TLS alone. A TLS-only port gives a client `tls_handshake_timeout` to
+complete its handshake; `tcp_port` takes one that has sent nothing for
+100 ms for a plaintext client. `PvaServerConfig::tcp_listeners` gives the
+addresses a server will ask for.
 
 A changed keychain takes effect when the server or client is started
 again.

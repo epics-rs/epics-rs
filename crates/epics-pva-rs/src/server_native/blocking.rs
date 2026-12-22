@@ -175,7 +175,9 @@ use tracing::{debug, warn};
 use super::config::PvaServerConfig;
 use super::peers::{ConnSlot, PeerEntry, PeerRegistry};
 use super::search::Claims;
-use super::search_engine::{SearchReplier, ServerInterfaces, answer_search, random_guid};
+use super::search_engine::{
+    SearchReplier, ServerInterfaces, Transports, answer_search, random_guid,
+};
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
@@ -870,9 +872,8 @@ impl BlockingPvaServer {
         let replier = SearchReplier {
             claims: self.claims.clone(),
             reactor: self.conn_reactor(reactor),
-            tcp_port: self.config.tcp_port,
+            transports: Transports::Tcp(self.config.tcp_port),
             guid: self.config.guid,
-            protocol: "tcp",
         };
         handle_udp_search_blocking(listener, &self.config.ignore_addrs, || {
             (!self.shutdown.load(Ordering::Acquire)).then_some(&replier)
@@ -3844,9 +3845,8 @@ pub(super) mod tests {
         let replier = SearchReplier {
             claims: Arc::new(Claims::new(source.clone())),
             reactor: harness_reactor(),
-            tcp_port: 5075,
+            transports: Transports::Tcp(5075),
             guid: [0; 12],
-            protocol: "tcp",
         };
         let stop = socket.listener.stop();
         let responder = thread::spawn(move || {

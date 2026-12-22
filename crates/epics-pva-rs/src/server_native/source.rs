@@ -855,6 +855,11 @@ impl ChannelInvalidator {
         Self::default()
     }
 
+    /// Whether both are clones of one invalidator.
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.subscribers, &other.subscribers)
+    }
+
     /// Register a per-connection receiver. Closed subscribers (their
     /// receiver dropped) are pruned here so a high connection-churn
     /// workload cannot grow the registry between publishes.
@@ -1945,7 +1950,9 @@ pub trait ChannelSource: Send + Sync + 'static {
 
     /// Register the server's [`ChannelInvalidator`] with this source. The
     /// server creates one per `PvaServer` and hands
-    /// it here before accepting connections. A source that can invalidate a
+    /// it here before accepting connections, or when the source is added to a
+    /// running server. A source served by several servers is handed one of
+    /// each. A source that can invalidate a
     /// channel out-of-band keeps the handle and `publish`es the PV name of
     /// every channel that must be force-disconnected; each per-connection
     /// task holds a receiver and, for a name it currently serves, tears that

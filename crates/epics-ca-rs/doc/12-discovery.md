@@ -196,7 +196,11 @@ Generate a shared key on the DNS server:
 tsig-keygen -a hmac-sha256 epics-key > /etc/bind/epics.key
 ```
 
-The same file ships to every IOC. Reference it from `named.conf.local`:
+The same file ships to every IOC. If you write or edit it by hand, put the
+secret in quotes and end each statement with a `;`: a `key` statement that
+`nsupdate -k` refuses is an error here too, with the file and line. If the file
+has several, only the last is used and checked. An `include` in it is not
+followed. Reference the file from `named.conf.local`:
 
 ```bind
 include "/etc/bind/epics.key";

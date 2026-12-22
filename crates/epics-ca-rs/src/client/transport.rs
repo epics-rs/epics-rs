@@ -3540,7 +3540,7 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
         }
         io.wrote(&lens);
         if next.is_none() {
-            next = if io.is_finished() {
+            next = if io.all_queued() {
                 rx.try_recv().ok()
             } else {
                 rx.recv().await
@@ -3569,12 +3569,13 @@ fn close_bound(conn_tmo: Duration) -> Duration {
     conn_tmo.saturating_mul(CLOSE_SENDS)
 }
 
-/// How long a finished circuit can last from the start of its last chunk: the
-/// chunk, the flush after it, which TLS sends in, the close and the linger,
-/// each as long as it may be.
+/// How long a finished circuit can last once it has a last chunk to send or
+/// waits for the states a put is held for: that wait, the chunk, the flush
+/// after it, which TLS sends in, the close and the linger, each as long as it
+/// may be.
 pub(super) fn finish_bound(conn_tmo: Duration) -> Duration {
     conn_tmo
-        .saturating_mul(2)
+        .saturating_mul(3)
         .saturating_add(close_bound(conn_tmo))
         .saturating_add(CLOSE_LINGER)
 }
@@ -8122,10 +8123,15 @@ mod write_loop_timeout_tests {
         step: &mut Option<Pin<Box<tokio::time::Sleep>>>,
         cx: &mut Context<'_>,
     ) -> Poll<()> {
-        // not-a-wait: the peer's own delay, on the paused clock.
-        step.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit - MOMENT)))
+        let taken = step
+            // not-a-wait: the writer's own delay, on the paused clock.
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(limit - MOMENT)))
             .as_mut()
-            .poll(cx)
+            .poll(cx);
+        if taken.is_ready() {
+            *step = None;
+        }
+        taken
     }
 
     #[cfg(not(ca_blocking_client))]
@@ -8156,10 +8162,18 @@ mod write_loop_timeout_tests {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let io = crate::client::types::CircuitIo::new();
         let client = DirectServerWriter::new(write_tx, io.clone());
-        client.send_frame(vec![0; 32]).expect("queued");
+        let held = io
+            .admit_and_queue(|admission| admission.hold(&client, 1))
+            .await
+            .expect("admitted");
         client.finish();
 
         let started = tokio::time::Instant::now();
+        tokio::spawn(async move {
+            // not-a-wait: the states' own delay, on the paused clock.
+            tokio::time::sleep(TEST_CONN_TMO - MOMENT).await;
+            held.fill(vec![0; 32]).expect("held");
+        });
         write_loop(
             LastMomentWriter::default(),
             write_rx,
@@ -8174,7 +8188,50 @@ mod write_loop_timeout_tests {
         )
         .await;
 
-        assert_eq!(started.elapsed(), finish_bound(TEST_CONN_TMO) - 3 * MOMENT);
+        assert_eq!(started.elapsed(), finish_bound(TEST_CONN_TMO) - 4 * MOMENT);
+    }
+
+    /// The last put a finished circuit waits for may never be sent: its place
+    /// given up, or gone with its channel's requests.
+    #[cfg(not(ca_blocking_client))]
+    #[tokio::test(start_paused = true)]
+    async fn a_finished_circuit_ends_without_a_held_put_that_is_given_up() {
+        for with_its_channel in [false, true] {
+            let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+            let io = crate::client::types::CircuitIo::new();
+            let client = DirectServerWriter::new(write_tx, io.clone());
+            let held = io
+                .admit_and_queue(|admission| admission.hold(&client, 1))
+                .await
+                .expect("admitted");
+            client.finish();
+            let gate = Arc::new(UnresponsiveGate::new(io.clone()));
+            let watch = CircuitSendWatch::new(
+                (test_addr(), 0),
+                mpsc::unbounded_channel().0,
+                gate,
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            );
+            let mut ends = Box::pin(write_loop(
+                Vec::new(),
+                write_rx,
+                io.clone(),
+                watch,
+                TEST_CONN_TMO,
+            ));
+            let cx = &mut Context::from_waker(std::task::Waker::noop());
+            assert!(ends.as_mut().poll(cx).is_pending());
+            if with_its_channel {
+                io.end_io_of(
+                    &std::collections::HashSet::from([1]),
+                    crate::client::FencePoint::none(),
+                );
+            }
+            drop(held);
+            tokio::time::timeout(finish_bound(TEST_CONN_TMO), ends)
+                .await
+                .expect("the circuit ends");
+        }
     }
 
     /// A peer that never drains must not park the sender forever.

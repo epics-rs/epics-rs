@@ -221,10 +221,13 @@ async fn refused_by_server(
             .await
             .unwrap_or_else(|_| panic!("{path} {value:?} raised no exception"));
     } else {
-        assert!(
-            matches!(answer, Err(epics_ca_rs::CaError::WriteFailed(_))),
-            "{path} {value:?}: {answer:?}"
-        );
+        let by_server = match &answer {
+            Err(epics_ca_rs::CaError::WriteFailed(_)) => true,
+            // What the client makes of it for a number given as text.
+            Err(epics_ca_rs::CaError::InvalidValue(said)) => said.contains("has no state"),
+            _ => false,
+        };
+        assert!(by_server, "{path} {value:?}: {answer:?}");
     }
 }
 
@@ -567,9 +570,10 @@ async fn strings_put_to_an_array_store_the_numbers_they_spell() {
     );
 }
 
-/// The server resolves a string put to an ENUM channel, whether or not the
-/// client ever read the labels: a label first, so a label that is a number
-/// names its own state, then a state number. A string that is neither fails
+/// The server resolves a string that is no number, or one it reads as it is
+/// meant, whether or not the client ever read the labels: a label first, so
+/// a label that is a number names its own state, then a state number. A
+/// string that is neither fails
 /// the put; one with no completion raises the server's exception.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_string_put_to_an_enum_channel_is_resolved_by_the_server() {
@@ -606,6 +610,193 @@ async fn a_string_put_to_an_enum_channel_is_resolved_by_the_server() {
         for text in ["Offf", "7"] {
             refused_by_server(path, &bo, &string(text), &mut raised).await;
             assert_eq!(read_index(&bo).await, 1, "{path} {text:?}");
+        }
+    }
+}
+
+/// Whatever its spelling, a number that is no state string stores the state
+/// of that number, as caput does. The IOC reads "010" as 8 and "1.2e1" as 1,
+/// and refuses "1.0" on a bo, a bi and a menu.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_number_put_to_an_enum_channel_stores_the_state_it_spells() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
+        return;
+    };
+    let states: String = [
+        "ZR", "ON", "TW", "TH", "FR", "FV", "SX", "SV", "EI", "NI", "TE", "EL", "TV", "TT", "FT",
+        "FF",
+    ]
+    .iter()
+    .map(|state| format!("field({state}ST, \"S{state}\") "))
+    .collect();
+    let client = client_of_db(
+        port,
+        &format!(
+            r#"record(bo, "PNC:BO") {{ field(ZNAM, "Off") field(ONAM, "On") }}
+               record(bi, "PNC:BI") {{ field(ZNAM, "Off") field(ONAM, "On") }}
+               record(mbbo, "PNC:MBBO") {{ {states} }}
+               record(mbbi, "PNC:MBBI") {{ {states} }}
+               record(mbbo, "PNC:ODD") {{
+                   field(ZRST, "1.0") field(ONST, "0.5") field(TWST, "010") field(THST, "x")
+               }}
+               record(ai, "PNC:AI") {{}}"#
+        ),
+    )
+    .await;
+    let mut raised = exceptions_of(&client);
+
+    const TWO: &[(&str, u16)] = &[
+        ("1.0", 1),
+        ("01", 1),
+        ("1e0", 1),
+        ("0x1", 1),
+        ("+1", 1),
+        (" 1.0", 1),
+        ("00", 0),
+        ("0.5", 0),
+        ("-0.5", 0),
+        ("1.5e-3", 0),
+    ];
+    const TEN: &[(&str, u16)] = &[
+        ("1.0", 1),
+        ("5.0", 5),
+        ("08", 8),
+        ("09", 9),
+        ("1.5e-3", 0),
+        ("0x5", 5),
+        ("5e0", 5),
+        ("5 ", 5),
+        ("5 mm", 5),
+    ];
+    const SCAN: &[(&str, u16)] = &[("2 second", 5)];
+    const SIXTEEN: &[(&str, u16)] = &[
+        ("010", 10),
+        ("012", 12),
+        ("1e1", 10),
+        ("1.0e1", 10),
+        ("1.2e1", 12),
+        ("0xf", 15),
+    ];
+    // Three of its states are such numbers.
+    const ODD: &[(&str, u16)] = &[
+        ("1.0", 0),
+        ("0.5", 1),
+        ("010", 2),
+        ("1e0", 1),
+        ("0.50", 0),
+        ("03", 3),
+    ];
+    for (pv, rows) in [
+        ("PNC:BO", vec![TWO]),
+        ("PNC:BI", vec![TWO]),
+        ("PNC:MBBO", vec![TWO, TEN, SIXTEEN]),
+        ("PNC:MBBI", vec![TWO, TEN, SIXTEEN]),
+        ("PNC:AI.SCAN", vec![TWO, TEN, SCAN]),
+        ("PNC:ODD", vec![ODD]),
+    ] {
+        let ch = connected(&client, pv).await;
+        for path in PUT_PATHS {
+            for &(text, index) in rows.iter().copied().flatten() {
+                let other = EpicsValue::Enum(u16::from(index == 0));
+                put_on(path, &ch, &other).await.expect(path);
+                put_on(path, &ch, &EpicsValue::String(text.into()))
+                    .await
+                    .expect(path);
+                assert_eq!(
+                    read_index(&ch).await,
+                    i64::from(index),
+                    "{pv} {path} {text:?}"
+                );
+            }
+            // A number of no state is the server's to refuse, one of no
+            // index the client's.
+            let stored = read_index(&ch).await;
+            for text in ["0x10", "1.6e1", "16 mm"] {
+                refused_by_server(path, &ch, &EpicsValue::String(text.into()), &mut raised).await;
+            }
+            for text in ["-1.0", "0x10000"] {
+                let refused = put_on(path, &ch, &EpicsValue::String(text.into())).await;
+                if path == "put_no_callback" {
+                    refused.expect(path);
+                    raised.recv().await.expect("an exception");
+                } else {
+                    let said = refused.expect_err(path).to_string();
+                    assert!(said.contains(pv) && said.contains(text), "{said}");
+                }
+            }
+            assert_eq!(read_index(&ch).await, stored, "{pv} {path}");
+        }
+    }
+}
+
+/// An mbbo with its values alone and a waveform have no state for a number to
+/// be past. A plain decimal goes out as a string, which such an mbbo refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_number_put_to_an_enum_channel_of_no_states_is_stored() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
+        return;
+    };
+    let client = client_of_db(
+        port,
+        r#"record(mbbo, "PNC:VALUES") { field(ONVL, "1") }
+           record(waveform, "PNC:WF") { field(FTVL, "ENUM") field(NELM, "1") }"#,
+    )
+    .await;
+    let mut raised = exceptions_of(&client);
+    let string = |text: &str| EpicsValue::String(text.into());
+    for pv in ["PNC:VALUES", "PNC:WF"] {
+        let ch = connected(&client, pv).await;
+        for path in PUT_PATHS {
+            for (value, stored) in [
+                (string("5.0"), 5),
+                (string("010"), 10),
+                (string("0x5"), 5),
+                (string("7 mm"), 7),
+                (EpicsValue::Enum(5), 5),
+                (EpicsValue::Long(4), 4),
+            ] {
+                put_on(path, &ch, &value).await.expect(path);
+                assert_eq!(read_index(&ch).await, stored, "{pv} {path} {value:?}");
+            }
+            if pv == "PNC:VALUES" {
+                refused_by_server(path, &ch, &string("5"), &mut raised).await;
+                assert_eq!(read_index(&ch).await, 4, "{path}");
+            }
+        }
+    }
+}
+
+/// A put that waits for the channel's states is accepted like any other: a
+/// shutdown sends it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shutdown_sends_a_put_that_waits_for_its_states() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
+        return;
+    };
+    let watcher = client_of_db(
+        port,
+        r#"record(mbbo, "PNC:MBBO") { field(ZRST, "a") field(ONST, "b") field(TWST, "c") }"#,
+    )
+    .await;
+    let seen = connected(&watcher, "PNC:MBBO").await;
+    for (path, text, index) in [("put_callback", "1.0", 1), ("put_no_callback", "2.0", 2)] {
+        let client = CaClient::new().await.expect("client");
+        let ch = connected(&client, "PNC:MBBO").await;
+        let value = EpicsValue::String(text.into());
+        match path {
+            "put_callback" => drop(ch.put_callback(&value).expect(path)),
+            _ => ch.put_no_callback(&value).expect(path),
+        }
+        client.shutdown().await;
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while read_index(&seen).await != index {
+            assert!(Instant::now() < deadline, "{path}: not stored");
         }
     }
 }

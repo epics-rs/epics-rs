@@ -55,7 +55,7 @@ use epics_base_rs::runtime::offload::{OffloadPool, Offloaded};
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoull, strtoull_errno};
 use epics_base_rs::runtime::sync::{broadcast, mpsc, oneshot};
 use epics_base_rs::runtime::task::ThreadPriority;
-use futures_util::FutureExt;
+use futures_util::{FutureExt, TryFutureExt};
 use parking_lot::Mutex;
 
 // `channel` is `pub(crate)`, but `CaChannel::info` and `CaClient::cainfo`
@@ -68,7 +68,8 @@ use crate::repeater;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::server::snapshot::{DbrClass, Snapshot};
 use epics_base_rs::types::{
-    DBR_STRING, DBR_TIME_INT, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, decode_dbr,
+    DBR_GR_ENUM, DBR_STRING, DBR_TIME_INT, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString,
+    decode_dbr,
 };
 
 pub use state::{ChannelState, ConnectionEvent};
@@ -1025,6 +1026,8 @@ impl CaClient {
     ///   `CA_PROTO_ERROR` (cmd=11) for an op not routed to a callback.
     /// - `CaExceptionKind::ServerDisconnect` — server emitted
     ///   `CA_PROTO_SERVER_DISCONN` for a known channel.
+    /// - `CaExceptionKind::PutNotSent` — a put that
+    ///   [`CaChannel::put_no_callback`] had taken was not sent.
     ///
     /// Routine per-operation errors (timeouts, type mismatches) are
     /// returned through the operation's `Result` and do **not** fire
@@ -1096,8 +1099,9 @@ impl CaClient {
     }
 
     /// End the client, and return once its circuits are gone. Each first sends
-    /// every put accepted on it, then closes its sending side and waits up to
-    /// 2 s for the server to close the other. One whose server takes no more
+    /// every put accepted on it, one that waits for its channel's states
+    /// included, then closes its sending side and waits up to 2 s for the
+    /// server to close the other. One whose server takes no more
     /// is given up, one already unresponsive at once:
     /// [`Self::shutdown_bound`]. Requests made from now on fail.
     pub async fn shutdown(&self) {
@@ -1108,7 +1112,8 @@ impl CaClient {
     /// The longest [`Self::shutdown`] waits for servers that take no more data
     /// or never close. One that goes on taking queued puts has the client's
     /// `EPICS_CA_CONN_TMO` for each 16 KiB of them, and this counts from the
-    /// start of the last.
+    /// start of the last or, when that is later, of the last wait for an ENUM
+    /// channel's states ([`CaChannel::put_with_timeout`]).
     pub fn shutdown_bound(&self) -> std::time::Duration {
         transport::finish_bound(self.conn_tmo)
     }
@@ -1201,6 +1206,8 @@ impl CaClient {
             user_data: Arc::new(Mutex::new(None)),
             _lifecycle: lifecycle,
             reactor: self.reactor.clone(),
+            exceptions: self.exception_slot.clone(),
+            conn_tmo: self.conn_tmo,
             refused,
         };
         (channel, conn_rx)
@@ -1518,6 +1525,14 @@ impl PendingRead {
             .settle()
             .await
     }
+
+    /// [`Self::reply`] for the client's own use, which no callback waits on.
+    async fn unsettled(&mut self) -> CaResult<ReadReply> {
+        (&mut self.reply_rx)
+            .await
+            .map_err(|_| CaError::Shutdown)?
+            .unsettled()
+    }
 }
 
 impl Drop for PendingRead {
@@ -1555,12 +1570,220 @@ impl Drop for PendingWrite {
     }
 }
 
+/// A native-typed put callback in flight. One held back waits for its task,
+/// which starts once the admission it was issued under is released.
+struct IssuedPut {
+    write: PendingWrite,
+    held: Option<Box<HeldPut>>,
+    /// The text of a number put to an ENUM channel.
+    number: Option<Box<NumberText>>,
+}
+
+/// A number given as text, which a server takes for a state's string first and
+/// refuses with a bare ECA_PUTFAIL.
+struct NumberText {
+    pv_name: Arc<[u8]>,
+    text: PvString,
+}
+
+impl NumberText {
+    fn refused(&self) -> CaError {
+        CaError::InvalidValue(format!(
+            "{}: the record has no state {:?}, or takes no put; put a number as a number, not as text",
+            String::from_utf8_lossy(&self.pv_name),
+            self.text.as_str_lossy()
+        ))
+    }
+}
+
+impl IssuedPut {
+    /// The completion of a put its caller has handed over: it is sent whether
+    /// this is awaited or dropped.
+    fn accepted(self) -> impl std::future::Future<Output = CaResult<()>> + Send + 'static {
+        if let Some(held) = self.held {
+            held.start(HeldPutReport::Completion);
+        }
+        Self::reply(self.write, self.number)
+    }
+
+    fn reply(
+        write: PendingWrite,
+        number: Option<Box<NumberText>>,
+    ) -> impl std::future::Future<Output = CaResult<()>> + Send + 'static {
+        write.reply().map_err(move |e| match (number, e) {
+            (Some(number), CaError::WriteFailed(ECA_PUTFAIL)) => number.refused(),
+            (_, e) => e,
+        })
+    }
+
+    /// The completion, awaited by the put's own caller: a put still held as
+    /// this is dropped is not sent.
+    async fn awaited(self) -> CaResult<()> {
+        let _back = self.held.map(|held| {
+            let back = held.take_back();
+            held.start(HeldPutReport::Completion);
+            back
+        });
+        Self::reply(self.write, self.number).await
+    }
+}
+
+/// A put whose frame waits for its channel's states ([`StateText`]), read for
+/// it alone: it has its place among the channel's requests, and is sent there
+/// or, when the states do not come or have none for it, fails with the reason.
+struct HeldPut {
+    place: types::HeldPlace,
+    states: PendingRead,
+    deadline: epics_base_rs::runtime::task::Instant,
+    text: StateText,
+    /// `CA_PROTO_WRITE_NOTIFY` and its waiter's ioid, or `CA_PROTO_WRITE` and
+    /// the channel's cid.
+    cmd: u16,
+    id: u32,
+    sid: u32,
+    server_minor: u16,
+    server_addr: SocketAddr,
+    /// Last, so the channel's clear follows the put.
+    channel: CaChannel,
+}
+
+/// Where a held put's failure goes.
+enum HeldPutReport {
+    /// To its waiter.
+    Completion,
+    /// To the caller, which waits until the put is sent.
+    Caller(oneshot::Sender<CaResult<()>>),
+    /// To the client's exception handler: the caller has gone on.
+    Exception,
+}
+
+/// Takes a [`HeldPut`] back as it drops: with the read of the states gone, the
+/// put gives up its place.
+struct TakeBack {
+    io: Arc<CircuitIo>,
+    states: u32,
+}
+
+impl Drop for TakeBack {
+    fn drop(&mut self) {
+        self.io.remove_read(self.states);
+    }
+}
+
+impl HeldPut {
+    fn take_back(&self) -> TakeBack {
+        TakeBack {
+            io: self.states.io.clone(),
+            states: self.states.ioid,
+        }
+    }
+
+    /// Send it once its states are read, on a task of its own: a caller that
+    /// does not poll its completion would hold up the channel. Not to be
+    /// called under the admission, which its place takes as a runtime that has
+    /// ended drops the task here.
+    fn start(self: Box<Self>, report: HeldPutReport) {
+        let reactor = self.channel.reactor.clone();
+        reactor.spawn(self.run(report));
+    }
+
+    /// Send it, for a caller that waits until it is sent: dropped before, it
+    /// is not sent.
+    async fn sent(self: Box<Self>) -> CaResult<()> {
+        let _back = self.take_back();
+        let (tx, rx) = oneshot::channel();
+        self.start(HeldPutReport::Caller(tx));
+        rx.await.unwrap_or(Err(CaError::Shutdown))
+    }
+
+    async fn run(mut self: Box<Self>, report: HeldPutReport) {
+        let frame = self.frame().await;
+        let HeldPut {
+            place,
+            states,
+            id,
+            server_addr,
+            channel,
+            ..
+        } = *self;
+        let sent = match frame {
+            Ok(frame) => place.fill(frame),
+            Err(e) => {
+                drop(place);
+                Err(e)
+            }
+        };
+        match (report, sent) {
+            (HeldPutReport::Caller(tx), sent) => {
+                let _ = tx.send(sent);
+            }
+            (_, Ok(())) | (HeldPutReport::Exception, Err(CaError::Disconnected)) => {}
+            (HeldPutReport::Exception, Err(e)) => types::dispatch_exception(
+                &channel.exceptions,
+                types::put_not_sent_exception(
+                    PvString::from_bytes(&channel.pv_name[..]),
+                    server_addr,
+                    &e,
+                ),
+            ),
+            (HeldPutReport::Completion, Err(e)) => {
+                if let Some(tx) = states.io.claim_write(id) {
+                    let _ = tx.send(types::Answer::local(Err(e)));
+                }
+            }
+        }
+    }
+
+    /// Its frame, by the states the channel has now.
+    async fn frame(&mut self) -> CaResult<Vec<u8>> {
+        let reply =
+            epics_base_rs::runtime::task::timeout_at(self.deadline, self.states.unsettled())
+                .await
+                .unwrap_or(Err(CaError::Timeout));
+        let states = match reply.and_then(CaChannel::decode_raw_read_reply) {
+            Ok(read) => Ok(read.enums.map(|enums| enums.strings).unwrap_or_default()),
+            // Taken back, or the circuit is gone.
+            Err(CaError::Shutdown | CaError::Disconnected) => return Err(CaError::Disconnected),
+            Err(e) => Err(e),
+        };
+        let (dbr_type, value) = match states {
+            Ok(states) => self.text.resolve(&states).ok_or_else(|| {
+                CaError::InvalidValue(format!(
+                    "{}: {:?} is neither a state nor the number of one",
+                    String::from_utf8_lossy(&self.channel.pv_name),
+                    self.text.text.as_str_lossy()
+                ))
+            }),
+            Err(e) => (self.text.more.then(|| self.text.as_text()).flatten())
+                .ok_or_else(|| self.text.states_unread(&self.channel, &e)),
+        }?;
+        CaChannel::build_write_frame(
+            self.cmd,
+            self.sid,
+            dbr_type,
+            1,
+            Some(self.id),
+            value.to_bytes(),
+            self.server_minor,
+        )
+    }
+}
+
 /// A channel's snapshot on the circuit whose send queue admitted the request
 /// being queued: the request senders take one, so no request reaches a
 /// circuit's queue except through its admission.
 struct Admitted<'a> {
     snap: &'a ChannelSnapshotPublic,
-    _admission: &'a types::Admission,
+    cid: u32,
+    admission: &'a types::Admission<'a>,
+}
+
+impl Admitted<'_> {
+    /// Queue a request of the channel, behind what it holds back.
+    #[inline]
+    fn send(&self, frame: Vec<u8>) -> CaResult<()> {
+        self.admission.send(&self.snap.writer, self.cid, frame)
+    }
 }
 
 impl std::ops::Deref for Admitted<'_> {
@@ -1777,6 +2000,10 @@ fn validate_count(snap: &ChannelSnapshotPublic, count: u32) -> CaResult<()> {
 /// `put_string()` could write a different value than the caller
 /// supplied. Validate up front so the call fails synchronously.
 const MAX_STRING_SIZE: usize = 40;
+/// What a DBR_GR_ENUM carries: this many states, each cut to this many bytes
+/// with the NUL.
+const MAX_ENUM_STATES: usize = 16;
+const MAX_ENUM_STRING_SIZE: usize = 26;
 fn validate_string_length(s: impl AsRef<[u8]>) -> CaResult<()> {
     // The CA cap is a byte cap (DBR_STRING is a fixed 40-byte field, 39 + NUL),
     // so measure the raw bytes — a lossy text view would mis-count non-UTF-8.
@@ -1831,6 +2058,113 @@ fn plain_decimal(text: &[u8]) -> Option<String> {
     };
     let sign = if text[0] == b'-' { "-" } else { "" };
     Some(format!("{sign}{magnitude}"))
+}
+
+/// What a native-typed put sends.
+enum NativePut {
+    /// This value, as this DBR type.
+    Value(u16, EpicsValue),
+    /// What the ENUM channel's states make of a text.
+    ByStates(StateText),
+}
+
+impl NativePut<'_> {
+    /// The numbers of `value` in the `native` type. The error is one that this
+    /// does not carry.
+    fn fitted(value: &EpicsValue, native: DbFieldType) -> Result<Self, Number> {
+        Number::try_each(value, |n| n.fit(native).is_some())?;
+        let numbers = native_numbers(value, native);
+        Ok(Self::Value(native, Cow::Owned(numbers)))
+    }
+}
+
+/// Whether the number `text` starts with is signed, its digits, and what is
+/// after them. "inf" and "nan" are no state's number on any reading.
+fn number_in(text: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let space = text.iter().take_while(|&&b| c_isspace(b.into())).count();
+    let text = &text[space..];
+    let signed = matches!(text.first(), Some(b'-' | b'+'));
+    let (number, rest) = text.split_at(strtod(text).len);
+    let number = number.get(usize::from(signed)..)?;
+    matches!(number.first(), Some(b'0'..=b'9' | b'.')).then_some((signed, number, rest))
+}
+
+/// A text that spells a number otherwise than its server reads it: a server
+/// takes a text for a state's string, then for a number by
+/// `epicsParseUInt16(…, dbConvertBase, …)` (`dbConvert.c:1149-1230`), which
+/// reads 8 in "010", 1 in "1.2e1" and, on a menu, nothing in "1.0" or "5 mm".
+/// "010" is as good a state string as any, so only the states tell which it
+/// is.
+struct StateText {
+    text: PvString,
+    number: f64,
+    /// More than the number is there, as in "10 second": where the states do
+    /// not tell, it goes as it is, a state's string or refused by the server.
+    more: bool,
+}
+
+impl StateText {
+    /// `None` for a text its server reads as it is meant: a plain decimal, or
+    /// one that is no number and can only be a state's string.
+    fn new(text: &PvString) -> Option<Self> {
+        let (signed, number, rest) = number_in(text.as_bytes())?;
+        let plain = plain_decimal(text.as_bytes());
+        let more = !rest.iter().all(|&b| c_isspace(b.into()));
+        let as_meant = !signed
+            && plain.as_deref().map(str::as_bytes) == Some(number)
+            && number.iter().all(u8::is_ascii_digit)
+            && !more;
+        (!as_meant).then(|| StateText {
+            text: text.clone(),
+            number: plain.map_or(f64::INFINITY, |n| strtod(n.as_bytes()).value),
+            more,
+        })
+    }
+
+    fn as_text(&self) -> Option<(u16, EpicsValue)> {
+        validate_string_length(self.text.as_bytes()).ok()?;
+        Some((DBR_STRING, EpicsValue::String(self.text.clone())))
+    }
+
+    /// The DBR type and value it is sent as to a channel of these states, as
+    /// `caput` finds them (`caput.c:491-509`), but that its warning for a
+    /// number past them is the server's refusal here. A record of no states, as
+    /// an mbbo with its values alone or a waveform, has none to be past, and
+    /// stores any. `None` when no server takes it.
+    fn resolve(&self, states: &[PvString]) -> Option<(u16, EpicsValue)> {
+        let is_state = |text: &[u8]| states.iter().any(|s| s.as_bytes() == text);
+        // A menu may have more states than a read carries, and longer ones.
+        let is_cut = |state: &PvString| {
+            state.as_bytes().len() >= MAX_ENUM_STRING_SIZE - 1
+                && self.text.as_bytes().starts_with(state.as_bytes())
+        };
+        if is_state(self.text.as_bytes()) || states.iter().any(is_cut) {
+            return self.as_text();
+        }
+        let n = self.number.trunc();
+        let n = (0.0..=f64::from(u16::MAX)).contains(&n).then_some(n as u16);
+        if let Some(n) = n
+            && (states.is_empty() || usize::from(n) < states.len())
+        {
+            return Some((DbFieldType::Enum as u16, EpicsValue::Enum(n)));
+        }
+        // The server knows the states a read leaves out, and stores a
+        // DBR_ENUM of any number.
+        if self.more && states.len() >= MAX_ENUM_STATES {
+            return self.as_text();
+        }
+        let decimal = n?.to_string();
+        (!is_state(decimal.as_bytes()))
+            .then(|| (DBR_STRING, EpicsValue::String(decimal.as_str().into())))
+    }
+
+    fn states_unread(&self, channel: &CaChannel, e: &CaError) -> CaError {
+        CaError::InvalidValue(format!(
+            "{}: whether {:?} is a state or a number is not known, as reading the states failed: {e}",
+            String::from_utf8_lossy(&channel.pv_name),
+            self.text.as_str_lossy()
+        ))
+    }
 }
 
 /// Whether a channel of type `native` can carry the number `v`.
@@ -1904,6 +2238,11 @@ pub struct CaChannel {
     /// channel's own tasks (`sync_group`) start from a thread that has
     /// entered no runtime.
     reactor: epics_base_rs::runtime::task::Reactor,
+    /// Where a put that [`Self::put_no_callback`] took and could not send is
+    /// reported.
+    exceptions: types::CaExceptionSlot,
+    /// `EPICS_CA_CONN_TMO`, the longest a put waits for its channel's states.
+    conn_tmo: Duration,
     /// Its name is one `ca_create_channel` refuses: every request answers
     /// ECA_BADSTR at once.
     refused: bool,
@@ -1989,6 +2328,8 @@ impl CaChannel {
             // one would be testing an object that cannot exist.
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("`CaChannel::for_test` must be called from an async test body"),
+            exceptions: Default::default(),
+            conn_tmo: Duration::from_secs(30),
             refused: false,
         }
     }
@@ -2203,7 +2544,7 @@ impl CaChannel {
     fn on_circuit<R>(
         &self,
         io: &Arc<CircuitIo>,
-        admission: &types::Admission,
+        admission: &types::Admission<'_>,
         send: impl FnOnce(&Admitted<'_>) -> CaResult<R>,
     ) -> CaResult<R> {
         self.with_snapshot(|snap| {
@@ -2212,7 +2553,8 @@ impl CaChannel {
             }
             send(&Admitted {
                 snap,
-                _admission: admission,
+                cid: self.cid,
+                admission,
             })
         })
     }
@@ -2332,7 +2674,7 @@ impl CaChannel {
         // ECA_BADTYPE / ECA_BADCOUNT synchronously rather than sending.
         crate::protocol::check_write_request(admit.count(), data_type, snap.server_minor)?;
         let (count, payload) = admit.into_parts();
-        snap.writer.send_frame(Self::build_write_frame(
+        snap.send(Self::build_write_frame(
             CA_PROTO_WRITE,
             snap.sid,
             data_type,
@@ -2401,13 +2743,21 @@ impl CaChannel {
                     for &(index, ch) in &channels {
                         match ch.on_circuit(io, admission, |snap| ch.bulk_read(index, snap)) {
                             Ok((read, bytes)) => {
-                                frame.extend_from_slice(&bytes);
-                                reads.push(read);
+                                let queued = if admission.holds(ch.cid) {
+                                    admission.send(&writer, ch.cid, bytes)
+                                } else {
+                                    frame.extend_from_slice(&bytes);
+                                    Ok(())
+                                };
+                                match queued {
+                                    Ok(()) => reads.push(read),
+                                    Err(e) => settled.push((index, Some(Err(e)))),
+                                }
                             }
                             Err(e) => settled.push((index, Some(Err(e)))),
                         }
                     }
-                    if !reads.is_empty() && writer.send_frame(frame).is_err() {
+                    if !frame.is_empty() && writer.send_frame(frame).is_err() {
                         settled.extend(
                             reads
                                 .drain(..)
@@ -2778,7 +3128,7 @@ impl CaChannel {
                     }
                 };
                 let sent = Self::build_read_notify_frame(snap, &admit, ioid)
-                    .and_then(|frame| writer.send_frame(frame));
+                    .and_then(|frame| snap.send(frame));
                 Ok(sent
                     .err()
                     .and_then(|e| Some((e, writer.io.take_read(ioid)?))))
@@ -2815,7 +3165,24 @@ impl CaChannel {
         // Resolve the request mode (`Fixed(0)` → native count; `Autosize`
         // passes its count through, including the `0` autosize request).
         let admit = admit_read(snap, request_type, count.resolve(snap.element_count))?;
+        let cid = self.cid;
+        let waiter = |reply_tx| ReadWaiter::OneShot {
+            cid,
+            mode,
+            reply_tx,
+        };
+        let (read, frame) = self.register_read_notify(snap, &admit, waiter)?;
+        snap.send(frame)?;
+        Ok(read)
+    }
 
+    /// Register `admit`'s read waiter, and frame it.
+    fn register_read_notify(
+        &self,
+        snap: &Admitted<'_>,
+        admit: &ReadAdmit,
+        waiter: impl FnOnce(ReadReplyTx) -> ReadWaiter,
+    ) -> CaResult<(PendingRead, Vec<u8>)> {
         // The get registers in the table of the circuit that carries it, so
         // that circuit's death is what fails it — and one already gone
         // refuses it here rather than leaving it to its caller's timeout.
@@ -2823,22 +3190,15 @@ impl CaChannel {
         let (reply_tx, reply_rx) = oneshot::channel();
         let ioid = writer
             .io
-            .register_read(
-                &self.in_flight,
-                ReadWaiter::OneShot {
-                    cid: self.cid,
-                    mode,
-                    reply_tx,
-                },
-            )
+            .register_read(&self.in_flight, waiter(reply_tx))
             .map_err(|_| CaError::Disconnected)?;
         let read = PendingRead {
             io: writer.io.clone(),
             ioid,
             reply_rx,
         };
-        writer.send_frame(Self::build_read_notify_frame(snap, &admit, ioid)?)?;
-        Ok(read)
+        let frame = Self::build_read_notify_frame(snap, admit, ioid)?;
+        Ok((read, frame))
     }
 
     /// `ca_array_put_callback` of the native type, its completion awaited
@@ -2851,14 +3211,26 @@ impl CaChannel {
     /// it spells: "1.5e3" is 1500 and "0x10" is 16 on an integer field too,
     /// where [`Self::put_string`] leaves the reading to the server. One that is
     /// no number of the channel's type is an error at once; an empty one is 0
-    /// on a scalar and fails the put on an array. An ENUM takes a state label
-    /// first, then a state number. One string on a CHAR array is instead a long
-    /// string's text.
+    /// on a scalar and fails the put on an array. One string on a CHAR array is
+    /// instead a long string's text.
+    ///
+    /// On an ENUM a string is a state's label first, then its number, and a
+    /// record that has no such state refuses it: one with no states at all, as
+    /// an mbbo with its values alone or a waveform, takes 5 and not "5". For a
+    /// number that is no plain decimal, as "010", "1.0" or "5 mm", the
+    /// channel's states are read first, as `caput` does, since it may as well
+    /// be a label, and where there are none it is stored. The put and the
+    /// channel's later requests wait for them, at most `EPICS_CA_CONN_TMO`;
+    /// when they cannot be read, the put fails. A text with more in it than the
+    /// number, as "10 second", is then left to the server.
     pub async fn put_with_timeout(&self, value: &EpicsValue, timeout: Duration) -> CaResult<()> {
-        self.within(timeout, |snap| {
-            Ok(self.issue_write_notify(snap, value)?.reply())
-        })
-        .await
+        let put = async {
+            let put = self.admitted(|snap| self.issue_write_notify(snap, value));
+            put.await?.awaited().await
+        };
+        epics_base_rs::runtime::task::timeout(timeout, put)
+            .await
+            .unwrap_or(Err(CaError::Timeout))
     }
 
     /// `ca_array_put_callback`: the request is sent when this returns, and
@@ -2866,11 +3238,14 @@ impl CaChannel {
     /// deadline, as libca has none; a disconnect resolves it with
     /// `CaError::Disconnected`. It waits out the send backlog as
     /// [`Self::get_callback`] does; [`Self::put_with_completion`] awaits it.
+    /// It does not wait for an ENUM's states where [`Self::put_with_timeout`]
+    /// reads them: the request is then sent, or fails, once they are there.
     pub fn put_callback(
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        self.admitted_blocking(|snap| Ok(self.issue_write_notify(snap, value)?.reply()))
+        let put = self.admitted_blocking(|snap| self.issue_write_notify(snap, value))?;
+        Ok(put.accepted())
     }
 
     /// [`Self::put_callback`] for a caller that can await: it waits for the
@@ -2881,8 +3256,8 @@ impl CaChannel {
         &self,
         value: &EpicsValue,
     ) -> CaResult<impl std::future::Future<Output = CaResult<()>> + Send + 'static> {
-        self.admitted(|snap| Ok(self.issue_write_notify(snap, value)?.reply()))
-            .await
+        let put = self.admitted(|snap| self.issue_write_notify(snap, value));
+        Ok(put.await?.accepted())
     }
 
     /// [`Self::put_callback`] under an explicit DBR wire type, as
@@ -2925,41 +3300,98 @@ impl CaChannel {
         // `put_as_dbr_*` is answered locally instead of costing the circuit
         // the server would drop it on.
         crate::protocol::check_write_request(admit.count(), dbr_type, snap.server_minor)?;
-        // As a get does (`issue_read_notify`), the put registers in the table
-        // of the circuit that carries it.
-        let writer = &snap.writer;
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let ioid = writer
-            .io
-            .register_write(&self.in_flight, self.cid, reply_tx)?;
-        let write = PendingWrite {
-            io: writer.io.clone(),
-            ioid,
-            reply_rx,
-        };
+        let write = self.register_write_notify(snap)?;
         let (count, payload) = admit.into_parts();
-        writer.send_frame(Self::build_write_frame(
+        snap.send(Self::build_write_frame(
             CA_PROTO_WRITE_NOTIFY,
             snap.sid,
             dbr_type,
             count,
-            Some(ioid),
+            Some(write.ioid),
             payload,
             snap.server_minor,
         )?)?;
         Ok(write)
     }
 
+    /// Register a put's waiter, as a get's ([`Self::register_read_notify`]) in
+    /// the table of the circuit that carries it.
+    fn register_write_notify(&self, snap: &Admitted<'_>) -> CaResult<PendingWrite> {
+        let io = &snap.writer.io;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let ioid = io.register_write(&self.in_flight, self.cid, reply_tx)?;
+        Ok(PendingWrite {
+            io: io.clone(),
+            ioid,
+            reply_rx,
+        })
+    }
+
     /// Send `value` as a native-typed `CA_PROTO_WRITE_NOTIFY`. The gate
     /// counts the converted value, whose count conversion can change (a
     /// string on a CHAR channel).
-    fn issue_write_notify(
+    fn issue_write_notify(&self, snap: &Admitted<'_>, value: &EpicsValue) -> CaResult<IssuedPut> {
+        let number = |text: &PvString| {
+            Box::new(NumberText {
+                pv_name: self.pv_name.clone(),
+                text: text.clone(),
+            })
+        };
+        match self.native_put(snap, value)? {
+            NativePut::Value(dbr_type, value) => Ok(IssuedPut {
+                write: self.send_write_notify(snap, dbr_type, &value)?,
+                held: None,
+                number: match &*value {
+                    _ if snap.native_type != DbFieldType::Enum => None,
+                    EpicsValue::String(text) => Some(text),
+                    EpicsValue::StringArray(texts) => texts.first(),
+                    _ => None,
+                }
+                .filter(|text| number_in(text.as_bytes()).is_some())
+                .map(number),
+            }),
+            NativePut::ByStates(text) => {
+                snap.permit_write()?;
+                let write = self.register_write_notify(snap)?;
+                let number = number(&text.text);
+                let held = self.hold_put(snap, text, CA_PROTO_WRITE_NOTIFY, write.ioid)?;
+                Ok(IssuedPut {
+                    write,
+                    held: Some(held),
+                    number: Some(number),
+                })
+            }
+        }
+    }
+
+    /// Give a put of `text` its place among the channel's requests, and read
+    /// the states it is resolved by. That read goes out at once: everything it
+    /// is to follow is on the circuit or of this channel, and no put to an
+    /// ENUM channel changes the channel's states.
+    fn hold_put(
         &self,
         snap: &Admitted<'_>,
-        value: &EpicsValue,
-    ) -> CaResult<PendingWrite> {
-        let (dbr_type, value) = self.native_put(snap, value)?;
-        self.send_write_notify(snap, dbr_type, &value)
+        text: StateText,
+        cmd: u16,
+        id: u32,
+    ) -> CaResult<Box<HeldPut>> {
+        let admit = admit_read(snap, DBR_GR_ENUM, 1).map_err(|e| text.states_unread(self, &e))?;
+        let cid = self.cid;
+        let waiter = |reply_tx| ReadWaiter::States { cid, reply_tx };
+        let (states, frame) = self.register_read_notify(snap, &admit, waiter)?;
+        snap.writer.send_frame(frame)?;
+        Ok(Box::new(HeldPut {
+            place: snap.admission.hold(&snap.writer, self.cid),
+            states,
+            deadline: epics_base_rs::runtime::task::deadline_from_now(self.conn_tmo),
+            text,
+            cmd,
+            id,
+            sid: snap.sid,
+            server_minor: snap.server_minor,
+            server_addr: snap.server_addr,
+            channel: self.clone(),
+        }))
     }
 
     /// The DBR type and value a native-typed put sends for `value`, the one
@@ -2972,14 +3404,12 @@ impl CaChannel {
     /// a LONG one a USHORT. What a DBR_STRING cannot carry goes as a number of
     /// the CA type, and so does an array, 8 bytes an element and not 40.
     ///
-    /// Only the field knows an ENUM's label, and what the empty string is: 0 on
-    /// a scalar and refused on an array, of which one element may be either.
-    /// One string on a CHAR array is a long string's bytes.
-    fn native_put(
-        &self,
-        snap: &ChannelSnapshotPublic,
-        value: &EpicsValue,
-    ) -> CaResult<(u16, EpicsValue)> {
+    /// An ENUM's text goes as it is, for the server to find the state, but one
+    /// that the server would misread by its states ([`StateText`]). Only the
+    /// field knows what the empty string is: 0 on a scalar and refused on an
+    /// array, of which one element may be either. One string on a CHAR array is
+    /// a long string's bytes.
+    fn native_put(&self, snap: &ChannelSnapshotPublic, value: &EpicsValue) -> CaResult<NativePut> {
         let native = snap.native_type;
         let array = snap.element_count > 1;
         let strings = match value {
@@ -2989,10 +3419,23 @@ impl CaChannel {
             _ => None,
         };
         let Some(strings) = strings else {
-            return Ok((native as u16, value.convert_to(native)));
+            return Ok(NativePut::Value(native as u16, value.convert_to(native)));
         };
+        // A C server stores the first state that has no string.
+        if native == DbFieldType::Enum && !array && strings.is_empty() {
+            snap.permit_write()?;
+            return Err(CaError::BadCount);
+        }
+        if native == DbFieldType::Enum
+            && !array
+            && let [text] = strings
+            && let Some(text) = StateText::new(text)
+            && !(text.more && snap.permit_read().is_err())
+        {
+            return Ok(NativePut::ByStates(text));
+        }
         if native == DbFieldType::String || (native == DbFieldType::Enum && !array) {
-            return Ok((DBR_STRING, value.clone()));
+            return Ok(NativePut::Value(DBR_STRING, value.clone()));
         }
         let mut numbers = Vec::with_capacity(strings.len());
         for s in strings {
@@ -3018,17 +3461,19 @@ impl CaChannel {
         };
         if !array && numbers.iter().all(as_text) {
             let texts: Vec<PvString> = numbers.into_iter().map(Into::into).collect();
-            return Ok((DBR_STRING, EpicsValue::StringArray(texts.into())));
+            let texts = EpicsValue::StringArray(texts.into());
+            return Ok(NativePut::Value(DBR_STRING, texts));
         }
         let values: Vec<f64> = numbers.iter().map(|n| strtod(n.as_bytes()).value).collect();
-        Ok((
+        Ok(NativePut::Value(
             native as u16,
             EpicsValue::DoubleArray(values.into()).into_type(native),
         ))
     }
 
     /// Put with no completion (CA_PROTO_WRITE): waits out the circuit's
-    /// send backlog, as libca's `ca_put` does, and never for the server's
+    /// send backlog, as libca's `ca_put` does, and an ENUM's states where
+    /// [`Self::put_with_timeout`] reads them, and never for the server's
     /// acknowledgement. Used by ophyd's EpicsMotor.set(), which monitors
     /// DMOV for completion instead.
     ///
@@ -3037,21 +3482,42 @@ impl CaChannel {
     /// no state, is reported only as a server exception
     /// ([`CaClient::set_exception_handler`]).
     pub async fn put_nowait(&self, value: &EpicsValue) -> CaResult<()> {
-        self.admitted(|snap| self.write_native(snap, value)).await
+        match self.admitted(|snap| self.write_native(snap, value)).await? {
+            Some(held) => held.sent().await,
+            None => Ok(()),
+        }
     }
 
     /// `ca_array_put`: the request is sent when this returns, and nothing
     /// reports its completion. It waits out the send backlog as
     /// [`Self::get_callback`] does (`oldChannelNotify.cpp:498`);
-    /// [`Self::put_nowait`] awaits it, and reports what this does.
+    /// [`Self::put_nowait`] awaits it, and reports what this does. One that
+    /// waits for an ENUM's states, as in [`Self::put_callback`], and fails
+    /// raises [`CaExceptionKind::PutNotSent`].
     pub fn put_no_callback(&self, value: &EpicsValue) -> CaResult<()> {
-        self.admitted_blocking(|snap| self.write_native(snap, value))
+        let held = self.admitted_blocking(|snap| self.write_native(snap, value))?;
+        if let Some(held) = held {
+            held.start(HeldPutReport::Exception);
+        }
+        Ok(())
     }
 
-    /// A native-typed `CA_PROTO_WRITE`, sent at once.
-    fn write_native(&self, snap: &Admitted<'_>, value: &EpicsValue) -> CaResult<()> {
-        let (dbr_type, value) = self.native_put(snap, value)?;
-        self.send_write_nowait_fast(snap, dbr_type, admit_write(snap, &value)?)
+    /// A native-typed `CA_PROTO_WRITE`, sent at once unless it is held.
+    fn write_native(
+        &self,
+        snap: &Admitted<'_>,
+        value: &EpicsValue,
+    ) -> CaResult<Option<Box<HeldPut>>> {
+        match self.native_put(snap, value)? {
+            NativePut::Value(dbr_type, value) => self
+                .send_write_nowait_fast(snap, dbr_type, admit_write(snap, &value)?)
+                .map(|()| None),
+            NativePut::ByStates(text) => {
+                snap.permit_write()?;
+                self.hold_put(snap, text, CA_PROTO_WRITE, self.cid)
+                    .map(Some)
+            }
+        }
     }
 
     /// Write `value`'s payload under an explicit DBR wire type
@@ -3931,7 +4397,7 @@ async fn run_coordinator(
                         {
                             let view = ch.conn_tx.view();
                             let point = lane.point_of(circuit.queue(), [view.lane()]);
-                            circuit.fail_io_of(&affected, point);
+                            circuit.end_io_of(&affected, point);
                         }
                     }
                     CoordRequest::GetWatchdogDelay { cid, reply } => {
@@ -4583,7 +5049,10 @@ fn disconnect_channels(
         .collect();
     for circuit in circuits {
         let point = lane.point_of(circuit.queue(), views.iter().map(|view| view.lane()));
-        circuit.fail_io_of(&affected_set, point);
+        match kind {
+            DisconnectKind::CircuitGone => circuit.end_io_of(&affected_set, point),
+            DisconnectKind::Unresponsive => circuit.fail_io_of(&affected_set, point),
+        }
     }
 
     for cid in &affected {
@@ -7378,7 +7847,7 @@ mod deadline_tests {
         let ioid = io.pending_reads().into_iter().next().expect("a waiter");
         match io.take_read(ioid).expect("the waiter") {
             ReadWaiter::OneShot { reply_tx, .. } => reply_tx,
-            ReadWaiter::Warm { .. } | ReadWaiter::Ordered { .. } => panic!("a one-shot get"),
+            _ => panic!("a one-shot get"),
         }
     }
 
@@ -8052,6 +8521,567 @@ mod deadline_tests {
         )
         .await;
         sent("put_string_array");
+    }
+}
+
+// Tokio-only for the paused clock, as `deadline_tests` is.
+#[cfg(all(test, tokio_backend))]
+mod held_put_tests {
+    //! A put of "010" to an ENUM channel waits for the channel's states, and
+    //! the channel's later requests wait behind it.
+    use super::*;
+    use epics_base_rs::error::CaOp;
+    use epics_base_rs::runtime::task;
+
+    type Frames = mpsc::UnboundedReceiver<Vec<u8>>;
+    type Put = futures_util::future::BoxFuture<'static, CaResult<()>>;
+
+    const PATHS: [&str; 5] = [
+        "put_with_timeout",
+        "put_callback",
+        "put_with_completion",
+        "put_nowait",
+        "put_no_callback",
+    ];
+
+    fn put_on(path: &str, ch: &CaChannel, text: &str) -> Put {
+        put_value_on(path, ch, EpicsValue::String(text.into()))
+    }
+
+    fn put_value_on(path: &str, ch: &CaChannel, value: EpicsValue) -> Put {
+        let ch = ch.clone();
+        match path {
+            "put_with_timeout" => {
+                Box::pin(async move { ch.put_with_timeout(&value, fact_budget::FACT_BUDGET).await })
+            }
+            "put_callback" => match ch.put_callback(&value) {
+                Ok(put) => Box::pin(put),
+                Err(e) => Box::pin(async { Err(e) }),
+            },
+            "put_with_completion" => {
+                Box::pin(async move { ch.put_with_completion(&value).await?.await })
+            }
+            "put_nowait" => Box::pin(async move { ch.put_nowait(&value).await }),
+            "put_no_callback" => {
+                let put = ch.put_no_callback(&value);
+                Box::pin(async { put })
+            }
+            other => unreachable!("{other}"),
+        }
+    }
+
+    /// Start `put`: it has made its requests as this returns.
+    fn start(put: &mut Put) -> std::task::Poll<CaResult<()>> {
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        put.as_mut().poll(cx)
+    }
+
+    fn connect(ch: &CaChannel, rights: u32) -> Frames {
+        let (write_tx, frames) = mpsc::unbounded_channel();
+        let writer = DirectServerWriter::new(write_tx, types::CircuitIo::new());
+        connect_to(ch, rights, writer);
+        frames
+    }
+
+    fn connect_to(ch: &CaChannel, rights: u32, writer: DirectServerWriter) {
+        ch.snapshots.insert(
+            ch.cid,
+            ChannelSnapshotPublic {
+                sid: 1,
+                native_type: DbFieldType::Enum,
+                element_count: 1,
+                server_addr: "127.0.0.1:5064".parse().unwrap(),
+                access_rights: AccessRights::from_u32(rights),
+                state: ChannelState::Connected,
+                writer,
+                server_minor: 13,
+            },
+        );
+    }
+
+    /// A connected ENUM channel, and what goes out on its circuit.
+    fn connected() -> (CaChannel, Frames) {
+        let ch = CaChannel::for_test(mpsc::unbounded_channel().0);
+        let frames = connect(&ch, 3);
+        (ch, frames)
+    }
+
+    fn circuit(ch: &CaChannel) -> Arc<types::CircuitIo> {
+        ch.with_snapshot(|s| Ok(s.writer.io.clone()))
+            .expect("a circuit")
+    }
+
+    fn word(frame: &[u8], at: usize) -> u16 {
+        u16::from_be_bytes([frame[at], frame[at + 1]])
+    }
+
+    /// The ioids of the reads of states sent, with nothing else between them.
+    fn states_reads(frames: &mut Frames) -> Vec<u32> {
+        std::iter::from_fn(|| frames.try_recv().ok())
+            .map(|frame| {
+                let what = (word(&frame, 0), word(&frame, 4), word(&frame, 6));
+                assert_eq!(what, (CA_PROTO_READ_NOTIFY, DBR_GR_ENUM, 1), "{frame:?}");
+                u32::from_be_bytes(frame[12..16].try_into().unwrap())
+            })
+            .collect()
+    }
+
+    fn answer(ch: &CaChannel, ioid: u32, reply: CaResult<ReadReply>) {
+        let Some(types::ReadClaim::Get(_, reply_tx)) = circuit(ch).claim_read(ioid) else {
+            panic!("no read waits for {ioid}");
+        };
+        let _ = reply_tx.send(types::Answer::local(reply));
+    }
+
+    /// The states S0 to S11.
+    fn states() -> CaResult<ReadReply> {
+        states_of((0..12).map(|state| format!("S{state}")))
+    }
+
+    fn states_of(texts: impl ExactSizeIterator<Item = String>) -> CaResult<ReadReply> {
+        let mut data = vec![0; 6 + 16 * 26 + 2];
+        data[5] = texts.len() as u8;
+        for (state, text) in texts.enumerate() {
+            data[6 + 26 * state..][..text.len()].copy_from_slice(text.as_bytes());
+        }
+        Ok(ReadReply::Raw {
+            data_type: DBR_GR_ENUM,
+            count: 1,
+            data,
+        })
+    }
+
+    /// The next request sent: a put's value or the command of a read.
+    async fn next_sent(frames: &mut Frames) -> String {
+        let frame = task::timeout(fact_budget::FACT_BUDGET, frames.recv())
+            .await
+            .expect("a request is sent")
+            .expect("the circuit is there");
+        match (word(&frame, 0), word(&frame, 4)) {
+            (CA_PROTO_READ_NOTIFY, _) => "get".into(),
+            (CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY, DBR_STRING) => {
+                let text = frame[16..].split(|&b| b == 0).next().unwrap();
+                format!("string {}", String::from_utf8_lossy(text))
+            }
+            (CA_PROTO_WRITE | CA_PROTO_WRITE_NOTIFY, 3) => format!("state {}", word(&frame, 16)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A read that is made as this returns, by either way a get has.
+    fn get(ch: &CaChannel, many: bool) -> futures_util::future::BoxFuture<'static, ()> {
+        let ch = ch.clone();
+        let mut get: futures_util::future::BoxFuture<'static, ()> = if many {
+            Box::pin(async move {
+                CaChannel::get_many_with_timeout(&[ch], fact_budget::FACT_BUDGET).await;
+            })
+        } else {
+            Box::pin(async move {
+                let _ = ch.get_with_timeout(fact_budget::FACT_BUDGET).await;
+            })
+        };
+        let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(get.as_mut().poll(cx).is_pending());
+        get
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_channels_requests_go_out_in_the_order_they_were_made() {
+        for path in PATHS {
+            let (ch, mut frames) = connected();
+            let mut first = put_on(path, &ch, "010");
+            let _ = start(&mut first);
+            ch.put_no_callback(&EpicsValue::String("5".into())).unwrap();
+            ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+            let one = get(&ch, false);
+            let mut third = put_on(path, &ch, "0xb");
+            let _ = start(&mut third);
+            let many = get(&ch, true);
+
+            let reads = states_reads(&mut frames);
+            assert_eq!(reads.len(), 2, "{path}");
+            answer(&ch, reads[1], states());
+            // The later one has its states, and waits for the first's.
+            task::yield_now().await;
+            assert!(frames.try_recv().is_err(), "{path}");
+            answer(&ch, reads[0], states());
+            for sent in ["state 10", "string 5", "state 6", "get", "state 11", "get"] {
+                assert_eq!(next_sent(&mut frames).await, sent, "{path}");
+            }
+            // With none left to wait for, a put goes out at once.
+            ch.put_no_callback(&EpicsValue::Enum(7)).unwrap();
+            assert!(frames.try_recv().is_ok(), "{path}");
+            drop((first, one, third, many));
+        }
+    }
+
+    /// Another channel of the circuit does not wait.
+    #[tokio::test(start_paused = true)]
+    async fn a_held_put_holds_its_own_channel_only() {
+        let (ch, mut frames) = connected();
+        ch.put_no_callback(&EpicsValue::String("010".into()))
+            .unwrap();
+        let mut other = CaChannel::for_test(mpsc::unbounded_channel().0);
+        other.cid = 1;
+        let writer = ch.with_snapshot(|s| Ok(s.writer.clone())).unwrap();
+        connect_to(&other, 3, writer);
+        assert_eq!(states_reads(&mut frames).len(), 1);
+        other.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+        assert_eq!(next_sent(&mut frames).await, "state 6");
+    }
+
+    /// Dropped or timed out before its states are there, a put is not sent;
+    /// what was made after it is.
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_put_is_not_sent() {
+        for path in ["put_with_timeout", "put_nowait"] {
+            let (ch, mut frames) = connected();
+            let started = task::Instant::now();
+            let mut put = put_on(path, &ch, "010");
+            assert!(start(&mut put).is_pending(), "{path}");
+            ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+            assert_eq!(states_reads(&mut frames).len(), 1, "{path}");
+            drop(put);
+            assert_eq!(next_sent(&mut frames).await, "state 6", "{path}");
+            assert_eq!(started.elapsed(), Duration::ZERO, "{path}");
+            assert!(circuit(&ch).pending_reads().is_empty(), "{path}");
+            assert!(circuit(&ch).pending_writes().is_empty(), "{path}");
+        }
+        let (ch, mut frames) = connected();
+        let text = EpicsValue::String("010".into());
+        // not-a-wait: the value under test, on the paused clock.
+        let put = ch.put_with_timeout(&text, Duration::from_secs(1)).await;
+        assert!(matches!(put, Err(CaError::Timeout)), "{put:?}");
+        assert_eq!(states_reads(&mut frames).len(), 1);
+        let started = task::Instant::now();
+        ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+        assert_eq!(next_sent(&mut frames).await, "state 6");
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
+    /// A completion handed over is dropped without taking the put back.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_callback_is_sent_though_its_completion_is_dropped() {
+        let (ch, mut frames) = connected();
+        drop(ch.put_callback(&EpicsValue::String("010".into())).unwrap());
+        let reads = states_reads(&mut frames);
+        answer(&ch, reads[0], states());
+        assert_eq!(next_sent(&mut frames).await, "state 10");
+    }
+
+    /// A disconnect between the read of the states and the put takes both the
+    /// put and what waits behind it; the channel's next circuit starts anew.
+    #[tokio::test(start_paused = true)]
+    async fn a_disconnect_ends_a_held_put_and_what_waits_behind_it() {
+        for path in PATHS {
+            for whole_circuit in [false, true] {
+                let what = format!("{path}, whole circuit: {whole_circuit}");
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, "010");
+                let _ = start(&mut put);
+                let mut behind = put_on("put_callback", &ch, "5");
+                assert_eq!(states_reads(&mut frames).len(), 1, "{what}");
+                let io = circuit(&ch);
+                if whole_circuit {
+                    io.close(FencePoint::none());
+                } else {
+                    io.end_io_of(&HashSet::from([ch.cid]), FencePoint::none());
+                }
+                let mut next = connect(&ch, 3);
+                ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+                assert_eq!(next_sent(&mut next).await, "state 6", "{what}");
+
+                if path != "put_no_callback" {
+                    let end = put.await;
+                    assert!(matches!(end, Err(CaError::Disconnected)), "{what}: {end:?}");
+                }
+                assert!(start(&mut behind).is_ready(), "{what}");
+                task::yield_now().await;
+                assert!(frames.try_recv().is_err(), "{what}");
+                assert!(next.try_recv().is_err(), "{what}");
+                // The read of the states, which nothing here takes off.
+                assert_eq!(io.queued_bytes(), 16, "{what}");
+            }
+        }
+    }
+
+    /// A circuit that does not answer for a while sends, once it does, what it
+    /// has taken: a held put, unless its caller has been told that it failed,
+    /// and what waits behind it.
+    #[tokio::test(start_paused = true)]
+    async fn an_unresponsive_circuit_keeps_a_held_put_and_what_waits_behind_it() {
+        for path in PATHS {
+            let (ch, mut frames) = connected();
+            let mut put = put_on(path, &ch, "010");
+            let _ = start(&mut put);
+            ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+            let mut behind = put_on("put_callback", &ch, "5");
+            let reads = states_reads(&mut frames);
+
+            let (conn_tx, _) = state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
+            let mut channels = HashMap::from([(
+                ch.cid,
+                ChannelInner {
+                    cid: ch.cid,
+                    pv_name: "ENUM".into(),
+                    priority: 0,
+                    link: Link::connected(DbFieldType::Enum, circuit(&ch)),
+                    sid: 1,
+                    last_native: Some(DbFieldType::Enum),
+                    element_count: 1,
+                    server_addr: None,
+                    access_rights: AccessRights::from_u32(3),
+                    conn_tx,
+                    last_connected_at: None,
+                },
+            )]);
+            let io = circuit(&ch);
+            disconnect_channels(
+                &mut channels,
+                &mut SubscriptionRegistry::new(),
+                &ch.snapshots,
+                &callbacks::CallbackLane::inline(),
+                DisconnectKind::Unresponsive,
+                |_| true,
+                |_| {},
+            );
+            let end = start(&mut behind);
+            assert!(
+                matches!(end, std::task::Poll::Ready(Err(CaError::Disconnected))),
+                "{path}: {end:?}"
+            );
+            if path == "put_with_timeout" {
+                let end = put.await;
+                assert!(matches!(end, Err(CaError::Disconnected)), "{path}: {end:?}");
+            } else {
+                let Some(types::ReadClaim::Get(_, reply_tx)) = io.claim_read(reads[0]) else {
+                    panic!("{path}: the read of the states is gone");
+                };
+                let _ = reply_tx.send(types::Answer::local(states()));
+                assert_eq!(next_sent(&mut frames).await, "state 10", "{path}");
+            }
+            for sent in ["state 6", "string 5"] {
+                assert_eq!(next_sent(&mut frames).await, sent, "{path}");
+            }
+        }
+    }
+
+    /// The put fails with the reason, on the path it has for it, and nothing
+    /// is stored.
+    async fn is_refused(path: &str, ch: &CaChannel, put: Put, reason: &str) {
+        let raised = ch.exceptions.clone();
+        let (raised_tx, mut raised_rx) = mpsc::unbounded_channel();
+        raised.replace(Arc::new(move |exc: &types::CaException| {
+            let _ = raised_tx.send((exc.kind, exc.message.clone()));
+        }));
+        let said = match put.await {
+            Err(CaError::InvalidValue(said)) if path != "put_no_callback" => said,
+            Ok(()) if path == "put_no_callback" => {
+                let (kind, said) = task::timeout(fact_budget::FACT_BUDGET, raised_rx.recv())
+                    .await
+                    .expect("an exception")
+                    .unwrap();
+                assert_eq!(kind, types::CaExceptionKind::PutNotSent);
+                String::from_utf8(said).unwrap()
+            }
+            other => panic!("{path}: {other:?}"),
+        };
+        assert!(said.contains("test:pv") && said.contains(reason), "{said}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_put_whose_states_cannot_be_read_fails_and_says_why() {
+        for path in PATHS {
+            // No answer within EPICS_CA_CONN_TMO.
+            let (ch, mut frames) = connected();
+            let mut put = put_on(path, &ch, "010");
+            if path != "put_no_callback" {
+                assert!(start(&mut put).is_pending(), "{path}");
+            }
+            ch.put_no_callback(&EpicsValue::Enum(6)).unwrap();
+            assert_eq!(states_reads(&mut frames).len(), 1, "{path}");
+            is_refused(path, &ch, put, "timeout waiting").await;
+            assert_eq!(next_sent(&mut frames).await, "state 6", "{path}");
+            assert!(circuit(&ch).pending_reads().is_empty(), "{path}");
+            assert!(circuit(&ch).pending_writes().is_empty(), "{path}");
+
+            // The server's refusal.
+            let mut put = put_on(path, &ch, "010");
+            if path != "put_no_callback" {
+                assert!(start(&mut put).is_pending(), "{path}");
+            }
+            let reads = states_reads(&mut frames);
+            answer(&ch, reads[0], Err(CaError::ServerError(ECA_GETFAIL)));
+            is_refused(path, &ch, put, "").await;
+
+            // No read access: every path knows it at once.
+            let mut frames = connect(&ch, 2);
+            let put = put_on(path, &ch, "010").await;
+            assert!(matches!(put, Err(CaError::InvalidValue(_))), "{put:?}");
+            assert!(frames.try_recv().is_err(), "{path}");
+            assert!(circuit(&ch).pending_writes().is_empty(), "{path}");
+            // What the server reads as it is meant does not need the states.
+            ch.put_no_callback(&EpicsValue::String("5".into())).unwrap();
+            assert_eq!(next_sent(&mut frames).await, "string 5", "{path}");
+        }
+    }
+
+    /// A read of the states leaves out a menu's 17th and cuts a long one, and
+    /// a write-only channel has none: the server knows them.
+    #[tokio::test(start_paused = true)]
+    async fn a_text_the_states_read_do_not_tell_is_left_to_the_server() {
+        let sixteen = || states_of((0..16).map(|state| format!("S{state}")));
+        let long = "00 a state of twenty-five";
+        let digits = "0000000000000000000000001";
+        let one = |state: &str| states_of(std::iter::once(state.to_string()));
+        for path in PATHS {
+            for (text, states, sent) in [
+                ("17 mm", sixteen(), "string 17 mm"),
+                ("5.0", sixteen(), "state 5"),
+                ("5 mm", states(), "state 5"),
+                ("5 mm", sixteen(), "state 5"),
+                ("65536 mm", sixteen(), "string 65536 mm"),
+                (
+                    "00 a state of twenty-five and more",
+                    one(long),
+                    "string 00 a state of twenty-five and more",
+                ),
+                (
+                    "00000000000000000000000012",
+                    one(digits),
+                    "string 00000000000000000000000012",
+                ),
+                (
+                    "10 second",
+                    Err(CaError::ServerError(ECA_GETFAIL)),
+                    "string 10 second",
+                ),
+            ] {
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, text);
+                let _ = start(&mut put);
+                let reads = states_reads(&mut frames);
+                answer(&ch, reads[0], states);
+                assert_eq!(next_sent(&mut frames).await, sent, "{path}");
+            }
+
+            let (ch, mut frames) = connected();
+            let mut put = put_on(path, &ch, "10 second");
+            let _ = start(&mut put);
+            assert_eq!(states_reads(&mut frames).len(), 1, "{path}");
+            assert_eq!(next_sent(&mut frames).await, "string 10 second", "{path}");
+
+            let mut frames = connect(&ch, 2);
+            let mut put = put_on(path, &ch, "10 second");
+            let _ = start(&mut put);
+            assert_eq!(next_sent(&mut frames).await, "string 10 second", "{path}");
+        }
+        // One that no DBR_STRING carries.
+        let text = format!("17 {}", "m".repeat(40));
+        for path in PATHS {
+            let (ch, mut frames) = connected();
+            let mut put = put_on(path, &ch, &text);
+            if path != "put_no_callback" {
+                assert!(start(&mut put).is_pending(), "{path}");
+            }
+            let reads = states_reads(&mut frames);
+            answer(&ch, reads[0], sixteen());
+            is_refused(path, &ch, put, &text).await;
+            assert!(frames.try_recv().is_err(), "{path}");
+        }
+    }
+
+    /// An mbbo with its values alone and a waveform of ENUM store any number.
+    #[tokio::test(start_paused = true)]
+    async fn a_number_is_stored_where_there_are_no_states() {
+        for path in PATHS {
+            for (text, sent) in [
+                ("5.0", "state 5"),
+                ("010", "state 10"),
+                ("0x5", "state 5"),
+                ("5 mm", "state 5"),
+                ("65535.0", "state 65535"),
+            ] {
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, text);
+                let _ = start(&mut put);
+                let reads = states_reads(&mut frames);
+                answer(&ch, reads[0], states_of(std::iter::empty()));
+                assert_eq!(next_sent(&mut frames).await, sent, "{path} {text}");
+            }
+        }
+    }
+
+    /// The server says only that the put failed; the client knows that it was
+    /// given a number as text. Another text or status is the server's to name.
+    #[tokio::test(start_paused = true)]
+    async fn a_number_as_text_that_the_server_refuses_says_so() {
+        for path in ["put_with_timeout", "put_callback", "put_with_completion"] {
+            for (text, held, status, said) in [
+                ("5", false, ECA_PUTFAIL, true),
+                (" 5 ", false, ECA_PUTFAIL, true),
+                ("20.0", true, ECA_PUTFAIL, true),
+                ("5", false, ECA_NOWTACCESS, false),
+                ("20.0", true, ECA_NOWTACCESS, false),
+                ("Bogus", false, ECA_PUTFAIL, false),
+            ] {
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, text);
+                assert!(start(&mut put).is_pending(), "{path}");
+                if held {
+                    let reads = states_reads(&mut frames);
+                    answer(&ch, reads[0], states());
+                }
+                assert!(next_sent(&mut frames).await.starts_with("string "));
+                let io = circuit(&ch);
+                let [ioid] = io.pending_writes()[..] else {
+                    panic!("{path}: one put is in flight");
+                };
+                let refusal = Err(CaError::WriteFailed(status));
+                let _ = (io.claim_write(ioid).unwrap()).send(types::Answer::local(refusal));
+                let end = put.await.unwrap_err();
+                assert_eq!(end.to_eca_status(CaOp::Write), status, "{path} {text}");
+                let hint = format!("test:pv: the record has no state {text:?}");
+                assert_eq!(end.to_string().contains(&hint), said, "{path}: {end}");
+                assert_eq!(matches!(end, CaError::InvalidValue(_)), said, "{path}");
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_empty_array_of_texts_is_refused_unsent() {
+        for path in PATHS {
+            let (ch, mut frames) = connected();
+            let none = || EpicsValue::StringArray(Vec::new().into());
+            let end = put_value_on(path, &ch, none()).await;
+            assert!(matches!(end, Err(CaError::BadCount)), "{path}: {end:?}");
+            assert!(frames.try_recv().is_err(), "{path}");
+            assert!(circuit(&ch).pending_writes().is_empty(), "{path}");
+
+            let mut frames = connect(&ch, 1);
+            let end = put_value_on(path, &ch, none()).await;
+            let denied: CaResult<()> = Err(CaError::WriteFailed(ECA_NOWTACCESS));
+            assert_eq!(format!("{end:?}"), format!("{denied:?}"), "{path}");
+            assert!(frames.try_recv().is_err(), "{path}");
+        }
+    }
+
+    /// A number no server takes for a state is refused with the reason too.
+    #[tokio::test(start_paused = true)]
+    async fn a_number_that_is_no_state_index_is_refused() {
+        for text in ["-1", "65536.0", "1e999"] {
+            for path in PATHS {
+                let (ch, mut frames) = connected();
+                let mut put = put_on(path, &ch, text);
+                if path != "put_no_callback" {
+                    assert!(start(&mut put).is_pending(), "{path}");
+                }
+                let reads = states_reads(&mut frames);
+                answer(&ch, reads[0], states());
+                is_refused(path, &ch, put, text).await;
+                assert!(frames.try_recv().is_err(), "{path}");
+            }
+        }
     }
 }
 

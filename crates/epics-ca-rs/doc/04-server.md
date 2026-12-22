@@ -102,6 +102,10 @@ current-thread runtime that runs the server cannot wait for work of that
 runtime: the last audit lines and the DNS withdrawal are lost. So they may be
 when a `main` drops the future and returns without running the exit callbacks.
 
+Once a thread has called `runtime::exit::exit(status)`, neither `run()` nor
+`run_with_shell` returns, so `main` cannot end the process with another status
+or before the exit callbacks are done.
+
 Record scanning is not the server's: the IOC core runs it
 (`epics_base_rs::server::scan::ScanOwner`).
 

@@ -36,6 +36,14 @@
 //! at thread exit, which is the service that half exists to provide.
 
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static EXITING: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process will end, so that nothing may return to `main`.
+pub fn exiting() -> bool {
+    EXITING.load(Ordering::SeqCst)
+}
 
 /// One registered callback, with the name that identifies it in diagnostics —
 /// C's `exitNode` (`epicsExit.c:38-43`), whose `name[]` exists for the same
@@ -104,6 +112,7 @@ pub fn call_at_exits() {
 /// joins those threads, so the pause is all the grace they get — a callback
 /// that needs its subject actually gone must wait for it itself.
 pub fn exit(status: i32) -> ! {
+    EXITING.store(true, Ordering::SeqCst);
     call_at_exits();
     std::thread::sleep(std::time::Duration::from_millis(100));
     std::process::exit(status)
@@ -114,6 +123,7 @@ pub fn exit(status: i32) -> ! {
 /// sees the process killed by it (status 143 for SIGTERM, 130 for SIGINT).
 #[cfg(unix)]
 pub fn exit_by_signal(signo: i32) -> ! {
+    EXITING.store(true, Ordering::SeqCst);
     call_at_exits();
     std::thread::sleep(std::time::Duration::from_millis(100));
     // SAFETY: plain libc calls on a valid signal number and a local set.

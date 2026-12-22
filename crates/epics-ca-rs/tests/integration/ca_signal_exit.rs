@@ -1288,3 +1288,229 @@ mod with_a_save_under_way {
         );
     }
 }
+
+/// `main` cannot end the process while another thread is ending it.
+mod while_the_exit_callbacks_run {
+    use super::with_a_write_open::{by_exit, by_sigterm, child, ended_within_the_budget};
+    use super::*;
+
+    use std::io::Write;
+
+    use epics_base_rs::runtime::exit;
+    use epics_base_rs::server::ioc_app::IocApplication;
+    use epics_base_rs::server::iocsh::registry::{
+        ArgValue, CommandContext, CommandDef, CommandOutcome,
+    };
+    use epics_base_rs::server::records::sub_record::SubRecord;
+    use epics_ca_rs::server::CaServer;
+    use fact_budget::FACT_BUDGET;
+    use tokio::runtime::Handle;
+
+    const BEGUN: &str = "ca-signal-exit: callbacks begun";
+    const DONE: &str = "ca-signal-exit: callback done";
+    const RETURNED: &str = "ca-signal-exit: returned to main";
+
+    /// An exit callback that is still at work when the shell reads its EOF.
+    fn slow_at_exit() {
+        exit::at_exit("ca_signal_exit slow", || {
+            println!("{BEGUN}");
+            // absence-window: nothing else ends the process in this time
+            std::thread::sleep(Duration::from_millis(500));
+            println!("{DONE}");
+        });
+    }
+
+    /// Whether the slow callback runs before the server's own or after it.
+    #[derive(PartialEq)]
+    enum Slow {
+        First,
+        Last,
+    }
+
+    /// The child: a server at its prompt, where `leave` does as told.
+    fn prompt(slow: Slow, leave: fn(&Handle)) -> ! {
+        child(async move {
+            if slow == Slow::Last {
+                slow_at_exit();
+            }
+            let server = CaServer::builder().port(0).tcp_port(0).build().await;
+            let runtime = Handle::current();
+            let ended = server.unwrap().run_with_shell(move |shell| {
+                if slow == Slow::First {
+                    slow_at_exit();
+                }
+                let leave = move |_: &[ArgValue], _: &CommandContext| {
+                    leave(&runtime);
+                    Ok(CommandOutcome::Continue)
+                };
+                shell.register(CommandDef::new("leave", vec![], "leave", leave));
+            });
+            ended.await.unwrap();
+            println!("{RETURNED}");
+        })
+    }
+
+    /// Have the child's shell run `command`, end its input once the exit
+    /// callbacks have begun, and return its status and what it printed since.
+    fn ended_at_eof(test: &str, command: &str) -> (ExitStatus, Vec<String>) {
+        let (mut child, rx) = spawn_child(test, None, None);
+        let mut stdin = child.0.process().stdin.take().unwrap();
+        writeln!(stdin, "{command}").unwrap();
+        loop {
+            let line = rx.recv_timeout(FACT_BUDGET).expect("no callback begins");
+            if line.contains(BEGUN) {
+                break;
+            }
+        }
+        drop(stdin);
+        let status = ended_within_the_budget(&mut child);
+        (status, rx.iter().collect())
+    }
+
+    fn has(lines: &[String], what: &str) -> bool {
+        lines.iter().any(|line| line.contains(what))
+    }
+
+    fn check(test: &str, command: &str, ended_by: fn(ExitStatus) -> bool) {
+        let (status, rest) = ended_at_eof(test, command);
+        assert!(ended_by(status), "{status:?}: {rest:?}");
+        assert!(has(&rest, DONE) && has(&rest, AT_EXIT), "{rest:?}");
+        assert!(!has(&rest, RETURNED), "{rest:?}");
+    }
+
+    fn from_a_thread(_: &Handle) {
+        std::thread::spawn(|| exit::exit(3));
+    }
+
+    #[test]
+    fn a_shell_ends_before_the_server_does() {
+        if own_process::is_child() {
+            prompt(Slow::First, from_a_thread);
+        }
+        check(
+            "ca_signal_exit::while_the_exit_callbacks_run::a_shell_ends_before_the_server_does",
+            "leave",
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn a_shell_ends_after_the_server_did() {
+        if own_process::is_child() {
+            prompt(Slow::Last, from_a_thread);
+        }
+        check(
+            "ca_signal_exit::while_the_exit_callbacks_run::a_shell_ends_after_the_server_did",
+            "leave",
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn a_task_exits_the_process() {
+        if own_process::is_child() {
+            prompt(Slow::First, |runtime| {
+                runtime.spawn(async { exit::exit(3) });
+            });
+        }
+        check(
+            "ca_signal_exit::while_the_exit_callbacks_run::a_task_exits_the_process",
+            "leave",
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn the_shell_exits_the_process() {
+        if own_process::is_child() {
+            prompt(Slow::First, |_| exit::exit(3));
+        }
+        check(
+            "ca_signal_exit::while_the_exit_callbacks_run::the_shell_exits_the_process",
+            "leave",
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn a_thread_ends_the_process_by_a_signal() {
+        if own_process::is_child() {
+            prompt(Slow::First, |_| {
+                std::thread::spawn(|| exit::exit_by_signal(libc::SIGTERM));
+            });
+        }
+        check(
+            "ca_signal_exit::while_the_exit_callbacks_run::a_thread_ends_the_process_by_a_signal",
+            "leave",
+            by_sigterm,
+        );
+    }
+
+    /// An IOC with a record that exits, as softIoc's `exit` does.
+    fn ioc() -> IocApplication {
+        slow_at_exit();
+        let leave = SubRecord {
+            snam: "leave".into(),
+            ..Default::default()
+        };
+        IocApplication::new()
+            .port(0)
+            .register_subroutine("leave", |_| {
+                std::thread::spawn(|| exit::exit(3));
+                Ok(0)
+            })
+            .record("LEAVE", leave)
+    }
+
+    #[test]
+    fn a_record_exits_an_ioc() {
+        if own_process::is_child() {
+            child(async {
+                epics_ca_rs::server::run_ca_ioc_app(ioc()).await.unwrap();
+                println!("{RETURNED}");
+            });
+        }
+        check(
+            "ca_signal_exit::while_the_exit_callbacks_run::a_record_exits_an_ioc",
+            "dbpf LEAVE.PROC 1",
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn a_record_exits_an_ioc_that_runs_a_shell_alone() {
+        if own_process::is_child() {
+            child(async {
+                let ended = ioc().run(|config| async move {
+                    epics_base_rs::server::db_server::announce_serving("probe");
+                    config.run_shell(Vec::new()).await
+                });
+                ended.await.unwrap();
+                println!("{RETURNED}");
+            });
+        }
+        check(
+            "ca_signal_exit::while_the_exit_callbacks_run::\
+             a_record_exits_an_ioc_that_runs_a_shell_alone",
+            "dbpf LEAVE.PROC 1",
+            by_exit,
+        );
+    }
+
+    /// A program may run the callbacks and go on.
+    #[test]
+    fn callbacks_run_without_an_exit_let_the_shell_return() {
+        if own_process::is_child() {
+            prompt(Slow::First, |_| {
+                std::thread::spawn(exit::call_at_exits);
+            });
+        }
+        let (status, rest) = ended_at_eof(
+            "ca_signal_exit::while_the_exit_callbacks_run::\
+             callbacks_run_without_an_exit_let_the_shell_return",
+            "leave",
+        );
+        assert_eq!(status.code(), Some(0), "{rest:?}");
+        assert!(has(&rest, RETURNED), "{rest:?}");
+    }
+}

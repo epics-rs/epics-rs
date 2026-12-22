@@ -2911,7 +2911,8 @@ impl IocApplication {
     }
 
     /// The one entry to [`Self::run_to_completion`], so every public `run`
-    /// runs the exit callbacks.
+    /// runs the exit callbacks, and none returns to a `main` whose own end
+    /// would cut short the one another thread has begun.
     async fn run_with_exits<F, Fut>(self, protocol_runner: F) -> Result<RunOutcome, IocRunFailure>
     where
         F: FnOnce(IocRunConfig) -> Fut + Send + 'static,
@@ -2920,6 +2921,9 @@ impl IocApplication {
         super::shutdown_signal::set_application_owns();
         let result = self.run_to_completion(protocol_runner).await;
         crate::runtime::exit::call_at_exits();
+        if crate::runtime::exit::exiting() {
+            std::future::pending::<()>().await;
+        }
         super::shutdown_signal::exit_if_received();
         result
     }

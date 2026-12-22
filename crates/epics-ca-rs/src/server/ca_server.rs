@@ -1000,17 +1000,25 @@ impl CaServer {
             .await
     }
 
-    /// The one place either way of running starts at: nothing runs over a
-    /// TLS setup that cannot serve, and the save task lasts as long as
-    /// `runner`.
+    /// The one place either way of running starts and ends at: nothing runs
+    /// over a TLS setup that cannot serve, the save task lasts as long as
+    /// `runner`, and nothing returns to a `main` whose own end would replace
+    /// the status another thread is ending the process with.
     async fn while_running(
         &self,
         runner: impl std::future::Future<Output = CaResult<()>>,
     ) -> CaResult<()> {
-        #[cfg(feature = "experimental-rust-tls")]
-        self.resolve_tls()?;
-        let (manager, config) = (self.autosave_manager.clone(), self.autosave_config.clone());
-        autosave::with_autosave(&self.db, manager, config, runner).await
+        let ended = async {
+            #[cfg(feature = "experimental-rust-tls")]
+            self.resolve_tls()?;
+            let (manager, config) = (self.autosave_manager.clone(), self.autosave_config.clone());
+            autosave::with_autosave(&self.db, manager, config, runner).await
+        }
+        .await;
+        if epics_base_rs::runtime::exit::exiting() {
+            std::future::pending::<()>().await;
+        }
+        ended
     }
 
     /// [`Self::run`] until `stop`. However the run ends, what it owes outside
@@ -1543,9 +1551,11 @@ impl Drop for Started {
 
 /// How a [`CaServer::run_until`] ended.
 enum RunEnd {
-    /// The server did, or it was told to.
+    /// The server did.
     Ended(CaResult<()>),
-    /// The process is ending; see [`end_at_exit`].
+    /// It was told to.
+    Told,
+    /// The exit callbacks are running; see [`end_at_exit`].
     Exiting,
     Signal(ExitSignal),
 }

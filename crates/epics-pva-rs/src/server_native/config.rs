@@ -616,8 +616,7 @@ pub struct ClientCredentials {
     /// DNS lookup leaves behind. pvxs makes this impossible by having no
     /// host field at all (`src/pvxs/srvcommon.h:36-56`); we make it
     /// impossible by deriving the value in `with_server_derived` from the
-    /// peer socket, which is the same funnel that derives [`Self::roles`],
-    /// and by leaving the CONNECTION_VALIDATION parser no arm that can write
+    /// peer socket, and by leaving the CONNECTION_VALIDATION parser no arm that can write
     /// here.
     pub host: String,
     /// Certificate authority for the `x509` method: the root CA's
@@ -627,8 +626,7 @@ pub struct ClientCredentials {
     pub authority: String,
     /// Group / role memberships of [`Self::account`], re-derived
     /// SERVER-SIDE from the local passwd/group DB by
-    /// `tcp::ClientCredentials::with_server_derived` (pvxs
-    /// `ClientCredentials::roles()` →
+    /// `tcp::settle_identity` (pvxs `ClientCredentials::roles()` →
     /// `osdGetRoles`, serverconn.cpp:33-37). ACF rules of the form
     /// `R member group:operators` match against this set.
     ///
@@ -636,7 +634,8 @@ pub struct ClientCredentials {
     /// advertises a `groups`/`roles` field in CONNECTION_VALIDATION, but
     /// trusting it would let `account="nobody", roles=["admin"]` satisfy
     /// any group-gated rule — an ACL bypass. Every constructor funnels
-    /// through `with_server_derived`, so a wire value can never reach here.
+    /// through `with_server_derived`, which leaves this empty, so a wire
+    /// value can never reach here.
     pub roles: Vec<epics_base_rs::types::PvString>,
 }
 

@@ -234,6 +234,11 @@ pub fn osd_get_roles(account: &[u8]) -> Vec<PvString> {
     {
         use std::ffi::CString;
 
+        #[cfg(test)]
+        if let Some(roles) = super::staged::answer(account) {
+            return roles;
+        }
+
         // `getpwnam(account.c_str())` (osgroups.cpp:55): the name ends at the
         // first NUL, while the unknown-account fallback keeps all of it.
         let len = account

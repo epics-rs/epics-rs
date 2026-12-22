@@ -31,6 +31,9 @@
 #[cfg(not(feature = "tls"))]
 mod no_tls;
 pub mod plain;
+mod roles;
+#[cfg(all(test, local_account_db))]
+pub(crate) mod staged;
 #[cfg(feature = "tls")]
 pub mod tls;
 pub mod x509;
@@ -38,6 +41,7 @@ pub mod x509;
 use std::sync::Arc;
 
 pub use plain::{authnz_default_host, authnz_default_user, osd_get_roles, posix_groups};
+pub(crate) use roles::roles_of;
 pub use x509::X509Credentials;
 
 #[cfg(not(feature = "tls"))]

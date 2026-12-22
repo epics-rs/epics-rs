@@ -4555,10 +4555,9 @@ impl ClientCredentials {
     }
 
     /// Derive every server-side identity field from server-side truth:
-    /// [`Self::roles`] from [`Self::account`] against the local passwd/group
-    /// DB (pvxs `ClientCredentials::roles` → `osdGetRoles`), and
     /// [`Self::host`] from the connection's peer address (QSRV
-    /// `ioc/credentials.cpp:27-29`).
+    /// `ioc/credentials.cpp:27-29`), and [`Self::roles`] as none, until
+    /// [`settle_identity`] looks up [`Self::account`]'s.
     ///
     /// The single funnel every constructor and parse path passes through, so
     /// both fields are server-derived **by construction** and a
@@ -4569,7 +4568,7 @@ impl ClientCredentials {
     /// wire value unable to reach the field at all, instead of merely
     /// corrected after the fact.
     fn with_server_derived(mut self, peer: std::net::SocketAddr) -> Self {
-        self.roles = crate::auth::osd_get_roles(self.account.as_bytes());
+        self.roles = Vec::new();
         self.host = Self::acf_host_from_peer(peer);
         self
     }
@@ -4618,6 +4617,53 @@ impl ClientCredentials {
 /// unadvertised method and rejected (serverconn.cpp:238-241).
 const ADVERTISED_AUTH_METHODS: &[&str] = &["anonymous", "ca"];
 
+/// The receive side of a connection that waits for something other than the
+/// next frame.
+struct Unread<'a, R: ?Sized> {
+    reader: &'a mut R,
+    rx: &'a mut FrameRx,
+    last_rx: &'a LastRx,
+}
+
+/// Make `claimed`, with the roles its account has in the local passwd/group
+/// DB (pvxs `ClientCredentials::roles` → `osdGetRoles`), the connection's
+/// credential. The only place that does: no operation is judged by a
+/// credential whose roles were not looked up. `None` keeps the identity the
+/// connection has, and the roles it was given.
+///
+/// The lookup may take seconds, so the wait ends with the connection: with
+/// its writer, or once the peer (or the server's stop) closed the socket.
+async fn settle_identity<R: tokio::io::AsyncRead + Unpin + ?Sized>(
+    cred: &mut Arc<ClientCredentials>,
+    claimed: Option<ClientCredentials>,
+    tx: &SrvTx,
+    unread: &mut Unread<'_, R>,
+) -> PvaResult<()> {
+    let identity = match claimed {
+        Some(claimed) => claimed,
+        None if !cred.roles.is_empty() => return Ok(()),
+        None => ClientCredentials::clone(cred),
+    };
+    let roles = {
+        let mut roles = std::pin::pin!(crate::auth::roles_of(identity.account.as_bytes()));
+        loop {
+            tokio::select! {
+                biased;
+                roles = &mut roles => break roles,
+                _ = tx.closed() => return Err(PvaError::Protocol("writer closed".into())),
+                read = unread.rx.read_ahead(unread.reader) => {
+                    if read?.is_none() {
+                        return Err(PvaError::Protocol("client closed".into()));
+                    }
+                    unread.last_rx.stamp();
+                }
+            }
+        }
+    };
+    *cred = Arc::new(ClientCredentials { roles, ..identity });
+    Ok(())
+}
+
 /// Process a single CONNECTION_VALIDATION frame: parse the client's auth
 /// payload, commit the resulting credential into `cred`, reply
 /// CONNECTION_VALIDATED, and fire the `auth_complete` hook.
@@ -4632,7 +4678,7 @@ const ADVERTISED_AUTH_METHODS: &[&str] = &["anonymous", "ca"];
 /// transition and is invoked from both the pre-handshake branch and the
 /// application dispatcher.
 #[allow(clippy::too_many_arguments)]
-async fn process_connection_validation(
+async fn process_connection_validation<R: tokio::io::AsyncRead + Unpin + ?Sized>(
     frame: &Frame,
     tx: &SrvTx,
     order: ByteOrder,
@@ -4642,6 +4688,7 @@ async fn process_connection_validation(
     peer_entry: &crate::server_native::peers::PeerEntry,
     config: &PvaServerConfig,
     decode_cache: &mut TypeCache,
+    unread: &mut Unread<'_, R>,
 ) -> PvaResult<()> {
     // Parse the client's auth payload: skip buffer_size (u32),
     // introspection_size (u16), qos (u16); read selected method
@@ -4659,6 +4706,7 @@ async fn process_connection_validation(
     // advertised path — so a rejected re-auth never mutates the connection
     // identity.
     let advertised;
+    let mut claimed = None;
     if x509_locked {
         // a decode fault here is still fatal —
         // log + propagate. Pre-fix swallowed; pvxs
@@ -4721,11 +4769,10 @@ async fn process_connection_validation(
         if advertised {
             // Advertised method: commit the claim. A `None` candidate
             // (anonymous handshake) keeps the current credential unchanged.
-            if let Some(claimed) = candidate {
-                *cred = Arc::new(claimed);
-            }
+            claimed = candidate;
         }
     }
+    settle_identity(cred, claimed, tx, unread).await?;
     debug!(?peer, method = %cred.method, account = %cred.account,
         authority = %cred.authority, roles = ?cred.roles,
         "PVA client credentials");
@@ -7495,6 +7542,11 @@ pub(super) async fn handle_connection_io(
             // replies with its buffer/registry/qos/auth payload. We accept any
             // and respond CONNECTION_VALIDATED.
             if !handshake_complete {
+                let mut unread = Unread {
+                    reader: &mut reader,
+                    rx: &mut rx,
+                    last_rx: &last_rx,
+                };
                 if frame.header.command == Command::ConnectionValidation.code() {
                     process_connection_validation(
                         &frame,
@@ -7506,13 +7558,17 @@ pub(super) async fn handle_connection_io(
                         &peer_entry,
                         &config,
                         &mut rx_type_cache,
+                        &mut unread,
                     )
                     .await?;
+                    last_frame = liveness_clock.now_nanos();
                     handshake_complete = true;
                     continue;
                 } else {
                     // Some clients send CREATE_CHANNEL right after SET_BYTE_ORDER
                     // skipping a fresh CONNECTION_VALIDATION exchange — accept.
+                    settle_identity(&mut cred, None, &tx, &mut unread).await?;
+                    last_frame = liveness_clock.now_nanos();
                     handshake_complete = true;
                 }
             }
@@ -7690,8 +7746,14 @@ pub(super) async fn handle_connection_io(
                         &peer_entry,
                         &config,
                         &mut rx_type_cache,
+                        &mut Unread {
+                            reader: &mut reader,
+                            rx: &mut rx,
+                            last_rx: &last_rx,
+                        },
                     )
                     .await?;
+                    last_frame = liveness_clock.now_nanos();
                 }
                 // In pvxs `ConnBase::bevRead`'s switch with a no-op handler
                 // (PUT_GET's is `ServerConn::handle_PUT_GET() {}`).
@@ -21160,8 +21222,6 @@ mod tests {
     #[test]
     fn parse_client_credentials_ignores_wire_advertised_roles() {
         let order = ByteOrder::Little;
-        // Unknown to any local passwd DB → osd_get_roles is the
-        // deterministic {account} fallback.
         let fake_account = "pvxs_nobody_zz";
         let wire_groups = ["admin", "wheel"];
 
@@ -21216,11 +21276,7 @@ mod tests {
             "wire-advertised roles leaked into the credential: {:?}",
             creds.roles
         );
-        assert_eq!(
-            creds.roles,
-            crate::auth::osd_get_roles(fake_account.as_bytes()),
-            "roles must be re-derived server-side from the account"
-        );
+        assert!(creds.roles.is_empty(), "no role before the lookup");
     }
 
     /// A `ca` CONNECTION_VALIDATION with a NULL (`0xFF`) auth value carries
@@ -21295,8 +21351,6 @@ mod tests {
             .expect("decode must succeed")
             .expect("ca with a user yields Some");
         assert_eq!(creds.account.as_bytes(), b"op\xff_no_such_account");
-        #[cfg(local_account_db)]
-        assert_eq!(creds.roles, vec![creds.account.clone()]);
     }
 
     /// pvxs advertises exactly `anonymous`/`ca` (`serverconn.cpp:108-114`)
@@ -24535,6 +24589,7 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let peer_entry = crate::server_native::peers::PeerEntry::new(false);
         let (tx, mut rx) = test_srv_tx(8);
+        let (mut open, _peer) = tokio::io::duplex(1);
         let mut cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
         // One connection-scope inbound decode cache shared across both
         // validation frames, mirroring the read loop's single `rx_type_cache`.
@@ -24552,6 +24607,11 @@ mod tests {
             &peer_entry,
             &config,
             &mut decode_cache,
+            &mut Unread {
+                reader: &mut open,
+                rx: &mut FrameRx::new(PeerRole::Server, None),
+                last_rx: &LastRx::new(Default::default()),
+            },
         )
         .await
         .expect("initial validation");
@@ -24580,6 +24640,11 @@ mod tests {
             &peer_entry,
             &config,
             &mut decode_cache,
+            &mut Unread {
+                reader: &mut open,
+                rx: &mut FrameRx::new(PeerRole::Server, None),
+                last_rx: &LastRx::new(Default::default()),
+            },
         )
         .await
         .expect("re-auth validation");
@@ -24676,6 +24741,7 @@ mod tests {
         let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
         let peer_entry = crate::server_native::peers::PeerEntry::new(false);
         let (tx, mut rx) = test_srv_tx(8);
+        let (mut open, _peer) = tokio::io::duplex(1);
         let mut cred = Arc::new(ClientCredentials::anonymous(TEST_PEER));
         let mut decode_cache = TypeCache::new();
 
@@ -24691,6 +24757,11 @@ mod tests {
             &peer_entry,
             &config,
             &mut decode_cache,
+            &mut Unread {
+                reader: &mut open,
+                rx: &mut FrameRx::new(PeerRole::Server, None),
+                last_rx: &LastRx::new(Default::default()),
+            },
         )
         .await
         .expect("initial validation");
@@ -24713,6 +24784,11 @@ mod tests {
             &peer_entry,
             &config,
             &mut decode_cache,
+            &mut Unread {
+                reader: &mut open,
+                rx: &mut FrameRx::new(PeerRole::Server, None),
+                last_rx: &LastRx::new(Default::default()),
+            },
         )
         .await
         .expect("re-auth validation completes (connection stays open)");
@@ -28280,6 +28356,9 @@ mod hosted_subscriber_tests {
         use super::*;
         use crate::server_native::PvaServerConfig;
         use crate::server_native::source::{ChannelControl, ChannelInvalidator};
+
+        #[cfg(local_account_db)]
+        mod slow_roles;
 
         const BATCH: u32 = 8;
 

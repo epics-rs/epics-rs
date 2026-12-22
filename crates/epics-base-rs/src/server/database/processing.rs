@@ -100,6 +100,7 @@ impl ProcStack {
         self.conts.push(Cont {
             rec: Arc::clone(cycle_end.rec.unframed()),
             claimed: cycle_end.claimed,
+            in_process_was: cycle_end.in_process.hand_on(),
             pact_was: None,
             exit: cycle_end.exit.take(),
             after,
@@ -127,7 +128,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult, DbResult, DbStatus};
 use crate::server::record::record_instance::{
-    ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, ScanAdd, ScanMove,
+    ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, PactHold, ScanAdd, ScanMove,
 };
 use crate::server::record::{
     CycleHooks, CycleLink, DelayedCallback, InputFetchPolicy, NotifyWaitSet, OwnFrame, OwnRecord,
@@ -3412,6 +3413,9 @@ struct Cont {
     /// A `dbProcess` frame's cycle, whose unwind the resume runs; a reentered
     /// pass ([`PvDatabase::run_reentered_pass`]) has none.
     claimed: bool,
+    /// The cycle's [`PactHold`], up while its target runs: what
+    /// [`CycleEndGuard::resumed`] makes it of again.
+    in_process_was: bool,
     /// The source PACT the target's `processTarget` holds, put back as the
     /// cycle resumes.
     pact_was: Option<bool>,
@@ -4623,6 +4627,7 @@ impl PvDatabase {
         let Cont {
             rec,
             claimed,
+            in_process_was,
             pact_was,
             exit,
             after,
@@ -4636,8 +4641,8 @@ impl PvDatabase {
         let name: &[u8] = rec.name();
         let parked = visited.parked();
         *result = {
-            let mut cycle_end = CycleEndGuard::new(self, name, frame, claimed);
-            cycle_end.exit = exit;
+            let mut cycle_end =
+                CycleEndGuard::resumed(self, name, frame, claimed, exit, in_process_was);
             let mut guard = DataGuard::new(frame);
             let result = self.after_hop(name, after, result, &mut cycle_end, &mut guard, visited);
             if visited.parked() > parked {
@@ -4666,6 +4671,7 @@ impl PvDatabase {
         let Cont {
             rec,
             claimed,
+            in_process_was,
             pact_was,
             exit,
             after,
@@ -4677,8 +4683,8 @@ impl PvDatabase {
         drop((after, hop));
         let gate = FrameGate::of_held(rec.lock_record());
         let frame = gate.frame(&rec);
-        let mut cycle_end = CycleEndGuard::new(self, rec.name(), frame, claimed);
-        cycle_end.exit = exit;
+        let _cycle_end =
+            CycleEndGuard::resumed(self, rec.name(), frame, claimed, exit, in_process_was);
         drop(DataGuard::new(frame));
     }
 
@@ -10826,6 +10832,9 @@ impl PvDatabase {
         if !visited.claim(rec.unframed()) {
             return Ok(()); // Already on this stack, skip
         }
+        // To the end of the function: C clears `pact` after `recGblFwdLink`,
+        // `leave_pact` below runs before it.
+        let _in_process = rec.unframed().hold_in_process();
         let name: &[u8] = &canonical;
 
         // This pass IS C's `process()` re-entry, so it runs the whole
@@ -13375,6 +13384,10 @@ struct CycleEndGuard<'a> {
     /// Whether the frame the cycle runs in claimed `rec` on the chain: what
     /// a cycle that parks hands its continuation to unwind.
     claimed: bool,
+    /// The record is inside its `process()` for as long as this guard lives.
+    /// A field, so that the mark is put back after [`Self::drop`] has run the
+    /// cycle's end.
+    in_process: PactHold<'a>,
 }
 
 impl<'a> CycleEndGuard<'a> {
@@ -13385,6 +13398,26 @@ impl<'a> CycleEndGuard<'a> {
             rec,
             exit: None,
             claimed,
+            in_process: rec.unframed().hold_in_process(),
+        }
+    }
+
+    /// The guard of a parked cycle ([`Cont`]), from what it parked with.
+    fn resumed(
+        db: &'a PvDatabase,
+        name: &'a [u8],
+        rec: InFrame<'a>,
+        claimed: bool,
+        exit: Option<PactExit>,
+        in_process_was: bool,
+    ) -> Self {
+        Self {
+            db,
+            name,
+            rec,
+            exit,
+            claimed,
+            in_process: rec.unframed().resume_in_process(in_process_was),
         }
     }
 
@@ -14691,6 +14724,229 @@ mod hop_rule_tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod in_process_tests {
+    //! `OwnRecord::pact` is C `prec->pact`: TRUE for a put the record's own
+    //! processing makes, by whichever of its paths, and FALSE once `process()`
+    //! has returned, however it ended.
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    use super::hop_floor::{self, Rule};
+    use crate::error::{CaError, CaResult};
+    use crate::server::database::{ProcStack, PvDatabase};
+    use crate::server::ioc_builder::IocBuilder;
+    use crate::server::record::{
+        CycleHooks, FieldDesc, OwnFrame, ProcessAction, ProcessOutcome, Record,
+    };
+    use crate::types::{DbFieldType, DbfCode, EpicsValue};
+
+    static FIELDS: &[FieldDesc] = &[
+        FieldDesc::new("VAL", DbFieldType::Double, false),
+        FieldDesc::new("MARK", DbFieldType::Double, false),
+        FieldDesc {
+            declared_dbf: DbfCode::Outlink,
+            ..FieldDesc::new("OUT", DbFieldType::String, false)
+        },
+        FieldDesc {
+            declared_dbf: DbfCode::Outlink,
+            ..FieldDesc::new("OUTX", DbFieldType::String, false)
+        },
+        FieldDesc::new("MODE", DbFieldType::Double, false),
+    ];
+
+    /// `MODE` 1: the first pass goes asynchronous; 2: `process()` fails.
+    const ASYNC: f64 = 1.0;
+    const FAIL: f64 = 2.0;
+
+    /// Each put into MARK, as (value, PACT seen by `special`).
+    type Seen = Arc<Mutex<Vec<(f64, bool)>>>;
+
+    /// Its OUT puts VAL, always 1, and then its OUTX puts 2.
+    #[derive(Default)]
+    struct Probe {
+        seen: Seen,
+        mark: f64,
+        outx: String,
+        mode: f64,
+    }
+
+    impl Record for Probe {
+        fn record_type(&self) -> &'static str {
+            "probe"
+        }
+        fn process_own(&mut self, _own: OwnFrame<'_>) -> CaResult<ProcessOutcome> {
+            match self.mode {
+                ASYNC => Ok(ProcessOutcome::async_pending()),
+                FAIL => Err(CaError::InvalidValue("told to fail".into())),
+                _ => Ok(ProcessOutcome::complete_with(vec![
+                    ProcessAction::WriteDbLink {
+                        link_field: "OUTX",
+                        value: EpicsValue::Double(2.0),
+                    },
+                ])),
+            }
+        }
+        fn cycle_hooks(&self) -> CycleHooks {
+            CycleHooks::ALL.union(CycleHooks::OWN_FRAME)
+        }
+        fn get_field(&self, name: &str) -> Option<EpicsValue> {
+            match name {
+                "VAL" => Some(EpicsValue::Double(1.0)),
+                "MARK" => Some(EpicsValue::Double(self.mark)),
+                "OUTX" => Some(EpicsValue::String(self.outx.clone().into())),
+                "MODE" => Some(EpicsValue::Double(self.mode)),
+                _ => None,
+            }
+        }
+        fn put_field(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
+            match name {
+                "VAL" => {}
+                "MARK" => self.mark = value.to_f64().unwrap(),
+                "OUTX" => self.outx = value.text_g(),
+                "MODE" => self.mode = value.to_f64().unwrap(),
+                _ => return Err(CaError::FieldNotFound(name.into())),
+            }
+            Ok(())
+        }
+        fn special_own(&mut self, field: &str, after: bool, own: OwnFrame<'_>) -> CaResult<()> {
+            if after && field == "MARK" {
+                let pact = own.of(self).pact();
+                self.seen.lock().unwrap().push((self.mark, pact));
+            }
+            Ok(())
+        }
+        fn declared_fields(&self) -> &'static [FieldDesc] {
+            FIELDS
+        }
+    }
+
+    async fn ioc(db: &str) -> (Arc<PvDatabase>, Seen) {
+        let seen = Seen::default();
+        let log = seen.clone();
+        let (db, _) = IocBuilder::new()
+            .register_record_type("probe", move || {
+                Box::new(Probe {
+                    seen: log.clone(),
+                    ..Probe::default()
+                })
+            })
+            .register_subroutine("boom", |_| panic!("boom"))
+            .db_string(db, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        seen.lock().unwrap().clear();
+        (db, seen)
+    }
+
+    async fn put(db: &PvDatabase, pv: &str, value: f64) {
+        db.put_pv(pv, EpicsValue::Double(value)).await.unwrap();
+    }
+
+    /// What `special` saw since the last call, and then for a put of 9 from
+    /// outside.
+    async fn seen(db: &PvDatabase, seen: &Seen) -> (Vec<(f64, bool)>, bool) {
+        let cycle = std::mem::take(&mut *seen.lock().unwrap());
+        put(db, "P.MARK", 9.0).await;
+        let outside = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(outside.len(), 1);
+        assert_eq!(outside[0].0, 9.0);
+        (cycle, outside[0].1)
+    }
+
+    /// OUT into the record itself, a further output into it, and one from the
+    /// target of its forward link.
+    const SELF: &str = r#"
+record(probe, "P") { field(OUT, "P.MARK NPP") field(OUTX, "P.MARK NPP") field(FLNK, "W") }
+record(calcout, "W") { field(CALC, "3") field(OUT, "P.MARK NPP") }
+"#;
+    const OWN: [(f64, bool); 3] = [(1.0, true), (2.0, true), (3.0, true)];
+
+    #[epics_macros_rs::epics_test]
+    async fn a_put_of_the_records_own_cycle_sees_pact_and_one_from_outside_does_not() {
+        for rule in [Rule::Os, Rule::Park] {
+            hop_floor::set(rule);
+            let (db, log) = ioc(SELF).await;
+            assert_eq!(seen(&db, &log).await, (vec![], false));
+            db.process_record("P").await.unwrap();
+            assert_eq!(seen(&db, &log).await, (OWN.to_vec(), false));
+        }
+        hop_floor::set(Rule::Os);
+    }
+
+    /// The cycle parks at OUT, whose target processes, and makes its second
+    /// output when it goes on.
+    #[epics_macros_rs::epics_test]
+    async fn a_parked_cycle_goes_on_inside_its_process() {
+        for rule in [Rule::Os, Rule::Park] {
+            hop_floor::set(rule);
+            let (db, log) = ioc(r#"
+record(probe, "P") { field(OUT, "Q PP") field(OUTX, "P.MARK NPP") field(FLNK, "W") }
+record(ao, "Q") { field(OUT, "P.MARK NPP") }
+record(calcout, "W") { field(CALC, "3") field(OUT, "P.MARK NPP") }
+"#)
+            .await;
+            db.process_record("P").await.unwrap();
+            assert_eq!(seen(&db, &log).await, (OWN.to_vec(), false));
+        }
+        hop_floor::set(Rule::Os);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_asynchronous_cycle_is_inside_its_process_to_the_end_of_its_tail() {
+        for rule in [Rule::Os, Rule::Park] {
+            hop_floor::set(rule);
+            let (db, log) = ioc(SELF).await;
+            put(&db, "P.MODE", ASYNC).await;
+            db.process_record("P").await.unwrap();
+            assert_eq!(seen(&db, &log).await, (vec![], true), "waiting");
+            db.complete_async_record("P").await.unwrap();
+            assert_eq!(
+                seen(&db, &log).await,
+                (vec![(1.0, true), (3.0, true)], false)
+            );
+        }
+        hop_floor::set(Rule::Os);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_cycle_that_fails_ends_its_process() {
+        let (db, log) = ioc(SELF).await;
+        put(&db, "P.MODE", FAIL).await;
+        let _ = db.process_record("P").await;
+        assert!(!seen(&db, &log).await.1);
+    }
+
+    #[epics_macros_rs::epics_test]
+    #[allow(clippy::disallowed_methods, reason = "tests may catch_unwind")]
+    async fn a_cycle_that_unwinds_ends_its_process() {
+        for rule in [Rule::Os, Rule::Park] {
+            hop_floor::set(rule);
+            let (db, log) = ioc(r#"
+record(probe, "P") { field(OUT, "B PP") }
+record(sub, "B") { field(SNAM, "boom") }
+"#)
+            .await;
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut visited = ProcStack::new();
+                let mut cycle = db.process_record_with_links("P", &mut visited);
+                match cycle.as_mut().poll(&mut Context::from_waker(Waker::noop())) {
+                    Poll::Ready(r) => r,
+                    Poll::Pending => panic!("pending"),
+                }
+            }))
+            .expect_err("B panics");
+            assert_eq!(seen(&db, &log).await, (vec![], false));
+        }
+        hop_floor::set(Rule::Os);
     }
 }
 

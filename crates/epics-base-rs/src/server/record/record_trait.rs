@@ -2565,8 +2565,14 @@ impl<'a> OwnRecord<'a> {
         self.frame.common
     }
 
-    /// The PACT field, as the record's instance reads it.
+    /// C `prec->pact` for the record's own code
+    /// ([`super::record_instance::own_pact`]).
     pub(crate) fn pact(self) -> bool {
+        super::record_instance::own_pact(self.frame.pact, self.frame.cold.cell())
+    }
+
+    /// The PACT field, as the record's instance reads it.
+    pub(crate) fn pact_field(self) -> bool {
         super::record_instance::pact_field(self.frame.pact, self.frame.cold.cell())
     }
 

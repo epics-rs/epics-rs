@@ -47,6 +47,10 @@
 //! - encryption: `pbeWithSHA1And3-KeyTripleDES-CBC`,
 //!   `pbeWithSHA1And40BitRC2-CBC`, PBES2 (PBKDF2 + AES-CBC), or none.
 //!
+//! The file also names what deriving their keys costs, and is refused when
+//! scrypt would need more than OpenSSL's 32 MiB, or all of them together
+//! more than 10,000,000 steps.
+//!
 //! This module produces ready-to-use `rustls::ClientConfig` / `ServerConfig`
 //! values; the client/server runtime layers wrap them in `TlsConnector`/
 //! `TlsAcceptor` on demand. We deliberately *don't* spin up a TLS connection
@@ -635,7 +639,67 @@ mod pkcs12 {
         iterations: u32,
     }
 
-    /// A password in the two forms OpenSSL 3 reads it in.
+    /// How a file has a key derived from the password.
+    pub(super) enum Kdf {
+        /// For what, and the iteration count.
+        Iterated(&'static str, u32),
+        Scrypt {
+            n: u64,
+            r: u16,
+            p: u16,
+        },
+    }
+
+    /// The steps the key derivations of one file take: iterations, and
+    /// N * r * p of scrypt. The file sets them, and whoever wrote it need not
+    /// have known the password.
+    #[derive(Default)]
+    pub(super) struct KdfSteps(u64);
+
+    impl KdfSteps {
+        const MAX: u64 = 10_000_000;
+        /// OpenSSL's `SCRYPT_MAX_MEM`.
+        const MAX_SCRYPT_MEMORY: u128 = 32 << 20;
+
+        /// Count a derivation, or refuse it.
+        pub(super) fn add(&mut self, kdf: Kdf) -> Result<(), String> {
+            let (asked, steps) = match kdf {
+                Kdf::Iterated(what, count) => {
+                    (format!("{what} iteration count {count}"), count.into())
+                }
+                Kdf::Scrypt { n, r, p } => {
+                    let asked = format!("scrypt N={n} r={r} p={p}");
+                    let (r, p) = (u64::from(r), u64::from(p));
+                    // As OpenSSL's `scrypt_alg`.
+                    if r == 0
+                        || p == 0
+                        || n < 2
+                        || !n.is_power_of_two()
+                        || (r < 4 && n >= 1 << (16 * r))
+                    {
+                        return Err(format!("{asked} is not valid"));
+                    }
+                    let blocks = u128::from(n) + 2 + u128::from(p);
+                    if 128 * u128::from(r) * blocks > Self::MAX_SCRYPT_MEMORY {
+                        return Err(format!("{asked} needs more than 32 MiB of memory"));
+                    }
+                    (asked, n * r * p)
+                }
+            };
+            self.0 += steps;
+            if self.0 > Self::MAX {
+                return Err(format!(
+                    "{asked} brings the key derivation of the file to {} steps, over the {} allowed",
+                    self.0,
+                    Self::MAX
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    /// A password in the two forms OpenSSL 3 reads it in. It is given out for
+    /// one key derivation at a time, against what that costs.
     struct Password<'a> {
         /// The bytes PBES2 hands PBKDF2 (`PKCS5_v2_PBKDF2_keyivgen`).
         raw: &'a [u8],
@@ -643,10 +707,17 @@ mod pkcs12 {
         /// from (`PKCS12_key_gen_utf8_ex`); `None` where `OPENSSL_utf82uni`
         /// fails.
         bmp: Option<Vec<u8>>,
+        steps: KdfSteps,
     }
 
     impl Password<'_> {
-        fn bmp(&self) -> Result<&[u8], String> {
+        fn raw_for(&mut self, kdf: Kdf) -> Result<&[u8], String> {
+            self.steps.add(kdf)?;
+            Ok(self.raw)
+        }
+
+        fn bmp_for(&mut self, kdf: Kdf) -> Result<&[u8], String> {
+            self.steps.add(kdf)?;
             self.bmp.as_deref().ok_or_else(|| {
                 "keychain password has a code point above U+10FFFF, which has \
                  no PKCS#12 BMPString"
@@ -740,7 +811,7 @@ mod pkcs12 {
             .ok_or("PKCS#12 authSafe has no content")?
             .decode_as::<OctetString>()
             .map_err(|e| format!("authSafe content decode failed: {e}"))?;
-        let password = authenticate(pfx.mac_data.as_ref(), auth_safe.as_bytes(), raw_password)?;
+        let mut password = authenticate(pfx.mac_data.as_ref(), auth_safe.as_bytes(), raw_password)?;
 
         let safes = Vec::<ContentInfo>::from_der(auth_safe.as_bytes())
             .map_err(|e| format!("AuthenticatedSafe decode failed: {e}"))?;
@@ -763,21 +834,25 @@ mod pkcs12 {
                     let ciphertext = encrypted
                         .encrypted_content
                         .ok_or("EncryptedData has no encryptedContent")?;
-                    decrypt(&encrypted.content_enc_alg, ciphertext.as_bytes(), &password)?
+                    decrypt(
+                        &encrypted.content_enc_alg,
+                        ciphertext.as_bytes(),
+                        &mut password,
+                    )?
                 }
                 _ => continue,
             };
             for bag in Vec::<SafeBag>::from_der(&safe_contents)
                 .map_err(|e| format!("SafeContents decode failed: {e}"))?
             {
-                bags.take(&bag, &password)?;
+                bags.take(&bag, &mut password)?;
             }
         }
         Ok(bags)
     }
 
     impl Bags {
-        fn take(&mut self, bag: &SafeBag, password: &Password<'_>) -> Result<(), String> {
+        fn take(&mut self, bag: &SafeBag, password: &mut Password<'_>) -> Result<(), String> {
             let pkcs8 = match bag.bag_id {
                 CERT_BAG => {
                     let cert = bag
@@ -831,26 +906,31 @@ mod pkcs12 {
         auth_safe: &[u8],
         raw: &'a [u8],
     ) -> Result<Password<'a>, String> {
-        let password = Password {
+        let mut password = Password {
             raw,
             bmp: utf82uni_text(raw).map(|text| bmp_password(&text)),
+            steps: KdfSteps::default(),
         };
         let Some(mac) = mac else {
             return Ok(password);
         };
-        if mac_matches(mac, auth_safe, password.bmp()?)? {
+        if mac_matches(mac, auth_safe, &mut password)? {
             return Ok(password);
         }
-        if raw.is_empty() && mac_matches(mac, auth_safe, &[])? {
-            return Ok(Password {
-                raw,
-                bmp: Some(Vec::new()),
-            });
+        if raw.is_empty() {
+            password.bmp = Some(Vec::new());
+            if mac_matches(mac, auth_safe, &mut password)? {
+                return Ok(password);
+            }
         }
         Err("MAC verification failed (wrong EPICS_PVA*_TLS_KEYCHAIN_PASSWORD?)".to_string())
     }
 
-    fn mac_matches(mac: &MacData, data: &[u8], password: &[u8]) -> Result<bool, String> {
+    fn mac_matches(
+        mac: &MacData,
+        data: &[u8],
+        password: &mut Password<'_>,
+    ) -> Result<bool, String> {
         let matches = match mac.mac.digest_algorithm.oid {
             SHA1 => hmac_matches::<rc_sha1::Sha1>,
             SHA224 => hmac_matches::<rc_sha2::Sha224>,
@@ -859,12 +939,19 @@ mod pkcs12 {
             SHA512 => hmac_matches::<rc_sha2::Sha512>,
             other => return Err(format!("unsupported PKCS#12 MAC digest {other}")),
         };
-        Ok(matches(mac, data, password))
+        let iterations = mac.iterations.unwrap_or(1);
+        let password = password.bmp_for(Kdf::Iterated("MAC", iterations))?;
+        Ok(matches(mac, iterations, data, password))
     }
 
     /// The HMAC under a key from RFC 7292 appendix B.2. That key is as long
     /// as the digest, so the KDF's first block is all of it.
-    fn hmac_matches<D: EagerHash>(mac: &MacData, data: &[u8], password: &[u8]) -> bool {
+    fn hmac_matches<D: EagerHash>(
+        mac: &MacData,
+        iterations: u32,
+        data: &[u8],
+        password: &[u8],
+    ) -> bool {
         const MAC_KEY: u8 = 3;
         let block = D::block_size();
         let fill = |bytes: &[u8]| -> Vec<u8> {
@@ -876,7 +963,7 @@ mod pkcs12 {
             .chain_update(fill(mac.mac_salt.as_bytes()))
             .chain_update(fill(password))
             .finalize();
-        for _ in 1..mac.iterations.unwrap_or(1) {
+        for _ in 1..iterations {
             key = D::digest(&key);
         }
         let mut hmac = Hmac::<D>::new_from_slice(&key).expect("HMAC takes a key of any length");
@@ -887,10 +974,10 @@ mod pkcs12 {
     fn decrypt(
         algorithm: &AlgorithmIdentifierOwned,
         ciphertext: &[u8],
-        password: &Password<'_>,
+        password: &mut Password<'_>,
     ) -> Result<Vec<u8>, String> {
         let cipher = match algorithm.oid {
-            PBES2 => return decrypt_pbes2(algorithm, ciphertext, password.raw),
+            PBES2 => return decrypt_pbes2(algorithm, ciphertext, password),
             PBE_SHA1_3DES => p12::AlgorithmIdentifier::PbeWithSHAAnd3KeyTripleDESCBC,
             PBE_SHA1_RC2_40 => p12::AlgorithmIdentifier::PbewithSHAAnd40BitRC2CBC,
             other => return Err(format!("unsupported PKCS#12 bag encryption {other}")),
@@ -901,25 +988,37 @@ mod pkcs12 {
             .ok_or("PKCS#12 bag encryption without parameters")?
             .decode_as::<PbeParams>()
             .map_err(|e| format!("PKCS#12 bag encryption parameters decode failed: {e}"))?;
+        let password = password.bmp_for(Kdf::Iterated("bag encryption", params.iterations))?;
         cipher(p12::Pkcs12PbeParams {
             salt: params.salt.into_bytes().into_vec(),
             iterations: params.iterations.into(),
         })
-        .decrypt_pbe(ciphertext, password.bmp()?)
+        .decrypt_pbe(ciphertext, password)
         .ok_or_else(|| "PKCS#12 bag decryption failed (wrong password?)".to_string())
     }
 
     fn decrypt_pbes2(
         algorithm: &AlgorithmIdentifierOwned,
         ciphertext: &[u8],
-        password: &[u8],
+        password: &mut Password<'_>,
     ) -> Result<Vec<u8>, String> {
         let scheme = algorithm
             .to_der()
             .and_then(|der| pkcs5::EncryptionScheme::from_der(&der))
             .map_err(|e| format!("unsupported PBES2 bag encryption: {e}"))?;
+        let kdf = match scheme.pbes2().map(|params| &params.kdf) {
+            Some(pkcs5::pbes2::Kdf::Pbkdf2(params)) => {
+                Kdf::Iterated("PBKDF2", params.iteration_count)
+            }
+            Some(pkcs5::pbes2::Kdf::Scrypt(params)) => Kdf::Scrypt {
+                n: params.cost_parameter,
+                r: params.block_size,
+                p: params.parallelization,
+            },
+            _ => return Err("unsupported PBES2 key derivation".to_string()),
+        };
         scheme
-            .decrypt(password, ciphertext)
+            .decrypt(password.raw_for(kdf)?, ciphertext)
             .map_err(|e| format!("PBES2 bag decryption failed (wrong password?): {e}"))
     }
 
@@ -2196,6 +2295,161 @@ mod tests {
             auth_safe: p12::ContentInfo::Data(auth_safe),
         }
         .to_der()
+    }
+
+    /// Why a keychain with no MAC, or `mac`, and a bag under `encryption` is
+    /// refused.
+    #[cfg(feature = "pkcs12")]
+    fn refusal_of(encryption: p12::AlgorithmIdentifier, mac: Option<p12::MacData>) -> String {
+        use der::{Decode, Encode};
+
+        let safe = p12::ContentInfo::EncryptedData(p12::EncryptedData {
+            encrypted_content_info: p12::EncryptedContentInfo {
+                content_encryption_algorithm: encryption,
+                encrypted_content: vec![0; 32],
+            },
+        });
+        let auth_safe = vec![der::asn1::Any::from_der(&safe.to_der()).unwrap()];
+        let pfx = p12::PFX {
+            version: 3,
+            auth_safe: p12::ContentInfo::Data(auth_safe.to_der().unwrap()),
+            mac_data: mac,
+        };
+        let (_dir, path) = write_temp(&pfx.to_der());
+        let err = load_keychain(&path, None).unwrap_err().to_string();
+        assert!(err.contains(path.to_str().unwrap()), "{err}");
+        err
+    }
+
+    #[cfg(feature = "pkcs12")]
+    fn pbes2(kdf: pkcs5::pbes2::Kdf) -> p12::AlgorithmIdentifier {
+        use der::Encode;
+
+        let params = pkcs5::pbes2::Parameters {
+            kdf,
+            encryption: pkcs5::pbes2::EncryptionScheme::Aes256Cbc { iv: [1; 16] },
+        };
+        p12::AlgorithmIdentifier::OtherAlg(p12::OtherAlgorithmIdentifier {
+            algorithm_type: "1.2.840.113549.1.5.13".parse().unwrap(),
+            params: Some(params.to_der().unwrap()),
+        })
+    }
+
+    #[cfg(feature = "pkcs12")]
+    fn pbkdf2(iteration_count: u32) -> p12::AlgorithmIdentifier {
+        pbes2(pkcs5::pbes2::Kdf::Pbkdf2(pkcs5::pbes2::Pbkdf2Params {
+            salt: pkcs5::pbes2::Salt::new(b"saltsalt").unwrap(),
+            iteration_count,
+            key_length: None,
+            prf: pkcs5::pbes2::Pbkdf2Prf::HmacWithSha256,
+        }))
+    }
+
+    #[cfg(feature = "pkcs12")]
+    fn scrypt(n: u64, r: u16, p: u16) -> p12::AlgorithmIdentifier {
+        pbes2(pkcs5::pbes2::Kdf::Scrypt(pkcs5::pbes2::ScryptParams {
+            salt: pkcs5::pbes2::Salt::new(b"saltsalt").unwrap(),
+            cost_parameter: n,
+            block_size: r,
+            parallelization: p,
+            key_length: None,
+        }))
+    }
+
+    /// OpenSSL refuses each of these too (`scrypt_alg`), whose memory limit
+    /// is 32 MiB.
+    #[test]
+    #[cfg(feature = "pkcs12")]
+    fn a_keychain_may_not_ask_scrypt_for_what_openssl_refuses() {
+        for (n, r, p) in [
+            (0, 8, 1),
+            (1, 8, 1),
+            (3, 8, 1),
+            (1024, 0, 1),
+            (1024, 8, 0),
+            (1 << 16, 1, 1),
+        ] {
+            let err = refusal_of(scrypt(n, r, p), None);
+            let named = format!("scrypt N={n} r={r} p={p} is not valid");
+            assert!(err.contains(&named), "{err}");
+        }
+        for (n, r, p) in [
+            (1 << 15, 8, 1),
+            (1 << 24, 8, 1),
+            (1 << 40, 8, 1),
+            (1 << 63, u16::MAX, u16::MAX),
+            (2, 8, 1 << 15),
+        ] {
+            let err = refusal_of(scrypt(n, r, p), None);
+            let named = format!("scrypt N={n} r={r} p={p} needs more than 32 MiB");
+            assert!(err.contains(&named), "{err}");
+        }
+        // The largest N at r=8 that OpenSSL takes, and the largest at r=1.
+        for (n, r) in [(1 << 14, 8), (1 << 15, 1)] {
+            let err = refusal_of(scrypt(n, r, 1), None);
+            assert!(err.contains("bag decryption failed"), "{err}");
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "pkcs12")]
+    fn a_keychain_may_not_ask_for_endless_key_derivation() {
+        let three_des = |iterations: u32| {
+            p12::AlgorithmIdentifier::PbeWithSHAAnd3KeyTripleDESCBC(p12::Pkcs12PbeParams {
+                salt: b"saltsalt".to_vec(),
+                iterations: iterations.into(),
+            })
+        };
+        let mac = |iterations| p12::MacData {
+            iterations,
+            ..p12::MacData::new(b"", b"")
+        };
+        for count in [10_000_001, u32::MAX] {
+            for (err, named) in [
+                (refusal_of(pbkdf2(count), None), "PBKDF2"),
+                (refusal_of(three_des(count), None), "bag encryption"),
+                (refusal_of(three_des(1), Some(mac(count))), "MAC"),
+            ] {
+                let named = format!("{named} iteration count {count} ");
+                assert!(err.contains(&named), "{err}");
+            }
+        }
+        // 16 MiB is little memory, but 77 times over is too much work.
+        let err = refusal_of(scrypt(1 << 14, 8, 77), None);
+        assert!(err.contains("scrypt N=16384 r=8 p=77 brings"), "{err}");
+    }
+
+    /// Any number of cheap enough bags is as slow as one that is not.
+    #[test]
+    #[cfg(feature = "pkcs12")]
+    fn the_key_derivations_of_a_keychain_are_counted_together() {
+        let ioc = Party::root("Site Root").leaf("ioc");
+        let shrouded = |encryption_algorithm| {
+            let key = p12::EncryptedPrivateKeyInfo {
+                encryption_algorithm,
+                encrypted_data: vec![0; 32],
+            };
+            safe_bag(p12::SafeBagKind::Pkcs8ShroudedKeyBag(key), None)
+        };
+        let none = bmp_password("");
+        // The MAC and the encryption around the bags take 2048 each.
+        let bags = [cert_bag(&ioc.der(), None), shrouded(pbkdf2(9_995_905))];
+        let (_dir, path) = write_temp(&legacy_p12(&bags, &none));
+        let err = load_keychain(&path, None).unwrap_err().to_string();
+        assert!(err.contains("PBKDF2 iteration count 9995905 "), "{err}");
+        assert!(err.contains("to 10000001 steps"), "{err}");
+    }
+
+    #[test]
+    #[cfg(feature = "pkcs12")]
+    fn ten_million_key_derivation_steps_are_the_most() {
+        use super::pkcs12::{Kdf, KdfSteps};
+
+        let mut steps = KdfSteps::default();
+        steps.add(Kdf::Iterated("MAC", 9_868_928)).unwrap();
+        let (n, r, p) = (1 << 14, 8, 1);
+        steps.add(Kdf::Scrypt { n, r, p }).unwrap();
+        steps.add(Kdf::Iterated("PBKDF2", 1)).unwrap_err();
     }
 
     /// A client that trusts `server_root` and answers a request for a

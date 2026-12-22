@@ -1,8 +1,9 @@
 use crate::error::{CaError, CaResult};
+use crate::server::record::record_instance::value_as_dbr_string;
 use crate::server::record::{FieldDeclaration, MENU_POST, MENU_YES_NO, ProcessOutcome, Record};
-use crate::server::record::{RecordFields, record_impl};
+use crate::server::record::{LinkReadAs, LinkType, OutTarget, RecordFields, record_impl};
 use crate::types::PvString;
-use crate::types::{EpicsValue, SharedArray};
+use crate::types::{DbFieldType, EpicsValue, SharedArray};
 
 /// EPICS `MAX_STRING_SIZE` — DBR_STRING buffers are 40 bytes.
 const MAX_STRING_SIZE: usize = 40;
@@ -17,36 +18,52 @@ const MENU_POST_ALWAYS: i16 = 1;
 /// Any non-char source is a DBR_STRING read through a `MAX_STRING_SIZE`
 /// buffer, so it keeps at most 39 bytes whatever SIZV is. `Err` is a value no
 /// link read delivers, and leaves `val`.
+///
+/// A byte array is text, up to its first NUL. C writes the NUL over the last
+/// element read (`pbuffer[--len] = 0`), so "hij" with no NUL lands as "hi"
+/// and a scalar byte as ""; here the last element gives way only when the
+/// read filled SIZV, and a scalar byte reads as its digits. The empty read
+/// writes C's `pbuffer[-1]` and leaves the buffer, whose `strlen + 1` is LEN.
 pub(crate) fn link_ls_read(
     value: EpicsValue,
     sizv: u16,
     val: &mut LongStringVal,
 ) -> Result<(), EpicsValue> {
-    match value {
-        EpicsValue::String(s) => {
-            let max = MAX_STRING_SIZE.min(sizv as usize).saturating_sub(1);
-            val.set_text(&s.as_bytes()[..s.len().min(max)]);
+    let string = match value {
+        EpicsValue::String(s) => s,
+        EpicsValue::Char(_) | EpicsValue::UChar(_) => value_as_dbr_string(&value).ok_or(value)?,
+        EpicsValue::CharArray(b) | EpicsValue::UCharArray(b) => {
+            if b.is_empty() {
+                val.terminate();
+            } else {
+                let room = &b[..b.len().min(usize::from(sizv).saturating_sub(1))];
+                val.set_text(room.split(|&c| c == 0).next().unwrap_or_default());
+            }
+            return Ok(());
         }
-        EpicsValue::CharArray(b) | EpicsValue::UCharArray(b) => link_ls_chars(&b, sizv, val),
-        EpicsValue::Char(b) | EpicsValue::UChar(b) => link_ls_chars(&[b], sizv, val),
         other => return Err(other),
-    }
+    };
+    let max = MAX_STRING_SIZE.min(sizv as usize).saturating_sub(1);
+    val.set_text(&string.as_bytes()[..string.len().min(max)]);
     Ok(())
 }
 
-/// `dbGetLinkLS`'s char arm (`dbLink.c:505-520`): a CHAR/UCHAR source is
-/// read as up to SIZV raw elements and `pbuffer[--len] = 0` then overwrites
-/// the last one read, so "hij" with no NUL lands as "hi". The empty read
-/// writes `pbuffer[-1]` and leaves the buffer, whose `strlen + 1` is LEN.
-fn link_ls_chars(read: &[u8], sizv: u16, val: &mut LongStringVal) {
-    let n = read.len().min(sizv as usize);
-    match n.checked_sub(1) {
-        Some(last) => {
-            let text = &read[..last];
-            let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
-            val.set_text(&text[..end]);
+/// The request [`link_ls_read`] lands, by what `dbGetLinkDBFtype` reports.
+/// Channel Access delivers an array holding one element as it delivers a
+/// scalar, so there the channel's own count says which it is.
+pub(crate) fn link_ls_request(source: &OutTarget, sizv: u16) -> LinkReadAs {
+    match source.final_field_type {
+        Some(dbr @ (DbFieldType::Char | DbFieldType::UChar)) => {
+            if source.link_type == LinkType::Ca && source.final_elements > 1 {
+                LinkReadAs::Array {
+                    dbr,
+                    n_request: usize::from(sizv),
+                }
+            } else {
+                LinkReadAs::Native
+            }
         }
-        None => val.terminate(),
+        _ => LinkReadAs::String,
     }
 }
 
@@ -499,13 +516,7 @@ impl Record for LsiRecord {
         _link_field: &str,
         source: &crate::server::record::OutTarget,
     ) -> Option<crate::server::record::LinkReadAs> {
-        use crate::server::record::LinkReadAs;
-        use crate::types::DbFieldType;
-        // `dbGetLinkDBFtype`: a link's `$` is `DBR_CHAR`.
-        Some(match source.final_field_type {
-            Some(DbFieldType::Char | DbFieldType::UChar) => LinkReadAs::Native,
-            _ => LinkReadAs::String,
-        })
+        Some(link_ls_request(source, self.sizv))
     }
 
     /// `DBF_MENU` fields, served as `DBR_ENUM` (`lsiRecord.dbd.pod`): `SIMM`

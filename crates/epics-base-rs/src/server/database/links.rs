@@ -211,7 +211,9 @@ fn array_into(dbr: DbFieldType, value: EpicsValue, dest: ReadDest<'_>) -> Conver
 /// (`dbCa.c:478-496`): `ntoget` elements through `aConvert`, whose status is
 /// ignored, so a channel the request cannot convert still reads. `dbGet`'s
 /// one-element scalar convert has no place here, so a string read as
-/// `DBR_ENUM` converts as an array does.
+/// `DBR_ENUM` converts as an array does. A byte array stays an array at one
+/// element, which the wire delivers as a scalar: a letter, not a number, to
+/// the long string records.
 fn ca_array_read(
     dbr: DbFieldType,
     n_request: usize,
@@ -224,6 +226,8 @@ fn ca_array_read(
         value = element_0(value)?;
     }
     match array_into(dbr, value, dest) {
+        Ok(EpicsValue::Char(b)) => Some(EpicsValue::CharArray([b].as_slice().into())),
+        Ok(EpicsValue::UChar(b)) => Some(EpicsValue::UCharArray([b].as_slice().into())),
         Ok(v) => Some(v),
         Err(left) => left.map(|left| *left),
     }

@@ -343,13 +343,7 @@ impl Record for LsoRecord {
         _link_field: &str,
         source: &crate::server::record::OutTarget,
     ) -> Option<crate::server::record::LinkReadAs> {
-        use crate::server::record::LinkReadAs;
-        use crate::types::DbFieldType;
-        // `dbGetLinkDBFtype`: a link's `$` is `DBR_CHAR`.
-        Some(match source.final_field_type {
-            Some(DbFieldType::Char | DbFieldType::UChar) => LinkReadAs::Native,
-            _ => LinkReadAs::String,
-        })
+        Some(super::lsi::link_ls_request(source, self.sizv))
     }
 
     /// The closed-loop DOL read lands through `dbGetLinkLS`

@@ -309,7 +309,8 @@ async fn an_integer_array_record_writes_its_values_to_every_channel() {
 }
 
 /// `dbGetLinkLS` takes a `DBF_CHAR` or `DBF_UCHAR` source as text
-/// (`dbLink.c:507`), which `byte[]` and `ubyte[]` are to `pvaGetDBFtype`.
+/// (`dbLink.c:507`), which `byte[]` and `ubyte[]` are to `pvaGetDBFtype`. A
+/// scalar byte is a number. None of the arrays ends in a NUL.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_string_record_reads_a_byte_array_as_text() {
     let Some([tcp]) = named_port::rerun_holding_ports([named_port::HeldPort::tcp], |[tcp]| {
@@ -317,25 +318,56 @@ async fn a_long_string_record_reads_a_byte_array_as_text() {
     }) else {
         return;
     };
-    let text: Vec<i128> = b"text\0".iter().map(|b| i128::from(*b)).collect();
-    let (mut pvs, mut records) = (Vec::new(), String::new());
-    for st in [ScalarType::Byte, ScalarType::UByte] {
-        let pv = format!("{st:?}");
-        let sent = PvField::ScalarArrayTyped(array(st, &text).0);
-        pvs.push((pv.clone(), NTScalar::array(st), sent));
-        records += &record("lsi", &format!("{pv}:lsi"), &pv, "field(SIZV, \"40\")");
+    let cases: [(&str, ScalarType, &[i128], &[u8]); 4] = [
+        ("byteArray", ScalarType::Byte, &[72, -5, 33], b"H\xfb!\0"),
+        ("ubyteArray", ScalarType::UByte, &[72, 251, 33], b"H\xfb!\0"),
+        ("oneByte", ScalarType::Byte, &[104], b"h\0"),
+        ("oneUbyte", ScalarType::UByte, &[104], b"h\0"),
+    ];
+    let (mut pvs, mut records, mut want) = (Vec::new(), String::new(), Vec::new());
+    let mut reader = |pv: &str, text: &[u8]| {
+        let dol = "field(OMSL, \"closed_loop\") field(SIZV, \"40\")";
+        records += &record("lsi", &format!("{pv}:lsi"), pv, "field(SIZV, \"40\")");
+        records += &record("lso", &format!("{pv}:lso"), pv, dol).replace("INP", "DOL");
+        for ty in ["lsi", "lso"] {
+            want.push((
+                format!("{pv}:{ty}"),
+                EpicsValue::CharArray(text.to_vec().into()),
+            ));
+        }
+    };
+    for (pv, st, elements, text) in cases {
+        let sent = PvField::ScalarArrayTyped(array(st, elements).0);
+        pvs.push((pv.to_string(), NTScalar::array(st), sent));
+        reader(pv, text);
+    }
+    for (pv, st, sent, text) in [
+        (
+            "byte",
+            ScalarType::Byte,
+            ScalarValue::Byte(-5),
+            &b"-5\0"[..],
+        ),
+        (
+            "ubyte",
+            ScalarType::UByte,
+            ScalarValue::UByte(250),
+            b"250\0",
+        ),
+    ] {
+        pvs.push((pv.to_string(), NTScalar::new(st), PvField::Scalar(sent)));
+        reader(pv, text);
     }
     let (server, db) = serve(tcp, pvs, &records).await;
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     let mut got = Vec::new();
-    for name in ["Byte:lsi", "UByte:lsi"] {
+    for (name, _) in &want {
         while db.get_pv(format!("{name}.LEN")).unwrap() == EpicsValue::ULong(0) {
             assert!(Instant::now() < deadline, "{name} never read its link");
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        got.push((name, db.get_pv(name).unwrap()));
+        got.push((name.clone(), db.get_pv(name).unwrap()));
     }
-    let text = || EpicsValue::CharArray(b"text\0".to_vec().into());
-    assert_eq!(got, [("Byte:lsi", text()), ("UByte:lsi", text())]);
+    assert_eq!(got, want);
     drop(server);
 }

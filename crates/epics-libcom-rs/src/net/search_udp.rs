@@ -34,6 +34,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::McastSocket;
+
 /// One received SEARCH datagram, and what the receiving path knows about it.
 ///
 /// The three things a client's SEARCH-receive arm reads, in one type that is
@@ -320,7 +322,23 @@ impl Membership {
     }
 }
 
-/// IPv4 memberships that name their interface by index.
+/// [`mcast_prep_v4`](super::mcast_prep_v4) for interface `index`, which has the
+/// address `iface`: by the index where the OS takes one and there is one, since
+/// another interface can have that address too, else by the address.
+pub fn mcast_prep_v4_on(
+    sock: &impl McastSocket,
+    ttl: u32,
+    iface: Ipv4Addr,
+    index: u32,
+) -> io::Result<()> {
+    if !v4_by_index::SUPPORTED || index == 0 {
+        return super::mcast_prep_v4(sock, ttl, iface);
+    }
+    super::mcast_prep_v4(sock, ttl, Ipv4Addr::UNSPECIFIED)?;
+    v4_by_index::leave_by(sock, index, iface)
+}
+
+/// IPv4 multicast options that name their interface by index.
 #[cfg(all(
     not(epics_embedded_target),
     any(
@@ -335,9 +353,32 @@ impl Membership {
     )
 ))]
 mod v4_by_index {
-    use super::{Ipv4Addr, io};
+    use super::{Ipv4Addr, McastSocket, io};
 
     pub(super) const SUPPORTED: bool = true;
+
+    /// What `socket` sends to a group leaves by interface `index`. Linux takes
+    /// `source` as well, for the address it is sent from.
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
+    pub(super) fn leave_by(
+        socket: &impl McastSocket,
+        index: u32,
+        source: Ipv4Addr,
+    ) -> io::Result<()> {
+        let on = mreqn(Ipv4Addr::UNSPECIFIED, source, index);
+        option(&socket.as_fd(), libc::IP_MULTICAST_IF, &on)
+    }
+
+    #[cfg(any(target_os = "dragonfly", target_os = "netbsd", windows))]
+    pub(super) fn leave_by(socket: &impl McastSocket, index: u32, _: Ipv4Addr) -> io::Result<()> {
+        socket2::SockRef::from(socket).set_multicast_if_v4(&Ipv4Addr::from(index))
+    }
 
     #[cfg(not(any(target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd")))]
     pub(super) fn set(
@@ -383,23 +424,39 @@ mod v4_by_index {
         index: u32,
         member: bool,
     ) -> io::Result<()> {
-        let in_addr = |ip: Ipv4Addr| libc::in_addr {
-            s_addr: u32::from_ne_bytes(ip.octets()),
-        };
-        let req = libc::ip_mreqn {
-            imr_multiaddr: in_addr(group),
-            imr_address: in_addr(Ipv4Addr::UNSPECIFIED),
-            imr_ifindex: index as libc::c_int,
-        };
         let name = if member {
             libc::IP_ADD_MEMBERSHIP
         } else {
             libc::IP_DROP_MEMBERSHIP
         };
-        option(socket, name, &req)
+        option(socket, name, &mreqn(group, Ipv4Addr::UNSPECIFIED, index))
     }
 
-    #[cfg(any(target_vendor = "apple", target_os = "freebsd", target_os = "openbsd"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
+    fn mreqn(group: Ipv4Addr, addr: Ipv4Addr, index: u32) -> libc::ip_mreqn {
+        let in_addr = |ip: Ipv4Addr| libc::in_addr {
+            s_addr: u32::from_ne_bytes(ip.octets()),
+        };
+        libc::ip_mreqn {
+            imr_multiaddr: in_addr(group),
+            imr_address: in_addr(addr),
+            imr_ifindex: index as libc::c_int,
+        }
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "openbsd"
+    ))]
     fn option<T>(
         socket: &impl std::os::fd::AsRawFd,
         name: libc::c_int,
@@ -476,9 +533,13 @@ mod v4_by_index {
     )
 )))]
 mod v4_by_index {
-    use super::{Ipv4Addr, io};
+    use super::{Ipv4Addr, McastSocket, io};
 
     pub(super) const SUPPORTED: bool = false;
+
+    pub(super) fn leave_by(_: &impl McastSocket, _: u32, _: Ipv4Addr) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
 
     pub(super) fn set(_: &std::net::UdpSocket, _: Ipv4Addr, _: u32, _: bool) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())

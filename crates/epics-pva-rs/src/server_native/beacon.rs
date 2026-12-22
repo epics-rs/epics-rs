@@ -6,7 +6,7 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
-use epics_base_rs::net::{McastSocket, mcast_prep_v4, mcast_prep_v6};
+use epics_base_rs::net::{McastSocket, mcast_prep_v4_on, mcast_prep_v6};
 use tracing::{debug, warn};
 
 use super::search_engine::{Transport, Transports};
@@ -209,7 +209,7 @@ pub(crate) fn egress(
         SocketAddr::V4(v4) if v4.ip().is_multicast() => {
             let addr = iface.map_or(Ipv4Addr::UNSPECIFIED, |name| ifmap.address_of_v4(name));
             named(!addr.is_unspecified())?;
-            mcast_prep_v4(sock, ep.mcast_ttl(), addr)?;
+            mcast_prep_v4_on(sock, ep.mcast_ttl(), addr, index())?;
         }
         SocketAddr::V6(v6) if v6.ip().is_multicast() => {
             let index = index();
@@ -641,6 +641,7 @@ pub(crate) mod tests {
         use super::*;
         use crate::server_native::{PvaServerConfig, SharedSource};
         use crate::test_netns::{self, CLIENT, on};
+        use crate::udp_collector::tests::on_the_wire::{DRIVERS, serve};
         use crate::udp_collector::tests::warnings;
         use epics_base_rs::runtime::time::deadline_from_now;
         use std::net::UdpSocket;
@@ -718,6 +719,66 @@ pub(crate) mod tests {
                 had.is_sorted_by(|a, b| a < b),
                 "{had:?}: s0's beacons on s1"
             );
+        }
+
+        #[epics_macros_rs::epics_test]
+        async fn a_v4_beacon_leaves_by_its_interface_where_two_have_one_address() {
+            if !test_netns::enter() {
+                return;
+            }
+            const V4_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 42);
+            test_netns::twin_links();
+            test_netns::ip(
+                "addr add 10.9.0.1/24 dev s0\n\
+                 addr add 10.9.0.1/24 dev s1\n\
+                 addr add 10.9.0.2/24 dev c0\n\
+                 addr add 10.9.0.3/24 dev c1\n",
+            );
+            for link in ["c0", "c1"] {
+                std::fs::write(format!("/proc/sys/net/ipv4/conf/{link}/accept_local"), "1")
+                    .expect("accept_local");
+            }
+            let client = |link: &str| {
+                let sock = UdpSocket::bind((V4_GROUP, 0)).expect("a client");
+                let at = socket2::InterfaceIndexOrAddress::Index(on(GROUP, link, 0).scope_id());
+                let options = socket2::SockRef::from(&sock);
+                // Else it hears what comes in on the other's link as well.
+                options.set_multicast_all_v4(false).expect("its own link");
+                options.join_multicast_v4_n(&V4_GROUP, &at).expect("a join");
+                sock
+            };
+            for driver in DRIVERS {
+                for (link, own, other) in [("s0", "c0", "c1"), ("s1", "c1", "c0")] {
+                    let clients = [client(own), client(other)];
+                    let mut config = PvaServerConfig::isolated();
+                    config.beacon_period = Duration::from_millis(5);
+                    config.beacon_period_long = Duration::from_millis(10);
+                    config.beacon_destinations = clients
+                        .iter()
+                        .map(|c| c.local_addr().expect("its address").port())
+                        .map(|port| to("239.255.42.42", port, link))
+                        .collect();
+                    let server = serve(driver, config);
+                    // The server may run on this thread.
+                    let heard = crate::test_reactor().spawn_blocking(move || {
+                        let until = deadline_from_now(fact_budget::FACT_BUDGET);
+                        let mut had = clients.each_ref().map(received);
+                        while had[0].len() < 2 {
+                            assert!(Instant::now() < until, "own, other: {had:?}");
+                            std::thread::yield_now();
+                            for (had, client) in had.iter_mut().zip(&clients) {
+                                had.extend(received(client));
+                            }
+                        }
+                        had
+                    });
+                    let [_, others] = heard
+                        .await
+                        .unwrap_or_else(|e| panic!("{driver} by {link}: {e}"));
+                    assert_eq!(others, [0u8; 0], "{driver} by {link}, on {other}");
+                    drop(server);
+                }
+            }
         }
 
         #[test]

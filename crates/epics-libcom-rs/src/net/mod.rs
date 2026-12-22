@@ -88,7 +88,7 @@ pub use iface_v4::{IfaceV4, broadcast_addrs, local_addr};
 pub use mcast_prep::{McastSocket, mcast_prep_v4, mcast_prep_v6};
 pub use search_udp::{
     COLLECTOR_WAKE, CollectedDatagram, CollectorUdpSocket, Membership, SearchDatagram,
-    SearchUdpSocket, SearchUdpSocketV6,
+    SearchUdpSocket, SearchUdpSocketV6, mcast_prep_v4_on,
 };
 
 #[cfg(tokio_backend)]

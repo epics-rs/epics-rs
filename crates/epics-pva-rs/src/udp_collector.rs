@@ -2627,7 +2627,7 @@ pub(crate) mod tests {
 
     /// Searches and replies on interfaces of the tests' own.
     #[cfg(target_os = "linux")]
-    mod on_the_wire {
+    pub(crate) mod on_the_wire {
         use super::*;
         use crate::config::Endpoint;
         use crate::config::env::seed_env_overrides;
@@ -3517,18 +3517,18 @@ pub(crate) mod tests {
         }
 
         /// The drivers of this build, as [`serve`] takes them.
-        const DRIVERS: &[&str] = &[
+        pub(crate) const DRIVERS: &[&str] = &[
             #[cfg(tokio_backend)]
             "tokio",
             "blocking",
             "reactor",
         ];
 
-        /// A server on `interfaces` for as long as the first is kept.
-        fn serve(driver: &str, interfaces: &[&str]) -> (Box<dyn std::any::Any>, ServerReport) {
-            let mut config = PvaServerConfig::isolated();
-            let interfaces = interfaces.iter().map(|i| Endpoint::parse(i, 0));
-            config.interfaces = interfaces.collect::<Result<_, _>>().expect("interfaces");
+        /// A server for as long as the first is kept.
+        pub(crate) fn serve(
+            driver: &str,
+            config: PvaServerConfig,
+        ) -> (Box<dyn std::any::Any>, ServerReport) {
             let source = Arc::new(SharedSource::new());
             #[cfg(tokio_backend)]
             if driver == "tokio" {
@@ -3558,8 +3558,11 @@ pub(crate) mod tests {
                 // drops all that comes in there.
                 dual(0, "addr add 10.9.0.2/24 dev s0\n");
                 dual(1, "");
-                let listed = ["10.1.0.2", "10.2.0.2", "239.255.42.42@s0"];
-                let (server, report) = serve(driver, &listed);
+                let listed = ["10.1.0.2", "10.2.0.2", "239.255.42.42@s0"]
+                    .map(|i| Endpoint::parse(i, 0).expect("an interface"));
+                let mut config = PvaServerConfig::isolated();
+                config.interfaces = listed.to_vec();
+                let (server, report) = serve(driver, config);
                 // The server may run on this thread.
                 let searches =
                     crate::test_reactor().spawn_blocking(move || search_as_they_leave(&report));

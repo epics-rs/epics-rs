@@ -111,6 +111,14 @@ impl Turn {
         }
     }
 
+    /// The subscriber may send a reply in a pass that `checked` its source, or
+    /// found its end before. A reply says whether an update stays queued
+    /// behind it ([`TurnInput::Reply`]), and only a check knows: a START that
+    /// lands after the pass went by unchecked nudges the next one.
+    pub(super) fn replies_after(self, checked: bool) -> bool {
+        checked && self.replies()
+    }
+
     /// The subscriber may send FINISH for the stream end it found now.
     pub(super) fn finishes(self) -> bool {
         match self.phase {
@@ -733,15 +741,14 @@ mod tests {
                     Pc::Decide
                 }
                 Pc::Decide => {
-                    if !self.open && self.turn.replies() && self.pending.is_empty() {
+                    let replies = self.turn.replies_after(self.held.is_some() || !self.open);
+                    if !self.open && replies && self.pending.is_empty() {
                         if self.turn.finishes() {
                             Pc::Send(Wire::Finish, false)
                         } else {
                             Pc::Done
                         }
-                    } else if self.turn.replies()
-                        && let Some(e) = self.pending.pop_front()
-                    {
+                    } else if replies && let Some(e) = self.pending.pop_front() {
                         match e {
                             Entry::Null => Pc::Top,
                             Entry::Real(n) => Pc::Send(
@@ -967,6 +974,44 @@ mod tests {
             sim.run_idle().unwrap();
             assert_eq!(sim.wire, [Wire::Update(1)], "ring {ring}");
         }
+    }
+
+    /// A START that lands after a pass went by its ring unchecked waits for
+    /// the next pass: a reply sent in this one would say the ring holds
+    /// nothing, and the close would drop what it holds.
+    #[test]
+    fn a_reply_names_what_only_a_check_found_queued() {
+        use Act::*;
+        for (behind, sent) in [
+            (Close, Wire::Finish),
+            (Post { real: true }, Wire::Update(2)),
+        ] {
+            let mut sim = Sim::new(true, false);
+            sim.run_idle().unwrap();
+            sim.act(Start).unwrap();
+            while sim.pc != Pc::Take {
+                sim.step().unwrap();
+            }
+            sim.act(Stop).unwrap();
+            sim.act(Post { real: true }).unwrap();
+            sim.act(behind).unwrap();
+            while sim.pc != Pc::Decide || sim.held.is_some() {
+                sim.step().unwrap();
+            }
+            sim.act(Start).unwrap();
+            while sim.wire.is_empty() {
+                sim.step().unwrap();
+            }
+            sim.act(End { closes: false }).unwrap();
+            assert_eq!(sim.wire, [Wire::Update(1), sent, Wire::Destroyed]);
+        }
+        let acts = [
+            &[Run, Run, Start, Run, Run, Run, Stop][..],
+            &[Post { real: true }, Close],
+            &[Run; 7],
+            &[Start, Run, Run, End { closes: false }],
+        ];
+        run(true, false, &acts.concat()).unwrap();
     }
 
     /// A reply due at a server's close goes out ahead of DESTROY_CHANNEL

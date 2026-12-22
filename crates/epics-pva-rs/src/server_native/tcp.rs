@@ -3729,7 +3729,7 @@ async fn raw_monitor(
         // Read after the checks: a STOP then a post during them leave no
         // reply due (`servermon.cpp:79-86`).
         let now = exec.get();
-        let replies = now.replies();
+        let replies = now.replies_after(held.is_some() || !source_open);
         // Executing-gated terminal FINISH (see the decoded path): an
         // Idle/never-STARTed monitor holds the backlog and the finish
         // until a later START rather than emitting FINISH on source-close,
@@ -3941,7 +3941,7 @@ async fn decoded_monitor(
         });
         // Read after the checks, as in `raw_monitor`.
         let now = exec.get();
-        let replies = now.replies();
+        let replies = now.replies_after(held.is_some() || !source_open);
         let sends = replies && room;
         if sends {
             if pending.is_empty() {

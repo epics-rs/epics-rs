@@ -1136,16 +1136,26 @@ async fn the_console_says_each_change_of_a_registration_once() {
         (works, None),
         (
             refused(ResponseCode::Refused),
-            Some("failed: DNS server {}: answered Query Refused (rcode 5)"),
+            Some(
+                "failed: DNS server {}: answered Query Refused (rcode 5); check that it is the \
+                 zone's primary server and allows this host or its key",
+            ),
         ),
         (
             refused(ResponseCode::NotAuth),
-            Some("failed: DNS server {}: answered Not authorized (rcode 9)"),
+            Some(
+                "failed: DNS server {}: answered Not authorized (rcode 9); check that it is the \
+                 zone's primary server and allows this host or its key, and that a TSIG key and \
+                 the clock are the same there",
+            ),
         ),
         (works, Some("works again")),
         (
             Poll::Pending,
-            Some("failed: DNS server {}: no answer in time"),
+            Some(
+                "failed: DNS server {}: no answer in time; check its address and log, and that \
+                 TCP reaches it",
+            ),
         ),
         (works, Some("works again")),
     ] {
@@ -1176,7 +1186,7 @@ async fn the_console_says_each_change_of_a_registration_once() {
     let withdrawal = said.last().expect("a line for the refused withdrawal");
     assert_eq!(
         withdrawal.replace(&server, "SERVER"),
-        r#"DNS registration of "motor-ioc" in test.local. may still be in the zone: DNS server SERVER: answered Query Refused (rcode 5)"#
+        r#"DNS registration of "motor-ioc" in test.local. may still be in the zone: DNS server SERVER: answered Query Refused (rcode 5); check that it is the zone's primary server and allows this host or its key"#
     );
 }
 
@@ -1214,6 +1224,158 @@ fn signed(mut reply: Message, request: &Message, secret: [u8; 32]) -> Message {
     let tsig = tsig.set_mac(signer.sign(&covered).unwrap());
     reply.add_tsig(make_tsig_record(name, tsig));
     reply
+}
+
+/// The reply of a server that does not have the request's key, or has another
+/// secret for it. It has nothing to sign with (RFC 8945 5.3.2).
+fn rejecting_the_key(mut reply: Message, request: &Message) -> Message {
+    const BADSIG: u16 = 16;
+    let record = &request.signature()[0];
+    let Some(RData::DNSSEC(DNSSECRData::TSIG(asked))) = record.data() else {
+        panic!("no TSIG record: {record}");
+    };
+    let algorithm = asked.algorithm().clone();
+    let tsig = TSIG::new(
+        algorithm,
+        asked.time(),
+        300,
+        vec![],
+        reply.id(),
+        BADSIG,
+        vec![],
+    );
+    reply.add_tsig(make_tsig_record(record.name().clone(), tsig));
+    reply
+}
+
+#[tokio::test]
+async fn a_failure_says_what_the_server_did_and_what_to_do() {
+    use ResponseCode::{NoError, NotAuth, NotImp, Refused, ServFail};
+    const KEY: [u8; 32] = [7; 32];
+    let check_silent = "check its address and log, and that TCP reaches it";
+    let check_answer = "check that it is the zone's DNS server, and that a TSIG key and the clock \
+                        are the same there";
+    let check_refused =
+        "check that it is the zone's primary server and allows this host or its key";
+    let check_key = "check that it is the zone's primary server and allows this host or its key, \
+                     and that a TSIG key and the clock are the same there";
+
+    type Form = fn(&Message, Message) -> Vec<Vec<u8>>;
+    let own_key: Form = |request, reply| vec![bytes(&signed(reply, request, KEY))];
+    let another_key: Form = |request, reply| vec![bytes(&signed(reply, request, [8; 32]))];
+    let key_rejected: Form = |request, reply| vec![bytes(&rejecting_the_key(reply, request))];
+    let unsigned: Form = |_, reply| vec![bytes(&reply)];
+    let cut_off: Form = |_, reply| vec![bytes(&reply)[..12].to_vec()];
+
+    for (code, form, said) in [
+        (
+            NotAuth,
+            key_rejected,
+            format!("answered Not authorized (rcode 9); it rejects the TSIG key; {check_key}"),
+        ),
+        (
+            NotAuth,
+            own_key,
+            format!("answered Not authorized (rcode 9); {check_key}"),
+        ),
+        (
+            Refused,
+            own_key,
+            format!("answered Query Refused (rcode 5); {check_refused}"),
+        ),
+        (
+            Refused,
+            unsigned,
+            format!("answered Query Refused (rcode 5); its answer is not signed; {check_refused}"),
+        ),
+        (
+            NotImp,
+            own_key,
+            "answered Not Implemented (rcode 4); it takes no updates, so name the zone's \
+             primary server"
+                .into(),
+        ),
+        (
+            ServFail,
+            own_key,
+            "answered Server Failure (rcode 2); its log may say why".into(),
+        ),
+        (
+            NoError,
+            unsigned,
+            format!("its answer is not signed; {check_answer}"),
+        ),
+        (
+            NoError,
+            another_key,
+            format!("its answer's signature is not right for our key and clock; {check_answer}"),
+        ),
+        (
+            NoError,
+            cut_off,
+            format!("its answer is cut off or garbled; {check_answer}"),
+        ),
+    ] {
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let dns = DnsServer::start_sending(move |_| Poll::Ready(Some(code)), form).await;
+        let _updater = DnsUpdater::register(DnsRegistration {
+            tsig: Some(tsig_key(KEY)),
+            ..registration(&dns)
+        })
+        .await
+        .unwrap();
+        let line = format!("error=DNS server {}: {said} retry_in=", dns.addr);
+        assert!(
+            seen.logged(&["registration failed", &line]),
+            "{line}: {:#?}",
+            seen.log.lock().unwrap()
+        );
+    }
+
+    // Without an answer.
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let dns = DnsServer::start(|_| None).await;
+    let _updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    let closed = "the connection closed without an answer";
+    let line = format!("error=DNS server {}: {closed}; {check_silent}", dns.addr);
+    assert!(seen.logged(&["registration failed", &line]), "{line}");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server = listener.local_addr().unwrap();
+    let to_server = DnsRegistration {
+        server,
+        ..registration(&dns)
+    };
+    let (_updater, ()) = tokio::join!(DnsUpdater::register(to_server), async {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut conn).await.expect("a request");
+        let reply = bytes(&reply_to(&request, NoError));
+        conn.write_u16(reply.len() as u16).await.unwrap();
+        conn.write_all(&reply[..12]).await.unwrap();
+    });
+    let closed = "the connection closed within an answer";
+    let line = format!("error=DNS server {server}: {closed}; {check_silent}");
+    assert!(
+        seen.logged(&["registration failed", &line]),
+        "{line}: {:#?}",
+        seen.log.lock().unwrap()
+    );
+
+    let nobody = HeldPort::tcp();
+    let server = SocketAddr::from((Ipv4Addr::LOCALHOST, nobody.port));
+    let _updater = DnsUpdater::register(DnsRegistration {
+        server,
+        ..registration(&dns)
+    })
+    .await
+    .unwrap();
+    let line = format!("error=DNS server {server}: ");
+    assert!(
+        seen.logged(&["registration failed", &line, check_silent]),
+        "{line}"
+    );
 }
 
 /// The text of an error tells one way to die from another, and so would each
@@ -1265,10 +1427,7 @@ async fn the_console_says_once_what_the_server_does(key: Option<[u8; 32]>) {
     let mut hanging = Vec::new();
     for (phase, said) in [
         (silent.repeat(10), "failed: DNS server {}: "),
-        (
-            invalid.repeat(2),
-            "failed: DNS server {}: its answer is not valid: ",
-        ),
+        (invalid.repeat(2), "failed: DNS server {}: its answer"),
         (
             refused.repeat(2),
             "failed: DNS server {}: answered Query Refused (rcode 5)",
@@ -1543,10 +1702,13 @@ async fn a_lookup_answered(
     let ports = || srvs(&dns).into_iter().map(|(port, _)| port);
     match logged {
         Some(why) => {
-            until(case, &seen, || {
-                seen.logged(&["cannot delete the SRV record of an earlier run", why])
-            })
-            .await;
+            const LEFT: &str = "cannot delete the SRV record of an earlier run";
+            until(case, &seen, || seen.logged(&[LEFT])).await;
+            assert!(
+                seen.logged(&[LEFT, why]),
+                "{case}, {why}: {:#?}",
+                seen.log.lock().unwrap()
+            );
             assert!(ports().any(|port| port == ended.port), "{case}");
         }
         None => until(case, &seen, || ports().eq([own.port])).await,
@@ -1610,6 +1772,36 @@ async fn an_answer_that_repeats_the_question_in_other_letters_or_not_at_all_coun
         vec![bytes(&reply)]
     };
     a_lookup_answered("refused", refused, Some("(rcode 5)")).await;
+}
+
+/// The server has just taken our UPDATE, so the advice for one is of no use.
+#[tokio::test]
+async fn a_failed_lookup_says_what_to_do_about_lookups() {
+    let let_it = "let it resolve names for this host, or delete old SRV records by hand";
+    let name = "motor-ioc._epics-ca._tcp.test.local.";
+    for (code, answered) in [
+        (ResponseCode::Refused, "answered Query Refused (rcode 5)"),
+        (ResponseCode::NotAuth, "answered Not authorized (rcode 9)"),
+        (ResponseCode::NotImp, "answered Not Implemented (rcode 4)"),
+        (ResponseCode::ServFail, "answered Server Failure (rcode 2)"),
+    ] {
+        let whole = move |request: &Message, _| vec![bytes(&reply_to(request, code))];
+        let said = format!("{answered}; {let_it}");
+        a_lookup_answered("whole", whole, Some(&said)).await;
+        let cut_off = move |request: &Message, _| {
+            let reply = bytes(&reply_to(request, code));
+            vec![reply[..12].to_vec()]
+        };
+        let garbled = "its answer is cut off or garbled";
+        let said = format!("{answered}; {garbled}; {let_it}");
+        a_lookup_answered("cut off", cut_off, Some(&said)).await;
+    }
+    let unproven = |_: &Message, mut reply: Message| {
+        reply.take_answers();
+        vec![bytes(&reply)]
+    };
+    let said = format!("does not say whether {name} has SRV records; {let_it}");
+    a_lookup_answered("unproven", unproven, Some(&said)).await;
 }
 
 #[tokio::test]
@@ -1858,11 +2050,11 @@ async fn a_registration_dns_cannot_carry_is_an_error_and_sends_nothing() {
         secret: vec![7; 32],
     };
 
-    for (instance, txt, tsig) in [
-        (label(64), vec![], None),
-        (label(63), txt(256), None),
-        (label(63), vec![], Some(key(String::new()))),
-        (label(63), vec![], Some(key(label(64)))),
+    for (setting, instance, txt, tsig) in [
+        ("bad instance name", label(64), vec![], None),
+        ("bad TXT record", label(63), txt(256), None),
+        ("bad key name", label(63), vec![], Some(key(String::new()))),
+        ("bad key name", label(63), vec![], Some(key(label(64)))),
     ] {
         let registered = DnsUpdater::register(DnsRegistration {
             instance,
@@ -1871,7 +2063,8 @@ async fn a_registration_dns_cannot_carry_is_an_error_and_sends_nothing() {
             ..registration(&dns)
         })
         .await;
-        assert!(registered.is_err());
+        let error = registered.err().expect(setting).to_string();
+        assert!(error.starts_with(setting), "{error}");
     }
     assert!(dns.requests.lock().unwrap().is_empty());
 

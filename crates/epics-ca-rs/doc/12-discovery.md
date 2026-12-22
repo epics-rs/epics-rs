@@ -139,25 +139,25 @@ lets the IOC do it itself:
   IOC stops before the delete is done, or when the host's `A` records are
   missing or are not addresses of the machine the IOC runs on, as in a
   container: the IOC cannot tell then whether the port is still in use;
-- an `UPDATE` that fails is logged, with the response code if the DNS
-  server refused it, or else with the reason, such as a refused
-  connection. A registration is then tried again every `keepalive`
+- an `UPDATE` that fails is logged, with the response code if the DNS server
+  refused it, or else with the reason, such as a refused connection, and
+  with what to check. A registration is then tried again every `keepalive`
   interval until the server takes it; a delete is not. The IOC's console,
   where `softioc-rs` shows nothing of the log, says once that the
-  registration fails and why, and once that it works again. In between it
-  says more only when the server does something else: it gives no answer, for
-  whatever reason, it answers with another response code, or its answer is
-  not valid, such as one with a wrong signature. Only settings that
-  no server could take, such as an instance name that is too long,
-  stop the registration for good: `softioc-rs` then does not start and
-  prints the reason, while a `CaServer` logs it and serves without the
-  registration. Call `DnsRegistration::check()` to find out beforehand.
-  `softioc-rs` also does not start with a `--dns-update-*` option but not
-  all of server, zone and instance. Without `--dns-update-host`, the `SRV`
-  record names `$HOSTNAME`, or else the system's host name. A name that no
-  other machine can use is passed over: an empty one, `localhost`, alone or
-  with a domain, `(none)` and an IP address. If neither is left, it does not
-  start either, nor with an IP address as `--dns-update-host`;
+  registration fails, why and what to check, and once that it works again.
+  In between it says more only when the server does something else: it gives
+  no answer, for whatever reason, it answers with another response code, or
+  its answer is not valid, such as one with a wrong signature. Only settings
+  that no server could take, such as an instance name that is too long, stop
+  the registration for good: `softioc-rs` then does not start and prints the
+  reason, while a `CaServer` logs it and serves without the registration.
+  Call `DnsRegistration::check()` to find out beforehand. `softioc-rs` also
+  does not start with a `--dns-update-*` option but not all of server, zone
+  and instance. Without `--dns-update-host`, the `SRV` record names
+  `$HOSTNAME`, or else the system's host name. A name that no other machine
+  can use is passed over: an empty one, `localhost`, alone or with a domain,
+  `(none)` and an IP address. If neither is left, it does not start either,
+  nor with an IP address as `--dns-update-host`;
 - a background keepalive task adds the records again every `keepalive`
   interval, so records that the zone lost come back. So does one that two
   IOCs have in common, such as an empty `TXT` at a shared instance name,

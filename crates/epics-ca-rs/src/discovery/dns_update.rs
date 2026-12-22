@@ -53,6 +53,7 @@ use hickory_client::rr::rdata::{PTR, SRV, TXT};
 use hickory_client::rr::{DNSClass, Name, RData, Record, RecordType};
 use hickory_proto::error::{ProtoError, ProtoErrorKind, ProtoResult};
 use hickory_proto::op::{Header, MessageFinalizer, MessageVerifier};
+use hickory_proto::rr::dnssec::rdata::DNSSECRData;
 use hickory_proto::rr::dnssec::rdata::tsig::TsigAlgorithm;
 use hickory_proto::rr::dnssec::tsig::TSigner;
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
@@ -312,7 +313,7 @@ impl Sent {
     async fn reply(&mut self) -> Result<Message, ProtoError> {
         match self.reply.next().await {
             Some(reply) => Ok(reply?.into_message()),
-            None => Err(ProtoError::from("the connection closed without a reply")),
+            None => Err(ProtoError::from("closed")),
         }
     }
 }
@@ -325,17 +326,57 @@ enum Cause {
     Silent,
     /// The signature or the form of its answer is wrong.
     BadAnswer,
+    /// It answered a lookup, but did not say whether there are such records.
+    Unresolved,
     Answered(ResponseCode),
+}
+
+impl Cause {
+    fn what_to_do(self) -> &'static str {
+        match self {
+            Self::Silent => "check its address and log, and that TCP reaches it",
+            Self::BadAnswer => {
+                "check that it is the zone's DNS server, and that a TSIG key and the clock are \
+                 the same there"
+            }
+            Self::Unresolved => {
+                "let it resolve names for this host, or delete old SRV records by hand"
+            }
+            Self::Answered(ResponseCode::Refused) => {
+                "check that it is the zone's primary server and allows this host or its key"
+            }
+            Self::Answered(ResponseCode::NotAuth) => {
+                "check that it is the zone's primary server and allows this host or its key, \
+                 and that a TSIG key and the clock are the same there"
+            }
+            Self::Answered(ResponseCode::NotImp) => {
+                "it takes no updates, so name the zone's primary server"
+            }
+            Self::Answered(_) => "its log may say why",
+        }
+    }
 }
 
 struct Failure {
     cause: Cause,
-    error: ClientError,
+    server: SocketAddr,
+    how: String,
+}
+
+impl Failure {
+    /// A server that turns down a lookup may still take our UPDATEs.
+    fn of_lookup(self) -> Self {
+        let cause = match self.cause {
+            Cause::Answered(_) => Cause::Unresolved,
+            cause => cause,
+        };
+        Self { cause, ..self }
+    }
 }
 
 impl From<Failure> for ClientError {
-    fn from(failure: Failure) -> Self {
-        failure.error
+    fn from(Failure { cause, server, how }: Failure) -> Self {
+        format!("DNS server {server}: {how}; {}", cause.what_to_do()).into()
     }
 }
 
@@ -424,7 +465,7 @@ impl Registration {
         registration
             .addition()
             .to_vec()
-            .map_err(|e| ClientError::from(format!("bad registration: {e}")))?;
+            .map_err(|e| ClientError::from(format!("bad TXT record: {e}")))?;
         Ok(registration)
     }
 
@@ -595,7 +636,14 @@ impl Registration {
             (records, Vec::new())
         } else {
             // An IOC may listen on another address of this machine only.
-            let interfaces = IfaceMap::new().map_err(ClientError::from)?.all();
+            let interfaces = IfaceMap::new()
+                .map_err(|e| {
+                    format!(
+                        "cannot list the addresses of this machine: {e}; \
+                         delete old SRV records by hand"
+                    )
+                })?
+                .all();
             let interfaces = interfaces.iter().map(|interface| interface.ip);
             addresses = with_refusing(addresses, interfaces).await;
             by_port_held(records, &addresses).await
@@ -665,7 +713,8 @@ impl Registration {
         // The host may be in a zone that the server only resolves.
         lookup.set_recursion_desired(true);
         lookup.add_query(Query::query(name.clone(), of));
-        let mut reply = self.ask(lookup, None).await?;
+        let reply = self.ask(lookup, None).await;
+        let mut reply = reply.map_err(Failure::of_lookup)?;
         let answers = reply.take_answers();
         let authority = reply.name_servers();
         let proves_none = authority.iter().any(|r| r.record_type() == RecordType::SOA);
@@ -678,9 +727,12 @@ impl Registration {
             ResponseCode::NoError if answers.is_empty() && !proves_none => {
                 format!("does not say whether {name} has {of} records")
             }
-            _ => return Ok(self.accepted(reply).map(|()| answers)?),
+            _ => {
+                self.accepted(reply).map_err(Failure::of_lookup)?;
+                return Ok(answers);
+            }
         };
-        Err(self.failed(Cause::Silent, how))?
+        Err(self.failed(Cause::Unresolved, how))?
     }
 
     fn addition(&self) -> Message {
@@ -732,7 +784,7 @@ impl Registration {
         let (client, background) = by_deadline(by, AsyncClient::connect(messages))
             .await
             .map_err(|_| self.failed(Cause::Silent, "no connection in time"))?
-            .map_err(|e| self.failed(Cause::Silent, e))?;
+            .map_err(|e| self.no_reply(e))?;
         tokio::spawn(background);
         Ok(client)
     }
@@ -747,26 +799,36 @@ impl Registration {
         }
     }
 
-    /// `e` is one of [`bad_answer`] if the server did answer.
+    /// `e` is one of [`bad_answer`] if the server did answer. hickory's own words
+    /// are not passed on: some ask to report the matter to that project.
     fn no_reply(&self, e: ProtoError) -> Failure {
-        let ProtoErrorKind::FormError { header, error } = e.kind() else {
-            return self.failed(Cause::Silent, e);
+        let how = match e.kind() {
+            ProtoErrorKind::FormError { header, error } => {
+                return match header.response_code() {
+                    ResponseCode::NoError => self.failed(Cause::BadAnswer, error),
+                    code => {
+                        let how = format!("answered {}; {error}", code_text(code));
+                        self.failed(Cause::Answered(code), how)
+                    }
+                };
+            }
+            // hickory keeps the kind of an error, but not its text.
+            ProtoErrorKind::Io(e) if e.kind() == ErrorKind::UnexpectedEof => {
+                "the connection closed within an answer".to_owned()
+            }
+            ProtoErrorKind::Io(e) => format!("the connection failed: {e}"),
+            ProtoErrorKind::Timeout => "the connection timed out".to_owned(),
+            _ => "the connection closed without an answer".to_owned(),
         };
-        match header.response_code() {
-            ResponseCode::NoError => {
-                let how = format!("its answer is not valid: {error}");
-                self.failed(Cause::BadAnswer, how)
-            }
-            code => {
-                let how = format!("answered {}; {error}", code_text(code));
-                self.failed(Cause::Answered(code), how)
-            }
-        }
+        self.failed(Cause::Silent, how)
     }
 
     fn failed(&self, cause: Cause, how: impl Display) -> Failure {
-        let error = ClientError::from(format!("DNS server {}: {how}", self.server));
-        Failure { cause, error }
+        Failure {
+            cause,
+            server: self.server,
+            how: how.to_string(),
+        }
     }
 }
 
@@ -906,14 +968,27 @@ fn queries(message: &[u8]) -> Option<Vec<Query>> {
 
 /// The error of a response that is not valid, with its response code if that can
 /// be read. hickory's client makes no error of this kind.
-fn bad_answer(reply: &[u8], error: ProtoError) -> ProtoError {
+fn bad_answer(reply: &[u8], how: &'static str) -> ProtoError {
     // The rest of a message may hold the upper bits of the code (EDNS).
     let header = match Message::from_vec(reply) {
         Ok(message) => *message.header(),
         Err(_) => Header::read(&mut BinDecoder::new(reply)).unwrap_or_default(),
     };
-    let error = Box::new(error);
+    let error = Box::new(how.into());
     ProtoErrorKind::FormError { header, error }.into()
+}
+
+/// What is wrong with the signature of a reply that failed its check.
+fn signature_flaw(reply: &[u8]) -> &'static str {
+    let reply = Message::from_vec(reply).unwrap_or_default();
+    match reply.signature().first().and_then(Record::data) {
+        // RFC 8945 5.3.2: the server has no such key, or another secret for it.
+        Some(RData::DNSSEC(DNSSECRData::TSIG(tsig))) if tsig.mac().is_empty() => {
+            "it rejects the TSIG key"
+        }
+        Some(_) => "its answer's signature is not right for our key and clock",
+        None => "its answer is not signed",
+    }
 }
 
 /// A connection that reads the response to the first message sent on it, and
@@ -979,7 +1054,7 @@ impl Stream for Connection {
                 if question.is_some_and(|question| is_response(&message, question)) {
                     return Poll::Ready(Some(match Message::from_vec(&message) {
                         Ok(_) => Ok(SerialMessage::new(message.to_vec(), this.server)),
-                        Err(e) => Err(bad_answer(&message, e)),
+                        Err(_) => Err(bad_answer(&message, "its answer is cut off or garbled")),
                     }));
                 }
             }
@@ -988,7 +1063,8 @@ impl Stream for Connection {
             ready!(Pin::new(&mut this.socket).poll_read(cx, &mut bytes))?;
             if bytes.filled().is_empty() {
                 let cut_off = !this.unread.is_empty();
-                return Poll::Ready(cut_off.then(|| Err("closed within a message".into())));
+                let error = std::io::Error::from(ErrorKind::UnexpectedEof);
+                return Poll::Ready(cut_off.then(|| Err(error.into())));
             }
             this.unread.extend_from_slice(bytes.filled());
         }
@@ -1022,7 +1098,9 @@ impl MessageFinalizer for CodeKeepingSigner {
     ) -> ProtoResult<(Vec<Record>, Option<MessageVerifier>)> {
         let (records, verifier) = self.0.finalize_message(message, current_time)?;
         let verifier = verifier.map(|mut verify| -> MessageVerifier {
-            Box::new(move |reply| verify(reply).map_err(|e| bad_answer(reply, e)))
+            Box::new(move |reply| {
+                verify(reply).map_err(|_| bad_answer(reply, signature_flaw(reply)))
+            })
         });
         Ok((records, verifier))
     }

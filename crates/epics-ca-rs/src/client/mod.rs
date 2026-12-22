@@ -832,7 +832,9 @@ impl CaClient {
         // EPICS_CA_TLS_SERVER_NAME (config.tls_server_name).
         #[cfg(feature = "experimental-rust-tls")]
         let sni_overrides = std::sync::Arc::new(SniOverrides::new(
-            parse_tls_sni_map().into_iter().collect(),
+            epics_base_rs::runtime::env::get_lossy("EPICS_CA_TLS_SNI_MAP")
+                .map(|list| parse_tls_sni_map(&list).into_iter().collect())
+                .unwrap_or_default(),
             nameserver_entries
                 .iter()
                 .filter_map(|e| e.hostname.clone().map(|h| (h, e.sock))),
@@ -5598,7 +5600,7 @@ impl SniOverrides {
     /// then a nameserver whose current resolution is `addr`, then the
     /// wildcard (`port == 0`) map row.
     pub(crate) fn lookup(&self, addr: SocketAddr) -> Option<String> {
-        if let Some(h) = self.static_map.get(&addr) {
+        if let Some(h) = self.map_row(addr) {
             return Some(h.clone());
         }
         if let Some((host, _)) = self
@@ -5609,7 +5611,18 @@ impl SniOverrides {
         {
             return Some(host.clone());
         }
-        self.static_map.get(&SocketAddr::new(addr.ip(), 0)).cloned()
+        let mut any_port = addr;
+        any_port.set_port(0);
+        self.map_row(any_port).cloned()
+    }
+
+    /// The map row for `addr`: the one that names its scope, else the one
+    /// that names none, which holds on every interface.
+    fn map_row(&self, addr: SocketAddr) -> Option<&String> {
+        self.static_map.get(&addr).or_else(|| {
+            self.static_map
+                .get(&SocketAddr::new(addr.ip(), addr.port()))
+        })
     }
 
     fn record_resolution(&self, hostname: &str, sock: SocketAddr) {
@@ -5633,15 +5646,16 @@ impl SniOverrides {
 ///   `10.0.0.1=ioc1.lab.example.com`               (any port)
 ///   `10.0.0.1:5064=ioc1.lab.example.com`          (specific port)
 ///   `192.168.1.10:5064=ioc.example.com 10.0.0.2=other.example.com`
+///   `[fe80::1%eth0]:0=ioc.example.com`            (one interface, any port)
+///
+/// An IPv6 scope is an interface's index or its name, looked up as the
+/// client starts.
 ///
 /// Bad entries (missing `=`, unparseable IP) are silently skipped
 /// with a tracing warn — start-time misconfiguration shouldn't kill
 /// the client.
 #[cfg(feature = "experimental-rust-tls")]
-fn parse_tls_sni_map() -> Vec<(SocketAddr, String)> {
-    let Some(list) = epics_base_rs::runtime::env::get_lossy("EPICS_CA_TLS_SNI_MAP") else {
-        return Vec::new();
-    };
+fn parse_tls_sni_map(list: &str) -> Vec<(SocketAddr, String)> {
     let mut out = Vec::new();
     for entry in list.split_whitespace() {
         let Some((addr_part, host)) = entry.split_once('=') else {
@@ -5655,11 +5669,11 @@ fn parse_tls_sni_map() -> Vec<(SocketAddr, String)> {
             continue;
         }
         let addr = if addr_part.contains(':') {
-            match addr_part.parse::<SocketAddr>() {
-                Ok(a) => a,
-                Err(_) => {
+            match parse_scoped_addr(addr_part) {
+                Some(a) => a,
+                None => {
                     tracing::warn!(entry = %entry,
-                        "EPICS_CA_TLS_SNI_MAP entry has unparseable IP:port, skipping");
+                        "EPICS_CA_TLS_SNI_MAP entry has unparseable IP:port or no such interface, skipping");
                     continue;
                 }
             }
@@ -5679,6 +5693,32 @@ fn parse_tls_sni_map() -> Vec<(SocketAddr, String)> {
         out.push((addr, host.to_string()));
     }
     out
+}
+
+/// `ip:port`, where an IPv6 scope may also be an interface's name, which
+/// `SocketAddr` does not parse.
+#[cfg(feature = "experimental-rust-tls")]
+fn parse_scoped_addr(text: &str) -> Option<SocketAddr> {
+    text.parse().ok().or_else(|| {
+        let (ip, rest) = text.split_once('%')?;
+        let (iface, port) = rest.rsplit_once("]:")?;
+        let index = interface_index(iface)?;
+        format!("{ip}%{index}]:{port}").parse().ok()
+    })
+}
+
+#[cfg(feature = "experimental-rust-tls")]
+fn interface_index(name: &str) -> Option<u32> {
+    let name = std::ffi::CString::new(name).ok()?;
+    // SAFETY: a NUL-terminated string that outlives the call.
+    #[cfg(unix)]
+    let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
+    // SAFETY: as above.
+    #[cfg(windows)]
+    let index = unsafe {
+        windows_sys::Win32::NetworkManagement::IpHelper::if_nametoindex(name.as_ptr().cast())
+    };
+    (index != 0).then_some(index)
 }
 
 /// Parse `EPICS_CA_NAME_SERVERS` — whitespace-separated `host[:port]` entries
@@ -6013,6 +6053,51 @@ mod tls_sni_config_tests {
             Some("wild.example.com")
         );
         assert_eq!(sni.lookup("10.0.0.2:5064".parse().unwrap()), None);
+    }
+
+    #[cfg(feature = "experimental-rust-tls")]
+    fn sni_map(list: &str) -> SniOverrides {
+        SniOverrides::new(parse_tls_sni_map(list).into_iter().collect(), [])
+    }
+
+    /// A row that names a scope holds on that interface alone, at its port
+    /// or at any; one that names none holds on every interface, after it.
+    #[cfg(feature = "experimental-rust-tls")]
+    #[test]
+    fn an_sni_row_holds_in_the_scope_it_names() {
+        let name = |map: &SniOverrides, addr: &str| map.lookup(addr.parse().unwrap());
+
+        for row in ["[fe80::1%2]:0=two", "[fe80::1%2]:5064=two"] {
+            let map = sni_map(row);
+            assert_eq!(name(&map, "[fe80::1%2]:5064").as_deref(), Some("two"));
+            assert_eq!(name(&map, "[fe80::1%3]:5064"), None, "{row}");
+            assert_eq!(name(&map, "[fe80::1]:5064"), None, "{row}");
+        }
+        for port in [0, 5064] {
+            let map = sni_map(&format!("[fe80::1]:{port}=any [fe80::1%2]:{port}=two"));
+            assert_eq!(name(&map, "[fe80::1%2]:5064").as_deref(), Some("two"));
+            assert_eq!(name(&map, "[fe80::1%3]:5064").as_deref(), Some("any"));
+            assert_eq!(name(&map, "[fe80::1]:5064").as_deref(), Some("any"));
+        }
+    }
+
+    /// A scope given as an interface's name is that interface's index.
+    #[cfg(all(unix, feature = "experimental-rust-tls"))]
+    #[test]
+    fn an_sni_row_names_its_scope_by_interface() {
+        let (lo, index) = ["lo", "lo0"]
+            .into_iter()
+            .find_map(|lo| Some((lo, interface_index(lo)?)))
+            .expect("a loopback interface");
+        let at = |scope: u32| format!("[fe80::1%{scope}]:5064").parse().unwrap();
+
+        for port in [0, 5064] {
+            let map = sni_map(&format!("[fe80::1%{lo}]:{port}=here"));
+            assert_eq!(map.lookup(at(index)).as_deref(), Some("here"));
+            assert_eq!(map.lookup(at(index + 1)), None);
+        }
+        let bad = "[fe80::1%no-such-if]:0=a [fe80::1%]:0=b [fe80::1%lo:0=c [fe80::1%lo]=d";
+        assert_eq!(parse_tls_sni_map(bad), []);
     }
 }
 

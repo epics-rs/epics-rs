@@ -103,6 +103,7 @@ tokio = { version = "1", default-features = false, features = [
 # directly on Windows, the same resolver C EPICS uses there.
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
+    "Win32_NetworkManagement_IpHelper",
     "Win32_Networking_WinSock",
     "Win32_Foundation",
     "Win32_Security",

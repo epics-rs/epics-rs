@@ -226,9 +226,9 @@ pub struct TransformRecord {
     /// a `DBE_LOG` archiver takes no initial sample.
     #[state]
     first_calc_posted: bool,
-    /// The channels `monitor()` posts this cycle (`:797-806`), bit `i` for
-    /// channel `i`, decided where `l* = *` is committed and TAKEN by
-    /// [`Record::take_cycle_posted_fields`]; bit `16 + i` is CLCx's status.
+    /// What the next [`Record::take_cycle_posted_fields`] posts: bit `i` for
+    /// channel `i`, set by `monitor()` where it commits `l* = *`
+    /// (`:797-806`); bit `16 + i` for CLCx's status, set by `special()`.
     #[state]
     posts: u32,
     /// CAV..CPV, C's `pcalcInvalid`: `sCalcPostfix()`'s 0/-1 for each CLCx,
@@ -504,6 +504,49 @@ impl TransformRecord {
             LinkRole::Input => idx,
             LinkRole::Output => NUM_CHANNELS + idx,
         })
+    }
+
+    /// C `special(paddr, after)` with `ptran->pact` passed in.
+    fn special_put(&mut self, field: &str, after: bool, pact: bool) -> CaResult<()> {
+        // C refuses a put to a value field whose input link is not CONSTANT,
+        // valid or not, with status 1 (`transformRecord.c:651-660`).
+        if !after
+            && let Some(i) = Self::channel_index(field)
+            && !self.no_inlink(i)
+        {
+            return Err(CaError::SpecialRefused {
+                field: field.to_string(),
+                status: const { crate::error::DbStatus::of(1) },
+            });
+        }
+        if after {
+            // C `transformRecord.c:699-705` marks the bitmap only for a field
+            // in the `A..P` range (`i = fieldIndex - transformRecordA; if ((i
+            // >= 0) && (i < MAX_FIELDS))`). VAL sits below `transformRecordA`,
+            // so a put to VAL marks nothing — it is not a channel. And only
+            // when `ptran->pact == 0`: a value this record's own processing
+            // writes back through an OUTx loop is not new.
+            if !pact && let Some(i) = Self::channel_index(field) {
+                self.map[i] = true;
+            }
+            if let Some(i) = Self::calc_field_index(field)
+                && self.recompile(i, "transform:special: Illegal CALC field")
+            {
+                self.posts |= 1 << (NUM_CHANNELS + i);
+            }
+            // C `transformRecord.c:709-742` re-classifies the link a put just
+            // re-pointed, over the whole INPA..OUTP range, and posts that
+            // link's status alone.
+            let status = match (Self::inp_field_index(field), Self::out_field_index(field)) {
+                (Some(i), _) => Some(IAV_FIELD_NAMES[i]),
+                (_, Some(i)) => Some(OAV_FIELD_NAMES[i]),
+                _ => None,
+            };
+            if let Some(status) = status {
+                self.refresh_link_status(LinkStatusPosts::Put(status));
+            }
+        }
+        Ok(())
     }
 
     /// Classify all 32 links and publish `IAV..IPV` / `OAV..OPV`, mirroring C
@@ -824,6 +867,7 @@ impl Record for TransformRecord {
             .union(crate::server::record::CycleHooks::PUT_REPORT)
             .union(crate::server::record::CycleHooks::INPUT_FETCH)
             .union(crate::server::record::CycleHooks::LINK_CHECK)
+            .union(crate::server::record::CycleHooks::OWN_FRAME)
     }
 
     fn link_check(&mut self) -> Option<LinkCheck<'_>> {
@@ -855,8 +899,22 @@ impl Record for TransformRecord {
     /// C `transformRecord.c:786-809` posts A..P alone, the changed ones and
     /// all sixteen on the first post, with a literal `DBE_VALUE|DBE_LOG` over
     /// `recGblResetAlarms`'s mask: no `DBE_ALARM`, and no VAL, the inert
-    /// dummy `init_record` zeroes (`:422`). `process()` marks them.
+    /// dummy `init_record` zeroes (`:422`).
+    ///
+    /// The one place that moves LA..LP on, and it runs after the output
+    /// links: what an output wrote back into A..P is by then the value LA..LP
+    /// take, so the next cycle does not read it as a new one and skip its
+    /// CLCx. An IVLA "Do Nothing" cycle never gets here (`:554-560`).
     fn monitor(&mut self, m: &mut crate::server::record::Monitor<'_>) {
+        // Against LA, not against what was last published: a pp put to A posts
+        // from dbPut and again from its cycle.
+        for i in 0..NUM_CHANNELS {
+            if self.vals[i] != self.lvals[i] || !self.first_calc_posted {
+                self.posts |= 1 << i;
+            }
+        }
+        self.first_calc_posted = true;
+        self.lvals = self.vals;
         let marks = self.take_cycle_posted_fields();
         m.post_marks(marks, crate::server::recgbl::EventMask::NONE);
     }
@@ -1079,27 +1137,6 @@ impl Record for TransformRecord {
             });
         }
 
-        // C `monitor()` (`transformRecord.c:797-806`): every channel it posts,
-        // it copies into the channel's `l*` cell — and it posts exactly the
-        // channels that differ from it. So the state `monitor()` leaves behind
-        // is `l* == *` for ALL channels, which is this one assignment. It is
-        // deliberately NOT reached by the IVLA "Do Nothing" early return above:
-        // that path (`:554-560`) runs checkAlarms/recGblResetAlarms and returns
-        // WITHOUT calling `monitor()`, so LA..LP keep the values from the last
-        // cycle that did.
-        // C's own test, `*pnew != *pprev || firstCalcPosted == 0`: against LA,
-        // not against what was last published, so a pp put to A posts from
-        // dbPut and again from its cycle.
-        let mut posts = 0u32;
-        for i in 0..NUM_CHANNELS {
-            if self.vals[i] != self.lvals[i] || !self.first_calc_posted {
-                posts |= 1 << i;
-            }
-        }
-        self.posts = posts;
-        self.first_calc_posted = true;
-        self.lvals = self.vals;
-
         Ok(ProcessOutcome::complete_with(actions))
     }
 
@@ -1137,43 +1174,17 @@ impl Record for TransformRecord {
         after: bool,
         _common: &crate::server::record::CommonFields,
     ) -> CaResult<()> {
-        // C refuses a put to a value field whose input link is not CONSTANT,
-        // valid or not, with status 1 (`transformRecord.c:651-660`).
-        if !after
-            && let Some(i) = Self::channel_index(field)
-            && !self.no_inlink(i)
-        {
-            return Err(CaError::SpecialRefused {
-                field: field.to_string(),
-                status: const { crate::error::DbStatus::of(1) },
-            });
-        }
-        if after {
-            // C `transformRecord.c:699-705` marks the bitmap only for a field
-            // in the `A..P` range (`i = fieldIndex - transformRecordA; if ((i
-            // >= 0) && (i < MAX_FIELDS))`). VAL sits below `transformRecordA`,
-            // so a put to VAL marks nothing — it is not a channel.
-            if let Some(i) = Self::channel_index(field) {
-                self.map[i] = true;
-            }
-            if let Some(i) = Self::calc_field_index(field)
-                && self.recompile(i, "transform:special: Illegal CALC field")
-            {
-                self.posts |= 1 << (NUM_CHANNELS + i);
-            }
-            // C `transformRecord.c:709-742` re-classifies the link a put just
-            // re-pointed, over the whole INPA..OUTP range, and posts that
-            // link's status alone.
-            let status = match (Self::inp_field_index(field), Self::out_field_index(field)) {
-                (Some(i), _) => Some(IAV_FIELD_NAMES[i]),
-                (_, Some(i)) => Some(OAV_FIELD_NAMES[i]),
-                _ => None,
-            };
-            if let Some(status) = status {
-                self.refresh_link_status(LinkStatusPosts::Put(status));
-            }
-        }
-        Ok(())
+        self.special_put(field, after, false)
+    }
+
+    fn special_own(
+        &mut self,
+        field: &str,
+        after: bool,
+        own: crate::server::record::OwnFrame<'_>,
+    ) -> CaResult<()> {
+        let pact = own.of(self).pact();
+        self.special_put(field, after, pact)
     }
 
     /// C's `init_record` TAIL for this record: `*plvalue = *pvalue`
@@ -1367,8 +1378,16 @@ static INP_FIELD_NAMES: [&str; NUM_CHANNELS] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::recgbl::EventMask;
     use crate::server::record::CommonFields;
     use crate::server::record::FieldDeclaration;
+    use crate::server::record::monitor::monitor_posts;
+
+    /// One cycle as the framework runs it: `process()`, then `monitor()`.
+    fn cycle(rec: &mut TransformRecord) {
+        rec.process().unwrap();
+        monitor_posts(rec, EventMask::NONE);
+    }
 
     /// A CLCx `dbPut`: the store, then `special(field, 1)`, which compiles.
     fn put_calc(rec: &mut TransformRecord, field: &str, value: EpicsValue) {
@@ -1426,13 +1445,13 @@ mod tests {
         rec.put_field("A", EpicsValue::Double(2.0)).unwrap();
         put_calc(&mut rec, "CLCA", EpicsValue::String("A+1".into()));
         ioc_init(&mut rec);
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.get_field("A"), Some(EpicsValue::Double(3.0)));
 
         rec.put_field("INPA", EpicsValue::String("SRC:PV".into()))
             .unwrap();
         assert!(!rec.no_inlink(0));
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(
             rec.get_field("A"),
             Some(EpicsValue::Double(3.0)),
@@ -1442,7 +1461,7 @@ mod tests {
         rec.put_field("INPA", EpicsValue::String(String::new().into()))
             .unwrap();
         assert!(rec.no_inlink(0));
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.get_field("A"), Some(EpicsValue::Double(4.0)));
 
         assert!(rec.no_outlink(1));
@@ -1535,11 +1554,11 @@ mod tests {
     fn r9_63_calc_success_clears_the_previous_failure() {
         let mut rec = TransformRecord::new();
         put_calc(&mut rec, "CLCA", EpicsValue::String(DIVIDE_BY_ZERO.into()));
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert!(rec.value_is_undefined());
 
         put_calc(&mut rec, "CLCA", EpicsValue::String("5".into()));
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert!(
             !rec.value_is_undefined(),
             "a clean cycle clears udf (C sets udf = FALSE on entry)"
@@ -1612,10 +1631,10 @@ mod tests {
 
         // Each CLCx evaluates against its own channel's value: a single
         // record-wide previous VAL (or a 0 seed) could not produce both.
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.vals[1], 2.0, "B = VAL(B)*2 = 1*2");
         assert_eq!(rec.vals[2], 101.0, "C = VAL(C)+1 = 100+1");
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.vals[1], 4.0, "B = 2*2");
         assert_eq!(rec.vals[2], 102.0, "C = 101+1");
     }
@@ -1715,12 +1734,12 @@ mod tests {
         let mut rec = TransformRecord::new();
         rec.put_field("A", EpicsValue::Double(2.0)).unwrap();
         put_calc(&mut rec, "CLCB", EpicsValue::String("A*2".into()));
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.vals[1], 4.0);
 
         // Change calc expression
         put_calc(&mut rec, "CLCB", EpicsValue::String("A*3".into()));
-        rec.process().unwrap();
+        cycle(&mut rec);
         assert_eq!(rec.vals[1], 6.0);
     }
 

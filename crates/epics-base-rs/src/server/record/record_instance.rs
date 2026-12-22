@@ -2525,11 +2525,17 @@ pub struct RecordCell {
     init_owed: std::sync::atomic::AtomicBool,
     /// C `processTarget`'s `psrc->pact = TRUE` (`dbDbLink.c:457`, restored at
     /// `:514`): this record is the source of a PP or FLNK target being
-    /// processed. Read only as the PACT field (through `RecordCold::cell`),
-    /// so a link the target's chain reads back sees 1; it gates no cycle.
-    /// Set with no borrow of the record, on the line of `name`, which the
-    /// cycle reads.
+    /// processed. Read as the PACT field (through `RecordCold::cell`), so a
+    /// link the target's chain reads back sees 1, and by [`own_pact`]; it
+    /// gates no cycle. Set with no borrow of the record, on the line of
+    /// `name`, which the cycle reads.
     chain_pact: AtomicBool,
+    /// This record is between the entry of its `process()` and that call's
+    /// return, where C has `prec->pact` TRUE. Not the PACT field: record
+    /// types raise that one at different points of `process()`, and a link
+    /// that reads it can tell. For [`own_pact`], which has to be TRUE for a
+    /// put the record's own processing makes.
+    in_process: AtomicBool,
     /// A `scanOnce` of this record waits on the ring ([`Self::queue_once`]).
     once_queued: AtomicBool,
     /// How many dset calls hold this record lent, its device out
@@ -3258,14 +3264,32 @@ struct LockSetGuarded<T: Send + Sync>(std::cell::UnsafeCell<T>);
 // same-thread borrow rules are enforced by `RecordCell::borrow`.
 unsafe impl<T: Send + Sync> Sync for LockSetGuarded<T> {}
 
-/// C `processTarget`'s hold of `psrc->pact`: set for the guard's life, then
-/// put back as it was (`dbDbLink.c:443`, `:457`, `:514`).
-pub(crate) struct ChainPactHold<'a> {
+/// One of a record's two marks of a TRUE `prec->pact`
+/// ([`RecordCell::hold_chain_pact`], [`RecordCell::hold_in_process`]): up for
+/// the guard's life, then put back as it was, so that a hold inside a hold
+/// ends nothing.
+pub(crate) struct PactHold<'a> {
     flag: &'a AtomicBool,
     was: bool,
 }
 
-impl Drop for ChainPactHold<'_> {
+impl<'a> PactHold<'a> {
+    #[inline(always)]
+    fn of(flag: &'a AtomicBool) -> Self {
+        let was = flag.load(Ordering::Relaxed);
+        flag.store(true, Ordering::Relaxed);
+        Self { flag, was }
+    }
+
+    /// Leave the mark up past this hold's end, for the hold
+    /// [`RecordCell::resume_in_process`] makes of the value returned.
+    #[inline(always)]
+    pub(crate) fn hand_on(&mut self) -> bool {
+        std::mem::replace(&mut self.was, true)
+    }
+}
+
+impl Drop for PactHold<'_> {
     #[inline(always)]
     fn drop(&mut self) {
         self.flag.store(self.was, Ordering::Relaxed);
@@ -3286,14 +3310,30 @@ impl Drop for OnceTicket {
 }
 
 impl RecordCell {
-    /// Hold this record's PACT as a target's source while the guard lives.
-    /// Under the chain's lock set, so a reader that takes it sees C's value.
+    /// Hold this record's PACT as a target's source while the guard lives, as
+    /// C `processTarget` holds `psrc->pact` (`dbDbLink.c:443`, `:457`,
+    /// `:514`). Under the chain's lock set, so a reader that takes it sees C's
+    /// value.
     #[inline(always)]
-    pub(crate) fn hold_chain_pact(&self) -> ChainPactHold<'_> {
-        let flag = &self.chain_pact;
-        let was = flag.load(Ordering::Relaxed);
-        flag.store(true, Ordering::Relaxed);
-        ChainPactHold { flag, was }
+    pub(crate) fn hold_chain_pact(&self) -> PactHold<'_> {
+        PactHold::of(&self.chain_pact)
+    }
+
+    /// Mark this record inside its `process()` while the guard lives, under
+    /// its lock set. Taken by whatever runs a part of one: the cycle's end
+    /// guard and the asynchronous completion.
+    #[inline(always)]
+    pub(crate) fn hold_in_process(&self) -> PactHold<'_> {
+        PactHold::of(&self.in_process)
+    }
+
+    /// The hold a cycle parked with [`PactHold::hand_on`] goes on with.
+    #[inline(always)]
+    pub(crate) fn resume_in_process(&self, was: bool) -> PactHold<'_> {
+        PactHold {
+            flag: &self.in_process,
+            was,
+        }
     }
 
     /// [`Self::hold_chain_pact`] for a hold that outlives the frame taking
@@ -3421,6 +3461,7 @@ impl RecordCell {
             index: None,
             init_owed: std::sync::atomic::AtomicBool::new(init_owed),
             chain_pact: AtomicBool::new(false),
+            in_process: AtomicBool::new(false),
             once_queued: AtomicBool::new(false),
             lent: std::sync::atomic::AtomicU32::new(0),
             string_typed: std::sync::atomic::AtomicU64::new(string_typed_mask(&instance)),
@@ -5130,7 +5171,7 @@ pub struct RecordInstance {
 /// the lines a cycle does read sit closer together.
 pub(crate) struct RecordCold {
     /// The cell holding this instance — none for one not yet in a cell — for
-    /// the PACT field's read of [`RecordCell::hold_chain_pact`]'s flag.
+    /// [`pact_field`]'s and [`own_pact`]'s read of its marks.
     cell: std::sync::Weak<RecordCell>,
     /// The stores that move the cell's [`RecordCell::dbaddr_counts`]. Set
     /// with the cell.
@@ -6479,6 +6520,17 @@ pub(crate) fn pact_field(pact: &AtomicBool, cell: &std::sync::Weak<RecordCell>) 
             .is_some_and(|cell| cell.chain_pact.load(Ordering::Relaxed))
 }
 
+/// C `prec->pact` as the record's own code reads it: TRUE from the start of
+/// the record's `process()` to its end, an asynchronous wait included, and
+/// while a target it is the source of processes. `special()` tells by it a
+/// put of the record's own processing from a put from outside.
+pub(crate) fn own_pact(pact: &AtomicBool, cell: &std::sync::Weak<RecordCell>) -> bool {
+    pact.load(Ordering::Acquire)
+        || cell.upgrade().is_some_and(|cell| {
+            cell.in_process.load(Ordering::Relaxed) || cell.chain_pact.load(Ordering::Relaxed)
+        })
+}
+
 /// The value of the `dbCommon` field `field` of `record`, whose dbCommon is
 /// `common` — all but `PACT`, which lives on the instance.
 fn common_field_of(
@@ -6626,7 +6678,7 @@ impl crate::server::record::OwnRecord<'_> {
             Some(desc) => record
                 .get_field(name)
                 .or_else(|| match CommonField::by_name(name)? {
-                    CommonField::Pact => Some(EpicsValue::Char(self.pact() as u8)),
+                    CommonField::Pact => Some(EpicsValue::Char(self.pact_field() as u8)),
                     field => common_field_of(record, self.common(), field),
                 })
                 .or_else(|| (name == "NAME").then(|| EpicsValue::String(self.name().into())))
@@ -12929,6 +12981,7 @@ mod record_cell_layout_tests {
             // Not read by a process cycle from here on.
             init_owed,
             chain_pact,
+            in_process,
             once_queued,
             lent,
             index,

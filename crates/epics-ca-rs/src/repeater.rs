@@ -704,7 +704,7 @@ mod tests {
     /// (`repeater.cpp:505-510`). That daemon finishing before any CONFIRM is
     /// the lost bind, and the attempt is made again on a fresh port.
     ///
-    /// `verifyClients` bind-tests the client's own address, and C's order is
+    /// `verifyClients` bind-tests the client's port, and C's order is
     /// confirm-then-sweep (`repeater.cpp:443-476`) — so the socket stays open
     /// past the CONFIRM, for 250 ms in which the sweep prints its line.
     // RTEMS-EXEC-MODEL-ALLOW(1): the runtime both callers share; the
@@ -715,7 +715,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::{Duration, Instant};
 
-        let client = Arc::new(StdUdpSocket::bind("127.0.0.1:0").expect("client bind"));
+        let client = Arc::new(StdUdpSocket::bind("0.0.0.0:0").expect("client bind"));
         client
             .set_read_timeout(Some(Duration::from_millis(200)))
             .expect("client read timeout");

@@ -251,29 +251,15 @@ impl RepeaterClient {
         }
     }
 
-    /// Check if client is still alive by trying to bind to its address.
-    /// If bind succeeds, the client has released the port (dead).
+    /// Whether the client still holds its port, by C's bind test: INADDR_ANY
+    /// at that port, without reuse (`repeater.cpp:91-126`, `:285-311`).
     ///
-    /// C's bind test binds INADDR_ANY:port (`makeSocket(port, false)`,
-    /// `repeater.cpp:91-126`), which works there because C's clients bind
-    /// their UDP socket to INADDR_ANY (`udpiiu.cpp:241-249`) — so the
-    /// wildcard test collides (EADDRINUSE) with the wildcard client. This
-    /// port's clients bind SPECIFIC NIC addresses (the AsyncUdpV4 per-NIC
-    /// bundle, never a wildcard socket), and on Windows a wildcard bind
-    /// test does NOT collide with a socket bound to a specific address —
-    /// so an INADDR_ANY probe would report every live client as departed
-    /// and reap it. Bind the test to the client's OWN registered address
-    /// (`self.addr`, the datagram source the repeater stored) so it
-    /// collides with the client's specific-address socket on every
-    /// platform, preserving C's liveness semantics ("is this client's port
-    /// still held?") against the port's specific-address sockets.
+    /// INADDR_ANY because the clients' own sockets are wildcard ones: Windows
+    /// lets a bind to one address succeed beside those, and any platform
+    /// refuses an address that has left this host, whoever holds the port.
     fn verify(&self) -> bool {
-        let bind_addr = match self.addr {
-            SocketAddr::V4(v4) => v4,
-            _ => return false,
-        };
-        match StdUdpSocket::bind(bind_addr) {
-            Ok(_) => false, // addr free → client gone
+        match StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, self.addr.port())) {
+            Ok(_) => false, // port free → client gone
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
                 // C `repeaterClient::verify` (`repeater.cpp:282-304`).
                 self.diag.printf(
@@ -564,6 +550,15 @@ mod tests {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))
     }
 
+    /// A live client's socket, bound as both CA client libraries bind it
+    /// (`udpiiu.cpp:241-249`), and the address it registers from. Windows lets
+    /// the sweep's bind succeed beside a socket bound to 127.0.0.1.
+    fn live_client() -> (StdUdpSocket, SocketAddr) {
+        let sock = StdUdpSocket::bind("0.0.0.0:0").expect("bind client");
+        let port = sock.local_addr().unwrap().port();
+        (sock, src_v4(127, 0, 0, 1, port))
+    }
+
     /// Debug level 0. The four unguarded `debugPrintf` sites still print at
     /// this level — as they do in C — but none of them fires in the tests
     /// below, which exercise the client table rather than the daemon.
@@ -659,10 +654,9 @@ mod tests {
         // IP). A client registered on loopback:P must still receive a
         // beacon whose SOURCE is a server at a different IP but the same
         // port P — port-only skip wrongly suppressed it.
-        let recv = StdUdpSocket::bind("127.0.0.1:0").expect("bind recv");
+        let (recv, local) = live_client();
         recv.set_read_timeout(Some(std::time::Duration::from_millis(750)))
             .unwrap();
-        let local = recv.local_addr().unwrap();
         let port = local.port();
 
         let mut clients: HashMap<u16, RepeaterClient> = HashMap::new();
@@ -724,8 +718,7 @@ mod tests {
                 let departed = src_v4(127, 0, 0, 1, departed_port);
 
                 // A live client, still holding its port.
-                let live_sock = StdUdpSocket::bind("127.0.0.1:0").expect("bind live");
-                let live = live_sock.local_addr().unwrap();
+                let (live_sock, live) = live_client();
 
                 let mut clients: HashMap<u16, RepeaterClient> = HashMap::new();
                 clients.insert(
@@ -739,8 +732,7 @@ mod tests {
                 assert_eq!(clients.len(), 2);
 
                 // A brand-new client registers. C: newClient ⇒ verifyClients().
-                let newcomer_sock = StdUdpSocket::bind("127.0.0.1:0").expect("bind newcomer");
-                let newcomer = newcomer_sock.local_addr().unwrap();
+                let (newcomer_sock, newcomer) = live_client();
                 register_client(&mut clients, newcomer, quiet());
                 if clients.contains_key(&departed_port)
                     && named_port::udp_port_is_held(departed_port)
@@ -771,6 +763,74 @@ mod tests {
         );
     }
 
+    /// The sweep asks whether the client's port is held, not whether its
+    /// address is: a client registers from an interface address too
+    /// (`udpiiu.cpp:494-519`), and that address can leave the host.
+    #[test]
+    fn a_client_whose_address_left_the_host_lives_as_long_as_its_port_is_held() {
+        // TEST-NET-1, never a local address. Nothing is sent to it.
+        let gone = Ipv4Addr::new(192, 0, 2, 1);
+        let client = |port: u16| RepeaterClient {
+            sock: StdUdpSocket::bind("127.0.0.1:0").expect("client sock"),
+            addr: (gone, port).into(),
+            diag: quiet(),
+        };
+        let (_live, live_addr) = live_client();
+        let live_port = live_addr.port();
+
+        let (_lease, survivors) = named_port::on_a_named_port(|departed_port| {
+            let mut clients =
+                HashMap::from([departed_port, live_port].map(|port| (port, client(port))));
+            verify_clients(&mut clients, quiet());
+            if clients.contains_key(&departed_port) && named_port::udp_port_is_held(departed_port) {
+                return None;
+            }
+            Some(clients.into_keys().collect::<Vec<_>>())
+        });
+
+        assert_eq!(survivors, [live_port]);
+    }
+
+    /// A client registers from loopback and from an interface address by turns
+    /// (`udpiiu.cpp:494-519`), and the interface address can leave the host:
+    /// it is answered where it registers from now, and gets each beacon once.
+    #[test]
+    fn a_client_that_registers_from_another_address_is_reached_there() {
+        let (client, registers_from) = live_client();
+        client
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let port = registers_from.port();
+
+        // What is sent to the address that left goes to this socket.
+        let gone = StdUdpSocket::bind("127.0.0.1:0").expect("bind gone");
+        let sock = StdUdpSocket::bind("127.0.0.1:0").expect("client sock");
+        sock.connect(gone.local_addr().unwrap()).unwrap();
+        let mut clients = HashMap::from([(
+            port,
+            RepeaterClient {
+                sock,
+                addr: src_v4(192, 0, 2, 1, port),
+                diag: quiet(),
+            },
+        )]);
+
+        register_client(&mut clients, registers_from, quiet());
+        let beacons = [1, 2].map(|id| header_bytes(CA_PROTO_RSRV_IS_UP, id));
+        for beacon in &beacons {
+            fan_out(&mut clients, src_v4(127, 0, 0, 1, 1), beacon);
+        }
+
+        let received = || {
+            let mut buf = [0u8; 64];
+            let n = client.recv(&mut buf).expect("the client is sent to");
+            buf[..n].to_vec()
+        };
+        let confirm = header_bytes(CA_PROTO_REPEATER_CONFIRM, u32::from(Ipv4Addr::LOCALHOST));
+        assert_eq!(received(), confirm);
+        assert_eq!([received(), received()], beacons);
+    }
+
     /// A REPEAT registration from an already-registered client re-sends the
     /// CONFIRM and still fans the noop out to the others
     /// (`repeater.cpp:454-461`) — the pre-fix Rust returned early after the
@@ -778,14 +838,11 @@ mod tests {
     /// "don't accumulate sockets when there are no beacons" sweep never ran.
     #[test]
     fn repeat_registration_still_fans_the_noop_to_other_clients() {
-        let other = StdUdpSocket::bind("127.0.0.1:0").expect("bind other");
+        let (other, other_addr) = live_client();
         other
             .set_read_timeout(Some(std::time::Duration::from_millis(750)))
             .unwrap();
-        let other_addr = other.local_addr().unwrap();
-
-        let repeat_sock = StdUdpSocket::bind("127.0.0.1:0").expect("bind repeat");
-        let repeat_addr = repeat_sock.local_addr().unwrap();
+        let (_repeat_sock, repeat_addr) = live_client();
 
         let mut clients: HashMap<u16, RepeaterClient> = HashMap::new();
         clients.insert(

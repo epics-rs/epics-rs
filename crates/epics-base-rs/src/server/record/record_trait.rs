@@ -2565,9 +2565,9 @@ impl<'a> OwnRecord<'a> {
         self.frame.common
     }
 
-    /// C `prec->pact` for the record's own code
-    /// ([`super::record_instance::own_pact`]).
-    pub(crate) fn pact(self) -> bool {
+    /// C `prec->pact` as the record's own code reads it: TRUE for the whole of
+    /// its `process()`, the chains of its links included.
+    pub fn pact(self) -> bool {
         super::record_instance::own_pact(self.frame.pact, self.frame.cold.cell())
     }
 

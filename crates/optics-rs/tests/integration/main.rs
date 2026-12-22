@@ -37,6 +37,7 @@ mod table_reads_its_links_as_double;
 mod table_reads_speeds_only_to_move;
 mod table_returns_a_failed_speed_restore;
 mod table_set_posts_match_oracle;
+mod table_special_does_nothing_while_active;
 mod table_stops_each_read_loop_at_a_failed_read;
 mod xia_slit_runs_the_c_states;
 mod xiahsc_runs_the_c_states;

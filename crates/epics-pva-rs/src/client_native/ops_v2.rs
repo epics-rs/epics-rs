@@ -3105,9 +3105,17 @@ impl EncodePvRequest for PvField {
 /// a stable cache key for "same pvRequest" deduplication. Two equal
 /// pvRequest values produce identical bytes for a fixed `order`. `Err` for a
 /// value no type describes, such as a structure array of unlike elements.
+///
+/// A request whose type is known, as one read off the wire, is given as an
+/// `any` that declares it: the value alone does not tell the members a union
+/// could hold.
 pub fn encode_pv_request_value(req: &PvField, order: ByteOrder) -> Result<Vec<u8>, EncodeError> {
-    let desc = req.descriptor();
     let mut out = Vec::new();
+    if let PvField::Variant(_) = req {
+        encode_pv_field(req, &FieldDesc::Variant, order, &mut out)?;
+        return Ok(out);
+    }
+    let desc = req.descriptor();
     encode_type_desc(&desc, order, &mut out);
     encode_pv_field(req, &desc, order, &mut out)?;
     Ok(out)

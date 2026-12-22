@@ -7,9 +7,11 @@ use proptest::prelude::*;
 
 use super::field_copy::copy_in_field;
 use super::{ScalarCopy, Value, coerce_scalar};
+use crate::client_native::ops_v2::encode_pv_request_value;
 use crate::proto::{BitSet, ByteOrder};
 use crate::pvdata::encode::{
-    decode_pv_field, default_value_for, encode_pv_field, encode_type_desc,
+    decode_pv_field, decode_scalar_value, decode_type_desc, default_value_for, encode_pv_field,
+    encode_type_desc,
 };
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, UnionItem, VariantValue,
@@ -23,6 +25,8 @@ struct Gen<'a> {
     choices: std::slice::Iter<'a, u8>,
     /// One value in this many is of another type than declared; 0 is none.
     mistyped: usize,
+    /// Of every scalar type, not only those the model copies.
+    every: bool,
 }
 
 impl Gen<'_> {
@@ -38,13 +42,27 @@ impl Gen<'_> {
 
     fn structure(&mut self, depth: usize) -> FieldDesc {
         FieldDesc::Structure {
-            struct_id: ["", "s"][self.pick(2)].into(),
+            struct_id: self.id(),
             fields: self.members(depth, 1).into(),
         }
     }
 
+    fn id(&mut self) -> String {
+        ["", "s"][self.pick(2)].into()
+    }
+
+    fn union_id(&mut self) -> String {
+        if self.every { self.id() } else { String::new() }
+    }
+
     fn scalar_type(&mut self) -> ScalarType {
-        [ScalarType::Int, ScalarType::Double, ScalarType::String][self.pick(3)]
+        use ScalarType::*;
+        if !self.every {
+            return [Int, Double, String][self.pick(3)];
+        }
+        [
+            Int, Double, String, Boolean, Byte, UByte, Short, UShort, UInt, Long, ULong, Float,
+        ][self.pick(12)]
     }
 
     fn ty(&mut self, depth: usize) -> FieldDesc {
@@ -62,17 +80,21 @@ impl Gen<'_> {
                 _ => unreachable!(),
             },
             6 => FieldDesc::Union {
-                struct_id: String::new(),
+                struct_id: self.union_id(),
                 variants: self.members(depth - 1, 1),
             },
             _ => FieldDesc::UnionArray {
-                struct_id: String::new(),
+                struct_id: self.union_id(),
                 variants: self.members(depth - 1, 1),
             },
         }
     }
 
     fn scalar(&mut self, t: ScalarType) -> ScalarValue {
+        if self.every && t != ScalarType::String {
+            let raw: [u8; 8] = std::array::from_fn(|_| self.pick(256) as u8);
+            return decode_scalar_value(t, &mut Cursor::new(&raw[..]), ByteOrder::Little).unwrap();
+        }
         let n = self.pick(4) as i32;
         match t {
             ScalarType::Int => ScalarValue::Int(n),
@@ -766,6 +788,7 @@ fn check_copy(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
     let mut g = Gen {
         choices: choices.iter(),
         mistyped,
+        every: false,
     };
     let src_ty = g.ty(3);
     let dst = match g.pick(4) {
@@ -857,6 +880,7 @@ fn check_assign(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
     let mut g = Gen {
         choices: choices.iter(),
         mistyped,
+        every: false,
     };
     let from = g.structure(3);
     let to = match g.pick(3) {
@@ -1021,6 +1045,7 @@ fn check_encode(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
     let mut g = Gen {
         choices: choices.iter(),
         mistyped,
+        every: false,
     };
     let src_ty = g.ty(3);
     let dst = match g.pick(3) {
@@ -1058,6 +1083,7 @@ fn check_any(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
     let mut g = Gen {
         choices: choices.iter(),
         mistyped,
+        every: false,
     };
     let d = g.ty(3);
     let v = g.value(&d, 3);
@@ -1193,6 +1219,7 @@ fn check_untyped(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
     let mut g = Gen {
         choices: choices.iter(),
         mistyped,
+        every: false,
     };
     let d = g.ty(3);
     let value = g.value(&d, 3);
@@ -1210,6 +1237,40 @@ fn check_untyped(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
     Ok(())
 }
 
+/// What was read off the wire goes out again as the same bytes under the type
+/// it came with, a pvRequest too.
+fn check_again(choices: &[u8]) -> Result<(), TestCaseError> {
+    let mut g = Gen {
+        choices: choices.iter(),
+        mistyped: 0,
+        every: true,
+    };
+    let d = g.ty(3);
+    let v = g.value(&d, 3);
+    for order in [ByteOrder::Little, ByteOrder::Big] {
+        let mut came = Vec::new();
+        encode_type_desc(&d, order, &mut came);
+        let value_at = came.len();
+        encode_pv_field(&v, &d, order, &mut came).unwrap();
+
+        let mut cur = Cursor::new(&came[..]);
+        let desc = decode_type_desc(&mut cur, order).unwrap();
+        let value = decode_pv_field(&desc, &mut cur, order).unwrap();
+        prop_assert_eq!(cur.position() as usize, came.len());
+
+        let mut again = Vec::new();
+        encode_pv_field(&value, &desc, order, &mut again).unwrap();
+        prop_assert_eq!(&again, &came[value_at..], "{:?}", value);
+        let request = PvField::Variant(Box::new(VariantValue {
+            desc: Some(desc),
+            value,
+        }));
+        let again = encode_pv_request_value(&request, order).unwrap();
+        prop_assert_eq!(&again, &came, "{:?}", request);
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(20_000) })]
 
@@ -1219,6 +1280,13 @@ proptest! {
     ) {
         check_copy(&choices, 0)?;
         check_assign(&choices, 0)?;
+    }
+
+    #[test]
+    fn a_value_read_goes_out_again_as_it_came(
+        choices in proptest::collection::vec(any::<u8>(), 0..512),
+    ) {
+        check_again(&choices)?;
     }
 
     #[test]

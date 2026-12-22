@@ -1725,8 +1725,8 @@ impl PvTask {
             Some(pv) => {
                 let stored = pv.snapshot();
                 let held = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
-                if !(first && held && self.log_in_step) {
-                    self.store(&pv, snapshot, EventMask::LOG);
+                if !(first && held && self.log_in_step) && self.store(&pv, snapshot, EventMask::LOG)
+                {
                     self.stats.record_post_event();
                 }
             }
@@ -6393,6 +6393,41 @@ ASG(NewGroup) {
             "the successor took the old life's post"
         );
         assert_eq!(posted(&task), 1, "a post to a removed PV was counted");
+    }
+
+    /// An event whose value the shadow PV's type does not take posts nothing,
+    /// so it is not counted as posted, whichever monitor brought it.
+    #[cfg(tokio_backend)]
+    #[epics_base_rs::epics_test]
+    async fn a_refused_event_is_not_counted_as_posted() {
+        let name = "OWN:refused";
+        let db = Arc::new(PvDatabase::new());
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(1.0)))
+            .expect("registered");
+        let mut task = played_task(
+            std::sync::Weak::new(),
+            name,
+            Arc::new(RwLock::new(PvCache::new())),
+            db.clone(),
+            ShadowLife::Alive(0, pv.clone()),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        let event = || {
+            Snapshot::new(
+                EpicsValue::String("abc".into()),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            )
+        };
+        task.post_value(event(), false);
+        task.log_event(Some(Ok(event())), false).await;
+        assert_eq!(pv.get(), EpicsValue::Double(1.0));
+        let posted = &task.stats.post_event_count;
+        assert_eq!(posted.load(std::sync::atomic::Ordering::Relaxed), 0);
     }
 
     /// A shadow records the PV it registers, and forgets the one it

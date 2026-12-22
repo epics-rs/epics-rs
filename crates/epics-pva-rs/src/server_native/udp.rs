@@ -2304,6 +2304,7 @@ mod tests {
             addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 2, 9)), 5076),
             ttl: -1,
             iface: Some("n1".to_string()),
+            scoped: false,
         };
         assert_eq!(
             beacon_groups(std::slice::from_ref(&explicit), &external),

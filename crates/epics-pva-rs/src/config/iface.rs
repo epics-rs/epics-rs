@@ -219,6 +219,15 @@ impl IfaceMap {
     }
 }
 
+/// The index of the interface `name`, up or not.
+#[cfg(not(epics_embedded_target))]
+pub(crate) fn index_of_name(name: &str) -> Option<u32> {
+    let ifaces = epics_base_rs::net::iface_indexes().ok()?;
+    ifaces
+        .into_iter()
+        .find_map(|(n, i)| (n == name).then_some(i))
+}
+
 /// The interface a v6 scope id stands for, up or not.
 #[cfg(not(epics_embedded_target))]
 pub(crate) fn name_of_index(index: u32) -> Option<String> {
@@ -242,6 +251,11 @@ fn enumerate() -> io::Result<Vec<Iface>> {
 }
 
 /// No v6 and no index enumeration on the embedded targets.
+#[cfg(epics_embedded_target)]
+pub(crate) fn index_of_name(_name: &str) -> Option<u32> {
+    None
+}
+
 #[cfg(epics_embedded_target)]
 pub(crate) fn name_of_index(_index: u32) -> Option<String> {
     None

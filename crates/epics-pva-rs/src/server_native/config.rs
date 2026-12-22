@@ -753,6 +753,99 @@ mod tests {
         assert_eq!(all.tcp_port, 15075);
     }
 
+    /// A server's interface list of `entries`, in their order, which
+    /// `EPICS_PVAS_INTF_ADDR_LIST` would sort.
+    #[cfg(target_os = "linux")]
+    fn listening_for(entries: &str) -> PvaServerConfig {
+        let entries = entries.split(' ');
+        PvaServerConfig {
+            interfaces: entries
+                .map(|e| crate::config::Endpoint::parse(e, 0).unwrap())
+                .collect(),
+            ..PvaServerConfig::isolated()
+        }
+    }
+
+    /// Lists of a group on `lo`, whose address is `127.0.0.1`, with what they
+    /// listen on. The group is joined there and adds an address of its own only
+    /// where no other entry accepts it.
+    #[cfg(target_os = "linux")]
+    const GROUP_LISTENERS: [(&str, &str); 14] = [
+        ("224.0.2.3@lo", "127.0.0.1:0"),
+        ("[ff02::42:1]@lo", "127.0.0.1:0"),
+        ("[ff02::42:1%lo]", "[::]:0"),
+        ("0.0.0.0 224.0.2.3@lo", "[::]:0"),
+        ("0.0.0.0 [ff02::42:1]@lo", "[::]:0"),
+        ("0.0.0.0 [ff02::42:1%lo]", "[::]:0"),
+        ("[::] 224.0.2.3@lo", "[::]:0"),
+        ("[::] [ff02::42:1]@lo", "[::]:0"),
+        ("[::] [ff02::42:1%lo]", "[::]:0"),
+        ("224.0.2.4 224.0.2.3@lo", "[::]:0"),
+        ("[ff02::42:1%lo] 224.0.2.3@lo", "[::]:0"),
+        ("127.0.0.1 224.0.2.3@lo", "127.0.0.1:0"),
+        ("127.0.0.2 224.0.2.3@lo", "127.0.0.2:0 127.0.0.1:0"),
+        ("[::1] [ff02::42:1]@lo", "[::1]:0 127.0.0.1:0"),
+    ];
+
+    /// Every list of [`GROUP_LISTENERS`] in both orders: `start` succeeds, and
+    /// each address is listened on `times`.
+    #[cfg(target_os = "linux")]
+    fn groups_add_listeners(
+        tls: &PvaServerConfig,
+        times: usize,
+        start: impl Fn(&PvaServerConfig) -> Started,
+    ) {
+        for (entries, want) in GROUP_LISTENERS {
+            let (first, last) = entries.split_once(' ').unwrap_or((entries, ""));
+            let want: Vec<SocketAddr> = want.split(' ').map(|a| a.parse().unwrap()).collect();
+            for entries in [entries, format!("{last} {first}").trim()] {
+                let config = PvaServerConfig {
+                    tls: tls.tls.clone(),
+                    ..listening_for(entries)
+                };
+                let mut got = config.tcp_listeners().unwrap();
+                got.sort();
+                let mut want = want.repeat(times);
+                want.sort();
+                assert_eq!(got, want, "{entries}");
+                for (way, started) in start(&config) {
+                    assert_eq!(started, Ok(()), "{entries}: {way}");
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_adds_a_listener_only_where_no_other_entry_accepts() {
+        let plain = PvaServerConfig::isolated();
+        groups_add_listeners(&plain, 1, |config| {
+            [start_plain(config), start_tokio(config)].concat()
+        });
+    }
+
+    #[cfg(all(target_os = "linux", feature = "tls"))]
+    #[test]
+    fn a_group_adds_a_tls_listener_only_where_no_other_entry_accepts() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let tls = with_keychain(&dir, &server_identity(), "EPICS_PVAS_TLS_KEYCHAIN");
+        groups_add_listeners(&tls, 2, start_tokio);
+    }
+
+    /// An entry that names the server's own port listens where the group does.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_adds_no_listener_beside_an_entry_on_the_servers_port() {
+        let mut config = listening_for("127.0.0.1:15075 224.0.2.3@lo");
+        config.tcp_port = 15075;
+        let on = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        assert_eq!(config.tcp_listeners().unwrap(), [on(15075)]);
+        config.tcp_port = 15076;
+        assert_eq!(config.tcp_listeners().unwrap(), [on(15075), on(15076)]);
+    }
+
     /// An address that no interface holds does not stop the server, and is
     /// said once; a name that no interface has does stop it.
     #[test]

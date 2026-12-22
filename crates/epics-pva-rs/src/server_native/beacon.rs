@@ -387,6 +387,7 @@ mod tests {
             addr: SocketAddr::V6(group),
             ttl: 4,
             iface: Some("lo".to_string()),
+            scoped: false,
         };
         let sref = socket2::SockRef::from(&sock);
         mcast_prep(&sock, &ep, ep.addr, &crate::config::IfaceMap::current());
@@ -401,6 +402,7 @@ mod tests {
             addr: SocketAddr::V6(unicast),
             ttl: 9,
             iface: None,
+            scoped: false,
         };
         mcast_prep(&sock, &ep, ep.addr, &crate::config::IfaceMap::current());
         assert_eq!(sref.multicast_hops_v6().unwrap(), 4);

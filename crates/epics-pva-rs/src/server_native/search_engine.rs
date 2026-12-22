@@ -1003,10 +1003,14 @@ impl ServerInterfaces {
         if !asks_for_all {
             out.opened_to_all_by = unheld;
         }
+        let of_groups = crate::config::env::group_listeners(&out.addrs, &derived, 0);
+        out.listeners = [&out.addrs[..], &of_groups].concat();
         out.addrs.extend(derived);
         // pvxs `removeDups`: first appearance kept.
-        let mut seen = std::collections::HashSet::new();
-        out.addrs.retain(|a| seen.insert(*a));
+        for addrs in [&mut out.addrs, &mut out.listeners] {
+            let mut seen = std::collections::HashSet::new();
+            addrs.retain(|a| seen.insert(*a));
+        }
         Ok(out)
     }
 
@@ -1589,6 +1593,7 @@ mod tests {
             addr: v6("fe80::1", 0, 3),
             ttl: -1,
             iface: Some("v6only".into()),
+            scoped: false,
         };
         for (entry, want) in [
             (vec![scoped], v6("fe80::1", 0, 7)),
@@ -1624,6 +1629,7 @@ mod tests {
             got,
             ServerInterfaces {
                 addrs: vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))],
+                listeners: vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))],
                 groups: vec![(group, Ipv4Addr::UNSPECIFIED)],
                 ..Default::default()
             }
@@ -1639,13 +1645,15 @@ mod tests {
         let (group, nic) = (Ipv4Addr::new(224, 0, 9, 17), Ipv4Addr::new(10, 9, 0, 1));
         let intf = intf(&["127.0.0.1", "224.0.9.17@n0"]);
         let got = ServerInterfaces::new(&intf, &[], false, &IfaceMap::of_v4(&[(nic, 2)])).unwrap();
+        let addrs = vec![
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            SocketAddr::from((nic, 0)),
+        ];
         assert_eq!(
             got,
             ServerInterfaces {
-                addrs: vec![
-                    SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
-                    SocketAddr::from((nic, 0)),
-                ],
+                listeners: addrs.clone(),
+                addrs,
                 groups: vec![(group, nic)],
                 ..Default::default()
             }

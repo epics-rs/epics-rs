@@ -212,6 +212,10 @@ pub struct Endpoint {
     /// `%scope` of a v6 group or link-local address. `None` = OS default
     /// route. Applied only to those two and v4 groups.
     pub iface: Option<String>,
+    /// `iface` came as the `%scope` of a v6 group. It is joined and sent to on
+    /// that interface as with `@name`, but as an entry of a server's interface
+    /// list it opens the wildcard and not the interface's address.
+    pub scoped: bool,
 }
 
 impl Endpoint {
@@ -258,12 +262,16 @@ impl Endpoint {
     /// link-local address gets it back as an index, without which it neither
     /// binds nor sends; a group keeps none, as joins and sends read `iface`.
     fn on(mut addr: SocketAddr, mut iface: Option<String>) -> Endpoint {
+        let mut scoped = false;
         if let SocketAddr::V6(v6) = &mut addr
             && (v6.ip().is_multicast() || v6.ip().is_unicast_link_local())
             && (iface.is_some() || v6.scope_id() != 0)
         {
             let map = super::IfaceMap::current();
-            iface = iface.or_else(|| super::iface::name_of_index(v6.scope_id()));
+            if iface.is_none() {
+                iface = super::iface::name_of_index(v6.scope_id());
+                scoped = iface.is_some() && v6.ip().is_multicast();
+            }
             if let Some(name) = &iface {
                 v6.set_scope_id(0);
                 addr = map.scope_link_local(addr, name);
@@ -273,6 +281,7 @@ impl Endpoint {
             addr,
             ttl: -1,
             iface,
+            scoped,
         }
     }
 
@@ -328,9 +337,9 @@ impl Endpoint {
     }
 
     /// Where a server listens for this group, an entry of its interface list:
-    /// on its interface's address, or on the wildcard of its family while it
-    /// has no interface or nobody holds the address given for it. `None` for a
-    /// name that gives no address.
+    /// on the address of its `@iface`, or on the wildcard of its family while
+    /// it has none or nobody holds the address given for it. `None` for a name
+    /// that gives no address. [`group_listeners`] has which of them it needs.
     pub(crate) fn group_bind_addr(&self, ifmap: &super::IfaceMap) -> Option<SocketAddr> {
         match &self.iface {
             Some(iface) if !self.scoped && !self.is_on_unheld_address(ifmap) => {
@@ -366,6 +375,35 @@ impl Endpoint {
     pub fn mcast_iface_v6(&self, ifmap: &super::IfaceMap) -> u32 {
         self.iface.as_deref().map_or(0, |n| ifmap.index_of(n))
     }
+}
+
+/// Which of `of_groups`, the [`Endpoint::group_bind_addr`] of each group in a
+/// server's interface list, it listens on beside the addresses `listed` there:
+/// those that no other entry accepts. A wildcard of either family accepts every
+/// address, as its listeners are of both. A port of 0 is `port`.
+pub(crate) fn group_listeners(
+    listed: &[SocketAddr],
+    of_groups: &[SocketAddr],
+    port: u16,
+) -> Vec<SocketAddr> {
+    let on_port = |addr: &SocketAddr| {
+        let mut addr = *addr;
+        if addr.port() == 0 {
+            addr.set_port(port);
+        }
+        addr
+    };
+    let mut every = listed.iter().chain(of_groups);
+    let any = every.any(|a| a.ip().is_unspecified());
+    let mut out: Vec<SocketAddr> = Vec::new();
+    for addr in of_groups {
+        let same = |a: &SocketAddr| on_port(a) == on_port(addr);
+        let accepted = any && !addr.ip().is_unspecified();
+        if !accepted && !listed.iter().chain(&out).any(same) {
+            out.push(*addr);
+        }
+    }
+    out
 }
 
 /// A server's ignore list as the loop that answers SEARCHes holds it.
@@ -1260,14 +1298,25 @@ pub fn resolve_intf_addr_list(value: &str, default_port: u16) -> Vec<Endpoint> {
 /// `224.0.2.3,-1`; a TTL of 0 prints nothing. Beyond pvxs, a link-local
 /// address prints the interface that is not up to be its scope.
 pub(crate) fn sock_endpoint_text(ep: &Endpoint) -> String {
-    let mut text = sock_addr_text(ep.addr);
+    let scoped = ep.iface.as_ref().filter(|_| ep.scoped);
+    let mut text = match scoped {
+        Some(name) => {
+            let index = super::iface::index_of_name(name).map(|i| i.to_string());
+            text_on_scope(ep.addr, Some(index.as_ref().unwrap_or(name)))
+        }
+        None => sock_addr_text(ep.addr),
+    };
     let group = ep.addr.ip().is_multicast();
     if group && ep.ttl != 0 {
         text.push_str(&format!(",{}", ep.ttl));
     }
     let unscoped = matches!(ep.addr, SocketAddr::V6(a)
         if a.ip().is_unicast_link_local() && a.scope_id() == 0);
-    if let Some(iface) = ep.iface.as_ref().filter(|_| group || unscoped) {
+    let at = ep
+        .iface
+        .as_ref()
+        .filter(|_| (group || unscoped) && !ep.scoped);
+    if let Some(iface) = at {
         text.push_str(&format!("@{iface}"));
     }
     text
@@ -1276,11 +1325,21 @@ pub(crate) fn sock_endpoint_text(ep: &Endpoint) -> String {
 /// pvxs `SockAddr`'s text (`util.cpp:660-690`): `[v6]%scope`, and no port
 /// when it is 0.
 pub(crate) fn sock_addr_text(addr: SocketAddr) -> String {
+    let scope = match addr {
+        SocketAddr::V6(a) if a.scope_id() != 0 => Some(a.scope_id().to_string()),
+        _ => None,
+    };
+    text_on_scope(addr, scope.as_ref())
+}
+
+fn text_on_scope(addr: SocketAddr, scope: Option<&String>) -> String {
     let mut text = match addr {
         SocketAddr::V4(a) => a.ip().to_string(),
-        SocketAddr::V6(a) if a.scope_id() != 0 => format!("[{}]%{}", a.ip(), a.scope_id()),
         SocketAddr::V6(a) => format!("[{}]", a.ip()),
     };
+    if let Some(scope) = scope {
+        text.push_str(&format!("%{scope}"));
+    }
     if addr.port() != 0 {
         text.push_str(&format!(":{}", addr.port()));
     }
@@ -1749,22 +1808,28 @@ impl Config {
         let mut slots: Vec<Option<Endpoint>> = self.interfaces.drain(..).map(Some).collect();
         // A group interface also binds its interface's address, or the
         // wildcard of its family (`config.cpp:498-509`).
-        let groups: Vec<Endpoint> = slots
+        let (groups, addrs): (Vec<Endpoint>, Vec<Endpoint>) = slots
             .iter()
             .flatten()
-            .filter(|ep| ep.addr.ip().is_multicast())
             .cloned()
-            .collect();
+            .partition(|ep| ep.addr.ip().is_multicast());
+        let mut of_groups = Vec::new();
         if !groups.is_empty() {
             let map = super::iface::IfaceMap::current();
-            slots.extend(
-                groups
-                    .iter()
-                    .map(|ep| ep.group_bind_addr(&map).map(Endpoint::from)),
-            );
+            of_groups.extend(groups.iter().map(|ep| ep.group_bind_addr(&map)));
         }
+        let bound: Vec<SocketAddr> = of_groups.iter().flatten().copied().collect();
+        let listed: Vec<SocketAddr> = addrs.iter().map(|ep| ep.addr).collect();
+        let listeners = group_listeners(&listed, &bound, self.tcp_port);
+        slots.extend(
+            of_groups
+                .into_iter()
+                .filter(|addr| addr.is_none_or(|a| listeners.contains(&a)))
+                .map(|addr| addr.map(Endpoint::from)),
+        );
         if self.auto_beacon {
             let mut ifaces: Vec<Endpoint> = slots.iter().flatten().cloned().collect();
+            ifaces.extend(bound.into_iter().map(Endpoint::from));
             let before = ifaces.len();
             auto_expand(&mut ifaces, &mut self.beacon_destinations);
             slots.extend(ifaces.drain(before..).map(Some));
@@ -2153,8 +2218,11 @@ mod tests {
     /// The text the server reports for an endpoint reads back as it.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_link_local_endpoint_reads_back_from_its_text() {
+    fn an_endpoint_on_an_interface_reads_back_from_its_text() {
         for token in [
+            "[ff02::42:1%lo]:45990,3",
+            "[ff02::42:1%lo]",
+            "[ff02::42:1]:45990,3@lo",
             "[fe80::1%lo]:45990",
             "[fe80::1%lo]",
             "[fe80::1]:45990@down0",
@@ -2175,16 +2243,18 @@ mod tests {
         let lo = map.index_of("lo");
         let at = Endpoint::parse("[ff02::1:77]:45990@lo", 5076).unwrap();
         assert_eq!(at.mcast_iface_v6(&map), lo);
-        for token in [
-            "[ff02::1:77%lo]:45990",
-            "[ff02::1:77%lo]:45990@lo",
-            "[ff02::1:77]:45990@127.0.0.1",
-        ] {
+        for token in ["[ff02::1:77%lo]:45990@lo", "[ff02::1:77]:45990@127.0.0.1"] {
             assert_eq!(Endpoint::parse(token, 5076).as_ref(), Ok(&at), "{token}");
         }
+        let scoped = Endpoint {
+            scoped: true,
+            ..at.clone()
+        };
+        let token = "[ff02::1:77%lo]:45990";
+        assert_eq!(Endpoint::parse(token, 5076).as_ref(), Ok(&scoped));
         let group = "ff02::1:77".parse().unwrap();
-        let scoped = std::net::SocketAddrV6::new(group, 45990, 0, lo);
-        assert_eq!(Endpoint::from(SocketAddr::V6(scoped)), at);
+        let addr = std::net::SocketAddrV6::new(group, 45990, 0, lo);
+        assert_eq!(Endpoint::from(SocketAddr::V6(addr)), scoped);
 
         let other = Endpoint::parse("[ff02::1:77%lo]:45990@nosuch", 5076).unwrap();
         assert_eq!(other.iface.as_deref(), Some("nosuch"));
@@ -2224,6 +2294,7 @@ mod tests {
             addr,
             ttl: -1,
             iface: iface.map(str::to_string),
+            scoped: false,
         };
         let v4: Endpoint = SocketAddr::from(([10, 0, 0, 9], 0)).into();
         assert!(v4.is_peer(([10, 0, 0, 9], 7).into()));
@@ -2256,6 +2327,7 @@ mod tests {
             addr: SocketAddr::new(ip.parse().unwrap(), 0),
             ttl: -1,
             iface: Some("eth1".into()),
+            scoped: false,
         };
         let iface = |name: &str, index| {
             Ok(super::super::IfaceMap::from_ifaces(vec![
@@ -3645,11 +3717,13 @@ mod tests {
                 addr: mcast,
                 ttl: 1,
                 iface: None,
+                scoped: false,
             },
             Endpoint {
                 addr: mcast,
                 ttl: 8,
                 iface: None,
+                scoped: false,
             },
         ];
         c.expand_client();
@@ -3695,6 +3769,52 @@ mod tests {
         assert_eq!(
             got,
             vec![group, SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)]
+        );
+    }
+
+    /// The expanded list holds no address that a server cannot bind beside its
+    /// others, so that a second pass, or a server given the text, keeps it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn config_expand_server_adds_a_groups_address_where_none_accepts_it() {
+        let lo = super::super::IfaceMap::current().index_of("lo");
+        let scoped = format!("[ff02::42:1]%{lo},-1");
+        for (entries, want) in [
+            ("224.0.2.3@lo", vec!["224.0.2.3,-1@lo", "127.0.0.1"]),
+            ("[ff02::42:1%lo]", vec![&scoped, "[::]"]),
+            ("0.0.0.0 224.0.2.3@lo", vec!["0.0.0.0", "224.0.2.3,-1@lo"]),
+            ("224.0.2.3@lo [::]", vec!["224.0.2.3,-1@lo", "[::]"]),
+            (
+                "127.0.0.1:5075 224.0.2.3@lo",
+                vec!["127.0.0.1:5075", "224.0.2.3,-1@lo"],
+            ),
+            (
+                "127.0.0.1:5077 224.0.2.3@lo",
+                vec!["127.0.0.1:5077", "224.0.2.3,-1@lo", "127.0.0.1"],
+            ),
+        ] {
+            let mut c = bare_config();
+            c.tcp_port = 5075;
+            c.interfaces = parse_endpoints_with_port(entries, 0);
+            assert_eq!(c.expand_server(), want, "{entries}");
+            assert_eq!(c.expand_server(), want, "{entries} again");
+        }
+    }
+
+    /// The broadcasts of a group's interface are beacon destinations whether
+    /// or not its address is listened on.
+    #[test]
+    fn config_expand_server_beacons_from_a_groups_interface_it_does_not_listen_on() {
+        let beacons = |entries: &str| {
+            let mut c = bare_config();
+            c.interfaces = parse_endpoints_with_port(entries, 0);
+            c.auto_beacon = true;
+            c.expand_server();
+            c.beacon_destinations
+        };
+        assert_eq!(
+            beacons("0.0.0.0 224.0.2.3@lo"),
+            [beacons("0.0.0.0"), beacons("224.0.2.3@lo")].concat()
         );
     }
 

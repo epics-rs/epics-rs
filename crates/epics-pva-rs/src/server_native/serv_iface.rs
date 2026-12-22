@@ -28,7 +28,8 @@ use crate::udp_collector::SearchStop;
 /// One listener is bound per specific address, in list order, so each
 /// interface is constrained at the kernel. A listed entry with no port
 /// takes `default`'s, the server's resolved TCP port, as pvxs writes it into
-/// every interface string (`config.cpp:166-168`). A multicast entry is a
+/// every interface string (`config.cpp:166-168`), so an entry that names that
+/// port is the same one. A multicast entry is a
 /// search group, never a TCP listener (`server.cpp:413-418`). Any wildcard
 /// entry, of either family, becomes the wildcard listeners after the
 /// specific ones, on port 0 whatever port the entry named
@@ -50,6 +51,8 @@ pub(crate) fn tcp_bind_addresses(
             _ => *a,
         })
         .collect();
+    let mut seen = std::collections::HashSet::new();
+    addrs.retain(|a| seen.insert(*a));
     let bind_any = match interfaces {
         [] => default.ip().is_unspecified(),
         _ => interfaces.iter().any(|a| a.ip().is_unspecified()),

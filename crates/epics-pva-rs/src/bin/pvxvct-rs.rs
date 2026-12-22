@@ -264,6 +264,7 @@ impl BindEndpoint {
             addr: SocketAddr::new(IpAddr::V4(self.addr), self.port),
             ttl: -1,
             iface: self.iface.clone().filter(|_| multicast),
+            scoped: false,
         }
     }
 }

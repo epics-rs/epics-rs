@@ -452,6 +452,11 @@ impl Registration {
 
     /// Deletes the SRV records at our instance name that point at our host, on
     /// a port that nothing there holds any more. The rest are other IOCs'.
+    ///
+    /// Up to 0.38.2 the zone was added to the full name of a host in it too, so
+    /// ours may be there under that name as well. At our own port that record is
+    /// one we have replaced. With the zone added to a name outside it, such as
+    /// `ioc7.bl2.`, the record may be the right one of a host in the zone.
     async fn delete_stale(
         &self,
         unanswered: &mut Option<Sent>,
@@ -460,6 +465,10 @@ impl Registration {
         let Some(RData::SRV(own)) = self.srv.data() else {
             unreachable!("made from SRV rdata")
         };
+        let in_zone = self.zone.zone_of(own.target());
+        let doubled = in_zone.then(|| own.target().clone().append_domain(&self.zone));
+        let doubled = doubled.and_then(Result::ok);
+        let mut replaced = Vec::new();
         let mut records = self.lookup(self.srv.name(), RecordType::SRV).await?;
         records.retain(|record| match record.data() {
             Some(RData::SRV(srv)) => {

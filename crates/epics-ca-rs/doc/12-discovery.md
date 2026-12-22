@@ -184,9 +184,21 @@ cache an answer. Until they are gone, a discovering client sends its
 searches to that address as well, and gets no answer from it. The IOC's
 next registration deletes the old `SRV` record, within the limits above,
 but not one for another host, nor a `TXT` record with other values: after
-such a change, delete them by hand (`nsupdate`). Up to 0.38.2 a full host
-name got the zone added, as in `ioc1.facility.local.facility.local`; that
-counts as the same host.
+such a change, delete them by hand (`nsupdate`). Up to 0.38.2 the full name of
+a host in the zone got the zone added, as in
+`ioc1.facility.local.facility.local`; that counts as the same host.
+
+The host that the `SRV` record names is one in the zone or a full name.
+`softioc-rs` takes a name as full if it lies in the zone or ends with a dot,
+so `ioc1.facility.local` is one in the zone `facility.local.`. It adds the zone
+to any other name, from `--dns-update-host` and from the system alike: `ioc1`
+gives `ioc1.facility.local`, and `ioc7.bl2` gives `ioc7.bl2.facility.local`. A
+machine of another domain, whose system name is `ioc1.example.org`, therefore
+needs `--dns-update-host ioc1.example.org.`, with the dot at its end. When the
+zone is added to a system name that has a dot in it, the console says at the
+start which host the record names; `--dns-update-host` with the right name
+ends that line. The `host` of a `DnsRegistration` is a full name only if it
+ends with a dot.
 
 The host that the `SRV` record names is one in the zone or a full name:
 

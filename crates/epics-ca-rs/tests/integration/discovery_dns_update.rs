@@ -431,6 +431,170 @@ async fn a_registration_replaces_the_srv_record_of_an_earlier_run_only() {
     assert_eq!(srvs(&dns).len(), 4, "{zone:#?}");
 }
 
+/// Up to 0.38.2 the zone was added to the full name of a host in it too.
+#[tokio::test]
+async fn a_registration_replaces_the_srv_record_with_the_zone_twice_in_its_host() {
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let (own, sibling, ended) = (
+        HeldPort::udp(),
+        UdpSocket::bind("0.0.0.0:0"),
+        HeldPort::udp(),
+    );
+    let sibling = sibling.unwrap();
+    let sibling_port = sibling.local_addr().unwrap().port();
+    let (host, doubled) = (
+        "motor-host.test.local.",
+        "motor-host.test.local.test.local.",
+    );
+    let other = "other-host.test.local.test.local.";
+    dns.zone.lock().unwrap().extend([
+        address(host, Ipv4Addr::LOCALHOST),
+        srv(0, own.port, doubled),
+        srv(0, ended.port, doubled),
+        srv(0, sibling_port, doubled),
+        srv(0, own.port, other),
+        srv(0, ended.port, other),
+    ]);
+
+    let _updater = DnsUpdater::register(DnsRegistration {
+        host: host.into(),
+        port: own.port,
+        ..registration(&dns)
+    })
+    .await
+    .unwrap();
+
+    let mut expected = vec![
+        (own.port, host.to_owned()),
+        (own.port, other.to_owned()),
+        (ended.port, other.to_owned()),
+        (sibling_port, doubled.to_owned()),
+    ];
+    expected.sort();
+    until("both old records are gone", &Seen::default(), || {
+        srvs(&dns) == expected
+    })
+    .await;
+}
+
+/// Without an address of the host no port can be judged, but the record at our
+/// own port is one that this registration replaces.
+#[tokio::test]
+async fn the_record_of_our_own_port_with_the_zone_twice_goes_without_an_address() {
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let (own, ended) = (HeldPort::udp(), HeldPort::udp());
+    let (host, doubled) = (
+        "motor-host.test.local.",
+        "motor-host.test.local.test.local.",
+    );
+    let old = [own.port, ended.port].map(|port| srv(0, port, doubled));
+    dns.zone.lock().unwrap().extend(old);
+
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let _updater = DnsUpdater::register(DnsRegistration {
+        host: host.into(),
+        port: own.port,
+        ..registration(&dns)
+    })
+    .await
+    .unwrap();
+
+    until("the other port's record is judged", &seen, || {
+        seen.logged(&["INFO", "kept an SRV record", &ended.port.to_string()])
+    })
+    .await;
+    let mut expected = vec![
+        (own.port, host.to_owned()),
+        (ended.port, doubled.to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(srvs(&dns), expected);
+}
+
+/// `motor-host.bl2` may be a host in the zone as well as a full name.
+#[tokio::test]
+async fn a_host_outside_the_zone_leaves_the_record_of_that_name_in_the_zone() {
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let (own, ended) = (HeldPort::udp(), HeldPort::udp());
+    let (host, in_zone) = ("motor-host.bl2.", "motor-host.bl2.test.local.");
+    dns.zone.lock().unwrap().extend([
+        address(host, Ipv4Addr::LOCALHOST),
+        address(in_zone, Ipv4Addr::LOCALHOST),
+        srv(0, ended.port, host),
+        srv(0, own.port, in_zone),
+        srv(0, ended.port, in_zone),
+    ]);
+
+    let _updater = DnsUpdater::register(DnsRegistration {
+        host: host.into(),
+        port: own.port,
+        ..registration(&dns)
+    })
+    .await
+    .unwrap();
+
+    let mut expected = vec![
+        (own.port, host.to_owned()),
+        (own.port, in_zone.to_owned()),
+        (ended.port, in_zone.to_owned()),
+    ];
+    expected.sort();
+    until(
+        "the full name's old record is gone",
+        &Seen::default(),
+        || srvs(&dns) == expected,
+    )
+    .await;
+}
+
+/// A dot in the machine's name does not tell whether the zone belongs to it.
+#[tokio::test]
+async fn softioc_says_which_host_it_registers_for_a_machine_name_with_a_dot() {
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    for (name, option, registered, said) in [
+        ("ioc7.bl2", None, "ioc7.bl2.test.local.", true),
+        ("ioc7.bl2", Some("ioc7.bl2"), "ioc7.bl2.test.local.", false),
+        ("ioc7.bl2", Some("ioc7.bl2."), "ioc7.bl2.", false),
+        ("ioc7.test.local", None, "ioc7.test.local.", false),
+        ("ioc7", None, "ioc7.test.local.", false),
+    ] {
+        dns.zone.lock().unwrap().clear();
+        let mut ioc = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
+        ioc.args(["-S", "--port", "0", "--pv", "T:V:double:1"])
+            .args(["--dns-update-server", &dns.addr.to_string()])
+            .args(["--dns-update-zone", "test.local"])
+            .args(["--dns-update-instance", "motor-ioc"])
+            .args(option.iter().flat_map(|host| ["--dns-update-host", host]))
+            .env("HOSTNAME", name)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped());
+        let mut ioc = tokio::process::Command::from(ioc);
+        let mut ioc = ioc.kill_on_drop(true).spawn().unwrap();
+        until("registered", &Seen::default(), || !srvs(&dns).is_empty()).await;
+        assert_eq!(srvs(&dns)[0].1, registered, "{name} {option:?}");
+
+        ioc.start_kill().unwrap();
+        let console = ioc.wait_with_output().await.unwrap().stderr;
+        let console = String::from_utf8(console).unwrap();
+        let lines = console
+            .lines()
+            .filter(|line| line.contains("the SRV record names"));
+        let lines: Vec<&str> = lines.collect();
+        assert_eq!(
+            lines.len(),
+            usize::from(said),
+            "{name} {option:?}: {console}"
+        );
+        for line in lines {
+            for part in [registered, "--dns-update-host ioc7.bl2. "] {
+                assert!(line.contains(part), "{part} not in {line}");
+            }
+        }
+    }
+}
+
 /// The host's name may stand for another machine than the one this runs on, or
 /// for several; the port of the old record may be in use there.
 #[tokio::test]

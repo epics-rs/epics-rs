@@ -157,8 +157,10 @@ struct Args {
     /// Hostname target written into the SRV record. Falls back to
     /// $HOSTNAME, then to the system's host name, passing over one that no
     /// other machine can use, such as `localhost`; if neither is left, this
-    /// option is required. The host must already have an A/AAAA record in a
-    /// resolvable zone.
+    /// option is required. The zone is added to the name, wherever it comes
+    /// from, unless it lies in the zone or ends with a dot, so write a full
+    /// name of another domain here as `ioc1.example.org.`. The host must
+    /// already have an A/AAAA record in a resolvable zone.
     #[arg(long = "dns-update-host", value_name = "HOST")]
     dns_update_host: Option<String>,
 
@@ -1163,7 +1165,7 @@ async fn main() -> std::process::ExitCode {
 /// what `gethostname` answers that names this machine to others. An unnamed
 /// Linux machine answers `(none)`.
 #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
-fn srv_host(variable: Option<String>, system: Option<Vec<u8>>) -> CaResult<String> {
+fn srv_host(variable: Option<String>, system: Option<Vec<u8>>, zone: &str) -> CaResult<String> {
     let system = String::from_utf8_lossy(&system.unwrap_or_default()).into_owned();
     let candidates = [variable.unwrap_or_default(), system];
     let candidates = candidates.each_ref().map(|name| name.trim());
@@ -1174,13 +1176,42 @@ fn srv_host(variable: Option<String>, system: Option<Vec<u8>>) -> CaResult<Strin
             && !is_address(name)
     });
     let [variable, system] = candidates;
-    usable.map(|name| name.to_string()).ok_or_else(|| {
+    let host = usable.map(|name| full_or_relative(name, zone));
+    host.ok_or_else(|| {
         epics_base_rs::error::CaError::InvalidValue(format!(
             "DNS registration: neither $HOSTNAME ({variable:?}) nor the system's host name \
              ({system:?}) is one that other machines can use; \
              give this machine's with --dns-update-host"
         ))
     })
+}
+
+/// The SRV record's host when argv names it.
+#[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+fn srv_host_option(host: &str, zone: &str) -> CaResult<String> {
+    if is_address(host) {
+        return Err(epics_base_rs::error::CaError::InvalidValue(format!(
+            "--dns-update-host: an SRV record cannot hold the address {host:?}; \
+             give the name that has it in DNS"
+        )));
+    }
+    Ok(full_or_relative(host, zone))
+}
+
+/// `name` for [`DnsRegistration`](epics_ca_rs::discovery::DnsRegistration),
+/// which adds the zone to a host without a dot at its end: a name in the zone
+/// gets that dot. A dot elsewhere tells nothing, since the zone `facility.test`
+/// may have a host `ioc7.bl2`.
+#[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+fn full_or_relative(name: &str, zone: &str) -> String {
+    use hickory_proto::rr::Name;
+    let names = (name.parse::<Name>(), zone.parse::<Name>());
+    let in_zone = matches!(names, (Ok(name), Ok(zone)) if zone.zone_of(&name));
+    // The zone `ioc1.` may well have a host `ioc1`.
+    match in_zone && name.contains('.') && !name.ends_with('.') {
+        true => format!("{name}."),
+        false => name.to_string(),
+    }
 }
 
 #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
@@ -1287,10 +1318,11 @@ impl ServerOptions {
                     epics_base_rs::error::CaError::InvalidValue(format!("--dns-update-server: {e}"))
                 })?;
                 let host = match &args.dns_update_host {
-                    Some(host) => host.clone(),
+                    Some(host) => srv_host_option(host, zone)?,
                     None => srv_host(
                         std::env::var("HOSTNAME").ok(),
                         epics_base_rs::runtime::env::hostname(),
+                        zone,
                     )?,
                 };
                 let tsig = match args.dns_update_tsig_key.as_ref() {
@@ -1329,6 +1361,15 @@ impl ServerOptions {
                 registration.check().map_err(|e| {
                     epics_base_rs::error::CaError::InvalidValue(format!("DNS registration: {e}"))
                 })?;
+                let host = &registration.host;
+                if args.dns_update_host.is_none() && host.contains('.') && !host.ends_with('.') {
+                    epics_libcom_rs::stderr_println!(
+                        "warning: DNS registration: the SRV record names the host {host}.{}., \
+                         this machine's name with the zone added; \
+                         --dns-update-host {host}. registers the name as it is",
+                        zone.strip_suffix('.').unwrap_or(zone)
+                    );
+                }
                 Some(registration)
             }
             _ if any_dns_flag => {
@@ -1414,7 +1455,7 @@ mod tests {
         blamed_option, copt, db_load_records_call, parse_record_def, startup_plan, usage,
     };
     #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
-    use super::{CaResult, srv_host};
+    use super::{CaResult, srv_host, srv_host_option};
     #[cfg(tokio_backend)]
     use super::{ServerOptions, run_ioc_app};
 
@@ -1840,7 +1881,11 @@ mod tests {
         let said = |host: CaResult<String>| host.map_err(|e| e.to_string());
         assert_eq!(
             said(dns_options(&[]).map(|registration| registration.host)),
-            said(srv_host(None, epics_base_rs::runtime::env::hostname())),
+            said(srv_host(
+                None,
+                epics_base_rs::runtime::env::hostname(),
+                "facility.test."
+            )),
         );
 
         let refused = dns_options(&["--dns-update-host="]).map(drop);
@@ -1858,7 +1903,11 @@ mod tests {
         let system = epics_base_rs::runtime::env::hostname();
         assert_eq!(
             said(dns_options(&[]).map(|registration| registration.host)),
-            said(srv_host(Some("localhost".to_string()), system)),
+            said(srv_host(
+                Some("localhost".to_string()),
+                system,
+                "facility.test."
+            )),
         );
 
         let named = dns_options(&["--dns-update-host=localhost"]).expect("named");
@@ -1883,7 +1932,8 @@ mod tests {
     #[test]
     fn the_srv_host_is_the_first_name_that_other_machines_can_use() {
         let host = |variable: Option<&str>, system: Option<&str>| {
-            srv_host(variable.map(str::to_string), system.map(|s| s.into()))
+            let system = system.map(|s| s.into());
+            srv_host(variable.map(str::to_string), system, "facility.test.")
         };
         for (variable, system, expected) in [
             (Some("console"), Some("motor-host"), "console"),
@@ -1912,6 +1962,57 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What the library adds the zone to is a host without a dot at its end.
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn a_host_in_the_zone_is_a_full_name() {
+        for (host, zone, expected) in [
+            ("ioc7", "facility.test.", "ioc7"),
+            (
+                "ioc7.facility.test",
+                "facility.test.",
+                "ioc7.facility.test.",
+            ),
+            ("ioc7.Facility.test", "facility.test", "ioc7.Facility.test."),
+            (
+                "ioc7.facility.test.",
+                "facility.test.",
+                "ioc7.facility.test.",
+            ),
+            ("ioc7.example.org.", "facility.test.", "ioc7.example.org."),
+            ("facility.test", "facility.test.", "facility.test."),
+            ("ioc7.bl2", "facility.test.", "ioc7.bl2"),
+            ("ioc7.example.org", "facility.test.", "ioc7.example.org"),
+            (
+                "ioc7.myfacility.test",
+                "facility.test.",
+                "ioc7.myfacility.test",
+            ),
+            ("test", "test.", "test"),
+        ] {
+            for taken in [
+                srv_host_option(host, zone),
+                srv_host(Some(host.to_string()), None, zone),
+                srv_host(None, Some(host.into()), zone),
+            ] {
+                assert_eq!(taken.unwrap(), expected, "{host} in {zone}");
+            }
+        }
+    }
+
+    #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]
+    #[test]
+    fn an_address_as_the_host_option_is_refused_with_the_reason() {
+        for address in ["10.0.5.42", "10.0.5.42.", "fe80::1"] {
+            let refused = dns_options(&[&format!("--dns-update-host={address}")]).map(drop);
+            let said = refused.expect_err(address).to_string();
+            assert!(said.contains("--dns-update-host"), "{said}");
+            assert!(said.contains(&format!("the address {address:?}")), "{said}");
+        }
+        let near = dns_options(&["--dns-update-host=10.0.5"]).expect("a name");
+        assert_eq!(near.host, "10.0.5");
     }
 
     #[cfg(all(tokio_backend, feature = "discovery-dns-update"))]

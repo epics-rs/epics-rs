@@ -54,7 +54,7 @@ pub(crate) fn beacon_destinations(
 pub(crate) struct BeaconCycle {
     seq: u8,
     emitted: u32,
-    send_errs: HashSet<SocketAddr>,
+    send_errs: HashSet<String>,
     period: Duration,
     period_long: Duration,
     burst: u8,
@@ -95,13 +95,17 @@ impl BeaconCycle {
     }
 
     /// Record one destination's send; a failure warns once per outage.
-    pub(crate) fn sent(&mut self, dest: SocketAddr, result: std::io::Result<()>) {
+    pub(crate) fn sent(&mut self, ep: &Endpoint, result: std::io::Result<()>) {
+        let dest = match &ep.iface {
+            Some(iface) => format!("{}@{iface}", ep.addr),
+            None => ep.addr.to_string(),
+        };
         match result {
             Ok(()) => {
                 self.send_errs.remove(&dest);
             }
             Err(e) => {
-                if self.send_errs.insert(dest) {
+                if self.send_errs.insert(dest.clone()) {
                     warn!("beacon TX to {dest} failed: {e}");
                 } else {
                     debug!("beacon TX to {dest} failed: {e}");
@@ -158,26 +162,23 @@ pub(crate) fn beacon_socket_v4() -> std::io::Result<std::net::UdpSocket> {
     Ok(sock)
 }
 
-/// pvxs `evsocket::mcast_prep_sendto` (`evhelper.cpp:573-609`) before a
-/// beacon to `dest`: a multicast group takes the endpoint's TTL and egress
-/// interface, anything else is left. pvxs logs a failed option and sends
-/// anyway, so this reports nothing to the caller.
-pub(crate) fn mcast_prep(
+/// Where a beacon to `ep` goes, once `sock` is set for it: pvxs
+/// `evsocket::mcast_prep_sendto` (`evhelper.cpp:573-609`), a multicast group
+/// taking the endpoint's TTL and egress interface. pvxs logs a failed option
+/// and sends anyway; here it does so for the TTL alone, since the interface
+/// asked for is the one it leaves by.
+pub(crate) fn egress(
     sock: &impl McastSocket,
     ep: &Endpoint,
-    dest: SocketAddr,
     ifmap: &crate::config::IfaceMap,
-) {
-    if !dest.ip().is_multicast() {
-        return;
+) -> std::io::Result<SocketAddr> {
+    if ep.addr.ip().is_multicast() {
+        match ep.addr {
+            SocketAddr::V4(_) => mcast_prep_v4(sock, ep.mcast_ttl(), ep.mcast_iface_v4(ifmap)?)?,
+            SocketAddr::V6(_) => mcast_prep_v6(sock, ep.mcast_ttl(), ep.mcast_iface_v6(ifmap)?)?,
+        }
     }
-    let result = match dest {
-        SocketAddr::V4(_) => mcast_prep_v4(sock, ep.mcast_ttl(), ep.mcast_iface_v4(ifmap)),
-        SocketAddr::V6(_) => mcast_prep_v6(sock, ep.mcast_ttl(), ep.mcast_iface_v6(ifmap)),
-    };
-    if let Err(e) = result {
-        debug!(%dest, error = %e, "beacon multicast TTL/IF prep failed");
-    }
+    ep.scoped_addr(ifmap)
 }
 
 /// pvxs `beaconSender6`: a v6-only ephemeral socket for the v6 groups, or
@@ -280,26 +281,19 @@ impl BeaconSender {
         // pvxs sends from the acceptor loop, `PVXTCP` (`server.cpp:388-392`).
         let _ =
             epics_base_rs::runtime::task::enter_ioc_thread(super::blocking::PVA_SERVER_PRIORITY);
+        let mut ifmap = crate::config::IfaceMap::default();
         loop {
             let beacon = self
                 .cycle
                 .frame(self.source.beacon_change(), self.guid, self.transport);
-            let ifmap = crate::config::IfaceMap::for_endpoints(self.dests.iter());
+            ifmap.renew(crate::config::IfaceMap::read_for(self.dests.iter()));
             for ep in &self.dests {
-                let result = match ep.addr {
-                    SocketAddr::V4(_) => {
-                        mcast_prep(&self.v4, ep, ep.addr, &ifmap);
-                        self.v4.send_to(&beacon, ep.addr).map(|_| ())
-                    }
-                    SocketAddr::V6(_) => match &self.v6 {
-                        Some(s6) => {
-                            mcast_prep(s6, ep, ep.addr, &ifmap);
-                            s6.send_to(&beacon, ep.addr).map(|_| ())
-                        }
-                        None => Err(no_v6_socket()),
-                    },
+                let sock = match ep.addr {
+                    SocketAddr::V4(_) => Ok(&self.v4),
+                    SocketAddr::V6(_) => self.v6.as_ref().ok_or_else(no_v6_socket),
                 };
-                self.cycle.sent(ep.addr, result);
+                let sent = sock.and_then(|s| s.send_to(&beacon, egress(s, ep, &ifmap)?));
+                self.cycle.sent(ep, sent.map(|_| ()));
             }
             if sleep(self.cycle.period()) {
                 return;
@@ -390,12 +384,11 @@ mod tests {
             scoped: false,
         };
         let sref = socket2::SockRef::from(&sock);
-        mcast_prep(&sock, &ep, ep.addr, &crate::config::IfaceMap::current());
+        let ifmap = crate::config::IfaceMap::current();
+        egress(&sock, &ep, &ifmap).unwrap();
         assert_eq!(sref.multicast_hops_v6().unwrap(), 4);
-        assert_eq!(
-            sref.multicast_if_v6().unwrap(),
-            crate::config::IfaceMap::current().index_of("lo")
-        );
+        let lo = ifmap.index_of("lo").unwrap();
+        assert_eq!(sref.multicast_if_v6().unwrap(), lo);
 
         let unicast = std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, 5076, 0, 0);
         let ep = Endpoint {
@@ -404,7 +397,90 @@ mod tests {
             iface: None,
             scoped: false,
         };
-        mcast_prep(&sock, &ep, ep.addr, &crate::config::IfaceMap::current());
+        assert_eq!(egress(&sock, &ep, &ifmap).unwrap(), ep.addr);
         assert_eq!(sref.multicast_hops_v6().unwrap(), 4);
+
+        for addr in ["[ff02::1]:5076", "[fe80::1]:5076", "224.0.2.3:5076"] {
+            let ep = Endpoint {
+                addr: addr.parse().unwrap(),
+                ttl: -1,
+                iface: Some("nosuch".to_string()),
+                scoped: false,
+            };
+            let e = egress(&sock, &ep, &ifmap).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AddrNotAvailable, "{addr}");
+        }
+    }
+
+    /// A TTL no socket takes is not a reason to be silent, nor to go out with
+    /// the one of the destination before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_ttl_the_system_refuses_goes_out_as_the_default() {
+        let ifmap = crate::config::IfaceMap::current();
+        let v4 = beacon_socket_v4().unwrap();
+        let v6 = beacon_socket_v6();
+        let group = |addr: &str, ttl| Endpoint {
+            addr: addr.parse().unwrap(),
+            ttl,
+            iface: Some("lo".to_string()),
+            scoped: false,
+        };
+        for ttl in [256, 300, -5] {
+            let to = "224.0.2.3:5076";
+            egress(&v4, &group(to, 32), &ifmap).unwrap();
+            assert_eq!(
+                egress(&v4, &group(to, ttl), &ifmap).unwrap(),
+                to.parse().unwrap()
+            );
+            assert_eq!(socket2::SockRef::from(&v4).multicast_ttl_v4().unwrap(), 1);
+            let Some(v6) = &v6 else { continue };
+            let to = "[ff02::1]:5076";
+            egress(v6, &group(to, 32), &ifmap).unwrap();
+            egress(v6, &group(to, ttl), &ifmap).unwrap();
+            assert_eq!(socket2::SockRef::from(v6).multicast_hops_v6().unwrap(), 1);
+        }
+    }
+
+    /// A server with no descriptor left cannot ask for the interfaces. Its
+    /// beacons to a group on one of them go on.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_server_out_of_descriptors_keeps_its_beacons() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let group = Ipv4Addr::new(224, 0, 2, 78);
+        let receiver = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        receiver
+            .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+            .unwrap();
+        receiver
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let port = receiver.local_addr().unwrap().port();
+        let config = crate::server_native::PvaServerConfig {
+            beacon_destinations: vec![Endpoint {
+                addr: (group, port).into(),
+                ttl: -1,
+                iface: Some("lo".to_string()),
+                scoped: false,
+            }],
+            auto_beacon: false,
+            ..Default::default()
+        };
+        let source = std::sync::Arc::new(crate::server_native::SharedSource::new());
+        let sender = BeaconSender::bind(source, &config, 5076).unwrap();
+        let mut none_left = None;
+        sender.run(&mut |_| {
+            let second = none_left.is_some();
+            none_left.get_or_insert_with(own_process::NoFdLeft::hold);
+            second
+        });
+        for sequence in 0..2 {
+            let mut beacon = [0; 128];
+            receiver.recv(&mut beacon).unwrap();
+            assert_eq!(beacon[8 + 12 + 1], sequence);
+        }
     }
 }

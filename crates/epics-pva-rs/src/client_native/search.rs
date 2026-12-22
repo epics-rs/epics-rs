@@ -57,11 +57,9 @@ fn auto_addr_list_enabled() -> bool {
 /// Build a list of UDP destinations to broadcast SEARCH to.
 pub fn build_search_targets(extra: &[SocketAddr]) -> Vec<SocketAddr> {
     let mut seen = HashSet::new();
-    search_endpoints(extra)
-        .iter()
-        .map(Endpoint::scoped_addr)
-        .filter(|a| seen.insert(*a))
-        .collect()
+    let mut targets = crate::config::env::fixed_addrs(&search_endpoints(extra));
+    targets.retain(|a| seen.insert(*a));
+    targets
 }
 
 /// [`build_search_targets`] with each entry's `,ttl`/`@iface`, which a
@@ -139,14 +137,20 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
             // out per NIC. Per-subnet broadcast and unicast targets go where
             // the OS routes them.
             let result = match target {
-                SocketAddr::V4(v4) if v4.ip().is_multicast() => socket
-                    .send_multicast_v4(&pkt, v4, ep.mcast_ttl(), ep.mcast_iface_v4(&ifmap))
-                    .await
-                    .map(|_| ()),
+                SocketAddr::V4(v4) if v4.ip().is_multicast() => match ep.mcast_iface_v4(&ifmap) {
+                    Ok(iface) => socket
+                        .send_multicast_v4(&pkt, v4, ep.mcast_ttl(), iface)
+                        .await
+                        .map(|_| ()),
+                    Err(e) => Err(e),
+                },
                 SocketAddr::V4(v4) if v4.ip().is_broadcast() => {
                     socket.fanout_to(&pkt, target).await.map(|_| ())
                 }
-                _ => socket.send_to(&pkt, target).await.map(|_| ()),
+                _ => match ep.scoped_addr(&ifmap) {
+                    Ok(to) => socket.send_to(&pkt, to).await.map(|_| ()),
+                    Err(e) => Err(e),
+                },
             };
             // Non-fatal: a single bad NIC shouldn't kill the whole search.
             if let Err(e) = result {
@@ -209,7 +213,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_v6_group_on_two_interfaces_is_two_targets() {
-        let lo = crate::config::IfaceMap::current().index_of("lo");
+        let lo = crate::config::IfaceMap::current().index_of("lo").unwrap();
         let on = |scope| {
             let group = std::net::Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0x42, 1);
             SocketAddr::V6(std::net::SocketAddrV6::new(group, 5076, 0, scope))

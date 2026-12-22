@@ -2488,7 +2488,8 @@ impl UdpBurst<'_> {
         let ifmap = &self.destinations.host.names;
         for st in &self.destinations.targets {
             let ep = &st.ep;
-            let t = ep.addr;
+            let to = ep.scoped_addr(ifmap);
+            let t = *to.as_ref().unwrap_or(&ep.addr);
             let port = if t.is_ipv4() {
                 self.port_v4
             } else {
@@ -2501,16 +2502,24 @@ impl UdpBurst<'_> {
             // by a programmatic list; it errs for visibility.
             let result = match (t, self.v4.as_deref(), &self.v6) {
                 (SocketAddr::V4(_), None, _) | (SocketAddr::V6(_), _, Some(None)) => continue,
-                (SocketAddr::V4(v4), Some(s4), _) if v4.ip().is_multicast() => s4
-                    .send_multicast_v4(pkt, v4, ep.mcast_ttl(), ep.mcast_iface_v4(ifmap))
-                    .await
-                    .map(|_| ()),
+                (SocketAddr::V4(v4), Some(s4), _) if v4.ip().is_multicast() => {
+                    match ep.mcast_iface_v4(ifmap) {
+                        Ok(iface) => s4
+                            .send_multicast_v4(pkt, v4, ep.mcast_ttl(), iface)
+                            .await
+                            .map(|_| ()),
+                        Err(e) => Err(e),
+                    }
+                }
                 (SocketAddr::V4(_), Some(s4), _) => s4.send_to(pkt, t).await.map(|_| ()),
-                (SocketAddr::V6(v6), _, Some(Some(s6))) if v6.ip().is_multicast() => s6
-                    .send_multicast_v6(pkt, v6, ep.mcast_ttl(), ep.mcast_iface_v6(ifmap))
-                    .await
-                    .map(|_| ()),
-                (SocketAddr::V6(_), _, Some(Some(s6))) => s6.send_to(pkt, t).await.map(|_| ()),
+                (SocketAddr::V6(v6), _, Some(Some(s6))) => match (to, v6.ip().is_multicast()) {
+                    (Ok(_), true) => s6
+                        .send_multicast_v6(pkt, v6, ep.mcast_ttl(), v6.scope_id())
+                        .await
+                        .map(|_| ()),
+                    (Ok(to), false) => s6.send_to(pkt, to).await.map(|_| ()),
+                    (Err(e), _) => Err(e),
+                },
                 (SocketAddr::V6(_), _, None) => Err(std::io::Error::new(
                     std::io::ErrorKind::AddrNotAvailable,
                     "no IPv6 search socket; v6 entry routed despite v6 disabled",

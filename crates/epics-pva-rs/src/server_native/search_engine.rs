@@ -877,11 +877,16 @@ impl McastJoins {
             ep.addr,
             ep.iface.is_some(),
         ) {
-            (SocketAddr::V4(g), true) => out.v4.push((*g.ip(), ep.mcast_iface_v4(ifmap))),
+            (SocketAddr::V4(g), true) => {
+                let on = ep.mcast_iface_v4(ifmap);
+                out.v4.push((*g.ip(), on.unwrap_or(Ipv4Addr::UNSPECIFIED)))
+            }
             (SocketAddr::V4(g), false) => {
                 out.v4.extend(wildcard.iter().map(|&(ip, _)| (*g.ip(), ip)))
             }
-            (SocketAddr::V6(g), true) => out.v6.push((*g.ip(), ep.mcast_iface_v6(ifmap))),
+            (SocketAddr::V6(g), true) => out
+                .v6
+                .push((*g.ip(), ep.mcast_iface_v6(ifmap).unwrap_or(0))),
             (SocketAddr::V6(g), false) => out
                 .v6
                 .extend(wildcard.iter().map(|&(_, index)| (*g.ip(), index))),
@@ -943,13 +948,15 @@ pub(crate) struct ServerInterfaces {
 
 impl ServerInterfaces {
     /// [`Self::new`] against this host's interfaces. A failed read is an error
-    /// for a group on an interface, which would open the server on all.
+    /// for an entry on an interface, which would open the server on all.
     pub(crate) fn resolve(
         interfaces: &[crate::config::Endpoint],
         beacon_dests: &[crate::config::Endpoint],
         auto_beacon: bool,
     ) -> io::Result<Self> {
-        let on_iface = |ep: &Endpoint| ep.addr.ip().is_multicast() && ep.iface.is_some();
+        let on_iface = |ep: &Endpoint| {
+            ep.iface.is_some() && ep.addr.ip().is_multicast() || ep.is_scoped_by_iface()
+        };
         let ifmap = if interfaces.iter().any(on_iface) {
             crate::config::IfaceMap::read()?
         } else {
@@ -1804,8 +1811,7 @@ mod tests {
         let host = IfaceMap::current();
         let got = ServerInterfaces::new(&intf(&["[ff02::42:1]@lo"]), &[], false, &host).unwrap();
         assert_eq!(got.addrs, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
-        assert_eq!(got.groups_v6, vec![(group, host.index_of("lo"))]);
-        assert_ne!(host.index_of("lo"), 0);
+        assert_eq!(got.groups_v6, vec![(group, host.index_of("lo").unwrap())]);
         let got = ServerInterfaces::new(&intf(&["[ff02::42:1]"]), &[], false, &host).unwrap();
         assert_eq!(
             got.addrs,

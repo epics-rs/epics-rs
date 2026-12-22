@@ -287,7 +287,6 @@ fn enumerate_v4() -> io::Result<Vec<IfaceInfo>> {
 /// The index of the interface an address `getifaddrs` names `name` is on,
 /// `None` for one that is gone. An IPv4 alias label (`eth0:1`) names the
 /// interface before its colon.
-#[cfg(unix)]
 fn index_in(indexes: &[(String, u32)], name: &str) -> Option<u32> {
     let on = name.split_once(':').map_or(name, |(on, _)| on);
     indexes
@@ -419,6 +418,12 @@ pub fn iface_indexes() -> io::Result<Vec<(String, u32)>> {
     }
     #[cfg(not(unix))]
     super::win_adapters::adapter_indexes()
+}
+
+/// The index of the interface `name`, up or not, by the name that an address of
+/// it goes by too ([`ExternalAddr::name`]).
+pub fn iface_index(name: &str) -> io::Result<Option<u32>> {
+    Ok(index_in(&iface_indexes()?, name))
 }
 
 /// Every address of [`all_external`]'s interfaces, in the OS's order. Walks
@@ -616,6 +621,7 @@ mod tests {
             "{addrs:?}"
         );
         for a in addrs {
+            assert_eq!(iface_index(&a.name).unwrap(), Some(a.index), "{a:?}");
             // An IPv4 alias label (`eth0:1`) is an address's, not an interface's.
             let on = a.name.split(':').next().unwrap_or_default();
             assert!(

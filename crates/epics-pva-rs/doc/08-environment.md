@@ -19,6 +19,13 @@ consulted in the source tree.
 | `EPICS_PVAS_IGNORE_ADDR_LIST` | `""` | peers whose UDP searches the server ignores (`PvaServerConfig::ignore_addrs`), TCP connections not included; `[fe80::1]@eth0` or `[fe80::1%eth0]` is that address on `eth0` alone |
 | `EPICS_PVAS_BEACON_ADDR_LIST` | `""` | explicit beacon destinations (`PvaServerConfig::beacon_destinations`) |
 
+A search or beacon to an entry on an interface (`224.0.2.3@eth1`,
+`[fe80::1%eth1]`) goes out of that interface or not at all: while it is down
+nothing is sent and one warning is logged, and sending goes on when it is back,
+also with another index or address. A name server on an interface is connected
+to with the index the interface had at the start; one on an interface that does
+not exist is ignored with a warning.
+
 ## TLS
 
 `PvaServerConfig::with_env` and `PvaClient::builder` load these through

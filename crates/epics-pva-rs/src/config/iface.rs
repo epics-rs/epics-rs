@@ -2,9 +2,9 @@
 //! `@iface` resolves through, for the SockEndpoint ctor's normalisation, every
 //! group join and every multicast send.
 //!
-//! pvxs never refuses an interface: a name it does not know is warned about
-//! once, at parse, and then joins and sends as the wildcard (`INADDR_ANY`,
-//! index 0). So no lookup here returns an error; [`IfaceMap::read`] does.
+//! pvxs never refuses an interface: a name it does not know joins and sends as
+//! the wildcard (`INADDR_ANY`, index 0), so the datagram leaves by another one.
+//! Here an address or index asked for by name is that interface's or an error.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -63,8 +63,19 @@ impl IfaceMap {
         }
     }
 
+    /// Go on with `read`, or with this map where it failed: that says nothing
+    /// about the interfaces, and what is sent on one by name would stop.
+    pub fn renew(&mut self, read: io::Result<Self>) {
+        match read {
+            Ok(map) => *self = map,
+            Err(e) => {
+                tracing::debug!(error = %e, "interface enumeration failed; the last one stays");
+            }
+        }
+    }
+
     /// [`Self::read`] for a caller that reads once: a failure is an empty map,
-    /// so every interface reads as unknown and resolves to the wildcard.
+    /// so every interface reads as unknown.
     pub fn current() -> Self {
         Self::read().unwrap_or_else(Self::unread)
     }
@@ -142,30 +153,31 @@ impl IfaceMap {
     /// with its interface as the scope, as pvxs's `SockAddr` has it.
     pub(crate) fn bind_address_of(&self, name: &str) -> Option<SocketAddr> {
         let addr = SocketAddr::new(self.address_of(name)?, 0);
-        Some(self.scope_link_local(addr, name))
+        self.scope_link_local(addr, name).ok()
     }
 
     /// `addr` with the interface `name` as its scope if it is a link-local v6
-    /// address, which neither binds nor sends without one. The scope it has
-    /// stays when `name` is not up.
-    pub(crate) fn scope_link_local(&self, mut addr: SocketAddr, name: &str) -> SocketAddr {
+    /// address, which neither binds nor sends without one.
+    pub(crate) fn scope_link_local(
+        &self,
+        mut addr: SocketAddr,
+        name: &str,
+    ) -> io::Result<SocketAddr> {
         if let SocketAddr::V6(v6) = &mut addr
             && v6.ip().is_unicast_link_local()
-            && let index @ 1.. = self.index_of(name)
         {
-            v6.set_scope_id(index);
+            v6.set_scope_id(self.index_of(name)?);
         }
-        addr
+        Ok(addr)
     }
 
-    /// What pvxs puts in `IP_MULTICAST_IF` and `imr_interface` for `name`:
-    /// its v4 address, `INADDR_ANY` when it is unknown or v6-only
-    /// (`config.cpp:101-106`, `evhelper.cpp:584-592`).
-    pub fn address_of_v4(&self, name: &str) -> Ipv4Addr {
-        match self.address_of(name) {
-            Some(IpAddr::V4(v4)) => v4,
-            _ => Ipv4Addr::UNSPECIFIED,
-        }
+    /// What pvxs puts in `IP_MULTICAST_IF` and `imr_interface` for `name`
+    /// (`config.cpp:101-106`, `evhelper.cpp:584-592`): its v4 address, never
+    /// `INADDR_ANY`.
+    pub fn address_of_v4(&self, name: &str) -> io::Result<Ipv4Addr> {
+        let i = self.find(name).ok_or_else(|| not_up(name))?;
+        let mut held = i.v4.iter().filter(|ip| !ip.is_unspecified());
+        held.next().copied().ok_or_else(|| not_up(name))
     }
 
     /// `all_external()`'s names, in name order.
@@ -173,18 +185,17 @@ impl IfaceMap {
         self.ifaces.iter().map(|i| i.name.clone()).collect()
     }
 
-    /// `index_of(name)`: 0 when there is none.
-    pub fn index_of(&self, name: &str) -> u32 {
-        self.find(name).map_or(0, |i| i.index)
+    /// `index_of(name)`, never the 0 that stands for any interface.
+    pub fn index_of(&self, name: &str) -> io::Result<u32> {
+        let index = self.find(name).map_or(0, |i| i.index);
+        (index != 0).then_some(index).ok_or_else(|| not_up(name))
     }
 
     /// `all_external()` resolved for a join: each interface's v4 join
-    /// address and index.
+    /// address, `INADDR_ANY` where it has none, and index.
     pub fn external(&self) -> Vec<(Ipv4Addr, u32)> {
-        self.ifaces
-            .iter()
-            .map(|i| (self.address_of_v4(&i.name), i.index))
-            .collect()
+        let v4 = |i: &Iface| i.v4.first().copied().unwrap_or(Ipv4Addr::UNSPECIFIED);
+        self.ifaces.iter().map(|i| (v4(i), i.index)).collect()
     }
 
     /// The `SockEndpoint` ctor's `@iface` (`config.cpp:64-85`): an address
@@ -219,13 +230,17 @@ impl IfaceMap {
     }
 }
 
+fn not_up(name: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrNotAvailable,
+        format!("{name} is not up or has no address of this family"),
+    )
+}
+
 /// The index of the interface `name`, up or not.
 #[cfg(not(epics_embedded_target))]
 pub(crate) fn index_of_name(name: &str) -> Option<u32> {
-    let ifaces = epics_base_rs::net::iface_indexes().ok()?;
-    ifaces
-        .into_iter()
-        .find_map(|(n, i)| (n == name).then_some(i))
+    epics_base_rs::net::iface_index(name).ok()?
 }
 
 /// The interface a v6 scope id stands for, up or not.
@@ -330,7 +345,7 @@ mod tests {
         // 10.10.1.1 is below 10.10.0.9 by native `s_addr` on little-endian.
         let lowest = Ipv4Addr::new(10, 10, 0, 1);
         assert_eq!(m.address_of("d5"), Some(lowest.into()));
-        assert_eq!(m.address_of_v4("d5"), lowest);
+        assert_eq!(m.address_of_v4("d5").unwrap(), lowest);
         assert_eq!(
             m.find("d5").unwrap().v4[1],
             if cfg!(target_endian = "little") {
@@ -340,10 +355,39 @@ mod tests {
             }
         );
         assert_eq!(m.address_of("v6only"), Some("fd00::7".parse().unwrap()));
-        assert_eq!(m.address_of_v4("v6only"), Ipv4Addr::UNSPECIFIED);
         assert_eq!(m.address_of("nosuch"), None);
-        assert_eq!(m.address_of_v4("nosuch"), Ipv4Addr::UNSPECIFIED);
-        assert_eq!((m.index_of("v6only"), m.index_of("nosuch")), (7, 0));
+        assert_eq!(m.index_of("v6only").unwrap(), 7);
+    }
+
+    /// What stands for any interface is never the answer for a named one:
+    /// one that is not in the table, has no address of the family or no index.
+    #[test]
+    fn a_named_interface_is_never_any_interface() {
+        let mut m = map();
+        m.ifaces.push(Iface {
+            name: "noindex".into(),
+            index: 0,
+            v4: vec![Ipv4Addr::UNSPECIFIED],
+            bcast: Vec::new(),
+            v6: Vec::new(),
+        });
+        let link_local: SocketAddr = "[fe80::9%3]:5076".parse().unwrap();
+        for name in ["nosuch", "192.0.2.7", "fe80::2", "noindex"] {
+            let not_up = format!("{name} is not up or has no address of this family");
+            for e in [
+                m.index_of(name).unwrap_err(),
+                m.address_of_v4(name).unwrap_err(),
+                m.scope_link_local(link_local, name).unwrap_err(),
+            ] {
+                assert_eq!(e.kind(), io::ErrorKind::AddrNotAvailable);
+                assert_eq!(e.to_string(), not_up);
+            }
+        }
+        assert!(m.address_of_v4("v6only").is_err());
+        let scoped = m.scope_link_local(link_local, "v6only").unwrap();
+        assert_eq!(scoped, "[fe80::9%7]:5076".parse().unwrap());
+        let routed = "[fd00::9]:5076".parse().unwrap();
+        assert_eq!(m.scope_link_local(routed, "nosuch").unwrap(), routed);
     }
 
     /// One case per way an address names its interface: v4, broadcast, any
@@ -383,12 +427,11 @@ mod tests {
     fn an_address_resolves_as_its_interfaces_name_does() {
         let m = map();
         for (addr, name) in [("10.10.0.9", "d5"), ("fe80::7", "v6only")] {
-            assert_eq!(m.index_of(addr), m.index_of(name));
+            assert_eq!(m.index_of(addr).unwrap(), m.index_of(name).unwrap());
             assert_eq!(m.address_of(addr), m.address_of(name));
-            assert_eq!(m.address_of_v4(addr), m.address_of_v4(name));
+            assert_eq!(m.address_of_v4(addr).ok(), m.address_of_v4(name).ok());
             assert_eq!(m.bind_address_of(addr), m.bind_address_of(name));
         }
-        assert_eq!((m.index_of("192.0.2.7"), m.index_of("fe80::2")), (0, 0));
         assert_eq!(m.address_of("192.0.2.7"), None);
     }
 
@@ -404,7 +447,7 @@ mod tests {
         let mut named = group.clone();
         named.iface = Some("lo".into());
         let host = IfaceMap::read().expect("descriptors to spare");
-        assert_ne!(host.index_of("lo"), 0);
+        assert!(host.index_of("lo").is_ok());
         {
             let _held = own_process::NoFdLeft::hold();
             for read in [IfaceMap::read(), IfaceMap::read_for([&named].into_iter())] {
@@ -417,13 +460,28 @@ mod tests {
         assert_eq!(IfaceMap::read_for([&named].into_iter()).unwrap(), host);
     }
 
+    /// A failed read keeps the interfaces of the last one, a good one replaces
+    /// them, also with none.
+    #[test]
+    fn a_map_is_renewed_by_a_good_read_alone() {
+        let failed = || Err(io::ErrorKind::Other.into());
+        let mut held = IfaceMap::default();
+        held.renew(failed());
+        assert_eq!(held, IfaceMap::default());
+        held.renew(Ok(map()));
+        held.renew(failed());
+        assert_eq!(held, map());
+        held.renew(Ok(IfaceMap::default()));
+        assert_eq!(held, IfaceMap::default());
+    }
+
     /// The host table holds loopback with its address and an index.
     #[cfg(target_os = "linux")]
     #[test]
     fn current_holds_loopback() {
         let m = IfaceMap::current();
         assert_eq!(m.name_of_v4(Ipv4Addr::LOCALHOST), Some("lo"));
-        assert_eq!(m.address_of_v4("lo"), Ipv4Addr::LOCALHOST);
-        assert_ne!(m.index_of("lo"), 0);
+        assert_eq!(m.address_of_v4("lo").unwrap(), Ipv4Addr::LOCALHOST);
+        assert!(m.index_of("lo").is_ok());
     }
 }

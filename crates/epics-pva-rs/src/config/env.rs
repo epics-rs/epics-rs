@@ -178,10 +178,7 @@ impl PvaConfigDefs {
 /// modifiers on the UDP send path use [`parse_endpoints_with_port`]
 /// instead.
 pub fn parse_addr_list_with_port(env: &str, default_port: u16) -> Vec<SocketAddr> {
-    parse_endpoints_with_port(env, default_port)
-        .iter()
-        .map(Endpoint::scoped_addr)
-        .collect()
+    fixed_addrs(&parse_endpoints_with_port(env, default_port))
 }
 
 /// A parsed address-list entry: a destination socket address plus the
@@ -202,7 +199,8 @@ pub fn parse_addr_list_with_port(env: &str, default_port: u16) -> Vec<SocketAddr
 /// (`evhelper.cpp:556-592`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Endpoint {
-    /// Resolved destination (IP + port).
+    /// Resolved destination (IP + port). It has no scope while `iface` names
+    /// the interface; [`Self::scoped_addr`] adds the index it has now.
     pub addr: SocketAddr,
     /// Multicast TTL (`,<n>` modifier), pvxs's `int ttl=-1`
     /// (`osiSockExt.h:142`): `parseTo<int64_t>` narrowed to `int`, -1 when the
@@ -258,23 +256,19 @@ impl Endpoint {
     }
 
     /// `addr` through `iface`. The scope of a v6 group or link-local address
-    /// is its interface spelled the other way, so it is moved there. A
-    /// link-local address gets it back as an index, without which it neither
-    /// binds nor sends; a group keeps none, as joins and sends read `iface`.
+    /// is its interface spelled the other way, so it is moved there: the name
+    /// stays right when the interface is made anew with another index.
     fn on(mut addr: SocketAddr, mut iface: Option<String>) -> Endpoint {
         let mut scoped = false;
         if let SocketAddr::V6(v6) = &mut addr
             && (v6.ip().is_multicast() || v6.ip().is_unicast_link_local())
-            && (iface.is_some() || v6.scope_id() != 0)
         {
-            let map = super::IfaceMap::current();
-            if iface.is_none() {
+            if iface.is_none() && v6.scope_id() != 0 {
                 iface = super::iface::name_of_index(v6.scope_id());
                 scoped = iface.is_some() && v6.ip().is_multicast();
             }
-            if let Some(name) = &iface {
+            if iface.is_some() {
                 v6.set_scope_id(0);
-                addr = map.scope_link_local(addr, name);
             }
         }
         Endpoint {
@@ -285,27 +279,40 @@ impl Endpoint {
         }
     }
 
-    /// The endpoint for a caller that takes an address alone: `iface` as the
-    /// scope of a v6 group or link-local address, the reverse of
-    /// [`Self::on`].
-    pub(crate) fn scoped_addr(&self) -> SocketAddr {
+    /// The address to bind, connect or send to: `addr` with the index that the
+    /// interface of a v6 group or link-local address has in `ifmap` as its
+    /// scope. An error while that interface is not up.
+    pub fn scoped_addr(&self, ifmap: &super::IfaceMap) -> std::io::Result<SocketAddr> {
+        self.addr_on(|name| ifmap.index_of(name))
+    }
+
+    /// [`Self::scoped_addr`] for a caller that keeps an address alone and so
+    /// never asks again: the interface has to exist, not to be up.
+    fn fixed_addr(&self) -> std::io::Result<SocketAddr> {
+        self.addr_on(|name| {
+            super::iface::index_of_name(name).ok_or_else(|| {
+                let none = format!("there is no interface {name}");
+                std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, none)
+            })
+        })
+    }
+
+    fn addr_on(
+        &self,
+        index_of: impl FnOnce(&str) -> std::io::Result<u32>,
+    ) -> std::io::Result<SocketAddr> {
         let mut addr = self.addr;
         if let (SocketAddr::V6(v6), Some(iface)) = (&mut addr, &self.iface)
             && (v6.ip().is_multicast() || v6.ip().is_unicast_link_local())
         {
-            let map = super::IfaceMap::current();
-            if v6.ip().is_multicast() {
-                v6.set_scope_id(map.index_of(iface));
-            } else {
-                addr = map.scope_link_local(addr, iface);
-            }
+            v6.set_scope_id(index_of(iface)?);
         }
-        addr
+        Ok(addr)
     }
 
     /// Whether the interface of this address is its scope: the index an
     /// interface has changes when it is made anew.
-    fn is_scoped_by_iface(&self) -> bool {
+    pub(crate) fn is_scoped_by_iface(&self) -> bool {
         let ip = self.addr.ip();
         self.iface.is_some() && matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
     }
@@ -362,18 +369,23 @@ impl Endpoint {
     }
 
     /// The v4 interface pvxs joins and sends this endpoint on
-    /// (`config.cpp:101-106`, `evhelper.cpp:584-592`), `0.0.0.0` when it
-    /// names none.
-    pub fn mcast_iface_v4(&self, ifmap: &super::IfaceMap) -> Ipv4Addr {
-        self.iface
-            .as_deref()
-            .map_or(Ipv4Addr::UNSPECIFIED, |n| ifmap.address_of_v4(n))
+    /// (`config.cpp:101-106`, `evhelper.cpp:584-592`): `0.0.0.0` when it names
+    /// none, an error when the one it names is not up.
+    pub fn mcast_iface_v4(&self, ifmap: &super::IfaceMap) -> std::io::Result<Ipv4Addr> {
+        let named = self.iface.as_deref().map(|n| ifmap.address_of_v4(n));
+        named.unwrap_or(Ok(Ipv4Addr::UNSPECIFIED))
     }
 
     /// The v6 interface index the same way (`config.cpp:112-117`,
-    /// `evhelper.cpp:597-606`), 0 when it names none.
-    pub fn mcast_iface_v6(&self, ifmap: &super::IfaceMap) -> u32 {
-        self.iface.as_deref().map_or(0, |n| ifmap.index_of(n))
+    /// `evhelper.cpp:597-606`): the scope the address has, 0 for none, when it
+    /// names no interface.
+    pub fn mcast_iface_v6(&self, ifmap: &super::IfaceMap) -> std::io::Result<u32> {
+        let scope = match self.addr {
+            SocketAddr::V6(v6) => v6.scope_id(),
+            SocketAddr::V4(_) => 0,
+        };
+        let named = self.iface.as_deref().map(|n| ifmap.index_of(n));
+        named.unwrap_or(Ok(scope))
     }
 }
 
@@ -467,6 +479,24 @@ impl From<SocketAddr> for Endpoint {
     fn from(addr: SocketAddr) -> Self {
         Endpoint::on(addr, None)
     }
+}
+
+/// The addresses alone of `eps`, without those whose interface does not exist:
+/// a scope of 0 would send them out of another one.
+pub(crate) fn fixed_addrs(eps: &[Endpoint]) -> Vec<SocketAddr> {
+    let known = |ep: &Endpoint| match ep.fixed_addr() {
+        Ok(addr) => Some(addr),
+        Err(e) => {
+            let text = sock_endpoint_text(ep);
+            crate::pvxs_log::log(
+                crate::pvxs_log::CONFIG,
+                crate::pvxs_log::Level::Warn,
+                format_args!("Ignoring {text} : {e}"),
+            );
+            None
+        }
+    };
+    eps.iter().filter_map(known).collect()
 }
 
 /// Endpoint-preserving variant of [`parse_addr_list_with_port`]: splits on
@@ -1296,27 +1326,22 @@ pub fn resolve_intf_addr_list(value: &str, default_port: u16) -> Vec<Endpoint> {
 /// for a multicast address only, and an unset TTL is pvxs's `-1`
 /// (`osiSockExt.h:142`), so `pvxsr` shows a bare `224.0.2.3` as
 /// `224.0.2.3,-1`; a TTL of 0 prints nothing. Beyond pvxs, a link-local
-/// address prints the interface that is not up to be its scope.
+/// address prints the name of its interface while there is none of that name.
 pub(crate) fn sock_endpoint_text(ep: &Endpoint) -> String {
-    let scoped = ep.iface.as_ref().filter(|_| ep.scoped);
-    let mut text = match scoped {
-        Some(name) => {
-            let index = super::iface::index_of_name(name).map(|i| i.to_string());
-            text_on_scope(ep.addr, Some(index.as_ref().unwrap_or(name)))
-        }
+    let group = ep.addr.ip().is_multicast();
+    let link_local = ep.is_scoped_by_iface();
+    let named = |by: bool| ep.iface.as_ref().filter(|_| by);
+    let index = named(ep.scoped || link_local).and_then(|n| super::iface::index_of_name(n));
+    let index = index.map(|i| i.to_string());
+    let scope = index.as_ref().or(named(ep.scoped));
+    let mut text = match scope {
+        Some(_) => text_on_scope(ep.addr, scope),
         None => sock_addr_text(ep.addr),
     };
-    let group = ep.addr.ip().is_multicast();
     if group && ep.ttl != 0 {
         text.push_str(&format!(",{}", ep.ttl));
     }
-    let unscoped = matches!(ep.addr, SocketAddr::V6(a)
-        if a.ip().is_unicast_link_local() && a.scope_id() == 0);
-    let at = ep
-        .iface
-        .as_ref()
-        .filter(|_| (group || unscoped) && !ep.scoped);
-    if let Some(iface) = at {
+    if let Some(iface) = named((group || link_local) && scope.is_none()) {
         text.push_str(&format!("@{iface}"));
     }
     text
@@ -1437,7 +1462,7 @@ pub fn server_beacon_addr_list() -> Vec<SocketAddr> {
 /// projection of [`server_beacon_endpoints_opt`], a v6 group's interface as
 /// its scope.
 pub fn server_beacon_addr_list_opt() -> Option<Vec<SocketAddr>> {
-    server_beacon_endpoints_opt().map(|eps| eps.iter().map(Endpoint::scoped_addr).collect())
+    server_beacon_endpoints_opt().map(|eps| fixed_addrs(&eps))
 }
 
 /// Endpoint-preserving variant of [`server_beacon_addr_list_opt`]: keeps each
@@ -1704,10 +1729,8 @@ impl Config {
             .unwrap_or_default();
         let name_servers = getenv("EPICS_PVA_NAME_SERVERS")
             .map(|s| split_addr_list("EPICS_PVA_NAME_SERVERS", &s, tcp_port))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| e.addr)
-            .collect();
+            .map(|eps| fixed_addrs(&eps))
+            .unwrap_or_default();
         let auto_addr_list = auto_addr_list_enabled();
         let interfaces = client_intf_endpoints();
         let tcp_timeout = conn_timeout_secs() * TMO_SCALE;
@@ -1813,13 +1836,15 @@ impl Config {
             .flatten()
             .cloned()
             .partition(|ep| ep.addr.ip().is_multicast());
-        let mut of_groups = Vec::new();
-        if !groups.is_empty() {
-            let map = super::iface::IfaceMap::current();
-            of_groups.extend(groups.iter().map(|ep| ep.group_bind_addr(&map)));
-        }
+        let map = if groups.is_empty() {
+            super::IfaceMap::default()
+        } else {
+            super::IfaceMap::current()
+        };
+        let of_groups: Vec<_> = groups.iter().map(|ep| ep.group_bind_addr(&map)).collect();
         let bound: Vec<SocketAddr> = of_groups.iter().flatten().copied().collect();
-        let listed: Vec<SocketAddr> = addrs.iter().map(|ep| ep.addr).collect();
+        let listens_at = |ep: &Endpoint| ep.scoped_addr(&map).unwrap_or(ep.addr);
+        let listed: Vec<SocketAddr> = addrs.iter().map(listens_at).collect();
         let listeners = group_listeners(&listed, &bound, self.tcp_port);
         slots.extend(
             of_groups
@@ -2234,15 +2259,14 @@ mod tests {
     }
 
     /// The `%scope` of a v6 group or link-local address names its interface
-    /// as `@iface` does, which wins when both do; a link-local address has it
-    /// as its scope too.
+    /// as `@iface` does, which wins when both do.
     #[cfg(target_os = "linux")]
     #[test]
     fn endpoint_takes_a_v6_scope_as_its_interface() {
         let map = super::super::IfaceMap::current();
-        let lo = map.index_of("lo");
+        let lo = map.index_of("lo").unwrap();
         let at = Endpoint::parse("[ff02::1:77]:45990@lo", 5076).unwrap();
-        assert_eq!(at.mcast_iface_v6(&map), lo);
+        assert_eq!(at.mcast_iface_v6(&map).unwrap(), lo);
         for token in ["[ff02::1:77%lo]:45990@lo", "[ff02::1:77]:45990@127.0.0.1"] {
             assert_eq!(Endpoint::parse(token, 5076).as_ref(), Ok(&at), "{token}");
         }
@@ -2264,10 +2288,7 @@ mod tests {
             SocketAddr::V4(a) => panic!("{a}"),
         };
         let unicast = Endpoint::parse("[fe80::1%lo]:45990", 5076).unwrap();
-        assert_eq!(
-            (unicast.iface.as_deref(), scope(&unicast)),
-            (Some("lo"), lo)
-        );
+        assert_eq!((unicast.iface.as_deref(), scope(&unicast)), (Some("lo"), 0));
         for token in ["[fe80::1]:45990@lo", "[fe80::1]:45990@127.0.0.1"] {
             assert_eq!(
                 Endpoint::parse(token, 5076).as_ref(),
@@ -2279,13 +2300,108 @@ mod tests {
         assert_eq!((other.iface.as_deref(), scope(&other)), (Some("nosuch"), 0));
     }
 
+    /// Where an entry on an interface goes follows that interface: another
+    /// index or address when it is made anew, nowhere while it is down. An
+    /// entry on none, and one that a route finds, goes out either way.
+    #[test]
+    fn an_entry_on_an_interface_goes_out_of_it_or_nowhere() {
+        type Out = (Option<SocketAddr>, Option<Ipv4Addr>, Option<u32>);
+        let on = |addr: &str, iface: Option<&str>| Endpoint {
+            addr: addr.parse().unwrap(),
+            ttl: -1,
+            iface: iface.map(str::to_string),
+            scoped: false,
+        };
+        let host = |index, v4| {
+            super::super::IfaceMap::from_ifaces(vec![super::super::iface::Iface {
+                name: "eth1".into(),
+                index,
+                v4: vec![v4],
+                bcast: Vec::new(),
+                v6: vec!["fe80::7".parse().unwrap()],
+            }])
+        };
+        let (first, anew) = (Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 0, 2));
+        let down = super::super::IfaceMap::default();
+        let out = |ep: &Endpoint, map: &super::super::IfaceMap| -> Out {
+            let v4 = ep.addr.is_ipv4();
+            (
+                ep.scoped_addr(map).ok(),
+                ep.mcast_iface_v4(map).ok().filter(|_| v4),
+                ep.mcast_iface_v6(map).ok().filter(|_| !v4),
+            )
+        };
+        let at = |addr: &str| Some(addr.parse().unwrap());
+        let any = Some(Ipv4Addr::UNSPECIFIED);
+
+        let ep = on("224.0.2.3:9", Some("eth1"));
+        assert_eq!(
+            out(&ep, &host(2, first)),
+            (at("224.0.2.3:9"), Some(first), None)
+        );
+        assert_eq!(
+            out(&ep, &host(5, anew)),
+            (at("224.0.2.3:9"), Some(anew), None)
+        );
+        assert_eq!(out(&ep, &down), (at("224.0.2.3:9"), None, None));
+        for ip in ["ff02::42:1", "fe80::9"] {
+            let ep = on(&format!("[{ip}]:9"), Some("eth1"));
+            for index in [2, 5] {
+                let there = at(&format!("[{ip}%{index}]:9"));
+                assert_eq!(out(&ep, &host(index, first)), (there, None, Some(index)));
+            }
+            assert_eq!(out(&ep, &down), (None, None, None), "{ip}");
+
+            let numbered = format!("[{ip}%99]:9");
+            let nameless = (at(&numbered), None, Some(99));
+            assert_eq!(out(&on(&numbered, None), &down), nameless);
+        }
+        assert_eq!(
+            out(&on("224.0.2.3:9", None), &down),
+            (at("224.0.2.3:9"), any, None)
+        );
+        assert_eq!(
+            out(&on("[ff02::1]:9", None), &down),
+            (at("[ff02::1]:9"), None, Some(0))
+        );
+        for addr in ["10.0.0.9:9", "[fd00::1]:9"] {
+            assert_eq!(out(&on(addr, Some("eth1")), &down).0, at(addr));
+        }
+    }
+
+    /// A list of addresses alone cannot say which interface an entry is on
+    /// when there is none of that name, so it leaves the entry out. The label of
+    /// one of its addresses is a name of an interface too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_list_of_addresses_alone_has_no_entry_on_an_interface_that_does_not_exist() {
+        let list = "[fe80::1]@nosuch [fe80::2]@lo [fe80::3]@lo:1 [ff02::1]@nosuch 224.0.2.3@nosuch [fd00::1]@nosuch";
+        if own_process::rerun_with_env(&[("EPICS_PVA_NAME_SERVERS", list)]) {
+            return;
+        }
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
+        let want = [
+            format!("[fe80::2%{lo}]:5075"),
+            format!("[fe80::3%{lo}]:5075"),
+            "224.0.2.3:5075".into(),
+            "[fd00::1]:5075".into(),
+        ];
+        let want = want.map(|a| a.parse::<SocketAddr>().unwrap());
+        let mut parsed = parse_addr_list_with_port(list, 5075);
+        let mut servers = Config::from_client_env().name_servers;
+        for got in [&mut parsed, &mut servers] {
+            got.sort_by_key(|a| want.iter().position(|w| w == a));
+            assert_eq!(*got, want);
+        }
+    }
+
     /// One case per way a peer is or is not the entry's host: the port, a
     /// v4 or routed address whose interface does not matter, and a
     /// link-local one by scope and without a scope to tell.
     #[cfg(target_os = "linux")]
     #[test]
     fn is_peer_takes_a_link_local_address_on_its_own_interface_alone() {
-        let lo = super::super::IfaceMap::current().index_of("lo");
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
         let peer = |ip: &str, scope, port| {
             let ip = ip.parse().unwrap();
             SocketAddr::from(std::net::SocketAddrV6::new(ip, port, 0, scope))
@@ -2392,7 +2508,7 @@ mod tests {
             let list = split_addr_list_required(raw, 0).unwrap();
             list.iter().map(sock_endpoint_text).collect::<Vec<_>>()
         };
-        let lo = super::super::IfaceMap::current().index_of("lo");
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
         assert_eq!(
             read("[fe80::1]@down1 [fe80::1]@down0 [fe80::1%lo] [fe80::1]@lo"),
             [
@@ -2407,7 +2523,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn parse_addr_list_keeps_a_v6_interface_as_its_scope() {
-        let lo = super::super::IfaceMap::current().index_of("lo");
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
         let v6 = |ip: &str, scope| {
             SocketAddr::V6(std::net::SocketAddrV6::new(
                 ip.parse().unwrap(),
@@ -2438,7 +2554,7 @@ mod tests {
         )]) {
             return;
         }
-        let lo = super::super::IfaceMap::current().index_of("lo");
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
         let list = server_beacon_addr_list();
         assert_eq!(server_beacon_addr_list_opt().as_ref(), Some(&list));
         let mut got: Vec<_> = list
@@ -3777,7 +3893,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn config_expand_server_adds_a_groups_address_where_none_accepts_it() {
-        let lo = super::super::IfaceMap::current().index_of("lo");
+        let lo = super::super::IfaceMap::current().index_of("lo").unwrap();
         let scoped = format!("[ff02::42:1]%{lo},-1");
         for (entries, want) in [
             ("224.0.2.3@lo", vec!["224.0.2.3,-1@lo", "127.0.0.1"]),

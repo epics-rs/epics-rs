@@ -479,7 +479,7 @@ fn sniff(endpoints: Vec<BindEndpoint>, filters: &Arc<Filters>) {
             .is_multicast()
             .then(|| Group::V4 {
                 group: ep.addr,
-                iface: dest.mcast_iface_v4(&ifmap),
+                iface: dest.mcast_iface_v4(&ifmap).unwrap_or(Ipv4Addr::UNSPECIFIED),
             })
             .into_iter()
             .collect();

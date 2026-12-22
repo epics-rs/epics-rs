@@ -656,15 +656,15 @@ mod tests {
             return;
         }
         let mut config = PvaServerConfig::isolated().with_env().unwrap();
-        let lo = crate::config::IfaceMap::current().index_of("lo");
+        let lo = crate::config::IfaceMap::current().index_of("lo").unwrap();
         let peer = |scope, port| {
             let ip = "fe80::1".parse().unwrap();
             SocketAddr::from(std::net::SocketAddrV6::new(ip, port, 0, scope))
         };
         for (scope, ignored) in [(lo, true), (lo + 1, false)] {
             assert_eq!(config.is_ignored_peer(peer(scope, 7)), ignored);
-            let kept =
-                super::super::search_engine::filter_inbound(peer(scope, 7), &config.ignore_addrs);
+            let mut list = crate::config::env::IgnoreList::new(config.ignore_addrs.clone());
+            let kept = super::super::search_engine::filter_inbound(peer(scope, 7), list.current());
             assert_eq!(kept, !ignored);
         }
 

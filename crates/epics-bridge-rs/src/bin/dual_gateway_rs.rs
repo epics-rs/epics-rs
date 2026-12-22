@@ -77,11 +77,13 @@ struct Args {
     #[arg(long, alias = "pva-only", conflicts_with = "no_pva")]
     no_ca: bool,
 
-    /// Path to .pvlist access list file (CA gateway).
+    /// Path to .pvlist access list file (CA gateway) (default:
+    /// gateway.pvlist in the working directory, if there is one).
     #[arg(long)]
     ca_pvlist: Option<PathBuf>,
 
-    /// Path to .access ACF file (CA gateway).
+    /// Path to .access ACF file (CA gateway) (default: gateway.access in
+    /// the working directory, if there is one).
     #[arg(long)]
     ca_access: Option<PathBuf>,
 
@@ -93,6 +95,10 @@ struct Args {
     /// Broaden the CA gateway put log to a fail-loud audit: record every
     /// client write attempt with its outcome, not only TRAPWRITE-matched
     /// granted writes. Not the C ca-gateway contract.
+    ///
+    /// A client told it may not write sends no put, so one that may read a
+    /// PV is told it may write it too; its put is refused with
+    /// `ECA_PUTFAIL` and logged `DENIED`.
     #[arg(long)]
     ca_putlog_all: bool,
 
@@ -100,7 +106,9 @@ struct Args {
     #[arg(long)]
     ca_preload: Option<PathBuf>,
 
-    /// Path to a SIGUSR1-triggered command file (CA gateway, Unix only).
+    /// Path to a SIGUSR1-triggered command file (CA gateway, Unix only)
+    /// (default: gateway.command in the working directory, if there is one
+    /// when the gateway starts).
     #[arg(long)]
     ca_command: Option<PathBuf>,
 

@@ -12,8 +12,10 @@
 //! expires a record by itself: a TTL only limits caching.
 //!
 //! A background task adds the records again every `keepalive` period, which
-//! restores any that the zone lost, and the `Drop` impl sends DELETE updates
-//! so a graceful shutdown removes the records immediately.
+//! restores any that the zone lost. When the [`DnsUpdater`] drops, that task
+//! sends DELETE updates, which [`DnsUpdater::shutdown`] waits for. A server may
+//! still apply an UPDATE it has not answered, so the deletes also follow each of
+//! those on its own connection.
 //!
 //! Authentication is via TSIG (RFC 2845) — a shared symmetric key
 //! the DNS admin issues from `tsig-keygen -a hmac-sha256 epics-key`.
@@ -51,7 +53,7 @@ use hickory_proto::iocompat::AsyncIoTokioAsStd;
 use hickory_proto::op::{MessageFinalizer, MessageVerifier};
 use hickory_proto::rr::dnssec::rdata::tsig::TsigAlgorithm;
 use hickory_proto::rr::dnssec::tsig::TSigner;
-use hickory_proto::xfer::DnsMultiplexer;
+use hickory_proto::xfer::{DnsExchangeSend, DnsMultiplexer};
 
 use super::tsig::{TsigAlgo, TsigKey};
 use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
@@ -129,8 +131,10 @@ impl Default for DnsRegistration {
 /// Drop guard that owns the keepalive task and the registration
 /// metadata required to send DELETE updates on shutdown.
 pub struct DnsUpdater {
-    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
-    handle: Option<tokio::task::JoinHandle<()>>,
+    /// Carries the time by which the deletes have to be done. Dropped unsent, it
+    /// ends the registration too, with no such time.
+    shutdown_tx: tokio::sync::oneshot::Sender<Instant>,
+    task: tokio::task::JoinHandle<()>,
 }
 
 impl DnsUpdater {
@@ -148,13 +152,8 @@ impl DnsUpdater {
         // Made before the wait, so that a caller that gives up on it
         // unregisters as well.
         let updater = Self {
-            shutdown_tx: Some(shutdown_tx),
-            handle: Some(tokio::spawn(keep_registered(
-                registration,
-                reg,
-                attempted_tx,
-                shutdown_rx,
-            ))),
+            shutdown_tx,
+            task: tokio::spawn(run(registration, reg, attempted_tx, shutdown_rx)),
         };
         let _ = attempted_rx.await;
         Ok(updater)
@@ -228,8 +227,9 @@ struct Open {
 /// Every attempt to register is made here, so that only an UPDATE the server
 /// took is logged and counted as a registration.
 async fn keep_registered(
-    registration: Registration,
-    reg: DnsRegistration,
+    registration: &Registration,
+    reg: &DnsRegistration,
+    unanswered: &mut Vec<Sent>,
     attempted_tx: tokio::sync::oneshot::Sender<()>,
     registered_tx: tokio::sync::oneshot::Sender<()>,
 ) -> Infallible {
@@ -258,31 +258,27 @@ async fn keep_registered(
             let _ = tx.send(());
         }
         // Counted from the end of an attempt, which may take longer than this.
-        tokio::select! {
-            _ = epics_base_rs::runtime::task::sleep(reg.keepalive.get()) => {}
-            _ = &mut shutdown_rx => break,
-        }
-    }
-    // Best-effort delete on shutdown.
-    if let Err(e) = registration.unregister().await {
-        tracing::warn!(error = %e, "DNS UPDATE delete on shutdown failed");
-    } else {
-        tracing::info!(zone = %reg.zone, instance = %reg.instance,
-            "DNS UPDATE: unregistered on shutdown");
+        sleep(reg.keepalive.get()).await;
     }
 }
 
-impl Drop for DnsUpdater {
-    fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        // Don't .await — Drop is sync. The keepalive task will see the
-        // shutdown signal, send DELETE, then exit. Caller can hold the
-        // handle to await it explicitly.
-        if let Some(h) = self.handle.take() {
-            // Detach.
-            std::mem::drop(h);
+/// A message, and the connection it went out on. The server gets what is sent
+/// there next after it.
+struct Sent {
+    connection: AsyncClient,
+    reply: DnsExchangeSend,
+}
+
+impl Sent {
+    fn new(connection: AsyncClient, message: Message) -> Self {
+        let reply = connection.send(message);
+        Self { connection, reply }
+    }
+
+    async fn reply(&mut self) -> Result<Message, ProtoError> {
+        match self.reply.next().await {
+            Some(reply) => Ok(reply?.into_message()),
+            None => Err(ProtoError::from("the connection closed without a reply")),
         }
     }
 }
@@ -425,11 +421,7 @@ impl Registration {
         no_srv.set_dns_class(DNSClass::NONE);
         shared.add_pre_requisite(no_srv);
         shared.add_update(deletion(&self.ptr));
-        let reply = self.ask(shared).await?;
-        match reply.response_code() {
-            ResponseCode::YXRRSet => Ok(()),
-            _ => self.accepted(reply),
-        }
+        [own, shared]
     }
 
     /// Deletes the SRV records at our instance name that point at our host, on
@@ -513,7 +505,7 @@ impl Registration {
         // The host may be in a zone that the server only resolves.
         lookup.set_recursion_desired(true);
         lookup.add_query(Query::query(name.clone(), of));
-        let mut reply = self.ask(lookup).await?;
+        let mut reply = self.ask(lookup, None).await?;
         let answers = reply.take_answers();
         match reply.response_code() {
             ResponseCode::NXDomain => Ok(Vec::new()),
@@ -547,22 +539,56 @@ impl Registration {
         update
     }
 
-    async fn ask(&self, message: Message) -> Result<Message, ClientError> {
-        exchange(self.server, self.signer.clone(), message)
+    async fn ask(&self, message: Message, by: Option<Instant>) -> Result<Message, ClientError> {
+        let mut sent = Sent::new(self.connect(by).await?, message);
+        let answer = by_deadline(by, sent.reply()).await;
+        answer
+            .map_err(|_| self.failed(NO_ANSWER))?
+            .map_err(|e| self.failed(e))
+    }
+
+    async fn connect(&self, by: Option<Instant>) -> Result<AsyncClient, ClientError> {
+        // TCP because UPDATE messages can grow, and because it keeps their order.
+        let (stream, sender) =
+            TcpClientStream::with_future(open(self.server), self.server, STEP_BOUND);
+        // A message that times out in there is forgotten; `Registration` has to
+        // know of it until it is answered.
+        let messages =
+            DnsMultiplexer::with_timeout(stream, sender, Duration::MAX, self.signer.clone());
+        let (client, background) = by_deadline(by, AsyncClient::connect(messages))
             .await
-            .map_err(|e| ClientError::from(format!("DNS server {}: {e}", self.server)))
+            .map_err(|_| self.failed("no connection in time"))?
+            .map_err(|e| self.failed(e))?;
+        tokio::spawn(background);
+        Ok(client)
     }
 
     fn accepted(&self, reply: Message) -> Result<(), ClientError> {
         match reply.response_code() {
             ResponseCode::NoError => Ok(()),
-            code => Err(ClientError::from(format!(
-                "DNS server {} answered {}",
-                self.server,
-                code_text(code)
-            ))),
+            code => Err(self.failed(format!("answered {}", code_text(code)))),
         }
     }
+
+    fn failed(&self, how: impl std::fmt::Display) -> ClientError {
+        ClientError::from(format!("DNS server {}: {how}", self.server))
+    }
+}
+
+const NO_ANSWER: &str = "no answer in time";
+
+async fn by_deadline<T>(by: Option<Instant>, step: impl Future<Output = T>) -> Result<T, Elapsed> {
+    timeout_at(by.unwrap_or_else(|| deadline_from_now(STEP_BOUND)), step).await
+}
+
+async fn open(server: SocketAddr) -> std::io::Result<AsyncIoTokioAsStd<TokioTcpStream>> {
+    let stream = TokioTcpStream::connect(server).await?;
+    stream.set_nodelay(true)?;
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(TCP_KEEPALIVE)
+        .with_interval(TCP_KEEPALIVE);
+    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
+    Ok(AsyncIoTokioAsStd(stream))
 }
 
 /// The host's addresses, and those of this machine's `interfaces` but the ones
@@ -651,21 +677,6 @@ fn deletion(record: &Record) -> Record {
     let mut record = record.clone();
     record.set_dns_class(DNSClass::NONE).set_ttl(0);
     record
-}
-
-async fn exchange(
-    server: SocketAddr,
-    signer: Option<Arc<CodeKeepingSigner>>,
-    message: Message,
-) -> Result<Message, ProtoError> {
-    // TCP because UPDATE messages can grow.
-    let (stream, sender) = TcpClientStream::<AsyncIoTokioAsStd<TokioTcpStream>>::new(server);
-    let (client, bg) = AsyncClient::connect(DnsMultiplexer::new(stream, sender, signer)).await?;
-    tokio::spawn(bg);
-    match client.send(message).next().await {
-        Some(reply) => Ok(reply?.into_message()),
-        None => Err(ProtoError::from("the connection closed without a reply")),
-    }
 }
 
 fn code_text(code: ResponseCode) -> String {

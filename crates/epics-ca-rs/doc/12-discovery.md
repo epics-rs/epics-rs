@@ -333,8 +333,8 @@ HTTP-API, push-style) is at
 - Zone snippet generator (`ZoneSnippet`): ✅
 - `EPICS_CA_DISCOVERY` env var: ✅
 - softioc-rs `--mdns` / `--mdns-txt` CLI: ✅
-- RFC 2136 dynamic DNS UPDATE with TSIG, keepalive, and Drop-based
-  cleanup (`discovery-dns-update` feature): ✅
+- RFC 2136 dynamic DNS UPDATE with TSIG, keepalive, and cleanup on
+  shutdown (`discovery-dns-update` feature): ✅
 - softioc-rs `--dns-update-*` CLI: ✅
 - Custom backends (`extra_backends` field + `Backend` trait): ✅
   template at `examples/custom_discovery_backend.rs`. No bundled

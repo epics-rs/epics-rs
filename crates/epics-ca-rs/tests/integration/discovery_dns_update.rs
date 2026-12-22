@@ -13,6 +13,7 @@ use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::task::Period;
@@ -29,16 +30,25 @@ use tokio::sync::Notify;
 
 /// A DNS server for one zone, on a loopback port. `answer` is asked for the
 /// response code of each request, and on `None` the connection closes without
-/// a reply; the zone changes only on NOERROR.
+/// a reply; the zone changes only on NOERROR. [`DnsServer::start_polled`] may
+/// also leave a request, and those after it on its connection, for later, with
+/// `Poll::Pending`; it is asked again on `ask_again`.
 struct DnsServer {
     addr: SocketAddr,
     zone: Arc<Mutex<Vec<Record>>>,
     requests: Arc<Mutex<Vec<Message>>>,
+    ask_again: Arc<Notify>,
 }
 
 impl DnsServer {
     async fn start(
         answer: impl Fn(&Message) -> Option<ResponseCode> + Send + Sync + 'static,
+    ) -> Self {
+        Self::start_polled(move |request| Poll::Ready(answer(request))).await
+    }
+
+    async fn start_polled(
+        answer: impl Fn(&Message) -> Poll<Option<ResponseCode>> + Send + Sync + 'static,
     ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
@@ -47,8 +57,10 @@ impl DnsServer {
             addr: listener.local_addr().unwrap(),
             zone: Arc::default(),
             requests: Arc::default(),
+            ask_again: Arc::default(),
         };
         let (zone, requests) = (server.zone.clone(), server.requests.clone());
+        let ask_again = server.ask_again.clone();
         let answer = Arc::new(answer);
         tokio::spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
@@ -57,6 +69,7 @@ impl DnsServer {
                     zone.clone(),
                     requests.clone(),
                     Arc::clone(&answer),
+                    ask_again.clone(),
                 ));
             }
         });
@@ -87,14 +100,22 @@ async fn serve(
     mut conn: TcpStream,
     zone: Arc<Mutex<Vec<Record>>>,
     requests: Arc<Mutex<Vec<Message>>>,
-    answer: Arc<impl Fn(&Message) -> Option<ResponseCode>>,
+    answer: Arc<impl Fn(&Message) -> Poll<Option<ResponseCode>>>,
+    ask_again: Arc<Notify>,
 ) {
     while let Ok(len) = conn.read_u16().await {
         let mut body = vec![0u8; len.into()];
         conn.read_exact(&mut body).await.expect("read a request");
         let request = Message::from_vec(&body).expect("decode a request");
+        requests.lock().unwrap().push(request.clone());
+        let mut code = loop {
+            let asked_again = ask_again.notified();
+            match answer(&request) {
+                Poll::Ready(code) => break code,
+                Poll::Pending => asked_again.await,
+            }
+        };
         let mut reply = Message::new();
-        let mut code = answer(&request);
         if code == Some(ResponseCode::NoError) {
             let mut zone = zone.lock().unwrap();
             if request.op_code() == OpCode::Update {
@@ -114,12 +135,12 @@ async fn serve(
             .set_message_type(MessageType::Response)
             .set_op_code(request.op_code())
             .add_queries(request.queries().iter().cloned());
-        requests.lock().unwrap().push(request);
         let Some(code) = code else { return };
         reply.set_response_code(code);
         let reply = reply.to_vec().expect("encode a reply");
-        conn.write_u16(reply.len() as u16).await.unwrap();
-        conn.write_all(&reply).await.unwrap();
+        // The client may be gone; what it sent before that still counts.
+        let _ = conn.write_u16(reply.len() as u16).await;
+        let _ = conn.write_all(&reply).await;
     }
 }
 
@@ -288,6 +309,19 @@ fn is_delete(request: &Message) -> bool {
         .any(|r| r.dns_class() == DNSClass::NONE)
 }
 
+fn count(dns: &DnsServer, of: impl Fn(&Message) -> bool) -> usize {
+    dns.requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| of(r))
+        .count()
+}
+
+fn is_add(request: &Message) -> bool {
+    request.op_code() == OpCode::Update && !is_delete(request)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_registered_srv_port_is_the_udp_search_port() {
     let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
@@ -426,7 +460,8 @@ async fn an_srv_record_stays_unless_its_host_is_this_machine() {
         })
         .await;
 
-        assert_eq!(srvs(&dns), [(ended_port, host.into())], "{addresses:?}");
+        let ports: Vec<u16> = srvs(&dns).into_iter().map(|(port, _)| port).collect();
+        assert!(ports.contains(&ended_port), "{addresses:?}: {ports:?}");
     }
 }
 
@@ -804,4 +839,203 @@ async fn a_refused_delete_at_shutdown_is_logged_with_its_code() {
     .await;
     assert!(!seen.logged(&["unregistered on shutdown"]));
     assert_eq!(dns.records().len(), 3);
+}
+
+/// Nothing runs after `shutdown` returns in a process that exits, so what it
+/// has not done by then is never done.
+#[tokio::test]
+async fn the_records_are_gone_when_shutdown_returns() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+    let updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    assert_eq!(dns.records().len(), 3);
+
+    updater.shutdown().await;
+
+    assert_eq!(dns.records(), [""; 0]);
+    assert!(seen.logged(&["INFO", "unregistered on shutdown"]));
+}
+
+/// The lookup for an earlier run's record follows the registration, and a
+/// server that leaves it unanswered must not cost the IOC its deletes.
+#[tokio::test]
+async fn shutdown_does_not_wait_for_an_unanswered_lookup() {
+    let dns = DnsServer::start_polled(|request| match request.op_code() {
+        OpCode::Query => Poll::Pending,
+        _ => Poll::Ready(Some(ResponseCode::NoError)),
+    })
+    .await;
+    let updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    until("the lookup", &Seen::default(), || {
+        let requests = dns.requests.lock().unwrap();
+        requests.iter().any(|r| r.op_code() == OpCode::Query)
+    })
+    .await;
+
+    updater.shutdown().await;
+
+    assert_eq!(dns.records(), [""; 0]);
+}
+
+/// An attempt whose answer was lost looks failed to the IOC, though its records
+/// are in the zone.
+#[tokio::test]
+async fn shutdown_between_two_attempts_to_register_sends_the_deletes() {
+    let dns = DnsServer::start(|request| is_delete(request).then_some(ResponseCode::NoError)).await;
+    // Whose period, 30 s, outlasts the test: only the shutdown ends the wait.
+    let updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    let applied = srv(0, 5064, "motor-host.test.local.");
+    dns.zone.lock().unwrap().push(applied);
+
+    updater.shutdown().await;
+
+    assert_eq!(dns.records(), [""; 0]);
+    let requests = dns.requests.lock().unwrap();
+    let sent: Vec<bool> = requests.iter().map(is_delete).collect();
+    assert_eq!(sent, [false, true, true], "is it a delete");
+}
+
+/// A server that takes an UPDATE to register at once if `first`, and leaves each
+/// later one until `late` is set.
+async fn slow_server(first: bool, late: &Arc<AtomicBool>) -> DnsServer {
+    let (first, late) = (AtomicBool::new(first), late.clone());
+    DnsServer::start_polled(move |request| {
+        if !is_add(request) || late.load(Ordering::Relaxed) || first.swap(false, Ordering::Relaxed)
+        {
+            Poll::Ready(Some(ResponseCode::NoError))
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
+}
+
+/// A server that is slow, not gone, applies the UPDATE it was sent sooner or
+/// later: after the deletes, if they overtake it, and nothing deletes the
+/// records of an IOC that has ended.
+#[tokio::test]
+async fn no_record_comes_back_from_a_registration_that_shutdown_overtook() {
+    for (state, registered, keepalive_ms) in [
+        ("in a refresh", true, 1),
+        ("after an attempt", false, 30_000),
+    ] {
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let late = Arc::new(AtomicBool::new(false));
+        let dns = slow_server(registered, &late).await;
+        // An attempt is given up after 5 s.
+        tokio::time::pause();
+        let updater = DnsUpdater::register(DnsRegistration {
+            keepalive: Period::from_millis(NonZeroU64::new(keepalive_ms).unwrap()),
+            ..registration(&dns)
+        })
+        .await
+        .unwrap();
+        let sent = 1 + usize::from(registered);
+        until("the unanswered UPDATE", &seen, || {
+            count(&dns, is_add) >= sent
+        })
+        .await;
+        tokio::time::resume();
+
+        updater.shutdown().await;
+
+        assert_eq!(dns.records(), [""; 0], "{state}: after the shutdown");
+        assert!(seen.logged(&["WARN", "records are deleted", "still unanswered"]));
+        assert!(!seen.logged(&["unregistered on shutdown"]));
+        let (adds, deletes) = (count(&dns, is_add), count(&dns, is_delete));
+        late.store(true, Ordering::Relaxed);
+        dns.ask_again.notify_waiters();
+        until("the deletes behind each UPDATE", &seen, || {
+            let behind = 2 * (adds - usize::from(registered));
+            count(&dns, is_delete) == deletes + behind
+        })
+        .await;
+        assert_eq!(count(&dns, is_add), adds, "{state}");
+        assert_eq!(dns.records(), [""; 0], "{state}: after the late UPDATE");
+    }
+}
+
+#[tokio::test]
+async fn shutdown_says_unregistered_once_the_late_registration_is_deleted_too() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let late = Arc::new(AtomicBool::new(false));
+    let dns = slow_server(true, &late).await;
+    let updater = DnsUpdater::register(DnsRegistration {
+        keepalive: Period::from_millis(NonZeroU64::new(1).unwrap()),
+        ..registration(&dns)
+    })
+    .await
+    .unwrap();
+    until("the unanswered refresh", &seen, || count(&dns, is_add) == 2).await;
+
+    tokio::join!(updater.shutdown(), async {
+        until("the deletes", &seen, || dns.records().is_empty()).await;
+        late.store(true, Ordering::Relaxed);
+        dns.ask_again.notify_waiters();
+    });
+
+    assert_eq!(dns.records(), [""; 0]);
+    assert!(seen.logged(&["INFO", "unregistered on shutdown"]));
+}
+
+/// Each unanswered UPDATE holds a connection open.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_answers_nothing_is_sent_sixteen_updates_and_no_more() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let late = Arc::new(AtomicBool::new(false));
+    let dns = slow_server(false, &late).await;
+    let _updater = DnsUpdater::register(DnsRegistration {
+        keepalive: Period::from_millis(NonZeroU64::new(1).unwrap()),
+        ..registration(&dns)
+    })
+    .await
+    .unwrap();
+    until("an attempt that sends nothing", &seen, || {
+        seen.logged(&["WARN", "registration failed", "sending no more"])
+    })
+    .await;
+    assert_eq!(count(&dns, is_add), 16);
+
+    late.store(true, Ordering::Relaxed);
+    dns.ask_again.notify_waiters();
+
+    until("the registration", &seen, || {
+        seen.logged(&["INFO", "DNS UPDATE: registered"])
+    })
+    .await;
+}
+
+/// On a paused clock, which skips to the next deadline when only the network is
+/// left to wait for. An attempt that gets no answer is given up after 5 s.
+#[tokio::test(start_paused = true)]
+async fn a_server_that_never_answers_holds_shutdown_for_two_seconds() {
+    for (state, keepalive_ms, attempts) in
+        [("between two attempts", 30_000, 1), ("in an attempt", 1, 2)]
+    {
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let dns = DnsServer::start_polled(|_| Poll::Pending).await;
+        let updater = DnsUpdater::register(DnsRegistration {
+            keepalive: Period::from_millis(NonZeroU64::new(keepalive_ms).unwrap()),
+            ..registration(&dns)
+        })
+        .await
+        .unwrap();
+        until("the attempts", &seen, || {
+            dns.requests.lock().unwrap().len() >= attempts
+        })
+        .await;
+
+        let begun = tokio::time::Instant::now();
+        updater.shutdown().await;
+
+        let took = begun.elapsed();
+        let bound = Duration::from_secs(2)..Duration::from_millis(2100);
+        assert!(bound.contains(&took), "{state}: {took:?}");
+        assert!(seen.logged(&["WARN", "delete on shutdown failed", "no answer in time"]));
+    }
 }

@@ -36,7 +36,8 @@ pub(crate) fn copied_in<'a>(
         (!matches!(dst, FieldDesc::ScalarArray(_)) && value_matches_descriptor(src, dst).is_ok())
             .then_some(dst)
     });
-    copy_in(dst, cur, Src::of(src_ty, src)).ok().map(Cow::Owned)
+    let copied = Src::of(src_ty, src).and_then(|src| copy_in(dst, cur, src));
+    copied.ok().map(Cow::Owned)
 }
 
 /// Whether `v`, of type `d`, copies into a field of type `d` as itself:
@@ -78,8 +79,11 @@ fn copies_as_is(v: &PvField, d: &FieldDesc) -> bool {
         // comes out null.
         (PvField::Variant(vv), FieldDesc::Variant) => {
             vv.desc.is_some() != matches!(vv.value, PvField::Null)
+                && value_matches_descriptor(v, d).is_ok()
         }
-        (PvField::VariantArray(_), FieldDesc::VariantArray) => true,
+        (PvField::VariantArray(_), FieldDesc::VariantArray) => {
+            value_matches_descriptor(v, d).is_ok()
+        }
         _ => false,
     }
 }
@@ -408,6 +412,53 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// An `any` holding another type than it declares is no value of
+    /// either: nothing takes it, where the encoder would send a default.
+    #[test]
+    fn copy_in_field_refuses_an_any_not_holding_its_type() {
+        let any = VariantValue {
+            desc: Some(FieldDesc::Scalar(ScalarType::Double)),
+            value: PvField::Scalar(ScalarValue::String("abc".into())),
+        };
+        let one = PvField::Variant(Box::new(any.clone()));
+        let many = PvField::VariantArray(vec![Some(any)]);
+        let member = |t| vec![("m".to_string(), FieldDesc::Scalar(t))];
+        for (src, dst) in [
+            (&one, FieldDesc::Variant),
+            (&one, FieldDesc::Scalar(ScalarType::String)),
+            (
+                &one,
+                FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: member(ScalarType::Double),
+                },
+            ),
+            (&many, FieldDesc::VariantArray),
+            (
+                &many,
+                FieldDesc::UnionArray {
+                    struct_id: String::new(),
+                    variants: member(ScalarType::Double),
+                },
+            ),
+        ] {
+            assert_eq!(copy_in_field(&dst, None, None, src), None, "{dst}");
+        }
+        let typed_null = Some(VariantValue {
+            desc: Some(FieldDesc::Scalar(ScalarType::Double)),
+            value: PvField::Null,
+        });
+        assert_eq!(
+            copy_in_field(
+                &FieldDesc::VariantArray,
+                None,
+                None,
+                &PvField::VariantArray(vec![typed_null])
+            ),
+            Some(PvField::VariantArray(vec![None]))
+        );
     }
 
     /// Of a declared type, a union's member is copied into an `any` as

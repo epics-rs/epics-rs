@@ -29,9 +29,9 @@
 //! caught rather than coerced. An earlier revision compared only the
 //! outer shape (`struct_id` for a structure, length for an array) and
 //! let nested leaf mismatches reach the coercing fallback; that was
-//! the defect this closes. `Variant`/`VariantArray` are accepted as-is
-//! because the value carries its own descriptor (the encoder emits it
-//! inline rather than coercing to a fixed type). A `Null` value fits
+//! the defect this closes. An `any` brings its own descriptor, so what it
+//! holds is checked against that; one without a descriptor goes out as the
+//! null marker. A `Null` value fits
 //! only a `Variant`/Any slot — at every level, top-level or nested —
 //! where the wire is the 0xFF null marker; under any concrete
 //! descriptor it is rejected. pvxs allocates typed storage per member
@@ -40,7 +40,7 @@
 //! it to that descriptor's zero/default and pass fabricated data off
 //! as real — exactly the coercion this check refuses.
 
-use super::{FieldDesc, PvField, PvStructure, ScalarValue};
+use super::{FieldDesc, PvField, PvStructure, ScalarValue, VariantValue};
 
 /// Reason a value does not fit a descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -163,10 +163,10 @@ pub fn value_matches_descriptor(
             }
             Ok(())
         }
-        // Variant / VariantArray — pvxs Any/AnyA accepts any
-        // payload because the value carries its own descriptor.
-        (PvField::Variant(_), FieldDesc::Variant) => Ok(()),
-        (PvField::VariantArray(_), FieldDesc::VariantArray) => Ok(()),
+        (PvField::Variant(any), FieldDesc::Variant) => any_holds_its_type(any),
+        (PvField::VariantArray(items), FieldDesc::VariantArray) => {
+            items.iter().flatten().try_for_each(any_holds_its_type)
+        }
         // Null value with any descriptor: allowed only for an
         // unspecified Variant slot (pvxs writes 0xFF for null Any).
         (PvField::Null, FieldDesc::Variant) => Ok(()),
@@ -354,6 +354,13 @@ fn check_union_selector(
             selector,
             variants: variants.len(),
         }),
+    }
+}
+
+fn any_holds_its_type(any: &VariantValue) -> Result<(), ValueDescMismatch> {
+    match &any.desc {
+        Some(desc) => value_matches_descriptor(&any.value, desc),
+        None => Ok(()),
     }
 }
 
@@ -803,15 +810,35 @@ mod tests {
     }
 
     #[test]
-    fn variant_accepts_any_payload() {
-        // Variant carries its own descriptor; the encoder emits it
-        // inline, so any payload fits.
-        let desc = FieldDesc::Variant;
-        let value = PvField::Variant(Box::new(VariantValue {
-            desc: Some(FieldDesc::Scalar(ScalarType::Int)),
-            value: PvField::Scalar(ScalarValue::Int(3)),
-        }));
-        assert!(value_matches_descriptor(&value, &desc).is_ok());
+    fn an_any_fits_when_it_holds_the_type_it_declares() {
+        let any = |desc: Option<ScalarType>, value| VariantValue {
+            desc: desc.map(FieldDesc::Scalar),
+            value,
+        };
+        let string = PvField::Scalar(ScalarValue::String("abc".into()));
+        let int = PvField::Scalar(ScalarValue::Int(3));
+        let nested = VariantValue {
+            desc: Some(FieldDesc::Variant),
+            value: PvField::Variant(Box::new(any(Some(ScalarType::Double), string.clone()))),
+        };
+        for (held, fits) in [
+            (any(Some(ScalarType::Int), int.clone()), true),
+            (any(None, PvField::Null), true),
+            (any(None, int), true),
+            (any(Some(ScalarType::Double), string), false),
+            (any(Some(ScalarType::Double), PvField::Null), false),
+            (nested, false),
+        ] {
+            let one = PvField::Variant(Box::new(held.clone()));
+            let many = PvField::VariantArray(vec![None, Some(held)]);
+            for (value, desc) in [(one, FieldDesc::Variant), (many, FieldDesc::VariantArray)] {
+                assert_eq!(
+                    value_matches_descriptor(&value, &desc).is_ok(),
+                    fits,
+                    "{value:?}"
+                );
+            }
+        }
     }
 
     /// { value: Int, alarm { severity: Int, message: String } } — bits: 0

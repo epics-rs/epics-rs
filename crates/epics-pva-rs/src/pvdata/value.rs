@@ -256,18 +256,15 @@ impl Value {
             };
             let src_desc = other.desc_at(&path);
             if !matches!(src_desc, Some(FieldDesc::Structure { .. })) {
-                let out = copy_in(
-                    dst_desc,
-                    self.lookup_field(&path),
-                    Src::of(src_desc, src_field),
-                )
-                .map_err(|miss| match miss {
-                    Miss::NoField => ValueError::NoField(path.clone()),
-                    Miss::NoConvert => ValueError::NoConvert {
-                        path: path.clone(),
-                        target: dst_desc.to_string(),
-                    },
-                })?;
+                let out = Src::of(src_desc, src_field)
+                    .and_then(|src| copy_in(dst_desc, self.lookup_field(&path), src))
+                    .map_err(|miss| match miss {
+                        Miss::NoField => ValueError::NoField(path.clone()),
+                        Miss::NoConvert => ValueError::NoConvert {
+                            path: path.clone(),
+                            target: dst_desc.to_string(),
+                        },
+                    })?;
                 let _ = self.write_field(&path, out);
             }
             let _ = self.mark(&path);
@@ -907,8 +904,8 @@ fn first_of_type(variants: &[(String, FieldDesc)], ty: &FieldDesc) -> Option<usi
 }
 
 impl<'a> Src<'a> {
-    fn of(decl: Option<&'a FieldDesc>, v: &'a PvField) -> Self {
-        match v {
+    fn of(decl: Option<&'a FieldDesc>, v: &'a PvField) -> Result<Self, Miss> {
+        Ok(match v {
             PvField::Null => Src::Null,
             PvField::Structure(s) => Src::Struct(decl, s),
             PvField::Union {
@@ -922,11 +919,20 @@ impl<'a> Src<'a> {
                 };
                 Member::of(decl, *selector, variant_name, value)
             }
-            PvField::Variant(vv) => match &vv.desc {
-                Some(d) => Src::held(Some(d), &vv.value),
-                None => Src::Null,
-            },
+            PvField::Variant(vv) => Src::any(vv)?,
             _ => Src::Plain(decl, v),
+        })
+    }
+
+    /// What an `any` passes: the value it holds, which must be of the type
+    /// it declares, or null without either.
+    fn any(vv: &'a VariantValue) -> Result<Self, Miss> {
+        match &vv.desc {
+            Some(d) if !matches!(vv.value, PvField::Null) => {
+                super::value_matches_descriptor(&vv.value, d).map_err(|_| Miss::NoConvert)?;
+                Ok(Src::held(Some(d), &vv.value))
+            }
+            _ => Ok(Src::Null),
         }
     }
 
@@ -1088,7 +1094,6 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
             let (decl, arr) = array_src(src)?;
             match arr {
                 _ if is_empty_array(arr) => Ok(PvField::VariantArray(Vec::new())),
-                PvField::VariantArray(_) => Ok(arr.clone()),
                 PvField::UnionArray(items) => {
                     let Some(FieldDesc::UnionArray {
                         struct_id,
@@ -1172,7 +1177,7 @@ fn struct_in(
                 out.fields.len() - 1
             }
         };
-        out.fields[i].1 = copy_in(d, Some(&out.fields[i].1), Src::of(sdecl, sval))?;
+        out.fields[i].1 = copy_in(d, Some(&out.fields[i].1), Src::of(sdecl, sval)?)?;
     }
     Ok(out)
 }
@@ -1215,7 +1220,7 @@ fn union_in(
         }
         Src::Member(m) => {
             let i = m.index_in(variants).ok_or(Miss::NoConvert)?;
-            copy_in(&variants[i].1, None, Src::of(m.ty, m.value)).map(|v| select(i, v))
+            copy_in(&variants[i].1, None, Src::of(m.ty, m.value)?).map(|v| select(i, v))
         }
         Src::Struct(..) | Src::Held(..) => {
             let ty = src.ty().ok_or(Miss::NoConvert)?;
@@ -1287,11 +1292,8 @@ fn map_elems<T>(
             .iter()
             .map(|it| {
                 f(match it {
-                    Some(VariantValue {
-                        desc: Some(d),
-                        value,
-                    }) => Src::held(Some(d), value),
-                    _ => Src::Null,
+                    Some(vv) => Src::any(vv)?,
+                    None => Src::Null,
                 })
             })
             .collect(),

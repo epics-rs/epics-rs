@@ -183,11 +183,11 @@ pub fn format_raw(
             set: marked,
             path: "",
         };
-        for (name, child_desc) in fields {
+        for (name, child_desc, child_val) in members(fields, &s.fields) {
             if !root.covers(name) {
                 continue;
             }
-            if let Some(child_val) = s.get_field(name) {
+            if let Some(child_val) = child_val {
                 write_raw_field(&mut out, name, child_desc, child_val, 1, root.at(name));
             }
         }
@@ -395,12 +395,12 @@ fn write_raw_structure(
     } else {
         let _ = writeln!(out, "{indent}{id} {name}");
     }
-    for (n, child_desc) in fields {
+    for (n, child_desc, child_val) in members(fields, &s.fields) {
         let cpath = mask.child_path(n);
         if !mask.covers(&cpath) {
             continue;
         }
-        if let Some(child_val) = s.get_field(n) {
+        if let Some(child_val) = child_val {
             write_raw_field(out, n, child_desc, child_val, depth + 1, mask.at(&cpath));
         }
     }
@@ -428,10 +428,8 @@ fn write_raw_union_member(
     let member = if selector < 0 {
         None
     } else {
-        variants
-            .iter()
-            .find(|(n, _)| n == variant_name)
-            .map(|(_, d)| d.clone())
+        selected_variant(variants, selector, variant_name)
+            .cloned()
             // A value always knows its own shape even when the union
             // descriptor and the value disagree about the member name.
             .or_else(|| value.wire_descriptor())
@@ -1793,10 +1791,8 @@ fn tree_show_inline(
                 out.push('.');
                 out.push_str(variant_name);
                 out.push(' ');
-                let cdesc = variants
-                    .iter()
-                    .find(|(n, _)| n == variant_name)
-                    .map(|(_, d)| d.clone())
+                let cdesc = selected_variant(variants, *selector, variant_name)
+                    .cloned()
                     .unwrap_or_else(|| inner.descriptor());
                 tree_show(out, &cdesc, Some(inner), "", fmt, depth);
             }
@@ -1836,28 +1832,19 @@ fn tree_show_braced(
     depth: usize,
 ) {
     out.push_str(" {");
-    let children: Vec<(&String, &FieldDesc)> = match desc {
-        FieldDesc::Structure { fields, .. } | FieldDesc::StructureArray { fields, .. } => {
-            fields.iter().map(|(n, d)| (n, d)).collect()
-        }
-        FieldDesc::Union { variants, .. } | FieldDesc::UnionArray { variants, .. } => {
-            variants.iter().map(|(n, d)| (n, d)).collect()
-        }
-        _ => Vec::new(),
-    };
-    // A Structure WITH show_value supplies child values for the recursion;
-    // the !show_value union/array members carry no value.
-    let parent = match value {
-        Some(PvField::Structure(s)) => Some(s),
-        _ => None,
+    let children: &[(String, FieldDesc)] = match desc {
+        FieldDesc::Structure { fields, .. } | FieldDesc::StructureArray { fields, .. } => fields,
+        FieldDesc::Union { variants, .. } | FieldDesc::UnionArray { variants, .. } => variants,
+        _ => &[],
     };
     let mut first = true;
-    for (name, cdesc) in &children {
+    // A Structure WITH show_value supplies child values for the recursion;
+    // the !show_value union/array members carry no value.
+    for (name, cdesc, cval) in members(children, values_of(value)) {
         if first {
             out.push('\n');
         }
         out.push_str(&pvxs_indent(depth + 1));
-        let cval = parent.and_then(|s| s.get_field(name));
         tree_show(out, cdesc, cval, name, fmt, depth + 1);
         first = false;
     }
@@ -2021,10 +2008,8 @@ fn delta_field(
                     value: inner,
                 }) if *selector >= 0 => {
                     cprefix.push_str(variant_name);
-                    let d = variants
-                        .iter()
-                        .find(|(n, _)| n == variant_name)
-                        .map(|(_, d)| d.clone())
+                    let d = selected_variant(variants, *selector, variant_name)
+                        .cloned()
                         .unwrap_or_else(|| inner.descriptor());
                     (d, Some(inner.as_ref()))
                 }
@@ -2121,6 +2106,79 @@ fn delta_show_value(out: &mut String, value: Option<&PvField>, fmt: &ValueFmt) {
 
 // ── shared desc/value navigation ────────────────────────────────────────────
 
+/// The members of a type, each with the value that is its own. A type may
+/// repeat a name, so `get_field` would give every one of them the first value.
+fn members<'a>(
+    fields: &'a [(String, FieldDesc)],
+    values: &'a [(String, PvField)],
+) -> impl Iterator<Item = (&'a String, &'a FieldDesc, Option<&'a PvField>)> {
+    let mut pairing = Pairing::default();
+    fields.iter().enumerate().map(move |(i, (name, desc))| {
+        let value = pairing.find(fields, i, values).map(|at| &values[at].1);
+        (name, desc, value)
+    })
+}
+
+fn values_of(value: Option<&PvField>) -> &[(String, PvField)] {
+    match value {
+        Some(PvField::Structure(s)) => &s.fields,
+        _ => &[],
+    }
+}
+
+/// The type of a union's selected member, `None` when the union has no member
+/// `variant_name`.
+fn selected_variant<'a>(
+    variants: &'a [(String, FieldDesc)],
+    selector: i32,
+    variant_name: &str,
+) -> Option<&'a FieldDesc> {
+    let named = |v: &&(String, FieldDesc)| v.0 == variant_name;
+    usize::try_from(selector)
+        .ok()
+        .and_then(|at| variants.get(at))
+        .filter(named)
+        .or_else(|| variants.iter().find(named))
+        .map(|v| &v.1)
+}
+
+/// Pairs the members of one member list with another's: the nth member of a
+/// name with the nth of that name, which is the same position when both keep
+/// their type's order. A type may repeat a name, so a lookup by name alone
+/// takes one member for another.
+#[derive(Default)]
+struct Pairing {
+    /// Leading positions known to hold the same name in both lists.
+    same: usize,
+}
+
+impl Pairing {
+    /// The member of `there` that pairs with `here[i]`. One `Pairing` serves
+    /// one pair of lists.
+    fn find<A, B>(
+        &mut self,
+        here: &[(String, A)],
+        i: usize,
+        there: &[(String, B)],
+    ) -> Option<usize> {
+        while self.same <= i
+            && there
+                .get(self.same)
+                .is_some_and(|t| t.0 == here[self.same].0)
+        {
+            self.same += 1;
+        }
+        if i < self.same {
+            return Some(i);
+        }
+        let name = &here[i].0;
+        let nth = here[self.same..i].iter().filter(|m| m.0 == *name).count();
+        (self.same..there.len())
+            .filter(|&at| there[at].0 == *name)
+            .nth(nth)
+    }
+}
+
 /// The marked fields below a structure with their dotted paths and values,
 /// depth first (pvxs `Value::imarked`). The value is found beside its
 /// descriptor: a member name can hold a dot, so the path does not lead to it.
@@ -2143,15 +2201,11 @@ fn marked_fields<'a>(
         let FieldDesc::Structure { fields, .. } = desc else {
             return;
         };
-        for (name, child) in fields {
+        for (name, child, cval) in members(fields, values_of(value)) {
             let path = if prefix.is_empty() {
                 name.clone()
             } else {
                 format!("{prefix}.{name}")
-            };
-            let cval = match value {
-                Some(PvField::Structure(s)) => s.get_field(name),
-                _ => None,
             };
             let own = !whole && marked.is_some_and(|set| set.contains(&path));
             let is_struct = matches!(child, FieldDesc::Structure { .. });
@@ -3783,6 +3837,134 @@ mod tests {
             format_value(&desc, Some(&PvField::Structure(root)), &fmt, None, 0),
             "a.b int32_t = 5\ns.b.c int32_t = 6\n"
         );
+    }
+
+    /// `a int, b int, a string, s { a double, a double }, u union { x int,
+    /// x string }`, the union holding its second member.
+    fn repeated_names() -> (FieldDesc, PvField) {
+        let of = |t| FieldDesc::Scalar(t);
+        let nested = vec![
+            ("a".into(), of(ScalarType::Double)),
+            ("a".into(), of(ScalarType::Double)),
+        ];
+        let variants = vec![
+            ("x".into(), of(ScalarType::Int)),
+            ("x".into(), of(ScalarType::String)),
+        ];
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("a".into(), of(ScalarType::Int)),
+                ("b".into(), of(ScalarType::Int)),
+                ("a".into(), of(ScalarType::String)),
+                (
+                    "s".into(),
+                    FieldDesc::Structure {
+                        struct_id: String::new(),
+                        fields: nested.into(),
+                    },
+                ),
+                (
+                    "u".into(),
+                    FieldDesc::Union {
+                        struct_id: String::new(),
+                        variants,
+                    },
+                ),
+            ]
+            .into(),
+        };
+        let scalar = PvField::Scalar;
+        let mut s = PvStructure::new("");
+        s.fields = vec![
+            ("a".into(), scalar(ScalarValue::Double(3.5))),
+            ("a".into(), scalar(ScalarValue::Double(4.5))),
+        ];
+        let mut root = PvStructure::new("");
+        root.fields = vec![
+            ("a".into(), scalar(ScalarValue::Int(1))),
+            ("b".into(), scalar(ScalarValue::Int(2))),
+            ("a".into(), scalar(ScalarValue::String("two".into()))),
+            ("s".into(), PvField::Structure(s)),
+            (
+                "u".into(),
+                PvField::Union {
+                    selector: 1,
+                    variant_name: "x".into(),
+                    value: Box::new(scalar(ScalarValue::String("y".into()))),
+                },
+            ),
+        ];
+        (desc, PvField::Structure(root))
+    }
+
+    const REPEATED_RAW: &str = "PV structure \n    int a 1\n    int b 2\n    string a two\n    \
+         structure s\n        double a 3.5\n        double a 4.5\n    union u\n        \
+         string x y\n";
+
+    #[test]
+    fn every_mode_prints_each_member_of_a_repeated_name() {
+        let (desc, val) = repeated_names();
+        assert_eq!(format_raw("PV", &desc, &val, None), REPEATED_RAW);
+        assert_eq!(format_nt("PV", &desc, &val), REPEATED_RAW);
+        assert_eq!(
+            format_json("PV", &val, None),
+            "PV {a:1,b:2,a:\"two\",s:{a:3.5,a:4.5},u:\"y\"}\n"
+        );
+        let show = |format| {
+            let fmt = ValueFmt {
+                format,
+                array_limit: 0,
+                show_value: true,
+            };
+            format_value(&desc, Some(&val), &fmt, None, 0)
+        };
+        assert_eq!(
+            show(ValueFormat::Tree),
+            "struct {\n    int32_t a = 1\n    int32_t b = 2\n    string a = \"two\"\n    \
+             struct {\n        double a = 3.5\n        double a = 4.5\n    } s\n    \
+             union u.x string = \"y\"\n}\n"
+        );
+        assert_eq!(
+            show(ValueFormat::Delta),
+            "a int32_t = 1\nb int32_t = 2\na string = \"two\"\ns.a double = 3.5\n\
+             s.a double = 4.5\nu union\nu->x string = \"y\"\n"
+        );
+    }
+
+    #[test]
+    fn a_masked_print_gives_each_member_of_a_repeated_name_its_own_value() {
+        let (desc, val) = repeated_names();
+        let marked = ["a", "s.a"].map(String::from).into_iter().collect();
+        assert_eq!(
+            format_raw("PV", &desc, &val, Some(&marked)),
+            "PV structure \n    int a 1\n    string a two\n    structure s\n        \
+             double a 3.5\n        double a 4.5\n"
+        );
+        assert_eq!(
+            format_json("PV", &val, Some(&marked)),
+            "PV {a:1,a:\"two\",s:{a:3.5,a:4.5}}\n"
+        );
+        let delta = ValueFmt {
+            format: ValueFormat::Delta,
+            array_limit: 0,
+            show_value: true,
+        };
+        assert_eq!(
+            format_value(&desc, Some(&val), &delta, Some(&marked), 0),
+            "a int32_t = 1\na string = \"two\"\ns.a double = 3.5\ns.a double = 4.5\n"
+        );
+    }
+
+    #[test]
+    fn a_value_in_another_order_than_its_type_keeps_each_repeated_member() {
+        let (desc, val) = repeated_names();
+        let PvField::Structure(mut root) = val else {
+            unreachable!()
+        };
+        root.fields.swap(0, 1);
+        let val = PvField::Structure(root);
+        assert_eq!(format_raw("PV", &desc, &val, None), REPEATED_RAW);
     }
 
     /// The `Indented I(std::cout)` wrapper pvget/pvmonitor apply

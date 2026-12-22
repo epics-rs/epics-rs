@@ -1513,20 +1513,16 @@ impl SearchTransport {
 pub(crate) async fn run_search_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
     transport: SearchTransport,
-    nameserver_entries: Vec<super::AddrEntry>,
+    name_servers: NameServers,
     request_rx: mpsc::UnboundedReceiver<SearchRequest>,
     response_tx: mpsc::UnboundedSender<SearchResponse>,
     attempts: SearchAttempts,
-    conn_tmo: Duration,
 ) {
     let normal_tick = normal_tick_for(resolve_max_search_period_secs());
     run_engine(
         reactor,
         transport,
-        NameServers {
-            entries: nameserver_entries,
-            conn_tmo,
-        },
+        name_servers,
         request_rx,
         response_tx,
         attempts,
@@ -1560,9 +1556,6 @@ pub(crate) async fn run_search_engine(
 /// Returns the engine future rather than running it, so the empty-name-server
 /// refusal is observed by the caller **before** anything is spawned.
 ///
-/// `conn_tmo` is the caller's `EPICS_CA_CONN_TMO`, which every name-service
-/// circuit runs on, as C's read `cac::connTMO`.
-///
 /// Capability-only on every backend: `CaClient` binds UDP, so nothing in this
 /// crate calls it outside the gate tests. It was the sole engine on
 /// `exec_backend` while `SearchTransport` had no UDP variant there.
@@ -1578,21 +1571,17 @@ pub(crate) async fn run_search_engine(
 )]
 pub(crate) fn name_servers_only_search_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
-    nameserver_entries: Vec<super::AddrEntry>,
+    name_servers: NameServers,
     request_rx: mpsc::UnboundedReceiver<SearchRequest>,
     response_tx: mpsc::UnboundedSender<SearchResponse>,
     attempts: SearchAttempts,
-    conn_tmo: Duration,
 ) -> epics_base_rs::error::CaResult<impl std::future::Future<Output = ()> + Send + 'static> {
     let normal_tick = normal_tick_for(resolve_max_search_period_secs());
-    let transport = SearchTransport::name_servers_only(&nameserver_entries)?;
+    let transport = SearchTransport::name_servers_only(&name_servers.entries)?;
     Ok(run_engine(
         reactor,
         transport,
-        NameServers {
-            entries: nameserver_entries,
-            conn_tmo,
-        },
+        name_servers,
         request_rx,
         response_tx,
         attempts,
@@ -1600,11 +1589,52 @@ pub(crate) fn name_servers_only_search_engine(
     ))
 }
 
-/// The `EPICS_CA_NAME_SERVERS` circuits an engine opens, and the
-/// `EPICS_CA_CONN_TMO` they run on.
-struct NameServers {
+/// The `EPICS_CA_NAME_SERVERS` circuits an engine opens, the client's
+/// identity they announce and its `EPICS_CA_CONN_TMO` they run on, as C's
+/// read `cac::pUserName` and `cac::connTMO`.
+pub(crate) struct NameServers {
     entries: Vec<super::AddrEntry>,
+    identity: NameServerIdentity,
     conn_tmo: Duration,
+}
+
+impl NameServers {
+    pub(crate) fn new(
+        entries: Vec<super::AddrEntry>,
+        identity: super::types::ClientIdentitySlot,
+        conn_tmo: Duration,
+    ) -> Self {
+        let account = identity.read().user.clone();
+        Self {
+            entries,
+            identity: NameServerIdentity {
+                current: identity,
+                account,
+            },
+            conn_tmo,
+        }
+    }
+}
+
+/// Who a client says it is to a name server.
+#[derive(Clone)]
+struct NameServerIdentity {
+    current: super::types::ClientIdentitySlot,
+    /// The user name the client started with.
+    account: Vec<u8>,
+}
+
+impl NameServerIdentity {
+    /// The client's current identity. A capability token is not for a
+    /// name-service circuit, which is never under TLS: the account stands in
+    /// for it.
+    fn announced(&self) -> super::types::ClientIdentity {
+        let mut identity = self.current.read().clone();
+        if identity.user.starts_with(b"cap:") {
+            identity.user.clone_from(&self.account);
+        }
+        identity
+    }
 }
 
 async fn run_engine(
@@ -1634,14 +1664,19 @@ async fn run_engine(
         .unwrap_or(256)
         .max(8);
     let mut nameserver_send_txs: Vec<mpsc::Sender<Vec<u8>>> = Vec::new();
-    let NameServers { entries, conn_tmo } = name_servers;
+    let NameServers {
+        entries,
+        identity,
+        conn_tmo,
+    } = name_servers;
     for entry in entries {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(ns_queue_cap);
         nameserver_send_txs.push(tx);
         let resp_tx = tcp_response_tx.clone();
         let conn_reactor = reactor.clone();
+        let identity = identity.clone();
         reactor.spawn(async move {
-            run_nameserver_connection(conn_reactor, entry, rx, resp_tx, conn_tmo).await;
+            run_nameserver_connection(conn_reactor, entry, identity, rx, resp_tx, conn_tmo).await;
         });
     }
 
@@ -1769,6 +1804,7 @@ async fn sleep_until_due(due: Option<Instant>) {
 async fn run_nameserver_connection(
     reactor: epics_base_rs::runtime::task::Reactor,
     mut entry: super::AddrEntry,
+    identity: NameServerIdentity,
     mut outgoing_rx: mpsc::Receiver<Vec<u8>>,
     response_tx: mpsc::UnboundedSender<ParsedDatagram>,
     conn_tmo: Duration,
@@ -1816,6 +1852,7 @@ async fn run_nameserver_connection(
             &reactor,
             addr,
             super::transport::split_circuit(stream, conn_tmo),
+            &identity,
             &mut outgoing_rx,
             &response_tx,
             conn_tmo,
@@ -1901,6 +1938,7 @@ async fn serve_nameserver_circuit<R, W>(
     reactor: &epics_base_rs::runtime::task::Reactor,
     addr: SocketAddr,
     (mut reader, mut writer, mut watchdog): (R, W, super::transport::CircuitWatchdog),
+    identity: &NameServerIdentity,
     outgoing_rx: &mut mpsc::Receiver<Vec<u8>>,
     response_tx: &mpsc::UnboundedSender<ParsedDatagram>,
     conn_tmo: Duration,
@@ -1917,7 +1955,9 @@ where
     let mut version = CaHeader::new(CA_PROTO_VERSION);
     version.count = CA_MINOR_VERSION;
     handshake.extend_from_slice(&version.to_bytes());
-    let identity = super::types::ClientIdentity::from_os();
+    // Never `ClientIdentity::from_os` here: a slow name service would hold
+    // every circuit this thread runs.
+    let identity = identity.announced();
     // extended-form headers when the USER / hostname
     // payload exceeds 16-bit postsize (libca's
     // `insertRequestHeader` parity). See the matching note in
@@ -2958,6 +2998,16 @@ mod tests {
     /// `refresh_dns` is a no-op for it.
     fn ns_entry(addr: SocketAddr) -> crate::client::AddrEntry {
         crate::client::AddrEntry::new(addr, None, addr.port())
+    }
+
+    fn name_servers(entries: Vec<crate::client::AddrEntry>, conn_tmo: Duration) -> NameServers {
+        let identity = crate::client::types::ClientIdentity::from_os();
+        let identity = std::sync::Arc::new(parking_lot::RwLock::new(identity));
+        NameServers::new(entries, identity, conn_tmo)
+    }
+
+    fn identity() -> NameServerIdentity {
+        name_servers(vec![], Duration::ZERO).identity
     }
 
     /// C `getNTimers` (`udpiiu.cpp:96-111`) caps the search-timer ladder at 18
@@ -4659,10 +4709,7 @@ mod tests {
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
             transport,
-            NameServers {
-                entries: Vec::new(),
-                conn_tmo: crate::client::transport::TEST_CONN_TMO,
-            },
+            name_servers(vec![], crate::client::transport::TEST_CONN_TMO),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
@@ -4742,10 +4789,7 @@ mod tests {
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
             transport,
-            NameServers {
-                entries: Vec::new(),
-                conn_tmo: crate::client::transport::TEST_CONN_TMO,
-            },
+            name_servers(vec![], crate::client::transport::TEST_CONN_TMO),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
@@ -4822,10 +4866,7 @@ mod tests {
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
             transport,
-            NameServers {
-                entries: Vec::new(),
-                conn_tmo: crate::client::transport::TEST_CONN_TMO,
-            },
+            name_servers(vec![], crate::client::transport::TEST_CONN_TMO),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
@@ -4950,6 +4991,7 @@ mod tests {
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
             stale,
+            identity(),
             out_rx,
             resp_tx,
             crate::client::transport::TEST_CONN_TMO,
@@ -5041,11 +5083,13 @@ mod tests {
         let engine = name_servers_only_search_engine(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
-            vec![ns_entry(ns_addr)],
+            name_servers(
+                vec![ns_entry(ns_addr)],
+                crate::client::transport::TEST_CONN_TMO,
+            ),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
-            crate::client::transport::TEST_CONN_TMO,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let engine_handle = tokio::spawn(engine);
@@ -5123,6 +5167,7 @@ mod tests {
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
             ns_entry(addr),
+            identity(),
             out_rx,
             resp_tx,
             Duration::from_secs(1),
@@ -5237,11 +5282,10 @@ mod tests {
         let engine = name_servers_only_search_engine(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
-            vec![ns_entry(ns_addr)],
+            name_servers(vec![ns_entry(ns_addr)], conn_tmo),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
-            conn_tmo,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let _engine_handle = tokio::spawn(engine);
@@ -5336,11 +5380,10 @@ mod tests {
         let engine = name_servers_only_search_engine(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
-            vec![ns_entry(ns_addr)],
+            name_servers(vec![ns_entry(ns_addr)], conn_tmo),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
-            conn_tmo,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let _engine_handle = tokio::spawn(engine);
@@ -5472,6 +5515,7 @@ mod tests {
                 &circuit_reactor,
                 ns_addr,
                 (reader, window.gate(writer), watchdog),
+                &identity(),
                 &mut outgoing_rx,
                 &resp_tx,
                 conn_tmo,
@@ -5529,6 +5573,7 @@ mod tests {
                 &circuit_reactor,
                 ns_addr,
                 (reader, window.gate(writer), watchdog),
+                &identity(),
                 &mut outgoing_rx,
                 &resp_tx,
                 conn_tmo,
@@ -5590,6 +5635,7 @@ mod tests {
                 &circuit_reactor,
                 ns_addr,
                 (reader, window.gate(writer), watchdog),
+                &identity(),
                 &mut outgoing_rx,
                 &resp_tx,
                 conn_tmo,
@@ -5677,6 +5723,7 @@ mod tests {
                 &circuit_reactor,
                 ns_addr,
                 crate::client::transport::split_circuit(stream, conn_tmo),
+                &identity(),
                 &mut outgoing_rx,
                 &resp_tx,
                 conn_tmo,
@@ -5835,11 +5882,13 @@ mod tests {
         let engine = name_servers_only_search_engine(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
-            vec![ns_entry(ns_addr)],
+            name_servers(
+                vec![ns_entry(ns_addr)],
+                crate::client::transport::TEST_CONN_TMO,
+            ),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
-            crate::client::transport::TEST_CONN_TMO,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let engine_handle = tokio::spawn(engine);
@@ -5964,11 +6013,13 @@ mod tests {
         let (resp_tx, mut resp_rx) = mpsc::unbounded_channel();
         let engine = name_servers_only_search_engine(
             reactor.clone(),
-            vec![ns_entry(ns_addr)],
+            name_servers(
+                vec![ns_entry(ns_addr)],
+                crate::client::transport::TEST_CONN_TMO,
+            ),
             req_rx,
             resp_tx,
             std::sync::Arc::new(dashmap::DashMap::new()),
-            crate::client::transport::TEST_CONN_TMO,
         )
         .expect("name-servers-only engine must build with a non-empty NS list");
         let engine_handle = reactor.spawn(engine);

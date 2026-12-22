@@ -857,6 +857,8 @@ impl CaClient {
         let (coord_tx, coord_rx) = mpsc::unbounded_channel();
 
         let search_attempts: types::SearchAttempts = Arc::new(dashmap::DashMap::new());
+        let client_identity: types::ClientIdentitySlot =
+            Arc::new(parking_lot::RwLock::new(types::ClientIdentity::from_os()));
         // Which search engine this client gets is a property of its
         // *configuration*, and of nothing else. The ordinary engine has the
         // UDP SEARCH socket and *additionally* uses any
@@ -878,11 +880,10 @@ impl CaClient {
         let search_task = reactor.spawn(search::run_search_engine(
             reactor.clone(),
             search_transport,
-            nameserver_entries,
+            search::NameServers::new(nameserver_entries, client_identity.clone(), conn_tmo),
             search_rx,
             search_resp_tx,
             search_attempts.clone(),
-            conn_tmo,
         ));
 
         // Wire each discovery backend's live-update stream into the
@@ -913,8 +914,6 @@ impl CaClient {
         let in_flight = InFlightOps::new();
         let cid_alloc = CidAllocator::new();
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());
-        let client_identity: types::ClientIdentitySlot =
-            Arc::new(parking_lot::RwLock::new(types::ClientIdentity::from_os()));
         // The coordinator owns the thread, so its lane ends only after the
         // last callback the coordinator queues.
         let callback_thread = callbacks::CallbackThread::start(&reactor)?;

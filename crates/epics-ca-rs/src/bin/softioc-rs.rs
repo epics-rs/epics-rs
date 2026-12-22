@@ -103,19 +103,21 @@ struct Args {
     verbose: bool,
 
     /// EXPERIMENTAL Rust-only TLS: server certificate chain (PEM).
-    /// Both --tls-cert and --tls-key are required to enable TLS.
+    /// Both a certificate and a key are required to enable TLS.
     /// Falls back to EPICS_CAS_TLS_CERT_FILE env var if not set.
     /// Setting these makes the IOC unreachable from C tools.
     #[arg(long = "tls-cert", value_name = "PEM_FILE")]
     tls_cert: Option<String>,
 
     /// EXPERIMENTAL Rust-only TLS: server private key (PEM).
+    /// Falls back to EPICS_CAS_TLS_KEY_FILE env var if not set.
     #[arg(long = "tls-key", value_name = "PEM_FILE")]
     tls_key: Option<String>,
 
     /// EXPERIMENTAL Rust-only TLS: client CA bundle (PEM). When set,
     /// the server requires mTLS — connections without a valid client
     /// cert from this trust pool are rejected.
+    /// Falls back to EPICS_CAS_TLS_CLIENT_CA_FILE env var if not set.
     #[arg(long = "tls-client-ca", value_name = "PEM_FILE")]
     tls_client_ca: Option<String>,
 
@@ -1219,31 +1221,24 @@ struct ServerOptions {
 impl ServerOptions {
     /// Every way argv can be wrong about the server, decided here.
     fn from_args(args: &Args) -> CaResult<Self> {
-        // CLI-supplied TLS overrides any EPICS_CAS_TLS_* env vars; if both
-        // CLI flags are absent the server picks them up from the env at
-        // run() time. Mismatched (only --tls-cert OR only --tls-key) is a
-        // hard error.
+        // With no TLS flag the server reads the environment when it is
+        // built, after the script that may set it.
         #[cfg(feature = "experimental-rust-tls")]
-        let tls = match (&args.tls_cert, &args.tls_key) {
-            (Some(cert_path), Some(key_path)) => {
-                let chain = epics_ca_rs::tls::load_certs(cert_path)?;
-                let key = epics_ca_rs::tls::load_private_key(key_path)?;
-                Some(if let Some(ref ca_path) = args.tls_client_ca {
-                    let roots = epics_ca_rs::tls::load_root_store(ca_path)?;
-                    epics_ca_rs::tls::TlsConfig::server_mtls_from_pem(chain, key, roots).map_err(
-                        |e| epics_base_rs::error::CaError::InvalidValue(format!("TLS: {e}")),
-                    )?
-                } else {
-                    epics_ca_rs::tls::TlsConfig::server_from_pem(chain, key).map_err(|e| {
-                        epics_base_rs::error::CaError::InvalidValue(format!("TLS: {e}"))
+        let tls = {
+            let flags = [&args.tls_cert, &args.tls_key, &args.tls_client_ca];
+            let [cert, key, client_ca] =
+                flags.map(|flag| flag.as_ref().map(std::path::PathBuf::from));
+            if flags.iter().any(|flag| flag.is_some()) {
+                epics_ca_rs::tls::TlsPaths::or_env(cert, key, client_ca)
+                    .and_then(|paths| paths.map(|paths| paths.load()).transpose())
+                    .map_err(|e| {
+                        epics_base_rs::error::CaError::InvalidValue(format!(
+                            "--tls-cert, --tls-key, --tls-client-ca: {e}"
+                        ))
                     })?
-                })
-            }
-            (None, None) => None, // env-based or plaintext
-            _ => {
-                return Err(epics_base_rs::error::CaError::InvalidValue(
-                    "--tls-cert and --tls-key must both be set or both unset".into(),
-                ));
+                    .map(epics_ca_rs::tls::TlsConfig::Server)
+            } else {
+                None
             }
         };
         #[cfg(not(feature = "experimental-rust-tls"))]

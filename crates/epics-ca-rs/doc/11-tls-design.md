@@ -84,7 +84,10 @@ softioc-rs \
     --tls-client-ca /etc/epics/clients.pem    # optional, enables mTLS
 ```
 
-CLI flags take precedence over env vars. Without the
+Each CLI flag takes precedence over its env var, and a file not given on
+the command line still comes from the environment: `--tls-cert` and
+`--tls-key` beside `EPICS_CAS_TLS_CLIENT_CA_FILE` serve mTLS. The rules
+above apply to the resulting set. Without the
 `experimental-rust-tls` feature, passing any `--tls-*` flag is an
 error.
 

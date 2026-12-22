@@ -164,3 +164,69 @@ async fn a_server_with_tls_from_the_environment_reloads_its_files() {
     assert!(server.reload_tls().is_err());
     assert!(answers(port, &new, None).await, "the config is kept");
 }
+
+/// softioc-rs with `args`, its server up, serving TCP on `port`. Killed on
+/// drop.
+struct Ioc(std::process::Child);
+
+impl Drop for Ioc {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn softioc(port: u16, args: &[&str], env: &[(&str, &str)]) -> Ioc {
+    use std::io::BufRead;
+    // The server starts in iocInit, which runs only over a loaded database.
+    let mut db = NamedTempFile::new().unwrap();
+    writeln!(db, "record(ai, \"TLS:AI\") {{}}").unwrap();
+    let (out, writer) = std::io::pipe().unwrap();
+    let child = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
+        .args(["-d", path(&db)])
+        .args(args)
+        .env("EPICS_CA_SERVER_PORT", port.to_string())
+        .envs(env.iter().copied())
+        // Held open: at EOF the shell ends and the IOC exits.
+        .stdin(std::process::Stdio::piped())
+        .stdout(writer.try_clone().unwrap())
+        .stderr(writer)
+        .spawn()
+        .expect("spawn softioc-rs");
+    let ioc = Ioc(child);
+    let up = std::io::BufReader::new(out)
+        .lines()
+        .map_while(Result::ok)
+        .any(|line| line.contains("iocRun: All initialization complete"));
+    assert!(up, "softioc-rs ended before iocRun");
+    ioc
+}
+
+#[test]
+fn a_client_ca_flag_without_a_certificate_exits_2() {
+    let ca = pem();
+    let out = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"))
+        .args(["--port", "0", "--tls-client-ca", path(&ca.cert)])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_client_ca_of_the_environment_binds_a_certificate_of_the_command_line() {
+    let Some([port]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp],
+        own_process::ca_search,
+    ) else {
+        return;
+    };
+    let (own, client) = (pem(), pem());
+    let _ioc = softioc(
+        port,
+        &["--tls-cert", path(&own.cert), "--tls-key", path(&own.key)],
+        &[(CLIENT_CA, path(&client.cert))],
+    );
+    assert!(!answers(port, &own, None).await);
+    assert!(answers(port, &own, Some(&client)).await);
+}

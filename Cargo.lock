@@ -1402,6 +1402,7 @@ dependencies = [
  "rtems-exec-gate",
  "rustls",
  "rustls-pemfile",
+ "rustls-webpki",
  "serde_json",
  "serial_test",
  "sha1 0.10.7",

@@ -305,32 +305,10 @@ pub(crate) async fn serve_listener(
                                 .await
                             {
                                 Ok(Ok(tls_stream)) => {
-                                    // derive the peer's x509 identity from
-                                    // the *verified* certificate chain before
-                                    // splitting the stream. rustls only
-                                    // exposes `peer_certificates()` on the
-                                    // whole `TlsStream`, and the chain has
-                                    // already passed `WebPkiClientVerifier`,
-                                    // so this is the cryptographically-checked
-                                    // identity (pvxs `fill_credentials`).
-                                    //
-                                    // use trust_roots so that `authority`
-                                    // is populated even when the peer sends a
-                                    // partial chain (leaf-only or leaf+CA),
-                                    // matching pvxs SSL_get0_verified_chain.
-                                    let x509_id = {
-                                        let (_, conn) = tls_stream.get_ref();
-                                        let roots =
-                                            cfg.tls.as_ref().map(|t| t.trust_roots.as_ref());
-                                        conn.peer_certificates().and_then(|chain| match roots {
-                                            Some(r) => {
-                                                crate::auth::x509_credentials_from_chain_with_roots(
-                                                    chain, r,
-                                                )
-                                            }
-                                            None => crate::auth::x509_credentials_from_chain(chain),
-                                        })
-                                    };
+                                    let x509_id = cfg.tls.as_ref().and_then(|tls| {
+                                        let chain = tls_stream.get_ref().1.peer_certificates()?;
+                                        tls.peer_credentials(chain)
+                                    });
                                     let (r, w) = tokio::io::split(tls_stream);
                                     handle_connection_io(
                                         conn_reactor,

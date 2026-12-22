@@ -80,6 +80,39 @@ fn make_leaf(
     (cert_der, key_der)
 }
 
+// Build a CA with the given CommonName, signed by `ca`.
+fn make_intermediate(
+    cn: &str,
+    ca: &rcgen::Certificate,
+    ca_key: &rcgen::KeyPair,
+) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let mut params = rcgen::CertificateParams::new(Vec::new()).expect("intermediate params");
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, cn);
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let key = rcgen::KeyPair::generate().expect("intermediate key");
+    let cert = params
+        .signed_by(&key, ca, ca_key)
+        .expect("intermediate signed");
+    (cert, key)
+}
+
+/// A client that trusts `trusted` and presents `identity`.
+fn client_config(trusted: &[&rcgen::Certificate], identity: Option<Identity>) -> TlsClientConfig {
+    let trust_roots = roots_of(trusted);
+    let builder = ClientConfig::builder().with_root_certificates(trust_roots.clone());
+    let config = match identity {
+        Some(Identity { chain, key }) => builder.with_client_auth_cert(chain, key).unwrap(),
+        None => builder.with_no_client_auth(),
+    };
+    TlsClientConfig {
+        config: Arc::new(config),
+        trust_roots,
+    }
+}
+
 #[derive(Clone)]
 struct StaticSource {
     inner: Arc<parking_lot::Mutex<std::collections::HashMap<RecordName, PvField>>>,
@@ -176,11 +209,13 @@ async fn tls_client_to_tls_server_full_handshake() {
     // Build client-side TLS config trusting the server cert.
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
+    let roots = Arc::new(roots);
     let client_cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth();
     let client_tls = Arc::new(TlsClientConfig {
         config: Arc::new(client_cfg),
+        trust_roots: roots,
     });
 
     // Server source.
@@ -252,11 +287,13 @@ async fn tls_server_binds_dedicated_tls_port_distinct_from_plaintext() {
 
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
+    let roots = Arc::new(roots);
     let client_cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth();
     let client_tls = Arc::new(TlsClientConfig {
         config: Arc::new(client_cfg),
+        trust_roots: roots,
     });
 
     let source = Arc::new(StaticSource::new());
@@ -400,11 +437,13 @@ async fn disable_plaintext_server_refuses_plain_but_serves_tls() {
 
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
+    let roots = Arc::new(roots);
     let client_cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth();
     let client_tls = Arc::new(TlsClientConfig {
         config: Arc::new(client_cfg),
+        trust_roots: roots,
     });
 
     let source = Arc::new(StaticSource::new());
@@ -469,7 +508,8 @@ async fn mtls_client_cert_populates_x509_credentials() {
     // client cert verified against the CA.
     let mut client_ca_roots = RootCertStore::empty();
     client_ca_roots.add(ca_der.clone()).unwrap();
-    let client_verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(client_ca_roots))
+    let client_ca_roots = Arc::new(client_ca_roots);
+    let client_verifier = rustls::server::WebPkiClientVerifier::builder(client_ca_roots.clone())
         .build()
         .expect("client verifier");
     let server_cfg = ServerConfig::builder()
@@ -479,18 +519,20 @@ async fn mtls_client_cert_populates_x509_credentials() {
     let server_tls = Arc::new(TlsServerConfig {
         config: Arc::new(server_cfg),
         require_client_cert: true,
-        trust_roots: Arc::new(RootCertStore::empty()),
+        trust_roots: client_ca_roots,
     });
 
     // Client: trust the CA, present its own leaf chain (leaf + root).
     let mut server_ca_roots = RootCertStore::empty();
     server_ca_roots.add(ca_der.clone()).unwrap();
+    let server_ca_roots = Arc::new(server_ca_roots);
     let client_cfg = ClientConfig::builder()
-        .with_root_certificates(server_ca_roots)
+        .with_root_certificates(server_ca_roots.clone())
         .with_client_auth_cert(vec![client_cert, ca_der.clone()], client_key)
         .expect("client tls config");
     let client_tls = Arc::new(TlsClientConfig {
         config: Arc::new(client_cfg),
+        trust_roots: server_ca_roots,
     });
 
     let source = Arc::new(StaticSource::new());
@@ -599,12 +641,14 @@ async fn mtls_partial_chain_authority_resolved_from_trust_roots() {
     // Client sends only [leaf] — NO root CA in the chain (partial-chain scenario).
     let mut server_ca_roots = RootCertStore::empty();
     server_ca_roots.add(ca_der.clone()).unwrap();
+    let server_ca_roots = Arc::new(server_ca_roots);
     let client_cfg = ClientConfig::builder()
-        .with_root_certificates(server_ca_roots)
+        .with_root_certificates(server_ca_roots.clone())
         .with_client_auth_cert(vec![client_cert], client_key)
         .expect("client tls config");
     let client_tls = Arc::new(TlsClientConfig {
         config: Arc::new(client_cfg),
+        trust_roots: server_ca_roots,
     });
 
     let source = Arc::new(StaticSource::new());
@@ -701,11 +745,13 @@ async fn client_extracts_server_x509_identity() {
 
     let mut roots = RootCertStore::empty();
     roots.add(ca_der.clone()).unwrap();
+    let roots = Arc::new(roots);
     let client_cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth();
     let client_tls = Arc::new(TlsClientConfig {
         config: Arc::new(client_cfg),
+        trust_roots: roots,
     });
 
     let source = Arc::new(StaticSource::new());
@@ -840,11 +886,13 @@ async fn pva_tls_nameserver_mixed_mode_listener() {
     // ── TLS client ────────────────────────────────────────────────────────────
     let mut roots = RootCertStore::empty();
     roots.add(cert).unwrap();
+    let roots = Arc::new(roots);
     let client_cfg = ClientConfig::builder()
-        .with_root_certificates(roots)
+        .with_root_certificates(roots.clone())
         .with_no_client_auth();
     let client_tls = Arc::new(TlsClientConfig {
         config: Arc::new(client_cfg),
+        trust_roots: roots,
     });
     let tls_client = PvaClient::builder()
         .timeout(Duration::from_secs(3))
@@ -883,5 +931,165 @@ async fn pva_tls_nameserver_mixed_mode_listener() {
         other => panic!("plain client: expected NTScalar, got {other:?}"),
     }
 
+    server.stop();
+}
+
+/// The certificates a peer presents, leaf first, and the leaf's key.
+struct Identity {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+}
+
+fn roots_of(cas: &[&rcgen::Certificate]) -> Arc<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    for ca in cas {
+        roots.add(ca.der().clone()).unwrap();
+    }
+    Arc::new(roots)
+}
+
+/// The `(method, account, authority)` a server trusting `trusted` derives
+/// for a client presenting `client`.
+async fn client_as_server_sees_it(
+    trusted: &[&rcgen::Certificate],
+    client: Identity,
+) -> (String, String, String) {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (site_ca, site_key) = make_ca("Server Site CA");
+    let (server_cert, server_key) = make_leaf("pva-test-server", &site_ca, &site_key);
+
+    let trust_roots = roots_of(trusted);
+    let verifier = rustls::server::WebPkiClientVerifier::builder(trust_roots.clone())
+        .build()
+        .unwrap();
+    let server_tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![server_cert], server_key)
+                .unwrap(),
+        ),
+        require_client_cert: true,
+        trust_roots,
+    };
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let auth_complete: AuthCompleteHook = Arc::new(move |_peer, cred| {
+        let _ = seen_tx.send((
+            cred.method.clone(),
+            cred.account.to_string(),
+            cred.authority.clone(),
+        ));
+    });
+    let source = Arc::new(StaticSource::new());
+    source.put("WHO:PV", 1.0).await;
+    let server = PvaServer::start(
+        source,
+        PvaServerConfig {
+            tls: Some(Arc::new(server_tls)),
+            auth_complete: Some(auth_complete),
+            ..PvaServerConfig::isolated()
+        },
+    )
+    .expect("server start");
+
+    let client = PvaClient::builder()
+        .timeout(Duration::from_secs(5))
+        .server_addr(server.tcp_addr())
+        .with_tls(Arc::new(client_config(&[&site_ca], Some(client))))
+        .build();
+    client.pvget("WHO:PV").await.expect("the client is trusted");
+    let seen = seen_rx.recv().await.expect("the server resolved the peer");
+    server.stop();
+    seen
+}
+
+/// A certificate for `cn` issued by `ca`, with the issuers it is sent with.
+fn issued_by(
+    cn: &str,
+    (ca, ca_key): (&rcgen::Certificate, &rcgen::KeyPair),
+    sent_along: Vec<CertificateDer<'static>>,
+) -> Identity {
+    let (leaf, key) = make_leaf(cn, ca, ca_key);
+    Identity {
+        chain: std::iter::once(leaf).chain(sent_along).collect(),
+        key,
+    }
+}
+
+/// The authority names the CA that vouched for the client. A root the
+/// client made itself and sent along vouches for nobody.
+#[tokio::test]
+async fn a_root_the_client_sends_along_is_not_its_authority() {
+    let (site, site_key) = make_ca("Site A CA");
+    let (fake, _) = make_ca("Ops Root CA");
+    let mallory = issued_by("mallory", (&site, &site_key), vec![fake.der().clone()]);
+    let seen = client_as_server_sees_it(&[&site], mallory).await;
+    assert_eq!(seen, ("x509".into(), "mallory".into(), "Site A CA".into()));
+}
+
+/// A name is not a signature: with both CAs trusted, a certificate whose
+/// issuer only reads "Ops Root CA" does not move the client under that CA.
+#[tokio::test]
+async fn an_issuer_name_the_client_sends_along_is_not_its_authority() {
+    let (site, site_key) = make_ca("Site A CA");
+    let (ops, _) = make_ca("Ops Root CA");
+    let (fake_ops, fake_ops_key) = make_ca("Ops Root CA");
+    let (junk, _) = make_leaf("junk", &fake_ops, &fake_ops_key);
+    let mallory = issued_by("mallory", (&site, &site_key), vec![junk]);
+    let seen = client_as_server_sees_it(&[&site, &ops], mallory).await;
+    assert_eq!(seen, ("x509".into(), "mallory".into(), "Site A CA".into()));
+}
+
+/// The path runs through the intermediate the client sends to the root the
+/// server holds.
+#[tokio::test]
+async fn an_intermediate_leads_to_the_root_the_server_trusts() {
+    let (site, site_key) = make_ca("Site A CA");
+    let (group, group_key) = make_intermediate("Group CA", &site, &site_key);
+    let alice = issued_by("alice", (&group, &group_key), vec![group.der().clone()]);
+    let seen = client_as_server_sees_it(&[&site], alice).await;
+    assert_eq!(seen, ("x509".into(), "alice".into(), "Site A CA".into()));
+}
+
+/// What `pvinfo-rs -v` prints: the CA that vouched for the server, not one
+/// the server sends along.
+#[tokio::test]
+async fn a_root_the_server_sends_along_is_not_its_authority() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (site, site_key) = make_ca("Site A CA");
+    let (fake, _) = make_ca("Ops Root CA");
+    let Identity { chain, key } = issued_by(
+        "pva-test-server",
+        (&site, &site_key),
+        vec![fake.der().clone()],
+    );
+    let source = Arc::new(StaticSource::new());
+    source.put("WHO:PV", 1.0).await;
+    let server = PvaServer::start(
+        source,
+        PvaServerConfig {
+            tls: Some(Arc::new(TlsServerConfig {
+                config: Arc::new(
+                    ServerConfig::builder()
+                        .with_no_client_auth()
+                        .with_single_cert(chain, key)
+                        .unwrap(),
+                ),
+                require_client_cert: false,
+                trust_roots: Arc::new(RootCertStore::empty()),
+            })),
+            ..PvaServerConfig::isolated()
+        },
+    )
+    .expect("server start");
+    let client = PvaClient::builder()
+        .timeout(Duration::from_secs(5))
+        .server_addr(server.tcp_addr())
+        .with_tls(Arc::new(client_config(&[&site], None)))
+        .build();
+    let (_, _, seen) = client.pvinfo_full_with_credentials("WHO:PV").await.unwrap();
+    let seen = seen.expect("a pvas:// server has an identity");
+    assert_eq!(seen.account, "pva-test-server");
+    assert_eq!(seen.authority, "Site A CA");
     server.stop();
 }

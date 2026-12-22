@@ -37,10 +37,7 @@ pub use plain::{authnz_default_host, authnz_default_user, osd_get_roles, posix_g
 pub use x509::X509Credentials;
 
 #[cfg(feature = "tls")]
-pub use tls::{
-    TlsClientConfig, TlsConfigError, TlsServerConfig, x509_credentials_from_chain,
-    x509_credentials_from_chain_with_roots,
-};
+pub use tls::{TlsClientConfig, TlsConfigError, TlsServerConfig};
 
 /// Server-side TLS configuration — uninhabited without the `tls` feature.
 ///

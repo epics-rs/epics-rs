@@ -55,8 +55,10 @@ For `"anonymous"`, no payload follows the method string. The server
 still gets the connection's peer-addr for logging.
 
 For `"x509"` (when mTLS is in effect), the payload is empty: the
-server-side identity comes from the verified client cert, surfaced
-on the TLS layer (`auth/tls.rs::identity_from_cert`).
+server-side identity comes from the verified client cert
+(`TlsServerConfig::peer_credentials`): the account is the CommonName of
+the client's certificate, the authority that of the root in
+`trust_roots` it was verified against.
 
 ## TLS (transport layer)
 

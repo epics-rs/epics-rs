@@ -68,9 +68,11 @@ use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, TrustAnchor, UnixTime};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use webpki::{EndEntityCert, KeyUsage};
 use x509_parser::prelude::FromDer as _;
 
 #[derive(Debug, thiserror::Error)]
@@ -130,16 +132,17 @@ pub enum TlsConfigError {
 pub struct TlsServerConfig {
     pub config: Arc<ServerConfig>,
     pub require_client_cert: bool,
-    /// trust anchors used to resolve the root CA's CN when the peer
-    /// sends a partial chain (leaf-only or leaf+intermediate). Mirrors
-    /// pvxs `SSL_get0_verified_chain` which includes trust-store roots
-    /// even when the peer omits the root from its chain.
+    /// The roots `config` verifies clients against. A client's `authority`
+    /// is the one its certificate leads to; with none here it stays empty.
     pub trust_roots: Arc<RootCertStore>,
 }
 
 /// Client-side TLS configuration.
 pub struct TlsClientConfig {
     pub config: Arc<ClientConfig>,
+    /// The roots `config` verifies servers against. A server's `authority`
+    /// is the one its certificate leads to; with none here it stays empty.
+    pub trust_roots: Arc<RootCertStore>,
 }
 
 /// True iff `EPICS_PVA_TLS_DISABLE` is set to a truthy value.
@@ -307,7 +310,8 @@ pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {
         }
     }
 
-    let builder = ClientConfig::builder().with_root_certificates(roots);
+    let trust_roots = Arc::new(roots);
+    let builder = ClientConfig::builder().with_root_certificates(trust_roots.clone());
 
     let mut config = if let Some(keychain) =
         epics_base_rs::runtime::env::get("EPICS_PVA_TLS_KEYCHAIN")
@@ -346,6 +350,7 @@ pub fn load_client_config() -> Result<Option<TlsClientConfig>, TlsConfigError> {
 
     Ok(Some(TlsClientConfig {
         config: Arc::new(config),
+        trust_roots,
     }))
 }
 
@@ -1273,34 +1278,20 @@ pub use crate::auth::x509::X509Credentials;
 /// treats inconsistently — the NUL-prefix identity-confusion class
 /// (CVE-2009-2408); an empty CN would map to an empty account. Neither is
 /// a legitimate account, so we drop it (leaving the credential unset)
-/// rather than map it to an account. Both the leaf `account` and the
-/// root-CA `authority` route through this one helper, so the rejection
-/// holds for both by construction.
+/// rather than map it to an account. The leaf `account` and the root-CA
+/// `authority` both take [`usable_common_name`], so the rejection holds for
+/// both by construction.
 fn subject_common_name(der: &[u8]) -> Option<String> {
     let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
-    cert.subject()
-        .iter_common_name()
+    usable_common_name(cert.subject())
+}
+
+fn usable_common_name(name: &x509_parser::x509::X509Name<'_>) -> Option<String> {
+    name.iter_common_name()
         .next()
         .and_then(|attr| attr.as_str().ok())
         .filter(|s| !s.is_empty() && !s.contains('\0'))
         .map(|s| s.to_string())
-}
-
-/// True iff the DER-encoded cert is a self-signed CA (root). Mirrors
-/// pvxs `X509_check_ca(root) && (X509_get_extension_flags(root) & EXFLAG_SS)`:
-/// a root CA must (a) have `basicConstraints` CA:TRUE and (b) be
-/// self-signed (subject == issuer).
-fn is_self_signed_ca(der: &[u8]) -> bool {
-    let Ok((_, cert)) = x509_parser::parse_x509_certificate(der) else {
-        return false;
-    };
-    let is_ca = cert
-        .basic_constraints()
-        .ok()
-        .flatten()
-        .map(|bc| bc.value.ca)
-        .unwrap_or(false);
-    is_ca && cert.subject() == cert.issuer()
 }
 
 /// Validate a freshly-loaded keychain leaf certificate the way pvxs
@@ -1378,108 +1369,71 @@ fn validate_leaf_cert(
     Ok(())
 }
 
-/// Map a verified TLS peer certificate chain to authorization
-/// credentials, mirroring pvxs `SSLContext::fill_credentials`.
+impl TlsServerConfig {
+    /// The identity a client's certificates prove, or `None` when they name
+    /// no usable account. `chain` is what rustls's `peer_certificates()`
+    /// gives once the handshake has verified it.
+    pub fn peer_credentials(&self, chain: &[CertificateDer<'_>]) -> Option<X509Credentials> {
+        credentials_of(
+            chain,
+            &self.trust_roots,
+            self.config.crypto_provider(),
+            KeyUsage::client_auth(),
+        )
+    }
+}
+
+impl TlsClientConfig {
+    /// The identity a server's certificates prove; see
+    /// [`TlsServerConfig::peer_credentials`].
+    pub fn peer_credentials(&self, chain: &[CertificateDer<'_>]) -> Option<X509Credentials> {
+        credentials_of(
+            chain,
+            &self.trust_roots,
+            self.config.crypto_provider(),
+            KeyUsage::server_auth(),
+        )
+    }
+}
+
+/// pvxs `SSLContext::fill_credentials`: the account is the leaf's
+/// CommonName, the authority that of the root the leaf was verified
+/// against.
 ///
-/// `chain` is the peer's certificate chain in leaf-first order — the
-/// exact ordering rustls exposes via `CommonState::peer_certificates()`
-/// and `tokio_rustls`'s `TlsStream` connection info. The leaf
-/// (`chain[0]`) supplies the `account`; the last entry, when it is a
-/// self-signed CA, supplies the `authority`.
-///
-/// Returns `None` when the chain is empty or the leaf has no subject
-/// CommonName — matching pvxs, which only sets `method="x509"` once a
-/// peer CN is in hand.
-///
-/// **Note:** this function resolves `authority` only when the peer
-/// explicitly includes the root CA in its chain. For the common case
-/// where the peer omits the root (RFC 5246 §7.4.2 allows this), call
-/// [`x509_credentials_from_chain_with_roots`] which walks the server
-/// trust store to find the root CA CN.
-pub fn x509_credentials_from_chain(chain: &[CertificateDer<'_>]) -> Option<X509Credentials> {
-    let leaf = chain.first()?;
+/// rustls tells only which certificates the peer sent, and a peer may send
+/// any it likes. The verified path is therefore built again, as rustls's own
+/// verifier builds it; without one there is no authority.
+fn credentials_of(
+    chain: &[CertificateDer<'_>],
+    trust_roots: &RootCertStore,
+    provider: &CryptoProvider,
+    usage: KeyUsage,
+) -> Option<X509Credentials> {
+    let (leaf, sent_along) = chain.split_first()?;
     let account = subject_common_name(leaf)?;
-
-    // Root CA = last cert in the chain, but only honoured as the
-    // `authority` when it is a self-signed CA (pvxs `ossl.cpp:403-404`,
-    // `tls` `b3a10bf0`).
-    let authority = chain
-        .last()
-        .filter(|root| is_self_signed_ca(root))
-        .and_then(|root| subject_common_name(root))
+    let authority = EndEntityCert::try_from(leaf)
+        .and_then(|leaf| {
+            let path = leaf.verify_for_usage(
+                provider.signature_verification_algorithms.all,
+                &trust_roots.roots,
+                sent_along,
+                UnixTime::now(),
+                usage,
+                None,
+                None,
+            )?;
+            Ok(anchor_common_name(path.anchor()))
+        })
+        .ok()
+        .flatten()
         .unwrap_or_default();
-
     Some(X509Credentials { account, authority })
 }
 
-/// Like [`x509_credentials_from_chain`] but also resolves the `authority`
-/// from the server trust store when the peer sends a partial chain.
-///
-/// pvxs uses `SSL_get0_verified_chain` (`ossl.cpp:394`, `tls` `b3a10bf0`)
-/// which appends the root CA from the trust store even when the peer omits
-/// it; this function reproduces that by walking `trust_roots` to find the
-/// anchor whose subject DN matches the issuer of the last peer-provided cert.
-pub fn x509_credentials_from_chain_with_roots(
-    chain: &[CertificateDer<'_>],
-    trust_roots: &RootCertStore,
-) -> Option<X509Credentials> {
-    let mut creds = x509_credentials_from_chain(chain)?;
-    if creds.authority.is_empty() {
-        creds.authority = authority_from_trust_roots(chain, trust_roots);
-    }
-    Some(creds)
-}
-
-/// Resolve the root CA CN for a peer chain by walking the server trust
-/// store. Used when the peer omits the root from its chain.
-///
-/// Finds the trust anchor whose subject CN matches the issuer CN of the
-/// last peer-provided cert, then returns that CN as the authority.
-///
-/// **Note on encoding:** rustls `TrustAnchor::subject` stores the CONTENT
-/// bytes of the Subject SEQUENCE (no outer TLV tag+length) as returned by
-/// webpki's `der::expect_tag`. `x509_parser::X509Name::from_der` expects
-/// the full SEQUENCE TLV, so we reconstruct the header before parsing.
-fn authority_from_trust_roots(chain: &[CertificateDer<'_>], roots: &RootCertStore) -> String {
-    let Some(last) = chain.last() else {
-        return String::new();
-    };
-    let Ok((_, last_cert)) = x509_parser::parse_x509_certificate(last) else {
-        return String::new();
-    };
-    // Extract the issuer CN from the last peer cert.
-    let issuer_cn = last_cert
-        .issuer()
-        .iter_common_name()
-        .next()
-        .and_then(|attr| attr.as_str().ok())
-        .filter(|s| !s.is_empty() && !s.contains('\0'))
-        .map(|s| s.to_string());
-    let Some(issuer_cn) = issuer_cn else {
-        return String::new();
-    };
-
-    // Confirm a trust anchor with that issuer CN exists.
-    // anchor.subject is the raw CONTENT bytes (no outer SEQUENCE TLV) —
-    // prepend the SEQUENCE tag+length before x509_parser can parse it.
-    for anchor in &roots.roots {
-        let content = anchor.subject.as_ref();
-        let full = der_sequence_wrap(content);
-        let Ok((_, name)) = x509_parser::x509::X509Name::from_der(&full) else {
-            continue;
-        };
-        if let Some(cn) = name
-            .iter_common_name()
-            .next()
-            .and_then(|attr| attr.as_str().ok())
-            .filter(|s| !s.is_empty() && !s.contains('\0'))
-        {
-            if cn == issuer_cn.as_str() {
-                return issuer_cn;
-            }
-        }
-    }
-    String::new()
+fn anchor_common_name(anchor: &TrustAnchor<'_>) -> Option<String> {
+    let subject = der_sequence_wrap(&anchor.subject);
+    let (_, name) = x509_parser::x509::X509Name::from_der(&subject).ok()?;
+    usable_common_name(&name)
 }
 
 /// Wrap raw DER content bytes in a SEQUENCE TLV (tag 0x30 + length encoding).
@@ -2244,48 +2198,55 @@ mod tests {
         CertificateDer::from(cert.der().to_vec())
     }
 
-    #[test]
-    fn x509_credentials_account_is_leaf_cn_and_authority_is_root_cn() {
-        // Chain: leaf "operator-alice" signed by root CA "EPICS Root CA".
-        let (ca_cert, ca_key) = make_ca("EPICS Root CA");
-        let leaf = make_leaf("operator-alice", &ca_cert, &ca_key);
-        let root = CertificateDer::from(ca_cert.der().to_vec());
+    /// A server verifying clients against `cas`.
+    fn server_trusting(cas: &[&rcgen::Certificate]) -> TlsServerConfig {
+        let own = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(own.key_pair.serialize_der());
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![own.cert.der().clone()], key.into())
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        for ca in cas {
+            roots.add(ca.der().clone()).unwrap();
+        }
+        TlsServerConfig {
+            config: Arc::new(config),
+            require_client_cert: false,
+            trust_roots: Arc::new(roots),
+        }
+    }
 
-        let chain = vec![leaf, root];
-        let creds = x509_credentials_from_chain(&chain).expect("credentials");
-        assert_eq!(creds.account, "operator-alice");
-        assert_eq!(creds.authority, "EPICS Root CA");
+    /// The root names the authority whether or not the peer sends it along.
+    #[test]
+    fn peer_authority_is_the_trusted_root_sent_or_not() {
+        let (ca, ca_key) = make_ca("EPICS Root CA");
+        let leaf = make_leaf("operator-alice", &ca, &ca_key);
+        let server = server_trusting(&[&ca]);
+        for chain in [vec![leaf.clone(), ca.der().clone()], vec![leaf]] {
+            let creds = server.peer_credentials(&chain).expect("credentials");
+            assert_eq!(creds.account, "operator-alice");
+            assert_eq!(creds.authority, "EPICS Root CA");
+        }
+    }
+
+    /// A root nobody here trusts vouches for nobody, though the peer sends
+    /// it along.
+    #[test]
+    fn peer_authority_is_empty_without_a_trusted_root() {
+        let (ca, ca_key) = make_ca("Some CA");
+        let (other, _) = make_ca("Other CA");
+        let chain = [make_leaf("svc-readonly", &ca, &ca_key), ca.der().clone()];
+        for server in [server_trusting(&[]), server_trusting(&[&other])] {
+            let creds = server.peer_credentials(&chain).expect("credentials");
+            assert_eq!(creds.account, "svc-readonly");
+            assert_eq!(creds.authority, "");
+        }
     }
 
     #[test]
-    fn x509_credentials_leaf_only_chain_has_no_authority() {
-        // A leaf-only chain (no root appended) still yields the
-        // account, but the authority stays empty because the last
-        // entry is the leaf itself — not a self-signed CA.
-        let (ca_cert, ca_key) = make_ca("Some CA");
-        let leaf = make_leaf("svc-readonly", &ca_cert, &ca_key);
-
-        let chain = vec![leaf];
-        let creds = x509_credentials_from_chain(&chain).expect("credentials");
-        assert_eq!(creds.account, "svc-readonly");
-        assert_eq!(creds.authority, "");
-    }
-
-    #[test]
-    fn x509_credentials_empty_chain_is_none() {
-        assert!(x509_credentials_from_chain(&[]).is_none());
-    }
-
-    #[test]
-    fn is_self_signed_ca_distinguishes_root_from_leaf() {
-        let (ca_cert, ca_key) = make_ca("Root");
-        let root = CertificateDer::from(ca_cert.der().to_vec());
-        let leaf = make_leaf("leaf", &ca_cert, &ca_key);
-        assert!(is_self_signed_ca(&root), "root CA must be detected");
-        assert!(
-            !is_self_signed_ca(&leaf),
-            "CA-signed leaf must not be treated as root"
-        );
+    fn peer_credentials_of_an_empty_chain_is_none() {
+        assert!(server_trusting(&[]).peer_credentials(&[]).is_none());
     }
 
     /// Build a self-signed DER cert with explicit CA flag and EKU set,
@@ -2459,8 +2420,8 @@ mod tests {
         // Sanity: the CN really is the NUL-bearing one (the cert encodes it).
         assert_eq!(subject_common_name(&leaf), None);
         // And no credential is built from a NUL-bearing leaf CN.
-        let chain = vec![leaf];
-        assert!(x509_credentials_from_chain(&chain).is_none());
+        let server = server_trusting(&[&ca_cert]);
+        assert!(server.peer_credentials(&[leaf]).is_none());
     }
 
     /// The same single helper guards the root-CA `authority`: a self-signed
@@ -2470,9 +2431,8 @@ mod tests {
     fn nul_in_root_ca_cn_leaves_authority_empty() {
         let (ca_cert, ca_key) = make_ca("evil\0.ca");
         let leaf = make_leaf("svc-ok", &ca_cert, &ca_key);
-        let root = CertificateDer::from(ca_cert.der().to_vec());
-        let chain = vec![leaf, root];
-        let creds = x509_credentials_from_chain(&chain).expect("credentials");
+        let server = server_trusting(&[&ca_cert]);
+        let creds = server.peer_credentials(&[leaf]).expect("credentials");
         assert_eq!(creds.account, "svc-ok");
         assert_eq!(creds.authority, "");
     }
@@ -2485,6 +2445,7 @@ mod tests {
         let (ca_cert, ca_key) = make_ca("CA");
         let leaf = make_leaf("", &ca_cert, &ca_key);
         assert_eq!(subject_common_name(&leaf), None);
-        assert!(x509_credentials_from_chain(&[leaf]).is_none());
+        let server = server_trusting(&[&ca_cert]);
+        assert!(server.peer_credentials(&[leaf]).is_none());
     }
 }

@@ -243,7 +243,7 @@ impl PvaServer {
         &self,
         report_tx: Option<watch::Sender<Option<ServerReportHandle>>>,
     ) -> CaResult<()> {
-        self.run_with_source_inner(self.db_source(), report_tx)
+        self.with_autosave(self.run_with_source_inner(self.db_source(), report_tx))
             .await
             .map_err(into_ca)
     }
@@ -260,9 +260,43 @@ impl PvaServer {
         &self,
         source: Arc<S>,
     ) -> CaResult<()> {
-        self.run_with_source_inner(source, None)
+        self.with_autosave(self.run_with_source_inner(source, None))
             .await
             .map_err(into_ca)
+    }
+
+    /// `runner` with this server's autosave, which lives as long as `runner`:
+    /// the IOC and its shell go on without a server that could not start, and
+    /// C's save_restore task is theirs. It is stopped and waited for as C's
+    /// at-exit save_restoreShutdown does (save_restore.c:771-775); a cancelled
+    /// runner stops it without the wait.
+    async fn with_autosave<T>(&self, runner: impl std::future::Future<Output = T>) -> T {
+        struct StopOnDrop(Option<autosave::manager::SaveTaskHandle>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                if let Some(task) = &self.0 {
+                    task.abort();
+                }
+            }
+        }
+
+        let mut autosave = StopOnDrop(if let Some(ref mgr) = self.autosave_manager {
+            mgr.clone().start(self.db.clone())
+        } else if let Some((cfg, method)) = self.autosave_config.clone() {
+            let builder = autosave::AutosaveBuilder::new().add_set(cfg, method);
+            // `build` cannot fail: a set it could not construct is reported
+            // on the error log and carried as that set's error status, so
+            // there is nothing left here to abandon the autosave task for.
+            Arc::new(builder.build().await).start(self.db.clone())
+        } else {
+            None
+        });
+        let result = runner.await;
+        if let Some(task) = autosave.0.take() {
+            task.abort();
+            task.await;
+        }
+        result
     }
 
     /// As [`Self::run_with_source`], but publishes a
@@ -306,21 +340,6 @@ impl PvaServer {
         // ScanOwner`, started by `IocApplication::run` at the C `scanRun`
         // point or by the IOC entry binary — never by a protocol server.
 
-        // Every `run*` entry point funnels through here, so this is the one
-        // place the server needs the capability: the autosave tail is a
-        // reactor-bound task and says so in `AutosaveManager::start`.
-        let autosave_handle = if let Some(ref mgr) = self.autosave_manager {
-            mgr.clone().start(self.db.clone())
-        } else if let Some((cfg, method)) = self.autosave_config.clone() {
-            let builder = autosave::AutosaveBuilder::new().add_set(cfg, method);
-            // `build` cannot fail: a set it could not construct is reported
-            // on the error log and carried as that set's error status, so
-            // there is nothing left here to abandon the autosave task for.
-            Arc::new(builder.build().await).start(self.db.clone())
-        } else {
-            None
-        };
-
         let on_started = move |handle: ServerReportHandle| {
             // pvxs `initialisePvxsServer` filling the `server()`
             // singleton its already-registered `pvxsr` reads. Every
@@ -341,96 +360,39 @@ impl PvaServer {
             // holds the startup script's `iocInit` line until it has.
             epics_base_rs::server::db_server::announce_serving(super::iocsh::PVXS_SERVER);
         };
-        let result = async move {
-            let bound = match registrar {
-                Some(super::iocsh::PvxsServer(Some(bound))) => bound,
-                // pvxs's `initHookAfterIocRunning` with no `server()`: nothing
-                // to start, so `iocRun` is not held for it, and the autosave
-                // task above lives until the runner ends.
-                Some(super::iocsh::PvxsServer(None)) => {
-                    epics_base_rs::server::db_server::announce_serving(super::iocsh::PVXS_SERVER);
-                    std::future::pending().await
-                }
-                None => {
-                    let bound = super::iocsh::bind_pvxs_server(env_config()?)?;
-                    super::iocsh::publish_server_port(bound.bound_tcp_port());
-                    bound
-                }
-            };
-            // The one backend fork: which server the bound half serves as.
-            #[cfg(tokio_backend)]
-            return crate::server_native::runtime::serve_reporting(
-                bound.start(source)?,
-                on_started,
-            )
+        let bound = match registrar {
+            Some(super::iocsh::PvxsServer(Some(bound))) => bound,
+            // pvxs's `initHookAfterIocRunning` with no `server()`: nothing
+            // to start, so `iocRun` is not held for it.
+            Some(super::iocsh::PvxsServer(None)) => {
+                epics_base_rs::server::db_server::announce_serving(super::iocsh::PVXS_SERVER);
+                std::future::pending().await
+            }
+            None => {
+                let bound = super::iocsh::bind_pvxs_server(env_config()?)?;
+                super::iocsh::publish_server_port(bound.bound_tcp_port());
+                bound
+            }
+        };
+        // The one backend fork: which server the bound half serves as.
+        #[cfg(tokio_backend)]
+        return crate::server_native::runtime::serve_reporting(bound.start(source)?, on_started)
             .await;
-            #[cfg(exec_backend)]
-            crate::server_native::serving::run_native_server_reporting(
-                source as crate::server_native::source::DynSource,
-                bound,
-                on_started,
-            )
-            .await
-        }
-        .await;
-
-        if let Some(h) = autosave_handle {
-            h.abort();
-        }
-        result
+        #[cfg(exec_backend)]
+        crate::server_native::serving::run_native_server_reporting(
+            source as crate::server_native::source::DynSource,
+            bound,
+            on_started,
+        )
+        .await
     }
 
     pub async fn run_with_shell<F>(self, register_fn: F) -> CaResult<()>
     where
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
-        let db = self.db.clone();
-        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
-
-        let server = Arc::new(self);
-
-        let server_clone = server.clone();
-        let mark = epics_base_rs::server::db_server::serving_mark([super::iocsh::PVXS_SERVER]);
-        let mut server_handle = bridge.reactor().spawn(async move {
-            announce_server_failure(
-                server_clone
-                    .run_with_source_inner(server_clone.db_source(), None)
-                    .await,
-            )
-        });
-        let ended =
-            epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await;
-
-        // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
-        // (`osdThread.c:406-412`), after whatever `main` ran there first.
-        let shell_result = match epics_base_rs::runtime::task::run_on_main_thread(move || {
-            // The shell administers the policy cell this server enforces,
-            // `db`'s, so an interactive `asInit` is a real ACF (re)load.
-            let shell = iocsh::IocShell::new(db, bridge);
-            register_fn(&shell);
-            shell.register(super::iocsh::pvxsr_command());
-            shell.run_main_prompt()
-        }) {
-            Ok(rx) => rx.await,
-            Err(e) => Ok(Err(format!("could not start the _main_ thread: {e}"))),
-        };
-
-        if ended.is_none() {
-            server_handle.abort();
-            let _ = server_handle.await;
-        }
-
-        match shell_result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                epics_libcom_rs::stderr_println!("shell error: {e}");
-                Err(CaError::InvalidValue(e))
-            }
-            Err(_) => {
-                epics_libcom_rs::stderr_println!("shell thread dropped unexpectedly");
-                Err(CaError::InvalidValue("shell thread dropped".to_string()))
-            }
-        }
+        let source = self.db_source();
+        self.run_with_source_and_shell(source, register_fn).await
     }
 
     pub async fn run_with_source_and_shell<S, F>(
@@ -442,15 +404,25 @@ impl PvaServer {
         S: ChannelSource + 'static,
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
+        let server = Arc::new(self);
+        let runner = server.clone().serve_beside_shell(source, register_fn);
+        server.with_autosave(runner).await
+    }
+
+    async fn serve_beside_shell<S, F>(
+        self: Arc<Self>,
+        source: Arc<S>,
+        register_fn: F,
+    ) -> CaResult<()>
+    where
+        S: ChannelSource + 'static,
+        F: FnOnce(&iocsh::IocShell) + Send + 'static,
+    {
         let db = self.db.clone();
         let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
-
-        let server = Arc::new(self);
-
-        let server_clone = server.clone();
         let mark = epics_base_rs::server::db_server::serving_mark([super::iocsh::PVXS_SERVER]);
         let mut server_handle = bridge.reactor().spawn(async move {
-            announce_server_failure(server_clone.run_with_source_inner(source, None).await)
+            announce_server_failure(self.run_with_source_inner(source, None).await)
         });
         let ended =
             epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await;
@@ -458,7 +430,8 @@ impl PvaServer {
         // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
         // (`osdThread.c:406-412`), after whatever `main` ran there first.
         let shell_result = match epics_base_rs::runtime::task::run_on_main_thread(move || {
-            // Same as `run_with_shell`: the shell administers `db`'s cell.
+            // The shell administers the policy cell this server enforces,
+            // `db`'s, so an interactive `asInit` is a real ACF (re)load.
             let shell = iocsh::IocShell::new(db, bridge);
             register_fn(&shell);
             shell.register(super::iocsh::pvxsr_command());

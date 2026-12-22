@@ -1395,7 +1395,8 @@ impl Opening {
 }
 
 /// A hold ended without its connect is not driven by the time its link
-/// ends, so the next ask replaces it; an admission the end wakes is refused.
+/// ends, so the next ask replaces it; an admission the end wakes is refused
+/// if the hold never connected.
 impl Drop for Opening {
     fn drop(&mut self) {
         if self.connect.set(HoldConnect::Failed).is_ok() {
@@ -1714,8 +1715,8 @@ impl Drop for Admitting<'_> {
     }
 }
 
-/// An admission waiting on the link returns once the hold is gone, and the
-/// downstream channels attached to it close.
+/// An admission waiting on the link holds the name anew once the hold is gone,
+/// and the downstream channels attached to it close.
 impl Drop for UpstreamHold {
     fn drop(&mut self) {
         self.link.update(|_| Some(Link::Ended));
@@ -3069,42 +3070,52 @@ impl ChannelCache {
     /// again for a name its upstream lacks answers at once instead of waiting
     /// it out per ask. The held channel counts in `cacheSize`, is charged
     /// against the admission cap, is surfaced in the operator status report
-    /// and is reachable by `:drop`/`:flush`.
+    /// and is reachable by `:drop`/`:flush`, after which an admission waiting
+    /// on it holds the name anew, for what is left of its window: a hold's end
+    /// says nothing of its upstream.
     pub async fn admit_connection(&self, pv_name: &str, connect_timeout: Duration) -> GwResult<()> {
-        let admitting = self.admit_hold(pv_name).inspect_err(|refused| {
-            tracing::warn!(
-                pv = %pv_name,
-                error = %refused,
-                "pva-gateway: refusing connection admission"
-            );
-        })?;
-        let link = &admitting.link;
         let closed = || {
             Err(GwError::Other(format!(
                 "upstream channel {pv_name:?} closed before it connected"
             )))
         };
-        let down_since = match link.get() {
-            Link::Up => return Ok(()),
-            Link::Opening(since) | Link::Down(since) => since,
-            Link::Failed | Link::Ended => return closed(),
-        };
-        let window = epics_base_rs::runtime::time::deadline_after(down_since, connect_timeout)
-            .saturating_duration_since(Instant::now());
-        // A closed client stops its channels resolving but not the hold, which
-        // keeps `link` until it is dropped.
-        let connected = async {
-            tokio::select! {
-                link = link.wait_for(|l| matches!(l, Link::Up | Link::Failed | Link::Ended)) => {
-                    matches!(link, Link::Up)
+        let mut deadline = None;
+        loop {
+            let admitting = self.admit_hold(pv_name).inspect_err(|refused| {
+                tracing::warn!(
+                    pv = %pv_name,
+                    error = %refused,
+                    "pva-gateway: refusing connection admission"
+                );
+            })?;
+            let link = &admitting.link;
+            let down_since = match link.get() {
+                Link::Up => return Ok(()),
+                Link::Opening(since) | Link::Down(since) => since,
+                Link::Failed => return closed(),
+                Link::Ended => continue,
+            };
+            let window = deadline
+                .get_or_insert_with(|| {
+                    epics_base_rs::runtime::time::deadline_after(down_since, connect_timeout)
+                })
+                .saturating_duration_since(Instant::now());
+            // A closed client stops its channels resolving but not the hold,
+            // which keeps `link` until it is dropped.
+            let settled = async {
+                tokio::select! {
+                    link = link.wait_for(|l| matches!(l, Link::Up | Link::Failed | Link::Ended)) => {
+                        Some(link)
+                    }
+                    () = self.client.closed() => None,
                 }
-                () = self.client.closed() => false,
+            };
+            match epics_base_rs::runtime::task::timeout(window, settled).await {
+                Ok(Some(Link::Up)) => return Ok(()),
+                Ok(Some(Link::Ended)) => {}
+                Ok(_) => return closed(),
+                Err(_) => return Err(GwError::UpstreamTimeout(pv_name.to_string())),
             }
-        };
-        match epics_base_rs::runtime::task::timeout(window, connected).await {
-            Ok(true) => Ok(()),
-            Ok(false) => closed(),
-            Err(_) => Err(GwError::UpstreamTimeout(pv_name.to_string())),
         }
     }
 
@@ -7004,11 +7015,72 @@ mod tests {
         opens_no_other(&cache, "US:REFUSED", &link).await;
     }
 
-    /// An admission waiting on a hold returns once the hold is dropped, rather
-    /// than waiting out its window on a link nothing moves any more.
+    /// An admission waiting on a hold that `:flush` or `:drop` ends goes on to
+    /// the next one, so a name its upstream serves is admitted all the same.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "current_thread")]
-    async fn an_admission_returns_once_its_hold_is_dropped() {
+    async fn an_admission_outlives_the_hold_it_waits_on() {
+        use epics_pva_rs::server_native::{ChannelSource, MonitorStream, OpError};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
+        use fact_budget::FACT_BUDGET;
+        /// Has every name, once its gate opens.
+        struct Gated(tokio::sync::watch::Receiver<bool>);
+        impl ChannelSource for Gated {
+            fn list_pvs(&self) -> Vec<epics_base_rs::types::RecordName> {
+                Vec::new()
+            }
+            async fn has_pv(&self, _: &[u8]) -> bool {
+                self.0.clone().wait_for(|open| *open).await.is_ok()
+            }
+            async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+                None
+            }
+            async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+                None
+            }
+            async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+                Err(OpError::failed("read only"))
+            }
+            async fn is_writable(&self, _: &[u8]) -> bool {
+                false
+            }
+            async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+                None
+            }
+        }
+        for flush in [true, false] {
+            let (gate, gated) = tokio::sync::watch::channel(false);
+            let server =
+                PvaServer::start(Arc::new(Gated(gated)), PvaServerConfig::isolated()).unwrap();
+            let client = PvaClient::builder()
+                .server_addr(server.tcp_addr())
+                .timeout(FACT_BUDGET)
+                .build();
+            let cache = ChannelCache::new(
+                crate::test_reactor(),
+                Arc::new(client),
+                Period::new(FACT_BUDGET).unwrap(),
+            );
+            let mut admission = Box::pin(cache.admit_connection("US:SERVED", FACT_BUDGET));
+            assert!(still_pending(&mut admission).await, "admitted at once");
+            if flush {
+                assert_eq!(cache.flush().await, 1);
+            } else {
+                assert!(cache.drop_entry("US:SERVED").await);
+            }
+            assert!(
+                still_pending(&mut admission).await,
+                "refused with its hold, flush: {flush}"
+            );
+            gate.send_replace(true);
+            let admitted = admission.await;
+            assert!(admitted.is_ok(), "{admitted:?}, flush: {flush}");
+        }
+    }
+
+    /// Holds that end under an admission leave it the window it began with.
+    #[epics_base_rs::epics_test]
+    async fn an_admission_keeps_its_window_over_the_holds_that_end() {
         use fact_budget::FACT_BUDGET;
         let closed = named_port::HeldPort::closed_tcp();
         let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
@@ -7019,18 +7091,22 @@ mod tests {
         let cache = ChannelCache::new(
             crate::test_reactor(),
             Arc::new(client),
-            Period::new(Duration::from_secs(60)).unwrap(),
+            Period::new(FACT_BUDGET).unwrap(),
         );
-        let mut admission = std::pin::pin!(cache.admit_connection("US:DROPPED", 2 * FACT_BUDGET));
-        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(admission.as_mut().poll(cx)));
-        assert!(first.await.is_pending(), "admitted a refused upstream");
-        assert!(cache.drop_entry("US:DROPPED").await, "the hold was cached");
-        let admitted = tokio::time::timeout(FACT_BUDGET, admission)
-            .await
-            .expect("the admission returns once its hold is dropped");
+        let window = Duration::from_millis(200);
+        let mut admission = Box::pin(cache.admit_connection("US:ABSENT", window));
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+        let refused = loop {
+            assert!(Instant::now() < deadline, "each end gave a new window");
+            let step = window / 4;
+            match epics_base_rs::runtime::task::timeout(step, &mut admission).await {
+                Ok(admitted) => break admitted,
+                Err(_) => cache.drop_entry("US:ABSENT").await,
+            };
+        };
         assert!(
-            matches!(admitted, Err(GwError::Other(_))),
-            "admitted {admitted:?}"
+            matches!(refused, Err(GwError::UpstreamTimeout(_))),
+            "{refused:?}"
         );
     }
 

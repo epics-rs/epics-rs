@@ -317,12 +317,7 @@ pub struct ServerConn {
     /// (single owner, on SET_BYTE_ORDER arrival); read by every op
     /// builder via [`ServerConn::byte_order`] and by the heartbeat task.
     out_order: Arc<AtomicBool>,
-    /// X.509 identity of the *server* peer, derived from the verified
-    /// TLS certificate chain (`pvas://` only — `None` for a plain
-    /// `pva://` TCP connection). Mirrors pvxs `Connected::cred`, which
-    /// `pvxinfo -v` prints as the server's credentials. Populated by
-    /// [`ServerConn::connect_tls`] before the TLS stream is split.
-    server_identity: Option<crate::auth::X509Credentials>,
+    transport: Transport,
     /// The routing state the reader shares, and its teardown.
     circuit: Arc<Circuit>,
     last_rx_nanos: Arc<AtomicU64>,
@@ -789,12 +784,19 @@ async fn read_idle(clock: &LivenessClock, last_rx: &AtomicU64, tcp_timeout: Dura
     }
 }
 
-/// A dialed circuit before its handshake: its two sides and, over TLS, the
-/// server's identity from the verified chain.
+/// What a circuit runs over. A TLS server's identity comes from its verified
+/// chain, and is `None` when the certificate names no account.
+enum Transport {
+    Plain,
+    #[cfg(feature = "tls")]
+    Tls(Option<crate::auth::X509Credentials>),
+}
+
+/// A dialed circuit before its handshake.
 struct Dialed {
     read: ReadSide,
     write: WriteSide,
-    server_identity: Option<crate::auth::X509Credentials>,
+    transport: Transport,
 }
 
 impl Dialed {
@@ -803,7 +805,7 @@ impl Dialed {
         Self {
             read: ReadSide::plain(reader, clock),
             write: WriteSide::plain(writer),
-            server_identity: None,
+            transport: Transport::Plain,
         }
     }
 }
@@ -1178,7 +1180,7 @@ async fn tls_over(
             written,
             owns_stall,
         },
-        server_identity,
+        transport: Transport::Tls(server_identity),
     })
 }
 
@@ -1314,7 +1316,7 @@ impl ServerConn {
                     clock: liveness_clock,
                 },
             write,
-            server_identity,
+            transport,
         } = dialed;
         // Step 1+2: read handshake frames until we get CONNECTION_VALIDATION.
         let mut rx = FrameRx::new(PeerRole::Client, max_message_size);
@@ -1615,7 +1617,7 @@ impl ServerConn {
             addr: target,
             id: CircuitId::next(),
             out_order,
-            server_identity,
+            transport,
             circuit: shared,
             last_rx_nanos,
             liveness_clock,
@@ -1693,19 +1695,22 @@ impl ServerConn {
     }
 
     /// The server peer's verified X.509 identity, or `None` for a
-    /// plain `pva://` connection (or a `pvas://` server presenting no
-    /// usable certificate). Mirrors pvxs `Connected::cred` — the
+    /// plain `pva://` connection or a `pvas://` server whose certificate
+    /// has no common name. Mirrors pvxs `Connected::cred` — the
     /// `account` / `authority` `pvxinfo -v` prints as the server's
     /// credentials.
     pub fn server_identity(&self) -> Option<&crate::auth::X509Credentials> {
-        self.server_identity.as_ref()
+        match &self.transport {
+            Transport::Plain => None,
+            #[cfg(feature = "tls")]
+            Transport::Tls(identity) => identity.as_ref(),
+        }
     }
 
-    /// True iff this is a TLS (`pvas://`) connection. Inferred from a
-    /// present server X.509 identity — the identity is only populated
-    /// after a successful TLS handshake.
+    /// True iff this is a TLS (`pvas://`) connection, whatever its
+    /// [`Self::server_identity`].
     pub fn is_tls(&self) -> bool {
-        self.server_identity.is_some()
+        !matches!(self.transport, Transport::Plain)
     }
 
     pub fn close(&self) {
@@ -7246,9 +7251,21 @@ pub(crate) mod tests {
     /// A self-signed `localhost` server, and a client that trusts it.
     #[cfg(feature = "tls")]
     fn localhost_tls() -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let cert_der = cert.cert.der().clone();
-        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let mut subject = rcgen::DistinguishedName::new();
+        subject.push(rcgen::DnType::CommonName, "ioc");
+        localhost_tls_named(subject)
+    }
+
+    /// [`localhost_tls`] with a certificate for `subject`.
+    #[cfg(feature = "tls")]
+    fn localhost_tls_named(
+        subject: rcgen::DistinguishedName,
+    ) -> (rustls::ServerConfig, crate::auth::TlsClientConfig) {
+        let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        params.distinguished_name = subject;
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert_der = params.self_signed(&key).unwrap().der().clone();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
         let server_cfg = rustls::ServerConfig::builder()
             .with_no_client_auth()
             .with_single_cert(vec![cert_der.clone()], key.into())
@@ -7265,6 +7282,76 @@ pub(crate) mod tests {
             trust_roots,
         };
         (server_cfg, client_cfg)
+    }
+
+    /// A circuit says it is TLS by what it runs over, not by whether the
+    /// server's certificate names an account.
+    #[cfg(feature = "tls")]
+    #[epics_macros_rs::epics_test]
+    async fn a_circuit_to_a_certificate_without_a_common_name_is_tls() {
+        use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
+
+        async fn validate(mut io: impl AsyncRead + AsyncWrite + Unpin) {
+            let hello = [set_byte_order(), validation_request(&["anonymous"])].concat();
+            io.write_all(&hello).await.expect("hello");
+            io.flush().await.expect("flush");
+            read_validation_reply(&mut io).await;
+            io.write_all(&validated(&[0xFF])).await.expect("validated");
+            io.flush().await.expect("flush");
+        }
+
+        /// What the client says of a circuit: `is_tls`, and the account.
+        async fn seen(subject: Option<rcgen::DistinguishedName>) -> (bool, Option<String>) {
+            let clock = LivenessClock::System;
+            let conn = || ConnConfig {
+                tcp_timeout: fact_budget::FACT_BUDGET,
+                max_message_size: None,
+            };
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (rd, wr) = tokio::io::split(client_io);
+            let (rd, wr): (DynRead, DynWrite) = (Box::new(rd), Box::new(wr));
+            let client = async |dialed| {
+                ServerConn::run_handshake_and_spawn(
+                    &crate::test_reactor(),
+                    ROUTER_PEER,
+                    dialed,
+                    b"op",
+                    b"box",
+                    conn(),
+                )
+                .await
+                .expect("circuit")
+            };
+            let circuit = match subject {
+                None => {
+                    let dialed = Dialed::plain(rd, wr, &clock);
+                    tokio::join!(client(dialed), validate(server_io)).0
+                }
+                Some(subject) => {
+                    let (server_cfg, client_cfg) = localhost_tls_named(subject);
+                    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+                    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
+                    let dial = async {
+                        let budget = fact_budget::FACT_BUDGET;
+                        let dialed = tls_over(rd, wr, name, &client_cfg, budget, &clock).await;
+                        client(dialed.expect("TLS handshake")).await
+                    };
+                    let serve = async {
+                        validate(acceptor.accept(server_io).await.expect("accept")).await;
+                    };
+                    tokio::join!(dial, serve).0
+                }
+            };
+            let account = circuit.server_identity().map(|id| id.account.clone());
+            (circuit.is_tls(), account)
+        }
+
+        let mut ioc = rcgen::DistinguishedName::new();
+        ioc.push(rcgen::DnType::CommonName, "ioc");
+        assert_eq!(seen(Some(ioc)).await, (true, Some("ioc".into())));
+        let nameless = rcgen::DistinguishedName::new();
+        assert_eq!(seen(Some(nameless)).await, (true, None));
+        assert_eq!(seen(None).await, (false, None));
     }
 
     /// Every read deadline of a `pvas://` circuit runs from the socket's last

@@ -493,6 +493,8 @@ pub struct CaClient {
     _search_task: epics_base_rs::runtime::task::TaskHandle<()>,
     /// Closed once the transport manager has ended, and every circuit with it.
     circuits: tokio::sync::watch::Receiver<()>,
+    /// The `EPICS_CA_CONN_TMO` its circuits run on.
+    conn_tmo: std::time::Duration,
     #[cfg(ca_beacon_monitor)]
     _beacon_task: epics_base_rs::runtime::task::TaskHandle<()>,
     /// Discovery backends retained for their lifetime. mDNS's
@@ -1053,6 +1055,7 @@ impl CaClient {
             callbacks: lane,
             _search_task: search_task,
             circuits,
+            conn_tmo,
             #[cfg(ca_beacon_monitor)]
             _beacon_task: beacon_task,
             #[cfg(all(feature = "client", tokio_backend))]
@@ -1150,12 +1153,19 @@ impl CaClient {
     /// End the client, and return once its circuits are gone. Each first sends
     /// every put accepted on it, then closes its sending side and waits up to
     /// 2 s for the server to close the other. One whose server takes no more
-    /// is given up after `EPICS_CA_CONN_TMO`, or up to twice that on the
-    /// thread backend, one already unresponsive at once. Requests made from
-    /// now on fail.
+    /// is given up, one already unresponsive at once:
+    /// [`Self::shutdown_bound`]. Requests made from now on fail.
     pub async fn shutdown(&self) {
         let _ = self.coord_tx.send(CoordRequest::Shutdown);
         let _ = self.circuits.clone().changed().await;
+    }
+
+    /// The longest [`Self::shutdown`] waits for servers that take no more data
+    /// or never close. One that goes on taking queued puts has the client's
+    /// `EPICS_CA_CONN_TMO` for each 16 KiB of them, and this counts from the
+    /// start of the last.
+    pub fn shutdown_bound(&self) -> std::time::Duration {
+        transport::finish_bound(self.conn_tmo)
     }
 
     /// Create a persistent channel. Returns immediately (starts searching in background).

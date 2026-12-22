@@ -642,6 +642,7 @@ async fn a_shutdown_gives_up_on_a_server_that_takes_no_more() {
     };
     let mock = Mock::start(ports);
     let (client, ch) = connected().await;
+    let bound = client.shutdown_bound();
     mock.answering.store(false, Ordering::SeqCst);
     let _ = mock.unread().await;
 
@@ -654,6 +655,10 @@ async fn a_shutdown_gives_up_on_a_server_that_takes_no_more() {
     drop(client);
     mock.stop();
 
+    assert!(
+        (Duration::from_secs(1)..Duration::from_secs(30)).contains(&bound),
+        "not of the client's own EPICS_CA_CONN_TMO: {bound:?}"
+    );
     assert!(waits, "the put waits while the backlog is past its bound");
     assert!(
         ended.is_ok(),

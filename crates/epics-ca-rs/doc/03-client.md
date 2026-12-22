@@ -519,8 +519,11 @@ client.caput("PV:NAME", "42").await?;  // create+connect+put+read back+drop
 - **`CaClient::drop` does not wait.** Its tasks go on sending the puts it
   accepted, but only while their runtime runs. Before ending the runtime
   or the process, `client.shutdown().await`: it returns once each circuit
-  has sent its puts and closed, or its server has taken nothing for
-  `EPICS_CA_CONN_TMO`.
+  has sent its puts, closed its sending side and waited up to 2 s for the
+  server's close. A server that takes nothing is given up after
+  `EPICS_CA_CONN_TMO`, up to twice that on the thread backend, and one
+  already unresponsive at once. `client.shutdown_bound()` is the longest
+  of these waits together, for a caller that puts a limit on them.
 - **`EPICS_CA_AUTO_ADDR_LIST=NO` without an explicit address list**
   results in the search engine sending no UDP traffic. Set
   `EPICS_CA_ADDR_LIST` explicitly in that case.

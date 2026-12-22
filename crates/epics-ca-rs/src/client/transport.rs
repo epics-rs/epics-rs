@@ -2104,10 +2104,8 @@ pub(super) mod close {
 
     /// End every circuit for a client that is done: each once it has sent what
     /// the client queued on it, an unresponsive one at once, as C aborts it.
-    /// Returns when the last is gone, which a server that takes nothing holds
-    /// up for one `EPICS_CA_CONN_TMO`, or two behind a blocking writer, and
-    /// one that does not close its side for
-    /// [`CLOSE_LINGER`](super::CLOSE_LINGER).
+    /// Returns when the last is gone, which one server can hold up for
+    /// [`finish_bound`](super::finish_bound) past the start of its last chunk.
     pub(super) async fn finish(
         mut circuits: Circuits,
         mut dead_rx: mpsc::UnboundedReceiver<DeadCircuit>,
@@ -3554,8 +3552,8 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // to read on a reset: half-close, as C does, and let `read_loop` end the
     // circuit at the server's close.
     use tokio::io::AsyncWriteExt;
-    let bound = conn_tmo.saturating_mul(CLOSE_SENDS);
-    let closed = epics_base_rs::runtime::task::timeout(bound, writer.shutdown()).await;
+    let closed =
+        epics_base_rs::runtime::task::timeout(close_bound(conn_tmo), writer.shutdown()).await;
     drop(writer);
     if let Ok(Ok(())) = closed {
         epics_base_rs::runtime::task::sleep(CLOSE_LINGER).await;
@@ -3565,6 +3563,21 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
 /// How long a finished circuit waits for the server to close its side, where
 /// C waits 30 s for its receive thread (`tcpiiu.cpp:205`).
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
+
+/// How long `write_loop` waits for a finished circuit's send side to close.
+fn close_bound(conn_tmo: Duration) -> Duration {
+    conn_tmo.saturating_mul(CLOSE_SENDS)
+}
+
+/// How long a finished circuit can last from the start of its last chunk: the
+/// chunk, the flush after it, which TLS sends in, the close and the linger,
+/// each as long as it may be.
+pub(super) fn finish_bound(conn_tmo: Duration) -> Duration {
+    conn_tmo
+        .saturating_mul(2)
+        .saturating_add(close_bound(conn_tmo))
+        .saturating_add(CLOSE_LINGER)
+}
 
 /// The most queued frames `write_loop` copies into one write: C's early
 /// flush threshold, four `comBuf`s (`comQueSend.h:227-230`). C writes its
@@ -8086,6 +8099,79 @@ mod write_loop_timeout_tests {
         .await;
 
         assert_eq!(started.elapsed(), TEST_CONN_TMO);
+    }
+
+    /// A writer whose every step takes `write_loop` as long as it may.
+    #[cfg(not(ca_blocking_client))]
+    #[derive(Default)]
+    struct LastMomentWriter {
+        send: Option<Pin<Box<tokio::time::Sleep>>>,
+        flush: Option<Pin<Box<tokio::time::Sleep>>>,
+        close: Option<Pin<Box<tokio::time::Sleep>>>,
+    }
+
+    #[cfg(not(ca_blocking_client))]
+    const MOMENT: Duration = Duration::from_millis(1);
+
+    #[cfg(not(ca_blocking_client))]
+    fn a_moment_short_of(
+        limit: Duration,
+        step: &mut Option<Pin<Box<tokio::time::Sleep>>>,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        // not-a-wait: the peer's own delay, on the paused clock.
+        step.get_or_insert_with(|| Box::pin(tokio::time::sleep(limit - MOMENT)))
+            .as_mut()
+            .poll(cx)
+    }
+
+    #[cfg(not(ca_blocking_client))]
+    impl AsyncWrite for LastMomentWriter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            a_moment_short_of(TEST_CONN_TMO, &mut self.send, cx).map(|()| Ok(buf.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            a_moment_short_of(TEST_CONN_TMO, &mut self.flush, cx).map(Ok)
+        }
+
+        fn poll_shutdown(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            a_moment_short_of(close_bound(TEST_CONN_TMO), &mut self.close, cx).map(Ok)
+        }
+    }
+
+    #[cfg(not(ca_blocking_client))]
+    #[tokio::test(start_paused = true)]
+    async fn the_slowest_end_of_a_circuit_is_its_finish_bound() {
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let io = crate::client::types::CircuitIo::new();
+        let client = DirectServerWriter::new(write_tx, io.clone());
+        client.send_frame(vec![0; 32]).expect("queued");
+        client.finish();
+
+        let started = tokio::time::Instant::now();
+        write_loop(
+            LastMomentWriter::default(),
+            write_rx,
+            io.clone(),
+            CircuitSendWatch::new(
+                (test_addr(), 0),
+                mpsc::unbounded_channel().0,
+                Arc::new(UnresponsiveGate::new(io)),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
+            TEST_CONN_TMO,
+        )
+        .await;
+
+        assert_eq!(started.elapsed(), finish_bound(TEST_CONN_TMO) - 3 * MOMENT);
     }
 
     /// A peer that never drains must not park the sender forever.

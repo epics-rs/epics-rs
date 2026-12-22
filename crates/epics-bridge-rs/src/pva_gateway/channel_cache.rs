@@ -29,7 +29,7 @@
 // seam; 672 run, 672 passed on this tree). The default exec-backend gate omits
 // `pva-gateway`, so re-run that combo when touching this module.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
@@ -57,11 +57,11 @@ use super::source::upstream_op_error;
 /// Default cache cleanup period — matches p2pApp `cacheClean` 30 s.
 pub const DEFAULT_CLEANUP_INTERVAL: Period = Period::from_secs(NonZeroU64::new(30).unwrap());
 
-/// Default ceiling on cached entries. A misbehaving client searching
-/// random PV names would otherwise cause the cache to grow until
-/// `cleanup_interval` fires, holding one upstream-monitor task per
-/// entry. 50 000 is comfortably above any real IOC's PV count and
-/// well below typical heap/socket budgets.
+/// Default ceiling on cached channels, and on idle upstream monitors. A
+/// misbehaving client searching random PV names, or opening monitors under
+/// made-up pvRequests, would otherwise cause the cache to grow until
+/// `cleanup_interval` fires. 50 000 is comfortably above any real IOC's PV
+/// count and well below typical heap/socket budgets.
 pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
 
 // No negative-result cache: pva2pva's `ChannelCache::lookup`
@@ -82,6 +82,8 @@ pub const DEFAULT_MAX_ENTRIES: usize = 50_000;
 /// upstream monitor task → the queues of N downstream monitors.
 pub struct UpstreamEntry {
     pub pv_name: String,
+    /// Its key among its channel's monitors ([`pv_request_key`]).
+    req_key: Vec<u8>,
     /// The cached value and both fan-out streams, shared with the monitor
     /// task so it can publish without a reference to the entry.
     fanout: Arc<Fanout>,
@@ -1249,7 +1251,12 @@ impl UpstreamEntry {
     /// monitor queues, which is what "monitor interest" actually is, whatever
     /// else happens to hold an `Arc`.
     fn is_retained(&self) -> bool {
-        *self.drop_poke.lock() || self.subscriber_count() > 0 || self.fanout.waiting() > 0
+        *self.drop_poke.lock() || self.in_use()
+    }
+
+    /// Whether a downstream monitor reads it or a lookup waits on it.
+    fn in_use(&self) -> bool {
+        self.fanout.waiting() > 0 || self.subscriber_count() > 0
     }
 
     fn poke(&self) {
@@ -1285,9 +1292,10 @@ impl Drop for AbortOnDrop {
 ///
 /// Splitting the two levels keeps `cacheSize` a *channel* count: one PV
 /// asked for under three pvRequests is ONE cached channel with three
-/// unique subscriptions, not three cache entries — so it consumes one slot
-/// of the admission cap and increments `cleanerRemoved` by one when it ages
-/// out, matching pva2pva.
+/// unique subscriptions, not three cache entries, and increments
+/// `cleanerRemoved` by one when it ages out, matching pva2pva. The variants
+/// have a bound of their own: `max_subscribers` limits those in use, and the
+/// cache keeps at most `max_entries` idle ones ([`Entries::idle`]).
 struct ChannelEntry {
     /// Upstream monitor variants for this channel, keyed by serialized
     /// downstream pvRequest bytes (see [`pv_request_key`]). pva2pva
@@ -1678,6 +1686,23 @@ impl Drop for UpstreamHold {
     }
 }
 
+/// An open downstream monitor's use of `entry`, owned by its queue, which is
+/// closed by the time this drops.
+struct Reading {
+    cache: Weak<ChannelCache>,
+    entry: Weak<UpstreamEntry>,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        if let Some(cache) = self.cache.upgrade()
+            && let Some(entry) = self.entry.upgrade()
+        {
+            cache.release(&entry);
+        }
+    }
+}
+
 impl ChannelEntry {
     fn new() -> Self {
         Self {
@@ -1694,11 +1719,77 @@ impl ChannelEntry {
     }
 }
 
+/// Keys in the order they were offered for eviction, each once.
+struct Offers<K> {
+    queue: BTreeMap<u64, K>,
+    turns: HashMap<K, u64>,
+    offered: u64,
+}
+
+impl<K> Default for Offers<K> {
+    fn default() -> Self {
+        Self {
+            queue: BTreeMap::new(),
+            turns: HashMap::new(),
+            offered: 0,
+        }
+    }
+}
+
+impl<K: Clone + Eq + std::hash::Hash> Offers<K> {
+    /// Offer `key`, which keeps its turn if it is offered already.
+    fn offer(&mut self, key: K) {
+        if let std::collections::hash_map::Entry::Vacant(turn) = self.turns.entry(key.clone()) {
+            self.offered += 1;
+            turn.insert(self.offered);
+            self.queue.insert(self.offered, key);
+        }
+    }
+
+    fn withdraw(&mut self, key: &K) {
+        if let Some(turn) = self.turns.remove(key) {
+            self.queue.remove(&turn);
+        }
+    }
+
+    fn pop_oldest(&mut self) -> Option<K> {
+        let (_, key) = self.queue.pop_first()?;
+        self.turns.remove(&key);
+        Some(key)
+    }
+
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+}
+
+/// A cached monitor variant, by identity.
+#[derive(Clone)]
+struct Variant(Arc<UpstreamEntry>);
+
+impl PartialEq for Variant {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Variant {}
+
+impl std::hash::Hash for Variant {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
 /// The cache's channels by name, with the holds a full cache may evict for a
-/// new channel.
+/// new channel and the monitors it may close.
 #[derive(Default)]
 struct Entries {
     channels: HashMap<String, ChannelEntry>,
+    /// The cached monitor variants nobody uses ([`UpstreamEntry::in_use`]),
+    /// longest idle first: a variant enters as its last user leaves
+    /// ([`Self::release`]) and leaves as it is used again or removed.
+    idle: Offers<Variant>,
     /// Holds offered at each turn that left them opening alone on their
     /// channel ([`ChannelEntry::opening_alone`]), oldest offer first. Each
     /// offer is looked at once: a hold it finds no longer so is offered again
@@ -1709,6 +1800,75 @@ struct Entries {
 }
 
 impl Entries {
+    fn is_cached(&self, entry: &Arc<UpstreamEntry>) -> bool {
+        self.channels
+            .get(&entry.pv_name)
+            .and_then(|channel| channel.monitors.get(&entry.req_key))
+            .is_some_and(|cached| Arc::ptr_eq(cached, entry))
+    }
+
+    /// Cache `entry` in place of the variant its key had.
+    fn place(&mut self, entry: &Arc<UpstreamEntry>, deferred: &mut Deferred) {
+        let replaced = self
+            .channels
+            .entry(entry.pv_name.clone())
+            .or_insert_with(ChannelEntry::new)
+            .monitors
+            .insert(entry.req_key.clone(), Arc::clone(entry));
+        if let Some(replaced) = replaced {
+            self.idle.withdraw(&Variant(Arc::clone(&replaced)));
+            deferred.monitors.push(replaced);
+        }
+    }
+
+    /// A user left `entry`: unused, it stays for a returning client, and past
+    /// `max_idle` such variants the longest idle ones go.
+    fn release(&mut self, entry: &Arc<UpstreamEntry>, max_idle: usize, deferred: &mut Deferred) {
+        if entry.in_use() || !self.is_cached(entry) {
+            return;
+        }
+        self.idle.offer(Variant(Arc::clone(entry)));
+        while self.idle.len() > max_idle
+            && let Some(Variant(oldest)) = self.idle.pop_oldest()
+        {
+            self.remove_variant(&oldest, deferred);
+        }
+    }
+
+    /// Remove `entry`, if it is still its channel's variant and not one that
+    /// replaced it, dropping the channel itself when it has no remaining
+    /// variant and holds no upstream channel, so an emptied channel never
+    /// lingers as a zero-variant ghost in `cacheSize`.
+    fn remove_variant(&mut self, entry: &Arc<UpstreamEntry>, deferred: &mut Deferred) {
+        self.idle.withdraw(&Variant(Arc::clone(entry)));
+        if !self.is_cached(entry) {
+            return;
+        }
+        let Some(channel) = self.channels.get_mut(&entry.pv_name) else {
+            return;
+        };
+        deferred
+            .monitors
+            .extend(channel.monitors.remove(&entry.req_key));
+        if channel.monitors.is_empty() && channel.upstream.is_none() {
+            self.channels.remove(&entry.pv_name);
+        } else {
+            self.offer(&entry.pv_name);
+        }
+    }
+
+    /// Remove `name`'s channel with every variant under it.
+    fn remove_channel(&mut self, name: &str, deferred: &mut Deferred) -> bool {
+        let Some(channel) = self.channels.remove(name) else {
+            return false;
+        };
+        for entry in channel.monitors.values() {
+            self.idle.withdraw(&Variant(Arc::clone(entry)));
+        }
+        deferred.channel(channel);
+        true
+    }
+
     /// Offer `name`'s hold, if it opens alone on its channel.
     fn offer(&mut self, name: &str) {
         if let Some(link) = self
@@ -1742,10 +1902,8 @@ impl Entries {
     fn evict_opening(&mut self, downstream: &Downstream, deferred: &mut Deferred) -> bool {
         if self.evictable(downstream)
             && let Some((name, _)) = self.opening.pop_front()
-            && let Some(channel) = self.channels.remove(&name)
         {
-            deferred.channel(channel);
-            return true;
+            return self.remove_channel(&name, deferred);
         }
         false
     }
@@ -1938,34 +2096,6 @@ impl ChannelView {
             subscriptions: self.monitors.len(),
             drop_poke: self.drop_poke(),
             pv_name: self.pv_name,
-        }
-    }
-}
-
-/// Remove `entry`, if it is still the monitor variant `req_key` of
-/// `pv_name`'s channel, dropping the channel entry itself when it has no
-/// remaining variant and holds no upstream channel. The single shape used by
-/// every variant-removal site (the lookup cleanup guard) so an emptied
-/// channel never lingers as a zero-variant ghost in `cacheSize`, and an
-/// entry that replaced `entry` stays.
-fn remove_variant(
-    entries: &mut Entries,
-    pv_name: &str,
-    req_key: &[u8],
-    entry: &Arc<UpstreamEntry>,
-    deferred: &mut Deferred,
-) {
-    if let Some(channel) = entries.channels.get_mut(pv_name)
-        && channel
-            .monitors
-            .get(req_key)
-            .is_some_and(|cached| Arc::ptr_eq(cached, entry))
-    {
-        deferred.monitors.extend(channel.monitors.remove(req_key));
-        if channel.monitors.is_empty() && channel.upstream.is_none() {
-            entries.channels.remove(pv_name);
-        } else {
-            entries.offer(pv_name);
         }
     }
 }
@@ -2294,12 +2424,16 @@ pub struct ChannelCache {
     /// Hard cap on the number of cached *channels* (`entries.len()`) —
     /// defends against probe-storm DoS where a client searches N random
     /// names and forces N upstream channels. A new channel past this limit
-    /// returns `GwError::CacheFull`; adding another pvRequest *variant* to
-    /// an already-cached channel does NOT consume a slot, matching pva2pva
-    /// where the cap is on `ChannelCacheEntry` count, not `mon_entries`
-    /// (a per-name variant accumulation is bounded instead by each idle
-    /// variant aging out of its channel's nested map via the cleaner).
+    /// returns `GwError::CacheFull`; another pvRequest *variant* of an
+    /// already-cached channel is never refused, but the same number of
+    /// variants may sit idle ([`Entries::idle`]), so a client cycling through
+    /// pvRequests leaves no more upstream monitors than that behind. pva2pva
+    /// needs no such bound: it drops a variant with its last user
+    /// (`chancache.h:73`, `:124`).
     max_entries: usize,
+    /// This cache, for a downstream monitor's queue to report its end to
+    /// ([`Reading`]).
+    this: Weak<ChannelCache>,
     /// Lifetime count of cleanup-tick sweeps (pva2pva `cleanerRuns`,
     /// `p2pApp/chancache.cpp:104-130`). Surfaced in the control status
     /// report so an operator can confirm the idle-eviction loop is live.
@@ -2368,12 +2502,13 @@ impl ChannelCache {
         cleanup_interval: Period,
         max_entries: usize,
     ) -> Arc<Self> {
-        let cache = Arc::new(Self {
+        let cache = Arc::new_cyclic(|this| Self {
             reactor,
             client,
             entries: parking_lot::Mutex::default(),
             cleanup_task: parking_lot::Mutex::new(None),
             max_entries,
+            this: this.clone(),
             cleaner_runs: AtomicU64::new(0),
             cleaner_removed: AtomicU64::new(0),
             downstream: Arc::default(),
@@ -2472,13 +2607,32 @@ impl ChannelCache {
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
     ) -> GwResult<Subscribed<T>> {
-        self.attach(
-            pv_name,
-            pv_request,
-            connect_timeout,
-            |entry, subscribers, state| entry.register(subscribers, state, queue_size, item),
-        )
-        .await
+        self.subscribe_holding(pv_name, pv_request, connect_timeout, queue_size, item, ())
+            .await
+    }
+
+    /// [`Self::subscribe`] whose queue owns `held` until its monitor drops it.
+    pub(crate) async fn subscribe_holding<T: SquashTail + Send + 'static>(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+        connect_timeout: Duration,
+        queue_size: usize,
+        item: fn(MonitorUpdate) -> Option<T>,
+        held: impl Send + Sync + 'static,
+    ) -> GwResult<Subscribed<T>> {
+        let (read, subscribed) = self
+            .attach(
+                pv_name,
+                pv_request,
+                connect_timeout,
+                |entry, subscribers, state| {
+                    let subscribed = entry.register(subscribers, state, queue_size, item);
+                    (Arc::downgrade(entry), subscribed)
+                },
+            )
+            .await?;
+        Ok(self.reading(read, subscribed, held))
     }
 
     /// Raw-frame counterpart of [`Self::subscribe`].
@@ -2489,13 +2643,54 @@ impl ChannelCache {
         connect_timeout: Duration,
         queue_size: usize,
     ) -> GwResult<Subscribed<RawMonitorEvent>> {
-        self.attach(
-            pv_name,
-            pv_request,
-            connect_timeout,
-            |entry, subscribers, state| entry.register_raw(subscribers, state, queue_size),
-        )
-        .await
+        self.subscribe_raw_holding(pv_name, pv_request, connect_timeout, queue_size, ())
+            .await
+    }
+
+    /// [`Self::subscribe_raw`] whose queue owns `held` until its monitor drops
+    /// it.
+    pub(crate) async fn subscribe_raw_holding(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+        connect_timeout: Duration,
+        queue_size: usize,
+        held: impl Send + Sync + 'static,
+    ) -> GwResult<Subscribed<RawMonitorEvent>> {
+        let (read, subscribed) = self
+            .attach(
+                pv_name,
+                pv_request,
+                connect_timeout,
+                |entry, subscribers, state| {
+                    let subscribed = entry.register_raw(subscribers, state, queue_size);
+                    (Arc::downgrade(entry), subscribed)
+                },
+            )
+            .await?;
+        Ok(self.reading(read, subscribed, held))
+    }
+
+    /// `subscribed`, telling this cache when its monitor drops its queue.
+    fn reading<T>(
+        &self,
+        entry: Weak<UpstreamEntry>,
+        subscribed: Subscribed<T>,
+        held: impl Send + Sync + 'static,
+    ) -> Subscribed<T> {
+        let reading = Reading {
+            cache: self.this.clone(),
+            entry,
+        };
+        Subscribed {
+            seed: subscribed.seed,
+            updates: subscribed.updates.holding((held, reading)),
+        }
+    }
+
+    /// A user left `entry` ([`Entries::release`]).
+    fn release(&self, entry: &Arc<UpstreamEntry>) {
+        self.locked(|entries, deferred| entries.release(entry, self.max_entries, deferred));
     }
 
     /// Look up or create the entry for `pv_name` under the downstream
@@ -2557,10 +2752,9 @@ impl ChannelCache {
                     .and_then(|ch| ch.monitors.get(&req_key))
                     .filter(|entry| !entry.fanout.refused())
                     .cloned();
-                // The admission cap counts CHANNELS (pva2pva
-                // `ChannelCacheEntry` count), so only a brand-new channel may
-                // be refused; adding another pvRequest variant to an
-                // already-cached channel never trips it.
+                // Only a brand-new channel may be refused by the admission cap;
+                // another pvRequest variant of a cached channel counts against
+                // it once idle ([`Entries::release`]).
                 let new_channel = !entries.channels.contains_key(pv_name);
                 let entry = if let Some(existing) = existing {
                     deferred.spares.extend(fresh.take());
@@ -2577,21 +2771,12 @@ impl ChannelCache {
                     }
                     let entry = Arc::clone(&fresh.entry);
                     entry.poke();
-                    deferred.monitors.extend(
-                        entries
-                            .channels
-                            .entry(pv_name.to_string())
-                            .or_insert_with(ChannelEntry::new)
-                            .monitors
-                            .insert(req_key.clone(), Arc::clone(&entry)),
-                    );
+                    entries.place(&entry, deferred);
                     deferred.starts.push(fresh);
                     entry
                 };
                 Some(Ok(Waiting::enter(
                     self,
-                    pv_name,
-                    &req_key,
                     entry,
                     connect_timeout,
                     entries,
@@ -2602,7 +2787,7 @@ impl ChannelCache {
             after_place();
             match placed {
                 Some(waiting) => break waiting,
-                None => fresh = Some(self.upstream_monitor(pv_name, pv_request.cloned())),
+                None => fresh = Some(self.upstream_monitor(pv_name, pv_request.cloned(), &req_key)),
             }
         };
         let mut waiting = waiting.inspect_err(|refused| {
@@ -2620,8 +2805,6 @@ impl ChannelCache {
         // still holds it.
         struct Waiting<'a> {
             cache: &'a ChannelCache,
-            pv_name: &'a str,
-            req_key: &'a [u8],
             entry: Arc<UpstreamEntry>,
             waiter: Waiter,
             deadline: Instant,
@@ -2630,21 +2813,18 @@ impl ChannelCache {
         impl<'a> Waiting<'a> {
             fn enter(
                 cache: &'a ChannelCache,
-                pv_name: &'a str,
-                req_key: &'a [u8],
                 entry: Arc<UpstreamEntry>,
                 connect_timeout: Duration,
-                _locked: &mut Entries,
+                entries: &mut Entries,
                 deferred: &mut Deferred,
             ) -> Self {
                 let since = Instant::now();
                 let deadline = epics_base_rs::runtime::time::deadline_after(since, connect_timeout);
                 let waiter = entry.fanout.start_waiting(since, deadline);
+                entries.idle.withdraw(&Variant(Arc::clone(&entry)));
                 deferred.wakes.push(Arc::clone(&entry.fanout));
                 Self {
                     cache,
-                    pv_name,
-                    req_key,
                     entry,
                     waiter,
                     deadline,
@@ -2658,6 +2838,9 @@ impl ChannelCache {
                     if self.entry.fanout.stop_waiting(self.waiter).1 {
                         self.entry.fanout.wake();
                     }
+                    if !self.entry.in_use() {
+                        self.cache.release(&self.entry);
+                    }
                     return;
                 }
                 self.cache.locked(|entries, deferred| {
@@ -2666,7 +2849,7 @@ impl ChannelCache {
                         deferred.wakes.push(Arc::clone(&self.entry.fanout));
                     }
                     if still == 0 && self.entry.subscriber_count() == 0 {
-                        remove_variant(entries, self.pv_name, self.req_key, &self.entry, deferred);
+                        entries.remove_variant(&self.entry, deferred);
                     }
                 });
             }
@@ -2908,7 +3091,12 @@ impl ChannelCache {
     /// until the upstream refuses one, and lives no longer than the entry,
     /// whose drop aborts it (`AbortOnDrop`) when the cleanup tick evicts it.
     /// Lost unrun, it refuses the fan-out ([`Unrun`]).
-    fn upstream_monitor(&self, pv_name: &str, pv_request: Option<PvField>) -> Unplaced {
+    fn upstream_monitor(
+        &self,
+        pv_name: &str,
+        pv_request: Option<PvField>,
+        req_key: &[u8],
+    ) -> Unplaced {
         let fanout = self.rights.fanout();
         let client = self.client.clone();
         // The downstream-forwarded pvRequest (if any) is re-cloned per
@@ -2923,6 +3111,7 @@ impl ChannelCache {
         Unplaced {
             entry: Arc::new(UpstreamEntry {
                 pv_name: pv_name.to_string(),
+                req_key: req_key.to_vec(),
                 fanout,
                 monitor_task: OnceLock::new(),
                 drop_poke: parking_lot::Mutex::new(true),
@@ -2964,7 +3153,8 @@ impl ChannelCache {
     fn sweep(&self, entries: &mut Entries, evicted: &mut Deferred) {
         let before = entries.channels.len();
         let mut emptied = Vec::new();
-        entries.channels.retain(|name, channel| {
+        let Entries { channels, idle, .. } = &mut *entries;
+        channels.retain(|name, channel| {
             let had_monitors = !channel.monitors.is_empty();
             // Evict idle monitor variants within the channel, then drop the
             // channel itself once it holds no variant. cacheSize / the
@@ -2986,7 +3176,10 @@ impl ChannelCache {
                         }
                         !retained
                     })
-                    .map(|(_, entry)| entry),
+                    .map(|(_, entry)| {
+                        idle.withdraw(&Variant(Arc::clone(&entry)));
+                        entry
+                    }),
             );
             // Age out the held upstream channel the same one-tick way: a
             // poked hold consumes its grace, an idle one is dropped and
@@ -3151,13 +3344,7 @@ impl ChannelCache {
     /// On a removal, also closes the downstream channels open on it (same
     /// rationale as [`Self::flush`]).
     pub async fn drop_entry(&self, pv_name: &str) -> bool {
-        let found = self.locked(|entries, deferred| {
-            entries
-                .channels
-                .remove(pv_name)
-                .map(|channel| deferred.channel(channel))
-                .is_some()
-        });
+        let found = self.locked(|entries, deferred| entries.remove_channel(pv_name, deferred));
         if found {
             self.downstream.close_on(pv_name);
         }
@@ -3219,6 +3406,7 @@ impl ChannelCache {
         let task = self.reactor.spawn(std::future::pending::<()>());
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.to_string(),
+            req_key: req_key.clone(),
             fanout: self.rights.fanout(),
             monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
@@ -4128,6 +4316,7 @@ mod tests {
         ));
         let entry = Arc::new(UpstreamEntry {
             pv_name: pv_name.into(),
+            req_key: pv_request_key(None),
             fanout,
             monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(true),
@@ -5762,6 +5951,8 @@ mod tests {
     /// How [`CountedUpstream`] answers a monitor's INIT.
     #[cfg(tokio_backend)]
     enum UpstreamOpen {
+        /// Accepts every monitor.
+        Accept,
         /// Refuses the first monitor and accepts the others.
         RefuseFirst,
         /// Answers the first monitor as a pvxs server answers a setup its
@@ -5823,7 +6014,9 @@ mod tests {
                         UNANSWERED,
                     )));
                 }
-                UpstreamOpen::RefuseFirst | UpstreamOpen::UnansweredFirst => {}
+                UpstreamOpen::Accept
+                | UpstreamOpen::RefuseFirst
+                | UpstreamOpen::UnansweredFirst => {}
                 UpstreamOpen::AfterRelease(release) => release.notified().await,
             }
             let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -5845,6 +6038,15 @@ mod tests {
         open: UpstreamOpen,
         opens: Arc<AtomicUsize>,
     ) -> (Arc<ChannelCache>, epics_pva_rs::server_native::PvaServer) {
+        counted_cache_of(open, opens, DEFAULT_MAX_ENTRIES)
+    }
+
+    #[cfg(tokio_backend)]
+    fn counted_cache_of(
+        open: UpstreamOpen,
+        opens: Arc<AtomicUsize>,
+        max_entries: usize,
+    ) -> (Arc<ChannelCache>, epics_pva_rs::server_native::PvaServer) {
         use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
         let source = CountedUpstream {
             open,
@@ -5856,12 +6058,99 @@ mod tests {
             .server_addr(server.tcp_addr())
             .timeout(fact_budget::FACT_BUDGET)
             .build();
-        let cache = ChannelCache::new(
+        let cache = ChannelCache::with_max_entries(
             crate::test_reactor(),
             Arc::new(client),
             Period::new(Duration::from_secs(60)).unwrap(),
+            max_entries,
         );
         (cache, server)
+    }
+
+    /// `US:COUNTED` asked for under the `n`th of a client's pvRequests.
+    #[cfg(tokio_backend)]
+    async fn counted_monitor(cache: &ChannelCache, n: usize) -> Subscribed<MonitorUpdate> {
+        cache
+            .subscribe(
+                "US:COUNTED",
+                Some(&nth_request(n)),
+                fact_budget::FACT_BUDGET,
+                TEST_QUEUE_SIZE,
+                Some,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("monitor {n}: {error}"))
+    }
+
+    #[cfg(tokio_backend)]
+    fn nth_request(n: usize) -> PvField {
+        epics_pva_rs::pv_request::PvRequestExpr::parse(&format!("record[made=up{n}]"))
+            .unwrap()
+            .to_pv_field()
+    }
+
+    #[cfg(tokio_backend)]
+    async fn upstream_monitors(cache: &ChannelCache) -> usize {
+        let status = cache.entry_status(usize::MAX).await;
+        status.entries.iter().map(|entry| entry.subscriptions).sum()
+    }
+
+    /// Monitors and lookups that come and go under ever new pvRequests leave
+    /// no more upstream monitors behind than the cache's limit, the last ones
+    /// used, and a client returning to one of those shares it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn idle_upstream_monitors_stay_within_the_cache_limit() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (cache, _server) = counted_cache_of(UpstreamOpen::Accept, opens.clone(), 2);
+        for n in 0..2 {
+            drop(counted_monitor(&cache, n).await);
+        }
+        assert_eq!(upstream_monitors(&cache).await, 2, "at the limit");
+        drop(counted_monitor(&cache, 0).await);
+        assert_eq!(opens.load(Ordering::Relaxed), 2, "0 was not reused");
+        drop(counted_monitor(&cache, 2).await);
+        assert_eq!(upstream_monitors(&cache).await, 2, "one past the limit");
+        drop(counted_monitor(&cache, 0).await);
+        assert_eq!(opens.load(Ordering::Relaxed), 3, "0 went before 1");
+        for n in 3..6 {
+            cache
+                .lookup_with_request(
+                    "US:COUNTED",
+                    Some(&nth_request(n)),
+                    fact_budget::FACT_BUDGET,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(upstream_monitors(&cache).await, 2, "after lookups");
+        assert_eq!(cache.entry_count().await, 1);
+    }
+
+    /// A monitor a client still reads is not one of the idle ones: it keeps
+    /// its upstream monitor however many others come and go.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_read_upstream_monitor_outlasts_the_idle_limit() {
+        let opens = Arc::new(AtomicUsize::new(0));
+        let (cache, _server) = counted_cache_of(UpstreamOpen::Accept, opens.clone(), 1);
+        drop(counted_monitor(&cache, 0).await);
+        let read = counted_monitor(&cache, 0).await;
+        let shared = counted_monitor(&cache, 0).await;
+        drop(shared);
+        for n in 1..4 {
+            drop(counted_monitor(&cache, n).await);
+        }
+        assert_eq!(
+            upstream_monitors(&cache).await,
+            2,
+            "the read one and an idle"
+        );
+        assert_eq!(opens.load(Ordering::Relaxed), 4);
+        drop(counted_monitor(&cache, 0).await);
+        assert_eq!(opens.load(Ordering::Relaxed), 4, "the read one was closed");
+        drop(read);
+        assert_eq!(upstream_monitors(&cache).await, 1);
     }
 
     /// A lookup refused by its own entry leaves the entry another lookup
@@ -6114,6 +6403,7 @@ mod tests {
         let task = crate::test_reactor().spawn(std::future::pending::<()>());
         Arc::new(UpstreamEntry {
             pv_name: "X".into(),
+            req_key: pv_request_key(None),
             fanout: Arc::new(Fanout::new(Arc::default())),
             monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
@@ -6180,6 +6470,7 @@ mod tests {
         });
         let entry = Arc::new(UpstreamEntry {
             pv_name: "X".into(),
+            req_key: pv_request_key(None),
             fanout: Arc::new(Fanout::new(Arc::default())),
             monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
             drop_poke: parking_lot::Mutex::new(false),
@@ -6200,6 +6491,7 @@ mod tests {
             let task = crate::test_reactor().spawn(std::future::pending::<()>());
             UpstreamEntry {
                 pv_name: "X".into(),
+                req_key: pv_request_key(None),
                 fanout: Arc::new(Fanout::new(Arc::default())),
                 monitor_task: OnceLock::from(AbortOnDrop(task.abort_handle())),
                 drop_poke: parking_lot::Mutex::new(drop_poke),

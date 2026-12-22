@@ -987,10 +987,16 @@ impl GatewayChannelSource {
         // once on start(); `subscribe_raw` takes the seed and registers the
         // queue together, so no event is in both.
         let Subscribed { seed, updates } = cache
-            .subscribe_raw(name, pv_request, self.connect_timeout, queue_size as usize)
+            .subscribe_raw_holding(
+                name,
+                pv_request,
+                self.connect_timeout,
+                queue_size as usize,
+                slot,
+            )
             .await
             .map_err(monitor_refusal)?;
-        Ok(Some((seed, updates.holding(slot))))
+        Ok(Some((seed, updates)))
     }
 
     /// Internal typed-subscribe helper. Routes `subscribe`,
@@ -1012,16 +1018,17 @@ impl GatewayChannelSource {
             return Ok(None);
         };
         let Subscribed { seed, updates } = cache
-            .subscribe(
+            .subscribe_holding(
                 name,
                 pv_request,
                 self.connect_timeout,
                 queue_size as usize,
                 item,
+                slot,
             )
             .await
             .map_err(monitor_refusal)?;
-        Ok(Some((seed, updates.holding(slot))))
+        Ok(Some((seed, updates)))
     }
 }
 

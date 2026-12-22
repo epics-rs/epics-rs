@@ -75,9 +75,11 @@ pub struct PvaGatewayConfig {
     /// `get_value` / `subscribe` wait for the upstream IOC to deliver
     /// a first monitor event. Default 5 s.
     pub connect_timeout: Duration,
-    /// Hard cap on the number of cached upstream entries. Past this,
+    /// Hard cap on the number of cached upstream channels. Past this,
     /// new lookups return `GwError::CacheFull` instead of growing the
-    /// cache further (DoS defence). Default 50 000.
+    /// cache further (DoS defence). It also caps the upstream monitors kept
+    /// for returning clients once no downstream monitor uses them; past it the
+    /// longest unused one goes. Default 50 000.
     pub max_cache_entries: usize,
     /// Hard cap on simultaneous downstream subscriber bridge tasks
     /// across all peers. Default 100 000.

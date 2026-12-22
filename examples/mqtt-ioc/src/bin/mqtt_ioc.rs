@@ -17,6 +17,7 @@ async fn main() -> CaResult<()> {
     // trace (Connected PV recovery, shutdown). Controlled via `RUST_LOG`
     // (defaults to info).
     let _ = tracing_subscriber::fmt()
+        .with_writer(epics_base_rs::runtime::log::queued_stdout)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),

@@ -247,7 +247,10 @@ the server decided names its reason. Unset disables audit.
 ### `EPICS_CAS_AUDIT` (rust-only)
 
 Alternative sink. `stderr` mirrors audit lines to standard error
-(useful under systemd-journald). Ignored when
+(useful under systemd-journald). No client waits for it: when it takes no
+output, a bounded number of lines waits, and the rest are lost, counted by
+`ca_server_audit_drops_total` and by an `errlog: lost N messages` line on
+standard error once it takes output again. Ignored when
 `EPICS_CAS_AUDIT_FILE` is also set.
 
 ### `EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC` (rust-only)

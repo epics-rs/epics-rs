@@ -413,6 +413,7 @@ fn init_tracing(verbose: u8) {
     };
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| level.to_string());
     let _ = tracing_subscriber::fmt()
+        .with_writer(epics_base_rs::runtime::log::queued_stdout)
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .try_init();
 }

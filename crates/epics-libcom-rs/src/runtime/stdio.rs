@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 
-use crate::runtime::log::{StagedStderr, write_whole};
+use crate::runtime::log::{StagedStderr, queued_lines_first, write_whole};
 
 thread_local! {
     static STDIN: RefCell<Option<Box<dyn BufRead>>> = const { RefCell::new(None) };
@@ -66,7 +66,27 @@ pub fn with_stdin<R>(f: impl FnOnce(&mut dyn BufRead) -> R) -> R {
 /// C `epicsGetStdout`: the thread's stdout, else the process's.
 pub fn with_stdout<R>(f: impl FnOnce(&mut dyn Write) -> R) -> R {
     on_thread(&STDOUT, |w: &mut (dyn Write + 'static)| f(w))
-        .unwrap_or_else(|f| f(&mut std::io::stdout()))
+        .unwrap_or_else(|f| f(&mut ProcessStdout))
+}
+
+/// The process's stdout, for a shell: what a thread that may block writes to
+/// it follows the log lines raised before, which errlog's worker writes.
+pub struct ProcessStdout;
+
+impl Write for ProcessStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        queued_lines_first();
+        std::io::stdout().write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        queued_lines_first();
+        std::io::stdout().write_all(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().flush()
+    }
 }
 
 /// C `epicsGetStderr`: the thread's stderr, else the process's.

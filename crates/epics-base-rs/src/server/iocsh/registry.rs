@@ -351,7 +351,7 @@ impl CommandContext {
         Self {
             db,
             bridge,
-            console_out: std::cell::RefCell::new(Box::new(std::io::stdout())),
+            console_out: std::cell::RefCell::new(Box::new(crate::runtime::stdio::ProcessStdout)),
             console_err: std::cell::RefCell::new(Box::new(crate::runtime::log::StagedStderr)),
             commands: std::cell::RefCell::new(std::sync::Weak::new()),
             of_the_application: std::cell::Cell::new(false),

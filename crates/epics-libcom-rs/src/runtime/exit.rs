@@ -175,6 +175,8 @@ pub fn exit_by_signal(signo: i32) -> ! {
             .unwrap_or_else(|e| e.into_inner()),
     );
     std::thread::sleep(std::time::Duration::from_millis(100));
+    // A process a signal ends runs no `atexit` list, where errlog drains.
+    crate::runtime::log::errlog_exit_handler();
     // SAFETY: plain libc calls on a valid signal number and a local set.
     unsafe {
         libc::signal(signo, libc::SIG_DFL);

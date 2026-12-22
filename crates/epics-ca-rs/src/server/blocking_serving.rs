@@ -24,7 +24,8 @@ use crate::server::{addr_list, iocsh, tcp, udp};
 /// The TCP and UDP wording is `realtime-ca-ioc`'s measured console.
 #[derive(Debug)]
 pub enum ServeError {
-    /// The interface list (`EPICS_CAS_INTF_ADDR_LIST`).
+    /// The interface list (`EPICS_CAS_INTF_ADDR_LIST`), or a TLS setup,
+    /// which this driver cannot serve.
     Config(CaError),
     /// The TCP listener set (`rsrv_grab_tcp`) on the configured `port`.
     Tcp { port: u16, cause: io::Error },
@@ -100,6 +101,19 @@ impl BlockingRsrvSockets {
     /// unless `EPICS_CAS_SERVER_PORT` split them), with C's fallback to an
     /// OS-picked TCP port when it is taken.
     pub fn bind(udp_port: u16, tcp_port: u16) -> Result<Self, ServeError> {
+        #[cfg(feature = "experimental-rust-tls")]
+        match crate::tls::TlsPaths::from_env() {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                return Err(ServeError::Config(CaError::InvalidValue(
+                    "EPICS_CAS_TLS_CERT_FILE is set, but the blocking CA server has no TLS".into(),
+                )));
+            }
+            Err(e) => {
+                let e = format!("CA server TLS setup: {e}");
+                return Err(ServeError::Config(CaError::InvalidValue(e)));
+            }
+        }
         epics_base_rs::server::event_queue::configure_events_per_que();
         let caps = tcp::ServerCaps::from_env();
         let requested_udp = udp_port;

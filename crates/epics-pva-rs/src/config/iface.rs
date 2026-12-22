@@ -4,8 +4,9 @@
 //!
 //! pvxs never refuses an interface: a name it does not know is warned about
 //! once, at parse, and then joins and sends as the wildcard (`INADDR_ANY`,
-//! index 0). So nothing here returns an error.
+//! index 0). So no lookup here returns an error; [`IfaceMap::read`] does.
 
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
@@ -52,14 +53,30 @@ impl IfaceMap {
         enumerate().map(Self::from_ifaces)
     }
 
-    /// [`Self::current`] when some endpoint of `eps` names an interface,
-    /// else the empty map, which none of them consults.
-    pub fn for_endpoints<'a>(mut eps: impl Iterator<Item = &'a super::Endpoint>) -> Self {
+    /// [`Self::read`] when some endpoint of `eps` names an interface, else the
+    /// empty map, which none of them consults.
+    pub fn read_for<'a>(mut eps: impl Iterator<Item = &'a super::Endpoint>) -> io::Result<Self> {
         if eps.any(|ep| ep.iface.is_some()) {
-            Self::current()
+            Self::read()
         } else {
-            Self::default()
+            Ok(Self::default())
         }
+    }
+
+    /// [`Self::read`] for a caller that reads once: a failure is an empty map,
+    /// so every interface reads as unknown and resolves to the wildcard.
+    pub fn current() -> Self {
+        Self::read().unwrap_or_else(Self::unread)
+    }
+
+    /// [`Self::read_for`] for a caller that reads once, as [`Self::current`].
+    pub fn for_endpoints<'a>(eps: impl Iterator<Item = &'a super::Endpoint>) -> Self {
+        Self::read_for(eps).unwrap_or_else(Self::unread)
+    }
+
+    fn unread(e: io::Error) -> Self {
+        tracing::debug!(error = %e, "interface enumeration failed");
+        Self::default()
     }
 
     pub fn from_ifaces(mut ifaces: Vec<Iface>) -> Self {
@@ -211,7 +228,7 @@ impl IfaceMap {
 }
 
 #[cfg(not(epics_embedded_target))]
-fn enumerate() -> std::io::Result<Vec<Iface>> {
+fn enumerate() -> io::Result<Vec<Iface>> {
     let mut out = Vec::new();
     for a in epics_base_rs::net::external_addrs()? {
         let i = named(&mut out, &a.name, a.index);
@@ -225,13 +242,13 @@ fn enumerate() -> std::io::Result<Vec<Iface>> {
 
 /// No v6 and no index enumeration on the embedded targets.
 #[cfg(epics_embedded_target)]
-fn enumerate() -> std::io::Result<Vec<Iface>> {
+fn enumerate() -> io::Result<Vec<Iface>> {
     let mut out = Vec::new();
     add_v4(&mut out)?;
     Ok(out)
 }
 
-fn add_v4(out: &mut Vec<Iface>) -> std::io::Result<()> {
+fn add_v4(out: &mut Vec<Iface>) -> io::Result<()> {
     for v4 in epics_base_rs::net::iface_v4::enumerate()? {
         let i = named(out, &v4.name, 0);
         i.v4.push(v4.ip);
@@ -353,6 +370,31 @@ mod tests {
         }
         assert_eq!((m.index_of("192.0.2.7"), m.index_of("fe80::2")), (0, 0));
         assert_eq!(m.address_of("192.0.2.7"), None);
+    }
+
+    /// With no descriptor left the read is an error, a list that names no
+    /// interface is read all the same, and the next read has the host again.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_read_is_not_a_host_without_interfaces() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_ADDR_LIST", None::<&str>)]) {
+            return;
+        }
+        let group: crate::config::Endpoint = SocketAddr::from(([224, 0, 0, 1], 9)).into();
+        let mut named = group.clone();
+        named.iface = Some("lo".into());
+        let host = IfaceMap::read().expect("descriptors to spare");
+        assert_ne!(host.index_of("lo"), 0);
+        {
+            let _held = own_process::NoFdLeft::hold();
+            for read in [IfaceMap::read(), IfaceMap::read_for([&named].into_iter())] {
+                let e = read.expect_err("no descriptor left");
+                assert_eq!(e.raw_os_error(), Some(libc::EMFILE));
+            }
+            let unnamed = IfaceMap::read_for([&group].into_iter());
+            assert_eq!(unnamed.expect("nothing to read"), IfaceMap::default());
+        }
+        assert_eq!(IfaceMap::read_for([&named].into_iter()).unwrap(), host);
     }
 
     /// The host table holds loopback with its address and an index.

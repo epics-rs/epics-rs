@@ -269,12 +269,12 @@ fn enumerate() -> io::Result<Vec<IfaceInfo>> {
 /// through ([`super::iface_v4::enumerate`]), which drops a down NIC.
 #[cfg(unix)]
 fn enumerate_v4() -> io::Result<Vec<IfaceInfo>> {
-    Ok(super::iface_v4::enumerate()?
+    let up = super::iface_v4::enumerate()?;
+    let indexes = iface_indexes()?;
+    Ok(up
         .into_iter()
         .map(|i| IfaceInfo {
-            index: std::ffi::CString::new(i.name.as_str())
-                // SAFETY: a NUL-terminated string that outlives the call.
-                .map_or(0, |name| unsafe { libc::if_nametoindex(name.as_ptr()) }),
+            index: index_in(&indexes, &i.name).unwrap_or(0),
             up_non_loopback: !i.is_loopback() && !i.ip.is_loopback(),
             broadcast: i.dest.filter(|_| i.is_broadcast()),
             netmask: i.netmask.unwrap_or(Ipv4Addr::UNSPECIFIED),
@@ -282,6 +282,18 @@ fn enumerate_v4() -> io::Result<Vec<IfaceInfo>> {
             name: i.name,
         })
         .collect())
+}
+
+/// The index of the interface an address `getifaddrs` names `name` is on,
+/// `None` for one that is gone. An IPv4 alias label (`eth0:1`) names the
+/// interface before its colon.
+#[cfg(unix)]
+fn index_in(indexes: &[(String, u32)], name: &str) -> Option<u32> {
+    let on = name.split_once(':').map_or(name, |(on, _)| on);
+    indexes
+        .iter()
+        .find(|(n, _)| n == name || n == on)
+        .map(|&(_, index)| index)
 }
 
 /// Windows: the up adapters of pvxs's `IfaceMap::_refresh` walk, which
@@ -355,8 +367,37 @@ pub fn all_external() -> io::Result<Vec<ExternalIface>> {
     Ok(by_name.into_values().collect())
 }
 
+/// A list of `getifaddrs`, freed when this drops.
+#[cfg(unix)]
+struct IfAddrs(*mut libc::ifaddrs);
+
+#[cfg(unix)]
+impl IfAddrs {
+    fn get() -> io::Result<Self> {
+        let mut head = std::ptr::null_mut();
+        // SAFETY: `head` is a valid out-pointer for the call.
+        if unsafe { libc::getifaddrs(&mut head) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(head))
+    }
+}
+
+#[cfg(unix)]
+impl Drop for IfAddrs {
+    fn drop(&mut self) {
+        // SAFETY: a list `getifaddrs` returned, freed once; some systems
+        // return none, which not every `freeifaddrs` takes.
+        if !self.0.is_null() {
+            unsafe { libc::freeifaddrs(self.0) };
+        }
+    }
+}
+
 /// The name and index of every interface, up or not, with an address or
-/// without.
+/// without. The indexes of this module's addresses come from here and not from
+/// `if_nametoindex`: that one makes a request of its own, which a sandbox that
+/// lets the interfaces be listed may refuse.
 pub fn iface_indexes() -> io::Result<Vec<(String, u32)>> {
     #[cfg(unix)]
     // SAFETY: if_nameindex / if_freenameindex pairing; the array ends in an
@@ -386,15 +427,13 @@ pub fn iface_indexes() -> io::Result<Vec<(String, u32)>> {
 pub fn external_addrs() -> io::Result<Vec<ExternalAddr>> {
     let mut out = Vec::new();
     #[cfg(unix)]
-    // SAFETY: standard getifaddrs / freeifaddrs pairing; every pointer is
-    // dereferenced only while non-null, and the list is freed exactly once.
+    // SAFETY: every pointer is dereferenced only while non-null and before
+    // `list` drops.
     unsafe {
         use std::ffi::CStr;
-        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut head) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let mut cur = head;
+        let list = IfAddrs::get()?;
+        let indexes = iface_indexes()?;
+        let mut cur = list.0;
         while !cur.is_null() {
             let ifa = &*cur;
             cur = ifa.ifa_next;
@@ -408,13 +447,12 @@ pub fn external_addrs() -> io::Result<Vec<ExternalAddr>> {
             if (ifa.ifa_flags as libc::c_int & libc::IFF_UP) == 0 {
                 continue;
             }
-            let index = libc::if_nametoindex(ifa.ifa_name);
             let Ok(name) = CStr::from_ptr(ifa.ifa_name).to_str() else {
                 continue;
             };
-            if index == 0 || name.is_empty() {
+            let Some(index) = index_in(&indexes, name) else {
                 continue;
-            }
+            };
             let ip = if family == libc::AF_INET {
                 let sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
                 Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)).into()
@@ -428,7 +466,6 @@ pub fn external_addrs() -> io::Result<Vec<ExternalAddr>> {
                 ip,
             });
         }
-        libc::freeifaddrs(head);
     }
     #[cfg(not(unix))]
     out.extend(
@@ -503,6 +540,70 @@ mod tests {
             .unwrap_or_else(|| panic!("loopback missing: {all:?}"));
         assert_ne!(lo.index, 0, "{lo:?}");
         assert!(all.windows(2).all(|w| w[0].name < w[1].name), "{all:?}");
+    }
+
+    /// An address's own name, an alias label's interface, and one that is gone.
+    #[cfg(unix)]
+    #[test]
+    fn index_in_finds_the_interface_of_an_address() {
+        let indexes = [("eth0", 2), ("eth0.1", 3)].map(|(n, i)| (n.to_string(), i));
+        let found = ["eth0", "eth0.1", "eth0:1", "eth1", "eth", ""].map(|n| index_in(&indexes, n));
+        assert_eq!(found, [Some(2), Some(3), Some(2), None, None, None]);
+    }
+
+    /// A process out of descriptors is told so, not that the host has no
+    /// interfaces or that they have no index.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_read_without_descriptors_is_an_error() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let _held = own_process::NoFdLeft::hold();
+        assert!(enumerate_v4().is_err() && external_addrs().is_err() && iface_indexes().is_err());
+    }
+
+    /// Makes `ioctl(SIOCGIFINDEX)`, the request of `if_nametoindex`, fail with
+    /// EPERM on this thread.
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn refuse_index_lookup() {
+        const LD_W_ABS: u16 = 0x20;
+        const JEQ_K: u16 = 0x15;
+        const RET_K: u16 = 0x06;
+        let op = |code, jt, jf, k| libc::sock_filter { code, jt, jf, k };
+        let prog = [
+            op(LD_W_ABS, 0, 0, 0), // seccomp_data.nr
+            op(JEQ_K, 0, 3, libc::SYS_ioctl as u32),
+            op(LD_W_ABS, 0, 0, 24), // .args[1], the request
+            op(JEQ_K, 0, 1, libc::SIOCGIFINDEX as u32),
+            op(RET_K, 0, 0, libc::SECCOMP_RET_ERRNO | libc::EPERM as u32),
+            op(RET_K, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ];
+        let fprog = libc::sock_fprog {
+            len: prog.len() as u16,
+            filter: prog.as_ptr() as *mut _,
+        };
+        // SAFETY: `fprog` points at `prog`, live across both calls.
+        unsafe {
+            assert_eq!(libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0), 0);
+            let mode = libc::SECCOMP_MODE_FILTER;
+            assert_eq!(libc::prctl(libc::PR_SET_SECCOMP, mode, &fprog), 0);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn a_sandbox_that_refuses_the_index_lookup_hides_no_interface() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (v4, all) = (enumerate_v4().unwrap(), external_addrs().unwrap());
+        assert!(all.iter().any(|a| a.ip == Ipv4Addr::LOCALHOST), "{all:?}");
+        refuse_index_lookup();
+        assert_eq!(unsafe { libc::if_nametoindex(c"lo".as_ptr()) }, 0);
+        assert_eq!(external_addrs().unwrap(), all);
+        let on = |v4: &[IfaceInfo]| v4.iter().map(|i| (i.ip, i.index)).collect::<Vec<_>>();
+        assert_eq!(on(&enumerate_v4().unwrap()), on(&v4));
     }
 
     /// Each address is on an interface [`iface_indexes`] names the same way.

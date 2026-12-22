@@ -619,7 +619,7 @@ pub fn background_arm() {
 }
 
 /// C `callbackStop` (callback.c:237-260), from `iocShutdown`: the queued
-/// callback work runs, then the bands take requests without running them.
+/// callback work runs, and each band refuses requests once it is drained.
 /// A process that never built the executor has nothing to stop.
 pub fn background_callback_stop() {
     if let Some(exec) = BACKGROUND.get() {
@@ -834,7 +834,7 @@ where
 /// `priority` band — C `callbackRequest` (`callback.c:341`). Unlike
 /// [`spawn_background`] this allocates nothing per request; a cell already
 /// queued is taken by its pending run. Never refused for a full band: `Err`
-/// is only `NotInit`.
+/// is `NotInit`, and no run will take the request.
 ///
 /// [`CallbackCell`]: crate::runtime::background::CallbackCell
 pub fn request_cell<B: crate::runtime::background::CallbackBody>(

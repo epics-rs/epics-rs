@@ -102,7 +102,9 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll, Wake, Waker};
 
-use super::callback_executor::{Callback, CallbackHandle, CallbackPriority, Run, TaskEntry};
+use super::callback_executor::{
+    Callback, CallbackError, CallbackHandle, CallbackPriority, Run, TaskEntry,
+};
 use super::delayed_timer::TimerHandle;
 use super::facility::contain;
 use crate::runtime::offload::{OffloadJob, OffloadPool};
@@ -857,7 +859,9 @@ where
         task_shared.finalize(result);
     });
 
-    if callbacks.request(priority, callback).is_err() {
+    // Either way the handle resolves cancelled. `NotInit` is the band's to
+    // report: past `callbackStop` it is expected.
+    if callbacks.request(priority, callback) == Err(CallbackError::QueueFull) {
         tracing::error!(
             target: "epics_base_rs::runtime::future_exec",
             "spawn_blocking_on: callback ring full; closure dropped, handle resolves cancelled"

@@ -307,7 +307,7 @@ impl ProcessCallback {
     /// after `callbackStop`.
     pub fn request(&self, priority: crate::runtime::task::CallbackPriority) {
         if admits_cell_request(&self.0.body().db) {
-            // `Err` is only `NotInit`, already logged as C's `S_db_notInit`.
+            // `Err` is only `NotInit`, which the band has logged.
             let _ = crate::runtime::task::request_cell(priority, &self.0);
         }
     }
@@ -484,8 +484,8 @@ impl DeviceDone {
             return;
         }
         if crate::runtime::task::request_cell(priority, &self.0).is_err() {
-            // Only before `callbackInit` (C `S_db_notInit`): no run will
-            // drain them, so the next pass owed requests afresh.
+            // Only `NotInit`: no run will drain them, so the next pass owed
+            // requests afresh.
             let mut owed = body.owed.lock().unwrap();
             *owed = Owed::default();
             body.pending.store(0, Ordering::Release);

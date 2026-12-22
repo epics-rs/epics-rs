@@ -54,9 +54,9 @@
 //! producer stops taking events out of its ring, and the ring — which is
 //! bounded and coalesces, replacing a monitor's last entry in place — absorbs
 //! the backlog. That is C's shape, where `event_task` blocks on `SEND_LOCK` in
-//! front of a bounded `dbEvent` ring, and it is what the blocking driver gets
-//! for free by writing the socket directly under `send_lock`
-//! (`server::blocking`).
+//! front of a bounded `dbEvent` ring. The blocking driver's event thread needs
+//! no credit: it sends what is staged itself before it stages a frame that does
+//! not fit (`server::blocking`).
 //!
 //! Credit is taken *after* an event leaves the ring, never before: a producer
 //! waiting for its next event must hold nothing, or a connection with more
@@ -424,6 +424,12 @@ impl Outbox {
         self.with_send_lock(|locked| locked.push_with(frame, credit));
     }
 
+    /// A frame of `len` bytes fits in what is left of one send.
+    pub(crate) fn has_room(&self, len: usize) -> bool {
+        let staged = self.shared.staged.lock();
+        staged.is_empty() || (staged.apart.is_empty() && staged.buf.len() + len <= SEND_AT)
+    }
+
     /// Ask the drain owner to put every frame appended so far on the wire,
     /// without waiting for it. See the module invariant for who must.
     pub(crate) fn flush(&self) {
@@ -658,7 +664,7 @@ impl FrameSink for SendLocked<'_> {
 
 impl OutboxDrain {
     /// Take everything staged, due or not. For a drain owner that sends
-    /// whatever it takes: the blocking driver, once per request batch.
+    /// whatever it takes: the blocking driver's `SendBuf::send`.
     pub(crate) fn take(&mut self) -> Batch<'_> {
         let mut staged = self.shared.staged.lock();
         staged.flush = false;

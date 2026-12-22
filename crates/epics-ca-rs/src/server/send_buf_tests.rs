@@ -1,5 +1,5 @@
-//! [`SendBuf`] at its boundaries, and the CAS-event thread's real sink
-//! ([`EventSendBuf`]) seen from the wire: one write per batch of ready
+//! [`EventSendBuf`] at its boundaries, and as the CAS-event thread's sink seen
+//! from the wire: one write per batch of ready
 //! frames, whichever arm of [`run_event_task`] staged them.
 
 use std::future::Future;
@@ -12,8 +12,8 @@ use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
 use super::*;
-use crate::protocol::MAX_TCP;
-use crate::server::tcp::{ChannelTarget, DestroyedCids};
+use crate::protocol::{CA_PROTO_ECHO, MAX_TCP};
+use crate::server::tcp::{ChannelTarget, DestroyedCids, EventSink};
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 /// A socket that records each write call, or refuses every one once broken.
@@ -42,12 +42,30 @@ impl Wire {
     }
 }
 
-fn send_buf() -> (Arc<Wire>, SendBuf<Wire>) {
-    let wire = Arc::new(Wire::default());
+/// The event thread's sink on `wire`, and the outbox the dispatch thread
+/// shares with it.
+fn event_sink<W>(wire: Arc<W>) -> (EventSendBuf<W>, Outbox)
+where
+    for<'a> &'a W: Write,
+{
+    let (outbox, drain) = outbox::channel();
+    let send_lock = Arc::new(Mutex::new(SendBuf::new(
+        wire,
+        Arc::new(CircuitActivity::new(None)),
+        drain,
+    )));
     (
-        wire.clone(),
-        SendBuf::new(wire, Arc::new(CircuitActivity::new(None))),
+        EventSendBuf {
+            outbox: outbox.clone(),
+            send_lock,
+        },
+        outbox,
     )
+}
+
+fn send_buf() -> (Arc<Wire>, EventSendBuf<Wire>) {
+    let wire = Arc::new(Wire::default());
+    (wire.clone(), event_sink(wire).0)
 }
 
 fn frame(tag: u8, len: usize) -> Vec<u8> {
@@ -57,8 +75,8 @@ fn frame(tag: u8, len: usize) -> Vec<u8> {
 #[test]
 fn a_frame_that_exactly_fills_the_buffer_stays_staged() {
     let (wire, mut sb) = send_buf();
-    sb.stage(&frame(1, 100)).unwrap();
-    sb.stage(&frame(2, MAX_TCP - 100)).unwrap();
+    sb.stage(frame(1, 100).into()).unwrap();
+    sb.stage(frame(2, MAX_TCP - 100).into()).unwrap();
     assert!(wire.writes().is_empty(), "a full buffer is not yet a send");
     sb.send().unwrap();
     assert_eq!(
@@ -70,8 +88,8 @@ fn a_frame_that_exactly_fills_the_buffer_stays_staged() {
 #[test]
 fn a_frame_that_does_not_fit_sends_the_staged_bytes_first() {
     let (wire, mut sb) = send_buf();
-    sb.stage(&frame(1, MAX_TCP - 10)).unwrap();
-    sb.stage(&frame(2, 11)).unwrap();
+    sb.stage(frame(1, MAX_TCP - 10).into()).unwrap();
+    sb.stage(frame(2, 11).into()).unwrap();
     assert_eq!(wire.writes(), [frame(1, MAX_TCP - 10)]);
     sb.send().unwrap();
     assert_eq!(wire.writes(), [frame(1, MAX_TCP - 10), frame(2, 11)]);
@@ -80,21 +98,21 @@ fn a_frame_that_does_not_fit_sends_the_staged_bytes_first() {
 #[test]
 fn a_frame_larger_than_the_buffer_follows_the_staged_bytes_on_the_wire() {
     let (wire, mut sb) = send_buf();
-    sb.stage(&frame(1, 16)).unwrap();
-    sb.stage(&frame(2, MAX_TCP + 1)).unwrap();
+    sb.stage(frame(1, 16).into()).unwrap();
+    sb.stage(frame(2, MAX_TCP + 1).into()).unwrap();
+    assert_eq!(wire.writes(), [frame(1, 16)]);
+    sb.stage(frame(3, 16).into()).unwrap();
     assert_eq!(wire.writes(), [frame(1, 16), frame(2, MAX_TCP + 1)]);
-    sb.send().unwrap();
-    assert_eq!(wire.writes().len(), 2, "the large frame was never staged");
 }
 
 #[test]
 fn a_failed_send_reports_it_and_drops_what_was_staged() {
     let (wire, mut sb) = send_buf();
-    sb.stage(&frame(1, 16)).unwrap();
+    sb.stage(frame(1, 16).into()).unwrap();
     wire.broken.store(true, Ordering::Relaxed);
     assert!(sb.send().is_err());
     wire.broken.store(false, Ordering::Relaxed);
-    sb.stage(&frame(2, 16)).unwrap();
+    sb.stage(frame(2, 16).into()).unwrap();
     sb.send().unwrap();
     assert_eq!(wire.writes(), [frame(2, 16)]);
 }
@@ -102,32 +120,58 @@ fn a_failed_send_reports_it_and_drops_what_was_staged() {
 #[test]
 fn a_stage_whose_flush_fails_reports_it_and_stages_nothing() {
     let (wire, mut sb) = send_buf();
-    sb.stage(&frame(1, MAX_TCP)).unwrap();
+    sb.stage(frame(1, MAX_TCP).into()).unwrap();
     wire.broken.store(true, Ordering::Relaxed);
-    assert!(sb.stage(&frame(2, 16)).is_err());
+    assert!(sb.stage(frame(2, 16).into()).is_err());
     wire.broken.store(false, Ordering::Relaxed);
     sb.send().unwrap();
     assert!(wire.writes().is_empty());
 }
 
-/// `stage_with` keeps `stage`'s boundaries: a frame expected not to fit
-/// sends what is staged first, and one larger than the buffer goes out on
-/// its own.
+/// `stage_with` keeps `stage`'s boundary: a frame expected not to fit sends
+/// what is staged first.
 #[test]
-fn a_frame_built_in_place_keeps_the_staging_boundaries() {
+fn a_frame_built_in_place_keeps_the_staging_boundary() {
     let (wire, mut sb) = send_buf();
-    sb.stage(&frame(1, MAX_TCP - 10)).unwrap();
-    sb.stage_with(11, |b| b.extend(frame(2, 11))).unwrap();
-    assert_eq!(wire.writes(), [frame(1, MAX_TCP - 10)]);
-    sb.stage_with(MAX_TCP + 1, |b| b.extend(frame(3, MAX_TCP + 1)))
-        .unwrap();
-    assert_eq!(
-        wire.writes(),
-        [frame(1, MAX_TCP - 10), frame(2, 11), frame(3, MAX_TCP + 1)]
-    );
-    sb.stage_with(16, |_| {}).unwrap();
+    let sized = |len: usize| {
+        move |f: &mut FrameBuf| {
+            f.dst().extend(std::iter::repeat_n(0, len));
+            None
+        }
+    };
+    sb.stage(frame(1, MAX_TCP - 24).into()).unwrap();
+    sb.stage_with(16, 24, sized(8)).unwrap();
+    assert!(wire.writes().is_empty(), "24 bytes fit");
+    sb.stage_with(16, 32, sized(16)).unwrap();
+    assert_eq!(wire.writes(), [frame(1, MAX_TCP - 24)]);
     sb.send().unwrap();
-    assert_eq!(wire.writes().len(), 3, "a dropped frame stages nothing");
+    assert_eq!(wire.writes().len(), 1, "a dropped frame stages nothing");
+}
+
+/// A reply held for more input leaves ahead of an update staged after it,
+/// whichever thread sends: C has one `client->send`.
+#[test]
+fn a_held_reply_is_sent_ahead_of_a_later_update() {
+    let user = Arc::new(EventUser::new());
+    let (_ctl_tx, ctl_rx) = mpsc::unbounded_channel();
+    let (pvs, _readers) = circuit_monitored_pvs(1, &user);
+    let wire = Arc::new(Wire::default());
+    let (sink, outbox) = event_sink(wire.clone());
+    let mut task = pin!(run_event_task(
+        user,
+        ctl_rx,
+        write_end_queue().1,
+        DestroyedCids::default(),
+        sink,
+        crate::server::tcp::CircuitMinor::new(CA_MINOR_VERSION)
+    ));
+    assert!(poll_once(task.as_mut()).is_pending());
+    outbox.push(CaHeader::new(CA_PROTO_ECHO).to_bytes().to_vec());
+    pvs[0].set(EpicsValue::Double(2.0));
+    assert!(poll_once(task.as_mut()).is_pending());
+    let sent = wire.writes().concat();
+    let cmmd = |at: usize| u16::from_be_bytes([sent[at], sent[at + 1]]);
+    assert_eq!((cmmd(0), cmmd(16)), (CA_PROTO_ECHO, CA_PROTO_EVENT_ADD));
 }
 
 /// A sink that builds every frame apart and records it — the copy path
@@ -136,8 +180,8 @@ fn a_frame_built_in_place_keeps_the_staging_boundaries() {
 struct Copies(Arc<Mutex<Vec<u8>>>);
 
 impl crate::server::tcp::EventSink for Copies {
-    fn stage(&mut self, frame: &[u8]) -> std::io::Result<()> {
-        self.0.lock().unwrap().extend_from_slice(frame);
+    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+        self.0.lock().unwrap().extend_from_slice(&frame);
         Ok(())
     }
     fn send(&mut self) -> std::io::Result<()> {
@@ -168,10 +212,7 @@ fn updates_built_in_place_are_the_frames_built_apart() {
     };
     let wire = Arc::new(Wire::default());
     run(&mut |user, ctl_rx, pvs| {
-        let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
-            wire.clone(),
-            Arc::new(CircuitActivity::new(None)),
-        ))));
+        let sink = event_sink(wire.clone()).0;
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
@@ -262,10 +303,7 @@ fn retirements_swept_together_reach_the_wire_in_one_write() {
         }
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let wire = Arc::new(Wire::default());
-        let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
-            wire.clone(),
-            Arc::new(CircuitActivity::new(None)),
-        ))));
+        let sink = event_sink(wire.clone()).0;
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
@@ -296,10 +334,7 @@ fn streams_ended_together_leave_their_channels_to_the_sweep() {
         let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
         let destroyed = DestroyedCids::default();
         let wire = Arc::new(Wire::default());
-        let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
-            wire.clone(),
-            Arc::new(CircuitActivity::new(None)),
-        ))));
+        let sink = event_sink(wire.clone()).0;
         let mut task = pin!(run_event_task(
             user,
             ctl_rx,
@@ -415,10 +450,7 @@ fn updates_ready_together_reach_the_wire_in_one_write() {
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (pvs, _readers) = circuit_monitored_pvs(N, &user);
     let wire = Arc::new(Wire::default());
-    let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
-        wire.clone(),
-        Arc::new(CircuitActivity::new(None)),
-    ))));
+    let sink = event_sink(wire.clone()).0;
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
@@ -444,7 +476,7 @@ fn updates_ready_together_reach_the_wire_in_one_write() {
 struct Calls(Arc<Mutex<Vec<&'static str>>>);
 
 impl crate::server::tcp::EventSink for Calls {
-    fn stage(&mut self, _: &[u8]) -> std::io::Result<()> {
+    fn stage(&mut self, _: PooledFrame) -> std::io::Result<()> {
         self.0.lock().unwrap().push("stage");
         Ok(())
     }
@@ -520,7 +552,7 @@ fn a_cancelled_last_event_sends_nothing() {
 struct GoneCalls(Calls, Arc<AtomicBool>);
 
 impl crate::server::tcp::EventSink for GoneCalls {
-    fn stage(&mut self, frame: &[u8]) -> std::io::Result<()> {
+    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
         self.0.stage(frame)
     }
     fn send(&mut self) -> std::io::Result<()> {
@@ -575,7 +607,7 @@ fn a_failed_send_at_a_drained_queue_ends_the_task() {
 struct RefusedStages(Calls);
 
 impl crate::server::tcp::EventSink for RefusedStages {
-    fn stage(&mut self, frame: &[u8]) -> std::io::Result<()> {
+    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
         self.0.stage(frame)?;
         Err(std::io::ErrorKind::BrokenPipe.into())
     }
@@ -627,10 +659,7 @@ fn a_failed_send_before_waiting_ends_the_task() {
     let (_ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let wire = Arc::new(Wire::default());
     wire.broken.store(true, Ordering::Relaxed);
-    let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
-        wire.clone(),
-        Arc::new(CircuitActivity::new(None)),
-    ))));
+    let sink = event_sink(wire.clone()).0;
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,
@@ -655,10 +684,7 @@ fn delivering_events_through_the_real_sink_allocates_nothing() {
     let (ctl_tx, ctl_rx) = mpsc::unbounded_channel();
     let (pvs, _readers) = circuit_monitored_pvs(N, &user);
     let wire = Arc::new(CountWire::default());
-    let sink = EventSendBuf(Arc::new(Mutex::new(SendBuf::new(
-        wire.clone(),
-        Arc::new(CircuitActivity::new(None)),
-    ))));
+    let sink = event_sink(wire.clone()).0;
     let mut task = pin!(run_event_task(
         user,
         ctl_rx,

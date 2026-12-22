@@ -344,7 +344,7 @@ pub(crate) use epics_base_rs::server::database::dbr_delivery::prepare_read;
 #[cfg(tokio_backend)]
 use crate::server::recv::{Admit, Gate, RecvAccumulator};
 // `OutboxDrain` is consumed only by the async `run_circuit_writer`; same gate.
-use crate::server::frame::{FrameBuf, size_dbr_reply};
+use crate::server::frame::{FrameBuf, PooledFrame, size_dbr_reply};
 #[cfg(tokio_backend)]
 use crate::server::outbox::OutboxDrain;
 use epics_base_rs::error::CaResult;
@@ -6616,7 +6616,7 @@ pub(crate) trait ChannelTable {
     /// letting go. `false` reports the peer gone.
     async fn retire(&mut self, stage: impl FnOnce(Vec<RetiredChannel>) -> bool) -> bool;
     /// With the table held, re-evaluate every channel's rights
-    /// ([`reeval_access_rights`]) and send what moved. `false` reports the
+    /// ([`reeval_access_rights`]) and stage what moved. `false` reports the
     /// peer gone.
     async fn reevaluate_access(&mut self) -> bool;
 }
@@ -6629,23 +6629,15 @@ pub(crate) enum TableWake {
     AccessChanged,
 }
 
-/// A blocking driver's client under its lock, as [`ClientTable`] works
-/// against it. Synchronous, so the driver's own code awaits nothing.
-pub(crate) trait LockedClient {
-    fn state(&mut self) -> &mut ClientState;
-    /// Send the replies queued in the outbox. `false` reports the peer gone.
-    fn send_queued(&mut self) -> bool;
-}
-
 /// The blocking driver's [`ChannelTable`]: the client lock, and the wake-ups
 /// that send the event thread to it.
-pub(crate) struct ClientTable<C> {
-    pub(crate) client: Arc<tokio::sync::Mutex<C>>,
+pub(crate) struct ClientTable {
+    pub(crate) client: Arc<tokio::sync::Mutex<ClientState>>,
     /// [`PvDatabase::pv_destroyed_events`](epics_base_rs::server::database::PvDatabase::pv_destroyed_events).
     pub(crate) destroyed: broadcast::Receiver<()>,
     /// [`subscribe_asg_changes`](epics_base_rs::server::access_security::subscribe_asg_changes).
     pub(crate) access: broadcast::Receiver<()>,
-    /// The client's outbox, which `reevaluate_access` queues into.
+    /// The client's outbox, which `reevaluate_access` stages into.
     pub(crate) outbox: Outbox,
     pub(crate) peer: SocketAddr,
 }
@@ -6660,7 +6652,7 @@ async fn next_wake(rx: &mut broadcast::Receiver<()>) {
     }
 }
 
-impl<C: LockedClient> ChannelTable for ClientTable<C> {
+impl ChannelTable for ClientTable {
     async fn wake(&mut self) -> TableWake {
         use futures_util::future::{Either, select};
         let destroyed = next_wake(&mut self.destroyed);
@@ -6674,17 +6666,12 @@ impl<C: LockedClient> ChannelTable for ClientTable<C> {
 
     async fn retire(&mut self, stage: impl FnOnce(Vec<RetiredChannel>) -> bool) -> bool {
         let mut client = self.client.lock().await;
-        let retired = retire_destroyed_channels(client.state(), self.peer, None);
-        // The replies queued ahead of their `CA_PROTO_SERVER_DISCONN`s.
-        if !retired.is_empty() && !client.send_queued() {
-            return false;
-        }
-        stage(retired)
+        stage(retire_destroyed_channels(&mut client, self.peer, None))
     }
 
     async fn reevaluate_access(&mut self) -> bool {
         let mut client = self.client.lock().await;
-        reeval_access_rights(client.state(), &self.outbox).is_ok() && client.send_queued()
+        reeval_access_rights(&mut client, &self.outbox).is_ok()
     }
 }
 
@@ -6795,22 +6782,22 @@ fn retire_channel(
 pub(crate) trait EventSink {
     /// C `cas_copy_in_header` + `cas_commit_msg`: append one complete frame,
     /// first sending what is buffered when the frame does not fit.
-    fn stage(&mut self, frame: &[u8]) -> std::io::Result<()>;
+    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()>;
     /// C `cas_copy_in_header` … `cas_commit_msg` with the payload converted in
-    /// between: `build` appends one frame of about `len_hint` bytes to the
-    /// buffer it is lent, or nothing to drop the frame. This default builds
-    /// it apart and stages the copy.
+    /// between, as [`FrameSink::frame_with`]. This default builds the frame
+    /// apart and stages the copy.
     fn stage_with(
         &mut self,
+        hdr_len: usize,
         len_hint: usize,
-        build: impl FnOnce(&mut Vec<u8>),
+        build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) -> std::io::Result<()> {
         let mut frame = Vec::with_capacity(len_hint);
-        build(&mut frame);
+        FrameBuf::build_at_end(&mut frame, hdr_len, build);
         if frame.is_empty() {
             return Ok(());
         }
-        self.stage(&frame)
+        self.stage(frame.into())
     }
     /// C `cas_send_bs_msg`: put everything staged on the wire.
     fn send(&mut self) -> std::io::Result<()>;
@@ -6841,27 +6828,20 @@ impl<S: EventSink> FrameSink for StageNow<'_, S> {
         hdr_len: usize,
         len_hint: usize,
         _credit: crate::server::outbox::Credit,
-        build: impl FnOnce(&mut crate::server::frame::FrameBuf) -> Option<CaHeader>,
+        build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) {
         if self.gone.get() {
             return;
         }
-        let staged = self.sink.borrow_mut().stage_with(len_hint, |buf| {
-            crate::server::frame::FrameBuf::build_at_end(buf, hdr_len, build)
-        });
+        let staged = self.sink.borrow_mut().stage_with(hdr_len, len_hint, build);
         if staged.is_err() {
             self.gone.set(true);
         }
     }
 
     // The socket, not credit, bounds this thread.
-    fn push_with(
-        &self,
-        frame: impl Into<crate::server::frame::PooledFrame>,
-        _credit: crate::server::outbox::Credit,
-    ) {
-        let frame: crate::server::frame::PooledFrame = frame.into();
-        if !self.gone.get() && self.sink.borrow_mut().stage(&frame).is_err() {
+    fn push_with(&self, frame: impl Into<PooledFrame>, _credit: crate::server::outbox::Credit) {
+        if !self.gone.get() && self.sink.borrow_mut().stage(frame.into()).is_err() {
             self.gone.set(true);
         }
     }
@@ -7026,7 +7006,7 @@ pub(crate) async fn run_event_task(
                 else {
                     unreachable!("a reply step leaves its reply in the slot")
                 };
-                if !frame.is_empty() && sink.0.stage(&frame).is_err() {
+                if !frame.is_empty() && sink.0.stage(frame.into()).is_err() {
                     break;
                 }
                 // Staged in the buffer the dispatch thread shares, so the
@@ -7561,7 +7541,7 @@ fn build_read_reply(
     cid: u32,
     ioid: u32,
     client_minor: u16,
-) -> Result<crate::server::frame::PooledFrame, ReadReplyError> {
+) -> Result<PooledFrame, ReadReplyError> {
     // Header space reserved up front, payload encoded straight into it — see
     // `server::frame` for the C `cas_copy_in_header` shape this ports.
     let mut frame = FrameBuf::acquire(pool, 0);
@@ -9648,8 +9628,8 @@ fn answer_pcas_refusal(
 struct Collected(Vec<u8>);
 
 impl EventSink for Collected {
-    fn stage(&mut self, frame: &[u8]) -> std::io::Result<()> {
-        self.0.extend_from_slice(frame);
+    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+        self.0.extend_from_slice(&frame);
         Ok(())
     }
     fn send(&mut self) -> std::io::Result<()> {
@@ -9968,7 +9948,7 @@ mod write_notify_queue_tests {
     use super::run_write_notify_queue;
     use super::{
         CA_PROTO_SERVER_DISCONN, CA_PROTO_WRITE_NOTIFY, CaHeader, ChannelWrite, DeferredWrite,
-        PendingWriteNotify, PutNotifyCompletion, WriteNotifyReply, write_end_queue,
+        PendingWriteNotify, PooledFrame, PutNotifyCompletion, WriteNotifyReply, write_end_queue,
     };
 
     fn ioid(write: &DeferredWrite) -> u32 {
@@ -10193,7 +10173,7 @@ mod write_notify_queue_tests {
     }
 
     impl super::EventSink for Staged {
-        fn stage(&mut self, frame: &[u8]) -> std::io::Result<()> {
+        fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
             let held = self
                 .successor
                 .as_ref()
@@ -17097,7 +17077,7 @@ mod destroyed_channel_teardown_tests {
         let (frame_tx, mut frame_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         struct Frames(tokio::sync::mpsc::UnboundedSender<Vec<u8>>);
         impl EventSink for Frames {
-            fn stage(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
                 let _ = self.0.send(bytes.to_vec());
                 Ok(())
             }
@@ -17149,7 +17129,7 @@ mod destroyed_channel_teardown_tests {
     struct Record(tokio::sync::mpsc::UnboundedSender<Op>);
 
     impl EventSink for Record {
-        fn stage(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
             let _ = self
                 .0
                 .send(Op::Stage(u16::from_be_bytes([bytes[0], bytes[1]])));
@@ -17643,7 +17623,7 @@ mod destroyed_channel_teardown_tests {
         #[derive(Default)]
         struct Commands(Vec<u16>);
         impl EventSink for &mut Commands {
-            fn stage(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+            fn stage(&mut self, bytes: PooledFrame) -> std::io::Result<()> {
                 self.0.push(u16::from_be_bytes([bytes[0], bytes[1]]));
                 Ok(())
             }
@@ -19813,46 +19793,17 @@ mod access_change_tests {
         );
     }
 
-    /// The client's socket, by command, in the order frames reach it: the
-    /// event thread's staged frames and the replies its table sends share
-    /// one send buffer, as `BlockingClient` and `EventSendBuf` do.
-    #[derive(Clone, Default)]
-    struct Wire(Arc<std::sync::Mutex<Vec<u16>>>);
+    /// The event thread's end of the client's one send buffer, as
+    /// `EventSendBuf` is.
+    struct Shared(Outbox);
 
-    impl Wire {
-        fn push(&self, frame: &[u8]) {
-            self.0
-                .lock()
-                .unwrap()
-                .push(u16::from_be_bytes([frame[0], frame[1]]));
-        }
-    }
-
-    impl EventSink for Wire {
-        fn stage(&mut self, frame: &[u8]) -> std::io::Result<()> {
-            self.push(frame);
+    impl EventSink for Shared {
+        fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+            self.0.push(frame);
             Ok(())
         }
         fn send(&mut self) -> std::io::Result<()> {
             Ok(())
-        }
-    }
-
-    struct Locked {
-        state: ClientState,
-        drain: crate::server::outbox::OutboxDrain,
-        wire: Wire,
-    }
-
-    impl LockedClient for Locked {
-        fn state(&mut self) -> &mut ClientState {
-            &mut self.state
-        }
-        fn send_queued(&mut self) -> bool {
-            for frame in frames(&mut self.drain) {
-                self.wire.push(&frame);
-            }
-            true
         }
     }
 
@@ -19862,7 +19813,7 @@ mod access_change_tests {
     async fn an_access_change_is_sent_ahead_of_queued_updates() {
         use std::future::Future;
         let db = Arc::new(PvDatabase::new());
-        let (acf, mut state, outbox, drain, sid) = open(&db).await;
+        let (acf, mut state, outbox, mut drain, sid) = open(&db).await;
         let mut add = CaHeader::new(CA_PROTO_EVENT_ADD);
         add.data_type = DBR_DOUBLE;
         add.count = 1;
@@ -19885,13 +19836,9 @@ mod access_change_tests {
         access_tx.send(()).unwrap();
 
         let events = state.event_user();
-        let wire = Wire::default();
+        let sink = Shared(outbox.clone());
         let table = ClientTable {
-            client: Arc::new(tokio::sync::Mutex::new(Locked {
-                state,
-                drain,
-                wire: wire.clone(),
-            })),
+            client: Arc::new(tokio::sync::Mutex::new(state)),
             destroyed: db.pv_destroyed_events(),
             access,
             outbox,
@@ -19903,7 +19850,7 @@ mod access_change_tests {
             task_rx,
             write_end_queue().1,
             table,
-            wire.clone(),
+            sink,
             CircuitMinor::new(CA_MINOR_VERSION),
         ));
         // Run the event thread until it waits.
@@ -19912,7 +19859,10 @@ mod access_change_tests {
                 .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
                 .is_pending()
         );
-        let sent = wire.0.lock().unwrap().clone();
+        let sent: Vec<u16> = frames(&mut drain)
+            .iter()
+            .map(|frame| u16::from_be_bytes([frame[0], frame[1]]))
+            .collect();
         assert_eq!(sent.first(), Some(&CA_PROTO_ACCESS_RIGHTS), "{sent:?}");
         assert!(
             sent.len() > 1 && sent[1..].iter().all(|&c| c == CA_PROTO_EVENT_ADD),

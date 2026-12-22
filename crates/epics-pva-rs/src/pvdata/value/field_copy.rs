@@ -597,4 +597,112 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// A union member declares its own ids: what an `any` holds under others
+    /// takes the member's at every depth, and an `any` in it keeps its own.
+    #[test]
+    fn copy_in_field_gives_a_union_member_the_ids_it_declares() {
+        type Shape = (FieldDesc, PvField);
+        let point = |id: &str| -> Shape {
+            let mut s = pt(int(1));
+            s.struct_id = id.into();
+            let desc = FieldDesc::Structure {
+                struct_id: id.into(),
+                fields: vec![("x".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
+            };
+            (desc, PvField::Structure(s))
+        };
+        let list = |id: &str| -> Shape {
+            let (FieldDesc::Structure { struct_id, fields }, PvField::Structure(s)) = point(id)
+            else {
+                unreachable!()
+            };
+            let desc = FieldDesc::StructureArray { struct_id, fields };
+            (desc, PvField::StructureArray(vec![Some(s), None]))
+        };
+        let union = |id: &str, (d, v): Shape| -> Shape {
+            let desc = FieldDesc::Union {
+                struct_id: id.into(),
+                variants: vec![("m".into(), d)],
+            };
+            let value = PvField::Union {
+                selector: 0,
+                variant_name: "m".into(),
+                value: Box::new(v),
+            };
+            (desc, value)
+        };
+        let unions = |id: &str, (d, value): Shape| -> Shape {
+            let desc = FieldDesc::UnionArray {
+                struct_id: id.into(),
+                variants: vec![("m".into(), d)],
+            };
+            let item = UnionItem {
+                selector: 0,
+                variant_name: "m".into(),
+                value,
+            };
+            (desc, PvField::UnionArray(vec![Some(item)]))
+        };
+        let any = |(d, value): Shape| VariantValue {
+            desc: Some(d),
+            value,
+        };
+        let all = |id: &str| -> Shape {
+            let members = [
+                ("point", point(id)),
+                ("list", list(id)),
+                ("union", union(id, list(id))),
+                ("unions", unions(id, point(id))),
+                (
+                    "any",
+                    (
+                        FieldDesc::Variant,
+                        PvField::Variant(Box::new(any(list("own")))),
+                    ),
+                ),
+            ];
+            let (mut fields, mut s) = (Vec::new(), PvStructure::new(id));
+            for (name, (d, v)) in members {
+                fields.push((name.to_string(), d));
+                s.fields.push((name.into(), v));
+            }
+            let desc = FieldDesc::Structure {
+                struct_id: id.into(),
+                fields: fields.into(),
+            };
+            (desc, PvField::Structure(s))
+        };
+        let shapes: [&dyn Fn(&str) -> Shape; 6] = [
+            &point,
+            &list,
+            &|id| union(id, list(id)),
+            &|id| unions(id, union(id, list(id))),
+            &|id| unions(id, point(id)),
+            &all,
+        ];
+        let mut wrong = Vec::new();
+        for shape in shapes {
+            let (one, one_want) = union("dst", shape("dst"));
+            let (many, many_want) = unions("dst", shape("dst"));
+            let one_got = copy_in_field(
+                &one,
+                None,
+                None,
+                &PvField::Variant(Box::new(any(shape("src")))),
+            );
+            let many_got = copy_in_field(
+                &many,
+                None,
+                None,
+                &PvField::VariantArray(vec![Some(any(shape("src")))]),
+            );
+            for (dst, got, want) in [(one, one_got, one_want), (many, many_got, many_want)] {
+                if got.as_ref() != Some(&want) {
+                    wrong.push(format!("into {dst}: {got:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }

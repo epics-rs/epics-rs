@@ -1163,8 +1163,8 @@ fn any_of(src: Src<'_>) -> Result<VariantValue, Miss> {
     })
 }
 
-/// `v`, declared to be of type `ty`, as a value of it: itself where it is
-/// one, else converted member by member.
+/// `v`, declared to be of type `ty` but for ids, as a value of it: itself
+/// where it is one, else converted member by member.
 fn of_type(v: PvField, ty: &FieldDesc) -> Result<PvField, Miss> {
     if super::value_matches_descriptor(&v, ty).is_ok() {
         return Ok(v);
@@ -1220,7 +1220,7 @@ fn struct_in(
 /// pvxs `copyIn` into a union (`data.cpp:683-727`): a scalar or array
 /// goes into the selected member, else into the first member it converts
 /// into; what a union holds goes into the member it selected; any other
-/// typed value selects the first member of its type and is held as is.
+/// typed value selects the first member of its type and takes its ids.
 fn union_in(
     variants: &[(String, FieldDesc)],
     cur: Option<&PvField>,
@@ -1260,13 +1260,7 @@ fn union_in(
         Src::Struct(..) | Src::Held(..) => {
             let ty = src.ty().ok_or(Miss::NoConvert)?;
             let i = first_of_type(variants, &ty).ok_or(Miss::NoConvert)?;
-            let value = match (src, &variants[i].1) {
-                (Src::Struct(decl, s), FieldDesc::Structure { struct_id, fields }) => {
-                    PvField::Structure(struct_in(struct_id, fields, None, decl, s)?)
-                }
-                _ => src.value(),
-            };
-            Ok(select(i, value))
+            of_type(src.value(), &variants[i].1).map(|v| select(i, v))
         }
     }
 }

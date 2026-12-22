@@ -2086,6 +2086,13 @@ impl PvDatabase {
         self.inner.existence_gate.store(None);
     }
 
+    /// The installed [`ExistenceGate`], for a holder of a simple PV to ask by
+    /// the name its client gave: that name may be a record's by now, and
+    /// [`Self::existence_gate_for`] then answers `None`.
+    pub fn existence_gate(&self) -> Option<Arc<ExistenceGate>> {
+        self.inner.existence_gate.load_full()
+    }
+
     /// The access-security policy cell of the IOC this database is: what its
     /// `asInit` loads, every server serving it enforces and every shell over
     /// it administers. One per database, so two IOCs in one process keep

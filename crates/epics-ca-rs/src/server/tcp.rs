@@ -9376,8 +9376,8 @@ async fn still_served(
     if pv.is_destroyed() {
         return false;
     }
-    match db.existence_gate_for(pv_name) {
-        Some((gate, record_path)) => gate(record_path, Some(peer), Lookup::Create).await,
+    match db.existence_gate() {
+        Some(gate) => gate(pv_name.into(), Some(peer), Lookup::Create).await,
         None => true,
     }
 }
@@ -19481,6 +19481,46 @@ mod attach_hook_tests {
         assert_eq!(answers, [(CA_PROTO_CREATE_CH_FAIL, 7)]);
         assert!(state.channels.is_empty(), "a channel on the withdrawn PV");
         assert_eq!(open.channels.load(Ordering::Relaxed), 0, "its attachment");
+    }
+
+    /// The gate decides a channel by the PV it is on, asked by the name the
+    /// client gave, when a record has taken that name since the lookup.
+    #[epics_macros_rs::epics_test]
+    async fn a_create_the_gate_refuses_is_refused_when_a_record_takes_its_name() {
+        let db = Arc::new(PvDatabase::new());
+        let text = EpicsValue::String("text".into());
+        db.add_pv("AT:S", text).await.unwrap();
+        let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        db.set_existence_gate({
+            let (db, asked) = (Arc::downgrade(&db), asked.clone());
+            Arc::new(move |name, _, lookup| {
+                let db = db.upgrade().expect("the test's");
+                asked.lock().push((name, lookup));
+                let found = asked.lock().len() == 1;
+                Box::pin(async move {
+                    if found {
+                        let record = epics_base_rs::server::records::ai::AiRecord::new(1.0);
+                        db.add_record("AT:S$", Box::new(record)).await.unwrap();
+                    }
+                    found
+                })
+            })
+        })
+        .await;
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        send(&mut state, &db, version, Vec::new()).await;
+
+        let name = pad_string("AT:S$");
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 7;
+        create.available = CA_MINOR_VERSION as u32;
+        create.postsize = name.len() as u16;
+        send(&mut state, &db, create, name).await;
+        let twice = [(); 2].map(|_| ("AT:S$".into(), Lookup::Create));
+        assert_eq!(*asked.lock(), twice, "at the lookup and once attached");
+        assert!(state.channels.is_empty(), "a channel the gate refused");
     }
 }
 

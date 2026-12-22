@@ -6955,17 +6955,10 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_frame_a_dead_circuit_refuses_is_not_counted() {
         let (conn, _sock) = validated_circuit().await;
-        register(&conn, 1, &ChanStat::new("PROBE"));
         conn.close();
-        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
-            while !conn.channel_reports(false).is_empty() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("the reader did not exit after close");
-        // The reader empties the SID map as it exits; register after that
-        // so the map still holds the channel when the sends are refused.
+        // The reader ends every registered channel on its way out, under
+        // this gate.
+        let _routing = conn.circuit.route_gate.lock();
         let stats = ChanStat::new("DEAD:PV");
         register(&conn, 7, &stats);
 
@@ -6974,6 +6967,7 @@ pub(crate) mod tests {
             Err(PvaError::Disconnected)
         ));
         assert_eq!(stats.tx.load(Ordering::Relaxed), 0);
+        assert_eq!(conn.channel_reports(false).len(), 1, "refused by its SID");
     }
 
     /// pvxs counts the DESTROY_CHANNEL a channel's end enqueues in the

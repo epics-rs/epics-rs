@@ -310,8 +310,15 @@ fn client_config(
             return Err(no_root_for_servers(&path));
         }
         if let Some(Identity { leaf, key }) = keychain.identity {
-            validate_leaf_cert(&leaf, &path, true)?;
-            identity = Some((std::iter::once(leaf).chain(all).collect(), key));
+            match validate_leaf_cert(&leaf, &path, true) {
+                Ok(()) => identity = Some((std::iter::once(leaf).chain(all).collect(), key)),
+                // The variable is also a server's fallback, so this may be the
+                // server's certificate. The roots beside it serve a client.
+                Err(e @ TlsConfigError::LeafEkuForbidsRole { .. }) => {
+                    tracing::warn!("{e}; servers are shown no client certificate");
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 
@@ -2373,6 +2380,38 @@ mod tests {
             let client = client_config(None, Some((path, None))).unwrap();
             let shown = handshake(&server.config, (*client.config).clone());
             assert_eq!(shown, Ok(None), "a CA is no client certificate");
+        }
+    }
+
+    /// `EPICS_PVA_TLS_KEYCHAIN` on an IOC host may be its server's.
+    #[test]
+    fn a_client_shows_no_certificate_that_is_for_servers_only() {
+        let site = Party::root("Site Root");
+        let mut params = named("ioc", rcgen::IsCa::ExplicitNoCa);
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ServerAuth];
+        let ioc = site.issue(params);
+        for (_dir, path) in keychains(&ioc, &[&site]) {
+            let client = client_config(Some((path.clone(), None)), None).unwrap();
+            let server = |require| server_config(&path, None, require).unwrap().config;
+            let shown = handshake(&server(false), (*client.config).clone());
+            assert_eq!(shown, Ok(None));
+            handshake(&server(true), (*client.config).clone())
+                .expect_err("the server wants a client certificate");
+        }
+        for (_dir, path) in keychains(&ioc, &[]) {
+            let refused = client_config(Some((path, None)), None).err().unwrap();
+            assert!(refused.to_string().contains("no root CA"), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_client_keychain_whose_certificate_is_a_ca_is_refused() {
+        let site = Party::root("Site Root");
+        for (_dir, path) in keychains(&site, &[&site]) {
+            assert!(matches!(
+                client_config(Some((path, None)), None),
+                Err(TlsConfigError::LeafIsCa(_))
+            ));
         }
     }
 

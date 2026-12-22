@@ -43,6 +43,7 @@ use epics_base_rs::runtime::task::{
     Elapsed, Instant, Period, deadline_from_now, sleep, timeout_at,
 };
 
+use bytes::{Buf, BufMut, BytesMut};
 use futures_util::future::join_all;
 use futures_util::{FutureExt, Stream, StreamExt, TryFutureExt};
 use hickory_client::client::AsyncClient;
@@ -50,19 +51,21 @@ use hickory_client::error::ClientError;
 use hickory_client::op::{Edns, Message, MessageType, OpCode, Query, ResponseCode, UpdateMessage};
 use hickory_client::rr::rdata::{PTR, SRV, TXT};
 use hickory_client::rr::{DNSClass, Name, RData, Record, RecordType};
-use hickory_client::tcp::TcpClientStream;
 use hickory_proto::error::{ProtoError, ProtoErrorKind, ProtoResult};
-use hickory_proto::iocompat::AsyncIoTokioAsStd;
 use hickory_proto::op::{Header, MessageFinalizer, MessageVerifier};
 use hickory_proto::rr::dnssec::rdata::tsig::TsigAlgorithm;
 use hickory_proto::rr::dnssec::tsig::TSigner;
 use hickory_proto::serialize::binary::{BinDecodable, BinDecoder};
-use hickory_proto::xfer::{DnsClientStream, DnsExchangeSend, DnsMultiplexer, SerialMessage};
+use hickory_proto::xfer::{
+    BufDnsStreamHandle, DnsClientStream, DnsExchangeSend, DnsMultiplexer, SerialMessage,
+    StreamReceiver,
+};
 use hickory_proto::{DnsHandle, TokioTime};
 
 use super::tsig::{TsigAlgo, TsigKey, labels};
 use super::zone::instance_name;
-use tokio::net::{TcpStream as TokioTcpStream, UdpSocket};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::{TcpStream, UdpSocket};
 
 impl TsigAlgo {
     fn to_proto(self) -> TsigAlgorithm {
@@ -716,12 +719,12 @@ impl Registration {
 
     async fn connect(&self, by: Option<Instant>) -> Result<AsyncClient, Failure> {
         // TCP because UPDATE messages can grow, and because it keeps their order.
-        let (stream, sender) =
-            TcpClientStream::with_future(open(self.server), self.server, STEP_BOUND);
+        let (sender, outgoing) = BufDnsStreamHandle::new(self.server);
+        let connection = Connection::open(self.server, outgoing).map_err(ProtoError::from);
         // A message that times out in there is forgotten; `Registration` has to
         // know of it until it is answered.
         let messages = DnsMultiplexer::with_timeout(
-            stream.map_ok(Readable),
+            Box::pin(connection),
             sender,
             Duration::MAX,
             self.signer.clone(),
@@ -771,16 +774,6 @@ const NO_ANSWER: &str = "no answer in time";
 
 async fn by_deadline<T>(by: Option<Instant>, step: impl Future<Output = T>) -> Result<T, Elapsed> {
     timeout_at(by.unwrap_or_else(|| deadline_from_now(STEP_BOUND)), step).await
-}
-
-async fn open(server: SocketAddr) -> std::io::Result<AsyncIoTokioAsStd<TokioTcpStream>> {
-    let stream = TokioTcpStream::connect(server).await?;
-    stream.set_nodelay(true)?;
-    let keepalive = socket2::TcpKeepalive::new()
-        .with_time(TCP_KEEPALIVE)
-        .with_interval(TCP_KEEPALIVE);
-    let _ = socket2::SockRef::from(&stream).set_tcp_keepalive(&keepalive);
-    Ok(AsyncIoTokioAsStd(stream))
 }
 
 /// The host's addresses, and those of this machine's `interfaces` but the ones
@@ -890,36 +883,95 @@ fn bad_answer(reply: &[u8], error: ProtoError) -> ProtoError {
     ProtoErrorKind::FormError { header, error }.into()
 }
 
-/// A connection that fails at a message it cannot read. hickory drops such a
-/// message, as if the server had not answered.
-struct Readable(TcpClientStream<AsyncIoTokioAsStd<TokioTcpStream>>);
+/// A connection that reads the answer to the first message sent on it, and
+/// fails if that is not valid. All else is skipped. hickory drops an answer that
+/// it cannot read, as if there were none, and its own connection ends at a
+/// message of no bytes.
+struct Connection {
+    server: SocketAddr,
+    socket: TcpStream,
+    outgoing: StreamReceiver,
+    /// The id of the first message.
+    question: Option<[u8; 2]>,
+    /// Each message has its length before it, here and in `unread`.
+    unwritten: BytesMut,
+    unread: BytesMut,
+}
 
-impl Stream for Readable {
+impl Connection {
+    async fn open(server: SocketAddr, outgoing: StreamReceiver) -> std::io::Result<Self> {
+        let socket = TcpStream::connect(server).await?;
+        socket.set_nodelay(true)?;
+        let keepalive = socket2::TcpKeepalive::new()
+            .with_time(TCP_KEEPALIVE)
+            .with_interval(TCP_KEEPALIVE);
+        let _ = socket2::SockRef::from(&socket).set_tcp_keepalive(&keepalive);
+        Ok(Self {
+            server,
+            socket,
+            outgoing,
+            question: None,
+            unwritten: BytesMut::new(),
+            unread: BytesMut::new(),
+        })
+    }
+
+    fn next_read(&mut self) -> Option<BytesMut> {
+        let len = u16::from_be_bytes(*self.unread.first_chunk()?);
+        let end = 2 + usize::from(len);
+        (end <= self.unread.len()).then(|| self.unread.split_to(end).split_off(2))
+    }
+}
+
+impl Stream for Connection {
     type Item = Result<SerialMessage, ProtoError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let next = ready!(self.0.poll_next_unpin(cx));
-        Poll::Ready(next.map(|message| {
-            let message = message?;
-            match message.to_message() {
-                Ok(_) => Ok(message),
-                Err(e) => Err(bad_answer(message.bytes(), e)),
+        let this = &mut *self;
+        while let Poll::Ready(Some(message)) = this.outgoing.poll_next_unpin(cx) {
+            let message = message.bytes();
+            this.question = this.question.or(message.first_chunk().copied());
+            this.unwritten.put_u16(message.len() as u16);
+            this.unwritten.put_slice(message);
+        }
+        while this.unwritten.has_remaining()
+            && let Poll::Ready(written) =
+                Pin::new(&mut this.socket).poll_write(cx, &this.unwritten)?
+        {
+            this.unwritten.advance(written);
+        }
+        loop {
+            while let Some(message) = this.next_read() {
+                if this.question.is_some_and(|id| message.starts_with(&id)) {
+                    return Poll::Ready(Some(match Message::from_vec(&message) {
+                        Ok(_) => Ok(SerialMessage::new(message.to_vec(), this.server)),
+                        Err(e) => Err(bad_answer(&message, e)),
+                    }));
+                }
             }
-        }))
+            let mut bytes = [0; 4096];
+            let mut bytes = ReadBuf::new(&mut bytes);
+            ready!(Pin::new(&mut this.socket).poll_read(cx, &mut bytes))?;
+            if bytes.filled().is_empty() {
+                let cut_off = !this.unread.is_empty();
+                return Poll::Ready(cut_off.then(|| Err("closed within a message".into())));
+            }
+            this.unread.extend_from_slice(bytes.filled());
+        }
     }
 }
 
-impl Display for Readable {
+impl Display for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
+        write!(f, "TCP({})", self.server)
     }
 }
 
-impl DnsClientStream for Readable {
+impl DnsClientStream for Connection {
     type Time = TokioTime;
 
     fn name_server_addr(&self) -> SocketAddr {
-        self.0.name_server_addr()
+        self.server
     }
 }
 

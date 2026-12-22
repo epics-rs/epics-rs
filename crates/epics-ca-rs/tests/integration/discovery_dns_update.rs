@@ -1193,6 +1193,14 @@ enum Does {
     Answer(ResponseCode, Option<[u8; 32]>, usize),
 }
 
+fn tsig_key(secret: [u8; 32]) -> TsigKey {
+    TsigKey {
+        name: "epics-key".into(),
+        algorithm: TsigAlgo::HmacSha256,
+        secret: secret.into(),
+    }
+}
+
 /// The reply as a server that has `secret` for the request's key sends it.
 fn signed(mut reply: Message, request: &Message, secret: [u8; 32]) -> Message {
     let record = &request.signature()[0];
@@ -1233,11 +1241,7 @@ async fn the_console_says_once_what_the_server_does(key: Option<[u8; 32]>) {
         instance: "motor-ioc".into(),
         host: "motor-host".into(),
         keepalive: Period::from_millis(NonZeroU64::new(10).unwrap()),
-        tsig: key.map(|secret| TsigKey {
-            name: "epics-key".into(),
-            algorithm: TsigAlgo::HmacSha256,
-            secret: secret.into(),
-        }),
+        tsig: key.map(tsig_key),
         ..Default::default()
     })
     .await
@@ -1245,7 +1249,7 @@ async fn the_console_says_once_what_the_server_does(key: Option<[u8; 32]>) {
 
     const WHOLE: usize = usize::MAX;
     let silent = [Close, Reset, Hang, NotListen];
-    let mut invalid = vec![Answer(NoError, None, 12), Answer(NoError, None, 5)];
+    let mut invalid = [12, 5, 2].map(|len| Answer(NoError, None, len)).to_vec();
     invalid.extend([Garbage(Refused), Garbage(ServFail)]);
     let mut refused = vec![Answer(Refused, key, WHOLE), Answer(Refused, None, 12)];
     if key.is_some() {
@@ -1329,6 +1333,113 @@ async fn a_server_that_fails_in_many_ways_is_one_line_on_the_console() {
 #[tokio::test]
 async fn a_server_with_a_key_that_fails_in_many_ways_is_one_line_on_the_console() {
     the_console_says_once_what_the_server_does(Some([7; 32])).await;
+}
+
+/// Messages that are no answer to the request, not even one that is not valid:
+/// with another id, whole and cut off, or too short to have one.
+fn strays(request: &Message) -> Vec<Vec<u8>> {
+    let mut other = reply_to(request, ResponseCode::Refused);
+    other.set_id(!request.id());
+    let other = bytes(&other);
+    let own_id = request.id().to_be_bytes();
+    vec![
+        other.clone(),
+        other[..12].to_vec(),
+        other[..2].to_vec(),
+        own_id[..1].to_vec(),
+        Vec::new(),
+    ]
+}
+
+#[tokio::test]
+async fn a_message_without_our_id_is_skipped_until_the_answer_comes() {
+    for key in [None, Some([7; 32])] {
+        // Each on its own, and more of them than hickory reads at once.
+        for strays_before in [0..1, 1..2, 2..3, 3..4, 4..5, 0..500] {
+            let case = format!("signed {}, {strays_before:?}", key.is_some());
+            let seen = Seen::default();
+            let _log = tracing::subscriber::set_default(seen.clone());
+            let dns = DnsServer::start_sending(
+                |_| Poll::Ready(Some(ResponseCode::NoError)),
+                move |request, mut reply| {
+                    if let Some(secret) = key {
+                        reply = signed(reply, request, secret);
+                    }
+                    let strays = strays(request).into_iter().cycle();
+                    let before = strays.skip(strays_before.start).take(strays_before.len());
+                    before.chain([bytes(&reply)]).collect()
+                },
+            )
+            .await;
+
+            let _updater = DnsUpdater::register(DnsRegistration {
+                tsig: key.map(tsig_key),
+                ..registration(&dns)
+            })
+            .await
+            .unwrap();
+
+            assert!(!seen.logged(&["registration failed"]), "{case}");
+            assert!(seen.logged(&["INFO", "DNS UPDATE: registered"]), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn messages_without_our_id_do_not_put_off_the_end_of_the_wait() {
+    for key in [None, Some([7; 32])] {
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let dns = DnsServer::start_sending(
+            |_| Poll::Ready(Some(ResponseCode::NoError)),
+            |request, _| strays(request),
+        )
+        .await;
+        let begun = tokio::time::Instant::now();
+        let registration = DnsUpdater::register(DnsRegistration {
+            tsig: key.map(tsig_key),
+            ..registration(&dns)
+        });
+        let (_updater, ()) = tokio::join!(registration, async {
+            until("the UPDATE", &seen, || dns.updates() == 1).await;
+            tokio::time::pause();
+        });
+        let took = begun.elapsed();
+        tokio::time::resume();
+
+        assert!(seen.logged(&["WARN", "registration failed", "no answer in time"]));
+        // Connecting has a bound of its own.
+        let bound = Duration::from_secs(5)..Duration::from_secs(6);
+        assert!(bound.contains(&took), "{took:?}");
+    }
+}
+
+/// The deletes at a shutdown follow an unanswered UPDATE on its connection.
+#[tokio::test]
+async fn a_bad_answer_to_a_delete_is_none_to_the_update_before_it() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let dns = DnsServer::start_sending(
+        |_| Poll::Ready(Some(ResponseCode::NoError)),
+        |request, reply| {
+            if is_add(request) {
+                Vec::new()
+            } else {
+                vec![bytes(&reply)[..12].to_vec()]
+            }
+        },
+    )
+    .await;
+    let (updater, ()) = tokio::join!(DnsUpdater::register(registration(&dns)), async {
+        until("the UPDATE", &seen, || dns.updates() == 1).await;
+        // An attempt is given up after 5 s.
+        tokio::time::pause();
+    });
+    tokio::time::resume();
+
+    updater.unwrap().shutdown().await;
+
+    assert!(seen.logged(&["WARN", "delete on shutdown failed", "still unanswered"]));
 }
 
 /// The lines about a DNS registration since the last call, without severity.

@@ -30,6 +30,10 @@ use parking_lot::RwLock;
 
 use epics_base_rs::server::database::CA_LINK_EVENT_MASK as CALINK_EVENT_MASK;
 
+/// The circuit priority of a database's links (`cadef.h:418`, used at
+/// `dbCa.c:1208`).
+const CA_PRIORITY_DB_LINKS: u8 = 80;
+
 /// C `evidString` with its `pgetString`: the `DBR_STRING` monitor of an
 /// ENUM channel, valid only for the native description it was opened
 /// under. Flag, subscription and value are one generation, so dropping it is
@@ -871,7 +875,7 @@ impl CaLinkResolver {
         // `run_link` is lost for good — no attributes are fetched and the write
         // right stays at its default `true` (C `connectionCallback` scheduling
         // `CA_GET_ATTRIBUTES` and reading `ca_write_access`).
-        let (channel, conn_rx) = client.create_channel_with_events(&pv_name, 0);
+        let (channel, conn_rx) = client.create_channel_with_events(&pv_name, CA_PRIORITY_DB_LINKS);
         let channel = Arc::new(channel);
         let events = Arc::new(LinkEvents::new());
         let connected = Arc::new(LinkConnState::new(self.db.clone(), link));

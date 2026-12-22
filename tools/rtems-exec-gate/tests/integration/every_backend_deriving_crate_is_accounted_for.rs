@@ -266,6 +266,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-ca-rs",
+        "tests/integration/a_ca_link_rides_the_db_link_priority.rs",
+    ),
+    (
+        "epics-ca-rs",
         "tests/integration/a_ca_link_waits_on_its_put_callback.rs",
     ),
     (

@@ -7426,11 +7426,11 @@ enum DestroyCause {
 /// read loop's invalidation arm) — funnels through here, so the ordering
 /// and the report bookkeeping cannot drift between callers. In one place it:
 ///
-/// 1. removes `sid` from the connection table,
-/// 2. ends the channel's data-phase tasks and waits for each one's last
+/// 1. ends the channel's data-phase tasks and waits for each one's last
 ///    poll ([`OpEnd`]), so a frame its source finished before the teardown
 ///    goes out ahead of DESTROY_CHANNEL, as a MONITOR subscriber's does by
 ///    the writer's order ([`WriterQueues::fill`]),
+/// 2. removes `sid` from the connection table,
 /// 3. runs [`close_channel`] (dropping every `OpState`, which releases
 ///    source-side subscriptions, then the bound source's `onClose`, pvxs
 ///    `ServerChan::cleanup` serverchan.cpp:43-60),
@@ -7456,6 +7456,15 @@ async fn finalize_channel_destroy(
     channels: &mut ChannelTable,
     ctx: &ChannelTeardownCtx<'_>,
 ) -> bool {
+    let Some(ch) = channels.get(&sid) else {
+        return false;
+    };
+    if cause == DestroyCause::ClientInitiated {
+        ch.ops().values().for_each(OpState::destroy);
+    }
+    // The channel stays in the table over this wait: a connection dropped
+    // during it closes the channels the table holds ([`ConnChannels`]).
+    all_ended(ch.end_tasks()).await;
     // Removing the channel drops every OpState in `ops`, which ends the
     // associated subscriber and data-phase tasks — preventing orphaned spawns
     // from holding the source's broadcast subscription. `close_channel` does
@@ -7466,13 +7475,9 @@ async fn finalize_channel_destroy(
     // Capture the channel's stat before `close_channel` consumes the
     // state, so the server-initiated path can charge the reply below.
     let stat = ch.stat.clone();
-    if cause == DestroyCause::ClientInitiated {
-        ch.ops().values().for_each(OpState::destroy);
-    }
     // `close_channel` delivers `onClose` with the channel's stored
     // open-time credential, not `ctx.cred` (the connection's current
     // identity) — pinned.
-    all_ended(ch.end_tasks()).await;
     close_channel(ch, ctx.peer);
 
     // Client-initiated DESTROY: pvxs `handle_DESTROY_CHANNEL()` erases the
@@ -27690,6 +27695,65 @@ mod hosted_subscriber_tests {
         #[test]
         fn a_silent_peer_is_reaped_from_a_parked_loop_on_the_reactor_driver() {
             a_silent_peer_is_reaped_from_a_parked_loop(reactor_serve, reactor_live);
+        }
+
+        /// A connection dropped while a DESTROY_CHANNEL waits for the
+        /// channel's last reply still closes that channel with its source.
+        #[epics_macros_rs::epics_test]
+        async fn a_channel_dropped_mid_destroy_is_closed_once() {
+            use std::collections::HashMap;
+            use std::net::SocketAddr;
+
+            use crate::server_native::tcp::{
+                BitSet, ChannelOpen, ChannelState, ChannelTable, ChannelTeardownCtx,
+                ClientCredentials, ConnChannels, DestroyCause, OpEnd, OpKind,
+                finalize_channel_destroy, non_monitor_op_state, test_srv_tx,
+            };
+
+            let (sid, ioid) = (3, 88);
+            let intro = Arc::new(FieldDesc::Scalar(ScalarType::Double));
+            let source = Arc::new(LoopDut::default());
+            let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+            let mut op = non_monitor_op_state(intro.clone(), OpKind::Get, BitSet::new());
+            let (end, unfinished) = OpEnd::new();
+            op.data_task_end = Some(Arc::new(end));
+            let mut table = ChannelTable::new();
+            table.insert(
+                sid,
+                ChannelState::detached(ChannelOpen {
+                    name: "dut".into(),
+                    cid: 1,
+                    sid,
+                    introspection: Some(intro),
+                    source: source.clone(),
+                    stat: crate::server_native::peers::ChannelStat::new(String::new()),
+                    open_cred: Arc::new(ClientCredentials::anonymous(peer)),
+                })
+                .with_ops(HashMap::from([(ioid, op)])),
+            );
+            let mut channels = ConnChannels { table, peer };
+            let peer_entry = crate::server_native::peers::PeerEntry::new(false);
+            let (tx, _rx) = test_srv_tx(4);
+            let ctx = ChannelTeardownCtx {
+                tx: &tx,
+                order: ByteOrder::Little,
+                peer,
+                peer_entry: &peer_entry,
+            };
+            let destroy = finalize_channel_destroy(
+                sid,
+                1,
+                DestroyCause::ClientInitiated,
+                &mut channels,
+                &ctx,
+            );
+            assert!(
+                futures_util::FutureExt::now_or_never(destroy).is_none(),
+                "the destroy waits for the op's task"
+            );
+            drop(channels);
+            drop(unfinished);
+            assert_eq!(source.1.load(Ordering::SeqCst), 1);
         }
 
         #[cfg(tokio_backend)]

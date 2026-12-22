@@ -222,16 +222,45 @@ const REPEATER_SUBSCRIBE_PERIOD: Duration = Duration::from_secs(1);
 /// unconfirmed attempts libca prints a one-shot diagnostic and keeps trying.
 const REPEATER_TRIES_TO_MSG: u32 = 50;
 
+/// The socket the repeater's beacons arrive on.
+///
+/// C `udpiiu` binds it to INADDR_ANY with no reuse option
+/// (`udpiiu.cpp:174-252`), and C caRepeater's liveness probe binds
+/// INADDR_ANY at the client's port (`repeater.cpp:285-311`). Only a
+/// wildcard socket is sure to make that probe fail: Linux past ten
+/// sockets on a port, and Windows always, let it bind beside per-address
+/// sockets, and the repeater then reaps the client and stops forwarding
+/// it beacons. A wildcard socket also reaches both of the alternating
+/// registration destinations (`udpiiu.cpp:494-519`) from one port.
+pub(crate) async fn bind_beacon_socket() -> std::io::Result<UdpSocket> {
+    let socket = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await?;
+    // pvxs `udp_collector.cpp` parity (commit a064677e3625): opt
+    // the kernel into SO_RXQ_OVFL so a sustained beacon backlog
+    // (slow main loop, undersized SO_RCVBUF, mass-restart storm)
+    // surfaces as a debug log instead of silent loss. No-op on
+    // non-Linux. Diagnostic-only failure is logged at trace.
+    if let Err(e) = epics_base_rs::net::enable_so_rxq_ovfl_for_socket(&socket) {
+        tracing::trace!(
+            target: "epics_ca_rs::client::beacon_monitor",
+            error = %e,
+            "SO_RXQ_OVFL enable failed (non-fatal)"
+        );
+    }
+    Ok(socket)
+}
+
 /// `repeater_port` is the client's single resolution of
 /// `EPICS_CA_REPEATER_PORT` — C `udpiiu` resolves it once in its
 /// constructor (`udpiiu.cpp:168`) and every registration retry sends to
 /// that stored member.
 pub(crate) async fn run_beacon_monitor(
+    socket: UdpSocket,
     coord_tx: mpsc::UnboundedSender<CoordRequest>,
     control_rx: mpsc::UnboundedReceiver<BeaconControl>,
     repeater_port: u16,
 ) {
     run_beacon_monitor_inner(
+        socket,
         coord_tx,
         control_rx,
         repeater_port,
@@ -251,15 +280,17 @@ pub(crate) async fn run_beacon_monitor(
 #[cfg(feature = "cap-tokens")]
 #[allow(dead_code)]
 pub(crate) async fn run_beacon_monitor_with_verifier(
+    socket: UdpSocket,
     coord_tx: mpsc::UnboundedSender<CoordRequest>,
     control_rx: mpsc::UnboundedReceiver<BeaconControl>,
     repeater_port: u16,
     verifier: std::sync::Arc<crate::server::signed_beacon::SignedBeaconVerifier>,
 ) {
-    run_beacon_monitor_inner(coord_tx, control_rx, repeater_port, Some(verifier)).await;
+    run_beacon_monitor_inner(socket, coord_tx, control_rx, repeater_port, Some(verifier)).await;
 }
 
 async fn run_beacon_monitor_inner(
+    socket: UdpSocket,
     coord_tx: mpsc::UnboundedSender<CoordRequest>,
     mut control_rx: mpsc::UnboundedReceiver<BeaconControl>,
     repeater_port: u16,
@@ -267,30 +298,6 @@ async fn run_beacon_monitor_inner(
         std::sync::Arc<crate::server::signed_beacon::SignedBeaconVerifier>,
     >,
 ) {
-    // C `udpiiu` binds this socket to INADDR_ANY with no reuse option
-    // (`udpiiu.cpp:174-252`), and C caRepeater's liveness probe binds
-    // INADDR_ANY at the client's port (`repeater.cpp:285-311`). Only a
-    // wildcard socket is sure to make that probe fail: Linux past ten
-    // sockets on a port, and Windows always, let it bind beside per-address
-    // sockets, and the repeater then reaps the client and stops forwarding
-    // it beacons. A wildcard socket also reaches both of the alternating
-    // registration destinations (`udpiiu.cpp:494-519`) from one port.
-    let socket = match UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)).await {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    // pvxs `udp_collector.cpp` parity (commit a064677e3625): opt
-    // the kernel into SO_RXQ_OVFL so a sustained beacon backlog
-    // (slow main loop, undersized SO_RCVBUF, mass-restart storm)
-    // surfaces as a debug log instead of silent loss. No-op on
-    // non-Linux. Diagnostic-only failure is logged at trace.
-    if let Err(e) = epics_base_rs::net::enable_so_rxq_ovfl_for_socket(&socket) {
-        tracing::trace!(
-            target: "epics_ca_rs::client::beacon_monitor",
-            error = %e,
-            "SO_RXQ_OVFL enable failed (non-fatal)"
-        );
-    }
     let mut prev_drops_beacon: u32 = 0;
 
     // Repeater registration state, mirroring C `repeaterSubscribeTimer`
@@ -1029,7 +1036,12 @@ mod repeater_registration_tests {
 
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        let monitor = tokio::spawn(run_beacon_monitor(coord_tx, ctrl_rx, port));
+        let monitor = tokio::spawn(run_beacon_monitor(
+            bind_beacon_socket().await.unwrap(),
+            coord_tx,
+            ctrl_rx,
+            port,
+        ));
 
         // ~3.5 s of an unresponsive repeater: C would have sent one
         // registration per second, so at least 4 (t ≈ 0, 1, 2, 3). The old
@@ -1060,7 +1072,12 @@ mod repeater_registration_tests {
         // keys on (C `identicalPort`, `repeater.cpp:418`).
         let (pacer_coord_tx, _pacer_coord_rx) = mpsc::unbounded_channel();
         let (_pacer_ctrl_tx, pacer_ctrl_rx) = mpsc::unbounded_channel();
-        let pacer = tokio::spawn(run_beacon_monitor(pacer_coord_tx, pacer_ctrl_rx, port));
+        let pacer = tokio::spawn(run_beacon_monitor(
+            bind_beacon_socket().await.unwrap(),
+            pacer_coord_tx,
+            pacer_ctrl_rx,
+            port,
+        ));
 
         // One registration may still be in flight from a tick that fired
         // before the CONFIRM was processed, so the confirmed port is denied
@@ -1128,7 +1145,12 @@ mod repeater_registration_tests {
 
         let (coord_tx, _coord_rx) = mpsc::unbounded_channel();
         let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
-        let monitor = tokio::spawn(run_beacon_monitor(coord_tx, ctrl_rx, port));
+        let monitor = tokio::spawn(run_beacon_monitor(
+            bind_beacon_socket().await.unwrap(),
+            coord_tx,
+            ctrl_rx,
+            port,
+        ));
 
         // Attempts 0..=3 at ~1 s apart (the repeater never CONFIRMs).
         let mut announced: Vec<Ipv4Addr> = Vec::new();

@@ -742,6 +742,17 @@ impl CaClient {
         #[cfg(exec_backend)]
         let reactor = context_thread.reactor().clone();
 
+        // Bound before any task starts, so a client whose socket cannot be
+        // made is an error here, as C's `noSocket` is (`cac.cpp:156`), and
+        // not one whose every operation finds its tasks gone.
+        let search_transport =
+            search::SearchTransport::bind_udp(search_dests::SearchDests::from_env())
+                .map_err(|e| no_udp_socket("SEARCH", e))?;
+        #[cfg(ca_beacon_monitor)]
+        let beacon_socket = beacon_monitor::bind_beacon_socket()
+            .await
+            .map_err(|e| no_udp_socket("beacon", e))?;
+
         // C `udpiiu` resolves EPICS_CA_REPEATER_PORT once, in its constructor
         // (`udpiiu.cpp:168`), and hands the stored `repeaterPort` to every
         // registration it later sends. One resolution per client here too:
@@ -774,17 +785,11 @@ impl CaClient {
         #[cfg(all(feature = "client", not(ca_beacon_monitor)))]
         let _ = repeater_port;
 
-        // `mut` only for the discovery merge below, which a `client-core` or
-        // reactor-free build does not have — stated as two bindings rather
-        // than one binding and a silenced lint.
-        #[cfg(all(feature = "client", tokio_backend))]
-        let mut search_dests = search_dests::SearchDests::from_env();
-        #[cfg(not(all(feature = "client", tokio_backend)))]
-        let search_dests = search_dests::SearchDests::from_env();
+        let (search_tx, search_rx) = mpsc::unbounded_channel();
 
         // Service discovery: explicit config wins; otherwise honour
         // EPICS_CA_DISCOVERY env var. Custom `extra_backends` are then
-        // appended. Results are merged with `search_dests`.
+        // appended. Results are merged with the SEARCH destinations.
         #[cfg(all(feature = "client", tokio_backend))]
         let discovery_cfg = config.discovery.clone().or_else(crate::discovery::from_env);
         #[cfg(all(feature = "client", tokio_backend))]
@@ -794,15 +799,14 @@ impl CaClient {
         };
         #[cfg(all(feature = "client", tokio_backend))]
         backends.extend(config.extra_backends);
-        // The one-shot scan merges into `search_dests`, the UDP SEARCH
-        // destinations. The `subscribe()` wiring below carries this same
+        // The one-shot scan merges into the UDP SEARCH destinations by the
+        // request the `subscribe()` wiring below sends, and carries the same
         // gate — it names `backends` and `DiscoveryEvent`, so it cannot
         // outlive the module. What it does *not* carry is the TRANSPORT
-        // predicate: its deltas go to the search engine, which absorbs them
-        // on either transport (`SearchTransport::add_address` logs and drops
-        // them once, through `log_dropped_udp_mutation`, when no UDP socket
-        // is bound). That distinction survives the move — there is simply no
-        // delta to absorb in a build with no discovery backends.
+        // predicate: the search engine absorbs its requests on either
+        // transport (`SearchTransport::add_address` logs and drops them
+        // once, through `log_dropped_udp_mutation`, when no UDP socket is
+        // bound).
         #[cfg(all(feature = "client", tokio_backend))]
         if !backends.is_empty() {
             let mut discovered: Vec<SocketAddr> = Vec::new();
@@ -821,7 +825,7 @@ impl CaClient {
                 );
             }
             for addr in discovered {
-                search_dests.add(addr);
+                let _ = search_tx.send(SearchRequest::AddAddress(addr));
             }
         }
 
@@ -854,7 +858,6 @@ impl CaClient {
             .map(|e| e.with_sni(sni_overrides.clone()))
             .collect();
 
-        let (search_tx, search_rx) = mpsc::unbounded_channel();
         let (search_resp_tx, search_resp_rx) = mpsc::unbounded_channel();
 
         let (transport_tx, transport_rx) = mpsc::unbounded_channel();
@@ -864,7 +867,7 @@ impl CaClient {
 
         let search_attempts: types::SearchAttempts = Arc::new(dashmap::DashMap::new());
         // Which search engine this client gets is a property of its
-        // *configuration*, and of nothing else. The ordinary engine binds the
+        // *configuration*, and of nothing else. The ordinary engine has the
         // UDP SEARCH socket and *additionally* uses any
         // `EPICS_CA_NAME_SERVERS` circuits; C's documented UDP-free mode
         // (`modules/ca/src/client/CAref.html:515-520`) stays an explicit entry
@@ -883,7 +886,7 @@ impl CaClient {
         // gate — a target IOC's CA links now resolve the way a C IOC's do.
         let search_task = reactor.spawn(search::run_search_engine(
             reactor.clone(),
-            search_dests,
+            search_transport,
             nameserver_entries,
             search_rx,
             search_resp_tx,
@@ -1035,6 +1038,7 @@ impl CaClient {
 
         #[cfg(ca_beacon_monitor)]
         let beacon_task = reactor.spawn(beacon_monitor::run_beacon_monitor(
+            beacon_socket,
             coord_tx.clone(),
             beacon_ctrl_rx,
             repeater_port,
@@ -5083,6 +5087,14 @@ fn cancel_subscription(
             circuit: circuit.clone(),
         });
     }
+}
+
+fn no_udp_socket(which: &str, e: std::io::Error) -> CaError {
+    std::io::Error::new(
+        e.kind(),
+        format!("CA client: cannot open its UDP {which} socket: {e}"),
+    )
+    .into()
 }
 
 /// Resolve one `EPICS_CA_ADDR_LIST` SEARCH destination.

@@ -818,9 +818,10 @@ impl CaLinkResolver {
                 };
                 #[cfg(not(exec_backend))]
                 let client = CaClient::new().await;
-                client
-                    .map(Arc::new)
-                    .map_err(|e| CaLinkError::ClientInit(e.to_string()))
+                client.map(Arc::new).map_err(|e| {
+                    tracing::warn!(error = %e, "calink: no CA client, so no CA link is opened");
+                    CaLinkError::ClientInit(e.to_string())
+                })
             })
             .await
     }

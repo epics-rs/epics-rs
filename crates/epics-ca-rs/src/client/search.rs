@@ -1209,7 +1209,7 @@ fn release_governed(state: &mut SearchEngineState, now: Instant) {
 /// `prev_drops_per_iface` keys the `SO_RXQ_OVFL` transition log by the
 /// address of the socket that received the datagram. None of the three survives the
 /// socket's absence.
-struct UdpTransport {
+pub(super) struct UdpTransport {
     socket: SearchUdpSocket,
     dests: SearchDests,
     /// Per-destination last UDP send-error kind. Mirrors libca cae597d
@@ -1235,7 +1235,7 @@ struct UdpTransport {
 /// TCP-only name resolution mode (`modules/ca/src/client/CAref.html:515-520`):
 /// `EPICS_CA_NAME_SERVERS` set, `EPICS_CA_ADDR_LIST` empty and
 /// `EPICS_CA_AUTO_ADDR_LIST=NO`, on every backend.
-enum SearchTransport {
+pub(super) enum SearchTransport {
     /// UDP SEARCH fanout and reply receive, alongside any TCP name servers.
     Udp(Box<UdpTransport>),
     /// No UDP socket is bound at all. Every SEARCH goes out over the
@@ -1287,9 +1287,10 @@ impl SearchTransport {
     /// Bind the SEARCH socket and take ownership of the UDP destination list,
     /// so that binding a socket and deciding where it transmits are one step.
     ///
-    /// `None` when the bind fails; the caller abandons the engine.
-    fn bind_udp(dests: SearchDests) -> Option<Self> {
-        let socket = SearchUdpSocket::bind_ephemeral(true, "CAC-UDP", CAC_UDP_PRIORITY).ok()?;
+    /// The client's start binds it, so a failure is `CaClient::new`'s, as C's
+    /// is `ca_context_create`'s (`udpiiu.cpp:174-182`, `:253-261`).
+    pub(super) fn bind_udp(dests: SearchDests) -> std::io::Result<Self> {
+        let socket = SearchUdpSocket::bind_ephemeral(true, "CAC-UDP", CAC_UDP_PRIORITY)?;
         // Larger receive buffer absorbs multi-PV SEARCH response bursts.
         let _ = socket.set_recv_buffer_size(256 * 1024);
         // Apply `EPICS_CA_MCAST_TTL` (epics-base 3.16, f2a1834d). Affects
@@ -1310,7 +1311,7 @@ impl SearchTransport {
                 "SO_RXQ_OVFL enable on the SEARCH socket failed (non-fatal)"
             );
         }
-        Some(Self::Udp(Box::new(UdpTransport {
+        Ok(Self::Udp(Box::new(UdpTransport {
             socket,
             dests,
             send_errors: HashMap::new(),
@@ -1493,15 +1494,16 @@ impl SearchTransport {
 // Main entry point
 // ---------------------------------------------------------------------------
 
-/// The ordinary client engine: bind the UDP SEARCH socket and additionally
-/// use any `EPICS_CA_NAME_SERVERS` TCP circuits.
+/// The ordinary client engine: SEARCH over `transport`, the socket
+/// [`SearchTransport::bind_udp`] bound, and additionally over any
+/// `EPICS_CA_NAME_SERVERS` TCP circuits.
 ///
 /// Available on every backend: [`name_servers_only_search_engine`] resolves
 /// a PV only if its server is named in `EPICS_CA_NAME_SERVERS`, never one
 /// reachable by broadcast alone (design §4.5).
 pub(crate) async fn run_search_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
-    dests: SearchDests,
+    transport: SearchTransport,
     nameserver_entries: Vec<super::AddrEntry>,
     request_rx: mpsc::UnboundedReceiver<SearchRequest>,
     response_tx: mpsc::UnboundedSender<SearchResponse>,
@@ -1509,9 +1511,6 @@ pub(crate) async fn run_search_engine(
     conn_tmo: Duration,
 ) {
     let normal_tick = normal_tick_for(resolve_max_search_period_secs());
-    let Some(transport) = SearchTransport::bind_udp(dests) else {
-        return;
-    };
     run_engine(
         reactor,
         transport,

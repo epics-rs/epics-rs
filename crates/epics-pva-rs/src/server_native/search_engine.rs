@@ -829,8 +829,8 @@ impl IfaceRoutes {
     /// group from its first address.
     pub(crate) fn classify(&self, dest: Ipv4Addr, ifindex: u32) -> DestClass {
         let Some(iface) = self.by_index.get(&ifindex) else {
-            // An index the start-time map does not know (pvxs re-reads its
-            // map and drops these, `:267-271`): any local address is unicast.
+            // An index the last reading does not know (pvxs drops these,
+            // `:267-271`): any local address is unicast.
             return if self.by_index.values().any(|i| i.addrs.contains(&dest)) {
                 DestClass::Unicast(dest)
             } else {

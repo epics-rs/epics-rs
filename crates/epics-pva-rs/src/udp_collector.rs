@@ -45,6 +45,11 @@ const DATAGRAM_OVERHEAD: usize = 920;
 #[cfg(not(target_os = "linux"))]
 const DATAGRAM_OVERHEAD: usize = 0;
 
+/// The age at which a collector reads the host's interfaces again, the
+/// period of pvxs's `IfMapDaemon` (`evhelper.cpp:766`).
+#[cfg(not(epics_embedded_target))]
+const IFACE_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
     V4,
@@ -308,7 +313,9 @@ impl SearchListener {
     /// Answer a SEARCH from the collector's socket, as pvxs's
     /// `UDPManager::Search::reply` does, leaving from `from` where Linux
     /// lets it be named (`udp_collector.cpp:514-518`) and as the routing
-    /// table chooses otherwise.
+    /// table chooses otherwise. `from` may have left this host since the
+    /// interfaces were read; the reply then goes out as the routing table
+    /// chooses, and they are read again.
     pub(crate) fn reply(
         &self,
         bytes: &[u8],
@@ -318,12 +325,25 @@ impl SearchListener {
         let socket = &self.listener.collector.socket;
         #[cfg(target_os = "linux")]
         if let Some((dest, src)) = crate::server_native::search_engine::reply_pin(dest, from) {
-            return crate::server_native::search_engine::send_from_v4(
+            return match crate::server_native::search_engine::send_from_v4(
                 socket.socket(),
                 bytes,
                 dest,
                 src,
-            );
+            ) {
+                // A kernel before Linux 5.4 says EINVAL. A `dest` that is at
+                // fault gives either as well, which the second send then
+                // reports.
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENETUNREACH | libc::EINVAL)) => {
+                    let sent = socket.send_to(bytes, dest.into())?;
+                    self.listener
+                        .collector
+                        .ifaces_stale
+                        .store(true, Ordering::Release);
+                    Ok(sent)
+                }
+                sent => sent,
+            };
         }
         #[cfg(not(target_os = "linux"))]
         let _ = from;
@@ -406,6 +426,9 @@ struct Collector {
     /// The groups joined on `socket`, none ever left, as pvxs never leaves
     /// one (`udp_collector.cpp:208`).
     joined: Mutex<Vec<Group>>,
+    /// Shared with [`HostRoutes::stale`].
+    #[cfg(target_os = "linux")]
+    ifaces_stale: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     _registry: Arc<Registry>,
@@ -419,10 +442,13 @@ impl Collector {
         };
         let socket = Arc::new(CollectorUdpSocket::bind(SocketAddr::new(bind, port))?);
         let port = socket.local_addr()?.port();
-        let routes = Routes {
+        #[cfg(not(epics_embedded_target))]
+        let ifaces_stale = Arc::new(AtomicBool::new(false));
+        let mut routes = Routes {
             port,
             #[cfg(not(epics_embedded_target))]
-            host: (bind == Family::V4.any()).then(|| HostRoutes::new(port)),
+            host: (bind == Family::V4.any())
+                .then(|| HostRoutes::new(port, Arc::clone(&ifaces_stale))),
         };
         let search_bytes = socket.recv_buffer_size().unwrap_or_else(|e| {
             debug!(
@@ -445,7 +471,7 @@ impl Collector {
                 .spawn(move || {
                     let _charge = charge;
                     let _ = enter_ioc_thread(PVXUDP_PRIORITY);
-                    receive(&socket, &routes, &listeners, &stop, search_bytes);
+                    receive(&socket, &mut routes, &listeners, &stop, search_bytes);
                 })?
         };
         Ok(Self {
@@ -454,6 +480,8 @@ impl Collector {
             socket,
             listeners,
             joined: Mutex::default(),
+            #[cfg(target_os = "linux")]
+            ifaces_stale,
             stop,
             thread: Some(thread),
             _registry: registry,
@@ -498,7 +526,7 @@ impl Drop for Collector {
 
 fn receive(
     socket: &CollectorUdpSocket,
-    routes: &Routes,
+    routes: &mut Routes,
     listeners: &Mutex<Vec<Entry>>,
     stop: &AtomicBool,
     search_bytes: usize,
@@ -584,36 +612,64 @@ struct Routes {
     host: Option<HostRoutes>,
 }
 
-/// The interfaces as they were when the collector opened.
+/// The host's interfaces, read by the receiving thread alone: before a
+/// datagram when the last reading is [`IFACE_RECHECK`] old or found stale.
 #[cfg(not(epics_embedded_target))]
 struct HostRoutes {
+    port: u16,
     ifaces: crate::server_native::search_engine::IfaceRoutes,
     loopback: Vec<u32>,
     local_v4: std::collections::HashSet<Ipv4Addr>,
+    /// `None` until a reading succeeds.
+    read: Option<std::time::Instant>,
+    /// Set by a reply whose source address was gone.
+    stale: Arc<AtomicBool>,
 }
 
 #[cfg(not(epics_embedded_target))]
 impl HostRoutes {
-    fn new(port: u16) -> Self {
-        let ifaces = match epics_base_rs::net::IfaceMap::new() {
-            Ok(map) => map.all(),
-            Err(e) => {
-                tracing::warn!(
-                    "UDP collector on {port}: no interface list ({e}); a SEARCH sent to this \
-                     host is not forwarded to its other processes"
-                );
-                Vec::new()
-            }
+    fn new(port: u16, stale: Arc<AtomicBool>) -> Self {
+        let mut routes = Self {
+            port,
+            ifaces: crate::server_native::search_engine::IfaceRoutes::new(&[]),
+            loopback: Vec::new(),
+            local_v4: std::collections::HashSet::new(),
+            read: None,
+            stale,
         };
-        Self {
-            ifaces: crate::server_native::search_engine::IfaceRoutes::new(&ifaces),
-            loopback: ifaces
-                .iter()
-                .filter(|i| i.ip.is_loopback() && i.index != 0)
-                .map(|i| i.index)
-                .collect(),
-            local_v4: ifaces.iter().map(|i| i.ip).collect(),
+        routes.refresh();
+        routes
+    }
+
+    fn due(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
+            || self.read.is_none_or(|read| read.elapsed() >= IFACE_RECHECK)
+    }
+
+    /// A failed reading keeps the last one, and the next datagram reads
+    /// again.
+    fn refresh(&mut self) {
+        match epics_base_rs::net::IfaceMap::new() {
+            Ok(map) => self.take(&map.all()),
+            Err(e) if self.read.is_none() => tracing::warn!(
+                "UDP collector on {}: no interface list ({e}); a SEARCH sent to this host is not \
+                 forwarded to its other processes",
+                self.port
+            ),
+            Err(e) => debug!("UDP collector on {}: interface list: {e}", self.port),
         }
+    }
+
+    fn take(&mut self, ifaces: &[epics_base_rs::net::IfaceInfo]) {
+        self.ifaces = crate::server_native::search_engine::IfaceRoutes::new(ifaces);
+        self.loopback = ifaces
+            .iter()
+            .filter(|i| i.ip.is_loopback() && i.index != 0)
+            .map(|i| i.index)
+            .collect();
+        self.local_v4 = ifaces.iter().map(|i| i.ip).collect();
+        self.read = Some(std::time::Instant::now());
+        self.stale.store(false, Ordering::Release);
     }
 
     /// pvxs `handle_one` (`udp_collector.cpp:273-318`); `None` for the group
@@ -637,7 +693,7 @@ impl HostRoutes {
 }
 
 impl Routes {
-    fn route(&self, raw: &[u8], datagram: &CollectedDatagram) -> Routed {
+    fn route(&mut self, raw: &[u8], datagram: &CollectedDatagram) -> Routed {
         let src = datagram.src;
         // A multicast source is forged; answering it would amplify
         // (`udp_collector.cpp:261-265`).
@@ -651,8 +707,13 @@ impl Routes {
             return Routed::Drop;
         }
         #[cfg(not(epics_embedded_target))]
-        let arrival = match &self.host {
-            Some(host) => host.arrival(datagram),
+        let arrival = match &mut self.host {
+            Some(host) => {
+                if host.due() {
+                    host.refresh();
+                }
+                host.arrival(datagram)
+            }
             None => Some(Arrival::Unknown),
         };
         #[cfg(epics_embedded_target)]
@@ -861,7 +922,7 @@ mod tests {
         const PORT: u16 = 5076;
 
         fn v4() -> (Routes, u32) {
-            let host = HostRoutes::new(PORT);
+            let host = HostRoutes::new(PORT, Arc::default());
             let lo = *host.loopback.first().expect("a loopback interface");
             let routes = Routes {
                 port: PORT,
@@ -889,7 +950,7 @@ mod tests {
         }
 
         fn forwarded() -> (Routes, u32, Vec<u8>) {
-            let (routes, lo) = v4();
+            let (mut routes, lo) = v4();
             let to_host = arrived(peer(), IpAddr::V4(Ipv4Addr::LOCALHOST), lo);
             let Routed::Forward(bytes) = routes.route(&search_frame(7), &to_host) else {
                 panic!("a SEARCH sent to this host is forwarded");
@@ -910,7 +971,7 @@ mod tests {
 
         #[test]
         fn a_tagged_search_through_the_group_is_sent_to_its_origin() {
-            let (routes, lo, bytes) = forwarded();
+            let (mut routes, lo, bytes) = forwarded();
             let Routed::Search(search, dest) = routes.route(&bytes, &arrived(peer(), group(), lo))
             else {
                 panic!("the forward is delivered");
@@ -924,16 +985,64 @@ mod tests {
         /// pvxs joins the group on loopback only (`:157`, `:278`).
         #[test]
         fn the_group_on_another_interface_is_dropped() {
-            let (routes, lo, bytes) = forwarded();
+            let (mut routes, lo, bytes) = forwarded();
             let elsewhere = arrived(peer(), group(), lo.wrapping_add(1000));
             assert!(matches!(routes.route(&bytes, &elsewhere), Routed::Drop));
+        }
+
+        /// Routes read before loopback had `127.0.0.1`, with a SEARCH sent
+        /// to it.
+        fn renumbered() -> (Routes, CollectedDatagram) {
+            let (mut routes, lo) = v4();
+            routes
+                .host
+                .as_mut()
+                .expect("the v4 socket's interfaces")
+                .take(&[epics_base_rs::net::IfaceInfo {
+                    index: lo,
+                    name: "lo".into(),
+                    ip: Ipv4Addr::new(127, 0, 0, 9),
+                    netmask: Ipv4Addr::new(255, 0, 0, 0),
+                    broadcast: None,
+                    up_non_loopback: false,
+                }]);
+            let to_host = arrived(peer(), IpAddr::V4(Ipv4Addr::LOCALHOST), lo);
+            (routes, to_host)
+        }
+
+        #[test]
+        fn an_address_gained_since_is_this_hosts_once_the_reading_is_old() {
+            let (mut routes, to_host) = renumbered();
+            let Routed::Search(search, _) = routes.route(&search_frame(1), &to_host) else {
+                panic!("not an address of the last reading");
+            };
+            assert_eq!(search.reply_from, Ipv4Addr::new(127, 0, 0, 9));
+            let host = routes.host.as_mut().expect("the interfaces");
+            host.read = Instant::now().checked_sub(IFACE_RECHECK);
+            assert!(matches!(
+                routes.route(&search_frame(2), &to_host),
+                Routed::Forward(_)
+            ));
+        }
+
+        #[test]
+        fn an_address_gained_since_is_this_hosts_once_a_reply_found_one_gone() {
+            let (mut routes, to_host) = renumbered();
+            let host = routes.host.as_ref().expect("the interfaces");
+            host.stale.store(true, Ordering::Release);
+            assert!(matches!(
+                routes.route(&search_frame(1), &to_host),
+                Routed::Forward(_)
+            ));
+            let host = routes.host.as_ref().expect("the interfaces");
+            assert!(!host.due(), "read once for it, not before every datagram");
         }
 
         /// A tag that did not come through the group is not honoured
         /// (`:522-533`).
         #[test]
         fn a_tag_sent_to_an_address_is_dropped() {
-            let (routes, lo, bytes) = forwarded();
+            let (mut routes, lo, bytes) = forwarded();
             let direct = arrived(peer(), IpAddr::V4(Ipv4Addr::LOCALHOST), lo);
             assert!(matches!(routes.route(&bytes, &direct), Routed::Drop));
         }
@@ -942,7 +1051,7 @@ mod tests {
         /// so only a listener on every destination takes it.
         #[test]
         fn an_untagged_search_through_the_group_is_sent_to_the_wildcard() {
-            let (routes, lo) = v4();
+            let (mut routes, lo) = v4();
             let Routed::Search(search, dest) =
                 routes.route(&search_frame(3), &arrived(peer(), group(), lo))
             else {
@@ -956,7 +1065,7 @@ mod tests {
         /// to this host, so it is answered where it arrived, not forwarded.
         #[test]
         fn a_search_with_no_destination_is_delivered_not_forwarded() {
-            let (routes, _) = v4();
+            let (mut routes, _) = v4();
             let unknown = CollectedDatagram {
                 n: 0,
                 src: peer(),
@@ -972,7 +1081,7 @@ mod tests {
 
         #[test]
         fn a_beacon_sent_to_this_host_is_delivered_not_forwarded() {
-            let (routes, lo) = v4();
+            let (mut routes, lo) = v4();
             let to_host = arrived(peer(), IpAddr::V4(Ipv4Addr::LOCALHOST), lo);
             let Routed::Beacon(beacon, dest) = routes.route(&beacon_frame(), &to_host) else {
                 panic!("a BEACON is delivered");
@@ -985,7 +1094,7 @@ mod tests {
         /// is sent.
         #[test]
         fn a_search_on_the_v6_socket_is_delivered_where_it_was_sent() {
-            let routes = Routes {
+            let mut routes = Routes {
                 port: PORT,
                 host: None,
             };
@@ -1002,7 +1111,7 @@ mod tests {
 
         #[test]
         fn forged_and_v4_mapped_sources_are_dropped() {
-            let (routes, lo) = v4();
+            let (mut routes, lo) = v4();
             let forged = SocketAddr::new(group(), 40000);
             let to_host = IpAddr::V4(Ipv4Addr::LOCALHOST);
             assert!(matches!(
@@ -1010,7 +1119,7 @@ mod tests {
                 Routed::Drop
             ));
             let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 40000);
-            let v6 = Routes {
+            let mut v6 = Routes {
                 port: PORT,
                 host: None,
             };
@@ -1253,6 +1362,69 @@ mod tests {
             (&b"routed"[..], IpAddr::V4(Ipv4Addr::LOCALHOST))
         );
         assert_eq!(from.port(), listener.port(), "from the collector's socket");
+    }
+
+    /// `192.0.2.1` is documentation space, so no address of this host.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reply_whose_source_left_the_host_goes_out_unpinned() {
+        let listener = UdpManager::instance(false)
+            .on_search(Family::V4, 0, Dests::Any, &[])
+            .expect("a collector binds");
+        let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a client");
+        client
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("a read timeout");
+        let to = client.local_addr().expect("the client's address");
+        let stale = || {
+            listener
+                .listener
+                .collector
+                .ifaces_stale
+                .load(Ordering::Acquire)
+        };
+        listener
+            .reply(b"held", to, Some(Ipv4Addr::new(127, 0, 0, 2)))
+            .expect("a pinned send");
+        assert!(!stale(), "a source of this host");
+        // The second is refused with EINVAL by every kernel, as any address
+        // that is not the host's is by one before Linux 5.4.
+        for (gone, errno) in [
+            (Ipv4Addr::new(192, 0, 2, 1), libc::ENETUNREACH),
+            (Ipv4Addr::new(224, 0, 0, 1), libc::EINVAL),
+        ] {
+            let SocketAddr::V4(to_v4) = to else {
+                unreachable!("bound to IPv4")
+            };
+            let socket = &listener.listener.collector.socket;
+            let refused = crate::server_native::search_engine::send_from_v4(
+                socket.socket(),
+                b"pin",
+                to_v4,
+                gone,
+            );
+            assert_eq!(refused.unwrap_err().raw_os_error(), Some(errno));
+            let was = &listener.listener.collector.ifaces_stale;
+            was.store(false, Ordering::Release);
+            listener
+                .reply(b"gone", to, Some(gone))
+                .expect("sent as the routing table chooses");
+            assert!(stale(), "the interfaces are read again");
+        }
+        let mut buf = [0u8; 8];
+        let mut got = Vec::new();
+        for _ in 0..3 {
+            let (n, from) = client.recv_from(&mut buf).expect("a reply");
+            got.push((buf[..n].to_vec(), from.ip()));
+        }
+        assert_eq!(
+            got,
+            [
+                (b"held".to_vec(), IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))),
+                (b"gone".to_vec(), IpAddr::V4(Ipv4Addr::LOCALHOST)),
+                (b"gone".to_vec(), IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            ]
+        );
     }
 
     /// A collector takes only the groups it joined, from its bind on, so

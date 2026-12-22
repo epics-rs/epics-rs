@@ -62,7 +62,8 @@ impl PvDatabase {
     /// Queued on the libcom `scanOnce` queue and processed on its one thread.
     /// The frame runs to its end on that thread, as C's `onceTask` holds
     /// `dbScanLock` through `dbProcess`: the next request cannot start
-    /// before it.
+    /// before it. Only a request made while another IOC of the process is
+    /// shutting down may run beside those queued before that shutdown.
     ///
     /// A record already waiting is not queued again. C queues every request
     /// (`dbScan.c:660-694`); here two made before the record runs process it
@@ -76,21 +77,20 @@ impl PvDatabase {
     /// ends `onceTask` behind what was queued before it (`dbScan.c:179-181`,
     /// :717).
     pub fn scan_once(&self, name: &[u8]) {
-        if self.scan_control().is_exiting() {
-            return;
-        }
         let Some((record, cell)) = self.lookup_record(name) else {
             return;
         };
-        let Some(ticket) = cell.queue_once() else {
-            return;
-        };
-        let db = self.clone();
-        crate::runtime::task::background_scan_once_record(Box::new(move || {
-            drop(ticket);
-            let mut visited = ProcStack::new();
-            let _ = db.process_record_with_links_sync(record.as_bytes(), &mut visited);
-        }));
+        self.scan_control().admit_once(|| {
+            let Some(ticket) = cell.queue_once() else {
+                return;
+            };
+            let db = self.clone();
+            crate::runtime::task::background_scan_once_record(Box::new(move || {
+                drop(ticket);
+                let mut visited = ProcStack::new();
+                let _ = db.process_record_with_links_sync(record.as_bytes(), &mut visited);
+            }));
+        });
     }
 }
 

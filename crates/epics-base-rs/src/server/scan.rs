@@ -181,6 +181,9 @@ pub struct ScanControl {
     lists_built: std::sync::atomic::AtomicBool,
     /// The I/O Intr pumps' wakes, judged at each transition.
     io_intr: parking_lot::Mutex<IoIntrJudge>,
+    /// Held to queue a `scanOnce` request and to store EXIT, so a request is
+    /// either refused or queued before `stop` returns.
+    once: crate::runtime::sync::UnlistedPriorityInheritanceMutex<()>,
 }
 
 #[derive(Default)]
@@ -204,6 +207,7 @@ impl ScanControl {
             dev_sup: crate::runtime::interrupt_accept::InterruptGate::new(),
             lists_built: std::sync::atomic::AtomicBool::new(false),
             io_intr: parking_lot::Mutex::default(),
+            once: crate::runtime::sync::UnlistedPriorityInheritanceMutex::new(()),
         }
     }
 
@@ -296,6 +300,15 @@ impl ScanControl {
         self.stopped_as.load(std::sync::atomic::Ordering::Acquire) == SCAN_CTL_EXIT
     }
 
+    /// Run `queue`, which queues a `scanOnce` request, unless the facility
+    /// has stopped.
+    pub(crate) fn admit_once(&self, queue: impl FnOnce()) {
+        let _admitting = self.once.lock();
+        if !self.is_exiting() {
+            queue();
+        }
+    }
+
     /// True while asynchronous scan sources may fire — the single test C
     /// spells `scanCtl == ctlRun` at each of its three gate sites.
     pub fn is_running(&self) -> bool {
@@ -347,8 +360,11 @@ impl ScanControl {
     /// source that fires between the two see a stopped facility rather
     /// than a half-torn one.
     pub fn stop(&self) {
-        self.stopped_as
-            .store(SCAN_CTL_EXIT, std::sync::atomic::Ordering::Release);
+        {
+            let _admitting = self.once.lock();
+            self.stopped_as
+                .store(SCAN_CTL_EXIT, std::sync::atomic::Ordering::Release);
+        }
         // C `scanStop` clears `interruptAccept` (`dbScan.c:165`).
         self.gate.set(false);
         self.judge_io_intr(false);

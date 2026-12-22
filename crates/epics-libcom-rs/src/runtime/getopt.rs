@@ -1,8 +1,9 @@
-//! How `getopt(3)` reads a command line, for the tools that hand theirs to
-//! another parser.
+//! How `getopt(3)` reads a command line.
 //!
-//! A parser such as clap agrees with `getopt` on most command lines and not on
-//! all of them. [`Getopt::respell`] rewrites the ones they disagree on into the
+//! [`Getopt::options`] is the `getopt` loop itself, for a tool that acts on
+//! each option as it comes. For a tool that hands its command line to a parser
+//! such as clap, which agrees with `getopt` on most command lines and not on
+//! all of them, [`Getopt::respell`] rewrites the ones they disagree on into the
 //! spelling both read alike, so a tool does it once, before it parses.
 
 use std::ffi::{OsStr, OsString};
@@ -44,68 +45,203 @@ pub enum Token {
     },
 }
 
-impl<F: Fn(OptName<'_>) -> Option<bool>> Getopt<F> {
+/// Why `getopt` returns `?` instead of an option.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal<'a> {
+    /// A letter the tool does not have. One that is not UTF-8 reads as U+FFFD.
+    UnknownLetter(char),
+    /// A long option the tool does not have: the whole `argv` element, with the
+    /// `=value` it may carry.
+    UnknownName(&'a OsStr),
+    /// The command line ends where the option's value would stand.
+    MissingValue(OptName<'a>),
+    /// `--name=value` for an option that takes none.
+    UnwantedValue(&'a str),
+}
+
+/// Where the next option is read: `argv[at]`, and in a cluster the byte its
+/// next letter begins at (0 outside one).
+#[derive(Clone, Copy)]
+struct Place {
+    at: usize,
+    letter: usize,
+}
+
+enum Step<'a> {
+    OptionsEnd,
+    NonOption,
+    Option(OptName<'a>, Option<&'a OsStr>),
+    Refused(Refusal<'a>),
+}
+
+/// The options of one command line, as successive `getopt` calls return them.
+/// See [`Getopt::options`].
+pub struct Options<'a, F> {
+    tool: &'a Getopt<F>,
+    argv: &'a [OsString],
+    place: Place,
+    operands: Vec<&'a OsStr>,
+}
+
+impl<'a, F> Options<'a, F> {
+    /// The arguments that are not options: complete once the iterator has
+    /// returned `None`.
+    pub fn into_operands(self) -> Vec<&'a OsStr> {
+        self.operands
+    }
+}
+
+impl<'a, F: Fn(OptName<'_>) -> Option<HasArg>> Iterator for Options<'a, F> {
+    type Item = Result<(OptName<'a>, Option<&'a OsStr>), Refusal<'a>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.place.at < self.argv.len() {
+            let at = self.place.at;
+            match self.tool.step(self.argv, &mut self.place) {
+                Step::Option(name, value) => return Some(Ok((name, value))),
+                Step::Refused(refusal) => return Some(Err(refusal)),
+                Step::NonOption => self.operands.push(&self.argv[at]),
+                Step::OptionsEnd => {
+                    let operands = &self.argv[self.place.at..];
+                    self.operands
+                        .extend(operands.iter().map(OsString::as_os_str));
+                    self.place.at = self.argv.len();
+                }
+            }
+        }
+        None
+    }
+}
+
+impl<F: Fn(OptName<'_>) -> Option<HasArg>> Getopt<F> {
+    /// The `getopt` loop over `argv`, where `argv[0]` is the program. It goes
+    /// on after a refusal, as `getopt` does.
+    pub fn options<'a>(&'a self, argv: &'a [OsString]) -> Options<'a, F> {
+        Options {
+            tool: self,
+            argv,
+            place: Place { at: 1, letter: 0 },
+            operands: Vec::new(),
+        }
+    }
+
+    /// Reads the one option that begins at `place`, and moves `place` to the
+    /// next.
+    fn step<'a>(&self, argv: &'a [OsString], place: &mut Place) -> Step<'a> {
+        let element = argv[place.at].as_os_str();
+        let bytes = element.as_encoded_bytes();
+        if place.letter == 0 {
+            if bytes == b"--" {
+                place.at += 1;
+                return Step::OptionsEnd;
+            }
+            if bytes.len() < 2 || bytes[0] != b'-' {
+                if self.posixly_correct {
+                    return Step::OptionsEnd;
+                }
+                place.at += 1;
+                return Step::NonOption;
+            }
+            if bytes[1] == b'-' {
+                return self.step_long(argv, place);
+            }
+            place.letter = 1;
+        }
+
+        let rest = &bytes[place.letter..];
+        let (letter, len) = first_char(rest);
+        let rest = &rest[len..];
+        if rest.is_empty() {
+            *place = Place {
+                at: place.at + 1,
+                letter: 0,
+            };
+        } else {
+            place.letter += len;
+        }
+        let name = OptName::Short(letter);
+        let attached = match (self.has_arg)(name) {
+            None => return Step::Refused(Refusal::UnknownLetter(letter)),
+            Some(HasArg::Required) if rest.is_empty() => {
+                return self.value_is_next(argv, place, name);
+            }
+            Some(HasArg::Required) => rest,
+            Some(HasArg::Optional) if rest.starts_with(b"=") => &rest[1..],
+            Some(HasArg::Optional | HasArg::No) => return Step::Option(name, None),
+        };
+        *place = Place {
+            at: place.at + 1,
+            letter: 0,
+        };
+        Step::Option(name, Some(tail(element, attached.len())))
+    }
+
+    fn step_long<'a>(&self, argv: &'a [OsString], place: &mut Place) -> Step<'a> {
+        let element = argv[place.at].as_os_str();
+        place.at += 1;
+        let long = &element.as_encoded_bytes()[2..];
+        let equals = long.iter().position(|&b| b == b'=');
+        let value = equals.map(|equals| tail(element, long.len() - equals - 1));
+        let unknown = Step::Refused(Refusal::UnknownName(element));
+        let Ok(name) = std::str::from_utf8(&long[..equals.unwrap_or(long.len())]) else {
+            return unknown;
+        };
+        match (self.has_arg)(OptName::Long(name)) {
+            None => unknown,
+            Some(HasArg::No) if value.is_some() => Step::Refused(Refusal::UnwantedValue(name)),
+            Some(HasArg::Required) if value.is_none() => {
+                self.value_is_next(argv, place, OptName::Long(name))
+            }
+            Some(_) => Step::Option(OptName::Long(name), value),
+        }
+    }
+
+    fn value_is_next<'a>(
+        &self,
+        argv: &'a [OsString],
+        place: &mut Place,
+        name: OptName<'a>,
+    ) -> Step<'a> {
+        match argv.get(place.at) {
+            Some(value) => {
+                place.at += 1;
+                Step::Option(name, Some(value))
+            }
+            None => Step::Refused(Refusal::MissingValue(name)),
+        }
+    }
+
     /// Reads `argv[at]`; `argv[0]` is the program.
     pub fn token(&self, argv: &[OsString], at: usize) -> Token {
-        let text = argv[at].to_string_lossy();
-        if text == "--" {
-            return Token::OptionsEnd;
-        }
-        let Some(body) = text.strip_prefix('-').filter(|body| !body.is_empty()) else {
-            return if self.posixly_correct {
-                Token::OptionsEnd
-            } else {
-                Token::NonOption
-            };
-        };
-        let value_is_next = |letter| {
-            if at + 1 < argv.len() {
-                Token::Options {
-                    next: at + 2,
-                    value: None,
-                }
-            } else {
-                Token::Refused { letter }
-            }
-        };
-
-        if let Some(long) = body.strip_prefix('-') {
-            let (name, attached) = match long.split_once('=') {
-                Some((name, _)) => (name, true),
-                None => (long, false),
-            };
-            return match (self.takes_value)(OptName::Long(name)) {
-                None => Token::Refused { letter: None },
-                Some(true) if !attached => value_is_next(None),
-                Some(_) => Token::Options {
-                    next: at + 1,
-                    value: None,
-                },
-            };
-        }
-
-        for (offset, letter) in body.char_indices() {
-            let start = 1 + offset;
-            let end = start + letter.len_utf8();
-            match (self.takes_value)(OptName::Short(letter)) {
-                None => {
+        let mut place = Place { at, letter: 0 };
+        loop {
+            let start = place.letter.max(1);
+            let step = self.step(argv, &mut place);
+            let value = match step {
+                Step::OptionsEnd => return Token::OptionsEnd,
+                Step::NonOption => return Token::NonOption,
+                Step::Refused(Refusal::UnknownLetter(c))
+                | Step::Refused(Refusal::MissingValue(OptName::Short(c))) => {
                     return Token::Refused {
-                        letter: Some(start..end),
+                        letter: Some(start..start + c.len_utf8()),
                     };
                 }
-                Some(true) if end == text.len() => return value_is_next(Some(start..end)),
-                Some(true) => {
-                    return Token::Options {
-                        next: at + 1,
-                        value: Some(end),
-                    };
+                Step::Refused(
+                    Refusal::UnknownName(_) | Refusal::MissingValue(OptName::Long(_)),
+                ) => return Token::Refused { letter: None },
+                // The value of an optional one follows its `=`, so it does not
+                // begin where the letter ends.
+                Step::Option(OptName::Short(c), Some(value)) if place.at == at + 1 => {
+                    Some(start + c.len_utf8()).filter(|end| end + value.len() == argv[at].len())
                 }
-                Some(false) => {}
+                Step::Option(..) | Step::Refused(Refusal::UnwantedValue(_)) => None,
+            };
+            if place.at > at {
+                return Token::Options {
+                    next: place.at,
+                    value,
+                };
             }
-        }
-        Token::Options {
-            next: at + 1,
-            value: None,
         }
     }
 
@@ -142,6 +278,24 @@ impl<F: Fn(OptName<'_>) -> Option<bool>> Getopt<F> {
         out.extend_from_slice(&argv[at..]);
         out
     }
+}
+
+/// The first character of `bytes`, U+FFFD for bytes that are not UTF-8, and how
+/// many bytes it takes. `bytes` is not empty.
+fn first_char(bytes: &[u8]) -> (char, usize) {
+    let chunk = bytes.utf8_chunks().next().expect("not empty");
+    match chunk.valid().chars().next() {
+        Some(c) => (c, c.len_utf8()),
+        None => (char::REPLACEMENT_CHARACTER, chunk.invalid().len()),
+    }
+}
+
+/// The last `len` bytes of `element`, which follow a character of an option.
+fn tail(element: &OsStr, len: usize) -> &OsStr {
+    let bytes = element.as_encoded_bytes();
+    // SAFETY: `element`'s own encoded bytes, split right after a valid UTF-8
+    // character.
+    unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[bytes.len() - len..]) }
 }
 
 fn with_equals_kept(option: &OsStr, value: usize) -> OsString {
@@ -249,5 +403,121 @@ mod tests {
             assert_eq!(respell(true, argv), argv);
         }
         assert_eq!(respell(false, &["t", "PV", "-a"]), ["t", "PV", "-a"]);
+    }
+
+    /// What the `getopt` loop hands a tool with the options `-a`, `-b VALUE`,
+    /// `-o[=VALUE]` and their long names, and the arguments it leaves.
+    fn read(posixly_correct: bool, argv: &[&OsStr]) -> (Vec<String>, Vec<String>) {
+        let tool = Getopt {
+            has_arg: |name: OptName<'_>| match name {
+                OptName::Short('a') | OptName::Long("all") => Some(HasArg::No),
+                OptName::Short('b' | '\u{e9}') | OptName::Long("base") => Some(HasArg::Required),
+                OptName::Short('o') | OptName::Long("opt") => Some(HasArg::Optional),
+                _ => None,
+            },
+            posixly_correct,
+        };
+        let argv: Vec<OsString> = [OsStr::new("tool")]
+            .iter()
+            .chain(argv)
+            .map(|a| a.to_os_string())
+            .collect();
+        let mut options = tool.options(&argv);
+        let read = options.by_ref().map(|o| format!("{o:?}")).collect();
+        let left = options.into_operands();
+        (read, left.iter().map(|a| format!("{a:?}")).collect())
+    }
+
+    fn assert_read(argv: &[&str], options: &[&str], operands: &[&str]) {
+        let argv: Vec<&OsStr> = argv.iter().map(OsStr::new).collect();
+        let (read, left) = self::read(true, &argv);
+        assert_eq!(read, options, "{argv:?}");
+        let operands: Vec<String> = operands.iter().map(|o| format!("{o:?}")).collect();
+        assert_eq!(left, operands, "{argv:?}");
+    }
+
+    #[test]
+    fn options_come_in_order_with_their_values() {
+        assert_read(
+            &["-ab", "1", "-b2", "-b=3", "--base=4", "--base", "-5"],
+            &[
+                "Ok((Short('a'), None))",
+                r#"Ok((Short('b'), Some("1")))"#,
+                r#"Ok((Short('b'), Some("2")))"#,
+                r#"Ok((Short('b'), Some("=3")))"#,
+                r#"Ok((Long("base"), Some("4")))"#,
+                r#"Ok((Long("base"), Some("-5")))"#,
+            ],
+            &[],
+        );
+        assert_read(
+            &["-oa", "-o=1", "-o", "--opt=", "--opt", "x"],
+            &[
+                "Ok((Short('o'), None))",
+                "Ok((Short('a'), None))",
+                r#"Ok((Short('o'), Some("1")))"#,
+                "Ok((Short('o'), None))",
+                r#"Ok((Long("opt"), Some("")))"#,
+                r#"Ok((Long("opt"), None))"#,
+            ],
+            &["x"],
+        );
+    }
+
+    #[test]
+    fn options_go_on_after_a_refusal() {
+        assert_read(
+            &["-xa", "--none=1", "--all=1", "-a", "-ab"],
+            &[
+                "Err(UnknownLetter('x'))",
+                "Ok((Short('a'), None))",
+                r#"Err(UnknownName("--none=1"))"#,
+                r#"Err(UnwantedValue("all"))"#,
+                "Ok((Short('a'), None))",
+                "Ok((Short('a'), None))",
+                "Err(MissingValue(Short('b')))",
+            ],
+            &[],
+        );
+        assert_read(&["--base"], &[r#"Err(MissingValue(Long("base")))"#], &[]);
+    }
+
+    #[test]
+    fn what_ends_the_options_is_not_among_the_operands_unless_it_is_one() {
+        assert_read(
+            &["-a", "cmd", "-a"],
+            &["Ok((Short('a'), None))"],
+            &["cmd", "-a"],
+        );
+        assert_read(&["--", "-a", "--"], &[], &["-a", "--"]);
+        assert_read(&["-", "-a"], &[], &["-", "-a"]);
+        let (read, left) = read(false, &["x", "-a", "y", "--", "-a"].map(OsStr::new));
+        assert_eq!(read, ["Ok((Short('a'), None))"]);
+        assert_eq!(left, [r#""x""#, r#""y""#, r#""-a""#]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bytes_that_are_not_utf8_are_values_and_one_letter() {
+        use std::os::unix::ffi::OsStrExt;
+        let argv = [
+            &b"-b\xff"[..],
+            b"-\xc3\xa9\xfe",
+            b"-\xffa",
+            b"--b\xff",
+            b"\xff",
+        ];
+        let (read, left) = read(true, &argv.map(OsStr::from_bytes));
+        assert_eq!(
+            read,
+            [
+                r#"Ok((Short('b'), Some("\xFF")))"#,
+                r#"Ok((Short('é'), Some("\xFE")))"#,
+                "Err(UnknownLetter('\u{fffd}'))",
+                "Ok((Short('a'), None))",
+                r#"Err(UnknownName("--b\xFF"))"#,
+            ]
+        );
+        assert_eq!(left, [r#""\xFF""#]);
     }
 }

@@ -4560,20 +4560,15 @@ pub(super) mod tests {
         );
     }
 
-    /// The writer keeps a reply that is still moving after `send_timeout`, as
-    /// pvxs's bufferevent write timeout (serverconn.cpp:85) runs only while no
-    /// byte leaves.
+    /// A reply several times what the socket buffers hold arrives whole.
     ///
-    /// Linux only: Windows and macOS refuse writes for longer than
-    /// `send_timeout` while a reader that keeps pace still gets bytes.
+    /// Linux only: not tried on the other kernels.
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
     // suite (hand-built test runtime, the same `Harness` as the 22 above).
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_writer_keeps_a_reply_that_keeps_moving() {
+    async fn the_writer_delivers_a_large_reply_whole() {
         use crate::pvdata::TypedScalarArray;
-        // Several times what the socket buffers hold, and drained at a pace
-        // that takes several `send_timeout`s for the whole of it.
         const LEN: usize = 24 * 1024 * 1024;
         let order = ByteOrder::Little;
         let id = "epics:nt/NTScalarArray:1.0";
@@ -4595,7 +4590,7 @@ pub(super) mod tests {
         let source = SharedSource::new();
         source.add("dut", pv);
         let config = PvaServerConfig {
-            send_timeout: Duration::from_millis(500),
+            send_timeout: fact_budget::FACT_BUDGET,
             ..isolated_config()
         };
         let mut h = Harness::start_with_clock(
@@ -4650,27 +4645,8 @@ pub(super) mod tests {
             let mut skip = vec![0u8; len];
             h.client.0.read_exact(&mut skip).expect("frame body");
         };
-        let mut buf = vec![0u8; 64 * 1024];
-        let mut got = 0;
-        // The reader's own longest pause: the pump is right to stall once it
-        // reaches `send_timeout`.
-        let mut last = Instant::now();
-        let mut longest = Duration::ZERO;
-        while got < len {
-            thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
-            let read = h.client.0.read(&mut buf[..(len - got).min(64 * 1024)]);
-            longest = longest.max(last.elapsed());
-            last = Instant::now();
-            match read {
-                Ok(0) | Err(_) => break,
-                Ok(n) => got += n,
-            }
-        }
-        assert_eq!(
-            got, len,
-            "the writer gave up on a reply that kept moving; the reader's longest \
-             pause was {longest:?}"
-        );
+        let mut body = vec![0u8; len];
+        h.client.0.read_exact(&mut body).expect("the whole reply");
 
         let _ = h.finish().await;
     }

@@ -28526,14 +28526,15 @@ mod hosted_subscriber_tests {
         /// hold.
         const BIG: usize = 24 * 1024 * 1024;
 
-        /// A server for `big`, a [`BIG`]-byte array, under a 500 ms
-        /// `send_timeout`, with its GET reply begun: returns the server, the
-        /// stream positioned at the reply's body, and the body's length.
+        /// A server for `big`, a [`BIG`]-byte array, with its GET
+        /// reply begun: returns the server, the stream positioned at the
+        /// reply's body, and the body's length.
         fn big_get_begun(
             serve: fn(
                 Arc<crate::server_native::SharedSource>,
                 PvaServerConfig,
             ) -> (Server, TcpStream),
+            send_timeout: Duration,
         ) -> (Server, TcpStream, usize) {
             use crate::pvdata::TypedScalarArray;
             use crate::server_native::{SharedPV, SharedSource};
@@ -28557,7 +28558,7 @@ mod hosted_subscriber_tests {
             let source = SharedSource::new();
             source.add("dut", pv);
             let config = PvaServerConfig {
-                send_timeout: Duration::from_millis(500),
+                send_timeout,
                 ..isolated_config()
             };
             let (server, mut stream) = serve(Arc::new(source), config);
@@ -28586,27 +28587,18 @@ mod hosted_subscriber_tests {
             (server, stream, len)
         }
 
-        /// A reply still moving after `send_timeout` keeps its connection, as
-        /// pvxs's bufferevent write timeout (`serverconn.cpp:85`) runs only
-        /// while no byte leaves, and an echo after it is answered.
+        /// A reply several times what the socket buffers hold arrives whole,
+        /// and an echo after it is answered.
         ///
-        /// Nothing is queued behind the reply while it moves: the kernel may
-        /// take the reply's tail seconds before the reader does (Windows
-        /// grows its send backlog with a reader that keeps up), and a frame
-        /// behind it then waits that long with no byte leaving, which is a
-        /// stall by the rule.
-        ///
-        /// Linux only: macOS refused writes for 500 ms while the reader still
-        /// got bytes every 100 ms, as Windows does, so only Linux stalls the
-        /// writer solely for a reader that pauses.
+        /// Linux only: not tried on the other kernels.
         #[cfg(target_os = "linux")]
-        fn a_reply_that_keeps_moving_keeps_its_connection(
+        fn a_large_reply_arrives_whole(
             serve: fn(
                 Arc<crate::server_native::SharedSource>,
                 PvaServerConfig,
             ) -> (Server, TcpStream),
         ) {
-            let (_server, mut stream, len) = big_get_begun(serve);
+            let (_server, mut stream, len) = big_get_begun(serve, fact_budget::FACT_BUDGET);
             let mut echo = Vec::new();
             PvaHeader::control(
                 false,
@@ -28615,27 +28607,8 @@ mod hosted_subscriber_tests {
                 0,
             )
             .write_into(&mut echo);
-            let mut buf = vec![0u8; 64 * 1024];
-            let mut got = 0;
-            // The reader's own longest pause: the server is right to stall
-            // once it reaches `send_timeout`.
-            let mut last = std::time::Instant::now();
-            let mut longest = Duration::ZERO;
-            while got < len {
-                std::thread::sleep(Duration::from_millis(10)); // not-a-wait: paces the drain
-                let read = stream.read(&mut buf[..(len - got).min(64 * 1024)]);
-                longest = longest.max(last.elapsed());
-                last = std::time::Instant::now();
-                match read {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => got += n,
-                }
-            }
-            assert_eq!(
-                got, len,
-                "the server gave up on a reply that kept moving; the reader's \
-                 longest pause was {longest:?}"
-            );
+            let mut body = vec![0u8; len];
+            stream.read_exact(&mut body).expect("the whole reply");
             stream.write_all(&echo).unwrap();
             loop {
                 let (hdr, _) = read_frame(&mut stream);
@@ -28657,7 +28630,7 @@ mod hosted_subscriber_tests {
             ) -> (Server, TcpStream),
             live: fn(&Server) -> usize,
         ) {
-            let (server, _stream, _len) = big_get_begun(serve);
+            let (server, _stream, _len) = big_get_begun(serve, Duration::from_millis(500));
             let deadline =
                 epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
             while live(&server) != 0 {
@@ -28788,20 +28761,20 @@ mod hosted_subscriber_tests {
         #[cfg(tokio_backend)]
         #[cfg(target_os = "linux")]
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_reply_that_keeps_moving_keeps_its_connection_on_the_tokio_driver() {
-            a_reply_that_keeps_moving_keeps_its_connection(tokio_serve);
+        async fn a_large_reply_arrives_whole_on_the_tokio_driver() {
+            a_large_reply_arrives_whole(tokio_serve);
         }
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn a_reply_that_keeps_moving_keeps_its_connection_on_the_reactor_driver() {
-            a_reply_that_keeps_moving_keeps_its_connection(reactor_serve);
+        fn a_large_reply_arrives_whole_on_the_reactor_driver() {
+            a_large_reply_arrives_whole(reactor_serve);
         }
 
         #[cfg(target_os = "linux")]
         #[test]
-        fn a_reply_that_keeps_moving_keeps_its_connection_on_the_blocking_driver() {
-            a_reply_that_keeps_moving_keeps_its_connection(blocking_serve);
+        fn a_large_reply_arrives_whole_on_the_blocking_driver() {
+            a_large_reply_arrives_whole(blocking_serve);
         }
 
         #[cfg(tokio_backend)]

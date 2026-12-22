@@ -2343,12 +2343,11 @@ pub(crate) mod tests {
     fn a_listener_of_one_address_binds_it_where_no_destination_is_read() {
         let blind = blind();
         let two = Ipv4Addr::new(127, 0, 0, 2);
-        // The wildcard picks the number: one free on 127.0.0.2 alone may be
-        // somebody's on another address.
+        let lease = own_number();
+        let port = lease.port;
         let mut wildcard = UdpManager::instance(false)
-            .on_search(Family::V4, 0, Dests::Any, &[])
+            .on_search(Family::V4, port, Dests::Any, &[])
             .expect("the wildcard binds");
-        let port = wildcard.port();
         let mut scoped = blind
             .on_search(Family::V4, port, Dests::Only(vec![two.into()]), &[])
             .expect("127.0.0.2 co-binds");
@@ -3822,6 +3821,14 @@ pub(crate) mod tests {
         }
     }
 
+    /// The number of a collector that must receive every unicast sent to it.
+    /// One picked by `bind(0)` can also be given to a process that sets the
+    /// reuse options before its own `bind(0)`, as pvxs does, and that one is
+    /// then handed some of them.
+    pub(crate) fn own_number() -> named_port::HeldPort {
+        named_port::HeldPort::udp()
+    }
+
     fn senders(n: usize) -> Vec<std::net::UdpSocket> {
         (0..n)
             .map(|_| std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("a sender"))
@@ -3864,10 +3871,11 @@ pub(crate) mod tests {
     #[cfg(not(epics_embedded_target))]
     #[test]
     fn every_collector_on_a_port_receives_a_search_sent_to_this_host() {
+        let lease = own_number();
+        let port = lease.port;
         let mut first = UdpManager::instance(false)
-            .on_search(Family::V4, 0, Dests::Any, &[])
+            .on_search(Family::V4, port, Dests::Any, &[])
             .expect("a collector binds");
-        let port = first.port();
         let mut second = UdpManager::instance(false)
             .on_search(Family::V4, port, Dests::Any, &[])
             .expect("a second collector co-binds");
@@ -3913,12 +3921,13 @@ pub(crate) mod tests {
     #[test]
     fn a_search_burst_is_held_as_the_socket_buffer_holds_it() {
         const BURST: usize = 128;
+        let lease = own_number();
         let idle = UdpManager::instance(false)
-            .on_search(Family::V4, 0, Dests::Any, &[])
+            .on_search(Family::V4, lease.port, Dests::Any, &[])
             .expect("a collector binds");
         let senders = senders(1);
         for id in 0..BURST {
-            send_from_each(&senders, idle.port(), |_| id as u32);
+            send_from_each(&senders, lease.port, |_| id as u32);
         }
         let until = deadline();
         while idle.queued() < BURST {
@@ -3939,10 +3948,11 @@ pub(crate) mod tests {
     #[test]
     fn a_full_search_queue_drops_without_holding_the_collector() {
         let manager = UdpManager::instance(false);
+        let lease = own_number();
+        let port = lease.port;
         let idle = manager
-            .on_search(Family::V4, 0, Dests::Any, &[])
+            .on_search(Family::V4, port, Dests::Any, &[])
             .expect("a collector binds");
-        let port = idle.port();
         let mut reading = manager
             .on_search(Family::V4, port, Dests::Any, &[])
             .expect("the same collector");
@@ -3986,10 +3996,11 @@ pub(crate) mod tests {
     /// once it has what was queued, with the listener still held.
     #[test]
     fn a_stopped_listener_ends_its_reader_after_what_was_queued() {
+        let lease = own_number();
+        let port = lease.port;
         let mut listener = UdpManager::instance(false)
-            .on_search(Family::V4, 0, Dests::Any, &[])
+            .on_search(Family::V4, port, Dests::Any, &[])
             .expect("a collector binds");
-        let port = listener.port();
         let senders = senders(1);
         send_from_each(&senders, port, |_| 1);
         let first = listener.blocking_recv().expect("the queued SEARCH");
@@ -4105,10 +4116,11 @@ pub(crate) mod tests {
     fn a_full_beacon_queue_drops_without_holding_the_collector() {
         let manager = UdpManager::instance(false);
         let (idle_tx, idle_rx) = mpsc::channel(4);
-        let idle = manager
-            .on_beacon(Family::V4, 0, Dests::Any, &[], idle_tx)
+        let lease = own_number();
+        let port = lease.port;
+        let _idle = manager
+            .on_beacon(Family::V4, port, Dests::Any, &[], idle_tx)
             .expect("a collector binds");
-        let port = idle.port();
         let (tx, mut rx) = mpsc::channel(256);
         let _reading = manager
             .on_beacon(Family::V4, port, Dests::Any, &[], tx)

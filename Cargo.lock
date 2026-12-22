@@ -1311,6 +1311,7 @@ dependencies = [
  "fact-budget",
  "hostname",
  "libc",
+ "named-port",
  "own-process",
  "parking_lot",
  "parking_lot_core",

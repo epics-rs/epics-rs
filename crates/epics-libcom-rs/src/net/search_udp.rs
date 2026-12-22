@@ -2037,14 +2037,22 @@ mod tests {
         assert!(collector.leave(joined).is_err(), "left twice");
     }
 
+    /// The number of a collector that must receive every unicast sent to it:
+    /// one picked by `bind(0)` can also be given to a process that sets the
+    /// reuse options before its own `bind(0)`.
+    fn own_number() -> named_port::HeldPort {
+        named_port::HeldPort::udp()
+    }
+
     /// A datagram sent to the port reaches the collector with the address it
     /// was sent to, where the build reads one; a group joined on loopback
     /// reaches it too, as it reaches pvxs's wildcard collector.
     #[test]
     fn a_collector_reads_what_its_port_and_its_groups_receive() {
         let group = Ipv4Addr::new(224, 0, 9, 41);
-        let collector = CollectorUdpSocket::bind_v4(0).expect("collector bind");
-        let port = collector.local_addr().expect("local address").port();
+        let lease = own_number();
+        let port = lease.port;
+        let collector = CollectorUdpSocket::bind_v4(port).expect("collector bind");
         collector
             .join_multicast_v4(group, Ipv4Addr::LOCALHOST)
             .expect("join on loopback");
@@ -2171,8 +2179,9 @@ mod tests {
     /// from any source port.
     #[test]
     fn a_collector_left_on_its_port_receives_its_unicast() {
-        let kept = CollectorUdpSocket::bind_v4(0).expect("collector bind");
-        let port = kept.local_addr().expect("local address").port();
+        let lease = own_number();
+        let port = lease.port;
+        let kept = CollectorUdpSocket::bind_v4(port).expect("collector bind");
         let dropped = CollectorUdpSocket::bind_v4(port).expect("second collector bind");
         dropped.wake();
         drop(dropped);

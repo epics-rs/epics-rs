@@ -637,8 +637,13 @@ mod tests {
             }
             false
         }
-        let bound = PvaServer::bind(lo_mcast_server()).expect("bind");
-        let port = bound.report_handle().report().udp_port;
+        let lease = crate::udp_collector::tests::own_number();
+        let port = lease.port;
+        let bound = PvaServer::bind(crate::server_native::PvaServerConfig {
+            udp_port: port,
+            ..lo_mcast_server()
+        })
+        .expect("bind");
         let group = SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port));
         let member = origin_tag_member(port);
         member.set_nonblocking(true).unwrap();
@@ -757,7 +762,7 @@ mod tests {
     /// destination whether to forward or answer.
     #[cfg(target_os = "linux")]
     async fn answers_search_to(
-        config: crate::server_native::PvaServerConfig,
+        mut config: crate::server_native::PvaServerConfig,
         dest: Ipv4Addr,
     ) -> bool {
         use crate::nt::typed::TypedNT;
@@ -766,8 +771,10 @@ mod tests {
         pv.open(f64::descriptor(), f64::to_pv_field(&1.0)).unwrap();
         let source = Arc::new(SharedSource::new());
         source.add("COLLECTOR:PV", pv);
-        let server = PvaServer::start(source, config).expect("start");
-        let port = server.report().udp_port;
+        let lease = crate::udp_collector::tests::own_number();
+        let port = lease.port;
+        config.udp_port = port;
+        let _server = PvaServer::start(source, config).expect("start");
         let client = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         socket2::SockRef::from(&client)
             .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
@@ -2320,25 +2327,28 @@ mod tests {
         /// The quiet that ends a burst's replies.
         const QUIET: Duration = Duration::from_millis(300);
 
-        /// A loopback server of a [`HeldSource`], its search port, and a
-        /// requester.
+        /// A loopback server of a [`HeldSource`], the lease of its search
+        /// port, and a requester.
         async fn held_server() -> (
             Arc<HeldSource>,
             crate::server_native::PvaServer,
-            u16,
+            named_port::HeldPort,
             Arc<tokio::net::UdpSocket>,
         ) {
             let source = Arc::new(HeldSource::default());
-            let server =
-                crate::server_native::PvaServer::start(source.clone(), lo_mcast_server()).unwrap();
-            let port = server.report().udp_port;
+            let lease = crate::udp_collector::tests::own_number();
+            let config = crate::server_native::PvaServerConfig {
+                udp_port: lease.port,
+                ..lo_mcast_server()
+            };
+            let server = crate::server_native::PvaServer::start(source.clone(), config).unwrap();
             let client = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
                 .await
                 .unwrap();
             socket2::SockRef::from(&client)
                 .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
                 .unwrap();
-            (source, server, port, Arc::new(client))
+            (source, server, lease, Arc::new(client))
         }
 
         fn search_frame(client: &tokio::net::UdpSocket, entries: &[(u32, &str)]) -> Vec<u8> {
@@ -2386,12 +2396,12 @@ mod tests {
         /// is answered by the next SEARCH of it, which asks the source again.
         #[tokio::test]
         async fn a_name_found_later_is_answered_by_its_next_search() {
-            let (source, _server, port, client) = held_server().await;
-            search(&client, port, &[(1, "A"), (2, "HOLD:X"), (3, "B")]).await;
+            let (source, _server, lease, client) = held_server().await;
+            search(&client, lease.port, &[(1, "A"), (2, "HOLD:X"), (3, "B")]).await;
             assert_eq!(next_reply(&client).await, Some(vec![1, 3]));
             assert_eq!(source.waiting(), 0);
             source.release.send_replace(true);
-            search(&client, port, &[(2, "HOLD:X")]).await;
+            search(&client, lease.port, &[(2, "HOLD:X")]).await;
             assert_eq!(next_reply(&client).await, Some(vec![2]));
             assert_eq!(source.asks(b"HOLD:X"), 2);
         }
@@ -2401,7 +2411,7 @@ mod tests {
         #[tokio::test]
         async fn a_burst_behind_a_name_not_found_yet_is_answered_in_full() {
             const BURST: u32 = 1000;
-            let (_source, _server, port, client) = held_server().await;
+            let (_source, _server, lease, client) = held_server().await;
             let answered = tokio::spawn({
                 let client = client.clone();
                 async move {
@@ -2412,9 +2422,9 @@ mod tests {
                     replies
                 }
             });
-            search(&client, port, &[(0, "HOLD:X")]).await;
+            search(&client, lease.port, &[(0, "HOLD:X")]).await;
             for cid in 1..=BURST {
-                search(&client, port, &[(cid, &format!("N:{cid}"))]).await;
+                search(&client, lease.port, &[(cid, &format!("N:{cid}"))]).await;
                 if cid % 25 == 0 {
                     // not-a-wait: pacing the burst within the socket's receive buffer.
                     tokio::time::sleep(Duration::from_millis(1)).await;
@@ -2430,13 +2440,13 @@ mod tests {
         /// nothing found, and its next one with the name.
         #[tokio::test]
         async fn a_must_reply_search_is_answered_before_its_name_is_found() {
-            let (source, _server, port, client) = held_server().await;
+            let (source, _server, lease, client) = held_server().await;
             let mut frame = search_frame(&client, &[(1, "HOLD:X")]);
             frame[PvaHeader::SIZE + 4] |= 0x01;
-            send(&client, port, &frame).await;
+            send(&client, lease.port, &frame).await;
             assert_eq!(next_reply(&client).await, Some(vec![]));
             source.release.send_replace(true);
-            send(&client, port, &frame).await;
+            send(&client, lease.port, &frame).await;
             assert_eq!(next_reply(&client).await, Some(vec![1]));
         }
 
@@ -2444,11 +2454,11 @@ mod tests {
         /// leaves nothing waiting.
         #[tokio::test]
         async fn a_search_repeated_before_its_name_is_found_asks_each_time() {
-            let (source, _server, port, client) = held_server().await;
+            let (source, _server, lease, client) = held_server().await;
             for _ in 0..3 {
-                search(&client, port, &[(1, "HOLD:X")]).await;
+                search(&client, lease.port, &[(1, "HOLD:X")]).await;
             }
-            search(&client, port, &[(2, "A")]).await;
+            search(&client, lease.port, &[(2, "A")]).await;
             assert_eq!(next_reply(&client).await, Some(vec![2]));
             assert_eq!(source.asks(b"HOLD:X"), 3);
             assert_eq!(source.waiting(), 0);

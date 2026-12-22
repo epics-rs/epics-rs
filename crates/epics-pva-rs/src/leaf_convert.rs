@@ -1,5 +1,5 @@
 //! Single owner of the `EpicsValue` ↔ PVA value-leaf type correspondence
-//! for the **serve and monitor-filter directions**.
+//! for the values served, filtered on a monitor, or read over a PVA link.
 //!
 //! Three converters used to hand-transcribe this same mapping — the
 //! single-record serve path (`server::native_source::snapshot_to_pv_field`
@@ -141,11 +141,12 @@ pub(crate) fn epics_value_to_field_desc_leaf(v: &EpicsValue) -> FieldDesc {
 
 /// PVA value-leaf `PvField` → `EpicsValue`.
 ///
-/// The inverse of [`epics_value_to_pv_leaf`] for the monitor-filter **forward**
-/// bridge: it decodes an outbound monitor leaf into the `EpicsValue` the DBR
-/// filter engine operates on, so [`epics_value_to_pv_leaf`] can re-emit the
-/// transformed leaf on the same wire type. `Byte ↔ Char` and `UByte ↔ UChar`
-/// travel as distinct carriers precisely so this round-trip is unambiguous.
+/// The inverse of [`epics_value_to_pv_leaf`], keeping the leaf's width and
+/// sign. A monitor's filters run on the result, which
+/// [`epics_value_to_pv_leaf`] re-emits on the same wire type; a PVA link
+/// (`pvalink`) gives it to its record, and a PUT to a PV with no record
+/// converts it to the type held. `Byte ↔ Char` and `UByte ↔ UChar` travel as
+/// distinct carriers so that all three are unambiguous.
 ///
 /// Partial by design: a leaf with no `EpicsValue` counterpart (`boolean`, an
 /// empty untyped array, a structure) returns `None`, never a fabricated

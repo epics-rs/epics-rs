@@ -76,7 +76,8 @@ pub fn scalar_to_epics(val: &ScalarValue) -> EpicsValue {
     }
 }
 
-/// A string scalar could not be parsed into the target numeric field.
+/// A scalar the target field cannot hold: a string that does not parse as its
+/// number, or an enum index outside `epicsEnum16`.
 ///
 /// Mirrors pvxs `parseTo<T>` (`util.cpp:769-817`), which throws
 /// `NoConvert` on invalid input / out-of-range / trailing characters
@@ -85,19 +86,15 @@ pub fn scalar_to_epics(val: &ScalarValue) -> EpicsValue {
 /// client-visible error instead of silently writing 0.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalarConvertError {
-    /// The offending string value, as received from the client.
+    /// The offending value, as text.
     pub value: String,
-    /// The numeric kind the parse was attempted into (`f64`/`i64`/`u64`).
+    /// What it was converted to (`f64`/`i64`/`u64`/`enum index`).
     pub target: &'static str,
 }
 
 impl std::fmt::Display for ScalarConvertError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "cannot convert string \"{}\" to {}",
-            self.value, self.target
-        )
+        write!(f, "cannot convert \"{}\" to {}", self.value, self.target)
     }
 }
 
@@ -114,6 +111,10 @@ impl std::error::Error for ScalarConvertError {}
 /// [`ScalarConvertError`] so the caller rejects the PUT, matching pvxs
 /// `parseTo<T>` (`util.cpp:769-817`) which throws `NoConvert` rather
 /// than writing a default 0.
+///
+/// An enum index outside `epicsEnum16` is refused too. pvxs and `dbPut` cast
+/// it (`iocsource.cpp:490`, `dbConvert.c`), so C stores -1 as state 65535;
+/// only `putStringEnum` checks the range there.
 pub fn scalar_to_epics_typed(
     val: &ScalarValue,
     target: DbFieldType,
@@ -127,9 +128,9 @@ pub fn scalar_to_epics_typed(
         DbFieldType::Short => EpicsValue::Short(scalar_to_i64(val)? as i16),
         DbFieldType::Char => EpicsValue::Char(scalar_to_i64(val)? as u8),
         DbFieldType::UChar => EpicsValue::UChar(scalar_to_uinteger(val)? as u8),
-        DbFieldType::Enum => EpicsValue::Enum(scalar_to_i64(val)? as u16),
+        DbFieldType::Enum => EpicsValue::Enum(scalar_to_enum_index(val)?),
         // DBF_USHORT/DBF_ULONG narrow off the integer view (C static_cast
-        // truncation, low 16/32 bits), mirroring the Short/Enum targets.
+        // truncation, low 16/32 bits), mirroring the Short target.
         DbFieldType::UShort => EpicsValue::UShort(scalar_to_uinteger(val)? as u16),
         DbFieldType::ULong => EpicsValue::ULong(scalar_to_uinteger(val)? as u32),
         DbFieldType::String => match val {
@@ -205,6 +206,13 @@ fn scalar_to_i64(val: &ScalarValue) -> Result<i64, ScalarConvertError> {
     })
 }
 
+fn scalar_to_enum_index(val: &ScalarValue) -> Result<u16, ScalarConvertError> {
+    u16::try_from(scalar_to_i64(val)?).map_err(|_| ScalarConvertError {
+        value: val.to_string(),
+        target: "enum index",
+    })
+}
+
 /// The unsigned narrow targets, pvxs `as<uint8/16/32_t>`
 /// (`iocsource.cpp:484-487`): a string is `parseTo<uint64_t>`, so `u64::MAX`
 /// spelled out is in range; every other source keeps the integer view.
@@ -252,7 +260,8 @@ fn scalar_to_u64(val: &ScalarValue) -> Result<u64, ScalarConvertError> {
 /// Corresponds to C++ dbf_copy.cpp enum string → index reverse lookup.
 /// Returns None if the string doesn't match any choice.
 pub fn enum_string_to_index(choices: &[String], name: &str) -> Option<u16> {
-    choices.iter().position(|s| s == name).map(|i| i as u16)
+    let index = choices.iter().position(|s| s == name)?;
+    u16::try_from(index).ok()
 }
 
 /// Convert an enum index to its string representation.
@@ -362,7 +371,7 @@ pub fn pv_field_to_epics(field: &PvField) -> Option<EpicsValue> {
                 )),
                 ScalarValue::UShort(_) => Some(EpicsValue::EnumArray(
                     arr.iter()
-                        .map(|v| scalar_to_i64(v).map(|n| n as u16))
+                        .map(scalar_to_enum_index)
                         .collect::<Result<_, _>>()
                         .ok()?,
                 )),
@@ -587,6 +596,55 @@ mod tests {
         let sv = ScalarValue::Int(5);
         let ev = scalar_to_epics_typed(&sv, DbFieldType::Enum).unwrap();
         assert_eq!(ev, EpicsValue::Enum(5));
+    }
+
+    #[test]
+    fn an_enum_index_is_sixteen_unsigned_bits() {
+        let put = |v: ScalarValue| scalar_to_epics_typed(&v, DbFieldType::Enum);
+        for (v, index) in [
+            (ScalarValue::Int(0), 0),
+            (ScalarValue::Int(65535), 65535),
+            (ScalarValue::ULong(65535), 65535),
+            (ScalarValue::String("65535".into()), 65535),
+        ] {
+            assert_eq!(put(v), Ok(EpicsValue::Enum(index)));
+        }
+        for v in [
+            ScalarValue::Byte(-1),
+            ScalarValue::Int(-1),
+            ScalarValue::Int(65536),
+            ScalarValue::Long(1 << 32),
+            ScalarValue::ULong(u64::MAX),
+            ScalarValue::Double(65536.0),
+            ScalarValue::String("-1".into()),
+        ] {
+            assert!(put(v.clone()).is_err(), "{v:?}");
+        }
+        assert_eq!(
+            put(ScalarValue::Int(-1)).unwrap_err().to_string(),
+            "cannot convert \"-1\" to enum index"
+        );
+
+        let array = |last| {
+            pv_field_to_epics(&PvField::ScalarArray(vec![
+                ScalarValue::UShort(1),
+                ScalarValue::Int(last),
+            ]))
+        };
+        assert_eq!(
+            array(65535),
+            Some(EpicsValue::EnumArray(vec![1, 65535].into()))
+        );
+        assert_eq!(array(-1), None);
+        assert_eq!(array(65536), None);
+    }
+
+    #[test]
+    fn a_choice_past_the_last_enum_index_has_none() {
+        let mut choices = vec![String::new(); 65535];
+        choices.extend(["last".into(), "past".into()]);
+        assert_eq!(enum_string_to_index(&choices, "last"), Some(65535));
+        assert_eq!(enum_string_to_index(&choices, "past"), None);
     }
 
     #[test]

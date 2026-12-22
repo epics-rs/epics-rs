@@ -686,6 +686,38 @@ mod tests {
         start_server_on(Ipv4Addr::LOCALHOST, config)
     }
 
+    /// As the other two drivers and pvxs (`serverconn.cpp:67`): a small reply
+    /// is not held back until the client acknowledges the one before it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connection_sends_small_replies_without_delay() {
+        use std::os::fd::BorrowedFd;
+        let (server, accept) = start_server(isolated_config());
+        let mut client = TestClient::connect(server.local_addr().expect("addr"));
+        client.read_until(Command::ConnectionValidation);
+        let served = client.0.peer_addr().expect("server address");
+        let from = client.0.local_addr().expect("client address");
+
+        let nodelay: Vec<bool> = std::fs::read_dir("/proc/self/fd")
+            .expect("own descriptors")
+            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+            .filter_map(|fd| {
+                // SAFETY: only asked for socket options, which fail on a
+                // descriptor closed since the listing.
+                let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+                let sock = socket2::SockRef::from(&fd);
+                let ends = (
+                    sock.local_addr().ok()?.as_socket()?,
+                    sock.peer_addr().ok()?.as_socket()?,
+                );
+                (ends == (served, from)).then(|| sock.nodelay().ok())?
+            })
+            .collect();
+        assert_eq!(nodelay, [true], "the server's end of the connection");
+
+        stop_and_join(&server, accept);
+    }
+
     #[test]
     fn a_search_queued_at_shutdown_is_not_answered() {
         super::super::blocking::tests::assert_a_search_queued_at_shutdown_is_not_answered(

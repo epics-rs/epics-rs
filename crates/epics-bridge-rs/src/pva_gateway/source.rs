@@ -33,7 +33,7 @@ use epics_base_rs::server::access_security::AccessLevel;
 use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
 use epics_pva_rs::client_native::ops_v2::PutError;
 use epics_pva_rs::error::PvaError;
-use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
+use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply};
 use epics_pva_rs::server::native_source::AcfCell;
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelControl, ChannelSource, FlatRead, MonitorStream, OpError,
@@ -360,9 +360,9 @@ pub struct GatewayChannelSource {
     /// How long a downstream channel creation or monitor waits for its
     /// upstream channel to connect or answer the monitor's INIT.
     pub connect_timeout: Duration,
-    /// Per-call timeout for forwarded RPC requests. Configurable so
-    /// long-running channelArchiver-style RPCs don't get cut off at
-    /// an arbitrary 30 s ceiling. Default 30 s (matches pvxs).
+    /// The only limit on a forwarded RPC, connecting its upstream channel
+    /// included; the upstream client's own operation timeout does not apply.
+    /// Default 30 s.
     pub rpc_timeout: Duration,
     /// Hard cap on simultaneous live subscribe-bridge tasks across all
     /// downstream peers. The PvaServer has no per-connection channel or
@@ -893,6 +893,34 @@ impl GatewayChannelSource {
             session,
             putlog: self.putlog.clone(),
         }
+    }
+
+    /// One upstream RPC, limited by [`Self::rpc_timeout`] alone. Without a
+    /// downstream pvRequest it sends the empty one [`PvaClient::pvrpc`] does.
+    async fn forward_rpc(
+        &self,
+        client: &PvaClient,
+        name: &str,
+        pv_request: Option<&PvField>,
+        arg_desc: &FieldDesc,
+        arg_value: &PvField,
+    ) -> Result<RpcReply, OpError> {
+        let empty = PvField::Structure(PvStructure::new(""));
+        let pv_request = pv_request.unwrap_or(&empty);
+        client
+            .pvrpc_with_request_timeout(
+                name,
+                &pv_request.descriptor(),
+                pv_request,
+                arg_desc,
+                arg_value,
+                self.rpc_timeout,
+            )
+            .await
+            .map_err(|e| match e {
+                PvaError::Timeout => OpError::failed(format!("upstream rpc timeout for {name}")),
+                e => upstream_op_error(e),
+            })
     }
 
     /// The policy of the server this source proxies for.
@@ -1585,18 +1613,9 @@ impl ChannelSource for GatewayChannelSource {
         // No monitor-gated preflight (see `put_value`): the RPC forwards
         // through the shared client, which connects on demand and surfaces
         // the upstream error itself.
-        let result = epics_base_rs::runtime::task::timeout(
-            self.rpc_timeout,
-            self.cache
-                .client()
-                .pvrpc(&name, &request_desc, &request_value),
-        )
-        .await;
-        match result {
-            Ok(Ok(pair)) => Ok(pair),
-            Ok(Err(e)) => Err(upstream_op_error(e)),
-            Err(_) => Err(OpError::failed(format!("upstream rpc timeout for {name}"))),
-        }
+        let client = self.cache.client();
+        self.forward_rpc(client, &name, None, &request_desc, &request_value)
+            .await
     }
 
     /// One upstream PUT op per downstream PUT op, under the downstream
@@ -1667,25 +1686,10 @@ impl ChannelSource for GatewayChannelSource {
         // create-time pvRequest into `createChannelRPC(..., pvRequest)`
         // (p2pApp/channel.cpp:140-149); the prior code reissued the
         // argument as the upstream INIT pvRequest, so a provider that
-        // interprets create-time fields saw the wrong request shape. Fall
-        // back to the default empty pvRequest when the downstream sent none.
-        let call = async {
-            match ctx.pv_request.as_deref() {
-                Some(req) => {
-                    let req_desc = req.descriptor();
-                    client
-                        .pvrpc_with_request(&name, &req_desc, req, &request_desc, &request_value)
-                        .await
-                }
-                None => client.pvrpc(&name, &request_desc, &request_value).await,
-            }
-        };
-        let result = epics_base_rs::runtime::task::timeout(self.rpc_timeout, call).await;
-        match result {
-            Ok(Ok(pair)) => Ok(pair),
-            Ok(Err(e)) => Err(upstream_op_error(e)),
-            Err(_) => Err(OpError::failed(format!("upstream rpc timeout for {name}"))),
-        }
+        // interprets create-time fields saw the wrong request shape.
+        let pv_request = ctx.pv_request.as_deref();
+        self.forward_rpc(&client, &name, pv_request, &request_desc, &request_value)
+            .await
     }
 
     async fn subscribe_raw(

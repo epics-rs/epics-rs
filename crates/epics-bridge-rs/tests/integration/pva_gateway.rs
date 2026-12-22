@@ -4114,3 +4114,291 @@ async fn a_monitor_whose_upstream_finishes_at_once_is_finished() {
         assert!(matches!(events[..], [MonitorEvent::Finished]), "{events:?}");
     }
 }
+
+/// Every way an RPC goes through a [`GatewayChannelSource`]: from a
+/// downstream client, through the audit layer too, and without a peer.
+struct RpcPaths {
+    source: GatewayChannelSource,
+    clients: [(&'static str, PvaClient); 2],
+    _servers: [PvaServer; 2],
+    audited: Arc<std::sync::Mutex<Vec<epics_bridge_rs::pva_gateway::AuditEvent>>>,
+}
+
+impl RpcPaths {
+    const ALL: [&'static str; 3] = ["unaudited", "audited", "no peer"];
+
+    fn new(upstream: PvaClient, rpc_timeout: Duration) -> Self {
+        use epics_bridge_rs::pva_gateway::ClosureAudit;
+        use epics_bridge_rs::pva_gateway::middleware::{AuditLayer, Layer};
+        let cache = ChannelCache::new(
+            test_reactor(),
+            Arc::new(upstream),
+            Period::new(FACT_BUDGET).unwrap(),
+        );
+        let mut source = GatewayChannelSource::new(cache);
+        source.rpc_timeout = rpc_timeout;
+        let audited = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let rows = audited.clone();
+        let audit =
+            AuditLayer::new(ClosureAudit(move |ev| rows.lock().unwrap().push(ev))).with_rpc();
+        let servers = [
+            PvaServer::start(Arc::new(source.clone()), PvaServerConfig::isolated()).unwrap(),
+            PvaServer::start(
+                Arc::new(audit.layer(source.clone())),
+                PvaServerConfig::isolated(),
+            )
+            .unwrap(),
+        ];
+        let client = |server: &PvaServer| {
+            PvaClient::builder()
+                .server_addr(server.tcp_addr())
+                .timeout(FACT_BUDGET)
+                .build()
+        };
+        Self {
+            source,
+            clients: [
+                ("unaudited", client(&servers[0])),
+                ("audited", client(&servers[1])),
+            ],
+            _servers: servers,
+            audited,
+        }
+    }
+
+    async fn call(&self, path: &str, pv: &str) -> Result<epics_pva_rs::pvdata::RpcReply, String> {
+        let (desc, value) = (nt_double_desc(), nt_double_value(1.0));
+        match self.clients.iter().find(|(name, _)| *name == path) {
+            Some((_, client)) => client
+                .pvrpc(pv, &desc, &value)
+                .await
+                .map_err(|e| e.to_string()),
+            None => self
+                .source
+                .rpc(pv.as_bytes(), desc, value)
+                .await
+                .map_err(|e| e.message),
+        }
+    }
+}
+
+const SLOW_RPC: &str = "GW:RPC:SLOW";
+const SILENT_RPC: &str = "GW:RPC:SILENT";
+
+/// An upstream whose `GW:RPC:SLOW` reports each call and answers it once
+/// `answer` lets it, and whose `GW:RPC:SILENT` never answers.
+fn rpc_upstream() -> (
+    PvaServer,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    Arc<tokio::sync::Notify>,
+) {
+    let source = SharedSource::new();
+    let answer = Arc::new(tokio::sync::Notify::new());
+    let (called, calls) = tokio::sync::mpsc::unbounded_channel();
+    let slow = SharedPV::new();
+    slow.open(nt_double_desc(), nt_double_value(0.0)).unwrap();
+    let answered = answer.clone();
+    slow.on_rpc_async(move |_, desc, value| {
+        let (called, answered) = (called.clone(), answered.clone());
+        async move {
+            let _ = called.send(());
+            answered.notified().await;
+            Ok((desc, value))
+        }
+    });
+    source.add(SLOW_RPC, slow);
+    let silent = SharedPV::new();
+    silent.open(nt_double_desc(), nt_double_value(0.0)).unwrap();
+    silent.on_rpc_async(|_, _, _| {
+        std::future::pending::<Result<epics_pva_rs::pvdata::RpcReply, String>>()
+    });
+    source.add(SILENT_RPC, silent);
+    let server = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+    (server, calls, answer)
+}
+
+/// An RPC that outlasts the upstream client's own operation timeout is
+/// answered: `rpc_timeout` is its only limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_slower_than_the_upstream_clients_timeout_is_answered() {
+    let (us, mut calls, answer) = rpc_upstream();
+    let upstream = || {
+        PvaClient::builder()
+            .server_addr(us.tcp_addr())
+            // not-a-wait: the client timeout the RPC has to outlast.
+            .timeout(Duration::from_millis(300))
+            .build()
+    };
+    let paths = Arc::new(RpcPaths::new(upstream(), FACT_BUDGET));
+    let witness = upstream();
+    for path in RpcPaths::ALL {
+        let caller = paths.clone();
+        let call = tokio::spawn(async move { caller.call(path, SLOW_RPC).await });
+        tokio::time::timeout(FACT_BUDGET, calls.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{path}: the RPC reaches the upstream"));
+        // An op started after this one times out, so this one has outlived
+        // the client's own timeout.
+        let expired = witness
+            .pvrpc(SILENT_RPC, &nt_double_desc(), &nt_double_value(1.0))
+            .await;
+        assert!(
+            matches!(expired, Err(epics_pva_rs::error::PvaError::Timeout)),
+            "{expired:?}"
+        );
+        answer.notify_one();
+        let reply = call.await.unwrap();
+        assert!(
+            matches!(&reply, Ok(epics_pva_rs::pvdata::RpcReply::Value(_, value)) if *value == nt_double_value(1.0)),
+            "{path}: {reply:?}"
+        );
+    }
+    let audited = paths.audited.lock().unwrap();
+    assert!(
+        audited
+            .iter()
+            .all(|ev| ev.result == epics_bridge_rs::pva_gateway::AuditResult::Ok)
+            && audited.len() == 1,
+        "{audited:?}"
+    );
+}
+
+/// An unanswered RPC is refused at `rpc_timeout`, which the upstream
+/// client's longer timeout does not extend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_past_rpc_timeout_is_refused() {
+    let (us, _calls, _answer) = rpc_upstream();
+    let upstream = PvaClient::builder()
+        .server_addr(us.tcp_addr())
+        .timeout(FACT_BUDGET * 2)
+        .build();
+    let paths = RpcPaths::new(upstream, Duration::from_millis(300));
+    let refusal = format!("upstream rpc timeout for {SILENT_RPC}");
+    for path in RpcPaths::ALL {
+        let reply = tokio::time::timeout(FACT_BUDGET, paths.call(path, SILENT_RPC))
+            .await
+            .unwrap_or_else(|_| panic!("{path}: refused at rpc_timeout"));
+        assert!(
+            matches!(&reply, Err(message) if message.contains(&refusal)),
+            "{path}: {reply:?}"
+        );
+    }
+    let audited = paths.audited.lock().unwrap();
+    assert!(
+        matches!(&audited[..], [ev] if ev.result
+            == epics_bridge_rs::pva_gateway::AuditResult::Failed
+            && ev.error == refusal),
+        "{audited:?}"
+    );
+}
+
+/// The time an RPC's upstream channel takes to connect counts in
+/// `rpc_timeout`: a server that never speaks holds the RPC no longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_on_an_upstream_that_never_connects_ends_at_rpc_timeout() {
+    let mute = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = PvaClient::builder()
+        .server_addr(mute.local_addr().unwrap())
+        .timeout(FACT_BUDGET * 2)
+        .build();
+    let paths = RpcPaths::new(upstream, Duration::from_millis(300));
+    let reply = tokio::time::timeout(FACT_BUDGET, paths.call("no peer", SILENT_RPC))
+        .await
+        .expect("refused at rpc_timeout");
+    assert_eq!(
+        reply.err(),
+        Some(format!("upstream rpc timeout for {SILENT_RPC}"))
+    );
+}
+
+/// Forwards connections to `upstream` and reports the pvRequest bytes of
+/// each RPC INIT a client sends over them.
+async fn rpc_init_recorder(
+    upstream: SocketAddr,
+) -> (SocketAddr, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+    use epics_pva_rs::proto::Command;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (init, inits) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((down, _)) = listener.accept().await {
+            let init = init.clone();
+            tokio::spawn(async move {
+                let up = tokio::net::TcpStream::connect(upstream).await.unwrap();
+                let (mut from_up, mut to_up) = up.into_split();
+                let (mut from_down, mut to_down) = down.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut from_up, &mut to_down).await;
+                });
+                let mut header = [0u8; 8];
+                while from_down.read_exact(&mut header).await.is_ok() {
+                    let size: [u8; 4] = header[4..].try_into().unwrap();
+                    let (control, big_endian) = (header[2] & 0x01 != 0, header[2] & 0x80 != 0);
+                    let size = match (control, big_endian) {
+                        (true, _) => 0,
+                        (false, true) => u32::from_be_bytes(size),
+                        (false, false) => u32::from_le_bytes(size),
+                    };
+                    let mut payload = vec![0u8; size as usize];
+                    from_down.read_exact(&mut payload).await.unwrap();
+                    // sid, ioid, subcommand, then an INIT's pvRequest.
+                    if !control && header[3] == Command::Rpc.code() && payload[8] & 0x08 != 0 {
+                        let _ = init.send(payload[9..].to_vec());
+                    }
+                    to_up.write_all(&header).await.unwrap();
+                    to_up.write_all(&payload).await.unwrap();
+                }
+            });
+        }
+    });
+    (addr, inits)
+}
+
+/// An RPC whose downstream sent no pvRequest goes upstream with the very
+/// pvRequest bytes a plain `pvrpc` sends, with a peer and without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_rpc_without_a_pv_request_sends_what_pvrpc_sends() {
+    let (us, _calls, answer) = rpc_upstream();
+    let (addr, mut inits) = rpc_init_recorder(us.tcp_addr()).await;
+    let upstream = || {
+        PvaClient::builder()
+            .server_addr(addr)
+            .timeout(FACT_BUDGET)
+            .build()
+    };
+    let (desc, value) = (nt_double_desc(), nt_double_value(1.0));
+    answer.notify_one();
+    upstream().pvrpc(SLOW_RPC, &desc, &value).await.unwrap();
+    let plain = inits.recv().await.unwrap();
+
+    let paths = RpcPaths::new(upstream(), FACT_BUDGET);
+    answer.notify_one();
+    paths.call("no peer", SLOW_RPC).await.unwrap();
+    assert_eq!(inits.recv().await.unwrap(), plain, "without a peer");
+
+    let ctx = ChannelContext {
+        peer: SocketAddr::from(([127, 0, 0, 1], 0)),
+        creds: Arc::new(epics_pva_rs::server_native::config::ClientCredentials {
+            account: "alice".into(),
+            method: "ca".into(),
+            host: "127.0.0.1".into(),
+            authority: String::new(),
+            roles: Vec::new(),
+        }),
+        pv_request: None,
+        log: Default::default(),
+    };
+    let checked = paths
+        .source
+        .access()
+        .check(SLOW_RPC, "127.0.0.1", "alice", "ca", "")
+        .await;
+    answer.notify_one();
+    paths
+        .source
+        .rpc_checked(checked, desc, value, ctx)
+        .await
+        .unwrap();
+    assert_eq!(inits.recv().await.unwrap(), plain, "for a peer");
+}

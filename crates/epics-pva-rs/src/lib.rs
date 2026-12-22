@@ -82,6 +82,7 @@ pub mod client_native;
 pub mod codec;
 pub mod config;
 pub mod decode;
+pub mod describe;
 pub mod epics_convert;
 pub mod error;
 pub mod format;

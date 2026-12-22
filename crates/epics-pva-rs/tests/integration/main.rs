@@ -83,6 +83,7 @@ mod pva_server_builder_resolves_a_pva_link;
 mod pvget_many_counts_each_warm_get;
 mod pvget_many_send_requeues;
 mod pvxs_registrar_binds_before_the_script;
+mod pvxsi_prints_the_host_report;
 mod qsrv2_decision;
 mod record_seam_gate;
 mod reply_fault_requeues_the_op;

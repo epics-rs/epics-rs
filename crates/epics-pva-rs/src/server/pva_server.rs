@@ -435,6 +435,7 @@ impl PvaServer {
             let shell = iocsh::IocShell::new(db, bridge);
             register_fn(&shell);
             shell.register(super::iocsh::pvxsr_command());
+            shell.register(super::iocsh::pvxsi_command());
             shell.run_main_prompt()
         }) {
             Ok(rx) => rx.await,

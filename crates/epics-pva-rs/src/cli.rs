@@ -333,7 +333,6 @@ pub fn print_effective_config(client: &crate::client_native::context::PvaClient)
 /// (`:port` only when non-zero, `util.cpp:660-690`), and a multicast entry's
 /// `,ttl@iface` modifiers as `SockEndpoint::operator<<` prints them
 /// (`config.cpp:125-135`).
-#[cfg(not(epics_embedded_target))]
 fn format_endpoint(ep: &crate::config::env::Endpoint) -> String {
     use std::fmt::Write;
     let mut s = crate::config::env::sock_addr_text(ep.addr);
@@ -352,7 +351,6 @@ fn format_endpoint(ep: &crate::config::env::Endpoint) -> String {
 /// `updateDefs()` map (`config.cpp:613-622`), one `KEY=value` per line, each
 /// behind the stream's current `indent{}` (`util.cpp:128-139`): none for
 /// `-v`.
-#[cfg(not(epics_embedded_target))]
 fn client_config_lines(cfg: &crate::config::env::Config, indent: &str) -> String {
     use std::fmt::Write;
     let join = |eps: &[crate::config::env::Endpoint]| {
@@ -406,7 +404,6 @@ pub fn effective_config_string(client: &crate::client_native::context::PvaClient
 /// The `-D` client block's lines: pvxs `target_information` reads a fresh
 /// `client::Config::fromEnv()` and `expand()`s it (`describe.cpp:115-120`),
 /// so this one does read the environment.
-#[cfg(not(epics_embedded_target))]
 pub fn env_client_config_lines(indent: &str) -> String {
     let mut cfg = crate::config::env::Config::from_client_env();
     cfg.expand_client();
@@ -435,8 +432,7 @@ pub fn env_client_config_lines(indent: &str) -> String {
 /// [`crate::config::env::Config::expand_server`].
 ///
 /// An invalid interface or ignore entry is pvxs `Config::fromEnv`'s throw,
-/// returned as its `what()`. Host-only, as [`crate::config::env::Config`].
-#[cfg(not(epics_embedded_target))]
+/// returned as its `what()`.
 pub fn env_server_config_lines(indent: &str) -> Result<String, String> {
     let mut cfg = crate::config::env::Config::from_server_env()?;
     let interfaces = cfg.expand_server();
@@ -446,7 +442,6 @@ pub fn env_server_config_lines(indent: &str) -> Result<String, String> {
 /// pvxs `server::Config`'s `operator<<` (`config.cpp:531-545`): the sorted
 /// `updateDefs()` map, `EPICS_PVAS_*` keys only. `interfaces` is the text
 /// [`crate::config::env::Config::expand_server`] returned.
-#[cfg(not(epics_embedded_target))]
 fn server_config_lines(
     cfg: &crate::config::env::Config,
     interfaces: &[String],

@@ -268,7 +268,11 @@ impl CaServerBuilder {
         self
     }
 
-    /// Load records from a .db file.
+    /// Load records from a .db file. PINI=YES and periodic scans run only once
+    /// [`ScanOwner::start`](epics_base_rs::server::scan::ScanOwner::start) is
+    /// called on the server's database, or in an IOC run through
+    /// [`build_ioc`](ioc_builder::IocBuilder::build_ioc) or
+    /// [`IocApplication`](epics_base_rs::server::ioc_app::IocApplication).
     pub fn db_file(
         mut self,
         path: &str,
@@ -278,7 +282,7 @@ impl CaServerBuilder {
         Ok(self)
     }
 
-    /// Load records from a .db string.
+    /// Load records from a .db string, scanned as [`Self::db_file`]'s are.
     pub fn db_string(
         mut self,
         content: &str,

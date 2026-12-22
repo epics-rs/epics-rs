@@ -15,6 +15,7 @@
 //!
 //! [`IocApplication`]: crate::server::ioc_app::IocApplication
 
+use crate::runtime::sync::Notify;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,14 +63,21 @@ pub(crate) fn set_application_owns() {
 }
 
 static CLAIMS: AtomicUsize = AtomicUsize::new(0);
+/// Notified when the last claim is dropped.
+static UNCLAIMED: Notify = Notify::const_new();
 
 /// SIGTERM is a drain's while this is held: [`recv`] does not return for it,
-/// and the holder waits with [`recv_claimed`] instead.
+/// and the holder waits with [`recv_claimed`] instead. Made on a tokio
+/// runtime, it catches SIGTERM from here on, before the first wait.
 pub struct TerminateClaim(());
 
 impl TerminateClaim {
     pub fn new() -> Self {
         CLAIMS.fetch_add(1, Ordering::AcqRel);
+        #[cfg(all(unix, tokio_backend))]
+        if tokio::runtime::Handle::try_current().is_ok() {
+            caught::install(ShutdownSignal::Terminate);
+        }
         TerminateClaim(())
     }
 }
@@ -82,12 +90,28 @@ impl Default for TerminateClaim {
 
 impl Drop for TerminateClaim {
     fn drop(&mut self) {
-        CLAIMS.fetch_sub(1, Ordering::AcqRel);
+        if CLAIMS.fetch_sub(1, Ordering::AcqRel) == 1 {
+            UNCLAIMED.notify_waiters();
+        }
     }
 }
 
-/// Wait for `sig`, then record it for [`received`]. A SIGTERM that arrives
-/// while a [`TerminateClaim`] is held is the claim's, and this keeps waiting.
+async fn unclaimed() {
+    loop {
+        let freed = UNCLAIMED.notified();
+        if CLAIMS.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        freed.await;
+    }
+}
+
+/// Wait for `sig`, then record it for [`received`]. A SIGTERM is not this
+/// wait's while a [`TerminateClaim`] is held; one the claim leaves without
+/// ending the process is.
+///
+/// A signal caught once stays arrived, so every wait for it returns, also one
+/// begun later: it asks for the process's end, which it can do only once.
 ///
 /// Never returns on a build without a tokio reactor: `tokio::signal` panics
 /// with none entered rather than reporting an error, and an `exec_backend`
@@ -98,75 +122,117 @@ impl Drop for TerminateClaim {
 /// ignored: a C IOC keeps the inherited `SIG_IGN`, which is how a background
 /// job survives the terminal's SIGINT.
 pub async fn recv(sig: ShutdownSignal) {
-    loop {
-        listen(sig).await;
-        if sig != ShutdownSignal::Terminate || CLAIMS.load(Ordering::Acquire) == 0 {
-            break;
-        }
+    arrived(sig).await;
+    if sig == ShutdownSignal::Terminate {
+        unclaimed().await;
     }
     RECEIVED.store(sig.number(), Ordering::Release);
 }
 
 /// [`recv`] for SIGTERM, for the holder of `_claim`.
 pub async fn recv_claimed(_claim: &TerminateClaim) {
-    listen(ShutdownSignal::Terminate).await;
+    arrived(ShutdownSignal::Terminate).await;
     RECEIVED.store(ShutdownSignal::Terminate.number(), Ordering::Release);
 }
 
-async fn listen(sig: ShutdownSignal) {
-    if ignored_at_startup(sig) {
-        std::future::pending::<()>().await;
+#[cfg(all(unix, tokio_backend))]
+use caught::arrived;
+
+#[cfg(all(unix, tokio_backend))]
+mod caught {
+    use super::ShutdownSignal;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+    use std::task::{Context, Waker};
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+
+    /// What this process does with one signal.
+    enum Catch {
+        /// Nothing is installed; the disposition is the one it started with.
+        Untouched,
+        /// Started with `SIG_IGN`, and left so.
+        Ignored,
+        /// Caught by this stream, which holds an arrival nobody waited for.
+        Installed(Signal),
+        Arrived,
     }
-    wait(sig).await;
+
+    static TERMINATE: Mutex<Catch> = Mutex::new(Catch::Untouched);
+    static INTERRUPT: Mutex<Catch> = Mutex::new(Catch::Untouched);
+
+    fn catch(sig: ShutdownSignal) -> MutexGuard<'static, Catch> {
+        match sig {
+            ShutdownSignal::Terminate => &TERMINATE,
+            ShutdownSignal::Interrupt => &INTERRUPT,
+        }
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn open(sig: ShutdownSignal) -> Option<Signal> {
+        let kind = match sig {
+            ShutdownSignal::Terminate => SignalKind::terminate(),
+            ShutdownSignal::Interrupt => SignalKind::interrupt(),
+        };
+        signal(kind)
+            .inspect_err(|e| tracing::warn!(error = %e, ?sig, "cannot install the signal handler"))
+            .ok()
+    }
+
+    /// Catch `sig` from here on, unless the process started with it ignored.
+    pub(super) fn install(sig: ShutdownSignal) {
+        let mut state = catch(sig);
+        if let Catch::Untouched = *state {
+            if super::disposition(sig.number()) == Some(libc::SIG_IGN) {
+                *state = Catch::Ignored;
+            } else if let Some(stream) = open(sig) {
+                *state = Catch::Installed(stream);
+            }
+        }
+    }
+
+    /// Return once `sig` has arrived since it was first caught; at once if it
+    /// already has.
+    pub(super) async fn arrived(sig: ShutdownSignal) {
+        install(sig);
+        let woken = {
+            let mut state = catch(sig);
+            match &mut *state {
+                Catch::Arrived => return,
+                Catch::Untouched | Catch::Ignored => None,
+                Catch::Installed(stream) => {
+                    // Opened before the look at the kept stream, so an arrival
+                    // is seen by one of the two.
+                    let own = open(sig);
+                    let mut look = Context::from_waker(Waker::noop());
+                    if stream.poll_recv(&mut look).is_ready() {
+                        *state = Catch::Arrived;
+                        return;
+                    }
+                    own
+                }
+            }
+        };
+        match woken {
+            Some(mut own) => {
+                own.recv().await;
+            }
+            None => std::future::pending().await,
+        }
+    }
 }
 
-/// Whether `sig` was `SIG_IGN` before this module installed anything for it.
-/// Read once per signal, on the first wait: a later read would see the
-/// handler that first wait put in. Only the reactor build installs one.
+/// `signo`'s handler, `SIG_DFL` or `SIG_IGN`; `None` if it cannot be read.
 #[cfg(all(unix, tokio_backend))]
-fn ignored_at_startup(sig: ShutdownSignal) -> bool {
-    use std::sync::OnceLock;
-    static TERMINATE: OnceLock<bool> = OnceLock::new();
-    static INTERRUPT: OnceLock<bool> = OnceLock::new();
-    let cell = match sig {
-        ShutdownSignal::Terminate => &TERMINATE,
-        ShutdownSignal::Interrupt => &INTERRUPT,
-    };
-    *cell.get_or_init(|| {
-        // SAFETY: a query only (null new action) into a local.
-        unsafe {
-            let mut old: libc::sigaction = std::mem::zeroed();
-            libc::sigaction(sig.number(), std::ptr::null(), &mut old) == 0
-                && old.sa_sigaction == libc::SIG_IGN
-        }
-    })
-}
-
-#[cfg(not(all(unix, tokio_backend)))]
-fn ignored_at_startup(_sig: ShutdownSignal) -> bool {
-    false
-}
-
-#[cfg(all(unix, tokio_backend))]
-async fn wait(sig: ShutdownSignal) {
-    use tokio::signal::unix::{SignalKind, signal};
-    let kind = match sig {
-        ShutdownSignal::Terminate => SignalKind::terminate(),
-        ShutdownSignal::Interrupt => SignalKind::interrupt(),
-    };
-    match signal(kind) {
-        Ok(mut s) => {
-            s.recv().await;
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, ?sig, "cannot install the signal handler");
-            std::future::pending::<()>().await;
-        }
+fn disposition(signo: i32) -> Option<libc::sighandler_t> {
+    // SAFETY: a query only (null new action) into a local.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        (libc::sigaction(signo, std::ptr::null(), &mut old) == 0).then_some(old.sa_sigaction)
     }
 }
 
 #[cfg(all(not(unix), tokio_backend))]
-async fn wait(sig: ShutdownSignal) {
+async fn arrived(sig: ShutdownSignal) {
     match sig {
         ShutdownSignal::Interrupt => {
             if tokio::signal::ctrl_c().await.is_err() {
@@ -178,7 +244,7 @@ async fn wait(sig: ShutdownSignal) {
 }
 
 #[cfg(not(tokio_backend))]
-async fn wait(_sig: ShutdownSignal) {
+async fn arrived(_sig: ShutdownSignal) {
     std::future::pending::<()>().await;
 }
 
@@ -196,4 +262,132 @@ pub fn exit_if_received() {
 #[cfg(unix)]
 pub fn exit_by(sig: ShutdownSignal) -> ! {
     crate::runtime::exit::exit_by_signal(sig.number())
+}
+
+/// Each boundary of "a SIGTERM has one owner, and is kept for it": the signal
+/// before the claim, between the claim and its first wait, and with a claim
+/// that goes without serving it.
+#[cfg(all(test, unix, tokio_backend))]
+mod tests {
+    use super::ShutdownSignal::Terminate;
+    use super::*;
+    use fact_budget::FACT_BUDGET;
+    use std::future::Future;
+    use std::pin::{Pin, pin};
+    use std::task::Poll;
+
+    /// One poll, as the runtime gives a wait it has just reached.
+    async fn is_waiting(wait: &mut Pin<&mut impl Future<Output = ()>>) -> bool {
+        std::future::poll_fn(|cx| Poll::Ready(wait.as_mut().poll(cx).is_pending())).await
+    }
+
+    async fn ends(wait: impl Future<Output = ()>, whose: &str) {
+        tokio::time::timeout(FACT_BUDGET, wait)
+            .await
+            .unwrap_or_else(|_| panic!("the SIGTERM never reached {whose}"));
+        assert_eq!(received(), Some(Terminate));
+    }
+
+    fn sigterm() {
+        // SAFETY: a signal to this process, which catches it.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGTERM) }, 0);
+    }
+
+    /// Returns once a SIGTERM raised before the call has been handed out.
+    async fn delivered() {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut later = signal(SignalKind::user_defined1()).unwrap();
+        // SAFETY: as in `sigterm`.
+        assert_eq!(unsafe { libc::kill(libc::getpid(), libc::SIGUSR1) }, 0);
+        later.recv().await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_after_the_claim_waits_for_its_first_wait() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let mut application = pin!(recv(Terminate));
+        assert!(is_waiting(&mut application).await);
+        let claim = TerminateClaim::new();
+        sigterm();
+        delivered().await;
+        assert!(is_waiting(&mut application).await, "the claim's, not ours");
+        ends(recv_claimed(&claim), "the claim").await;
+        assert!(
+            is_waiting(&mut application).await,
+            "the claim is still held"
+        );
+        drop(claim);
+        ends(application, "the application").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_claim_alone_catches_sigterm_before_its_first_wait() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let claim = TerminateClaim::new();
+        sigterm();
+        delivered().await;
+        ends(recv_claimed(&claim), "the claim").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_nobody_answered_yet_is_a_new_claims() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let mut application = pin!(recv(Terminate));
+        assert!(is_waiting(&mut application).await);
+        sigterm();
+        delivered().await;
+        let claim = TerminateClaim::new();
+        assert!(is_waiting(&mut application).await, "the claim is held");
+        ends(recv_claimed(&claim), "the claim").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_claim_dropped_unserved_leaves_the_sigterm_to_the_application() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let claim = TerminateClaim::new();
+        sigterm();
+        delivered().await;
+        drop(claim);
+        // The first wait comes after the claim has gone: a script's server
+        // may end before the application waits at all.
+        ends(recv(Terminate), "the application").await;
+    }
+
+    /// Two servers' drains: the last claim's end is the one that counts.
+    #[epics_macros_rs::epics_test]
+    async fn the_application_waits_for_every_claim() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let claims = [TerminateClaim::new(), TerminateClaim::new()];
+        let mut application = pin!(recv(Terminate));
+        sigterm();
+        for claim in claims {
+            assert!(is_waiting(&mut application).await, "a claim is held");
+            ends(recv_claimed(&claim), "the claim").await;
+        }
+        ends(application, "the application").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_claim_leaves_an_inherited_sig_ign() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        // SAFETY: `SIG_IGN` runs no code of ours.
+        unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+        let claim = TerminateClaim::new();
+        sigterm();
+        delivered().await;
+        assert!(is_waiting(&mut pin!(recv_claimed(&claim))).await);
+        assert_eq!(disposition(libc::SIGTERM), Some(libc::SIG_IGN));
+    }
 }

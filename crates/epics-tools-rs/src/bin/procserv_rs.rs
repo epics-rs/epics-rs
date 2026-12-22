@@ -230,8 +230,8 @@ mod app {
         // worker threads don't survive fork(). After fork_and_go returns
         // we're in the daemon child (or directly in foreground mode) and
         // safe to start tokio. The foreground parent prints the spawn
-        // notice + no-log-file warning (unless `quiet`) and writes the pid
-        // file with the daemon's pid before exiting (procServ.cc:887-899).
+        // notice + no-log-file warning (unless `quiet`) and waits for the pid
+        // file of the daemon before exiting (procServ.cc:887-899).
         // The listeners bound above are inherited by the daemon child here.
         if !foreground {
             let parent = DaemonParent {
@@ -246,17 +246,6 @@ mod app {
                 return ExitCode::FAILURE;
             }
         }
-
-        let runtime = match tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::error!(error = %e, "procserv-rs: tokio runtime build failed");
-                return ExitCode::FAILURE;
-            }
-        };
 
         // C `procServ.cc:566-569`: in foreground mode the launching
         // terminal becomes a client — UNLESS the log goes to stdout
@@ -275,6 +264,27 @@ mod app {
             })
         } else {
             None
+        };
+
+        // Before anything else can fail: `server` owns the listeners and the
+        // pid file from here.
+        let server = match ProcServ::new(cfg) {
+            Ok(s) => s.with_prebound(prebound).with_log(log),
+            Err(e) => {
+                tracing::error!(error = %e, "procserv-rs: build failed");
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(error = %e, "procserv-rs: tokio runtime build failed");
+                return ExitCode::FAILURE;
+            }
         };
 
         let ended = runtime.block_on(async move {
@@ -302,25 +312,17 @@ mod app {
             // (procServ.cc:496-509).
             let shutdown = install_signal_handlers(has_console).await;
 
-            let server = match ProcServ::new(cfg) {
-                Ok(s) => {
-                    let s = s.with_prebound(prebound).with_log(log).with_shutdown(async {
-                        let reason = shutdown.wait().await.ok();
-                        tracing::info!(?reason, "procserv-rs: shutdown signal");
-                    });
-                    let s = match debug_output {
-                        Some(output) => s.with_debug_output(output),
-                        None => s,
-                    };
-                    match console {
-                        Some(c) => s.with_console(c),
-                        None => s,
-                    }
-                }
-                Err(e) => {
-                    tracing::error!(error = %e, "procserv-rs: build failed");
-                    return ExitCode::FAILURE;
-                }
+            let server = server.with_shutdown(async {
+                let reason = shutdown.wait().await.ok();
+                tracing::info!(?reason, "procserv-rs: shutdown signal");
+            });
+            let server = match debug_output {
+                Some(output) => server.with_debug_output(output),
+                None => server,
+            };
+            let server = match console {
+                Some(c) => server.with_console(c),
+                None => server,
             };
 
             match server.run().await {

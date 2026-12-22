@@ -247,9 +247,60 @@ impl LogFile {
     }
 }
 
+/// The pid or the info file of a server. Dropped, it is removed if it still
+/// says what this server wrote: the next server uses the same path.
+pub(crate) struct SideFile {
+    what: &'static str,
+    path: PathBuf,
+    text: String,
+}
+
+impl SideFile {
+    /// The pid file of this process.
+    pub(crate) fn pid(path: &Path) -> Self {
+        Self {
+            what: "PID",
+            path: path.to_path_buf(),
+            text: format!("{}\n", std::process::id()),
+        }
+    }
+
+    pub(crate) fn info(path: &Path, info: &InfoSnapshot) -> Self {
+        Self {
+            what: "info",
+            path: path.to_path_buf(),
+            text: render_info_file(info),
+        }
+    }
+
+    /// `false` if it cannot be written; the server runs without it.
+    pub(crate) fn publish(&self) -> bool {
+        self.is_ours() || write_sidecar(&self.path, &self.text).is_ok()
+    }
+
+    /// C's word for a file it goes on without (`procServ.cc:131-136`).
+    pub(crate) fn say_not_open(&self) {
+        cannot_open(self.what, &self.path);
+    }
+
+    fn is_ours(&self) -> bool {
+        std::fs::metadata(&self.path)
+            .is_ok_and(|m| m.is_file() && m.len() == self.text.len() as u64)
+            && std::fs::read(&self.path).is_ok_and(|now| now == self.text.as_bytes())
+    }
+}
+
+impl Drop for SideFile {
+    fn drop(&mut self) {
+        if self.is_ours() {
+            remove_sidecar(&self.path, self.what);
+        }
+    }
+}
+
 /// C's word for a side-car file it goes on without (`procServ.cc:131-136`,
 /// `:925-929`).
-fn cannot_open(what: &str, path: &Path) {
+pub(crate) fn cannot_open(what: &str, path: &Path) {
     epics_base_rs::stderr_println!(
         "{}: unable to open {what} file {}",
         program_name(),
@@ -257,33 +308,23 @@ fn cannot_open(what: &str, path: &Path) {
     );
 }
 
-/// [`write_pid_file`] for a server that runs without one if it must.
-pub fn publish_pid_file(path: &Path, pid: i32) {
-    if write_pid_file(path, pid).is_err() {
-        cannot_open("PID", path);
-    }
-}
-
-/// [`write_info_file`] for a server that runs without one if it must.
-pub(crate) fn publish_info_file(path: &Path, info: &InfoSnapshot) {
-    if write_info_file(path, info).is_err() {
-        cannot_open("info", path);
-    }
-}
-
 /// Write the supervisor's pid to the configured pid file.
 ///
 /// Atomic via tmp-file + rename so concurrent readers (e.g.
 /// `manage-procs status`) never observe a partial write.
 pub fn write_pid_file(path: &Path, pid: i32) -> ProcServResult<()> {
+    write_sidecar(path, &format!("{pid}\n"))
+}
+
+fn write_sidecar(path: &Path, text: &str) -> ProcServResult<()> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let tmp = parent.join(format!(
         ".{}.tmp",
         path.file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("procserv.pid")
+            .unwrap_or("procserv")
     ));
-    std::fs::write(&tmp, format!("{pid}\n")).map_err(ProcServError::Io)?;
+    std::fs::write(&tmp, text).map_err(ProcServError::Io)?;
     std::fs::rename(&tmp, path).map_err(ProcServError::Io)?;
     Ok(())
 }
@@ -294,14 +335,14 @@ fn remove_sidecar(path: &Path, what: &str) {
     if let Err(e) = std::fs::remove_file(path)
         && e.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(path = %path.display(), error = %e, "procserv-rs: failed to remove {what}");
+        tracing::warn!(path = %path.display(), error = %e, "procserv-rs: failed to remove the {what} file");
     }
 }
 
 /// Unlink the pid file. C `main` unlinks it after the main loop
 /// (`procServ.cc:698-699`).
 pub fn remove_pid_file(path: &Path) {
-    remove_sidecar(path, "pid file");
+    remove_sidecar(path, "PID");
 }
 
 /// Unlink the info file. C `main` unlinks it after the main loop, before the
@@ -309,7 +350,7 @@ pub fn remove_pid_file(path: &Path) {
 /// `manage-procs` tracks a live procServ, so a stale one left behind names a
 /// dead pid and a control endpoint nobody is listening on.
 pub fn remove_info_file(path: &Path) {
-    remove_sidecar(path, "info file");
+    remove_sidecar(path, "info");
 }
 
 /// Status info file (C `writeInfoFile`, `procServ.cc:935-941`), the form
@@ -323,17 +364,7 @@ pub fn remove_info_file(path: &Path) {
 ///
 /// Atomic via tmp+rename.
 pub fn write_info_file(path: &Path, info: &InfoSnapshot) -> ProcServResult<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("procserv.info")
-    ));
-    let body = render_info_file(info);
-    std::fs::write(&tmp, body).map_err(ProcServError::Io)?;
-    std::fs::rename(&tmp, path).map_err(ProcServError::Io)?;
-    Ok(())
+    write_sidecar(path, &render_info_file(info))
 }
 
 /// One listening endpoint, as procServ writes it (`writeAddress` /

@@ -160,14 +160,20 @@ in a party-line fashion. The command keys:
 
 ### Signals and exit status
 
-`SIGTERM` stops the child with the kill signal, and with `SIGKILL` if it is
-still there half a second later, says so to the clients and the log, removes the
-pid and info files and exits. As with C `procServ`, the exit status is that of
-the last child that ended before the signal, 0 if none did, and what the child
-prints after the signal is not logged. `Ctrl-Q` and the end of `--oneshot` exit
-with the status of the last child too. `SIGHUP` opens the log file anew, for log
-rotation. `SIGINT` does what `SIGTERM` does, except with `-f`, where the console
-has it.
+`SIGTERM` sends the child the kill signal, closes the ports, removes the Unix
+sockets and the info and pid files, waits for the child, which gets `SIGKILL` if
+it is still there half a second later, says so to the clients and the log and
+exits. A client or a terminal that does not read delays the exit by 10 s at most.
+The next server can start on the same ports and files as soon as the pid file is
+gone, although a child that does not end at once on its `--killsig` can still run
+for that half second; what the next server has put there by then stays. The pid and info files are written in
+place: a file that is there keeps its owner and mode, a link is followed, and
+the server needs no right to write to the directory, except to remove them. As with C `procServ`, the exit status is
+that of the last child that ended before the signal, 0 if none did, and what the
+child prints after the signal is not logged. `Ctrl-Q` and the end of `--oneshot`
+exit with the status of the last child too. `SIGHUP` opens the log file anew,
+for log rotation. `SIGINT` does what `SIGTERM` does, except with `-f`, where the
+console has it.
 
 ### Logging
 

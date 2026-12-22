@@ -6,10 +6,10 @@
 //! 1. **Detach from controlling terminal**: a single `fork` (as C does),
 //!    then in the child redirect 0/1/2 to `/dev/null` and `setsid`. Like
 //!    C `forkAndGo`, it does NOT `chdir("/")` — the daemon stays in the
-//!    launch directory so relative paths resolve as C's do. The parent
-//!    writes the pid file _with the daemon child's pid_ before exiting,
-//!    so a `Type=forking` systemd unit can read it the instant the
-//!    foreground command returns (procServ.cc:896-898).
+//!    launch directory so relative paths resolve as C's do. The pid file
+//!    is there before the parent exits, so a `Type=forking` systemd unit
+//!    can read it the instant the foreground command returns
+//!    (procServ.cc:896-898).
 //! 2. **Signal forwarding**:
 //!    - `SIGTERM`/`SIGINT` — graceful shutdown
 //!    - `SIGPIPE` — ignored (PTY writes to dead clients raise it)
@@ -18,6 +18,7 @@
 //!      must keep running. C `OnSigHup` sets a flag the main loop turns
 //!      into `openLogFile()` (`procServ.cc:641-645`), never a shutdown.
 
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -26,18 +27,17 @@ use nix::unistd::{ForkResult, dup2, fork, setsid};
 use tokio::sync::oneshot;
 
 use crate::procserv::error::{ProcServError, ProcServResult};
-use crate::procserv::sidecar::publish_pid_file;
+use crate::procserv::sidecar::{cannot_open, write_pid_file};
 
-/// Side-effects the foreground command performs _on behalf of_ the
-/// daemon child before it exits, mirroring C `forkAndGo`'s parent branch
-/// (procServ.cc:887-899): announce the daemon's pid, warn about a missing
-/// log file, and write the pid file with the **child's** pid so a
-/// `Type=forking` systemd unit finds it the instant the parent returns.
+/// What the foreground command says before it exits, as C `forkAndGo`'s
+/// parent branch (procServ.cc:887-899): the daemon's pid, a missing log file,
+/// and a pid file that cannot be written.
 pub struct DaemonParent<'a> {
     /// Diagnostic prefix (C `procservName` = `argv[0]`); the bin passes
     /// `"procserv-rs"` to match its other stderr diagnostics.
     pub name: &'a str,
-    /// `--pidfile` path. The parent writes it with the daemon's pid.
+    /// `--pidfile` path. The daemon writes it, and the parent waits for that:
+    /// a file written by the parent could come after the end of the daemon.
     pub pid_path: Option<&'a Path>,
     /// `--quiet`: suppress the spawn notice and no-log-file warning
     /// (C gates both on `!quiet`, procServ.cc:889).
@@ -56,11 +56,9 @@ pub struct DaemonParent<'a> {
 /// the daemon. Concretely:
 /// 1. `fork()`
 /// 2. **Parent**: print the spawn notice + no-log-file warning (unless
-///    `quiet`), write the pid file with the **child's** pid, `exit(0)`.
-///    Writing the pid file here — before the parent returns — is what
-///    closes the `Type=forking` systemd race (procServ.cc:896-898).
-/// 3. **Child**: redirect stdin/stdout/stderr to `/dev/null`, then
-///    `setsid()` so it is a session leader with no controlling tty.
+///    `quiet`), wait until the pid file is there, `exit(0)`.
+/// 3. **Child**: redirect stdin/stdout/stderr to `/dev/null`, `setsid()` so
+///    it is a session leader with no controlling tty, then write the pid file.
 ///
 /// We deliberately do NOT `chdir("/")` (nor `umask(0)`), matching C
 /// `forkAndGo`: the daemon must stay in the launch directory so the
@@ -80,12 +78,13 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
         .open("/dev/null")
         .map_err(|e| ProcServError::Forkpty(format!("open /dev/null: {e}")))?;
 
+    let (mut pid_file_told, mut tell_pid_file) = std::io::pipe().map_err(ProcServError::Io)?;
+
     // SAFETY: the tokio runtime has not started, so the process is
     // single-threaded; fork is safe per POSIX.
     match unsafe { fork() }.map_err(|e| ProcServError::Forkpty(format!("fork: {e}")))? {
         ForkResult::Parent { child } => {
-            // The foreground command. Announce + publish the pid file with
-            // the daemon's pid BEFORE exiting (procServ.cc:887-899).
+            drop(tell_pid_file);
             let daemon_pid = child.as_raw();
             if !parent.quiet {
                 epics_base_rs::stderr_println!(
@@ -103,8 +102,11 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
                     );
                 }
             }
-            if let Some(p) = parent.pid_path {
-                publish_pid_file(p, daemon_pid);
+            if let Some(path) = parent.pid_path {
+                let mut written = [0];
+                if pid_file_told.read_exact(&mut written).is_ok() && written == [0] {
+                    cannot_open("PID", path);
+                }
             }
             std::process::exit(0);
         }
@@ -122,8 +124,8 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
             let null_fd = null.as_raw_fd();
             for fd in [0, 1, 2] {
                 // C `ignore_result( dup(fh) )` (procServ.cc:906) — unchecked.
-                // The parent has already written the pidfile with this child's
-                // pid and `exit(0)`'d, so aborting here is a headless-daemon
+                // The parent reports success whatever happens here, so aborting
+                // is a headless-daemon
                 // false-success (PS-52, sibling of PS-50). The IOC's stdio
                 // comes from the PTY, not the daemon's 0/1/2, so a failed
                 // redirect doesn't break it — warn and continue.
@@ -135,9 +137,13 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
             }
             // C `setsid();` (procServ.cc:910) — also unchecked. Failing to
             // detach from the controlling terminal does not break the daemon;
-            // warn and continue rather than abort the already-published child.
+            // warn and continue.
             if let Err(e) = setsid() {
                 epics_base_rs::stderr_println!("procserv-rs: setsid failed: {e}; continuing");
+            }
+            if let Some(path) = parent.pid_path {
+                let written = write_pid_file(path, std::process::id() as i32).is_ok();
+                let _ = tell_pid_file.write_all(&[written.into()]);
             }
             Ok(())
         }
@@ -183,8 +189,8 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
 /// parent before `forkAndGo` (`procServ.cc:477,551`) with **unchecked**
 /// `sigaction` (`procServ.cc:496-509`). Rust must register post-fork — the
 /// tokio reactor can't survive `fork()` — so a failure here lands in the
-/// daemon child, after the parent already reported success and wrote the
-/// pidfile; aborting would be a headless-daemon false-success. Match C's
+/// daemon child, after the parent already reported success; aborting would be
+/// a headless-daemon false-success. Match C's
 /// "never checks": a failed registration is logged and the corresponding
 /// handler is dropped, leaving the daemon running. Hence the infallible
 /// return type — sibling of the PS-48 pidfile/log warn-continue policy.

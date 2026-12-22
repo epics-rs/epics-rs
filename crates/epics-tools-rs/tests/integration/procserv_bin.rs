@@ -49,6 +49,17 @@ fn a_port_in_use_ends_it_with_the_errno() {
 }
 
 #[test]
+fn a_start_that_fails_leaves_no_socket_behind() {
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port().to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let args = ["-p", "pid", "-P", "unix:s", "-l", &port, "/bin/true"];
+    let ended = procserv(&args).current_dir(dir.path()).output().unwrap();
+    assert_eq!(ended.status.code(), Some(libc::EADDRINUSE));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
 fn a_usage_error_ends_it_with_1_and_help_and_version_with_0() {
     let (code, stdout, stderr) = run(&["-P", "0", "--bogus"]);
     assert_eq!(code, Some(1));
@@ -111,6 +122,92 @@ fn sigterm_says_goodbye_and_ends_it_with_the_last_exit_of_the_child() {
         rest.contains("@@@ Child process is shutting down, a new one will be restarted shortly"),
         "{rest}"
     );
+}
+
+fn runs(pid: i32) -> bool {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+    stat.is_ok_and(|stat| {
+        !stat
+            .rsplit(')')
+            .next()
+            .unwrap()
+            .trim_start()
+            .starts_with(['Z', 'X'])
+    })
+}
+
+fn pid_in(pid_file: &std::path::Path) -> i32 {
+    let pid = std::fs::read_to_string(pid_file).unwrap();
+    pid.trim().parse().unwrap()
+}
+
+/// A server that a test that fails must not leave behind.
+struct Daemon(i32);
+
+impl Daemon {
+    fn signal(&self, signal: nix::sys::signal::Signal) {
+        nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.0), signal).unwrap();
+    }
+}
+
+impl Drop for Daemon {
+    fn drop(&mut self) {
+        if runs(self.0) {
+            self.signal(nix::sys::signal::SIGKILL);
+        }
+    }
+}
+
+/// A server at `s`, a TCP port, `pid` and `info` in `dir`, whose child ignores
+/// the kill signal; and the pid of that child.
+fn restartable(dir: &std::path::Path, port: &str) -> (Daemon, i32) {
+    let script = "trap '' TERM; while read x; do echo $$ runs; done";
+    let files = ["-q", "-p", "pid", "-I", "info", "--killsig", "15"];
+    let command = ["-P", "unix:s", "-l", port, "/bin/sh", "-c", script];
+    let started = procserv(&[&files[..], &command].concat())
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert_eq!(started.status.code(), Some(0), "{started:?}");
+    let daemon = Daemon(pid_in(&dir.join("pid")));
+
+    let mut client = UnixStream::connect(dir.join("s")).unwrap();
+    client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+    client.write_all(b"\n").unwrap();
+    let mut said = Vec::new();
+    let mut console = BufReader::new(client);
+    while !said.ends_with(b" runs\r\n") {
+        said.clear();
+        assert_ne!(console.read_until(b'\n', &mut said).unwrap(), 0);
+    }
+    let said = String::from_utf8(said).unwrap();
+    (daemon, said.split(' ').next().unwrap().parse().unwrap())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_server_starts_while_the_last_one_waits_for_its_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let (last, child) = restartable(dir.path(), "0");
+    let info = std::fs::read_to_string(dir.path().join("info")).unwrap();
+    let tcp = info.lines().find(|line| line.starts_with("tcp:")).unwrap();
+    let port = tcp.rsplit(':').next().unwrap();
+
+    last.signal(nix::sys::signal::SIGTERM);
+    while dir.path().join("pid").exists() {
+        std::thread::yield_now();
+    }
+    assert!(runs(child));
+    let (next, _) = restartable(dir.path(), port);
+    while runs(last.0) {
+        std::thread::yield_now();
+    }
+
+    assert_eq!(pid_in(&dir.path().join("pid")), next.0);
+    let info = std::fs::read_to_string(dir.path().join("info")).unwrap();
+    assert!(info.contains(&format!("pid:{}\n", next.0)), "{info}");
+    assert!(UnixStream::connect(dir.path().join("s")).is_ok());
+    assert!(std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok());
 }
 
 #[test]

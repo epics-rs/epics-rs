@@ -35,10 +35,11 @@
 //! → all clients' `outbound_tx`s + log file (never back to the child).
 
 use std::collections::{HashMap, VecDeque};
-use std::future::Future;
-use std::path::PathBuf;
+use std::convert::Infallible;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
 use epics_base_rs::runtime::task::{Instant, Sleep};
@@ -58,8 +59,7 @@ use crate::procserv::menu::{Action, scan as menu_scan};
 use crate::procserv::messages;
 use crate::procserv::restart::{Due, LaunchGate, RestartTracker};
 use crate::procserv::sidecar::{
-    InfoSnapshot, LogFile, publish_info_file, publish_pid_file, remove_info_file, remove_pid_file,
-    render_procserv_info_env, stamp_lines,
+    InfoSnapshot, LogFile, SideFile, render_procserv_info_env, stamp_lines,
 };
 
 /// Top-level handle. Construct via [`Self::new`], drive with [`Self::run`].
@@ -72,6 +72,10 @@ pub struct ProcServ {
     /// bind them itself, where a `?` failure already reaches the launching
     /// process directly.
     prebound: Option<Vec<PreboundListener>>,
+    /// After `prebound`: a server that does not come to run gives them up in
+    /// the order of [`Held`]. [`crate::procserv::daemon::fork_and_go`] has
+    /// written it already.
+    pid_file: Option<SideFile>,
     /// The launching terminal, attached as a client in foreground mode
     /// (C `AddConnection(clientFactory(0))`, `procServ.cc:568`). Built by
     /// the binary, which owns the `inFgMode && logFile != "-"` gate.
@@ -91,6 +95,7 @@ impl ProcServ {
     pub fn new(config: ProcServConfig) -> ProcServResult<Self> {
         config.validate().map_err(ProcServError::Config)?;
         Ok(Self {
+            pid_file: config.logging.pid_path.as_deref().map(SideFile::pid),
             config: Arc::new(config),
             prebound: None,
             console: None,
@@ -152,7 +157,8 @@ impl ProcServ {
     /// - one-shot mode ends the supervisor
     /// - the future of [`Self::with_shutdown`] resolves
     pub async fn run(self) -> ProcServResult<i32> {
-        let mut state = SupervisorState::bootstrap(self.config, self.prebound, self.log).await?;
+        let mut state =
+            SupervisorState::bootstrap(self.config, self.prebound, self.pid_file, self.log).await?;
         state.debug_output = self.debug_output;
         // C adds the console connection to the same list the accept items
         // feed (`AddConnection`, `procServ.cc:568`), before the loop that
@@ -173,10 +179,7 @@ struct SupervisorState {
     inbound_tx: mpsc::Sender<(ClientId, InboundEvent)>,
     inbound_rx: mpsc::Receiver<(ClientId, InboundEvent)>,
     incoming_rx: mpsc::Receiver<IncomingClient>,
-    /// Before `accepting`: the files are ours while the endpoints are.
-    published: Published,
-    /// The accept loops, each the owner of its socket's file.
-    accepting: JoinSet<()>,
+    held: Held,
     clients: HashMap<ClientId, ClientEntry>,
     child: Option<ChildSlot>,
     gate: LaunchGate,
@@ -210,24 +213,25 @@ struct SupervisorState {
     startup_dir: String,
 }
 
-/// The pid and the info file, removed with this. The next server on the same
-/// endpoints has the same paths, so only the one that holds the endpoints may
-/// write or remove them.
+/// What the next server on the same endpoints needs. Dropping it gives all of
+/// it up, in the order of C (`procServ.cc:681-699`), which the fields have too:
+/// a script that sees the pid file go finds the endpoints free.
 #[derive(Default)]
-struct Published {
-    pid: Option<PathBuf>,
-    info: Option<PathBuf>,
+struct Held {
+    /// The accept loops, each the owner of its socket and its node.
+    accepting: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    info: Option<SideFile>,
+    pid: Option<SideFile>,
 }
 
-impl Drop for Published {
-    /// In the order of C (procServ.cc:696-699).
-    fn drop(&mut self) {
-        if let Some(p) = &self.info {
-            remove_info_file(p);
-        }
-        if let Some(p) = &self.pid {
-            remove_pid_file(p);
-        }
+impl Held {
+    async fn accept(&mut self) -> Infallible {
+        poll_fn(|cx| {
+            self.accepting
+                .retain_mut(|accepting| accepting.as_mut().poll(cx).is_pending());
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -266,10 +270,9 @@ struct ChildSlot {
 const KILL_GRACE: Duration = Duration::from_millis(500);
 
 impl ChildSlot {
-    /// End the child with the server: `kill_signal`, and `SIGKILL` if it is
-    /// still there after `grace`. Returns once it is reaped.
-    async fn end(&mut self, kill_signal: i32, grace: Duration) {
-        let _ = self.handle.signal(kill_signal);
+    /// Wait until the child that has the kill signal is reaped, and send it
+    /// `SIGKILL` if it is still there after `grace`.
+    async fn end(&mut self, grace: Duration) {
         if tokio::time::timeout(grace, self.reaped()).await.is_err() {
             let _ = self.handle.signal(libc::SIGKILL);
             self.reaped().await;
@@ -286,12 +289,18 @@ impl SupervisorState {
     async fn bootstrap(
         config: Arc<ProcServConfig>,
         prebound: Option<Vec<PreboundListener>>,
+        pid_file: Option<SideFile>,
         log: Option<LogFile>,
     ) -> ProcServResult<Self> {
         let (inbound_tx, inbound_rx) = mpsc::channel::<(ClientId, InboundEvent)>(256);
         let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingClient>(8);
 
         let log = log.or_else(|| LogFile::new(&config.logging));
+
+        let mut held = Held {
+            pid: pid_file,
+            ..Held::default()
+        };
 
         // Listeners. In daemon mode the foreground parent already bound
         // them (pre-fork, fail-fast — PS-49) and the fds were inherited
@@ -306,13 +315,10 @@ impl SupervisorState {
             None => bind_endpoints(&config.listen)?,
         };
 
-        let published = Published {
-            pid: config.logging.pid_path.clone(),
-            info: config.logging.info_path.clone(),
-        };
-        // `daemon::fork_and_go` has written the same pid for its caller already.
-        if let Some(p) = &published.pid {
-            publish_pid_file(p, std::process::id() as i32);
+        if let Some(file) = &held.pid
+            && !file.publish()
+        {
+            file.say_not_open();
         }
 
         // Publish the supervisor's identity + control endpoints ONCE, here at
@@ -348,17 +354,20 @@ impl SupervisorState {
         // child is spawned, (b) the child gets a fresh copy via execvp at fork
         // time, so a torn read in another supervisor thread is harmless.
         unsafe { std::env::set_var("PROCSERV_INFO", render_procserv_info_env(&info)) };
-        if let Some(p) = &published.info {
-            publish_info_file(p, &info);
+        if let Some(path) = &config.logging.info_path {
+            let file = held.info.insert(SideFile::info(path, &info));
+            if !file.publish() {
+                file.say_not_open();
+            }
         }
 
-        // One accept loop task per listener. The readonly flag (set for the
+        // One accept loop per listener. The readonly flag (set for the
         // log endpoint in `bind_endpoints`, C `acceptFactory(..., true)`
         // procServ.cc:533) flows to each accepted client and gates its input
         // (client.rs read task).
-        let mut accepting = JoinSet::new();
         for pl in listeners {
-            accepting.spawn(pl.accept(incoming_tx.clone()));
+            held.accepting
+                .push(Box::pin(pl.accept(incoming_tx.clone())));
         }
         // Drop our copy so listeners' txs are the only owners.
         drop(incoming_tx);
@@ -385,8 +394,7 @@ impl SupervisorState {
             inbound_tx,
             inbound_rx,
             incoming_rx,
-            published,
-            accepting,
+            held,
             clients: HashMap::new(),
             child: None,
             restart_tracker: RestartTracker::new(),
@@ -404,22 +412,24 @@ impl SupervisorState {
         })
     }
 
-    /// The event loop, and the end of the server after it: no child is left, no
-    /// pid or info file and no socket. The sockets are the last, so that no
-    /// other server can take over before.
+    /// The event loop, and the end of the server after it. As in C
+    /// (`procServ.cc:681-699`) the child has the kill signal before the next
+    /// server can start, and what that one needs is given up before anything is
+    /// waited for.
     ///
     /// The log and each client have [`CLIENT_SEND_TIMEOUT`] to take what they
     /// are still to be told, whatever the others do, and so has the child to die.
     async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
         let ended = self.event_loop(shutdown).await;
-        if self.child.is_some() {
+        if let Some(slot) = &self.child {
+            let _ = slot.handle.signal(self.config.child.kill_signal);
             self.say_child_is_shutting_down();
         }
-        let kill_signal = self.config.child.kill_signal;
+        drop(std::mem::take(&mut self.held));
         let child = &mut self.child;
         let gone = async {
             if let Some(slot) = child {
-                slot.end(kill_signal, KILL_GRACE).await;
+                slot.end(KILL_GRACE).await;
             }
         };
         let logs = self.log.iter_mut().chain(&mut self.debug_output);
@@ -441,8 +451,6 @@ impl SupervisorState {
             );
         }
         self.child = None;
-        drop(std::mem::take(&mut self.published));
-        self.accepting.shutdown().await;
         ended
     }
 
@@ -528,6 +536,8 @@ impl SupervisorState {
                         self.child = None;
                     }
                 }
+
+                never = self.held.accept() => match never {},
 
                 // New client accepted.
                 Some(incoming) = self.incoming_rx.recv() => {
@@ -974,8 +984,7 @@ impl SupervisorState {
             inbound_tx,
             inbound_rx,
             incoming_rx,
-            published: Published::default(),
-            accepting: JoinSet::new(),
+            held: Held::default(),
             clients: HashMap::new(),
             child: None,
             restart_tracker: RestartTracker::new(),
@@ -1057,10 +1066,12 @@ impl Drop for SupervisorState {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChildEvent, Instant, Origin, SupervisorState, effective_ignore_chars};
+    use super::{
+        ChildEvent, Instant, Origin, ProcServ, SideFile, SupervisorState, effective_ignore_chars,
+    };
     use crate::procserv::config::{ChildConfig, ProcServConfig};
-    use crate::procserv::endpoint::Endpoint;
-    use crate::procserv::error::ProcServError;
+    use crate::procserv::endpoint::{Endpoint, UnixEndpoint};
+    use crate::procserv::error::{ProcServError, ProcServResult};
     use crate::procserv::restart::{RestartMode, RestartPolicy};
     use std::time::Duration;
     use tokio::sync::mpsc;
@@ -1323,10 +1334,35 @@ mod tests {
         let mut state = with_trap(dir.path(), ": > cleaned; exit").await;
 
         let grace = fact_budget::FACT_BUDGET;
-        let end = state.child.as_mut().unwrap().end(libc::SIGUSR1, grace);
-        let ended = tokio::time::timeout(grace, end).await;
+        let slot = state.child.as_mut().unwrap();
+        slot.handle.signal(libc::SIGUSR1).unwrap();
+        let ended = tokio::time::timeout(grace, slot.end(grace)).await;
         ended.expect("the child ends");
         assert!(dir.path().join("cleaned").exists());
+    }
+
+    #[tokio::test]
+    async fn the_child_has_the_kill_signal_before_another_server_can_start() {
+        struct Accepting(std::path::PathBuf);
+        impl Drop for Accepting {
+            fn drop(&mut self) {
+                let start = std::time::Instant::now();
+                while !self.0.exists() && start.elapsed() < fact_budget::FACT_BUDGET {
+                    std::thread::yield_now();
+                }
+                assert!(self.0.exists());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = with_trap(dir.path(), ": > signalled").await;
+        let accepting = Accepting(dir.path().join("signalled"));
+        state.held.accepting.push(Box::pin(async move {
+            let _accepting = accepting;
+            std::future::pending().await
+        }));
+
+        let ended = state.run_until(Box::pin(std::future::ready(()))).await;
+        assert_eq!(ended.unwrap(), 0);
     }
 
     #[tokio::test]
@@ -1387,44 +1423,76 @@ mod tests {
         drop(pipe);
     }
 
-    #[tokio::test]
-    async fn the_socket_is_the_last_to_go_at_the_end() {
-        use crate::procserv::endpoint::parse_endpoint;
-
-        let dir = tempfile::tempdir().unwrap();
-        let [socket, pid_file, info_file] = ["control", "pid", "info"].map(|f| dir.path().join(f));
+    /// A server at `s`, a TCP port, `pid` and `info` in `dir`, that launches
+    /// nothing. Without a port it is any that is free.
+    async fn serve(dir: &std::path::Path, port: u16) -> ProcServResult<SupervisorState> {
         let mut cfg = min_config();
-        cfg.child.program = "/bin/sleep".into();
-        cfg.child.args = vec!["600".into()];
-        let spec = format!("unix:{}", socket.display());
-        cfg.listen.control = vec![parse_endpoint(&spec, true).unwrap()];
-        cfg.logging.pid_path = Some(pid_file.clone());
-        cfg.logging.info_path = Some(info_file.clone());
-        let mut state = SupervisorState::bootstrap(cfg.into(), None, None)
-            .await
-            .unwrap();
-        state.launch_child(false).unwrap();
-        let child = state.child.as_ref().unwrap().handle.pid();
-        // The accept loop has begun.
-        tokio::net::UnixStream::connect(&socket).await.unwrap();
-        assert!(pid_file.exists() && info_file.exists());
+        cfg.wait_for_manual_start = true;
+        cfg.listen.control = vec![
+            Endpoint::Unix(UnixEndpoint::filesystem(dir.join("s"))),
+            Endpoint::Tcp(([127, 0, 0, 1], port).into()),
+        ];
+        cfg.logging.pid_path = Some(dir.join("pid"));
+        cfg.logging.info_path = Some(dir.join("info"));
+        let pid_file = cfg.logging.pid_path.as_deref().map(SideFile::pid);
+        SupervisorState::bootstrap(cfg.into(), None, pid_file, None).await
+    }
 
-        let last = async {
-            while socket.exists() {
+    fn there(dir: &std::path::Path) -> [bool; 3] {
+        ["s", "info", "pid"].map(|file| dir.join(file).exists())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_server_starts_while_a_client_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = serve(dir.path(), 0).await.unwrap();
+        assert_eq!(there(dir.path()), [true; 3]);
+        let info = std::fs::read_to_string(dir.path().join("info")).unwrap();
+        let port = info.lines().find_map(|l| l.strip_prefix("tcp:127.0.0.1:"));
+        let port = port.unwrap().parse().unwrap();
+        let _stalled = connect_stalled(&mut state, 1, 1).await;
+
+        let next = async {
+            while there(dir.path())[2] {
                 tokio::task::yield_now().await;
             }
-            // SAFETY: signal 0 only asks whether there is such a process.
-            let child = unsafe { libc::kill(child, 0) } == 0;
-            assert_eq!([child, pid_file.exists(), info_file.exists()], [false; 3]);
+            serve(dir.path(), port).await.unwrap()
         };
-        let ended = state.run_until(Box::pin(std::future::ready(())));
-        assert_eq!(tokio::join!(ended, last).0.unwrap(), 0);
-
-        // The files of the next server.
-        std::fs::write(&pid_file, "").unwrap();
-        std::fs::write(&info_file, "").unwrap();
+        let mut ended = Box::pin(state.run_until(Box::pin(std::future::ready(()))));
+        let next = tokio::select! {
+            next = next => next,
+            ended = &mut ended => panic!("{ended:?} before it gave anything up"),
+        };
+        assert_eq!(ended.await.unwrap(), 0);
         drop(state);
-        assert!(pid_file.exists() && info_file.exists());
+        assert_eq!(there(dir.path()), [true; 3]);
+        drop(next);
+        assert_eq!(there(dir.path()), [false; 3]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_panics_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = serve(dir.path(), 0).await.unwrap();
+        let ended = tokio::spawn(async move {
+            let _state = state;
+            panic!("as a bug would");
+        });
+        assert!(ended.await.unwrap_err().is_panic());
+        assert_eq!(there(dir.path()), [false; 3]);
+    }
+
+    #[tokio::test]
+    async fn what_another_server_has_put_there_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = serve(dir.path(), 0).await.unwrap();
+        std::fs::remove_file(dir.path().join("s")).unwrap();
+        let _other = std::os::unix::net::UnixListener::bind(dir.path().join("s")).unwrap();
+        for file in ["info", "pid"] {
+            std::fs::write(dir.path().join(file), "pid:1\n").unwrap();
+        }
+        drop(state);
+        assert_eq!(there(dir.path()), [true; 3]);
     }
 
     #[tokio::test]
@@ -1436,7 +1504,7 @@ mod tests {
         let mut cfg = min_config();
         cfg.listen.control = vec![Endpoint::Tcp(taken.local_addr().unwrap())];
         cfg.logging.pid_path = Some(pid_file.clone());
-        let refused = SupervisorState::bootstrap(cfg.into(), None, None).await;
+        let refused = ProcServ::new(cfg).unwrap().run().await;
         assert!(refused.is_err());
         assert_eq!(std::fs::read(&pid_file).unwrap(), b"1\n");
     }

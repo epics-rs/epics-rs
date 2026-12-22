@@ -1494,9 +1494,16 @@ fn write_members(
     order: ByteOrder,
     out: &mut Vec<u8>,
 ) -> Result<(), EncodeError> {
-    let mut pairing = Pairing::default();
     let mut paired = 0;
-    for (i, (name, child_desc)) in fields.iter().enumerate() {
+    for ((name, child_desc), (held, value)) in fields.iter().zip(&s.fields) {
+        if name != held {
+            break;
+        }
+        write_value(value, child_desc, order, out).map_err(|e| e.within(name))?;
+        paired += 1;
+    }
+    let mut pairing = Pairing::default();
+    for (i, (name, child_desc)) in fields.iter().enumerate().skip(paired) {
         match pairing.find(fields, i, &s.fields) {
             Some(at) => {
                 paired += 1;

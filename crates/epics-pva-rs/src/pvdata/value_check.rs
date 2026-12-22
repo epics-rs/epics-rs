@@ -251,7 +251,22 @@ pub(crate) struct Pairing {
 impl Pairing {
     /// The member of `there` that pairs with `here[i]`. One `Pairing` serves
     /// one pair of lists.
+    #[inline]
     pub(crate) fn find<A, B>(
+        &mut self,
+        here: &[(String, A)],
+        i: usize,
+        there: &[(String, B)],
+    ) -> Option<usize> {
+        if i == self.same && there.get(i).is_some_and(|t| t.0 == here[i].0) {
+            self.same += 1;
+            return Some(i);
+        }
+        self.find_apart(here, i, there)
+    }
+
+    #[inline(never)]
+    fn find_apart<A, B>(
         &mut self,
         here: &[(String, A)],
         i: usize,

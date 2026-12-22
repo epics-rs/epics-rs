@@ -513,6 +513,41 @@ impl PutWire for PutOp {
     }
 }
 
+/// The client a put is sent with: [`PvaClient`], or a test's.
+trait PutClient: Clone + Send + Sync + 'static {
+    type Op: PutWire<Sent: PutWait> + Send;
+    /// INIT an op that asks `asked`, and read the target back.
+    fn begin(&self, pv: &str, asked: Asked) -> impl Future<Output = PvaResult<Self::Op>> + Send;
+    /// [`send_put`] of `next`, in a task of its own.
+    fn spawn_next(&self, pv: &str, next: Sending);
+}
+
+impl PutClient for PvaClient {
+    type Op = PutOp;
+
+    async fn begin(&self, pv: &str, asked: Asked) -> PvaResult<PutOp> {
+        let request = build_put_request(asked.proc, asked.block);
+        self.pvput_begin_unbounded(pv, Some(&request), true).await
+    }
+
+    fn spawn_next(&self, pv: &str, next: Sending) {
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("a channel put runs on the IOC's reactor");
+        spawn_put(&reactor, self, pv, next);
+    }
+}
+
+/// A sent DATA's reply: [`PutSent`]'s, or a test's.
+trait PutWait: Send {
+    fn wait(self) -> impl Future<Output = PvaResult<()>> + Send;
+}
+
+impl PutWait for PutSent {
+    fn wait(self) -> impl Future<Output = PvaResult<()>> + Send {
+        PutSent::wait(self)
+    }
+}
+
 /// The link a write is from: a database link, which writes nothing once
 /// the database removed it, as [`LinkRef::is_removed`] asks of an lset
 /// keeping state per link, or a caller's own.
@@ -1276,8 +1311,8 @@ enum Build<S> {
 }
 
 /// What one attempt of [`send_put`] did.
-enum Attempt {
-    Sent(PutSent, Data),
+enum Attempt<S> {
+    Sent(S, Data),
     Unsent(PvaError),
 }
 
@@ -1363,7 +1398,7 @@ impl Drop for Sending {
 ///
 /// No deadline: the put lasts until its result, the put replacing it, or a
 /// disconnect that keeps nothing of it, as pvxs's.
-async fn send_put(client: &PvaClient, pv_name: &str, sending: Sending) {
+async fn send_put<C: PutClient>(client: &C, pv_name: &str, sending: Sending) {
     let landing = loop {
         // The replacing put, or a disconnect that keeps nothing of it, drops
         // the attempt, which destroys its op on the wire.
@@ -1393,20 +1428,13 @@ async fn send_put(client: &PvaClient, pv_name: &str, sending: Sending) {
         task::yield_now().await;
     };
     if let Some(next) = sending.channel.land(&sending.op, landing, pv_name) {
-        spawn_next_put(client, pv_name, next);
+        client.spawn_next(pv_name, next);
     }
-}
-
-/// [`spawn_put`] from a put's own task.
-fn spawn_next_put(client: &PvaClient, pv_name: &str, next: Sending) {
-    let reactor = epics_base_rs::runtime::task::Reactor::current()
-        .expect("a channel put runs on the IOC's reactor");
-    spawn_put(&reactor, client, pv_name, next);
 }
 
 /// The reply to `data`, or `None` once its put is no longer the channel's
 /// and [`Outbox::owed`] leaves no write for that reply.
-async fn reply(sending: &Sending, sent: PutSent, data: &Data) -> Option<PvaResult<()>> {
+async fn reply<S: PutWait>(sending: &Sending, sent: S, data: &Data) -> Option<PvaResult<()>> {
     let mut changes = sending.channel.outbox.changes();
     let mut reply = std::pin::pin!(sent.wait());
     loop {
@@ -1453,20 +1481,13 @@ async fn put_once<C: PutClient>(
             }
             continue;
         };
-        let put = match client
-            .pvput_begin_unbounded(
-                pv_name,
-                Some(&build_put_request(asked.proc, asked.block)),
-                true,
-            )
-            .await
-        {
+        let put = match client.begin(pv_name, asked).await {
             Ok(put) => put,
             Err(e) => return Attempt::Unsent(e),
         };
         let (built, held) = (sending.channel).build(&sending.op, asked, put, pv_name);
         if let Some(held) = held {
-            spawn_next_put(client, pv_name, held);
+            client.spawn_next(pv_name, held);
         }
         match built {
             Build::Sent(sent, data) => return Attempt::Sent(sent, data),

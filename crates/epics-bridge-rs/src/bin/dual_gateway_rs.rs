@@ -297,8 +297,13 @@ struct Args {
 /// TOML schema. All fields optional — anything missing falls back
 /// to the CLI default. CLI flags override TOML when both are
 /// supplied. Section names mirror the `--ca-*` / `--pva-*`
-/// flag prefixes so config files read like the CLI.
-#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+/// flag prefixes so config files read like the CLI. An unknown key or a
+/// value of the wrong type fails the parse, which names it.
+///
+/// `Deserialize` only: a derived `Serialize` reads every field, and the
+/// compiler could no longer report one `merge_config` forgets.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigFile {
     #[serde(default)]
     ca: CaSection,
@@ -306,8 +311,8 @@ struct ConfigFile {
     pva: PvaSection,
 }
 
-#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
-#[serde(default)]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct CaSection {
     enabled: Option<bool>,
     pvlist: Option<PathBuf>,
@@ -320,11 +325,14 @@ struct CaSection {
     no_report: Option<bool>,
     port: Option<u16>,
     sip: Option<String>,
+    workers: Option<NonZeroUsize>,
     signore: Option<String>,
     cip: Option<String>,
     cport: Option<u16>,
     read_only: Option<bool>,
     no_cache: Option<bool>,
+    mask: Option<String>,
+    archive: Option<bool>,
     stats_prefix: Option<String>,
     heartbeat_interval: Option<u64>,
     cleanup_interval: Option<NonZeroU64>,
@@ -336,11 +344,12 @@ struct CaSection {
     reconnect_inhibit: Option<u64>,
 }
 
-#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
-#[serde(default)]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct PvaSection {
     enabled: Option<bool>,
-    bind: Option<String>,
+    bind: Option<IpAddr>,
+    workers: Option<NonZeroUsize>,
     tcp_port: Option<u16>,
     udp_port: Option<u16>,
     connect_timeout_secs: Option<u64>,
@@ -373,12 +382,15 @@ fn default_config_toml() -> &'static str {
 # report = "/var/log/gateway.report"   # override default report file (gateway.report)
 # no_report = false                     # true = disable the report file entirely
 # port = 5064
+# workers = 2                            # tokio worker threads
 # sip = "192.168.1.10"                   # -sip: EPICS_CAS_INTF_ADDR_LIST
 # signore = "192.168.9.0"                # -signore: EPICS_CAS_IGNORE_ADDR_LIST
 # cip = "10.0.0.1 10.0.0.2"              # -cip: EPICS_CA_ADDR_LIST (+AUTO=NO)
 # cport = 5066                           # -cport: EPICS_CA_SERVER_PORT
 # read_only = false
 # no_cache = false                       # -no_cache: forward gets, lazy monitor
+# mask = "va"                            # -mask: upstream monitor events (v a l p)
+# archive = false                        # -archive: DBE_LOG monitors of their own
 # stats_prefix = "gateway"               # bare namespace; ':' added at publish
 # heartbeat_interval = 1
 # cleanup_interval = 10
@@ -392,6 +404,7 @@ fn default_config_toml() -> &'static str {
 [pva]
 # enabled = true                        # set false to disable the PVA gateway
 # bind = "0.0.0.0"
+# workers = 2                           # tokio worker threads
 # tcp_port = 5075
 # udp_port = 5076
 # connect_timeout_secs = 5
@@ -635,6 +648,11 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
             args.ca_port = Some(v);
         }
     }
+    if !cli_set("ca_workers") {
+        if let Some(v) = cfg.ca.workers {
+            args.ca_workers = Some(v);
+        }
+    }
     if !cli_set("ca_sip") {
         if let Some(v) = &cfg.ca.sip {
             args.ca_sip = Some(v.clone());
@@ -663,6 +681,16 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
     if !cli_set("ca_no_cache") {
         if let Some(v) = cfg.ca.no_cache {
             args.ca_no_cache = v;
+        }
+    }
+    if !cli_set("ca_mask") {
+        if let Some(v) = &cfg.ca.mask {
+            args.ca_mask = Some(v.clone());
+        }
+    }
+    if !cli_set("ca_archive") {
+        if let Some(v) = cfg.ca.archive {
+            args.ca_archive = v;
         }
     }
     if !cli_set("ca_stats_prefix") {
@@ -716,10 +744,13 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
         args.no_pva = true;
     }
     if !cli_set("pva_bind") {
-        if let Some(b) = &cfg.pva.bind {
-            if let Ok(ip) = b.parse() {
-                args.pva_bind = ip;
-            }
+        if let Some(v) = cfg.pva.bind {
+            args.pva_bind = v;
+        }
+    }
+    if !cli_set("pva_workers") {
+        if let Some(v) = cfg.pva.workers {
+            args.pva_workers = Some(v);
         }
     }
     if !cli_set("pva_tcp_port") {
@@ -1117,6 +1148,81 @@ mod tests {
             Some(std::path::Path::new("/etc/gw.pvlist"))
         );
         assert_eq!(args.pva_tcp_port, Some(6000));
+    }
+
+    /// A key or value the gateway cannot take fails the load, and the error
+    /// names it.
+    #[test]
+    fn a_config_the_gateway_cannot_take_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.toml");
+        for (toml_src, named) in [
+            ("[pva]\nbind = \"127.0.0.l\"\n", "bind"),
+            ("[pva]\nbnid = \"127.0.0.1\"\n", "bnid"),
+            ("[ca]\nreadonly = true\n", "readonly"),
+            ("[pvs]\nbind = \"127.0.0.1\"\n", "pvs"),
+            ("[ca]\nworkers = 0\n", "workers"),
+        ] {
+            std::fs::write(&path, toml_src).unwrap();
+            let e = load_config(&path).expect_err(toml_src);
+            assert!(e.contains(named), "{toml_src}: {e}");
+        }
+    }
+
+    /// Every `--ca-*` and `--pva-*` flag has its TOML key, and the printed
+    /// template lists it: the template uncommented loads.
+    #[test]
+    fn the_template_names_every_gateway_flag() {
+        let template: String = default_config_toml()
+            .lines()
+            .map(|line| match line.strip_prefix("# ") {
+                Some(rest)
+                    if rest
+                        .split_once(" = ")
+                        .is_some_and(|(key, _)| !key.contains(' ')) =>
+                {
+                    format!("{rest}\n")
+                }
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        toml::from_str::<ConfigFile>(&template).expect("the uncommented template loads");
+        let keys: toml::Table = toml::from_str(&template).unwrap();
+        for arg in Args::command().get_arguments() {
+            let id = arg.get_id().as_str();
+            let Some((section, key)) = id.split_once('_') else {
+                continue;
+            };
+            if section != "ca" && section != "pva" {
+                continue;
+            }
+            assert!(keys[section].get(key).is_some(), "[{section}] {key}");
+        }
+    }
+
+    #[test]
+    fn the_worker_mask_and_archive_keys_merge_under_the_flags() {
+        let toml_src = "[ca]\nworkers = 3\nmask = \"val\"\narchive = true\n[pva]\nworkers = 4\nbind = \"127.0.0.1\"\n";
+        let (mut args, matches) = args_and_matches(&["dual-gateway-rs"]);
+        merge_config(&mut args, &cfg(toml_src), &matches);
+        assert_eq!(args.ca_workers, NonZeroUsize::new(3));
+        assert_eq!(args.ca_mask.as_deref(), Some("val"));
+        assert!(args.ca_archive);
+        assert_eq!(args.pva_workers, NonZeroUsize::new(4));
+        assert_eq!(args.pva_bind, IpAddr::from([127, 0, 0, 1]));
+
+        let (mut args, matches) = args_and_matches(&[
+            "dual-gateway-rs",
+            "--ca-workers=1",
+            "--ca-mask=v",
+            "--pva-workers=1",
+            "--pva-bind=127.0.0.2",
+        ]);
+        merge_config(&mut args, &cfg(toml_src), &matches);
+        assert_eq!(args.ca_workers, NonZeroUsize::new(1));
+        assert_eq!(args.ca_mask.as_deref(), Some("v"));
+        assert_eq!(args.pva_workers, NonZeroUsize::new(1));
+        assert_eq!(args.pva_bind, IpAddr::from([127, 0, 0, 2]));
     }
 
     #[test]

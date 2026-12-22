@@ -169,7 +169,8 @@ impl WireBatch {
         std::mem::take(&mut self.bytes)
     }
 
-    /// Write the whole batch to `w`.
+    /// Write the whole batch to `w` and flush it: TLS keeps ciphertext until
+    /// a flush, and no later write need come.
     pub(crate) async fn write_to<W>(&self, w: &mut W) -> std::io::Result<()>
     where
         W: AsyncWrite + Unpin + ?Sized,
@@ -180,7 +181,8 @@ impl WireBatch {
             .map(|part| std::io::IoSlice::new(self.part(part)))
             .collect();
         if let [one] = &slices[..] {
-            return w.write_all(one).await;
+            w.write_all(one).await?;
+            return w.flush().await;
         }
         let mut slices = &mut slices[..];
         std::io::IoSlice::advance_slices(&mut slices, 0);
@@ -191,7 +193,7 @@ impl WireBatch {
             }
             std::io::IoSlice::advance_slices(&mut slices, n);
         }
-        Ok(())
+        w.flush().await
     }
 
     fn part<'a>(&'a self, part: &'a Part) -> &'a [u8] {
@@ -304,6 +306,56 @@ mod tests {
             };
             batch.write_to(&mut w).await.unwrap();
             assert!(w.out == expect, "cap {cap}");
+        }
+    }
+
+    /// A batch written to a TLS stream is on its transport whole once the write
+    /// ends: the ciphertext the transport had no room for waits for no later
+    /// frame.
+    #[cfg(all(feature = "tls", tokio_backend))]
+    #[epics_macros_rs::epics_test]
+    async fn a_tls_stream_keeps_no_part_of_a_written_batch() {
+        use tokio::io::AsyncReadExt;
+
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![der.clone()], key.into())
+            .unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(der).unwrap();
+        let client = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+
+        let (near, far) = tokio::io::duplex(1024);
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(server));
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(client));
+        let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+        let (near, far) = tokio::join!(acceptor.accept(near), connector.connect(name, far));
+        let (mut near, mut far) = (near.unwrap(), far.unwrap());
+
+        for sizes in [vec![8 * 1024], vec![13, 8 * 1024]] {
+            let mut batch = WireBatch::default();
+            for (i, len) in sizes.iter().enumerate() {
+                batch.push(pattern(*len, i as u8), Bytes::new());
+            }
+            let expect = batch.wire();
+            let mut got = vec![0u8; expect.len()];
+            let (wrote, read) = tokio::join!(
+                batch.write_to(&mut near),
+                tokio::time::timeout(fact_budget::FACT_BUDGET, far.read_exact(&mut got))
+            );
+            wrote.unwrap();
+            read.expect("the rest of the batch never came").unwrap();
+            assert!(got == expect);
         }
     }
 

@@ -100,6 +100,14 @@ impl IfaceMap {
             .map(|i| i.name.as_str())
     }
 
+    /// The interface a v6 scope id stands for.
+    pub(crate) fn name_of_index(&self, index: u32) -> Option<String> {
+        self.ifaces
+            .iter()
+            .find(|i| i.index == index)
+            .map(|i| i.name.clone())
+    }
+
     /// `address_of(name)`: the lowest v4 address, else the lowest v6.
     pub fn address_of(&self, name: &str) -> Option<IpAddr> {
         let i = self.by_name(name)?;

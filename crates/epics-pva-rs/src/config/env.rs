@@ -208,7 +208,8 @@ pub struct Endpoint {
     /// token names none. Applied only when `addr` is a multicast group.
     pub ttl: i32,
     /// Outgoing interface (`@name-or-ip` modifier), verbatim from the
-    /// token. `None` = OS default route. Applied only for multicast.
+    /// token, or the one a v6 group's `%scope` names. `None` = OS default
+    /// route. Applied only for multicast.
     pub iface: Option<String>,
 }
 
@@ -245,7 +246,31 @@ impl Endpoint {
             .map(|a| token[a + 1..].to_string())
             .filter(|i| !i.is_empty());
         let iface = iface.and_then(|i| super::IfaceMap::current().normalize(addr, Some(i)));
-        Ok(Endpoint { addr, ttl, iface })
+        Ok(Endpoint {
+            ttl,
+            ..Endpoint::on(addr, iface)
+        })
+    }
+
+    /// `addr` through `iface`. A v6 group's scope is its interface spelled
+    /// the other way, so it moves there: joins and sends read only `iface`.
+    fn on(mut addr: SocketAddr, mut iface: Option<String>) -> Endpoint {
+        if let SocketAddr::V6(group) = &mut addr
+            && group.ip().is_multicast()
+            && group.scope_id() != 0
+        {
+            if iface.is_none() {
+                iface = super::IfaceMap::current().name_of_index(group.scope_id());
+            }
+            if iface.is_some() {
+                group.set_scope_id(0);
+            }
+        }
+        Endpoint {
+            addr,
+            ttl: -1,
+            iface,
+        }
     }
 
     /// The TTL / hop limit pvxs `mcast_prep_sendto` sets for this endpoint
@@ -276,16 +301,12 @@ impl Endpoint {
 
 impl From<SocketAddr> for Endpoint {
     /// A programmatically-supplied address carries no multicast modifiers
-    /// (a `SocketAddr` cannot express `,ttl`/`@iface`), so it maps to a
-    /// modifier-less endpoint. Lets callers that still build `Vec<SocketAddr>`
+    /// (a `SocketAddr` cannot express `,ttl`, and `@iface` only as a v6
+    /// scope), so it maps to a modifier-less endpoint. Lets callers that still build `Vec<SocketAddr>`
     /// (e.g. the gateway's own parser, test fixtures) feed the endpoint-typed
     /// beacon/destination lists with `.into()`.
     fn from(addr: SocketAddr) -> Self {
-        Endpoint {
-            addr,
-            ttl: -1,
-            iface: None,
-        }
+        Endpoint::on(addr, None)
     }
 }
 
@@ -1884,6 +1905,30 @@ mod tests {
         assert_eq!(ported.addr, "224.0.2.3:9999".parse().unwrap());
         assert_eq!(ported.ttl, 5);
         assert_eq!(ported.iface.as_deref(), Some("eth0"));
+    }
+
+    /// A v6 group's `%scope` names its interface as `@iface` does, which
+    /// wins when both do; a unicast address keeps its scope.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn endpoint_takes_a_v6_groups_scope_as_its_interface() {
+        let map = super::super::IfaceMap::current();
+        let lo = map.index_of("lo");
+        let at = Endpoint::parse("[ff02::1:77]:45990@lo", 5076).unwrap();
+        assert_eq!(at.mcast_iface_v6(&map), lo);
+        for token in ["[ff02::1:77%lo]:45990", "[ff02::1:77%lo]:45990@lo"] {
+            assert_eq!(Endpoint::parse(token, 5076).as_ref(), Ok(&at), "{token}");
+        }
+        let group = "ff02::1:77".parse().unwrap();
+        let scoped = std::net::SocketAddrV6::new(group, 45990, 0, lo);
+        assert_eq!(Endpoint::from(SocketAddr::V6(scoped)), at);
+
+        let other = Endpoint::parse("[ff02::1:77%lo]:45990@nosuch", 5076).unwrap();
+        assert_eq!(other.iface.as_deref(), Some("nosuch"));
+
+        let unicast = Endpoint::parse("[fe80::1%lo]:45990", 5076).unwrap();
+        assert_eq!(unicast.iface, None);
+        assert!(matches!(unicast.addr, SocketAddr::V6(a) if a.scope_id() == lo));
     }
 
     /// A malformed entry fails with the `what()` pvxs's `SockEndpoint` throws.

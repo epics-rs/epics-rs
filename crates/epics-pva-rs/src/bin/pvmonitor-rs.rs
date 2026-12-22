@@ -175,8 +175,7 @@ async fn main() {
                         // snapshot; `marked` carries this update's
                         // server-marked changed leaves so Delta prints only
                         // them (`Value::imarked()`, datafmt.cpp:112-120). It is
-                        // `None` on the first update (full snapshot) so the
-                        // first Delta shows every leaf, like pvxs.
+                        // `None` on the first update, which prints every leaf.
                         let fmt = format::ValueFmt {
                             format: vfmt,
                             array_limit,

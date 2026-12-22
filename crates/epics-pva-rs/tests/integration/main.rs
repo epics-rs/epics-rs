@@ -47,6 +47,7 @@ mod b98_close_during_connect;
 mod b99_warm_get_after_destroy;
 mod blocking_resolver_pause;
 mod channel_counts_its_traffic;
+mod cli_delta_marks;
 mod cli_missing_pv_name_exit;
 mod cli_output_mode;
 mod cli_pvlist_bad_server;

@@ -168,8 +168,7 @@ fn scalar_array_type_name(st: ScalarType) -> &'static str {
 /// `fmt.show(mon.changed)`): a monitor update prints only the fields the
 /// server flagged changed, so `pvmonitor -M raw` emits the eight lines
 /// that moved rather than the whole structure again. `None` is C's
-/// default `BitSet().set(0)` — a GET, a PUT readback and an RPC reply
-/// carry no changed set and print everything.
+/// default `BitSet().set(0)`: everything prints.
 pub fn format_raw(
     pv_name: &str,
     desc: &FieldDesc,
@@ -236,7 +235,7 @@ impl<'a> Mask<'a> {
         }
     }
 
-    /// Does any marked leaf lie at or under `path`? — [`subtree_marked`].
+    /// Whether the field at `path` prints — [`subtree_marked`].
     fn covers(&self, path: &str) -> bool {
         subtree_marked(self.set, path)
     }
@@ -985,17 +984,18 @@ fn structure_to_json(
 /// `show.get(offset)` test each printer applies to a child.
 ///
 /// After `expandBS` a field prints when its own bit is set, when an
-/// ancestor's is, or when a descendant's is. `changed_bitset_to_marked_paths`
-/// already pushed an interior bit down to every descendant leaf, so the
-/// only direction left is upward: a container prints iff some marked leaf
-/// lies under it. Distinct from [`is_marked`], which is the exact-leaf test
-/// the Delta renderer wants.
+/// ancestor's is, or when a descendant's is.
 ///
 /// `None` is C's default `BitSet().set(0)` wildcard: everything prints.
 fn subtree_marked(marked: Option<&std::collections::HashSet<String>>, path: &str) -> bool {
     let Some(set) = marked else { return true };
-    set.iter()
-        .any(|p| p == path || (p.starts_with(path) && p.as_bytes().get(path.len()) == Some(&b'.')))
+    let under = |path: &str, top: &str| {
+        top.is_empty()
+            || path
+                .strip_prefix(top)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+    };
+    set.iter().any(|p| under(p, path) || under(path, p))
 }
 
 fn scalar_to_json(v: &ScalarValue) -> String {
@@ -1567,11 +1567,10 @@ pub fn format_info_value(pv_name: &str, peer: std::net::SocketAddr, desc: &Field
 /// a value (it walks the marked fields); with `value=None` it yields an
 /// empty string.
 ///
-/// `marked` selects which leaves the `Delta` format prints (pvxs
-/// `Value::imarked()`): `None` treats every present leaf as marked — a GET
-/// marks every field it returns, and a monitor's first update is full — while
-/// `Some(set)` restricts to the dotted leaf paths in `set` (a monitor's
-/// per-update changed-field set).
+/// `marked` is what the `Delta` format prints (pvxs `Value::imarked()`), as
+/// dotted paths. A path marks its field and everything under it, and the
+/// empty path marks the top: a structure gets a line of its own only when
+/// its own path is in the set. `None` is every leaf and no structure.
 pub fn format_value(
     desc: &FieldDesc,
     value: Option<&PvField>,
@@ -1943,21 +1942,15 @@ fn delta_top(
 
     delta_field(out, prefix, desc, value, verytop, fmt, marked, base_depth);
 
-    // datafmt.cpp:112-120: for a struct, emit each marked descendant leaf as
-    // its own flat dotted-path line (pvxs iterates `val.imarked()`).
+    // datafmt.cpp:112-120: for a struct, emit each marked descendant as its
+    // own flat dotted-path line (pvxs iterates `val.imarked()`).
     if let (FieldDesc::Structure { .. }, Some(PvField::Structure(_))) = (desc, value) {
-        let mut leaves: Vec<(String, &FieldDesc)> = Vec::new();
-        collect_leaves(desc, "", &mut leaves);
-        for (path, ldesc) in &leaves {
-            if !is_marked(marked, path) {
-                continue;
-            }
+        for (path, ldesc, lval) in marked_fields(desc, value, marked) {
             let cprefix = if verytop {
                 path.clone()
             } else {
                 format!("{prefix}.{path}")
             };
-            let lval = value.and_then(|v| value_at_path(v, path));
             delta_field(out, &cprefix, ldesc, lval, false, fmt, marked, base_depth);
         }
     }
@@ -1975,8 +1968,14 @@ fn delta_field(
     marked: Option<&std::collections::HashSet<String>>,
     base_depth: usize,
 ) {
-    // datafmt.cpp:19-20: at the very top, print nothing if nothing is marked.
-    if verytop && !any_marked(marked, desc) {
+    // datafmt.cpp:19-20: the top gets a line only when it is marked itself.
+    // pvxs and this crate's server mark the leaves; pvAccessCPP marks the top
+    // for a whole value.
+    let top_marked = match marked {
+        None => !matches!(desc, FieldDesc::Structure { .. }),
+        Some(set) => set.contains(""),
+    };
+    if verytop && !top_marked {
         return;
     }
     out.push_str(&pvxs_indent(base_depth));
@@ -2122,56 +2121,50 @@ fn delta_show_value(out: &mut String, value: Option<&PvField>, fmt: &ValueFmt) {
 
 // ── shared desc/value navigation ────────────────────────────────────────────
 
-/// Collect the dotted leaf paths of a descriptor in declaration order
-/// (pvxs flattens marked descendants via `imarked`). A plain `Structure` is
-/// a container — recurse into it; every other field (scalar, scalar-array,
-/// union, any, array-of-compound) is a leaf.
-fn collect_leaves<'a>(desc: &'a FieldDesc, prefix: &str, out: &mut Vec<(String, &'a FieldDesc)>) {
-    if let FieldDesc::Structure { fields, .. } = desc {
+/// The marked fields below a structure with their dotted paths and values,
+/// depth first (pvxs `Value::imarked`). The value is found beside its
+/// descriptor: a member name can hold a dot, so the path does not lead to it.
+///
+/// A marked structure marks every leaf under it, but not a structure under it
+/// (dataencode.cpp:467-476).
+fn marked_fields<'a>(
+    desc: &'a FieldDesc,
+    value: Option<&'a PvField>,
+    marked: Option<&std::collections::HashSet<String>>,
+) -> Vec<(String, &'a FieldDesc, Option<&'a PvField>)> {
+    fn walk<'a>(
+        desc: &'a FieldDesc,
+        value: Option<&'a PvField>,
+        prefix: &str,
+        whole: bool,
+        marked: Option<&std::collections::HashSet<String>>,
+        out: &mut Vec<(String, &'a FieldDesc, Option<&'a PvField>)>,
+    ) {
+        let FieldDesc::Structure { fields, .. } = desc else {
+            return;
+        };
         for (name, child) in fields {
-            let p = if prefix.is_empty() {
+            let path = if prefix.is_empty() {
                 name.clone()
             } else {
                 format!("{prefix}.{name}")
             };
-            match child {
-                FieldDesc::Structure { .. } => collect_leaves(child, &p, out),
-                _ => out.push((p, child)),
+            let cval = match value {
+                Some(PvField::Structure(s)) => s.get_field(name),
+                _ => None,
+            };
+            let own = !whole && marked.is_some_and(|set| set.contains(&path));
+            let is_struct = matches!(child, FieldDesc::Structure { .. });
+            if own || (whole && !is_struct) {
+                out.push((path.clone(), child, cval));
             }
+            walk(child, cval, &path, whole || own, marked, out);
         }
     }
-}
-
-/// Navigate a value by a dotted leaf path through nested structures.
-fn value_at_path<'a>(value: &'a PvField, path: &str) -> Option<&'a PvField> {
-    let mut cur = value;
-    for seg in path.split('.') {
-        match cur {
-            PvField::Structure(s) => cur = s.get_field(seg)?,
-            _ => return None,
-        }
-    }
-    Some(cur)
-}
-
-/// Whether a dotted leaf path is marked. `None` = every leaf is marked
-/// (a GET / a monitor's first update); `Some(set)` = only the listed paths.
-fn is_marked(marked: Option<&std::collections::HashSet<String>>, path: &str) -> bool {
-    match marked {
-        None => true,
-        Some(set) => set.contains(path),
-    }
-}
-
-/// pvxs `Value::isMarked(false)` at the very top: is any descendant leaf
-/// marked? `None` (all-marked) is true when the descriptor has any leaf.
-fn any_marked(marked: Option<&std::collections::HashSet<String>>, desc: &FieldDesc) -> bool {
-    let mut leaves = Vec::new();
-    collect_leaves(desc, "", &mut leaves);
-    match marked {
-        None => !leaves.is_empty() || !is_compound(desc),
-        Some(set) => leaves.iter().any(|(p, _)| set.contains(p)),
-    }
+    let mut out = Vec::new();
+    let whole = marked.is_none_or(|set| set.contains(""));
+    walk(desc, value, "", whole, marked, &mut out);
+    out
 }
 
 /// Element `(descriptor, value)` pairs of an array-of-compound field, used by
@@ -3617,8 +3610,8 @@ mod tests {
     }
 
     /// pvget `-F delta`: flat dotted-path lines, `path type = value`, with
-    /// every leaf shown when nothing restricts the marked set (a GET marks
-    /// every field it returns). Mirrors datafmt.cpp FmtDelta.
+    /// every leaf shown when nothing restricts the marked set. Mirrors
+    /// datafmt.cpp FmtDelta.
     #[test]
     fn pvxs_delta_nt_scalar_all_marked_golden() {
         let (desc, val) = nt_scalar_double(42.5, 0, 0);
@@ -3635,8 +3628,7 @@ mod tests {
         );
         assert_eq!(
             out,
-            "struct \"epics:nt/NTScalar:1.0\"\n\
-             value double = 42.5\n\
+            "value double = 42.5\n\
              timeStamp.secondsPastEpoch int64_t = 0\n\
              timeStamp.nanoseconds int32_t = 0\n\
              timeStamp.userTag int32_t = 0\n"
@@ -3701,8 +3693,7 @@ mod tests {
         );
         assert_eq!(
             out,
-            "struct \"epics:nt/NTNDArray:1.0\"\n\
-             attribute struct[]\n\
+            "attribute struct[]\n\
              attribute[0] struct \"epics:nt/NTAttribute:1.0\"\n\
              attribute[0].name string = \"ColorMode\"\n\
              attribute[0].value double = 1.5\n"
@@ -3710,9 +3701,7 @@ mod tests {
     }
 
     /// A restricted marked set (pvxs `imarked()` for a monitor's changed
-    /// fields) prints only those leaves under the top struct line. This is
-    /// the wiring point for the monitor changed-set; the formatter already
-    /// honours it.
+    /// fields) prints only those leaves.
     #[test]
     fn pvxs_delta_marked_subset_shows_only_marked() {
         let (desc, val) = nt_scalar_double(42.5, 0, 0);
@@ -3729,9 +3718,70 @@ mod tests {
             Some(&marked),
             0,
         );
+        assert_eq!(out, "value double = 42.5\n");
+    }
+
+    /// A structure gets a line of its own when the server marked the
+    /// structure itself, at the top and below it, and never because a field
+    /// under it is marked (datafmt.cpp:19-20, dataencode.cpp:467-476).
+    #[test]
+    fn pvxs_delta_names_a_structure_only_when_it_is_marked_itself() {
+        let (desc, val) = nt_scalar_double(42.5, 0, 0);
+        let delta = |paths: &[&str]| {
+            let fmt = ValueFmt {
+                format: ValueFormat::Delta,
+                array_limit: 0,
+                show_value: true,
+            };
+            let marked = paths.iter().map(|p| p.to_string()).collect();
+            format_value(&desc, Some(&val), &fmt, Some(&marked), 0)
+        };
+        let stamp = "timeStamp.secondsPastEpoch int64_t = 0\n\
+                     timeStamp.nanoseconds int32_t = 0\n\
+                     timeStamp.userTag int32_t = 0\n";
+
         assert_eq!(
-            out,
-            "struct \"epics:nt/NTScalar:1.0\"\nvalue double = 42.5\n"
+            delta(&[""]),
+            format!("struct \"epics:nt/NTScalar:1.0\"\nvalue double = 42.5\n{stamp}")
+        );
+        assert_eq!(
+            delta(&["timeStamp"]),
+            format!("timeStamp struct \"time_t\"\n{stamp}")
+        );
+        assert_eq!(
+            delta(&["timeStamp.userTag"]),
+            "timeStamp.userTag int32_t = 0\n"
+        );
+        assert_eq!(delta(&[]), "");
+    }
+
+    #[test]
+    fn pvxs_delta_prints_the_value_of_a_member_with_a_dot_in_its_name() {
+        let int = FieldDesc::Scalar(ScalarType::Int);
+        let inner = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("b.c".into(), int.clone())].into(),
+        };
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![("a.b".into(), int), ("s".into(), inner)].into(),
+        };
+        let mut nested = PvStructure::new("");
+        nested
+            .fields
+            .push(("b.c".into(), PvField::Scalar(ScalarValue::Int(6))));
+        let mut root = PvStructure::new("");
+        root.fields
+            .push(("a.b".into(), PvField::Scalar(ScalarValue::Int(5))));
+        root.fields.push(("s".into(), PvField::Structure(nested)));
+        let fmt = ValueFmt {
+            format: ValueFormat::Delta,
+            array_limit: 0,
+            show_value: true,
+        };
+        assert_eq!(
+            format_value(&desc, Some(&PvField::Structure(root)), &fmt, None, 0),
+            "a.b int32_t = 5\ns.b.c int32_t = 6\n"
         );
     }
 

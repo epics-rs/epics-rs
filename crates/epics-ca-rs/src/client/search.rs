@@ -1207,8 +1207,8 @@ fn release_governed(state: &mut SearchEngineState, now: Instant) {
 /// entry — only `EPICS_CA_NAME_SERVERS` entries get one), `send_errors`
 /// keys the libca `_lastError` suppression by those same destinations, and
 /// `prev_drops_per_iface` keys the `SO_RXQ_OVFL` transition log by the
-/// address of the socket that received the datagram. None of the three survives the
-/// socket's absence.
+/// address of the socket that received the datagram. None of the three
+/// survives the socket's absence.
 pub(super) struct UdpTransport {
     socket: SearchUdpSocket,
     dests: SearchDests,
@@ -1381,8 +1381,8 @@ impl SearchTransport {
         }
     }
 
-    /// `select!` arm: the next SEARCH reply datagram, with its receiving-NIC
-    /// metadata and that NIC's kernel drop counter.
+    /// `select!` arm: the next SEARCH reply datagram, with the address and
+    /// the kernel drop counter of the socket that received it.
     ///
     /// Parks forever without a UDP transport — the degradation shape the
     /// PVA client's optional beacon socket already used, and the reason the
@@ -1408,15 +1408,11 @@ impl SearchTransport {
         }
     }
 
-    /// Record this NIC's `SO_RXQ_OVFL` counter and log the transitions —
-    /// pvxs `udp_collector.cpp:55-67` logs at debug on
+    /// Record a receiving socket's `SO_RXQ_OVFL` counter and log the
+    /// transitions — pvxs `udp_collector.cpp:55-67` logs at debug on
     /// `prev != current && current != 0`.
     ///
-    /// `iface_ip` is `None` when the receive path does not report which NIC a
-    /// datagram arrived on, which is every single-socket receive path. There
-    /// is nothing to key the counter under then, so the datagram carries no
-    /// drop record — as opposed to keying every NIC's drops under one
-    /// stand-in address, which would report transitions that did not happen.
+    /// `iface_ip` is `None` on a backend that reports no drop counter.
     fn note_drops(&mut self, iface_ip: Option<Ipv4Addr>, drops: u32) {
         let Some(iface_ip) = iface_ip else { return };
         match self {

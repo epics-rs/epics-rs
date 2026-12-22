@@ -133,8 +133,18 @@ serves plain TCP only (`BlockingPvaServer`, `ReactorPvaServer` and
 `BoundPva`, the ones RTEMS runs).
 
 `with_env` and `with_tls_env` refuse a TLS option whose value they cannot
-read, such as `disable_plaintext=on` or `client_cert=yes`: the server would be
-less strict than its site asked. pvxs logs and ignores one.
+read, such as `disable_plaintext=on` or `client_cert=yes`, and unknown options
+that stand for one of the two above, such as `clientcert=require` or
+`client cert = require`: the server would be less strict than its site asked.
+The unknown options are read together as one text, in which any run of blanks
+and punctuation, or nothing, may stand for the `_` and for the `=`. They stand
+for one of the two if its name is anywhere in that text, if at most two letters,
+inserted, dropped, changed or swapped with their neighbour, turn a part of it
+into the name, or if `plain` is in it. Options are separated by whitespace:
+`a=b,disable_plaintext=true` is one option, and is refused. `client_cert` and
+`disable_plaintext` are thus in force where they are written, or the server does
+not start. pvxs logs and ignores both kinds. Any other unknown option is logged
+and ignored here too, so that a newer pvxs's options do not stop this server.
 
 ## Threading
 

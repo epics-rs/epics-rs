@@ -949,7 +949,8 @@ impl ServerTlsOptions {
     /// tokens between whitespace, the later of two counts, and a key it does
     /// not know is logged and ignored. A value it does not know pvxs ignores
     /// too; here it is an error, as each option is a protection someone asked
-    /// for.
+    /// for, and so is what is left of the text when it names one of the two, for
+    /// the same reason. Case, `-` for `_` and quotes make no other key of one.
     ///
     /// `disable_plaintext` is on no branch of upstream pvxs. It takes `true`
     /// and `false`, and what pvxs's `parse_bool` (`config.cpp:276-287`) takes:
@@ -957,10 +958,13 @@ impl ServerTlsOptions {
     pub(crate) fn from_env() -> Result<Self, String> {
         let (options, variable) = server_tls_options_and_variable();
         let mut read = Self::default();
+        let mut unknown = Vec::new();
         for option in options.split_ascii_whitespace() {
             let (key, value) = option.split_once('=').unwrap_or((option, ""));
+            let [key, value] = [key, value].map(|s| s.trim_matches(['"', '\'']));
+            let key = key.to_ascii_lowercase().replace('-', "_");
             let is = |spellings: &[&str]| spellings.iter().any(|s| value.eq_ignore_ascii_case(s));
-            let (setting, known, expected) = match key {
+            let (setting, known, usage) = match key.as_str() {
                 "client_cert" => (
                     &mut read.require_client_cert,
                     match value {
@@ -968,7 +972,7 @@ impl ServerTlsOptions {
                         "optional" => Some(false),
                         _ => None,
                     },
-                    "require or optional",
+                    CLIENT_CERT_OPTION,
                 ),
                 "disable_plaintext" => (
                     &mut read.disable_plaintext,
@@ -977,24 +981,87 @@ impl ServerTlsOptions {
                         _ if is(&["false", "no", "0"]) => Some(false),
                         _ => None,
                     },
-                    "true or false",
+                    DISABLE_PLAINTEXT_OPTION,
                 ),
                 _ => {
-                    crate::pvxs_log::log(
-                        crate::pvxs_log::CONFIG,
-                        crate::pvxs_log::Level::Warn,
-                        format_args!("{variable}: ignore unknown TLS option key {option}"),
-                    );
+                    unknown.push(option);
                     continue;
                 }
             };
-            *setting =
-                Some(known.ok_or_else(|| {
-                    format!("{variable}: the value of `{option}` is not {expected}")
-                })?);
+            *setting = Some(known.ok_or_else(|| {
+                format!(
+                    "{variable}: cannot read the value of `{option}`: use `{usage}`. \
+                     {OPTIONS_SEPARATED}"
+                )
+            })?);
+        }
+        if let Some(meant) = misspelt_tls_option(&unknown) {
+            return Err(format!(
+                "{variable}: unknown TLS option `{}`: did you mean `{meant}`? {OPTIONS_SEPARATED}",
+                unknown.join(" ")
+            ));
+        }
+        for option in unknown {
+            crate::pvxs_log::log(
+                crate::pvxs_log::CONFIG,
+                crate::pvxs_log::Level::Warn,
+                format_args!("{variable}: ignore unknown TLS option key {option}"),
+            );
         }
         Ok(read)
     }
+}
+
+const CLIENT_CERT_OPTION: &str = "client_cert=require|optional";
+const DISABLE_PLAINTEXT_OPTION: &str = "disable_plaintext=true|false";
+
+const OPTIONS_SEPARATED: &str = "Options are separated by blanks";
+
+/// The one of the two options that the `unknown` ones, read as one text, stand
+/// for. Whatever is no letter or digit may stand for the `_` of a name or its
+/// `=`: a name counts wherever its letters follow each other, and so do whole
+/// words that two letters or fewer turn into it. `plain` stands for
+/// `disable_plaintext`: pvxs has none. Any other option may be a newer pvxs's.
+fn misspelt_tls_option(unknown: &[&str]) -> Option<&'static str> {
+    let text = unknown.join(" ").to_lowercase();
+    let words: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let letters = |s: &str| s.chars().collect::<Vec<_>>();
+    let means = |name: &str| {
+        let name = name.replace('_', "");
+        let is_near = |run: &[&str]| is_within_edits(2, &letters(&run.concat()), &letters(&name));
+        words.concat().contains(&name)
+            || (1..=name.len()).any(|count| words.windows(count).any(is_near))
+    };
+    if means("client_cert") {
+        Some(CLIENT_CERT_OPTION)
+    } else if means("disable_plaintext") || text.contains("plain") {
+        Some(DISABLE_PLAINTEXT_OPTION)
+    } else {
+        None
+    }
+}
+
+/// Whether `edits` letters inserted, dropped, changed or swapped with their
+/// neighbour, or fewer, turn `a` into `b`.
+fn is_within_edits(edits: usize, a: &[char], b: &[char]) -> bool {
+    let same = a.iter().zip(b).take_while(|(a, b)| a == b).count();
+    let (a, b) = (&a[same..], &b[same..]);
+    if a.is_empty() && b.is_empty() {
+        return true;
+    }
+    let Some(left) = edits.checked_sub(1) else {
+        return false;
+    };
+    let after = |dropped: usize, inserted: usize| {
+        a.len() >= dropped
+            && b.len() >= inserted
+            && is_within_edits(left, &a[dropped..], &b[inserted..])
+    };
+    let swapped = matches!((a, b), ([a, c, ..], [b, d, ..]) if a == d && c == b);
+    after(1, 0) || after(0, 1) || after(1, 1) || (swapped && after(2, 2))
 }
 
 /// `disable_plaintext` in the server TLS options
@@ -2611,6 +2678,16 @@ mod tests {
             ("disable_plaintext=false", options(None, off)),
             ("disable_plaintext=no", options(None, off)),
             ("disable_plaintext=0", options(None, off)),
+            ("DISABLE_PLAINTEXT=true", options(None, on)),
+            ("Disable-Plaintext=yes", options(None, on)),
+            ("\"disable_plaintext\"='true'", options(None, on)),
+            ("'disable-plaintext=no'", options(None, off)),
+            ("Client_Cert=require", options(on, None)),
+            ("client-cert=\"optional\"", options(off, None)),
+            (
+                "\"client_cert=require disable_plaintext=true\"",
+                options(on, on),
+            ),
             (
                 "client_cert=require\t disable_plaintext=yes",
                 options(on, on),
@@ -2640,9 +2717,12 @@ mod tests {
             "disable_plaintext",
             "client_cert=yes",
             "client_cert=required",
+            "client_cert=requre",
             "client_cert=Require",
             "client_cert",
             "client_cert=require,disable_plaintext=true",
+            "Client-Cert=yes",
+            "disable_plaintext='on'",
         ] {
             let value = format!("{option} client_cert=optional disable_plaintext=no");
             let refused = tls_options(&value).0.expect_err(option);
@@ -2652,18 +2732,227 @@ mod tests {
         }
     }
 
+    /// A blank before the value leaves the option without one.
+    #[test]
+    fn a_tls_option_apart_from_its_value_is_told_how_to_write_it() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        for (options, usage) in [
+            ("client_cert require", "client_cert=require|optional"),
+            ("client_cert = require", "client_cert=require|optional"),
+            ("client_cert= require", "client_cert=require|optional"),
+            ("disable_plaintext true", "disable_plaintext=true|false"),
+            ("disable_plaintext = true", "disable_plaintext=true|false"),
+            ("disable_plaintext= true", "disable_plaintext=true|false"),
+            ("disable_plaintext", "disable_plaintext=true|false"),
+        ] {
+            let refused = tls_options(options).0.expect_err(options);
+            assert!(refused.contains(&format!("`{usage}`")), "{refused}");
+        }
+    }
+
+    /// Up to two letters inserted, dropped, changed or swapped, any option with
+    /// the name in it and any key about plaintext.
+    #[test]
+    fn a_misspelt_tls_option_key_is_told_the_right_spelling() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        let cert = "client_cert=require|optional";
+        let plaintext = "disable_plaintext=true|false";
+        for (option, meant) in [
+            ("clientcert=require", cert),
+            ("client_certs=require", cert),
+            ("client_cart=require", cert),
+            ("cleint_cert=require", cert),
+            ("cleint_cret=require", cert),
+            ("cleintcret=require", cert),
+            ("Clien-Certs=require", cert),
+            ("lient_cer=optional", cert),
+            ("client\u{2011}cert=require", cert),
+            ("client_certfo", cert),
+            ("client_certfor=require", cert),
+            ("client_cert:require", cert),
+            ("\"client_cert\":\"require\"", cert),
+            ("client_certificate=require", cert),
+            ("Client-Certificate=require", cert),
+            ("no_client_cert=require", cert),
+            ("disable_palintext=true", plaintext),
+            ("dissable_palintext=true", plaintext),
+            ("disabelpalintext=true", plaintext),
+            ("Disable-Plain-Text=true", plaintext),
+            ("disable_plaintext:true", plaintext),
+            ("\"disable_plaintext\":true", plaintext),
+            ("no_plaintext=true", plaintext),
+            ("cleint cert=require", cert),
+            ("client certs = require", cert),
+            ("no client cret require", cert),
+            ("cleint=cert=require", cert),
+            ("disabel palintext = true", plaintext),
+            ("disable=palintext true", plaintext),
+            ("disable = plain = true", plaintext),
+            ("no=plaintext", plaintext),
+            ("PLAINTEXT=no", plaintext),
+            ("a=b,disable_palintext=true", plaintext),
+        ] {
+            let refused = tls_options(option).0.expect_err(option);
+            assert!(refused.contains(&format!("`{option}`")), "{refused}");
+            assert!(refused.contains("EPICS_PVAS_TLS_OPTIONS"), "{refused}");
+            assert!(refused.contains(&format!("mean `{meant}`?")), "{refused}");
+            assert_eq!(server_tls_disable_plaintext_opt(), Some(true), "{option}");
+        }
+    }
+
+    /// Whatever stands between the options, `client_cert` and
+    /// `disable_plaintext` are in force where they are written, or the server
+    /// does not start.
+    #[test]
+    fn a_tls_option_that_is_written_is_in_force_or_refused() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        let orders: [&[usize]; 15] = [
+            &[0],
+            &[1],
+            &[2],
+            &[0, 1],
+            &[1, 0],
+            &[0, 2],
+            &[2, 0],
+            &[1, 2],
+            &[2, 1],
+            &[0, 1, 2],
+            &[0, 2, 1],
+            &[1, 0, 2],
+            &[1, 2, 0],
+            &[2, 0, 1],
+            &[2, 1, 0],
+        ];
+        let spellings = [
+            ["client_cert", "disable_plaintext", "on_expiration"],
+            ["Client-Cert", "DISABLE-PLAINTEXT", "Client-Key"],
+        ];
+        let values = ["require", "true", "standby"];
+        let quotings: [fn(&str, &str) -> String; 5] = [
+            |key, value| format!("{key}={value}"),
+            |key, value| format!("\"{key}={value}\""),
+            |key, value| format!("'{key}'={value}"),
+            |key, value| format!("{key}=\"{value}\""),
+            |key, value| format!("\"{key}\"='{value}'"),
+        ];
+        for order in orders {
+            for names in spellings {
+                for quoted in quotings {
+                    for separator in [" ", "\t", " \t ", ",", ", ", ";", ":", "=", "/", "|", ""] {
+                        let written: Vec<_> =
+                            order.iter().map(|&i| quoted(names[i], values[i])).collect();
+                        let text = written.join(separator);
+                        let on = |i| order.contains(&i).then_some(true);
+                        let want = options(on(0), on(1));
+                        match tls_options(&text).0 {
+                            Ok(read) => assert_eq!(read, want, "{text:?}"),
+                            Err(refused) => {
+                                let blank = separator.trim_ascii().is_empty();
+                                let readable = blank && !separator.is_empty();
+                                assert!(!readable && order.len() > 1, "{text:?}: {refused}");
+                                assert!(refused.contains("separated by blanks"), "{refused}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The names with something else for the `_`, and with anything around the
+    /// `=`, alone and among other options.
+    #[test]
+    fn a_tls_option_with_another_separator_is_in_force_or_refused() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
+            return;
+        }
+        let separators = [
+            "_", " ", "\t", "   ", " \t ", "", "-", "--", " - ", "_ ", " _", "=", " = ", ":", ": ",
+            ".", ",", ", ", ";", "|", "/", " / ", "+", "\\", "\\_", "\"", "' '", "\n", "\u{b}",
+            "\u{a0}", "\u{2011}", "\u{3000}", " /", "//",
+        ];
+        let assigns = [
+            "=", " =", "= ", " = ", "\t=\t", "   =", "==", " ", "\t", ":", " : ", ": ", "-", "/",
+            "",
+        ];
+        let among = [
+            ("", ""),
+            ("on_expiration=standby ", ""),
+            ("", " on_expiration=standby"),
+            ("on_expiration = standby\t", "  no_stapling"),
+            ("client_key=x ", " client_key=x"),
+            ("client_cert=optional disable_plaintext=no ", ""),
+            ("crl=/etc/pki/crl.pem ", " crl = /etc/pki/crl.pem"),
+            ("on_expiration=standby,", ",no_stapling"),
+            ("on_expiration=standby", ""),
+        ];
+        let mut spellings = Vec::new();
+        for (first, last, value) in [
+            ("client", "cert", "require"),
+            ("CLIENT", "Cert", "'require'"),
+            ("disable", "plaintext", "true"),
+            ("Disable", "PlainText", "\"yes\""),
+        ] {
+            for separator in separators {
+                let name = [first, separator, last].concat();
+                spellings.extend(assigns.map(|assign| [&name, assign, value].concat()));
+            }
+        }
+        let mut in_force = 0;
+        for spelling in &spellings {
+            for (before, after) in among {
+                let text = [before, spelling, after].concat();
+                match tls_options(&text).0 {
+                    Ok(read) => {
+                        let asked = [read.require_client_cert, read.disable_plaintext];
+                        assert!(asked.contains(&Some(true)), "{text:?}");
+                        in_force += 1;
+                    }
+                    Err(refused) => assert!(refused.contains("separated by blanks"), "{refused}"),
+                }
+            }
+        }
+        // `_` or `-`, and `=`, in each name, before nothing or a blank.
+        assert_eq!(in_force, 2 * 4 * 7);
+    }
+
     #[test]
     fn a_tls_option_key_that_is_not_known_is_logged_and_ignored() {
         if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_OPTIONS", "")]) {
             return;
         }
-        for option in ["disable-plaintext=yes", "no_client_cert=require", "tls"] {
+        for option in [
+            "on_expiration=standby",
+            "clnt_crt=require",
+            "clntcrt=require",
+            "client_key=require",
+            "disable_plntxt=true",
+            "cert",
+            "tls",
+            "cert=client",
+            "crl=/etc/pki/crl.pem",
+        ] {
             let (read, logged) = tls_options(option);
             assert_eq!(read, Ok(options(None, None)), "{option}");
             let [line] = &logged[..] else {
                 panic!("one warning, not {logged:?}");
             };
             assert!(line.contains(option), "{line}");
+        }
+        for (options, warnings) in [
+            ("on expiration = standby client key = require", 8),
+            ("client_key=x\tcert=y  no_stapling", 3),
+            ("crl = /etc/pki/crl.pem", 3),
+        ] {
+            let (read, logged) = tls_options(options);
+            assert_eq!(read, Ok(self::options(None, None)), "{options}");
+            assert_eq!(logged.len(), warnings, "{logged:?}");
         }
     }
 

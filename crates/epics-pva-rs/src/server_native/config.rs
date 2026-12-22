@@ -672,19 +672,29 @@ mod tests {
     #[test]
     fn a_tls_option_that_cannot_be_read_is_an_error() {
         if own_process::rerun_with_env(&[
-            ("EPICS_PVAS_TLS_OPTIONS", Some("disable_plaintext=on")),
+            ("EPICS_PVAS_TLS_OPTIONS", Some("")),
             ("EPICS_PVAS_TLS_KEYCHAIN", None),
             ("EPICS_PVA_TLS_KEYCHAIN", None),
         ]) {
             return;
         }
-        for load in [PvaServerConfig::with_env, PvaServerConfig::with_tls_env] {
-            let refused = load(PvaServerConfig::isolated()).err().unwrap();
-            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
-            assert!(
-                refused.to_string().contains("`disable_plaintext=on`"),
-                "{refused}"
-            );
+        for option in [
+            "disable_plaintext=on",
+            "no_plaintext=true",
+            "client_cert=requre",
+            "client_cert:require",
+            "disable_plaintext:true",
+            "disable_plaintext",
+            "clientcert=require",
+        ] {
+            // SAFETY: no other thread of the child reads the environment.
+            unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", option) };
+            for load in [PvaServerConfig::with_env, PvaServerConfig::with_tls_env] {
+                let refused = load(PvaServerConfig::isolated()).err().unwrap();
+                assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+                let what = refused.to_string();
+                assert!(what.contains(&format!("`{option}`")), "{what}");
+            }
         }
     }
 

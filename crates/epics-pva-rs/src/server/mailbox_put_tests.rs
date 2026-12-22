@@ -86,3 +86,97 @@ async fn concurrent_puts_of_different_fields_both_stand() {
         assert_eq!(leaf(&now, "alarm.severity"), int(i), "round {i}");
     }
 }
+
+/// The type a client opened the PV with outlives a PUT, for a GET and for a
+/// monitor that was open before it.
+#[epics_macros_rs::epics_test]
+async fn a_put_keeps_the_type_the_pv_is_served_with() {
+    use ScalarValue as S;
+    use TypedScalarArray as T;
+    let scalar = PvField::Scalar;
+    let array = PvField::ScalarArrayTyped;
+    for (held, path, sent) in [
+        (EpicsValue::Double(0.0), "value", scalar(S::Double(1.5))),
+        (EpicsValue::Float(0.0), "value", scalar(S::Float(1.5))),
+        (EpicsValue::Int64(0), "value", scalar(S::Long(-5))),
+        (EpicsValue::UInt64(0), "value", scalar(S::ULong(u64::MAX))),
+        (EpicsValue::Long(0), "value", scalar(S::Int(-5))),
+        (EpicsValue::ULong(0), "value", scalar(S::UInt(u32::MAX))),
+        (EpicsValue::Short(0), "value", scalar(S::Short(-5))),
+        (EpicsValue::UShort(0), "value", scalar(S::UShort(u16::MAX))),
+        (EpicsValue::Char(0), "value", scalar(S::Byte(-5))),
+        (EpicsValue::UChar(0), "value", scalar(S::UByte(200))),
+        (EpicsValue::Enum(0), "value.index", int(2)),
+        (
+            EpicsValue::String("".into()),
+            "value",
+            scalar(S::String("5".into())),
+        ),
+        (
+            EpicsValue::UShortArray(vec![1].into()),
+            "value",
+            array(T::UShort(vec![7, u16::MAX].into())),
+        ),
+        (
+            EpicsValue::ULongArray(vec![1].into()),
+            "value",
+            array(T::UInt(vec![7, u32::MAX].into())),
+        ),
+        (
+            EpicsValue::UCharArray(vec![1].into()),
+            "value",
+            array(T::UByte(vec![7, 200].into())),
+        ),
+        (
+            EpicsValue::EnumArray(vec![1].into()),
+            "value",
+            array(T::Int(vec![7, 2].into())),
+        ),
+        (
+            EpicsValue::ShortArray(vec![1].into()),
+            "value",
+            array(T::Short(vec![].into())),
+        ),
+    ] {
+        let case = format!("{held:?}");
+        let source = mailbox(held).await;
+        let desc = source.get_introspection(PV.as_bytes()).await;
+        let mut monitor = source.subscribe(PV.as_bytes()).await.unwrap();
+
+        // Twice: a first PUT that changed the type refuses the second.
+        for _ in 0..2 {
+            put(&source, &[(path, sent.clone())]).await.expect(&case);
+        }
+
+        assert_eq!(
+            source.get_introspection(PV.as_bytes()).await,
+            desc,
+            "{case}"
+        );
+        assert_eq!(leaf(&get(&source).await, path), sent, "{case}");
+        let mut update = monitor.recv().await.unwrap();
+        while leaf(&update, path) != sent {
+            update = monitor.recv().await.unwrap();
+        }
+    }
+}
+
+/// A value the held type cannot take leaves the PV as it was.
+#[epics_macros_rs::epics_test]
+async fn a_put_of_another_shape_is_refused() {
+    let doubles = PvField::ScalarArrayTyped(TypedScalarArray::Double(vec![2.0].into()));
+    let text = PvField::Scalar(ScalarValue::String("abc".into()));
+    for (held, sent) in [
+        (EpicsValue::Double(1.0), doubles),
+        (EpicsValue::DoubleArray(vec![1.0].into()), double(2.0)),
+        (EpicsValue::Double(1.0), text),
+    ] {
+        let source = mailbox(held.clone()).await;
+        let refused = source.put_value(PV.as_bytes(), sent.clone()).await;
+        assert!(refused.is_err(), "{sent:?} into {held:?}");
+        assert_eq!(
+            leaf(&get(&source).await, "value"),
+            crate::leaf_convert::epics_value_to_pv_leaf(&held)
+        );
+    }
+}

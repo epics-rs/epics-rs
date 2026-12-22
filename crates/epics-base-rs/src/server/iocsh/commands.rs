@@ -3532,13 +3532,16 @@ impl CaChannel {
         [self.record_name.as_bytes(), b".", self.field.as_bytes()].concat()
     }
 
-    /// C `dbChannel_put(chan, ..., 1)` (`dbChannel.h:295`), which is `dbPut`:
-    /// it writes the field and runs its `special`, and it does NOT process the
-    /// record — that is `dbPutField`, and `pft` does not call it. `Err` is C's
+    /// C `dbChannel_put(chan, ..., 1)` (`db_access.c:820`), a `dbPutField`:
+    /// `DISP` refuses it and a `pp` field processes its record. `false` is C's
     /// negative status, which `pft` prints as its `failed` fragment.
     fn put(&self, ctx: &CommandContext, value: EpicsValue) -> bool {
-        ctx.block_on(async { ctx.db().put_pv(&self.pv_name(), value).await })
-            .is_ok()
+        ctx.block_on(ctx.db().put_record_field_from_ca_no_notify(
+            &self.record_name,
+            &self.field,
+            value,
+        ))
+        .is_ok()
     }
 
     /// Re-read the field, so the next [`Self::get`] answers what C's next
@@ -9930,6 +9933,38 @@ record(lso, "SOD") { field(SIZV, "128") }
         assert!(out.ends_with("DBR_ENUM\t12 \n\n"), "got:\n{out}");
     }
 
+    /// C `dbChannel_put` is `dbPutField` for every type (`db_access.c:820`):
+    /// each rung on a `pp` field processes the record, one on another field
+    /// does not, and `DISP` refuses the put. As `softIoc` leaves the records.
+    #[test]
+    fn pft_processes_the_record_it_puts_to() {
+        let (db, ctx) = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pft.db");
+        std::fs::write(
+            &path,
+            "record(ao, \"R:A\") { field(FLNK, \"R:N\") }\n\
+             record(calc, \"R:N\") { field(CALC, \"VAL+1\") }\n",
+        )
+        .unwrap();
+        run_cmd(&ctx, "dbLoadRecords", &[path.to_str().unwrap()]);
+        ctx.block_on(async { db.ioc_init().await });
+
+        let count = || db.get_pv("R:N").unwrap().to_f64();
+        run_cmd(&ctx, "pft", &["R:A", "5"]);
+        assert_eq!(count(), Some(7.0), "one process a rung");
+        run_cmd(&ctx, "pft", &["R:A.HIHI", "30"]);
+        assert_eq!(count(), Some(14.0), "HIHI is pp");
+        run_cmd(&ctx, "pft", &["R:A.HYST", "1"]);
+        assert_eq!(count(), Some(14.0), "HYST is not");
+
+        run_cmd(&ctx, "dbpf", &["R:A.DISP", "1"]);
+        let out = run_cmd(&ctx, "pft", &["R:A", "6"]);
+        assert_eq!(out.matches(" failed ").count(), 7, "got:\n{out}");
+        assert_eq!(count(), Some(14.0));
+        assert_eq!(db.get_pv("R:A").unwrap().to_f64(), Some(5.0));
+    }
+
     /// A put the database refuses prints C's un-terminated `"\n\t failed "`
     /// fragment and the GET that follows continues that same line
     /// (`db_test.c:122-125`).
@@ -14066,7 +14101,7 @@ record(ai, "SIM:C") { field(VAL, "1") }
         };
         shown("dbtgf", &["R:CO.B"], "DBF_DOUBLE:         2.5");
         shown("gft", &["R:CO.B"], "DBR_DOUBLE\t2.5000");
-        shown("pft", &["R:CO.B", "4"], "DBR_DOUBLE\t4.0000");
+        shown("pft", &["R:CO.B", "4"], "DBR_DOUBLE\t2.5000");
         shown(
             "dbtpf",
             &["R:CO.B", "4"],

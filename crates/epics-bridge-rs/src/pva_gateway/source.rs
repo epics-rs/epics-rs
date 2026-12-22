@@ -36,7 +36,7 @@ use epics_pva_rs::client::{AssertedIdentity, MarkedRead, PvaClient};
 use epics_pva_rs::client_native::ops_v2::{PutError, PutSession, RpcArg, RpcError};
 use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::BitSet;
-use epics_pva_rs::pv_request::PvRequestBuilder;
+use epics_pva_rs::pv_request::{PvRequest, PvRequestBuilder};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, RpcReply};
 use epics_pva_rs::server_native::source::{
     AccessChecked, ChannelContext, ChannelControl, ChannelSource, FlatRead, MonitorStream, OpError,
@@ -1609,7 +1609,7 @@ impl GatewayChannelSource {
     fn put_sink(
         &self,
         desc: Arc<FieldDesc>,
-        pv_request: Option<Arc<PvField>>,
+        pv_request: Option<PvRequest>,
         session: Option<OpenPut>,
     ) -> GatewayPutSink {
         GatewayPutSink {
@@ -1637,7 +1637,8 @@ impl GatewayChannelSource {
         let name = checked.pv_name().clone();
         let mut call = self.policy.forward(checked, ctx, Right::Rpc)?;
         let client = self.identities.lease(ctx)?;
-        let pv_request = ctx.and_then(|ctx| ctx.pv_request.as_deref());
+        let pv_request = ctx.and_then(|ctx| ctx.pv_request.as_ref());
+        let pv_request = pv_request.map(PvRequest::to_send);
         let answered = async {
             loop {
                 let opened = |upstream: String| {
@@ -1667,10 +1668,10 @@ impl GatewayChannelSource {
     async fn opened_put(
         &self,
         call: &mut Forward<'_>,
-        pv_request: Option<Arc<PvField>>,
+        pv_request: Option<PvRequest>,
     ) -> Result<GatewayPutSink, OpError> {
         let lease = &self.identities.lease(call.ctx)?;
-        let request = pv_request.as_deref();
+        let request = pv_request.as_ref();
         let open = self
             .policy
             .follow(call, |upstream| OpenPut::open(lease, upstream, request))
@@ -1691,7 +1692,11 @@ impl GatewayChannelSource {
         let mut call = self.policy.forward(checked, ctx, Right::Put)?;
         let pv_request = match ctx.and_then(|ctx| ctx.pv_request.clone()) {
             Some(request) => request,
-            None => Arc::new(PvRequestBuilder::new().field("value").build().to_pv_field()),
+            None => PvRequestBuilder::new()
+                .field("value")
+                .build()
+                .to_pv_field()
+                .into(),
         };
         let mut sink = self.opened_put(&mut call, Some(pv_request)).await?;
         let (delta, changed) = whole_value_delta(&sink.desc, value)?;
@@ -1779,7 +1784,7 @@ impl GatewayChannelSource {
         &self,
         cache: Arc<ChannelCache>,
         name: &str,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
         queue_size: u32,
     ) -> Result<
         Option<(
@@ -1828,7 +1833,7 @@ impl GatewayChannelSource {
         &self,
         cache: Arc<ChannelCache>,
         name: &str,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
         queue_size: u32,
         item: fn(epics_pva_rs::server_native::MonitorUpdate) -> Option<T>,
     ) -> Result<Option<(Option<SourceRead>, MonitorRing<T>)>, OpError> {
@@ -1919,7 +1924,7 @@ struct GatewayPutSink {
     /// pool's bound covers the identities its ops use.
     identities: UpstreamIdentities,
     policy: Arc<SourcePolicy>,
-    pv_request: Option<Arc<PvField>>,
+    pv_request: Option<PvRequest>,
     /// The op's type: the upstream PUT op's, as the session opened at the
     /// downstream INIT gave it, or the channel's when the ACF refused the
     /// peer WRITE then and no session was opened.
@@ -1943,9 +1948,9 @@ impl OpenPut {
     async fn open(
         lease: &UpstreamLease,
         name: String,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
     ) -> Result<Self, OpError> {
-        let open = lease.pvput_open(&name, pv_request);
+        let open = lease.pvput_open(&name, pv_request.map(PvRequest::to_send));
         let session = lease.opened(&name, open).await?;
         Ok(Self {
             name,
@@ -1983,7 +1988,7 @@ impl GatewayPutSink {
                 }
                 continue;
             }
-            let open = OpenPut::open(lease, call.upstream.clone(), self.pv_request.as_deref());
+            let open = OpenPut::open(lease, call.upstream.clone(), self.pv_request.as_ref());
             if let Some(open) = self.policy.while_forwarded(call, open).await? {
                 let open = open?;
                 if **open.session.introspection() != *self.desc {
@@ -2698,7 +2703,7 @@ impl ChannelSource for GatewayChannelSource {
         let open = self.subscribe_inner(
             self.cache.clone(),
             &name,
-            ctx.pv_request.as_deref(),
+            ctx.pv_request.as_ref(),
             opts.queue_size,
             plain_value,
         );
@@ -2724,7 +2729,7 @@ impl ChannelSource for GatewayChannelSource {
         let open = self.subscribe_raw_inner(
             self.cache.clone(),
             &name,
-            ctx.pv_request.as_deref(),
+            ctx.pv_request.as_ref(),
             opts.queue_size,
         );
         self.open_while_readable(&checked, &ctx, open)
@@ -2762,7 +2767,7 @@ impl ChannelSource for GatewayChannelSource {
         let open = self.subscribe_inner(
             self.cache.clone(),
             &name,
-            ctx.pv_request.as_deref(),
+            ctx.pv_request.as_ref(),
             opts.queue_size,
             Some,
         );
@@ -2817,7 +2822,7 @@ impl ChannelSource for GatewayChannelSource {
         let open = self.subscribe_raw_inner(
             self.cache.clone(),
             &name,
-            ctx.pv_request.as_deref(),
+            ctx.pv_request.as_ref(),
             opts.queue_size,
         );
         let Some((initial, updates)) = self.open_while_readable(&checked, &ctx, open).await? else {

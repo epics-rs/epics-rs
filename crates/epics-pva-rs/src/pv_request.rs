@@ -16,10 +16,62 @@
 //! caller need not append anything after the body.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use crate::proto::{ByteOrder, encode_size_into, encode_string_into};
 use crate::pvdata::encode::{EncodeError, TAG_STRUCTURE, encode_scalar_value, encode_type_desc};
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue, VariantValue};
+
+/// A pvRequest's value, and the type it was read under where one is known.
+/// It dereferences to the value; a client sends [`Self::to_send`] on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PvRequest(Arc<PvField>);
+
+impl PvRequest {
+    pub fn typed(desc: FieldDesc, value: PvField) -> Self {
+        PvField::Variant(Box::new(VariantValue {
+            desc: Some(desc),
+            value,
+        }))
+        .into()
+    }
+
+    pub fn desc(&self) -> Option<&FieldDesc> {
+        match &*self.0 {
+            PvField::Variant(any) => any.desc.as_ref(),
+            _ => None,
+        }
+    }
+
+    /// What a client sends this request on as, unchanged: an `any` that
+    /// declares the type, where it is known. The value alone does not tell
+    /// the members its unions could hold.
+    pub fn to_send(&self) -> &PvField {
+        &self.0
+    }
+}
+
+impl From<PvField> for PvRequest {
+    fn from(request: PvField) -> Self {
+        Self(Arc::new(request))
+    }
+}
+
+impl std::ops::Deref for PvRequest {
+    type Target = PvField;
+
+    fn deref(&self) -> &PvField {
+        value_of(&self.0)
+    }
+}
+
+/// The value of a request that may be an `any` declaring its type.
+pub(crate) fn value_of(request: &PvField) -> &PvField {
+    match request {
+        PvField::Variant(any) => &any.value,
+        value => value,
+    }
+}
 
 /// Build a pvRequest selecting `fields` at the top level of "field(...)".
 fn build(fields: &[&str], order: ByteOrder) -> Vec<u8> {

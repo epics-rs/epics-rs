@@ -47,6 +47,7 @@ use epics_bridge_rs::pva_gateway::{
     ChannelCache, GatewayChannelSource, MultiTenantPvaGatewayBuilder, PvaGateway, PvaGatewayConfig,
 };
 use epics_pva_rs::client::PvaClient;
+use epics_pva_rs::pv_request::PvRequest;
 use epics_pva_rs::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, TypedScalarArray, UnionItem,
 };
@@ -3726,7 +3727,7 @@ async fn a_put_op_takes_the_type_its_upstream_projects() {
 /// An upstream that records the pvRequest of every PUT, RPC and MONITOR it
 /// is opened with.
 struct RecordingUpstream {
-    seen: tokio::sync::mpsc::UnboundedSender<Option<PvField>>,
+    seen: tokio::sync::mpsc::UnboundedSender<Option<PvRequest>>,
     /// Keeps each monitor's stream open.
     posts: std::sync::Mutex<Vec<tokio::sync::mpsc::Sender<PvField>>>,
 }
@@ -3735,7 +3736,7 @@ impl RecordingUpstream {
     const PV: &'static str = "GW:REQ:PV";
 
     fn saw(&self, ctx: &ChannelContext) {
-        let _ = self.seen.send(ctx.pv_request.as_deref().cloned());
+        let _ = self.seen.send(ctx.pv_request.clone());
     }
 }
 
@@ -3839,6 +3840,14 @@ async fn a_union_in_a_request_reaches_the_upstream() {
         PvaGateway::start(&test_reactor(), gateway_cfg(upstream_client)).expect("gateway start");
     let client = gw.client_config();
     let mut monitors = Vec::new();
+    let mut asked = async || {
+        let request = tokio::time::timeout(FACT_BUDGET, seen.recv()).await;
+        request
+            .expect("an upstream request")
+            .flatten()
+            .as_deref()
+            .cloned()
+    };
     for (sent, want) in [
         (union(1, "b", int(1)), union(0, "b", int(1))),
         (union(1, "b", int(2)), union(0, "b", int(2))),
@@ -3859,10 +3868,7 @@ async fn a_union_in_a_request_reaches_the_upstream() {
             .put(&nt_double_value(4.0), &changed)
             .await
             .expect("the put reaches the upstream");
-        assert_eq!(
-            tokio::time::timeout(FACT_BUDGET, seen.recv()).await,
-            Ok(Some(want.clone()))
-        );
+        assert_eq!(asked().await, want);
         client
             .pvrpc_with_request_value(
                 RecordingUpstream::PV,
@@ -3873,10 +3879,7 @@ async fn a_union_in_a_request_reaches_the_upstream() {
             )
             .await
             .expect("the RPC reaches the upstream");
-        assert_eq!(
-            tokio::time::timeout(FACT_BUDGET, seen.recv()).await,
-            Ok(Some(want.clone()))
-        );
+        assert_eq!(asked().await, want);
         monitors.push(
             client
                 .pvmonitor_raw_frames_handle_with_request(
@@ -3888,25 +3891,86 @@ async fn a_union_in_a_request_reaches_the_upstream() {
                 .await
                 .expect("the monitor starts"),
         );
-        assert_eq!(
-            tokio::time::timeout(FACT_BUDGET, seen.recv()).await,
-            Ok(Some(want))
-        );
+        assert_eq!(asked().await, want);
     }
 }
 
-/// A downstream that declares every member of its request's union picks one
-/// past the first: every op's upstream request picks the same member, and two
-/// monitors share an upstream one only if they pick the same.
+/// Every op's upstream request is the downstream one, of the type it came
+/// under: every member its unions could hold, the one it picks, and what an
+/// `any` declares. Two monitors share an upstream one only if they ask alike.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_union_member_past_the_first_is_the_one_the_upstream_is_asked_for() {
+async fn a_request_reaches_the_upstream_under_the_type_it_came_with() {
     const PV: &str = RecordingUpstream::PV;
-    let union = |selector, name: &str| {
-        picking(PvField::Union {
-            selector,
-            variant_name: name.into(),
-            value: Box::new(PvField::Scalar(ScalarValue::Int(1))),
-        })
+    let (int, double) = (
+        FieldDesc::Scalar(ScalarType::Int),
+        FieldDesc::Scalar(ScalarType::Double),
+    );
+    let one = || PvField::Scalar(ScalarValue::Int(1));
+    let members = || vec![("a".into(), int.clone()), ("b".into(), int.clone())];
+    let pick = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![
+            (
+                "one".into(),
+                FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: members(),
+                },
+            ),
+            (
+                "many".into(),
+                FieldDesc::UnionArray {
+                    struct_id: String::new(),
+                    variants: members(),
+                },
+            ),
+            ("any".into(), FieldDesc::Variant),
+        ]
+        .into(),
+    };
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![
+            (
+                "field".into(),
+                FieldDesc::Structure {
+                    struct_id: String::new(),
+                    fields: Vec::new().into(),
+                },
+            ),
+            ("pick".into(), pick),
+        ]
+        .into(),
+    };
+    let request = |selector, name: &str| {
+        let mut pick = PvStructure::new("");
+        pick.set(
+            "one",
+            PvField::Union {
+                selector,
+                variant_name: name.into(),
+                value: Box::new(one()),
+            },
+        );
+        pick.set(
+            "many",
+            PvField::UnionArray(vec![
+                None,
+                Some(UnionItem {
+                    selector: 1,
+                    variant_name: "b".into(),
+                    value: one(),
+                }),
+            ]),
+        );
+        pick.set(
+            "any",
+            PvField::Variant(Box::new(epics_pva_rs::pvdata::VariantValue {
+                desc: Some(double.clone()),
+                value: PvField::Scalar(ScalarValue::Double(5.0)),
+            })),
+        );
+        PvRequest::typed(desc.clone(), picking(PvField::Structure(pick)))
     };
     let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
     let (_us, us_addr) = spawn_upstream_source(RecordingUpstream {
@@ -3923,14 +3987,14 @@ async fn a_union_member_past_the_first_is_the_one_the_upstream_is_asked_for() {
         Period::new(FACT_BUDGET).unwrap(),
     ));
     let checked = || source.access().check(PV, "127.0.0.1", "alice", "ca", "");
-    let mut asked_for = async |op: &str, name: &str| {
-        let request = tokio::time::timeout(FACT_BUDGET, seen.recv())
+    let mut asked_for = async |op: &str, want: PvRequest| {
+        let asked = tokio::time::timeout(FACT_BUDGET, seen.recv())
             .await
             .unwrap_or_else(|_| panic!("{op}: no upstream request"));
-        // The request sent on lists only the member it holds.
-        assert_eq!(request, Some(Some(union(0, name))), "{op}");
+        assert_eq!(asked, Some(Some(want)), "{op}");
     };
-    let second = || alice_with(Some(union(1, "b")));
+    let b = || request(1, "b");
+    let second = || alice_with(Some(b().to_send().clone()));
 
     let desc = Arc::new(nt_double_desc());
     let mut changed = epics_pva_rs::proto::BitSet::new();
@@ -3943,12 +4007,12 @@ async fn a_union_member_past_the_first_is_the_one_the_upstream_is_asked_for() {
     put.put(checked().await, changed, &nt_double_value(2.0), second())
         .await
         .expect("put on its op");
-    asked_for("a put on its op", "b").await;
+    asked_for("a put on its op", b()).await;
     source
         .put_value_checked(checked().await, nt_double_value(2.0), second())
         .await
         .expect("one put");
-    asked_for("one put", "b").await;
+    asked_for("one put", b()).await;
 
     source
         .rpc_checked(
@@ -3959,25 +4023,25 @@ async fn a_union_member_past_the_first_is_the_one_the_upstream_is_asked_for() {
         )
         .await
         .expect("RPC");
-    asked_for("an RPC", "b").await;
+    asked_for("an RPC", b()).await;
 
-    let monitor = async |request| {
+    let monitor = async |request: PvRequest| {
         source
             .subscribe_seeded(
                 checked().await,
-                alice_with(Some(request)),
+                alice_with(Some(request.to_send().clone())),
                 epics_pva_rs::server_native::MonitorOptions::default(),
             )
             .await
             .expect("the monitor is let in")
             .expect("the monitor starts")
     };
-    let _second = monitor(union(1, "b")).await;
-    asked_for("a monitor", "b").await;
+    let _second = monitor(b()).await;
+    asked_for("a monitor", b()).await;
     // It opens none upstream: the next request seen is the third monitor's.
-    let _the_same = monitor(union(1, "b")).await;
-    let _first = monitor(union(0, "a")).await;
-    asked_for("a monitor that picks another member", "a").await;
+    let _the_same = monitor(b()).await;
+    let _first = monitor(request(0, "a")).await;
+    asked_for("a monitor that picks another member", request(0, "a")).await;
 }
 
 /// An upstream IOC that refuses every read and write with a `Status` of its
@@ -4785,7 +4849,7 @@ fn alice_with(pv_request: Option<PvField>) -> ChannelContext {
             authority: String::new(),
             roles: Vec::new(),
         }),
-        pv_request: pv_request.map(Arc::new),
+        pv_request: pv_request.map(Into::into),
         log: Default::default(),
     }
 }

@@ -3223,9 +3223,22 @@ impl EncodePvRequest for PvField {
     }
 }
 
-/// An untyped request as it goes out, with its own type.
-fn typed_pv_request(req: &PvField) -> PvaResult<(FieldDesc, std::borrow::Cow<'_, PvField>)> {
+/// A request as it goes out: unchanged under the type an `any` declares for
+/// it, with its own type otherwise.
+fn typed_pv_request(
+    req: &PvField,
+) -> PvaResult<(
+    std::borrow::Cow<'_, FieldDesc>,
+    std::borrow::Cow<'_, PvField>,
+)> {
+    use std::borrow::Cow;
+    if let PvField::Variant(any) = req
+        && let Some(desc) = &any.desc
+    {
+        return Ok((Cow::Borrowed(desc), Cow::Borrowed(&any.value)));
+    }
     super::request_type::with_type(req)
+        .map(|(desc, value)| (Cow::Owned(desc), value))
         .map_err(|e| PvaError::InvalidValue(format!("pvRequest: {e}")))
 }
 
@@ -3276,9 +3289,10 @@ fn encode_type_and_value(
 /// `order`, equal requests have equal bytes, and requests that differ in
 /// what they hold have different ones.
 ///
-/// The type is worked out from the value. A union lists the members the
-/// request holds, so its selector may be another number on the wire, of the
-/// same member name.
+/// A request given as an `any` that declares its type goes out under it, as
+/// it is: so is one read off the wire sent on. Otherwise the type is worked
+/// out from the value. A union lists the members the request holds, so its
+/// selector may be another number on the wire, of the same member name.
 ///
 /// # Errors
 ///
@@ -3299,7 +3313,7 @@ pub fn encode_pv_request_value(req: &PvField, order: ByteOrder) -> PvaResult<Vec
 /// gateway request that never asked for a pipeline opens a plain upstream
 /// monitor, matching pvxs.
 fn record_options_from_request(req: &PvField) -> Vec<(String, crate::pvdata::ScalarValue)> {
-    let root = match req {
+    let root = match crate::pv_request::value_of(req) {
         PvField::Structure(s) => s,
         _ => return Vec::new(),
     };

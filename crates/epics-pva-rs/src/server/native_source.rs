@@ -7917,7 +7917,7 @@ ASG(PLAIN) {
 
     fn ctx_with_options(pairs: &[(&str, PvField)]) -> ChannelContext {
         let mut ctx = make_ctx("lab-pc1", "op", "ca");
-        ctx.pv_request = Some(Arc::new(options_request(pairs)));
+        ctx.pv_request = Some(options_request(pairs).into());
         ctx
     }
 

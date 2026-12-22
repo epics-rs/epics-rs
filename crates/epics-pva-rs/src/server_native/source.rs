@@ -12,6 +12,7 @@ use tokio::sync::mpsc::error::TryRecvError;
 
 use super::update_queue::{QueueBudget, held_bytes};
 use crate::proto::{MessageType, Status};
+use crate::pv_request::PvRequest;
 use crate::pvdata::flat::FlatValue;
 use crate::pvdata::{FieldDesc, NoConvert, PvField, PvStructure, RpcReply, ScalarValue, convert};
 use crate::server_native::shared_pv::SealQueue;
@@ -120,7 +121,7 @@ pub struct ChannelContext {
     /// where the request was consumed for masking) or when the wire
     /// decoder could not parse it. Sources that don't need per-op options
     /// can ignore the field.
-    pub pv_request: Option<Arc<PvField>>,
+    pub pv_request: Option<PvRequest>,
     /// pvxs `RemoteLogger` for this operation ([`RemoteLog`]). A source
     /// records "present but unusable option" diagnostics here; the wire
     /// layer drains them and emits IOID-tagged `CMD_MESSAGE` frames

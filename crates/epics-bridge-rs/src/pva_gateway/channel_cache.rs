@@ -45,6 +45,7 @@ use epics_pva_rs::client_native::ops_v2::{
     MonitorConnEvent, MonitorTermination, SubscriptionHandle,
 };
 use epics_pva_rs::client_native::server_conn::CircuitId;
+use epics_pva_rs::pv_request::PvRequest;
 use epics_pva_rs::pvdata::{FieldDesc, PvField};
 use epics_pva_rs::server_native::source::{ChannelControl, OpError, SourceRead};
 use epics_pva_rs::server_native::{
@@ -2139,7 +2140,7 @@ impl ChannelView {
 /// as no request does: the Rust default `{}`, pvxs's default `field()`
 /// (`clientreq.cpp:297-301`) and an empty `record` all mean the default
 /// monitor, so they key one variant and open one upstream monitor.
-fn canonical_request(pv_request: Option<&PvField>) -> Option<&PvField> {
+fn canonical_request(pv_request: Option<&PvRequest>) -> Option<&PvRequest> {
     fn no_leaves(field: &PvField) -> bool {
         matches!(field, PvField::Structure(s) if s.fields.iter().all(|(_, f)| no_leaves(f)))
     }
@@ -2163,10 +2164,10 @@ fn canonical_request(pv_request: Option<&PvField>) -> Option<&PvField> {
 /// the wire (the forward path re-encodes per upstream connection). `None`
 /// maps to the empty default-fanout key. A request the upstream monitor
 /// could not send has no key.
-fn pv_request_key(pv_request: Option<&PvField>) -> GwResult<Vec<u8>> {
+fn pv_request_key(pv_request: Option<&PvRequest>) -> GwResult<Vec<u8>> {
     match pv_request {
         Some(req) => epics_pva_rs::client_native::ops_v2::encode_pv_request_value(
-            req,
+            req.to_send(),
             epics_pva_rs::proto::ByteOrder::Little,
         )
         .map_err(GwError::Upstream),
@@ -2291,7 +2292,7 @@ impl UpstreamSubscription {
     async fn open(
         self,
         client: Arc<PvaClient>,
-        pv_request: Option<PvField>,
+        pv_request: Option<PvRequest>,
     ) -> epics_pva_rs::PvaResult<SubscriptionHandle> {
         let pv_name = self.pv_name.clone();
         let connection = self.clone();
@@ -2299,6 +2300,7 @@ impl UpstreamSubscription {
         let on_conn = move |event| connection.connection(event);
         match pv_request {
             Some(req) => {
+                let req = req.to_send().clone();
                 client
                     .pvmonitor_raw_frames_handle_with_request(&pv_name, req, on_frame, on_conn)
                     .await
@@ -2620,7 +2622,7 @@ impl ChannelCache {
     pub async fn lookup_with_request(
         &self,
         pv_name: &str,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
         connect_timeout: Duration,
     ) -> GwResult<Arc<UpstreamEntry>> {
         let wait = Wait::Within(connect_timeout);
@@ -2636,7 +2638,7 @@ impl ChannelCache {
     pub async fn subscribe<T: SquashTail + Send + 'static>(
         &self,
         pv_name: &str,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
         connect_timeout: Duration,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
@@ -2650,7 +2652,7 @@ impl ChannelCache {
     pub(crate) async fn subscribe_holding<T: SquashTail + Send + 'static>(
         &self,
         pv_name: &str,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
         wait: Wait,
         queue_size: usize,
         item: fn(MonitorUpdate) -> Option<T>,
@@ -2669,7 +2671,7 @@ impl ChannelCache {
     pub async fn subscribe_raw(
         &self,
         pv_name: &str,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
         connect_timeout: Duration,
         queue_size: usize,
     ) -> GwResult<Subscribed<RawMonitorEvent>> {
@@ -2683,7 +2685,7 @@ impl ChannelCache {
     pub(crate) async fn subscribe_raw_holding(
         &self,
         pv_name: &str,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
         wait: Wait,
         queue_size: usize,
         held: impl Send + Sync + 'static,
@@ -2757,7 +2759,7 @@ impl ChannelCache {
     async fn attach<T>(
         &self,
         pv_name: &str,
-        pv_request: Option<&PvField>,
+        pv_request: Option<&PvRequest>,
         wait: Wait,
         register: impl FnOnce(&Arc<UpstreamEntry>, &mut Subscribers, &EntryState) -> T,
     ) -> GwResult<T> {
@@ -3143,7 +3145,7 @@ impl ChannelCache {
     fn upstream_monitor(
         &self,
         pv_name: &str,
-        pv_request: Option<PvField>,
+        pv_request: Option<PvRequest>,
         req_key: &[u8],
     ) -> Unplaced {
         let fanout = self.rights.fanout();
@@ -3597,15 +3599,15 @@ mod tests {
                 ("record", st(vec![("_options", st(vec![]))])),
             ]),
         ];
-        for req in &default {
-            assert!(canonical_request(Some(req)).is_none(), "{req:?}");
+        for req in default.map(PvRequest::from) {
+            assert!(canonical_request(Some(&req)).is_none(), "{req:?}");
         }
         let selective = [
             st(vec![("field", st(vec![("value", st(vec![]))]))]),
             st(vec![("record", process)]),
         ];
-        for req in &selective {
-            assert!(canonical_request(Some(req)).is_some(), "{req:?}");
+        for req in selective.map(PvRequest::from) {
+            assert!(canonical_request(Some(&req)).is_some(), "{req:?}");
         }
     }
 
@@ -6109,10 +6111,11 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    fn nth_request(n: usize) -> PvField {
+    fn nth_request(n: usize) -> PvRequest {
         epics_pva_rs::pv_request::PvRequestExpr::parse(&format!("record[made=up{n}]"))
             .unwrap()
             .to_pv_field()
+            .into()
     }
 
     #[cfg(tokio_backend)]
@@ -6334,7 +6337,8 @@ mod tests {
         );
         let refused = epics_pva_rs::pv_request::PvRequestExpr::parse("record[_filter=notjson]")
             .unwrap()
-            .to_pv_field();
+            .to_pv_field()
+            .into();
         let mut failed = Vec::new();
         for _ in 0..2 {
             match tokio::time::timeout(

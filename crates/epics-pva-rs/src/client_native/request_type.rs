@@ -368,6 +368,11 @@ mod tests {
         PvField::Variant(Box::new(VariantValue { desc, value }))
     }
 
+    /// A request with `held` in its member `a`.
+    fn with_member(held: PvField) -> PvField {
+        PvField::Structure(structure([("a", held)]))
+    }
+
     /// Rows of one structure array hold what each was given, though they
     /// choose different union members and list their own in another order.
     #[test]
@@ -453,13 +458,14 @@ mod tests {
     fn an_any_converts_to_its_type_or_is_refused() {
         let double = || Some(FieldDesc::Scalar(ScalarType::Double));
         let one = any(double(), PvField::Scalar(ScalarValue::Double(1.0)));
-        assert_eq!(sent(&one), one);
-        assert_eq!(sent(&any(double(), int(1))), one);
-        let refused =
-            encode_pv_request_value(&any(double(), text("abc")), ByteOrder::Little).unwrap_err();
+        for value in [one.clone(), any(double(), int(1))] {
+            assert_eq!(sent(&with_member(value)), with_member(one.clone()));
+        }
+        let text = with_member(any(double(), text("abc")));
+        let refused = encode_pv_request_value(&text, ByteOrder::Little).unwrap_err();
         assert_eq!(
             refused.to_string(),
-            "invalid value: pvRequest: Unable to assign double with string"
+            "invalid value: pvRequest: Unable to assign double with string in field 'a'"
         );
     }
 
@@ -479,7 +485,7 @@ mod tests {
 
     #[test]
     fn an_any_in_a_typed_any_goes_out_as_its_own_type() {
-        let held = |desc, value| any(Some(FieldDesc::Variant), any(desc, value));
+        let held = |desc, value| with_member(any(Some(FieldDesc::Variant), any(desc, value)));
         let typed = held(Some(FieldDesc::Scalar(ScalarType::Int)), int(1));
         assert_eq!(sent(&typed), typed);
         assert_eq!(sent(&held(None, int(1))), typed);
@@ -490,7 +496,7 @@ mod tests {
         assert_eq!(
             refused.to_string(),
             "invalid value: pvRequest: Unable to assign any with any: an `any` holds \
-             a value without its type: an array without elements has no type"
+             a value without its type: an array without elements has no type in field 'a'"
         );
     }
 

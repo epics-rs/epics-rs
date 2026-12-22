@@ -42,6 +42,7 @@ use crate::proto::{
     BitSet, ByteOrder, Command, ControlCommand, FrameBuf, MessageType, PvaHeader, QosFlags,
     ReadExt, Status, WriteExt, encode_size_into, encode_string_into,
 };
+use crate::pv_request::PvRequest;
 use crate::pvdata::encode::{
     EncodeTypeCache, TypeCache, decode_pv_field_with_bitset_into, encode_pv_field,
     encode_type_desc, encode_type_desc_cached,
@@ -631,8 +632,7 @@ struct OpInit {
     sid: u32,
     ioid: u32,
     subcmd: u8,
-    req_desc: Option<Arc<FieldDesc>>,
-    req_value: Option<Arc<PvField>>,
+    request: Option<PvRequest>,
     /// See [`parse_monitor_init_nack`].
     initial_nack: Option<u32>,
 }
@@ -2682,7 +2682,7 @@ struct OpState {
     /// attach it to the [`ChannelContext`](crate::server_native::ChannelContext) forwarded to the source,
     /// letting sources like the QSRV bridge honor process/block
     /// without re-parsing the value (where they no longer live).
-    pv_request: Option<Arc<PvField>>,
+    pv_request: Option<PvRequest>,
     /// event-affecting MONITOR pvRequest options
     /// (`pipeline` / `queueSize` / `_filter`) decoded at INIT. Passed
     /// to the source's `subscribe_*_seeded` open so a
@@ -7923,9 +7923,9 @@ fn decode_init_pv_request(
     cur: &mut std::io::Cursor<&[u8]>,
     order: ByteOrder,
     decode_cache: &mut TypeCache,
-) -> Result<(Option<FieldDesc>, Option<PvField>), String> {
+) -> Result<Option<PvRequest>, String> {
     crate::pvdata::encode::decode_typed_value_cached(cur, order, decode_cache)
-        .map(Option::unzip)
+        .map(|read| read.map(|(desc, value)| PvRequest::typed(desc, value)))
         .map_err(|e| format!("invalid pvRequest: {e}"))
 }
 
@@ -7941,13 +7941,8 @@ const INIT_REQUEST_KEPT_BYTES: usize = 256;
 struct InitRequest {
     order: ByteOrder,
     wire: Vec<u8>,
-    desc: Arc<FieldDesc>,
-    value: Arc<PvField>,
+    request: PvRequest,
 }
-
-/// An INIT's pvRequest descriptor and value; both absent for a null
-/// descriptor.
-type InitPvRequest = (Option<Arc<FieldDesc>>, Option<Arc<PvField>>);
 
 impl InitRequestCache {
     /// [`decode_init_pv_request`], answered from the cache when `cur` starts
@@ -7959,7 +7954,7 @@ impl InitRequestCache {
         cur: &mut std::io::Cursor<&[u8]>,
         order: ByteOrder,
         decode_cache: &mut TypeCache,
-    ) -> Result<InitPvRequest, String> {
+    ) -> Result<Option<PvRequest>, String> {
         let start = cur.position() as usize;
         let rest: &[u8] = cur.get_ref().get(start..).unwrap_or_default();
         if let Some(kept) = &self.0
@@ -7967,30 +7962,27 @@ impl InitRequestCache {
             && rest.starts_with(&kept.wire)
         {
             cur.set_position((start + kept.wire.len()) as u64);
-            return Ok((Some(kept.desc.clone()), Some(kept.value.clone())));
+            return Ok(Some(kept.request.clone()));
         }
         let mut alone = TypeCache::new();
         let mut trial = cur.clone();
-        if let Ok((desc, value)) = decode_init_pv_request(&mut trial, order, &mut alone)
+        if let Ok(decoded) = decode_init_pv_request(&mut trial, order, &mut alone)
             && alone.is_empty()
         {
-            let decoded = (desc.map(Arc::new), value.map(Arc::new));
             let wire = &rest[..trial.position() as usize - start];
-            if let (Some(desc), Some(value)) = &decoded
+            if let Some(request) = &decoded
                 && wire.len() <= INIT_REQUEST_KEPT_BYTES
             {
                 self.0 = Some(InitRequest {
                     order,
                     wire: wire.to_vec(),
-                    desc: desc.clone(),
-                    value: value.clone(),
+                    request: request.clone(),
                 });
             }
             *cur = trial;
             return Ok(decoded);
         }
-        let (desc, value) = decode_init_pv_request(cur, order, decode_cache)?;
-        Ok((desc.map(Arc::new), value.map(Arc::new)))
+        decode_init_pv_request(cur, order, decode_cache)
     }
 }
 
@@ -8919,11 +8911,11 @@ async fn put_open(
     source: DynSource,
     name: RecordName,
     intro: Arc<FieldDesc>,
-    req_desc: Option<Arc<FieldDesc>>,
     ctx: crate::server_native::source::ChannelContext,
     channel: ChannelControl,
 ) -> PutOpen {
     let log = ctx.log.clone();
+    let request = ctx.pv_request.clone();
     let desc = intro.clone();
     let open = async {
         let checked = check_access(&source, &name, &ctx, &channel)
@@ -8937,7 +8929,8 @@ async fn put_open(
         .and_then(|r| r)
         .and_then(|sink| {
             let intro = sink.as_ref().map_or(intro, |sink| sink.desc());
-            let mask = crate::pv_request::request_to_mask(&intro, req_desc.as_deref())
+            let req_desc = request.as_ref().and_then(PvRequest::desc);
+            let mask = crate::pv_request::request_to_mask(&intro, req_desc)
                 .map_err(|e| OpError::failed(e.to_string()))?;
             Ok(OpenedPut { sink, intro, mask })
         });
@@ -9173,8 +9166,7 @@ async fn open_op(
         sid,
         ioid,
         subcmd,
-        req_desc,
-        req_value,
+        request,
         initial_nack,
     } = init;
     let (order, config) = (enc.order, enc.config);
@@ -9198,7 +9190,8 @@ async fn open_op(
     let mask = if matches!(kind, OpKind::Rpc | OpKind::Put) {
         crate::proto::BitSet::new()
     } else {
-        match crate::pv_request::request_to_mask(&intro, req_desc.as_deref()) {
+        let req_desc = request.as_ref().and_then(PvRequest::desc);
+        match crate::pv_request::request_to_mask(&intro, req_desc) {
             Ok(m) => m,
             Err(e) => {
                 // The only variant today is `EmptyMask`: pvRequest
@@ -9276,7 +9269,7 @@ async fn open_op(
     // monitor. A fatal `PvaError` out of this read loop IS that reset. The
     // port used to log a Crit CMD_MESSAGE and serve the monitor on with
     // `ackAt = 1` (R9-33).
-    let pipeline_req = match req_value.as_deref().filter(|_| kind == OpKind::Monitor) {
+    let pipeline_req = match request.as_deref().filter(|_| kind == OpKind::Monitor) {
         Some(v) => Some(
             monitor_pipeline_options(v, config.monitor_queue_limit()).map_err(|e| {
                 PvaError::Decode(format!(
@@ -9373,7 +9366,7 @@ async fn open_op(
     // chain spec, parse it via the shared filter framework.
     // MONITOR only — GET/PUT/RPC don't have a stream to filter.
     let monitor_filters = if kind == OpKind::Monitor {
-        let chain_json = req_value.as_deref().and_then(monitor_filter_chain_json);
+        let chain_json = request.as_deref().and_then(monitor_filter_chain_json);
         match chain_json {
             Some(j) => {
                 // A `record._options._filter` that is syntactically
@@ -9432,7 +9425,7 @@ async fn open_op(
             pipeline: pipeline_opt.is_some(),
             queue_size: negotiated_limit,
             server_filter: !monitor_filters.is_empty(),
-            dbe: crate::server_native::source::MonitorOptions::resolve_dbe(req_value.as_deref()),
+            dbe: crate::server_native::source::MonitorOptions::resolve_dbe(request.as_deref()),
         }
     } else {
         crate::server_native::source::MonitorOptions::default()
@@ -9449,7 +9442,7 @@ async fn open_op(
         monitor_wm_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
         monitor_op_id: next_op_id(),
         monitor_filters,
-        pv_request: req_value,
+        pv_request: request,
         monitor_options,
         data_task_end: None,
         monitor_start_ctl: None,
@@ -9474,7 +9467,6 @@ async fn open_op(
             source.clone(),
             ch.name.clone(),
             intro.clone(),
-            req_desc,
             ctx,
             ch.control.clone(),
         );
@@ -9723,16 +9715,10 @@ async fn handle_op(
         // fault as a malformed descriptor, so it is likewise connection-fatal.
         // A NULL (`0xFF`) descriptor is NOT a fault — see
         // `decode_init_pv_request`.
-        let (req_desc, req_value) =
-            match ch
-                .init_request
-                .decode(&mut cur, inbound_order, decode_cache)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    return Err(PvaError::Decode(format!("INIT pvRequest: {e}")));
-                }
-            };
+        let request = ch
+            .init_request
+            .decode(&mut cur, inbound_order, decode_cache)
+            .map_err(|e| PvaError::Decode(format!("INIT pvRequest: {e}")))?;
         // pvxs `servermon.cpp:483-552` — when the client sets the
         // pipeline bit on MONITOR INIT (`subcmd & 0x80`) it appends a u32
         // `nack` (initial window credit) after the pvRequest. Read and
@@ -9756,8 +9742,7 @@ async fn handle_op(
             sid,
             ioid,
             subcmd,
-            req_desc,
-            req_value,
+            request,
             initial_nack,
         };
 
@@ -12149,12 +12134,8 @@ mod tests {
         let decode =
             |cache: &mut InitRequestCache, wire: &[u8], order: ByteOrder, types: &mut TypeCache| {
                 let mut cur = std::io::Cursor::new(wire);
-                let (desc, value) = cache.decode(&mut cur, order, types).expect("a pvRequest");
-                (
-                    desc.expect("a descriptor"),
-                    value.expect("a value"),
-                    cur.position(),
-                )
+                let request = cache.decode(&mut cur, order, types).expect("a pvRequest");
+                (request.expect("a value"), cur.position())
             };
         let (le, be) = (ByteOrder::Little, ByteOrder::Big);
         let mut cache = InitRequestCache::default();
@@ -12163,28 +12144,27 @@ mod tests {
         let request = build_pv_request_pipeline(&["value"], 4, false);
         let mut wire = request.clone();
         wire.extend_from_slice(&[0xAA; 4]);
-        let (desc, value, at) = decode(&mut cache, &wire, le, &mut types);
+        let same = |a: &PvRequest, b: &PvRequest| std::ptr::eq(a.to_send(), b.to_send());
+        let (value, at) = decode(&mut cache, &wire, le, &mut types);
         assert_eq!(at as usize, request.len());
         let before = crate::test_alloc::this_thread();
-        let (again_desc, again, again_at) = decode(&mut cache, &wire, le, &mut types);
+        let (again, again_at) = decode(&mut cache, &wire, le, &mut types);
         assert_eq!(crate::test_alloc::this_thread() - before, 0);
         assert_eq!(again_at, at, "the repeat stops where the first did");
-        assert!(Arc::ptr_eq(&again, &value) && Arc::ptr_eq(&again_desc, &desc));
+        assert!(same(&again, &value));
 
         let alarm = build_pv_request_fields(&["alarm"], false);
-        let (alarm_desc, _, _) = decode(&mut cache, &alarm, le, &mut types);
+        let (alarm_value, _) = decode(&mut cache, &alarm, le, &mut types);
         assert_ne!(
-            *alarm_desc, *desc,
+            alarm_value.desc(),
+            value.desc(),
             "other bytes decode to their own request"
         );
 
         let alarm_be = build_pv_request_fields(&["alarm"], true);
-        let (_, be_value, _) = decode(&mut cache, &alarm_be, be, &mut types);
-        let (_, le_value, _) = decode(&mut cache, &alarm, le, &mut types);
-        assert!(
-            !Arc::ptr_eq(&be_value, &le_value),
-            "a byte order is its own key"
-        );
+        let (be_value, _) = decode(&mut cache, &alarm_be, be, &mut types);
+        let (le_value, _) = decode(&mut cache, &alarm, le, &mut types);
+        assert!(!same(&be_value, &le_value), "a byte order is its own key");
 
         let mut defining = vec![0xFD];
         defining.put_u16(7, le);
@@ -12196,11 +12176,11 @@ mod tests {
             le,
             &mut defining,
         );
-        let (_, first, _) = decode(&mut cache, &defining, le, &mut types);
+        let (first, _) = decode(&mut cache, &defining, le, &mut types);
         types.clear();
-        let (_, second, _) = decode(&mut cache, &defining, le, &mut types);
+        let (second, _) = decode(&mut cache, &defining, le, &mut types);
         assert!(types.contains_key(&7), "each decode defines the slot");
-        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(!same(&first, &second));
     }
 
     /// A pvRequest up to `INIT_REQUEST_KEPT_BYTES` long is kept; a longer one
@@ -12210,10 +12190,10 @@ mod tests {
         use crate::pv_request::build_pv_request_fields;
         let decode = |cache: &mut InitRequestCache, wire: &[u8]| {
             let mut cur = std::io::Cursor::new(wire);
-            let (_, value) = cache
+            cache
                 .decode(&mut cur, ByteOrder::Little, &mut TypeCache::new())
-                .expect("a pvRequest");
-            value.expect("a value")
+                .expect("a pvRequest")
+                .expect("a value")
         };
         let names: Vec<String> = (0..64).map(|i| format!("member{i:02}")).collect();
         let request = |n: usize| {
@@ -12227,12 +12207,13 @@ mod tests {
         let mut cache = InitRequestCache::default();
 
         let kept = decode(&mut cache, &at_most);
-        assert!(Arc::ptr_eq(&kept, &decode(&mut cache, &at_most)));
-        assert!(!Arc::ptr_eq(
+        let same = |a: &PvRequest, b: &PvRequest| std::ptr::eq(a.to_send(), b.to_send());
+        assert!(same(&kept, &decode(&mut cache, &at_most)));
+        assert!(!same(
             &decode(&mut cache, &longer),
             &decode(&mut cache, &longer)
         ));
-        assert!(Arc::ptr_eq(&kept, &decode(&mut cache, &at_most)));
+        assert!(same(&kept, &decode(&mut cache, &at_most)));
     }
 
     /// Finding (Medium): the INIT pvRequest VALUE decode must
@@ -12245,13 +12226,13 @@ mod tests {
     mod decode_init_pv_request_owner {
         use super::*;
 
-        fn decode(desc: &FieldDesc, value: &[u8]) -> Result<Option<PvField>, String> {
+        fn decode(desc: &FieldDesc, value: &[u8]) -> Result<Option<PvRequest>, String> {
             let order = ByteOrder::Little;
             let mut wire = Vec::new();
             crate::pvdata::encode::encode_type_desc(desc, order, &mut wire);
             wire.extend_from_slice(value);
             let mut cur = std::io::Cursor::new(&wire[..]);
-            decode_init_pv_request(&mut cur, order, &mut TypeCache::new()).map(|(_, value)| value)
+            decode_init_pv_request(&mut cur, order, &mut TypeCache::new())
         }
 
         /// A descriptor that requires value bytes (scalar Int) but whose
@@ -12306,7 +12287,10 @@ mod tests {
             let desc = FieldDesc::Scalar(ScalarType::Int);
             assert_eq!(
                 decode(&desc, &[42, 0, 0, 0]),
-                Ok(Some(PvField::Scalar(ScalarValue::Int(42)))),
+                Ok(Some(PvRequest::typed(
+                    desc,
+                    PvField::Scalar(ScalarValue::Int(42))
+                ))),
             );
         }
 
@@ -24028,8 +24012,7 @@ mod tests {
                 sid: 1,
                 ioid,
                 subcmd: 0x08,
-                req_desc: None,
-                req_value: None,
+                request: None,
                 initial_nack: None,
             }),
         }

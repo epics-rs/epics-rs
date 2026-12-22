@@ -31,9 +31,9 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector};
 use super::ops_v2::{
     MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
-    SubscriptionHandle, get_exec_reply, monitor_values, op_get_value, op_monitor_events,
-    op_monitor_handle, op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request,
-    op_put, op_rpc, sentinel_all_fields, take_cached_get,
+    SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
+    op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
+    sentinel_all_fields, take_cached_get, warm_exec_reply,
 };
 use super::search_engine::{ClientSearchConfig, IgnoreGuids, SearchEngine};
 
@@ -873,7 +873,7 @@ impl PvaClient {
     /// [`Self::pvget`] keeping the reply's marked leaves — the GET a PVA
     /// gateway forwards, which must re-frame the readback downstream with
     /// the leaves the UPSTREAM assigned rather than a synthesised full mask
-    /// (the decoder zero-fills the unmarked ones). See
+    /// (the decoder zero-fills one the op was never sent). See
     /// [`crate::client_native::ops_v2::MarkedRead`].
     pub async fn pvget_marked(
         &self,
@@ -2305,7 +2305,7 @@ impl PvaClient {
             let end = timeout_at(deadline, async move {
                 let WarmReq {
                     channel,
-                    warm,
+                    mut warm,
                     rx,
                     server,
                 } = match get {
@@ -2318,12 +2318,12 @@ impl PvaClient {
                 let reply = match rx.await {
                     Ok(reply) => {
                         let frame = reply.settle().await;
-                        get_exec_reply(&server, warm.sid, &frame, &warm.intro)
+                        warm_exec_reply(&server, &mut warm, &frame)
                     }
                     Err(_) => Err(PvaError::Disconnected),
                 };
                 match reply {
-                    Ok(Ok(d)) => {
+                    Ok(Ok(Some(d))) => {
                         channel.cached_get.lock().keep(warm);
                         Ok(d.value)
                     }
@@ -2331,11 +2331,13 @@ impl PvaClient {
                     // re-exec its RemoteError (clientget.cpp:520-526); the op
                     // is not kept, and its drop ends it as `_cancel`.
                     Ok(Err(e)) => Err(e),
-                    // Its op went with its channel or circuit (a fault
-                    // included): drop the warm GET, which ends its op, and run
-                    // the GET again as a fresh one, which re-queues as pvxs
-                    // puts a GET back on its channel (clientget.cpp:380-404).
-                    Err(PvaError::Disconnected) => {
+                    // A reply the op's earlier ones cannot complete, or its
+                    // op went with its channel or circuit (a fault
+                    // included): drop the warm GET, which
+                    // ends its op, and run the GET again as a fresh one, which
+                    // re-queues as pvxs puts a GET back on its channel
+                    // (clientget.cpp:380-404).
+                    Ok(Ok(None)) | Err(PvaError::Disconnected) => {
                         drop(warm);
                         op_get_value(&channel, remaining()).await
                     }

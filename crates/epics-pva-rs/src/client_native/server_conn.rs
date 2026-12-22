@@ -275,6 +275,11 @@ pub struct Reply {
 }
 
 impl Reply {
+    /// The frame, ahead of what [`Self::settle`] waits for.
+    pub(super) fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
     /// The frame, once every monitor frame routed before it has been handed
     /// to its subscription's callback or discarded.
     pub async fn settle(self) -> Frame {

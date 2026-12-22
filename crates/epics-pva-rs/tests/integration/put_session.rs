@@ -149,6 +149,7 @@ async fn serve_conn(
     replies: std::sync::Arc<Semaphore>,
 ) {
     let mut execs = 0;
+    let mut readbacks = 0;
     let mut hello = Vec::new();
     PvaHeader::control(true, ORDER, ControlCommand::SetByteOrder.code(), 0).write_into(&mut hello);
     let mut p = Vec::new();
@@ -206,9 +207,14 @@ async fn serve_conn(
                     encode_type_desc(&desc(), ORDER, &mut p);
                 } else if subcmd & 0x40 != 0 {
                     let _ = seen.send(Seen::PutGet { ioid });
-                    let marked = bits(&[1]);
+                    readbacks += 1;
+                    let (marked, delta) = match readbacks {
+                        1 => (bits(&[1]), value(4.5, 0)),
+                        2 => (bits(&[3]), value(0.0, 2)),
+                        _ => (bits(&[]), value(0.0, 0)),
+                    };
                     marked.write_into(ORDER, &mut p);
-                    encode_pv_field_with_bitset(&value(4.5, 0), &desc(), &marked, 0, ORDER, &mut p);
+                    encode_pv_field_with_bitset(&delta, &desc(), &marked, 0, ORDER, &mut p);
                 } else {
                     let mut cur = Cursor::new(&payload[9..]);
                     let changed = BitSet::decode(&mut cur, ORDER).expect("changed bitset");
@@ -338,6 +344,34 @@ async fn a_readback_rides_the_sessions_op() {
     drop(session);
     assert_eq!(next(&mut seen).await, Seen::Destroy { ioid });
     drop(client);
+}
+
+/// A readback answered with only the changes since the last one returns the
+/// complete value. The changes a dropped call's reply carried are marked in
+/// the next, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_readback_fills_what_its_reply_left_out() {
+    let (addr, mut seen, replies) = spawn_held_server(Exec::Answer).await;
+    let client = client(addr);
+    let mut session = client.pvput_open("PS:PV", None).await.unwrap();
+    replies.add_permits(1);
+    let got = session.get().await.unwrap();
+    assert_eq!(got, (value(4.5, 0), bits(&[1])));
+    assert!(matches!(next(&mut seen).await, Seen::PutInit { .. }));
+    assert!(matches!(next(&mut seen).await, Seen::PutGet { .. }));
+    {
+        let get = session.get();
+        tokio::pin!(get);
+        tokio::select! {
+            r = get.as_mut() => panic!("the readback took a reply still held: {r:?}"),
+            sent = next(&mut seen) => assert!(matches!(sent, Seen::PutGet { .. })),
+        }
+    }
+    replies.add_permits(3);
+    let got = session.get().await.unwrap();
+    assert_eq!(got, (value(4.5, 2), bits(&[3])));
+    let got = session.get().await.unwrap();
+    assert_eq!(got, (value(4.5, 2), bits(&[])));
 }
 
 /// A put that marks only `alarm.severity` sends that bit and that leaf.

@@ -239,7 +239,9 @@ fn check_marked(
     Ok(())
 }
 
-fn copy_marked(
+/// [`apply_marked_delta`] for a `delta` known to fit `desc`, as a decoded one
+/// does.
+pub(crate) fn copy_marked(
     desc: &FieldDesc,
     marks: &crate::proto::BitSet,
     bit: usize,

@@ -1,6 +1,8 @@
 //! CA server components — TCP handler, UDP search, beacon, monitor.
 
 pub mod access_token;
+#[cfg(tokio_backend)]
+pub(crate) mod acf_reload;
 pub mod addr_list;
 // The async server front-end — the `tokio::net` accept/introspection
 // stack and the `CaServer` orchestrator (which also drives `tokio::signal` and

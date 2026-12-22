@@ -14,6 +14,7 @@ use epics_base_rs::runtime::net::cas_server_port;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
 
+use super::acf_reload::{AcfReload, Load};
 use super::stats::ServerStats;
 use super::{addr_list, beacon, tcp, udp};
 use epics_base_rs::server::database::PvDatabase;
@@ -37,11 +38,8 @@ pub struct CaServerBuilder {
     /// `port`. Lets the canonical UDP port stay at 5064 while each
     /// IOC binds a unique TCP port (epics-base PR #69).
     tcp_port: Option<u16>,
-    acf: Option<access_security::AccessSecurityConfig>,
-    /// Captured by `acf_file(path)` so the built server can later
-    /// `reload_acf()` from the same source. None when the ACF was
-    /// supplied in-memory via `acf(config)`.
-    acf_path: Option<String>,
+    /// The policy, and the file it came from when `acf_file` gave it.
+    acf: Option<(Option<String>, access_security::AccessSecurityConfig)>,
     /// Optional CA-over-TLS configuration. When set, accepted TCP
     /// connections are wrapped in a `tokio_rustls::server::TlsStream`
     /// before the CA handshake runs.
@@ -123,7 +121,6 @@ impl CaServerBuilder {
             port: cas_server_port(),
             tcp_port: None,
             acf: None,
-            acf_path: None,
             #[cfg(feature = "experimental-rust-tls")]
             tls: None,
             mdns_instance: None,
@@ -245,14 +242,13 @@ impl CaServerBuilder {
     /// retained so `CaServer::reload_acf()` can later re-read it.
     pub fn acf_file(mut self, path: &str) -> CaResult<Self> {
         let content = std::fs::read(path).map_err(CaError::Io)?;
-        self.acf = Some(access_security::parse_acf(&content)?);
-        self.acf_path = Some(path.to_string());
+        self.acf = Some((Some(path.into()), access_security::parse_acf(&content)?));
         Ok(self)
     }
 
     /// Set access security configuration directly.
     pub fn acf(mut self, config: access_security::AccessSecurityConfig) -> Self {
-        self.acf = Some(config);
+        self.acf = Some((None, config));
         self
     }
 
@@ -389,7 +385,13 @@ impl CaServerBuilder {
         };
         // After the last failure: an adopted database's cell is shared, and a
         // server that does not start leaves its policy alone.
-        access_security::serve_acf(&db, self.acf);
+        let (path, policy) = self.acf.unzip();
+        let last = path.flatten().zip(policy.clone());
+        let acf_reload = AcfReload::new(
+            access_security::serve_acf(&db, policy),
+            acf_reload_tx.clone(),
+            last.map(|(path, policy)| Load { path, policy }),
+        );
         let server = CaServer {
             db,
             port: udp.port(),
@@ -397,7 +399,7 @@ impl CaServerBuilder {
             tcp,
             udp,
             stats: Arc::new(ServerStats::default()),
-            acf_source_path: std::sync::Mutex::new(self.acf_path),
+            acf_reload,
             acf_reload_tx,
             autosave_config,
             autosave_manager,
@@ -568,10 +570,7 @@ pub struct CaServer {
     /// `start()` that subscribes to `conn_events`. Surfaced via
     /// [`Self::stats`] and the `casr` iocsh command.
     stats: Arc<ServerStats>,
-    /// Path the ACF was originally loaded from, retained so the no-arg
-    /// `reload_acf()` knows which file to re-read. None when the server
-    /// was built via the in-memory `acf(config)` setter.
-    acf_source_path: std::sync::Mutex<Option<String>>,
+    acf_reload: AcfReload,
     /// Fan-out for ACF reload notifications. Each accepted TCP client
     /// subscribes; on `reload_acf*()` we send `()` so every active
     /// connection re-evaluates and re-pushes `CA_PROTO_ACCESS_RIGHTS`
@@ -708,108 +707,42 @@ impl CaServer {
         self.port
     }
 
-    /// Re-read the ACF file the server was originally configured with
-    /// and atomically swap in the new configuration. The new rules take
-    /// effect on the next access check (CREATE_CHAN, HOST_NAME, or
-    /// CLIENT_NAME message); already-allocated channel access bits stay
-    /// in place until re-evaluated.
+    /// Re-read the ACF file the policy in force was loaded from, by
+    /// `acf_file(path)` or the last [`Self::reload_acf_from`], and swap in
+    /// the new configuration. Connected clients get their new access rights.
     ///
-    /// Errors when no source path is registered. Use `reload_acf_from`
-    /// with an explicit path when the server was constructed via
-    /// `acf(config)` rather than `acf_file(path)`.
+    /// Errors when the policy in force came from no file of this server's:
+    /// from `acf(config)`, from `asInit`, or from another server of the same
+    /// database. Use [`Self::reload_acf_from`] with an explicit path there.
     pub async fn reload_acf(&self) -> CaResult<()> {
-        let path = self
-            .acf_source_path
-            .lock()
-            .map_err(|_| CaError::InvalidValue("acf_source_path lock poisoned".into()))?
-            .clone();
-        match path {
-            Some(p) => self.reload_acf_from(&p).await,
-            None => Err(CaError::InvalidValue(
-                "no ACF source path registered; use reload_acf_from() with an explicit path".into(),
-            )),
-        }
+        self.acf_reload.reload(None).await
     }
 
     /// Re-read ACF from an arbitrary path. Use this when the source has
     /// moved or when the server was originally configured in-memory.
     pub async fn reload_acf_from(&self, path: &str) -> CaResult<()> {
-        Self::reload_acf_inner(path, self.db.acf(), &self.acf_reload_tx).await?;
-        if let Ok(mut p) = self.acf_source_path.lock() {
-            *p = Some(path.to_string());
-        }
-        Ok(())
+        self.acf_reload.reload(Some(path)).await
     }
 
-    /// Shared implementation of `reload_acf_from` factored so the
-    /// HAG-DNS-refresh task in `run()` can reload via cloned handles
-    /// without holding the full `&self` borrow.
-    pub(crate) async fn reload_acf_inner(
-        path: &str,
-        acf: &epics_base_rs::server::access_security::AcfCell,
-        reload_tx: &tokio::sync::broadcast::Sender<()>,
-    ) -> CaResult<()> {
-        // C never reads an ACF on a thread that is serving a CA client: RSRV
-        // is thread-per-client (`caservertask.c` `create_tcp_client`), and
-        // `asInit` parses inline on the iocsh thread. This front-end
-        // multiplexes every client onto a few workers, so an inline read here
-        // would stall clients on a slow NFS / FUSE mount — the offload is what
-        // preserves C's property, not a departure from it.
-        //
-        // `read_acf` offloads the parse too, which resolves HAG hosts.
-        let parsed = access_security::read_acf(path).await?;
-        Self::publish_acf(path, parsed, acf, reload_tx).await
-    }
-
-    /// Install a parsed ACF from `path` and push the access-rights refresh:
-    /// every reload, whoever asks for it, ends here.
-    async fn publish_acf(
-        path: &str,
-        parsed: access_security::AccessSecurityConfig,
-        acf: &epics_base_rs::server::access_security::AcfCell,
-        reload_tx: &tokio::sync::broadcast::Sender<()>,
-    ) -> CaResult<()> {
-        acf.install_async(parsed).await;
-        // Notify every active TCP client to recompute and push fresh
-        // CA_PROTO_ACCESS_RIGHTS for its open channels. Send-error
-        // (no live subscribers) is a normal transient state.
-        let notified = reload_tx.send(()).unwrap_or(0);
-        tracing::info!(
-            path = %path,
-            clients = notified,
-            "ACF reloaded; pushed access-rights refresh"
-        );
-        metrics::counter!("ca_server_acf_reloads_total").increment(1);
-        Ok(())
-    }
-
-    /// The POST /reload-acf hook. A bad file is the response, so the read and
-    /// parse run on the caller; the publish runs on `reactor`, since the hook
-    /// is called from an introspection handler task, not from `run`.
+    /// The POST /reload-acf hook. A bad file is the response, so the load
+    /// runs on the caller; the wait for the first readings runs on `reactor`,
+    /// since the hook is called from an introspection handler task, not from
+    /// `run`.
     fn reload_acf_hook(
-        path: Option<String>,
-        acf: epics_base_rs::server::access_security::AcfCell,
-        reload_tx: tokio::sync::broadcast::Sender<()>,
+        reload: AcfReload,
         reactor: tokio::runtime::Handle,
     ) -> Arc<dyn Fn() -> Result<(), String> + Send + Sync> {
         Arc::new(move || {
-            let path = path.clone().ok_or("no ACF source path registered")?;
-            let content = std::fs::read(&path).map_err(|e| format!("read {path}: {e}"))?;
-            let cfg =
-                access_security::parse_acf(&content).map_err(|e| format!("parse {path}: {e}"))?;
-            let (acf, reload_tx) = (acf.clone(), reload_tx.clone());
-            reactor.spawn(async move {
-                if let Err(e) = Self::publish_acf(&path, cfg, &acf, &reload_tx).await {
-                    tracing::warn!(error = %e, "POST /reload-acf: publish failed");
-                }
-            });
+            let path = reload.load(None).map_err(|e| e.to_string())?;
+            let reload = reload.clone();
+            reactor.spawn(async move { reload.announce(&path).await });
             Ok(())
         })
     }
 
-    /// Returns the path the ACF was loaded from, if any.
+    /// The file [`Self::reload_acf`] would read, if any.
     pub fn acf_source_path(&self) -> Option<String> {
-        self.acf_source_path.lock().ok().and_then(|g| g.clone())
+        self.acf_reload.path()
     }
 
     /// Trigger `CA_PROTO_ACCESS_RIGHTS` re-notification for all connected
@@ -1203,51 +1136,26 @@ impl CaServer {
             }
         });
 
-        // epics-base PR #862/#863 (DNS TTL refresh of HAG): when the
-        // operator sets `EPICS_RS_HAG_DNS_REFRESH_SECS=N`, periodically
-        // re-read the registered ACF source path and re-resolve every
-        // HAG hostname → IP set. This catches cases where a hostname's
-        // DNS A record changed (cluster failover, DHCP host renewal)
-        // without an operator-driven `/reload-acf`. N=0 (default) keeps
-        // the historic on-demand-only behaviour. The task is silently
-        // skipped when no ACF source path is registered (in-memory
-        // config has no file to re-read).
-        //
-        // We clone the small set of fields the task needs (acf,
-        // acf_reload_tx, path string) instead of cloning the whole
-        // `&self` borrow — `run` takes `&self` so no Arc<Self> is
-        // available, but the inner Arc-shared state already implements
-        // the necessary handle semantics.
-        let _hag_refresh_handle = {
-            let period = epics_base_rs::runtime::env::get_lossy("EPICS_RS_HAG_DNS_REFRESH_SECS")
+        // `EPICS_RS_HAG_DNS_REFRESH_SECS=N` looks the HAG host names up again
+        // every N seconds, so a host that changed its address keeps its rights
+        // without a reload (epics-base PR #862/#863). 0 or unset is off.
+        let _hag_refresh_handle =
+            epics_base_rs::runtime::env::get_lossy("EPICS_RS_HAG_DNS_REFRESH_SECS")
                 .and_then(|s| s.parse().ok())
-                .map(epics_base_rs::runtime::task::Period::from_secs);
-            let path = self.acf_source_path();
-            if let (Some(period), Some(path)) = (period, path) {
-                let acf = self.db.acf().clone();
-                let reload_tx = self.acf_reload_tx.clone();
-                Some(reactor.spawn(async move {
-                    let mut tick = epics_base_rs::runtime::task::interval(period);
-                    tick.tick().await; // skip immediate fire
-                    loop {
-                        tick.tick().await;
-                        match Self::reload_acf_inner(&path, &acf, &reload_tx).await {
-                            Ok(()) => tracing::trace!(
-                                target: "epics_ca_rs::server",
-                                "HAG DNS refresh tick: ACF re-read + re-resolved"
-                            ),
-                            Err(e) => tracing::debug!(
-                                target: "epics_ca_rs::server",
-                                error = %e,
-                                "HAG DNS refresh: ACF reload failed (non-fatal)"
-                            ),
+                .map(epics_base_rs::runtime::task::Period::from_secs)
+                .map(|period| {
+                    let reload = self.acf_reload.clone();
+                    reactor.spawn(async move {
+                        let mut tick = epics_base_rs::runtime::task::interval(period);
+                        tick.tick().await; // skip immediate fire
+                        loop {
+                            tick.tick().await;
+                            if let Err(e) = reload.refresh_hags().await {
+                                tracing::debug!(error = %e, "HAG DNS refresh failed (non-fatal)");
+                            }
                         }
-                    }
-                }))
-            } else {
-                None
-            }
-        };
+                    })
+                });
 
         // SIGTERM/SIGINT end the process as they end a C IOC, which has no
         // handler, once the exit callbacks have run: under an `IocApplication` that is its to
@@ -1387,9 +1295,7 @@ impl CaServer {
             // graceful-shutdown path as SIGTERM.
             let state = state.with_drain(drain.clone());
             let state = state.with_reload_acf(Self::reload_acf_hook(
-                self.acf_source_path(),
-                self.db.acf().clone(),
-                self.acf_reload_tx.clone(),
+                self.acf_reload.clone(),
                 reactor.clone(),
             ));
 
@@ -1624,10 +1530,12 @@ mod reload_acf_hook_tests {
         .unwrap();
         let acf = epics_base_rs::server::access_security::serve_acf(&db, None);
         let (reload_tx, mut refreshed) = tokio::sync::broadcast::channel(4);
+        let last = Load {
+            path: path.to_string_lossy().into(),
+            policy: access_security::parse_acf("").unwrap(),
+        };
         let hook = CaServer::reload_acf_hook(
-            Some(path.to_string_lossy().into()),
-            acf.clone(),
-            reload_tx,
+            AcfReload::new(acf.clone(), reload_tx, Some(last)),
             tokio::runtime::Handle::current(),
         );
         // Hold `rv`'s lock across the reload: the first reading is in place
@@ -1677,10 +1585,10 @@ mod reload_acf_hook_tests {
             std::thread::sleep(std::time::Duration::from_millis(200));
         });
         held.recv().unwrap();
-        let cell = acf.clone();
+        let owner = AcfReload::new(acf.clone(), reload_tx, None);
         let reload = epics_base_rs::runtime::task::spawn_background(
             epics_base_rs::runtime::task::CallbackPriority::Medium,
-            async move { CaServer::reload_acf_inner(&path.to_string_lossy(), &cell, &reload_tx).await },
+            async move { owner.reload(path.to_str()).await },
         );
         epics_base_rs::runtime::task::timeout(std::time::Duration::from_secs(5), reload)
             .await
@@ -1740,13 +1648,12 @@ mod access_notifier_tests {
 
 #[cfg(test)]
 mod acf_reload_needs_no_runtime {
-    //! `reload_acf_from` is public and `reload_acf_inner` is reached from
-    //! iocsh as well as from `run`, so it has to work on a thread that is not
-    //! inside any runtime. `tokio::task::spawn_blocking`, which the read went
-    //! through before `read_acf`, panics there.
+    //! `reload_acf_from` is public, so it has to work on a thread that is not
+    //! inside any runtime. `tokio::task::spawn_blocking`, which the read once
+    //! went through, panics there.
 
     #[test]
-    fn reload_acf_inner_completes_on_a_thread_with_no_runtime() {
+    fn a_reload_completes_on_a_thread_with_no_runtime() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("policy.acf");
         std::fs::write(&path, "ASG(DEFAULT) { RULE(1, WRITE) }").expect("write acf");
@@ -1756,11 +1663,10 @@ mod acf_reload_needs_no_runtime {
         let (tx, _rx) = tokio::sync::broadcast::channel(4);
 
         let loaded = std::thread::spawn(move || {
-            epics_base_rs::runtime::task::block_on_sync(super::CaServer::reload_acf_inner(
-                &path, &cell, &tx,
-            ))
-            .expect("a plain std::thread may block on async work")
-            .expect("the ACF parses");
+            let owner = super::AcfReload::new(cell.clone(), tx, None);
+            epics_base_rs::runtime::task::block_on_sync(owner.reload(Some(&path)))
+                .expect("a plain std::thread may block on async work")
+                .expect("the ACF parses");
             cell.load_full().is_some()
         })
         .join()

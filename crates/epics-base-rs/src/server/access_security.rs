@@ -359,7 +359,7 @@ impl AcfCell {
     /// published policy: a reload that landed meanwhile is newer than anything
     /// derived from the policy it replaced, so the derived one is dropped.
     /// True if it was published.
-    fn replace_derived(
+    pub fn replace_derived(
         &self,
         from: &std::sync::Arc<AccessSecurityConfig>,
         derived: AccessSecurityConfig,

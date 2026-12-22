@@ -379,6 +379,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-ca-rs",
         "tests/integration/calink_out_put_clamps_to_element_count.rs",
     ),
+    (
+        "epics-ca-rs",
+        "tests/integration/camonitor_outlives_a_disconnect.rs",
+    ),
     ("epics-ca-rs", "tests/integration/caput_callback_timeout.rs"),
     (
         "epics-ca-rs",

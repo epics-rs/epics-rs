@@ -1404,7 +1404,10 @@ impl CaClient {
         info
     }
 
-    /// Monitor a PV with callback (legacy API).
+    /// Hand every value of a PV to `callback` until the client is shut
+    /// down, across the PV's disconnects, which the callback is not told of
+    /// ([`CaChannel::subscribe`] reports them). Any other subscription error
+    /// ends it and is returned.
     pub async fn camonitor<F>(&self, pv_name: impl AsRef<[u8]>, mut callback: F) -> CaResult<()>
     where
         F: FnMut(EpicsValue),
@@ -1415,6 +1418,7 @@ impl CaClient {
         while let Some(result) = monitor.recv().await {
             match result {
                 Ok(snap) => callback(snap.value),
+                Err(CaError::Disconnected) => {}
                 Err(e) => return Err(e),
             }
         }

@@ -2294,6 +2294,11 @@ impl PutSession {
         Ok(read)
     }
 
+    /// Whether [`Self::read_past_unanswered`] has a reply to wait for.
+    pub fn is_unanswered(&self) -> bool {
+        self.unanswered.is_some()
+    }
+
     /// Waits for the reply an earlier [`Self::put`] or [`Self::get`], dropped
     /// before it came, left on the op; a wait that is dropped can be made
     /// again. After `Ok` the next call queues its frame on its first poll or

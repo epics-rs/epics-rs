@@ -404,7 +404,9 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
 ///   [`regex`]-crate regular expression, **anchored** at both ends
 ///   (the matcher wraps it as `^(?:pattern)$`) so `BL10C:.*`
 ///   matches the same names a `BL10C:*` glob would, and a bare
-///   `MOTOR:VAL` regex matches only that exact name. Regexes are
+///   `MOTOR:VAL` regex matches only that exact name. In a name that
+///   is not valid UTF-8, a class that takes `U+FFFD`, such as `.` or
+///   `[^:]`, also takes an undecodable byte. Regexes are
 ///   compiled once at config-build time, not per PV check.
 ///
 /// A name is allowed iff it matches **no** deny pattern (glob or
@@ -418,10 +420,10 @@ pub struct AclConfig {
     pub allow_only: Vec<String>,
     /// B7: compiled regex deny patterns. Built via
     /// [`AclConfig::deny_regex`]; anchored at both ends.
-    deny_re: Vec<regex::bytes::Regex>,
+    deny_re: Vec<AclRegex>,
     /// B7: compiled regex allow-only patterns. Built via
     /// [`AclConfig::allow_regex`]; anchored at both ends.
-    allow_re: Vec<regex::bytes::Regex>,
+    allow_re: Vec<AclRegex>,
 }
 
 impl AclConfig {
@@ -477,9 +479,32 @@ impl AclConfig {
 /// letting it consume unbounded memory at compile time.
 const ACL_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
-/// B7: compile `pattern` as a both-ends-anchored regex so a regex
+/// The limit of [`AclRegex::undecodable`], which is up to 5.7 times the size
+/// of the pattern it is made from: a repeated undecodable byte's.
+const ACL_UNDECODABLE_SIZE_LIMIT: usize = 6 * ACL_REGEX_SIZE_LIMIT;
+
+/// B7: a pattern compiled as a both-ends-anchored regex so a regex
 /// ACL entry matches whole PV names, mirroring glob semantics
-/// (`BL10C:*` ≡ `BL10C:.*`, bare token ≡ exact match). Wrapping in a
+/// (`BL10C:*` ≡ `BL10C:.*`, bare token ≡ exact match).
+#[derive(Clone, Debug)]
+struct AclRegex {
+    pattern: regex::bytes::Regex,
+    /// For a name that is not valid UTF-8, as [`mark_undecodable`] spells it:
+    /// [`taking_undecodable`] of the pattern. `None` if it takes no
+    /// undecodable byte.
+    undecodable: Option<regex::bytes::Regex>,
+}
+
+impl AclRegex {
+    fn is_match(&self, name: &[u8]) -> bool {
+        match &self.undecodable {
+            Some(re) if std::str::from_utf8(name).is_err() => re.is_match(&mark_undecodable(name)),
+            _ => self.pattern.is_match(name),
+        }
+    }
+}
+
+/// Wrapping `pattern` in a
 /// non-capturing group keeps top-level alternation (`a|b`) anchored
 /// as `^(?:a|b)$` rather than `^a|b$`.
 ///
@@ -487,11 +512,100 @@ const ACL_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// and `dfa_size_limit` so an operator-supplied pathological pattern
 /// fails fast with a bounded `regex::Error` rather than compiling
 /// with the crate defaults (which allow far larger programs).
-fn compile_anchored(pattern: &str) -> Result<regex::bytes::Regex, regex::Error> {
-    regex::bytes::RegexBuilder::new(&format!("^(?:{pattern})$"))
-        .size_limit(ACL_REGEX_SIZE_LIMIT)
-        .dfa_size_limit(ACL_REGEX_SIZE_LIMIT)
+fn compile_anchored(pattern: &str) -> Result<AclRegex, regex::Error> {
+    let compile = |pattern: &str, limit: usize| {
+        regex::bytes::RegexBuilder::new(pattern)
+            .size_limit(limit)
+            .dfa_size_limit(limit)
+            .build()
+    };
+    let anchored = format!("^(?:{pattern})$");
+    let pattern = compile(&anchored, ACL_REGEX_SIZE_LIMIT)?;
+    let hir = regex_syntax::ParserBuilder::new()
+        .utf8(false)
         .build()
+        .parse(&anchored)
+        .map_err(|e| regex::Error::Syntax(e.to_string()))?;
+    let widened = taking_undecodable(&hir);
+    let undecodable = (widened != hir)
+        .then(|| compile(&widened.to_string(), ACL_UNDECODABLE_SIZE_LIMIT))
+        .transpose()?;
+    Ok(AclRegex {
+        pattern,
+        undecodable,
+    })
+}
+
+/// Stands before each undecodable byte in [`mark_undecodable`]: a byte that is
+/// in no character's UTF-8, so what follows it is not a character's either.
+const UNDECODABLE: u8 = 0xFF;
+
+fn mark_undecodable(name: &[u8]) -> Vec<u8> {
+    let mut marked = Vec::with_capacity(2 * name.len());
+    for chunk in name.utf8_chunks() {
+        marked.extend_from_slice(chunk.valid().as_bytes());
+        for byte in chunk.invalid() {
+            marked.extend([UNDECODABLE, *byte]);
+        }
+    }
+    marked
+}
+
+/// `hir` for a name spelled by [`mark_undecodable`]. What names bytes takes
+/// them marked too, and so does every class that takes U+FFFD, the character
+/// a lossy decode puts for an undecodable byte.
+fn taking_undecodable(hir: &regex_syntax::hir::Hir) -> regex_syntax::hir::Hir {
+    use regex_syntax::hir::{Capture, Class, ClassBytes, ClassBytesRange, Hir, HirKind};
+    let bytes = |start, end| ClassBytes::new([ClassBytesRange::new(start, end)]);
+    let or_marked = |unmarked: Hir, marked: ClassBytes| {
+        let marked = Hir::class(Class::Bytes(marked));
+        Hir::alternation(vec![
+            unmarked,
+            Hir::concat(vec![Hir::literal([UNDECODABLE]), marked]),
+        ])
+    };
+    let bytes_or_marked = |class: &ClassBytes| {
+        let mut marked = class.clone();
+        marked.intersect(&bytes(0x80, 0xFF));
+        let mut unmarked = class.clone();
+        unmarked.difference(&bytes(UNDECODABLE, UNDECODABLE));
+        or_marked(Hir::class(Class::Bytes(unmarked)), marked)
+    };
+    let all = |subs: &[Hir]| subs.iter().map(taking_undecodable).collect();
+    match hir.kind() {
+        HirKind::Class(Class::Unicode(class))
+            if class.iter().any(|range| {
+                (range.start()..=range.end()).contains(&char::REPLACEMENT_CHARACTER)
+            }) =>
+        {
+            or_marked(hir.clone(), bytes(0x80, 0xFF))
+        }
+        HirKind::Class(Class::Bytes(class)) if !class.is_ascii() => bytes_or_marked(class),
+        HirKind::Literal(literal) if std::str::from_utf8(&literal.0).is_err() => {
+            let mut parts = Vec::new();
+            for chunk in literal.0.utf8_chunks() {
+                parts.push(Hir::literal(chunk.valid().as_bytes()));
+                parts.extend(
+                    chunk
+                        .invalid()
+                        .iter()
+                        .map(|byte| bytes_or_marked(&bytes(*byte, *byte))),
+                );
+            }
+            Hir::concat(parts)
+        }
+        HirKind::Repetition(repetition) => {
+            Hir::repetition(repetition.with(taking_undecodable(&repetition.sub)))
+        }
+        HirKind::Capture(capture) => Hir::capture(Capture {
+            index: capture.index,
+            name: capture.name.clone(),
+            sub: Box::new(taking_undecodable(&capture.sub)),
+        }),
+        HirKind::Concat(subs) => Hir::concat(all(subs)),
+        HirKind::Alternation(subs) => Hir::alternation(all(subs)),
+        HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => hir.clone(),
+    }
 }
 
 /// Match `name` against a glob `pattern` where each `*` matches any
@@ -2509,6 +2623,100 @@ mod tests {
         let cfg = AclConfig::default().deny_regex(r"(?-u:M\xB5):.*").unwrap();
         assert!(!cfg.allowed(b"M\xb5:VAL"));
         assert!(cfg.allowed("M\u{b5}:VAL".as_bytes()));
+    }
+
+    /// `(pattern, name, whether the pattern matches it)`, for a deny and an
+    /// allow list alike.
+    #[test]
+    fn a_regex_takes_an_undecodable_byte_where_it_takes_any_character() {
+        let latin1 = b"BL10C:\xb5".as_slice();
+        let cases: [(&str, &[u8], bool); 34] = [
+            // As the glob `BL10C:*` does.
+            ("BL10C:.*", latin1, true),
+            ("BL10C:.", latin1, true),
+            ("BL10C:[^:]+", latin1, true),
+            (r"BL10C:\W", latin1, true),
+            (r"(BL\d+C):(?:x|(?P<rest>.)){1,2}", latin1, true),
+            // Beside a byte the pattern names.
+            (r"(?-u:BL10C:\xB5).*", b"BL10C:\xb5:\xb6", true),
+            (r"BL10C:.(?-u:\xB6)", b"BL10C:\xb5\xb6", true),
+            // Beside a character that does decode.
+            ("M.:.", b"M\xc2\xb5:\xb5", true),
+            // A class, literal or byte that does not take any character.
+            (r"BL10C:\w", latin1, false),
+            ("BL10C:[a-z]*", latin1, false),
+            ("BL10C:\u{fffd}", latin1, false),
+            ("BL10C:\u{b5}", latin1, false),
+            (r"BL10C:(?-u:\xB6)", latin1, false),
+            // The anchors, and the line end `.` does not take.
+            ("L10C:.*", latin1, false),
+            ("BL10C:.*", b"BL10C:\n\xb5", false),
+            // A name that decodes is matched by its characters alone.
+            ("BL10C:.", "BL10C:\u{b5}".as_bytes(), true),
+            ("BL10C:..", "BL10C:\u{b5}".as_bytes(), false),
+            ("BL10C:.*", b"BL10C:VAL", true),
+            // A character that decodes is not taken by its bytes, whatever
+            // else the name holds.
+            ("BL10C:[^\u{b5}]*", b"BL10C:\xc2\xb5\xff", false),
+            ("BL10C:[^\u{b5}]*", b"BL10C:\xff\xc2\xb5", false),
+            ("BL10C:[^\u{b5}]*", b"BL10C:\xc2\xb6\xff\xb5", true),
+            ("BL10C:..", b"BL10C:\xc2\xb5\xff", true),
+            ("BL10C:...", b"BL10C:\xc2\xb5\xff", false),
+            // Each byte of a character cut short is one that does not decode.
+            ("BL10C:..", b"BL10C:\xe2\x82", true),
+            ("BL10C:.", b"BL10C:\xe2\x82", false),
+            // Bytes are taken whether they decode or not, 0xFF among them.
+            (r"BL10C:(?-u:\xC2\xB5).", b"BL10C:\xc2\xb5\xff", true),
+            (r"BL10C:(?-u:\xC2(?:x|\xB5)).", b"BL10C:\xc2\xb5\xff", true),
+            (r"BL10C:(?-u:\xB5\xC2\xB5)", b"BL10C:\xb5\xc2\xb5", true),
+            (r"BL10C:(?-u:[\x80-\xFE]{2})\W", b"BL10C:\xc2\xb5\xff", true),
+            (r"BL10C:(?-u:[^a]{3})", b"BL10C:\xc2\xb5\xff", true),
+            (r"BL10C:(?-u:[^a]{4})", b"BL10C:\xc2\xb5\xff", false),
+            (r"BL10C:(?-u:\xFF)", b"BL10C:\xff", true),
+            (r"BL10C:(?-u:\xFF)", b"BL10C:\xfe", false),
+            (r"BL10C:(?-u:\xFF\xB5)", b"BL10C:\xb5", false),
+        ];
+        for (pattern, name, matches) in cases {
+            let shown = name.escape_ascii();
+            let deny = AclConfig::default().deny_regex(pattern).unwrap();
+            assert_eq!(!deny.allowed(name), matches, "deny {pattern} {shown}");
+            let allow = AclConfig::default().allow_regex(pattern).unwrap();
+            assert_eq!(allow.allowed(name), matches, "allow {pattern} {shown}");
+        }
+    }
+
+    /// Whatever pattern the size limit takes is still taken now that it is
+    /// compiled a second time: the smallest class, one byte, grows the most.
+    #[test]
+    fn a_pattern_at_the_size_limit_compiles_for_undecodable_names() {
+        for class in [
+            ".",
+            "[^:]",
+            "[a\u{fffd}]",
+            r"\W",
+            r"(?-u:\xB5)",
+            r"(?-u:[\x80-\xFF])",
+        ] {
+            let pattern = |n: usize| format!("{class}{{{n}}}");
+            let fits = |n: usize| {
+                regex::bytes::RegexBuilder::new(&format!("^(?:{})$", pattern(n)))
+                    .size_limit(ACL_REGEX_SIZE_LIMIT)
+                    .dfa_size_limit(ACL_REGEX_SIZE_LIMIT)
+                    .build()
+                    .is_ok()
+            };
+            let (mut low, mut high) = (1, 1 << 16);
+            while high - low > 1 {
+                let mid = (low + high) / 2;
+                if fits(mid) { low = mid } else { high = mid }
+            }
+            let largest = compile_anchored(&pattern(low)).map(|re| re.undecodable.is_some());
+            assert_eq!(largest, Ok(true), "{class}{{{low}}}");
+            assert!(
+                compile_anchored(&pattern(high)).is_err(),
+                "{class}{{{high}}}"
+            );
+        }
     }
 
     #[test]

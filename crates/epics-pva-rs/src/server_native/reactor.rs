@@ -93,8 +93,9 @@ use epics_base_rs::runtime::readiness::PollerSlot;
 use epics_base_rs::runtime::task::{Reactor, TaskAbortHandle, enter_ioc_thread};
 use tracing::{debug, warn};
 
+use super::accepted::set_options;
 use super::blocking::{
-    PVA_SERVER_PRIORITY, SearchSocket, handle_udp_search_blocking, search_stops, tx_limit_bytes,
+    PVA_SERVER_PRIORITY, SearchSocket, handle_udp_search_blocking, search_stops,
 };
 use super::config::PvaServerConfig;
 use super::peers::{PeerEntry, PeerRegistry};
@@ -573,7 +574,7 @@ impl ReactorPvaServer {
             Admit::Stopped => return Ok(()),
         };
 
-        let tx_limit = tx_limit_bytes(&stream);
+        let tx_limit = set_options(&stream);
 
         let source = self.source.clone();
         let config = self.config.clone();
@@ -583,7 +584,7 @@ impl ReactorPvaServer {
             peer_entry: slot.peer_entry(),
             x509_identity: None,
             channel_invalidator: self.channel_invalidator.clone(),
-            tx_limit_bytes: tx_limit,
+            tx_limit,
             writer_reactor: self.writer_reactor(reactor),
             liveness_clock: LivenessClock::System,
             local_port,

@@ -172,6 +172,7 @@ use epics_base_rs::runtime::task::{
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use tracing::{debug, warn};
 
+use super::accepted::set_options;
 use super::config::PvaServerConfig;
 use super::peers::{ConnSlot, PeerRegistry};
 use super::search::Claims;
@@ -181,7 +182,7 @@ use super::search_engine::{
 use super::serv_iface::ServListeners;
 use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
-use super::tcp::{ConnInit, TX_LIMIT_FALLBACK, handle_connection_io};
+use super::tcp::{ConnInit, handle_connection_io};
 use crate::error::{PvaError, PvaResult};
 use crate::liveness_clock::LivenessClock;
 use crate::udp_collector::{Dests, Family, SearchListener, SearchStop, UdpManager};
@@ -542,7 +543,6 @@ pub(super) fn serve_connection_blocking(
         reader: reader_worker,
         writer: writer_worker,
     } = pumps;
-    let _ = stream.set_nodelay(true);
     // No SO_RCVTIMEO: a wall-time receive bound ends the reader while a
     // resolver pause holds reads off by choice. `handle_connection_io`'s
     // `op_timeout` watchdog, which skips the pause, alone judges a stall.
@@ -1067,7 +1067,7 @@ impl BlockingPvaServer {
             peer_entry,
             x509_identity: None,
             channel_invalidator: invalidator,
-            tx_limit_bytes: tx_limit_bytes(&stream),
+            tx_limit: set_options(&stream),
             writer_reactor: self.writer_reactor(reactor),
             liveness_clock: LivenessClock::System,
             local_port,
@@ -1202,41 +1202,6 @@ impl SearchSocket {
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         Ok(SocketAddr::from((self.ip, self.listener.port())))
     }
-}
-
-/// `SO_SNDBUF × TCP_TX_LIMIT_MULT` for an accepted socket — the byte cap
-/// pvxs applies to a connection's queued TX (`tcp_tx_limit`,
-/// `serverconn.cpp:20,61`). Raw `libc` rather than `socket2`, which does not
-/// build for RTEMS; on a failed read the connection is
-/// served under [`TX_LIMIT_FALLBACK`] instead of refused as pvxs does.
-#[cfg(unix)]
-pub(super) fn tx_limit_bytes(stream: &TcpStream) -> usize {
-    use std::os::fd::AsRawFd;
-
-    use super::tcp::TCP_TX_LIMIT_MULT;
-    let mut val: libc::c_int = 0;
-    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-    // SAFETY: the fd is a valid open socket borrowed from `stream`; `val`
-    // and `len` outlive the call and `len` matches `val`'s size.
-    let rc = unsafe {
-        libc::getsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDBUF,
-            &mut val as *mut libc::c_int as *mut libc::c_void,
-            &mut len,
-        )
-    };
-    if rc == 0 && val > 0 {
-        (val as usize).saturating_mul(TCP_TX_LIMIT_MULT)
-    } else {
-        TX_LIMIT_FALLBACK
-    }
-}
-
-#[cfg(not(unix))]
-pub(super) fn tx_limit_bytes(_stream: &TcpStream) -> usize {
-    TX_LIMIT_FALLBACK
 }
 
 /// Answer the SEARCHes `listener` is sent until its deliveries end, while
@@ -1565,6 +1530,7 @@ pub(super) mod tests {
             let addr = listener.local_addr().expect("local addr");
             let client = TestClient::connect(addr);
             let (server_sock, peer) = listener.accept().expect("accept");
+            let tx_limit = set_options(&server_sock);
             let (lease, reader_worker, writer_worker) = lease_pumps();
             let claims = Arc::new(Claims::new(source.clone()));
             let conn = tokio::spawn(async move {
@@ -1586,7 +1552,7 @@ pub(super) mod tests {
                         peer_entry,
                         x509_identity: None,
                         channel_invalidator: ChannelInvalidator::new(),
-                        tx_limit_bytes: TX_LIMIT_FALLBACK,
+                        tx_limit,
                         writer_reactor: crate::test_reactor(),
                         liveness_clock,
                         local_port: 5075,
@@ -1925,6 +1891,7 @@ pub(super) mod tests {
         let addr = listener.local_addr().expect("local addr");
         let _client = TcpStream::connect(addr).expect("connect");
         let (server_sock, peer) = listener.accept().expect("accept");
+        let tx_limit = set_options(&server_sock);
 
         // `#[tokio::test]` without a flavor IS a current-thread runtime, so
         // this call is already on the thread the guard is about.
@@ -1943,7 +1910,7 @@ pub(super) mod tests {
                 peer_entry: PeerEntry::new(false),
                 x509_identity: None,
                 channel_invalidator: ChannelInvalidator::new(),
-                tx_limit_bytes: TX_LIMIT_FALLBACK,
+                tx_limit,
                 writer_reactor: crate::test_reactor(),
                 liveness_clock: LivenessClock::System,
                 local_port: 5075,
@@ -2631,7 +2598,7 @@ pub(super) mod tests {
                 peer_entry: PeerEntry::new(false),
                 x509_identity: None,
                 channel_invalidator: ChannelInvalidator::new(),
-                tx_limit_bytes: TX_LIMIT_FALLBACK,
+                tx_limit: crate::server_native::accepted::TxLimit::without_socket(),
                 writer_reactor: crate::test_reactor(),
                 liveness_clock: LivenessClock::Manual(clock.clone()),
                 local_port: 5075,

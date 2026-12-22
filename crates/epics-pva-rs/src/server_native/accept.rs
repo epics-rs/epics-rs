@@ -280,34 +280,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                     // and any panic unwinding out of the connection body
                     // passes through this drop.
                     let mut slot = slot;
-                    stream.set_nodelay(true).ok();
-                    // Enable OS-level TCP keepalive so half-open connections
-                    // (NAT timeout, dead client) are detected within ~30s
-                    // even when the protocol-level Echo path can't fire
-                    // (e.g. peer hasn't initialized control plane yet).
-                    // Defence-in-depth on top of the heartbeat ECHO timer:
-                    // pvxs itself does NOT set SO_KEEPALIVE — it relies on
-                    // libevent's `bufferevent_set_timeouts` for inactivity
-                    // detection. We add OS keepalive (CA-libca style) so a
-                    // pre-handshake half-open peer still gets reaped even
-                    // before the application timer arms.
-                    // Read `SO_SNDBUF` here, while the raw stream is still in
-                    // scope (the TLS accept below consumes it): the byte cap
-                    // on the connection's writer queue is
-                    // `SO_SNDBUF × TCP_TX_LIMIT_MULT`, pvxs `tcp_tx_limit`
-                    // (`serverconn.cpp:20,61`).
-                    let tx_limit_bytes = {
-                        let sock = socket2::SockRef::from(&stream);
-                        let keepalive = socket2::TcpKeepalive::new()
-                            .with_time(std::time::Duration::from_secs(15))
-                            .with_interval(std::time::Duration::from_secs(5));
-                        let _ = sock.set_keepalive(true);
-                        let _ = sock.set_tcp_keepalive(&keepalive);
-                        match sock.send_buffer_size() {
-                            Ok(sz) if sz > 0 => sz.saturating_mul(super::tcp::TCP_TX_LIMIT_MULT),
-                            _ => super::tcp::TX_LIMIT_FALLBACK,
-                        }
-                    };
+                    let tx_limit = super::accepted::set_options(&stream);
                     let local_port = match stream.local_addr() {
                         Ok(local) => local.port(),
                         Err(e) => {
@@ -395,7 +368,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                                             peer_entry: peer_entry.clone(),
                                             x509_identity: x509_id,
                                             channel_invalidator: conn_invalidator,
-                                            tx_limit_bytes,
+                                            tx_limit,
                                             writer_reactor,
                                             liveness_clock: LivenessClock::System,
                                             local_port,
@@ -433,7 +406,7 @@ pub(crate) async fn serve_listener(listener: TcpListener, server: Serving) -> Pv
                                     peer_entry: peer_entry.clone(),
                                     x509_identity: None,
                                     channel_invalidator: conn_invalidator,
-                                    tx_limit_bytes,
+                                    tx_limit,
                                     writer_reactor,
                                     liveness_clock: LivenessClock::System,
                                     local_port,

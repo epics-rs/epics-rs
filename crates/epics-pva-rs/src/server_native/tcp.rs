@@ -48,6 +48,7 @@ use crate::pvdata::encode::{
 };
 use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 
+use super::accepted::TxLimit;
 use super::config::PvaServerConfig;
 use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
@@ -4681,19 +4682,6 @@ fn parse_client_credentials(
 /// and TLS-wrapped streams.
 type SrvRead = Box<dyn tokio::io::AsyncRead + Unpin + Send>;
 pub(super) type SrvWrite = Box<dyn crate::frame_tx::CircuitWrite>;
-/// pvxs bounds a connection's queued TX by *bytes*, not frames:
-/// `tcp_tx_limit = SO_SNDBUF × tcp_tx_limit_mult` with
-/// `tcp_tx_limit_mult = 2` (`serverconn.cpp:20,61`), and monitor
-/// replies are deferred once the output buffer reaches that limit
-/// (`servermon.cpp:123`, pvxs#161). The multiplier is shared with the
-/// drivers that read `SO_SNDBUF` at accept time.
-pub(super) const TCP_TX_LIMIT_MULT: usize = 2;
-
-/// Byte limit used when `SO_SNDBUF` cannot be read at accept time.
-/// pvxs throws and refuses the connection there; serving under a
-/// conservative fixed budget (2 × 256 KiB) is the deliberate
-/// deviation — a failed `getsockopt` is not worth a lost client.
-pub(super) const TX_LIMIT_FALLBACK: usize = TCP_TX_LIMIT_MULT * 256 * 1024;
 
 /// Bytes the writer task gathers from already-queued frames into one
 /// vectored write ([`WireBatch`]). A monitor storm queues thousands of
@@ -5941,11 +5929,7 @@ pub(super) struct ConnInit {
     /// currently serves under that name with a server-initiated
     /// DESTROY_CHANNEL.
     pub(super) channel_invalidator: ChannelInvalidator,
-    /// Byte cap on this connection's queued-but-unwritten TX — pvxs
-    /// `tcp_tx_limit` (`serverconn.cpp:20,61`: `SO_SNDBUF ×`
-    /// [`TCP_TX_LIMIT_MULT`]). The driver reads the accepted socket's
-    /// `SO_SNDBUF` and multiplies; [`TX_LIMIT_FALLBACK`] when it cannot.
-    pub(super) tx_limit_bytes: usize,
+    pub(super) tx_limit: TxLimit,
     /// Where the connection's writer task runs: an executor of its own, so
     /// a queued frame reaches the socket without waiting for every monitor
     /// task queued ahead of it — pvxs writes on `PVXTCP` while `qsrvSingle`
@@ -6150,7 +6134,7 @@ pub(super) async fn handle_connection_io(
         peer_entry,
         x509_identity,
         channel_invalidator,
-        tx_limit_bytes,
+        tx_limit,
         writer_reactor,
         liveness_clock,
         local_port,
@@ -6203,7 +6187,7 @@ pub(super) async fn handle_connection_io(
     let send_tmo = config.send_timeout;
     let stall_after = writer_raw.writer_owns_stall().then_some(send_tmo);
     let (tx, rx, writer_budget, subscribers) =
-        SrvTx::channel(config.write_queue_depth, tx_limit_bytes);
+        SrvTx::channel(config.write_queue_depth, tx_limit.bytes());
     let frame_bufs = tx.bufs.clone();
     let mut queues = WriterQueues::new(rx, subscribers);
     let writer_peer = peer;
@@ -27571,7 +27555,7 @@ mod hosted_subscriber_tests {
     /// half again as big sticks the writer once it is out, its client reading
     /// nothing through a window pinned small ([`connect_with_small_window`]),
     /// yet leaves room in the connection's byte budget, twice it
-    /// ([`super::TCP_TX_LIMIT_MULT`]), whose exhaustion stops the read loop
+    /// ([`TxLimit`]), whose exhaustion stops the read loop
     /// as pvxs's `tcp_tx_limit` does. Where in its bytes the writer sticks is
     /// the host's: Windows takes a whole send while its buffer has room.
     fn accepted_sndbuf() -> usize {

@@ -90,7 +90,7 @@ struct Held {
     updates: Arc<Mutex<Option<mpsc::Receiver<PvField>>>>,
 }
 
-fn nt_scalar(v: f64) -> PvField {
+pub(super) fn nt_scalar(v: f64) -> PvField {
     let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
     s.fields
         .push(("value".into(), PvField::Scalar(ScalarValue::Double(v))));
@@ -126,13 +126,13 @@ impl ChannelSource for Held {
     }
 }
 
-struct Client {
-    stream: TcpStream,
-    sid: u32,
+pub(super) struct Client {
+    pub(super) stream: TcpStream,
+    pub(super) sid: u32,
 }
 
 impl Client {
-    fn connect(addr: SocketAddr) -> Client {
+    pub(super) fn connect(addr: SocketAddr) -> Client {
         let stream = TcpStream::connect(addr).expect("connect");
         stream.set_nodelay(true).expect("nodelay");
         stream
@@ -145,12 +145,12 @@ impl Client {
         client
     }
 
-    fn send(&mut self, frame: &[u8]) {
+    pub(super) fn send(&mut self, frame: &[u8]) {
         self.stream.write_all(frame).expect("send");
     }
 
     /// The body of the next `command` message.
-    fn reply(&mut self, command: Command) -> Vec<u8> {
+    pub(super) fn reply(&mut self, command: Command) -> Vec<u8> {
         loop {
             let mut head = [0u8; PvaHeader::SIZE];
             self.stream.read_exact(&mut head).expect("a reply's header");
@@ -275,7 +275,7 @@ impl<S> Served<S> {
     }
 }
 
-struct Driven(Arc<dyn crate::server_native::driver::PvaServerDriver>);
+pub(super) struct Driven(Arc<dyn crate::server_native::driver::PvaServerDriver>);
 
 impl Drop for Driven {
     fn drop(&mut self) {
@@ -283,7 +283,7 @@ impl Drop for Driven {
     }
 }
 
-fn driven_by(
+pub(super) fn driven_by(
     kind: crate::server_native::driver::DriverKind,
 ) -> impl FnOnce(DynSource) -> (Driven, SocketAddr) {
     use crate::server_native::blocking::tests::{harness_reactor, isolated_config};
@@ -304,6 +304,27 @@ fn driven_by(
         std::thread::spawn(move || serving.serve(&reactor, Box::new(|| true)));
         (Driven(server), addr)
     }
+}
+
+#[cfg(tokio_backend)]
+pub(super) fn driven_by_tokio(source: DynSource) -> (tokio::runtime::Runtime, SocketAddr) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    runtime.spawn(crate::server_native::accept::run_tcp_server_on_listener(
+        source,
+        listener,
+        crate::server_native::blocking::tests::isolated_config(),
+        crate::server_native::peers::PeerRegistry::new(),
+        crate::server_native::source::ChannelInvalidator::new(),
+    ));
+    (runtime, addr)
 }
 
 #[test]
@@ -329,25 +350,7 @@ fn the_reactor_driver_answers_what_a_reply_provokes() {
 #[cfg(tokio_backend)]
 #[test]
 fn the_tokio_driver_answers_what_a_reply_provokes() {
-    let served = Served::start(|source| {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let listener = runtime
-            .block_on(tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)))
-            .expect("bind");
-        let addr = listener.local_addr().expect("addr");
-        runtime.spawn(crate::server_native::accept::run_tcp_server_on_listener(
-            source,
-            listener,
-            crate::server_native::blocking::tests::isolated_config(),
-            crate::server_native::peers::PeerRegistry::new(),
-            crate::server_native::source::ChannelInvalidator::new(),
-        ));
-        (runtime, addr)
-    });
+    let served = Served::start(driven_by_tokio);
     served.answers_a_get_sent_on_a_reply();
     served.answers_an_init_sent_on_a_finish();
 }

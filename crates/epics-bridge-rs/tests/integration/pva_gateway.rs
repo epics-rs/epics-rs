@@ -2951,6 +2951,58 @@ impl ChannelSource for SwallowingUpstream {
     }
 }
 
+/// A PUT its client abandons after it reached the upstream still leaves its
+/// audit row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_abandoned_before_its_reply_is_audited() {
+    let (seen, mut data) = tokio::sync::mpsc::unbounded_channel();
+    let (_us, us_addr) = spawn_upstream_source(SwallowingUpstream {
+        puts: Default::default(),
+        seen,
+    });
+    let upstream_client = Arc::new(
+        PvaClient::builder()
+            .server_addr(us_addr)
+            .timeout(FACT_BUDGET)
+            .build(),
+    );
+    let (row, mut rows) = tokio::sync::mpsc::unbounded_channel();
+    let mut cfg = gateway_cfg(upstream_client);
+    cfg.audit = Some(Arc::new(epics_bridge_rs::pva_gateway::ClosureAudit(
+        move |ev| {
+            let _ = row.send(ev);
+        },
+    )));
+    let gw = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let alice = peer(
+        SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+        "alice",
+    );
+    let put = tokio::spawn(async move {
+        let mut session = alice
+            .pvput_open(SwallowingUpstream::PV, None)
+            .await
+            .expect("put op opens");
+        let mut changed = epics_pva_rs::proto::BitSet::new();
+        changed.set(nt_double_desc().bit_for_path("value").unwrap());
+        session.put(&nt_double_value(2.0), &changed).await
+    });
+    tokio::time::timeout(FACT_BUDGET, data.recv())
+        .await
+        .expect("the DATA reaches the upstream");
+    put.abort();
+    let row = tokio::time::timeout(FACT_BUDGET, rows.recv())
+        .await
+        .expect("the abandoned PUT's row")
+        .expect("the sink is alive");
+    assert_eq!(row.pv, SwallowingUpstream::PV);
+    assert_eq!(row.user, "alice");
+    assert_eq!(
+        row.result,
+        epics_bridge_rs::pva_gateway::AuditResult::Failed
+    );
+}
+
 /// A put whose DATA went out is never made again: the upstream circuit
 /// drops before the upstream answers, the upstream saw exactly one DATA,
 /// and the downstream put fails.

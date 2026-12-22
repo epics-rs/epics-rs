@@ -38,6 +38,7 @@ use epics_base_rs::runtime::sync::oneshot;
 use epics_base_rs::runtime::task::{Instant, Reactor};
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, RpcReply};
+use epics_pva_rs::server_native::config::ClientCredentials;
 use epics_pva_rs::server_native::{ChannelContext, SearchContext};
 
 use super::source::GatewayChannelSource;
@@ -1183,6 +1184,8 @@ pub enum AuditEventKind {
 pub enum AuditResult {
     Ok,
     Denied,
+    /// Failed, or cancelled by its client before the gateway learned its
+    /// outcome: a cancelled PUT or RPC may have been applied upstream.
     Failed,
 }
 
@@ -1196,6 +1199,7 @@ pub enum AuditResult {
 /// classified `Failed`, because only a gateway access decision sets
 /// the `Denied` kind.
 fn make_audit_event(
+    event: AuditEventKind,
     name: impl AsRef<[u8]>,
     user: impl AsRef<[u8]>,
     host: &str,
@@ -1214,12 +1218,85 @@ fn make_audit_event(
     AuditEvent {
         // The gateway audit record is Rust-only and text.
         pv: String::from_utf8_lossy(name.as_ref()).into_owned(),
-        event: AuditEventKind::Put,
+        event,
         user: String::from_utf8_lossy(user.as_ref()).into_owned(),
         host: host.to_string(),
         result: kind,
         timestamp: std::time::SystemTime::now(),
         error,
+    }
+}
+
+/// The error of a row whose operation was cancelled.
+const CANCELLED: &str = "cancelled before the gateway learned its outcome";
+
+/// The one row an audited operation leaves, recorded when this drops: with
+/// the outcome given to [`Self::end`], or as an operation whose outcome the
+/// gateway never learned, because the client cancelled it or closed its
+/// connection. A cancelled PUT or RPC may have been applied upstream.
+struct AuditRow<'a, A: AuditSink> {
+    sink: &'a A,
+    event: AuditEventKind,
+    pv: RecordName,
+    /// `None` on the ctx-less paths, which have no peer.
+    creds: Option<Arc<ClientCredentials>>,
+    outcome: Result<(), OpError>,
+}
+
+impl<'a, A: AuditSink> AuditRow<'a, A> {
+    fn open(
+        sink: &'a A,
+        event: AuditEventKind,
+        pv: RecordName,
+        creds: Option<Arc<ClientCredentials>>,
+    ) -> Self {
+        Self {
+            sink,
+            event,
+            pv,
+            creds,
+            outcome: Err(OpError::failed(CANCELLED)),
+        }
+    }
+
+    fn end(mut self, outcome: Result<(), OpError>) {
+        self.outcome = outcome;
+    }
+}
+
+impl<A: AuditSink> Drop for AuditRow<'_, A> {
+    fn drop(&mut self) {
+        let (user, host) = match &self.creds {
+            Some(creds) => (creds.account.as_bytes(), creds.host.as_str()),
+            None => (&b""[..], ""),
+        };
+        let row = make_audit_event(self.event, &self.pv, user, host, &self.outcome);
+        // A panic here would end an operation already done, or the process
+        // when the operation itself is unwinding.
+        let recorded = epics_base_rs::runtime::background::facility::contain(
+            std::panic::AssertUnwindSafe(|| self.sink.record(row)),
+        );
+        if recorded.is_err() {
+            tracing::error!(pv = %self.pv, "the audit sink panicked on an event");
+        }
+    }
+}
+
+/// A result's audited outcome.
+fn outcome<T>(result: &Result<T, OpError>) -> Result<(), OpError> {
+    result.as_ref().map(drop).map_err(OpError::clone)
+}
+
+/// The audited outcome of an operation that answers only whether it was
+/// served: a miss is `Failed`, since the read gate refuses a denied peer
+/// before the operation.
+fn served<T>(result: &Option<T>, pv: impl AsRef<[u8]>, unserved: &str) -> Result<(), OpError> {
+    match result {
+        Some(_) => Ok(()),
+        None => Err(OpError::failed(format!(
+            "PV '{}' {unserved}",
+            String::from_utf8_lossy(pv.as_ref())
+        ))),
     }
 }
 
@@ -1237,7 +1314,8 @@ impl<A: AuditSink> AuditLayer<A> {
     /// path. If your sink does blocking I/O (file write, syslog,
     /// HTTP), wrap it with [`MpscAuditSink::wrap`] first or use the
     /// [`AuditLayer::with_blocking_sink`] convenience constructor —
-    /// otherwise gateway worker threads stall under sustained load.
+    /// otherwise gateway worker threads stall under sustained load. A
+    /// `record()` that panics loses only its own event.
     pub fn new(sink: A) -> Self {
         Self {
             sink: Arc::new(sink),
@@ -1316,18 +1394,20 @@ impl<A: AuditSink> PutSink for AuditedPutSink<A> {
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>>
     {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.audit_get.then(|| {
+            let pv = checked.pv_name().clone();
+            AuditRow::open(
+                &*self.audit,
+                AuditEventKind::Get,
+                pv,
+                Some(ctx.creds.clone()),
+            )
+        });
         let get = self.inner.get(checked, ctx);
-        let (audit, audit_get) = (&self.audit, self.audit_get);
         Box::pin(async move {
             let result = get.await;
-            if audit_get {
-                let outcome = result.as_ref().map(drop).map_err(Clone::clone);
-                let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-                ev.event = AuditEventKind::Get;
-                audit.record(ev);
+            if let Some(row) = row {
+                row.end(outcome(&result));
             }
             result
         })
@@ -1340,14 +1420,16 @@ impl<A: AuditSink> PutSink for AuditedPutSink<A> {
         delta: &'a PvField,
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = AuditRow::open(
+            &*self.audit,
+            AuditEventKind::Put,
+            checked.pv_name().clone(),
+            Some(ctx.creds.clone()),
+        );
         let put = self.inner.put(checked, changed, delta, ctx);
-        let audit = &self.audit;
         Box::pin(async move {
             let result = put.await;
-            audit.record(make_audit_event(&pv, &user, &host, &result));
+            row.end(result.clone());
             result
         })
     }
@@ -1363,6 +1445,24 @@ impl<S: ChannelSource, A: AuditSink> Layer<S> for AuditLayer<A> {
             audit_subscribe: self.audit_subscribe,
             audit_rpc: self.audit_rpc,
         }
+    }
+}
+
+impl<S, A: AuditSink> Audited<S, A> {
+    /// The row of an operation of `event`'s kind, if this layer audits it.
+    fn row(
+        &self,
+        event: AuditEventKind,
+        pv: impl Into<RecordName>,
+        creds: Option<&Arc<ClientCredentials>>,
+    ) -> Option<AuditRow<'_, A>> {
+        let audited = match event {
+            AuditEventKind::Put => true,
+            AuditEventKind::Get => self.audit_get,
+            AuditEventKind::Subscribe => self.audit_subscribe,
+            AuditEventKind::Rpc => self.audit_rpc,
+        };
+        audited.then(|| AuditRow::open(&*self.sink, event, pv.into(), creds.cloned()))
     }
 }
 
@@ -1402,27 +1502,19 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         self.inner.await_introspection(name, ctx).await
     }
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
+        let row = self.row(AuditEventKind::Get, name, None);
         let result = self.inner.get_value(name).await;
-        if self.audit_get {
-            // GET has no error path here — None means "missing" not
-            // "denied" — so we model it as Ok with empty error.
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!(
-                    "PV '{}' not found",
-                    String::from_utf8_lossy(name)
-                )))
-            };
-            let mut ev = make_audit_event(name, "", "", &outcome);
-            ev.event = AuditEventKind::Get;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, name, "not found"));
         }
         result
     }
     async fn put_value(&self, name: &[u8], value: PvField) -> Result<(), OpError> {
+        let row = self.row(AuditEventKind::Put, name, None);
         let result = self.inner.put_value(name, value).await;
-        self.sink.record(make_audit_event(name, "", "", &result));
+        if let Some(row) = row {
+            row.end(result.clone());
+        }
         result
     }
     // typed PUT — emits a credential-aware audit row and
@@ -1433,12 +1525,15 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         value: PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.row(
+            AuditEventKind::Put,
+            checked.pv_name().clone(),
+            Some(&ctx.creds),
+        );
         let result = self.inner.put_value_checked(checked, value, ctx).await;
-        self.sink
-            .record(make_audit_event(&pv, &user, &host, &result));
+        if let Some(row) = row {
+            row.end(result.clone());
+        }
         result
     }
     // A BitSet-delta PUT records the same audit row shape as
@@ -1457,15 +1552,18 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         delta: &PvField,
         ctx: ChannelContext,
     ) -> Result<(), OpError> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.row(
+            AuditEventKind::Put,
+            checked.pv_name().clone(),
+            Some(&ctx.creds),
+        );
         let result = self
             .inner
             .put_delta_checked(checked, desc, changed, delta, ctx)
             .await;
-        self.sink
-            .record(make_audit_event(&pv, &user, &host, &result));
+        if let Some(row) = row {
+            row.end(result.clone());
+        }
         result
     }
     async fn open_put(
@@ -1488,24 +1586,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Option<PvField> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Get, pv.clone(), Some(&ctx.creds));
         let result = self.inner.get_value_checked(checked, ctx).await;
-        if self.audit_get {
-            // GET returns Option, which cannot distinguish "not found"
-            // from "read-denied" — the read gate enforces denial upstream
-            // by refusing to mint a readable token, so a None reaching
-            // here (after a permitted read) is operationally a miss
-            // (Failed), not an access denial.
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not found")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Get;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not found"));
         }
         result
     }
@@ -1519,19 +1604,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Option<SourceRead> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Get, pv.clone(), Some(&ctx.creds));
         let result = self.inner.read_checked(checked, ctx).await;
-        if self.audit_get {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not found")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Get;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not found"));
         }
         result
     }
@@ -1541,15 +1618,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Result<FlatRead, OpError> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.row(
+            AuditEventKind::Get,
+            checked.pv_name().clone(),
+            Some(&ctx.creds),
+        );
         let result = self.inner.try_read_flat_checked(checked, ctx).await;
-        if self.audit_get {
-            let outcome = result.as_ref().map(|_| ()).map_err(OpError::clone);
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Get;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(outcome(&result));
         }
         result
     }
@@ -1558,19 +1634,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: ChannelContext,
     ) -> Option<MonitorStream<PvField>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_checked(checked, ctx).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable"));
         }
         result
     }
@@ -1578,39 +1646,18 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         self.inner.is_writable(name).await
     }
     async fn subscribe(&self, name: &[u8]) -> Option<MonitorStream<PvField>> {
+        let row = self.row(AuditEventKind::Subscribe, name, None);
         let result = self.inner.subscribe(name).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!(
-                    "PV '{}' not subscribable",
-                    String::from_utf8_lossy(name)
-                )))
-            };
-            let mut ev = make_audit_event(name, "", "", &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, name, "not subscribable"));
         }
         result
     }
     async fn subscribe_raw(&self, name: &[u8]) -> Option<MonitorStream<RawMonitorEvent>> {
-        // Audit on subscribe_raw too, since the zero-copy
-        // path bypasses the typed `subscribe` and would otherwise
-        // miss the audit event entirely.
+        let row = self.row(AuditEventKind::Subscribe, name, None);
         let result = self.inner.subscribe_raw(name).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!(
-                    "PV '{}' not subscribable (raw)",
-                    String::from_utf8_lossy(name)
-                )))
-            };
-            let mut ev = make_audit_event(name, "", "", &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, name, "not subscribable (raw)"));
         }
         result
     }
@@ -1622,19 +1669,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         checked: epics_pva_rs::server_native::source::AccessChecked,
         ctx: epics_pva_rs::server_native::source::ChannelContext,
     ) -> Option<MonitorStream<RawMonitorEvent>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_raw_checked(checked, ctx).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable (raw)")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable (raw)"));
         }
         result
     }
@@ -1649,22 +1688,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<epics_pva_rs::server_native::MonitorUpdate>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self
             .inner
             .subscribe_checked_opts_marked(checked, ctx, opts)
             .await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable"));
         }
         result
     }
@@ -1674,22 +1705,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<RawMonitorEvent>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self
             .inner
             .subscribe_raw_checked_opts(checked, ctx, opts)
             .await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable (raw)")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable (raw)"));
         }
         result
     }
@@ -1706,19 +1729,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
     ) -> epics_pva_rs::server_native::source::MonitorOpen<
         epics_pva_rs::server_native::source::MonitorUpdate,
     > {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_seeded(checked, ctx, opts).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = match &result {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => Err(OpError::failed(format!("PV '{pv}' not subscribable"))),
+        if let Some(row) = row {
+            row.end(match &result {
+                Ok(open) => served(open, &pv, "not subscribable"),
                 Err(e) => Err(e.clone()),
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+            });
         }
         result
     }
@@ -1728,19 +1746,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> epics_pva_rs::server_native::source::MonitorOpen<RawMonitorEvent> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_raw_seeded(checked, ctx, opts).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = match &result {
-                Ok(Some(_)) => Ok(()),
-                Ok(None) => Err(OpError::failed(format!("PV '{pv}' not subscribable (raw)"))),
+        if let Some(row) = row {
+            row.end(match &result {
+                Ok(open) => served(open, &pv, "not subscribable (raw)"),
                 Err(e) => Err(e.clone()),
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+            });
         }
         result
     }
@@ -1750,15 +1763,10 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         request_desc: FieldDesc,
         request_value: PvField,
     ) -> Result<RpcReply, OpError> {
+        let row = self.row(AuditEventKind::Rpc, name, None);
         let result = self.inner.rpc(name, request_desc, request_value).await;
-        if self.audit_rpc {
-            let outcome: Result<(), OpError> = match &result {
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.clone()),
-            };
-            let mut ev = make_audit_event(name, "", "", &outcome);
-            ev.event = AuditEventKind::Rpc;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(outcome(&result));
         }
         result
     }
@@ -1772,21 +1780,17 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         request_value: PvField,
         ctx: epics_pva_rs::server_native::source::ChannelContext,
     ) -> Result<RpcReply, OpError> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let row = self.row(
+            AuditEventKind::Rpc,
+            checked.pv_name().clone(),
+            Some(&ctx.creds),
+        );
         let result = self
             .inner
             .rpc_checked(checked, request_desc, request_value, ctx)
             .await;
-        if self.audit_rpc {
-            let outcome: Result<(), OpError> = match &result {
-                Ok(_) => Ok(()),
-                Err(e) => Err(e.clone()),
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Rpc;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(outcome(&result));
         }
         result
     }
@@ -1888,19 +1892,11 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
         ctx: ChannelContext,
         opts: epics_pva_rs::server_native::MonitorOptions,
     ) -> Option<MonitorStream<PvField>> {
-        let pv = checked.pv_name().to_string();
-        let user = ctx.creds.account.clone();
-        let host = ctx.creds.host.clone();
+        let pv = checked.pv_name().clone();
+        let row = self.row(AuditEventKind::Subscribe, pv.clone(), Some(&ctx.creds));
         let result = self.inner.subscribe_checked_opts(checked, ctx, opts).await;
-        if self.audit_subscribe {
-            let outcome: Result<(), OpError> = if result.is_some() {
-                Ok(())
-            } else {
-                Err(OpError::failed(format!("PV '{pv}' not subscribable")))
-            };
-            let mut ev = make_audit_event(&pv, &user, &host, &outcome);
-            ev.event = AuditEventKind::Subscribe;
-            self.sink.record(ev);
+        if let Some(row) = row {
+            row.end(served(&result, &pv, "not subscribable"));
         }
         result
     }
@@ -2746,6 +2742,7 @@ mod tests {
     #[test]
     fn audit_event_classifies_results() {
         let denied = make_audit_event(
+            AuditEventKind::Put,
             "MOTOR:VAL",
             "alice",
             "host1",
@@ -2755,6 +2752,7 @@ mod tests {
         assert!(!denied.error.is_empty());
 
         let read_only = make_audit_event(
+            AuditEventKind::Put,
             "MOTOR:VAL",
             "",
             "",
@@ -2763,6 +2761,7 @@ mod tests {
         assert_eq!(read_only.result, AuditResult::Denied);
 
         let failed = make_audit_event(
+            AuditEventKind::Put,
             "MOTOR:VAL",
             "alice",
             "host1",
@@ -2770,7 +2769,7 @@ mod tests {
         );
         assert_eq!(failed.result, AuditResult::Failed);
 
-        let ok = make_audit_event("MOTOR:VAL", "alice", "host1", &Ok(()));
+        let ok = make_audit_event(AuditEventKind::Put, "MOTOR:VAL", "alice", "host1", &Ok(()));
         assert_eq!(ok.result, AuditResult::Ok);
         assert!(ok.error.is_empty());
     }
@@ -2973,6 +2972,324 @@ mod tests {
         assert_eq!(recorded[0].pv, "X");
         assert_eq!(recorded[0].user, "alice");
         assert_eq!(recorded[0].host, "host1");
+    }
+
+    /// An upstream that never answers a PUT or an RPC.
+    struct UnansweringSource;
+
+    struct UnansweringPut;
+
+    impl PutSink for UnansweringPut {
+        fn desc(&self) -> Arc<FieldDesc> {
+            Arc::new(FieldDesc::Scalar(ScalarType::Double))
+        }
+        fn get<'a>(
+            &'a mut self,
+            _checked: AccessChecked,
+            _ctx: ChannelContext,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<SourceRead, OpError>> + Send + 'a>,
+        > {
+            Box::pin(std::future::pending())
+        }
+        fn put<'a>(
+            &'a mut self,
+            _checked: AccessChecked,
+            _changed: epics_pva_rs::proto::BitSet,
+            _delta: &'a PvField,
+            _ctx: ChannelContext,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), OpError>> + Send + 'a>>
+        {
+            Box::pin(std::future::pending())
+        }
+    }
+
+    impl ChannelSource for UnansweringSource {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            vec!["X".into()]
+        }
+        async fn has_pv(&self, _name: &[u8]) -> bool {
+            true
+        }
+        async fn get_introspection(&self, _name: &[u8]) -> Option<FieldDesc> {
+            Some(FieldDesc::Scalar(ScalarType::Double))
+        }
+        async fn get_value(&self, _name: &[u8]) -> Option<PvField> {
+            std::future::pending().await
+        }
+        async fn put_value(&self, _name: &[u8], _value: PvField) -> Result<(), OpError> {
+            std::future::pending().await
+        }
+        async fn open_put(
+            &self,
+            _checked: AccessChecked,
+            _desc: Arc<FieldDesc>,
+            _ctx: ChannelContext,
+        ) -> Result<Option<Box<dyn PutSink>>, OpError> {
+            Ok(Some(Box::new(UnansweringPut)))
+        }
+        async fn rpc(
+            &self,
+            _name: &[u8],
+            _desc: FieldDesc,
+            _value: PvField,
+        ) -> Result<RpcReply, OpError> {
+            std::future::pending().await
+        }
+        async fn is_writable(&self, _name: &[u8]) -> bool {
+            true
+        }
+        async fn subscribe(&self, _name: &[u8]) -> Option<MonitorStream<PvField>> {
+            std::future::pending().await
+        }
+    }
+
+    /// Records the kinds of operation it is handed, and audits every one.
+    struct EveryKind(Arc<parking_lot::Mutex<Vec<AuditEventKind>>>);
+
+    impl AuditSink for EveryKind {
+        fn record(&self, event: AuditEvent) {
+            self.0.lock().push(event.event);
+        }
+        fn audits(&self, _event: AuditEventKind) -> bool {
+            true
+        }
+    }
+
+    /// A gateway's chain takes its sink type-erased, so the sink is what
+    /// says which operations it audits, a buffered one for the sink it wraps.
+    #[epics_base_rs::epics_test]
+    async fn a_sink_names_the_operations_its_layer_audits() {
+        use AuditEventKind::{Get, Put, Rpc, Subscribe};
+        let every = [Put, Get, Subscribe, Rpc].as_slice();
+        let rows = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let (buffered, by_default) = (rows.clone(), rows.clone());
+        let sinks: [(&str, Arc<dyn AuditSink>, &[AuditEventKind]); 3] = [
+            ("direct", Arc::new(EveryKind(rows.clone())), every),
+            (
+                "buffered",
+                Arc::new(MpscAuditSink::wrap(
+                    &crate::test_reactor(),
+                    8,
+                    EveryKind(buffered),
+                )),
+                every,
+            ),
+            (
+                "default",
+                Arc::new(ClosureAudit(move |ev| by_default.lock().push(ev.event))),
+                &[Put],
+            ),
+        ];
+        for (label, sink, audited) in sinks {
+            let desc = FieldDesc::Scalar(ScalarType::Double);
+            let value = PvField::Scalar(ScalarValue::Double(1.0));
+            let pv = epics_pva_rs::server_native::SharedPV::new();
+            pv.open(desc.clone(), value.clone()).unwrap();
+            pv.on_put(|pv, value| {
+                let _ = pv.try_post(value);
+                Ok(())
+            });
+            pv.on_rpc(|_, desc, value| Ok((desc, value)));
+            let source = epics_pva_rs::server_native::SharedSource::new();
+            source.add("X", pv);
+            let layered = layer_access_control(
+                source,
+                AclConfig::default(),
+                false,
+                GetHoldoffLayer::new(
+                    Duration::ZERO,
+                    crate::test_reactor(),
+                    Arc::new(CountingUpstream::new()),
+                ),
+                sink,
+            );
+            layered.put_value(b"X", value.clone()).await.expect("PUT");
+            layered.get_value(b"X").await.expect("GET");
+            drop(layered.subscribe(b"X").await.expect("MONITOR"));
+            layered.rpc(b"X", desc, value).await.expect("RPC");
+            let deadline =
+                epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
+            while rows.lock().len() < audited.len() {
+                assert!(
+                    epics_base_rs::runtime::task::Instant::now() < deadline,
+                    "{label}: {rows:?}"
+                );
+                epics_base_rs::runtime::task::sleep(Duration::from_millis(2)).await;
+            }
+            assert_eq!(std::mem::take(&mut *rows.lock()), audited, "{label}");
+        }
+    }
+
+    fn put_row(pv: &str) -> AuditEvent {
+        AuditEvent {
+            pv: pv.to_string(),
+            event: AuditEventKind::Put,
+            user: String::new(),
+            host: String::new(),
+            result: AuditResult::Ok,
+            timestamp: std::time::SystemTime::now(),
+            error: String::new(),
+        }
+    }
+
+    /// The runtime's one thread goes on while a buffered sink blocks: it is
+    /// that thread which lets the sink go.
+    #[epics_base_rs::epics_test]
+    async fn a_blocking_sink_leaves_the_runtime_running() {
+        let (entered, mut recording) = tokio::sync::mpsc::unbounded_channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = parking_lot::Mutex::new(released);
+        let (ended, mut end) = tokio::sync::mpsc::unbounded_channel();
+        let sink = MpscAuditSink::wrap(
+            &crate::test_reactor(),
+            8,
+            ClosureAudit(move |ev: AuditEvent| {
+                let _ = entered.send(());
+                let let_go = released.lock().recv_timeout(fact_budget::FACT_BUDGET);
+                let _ = ended.send((ev.pv, let_go.is_ok()));
+            }),
+        );
+        sink.record(put_row("A"));
+        recording.recv().await.expect("the sink is called");
+        let _ = release.send(());
+        assert_eq!(end.recv().await, Some(("A".to_string(), true)));
+        assert_eq!(sink.drops(), 0);
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_sink_that_panics_records_the_next_event() {
+        let (recorded, mut rows) = tokio::sync::mpsc::unbounded_channel();
+        let sink = MpscAuditSink::wrap(
+            &crate::test_reactor(),
+            8,
+            ClosureAudit(move |ev: AuditEvent| {
+                assert_ne!(ev.pv, "BAD", "the sink cannot take this one");
+                let _ = recorded.send(ev.pv);
+            }),
+        );
+        for pv in ["BAD", "GOOD"] {
+            sink.record(put_row(pv));
+        }
+        let next = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, rows.recv());
+        assert_eq!(next.await.expect("a row"), Some("GOOD".to_string()));
+    }
+
+    /// A sink that panics costs its row alone: the operation keeps its
+    /// outcome, and one that panics itself still unwinds.
+    #[epics_base_rs::epics_test]
+    async fn a_sink_that_panics_leaves_the_operation_its_outcome() {
+        use epics_base_rs::runtime::background::facility::contain;
+        let refusing = || ClosureAudit(|ev: AuditEvent| panic!("no room for {}", ev.pv));
+        let pv = epics_pva_rs::server_native::SharedPV::build_mailbox();
+        let value = PvField::Scalar(ScalarValue::Double(1.0));
+        pv.open(FieldDesc::Scalar(ScalarType::Double), value.clone())
+            .expect("open");
+        let source = epics_pva_rs::server_native::SharedSource::new();
+        source.add("X", pv.clone());
+        let audited = AuditLayer::new(refusing()).layer(source);
+        let written = PvField::Scalar(ScalarValue::Double(2.0));
+        audited
+            .put_value(b"X", written.clone())
+            .await
+            .expect("the PUT was applied");
+        assert_eq!(pv.current(), Some(written));
+
+        let sink = refusing();
+        let unwound = contain(std::panic::AssertUnwindSafe(|| {
+            let _row = AuditRow::open(&sink, AuditEventKind::Put, "X".into(), None);
+            panic!("the operation");
+        }));
+        let payload = unwound.expect_err("the operation panicked");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"the operation"));
+    }
+
+    /// Every operation an audit layer audits leaves one row when it is
+    /// cancelled before the upstream answers, naming its PV and its peer.
+    #[tokio::test]
+    async fn a_cancelled_operation_leaves_its_row() {
+        let events = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let recorded = events.clone();
+        let audited = AuditLayer::new(ClosureAudit(move |ev| recorded.lock().push(ev)))
+            .with_get()
+            .with_subscribe()
+            .with_rpc()
+            .layer(UnansweringSource);
+        let desc = || FieldDesc::Scalar(ScalarType::Double);
+        let value = || PvField::Scalar(ScalarValue::Double(1.0));
+        let marked = || {
+            let mut changed = epics_pva_rs::proto::BitSet::new();
+            changed.set(0);
+            changed
+        };
+        let checked = checked_for("X").await;
+        let mut sink = audited
+            .open_put(checked.clone(), Arc::new(desc()), test_ctx())
+            .await
+            .expect("PUT INIT")
+            .expect("a sink");
+        assert!(events.lock().is_empty(), "an opened op is no operation yet");
+
+        let expect_row = |op: &str, event: AuditEventKind, user: &str, pending: bool| {
+            assert!(pending, "{op} is waiting for the upstream");
+            let rows = std::mem::take(&mut *events.lock());
+            assert_eq!(rows.len(), 1, "{op}: {rows:?}");
+            assert_eq!(rows[0].pv, "X", "{op}");
+            assert_eq!(rows[0].event, event, "{op}");
+            assert_eq!(rows[0].user, user, "{op}");
+            assert_eq!(rows[0].result, AuditResult::Failed, "{op}");
+            assert_eq!(rows[0].error, CANCELLED, "{op}");
+        };
+        macro_rules! cancelled {
+            ($event:ident, $user:literal, $op:expr) => {
+                expect_row(
+                    stringify!($op),
+                    AuditEventKind::$event,
+                    $user,
+                    futures_util::FutureExt::now_or_never($op).is_none(),
+                )
+            };
+        }
+        let delta = value();
+        cancelled!(
+            Put,
+            "alice",
+            sink.put(checked.clone(), marked(), &delta, test_ctx())
+        );
+        cancelled!(Get, "alice", sink.get(checked.clone(), test_ctx()));
+        cancelled!(Put, "", audited.put_value(b"X", value()));
+        cancelled!(
+            Put,
+            "alice",
+            audited.put_value_checked(checked.clone(), value(), test_ctx())
+        );
+        cancelled!(
+            Put,
+            "alice",
+            audited.put_delta_checked(
+                checked.clone(),
+                Arc::new(desc()),
+                marked(),
+                &delta,
+                test_ctx()
+            )
+        );
+        cancelled!(Rpc, "", audited.rpc(b"X", desc(), value()));
+        cancelled!(
+            Rpc,
+            "alice",
+            audited.rpc_checked(checked.clone(), desc(), value(), test_ctx())
+        );
+        cancelled!(
+            Get,
+            "alice",
+            audited.read_checked(checked.clone(), test_ctx())
+        );
+        cancelled!(
+            Subscribe,
+            "alice",
+            audited.subscribe_checked(checked, test_ctx())
+        );
     }
 
     /// A delta PUT through the `ReadOnly` wrapper must be rejected

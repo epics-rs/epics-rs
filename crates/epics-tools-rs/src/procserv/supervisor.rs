@@ -35,6 +35,8 @@
 //! → all clients' `outbound_tx`s + log file (never back to the child).
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use chrono::{DateTime, Local};
@@ -71,7 +73,11 @@ pub struct ProcServ {
     /// (C `AddConnection(clientFactory(0))`, `procServ.cc:568`). Built by
     /// the binary, which owns the `inFgMode && logFile != "-"` gate.
     console: Option<IncomingClient>,
+    shutdown: Shutdown,
 }
+
+/// The request to end the server.
+type Shutdown = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 impl ProcServ {
     /// Construct from validated config. Does not yet open listeners
@@ -83,7 +89,19 @@ impl ProcServ {
             config: Arc::new(config),
             prebound: None,
             console: None,
+            shutdown: Box::pin(std::future::pending()),
         })
+    }
+
+    /// End the server when `shutdown` resolves, as C procServ does on
+    /// SIGTERM: the clients are told, the child is killed and [`Self::run`]
+    /// returns the last child exit code.
+    pub fn with_shutdown(
+        mut self,
+        shutdown: impl Future<Output = ()> + Send + Sync + 'static,
+    ) -> Self {
+        self.shutdown = Box::pin(shutdown);
+        self
     }
 
     /// Attach the launching terminal as a client, so the operator types
@@ -111,8 +129,7 @@ impl ProcServ {
     /// - the configured restart policy refuses a respawn (limit hit)
     /// - the user issues the `quit` keystroke
     /// - one-shot mode ends the supervisor
-    /// - SIGTERM/SIGINT arrives (only when running with the daemon
-    ///   wrapper that wires those into a shutdown signal)
+    /// - the future of [`Self::with_shutdown`] resolves
     pub async fn run(self) -> ProcServResult<i32> {
         let mut state = SupervisorState::bootstrap(self.config, self.prebound).await?;
         // C adds the console connection to the same list the accept items
@@ -122,7 +139,11 @@ impl ProcServ {
         if let Some(console) = self.console {
             state.handle_new_client(console).await;
         }
-        state.event_loop().await
+        let ended = state.run_until(self.shutdown).await;
+        for (_, client) in state.clients.drain() {
+            client.handle.close().await;
+        }
+        ended
     }
 }
 
@@ -358,6 +379,18 @@ impl SupervisorState {
         })
     }
 
+    /// The event loop, given up for `shutdown` wherever it is: a handler can
+    /// wait for ever, on a child that does not read its input.
+    async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
+        tokio::select! {
+            ended = self.event_loop() => ended,
+            () = shutdown => {
+                self.stop_child().await;
+                Ok(self.child_exit_code)
+            }
+        }
+    }
+
     async fn event_loop(&mut self) -> ProcServResult<i32> {
         loop {
             let due = match &self.child {
@@ -392,9 +425,7 @@ impl SupervisorState {
             tokio::select! {
                 biased;
 
-                // 1. Inbound event from a client (highest priority —
-                //    user-typed bytes shouldn't queue behind PTY
-                //    output, especially the kill keystroke).
+                // Inbound event from a client.
                 Some((peer_id, event)) = self.inbound_rx.recv() => {
                     if self.handle_inbound(peer_id, event).await? {
                         return Ok(self.child_exit_code); // quit key
@@ -568,19 +599,36 @@ impl SupervisorState {
                 // normal exit from a signal death; never 128+sig.
                 self.send_to_all(messages::child_reaped(pid, exit).as_bytes(), Origin::Server)
                     .await;
-                // C ~processClass shutdown block (processFactory.cc:111-114):
-                // current time + mode-dependent reason + the command menu
-                // redisplayed unless oneshot.
-                let info3 = messages::info_message3(&self.config.keys);
-                let now = Local::now()
-                    .format(&self.config.logging.time_format)
-                    .to_string();
-                self.send_to_all(
-                    &messages::child_shutting_down(&now, self.gate.mode(), &info3),
-                    Origin::Server,
-                )
-                .await;
+                self.say_child_is_shutting_down().await;
             }
+        }
+    }
+
+    /// C ~processClass shutdown block (processFactory.cc:111-114): current
+    /// time + mode-dependent reason + the command menu redisplayed unless
+    /// oneshot.
+    async fn say_child_is_shutting_down(&mut self) {
+        let info3 = messages::info_message3(&self.config.keys);
+        let now = Local::now()
+            .format(&self.config.logging.time_format)
+            .to_string();
+        self.send_to_all(
+            &messages::child_shutting_down(&now, self.gate.mode(), &info3),
+            Origin::Server,
+        )
+        .await;
+    }
+
+    /// End the child with the server.
+    ///
+    /// C teardown is two-step: the configurable `killSig` (procServ.cc:637),
+    /// then an unconditional `SIGKILL` to the group (processFactory.cc:117),
+    /// so a child that traps `killSig` does not survive the server.
+    async fn stop_child(&mut self) {
+        if let Some(slot) = self.child.take() {
+            let _ = slot.handle.signal(self.config.child.kill_signal);
+            self.say_child_is_shutting_down().await;
+            let _ = slot.handle.signal(libc::SIGKILL);
         }
     }
 
@@ -648,18 +696,21 @@ impl SupervisorState {
                 return Ok(());
             }
         };
-        // C `processClass` ctor, parent branch (processFactory.cc:193-196):
-        // the new child PID line followed by the ruler.
-        self.send_to_all(
-            messages::new_child_pid(&self.config.child.name, handle.pid()).as_bytes(),
-            Origin::Server,
-        )
-        .await;
+        let pid = handle.pid();
+        // Before anything is awaited: `run_until` can give up this call, and a
+        // child that is not in its slot is one nobody ends.
         self.child = Some(ChildSlot {
             handle,
             rx,
-            started_wall: Local::now(),
+            started_wall: SystemTime::now(),
         });
+        // C `processClass` ctor, parent branch (processFactory.cc:193-196):
+        // the new child PID line followed by the ruler.
+        self.send_to_all(
+            messages::new_child_pid(&self.config.child.name, pid).as_bytes(),
+            Origin::Server,
+        )
+        .await;
         Ok(())
     }
 
@@ -937,15 +988,7 @@ impl Drop for SupervisorState {
             remove_pid_file(p);
         }
         if let Some(slot) = self.child.as_ref() {
-            // C teardown is two-step: send the configurable `killSig`
-            // (procServ.cc:637), then an unconditional `SIGKILL` to the
-            // group in the processClass destructor (processFactory.cc:117).
-            // The follow-up SIGKILL guarantees the group dies even when
-            // `killSig` is catchable/ignorable (e.g. `--killsig 2` SIGINT
-            // a child traps) — without it such a child would survive
-            // supervisor shutdown. When `kill_signal` is already SIGKILL
-            // the second send is a harmless ESRCH no-op (group already
-            // gone), exactly as in C.
+            // `run` was dropped: the signals of `stop_child`, unannounced.
             let _ = slot.handle.signal(self.config.child.kill_signal);
             let _ = slot.handle.signal(libc::SIGKILL);
         }
@@ -963,6 +1006,11 @@ mod tests {
     use tokio::sync::mpsc;
 
     use crate::procserv::config::KeyBindings;
+
+    const _: () = {
+        const fn is_send_and_sync<T: Send + Sync>() {}
+        is_send_and_sync::<ProcServ>()
+    };
 
     fn full_keys() -> KeyBindings {
         KeyBindings {
@@ -1105,6 +1153,33 @@ mod tests {
             seen.iter().all(Option::is_some) && seen.is_sorted(),
             "{screen}"
         );
+    }
+
+    /// More than a terminal holds, for a child that reads none of it: the
+    /// handler of that input never ends.
+    #[tokio::test]
+    async fn a_shutdown_does_not_wait_for_the_handler_of_the_moment() {
+        use crate::procserv::client::{ClientId, InboundEvent};
+
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/sleep".into();
+        cfg.child.args = vec!["600".into()];
+        let mut state = SupervisorState::for_test(cfg);
+        let inbound = state.inbound_tx.clone();
+        let bytes = b"0123456789abcde\n".repeat(64 * 1024);
+        inbound
+            .send((ClientId::new(), InboundEvent::Data { bytes }))
+            .await
+            .unwrap();
+        // All the queue is free again once the loop has taken the event.
+        let taken = async move {
+            let _ = inbound.reserve_many(inbound.max_capacity()).await;
+        };
+
+        let ended = state.run_until(Box::pin(taken));
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, ended).await;
+        assert_eq!(ended.expect("the server ends").unwrap(), 0);
+        assert!(state.child.is_none());
     }
 
     #[test]

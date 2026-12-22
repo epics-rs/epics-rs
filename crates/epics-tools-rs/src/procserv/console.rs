@@ -31,6 +31,7 @@
 //!   process would hang at exit until the operator pressed a key).
 //!   Detached OS threads do not delay process exit.
 
+use std::future::Future;
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::pin::Pin;
@@ -38,7 +39,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
 
@@ -124,7 +125,10 @@ pub struct ConsoleStream {
     /// the only consumer and a tty write cannot be back-pressured
     /// meaningfully — C writes to fd 0 blocking and ignores the result
     /// (`clientFactory.cc:153-174`).
-    tx: mpsc::UnboundedSender<Vec<u8>>,
+    /// `None` once the stream is shut down.
+    tx: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    /// Closes when the writer thread has written all it was given.
+    written: oneshot::Receiver<()>,
 }
 
 /// Attach the launching terminal as a client connection.
@@ -160,7 +164,8 @@ impl ConsoleStream {
         Self {
             rx,
             pending: Vec::new(),
-            tx,
+            tx: Some(tx),
+            written: oneshot::channel().1,
         }
     }
 
@@ -180,6 +185,7 @@ impl ConsoleStream {
 
         let (read_tx, rx) = mpsc::channel::<Vec<u8>>(16);
         let (tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (written_tx, written) = oneshot::channel::<()>();
 
         let read_fd = fd.clone();
         std::thread::Builder::new()
@@ -218,6 +224,7 @@ impl ConsoleStream {
         std::thread::Builder::new()
             .name("procserv-console-write".into())
             .spawn(move || {
+                let _written = written_tx;
                 while let Some(chunk) = write_rx.blocking_recv() {
                     let mut written = 0;
                     while written < chunk.len() {
@@ -248,7 +255,8 @@ impl ConsoleStream {
         Ok(Self {
             rx,
             pending: Vec::new(),
-            tx,
+            tx: Some(tx),
+            written,
         })
     }
 }
@@ -287,9 +295,9 @@ impl AsyncWrite for ConsoleStream {
         _cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match self.tx.send(buf.to_vec()) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
-            Err(_) => Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
+        match self.tx.as_ref().map(|tx| tx.send(buf.to_vec())) {
+            Some(Ok(())) => Poll::Ready(Ok(buf.len())),
+            _ => Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe))),
         }
     }
 
@@ -299,11 +307,11 @@ impl AsyncWrite for ConsoleStream {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        // Never close fd 0 — it is the operator's terminal, not a socket
-        // we own. Dropping `self` drops the write channel, which ends the
-        // writer thread.
-        Poll::Ready(Ok(()))
+    /// Ready when the terminal has everything. fd 0 stays open: it is the
+    /// operator's terminal, not a socket we own.
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.tx = None;
+        Pin::new(&mut self.written).poll(cx).map(|_| Ok(()))
     }
 }
 
@@ -324,11 +332,7 @@ mod tests {
     async fn console_stream_reads_chunks_and_reports_eof() {
         let (read_tx, rx) = mpsc::channel::<Vec<u8>>(4);
         let (tx, mut write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let mut console = ConsoleStream {
-            rx,
-            pending: Vec::new(),
-            tx,
-        };
+        let mut console = ConsoleStream::from_channels(rx, tx);
 
         read_tx.send(b"help".to_vec()).await.unwrap();
         let mut two = [0u8; 2];

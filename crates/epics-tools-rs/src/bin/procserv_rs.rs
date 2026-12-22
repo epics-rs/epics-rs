@@ -281,9 +281,18 @@ mod app {
                 (None, None)
             };
 
+            // Registration is non-fatal (PS-50): a failed handler is logged
+            // and dropped inside `install_signal_handlers`, never aborting
+            // the already-daemonized child. Matches C's unchecked sigaction
+            // (procServ.cc:496-509).
+            let shutdown = install_signal_handlers(foreground).await;
+
             let server = match ProcServ::new(cfg) {
                 Ok(s) => {
-                    let s = s.with_prebound(prebound);
+                    let s = s.with_prebound(prebound).with_shutdown(async {
+                        let reason = shutdown.wait().await.ok();
+                        tracing::info!(?reason, "procserv-rs: shutdown signal");
+                    });
                     match console {
                         Some(c) => s.with_console(c),
                         None => s,
@@ -295,29 +304,14 @@ mod app {
                 }
             };
 
-            // Registration is non-fatal (PS-50): a failed handler is logged
-            // and dropped inside `install_signal_handlers`, never aborting
-            // the already-daemonized child. Matches C's unchecked sigaction
-            // (procServ.cc:496-509).
-            let shutdown = install_signal_handlers(foreground).await;
-
-            // Race the supervisor against the shutdown signal. The
-            // supervisor's own `quit` keystroke also returns from
-            // .run(), so either branch ends the process cleanly.
-            tokio::select! {
-                res = server.run() => match res {
-                    // Return the child's last exit code as our own, like
-                    // C procServ (childExitCode, procServ.cc:701). Exit
-                    // codes are 0-255; clamp the byte cast accordingly.
-                    Ok(code) => ExitCode::from(code as u8),
-                    Err(e) => {
-                        tracing::error!(error = %e, "procserv-rs: runtime error");
-                        ExitCode::FAILURE
-                    }
-                },
-                reason = shutdown.wait() => {
-                    tracing::info!(reason = ?reason.ok(), "procserv-rs: shutdown signal");
-                    ExitCode::SUCCESS
+            match server.run().await {
+                // Return the child's last exit code as our own, like
+                // C procServ (childExitCode, procServ.cc:701). Exit
+                // codes are 0-255; clamp the byte cast accordingly.
+                Ok(code) => ExitCode::from(code as u8),
+                Err(e) => {
+                    tracing::error!(error = %e, "procserv-rs: runtime error");
+                    ExitCode::FAILURE
                 }
             }
         })

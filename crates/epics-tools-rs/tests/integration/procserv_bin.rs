@@ -1,6 +1,7 @@
 //! `procserv-rs` as a script runs it: its exit code and what it prints.
 #![cfg(all(feature = "procserv-bin", procserv_host_platform))]
 
+use std::io::{BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
@@ -79,4 +80,32 @@ fn stdout_carries_the_console_alone_under_a_log_file_of_dash() {
     assert_eq!((code, &*stderr), (Some(0), ""));
     assert!(stdout.contains("\nhi\r\n"), "{stdout}");
     assert!(!stdout.contains("listener accepted"), "{stdout}");
+}
+
+#[test]
+fn sigterm_says_goodbye_and_ends_it_with_the_last_exit_of_the_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "test -e ran && echo again && exec cat; touch ran; exit 7";
+    let argv = ["-f", "-L", "-", "--holdoff", "0", "0", "/bin/sh", "-c"];
+    let mut server = procserv(&[&argv[..], &[script]].concat())
+        .current_dir(dir.path())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap());
+    let mut line = String::new();
+    while line != "again\r\n" {
+        line.clear();
+        assert_ne!(stdout.read_line(&mut line).unwrap(), 0, "it ended early");
+    }
+
+    let pid = nix::unistd::Pid::from_raw(server.id() as i32);
+    nix::sys::signal::kill(pid, nix::sys::signal::SIGTERM).unwrap();
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    assert_eq!(server.wait().unwrap().code(), Some(7));
+    assert!(
+        rest.contains("@@@ Child process is shutting down, a new one will be restarted shortly"),
+        "{rest}"
+    );
 }

@@ -1116,8 +1116,8 @@ impl<F: Fn(AuditEvent) + Send + Sync + 'static> AuditSink for ClosureAudit<F> {
     }
 }
 
-/// Bounded-mpsc adapter that drains audit events on a background
-/// task. Use this when the underlying sink does blocking I/O
+/// Bounded-mpsc adapter that hands audit events to the runtime's
+/// blocking pool, one at a time. Use this when the underlying sink does blocking I/O
 /// (file write, network send, syslog) — the AuditLayer's
 /// `record()` becomes a non-blocking `try_send` that drops on
 /// queue overflow rather than stalling the PUT path.
@@ -1146,14 +1146,19 @@ impl MpscAuditSink {
     /// Wrap a blocking sink (anything that impls AuditSink) in a
     /// bounded queue. `capacity` is the max in-flight events; past
     /// that the layer's `record()` becomes a no-op + drop counter
-    /// increment. `inner` runs on the spawned drainer task — its
-    /// `record()` is allowed to block.
+    /// increment. `inner` runs on the blocking pool, so its `record()`
+    /// is allowed to block; one that panics loses only its own event.
     pub fn wrap<A: AuditSink>(reactor: &Reactor, capacity: usize, inner: A) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<AuditEvent>(capacity.max(1));
         let audits = AuditedKinds::of(&inner);
+        let inner = Arc::new(inner);
+        let blocking = reactor.clone();
         reactor.spawn(async move {
             while let Some(ev) = rx.recv().await {
-                inner.record(ev);
+                let sink = inner.clone();
+                if let Err(e) = blocking.spawn_blocking(move || sink.record(ev)).await {
+                    tracing::error!(error = %e, "the audit sink failed to record an event");
+                }
             }
         });
         Self {
@@ -1372,8 +1377,8 @@ impl AuditLayer<MpscAuditSink> {
     /// Construct an audit layer where the user-supplied sink may
     /// block (file write, syslog, etc.). Wraps `inner` in an
     /// [`MpscAuditSink`] of `capacity`; the layer's `record()`
-    /// becomes a non-blocking try_send and a background drainer task
-    /// services the blocking I/O. Audit events past `capacity` are
+    /// becomes a non-blocking try_send and the runtime's blocking pool
+    /// services the I/O. Audit events past `capacity` are
     /// dropped (counted via [`MpscAuditSink::drops`]).
     pub fn with_blocking_sink<I: AuditSink>(reactor: &Reactor, capacity: usize, inner: I) -> Self {
         Self::new(MpscAuditSink::wrap(reactor, capacity, inner))

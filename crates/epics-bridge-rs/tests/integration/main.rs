@@ -9,6 +9,7 @@ mod common;
 mod qsrv_named_ports;
 
 mod a_bare_ca_link_opens_no_pva_channel;
+mod a_channel_the_gateway_ends_answers_its_puts;
 mod a_compress_pva_inp_of_an_empty_array_keeps_its_ring;
 mod a_gateway_peer_sees_one_order_at_any_worker_count;
 mod a_gateway_waits_for_a_late_upstream_type;

@@ -1512,7 +1512,7 @@ impl Downstream {
     /// Attaches `channel` to `upstream`, and closes it unless `upstream`'s
     /// hold is connected: a loss or drop before the attach closed nothing.
     /// Read after the insert, the link misses no loss: one landing later
-    /// closes the channel through [`Self::close_on`].
+    /// closes the channel through [`Self::lose`].
     fn attach(&self, upstream: &str, channel: &ChannelControl) {
         let up = {
             let c = &mut *self.0.lock();
@@ -1566,7 +1566,9 @@ impl Downstream {
                 .get(upstream)
                 .is_some_and(|live| std::ptr::eq(Arc::as_ptr(live), link))
         {
-            self.close_on(upstream);
+            for channel in self.open_on(upstream) {
+                channel.close();
+            }
         }
     }
 
@@ -1594,14 +1596,17 @@ impl Downstream {
         link.admitted() || self.in_use(upstream)
     }
 
-    /// Closes the downstream channels open on `upstream`.
-    fn close_on(&self, upstream: &str) {
-        let open: Vec<ChannelControl> = match self.0.lock().by_upstream.get(upstream) {
-            Some(open) => open.iter().cloned().collect(),
-            None => return,
-        };
-        for channel in open {
-            channel.close();
+    fn open_on(&self, upstream: &str) -> Vec<ChannelControl> {
+        let c = self.0.lock();
+        let open = c.by_upstream.get(upstream);
+        open.into_iter().flatten().cloned().collect()
+    }
+
+    /// The gateway gave `upstream` up, which has not gone: a put or RPC
+    /// running there has its answer first, as its client would send it again.
+    fn give_up(&self, upstream: &str) {
+        for channel in self.open_on(upstream) {
+            channel.close_when_answered();
         }
     }
 }
@@ -3316,7 +3321,8 @@ impl ChannelCache {
     /// channel-cache drop.
     ///
     /// As the single removal owner, flush also closes every downstream
-    /// channel open on a dropped entry, not merely starving it of events.
+    /// channel open on a dropped entry, once its puts and RPCs are answered,
+    /// not merely starving it of events.
     /// pva2pva drops the `ChannelCacheEntry` and `channel->destroy()` fans
     /// `DESTROYED` to every `GWChannel` (chancache.cpp:76-99), so no
     /// downstream channel outlives its entry to bind to the one the next
@@ -3333,7 +3339,7 @@ impl ChannelCache {
                 .collect()
         });
         for name in &names {
-            self.downstream.close_on(name);
+            self.downstream.give_up(name);
         }
         names.len()
     }
@@ -3348,7 +3354,7 @@ impl ChannelCache {
     pub async fn drop_entry(&self, pv_name: &str) -> bool {
         let found = self.locked(|entries, deferred| entries.remove_channel(pv_name, deferred));
         if found {
-            self.downstream.close_on(pv_name);
+            self.downstream.give_up(pv_name);
         }
         found
     }

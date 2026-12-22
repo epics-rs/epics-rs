@@ -712,8 +712,10 @@ impl SourcePolicy {
 
     /// Close the channels open now whose name `pvlist`, just put in force,
     /// forwards to another upstream name than they opened on: their monitors
-    /// are on the old one, and the peer's next open goes to the new. One the
-    /// list no longer serves stays, its monitors ending in their streams.
+    /// are on the old one, and the peer's next open goes to the new. A put or
+    /// RPC running on one is answered first, as its client would send it again
+    /// on the new. One the list no longer serves stays, its monitors ending in
+    /// their streams.
     fn close_moved(self: &Arc<Self>, pvlist: Option<Arc<PvList>>) {
         let open: Vec<_> = {
             let channels = self.channels.lock();
@@ -732,7 +734,7 @@ impl SourcePolicy {
                     .admit_by(pvlist.clone(), &open.name, Some(open.peer))
                     .await;
                 if to.is_some_and(|to| *to != *open.upstream) {
-                    channel.close();
+                    channel.close_when_answered();
                 }
             }
         });
@@ -1489,7 +1491,7 @@ impl ChannelSource for GatewayChannelSource {
     fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
         match self.policy.channel_opened(name, ctx.peer, channel) {
             Some(upstream) => self.cache.attach_downstream(&upstream, channel),
-            None => channel.close(),
+            None => channel.close_when_answered(),
         }
     }
 

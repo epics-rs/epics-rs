@@ -919,8 +919,13 @@ impl CaServer {
         );
         let mut started = Started::default();
         let mut server_handle = started.spawn(&runtime, async move { server_clone.run().await });
-        let ended =
-            epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await;
+        if let Some(ended) =
+            epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await
+        {
+            return ended.unwrap_or_else(|e| {
+                Err(CaError::InvalidValue(format!("CA server task failed: {e}")))
+            });
+        }
 
         // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
         // (`osdThread.c:406-412`), after whatever `main` ran there first.
@@ -938,10 +943,8 @@ impl CaServer {
             Err(e) => Ok(Err(format!("could not start the _main_ thread: {e}"))),
         };
 
-        if ended.is_none() {
-            server_handle.abort();
-            let _ = server_handle.await;
-        }
+        server_handle.abort();
+        let _ = server_handle.await;
 
         match shell_result {
             Ok(Ok(())) => Ok(()),

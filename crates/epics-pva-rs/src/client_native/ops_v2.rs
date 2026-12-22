@@ -616,7 +616,7 @@ async fn op_get_inner(
 async fn op_get_attempt(channel: &Arc<Channel>, get: OneShotGet<'_>) -> PvaResult<MarkedRead> {
     let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
-    let pv_req = get.pv_request(order);
+    let pv_req = get.pv_request(order)?;
 
     if let Some(mut warm) = take_warm_get(channel, &server, sid, &pv_req) {
         let codec = PvaCodec {
@@ -651,12 +651,12 @@ impl<'a> OneShotOp for OneShotGet<'a> {
     const COMMAND: Command = Command::Get;
     const NAME: &'static str = "GET";
 
-    fn pv_request(&self, order: ByteOrder) -> Self::Request {
-        match self.request {
-            Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)),
+    fn pv_request(&self, order: ByteOrder) -> PvaResult<Self::Request> {
+        Ok(match self.request {
+            Some(req) => std::borrow::Cow::Owned(checked_pv_request(req, order)?),
             None if self.fields.is_empty() => std::borrow::Cow::Borrowed(sentinel_all_fields()),
             None => std::borrow::Cow::Owned(build_pv_request_fields(self.fields, order.is_big())),
-        }
+        })
     }
 
     fn init_frame(
@@ -1116,9 +1116,11 @@ pub async fn op_put_args(
             // Default to the select-all sentinel (not value-only) so the
             // server returns every writable field for classification,
             // matching pvAccessCPP's empty default request (pvutils.cpp:31).
-            pv_request: |order: ByteOrder| match request {
-                Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)),
-                None => std::borrow::Cow::Borrowed(sentinel_all_fields()),
+            pv_request: |order: ByteOrder| {
+                Ok(match request {
+                    Some(req) => std::borrow::Cow::Owned(checked_pv_request(req, order)?),
+                    None => std::borrow::Cow::Borrowed(sentinel_all_fields()),
+                })
             },
             fetch_present: value_target_is_enum,
             delta: |intro: &FieldDesc, previous: Option<&PvField>| {
@@ -1153,7 +1155,7 @@ fn without_present(_: &FieldDesc) -> bool {
 
 impl<R, Q, W, D> OneShotOp for OneShotPut<R, W, D>
 where
-    R: Fn(ByteOrder) -> Q + Copy,
+    R: Fn(ByteOrder) -> PvaResult<Q> + Copy,
     Q: AsRef<[u8]>,
     W: Fn(&FieldDesc) -> bool + Copy,
     D: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)> + Copy,
@@ -1164,7 +1166,7 @@ where
     const COMMAND: Command = Command::Put;
     const NAME: &'static str = "PUT";
 
-    fn pv_request(&self, order: ByteOrder) -> Q {
+    fn pv_request(&self, order: ByteOrder) -> PvaResult<Q> {
         (self.pv_request)(order)
     }
 
@@ -1223,7 +1225,7 @@ trait OneShotOp: Copy {
     const NAME: &'static str;
 
     /// The INIT pvRequest, for the server's byte order.
-    fn pv_request(&self, order: ByteOrder) -> Self::Request;
+    fn pv_request(&self, order: ByteOrder) -> PvaResult<Self::Request>;
 
     fn init_frame(
         codec: &PvaCodec,
@@ -1293,7 +1295,7 @@ fn run_one_shot<O: OneShotOp>(
 async fn one_shot_attempt<O: OneShotOp>(channel: &Arc<Channel>, op: O) -> PvaResult<O::Out> {
     let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
-    let pv_req = op.pv_request(order);
+    let pv_req = op.pv_request(order)?;
     one_shot_on(channel, server, sid, order, op, pv_req.as_ref()).await
 }
 
@@ -1480,11 +1482,11 @@ pub async fn op_put_field(
             // pvRequest selects exactly the target field so server-side bitset
             // bookkeeping aligns with the descriptor we'll get back.
             pv_request: |order: ByteOrder| {
-                if field_path.is_empty() {
+                Ok(if field_path.is_empty() {
                     std::borrow::Cow::Borrowed(sentinel_all_fields())
                 } else {
                     std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], order.is_big()))
-                }
+                })
             },
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| {
@@ -1635,10 +1637,10 @@ async fn op_put_fields_inner(
         op_timeout,
         OneShotPut {
             pv_request: |order: ByteOrder| match request {
-                Some(req) => req.encode_pv_request(order),
+                Some(req) => checked_pv_request(req, order),
                 None => {
                     let paths: Vec<&str> = assignments.iter().map(|(p, _)| p.as_str()).collect();
-                    build_pv_request_fields(&paths, order.is_big())
+                    Ok(build_pv_request_fields(&paths, order.is_big()))
                 }
             },
             // Build the delta from the prototype default, marking only the
@@ -1672,7 +1674,7 @@ pub async fn op_put_field_with_request(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
+            pv_request: |order: ByteOrder| checked_pv_request(pv_req, order),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| {
                 build_field_delta(
@@ -1711,7 +1713,7 @@ pub async fn op_put_value_field_with_request(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
+            pv_request: |order: ByteOrder| checked_pv_request(pv_req, order),
             // Resolve the effective leaf path: if the introspected field at
             // `field_path` is an NT-style struct carrying a `value` child,
             // drill one level deeper so the typed value lands on the actual
@@ -1786,7 +1788,7 @@ pub async fn op_put_value(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| build_pv_request_value_only(order.is_big()),
+            pv_request: |order: ByteOrder| Ok(build_pv_request_value_only(order.is_big())),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
         },
@@ -1809,7 +1811,7 @@ pub async fn op_put_value_raw(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
+            pv_request: |order: ByteOrder| checked_pv_request(pv_req, order),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
         },
@@ -1873,8 +1875,8 @@ where
         op_timeout,
         OneShotPut {
             pv_request: |order: ByteOrder| match request {
-                Some(req) => req.encode_pv_request(order),
-                None => build_pv_request_value_only(order.is_big()),
+                Some(req) => checked_pv_request(req, order),
+                None => Ok(build_pv_request_value_only(order.is_big())),
             },
             fetch_present: &wants_previous,
             delta: &build_value,
@@ -1982,7 +1984,7 @@ async fn op_put_begin_attempt(
     // Encoded per attempt: a reconnect may land on a server of the other
     // byte order.
     let pv_req = match request {
-        Some(req) => req.encode_pv_request(order),
+        Some(req) => checked_pv_request(req, order)?,
         None => sentinel_all_fields().to_vec(),
     };
     let (ioid, mut stream) = server.register_ioid_stream(sid, Command::Put.code());
@@ -3080,6 +3082,12 @@ fn classify_raw_monitor_frame(payload: &[u8], order: ByteOrder) -> RawMonitorFra
 pub trait EncodePvRequest: Send + Sync {
     /// The request's `descriptor + value` wire form in `order`.
     fn encode_pv_request(&self, order: ByteOrder) -> Vec<u8>;
+
+    /// Refuses a request that [`Self::encode_pv_request`] would send as
+    /// something else. The op engines ask before they encode it.
+    fn check_pv_request(&self) -> PvaResult<()> {
+        Ok(())
+    }
 }
 
 impl EncodePvRequest for crate::pv_request::PvRequestExpr {
@@ -3092,6 +3100,22 @@ impl EncodePvRequest for PvField {
     fn encode_pv_request(&self, order: ByteOrder) -> Vec<u8> {
         encode_pv_request_value(self, order)
     }
+
+    fn check_pv_request(&self) -> PvaResult<()> {
+        value_fits(self, &self.descriptor(), "pvRequest")
+    }
+}
+
+/// `req` in `order`, or why it cannot be sent.
+fn checked_pv_request(req: &dyn EncodePvRequest, order: ByteOrder) -> PvaResult<Vec<u8>> {
+    req.check_pv_request()?;
+    Ok(req.encode_pv_request(order))
+}
+
+/// Refuses a caller's value the encoder would send only in part.
+fn value_fits(value: &PvField, desc: &FieldDesc, what: &str) -> PvaResult<()> {
+    super::request_type::goes_out_as(value, desc)
+        .map_err(|e| PvaError::InvalidValue(format!("{what}: {e}")))
 }
 
 /// Serialize a pvRequest VALUE to its on-wire `descriptor + value`
@@ -3100,7 +3124,9 @@ impl EncodePvRequest for PvField {
 /// `to_wire_full(R, pvRequest)`), so the result is suitable both as a
 /// [`crate::codec::PvaCodec::build_monitor_init`] argument and as
 /// a stable cache key for "same pvRequest" deduplication. Two equal
-/// pvRequest values produce identical bytes for a fixed `order`.
+/// pvRequest values produce identical bytes for a fixed `order`. The value
+/// is encoded unchecked, so [`EncodePvRequest::check_pv_request`] comes
+/// first where the bytes are to be sent.
 pub fn encode_pv_request_value(req: &PvField, order: ByteOrder) -> Vec<u8> {
     let desc = req.descriptor();
     let mut out = Vec::new();
@@ -3625,7 +3651,8 @@ where
 ///
 /// Every frame of one INIT cycle carries the same descriptor `Arc`, and
 /// each INIT (the first and every reopen) allocates a new one. Fails if the
-/// client's callback thread cannot start.
+/// client's callback thread cannot start, or if `pv_request` holds a value
+/// that does not match its own type.
 pub fn op_monitor_raw_frames_handle_with_request<F, C>(
     channel: Arc<Channel>,
     pv_request: PvField,
@@ -3659,6 +3686,9 @@ where
     F: FnMut(&Arc<FieldDesc>, bytes::Bytes, ByteOrder) + Send + 'static,
     C: FnMut(MonitorConnEvent) + Send + 'static,
 {
+    if let Some(req) = &pv_request {
+        req.check_pv_request()?;
+    }
     // Flow control shares one origin with the wire request: a forwarded
     // pvRequest's own `record._options.{pipeline,queueSize,ackAny}` drive
     // the INIT pipeline bit / `nack` trailer and ACK cadence (pvxs
@@ -4393,6 +4423,9 @@ pub(crate) async fn monitor_values<F>(
 where
     F: FnMut(&FieldDesc, &PvField) + Send + 'static,
 {
+    if let Some(req) = &request {
+        req.check_pv_request()?;
+    }
     let ch = channel.clone();
     drain_on_client_task(channel, move |on| {
         run_monitor_session(
@@ -4482,6 +4515,9 @@ pub async fn op_monitor_events<F>(
 where
     F: FnMut(MonitorEvent) + Send + 'static,
 {
+    if let Some(req) = &request {
+        req.check_pv_request()?;
+    }
     let ch = channel.clone();
     drain_on_client_task(channel, move |on| {
         run_monitor_session(
@@ -4767,6 +4803,16 @@ pub enum RpcArg<'a> {
     },
 }
 
+impl RpcArg<'_> {
+    /// Refuses a value that its type cannot carry.
+    fn fits(&self) -> PvaResult<()> {
+        match self {
+            RpcArg::Null => Ok(()),
+            RpcArg::Typed { desc, value } => value_fits(value, desc, "RPC argument"),
+        }
+    }
+}
+
 /// Serialize the RPC DATA-phase argument — the single owner of the
 /// RPC-argument wire shape, so the null/typed distinction lives in
 /// exactly one place. pvxs `clientget.cpp:307-311`.
@@ -4789,6 +4835,10 @@ pub async fn op_rpc(
     arg: RpcArg<'_>,
     op_timeout: Duration,
 ) -> PvaResult<RpcReply> {
+    value_fits(request_value, request_desc, "pvRequest")?;
+    if let RpcArg::Typed { desc, value } = arg {
+        value_fits(value, desc, "RPC argument")?;
+    }
     let rpc = OneShotRpc {
         request_desc,
         request_value,
@@ -4814,12 +4864,12 @@ impl OneShotOp for OneShotRpc<'_> {
     const COMMAND: Command = Command::Rpc;
     const NAME: &'static str = "RPC";
 
-    fn pv_request(&self, order: ByteOrder) -> Vec<u8> {
+    fn pv_request(&self, order: ByteOrder) -> PvaResult<Vec<u8>> {
         // pvxs serverget.cpp:369 calls from_wire_type_value (type+value); type-only fails.
         let mut pv_req = Vec::new();
         encode_type_desc(self.request_desc, order, &mut pv_req);
         encode_pv_field(self.request_value, self.request_desc, order, &mut pv_req);
-        pv_req
+        Ok(pv_req)
     }
 
     fn intro(_: Option<FieldDesc>) -> PvaResult<()> {
@@ -10378,6 +10428,234 @@ mod tests {
             .len();
         assert!(refused.is_err(), "{refused:?}");
         assert_eq!(chan_tx(), (init + destroy) as u64);
+    }
+
+    /// A request whose value the encoder would send as another is refused at
+    /// every kind of op; the same request with a value that fits is sent.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_that_does_not_fit_its_type_is_refused() {
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let desc = FieldDesc::Scalar(ScalarType::Double);
+        let pv = SharedPV::build_mailbox();
+        pv.open(desc.clone(), PvField::Scalar(ScalarValue::Double(1.0)))
+            .unwrap();
+        pv.on_rpc(|_, desc, arg| Ok((desc, arg)));
+        let source = SharedSource::new();
+        source.add("OPS:REQ", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        let ch = client.channel("OPS:REQ").await.unwrap();
+
+        let request = |selector: i32| {
+            let mut req = PvStructure::new("");
+            req.set("field", PvField::Structure(PvStructure::new("")));
+            req.set(
+                "pick",
+                PvField::Union {
+                    selector,
+                    variant_name: "a".into(),
+                    value: Box::new(PvField::Scalar(ScalarValue::Int(1))),
+                },
+            );
+            PvField::Structure(req)
+        };
+        let ops = async |req: PvField| -> [(&'static str, Option<PvaError>); 4] {
+            let bound = fact_budget::FACT_BUDGET;
+            let arg = PvField::Scalar(ScalarValue::Double(2.0));
+            [
+                ("get", op_get_raw(&ch, &req, bound).await.err()),
+                ("put", op_put_open(&ch, Some(&req), bound).await.err()),
+                (
+                    "rpc",
+                    op_rpc(
+                        &ch,
+                        &req.descriptor(),
+                        &req,
+                        RpcArg::Typed {
+                            desc: &desc,
+                            value: &arg,
+                        },
+                        bound,
+                    )
+                    .await
+                    .err(),
+                ),
+                (
+                    "monitor",
+                    op_monitor_raw_frames_handle_with_request(
+                        ch.clone(),
+                        req,
+                        DEFAULT_PIPELINE_SIZE,
+                        |_, _, _| {},
+                        |_| {},
+                    )
+                    .err(),
+                ),
+            ]
+        };
+
+        for (op, refused) in ops(request(0)).await {
+            assert!(refused.is_none(), "{op}: {refused:?}");
+        }
+        for (op, refused) in ops(request(1)).await {
+            assert!(
+                matches!(refused, Some(PvaError::InvalidValue(_))),
+                "{op}: {refused:?}"
+            );
+        }
+    }
+
+    /// An RPC argument arrives with all it holds, converted to its type, or
+    /// is refused.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_rpc_argument_arrives_converted_or_is_refused() {
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::new();
+        pv.on_rpc(|_, desc, arg| Ok((desc, arg)));
+        let source = SharedSource::new();
+        source.add("OPS:RPC", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+
+        let double = || FieldDesc::Scalar(ScalarType::Double);
+        let real = |v| PvField::Scalar(ScalarValue::Double(v));
+        let int = |v| PvField::Scalar(ScalarValue::Int(v));
+        let text = |v: &str| PvField::Scalar(ScalarValue::String(v.into()));
+        let texts = |v: &[&str]| {
+            PvField::ScalarArray(v.iter().map(|v| ScalarValue::String((*v).into())).collect())
+        };
+        let structure = |id: &str, members: Vec<(&str, PvField)>| {
+            let mut s = PvStructure::new(id);
+            s.fields = members.into_iter().map(|(n, v)| (n.into(), v)).collect();
+            PvField::Structure(s)
+        };
+        let pair = || FieldDesc::Structure {
+            struct_id: "pair".into(),
+            fields: vec![("a".into(), double()), ("b".into(), double())].into(),
+        };
+        let choice = || FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![("d".into(), double()), ("p".into(), pair())],
+        };
+        let chosen = |selector, name: &str, value| PvField::Union {
+            selector,
+            variant_name: name.into(),
+            value: Box::new(value),
+        };
+        let any = |desc, value| PvField::Variant(Box::new(VariantValue { desc, value }));
+        let anys =
+            |desc, value| PvField::VariantArray(vec![None, Some(VariantValue { desc, value })]);
+        let int_type = || Some(FieldDesc::Scalar(ScalarType::Int));
+
+        let whole = || structure("pair", vec![("a", real(1.0)), ("b", real(0.0))]);
+        for (desc, given, arrives) in [
+            (double(), real(2.5), real(2.5)),
+            (double(), int(2), real(2.0)),
+            (double(), text("2.5"), real(2.5)),
+            (
+                FieldDesc::ScalarArray(ScalarType::Double),
+                texts(&["1", "2.5"]),
+                PvField::scalar_array_double(vec![1.0, 2.5]),
+            ),
+            (pair(), structure("pair", vec![("a", int(1))]), whole()),
+            (
+                pair(),
+                structure("other", vec![("b", real(0.0)), ("a", real(1.0))]),
+                whole(),
+            ),
+            (choice(), real(1.0), chosen(0, "d", real(1.0))),
+            (
+                choice(),
+                chosen(1, "p", structure("", vec![("a", int(1))])),
+                chosen(1, "p", whole()),
+            ),
+            (choice(), PvField::Null, chosen(-1, "", PvField::Null)),
+            (
+                FieldDesc::Variant,
+                real(1.0),
+                any(Some(double()), real(1.0)),
+            ),
+            (
+                FieldDesc::Variant,
+                any(Some(double()), int(1)),
+                any(Some(double()), real(1.0)),
+            ),
+            (FieldDesc::Variant, PvField::Null, any(None, PvField::Null)),
+            (
+                FieldDesc::VariantArray,
+                anys(int_type(), text("7")),
+                anys(int_type(), int(7)),
+            ),
+        ] {
+            let echoed = client.pvrpc("OPS:RPC", &desc, &given).await;
+            let echoed = echoed.unwrap_or_else(|e| panic!("{given:?}: {e}"));
+            assert_eq!(echoed.into_value().unwrap().1, arrives, "{given:?}");
+        }
+
+        for (desc, given, reason) in [
+            (
+                double(),
+                text("abc"),
+                "the string `abc` cannot be sent as double",
+            ),
+            (
+                FieldDesc::ScalarArray(ScalarType::Double),
+                texts(&["1", "x"]),
+                "the string `x` cannot be sent as double",
+            ),
+            (double(), PvField::Null, "a null cannot be sent as double"),
+            (double(), whole(), "a structure cannot be sent as double"),
+            (
+                pair(),
+                structure("pair", vec![("a", real(1.0)), ("c", int(3))]),
+                "the type has no member `c` for the one given",
+            ),
+            (
+                pair(),
+                structure("pair", vec![("a", text("abc"))]),
+                "in `a`, the string `abc` cannot be sent as double",
+            ),
+            (
+                choice(),
+                chosen(2, "d", real(1.0)),
+                "union selector 2 is past the 2 members of its type",
+            ),
+            (choice(), int(1), "int cannot be sent as union"),
+            (
+                FieldDesc::Variant,
+                chosen(0, "d", real(1.0)),
+                "a union cannot be sent as any",
+            ),
+            (
+                FieldDesc::Variant,
+                any(int_type(), text("abc")),
+                "the string `abc` cannot be sent as int",
+            ),
+            (
+                FieldDesc::Variant,
+                any(None, int(1)),
+                "an any holds int but not its type",
+            ),
+            (
+                FieldDesc::Variant,
+                any(Some(FieldDesc::Variant), any(None, int(1))),
+                "an any holds int but not its type",
+            ),
+            (
+                FieldDesc::VariantArray,
+                anys(None, whole()),
+                "an any holds a structure but not its type",
+            ),
+        ] {
+            match client.pvrpc("OPS:RPC", &desc, &given).await {
+                Err(PvaError::InvalidValue(e)) => assert_eq!(e, format!("RPC argument: {reason}")),
+                other => panic!("{given:?}: {other:?}"),
+            }
+        }
     }
 
     /// A marked GET hands out the op's descriptor, not a copy: the cold GET

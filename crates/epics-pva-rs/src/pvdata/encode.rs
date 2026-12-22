@@ -1293,7 +1293,7 @@ fn coerce_scalar(v: &ScalarValue, st: ScalarType) -> ScalarValue {
 /// Whether a runtime [`PvField`] value can be encoded under descriptor
 /// `desc` without coercion-induced data loss. Used by the generic Union
 /// fallback to pick a variant slot for a bare value.
-fn value_fits_desc(value: &PvField, desc: &FieldDesc) -> bool {
+pub(crate) fn value_fits_desc(value: &PvField, desc: &FieldDesc) -> bool {
     match (desc, value) {
         (FieldDesc::Scalar(st), PvField::Scalar(v)) => v.scalar_type() == *st,
         (FieldDesc::ScalarArray(st), PvField::ScalarArray(items)) => {

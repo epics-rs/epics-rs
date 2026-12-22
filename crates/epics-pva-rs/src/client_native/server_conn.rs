@@ -1836,10 +1836,9 @@ impl ServerConn {
 
     /// Runs `send` with channel `sid`'s counters while the SID is live; a SID
     /// that is not is [`PvaError::Disconnected`]. A frame for a registered SID
-    /// is queued only in here or by `end_sid`: the entry is held across
-    /// `send`, and `end_sid` removes it before it queues DESTROY_CHANNEL or
-    /// wakes the SID's ops, so a frame goes out ahead of the SID's end or
-    /// not at all.
+    /// is queued only in here or by [`shut_sid_gate`]: the entry is held
+    /// across `send`, so a frame goes out ahead of the SID's DESTROY_CHANNEL
+    /// or, that queued, not at all.
     fn while_sid_live(
         &self,
         sid: u32,
@@ -2946,17 +2945,13 @@ impl Drop for CreatedSid {
         {
             return;
         }
-        let chan = owner.chan_stats.remove(&self.sid);
         let destroy = crate::codec::PvaCodec {
             big_endian: self.big_endian,
         }
         .build_destroy_channel(self.sid, self.cid);
-        let len = destroy.len() as u64;
-        if owner.outbox.send(destroy)
-            && let Some((_, chan)) = chan
-        {
-            chan.count_tx(len);
-        }
+        shut_sid_gate(&owner.chan_stats, self.sid, destroy, |frame| {
+            owner.outbox.send(frame)
+        });
     }
 }
 
@@ -2974,6 +2969,28 @@ fn register_channel(
 ) {
     chan_stats.insert(sid, Arc::clone(stats));
     by_sid_close.insert(sid, close);
+}
+
+/// Removes `sid`'s counters, its send gate, and queues `destroy_channel`
+/// through `send` in one step under the entry's guard: whoever finds the gate
+/// shut comes behind the DESTROY_CHANNEL. An op cancelled then would
+/// otherwise be retired ahead of it, and end on the answer to an ECHO sent
+/// in between, before its late reply ([`Circuit::forget_ioid`]).
+fn shut_sid_gate(
+    chan_stats: &DashMap<u32, Arc<ChanStat>>,
+    sid: u32,
+    destroy_channel: Vec<u8>,
+    send: impl FnOnce(Vec<u8>) -> bool,
+) {
+    let gate = chan_stats.entry(sid);
+    let len = destroy_channel.len() as u64;
+    let queued = send(destroy_channel);
+    if let dashmap::Entry::Occupied(chan) = gate {
+        let chan = chan.remove();
+        if queued {
+            chan.count_tx(len);
+        }
+    }
 }
 
 /// End `sid` for whoever took its close registration from `by_sid_close`:
@@ -3004,13 +3021,7 @@ fn end_sid(
         ..
     } = circuit;
     binding.end(fence, || {
-        let chan = chan_stats.remove(&sid);
-        let len = destroy_channel.len() as u64;
-        if send(destroy_channel)
-            && let Some((_, chan)) = chan
-        {
-            chan.count_tx(len);
-        }
+        shut_sid_gate(chan_stats, sid, destroy_channel, send);
         let detached = ioid_to_sid.detach(sid);
         for ioid in &detached {
             if let Some(mut slot) = by_ioid.get_mut(ioid) {
@@ -7189,6 +7200,122 @@ pub(crate) mod tests {
         assert!(
             sent.is_empty(),
             "the client destroyed an op the server had already taken: {sent:?}"
+        );
+    }
+
+    /// An op cancelled while its channel ends, still bound to the SID, defines
+    /// the types of a reply the server sent before it read DESTROY_CHANNEL,
+    /// though the client's ECHO comes at once behind the cancel.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn an_op_cancelled_as_its_channel_ends_defines_its_late_replys_types() {
+        use crate::pvdata::encode::{
+            EncodeTypeCache, encode_pv_field, encode_type_desc, encode_type_desc_cached,
+        };
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let order = ByteOrder::Little;
+        let (conn, mut sock) = validated_circuit().await;
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        register(&conn, 1, &ChanStat::new("ENDS:PV"));
+        register(&conn, 2, &ChanStat::new("STAYS:PV"));
+        let (late, _replies) = conn.register_ioid_stream(1, Command::Get.code());
+        conn.send_for_channel_sync(1, codec.build_get(1, late))
+            .unwrap();
+        conn.circuit.keep_introspection(late, FieldDesc::Variant);
+        let (info, info_reply) = conn.register_ioid_oneshot(2, Command::GetField.code());
+
+        let cancel = || {
+            conn.cancel_op(late);
+            assert!(conn.circuit.send_echo(order));
+        };
+        let mut cancelled = false;
+        end_sid(
+            conn.circuit.by_sid_close.remove(&1).unwrap(),
+            codec.build_destroy_channel(1, 1),
+            |frame| {
+                // Where another thread's cancel can run, it does.
+                cancelled = !conn.circuit.chan_stats.try_get(&1).is_locked();
+                if cancelled {
+                    cancel();
+                }
+                conn.try_send(frame)
+            },
+            &conn.circuit,
+        );
+        if !cancelled {
+            cancel();
+        }
+
+        let ty = FieldDesc::Structure {
+            struct_id: "late".into(),
+            fields: vec![("n".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
+        };
+        let reply = |cmd: Command, ioid: u32, body: &[u8]| {
+            let mut frame = Vec::new();
+            PvaHeader::application(true, order, cmd.code(), 4 + body.len() as u32)
+                .write_into(&mut frame);
+            frame.put_u32(ioid, order);
+            frame.extend_from_slice(body);
+            frame
+        };
+        let mut types = EncodeTypeCache::default();
+        let mut value = PvStructure::new("late");
+        value.set("n", PvField::Scalar(ScalarValue::Int(1)));
+        let mut data = vec![0x00];
+        Status::ok().write_into(order, &mut data);
+        let mut changed = crate::proto::BitSet::new();
+        changed.set(0);
+        data.extend_from_slice(&changed.encode(order));
+        encode_type_desc_cached(&ty, order, &mut types, &mut data);
+        encode_pv_field(&PvField::Structure(value), &ty, order, &mut data);
+        let mut named = Vec::new();
+        Status::ok().write_into(order, &mut named);
+        let mut spelled = named.clone();
+        encode_type_desc_cached(&ty, order, &mut types, &mut named);
+        encode_type_desc(&ty, order, &mut spelled);
+
+        let answers = async {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    let answer = match Command::from_code(frame.header.command) {
+                        _ if frame.header.flags.is_control() => continue,
+                        Some(Command::Echo) => {
+                            let mut echo = Vec::new();
+                            PvaHeader::application(true, order, Command::Echo.code(), 0)
+                                .write_into(&mut echo);
+                            echo
+                        }
+                        Some(Command::DestroyChannel) => {
+                            let mut both = reply(Command::Get, late, &data);
+                            both.extend(reply(Command::GetField, info, &named));
+                            both
+                        }
+                        _ => continue,
+                    };
+                    sock.write_all(&answer).await.unwrap();
+                }
+                let n = sock.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "the client closed the circuit");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        };
+        let got = tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            tokio::select! {
+                got = info_reply => got.expect("the circuit ended"),
+                never = answers => never,
+            }
+        })
+        .await
+        .expect("the GET_FIELD got no reply");
+        assert_eq!(
+            got.frame().payload[4..],
+            spelled,
+            "the type the late reply defined"
         );
     }
 

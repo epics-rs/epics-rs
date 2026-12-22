@@ -1412,8 +1412,9 @@ impl IocShell {
         loop {
             line.clear();
             let read = self.next_line(|| {
-                print!("{prompt}");
-                let _ = std::io::stdout().flush();
+                let mut out = std::io::stdout();
+                let _ = out.write_all(prompt.as_bytes());
+                let _ = out.flush();
                 // Locked for the read only, so a command that reads stdin takes
                 // the next script line from the same buffer, as from C's one
                 // `FILE`.

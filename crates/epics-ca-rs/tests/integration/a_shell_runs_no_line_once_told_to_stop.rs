@@ -615,6 +615,29 @@ mod of_its_own {
         assert_eq!(ended.code(), Some(0), "{ended:?}");
     }
 
+    /// As under `ioc < cmds | head`: C ignores what its prompt cannot write.
+    #[epics_base_rs::epics_test]
+    async fn a_piped_shell_reads_on_once_its_stdout_is_gone() {
+        const TEST: &str = "a_piped_shell_reads_on_once_its_stdout_is_gone";
+        if own_process::is_child() {
+            prompt().await.unwrap().unwrap();
+            epics_base_rs::runtime::exit::exit(0)
+        }
+        let files = Files::new();
+        let mut program = child(TEST, &files).spawn();
+        let mut out = program.stdout();
+        read_until(&mut out, &["epics> "]);
+        drop(out);
+        let mut stdin = program.process().stdin.take().unwrap();
+        // More prompts than std's stdout buffers before it says they fail.
+        stdin.write_all("#\n".repeat(1000).as_bytes()).unwrap();
+        writeln!(stdin, "epicsEnvShow HOME > {}", files.name("further")).unwrap();
+        drop(stdin);
+        let ended = program.wait_with_output().status;
+        assert_eq!(ended.code(), Some(0), "{ended:?}");
+        assert!(files.path("further").exists(), "its last line");
+    }
+
     fn catches_sigint(pid: u32) -> bool {
         let status =
             std::fs::read_to_string(Path::new("/proc").join(pid.to_string()).join("status"));

@@ -213,7 +213,7 @@ impl Cycle {
             0,
             &mut cur,
             order,
-            &mut TypeCache::new(),
+            &mut TypeCache::without_ceiling(),
         )
         .map_err(|_| Torn)?;
         Ok(changed)

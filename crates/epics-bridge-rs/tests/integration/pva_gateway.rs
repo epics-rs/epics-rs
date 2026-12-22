@@ -3267,6 +3267,102 @@ async fn a_put_lost_after_its_data_went_out_is_not_retried() {
     assert_eq!(puts.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// A structure array whose every element holds the type's 1 MiB id, so that
+/// `elements` of them decode to as many MiB from a message of about 3 MiB. A
+/// server decodes no message from a client to more than 256 MiB.
+fn long_ids(elements: usize) -> (FieldDesc, PvField) {
+    let id = "i".repeat(1 << 20);
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![(
+            "value".into(),
+            FieldDesc::StructureArray {
+                struct_id: id.clone(),
+                fields: vec![("s".into(), FieldDesc::Scalar(ScalarType::String))].into(),
+            },
+        )]
+        .into(),
+    };
+    // A decode may take 256 bytes for each of its message.
+    let texts = std::iter::once("p".repeat(2 << 20)).chain(std::iter::repeat(String::new()));
+    let items = texts.take(elements).map(|text| {
+        let mut item = PvStructure::new(&id);
+        item.set("s", PvField::Scalar(ScalarValue::String(text.into())));
+        Some(item)
+    });
+    let mut value = PvStructure::new("");
+    value.set("value", PvField::StructureArray(items.collect()));
+    (desc, PvField::Structure(value))
+}
+
+fn elements(value: &PvField) -> Option<usize> {
+    let PvField::Structure(value) = value else {
+        return None;
+    };
+    match value.get_field("value") {
+        Some(PvField::StructureArray(items)) => Some(items.len()),
+        _ => None,
+    }
+}
+
+const PAST_A_SERVERS_CEILING: usize = 257;
+
+fn long_ids_gateway(pv_name: &str, held: usize) -> (PvaServer, SharedPV, PvaGateway) {
+    let pv = SharedPV::build_mailbox();
+    let (desc, value) = long_ids(held);
+    pv.open(desc, value).unwrap();
+    let source = SharedSource::new();
+    source.add(pv_name, pv.clone());
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+    let upstream = Arc::new(peer(us.tcp_addr(), "gateway"));
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(upstream)).expect("gateway start");
+    (us, pv, gw)
+}
+
+/// What the gateway reads upstream it reads as a client, which holds no value
+/// to a server's ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upstream_value_past_a_servers_ceiling_is_read_and_monitored() {
+    let (_us, _pv, gw) = long_ids_gateway("GW:LONG:PV", PAST_A_SERVERS_CEILING);
+    let client = gw.client_config();
+    let read = client.pvget("GW:LONG:PV").await.expect("GET");
+    assert_eq!(elements(&read), Some(PAST_A_SERVERS_CEILING));
+
+    let (seen, mut values) = tokio::sync::mpsc::unbounded_channel();
+    let monitor = client.clone();
+    tokio::spawn(async move {
+        monitor
+            .pvmonitor_events("GW:LONG:PV", None, MonitorEventMask::default(), move |ev| {
+                if let MonitorEvent::Data { value, .. } = ev {
+                    let _ = seen.send(elements(&value));
+                }
+            })
+            .await
+    });
+    let first = tokio::time::timeout(FACT_BUDGET, values.recv())
+        .await
+        .expect("the monitor's first value");
+    assert_eq!(first, Some(Some(PAST_A_SERVERS_CEILING)));
+}
+
+/// What a downstream client sends stays under the ceiling of the gateway's
+/// server: the same value is refused as a PUT, and a short one is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_downstream_put_past_the_servers_ceiling_is_refused() {
+    let (_us, pv, gw) = long_ids_gateway("GW:LONG:PUT", 1);
+    let client = gw.client_config();
+    for (sent, held) in [(PAST_A_SERVERS_CEILING, 1), (2, 2)] {
+        let mut session = client
+            .pvput_open("GW:LONG:PUT", None)
+            .await
+            .expect("put op");
+        let result = session.put(&long_ids(sent).1, &whole()).await;
+        assert_eq!(result.is_ok(), sent == held, "{sent} elements: {result:?}");
+        let current = pv.current().expect("upstream value");
+        assert_eq!(elements(&current), Some(held), "after {sent}");
+    }
+}
+
 /// An upstream that answers a PUT INIT whose pvRequest selects fields with
 /// the type they select, as pvDatabase does: the op is [`tagged_desc`] cut
 /// to `value`. It records each put's `value`.

@@ -414,6 +414,113 @@ async fn a_put_sends_the_variables_bits_as_its_put_type() {
     .await;
 }
 
+/// A put reaches the record under the variable's type, as
+/// `ca_array_put(typeToCA(type), ...)` sends it, over the network or into the
+/// program's own IOC: the IOC looks up a state name and refuses text that is
+/// no number.
+#[cfg(tokio_backend)]
+#[epics_macros_rs::epics_test]
+async fn a_put_leaves_the_conversion_to_the_ioc() {
+    let Some([port]) = named_port::rerun_holding_ports([named_port::HeldPort::udp], |[port]| {
+        vec![("EPICS_CA_ADDR_LIST", format!("127.0.0.1:{port}"))]
+    }) else {
+        return;
+    };
+    let records = |prefix: &str| {
+        [
+            r#"record(bo, "$P:bo") { field(ZNAM, "Open") field(ONAM, "Closed") }"#,
+            r#"record(mbbo, "$P:mbbo") { field(ONST, "one") field(TWST, "two") }"#,
+            r#"record(ai, "$P:ai") { field(VAL, "7") field(UDF, "0") }"#,
+            r#"record(longin, "$P:longin") { field(VAL, "7") field(UDF, "0") }"#,
+            r#"record(waveform, "$P:charwf") { field(FTVL, "CHAR") field(NELM, "8") }"#,
+        ]
+        .join("\n")
+        .replace("$P", prefix)
+    };
+    let server = epics_ca_rs::server::CaServer::builder()
+        .port(port)
+        .tcp_port(0)
+        .db_string(&records("SEQNET"), &Default::default())
+        .expect("db")
+        .build()
+        .await
+        .expect("CA server");
+    let served = server.database().clone();
+    let serving = tokio::spawn(async move { server.run().await });
+
+    let text = |s: &str| EpicsValue::String(s.into());
+    let puts = [
+        (
+            "bo",
+            PvType::String,
+            text("Closed"),
+            Some(EpicsValue::Enum(1)),
+        ),
+        (
+            "mbbo",
+            PvType::String,
+            text("two"),
+            Some(EpicsValue::Enum(2)),
+        ),
+        ("ai", PvType::String, text("abc"), None),
+        (
+            "ai",
+            PvType::Char,
+            EpicsValue::Char(200),
+            Some(EpicsValue::Double(200.0)),
+        ),
+        (
+            "longin",
+            PvType::String,
+            text("1.5e3"),
+            Some(EpicsValue::Long(1)),
+        ),
+        (
+            "charwf",
+            PvType::String,
+            text("12"),
+            Some(EpicsValue::CharArray(vec![12].into())),
+        ),
+    ];
+    with_ioc(&records("SEQ"), move |db| async move {
+        let sys = PvSystem::create(&db);
+        let mut events = Events::new();
+        for (ioc, prefix, local) in [(&served, "SEQNET", false), (&db, "SEQ", true)] {
+            for (record, ty, value, want) in puts.clone() {
+                let name = format!("{prefix}:{record}");
+                let start = ioc.get_pv(&name).expect("served");
+                let var = create(&sys, &name, &events, record);
+                assert_eq!(var.in_process(), local, "{name}");
+                if !local {
+                    assert_eq!(events.next("connect").await, Ev::Conn(record, true));
+                }
+                for callback in [false, true] {
+                    let what = format!("{name} {value:?} callback={callback}");
+                    ioc.put_pv(&name, start.clone()).await.expect("start");
+                    if callback {
+                        var.put_callback(ty, 1, value.clone(), events.done(record));
+                        let (_, message) = events.done_value(&what).await;
+                        assert_eq!(message == NORMAL, want.is_some(), "{what}: {message}");
+                    } else {
+                        var.put_no_block(ty, 1, value.clone());
+                        // The circuit answers a get after the put ahead of it.
+                        var.get_callback(PvType::TimeDouble, 1, events.done(record));
+                        events.next(&what).await;
+                    }
+                    assert_eq!(
+                        ioc.get_pv(&name).expect("served"),
+                        want.clone().unwrap_or(start.clone()),
+                        "{what}"
+                    );
+                }
+                assert_eq!(var.destroy(), PvStat::Ok);
+            }
+        }
+    })
+    .await;
+    serving.abort();
+}
+
 /// An unserved name goes to the network client. A disconnect completes the
 /// put callback in flight with `ECA_DISCONN` before the connection handler
 /// hears of it, and a request made while disconnected is refused.

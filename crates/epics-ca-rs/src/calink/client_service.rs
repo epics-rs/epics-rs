@@ -481,20 +481,27 @@ impl ClientChannel for NetChannel {
 
     async fn put(
         &self,
-        value: EpicsValue,
+        mut value: EpicsValue,
         callback: bool,
     ) -> Result<Option<PutCompletion>, String> {
+        // CA has no type for these; as a double, 5 is "5.000000" to a string.
+        if let DbFieldType::Int64 | DbFieldType::UInt64 | DbFieldType::ULong = value.db_field_type()
+            && let Some(native) = self.native_type()
+        {
+            value = value.into_type(native);
+        }
+        let dbr_type = value.dbr_type() as u16;
         if !callback {
             return self
                 .channel
-                .put_nowait(&value)
+                .put_as_dbr_nowait(dbr_type, &value)
                 .await
                 .map(|()| None)
                 .map_err(|e| e.to_string());
         }
         let done = self
             .channel
-            .put_with_completion(&value)
+            .put_as_dbr_with_completion(dbr_type, &value)
             .await
             .map_err(|e| e.to_string())?;
         Ok(Some(Box::pin(async move {

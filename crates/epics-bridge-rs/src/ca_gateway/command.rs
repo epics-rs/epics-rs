@@ -427,7 +427,9 @@ impl CommandHandler {
     /// (gateServer.cc:467). After the whole file is read, it runs at most
     /// ONE of each in a fixed order — `R1`, `R2`, `AS`, `R3`
     /// (gateServer.cc:476-493), with `R3` deliberately after `AS` so the
-    /// access report reflects the just-reloaded rules.
+    /// access report reflects the just-reloaded rules. Each runs whatever
+    /// became of the ones before it: the first failure is returned, and
+    /// every one logged.
     ///
     /// Three C-parity properties this gives a C-compatible command file:
     /// duplicate flags collapse to one action (`R2 R2` runs one summary);
@@ -465,20 +467,18 @@ impl CommandHandler {
         }
 
         // Pass 2: run at most one of each in C's fixed order R1, R2, AS, R3.
-        let mut combined = String::new();
-        if r1 {
-            combined.push_str(&self.dispatch(GatewayCommand::ReportFull).await?);
+        let mut parts = Parts::default();
+        for (asked, tok, command) in [
+            (r1, "R1", GatewayCommand::ReportFull),
+            (r2, "R2", GatewayCommand::ReportSummary),
+            (reload_as, "AS", GatewayCommand::ReloadAccess),
+            (r3, "R3", GatewayCommand::ReportAccess),
+        ] {
+            if asked {
+                parts.add(tok, self.dispatch(command).await);
+            }
         }
-        if r2 {
-            combined.push_str(&self.dispatch(GatewayCommand::ReportSummary).await?);
-        }
-        if reload_as {
-            combined.push_str(&self.dispatch(GatewayCommand::ReloadAccess).await?);
-        }
-        if r3 {
-            combined.push_str(&self.dispatch(GatewayCommand::ReportAccess).await?);
-        }
-        Ok(combined)
+        parts.finish()
     }
 }
 
@@ -946,6 +946,45 @@ mod tests {
             assert_eq!(pvlist.load().entries().len(), rules, "{case}");
             assert!(beacon.elapsed().is_some(), "{case}: raised no anomaly");
         }
+    }
+
+    /// A command file's commands each run whatever became of the ones before
+    /// it, as C `gateCommands` runs its four (gateServer.cc:476-493): a
+    /// report file that cannot be written stops no reload, and a failed
+    /// reload no report. The failure is returned.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_command_file_runs_each_command_whatever_became_of_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join("gw.command");
+        std::fs::write(
+            dir.path().join("gw.access"),
+            "ASG(DEFAULT) { RULE(1,READ) }",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("gw.pvlist"), "Beam.* ALLOW\n").unwrap();
+
+        std::fs::write(&commands, "R1 R2 AS\n").unwrap();
+        let (handler, pvlist, _access, _beacon) = handler_reading(dir.path());
+        let unwritable = Some(dir.path().to_path_buf());
+        let done = handler
+            .with_report_path(unwritable)
+            .process_file(&commands)
+            .await;
+        assert!(done.is_err(), "{done:?}");
+        assert_eq!(pvlist.load().entries().len(), 1, "AS after a failed R1");
+
+        std::fs::write(dir.path().join("gw.access"), "ASG(DEFAULT) {").unwrap();
+        std::fs::write(&commands, "R1 AS R3\n").unwrap();
+        let report = dir.path().join("gw.report");
+        let (handler, _pvlist, _access, _beacon) = handler_reading(dir.path());
+        let done = handler
+            .with_report_path(Some(report.clone()))
+            .process_file(&commands)
+            .await;
+        assert!(done.is_err(), "{done:?}");
+        let written = std::fs::read_to_string(&report).unwrap();
+        assert!(written.contains("R3 (access security report)"), "{written}");
     }
 
     /// C `reInitialize` clears every INP channel before the new load creates

@@ -36,6 +36,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -172,6 +173,8 @@ struct SupervisorState {
     inbound_tx: mpsc::Sender<(ClientId, InboundEvent)>,
     inbound_rx: mpsc::Receiver<(ClientId, InboundEvent)>,
     incoming_rx: mpsc::Receiver<IncomingClient>,
+    /// Before `accepting`: the files are ours while the endpoints are.
+    published: Published,
     /// The accept loops, each the owner of its socket's file.
     accepting: JoinSet<()>,
     clients: HashMap<ClientId, ClientEntry>,
@@ -205,6 +208,27 @@ struct SupervisorState {
     /// "@@@ Server startup directory:" line (C `myDir = getcwd(...)`,
     /// `procServ.cc:220`). Captured once at bootstrap.
     startup_dir: String,
+}
+
+/// The pid and the info file, removed with this. The next server on the same
+/// endpoints has the same paths, so only the one that holds the endpoints may
+/// write or remove them.
+#[derive(Default)]
+struct Published {
+    pid: Option<PathBuf>,
+    info: Option<PathBuf>,
+}
+
+impl Drop for Published {
+    /// In the order of C (procServ.cc:696-699).
+    fn drop(&mut self) {
+        if let Some(p) = &self.info {
+            remove_info_file(p);
+        }
+        if let Some(p) = &self.pid {
+            remove_pid_file(p);
+        }
+    }
 }
 
 struct ClientEntry {
@@ -253,17 +277,6 @@ impl SupervisorState {
         let (inbound_tx, inbound_rx) = mpsc::channel::<(ClientId, InboundEvent)>(256);
         let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingClient>(8);
 
-        // Side-cars. The daemon writes its own pid here. In daemon mode the
-        // foreground parent already published this _same_ pid in
-        // `daemon::fork_and_go` (so a `Type=forking` systemd unit sees the
-        // pid file the instant the parent exits, procServ.cc:896-898); this
-        // write re-publishes the identical value (atomic rename, no torn
-        // read) and is the sole writer in foreground / library use, where
-        // there is no parent to write it.
-        if let Some(p) = &config.logging.pid_path {
-            publish_pid_file(p, std::process::id() as i32);
-        }
-
         let log = log.or_else(|| LogFile::new(&config.logging));
 
         // Listeners. In daemon mode the foreground parent already bound
@@ -278,6 +291,15 @@ impl SupervisorState {
             Some(listeners) => listeners,
             None => bind_endpoints(&config.listen)?,
         };
+
+        let published = Published {
+            pid: config.logging.pid_path.clone(),
+            info: config.logging.info_path.clone(),
+        };
+        // `daemon::fork_and_go` has written the same pid for its caller already.
+        if let Some(p) = &published.pid {
+            publish_pid_file(p, std::process::id() as i32);
+        }
 
         // Publish the supervisor's identity + control endpoints ONCE, here at
         // startup, before the main loop and before any child exists — C calls
@@ -312,7 +334,7 @@ impl SupervisorState {
         // child is spawned, (b) the child gets a fresh copy via execvp at fork
         // time, so a torn read in another supervisor thread is harmless.
         unsafe { std::env::set_var("PROCSERV_INFO", render_procserv_info_env(&info)) };
-        if let Some(p) = &config.logging.info_path {
+        if let Some(p) = &published.info {
             publish_info_file(p, &info);
         }
 
@@ -349,6 +371,7 @@ impl SupervisorState {
             inbound_tx,
             inbound_rx,
             incoming_rx,
+            published,
             accepting,
             clients: HashMap::new(),
             child: None,
@@ -367,8 +390,9 @@ impl SupervisorState {
         })
     }
 
-    /// The event loop, and the end of the server after it: no socket is left,
-    /// and no child.
+    /// The event loop, and the end of the server after it: no child is left, no
+    /// pid or info file and no socket. The sockets are the last, so that no
+    /// other server can take over before.
     ///
     /// The clients have [`CLIENT_SEND_TIMEOUT`] in all to take what they are
     /// still to be told, and so has the child to die; the end of the server
@@ -376,7 +400,6 @@ impl SupervisorState {
     async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
         let ended = self.event_loop(shutdown).await;
         let dying = self.stop_child();
-        self.accepting.shutdown().await;
         let gone = async {
             if let Some(mut slot) = dying {
                 // Its events end once it is reaped.
@@ -399,6 +422,8 @@ impl SupervisorState {
                 "procserv-rs: ending with a client that does not read or a child that does not die"
             );
         }
+        drop(std::mem::take(&mut self.published));
+        self.accepting.shutdown().await;
         ended
     }
 
@@ -946,6 +971,7 @@ impl SupervisorState {
             inbound_tx,
             inbound_rx,
             incoming_rx,
+            published: Published::default(),
             accepting: JoinSet::new(),
             clients: HashMap::new(),
             child: None,
@@ -1010,18 +1036,6 @@ fn effective_ignore_chars(explicit: &[u8], keys: &KeyBindings) -> Vec<u8> {
 
 impl Drop for SupervisorState {
     fn drop(&mut self) {
-        // C `main` cleans up BOTH side-car files after the main loop —
-        // `unlink(infofile)` then `unlink(pidFile)` (procServ.cc:696-699).
-        // The info file is what `manage-procs` reads to find a live
-        // procServ's control endpoint, so leaving it behind on a clean
-        // shutdown advertises a dead pid and a socket nobody is listening
-        // on. Same order as C.
-        if let Some(p) = &self.config.logging.info_path {
-            remove_info_file(p);
-        }
-        if let Some(p) = &self.config.logging.pid_path {
-            remove_pid_file(p);
-        }
         if let Some(slot) = &self.child {
             // `run` was dropped.
             slot.kill(self.config.child.kill_signal);
@@ -1276,33 +1290,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_end_leaves_no_child_and_no_socket_file() {
+    async fn the_socket_is_the_last_to_go_at_the_end() {
         use crate::procserv::endpoint::parse_endpoint;
 
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("control");
+        let [socket, pid_file, info_file] = ["control", "pid", "info"].map(|f| dir.path().join(f));
         let mut cfg = min_config();
         cfg.child.program = "/bin/sleep".into();
         cfg.child.args = vec!["600".into()];
         let spec = format!("unix:{}", socket.display());
         cfg.listen.control = vec![parse_endpoint(&spec, true).unwrap()];
+        cfg.logging.pid_path = Some(pid_file.clone());
+        cfg.logging.info_path = Some(info_file.clone());
         let mut state = SupervisorState::bootstrap(cfg.into(), None, None)
             .await
             .unwrap();
         state.launch_child(false).unwrap();
-        let pid = state.child.as_ref().unwrap().handle.pid();
+        let child = state.child.as_ref().unwrap().handle.pid();
         // The accept loop has begun.
         tokio::net::UnixStream::connect(&socket).await.unwrap();
+        assert!(pid_file.exists() && info_file.exists());
 
-        let ended = state.run_until(Box::pin(std::future::ready(()))).await;
-        assert_eq!(ended.unwrap(), 0);
-        // SAFETY: signal 0 only asks whether there is such a process.
-        assert_eq!(
-            unsafe { libc::kill(pid, 0) },
-            -1,
-            "the child is still there"
-        );
-        assert!(!socket.exists(), "the socket file is still there");
+        let last = async {
+            while socket.exists() {
+                tokio::task::yield_now().await;
+            }
+            // SAFETY: signal 0 only asks whether there is such a process.
+            let child = unsafe { libc::kill(child, 0) } == 0;
+            assert_eq!([child, pid_file.exists(), info_file.exists()], [false; 3]);
+        };
+        let ended = state.run_until(Box::pin(std::future::ready(())));
+        assert_eq!(tokio::join!(ended, last).0.unwrap(), 0);
+
+        // The files of the next server.
+        std::fs::write(&pid_file, "").unwrap();
+        std::fs::write(&info_file, "").unwrap();
+        drop(state);
+        assert!(pid_file.exists() && info_file.exists());
+    }
+
+    #[tokio::test]
+    async fn a_server_that_gets_no_endpoint_leaves_the_pid_file_alone() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        std::fs::write(&pid_file, "1\n").unwrap();
+        let mut cfg = min_config();
+        cfg.listen.control = vec![Endpoint::Tcp(taken.local_addr().unwrap())];
+        cfg.logging.pid_path = Some(pid_file.clone());
+        let refused = SupervisorState::bootstrap(cfg.into(), None, None).await;
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(&pid_file).unwrap(), b"1\n");
     }
 
     #[tokio::test]

@@ -27,6 +27,8 @@ struct Target {
     refused_from: usize,
     /// What each put's DATA marked, in the order read.
     puts: Vec<BitSet>,
+    /// The puts whose INIT asked `block`.
+    blocks: BTreeSet<usize>,
     /// The puts whose handler may store its DATA.
     let_go: BTreeSet<usize>,
     /// The puts whose handler returned, or was dropped by a DESTROY_REQUEST.
@@ -91,12 +93,17 @@ impl ChannelSource for Source {
         desc: Arc<FieldDesc>,
         changed: BitSet,
         delta: &PvField,
-        _: ChannelContext,
+        ctx: ChannelContext,
     ) -> Result<(), OpError> {
+        let request = ctx.pv_request.expect("a link's put has a request");
+        let block = extract_field(&request, "record._options.block");
         let mut nth = 0;
         self.target.send_modify(|t| {
             nth = t.puts.len();
             t.puts.push(changed.clone());
+            if *block == PvField::Scalar(ScalarValue::Boolean(true)) {
+                t.blocks.insert(nth);
+            }
         });
         let _over = Handler(&self.target, nth);
         let mut target = self.target.subscribe();
@@ -132,6 +139,7 @@ impl Puts {
             held_from: usize::MAX,
             refused_from: usize::MAX,
             puts: Vec::new(),
+            blocks: BTreeSet::new(),
             let_go: BTreeSet::new(),
             over: BTreeSet::new(),
         }));
@@ -216,6 +224,23 @@ impl Puts {
             .unwrap();
     }
 
+    /// A write to `field` whose writer waits for its reply.
+    // `record_seam_gate` reads this file without the `cfg(test)` on its `mod`.
+    #[cfg(test)]
+    fn waited(
+        &self,
+        link: LinkRef<'static>,
+        field: &str,
+        value: PvField,
+    ) -> tokio::task::JoinHandle<PvaLinkResult<()>> {
+        let config = PvaLinkConfig {
+            field: field.into(),
+            ..self.link.config().clone()
+        };
+        let to = self.link.clone();
+        tokio::spawn(async move { to.put_out_field(link, &config, &value, true).await })
+    }
+
     async fn until_read(&self, puts: usize) {
         self.until("the server reads the put", |t| t.puts.len() == puts)
             .await;
@@ -293,6 +318,12 @@ fn doubles(field: &str, value: f64) -> PvField {
 
 const NT_SCALAR: &str = "epics:nt/NTScalar:1.0";
 const GROUP: &str = "";
+
+async fn ended(wait: tokio::task::JoinHandle<PvaLinkResult<()>>) -> PvaLinkResult<()> {
+    (epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, wait).await)
+        .expect("the wait ends")
+        .unwrap()
+}
 
 /// Both writes' puts are on the server before either finishes, a replaced
 /// one being over by its DESTROY_REQUEST.
@@ -566,28 +597,17 @@ async fn a_waiting_write_outlasts_one_that_does_not_convert() {
 async fn a_waiting_write_outlasts_a_refused_put() {
     let puts = one_data(GROUP, &[("value", 3.0), ("control.minStep", 5.0)]).await;
     puts.target.send_modify(|t| t.refused_from = 1);
-    let blocked = |field: &str, value| {
-        let config = PvaLinkConfig {
-            field: field.into(),
-            ..puts.link.config().clone()
-        };
-        let link = puts.link.clone();
-        tokio::spawn(async move {
-            (link.put_out_field(new_link(), &config, &double(value), true)).await
-        })
-    };
-    let waiting = blocked("value", 7.0);
+    let waiting = puts.waited(new_link(), "value", double(7.0));
     puts.until_unanswered(3).await;
-    let refused = blocked("display.limitLow", 9.0);
-    let ends = |write| epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, write);
-    (ends(refused).await.expect("the refusal ends it").unwrap()).expect_err("refused");
+    let refused = puts.waited(new_link(), "display.limitLow", double(9.0));
+    ended(refused).await.expect_err("refused");
     assert_eq!(puts.target.borrow().puts.len(), 1);
     assert!(!waiting.is_finished());
     puts.target.send_modify(|t| t.refused_from = usize::MAX);
     puts.finish(0).await;
     puts.until_read(2).await;
     puts.finish(1).await;
-    (ends(waiting).await.expect("its reply ends it").unwrap()).expect("written");
+    ended(waiting).await.expect("written");
     puts.until_unanswered(0).await;
     assert_eq!(puts.doubles(), [7., 5., 9., 0.]);
     assert_eq!(puts.target.borrow().puts.len(), 2);
@@ -897,22 +917,17 @@ async fn a_write_that_does_not_convert_replaces_nothing() {
     assert_eq!(puts.target.borrow().puts.len(), 1);
 }
 
-/// A `block` write waits for its own reply, whichever put finishes first.
+/// A `block` write waits for its own reply, whichever put finishes first, and
+/// one to another field asks no `block` for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waited_write_and_a_write_beside_it_land_in_any_order() {
     for order in [[0, 1], [1, 0]] {
         let puts = Puts::to_doubles(GROUP, true);
-        let waiter = tokio::spawn({
-            let link = puts.link.clone();
-            let config = PvaLinkConfig {
-                field: "value".into(),
-                ..link.config().clone()
-            };
-            async move { (link.put_out_str(new_link(), &config, "3", true)).await }
-        });
+        let waiter = puts.waited(new_link(), "value", double(3.0));
         puts.until_read(1).await;
         puts.write("control.minStep", double(7.0)).await;
         puts.until_read(2).await;
+        assert_eq!(puts.target.borrow().blocks, [0].into());
         for nth in order {
             assert!(!waiter.is_finished(), "finishing {order:?}");
             puts.finish(nth).await;
@@ -921,13 +936,197 @@ async fn a_waited_write_and_a_write_beside_it_land_in_any_order() {
             }
             puts.until_unanswered(1).await;
         }
-        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, waiter)
-            .await
-            .expect("the waited write ends with its reply")
-            .unwrap()
-            .unwrap();
+        ended(waiter).await.expect("its own reply");
         puts.finish(1).await;
         puts.until_unanswered(0).await;
         assert_eq!(puts.doubles(), [3., 7., 0., 0.], "finishing {order:?}");
+    }
+}
+
+/// A server may hold a `block` put until a newer write comes, a `busy`
+/// record's 0: another link's write to its field ends it and goes at once in
+/// a `block` put of its own, with what it does not cover of the other's, and
+/// that one's reply answers both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_to_a_waited_field_replaces_its_put() {
+    for (id, waited, newer, marks, want) in [
+        (GROUP, "value", "value", &["value"][..], [7., 5., 0., 0.]),
+        (NT_SCALAR, "value", "value", &["value"], [7., 5., 0., 0.]),
+        (
+            GROUP,
+            "display",
+            "display.limitHigh",
+            &["display.limitLow", "display.limitHigh"],
+            [0., 5., 3., 7.],
+        ),
+    ] {
+        for alone in [true, false] {
+            let case = format!("{id:?} {waited} then {newer}, alone={alone}");
+            let puts = Puts::to_doubles(id, true);
+            puts.target.send_modify(|t| t.held_from = 0);
+            if !alone {
+                // Another link's, in the same DATA.
+                puts.write("control.minStep", double(5.0)).await;
+            }
+            let older = puts.waited(new_link(), waited, doubles(waited, 3.0));
+            puts.until_unanswered(2 - usize::from(alone)).await;
+            puts.target.send_modify(|t| t.held_from = usize::MAX);
+            puts.until_read(1).await;
+            puts.write(newer, double(7.0)).await;
+            puts.until_read(2).await;
+            assert!(puts.target.borrow().over.contains(&0), "{case}");
+            assert_eq!(puts.target.borrow().blocks, [0, 1].into(), "{case}");
+            assert_eq!(puts.doubles(), [0.; 4], "{case}");
+            let mut marks = marks.to_vec();
+            if !alone {
+                marks.insert(usize::from(marks[0] == "value"), "control.minStep");
+            }
+            puts.assert_marked(&marks, &case);
+            assert!(!older.is_finished(), "{case}");
+            puts.finish(1).await;
+            ended(older).await.expect("the reply to both");
+            puts.until_unanswered(0).await;
+            let mut want = want;
+            want[1] = if alone { 0.0 } else { want[1] };
+            assert_eq!(puts.doubles(), want, "{case}");
+            assert_eq!(puts.target.borrow().puts.len(), 2, "{case}");
+        }
+    }
+}
+
+/// What a `block` put asked for may be done long after its writer left: a
+/// newer write to its field ends it all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_replaces_the_put_of_a_writer_that_left() {
+    let puts = Puts::to_doubles(GROUP, true);
+    puts.target.send_modify(|t| t.held_from = 0);
+    puts.write("control.minStep", double(5.0)).await;
+    let leaving = new_link();
+    let older = puts.waited(leaving, "value", double(3.0));
+    puts.until_unanswered(2).await;
+    puts.target.send_modify(|t| t.held_from = usize::MAX);
+    puts.until_read(1).await;
+    puts.link.detach(leaving.serial(), &crate::test_reactor());
+    ended(older).await.expect_err("its link left");
+    puts.write("value", double(7.0)).await;
+    puts.until_read(2).await;
+    puts.assert_marked(&["value", "control.minStep"], "the other link's with it");
+    assert_eq!(puts.target.borrow().blocks, [0].into());
+    puts.finish(1).await;
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [7., 5., 0., 0.]);
+}
+
+/// A write on a `defer` link ends no put: it goes with the next one, which
+/// the waited write's reply starts or another link's write, and that one
+/// then replaces the waited write's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deferred_write_leaves_a_waited_put_to_the_next() {
+    for replied in [true, false] {
+        let puts = Puts::to_doubles(GROUP, true);
+        let older = puts.waited(new_link(), "value", double(3.0));
+        puts.until_read(1).await;
+        let deferred = PvaLinkConfig {
+            field: "value".into(),
+            defer: true,
+            ..puts.link.config().clone()
+        };
+        (puts
+            .link
+            .put_out_field(new_link(), &deferred, &double(7.0), false)
+            .await)
+            .unwrap();
+        assert_eq!(taken(&puts.link).len(), 1);
+        assert!(puts.target.borrow().over.is_empty());
+        if replied {
+            puts.finish(0).await;
+            ended(older).await.expect("its own reply");
+            puts.until_read(2).await;
+            assert_eq!(puts.doubles(), [3., 0., 0., 0.]);
+            assert_eq!(puts.target.borrow().blocks, [0].into());
+            puts.finish(1).await;
+        } else {
+            puts.write("control.minStep", double(5.0)).await;
+            puts.until_read(2).await;
+            assert!(puts.target.borrow().over.contains(&0));
+            puts.assert_marked(&["value", "control.minStep"], "all three");
+            puts.finish(1).await;
+            ended(older).await.expect("the reply to both");
+        }
+        puts.until_unanswered(0).await;
+        let step = if replied { 0.0 } else { 5.0 };
+        assert_eq!(puts.doubles(), [7., step, 0., 0.], "replied={replied}");
+    }
+}
+
+/// A forward writes no field: it ends no put, and goes beside a waited one
+/// with that one's value over the one it read. One in a DATA that is replaced
+/// goes again with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_goes_beside_a_waited_put() {
+    for order in [[0, 1], [1, 0]] {
+        let puts = Puts::to_doubles(GROUP, true);
+        let older = puts.waited(new_link(), "value", double(3.0));
+        puts.until_read(1).await;
+        puts.write(">", double(0.0)).await;
+        puts.until_read(2).await;
+        assert!(puts.target.borrow().over.is_empty());
+        assert_eq!(puts.target.borrow().blocks, [0].into());
+        for nth in order {
+            assert!(!older.is_finished(), "finishing {order:?}");
+            puts.finish(nth).await;
+            assert_eq!(puts.doubles(), [3., 0., 0., 0.], "finishing {order:?}");
+            if nth == 0 {
+                break;
+            }
+            puts.until_unanswered(1).await;
+        }
+        ended(older).await.expect("its own reply");
+        puts.finish(1).await;
+        puts.until_unanswered(0).await;
+    }
+
+    let puts = Puts::to_doubles(GROUP, true);
+    puts.target.send_modify(|t| t.held_from = 0);
+    puts.write(">", double(0.0)).await;
+    let older = puts.waited(new_link(), "value", double(3.0));
+    puts.until_unanswered(2).await;
+    puts.target.send_modify(|t| t.held_from = usize::MAX);
+    puts.until_read(1).await;
+    puts.write("value", double(7.0)).await;
+    puts.until_read(2).await;
+    let marked = |nth: usize| puts.target.borrow().puts[nth].clone();
+    assert_eq!(marked(1), marked(0), "the forward's leaves");
+    puts.finish(1).await;
+    ended(older).await.expect("the reply to all");
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [7., 0., 0., 0.]);
+}
+
+/// Either writer's link may leave with the replacing put on the server: the
+/// put stays for the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacing_put_outlasts_either_writers_link() {
+    for newer_leaves in [true, false] {
+        let puts = Puts::to_doubles(GROUP, true);
+        let links = [new_link(), new_link()];
+        let older = puts.waited(links[0], "value", double(3.0));
+        puts.until_read(1).await;
+        let newer = puts.waited(links[1], "value", double(7.0));
+        puts.until_read(2).await;
+        let (left, stays) = if newer_leaves {
+            (newer, older)
+        } else {
+            (older, newer)
+        };
+        let leaving = links[usize::from(newer_leaves)].serial();
+        puts.link.detach(leaving, &crate::test_reactor());
+        ended(left).await.expect_err("its link left");
+        assert!(!stays.is_finished());
+        puts.finish(1).await;
+        ended(stays).await.expect("the replacing put's reply");
+        puts.until_unanswered(0).await;
+        assert_eq!(puts.doubles(), [7., 0., 0., 0.]);
+        assert_eq!(puts.target.borrow().puts.len(), 2);
     }
 }

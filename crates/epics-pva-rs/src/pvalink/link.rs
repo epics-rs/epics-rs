@@ -399,9 +399,12 @@ impl Connection {
         let restarts = match landing {
             Landing::Unsent(e) => {
                 put_error(pv_name, &e);
-                // Not those that wait for another's reply.
-                let refused = out.next(op).map(|n| n.going).unwrap_or_default();
-                out.fail(&refused, &e);
+                // With the writers of the DATAs it was to replace, and not
+                // those of a write that waits for another's reply.
+                let links: Vec<_> = (out.next(op).into_iter())
+                    .flat_map(|n| n.writes.into_iter().map(|(link, _)| link))
+                    .collect();
+                out.fail(&links, &e);
                 false
             }
             Landing::Answered(data, result) => {
@@ -621,6 +624,9 @@ struct Unanswered {
     data: Data,
     intro: Arc<FieldDesc>,
     marks: BitSet,
+    /// Its INIT asked `block`: a server answers it once the target is done,
+    /// which may take the very write that replaces this, a `busy` record's 0.
+    block: bool,
 }
 
 impl Unanswered {
@@ -746,10 +752,9 @@ impl Outbox {
     /// may send now: those of each of [`Self::parts`] that need not wait.
     ///
     /// Its INIT asks `if((reqProcess&2) || force) proc = "true"` over what it
-    /// sends, a forward asking PP, and `block` while a writer waits, pvxs's
-    /// `!after_put.empty()` (`pvxs/ioc/pvalink_channel.cpp:222-260`): only a
-    /// write a put took has one, as [`Connection::write`] starts a put for
-    /// each.
+    /// sends, a forward asking PP, and `block` if a writer waits for one of
+    /// those, pvxs's `!after_put.empty()`, whose put sends every link's
+    /// (`pvxs/ioc/pvalink_channel.cpp:222-260`).
     fn next(&self, op: &Arc<ChannelPut>) -> Option<Next<'_>> {
         self.put.as_ref().filter(|slot| Arc::ptr_eq(&slot.op, op))?;
         let mut beside: Vec<_> = (self.unanswered.iter())
@@ -771,7 +776,7 @@ impl Outbox {
         writes.sort_unstable_by_key(|(_, w)| w.order);
         let asks = Asked {
             proc: combine_proc(writes.iter().map(|(_, w)| w.put.proc)),
-            block: self.taken().any(|(_, w, _)| !w.waiters.is_empty()),
+            block: writes.iter().any(|(_, w)| !w.waiters.is_empty()),
             replies: self.replies,
         };
         Some(Next {
@@ -862,7 +867,15 @@ impl Outbox {
                 (self.sent_in(u.data.at))
                     .all(|(_, w)| writes.iter().any(|(_, newer)| u.overwrites(newer, w)))
             };
-            if !left.iter().any(|u| overlaps(u)) {
+            let heard = |u: &Unanswered| self.sent_in(u.data.at).next().is_some();
+            let older = (left.iter()).position(|u| match overlaps(u) {
+                true => u.block || replaces(u),
+                false => !heard(u) && replaces(u),
+            });
+            let Some(older) = older else {
+                if left.iter().any(|u| overlaps(u)) {
+                    return None;
+                }
                 *live = left;
                 return Some(superseded);
             };
@@ -884,7 +897,8 @@ impl Outbox {
     }
 
     /// A put failing before it sent the writes of `links` ends their writers'
-    /// waits with its failure; the writes stay for the next put.
+    /// waits with its failure; the writes stay for the next put, those of a
+    /// DATA it did not come to replace for that one's reply.
     fn fail(&mut self, links: &[LinkSerial], why: &PvaError) {
         for link in links {
             if let Some((write, taken)) = self.writes.get_mut(link).and_then(|w| w.taken.as_mut()) {
@@ -1009,6 +1023,7 @@ impl Outbox {
                     data: data.clone(),
                     intro,
                     marks,
+                    block: asked.block,
                 });
                 Build::Sent(sent, data)
             }
@@ -4065,8 +4080,8 @@ mod tests {
         unanswered_datas: usize,
         /// The first this many PUT DATA replies wait for `release`.
         hold_data_replies: usize,
-        /// The first this many PUT DATA replies go out after the next one's,
-        /// once `release` is notified if it is set.
+        /// The first this many PUT DATA replies cross the next one: they go
+        /// out just before its reply.
         late_data_replies: usize,
         /// Nonzero: this PUT DATA's reply is a refusal.
         refuse_data: usize,
@@ -4343,23 +4358,9 @@ mod tests {
                         } else {
                             Status::ok().write_into(ORDER, &mut p);
                         }
-                        let frame = app_frame(Command::Put.code(), p);
-                        if is_late {
-                            late.push(frame);
-                            continue;
-                        }
-                        if sock.write_all(&frame).await.is_err() {
+                        late.extend(app_frame(Command::Put.code(), p));
+                        if !is_late && sock.write_all(&std::mem::take(&mut late)).await.is_err() {
                             return;
-                        }
-                        if !late.is_empty() {
-                            let release = obs.lock().unwrap().release.clone();
-                            if let Some(release) = release {
-                                release.notified().await;
-                            }
-                            if sock.write_all(&late.concat()).await.is_err() {
-                                return;
-                            }
-                            late.clear();
                         }
                         continue;
                     }
@@ -5260,17 +5261,23 @@ mod tests {
     /// The process option the scripted server's last PUT INIT asked.
     #[cfg(tokio_backend)]
     fn asked_process(obs: &ConnSwitchObs) -> String {
-        let request = obs.put_init_req.as_ref().expect("a PUT INIT");
+        match asked(&obs.put_init_req, "process") {
+            PvField::Scalar(ScalarValue::String(asked)) => asked.to_string(),
+            other => panic!("process option {other:?}"),
+        }
+    }
+
+    /// What the PUT INIT `request` asked of `option`.
+    #[cfg(tokio_backend)]
+    fn asked(request: &Option<Vec<u8>>, option: &str) -> PvField {
+        let request = request.as_ref().expect("a PUT INIT");
         let mut cur = std::io::Cursor::new(&request[..]);
         let order = crate::proto::ByteOrder::Little;
         let desc =
             crate::pvdata::encode::decode_type_desc(&mut cur, order).expect("pvRequest descriptor");
         let value = crate::pvdata::encode::decode_pv_field(&desc, &mut cur, order)
             .expect("pvRequest value");
-        match extract_field(&value, "record._options.process") {
-            PvField::Scalar(ScalarValue::String(asked)) => asked.to_string(),
-            other => panic!("process option {other:?}"),
-        }
+        extract_field(&value, &format!("record._options.{option}")).clone()
     }
 
     /// The `value` the scripted server's last PUT DATA carried.
@@ -6172,6 +6179,7 @@ mod tests {
                     unanswered_datas: 1,
                     release: Some(release.clone()),
                     kill: Some(kill.clone()),
+                    has_other: true,
                     ..ConnSwitchObs::default()
                 },
                 true,
@@ -6187,7 +6195,11 @@ mod tests {
             release.notify_one();
             until_server_saw(&obs, |o| o.put_datas == 1).await;
             let sibling = new_link();
-            link.put_out_str(sibling, &cfg, "1", false).await.unwrap();
+            let other = PvaLinkConfig {
+                field: "other".into(),
+                ..cfg.clone()
+            };
+            link.put_out_str(sibling, &other, "1", false).await.unwrap();
             until_server_saw(&obs, |o| o.put_inits == 2).await;
             if put_left {
                 link.detach(sibling.serial(), &crate::test_reactor());
@@ -6258,104 +6270,168 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// A later DATA's reply, another link's, does not end a block write's
-    /// wait: only its own DATA's reply does.
+    /// Another link's write to the field of a block write no reply answers
+    /// replaces its DATA, and asks `block` for it: the reply to that one ends
+    /// the wait, and a refusal of the replaced one crossing it does not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_block_write_waits_for_its_own_datas_reply() {
-        let (link, obs) = link_to_script(
+    async fn the_reply_to_the_data_replacing_a_block_writes_ends_its_wait() {
+        for script in [
             ConnSwitchObs {
                 unanswered_datas: 1,
                 ..ConnSwitchObs::default()
             },
-            false,
-        )
-        .await;
-        link.channel.up();
-        let link = Arc::new(link);
-        let cfg = link.config().clone();
-        let waiter = tokio::spawn({
-            let (link, cfg) = (link.clone(), cfg.clone());
-            async move { link.put_out_str(own_link(), &cfg, "3", true).await }
-        });
-        until_server_saw(&obs, |o| o.put_datas == 1).await;
-        link.put_out_str(new_link(), &cfg, "1", false)
-            .await
-            .unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while taken(&link).contains(&"1".to_string()) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the second DATA was never answered"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        assert_eq!(taken(&link), ["3"], "the later reply is not its");
-        link.disconnect_for_test();
-        let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
-            .await
-            .expect("the waiter ended")
-            .unwrap();
-        assert!(
-            matches!(&waited, Err(PvaLinkError::Pva(e)) if is_disconnect(e)),
-            "{waited:?}"
-        );
-    }
-
-    #[cfg(tokio_backend)]
-    /// A block write's own DATA's reply, a refusal, ends its wait though it
-    /// comes after a later DATA's: the op sending it outlives that later
-    /// DATA.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_block_write_its_reply_comes_late_ends_with_it() {
-        let release = Arc::new(tokio::sync::Notify::new());
-        let (link, obs) = link_to_script(
             ConnSwitchObs {
                 late_data_replies: 1,
                 refuse_data: 1,
-                release: Some(release.clone()),
                 ..ConnSwitchObs::default()
             },
-            false,
+        ] {
+            let (link, obs) = link_to_script(script, false).await;
+            link.channel.up();
+            let link = Arc::new(link);
+            let cfg = link.config().clone();
+            let waiter = tokio::spawn({
+                let (link, cfg) = (link.clone(), cfg.clone());
+                async move { link.put_out_str(own_link(), &cfg, "3", true).await }
+            });
+            until_server_saw(&obs, |o| o.put_datas == 1).await;
+            let plain = link.put_out_str(new_link(), &cfg, "1", false).await;
+            plain.unwrap();
+            let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
+                .await
+                .expect("the waiter ended")
+                .unwrap();
+            assert!(waited.is_ok(), "{waited:?}");
+            let seen = obs.lock().unwrap();
+            assert_eq!((seen.put_datas, data_value(&seen)), (2, 1.0));
+            assert_eq!(
+                asked(&seen.data_init_req, "block"),
+                PvField::Scalar(ScalarValue::Boolean(true))
+            );
+            assert!(taken(&link).is_empty());
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    /// A put replacing a waited one's DATA answers for that writer too, by a
+    /// refusal and a lost circuit as by a reply. A refused one has replaced
+    /// nothing yet: the older DATA stands, and the next put replaces it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replacing_put_that_fails_ends_both_writers_waits() {
+        for (script, why, left) in [
+            (
+                ConnSwitchObs {
+                    refuse_data: 2,
+                    ..ConnSwitchObs::default()
+                },
+                "DATA refused",
+                &[][..],
+            ),
+            (
+                ConnSwitchObs {
+                    refuse_inits_from: 2,
+                    ..ConnSwitchObs::default()
+                },
+                "PUT refused",
+                &["1", "3"],
+            ),
+            (
+                ConnSwitchObs {
+                    close_at_data: 2,
+                    ..ConnSwitchObs::default()
+                },
+                "",
+                &[],
+            ),
+        ] {
+            let script = ConnSwitchObs {
+                unanswered_datas: 1,
+                ..script
+            };
+            let (link, obs) = link_to_script(script, false).await;
+            link.channel.up();
+            let link = Arc::new(link);
+            let write = |value: &'static str| {
+                let link = link.clone();
+                let cfg = link.config().clone();
+                tokio::spawn(async move { link.put_out_str(new_link(), &cfg, value, true).await })
+            };
+            let older = write("3");
+            until_server_saw(&obs, |o| o.put_datas == 1).await;
+            let newer = write("1");
+            if why.is_empty() {
+                until_server_saw(&obs, |o| o.put_datas == 2).await;
+                // What the channel's monitor makes of the lost circuit.
+                link.disconnect_for_test();
+            }
+            for waiter in [older, newer] {
+                let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
+                    .await
+                    .expect("the waiter ended")
+                    .unwrap();
+                let Err(PvaLinkError::Pva(e)) = &waited else {
+                    panic!("{why}: {waited:?}");
+                };
+                match e {
+                    PvaError::RemoteError(s) => assert_eq!(s.message(), Some(why)),
+                    e => assert!(why.is_empty() && is_disconnect(e), "{why}: {e:?}"),
+                }
+            }
+            assert_eq!(taken(&link), left, "{why}");
+            if why == "PUT refused" {
+                obs.lock().unwrap().refuse_inits_from = 0;
+                let cfg = link.config().clone();
+                let next = link.put_out_str(own_link(), &cfg, "2", false).await;
+                next.unwrap();
+                link.put_landed().await;
+                let seen = obs.lock().unwrap();
+                assert_eq!((seen.put_datas, data_value(&seen)), (2, 2.0));
+                assert!(taken(&link).is_empty());
+            }
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    /// Two `retry` links' writes in one replacing put, its circuit lost: both
+    /// go again, the newer value on top, and their writers' waits with them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_replacing_put_lost_with_its_circuit_goes_again_for_both_retry_writers() {
+        let (link, obs) = link_to_script(
+            ConnSwitchObs {
+                unanswered_datas: 1,
+                close_at_data: 2,
+                ..ConnSwitchObs::default()
+            },
+            true,
         )
         .await;
         link.channel.up();
         let link = Arc::new(link);
-        let cfg = link.config().clone();
-        let waiter = tokio::spawn({
-            let (link, cfg) = (link.clone(), cfg.clone());
-            async move { link.put_out_str(own_link(), &cfg, "3", true).await }
-        });
+        let write = |value: &'static str| {
+            let link = link.clone();
+            let cfg = link.config().clone();
+            tokio::spawn(async move { link.put_out_str(new_link(), &cfg, value, true).await })
+        };
+        let older = write("3");
         until_server_saw(&obs, |o| o.put_datas == 1).await;
-        link.put_out_str(new_link(), &cfg, "1", false)
-            .await
-            .unwrap();
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while taken(&link).contains(&"1".to_string()) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the second DATA was never answered"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        let newer = write("1");
+        for waiter in [older, newer] {
+            let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
+                .await
+                .expect("the waiter ended")
+                .unwrap();
+            assert!(waited.is_ok(), "{waited:?}");
         }
-        release.notify_one();
-        let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
-            .await
-            .expect("the waiter ended")
-            .unwrap();
-        assert!(
-            matches!(&waited, Err(PvaLinkError::Pva(PvaError::RemoteError(s)))
-                if s.message() == Some("DATA refused")),
-            "{waited:?}"
-        );
-        assert_eq!(obs.lock().unwrap().put_datas, 2);
+        let seen = obs.lock().unwrap();
+        assert_eq!((seen.put_datas, data_value(&seen)), (3, 1.0));
+        assert!(taken(&link).is_empty());
     }
 
     #[cfg(tokio_backend)]
-    /// A block write no reply answers keeps its own put live, and no other:
-    /// another link's puts replacing it end as their DATAs stop carrying a
-    /// write. Live puts stay bounded by the links with a sent write.
+    /// A block write no reply answers keeps one put live, that of the newest
+    /// DATA: another link's puts replacing its own each end the one before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn an_unanswered_block_write_keeps_no_later_put_live() {
+    async fn an_unanswered_block_write_keeps_one_put_live() {
         let (link, obs) = link_to_script(
             ConnSwitchObs {
                 unanswered_datas: usize::MAX,
@@ -6388,7 +6464,7 @@ mod tests {
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         loop {
             let live = puts.iter().filter(|p| p.strong_count() > 0).count();
-            if live <= 2 {
+            if live <= 1 {
                 break;
             }
             assert!(
@@ -6398,7 +6474,7 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(puts[0].strong_count() > 0, "the block write's put ended");
+        assert_eq!(taken(&link), ["20", "3"]);
         link.disconnect_for_test();
         let waited = tokio::time::timeout(fact_budget::FACT_BUDGET, waiter)
             .await
@@ -8848,6 +8924,113 @@ mod tests {
                 .expect("double write");
             link.put_landed().await;
             assert_eq!(index().await, Some(PvField::Scalar(ScalarValue::Int(2))));
+        });
+    }
+
+    /// A later write ends a waited put softIocPVX has not answered: on a busy
+    /// record at 1, which only a 0 ends, and on a calcout another client's put
+    /// holds, where the waited value is never written.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite.
+    #[test]
+    #[ignore = "spawns pvxs softIocPVX; runs in --profile interop"]
+    fn a_later_write_ends_a_waited_put_softiocpvx_holds() {
+        use epics_oracle_rs::ioc::{Ioc as _, PvxIoc, PvxTools};
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db = dir.path().join("waited.db");
+        std::fs::write(
+            &db,
+            "record(busy, \"WAIT:BUSY\") {}\n\
+             record(calcout, \"WAIT:CALC\") { field(CALC, \"A\") field(ODLY, \"1\") }\n",
+        )
+        .expect("write the db");
+        let tools = PvxTools::discover().expect("the pvxs tools");
+        let ioc = PvxIoc::boot(&tools, &db).expect("boot softIocPVX");
+        let addr: std::net::SocketAddr = ([127, 0, 0, 1], ioc.port()).into();
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let client = PvaClient::builder()
+                .server_addr(addr)
+                .timeout(Duration::from_secs(5))
+                .build();
+            let seen = |pv: &'static str| {
+                let values = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+                let into = values.clone();
+                let monitor = client.pvmonitor_handle(
+                    pv,
+                    move |_, value| {
+                        let value = extract_field(value, "value");
+                        let value = match value {
+                            PvField::Structure(e) => e.get_field("index"),
+                            other => Some(other),
+                        };
+                        let value = match value {
+                            Some(PvField::Scalar(v)) => v.to_string(),
+                            other => panic!("{pv} is {other:?}"),
+                        };
+                        if into.lock().last() != Some(&value) {
+                            into.lock().push(value);
+                        }
+                    },
+                    |_| {},
+                );
+                async move { (monitor.await.expect("subscribe"), values) }
+            };
+            let until = async |what: &str, met: &dyn Fn() -> bool| {
+                let deadline =
+                    epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+                while !met() {
+                    assert!(std::time::Instant::now() < deadline, "{what}");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let waited = |link: &Arc<PvaLink>, value: &'static str| {
+                let link = link.clone();
+                tokio::spawn(
+                    async move { link.write_with_block(LinkSerial::new(), value, true).await },
+                )
+            };
+
+            let (_busy, busy) = seen("WAIT:BUSY").await;
+            until("the busy's first value", &|| *busy.lock() == ["0"]).await;
+            let link = Arc::new(PvaLink::for_test_with_client(
+                PvaLinkConfig::defaults_for("WAIT:BUSY", LinkDirection::Out),
+                client.clone(),
+            ));
+            let first = waited(&link, "1");
+            until("the waited 1 lands", &|| *busy.lock() == ["0", "1"]).await;
+            link.write(own(), "0").await.expect("the later write");
+            until("the 0 ends the waited put", &|| first.is_finished()).await;
+            first.await.expect("its task").expect("the 0's answer");
+            until("the 0 lands", &|| *busy.lock() == ["0", "1", "0"]).await;
+
+            let (_calc, calc) = seen("WAIT:CALC.A").await;
+            until("the calc's first value", &|| *calc.lock() == ["0"]).await;
+            let holder = tokio::spawn({
+                let client = client.clone();
+                async move {
+                    let block = PvRequestExpr::parse("record[block=true]field()").unwrap();
+                    client.pvput_with_request("WAIT:CALC.A", &block, "1").await
+                }
+            });
+            until("the holder's 1 lands", &|| *calc.lock() == ["0", "1"]).await;
+            let link = Arc::new(PvaLink::for_test_with_client(
+                PvaLinkConfig::defaults_for("WAIT:CALC.A", LinkDirection::Out),
+                client.clone(),
+            ));
+            let first = waited(&link, "3");
+            let sent = || link.channel.outbox.lock().unanswered.len() == 1;
+            until("the 3 goes out", &sent).await;
+            link.write(own(), "7").await.expect("the later write");
+            until("the 7 ends the waited put", &|| first.is_finished()).await;
+            first.await.expect("its task").expect("the 7's answer");
+            holder.await.expect("its task").expect("the holder's put");
+            until("the 7 lands", &|| *calc.lock() == ["0", "1", "7"]).await;
         });
     }
 }

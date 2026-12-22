@@ -3892,13 +3892,6 @@ async fn run_coordinator(
                             let request = ch.link.circuit_and_type().map(|(native, circuit)| {
                                 (kind.connect(native, ch.element_count, false), circuit.clone())
                             });
-                            // C keeps the user's cap in `netSubscription::count`
-                            // and resolves the WIRE count per request via
-                            // `getCount(guard, CA_V413(minor))` (`netIO.h:241-251`)
-                            // — so the zero-count autosize contract is only used
-                            // with a peer that implements it.
-                            let peer_minor = ch.link.circuit().map_or(0, |c| c.server_minor());
-
                             // allocate the subid here, where the
                             // live subscription table lives, so the wrap
                             // probe sees every active subscription. The
@@ -3922,21 +3915,17 @@ async fn run_coordinator(
                             }
                             subscriptions.add(rec);
 
-                            if let Some(((data_type, count), circuit)) = request {
+                            if let Some((request, circuit)) = request {
                                 // C `tcpiiu::subscriptionRequest`
                                 // (`tcpiiu.cpp:1572-1585`): resolve the wire
                                 // count, then bound it against what the circuit
                                 // can carry. Past the bound the subscription is
                                 // never installed and `ca_create_subscription`
                                 // returns ECA_TOLARGE.
-                                let wire_count = crate::protocol::subscription_wire_count(
-                                    count,
-                                    ch.element_count,
-                                    data_type,
-                                    peer_minor,
-                                );
-                                let wire_count = match wire_count {
-                                    Ok(c) => c,
+                                let wire =
+                                    request.wire(ch.element_count, circuit.server_minor());
+                                let (data_type, count) = match wire {
+                                    Ok(wire) => wire,
                                     Err(e) => {
                                         subscriptions.remove(subid);
                                         let _ = reply.send(Err(e));
@@ -3946,7 +3935,7 @@ async fn run_coordinator(
                                 let _ = transport_tx.send(TransportCommand::Subscribe {
                                     sid: ch.sid,
                                     data_type,
-                                    count: wire_count,
+                                    count,
                                     subid,
                                     mask,
                                     server_addr,
@@ -4488,20 +4477,15 @@ async fn run_coordinator(
                         for cid in recovered_cids {
                             for sub_id in subscriptions.for_cid(cid) {
                                 if let Some(rec) = subscriptions.get(sub_id) {
-                                    if let Some((data_type, req_count)) = rec.kind.request() {
+                                    if let Some(request) = rec.kind.request() {
                                         if let Some(ch) = channels.get(&cid) {
                                             if let Some(addr) = ch.server_addr {
                                                 let peer_minor = ch
                                                     .link
                                                     .circuit()
                                                     .map_or(0, |c| c.server_minor());
-                                                match crate::protocol::read_notify_wire_count(
-                                                    req_count,
-                                                    ch.element_count,
-                                                    data_type,
-                                                    peer_minor,
-                                                ) {
-                                                    Ok(count) => {
+                                                match request.wire(ch.element_count, peer_minor) {
+                                                    Ok((data_type, count)) => {
                                                         // C issues this
                                                         // READ_NOTIFY under
                                                         // the subscription's
@@ -5065,23 +5049,15 @@ fn cancel_subscription(
     // while the circuit is unresponsive.
     if let Some(ch) = channels.get(&rec.cid)
         && let Some(circuit) = ch.link.circuit()
-        && let Some((data_type, req_count)) = rec.kind.request()
+        && let Some(request) = rec.kind.request()
     {
         let server_addr = ch.server_addr.unwrap();
-        // C `tcpiiu::subscriptionCancelRequest` (`tcpiiu.cpp:1659`)
-        // re-resolves the wire count through the same
-        // `getCount(CA_V413(minor))` gate the EVENT_ADD used, so the cancel
-        // echoes the count the server was given.
-        let peer_minor = circuit.server_minor();
+        let (data_type, count) = request.wire_cancel(ch.element_count, circuit.server_minor());
         let _ = transport_tx.send(TransportCommand::Unsubscribe {
             sid: ch.sid,
             subid,
             data_type,
-            count: crate::protocol::subscription_cancel_wire_count(
-                req_count,
-                ch.element_count,
-                peer_minor,
-            ),
+            count,
             server_addr,
             priority: ch.priority,
             circuit: circuit.clone(),

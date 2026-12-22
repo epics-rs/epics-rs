@@ -905,6 +905,38 @@ pub(crate) fn resolve_subscription_count(req_count: Option<u32>, element_count: 
     }
 }
 
+/// The type and count `ca_create_subscription` is given (C `netSubscription`
+/// `type` and `count`). The count is the caller's cap, never a wire count:
+/// each request resolves its own through [`Self::wire`] or
+/// [`Self::wire_cancel`], as C's do through `netSubscription::getCount`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SubscribeRequest {
+    data_type: u16,
+    count: u32,
+}
+
+impl SubscribeRequest {
+    /// Type and count of a request for this subscription's value: its
+    /// EVENT_ADD and its post-recovery READ_NOTIFY alike
+    /// (`tcpiiu.cpp:1572,1622`).
+    pub(crate) fn wire(self, element_count: u32, peer_minor: u16) -> CaResult<(u16, u32)> {
+        let count = crate::protocol::subscription_wire_count(
+            self.count,
+            element_count,
+            self.data_type,
+            peer_minor,
+        )?;
+        Ok((self.data_type, count))
+    }
+
+    /// Type and count of its EVENT_CANCEL (`tcpiiu.cpp:1659`).
+    pub(crate) fn wire_cancel(self, element_count: u32, peer_minor: u16) -> (u16, u32) {
+        let count =
+            crate::protocol::subscription_cancel_wire_count(self.count, element_count, peer_minor);
+        (self.data_type, count)
+    }
+}
+
 /// How a subscription chooses its DBR type and element count, kept on its
 /// record across reconnects.
 #[derive(Debug, Clone, Copy)]
@@ -917,7 +949,7 @@ pub(crate) enum SubscribeType {
         enum_readback: super::EnumReadback,
         float_as_string: bool,
         req_count: Option<u32>,
-        chosen: Option<(u16, u32)>,
+        chosen: Option<SubscribeRequest>,
     },
     /// The caller's `ca_create_subscription(type, count, ...)`, kept across
     /// reconnects as libca's `netSubscription` keeps it.
@@ -942,14 +974,14 @@ impl SubscribeType {
         }
     }
 
-    /// The type and count `ca_create_subscription` is given (C
-    /// `netSubscription` `type` and `count`), `None` while a derived pair
-    /// waits for a connect. The wire count is resolved from it per request
-    /// (`netIO.h:241-251`).
-    pub(crate) fn request(&self) -> Option<(u16, u32)> {
+    /// `None` while a derived pair waits for a connect.
+    pub(crate) fn request(&self) -> Option<SubscribeRequest> {
         match *self {
             Self::Derived { chosen, .. } => chosen,
-            Self::Fixed { dbr_type, count } => Some((dbr_type.code(), count)),
+            Self::Fixed { dbr_type, count } => Some(SubscribeRequest {
+                data_type: dbr_type.code(),
+                count,
+            }),
         }
     }
 
@@ -961,7 +993,7 @@ impl SubscribeType {
         native_type: DbFieldType,
         element_count: u32,
         native_changed: bool,
-    ) -> (u16, u32) {
+    ) -> SubscribeRequest {
         match self {
             Self::Derived {
                 enum_readback,
@@ -972,18 +1004,19 @@ impl SubscribeType {
                 if native_changed {
                     *chosen = None;
                 }
-                *chosen.get_or_insert_with(|| {
-                    (
-                        super::subscription_readback_dbr(
-                            native_type,
-                            *enum_readback,
-                            *float_as_string,
-                        ),
-                        resolve_subscription_count(*req_count, element_count),
-                    )
+                *chosen.get_or_insert_with(|| SubscribeRequest {
+                    data_type: super::subscription_readback_dbr(
+                        native_type,
+                        *enum_readback,
+                        *float_as_string,
+                    ),
+                    count: resolve_subscription_count(*req_count, element_count),
                 })
             }
-            Self::Fixed { dbr_type, count } => (dbr_type.code(), *count),
+            Self::Fixed { dbr_type, count } => SubscribeRequest {
+                data_type: dbr_type.code(),
+                count: *count,
+            },
         }
     }
 }
@@ -1150,20 +1183,9 @@ impl SubscriptionRegistry {
                 // A redefined record re-derives a derived pair, the `-#`
                 // cap re-clamped to the new native count; without a native
                 // type change it stays locked to its first-connect value.
-                let (data_type, count) =
-                    rec.kind.connect(native_type, element_count, native_changed);
-                // `count` is C's `netSubscription::count`; the wire count is
-                // derived from it per request
-                // via `getCount(allow_zero = CA_V413(minor))`
-                // (`netIO.h:241-251`) and then bounded against what the
-                // circuit can carry (`tcpiiu.cpp:1574-1585`).
-                let wire_count = match crate::protocol::subscription_wire_count(
-                    count,
-                    element_count,
-                    data_type,
-                    peer_minor,
-                ) {
-                    Ok(c) => c,
+                let request = rec.kind.connect(native_type, element_count, native_changed);
+                let (data_type, count) = match request.wire(element_count, peer_minor) {
+                    Ok(wire) => wire,
                     Err(e) => {
                         // C `nciu::resubscribe` (`nciu.cpp:535-541`) catches
                         // the throw, logs "CAC: failed to send subscription
@@ -1183,7 +1205,7 @@ impl SubscriptionRegistry {
                 let _ = transport_tx.send(TransportCommand::Subscribe {
                     sid: new_sid,
                     data_type,
-                    count: wire_count,
+                    count,
                     subid: rec.subid,
                     mask: rec.mask,
                     server_addr,
@@ -1545,7 +1567,13 @@ mod tests {
         assert_eq!(restored, 1);
         assert_eq!(drained_type(&mut rx).1, 4);
         // The cached cap itself is untouched — only the wire count changed.
-        assert_eq!(reg.get(1).unwrap().kind.request(), Some((15, 0)));
+        assert_eq!(
+            reg.get(1).unwrap().kind.request(),
+            Some(SubscribeRequest {
+                data_type: 15,
+                count: 0
+            })
+        );
 
         // Same registry, reconnect onto a V413 peer: the 0 travels verbatim.
         reg.subscriptions.get_mut(&1).unwrap().needs_restore = true;
@@ -1586,7 +1614,13 @@ mod tests {
         );
         assert_eq!(restored, 1);
         assert_eq!(drained_type(&mut rx), (19, 4));
-        assert_eq!(reg.get(1).unwrap().kind.request(), Some((19, 99)));
+        assert_eq!(
+            reg.get(1).unwrap().kind.request(),
+            Some(SubscribeRequest {
+                data_type: 19,
+                count: 99
+            })
+        );
     }
 
     /// A subscription created with an explicit user-chosen type keeps

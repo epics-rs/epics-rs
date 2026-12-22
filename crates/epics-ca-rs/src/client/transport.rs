@@ -1705,7 +1705,7 @@ async fn dial_blocking(
     // side is the same: a stalled send is `send_on_circuit`'s to judge, which
     // marks the circuit unresponsive and probes without closing it, as C's
     // `tcpSendWatchdog::expire` does. `send_timeout` bounds only the drain
-    // after the circuit lets go of its writer.
+    // of a writer the circuit shuts down.
     let (reader, writer) = match drive_socket_blocking(
         &CA_CIRCUIT_POOL,
         stream,

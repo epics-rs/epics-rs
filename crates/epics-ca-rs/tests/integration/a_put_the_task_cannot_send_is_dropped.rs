@@ -31,6 +31,7 @@ struct Held {
     inner: CaLinkResolver,
     gate: Arc<Semaphore>,
     entered: mpsc::UnboundedSender<()>,
+    left: mpsc::UnboundedSender<()>,
 }
 
 #[async_trait::async_trait]
@@ -66,7 +67,9 @@ impl LinkSet for Held {
         let _ = self.entered.send(());
         // Closed is the release.
         let _ = self.gate.acquire().await;
-        self.inner.put_value_done(link, holder, value, op).await
+        let put = self.inner.put_value_done(link, holder, value, op).await;
+        let _ = self.left.send(());
+        put
     }
 }
 
@@ -119,12 +122,14 @@ record(ao, "SRC") {{
     resolver.attach_database((*db).clone());
     let gate = Arc::new(Semaphore::new(0));
     let (entered, mut entered_rx) = mpsc::unbounded_channel();
+    let (left, mut left_rx) = mpsc::unbounded_channel();
     db.register_link_set(
         "ca",
         Arc::new(Held {
             inner: resolver.clone(),
             gate: gate.clone(),
             entered,
+            left,
         }),
     )
     .await;
@@ -156,8 +161,9 @@ record(ao, "SRC") {{
         "the link sees the outage"
     );
     gate.close();
-    // The put has met the outage and found no channel to go on.
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    tokio::time::timeout(fact_budget::FACT_BUDGET, left_rx.recv())
+        .await
+        .expect("the put meets the outage and finds no channel to go on");
     sdb.add_pv("RMT", EpicsValue::Double(0.0)).await.unwrap();
     assert!(
         resolver

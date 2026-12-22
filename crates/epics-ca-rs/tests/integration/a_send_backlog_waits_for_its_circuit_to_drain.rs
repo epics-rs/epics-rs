@@ -47,6 +47,11 @@ const SCALAR_VALUE: f64 = 3.0;
 const FRAME: usize = CaHeader::SIZE + 8 * ELEMENTS;
 /// C `ca_client_context::flushBlockThreshold`.
 const WAIT_ABOVE: usize = 0x58000;
+const HEALTHY: u8 = 99;
+/// What [`Mock::holding_little`] and [`hold_little`] ask for each socket
+/// buffer. Linux doubles it, and the two still hold less than a `FRAME`.
+#[cfg(target_os = "linux")]
+const LITTLE: usize = FRAME / 8;
 
 enum Ask {
     /// The bytes the circuit holds unread.
@@ -59,23 +64,50 @@ enum Ask {
 
 /// A server for `ARRAY` (DOUBLE × `ELEMENTS`) and `SCALAR` (DOUBLE, read as
 /// `SCALAR_VALUE`), which reads nothing while `answering` is clear, as a
-/// stopped IOC does, and counts the writes and reads it reads.
+/// stopped IOC does, and counts the writes and reads it reads. A circuit of
+/// priority `HEALTHY` reads on, and has its writes counted apart.
 struct Mock {
     answering: Arc<AtomicBool>,
     writes: Arc<AtomicUsize>,
+    healthy_writes: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
     asks: std::sync::mpsc::Sender<Ask>,
+    circuit_port: u16,
     stop: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
 
 impl Mock {
-    fn start([search_port, circuit_port]: [u16; 2]) -> Self {
+    fn start(ports: [u16; 2]) -> Self {
+        Self::start_with(ports, |_| ())
+    }
+
+    /// One whose circuits outlast `EPICS_CA_CONN_TMO` with nothing read: they
+    /// send on, as those of an IOC with only its receive threads held up do.
+    fn holding_little(ports: [u16; 2]) -> Self {
+        let set_up = |_tcp: &TcpListener| {
+            #[cfg(target_os = "linux")]
+            socket2::SockRef::from(_tcp)
+                .set_recv_buffer_size(LITTLE)
+                .expect("set SO_RCVBUF");
+        };
+        Self::start_with(ports, set_up, |mut circuit, socket| {
+            circuit.sends_on = true;
+            circuit.serve(socket);
+        })
+    }
+
+    fn start_with(
+        [search_port, circuit_port]: [u16; 2],
+        set_up: impl FnOnce(&TcpListener),
+    ) -> Self {
         let udp = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, search_port)).expect("bind UDP");
         let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, circuit_port)).expect("bind TCP");
+        set_up(&tcp);
         let stop = Arc::new(AtomicBool::new(false));
         let answering = Arc::new(AtomicBool::new(true));
         let writes = Arc::new(AtomicUsize::new(0));
+        let healthy_writes = Arc::new(AtomicUsize::new(0));
         let reads = Arc::new(AtomicUsize::new(0));
         let (asks, asked) = std::sync::mpsc::channel();
         let asked = Arc::new(Mutex::new(asked));
@@ -116,6 +148,7 @@ impl Mock {
         let halt = stop.clone();
         let gate = answering.clone();
         let counted = writes.clone();
+        let healthy_counted = healthy_writes.clone();
         let read_counted = reads.clone();
         threads.push(thread::spawn(move || {
             tcp.set_nonblocking(true).unwrap();
@@ -130,8 +163,10 @@ impl Mock {
                             halt: halt.clone(),
                             answering: gate.clone(),
                             writes: counted.clone(),
+                            healthy_writes: healthy_counted.clone(),
                             reads: read_counted.clone(),
                             asked: asked.clone(),
+                            sends_on: false,
                         };
                         circuits.push(thread::spawn(move || circuit.serve(stream)));
                     }
@@ -146,8 +181,10 @@ impl Mock {
         Mock {
             answering,
             writes,
+            healthy_writes,
             reads,
             asks,
+            circuit_port,
             stop,
             threads,
         }
@@ -163,9 +200,13 @@ impl Mock {
     }
 
     async fn writes_reach(&self, n: usize) -> usize {
+        Self::reaches(&self.writes, n).await
+    }
+
+    async fn reaches(count: &AtomicUsize, n: usize) -> usize {
         let deadline = epics_libcom_rs::runtime::task::deadline_from_now(FACT_BUDGET);
         loop {
-            let seen = self.writes.load(Ordering::SeqCst);
+            let seen = count.load(Ordering::SeqCst);
             if seen >= n || epics_libcom_rs::runtime::task::Instant::now() >= deadline {
                 return seen;
             }
@@ -185,8 +226,11 @@ struct Circuit {
     halt: Arc<AtomicBool>,
     answering: Arc<AtomicBool>,
     writes: Arc<AtomicUsize>,
+    healthy_writes: Arc<AtomicUsize>,
     reads: Arc<AtomicUsize>,
     asked: Arc<Mutex<std::sync::mpsc::Receiver<Ask>>>,
+    /// Sends an echo, which answers a probe, on each pass that reads nothing.
+    sends_on: bool,
 }
 
 impl Circuit {
@@ -198,8 +242,13 @@ impl Circuit {
         let mut pending = Vec::new();
         let mut chunk = vec![0u8; 1 << 16];
         let mut subscription = None;
+        let mut healthy = false;
         while !self.halt.load(Ordering::SeqCst) {
-            if !self.answering.load(Ordering::SeqCst) {
+            if !healthy && !self.answering.load(Ordering::SeqCst) {
+                let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+                if self.sends_on && stream.write_all(&echo).is_err() {
+                    return;
+                }
                 let ask = self.asked.lock().unwrap().try_recv();
                 match ask {
                     Ok(Ask::Unread(tx)) => {
@@ -241,6 +290,7 @@ impl Circuit {
                 let body = &pending[off + CaHeader::SIZE..off + len];
                 match req.cmmd {
                     CA_PROTO_VERSION => {
+                        healthy = req.data_type == u16::from(HEALTHY);
                         let mut v = CaHeader::new(CA_PROTO_VERSION);
                         v.count = MINOR;
                         reply.extend_from_slice(&v.to_bytes());
@@ -292,7 +342,12 @@ impl Circuit {
                         reply.extend_from_slice(&SCALAR_VALUE.to_be_bytes());
                     }
                     CA_PROTO_WRITE => {
-                        self.writes.fetch_add(1, Ordering::SeqCst);
+                        let count = if healthy {
+                            &self.healthy_writes
+                        } else {
+                            &self.writes
+                        };
+                        count.fetch_add(1, Ordering::SeqCst);
                     }
                     CA_PROTO_WRITE_NOTIFY => {
                         self.writes.fetch_add(1, Ordering::SeqCst);
@@ -378,14 +433,18 @@ fn fill<'a>(ch: &'a CaChannel, value: &'a EpicsValue) -> (usize, Put<'a>) {
 }
 
 /// What `job` returns, run as a client callback of `ch`'s client: the
-/// completion of a get refused before it is sent runs on the callback thread.
+/// completion of a get refused before it is sent runs on the callback thread,
+/// be it for the count or for a circuit that has timed out.
 async fn as_a_callback<T: Send + 'static>(
     ch: &CaChannel,
     job: impl FnOnce() -> T + Send + 'static,
 ) -> T {
     let (tx, ran) = oneshot::channel();
     ch.get_ordered(DBR_DOUBLE, ELEMENTS as u32 + 1, move |refused| {
-        assert!(matches!(refused, Err(CaError::BadCount)), "{refused:?}");
+        assert!(
+            matches!(refused, Err(CaError::BadCount | CaError::Disconnected)),
+            "{refused:?}"
+        );
         let _ = tx.send(job());
     })
     .await;
@@ -399,16 +458,81 @@ async fn as_a_callback<T: Send + 'static>(
 /// can hold, so the backlog stays past `WAIT_ABOVE` whatever the kernel
 /// took; how many were queued. [`rerun`] puts the cap past them.
 async fn overfill(ch: &CaChannel, value: &EpicsValue) -> usize {
-    let (ch, value) = (ch.clone(), value.clone());
-    as_a_callback(&ch.clone(), move || {
+    overfill_past(kernel_holds_at_most(), ch, value).await
+}
+
+/// [`overfill`] where at most `held` leaves the client's queue. A circuit
+/// whose send waits `EPICS_CA_CONN_TMO` refuses puts until its server's next
+/// echo. The retry stays in the one callback: past `WAIT_ABOVE` another
+/// `get_ordered` would wait for a backlog that never drains.
+async fn overfill_past(held: usize, ch: &CaChannel, value: &EpicsValue) -> usize {
+    let (to, value) = (ch.clone(), value.clone());
+    as_a_callback(ch, move || {
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
         let mut queued = 0;
-        while queued * FRAME <= WAIT_ABOVE + kernel_holds_at_most() {
-            ch.put_no_callback(&value).expect("a put on a live circuit");
-            queued += 1;
+        while queued * FRAME <= WAIT_ABOVE + held {
+            match to.put_no_callback(&value) {
+                Err(CaError::Disconnected) if std::time::Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                put => {
+                    put.expect("a put on a live circuit");
+                    queued += 1;
+                }
+            }
         }
         queued
     })
     .await
+}
+
+/// The most that leaves the client's queue for a [`Mock::holding_little`]
+/// circuit after [`hold_little`]: less than a put for the kernel, and two for
+/// the thread backend's writer pump and its channel.
+fn little_held() -> usize {
+    if cfg!(target_os = "linux") {
+        3 * FRAME
+    } else {
+        kernel_holds_at_most()
+    }
+}
+
+/// Leaves the client's circuits to `port` a send buffer of `LITTLE`.
+fn hold_little(_port: u16) {
+    #[cfg(target_os = "linux")]
+    for_each_circuit(_port, |sock| {
+        sock.set_send_buffer_size(LITTLE).expect("set SO_SNDBUF");
+    });
+}
+
+/// Hands `f` each socket of this process connected to `port`. It asks the
+/// process's own descriptors: `/proc/net/tcp` lists the whole machine's
+/// sockets, and takes long to read with many of them.
+#[cfg(target_os = "linux")]
+fn for_each_circuit(port: u16, mut f: impl FnMut(&socket2::Socket)) {
+    use std::os::fd::{BorrowedFd, RawFd};
+
+    let mut seen = std::collections::HashSet::new();
+    for entry in std::fs::read_dir("/proc/self/fd").expect("list our descriptors") {
+        let path = entry.expect("a descriptor").path();
+        // Two descriptors of one socket name the same inode.
+        let Ok(inode) = std::fs::read_link(&path) else {
+            continue;
+        };
+        let fd = path
+            .file_name()
+            .and_then(|n| n.to_str()?.parse::<RawFd>().ok());
+        let Some(fd) = fd.filter(|_| seen.insert(inode)) else {
+            continue;
+        };
+        // SAFETY: used within this pass, and one closed by now says EBADF.
+        let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+        let sock = socket2::SockRef::from(&borrowed);
+        let peer = sock.peer_addr().ok().and_then(|a| a.as_socket());
+        if peer.is_some_and(|a| a.port() == port) {
+            f(&sock);
+        }
+    }
 }
 
 async fn connected() -> (CaClient, CaChannel) {
@@ -524,16 +648,26 @@ async fn a_shutdown_sends_every_queued_put_and_refuses_the_waiting_one() {
     assert_eq!(written, queued, "every queued put reaches the server");
 }
 
-/// Whether a socket connected to `port` has closed its own half: FIN_WAIT1 or
-/// FIN_WAIT2 in `/proc/net/tcp`.
+/// Whether a socket connected to `port` is in one of `states`, as
+/// `/proc/net/tcp` writes them: ESTABLISHED is 01, FIN_WAIT1 and FIN_WAIT2,
+/// which have closed their own half, 04 and 05.
 #[cfg(target_os = "linux")]
-fn half_closed_towards(port: u16) -> bool {
+fn any_towards(port: u16, states: &[&str]) -> bool {
     let remote = format!(":{port:04X}");
+    proc_net_tcp()
+        .iter()
+        .any(|f| f[2].ends_with(&remote) && states.contains(&f[3].as_str()))
+}
+
+/// The fields of every socket in `/proc/net/tcp`.
+#[cfg(target_os = "linux")]
+fn proc_net_tcp() -> Vec<Vec<String>> {
     std::fs::read_to_string("/proc/net/tcp")
         .expect("read /proc/net/tcp")
         .lines()
-        .map(|line| line.split_whitespace().collect::<Vec<_>>())
-        .any(|f| f.len() > 3 && f[2].ends_with(&remote) && matches!(f[3], "04" | "05"))
+        .skip(1)
+        .map(|line| line.split_whitespace().map(str::to_owned).collect())
+        .collect()
 }
 
 /// Updates that arrive once the client has closed its half must not reset the
@@ -583,7 +717,7 @@ async fn a_shutdown_leaves_its_puts_to_a_server_that_posts_before_it_reads_them(
     let mut shutdown = Box::pin(client.shutdown());
     let early = poll_once(shutdown.as_mut());
     let deadline = epics_libcom_rs::runtime::task::deadline_from_now(FACT_BUDGET);
-    while !half_closed_towards(ports[1]) {
+    while !any_towards(mock.circuit_port, &["04", "05"]) {
         assert!(
             epics_libcom_rs::runtime::task::Instant::now() < deadline,
             "the client never closed its half"
@@ -640,14 +774,15 @@ async fn a_shutdown_gives_up_on_a_server_that_takes_no_more() {
     let Some(ports) = rerun_with_conn_tmo("1") else {
         return;
     };
-    let mock = Mock::start(ports);
+    let mock = Mock::holding_little(ports);
     let (client, ch) = connected().await;
+    hold_little(mock.circuit_port);
     let bound = client.shutdown_bound();
     mock.answering.store(false, Ordering::SeqCst);
     let _ = mock.unread().await;
 
     let value = array();
-    overfill(&ch, &value).await;
+    overfill_past(little_held(), &ch, &value).await;
     let mut waiting: Put<'_> = Box::pin(ch.put_nowait(&value));
     let waits = poll_once(waiting.as_mut()).is_none();
     let ended = timeout(FACT_BUDGET, client.shutdown()).await;
@@ -668,6 +803,167 @@ async fn a_shutdown_gives_up_on_a_server_that_takes_no_more() {
         matches!(refused, Ok(Err(CaError::Disconnected))),
         "the put waiting at the shutdown: {refused:?}"
     );
+}
+
+/// A client's circuits to a server that stopped reading, and a healthy one.
+async fn stuck_and_healthy(mock: &Mock, stuck: u8) -> (CaClient, Vec<CaChannel>, CaChannel) {
+    let client = CaClient::new().await.expect("CA client");
+    let circuits: Vec<_> = (0..stuck)
+        .map(|priority| client.create_channel_with_priority(ARRAY, priority))
+        .collect();
+    let healthy = client.create_channel_with_priority(ARRAY, HEALTHY);
+    for ch in circuits.iter().chain([&healthy]) {
+        ch.wait_connected(FACT_BUDGET)
+            .await
+            .expect("ARRAY connects");
+    }
+    hold_little(mock.circuit_port);
+    mock.answering.store(false, Ordering::SeqCst);
+    (client, circuits, healthy)
+}
+
+/// The longest [`CaClient::shutdown`] waits past servers that take no more. It
+/// waits 30 s for the close of one that took everything, and of no other.
+fn bound_past_stuck_servers(client: &CaClient) -> Duration {
+    client.shutdown_bound() - Duration::from_secs(30)
+}
+
+/// Overfills the healthy circuit; how many puts it was given. The `stuck` ones
+/// are live again by then: the client drops one that has timed out at once,
+/// and waits for none of its puts.
+async fn overfill_healthy(healthy: &CaChannel, stuck: &[CaChannel]) -> usize {
+    let given = overfill_past(little_held(), healthy, &array()).await;
+    for ch in stuck {
+        ch.wait_connected(FACT_BUDGET)
+            .await
+            .expect("the circuit's server answers");
+    }
+    given
+}
+
+/// What one circuit waits for must not be added to what another does, and
+/// must not take a healthy one's puts.
+async fn shuts_down_inside_its_bound(
+    mock: Mock,
+    client: CaClient,
+    stuck: Vec<CaChannel>,
+    healthy: CaChannel,
+) {
+    let given = overfill_healthy(&healthy, &stuck).await;
+    let bound = bound_past_stuck_servers(&client);
+    let started = epics_libcom_rs::runtime::task::Instant::now();
+    let ended = timeout(FACT_BUDGET, client.shutdown()).await;
+    let took = started.elapsed();
+    drop(client);
+    let arrived = Mock::reaches(&mock.healthy_writes, given).await;
+    mock.stop();
+
+    assert!(ended.is_ok() && took < bound, "{took:?} of {bound:?}");
+    assert_eq!(arrived, given, "every put of the healthy circuit arrives");
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_shutdown_past_one_stuck_server_ends_inside_its_bound() {
+    let Some(ports) = rerun_with_conn_tmo("2") else {
+        return;
+    };
+    let mock = Mock::holding_little(ports);
+    let (client, circuits, healthy) = stuck_and_healthy(&mock, 1).await;
+    overfill_past(little_held(), &circuits[0], &array()).await;
+    shuts_down_inside_its_bound(mock, client, circuits, healthy).await;
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_shutdown_past_servers_stuck_at_once_ends_inside_its_bound() {
+    let Some(ports) = rerun_with_conn_tmo("2") else {
+        return;
+    };
+    let mock = Mock::holding_little(ports);
+    let (client, circuits, healthy) = stuck_and_healthy(&mock, 8).await;
+    for ch in &circuits {
+        overfill_past(little_held(), ch, &array()).await;
+    }
+    shuts_down_inside_its_bound(mock, client, circuits, healthy).await;
+}
+
+/// Circuits whose writer pumps, on the thread backend, started to wait in the
+/// reverse of the order in which their send watches did.
+#[cfg(target_os = "linux")]
+mod stuck_in_turn {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    /// The last of `circuits` gets stuck first, each in a put with none behind
+    /// it; and once all are, each is given more, the first one first. The
+    /// kernel holds less than a put, so a circuit it has taken any of one from
+    /// is stuck with the rest.
+    async fn stick_in_turn(circuits: &[CaChannel], port: u16) {
+        let value = array();
+        for (stuck, ch) in circuits.iter().rev().enumerate() {
+            ch.put_nowait(&value)
+                .await
+                .expect("a put on a live circuit");
+            timeout(FACT_BUDGET, async {
+                while sending(port) <= stuck {
+                    epics_libcom_rs::runtime::task::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the circuit starts to send its put");
+        }
+        for ch in circuits {
+            overfill_past(little_held(), ch, &value).await;
+        }
+    }
+
+    /// How many circuits to `port` have more than a probe on its way.
+    fn sending(port: u16) -> usize {
+        let mut sending = 0;
+        for_each_circuit(port, |sock| {
+            let mut bytes: libc::c_int = 0;
+            // SAFETY: the request writes one `c_int`.
+            unsafe { libc::ioctl(sock.as_raw_fd(), libc::TIOCOUTQ, &mut bytes) };
+            sending += usize::from(bytes as usize > CaHeader::SIZE);
+        });
+        sending
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_shutdown_past_servers_stuck_in_turn_ends_inside_its_bound() {
+        let Some(ports) = rerun_with_conn_tmo("2") else {
+            return;
+        };
+        let mock = Mock::holding_little(ports);
+        let (client, circuits, healthy) = stuck_and_healthy(&mock, 8).await;
+        stick_in_turn(&circuits, mock.circuit_port).await;
+        shuts_down_inside_its_bound(mock, client, circuits, healthy).await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_dropped_client_lets_go_of_stuck_servers_inside_the_shutdown_bound() {
+        let Some(ports) = rerun_with_conn_tmo("2") else {
+            return;
+        };
+        let mock = Mock::holding_little(ports);
+        let (client, circuits, healthy) = stuck_and_healthy(&mock, 8).await;
+        stick_in_turn(&circuits, mock.circuit_port).await;
+        let given = overfill_healthy(&healthy, &circuits).await;
+        let bound = bound_past_stuck_servers(&client);
+        let started = epics_libcom_rs::runtime::task::Instant::now();
+        drop(client);
+        let let_go = timeout(FACT_BUDGET, async {
+            while any_towards(mock.circuit_port, &["01"]) {
+                epics_libcom_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let took = started.elapsed();
+        let arrived = Mock::reaches(&mock.healthy_writes, given).await;
+        mock.stop();
+
+        assert!(let_go.is_ok() && took < bound, "{took:?} of {bound:?}");
+        assert_eq!(arrived, given, "every put of the healthy circuit arrives");
+    }
 }
 
 #[epics_macros_rs::epics_test]

@@ -264,9 +264,12 @@ impl PvaClientBuilder {
         self
     }
 
-    /// Default server TCP port — pvxs `Config::tcp_port` (client.h:1031-1033,
-    /// `EPICS_PVA_SERVER_PORT`, default 5075). The connect port for an
-    /// advertised server endpoint that omits a port.
+    /// The server TCP port [`PvaClient::config`] reports, pvxs
+    /// `Config::tcp_port` (client.h:1031-1033, `EPICS_PVA_SERVER_PORT`, default
+    /// 5075). Neither a search nor a connect reads it: a UDP reply that names
+    /// no port is dialled at port 0, as pvxs `procSearchReply` does, and an
+    /// `EPICS_PVA_NAME_SERVERS` entry without a port has taken the
+    /// environment's.
     pub fn server_port(mut self, port: u16) -> Self {
         self.search_config.server_port = port;
         self

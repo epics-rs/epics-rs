@@ -8,8 +8,6 @@
 //! - `EPICS_PVA_AUTO_ADDR_LIST` — `YES`/`NO` (default `YES`); add discovered
 //!   broadcast addresses
 //! - `EPICS_PVA_BROADCAST_PORT` — UDP port to send to (default 5076)
-//! - `EPICS_PVA_SERVER_PORT` — TCP port the server listens on (5075).
-//!   Used as the response port.
 
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};

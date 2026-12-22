@@ -314,9 +314,8 @@ pub struct ClientSearchConfig {
     /// `udp_port`). The port SEARCH datagrams are sent to and beacons are
     /// received on.
     pub broadcast_port: u16,
-    /// `EPICS_PVA_SERVER_PORT` — the server TCP port (pvxs `tcp_port`),
-    /// the default connect port for an advertised server endpoint. Carried
-    /// on the per-client config so a gateway can pin it per upstream.
+    /// `EPICS_PVA_SERVER_PORT` — the server TCP port (pvxs `tcp_port`). The
+    /// engine does not read it; it is what `PvaClient::config` reports.
     pub server_port: u16,
     /// `EPICS_PVA_INTF_ADDR_LIST` (pvxs `interfaces`): the interfaces the
     /// auto address list expands over and the address-list groups join on.

@@ -4567,7 +4567,7 @@ enum Finish {
 ///   fault: pvxs turns it into a per-subscription `RemoteError`
 ///   (`clientmon.cpp:612-614`) and leaves the circuit serving. →
 ///   [`MonitorEnd::Remote`]. So does a successful INIT with a NULL type,
-///   after its DESTROY ([`MonitorTeardown::refused`]).
+///   after its DESTROY ([`MonitorTeardown::remote`]).
 #[derive(Debug)]
 enum MonitorEnd {
     ChannelClosed,

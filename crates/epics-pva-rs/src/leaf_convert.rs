@@ -20,13 +20,11 @@
 //! correspondence here keeps those from drifting too.
 //!
 //! Scope boundary — this owner covers **only** the serve/monitor leaf
-//! direction. It must NOT absorb the inbound PUT-decode path
-//! (`native_source::scalar_to_epics` / `typed_array_to_epics`), whose
-//! `UByte -> Char` single-carrier fold is a deliberately different rule: that
-//! `EpicsValue` is a bit-preserving intermediate `put_pv` re-coerces to the
-//! record's declared DBF type and which never reaches a served descriptor.
-//! Forcing the distinct-carrier round-trip below onto that path would break
-//! the re-coercion.
+//! direction. The inbound PUT-decode path (`native_source::scalar_to_epics` /
+//! `typed_array_to_epics`) also takes a `boolean`, and hands `ushort` and
+//! `uint` on as `Enum` and `Int64`: that `EpicsValue` is an intermediate the
+//! put converts to the record's declared DBF type, and it never reaches a
+//! served descriptor.
 
 use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue, TypedScalarArray};
 use epics_base_rs::types::EpicsValue;

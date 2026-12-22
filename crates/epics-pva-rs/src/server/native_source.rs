@@ -3113,11 +3113,9 @@ fn typed_array_to_epics(t: &TypedScalarArray) -> EpicsValue {
         // PVA `ulong[]` → `UInt64Array` keeps the full unsigned 64-bit width.
         TypedScalarArray::ULong(a) => EpicsValue::UInt64Array(a.to_shared()),
         TypedScalarArray::Short(a) => EpicsValue::ShortArray(a.to_shared()),
-        // Byte/UByte → Char (bit-preserving), UShort/Boolean → Enum —
-        // the same element rules `scalar_to_epics` applies to the
-        // corresponding scalars.
+        // `Char` is the signed `epicsInt8`: 200 in it would be -56.
         TypedScalarArray::Byte(a) => EpicsValue::CharArray(a.iter().map(|x| *x as u8).collect()),
-        TypedScalarArray::UByte(a) => EpicsValue::CharArray(a.to_shared()),
+        TypedScalarArray::UByte(a) => EpicsValue::UCharArray(a.to_shared()),
         TypedScalarArray::UShort(a) => EpicsValue::EnumArray(a.to_shared()),
         TypedScalarArray::Boolean(a) => {
             EpicsValue::EnumArray(a.iter().map(|b| u16::from(*b)).collect())
@@ -3133,7 +3131,7 @@ fn scalar_to_epics(v: &ScalarValue) -> EpicsValue {
         ScalarValue::Short(x) => EpicsValue::Short(*x),
         ScalarValue::Int(x) => EpicsValue::Long(*x),
         ScalarValue::Long(x) => EpicsValue::Int64(*x),
-        ScalarValue::UByte(x) => EpicsValue::Char(*x),
+        ScalarValue::UByte(x) => EpicsValue::UChar(*x),
         ScalarValue::UShort(x) => EpicsValue::Enum(*x),
         // PVA `uint` is unsigned 32-bit. Casting it through `i32`
         // sign-flips `0x8000_0000..=0xffff_ffff` to negative before
@@ -7453,6 +7451,128 @@ ASG(AUDIT) {
             "the written value must reach the log: {:?}",
             got[0].3
         );
+    }
+
+    /// A `ubyte` is `DBR_UCHAR` (`ioc/iocsource.cpp:558`): 200 is 200 in every
+    /// field that holds it, not the -56 its bits are as a `DBR_CHAR`.
+    #[epics_macros_rs::epics_test]
+    async fn a_ubyte_put_keeps_its_unsigned_value() {
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ao, "DOUBLE") {}
+record(longout, "LONG") {}
+record(int64out, "INT64") {}
+record(stringout, "STRING") {}
+record(mbbo, "ENUM") {}
+record(mbboDirect, "BITS") {}
+record(waveform, "WF:CHAR") { field(NELM, "2") field(FTVL, "CHAR") }
+record(waveform, "WF:UCHAR") { field(NELM, "2") field(FTVL, "UCHAR") }
+record(waveform, "WF:LONG") { field(NELM, "2") field(FTVL, "LONG") }
+record(waveform, "WF:DOUBLE") { field(NELM, "2") field(FTVL, "DOUBLE") }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let source = PvDatabaseSource::new(db.clone());
+
+        let scalar = PvField::Scalar(ScalarValue::UByte(200));
+        let mut index = PvStructure::new("enum_t");
+        index.set("index", scalar.clone());
+        let mut nt_enum = PvStructure::new("epics:nt/NTEnum:1.0");
+        nt_enum.set("value", PvField::Structure(index));
+        let typed = PvField::ScalarArrayTyped(TypedScalarArray::UByte(vec![200, 7].into()));
+        let untyped = PvField::ScalarArray([200, 7].map(ScalarValue::UByte).to_vec());
+
+        for (name, put, want) in [
+            ("DOUBLE", &scalar, EpicsValue::Double(200.0)),
+            ("LONG", &scalar, EpicsValue::Long(200)),
+            ("INT64", &scalar, EpicsValue::Int64(200)),
+            ("STRING", &scalar, EpicsValue::String("200".into())),
+            ("LONG.TPRO", &scalar, EpicsValue::UChar(200)),
+            ("LONG.PROC", &scalar, EpicsValue::UChar(200)),
+            ("LONG.DISP", &scalar, EpicsValue::UChar(200)),
+            ("BITS", &scalar, EpicsValue::Long(200)),
+            ("BITS.B7", &scalar, EpicsValue::UChar(1)),
+            (
+                "ENUM",
+                &PvField::Structure(nt_enum),
+                EpicsValue::UShort(200),
+            ),
+            (
+                "WF:CHAR",
+                &typed,
+                EpicsValue::CharArray(vec![200, 7].into()),
+            ),
+            (
+                "WF:UCHAR",
+                &typed,
+                EpicsValue::UCharArray(vec![200, 7].into()),
+            ),
+            (
+                "WF:LONG",
+                &typed,
+                EpicsValue::LongArray(vec![200, 7].into()),
+            ),
+            (
+                "WF:DOUBLE",
+                &typed,
+                EpicsValue::DoubleArray(vec![200.0, 7.0].into()),
+            ),
+            (
+                "WF:DOUBLE",
+                &untyped,
+                EpicsValue::DoubleArray(vec![200.0, 7.0].into()),
+            ),
+        ] {
+            source
+                .put_value_ctx(name, put.clone(), make_ctx("h", "anyone", "anonymous"))
+                .await
+                .expect(name);
+            assert_eq!(db.get_pv(name).unwrap(), want, "{name}");
+        }
+    }
+
+    /// The put log names the value the client sent to a `DBF_UCHAR` field.
+    #[epics_macros_rs::epics_test]
+    async fn a_ubyte_put_is_logged_unsigned() {
+        use epics_base_rs::server::access_security::{TrapWriteOp, register_trap_write_listener};
+        use std::sync::Mutex;
+
+        let acf =
+            parse_acf("ASG(AUDIT) {\n RULE(1, READ)\n RULE(1, WRITE, TRAPWRITE)\n}\n").unwrap();
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(waveform, "UB:T") { field(NELM, "2") field(FTVL, "UCHAR") field(ASG, "AUDIT") }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.acf().store(Some(Arc::new(acf)));
+        let source = PvDatabaseSource::new(db);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        let _handle = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.op == TrapWriteOp::BeforeWrite && msg.pv_name.starts_with(b"UB:T") {
+                sink.lock().unwrap().push(msg.value_str.to_string());
+            }
+        }));
+        for (name, put) in [
+            ("UB:T.TPRO", PvField::Scalar(ScalarValue::UByte(200))),
+            (
+                "UB:T",
+                PvField::ScalarArrayTyped(TypedScalarArray::UByte(vec![200, 7].into())),
+            ),
+        ] {
+            source
+                .put_value_ctx(name, put, make_ctx("lab-pc1", "op", "ca"))
+                .await
+                .expect(name);
+        }
+        assert_eq!(*seen.lock().unwrap(), ["200", "[200, 7]"]);
     }
 
     /// pvxs's `SecurityLogger` logs `dbChannelFinalFieldType`

@@ -2456,14 +2456,10 @@ async fn accept_loop(
                             tokio::time::timeout(tls_handshake_timeout(), acceptor.accept(stream))
                                 .await;
                         match hs {
-                            Err(_) => {
-                                tracing::warn!(peer = %peer,
-                                    timeout = ?tls_handshake_timeout(),
-                                    "TLS handshake timed out");
-                                Err(epics_base_rs::error::CaError::Protocol(
-                                    "TLS handshake timeout".into(),
-                                ))
-                            }
+                            Err(_) => Err(epics_base_rs::error::CaError::Protocol(format!(
+                                "TLS handshake timed out after {:?}",
+                                tls_handshake_timeout()
+                            ))),
                             Ok(Ok(tls_stream)) => {
                                 // Extract verified peer identity + issuer
                                 // from the client certificate, if presented.
@@ -2520,11 +2516,9 @@ async fn accept_loop(
                                 )
                                 .await
                             }
-                            Ok(Err(e)) => {
-                                tracing::warn!(peer = %peer, error = %e,
-                                    "TLS handshake failed");
-                                Err(epics_base_rs::error::CaError::Io(e))
-                            }
+                            Ok(Err(e)) => Err(epics_base_rs::error::CaError::Io(
+                                std::io::Error::new(e.kind(), format!("TLS handshake failed: {e}")),
+                            )),
                         }
                     } else {
                         handle_client(

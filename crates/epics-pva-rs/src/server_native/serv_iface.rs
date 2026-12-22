@@ -658,7 +658,7 @@ impl Drop for ServListeners {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::net::IpAddr;
 
@@ -756,17 +756,26 @@ mod tests {
         assert_eq!(tried.len(), 1, "{tried:?}");
     }
 
+    /// An interface with a link-local address, and that address on port 0.
+    /// `None`, said on stderr, where the host has none.
+    pub(crate) fn link_local() -> Option<(String, SocketAddr)> {
+        let nics = epics_base_rs::net::all_external().unwrap_or_default();
+        let found = nics.into_iter().find_map(|nic| {
+            let ip = nic.v6.filter(Ipv6Addr::is_unicast_link_local)?;
+            let addr = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 0, 0, nic.index));
+            TcpListener::bind(addr).ok().map(|_| (nic.name, addr))
+        });
+        if found.is_none() {
+            epics_libcom_rs::stderr_println!("skipped: this host has no link-local IPv6 address");
+        }
+        found
+    }
+
     /// A link-local address is bound on the interface it is asked on, however
     /// that is written and whichever listener it is for.
     #[test]
     fn a_link_local_address_is_bound_on_its_interface() {
-        let nics = epics_base_rs::net::all_external().unwrap_or_default();
-        let Some((name, addr)) = nics.into_iter().find_map(|nic| {
-            let ip = nic.v6.filter(Ipv6Addr::is_unicast_link_local)?;
-            let addr = SocketAddr::V6(std::net::SocketAddrV6::new(ip, 0, 0, nic.index));
-            TcpListener::bind(addr).ok().map(|_| (nic.name, addr))
-        }) else {
-            epics_libcom_rs::stderr_println!("skipped: this host has no link-local IPv6 address");
+        let Some((name, addr)) = link_local() else {
             return;
         };
         let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));

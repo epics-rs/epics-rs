@@ -3429,6 +3429,23 @@ pub(super) mod tests {
         stop_and_join(&server, accept);
     }
 
+    /// Without its scope a link-local address names no interface, and no stop
+    /// could wake the accept there.
+    #[test]
+    fn a_link_local_interface_is_served_until_the_stop() {
+        let Some((_, addr)) = crate::server_native::serv_iface::tests::link_local() else {
+            return;
+        };
+        let config = PvaServerConfig {
+            interfaces: vec![addr.into()],
+            ..isolated_config()
+        };
+        let (server, accept) = start_server(config);
+        let mut client = TestClient::connect(server.local_addr().expect("addr"));
+        client.read_until(Command::ConnectionValidation);
+        stop_and_join(&server, accept);
+    }
+
     /// pvxs `serverchan.cpp:241`: a TCP SEARCH reply names the port of the
     /// listener the connection came in on, not one server-wide number.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -609,14 +609,14 @@ mod collector {
 fn dislodge_reader(socket: &std::net::UdpSocket) {
     use std::os::fd::AsRawFd;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    if let Ok(local) = socket.local_addr() {
-        use std::net::IpAddr;
-        let peer = match local.ip() {
-            IpAddr::V4(ip) if ip.is_unspecified() => (Ipv4Addr::LOCALHOST.into(), local.port()),
-            IpAddr::V6(ip) if ip.is_unspecified() => (Ipv6Addr::LOCALHOST.into(), local.port()),
-            ip => (ip, local.port()),
-        };
-        let _ = socket.connect(SocketAddr::from(peer));
+    if let Ok(mut peer) = socket.local_addr() {
+        if peer.ip().is_unspecified() {
+            peer.set_ip(match peer {
+                SocketAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+                SocketAddr::V6(_) => Ipv6Addr::LOCALHOST.into(),
+            });
+        }
+        let _ = socket.connect(peer);
     }
     // SAFETY: the fd is owned by `socket` and outlives the call.
     unsafe { libc::shutdown(socket.as_raw_fd(), libc::SHUT_RD) };

@@ -1634,7 +1634,7 @@ async fn a_server_listens_where_its_config_says() {
 #[tokio::test]
 async fn a_link_local_interface_serves_plaintext_and_tls() {
     let nics = epics_base_rs::net::all_external().unwrap_or_default();
-    let Some((name, mut addr)) = nics.into_iter().find_map(|nic| {
+    let Some((name, addr)) = nics.into_iter().find_map(|nic| {
         let ip = nic.v6.filter(std::net::Ipv6Addr::is_unicast_link_local)?;
         let addr = std::net::SocketAddrV6::new(ip, 0, 0, nic.index);
         std::net::TcpListener::bind(addr)
@@ -1653,10 +1653,8 @@ async fn a_link_local_interface_serves_plaintext_and_tls() {
         ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(Arc::new(StaticSource::new()), cfg).expect(&interface);
-    addr.set_port(server.tcp_addr().port());
-    RawClient::connect(addr.into()).await;
-    addr.set_port(server.tls_addr().expect("a TLS server").port());
-    assert_serves_tls(addr.into(), &connector).await;
+    RawClient::connect(server.tcp_addr()).await;
+    assert_serves_tls(server.tls_addr().expect("a TLS server"), &connector).await;
     server.stop();
 }
 

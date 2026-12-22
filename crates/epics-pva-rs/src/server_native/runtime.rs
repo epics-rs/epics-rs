@@ -386,8 +386,9 @@ impl PvaServer {
     /// TLS is disabled. Every other interface serves it on the same port.
     pub fn tls_addr(&self) -> Option<SocketAddr> {
         let config = &self.effective_config;
-        let port = config.tls.as_ref().map(|_| config.tls_port)?;
-        Some(SocketAddr::new(self.tcp_addr.ip(), port))
+        let mut addr = self.tcp_addr;
+        addr.set_port(config.tls.as_ref().map(|_| config.tls_port)?);
+        Some(addr)
     }
 
     /// Block on this server until it stops, SIGINT/SIGTERM is received,

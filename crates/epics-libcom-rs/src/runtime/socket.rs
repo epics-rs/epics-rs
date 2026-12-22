@@ -581,7 +581,9 @@ impl AcceptWaker {
                 SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
             });
         }
-        sys::AcceptWaker::new(target).map(Self)
+        let mut local = target;
+        local.set_port(0);
+        sys::AcceptWaker::new(local, target).map(Self)
     }
 
     /// Dial the listener once, without waiting for the handshake.
@@ -1127,7 +1129,7 @@ mod sys {
     }
 
     impl AcceptWaker {
-        pub(super) fn new(target: SocketAddr) -> io::Result<Self> {
+        pub(super) fn new(local: SocketAddr, target: SocketAddr) -> io::Result<Self> {
             let socket = new_socket(
                 target.is_ipv6(),
                 socket2::Type::STREAM,
@@ -1139,7 +1141,7 @@ mod sys {
             // the listener's port the TIME_WAIT a FIN would leave on it.
             socket.set_linger(Some(Duration::ZERO))?;
             // Bound now, so the dial needs no ephemeral port later.
-            bind(&socket, SocketAddr::new(target.ip(), 0))?;
+            bind(&socket, local)?;
             Ok(Self { socket, target })
         }
 
@@ -1501,7 +1503,7 @@ mod sys {
     }
 
     impl AcceptWaker {
-        pub(super) fn new(target: SocketAddr) -> io::Result<Self> {
+        pub(super) fn new(local: SocketAddr, target: SocketAddr) -> io::Result<Self> {
             let family = match target {
                 SocketAddr::V4(_) => libc::AF_INET,
                 SocketAddr::V6(_) => libc::AF_INET6,
@@ -1536,9 +1538,7 @@ mod sys {
             }
             // SAFETY: `with_sockaddr` passes an initialised address of the
             // length it gives.
-            with_sockaddr(SocketAddr::new(target.ip(), 0), |sa, len| unsafe {
-                libc::bind(fd.0, sa, len)
-            })?;
+            with_sockaddr(local, |sa, len| unsafe { libc::bind(fd.0, sa, len) })?;
             Ok(Self { fd, target })
         }
 
@@ -2305,6 +2305,25 @@ mod tests {
             let peer = woken_accept(listener, || waker.wake().expect("wake"));
             assert!(peer.ip().is_loopback(), "{wildcard}: woken from {peer}");
         }
+    }
+
+    /// Without its scope a link-local address names no interface, and nothing
+    /// binds or dials it.
+    #[test]
+    fn an_accept_waker_wakes_a_link_local_listener() {
+        let nics = crate::net::all_external().unwrap_or_default();
+        let Some(listener) = nics.into_iter().find_map(|nic| {
+            let ip = nic.v6.filter(std::net::Ipv6Addr::is_unicast_link_local)?;
+            TcpListener::bind(std::net::SocketAddrV6::new(ip, 0, 0, nic.index)).ok()
+        }) else {
+            crate::stderr_println!("skipped: this host has no link-local IPv6 address");
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+        let waker = AcceptWaker::new(addr).unwrap();
+        let mut peer = woken_accept(listener, || waker.wake().expect("wake"));
+        peer.set_port(addr.port());
+        assert_eq!(peer, addr);
     }
 
     /// A process out of descriptors cannot open the socket a stop would

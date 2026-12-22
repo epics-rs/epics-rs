@@ -825,7 +825,8 @@ mod tests {
         let changed = marked_changed_bitset(&d, &paths);
         let mut body = Vec::new();
         changed.write_into(ORDER, &mut body);
-        encode_pv_field_with_bitset(&value(v.0, v.1, v.2), &d, &changed, 0, ORDER, &mut body);
+        encode_pv_field_with_bitset(&value(v.0, v.1, v.2), &d, &changed, 0, ORDER, &mut body)
+            .unwrap();
         BitSet::new().write_into(ORDER, &mut body);
         frame(0x00, body)
     }

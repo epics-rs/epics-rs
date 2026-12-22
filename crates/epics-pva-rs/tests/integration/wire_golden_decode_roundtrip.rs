@@ -133,7 +133,8 @@ fn wire_golden_decode_roundtrip() {
             &desc_decoded,
             ByteOrder::Little,
             &mut re_value,
-        );
+        )
+        .unwrap();
         if re_value != value_bytes {
             failures.push(format!(
                 "{}: re-encoded value bytes differ from fixture.\n  fixture: {}\n  re-enc:  {}",

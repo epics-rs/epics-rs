@@ -57,7 +57,7 @@ fn golden_pvxs_union_array_empty() {
     };
     let val = PvField::UnionArray(vec![]);
     let mut out = Vec::new();
-    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("union_array_empty"));
 }
 
@@ -66,7 +66,7 @@ fn golden_pvxs_struct_array_all_null() {
     // 3-element struct[] with every element null → Size(3) + 0x00 x3.
     let val = PvField::StructureArray(vec![None, None, None]);
     let mut out = Vec::new();
-    encode_pv_field(&val, &struct_array_desc(), ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &struct_array_desc(), ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("struct_array_all_null"));
 }
 
@@ -75,7 +75,7 @@ fn golden_pvxs_struct_array_present_null_present() {
     // [present{v=1}, null, present{v=3}].
     let val = PvField::StructureArray(vec![Some(int_struct(1)), None, Some(int_struct(3))]);
     let mut out = Vec::new();
-    encode_pv_field(&val, &struct_array_desc(), ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &struct_array_desc(), ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("struct_array_present_null_present"));
 }
 
@@ -88,7 +88,7 @@ fn golden_pvxs_union_array_null_element() {
     };
     let val = PvField::UnionArray(vec![None]);
     let mut out = Vec::new();
-    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("union_array_null_element"));
 }
 
@@ -98,7 +98,7 @@ fn golden_pvxs_variant_array_null_descriptor() {
     let desc = FieldDesc::VariantArray;
     let val = PvField::VariantArray(vec![None]);
     let mut out = Vec::new();
-    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("variant_array_null_descriptor"));
 }
 
@@ -133,6 +133,6 @@ fn struct_array_present_null_present_decode_roundtrip() {
     }
     // Re-encode → byte-identical to the libpvxs capture.
     let mut out = Vec::new();
-    encode_pv_field(&decoded, &struct_array_desc(), ByteOrder::Big, &mut out);
+    encode_pv_field(&decoded, &struct_array_desc(), ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("struct_array_present_null_present"));
 }

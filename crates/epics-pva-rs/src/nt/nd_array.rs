@@ -952,7 +952,7 @@ mod tests {
         let value = nt_nd_array_value(&nt);
         let desc = nt_nd_array_desc();
         let mut buf = Vec::new();
-        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf);
+        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf).unwrap();
         let mut cur = Cursor::new(buf.as_slice());
         let _decoded = decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
     }
@@ -1023,12 +1023,12 @@ mod tests {
         let value = nt_nd_array_value(&nt);
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let mut once = Vec::new();
-            encode_pv_field(&value, &desc, order, &mut once);
+            encode_pv_field(&value, &desc, order, &mut once).unwrap();
             let mut cur = Cursor::new(once.as_slice());
             let decoded = decode_pv_field(&desc, &mut cur, order)
                 .unwrap_or_else(|e| panic!("decode failed ({order:?}): {e:?}"));
             let mut twice = Vec::new();
-            encode_pv_field(&decoded, &desc, order, &mut twice);
+            encode_pv_field(&decoded, &desc, order, &mut twice).unwrap();
             assert_eq!(
                 once, twice,
                 "attribute variant round-trip diverged ({order:?})"

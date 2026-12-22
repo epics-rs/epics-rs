@@ -396,7 +396,8 @@ pub fn encode_pv_fixture(build: &PvBuild) -> Vec<u8> {
         &build.desc,
         ByteOrder::Little,
         &mut value_bytes,
-    );
+    )
+    .unwrap();
 
     let mut out = Vec::with_capacity(8 + desc_bytes.len() + value_bytes.len());
     out.extend_from_slice(&(desc_bytes.len() as u32).to_le_bytes());

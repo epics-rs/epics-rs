@@ -42,7 +42,7 @@ fn golden_pvxs_sub_structure_two_fields_be() {
         ],
     });
     let mut out = Vec::new();
-    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("sub_structure_two_fields_be"));
 }
 
@@ -61,7 +61,7 @@ fn golden_pvxs_union_present_int_selector_be() {
         value: Box::new(PvField::Scalar(ScalarValue::Int(7))),
     };
     let mut out = Vec::new();
-    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("union_present_int_selector_be"));
 }
 
@@ -77,7 +77,7 @@ fn golden_pvxs_union_null_selector_emits_size_null() {
         value: Box::new(PvField::Scalar(ScalarValue::Int(0))),
     };
     let mut out = Vec::new();
-    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &desc, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("union_null_selector"));
 }
 
@@ -88,7 +88,7 @@ fn golden_pvxs_variant_present_int_be() {
         value: PvField::Scalar(ScalarValue::Int(9)),
     }));
     let mut out = Vec::new();
-    encode_pv_field(&val, &FieldDesc::Variant, ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &FieldDesc::Variant, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("variant_present_int_be"));
 }
 
@@ -99,6 +99,6 @@ fn golden_pvxs_variant_null_descriptor_emits_ff() {
         value: PvField::Scalar(ScalarValue::Int(0)),
     }));
     let mut out = Vec::new();
-    encode_pv_field(&val, &FieldDesc::Variant, ByteOrder::Big, &mut out);
+    encode_pv_field(&val, &FieldDesc::Variant, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), golden("variant_null_descriptor"));
 }

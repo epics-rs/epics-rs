@@ -32,7 +32,9 @@ use crate::codec::PvaCodec;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::{BitSet, ByteOrder, Command, PvaHeader, QosFlags, WriteExt};
 use crate::pv_request::{build_pv_request_fields, build_pv_request_value_only};
-use crate::pvdata::encode::{default_value_for, encode_pv_field, encode_type_desc};
+use crate::pvdata::encode::{
+    EncodeError, default_value_for, encode_pv_field, encode_pv_field_with_bitset, encode_type_desc,
+};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, UnionItem, VariantValue,
 };
@@ -614,7 +616,7 @@ async fn op_get_inner(
 async fn op_get_attempt(channel: &Arc<Channel>, get: OneShotGet<'_>) -> PvaResult<MarkedRead> {
     let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
-    let pv_req = get.pv_request(order);
+    let pv_req = get.pv_request(order)?;
 
     if let Some(mut warm) = take_warm_get(channel, &server, sid, &pv_req) {
         let codec = PvaCodec {
@@ -649,12 +651,12 @@ impl<'a> OneShotOp for OneShotGet<'a> {
     const COMMAND: Command = Command::Get;
     const NAME: &'static str = "GET";
 
-    fn pv_request(&self, order: ByteOrder) -> Self::Request {
-        match self.request {
-            Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)),
+    fn pv_request(&self, order: ByteOrder) -> PvaResult<Self::Request> {
+        Ok(match self.request {
+            Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)?),
             None if self.fields.is_empty() => std::borrow::Cow::Borrowed(sentinel_all_fields()),
             None => std::borrow::Cow::Owned(build_pv_request_fields(self.fields, order.is_big())),
-        }
+        })
     }
 
     fn init_frame(
@@ -673,14 +675,15 @@ impl<'a> OneShotOp for OneShotGet<'a> {
 
     fn exec_frame(
         &self,
-        codec: &PvaCodec,
+        _: &Self::Request,
         sid: u32,
         ioid: u32,
-        _: ByteOrder,
+        order: ByteOrder,
         _: &Arc<FieldDesc>,
         _: Option<&PvField>,
     ) -> PvaResult<Vec<u8>> {
-        Ok(codec.build_get(sid, ioid))
+        let big_endian = order.is_big();
+        Ok(PvaCodec { big_endian }.build_get(sid, ioid))
     }
 
     fn exec_reply(
@@ -1114,9 +1117,11 @@ pub async fn op_put_args(
             // Default to the select-all sentinel (not value-only) so the
             // server returns every writable field for classification,
             // matching pvAccessCPP's empty default request (pvutils.cpp:31).
-            pv_request: |order: ByteOrder| match request {
-                Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)),
-                None => std::borrow::Cow::Borrowed(sentinel_all_fields()),
+            pv_request: |order: ByteOrder| {
+                Ok(match request {
+                    Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)?),
+                    None => std::borrow::Cow::Borrowed(sentinel_all_fields()),
+                })
             },
             fetch_present: value_target_is_enum,
             delta: |intro: &FieldDesc, previous: Option<&PvField>| {
@@ -1151,7 +1156,7 @@ fn without_present(_: &FieldDesc) -> bool {
 
 impl<R, Q, W, D> OneShotOp for OneShotPut<R, W, D>
 where
-    R: Fn(ByteOrder) -> Q + Copy,
+    R: Fn(ByteOrder) -> PvaResult<Q> + Copy,
     Q: AsRef<[u8]>,
     W: Fn(&FieldDesc) -> bool + Copy,
     D: Fn(&FieldDesc, Option<&PvField>) -> PvaResult<(PvField, BitSet)> + Copy,
@@ -1162,7 +1167,7 @@ where
     const COMMAND: Command = Command::Put;
     const NAME: &'static str = "PUT";
 
-    fn pv_request(&self, order: ByteOrder) -> Q {
+    fn pv_request(&self, order: ByteOrder) -> PvaResult<Q> {
         (self.pv_request)(order)
     }
 
@@ -1186,7 +1191,7 @@ where
 
     fn exec_frame(
         &self,
-        _: &PvaCodec,
+        _: &Q,
         sid: u32,
         ioid: u32,
         order: ByteOrder,
@@ -1221,7 +1226,7 @@ trait OneShotOp: Copy {
     const NAME: &'static str;
 
     /// The INIT pvRequest, for the server's byte order.
-    fn pv_request(&self, order: ByteOrder) -> Self::Request;
+    fn pv_request(&self, order: ByteOrder) -> PvaResult<Self::Request>;
 
     fn init_frame(
         codec: &PvaCodec,
@@ -1243,7 +1248,7 @@ trait OneShotOp: Copy {
 
     fn exec_frame(
         &self,
-        codec: &PvaCodec,
+        request: &Self::Request,
         sid: u32,
         ioid: u32,
         order: ByteOrder,
@@ -1291,8 +1296,8 @@ fn run_one_shot<O: OneShotOp>(
 async fn one_shot_attempt<O: OneShotOp>(channel: &Arc<Channel>, op: O) -> PvaResult<O::Out> {
     let (server, sid) = channel.ensure_active().await?;
     let order = server.byte_order();
-    let pv_req = op.pv_request(order);
-    one_shot_on(channel, server, sid, order, op, pv_req.as_ref()).await
+    let pv_req = op.pv_request(order)?;
+    one_shot_on(channel, server, sid, order, op, &pv_req).await
 }
 
 /// The op on the circuit and SID the attempt resolved, with its INIT
@@ -1303,7 +1308,7 @@ async fn one_shot_on<O: OneShotOp>(
     sid: u32,
     order: ByteOrder,
     op: O,
-    pv_req: &[u8],
+    pv_req: &O::Request,
 ) -> PvaResult<O::Out> {
     let big_endian = matches!(order, ByteOrder::Big);
     let codec = PvaCodec { big_endian };
@@ -1318,7 +1323,10 @@ async fn one_shot_on<O: OneShotOp>(
     // gets the whole circuit reset with no MESSAGE and no Status
     // (serverget.cpp:429-434). The INIT reply is the proof the op left
     // `Creating`.
-    server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, order, pv_req))?;
+    server.send_for_channel_sync(
+        sid,
+        O::init_frame(&codec, sid, ioid, order, pv_req.as_ref()),
+    )?;
     let init_frame = await_oneshot_frame(init_rx).await?;
     let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
     ioid_guard.answered();
@@ -1338,7 +1346,7 @@ async fn one_shot_on<O: OneShotOp>(
     };
 
     let exec = ioid_guard.done_on_err(op.exec_frame(
-        &codec,
+        pv_req,
         sid,
         ioid,
         order,
@@ -1435,8 +1443,7 @@ fn put_data_frame(
     // pvxs `from_wire_valid` (serverget.cpp:451) decodes a BitSet delta —
     // only the fields whose bit is set. Encode consistently so a desync
     // does not corrupt the server-side decode.
-    crate::pvdata::encode::encode_put_delta(value, intro, changed, order, &mut payload)
-        .map_err(PvaError::InvalidValue)?;
+    encode_pv_field_with_bitset(value, intro, changed, 0, order, &mut payload)?;
     Ok(payload.seal(false, order, Command::Put.code()))
 }
 
@@ -1478,11 +1485,11 @@ pub async fn op_put_field(
             // pvRequest selects exactly the target field so server-side bitset
             // bookkeeping aligns with the descriptor we'll get back.
             pv_request: |order: ByteOrder| {
-                if field_path.is_empty() {
+                Ok(if field_path.is_empty() {
                     std::borrow::Cow::Borrowed(sentinel_all_fields())
                 } else {
                     std::borrow::Cow::Owned(build_pv_request_fields(&[field_path], order.is_big()))
-                }
+                })
             },
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| {
@@ -1632,12 +1639,12 @@ async fn op_put_fields_inner(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| match request {
-                Some(req) => req.encode_pv_request(order),
-                None => {
-                    let paths: Vec<&str> = assignments.iter().map(|(p, _)| p.as_str()).collect();
-                    build_pv_request_fields(&paths, order.is_big())
+            pv_request: |order: ByteOrder| {
+                if let Some(req) = request {
+                    return Ok(req.encode_pv_request(order)?);
                 }
+                let paths: Vec<&str> = assignments.iter().map(|(p, _)| p.as_str()).collect();
+                Ok(build_pv_request_fields(&paths, order.is_big()))
             },
             // Build the delta from the prototype default, marking only the
             // assigned fields' bits. Shared with the deferred CLI token
@@ -1670,7 +1677,7 @@ pub async fn op_put_field_with_request(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
+            pv_request: |order: ByteOrder| Ok(pv_req.encode_pv_request(order)?),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| {
                 build_field_delta(
@@ -1709,7 +1716,7 @@ pub async fn op_put_value_field_with_request(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
+            pv_request: |order: ByteOrder| Ok(pv_req.encode_pv_request(order)?),
             // Resolve the effective leaf path: if the introspected field at
             // `field_path` is an NT-style struct carrying a `value` child,
             // drill one level deeper so the typed value lands on the actual
@@ -1784,7 +1791,7 @@ pub async fn op_put_value(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| build_pv_request_value_only(order.is_big()),
+            pv_request: |order: ByteOrder| Ok(build_pv_request_value_only(order.is_big())),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
         },
@@ -1807,7 +1814,7 @@ pub async fn op_put_value_raw(
         channel,
         op_timeout,
         OneShotPut {
-            pv_request: |order: ByteOrder| pv_req.encode_pv_request(order),
+            pv_request: |order: ByteOrder| Ok(pv_req.encode_pv_request(order)?),
             fetch_present: without_present,
             delta: |intro: &FieldDesc, _: Option<&PvField>| value_put_delta(intro, value),
         },
@@ -1871,8 +1878,8 @@ where
         op_timeout,
         OneShotPut {
             pv_request: |order: ByteOrder| match request {
-                Some(req) => req.encode_pv_request(order),
-                None => build_pv_request_value_only(order.is_big()),
+                Some(req) => Ok(req.encode_pv_request(order)?),
+                None => Ok(build_pv_request_value_only(order.is_big())),
             },
             fetch_present: &wants_previous,
             delta: &build_value,
@@ -1980,7 +1987,7 @@ async fn op_put_begin_attempt(
     // Encoded per attempt: a reconnect may land on a server of the other
     // byte order.
     let pv_req = match request {
-        Some(req) => req.encode_pv_request(order),
+        Some(req) => req.encode_pv_request(order)?,
         None => sentinel_all_fields().to_vec(),
     };
     let (ioid, mut stream) = server.register_ioid_stream(sid, Command::Put.code());
@@ -3075,17 +3082,17 @@ fn classify_raw_monitor_frame(payload: &[u8], order: ByteOrder) -> RawMonitorFra
 /// replayed onto a re-queued op's or a reconnected monitor's new server.
 pub trait EncodePvRequest: Send + Sync {
     /// The request's `descriptor + value` wire form in `order`.
-    fn encode_pv_request(&self, order: ByteOrder) -> Vec<u8>;
+    fn encode_pv_request(&self, order: ByteOrder) -> Result<Vec<u8>, EncodeError>;
 }
 
 impl EncodePvRequest for crate::pv_request::PvRequestExpr {
-    fn encode_pv_request(&self, order: ByteOrder) -> Vec<u8> {
-        self.encode(order.is_big())
+    fn encode_pv_request(&self, order: ByteOrder) -> Result<Vec<u8>, EncodeError> {
+        Ok(self.encode(order.is_big()))
     }
 }
 
 impl EncodePvRequest for PvField {
-    fn encode_pv_request(&self, order: ByteOrder) -> Vec<u8> {
+    fn encode_pv_request(&self, order: ByteOrder) -> Result<Vec<u8>, EncodeError> {
         encode_pv_request_value(self, order)
     }
 }
@@ -3096,13 +3103,14 @@ impl EncodePvRequest for PvField {
 /// `to_wire_full(R, pvRequest)`), so the result is suitable both as a
 /// [`crate::codec::PvaCodec::build_monitor_init`] argument and as
 /// a stable cache key for "same pvRequest" deduplication. Two equal
-/// pvRequest values produce identical bytes for a fixed `order`.
-pub fn encode_pv_request_value(req: &PvField, order: ByteOrder) -> Vec<u8> {
+/// pvRequest values produce identical bytes for a fixed `order`. `Err` for a
+/// value no type describes, such as a structure array of unlike elements.
+pub fn encode_pv_request_value(req: &PvField, order: ByteOrder) -> Result<Vec<u8>, EncodeError> {
     let desc = req.descriptor();
     let mut out = Vec::new();
     encode_type_desc(&desc, order, &mut out);
-    encode_pv_field(req, &desc, order, &mut out);
-    out
+    encode_pv_field(req, &desc, order, &mut out)?;
+    Ok(out)
 }
 
 /// Extract the `record._options` scalar entries from a decoded pvRequest
@@ -3740,13 +3748,13 @@ where
     // auto-built pvRequest injects the pipeline options iff `flow.pipeline`
     // (the client's configured window).
     let refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
-    let pv_req: std::borrow::Cow<'_, [u8]> = match pv_request {
+    let pv_req = match pv_request {
         Some(req) => {
             // Re-encoded per reconnect (carried as a decoded value, not
             // pre-serialized bytes) so a reconnect onto an opposite-endian
             // peer stays correct. pva2pva forwards the serialized
             // downstream pvRequest verbatim (p2pApp/channel.cpp:157-193).
-            std::borrow::Cow::Owned(encode_pv_request_value(req, order))
+            encode_pv_request_value(req, order).map(std::borrow::Cow::Owned)
         }
         None if flow.pipeline => {
             // Empty field list → empty `field {}` sub-structure, which
@@ -3757,14 +3765,14 @@ where
             // not a structure with a `value` member (e.g. a bare-scalar
             // `SharedPV`): the server rejects `field(value)` with
             // `RequestMaskError::EmptyMask`.
-            std::borrow::Cow::Owned(crate::pv_request::build_pv_request_pipeline(
-                &refs,
-                flow.queue_size,
-                big_endian,
+            Ok(std::borrow::Cow::Owned(
+                crate::pv_request::build_pv_request_pipeline(&refs, flow.queue_size, big_endian),
             ))
         }
-        None if fields.is_empty() => std::borrow::Cow::Borrowed(sentinel_all_fields()),
-        None => std::borrow::Cow::Owned(build_pv_request_fields(&refs, big_endian)),
+        None if fields.is_empty() => Ok(std::borrow::Cow::Borrowed(sentinel_all_fields())),
+        None => Ok(std::borrow::Cow::Owned(build_pv_request_fields(
+            &refs, big_endian,
+        ))),
     };
     run_monitor_engine(
         server,
@@ -3992,7 +4000,7 @@ where
 async fn run_monitor_engine<S, I>(
     server: Arc<super::server_conn::ServerConn>,
     sid: u32,
-    pv_req: std::borrow::Cow<'_, [u8]>,
+    pv_req: Result<std::borrow::Cow<'_, [u8]>, EncodeError>,
     flow: MonitorFlow,
     on: &DeliveryTask,
     state: Option<Arc<SubscriptionState>>,
@@ -4002,6 +4010,7 @@ where
     S: FrameSink + Send + 'static,
     I: FnOnce(Arc<FieldDesc>) + Send,
 {
+    let pv_req = pv_req.map_err(|e| MonitorEnd::Remote(e.into()))?;
     let MonitorSinks {
         frames: sink,
         initialized,
@@ -4699,23 +4708,23 @@ where
     // origin. The auto-built pvRequest (no caller request) injects the
     // pipeline options only when `flow.pipeline`, i.e. the client's
     // configured window is on.
-    let pv_req: std::borrow::Cow<'_, [u8]> = match request {
-        Some(req) => std::borrow::Cow::Owned(req.encode_pv_request(order)),
+    let pv_req = match request {
+        Some(req) => req.encode_pv_request(order).map(std::borrow::Cow::Owned),
         None if flow.pipeline => {
             // Empty field list → empty `field {}` (= whole structure);
             // see `op_monitor_raw_frames`. Forcing `field(value)` broke
             // bare-scalar PVs with a server-side `EmptyMask` reject.
             let refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
-            std::borrow::Cow::Owned(crate::pv_request::build_pv_request_pipeline(
-                &refs,
-                flow.queue_size,
-                big_endian,
+            Ok(std::borrow::Cow::Owned(
+                crate::pv_request::build_pv_request_pipeline(&refs, flow.queue_size, big_endian),
             ))
         }
-        None if fields.is_empty() => std::borrow::Cow::Borrowed(sentinel_all_fields()),
+        None if fields.is_empty() => Ok(std::borrow::Cow::Borrowed(sentinel_all_fields())),
         None => {
             let refs: Vec<&str> = fields.iter().map(|s| s.as_str()).collect();
-            std::borrow::Cow::Owned(build_pv_request_fields(&refs, big_endian))
+            Ok(std::borrow::Cow::Owned(build_pv_request_fields(
+                &refs, big_endian,
+            )))
         }
     };
     let frames = TypedFrameSink {
@@ -4758,16 +4767,18 @@ pub enum RpcArg<'a> {
 /// Serialize the RPC DATA-phase argument — the single owner of the
 /// RPC-argument wire shape, so the null/typed distinction lives in
 /// exactly one place. pvxs `clientget.cpp:307-311`.
-fn encode_rpc_exec_arg(arg: &RpcArg<'_>, order: ByteOrder, out: &mut Vec<u8>) {
+fn encode_rpc_exec_arg(arg: &RpcArg<'_>, order: ByteOrder) -> Result<Vec<u8>, EncodeError> {
+    let mut out = Vec::new();
     match arg {
         // pvxs `dataencode.cpp:30-35` — a null `FieldDesc*` is the
         // single `0xff` byte; no value body follows.
         RpcArg::Null => out.put_u8(0xff),
         RpcArg::Typed { desc, value } => {
-            encode_type_desc(desc, order, out);
-            encode_pv_field(value, desc, order, out);
+            encode_type_desc(desc, order, &mut out);
+            encode_pv_field(value, desc, order, &mut out)?;
         }
     }
+    Ok(out)
 }
 
 pub async fn op_rpc(
@@ -4793,8 +4804,21 @@ struct OneShotRpc<'a> {
     arg: RpcArg<'a>,
 }
 
+/// What an RPC sends, encoded before its INIT goes out, so that an argument
+/// not of its type is refused with nothing sent.
+struct RpcRequest {
+    pv_request: Vec<u8>,
+    arg: Vec<u8>,
+}
+
+impl AsRef<[u8]> for RpcRequest {
+    fn as_ref(&self) -> &[u8] {
+        &self.pv_request
+    }
+}
+
 impl OneShotOp for OneShotRpc<'_> {
-    type Request = Vec<u8>;
+    type Request = RpcRequest;
     // An RPC INIT reply carries no prototype: the data reply brings its own
     // type.
     type Intro = ();
@@ -4802,12 +4826,18 @@ impl OneShotOp for OneShotRpc<'_> {
     const COMMAND: Command = Command::Rpc;
     const NAME: &'static str = "RPC";
 
-    fn pv_request(&self, order: ByteOrder) -> Vec<u8> {
+    fn pv_request(&self, order: ByteOrder) -> PvaResult<RpcRequest> {
         // pvxs serverget.cpp:369 calls from_wire_type_value (type+value); type-only fails.
-        let mut pv_req = Vec::new();
-        encode_type_desc(self.request_desc, order, &mut pv_req);
-        encode_pv_field(self.request_value, self.request_desc, order, &mut pv_req);
-        pv_req
+        let mut pv_request = Vec::new();
+        encode_type_desc(self.request_desc, order, &mut pv_request);
+        encode_pv_field(
+            self.request_value,
+            self.request_desc,
+            order,
+            &mut pv_request,
+        )?;
+        let arg = encode_rpc_exec_arg(&self.arg, order)?;
+        Ok(RpcRequest { pv_request, arg })
     }
 
     fn intro(_: Option<FieldDesc>) -> PvaResult<()> {
@@ -4829,7 +4859,7 @@ impl OneShotOp for OneShotRpc<'_> {
 
     fn exec_frame(
         &self,
-        _: &PvaCodec,
+        request: &RpcRequest,
         sid: u32,
         ioid: u32,
         order: ByteOrder,
@@ -4840,15 +4870,14 @@ impl OneShotOp for OneShotRpc<'_> {
         // argument descriptor then the value body *only when the arg is
         // valid*; a top-level null arg is the single 0xff null-type tag
         // with no body. `encode_rpc_exec_arg` owns that distinction.
-        let mut data = Vec::new();
-        data.put_u32(sid, order);
-        data.put_u32(ioid, order);
-        data.put_u8(0x00);
-        encode_rpc_exec_arg(&self.arg, order, &mut data);
-        let data_h = PvaHeader::application(false, order, Command::Rpc.code(), data.len() as u32);
-        let mut data_frame = Vec::with_capacity(8 + data.len());
+        let len = 9 + request.arg.len();
+        let data_h = PvaHeader::application(false, order, Command::Rpc.code(), len as u32);
+        let mut data_frame = Vec::with_capacity(8 + len);
         data_h.write_into(&mut data_frame);
-        data_frame.extend_from_slice(&data);
+        data_frame.put_u32(sid, order);
+        data_frame.put_u32(ioid, order);
+        data_frame.put_u8(0x00);
+        data_frame.extend_from_slice(&request.arg);
         Ok(data_frame)
     }
 
@@ -7350,7 +7379,8 @@ mod tests {
                 .push(("value".into(), PvField::StructureArray(vec![Some(whole)])));
             let wire = |v: &PvField| {
                 let mut out = Vec::new();
-                encode_pv_field_with_bitset(v, &intro, &changed, 0, ByteOrder::Little, &mut out);
+                encode_pv_field_with_bitset(v, &intro, &changed, 0, ByteOrder::Little, &mut out)
+                    .unwrap();
                 out
             };
             assert!(changed.get(intro.bit_for_path("value").unwrap()));
@@ -7855,7 +7885,7 @@ mod tests {
             // proves the assigned array is wire-valid, not merely typed.
             for order in [ByteOrder::Little, ByteOrder::Big] {
                 let mut buf = Vec::new();
-                encode_pv_field_with_bitset(&value, &intro, &changed, 0, order, &mut buf);
+                encode_pv_field_with_bitset(&value, &intro, &changed, 0, order, &mut buf).unwrap();
                 assert!(!buf.is_empty(), "typed delta encoded empty ({order:?})");
             }
         }
@@ -8110,7 +8140,7 @@ mod tests {
                 None,
             ]);
             let mut wire = Vec::new();
-            encode_pv_field(&sent, &field, ByteOrder::Little, &mut wire);
+            encode_pv_field(&sent, &field, ByteOrder::Little, &mut wire).unwrap();
             let got =
                 decode_pv_field(&field, &mut Cursor::new(&wire[..]), ByteOrder::Little).unwrap();
             let put = |path: &str, leaf| {
@@ -8177,7 +8207,7 @@ mod tests {
         fn wire(value: &PvField, desc: &FieldDesc, bits: &BitSet) -> [Vec<u8>; 2] {
             [ByteOrder::Little, ByteOrder::Big].map(|order| {
                 let mut out = Vec::new();
-                encode_pv_field_with_bitset(value, desc, bits, 0, order, &mut out);
+                encode_pv_field_with_bitset(value, desc, bits, 0, order, &mut out).unwrap();
                 out
             })
         }
@@ -8394,7 +8424,7 @@ mod tests {
         let (value, bits) = build_field_delta(&intro, &assignments).unwrap();
         let order = ByteOrder::Little;
         let mut wire = Vec::new();
-        encode_pv_field_with_bitset(&value, &intro, &bits, 0, order, &mut wire);
+        encode_pv_field_with_bitset(&value, &intro, &bits, 0, order, &mut wire).unwrap();
         let mut cur = Cursor::new(wire.as_slice());
         let sent = decode_pv_field_with_bitset(&intro, &bits, 0, &mut cur, order).unwrap();
         let PvField::Structure(root) = &sent else {
@@ -8789,7 +8819,7 @@ mod tests {
             let (value, bits) = build_field_delta(&intro, &[(path.into(), PutLeaf::Typed(pv))])?;
             let order = ByteOrder::Little;
             let mut wire = Vec::new();
-            encode_pv_field_with_bitset(&value, &intro, &bits, 0, order, &mut wire);
+            encode_pv_field_with_bitset(&value, &intro, &bits, 0, order, &mut wire).unwrap();
             let mut cur = Cursor::new(wire.as_slice());
             let sent = decode_pv_field_with_bitset(&intro, &bits, 0, &mut cur, order).unwrap();
             let PvField::Structure(root) = sent else {
@@ -8866,7 +8896,8 @@ mod tests {
                 &desc_of(name),
                 ByteOrder::Little,
                 &mut out,
-            );
+            )
+            .unwrap();
             Ok(out)
         };
         let int7 = || PvField::Scalar(ScalarValue::Int(7));
@@ -8921,7 +8952,8 @@ mod tests {
                 &union_desc,
                 ByteOrder::Little,
                 &mut out,
-            );
+            )
+            .unwrap();
             Ok(out)
         };
         let mut wrong = Vec::new();
@@ -8988,7 +9020,7 @@ mod tests {
     fn assert_round_trips(desc: &FieldDesc, value: &PvField) {
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let mut buf = Vec::new();
-            encode_pv_field(value, desc, order, &mut buf);
+            encode_pv_field(value, desc, order, &mut buf).unwrap();
             let mut cur = Cursor::new(buf.as_slice());
             let decoded = decode_pv_field(desc, &mut cur, order)
                 .unwrap_or_else(|e| panic!("decode failed ({order:?}): {e:?}"));
@@ -9502,11 +9534,11 @@ mod tests {
         for order in [ByteOrder::Little, ByteOrder::Big] {
             // Delta encode — what op_put_inner / op_put_value now emit.
             let mut delta = Vec::new();
-            encode_pv_field_with_bitset(&value, &desc, &changed, 0, order, &mut delta);
+            encode_pv_field_with_bitset(&value, &desc, &changed, 0, order, &mut delta).unwrap();
 
             // Full encode — the previous (buggy) emission.
             let mut full = Vec::new();
-            encode_pv_field(&value, &desc, order, &mut full);
+            encode_pv_field(&value, &desc, order, &mut full).unwrap();
 
             // The delta must be strictly smaller — siblings are omitted.
             assert!(
@@ -10148,8 +10180,7 @@ mod tests {
         // 0xff byte; clientget.cpp:307-311 omits the value body. The
         // server's decode_rpc_exec_arg reads exactly this as a
         // top-level null argument.
-        let mut out = Vec::new();
-        encode_rpc_exec_arg(&RpcArg::Null, ByteOrder::Little, &mut out);
+        let out = encode_rpc_exec_arg(&RpcArg::Null, ByteOrder::Little).unwrap();
         assert_eq!(
             out,
             vec![0xff],
@@ -10161,18 +10192,17 @@ mod tests {
     fn rpc_arg_typed_encodes_type_then_full_value() {
         let desc = FieldDesc::Scalar(ScalarType::Int);
         let value = PvField::Scalar(ScalarValue::Int(7));
-        let mut got = Vec::new();
-        encode_rpc_exec_arg(
+        let got = encode_rpc_exec_arg(
             &RpcArg::Typed {
                 desc: &desc,
                 value: &value,
             },
             ByteOrder::Little,
-            &mut got,
-        );
+        )
+        .unwrap();
         let mut want = Vec::new();
         encode_type_desc(&desc, ByteOrder::Little, &mut want);
-        encode_pv_field(&value, &desc, ByteOrder::Little, &mut want);
+        encode_pv_field(&value, &desc, ByteOrder::Little, &mut want).unwrap();
         assert_eq!(
             got, want,
             "typed RPC arg must serialize as type(arg) + full_value(arg)"
@@ -10190,20 +10220,18 @@ mod tests {
         // a different wire shape than a present `any` whose selected
         // value is null (variant tag 0x82, then the inner any-null
         // marker). Providers can tell the two apart.
-        let mut null_arg = Vec::new();
-        encode_rpc_exec_arg(&RpcArg::Null, ByteOrder::Little, &mut null_arg);
+        let null_arg = encode_rpc_exec_arg(&RpcArg::Null, ByteOrder::Little).unwrap();
 
         let variant_desc = FieldDesc::Variant;
         let variant_null = build_put_value(&FieldDesc::Variant, "").unwrap();
-        let mut any_arg = Vec::new();
-        encode_rpc_exec_arg(
+        let any_arg = encode_rpc_exec_arg(
             &RpcArg::Typed {
                 desc: &variant_desc,
                 value: &variant_null,
             },
             ByteOrder::Little,
-            &mut any_arg,
-        );
+        )
+        .unwrap();
 
         assert_eq!(null_arg, vec![0xff]);
         assert_ne!(

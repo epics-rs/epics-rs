@@ -544,7 +544,7 @@ mod tests {
             for value in [any, PvField::Structure(s)] {
                 let desc = value.descriptor();
                 let mut buf = Vec::new();
-                encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf);
+                encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf).unwrap();
                 let mut cur = std::io::Cursor::new(buf.as_slice());
                 assert_eq!(
                     decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap(),

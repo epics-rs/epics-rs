@@ -26,7 +26,8 @@ fn encode_array(items: Vec<ScalarValue>, st: ScalarType, order: ByteOrder) -> St
         &FieldDesc::ScalarArray(st),
         order,
         &mut out,
-    );
+    )
+    .unwrap();
     hex(&out)
 }
 

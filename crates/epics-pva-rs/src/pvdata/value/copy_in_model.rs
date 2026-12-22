@@ -8,10 +8,12 @@ use proptest::prelude::*;
 use super::field_copy::copy_in_field;
 use super::{ScalarCopy, Value, coerce_scalar};
 use crate::proto::{BitSet, ByteOrder};
-use crate::pvdata::encode::{decode_pv_field, default_value_for, encode_pv_field};
+use crate::pvdata::encode::{
+    decode_pv_field, default_value_for, encode_pv_field, encode_type_desc,
+};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, UnionItem, VariantValue,
-    value_matches_descriptor,
+    value_goes_as, value_matches_descriptor,
 };
 
 type Members = [(String, FieldDesc)];
@@ -275,6 +277,17 @@ fn same_kind(v: &PvField, d: &FieldDesc) -> bool {
 }
 
 fn is(v: &PvField, d: &FieldDesc) -> bool {
+    is_but(v, d, is)
+}
+
+/// [`is`], but that an `any` need only hold what goes out as its type.
+fn goes_as(v: &PvField, d: &FieldDesc) -> bool {
+    is_but(v, d, |v, d| {
+        matches!(v, PvField::Null) || on_wire(v, d).is_some()
+    })
+}
+
+fn is_but(v: &PvField, d: &FieldDesc, held: fn(&PvField, &FieldDesc) -> bool) -> bool {
     match (v, d) {
         (PvField::Null, d) => *d == FieldDesc::Variant,
         (PvField::ScalarArray(x), FieldDesc::ScalarArray(t)) => {
@@ -286,7 +299,7 @@ fn is(v: &PvField, d: &FieldDesc) -> bool {
             s.struct_id == *struct_id
                 && fields.iter().all(|(n, d)| {
                     let at = left.iter().position(|(m, _)| m == n);
-                    at.is_some_and(|at| is(&left.remove(at).1, d))
+                    at.is_some_and(|at| is_but(&left.remove(at).1, d, held))
                 })
                 && left.is_empty()
         }
@@ -299,10 +312,14 @@ fn is(v: &PvField, d: &FieldDesc) -> bool {
             *selector < 0
                 || variants
                     .get(*selector as usize)
-                    .is_some_and(|(_, d)| is(value, d))
+                    .is_some_and(|(_, d)| is_but(value, d, held))
         }
         (PvField::Variant(a), FieldDesc::Variant) => {
-            a.desc.as_ref().is_none_or(|d| is(&a.value, d))
+            let d = a.desc.clone().or_else(|| own_type(&a.value));
+            match d {
+                Some(d) => held(&a.value, &d),
+                None => matches!(a.value, PvField::Null),
+            }
         }
         (
             PvField::StructureArray(_) | PvField::UnionArray(_) | PvField::VariantArray(_),
@@ -315,7 +332,7 @@ fn is(v: &PvField, d: &FieldDesc) -> bool {
                 && elements(v)
                     .unwrap()
                     .iter()
-                    .all(|e| absent(e) || is(e, &element_of(d).unwrap()))
+                    .all(|e| absent(e) || is_but(e, &element_of(d).unwrap(), held))
         }
         _ => false,
     }
@@ -377,7 +394,7 @@ struct Given {
 }
 
 /// What a field of declared type `decl` that holds `v` passes. `Ok(None)` is
-/// null, `Err` an `any` not of the type it says.
+/// null, `Err` an `any` whose value a field of the type it says does not take.
 fn passes(v: &PvField, decl: Option<&FieldDesc>) -> Result<Option<Given>, ()> {
     let inner = |v: &PvField, decl: Option<FieldDesc>, arm| {
         // An `any` or a union types only a value that is one.
@@ -412,15 +429,13 @@ fn passes(v: &PvField, decl: Option<&FieldDesc>) -> Result<Option<Given>, ()> {
             Ok(inner(value, d, Some((i, variant_name.clone(), variants))))
         }
         PvField::Variant(a) => {
-            let Some(from) = a
-                .desc
-                .as_ref()
-                .and_then(|d| inner(&a.value, Some(d.clone()), None))
-            else {
-                return Ok(None);
+            let held = match &a.desc {
+                Some(d) if a.value != PvField::Null && !is(&a.value, d) => {
+                    copied(d, None, passes(&a.value, None)?).ok_or(())?
+                }
+                _ => a.value.clone(),
             };
-            let sound = from.decl.as_ref().is_none_or(|d| is(&from.v, d));
-            if sound { Ok(Some(from)) } else { Err(()) }
+            Ok(inner(&held, a.desc.clone(), None))
         }
         v => Ok(inner(v, decl.cloned(), None).map(|from| Given {
             raw: !matches!(v, PvField::Structure(_)),
@@ -612,7 +627,7 @@ fn into_union(variants: &Members, cur: Option<&PvField>, from: Option<Given>) ->
         let to = match counted_in {
             Some(m) => placed(&names(m), i, &names(variants)).or_else(|| first_alike(&m[i].1)),
             None => {
-                let is_of = |k: usize| is(&from.v, &variants[k].1);
+                let is_of = |k: usize| goes_as(&from.v, &variants[k].1);
                 if i < variants.len() && (name.is_empty() || variants[i].0 == name || is_of(i)) {
                     Some(i)
                 } else if name.is_empty() {
@@ -646,7 +661,7 @@ fn into_union(variants: &Members, cur: Option<&PvField>, from: Option<Given>) ->
 
 fn sent(v: &PvField, d: &FieldDesc) -> Vec<u8> {
     let mut out = Vec::new();
-    encode_pv_field(v, d, ByteOrder::Little, &mut out);
+    encode_pv_field(v, d, ByteOrder::Little, &mut out).unwrap();
     out
 }
 
@@ -841,6 +856,233 @@ fn check_assign(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
     .map_err(at)
 }
 
+/// What goes on the wire for `v` as a `d`: each part of it that fits as it
+/// is, the others as what they convert to.
+fn on_wire(v: &PvField, d: &FieldDesc) -> Option<PvField> {
+    if value_matches_descriptor(v, d).is_ok() {
+        return Some(v.clone());
+    }
+    let any = |a: &VariantValue| {
+        if a.value == PvField::Null {
+            return Some(VariantValue::null());
+        }
+        let d = a.desc.clone().or_else(|| own_type(&a.value))?;
+        Some(VariantValue {
+            value: on_wire(&a.value, &d)?,
+            desc: Some(d),
+        })
+    };
+    let row = |s: &PvStructure, struct_id: &str, fields: &Members| {
+        let mut out = PvStructure::new(struct_id);
+        for (i, (n, d)) in fields.iter().enumerate() {
+            let v = match paired(&names(fields), i, &names(&s.fields)) {
+                Some(k) => on_wire(&s.fields[k].1, d)?,
+                None => default_value_for(d),
+            };
+            out.fields.push((n.clone(), v));
+        }
+        let placed = |i| paired(&names(&s.fields), i, &names(fields)).is_some();
+        (0..s.fields.len()).all(placed).then_some(out)
+    };
+    match (v, d) {
+        (PvField::Structure(s), FieldDesc::Structure { struct_id, fields }) => {
+            return row(s, struct_id, fields).map(PvField::Structure);
+        }
+        (PvField::StructureArray(rows), FieldDesc::StructureArray { struct_id, fields }) => {
+            let rows = rows.iter().map(|s| match s {
+                Some(s) => row(s, struct_id, fields).map(Some),
+                None => Some(None),
+            });
+            return rows.collect::<Option<_>>().map(PvField::StructureArray);
+        }
+        (
+            PvField::Union {
+                selector,
+                variant_name,
+                value,
+            },
+            FieldDesc::Union { variants, .. },
+        ) => {
+            if **value == PvField::Null {
+                return Some(default_value_for(d));
+            }
+            if let Some((n, d)) = variants.get(*selector as usize)
+                && (variant_name.is_empty() || variant_name == n || goes_as(value, d))
+            {
+                return Some(PvField::Union {
+                    selector: *selector,
+                    variant_name: n.clone(),
+                    value: Box::new(on_wire(value, d)?),
+                });
+            }
+        }
+        (PvField::UnionArray(items), FieldDesc::UnionArray { .. }) => {
+            let one = element_of(d).unwrap();
+            let items = items.iter().map(|e| {
+                let Some(e) = e else { return Some(None) };
+                let held = PvField::Union {
+                    selector: e.selector,
+                    variant_name: e.variant_name.clone(),
+                    value: Box::new(e.value.clone()),
+                };
+                match on_wire(&held, &one)? {
+                    PvField::Union {
+                        selector,
+                        variant_name,
+                        value,
+                    } => Some(Some(UnionItem {
+                        selector,
+                        variant_name,
+                        value: *value,
+                    })),
+                    _ => None,
+                }
+            });
+            return items.collect::<Option<_>>().map(PvField::UnionArray);
+        }
+        (PvField::Variant(a), FieldDesc::Variant) => {
+            return any(a).map(|a| PvField::Variant(Box::new(a)));
+        }
+        (PvField::VariantArray(items), FieldDesc::VariantArray) => {
+            let items = items.iter().map(|a| match a {
+                Some(a) => any(a).map(Some),
+                None => Some(None),
+            });
+            return items.collect::<Option<_>>().map(PvField::VariantArray);
+        }
+        _ => {}
+    }
+    copied(d, None, passes(v, None).ok()?)
+}
+
+/// A value goes on the wire when it fits its type or converts to it, as what
+/// it fits or converts to; one that does neither leaves the buffer as it was.
+fn check_encode(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
+    let mut g = Gen {
+        choices: choices.iter(),
+        mistyped,
+    };
+    let src_ty = g.ty(3);
+    let dst = match g.pick(3) {
+        0 | 1 => src_ty.clone(),
+        _ => g.ty(3),
+    };
+    let src = g.value(&src_ty, 3);
+    let input = format!("{src:?}\n as {dst}");
+    let fail = |what: &str| Err(TestCaseError::fail(format!("{what}\n{input}")));
+
+    let want = on_wire(&src, &dst);
+    let mut out = vec![0xA5];
+    let got = encode_pv_field(&src, &dst, ByteOrder::Little, &mut out);
+    let Some(want) = want else {
+        prop_assert_eq!(out, [0xA5], "sent, but does not convert\n{}", input);
+        prop_assert!(got.is_err());
+        return Ok(());
+    };
+    if let Err(e) = got {
+        return fail(&format!("goes as {want:?}, but {e}"));
+    }
+    let mut rest = Cursor::new(&out[1..]);
+    let back = decode_pv_field(&dst, &mut rest, ByteOrder::Little).unwrap();
+    prop_assert_eq!(rest.position() as usize, out.len() - 1);
+    if sent(&want, &dst) != out[1..] || sent(&back, &dst) != out[1..] {
+        return fail(&format!("goes as {want:?}, sent {back:?}"));
+    }
+    prop_assert!(is(&back, &dst), "{:?} is not of its type\n{}", back, input);
+    Ok(())
+}
+
+/// An `any` of type T holding v goes out as T and then as a member of type T
+/// holding v does, or neither goes, wherever the `any` is.
+fn check_any(choices: &[u8], mistyped: usize) -> Result<(), TestCaseError> {
+    let mut g = Gen {
+        choices: choices.iter(),
+        mistyped,
+    };
+    let d = g.ty(3);
+    let v = g.value(&d, 3);
+    if v == PvField::Null {
+        return Ok(());
+    }
+    let encoded = |v: &PvField, d: &FieldDesc| {
+        let mut out = Vec::new();
+        let sent = encode_pv_field(v, d, ByteOrder::Little, &mut out);
+        sent.ok().map(|()| out)
+    };
+    let typed = |d: &FieldDesc, body: Vec<u8>| {
+        let mut out = Vec::new();
+        encode_type_desc(d, ByteOrder::Little, &mut out);
+        out.extend(body);
+        out
+    };
+    let any = VariantValue {
+        desc: Some(d.clone()),
+        value: v.clone(),
+    };
+    let one = PvField::Variant(Box::new(any.clone()));
+    let mut row = PvStructure::new("");
+    row.fields.push(("a".into(), one.clone()));
+    let member = vec![("a".to_string(), FieldDesc::Variant)];
+    let nested = VariantValue {
+        desc: Some(FieldDesc::Variant),
+        value: one.clone(),
+    };
+
+    // A put into a member looks each name up, so it takes a repeated one the
+    // encoder refuses.
+    let sent = encoded(&v, &d).map(|body| typed(&d, body));
+    let put = copy_in_field(&d, None, None, &v).and_then(|v| encoded(&v, &d));
+    let put = put.map(|body| typed(&d, body));
+    let after = |head: &[u8]| {
+        let after = |w: &Vec<u8>| [head, w].concat();
+        [sent.as_ref().map(after), put.as_ref().map(after)]
+    };
+    let nested_head = typed(&FieldDesc::Variant, Vec::new());
+    let (struct_id, fields) = (String::new(), member.clone().into());
+    let cases = [
+        (one.clone(), FieldDesc::Variant, after(&[])),
+        (
+            PvField::Variant(Box::new(nested)),
+            FieldDesc::Variant,
+            after(&nested_head),
+        ),
+        (
+            PvField::VariantArray(vec![Some(any)]),
+            FieldDesc::VariantArray,
+            after(&[1, 1]),
+        ),
+        (
+            PvField::Structure(row),
+            FieldDesc::Structure { struct_id, fields },
+            after(&[]),
+        ),
+        (
+            PvField::Union {
+                selector: 0,
+                variant_name: "a".into(),
+                value: Box::new(one),
+            },
+            FieldDesc::Union {
+                struct_id: String::new(),
+                variants: member,
+            },
+            after(&[0]),
+        ),
+    ];
+    for (v, d, [sent, put]) in cases {
+        prop_assert_eq!(&encoded(&v, &d), &sent, "sent: {:?}", v);
+        let stored = copy_in_field(&d, None, None, &v).and_then(|v| encoded(&v, &d));
+        prop_assert_eq!(&stored, &put, "put, then sent: {:?}", v);
+        prop_assert_eq!(
+            value_goes_as(&v, &d).is_ok(),
+            sent.is_some(),
+            "fits: {:?}",
+            v
+        );
+    }
+    Ok(())
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { failure_persistence: None, ..ProptestConfig::with_cases(20_000) })]
 
@@ -850,6 +1092,29 @@ proptest! {
     ) {
         check_copy(&choices, 0)?;
         check_assign(&choices, 0)?;
+    }
+
+    #[test]
+    fn a_value_encodes_when_it_fits_or_converts(
+        choices in proptest::collection::vec(any::<u8>(), 0..160),
+    ) {
+        check_encode(&choices, 0)?;
+    }
+
+    #[test]
+    fn an_any_goes_out_as_a_member_of_its_type(
+        choices in proptest::collection::vec(any::<u8>(), 0..160),
+        mistyped in 2usize..12,
+    ) {
+        check_any(&choices, mistyped)?;
+    }
+
+    #[test]
+    fn a_mistyped_value_encodes_when_it_fits_or_converts(
+        choices in proptest::collection::vec(any::<u8>(), 0..160),
+        mistyped in 3usize..12,
+    ) {
+        check_encode(&choices, mistyped)?;
     }
 
     #[test]

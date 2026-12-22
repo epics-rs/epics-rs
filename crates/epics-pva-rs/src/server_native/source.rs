@@ -4303,7 +4303,8 @@ mod tests {
                     0,
                     event.byte_order,
                     &mut body,
-                );
+                )
+                .unwrap();
                 crate::proto::BitSet::new().write_into(event.byte_order, &mut body);
                 event.body_bytes = body.into();
             }
@@ -4643,7 +4644,8 @@ mod tests {
                 0,
                 ByteOrder::Little,
                 &mut body,
-            );
+            )
+            .unwrap();
             BitSet::new().write_into(ByteOrder::Little, &mut body);
             RawMonitorEvent {
                 body_bytes: body.into(),

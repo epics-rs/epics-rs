@@ -2215,7 +2215,8 @@ async fn ex_r7_unadvertised_auth_reverts_credential_to_anonymous() {
     payload.put_u16(0, order);
     encode_string_into("x509", order, &mut payload);
     epics_pva_rs::pvdata::encode::encode_type_desc(&auth_desc, order, &mut payload);
-    epics_pva_rs::pvdata::encode::encode_pv_field(&auth_val, &auth_desc, order, &mut payload);
+    epics_pva_rs::pvdata::encode::encode_pv_field(&auth_val, &auth_desc, order, &mut payload)
+        .unwrap();
     let h_req = PvaHeader::application(
         false,
         order,
@@ -2406,7 +2407,8 @@ async fn r70_ca_without_user_falls_back_to_anonymous() {
     payload.put_u16(0, order);
     encode_string_into("ca", order, &mut payload);
     epics_pva_rs::pvdata::encode::encode_type_desc(&auth_desc, order, &mut payload);
-    epics_pva_rs::pvdata::encode::encode_pv_field(&auth_val, &auth_desc, order, &mut payload);
+    epics_pva_rs::pvdata::encode::encode_pv_field(&auth_val, &auth_desc, order, &mut payload)
+        .unwrap();
     let h_req = PvaHeader::application(
         false,
         order,

@@ -16,7 +16,7 @@
 //! caller need not append anything after the body.
 
 use crate::proto::ByteOrder;
-use crate::pvdata::encode::encode_type_desc;
+use crate::pvdata::encode::{EncodeError, encode_type_desc};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
 
 /// Build a pvRequest selecting `fields` at the top level of "field(...)".
@@ -371,8 +371,8 @@ impl RawPvRequest {
 
     /// Encode to wire-format pvRequest bytes: the type descriptor
     /// followed by the full value, exactly as [`PvRequestExpr::encode`]
-    /// does for the assembled path.
-    pub fn encode(&self, big_endian: bool) -> Vec<u8> {
+    /// does for the assembled path. `Err` when the value is not of the type.
+    pub fn encode(&self, big_endian: bool) -> Result<Vec<u8>, EncodeError> {
         let order = if big_endian {
             ByteOrder::Big
         } else {
@@ -380,8 +380,8 @@ impl RawPvRequest {
         };
         let mut out = Vec::new();
         encode_type_desc(&self.desc, order, &mut out);
-        crate::pvdata::encode::encode_pv_field(&self.value, &self.desc, order, &mut out);
-        out
+        crate::pvdata::encode::encode_pv_field(&self.value, &self.desc, order, &mut out)?;
+        Ok(out)
     }
 }
 
@@ -524,7 +524,8 @@ impl PvRequestExpr {
         let (desc, value) = self.request();
         let mut out = Vec::new();
         encode_type_desc(&desc, order, &mut out);
-        crate::pvdata::encode::encode_pv_field(&value, &desc, order, &mut out);
+        crate::pvdata::encode::encode_pv_field(&value, &desc, order, &mut out)
+            .expect("an expression's value is of the type built with it");
         out
     }
 

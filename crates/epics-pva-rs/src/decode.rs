@@ -2065,7 +2065,8 @@ mod tests {
             0,
             order,
             &mut payload,
-        );
+        )
+        .unwrap();
         payload.extend_from_slice(&BitSet::new().encode(order));
         Frame {
             header: PvaHeader::application(
@@ -2238,7 +2239,8 @@ mod tests {
             0,
             order,
             &mut payload,
-        );
+        )
+        .unwrap();
         let mut overrun = BitSet::new();
         overrun.set(1);
         payload.extend_from_slice(&overrun.encode(order));
@@ -2344,7 +2346,8 @@ mod tests {
             0,
             order,
             &mut payload,
-        );
+        )
+        .unwrap();
 
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
         let frame = Frame {

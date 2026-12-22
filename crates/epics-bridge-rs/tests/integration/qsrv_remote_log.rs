@@ -245,7 +245,7 @@ fn pv_request_with_options(options: &[(&str, PvField)]) -> Vec<u8> {
     let desc = value.descriptor();
     let mut out = Vec::new();
     encode_type_desc(&desc, ORDER, &mut out);
-    encode_pv_field(&value, &desc, ORDER, &mut out);
+    encode_pv_field(&value, &desc, ORDER, &mut out).unwrap();
     out
 }
 
@@ -276,7 +276,7 @@ fn put_all_marked(
     let changed = BitSet::all_set(desc.total_bits());
     let mut data = Vec::new();
     changed.write_into(ORDER, &mut data);
-    encode_pv_field_with_bitset(&value, desc, &changed, 0, ORDER, &mut data);
+    encode_pv_field_with_bitset(&value, desc, &changed, 0, ORDER, &mut data).unwrap();
     let frame = codec.build_put(sid, ioid, &data);
     reader.send(&frame);
 }

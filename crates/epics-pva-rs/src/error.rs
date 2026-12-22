@@ -184,6 +184,12 @@ pub mod errors {
 
 // --- Discrete → PvaError promotions ------------------------------
 
+impl From<crate::pvdata::encode::EncodeError> for PvaError {
+    fn from(e: crate::pvdata::encode::EncodeError) -> Self {
+        PvaError::InvalidValue(e.to_string())
+    }
+}
+
 impl From<errors::Disconnect> for PvaError {
     fn from(_: errors::Disconnect) -> Self {
         // Reason is dropped on enum promotion; callers needing the

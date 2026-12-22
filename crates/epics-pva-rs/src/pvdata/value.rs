@@ -22,7 +22,6 @@
 //! - Type coercion supports the common cases (int↔float↔string) but not
 //!   the full pvData conversion matrix.
 
-#[cfg(feature = "client")]
 pub(super) mod field_copy;
 
 use std::borrow::Cow;
@@ -561,15 +560,14 @@ impl<'a> Assign<'a, '_> {
         dst_desc: &FieldDesc,
         dst: Option<&mut PvField>,
     ) -> Result<(), ValueError> {
-        let out = Src::of(Some(src_desc), src)
-            .and_then(|src| copy_in(dst_desc, dst.as_deref(), src))
-            .map_err(|miss| match miss {
-                Miss::NoField => ValueError::NoField(self.path.join(".")),
-                Miss::NoConvert => ValueError::NoConvert {
-                    path: self.path.join("."),
-                    target: dst_desc.to_string(),
-                },
-            })?;
+        let ty = Ty::of(Some(src_desc), src);
+        let out = copy_field(dst_desc, dst.as_deref(), ty, src).map_err(|miss| match miss {
+            Miss::NoField => ValueError::NoField(self.path.join(".")),
+            Miss::NoConvert => ValueError::NoConvert {
+                path: self.path.join("."),
+                target: dst_desc.to_string(),
+            },
+        })?;
         if let Some(dst) = dst {
             *dst = out;
         }
@@ -1034,7 +1032,7 @@ impl<'a> Member<'a> {
             return counterpart(&mut Pairing::default(), decl, i, variants)
                 .or_else(|| first_of_type(variants, &decl[i].1));
         }
-        let is_of = |i: usize| super::value_matches_descriptor(self.value, &variants[i].1).is_ok();
+        let is_of = |i: usize| super::value_goes_as(self.value, &variants[i].1).is_ok();
         let is_named = |i: usize| variants[i].0 == self.name;
         if i < variants.len() && (self.name.is_empty() || is_named(i) || is_of(i)) {
             return Some(i);
@@ -1070,43 +1068,6 @@ fn counterpart<A, B>(
 }
 
 impl<'a> Src<'a> {
-    fn of(decl: Option<&'a FieldDesc>, v: &'a PvField) -> Result<Self, Miss> {
-        Self::typed(Ty::of(decl, v), v)
-    }
-
-    fn typed(ty: Ty<'a>, v: &'a PvField) -> Result<Self, Miss> {
-        Ok(match v {
-            PvField::Null => Src::Null,
-            PvField::Structure(s) => Src::Struct(ty, s),
-            PvField::Union {
-                selector,
-                variant_name,
-                value,
-            } => {
-                let variants = match ty.declared() {
-                    Some(FieldDesc::Union { variants, .. }) => Some(&variants[..]),
-                    _ => None,
-                };
-                Member::of(ty, variants, *selector, variant_name, value)
-            }
-            PvField::Variant(vv) => Src::any(ty, vv)?,
-            _ => Src::Plain(ty, v),
-        })
-    }
-
-    /// What an `any`, or an element of an `any[]`, of type `ty` passes: the
-    /// value it holds, which must be of the type it declares, or null
-    /// without either.
-    fn any(ty: Ty<'a>, vv: &'a VariantValue) -> Result<Self, Miss> {
-        if matches!(vv.value, PvField::Null) || vv.desc.is_none() {
-            return Ok(Src::Null);
-        }
-        match ty.part(vv.desc.as_ref(), &vv.value) {
-            Ty::Not(_) => Err(Miss::NoConvert),
-            ty => Ok(Src::held(ty, &vv.value)),
-        }
-    }
-
     fn held(ty: Ty<'a>, v: &'a PvField) -> Self {
         match v {
             PvField::Null => Src::Null,
@@ -1136,32 +1097,51 @@ impl<'a> Src<'a> {
     }
 }
 
-/// The type of a value with no declared type, an array's that of its first
-/// element. A null `any` is still of type `any`.
-fn type_of(v: &PvField) -> Option<FieldDesc> {
-    match v {
-        PvField::Variant(_) => Some(FieldDesc::Variant),
-        PvField::Structure(s) => struct_type(s),
-        PvField::StructureArray(items) => match struct_type(items.iter().flatten().next()?)? {
-            FieldDesc::Structure { struct_id, fields } => {
-                Some(FieldDesc::StructureArray { struct_id, fields })
-            }
-            _ => None,
-        },
-        _ => v.wire_descriptor(),
-    }
+/// [`copy_in`] of the field `v` of type `ty`: a structure, or what a union
+/// or an `any` holds, passes as a typed value.
+fn copy_field(
+    dst: &FieldDesc,
+    cur: Option<&PvField>,
+    ty: Ty<'_>,
+    v: &PvField,
+) -> Result<PvField, Miss> {
+    let src = match v {
+        PvField::Null => Src::Null,
+        PvField::Structure(s) => Src::Struct(ty, s),
+        PvField::Union {
+            selector,
+            variant_name,
+            value,
+        } => {
+            let variants = match ty.declared() {
+                Some(FieldDesc::Union { variants, .. }) => Some(&variants[..]),
+                _ => None,
+            };
+            Member::of(ty, variants, *selector, variant_name, value)
+        }
+        PvField::Variant(any) => return with_held(ty, any, |src| copy_in(dst, cur, src)),
+        _ => Src::Plain(ty, v),
+    };
+    copy_in(dst, cur, src)
 }
 
-fn struct_type(s: &PvStructure) -> Option<FieldDesc> {
-    let fields = s
-        .fields
-        .iter()
-        .map(|(n, f)| Some((n.clone(), type_of(f)?)))
-        .collect::<Option<Vec<_>>>()?;
-    Some(FieldDesc::Structure {
-        struct_id: s.struct_id.clone(),
-        fields: fields.into(),
-    })
+/// `f` of what an `any`, or an element of an `any[]`, of type `ty` holds, as
+/// a field of the type the `any` declares takes it.
+fn with_held<T>(
+    ty: Ty<'_>,
+    any: &VariantValue,
+    f: impl FnOnce(Src<'_>) -> Result<T, Miss>,
+) -> Result<T, Miss> {
+    let v = &any.value;
+    let d = match &any.desc {
+        Some(d) if !matches!(v, PvField::Null) => d,
+        _ => return f(Src::held(Ty::Own, v)),
+    };
+    if matches!(ty, Ty::Is(_)) || super::value_matches_descriptor(v, d).is_ok() {
+        return f(Src::held(Ty::Is(d), v));
+    }
+    let v = field_copy::copied_in(d, None, None, v).ok_or(Miss::NoConvert)?;
+    f(Src::held(Ty::Is(d), &v))
 }
 
 /// pvxs `Value::copyIn` of `src` into a field of type `dst` holding `cur`
@@ -1323,7 +1303,7 @@ fn of_type(src: Src<'_>, ty: &FieldDesc) -> Result<PvField, Miss> {
             if is_one(t) || super::value_matches_descriptor(v, ty).is_ok() {
                 return Ok(v.clone());
             }
-            copy_in(ty, None, Src::typed(t, v)?)
+            copy_field(ty, None, t, v)
         }
         src => copy_in(ty, None, src),
     }
@@ -1360,8 +1340,7 @@ fn struct_in(
     for (i, (_, value)) in src.fields.iter().enumerate() {
         let to = counterpart(&mut placed, &src.fields, i, fields).ok_or(Miss::NoField)?;
         let d = typed.find(&src.fields, i, decl).map(|at| &decl[at].1);
-        let value = Src::typed(ty.part(d, value), value)?;
-        out[to].1 = copy_in(&fields[to].1, Some(&out[to].1), value)?;
+        out[to].1 = copy_field(&fields[to].1, Some(&out[to].1), ty.part(d, value), value)?;
     }
     Ok(PvStructure {
         struct_id: struct_id.to_string(),
@@ -1407,7 +1386,7 @@ fn union_in(
         }
         Src::Member(m) => {
             let i = m.index_in(variants).ok_or(Miss::NoConvert)?;
-            copy_in(&variants[i].1, None, Src::typed(m.ty, m.value)?).map(|v| select(i, v))
+            copy_field(&variants[i].1, None, m.ty, m.value).map(|v| select(i, v))
         }
         Src::Struct(..) | Src::Held(..) => {
             let ty = src.ty().ok_or(Miss::NoConvert)?;
@@ -1471,11 +1450,9 @@ fn map_elems<T>(
         }
         PvField::VariantArray(items) => items
             .iter()
-            .map(|it| {
-                f(match it {
-                    Some(vv) => Src::any(ty, vv)?,
-                    None => Src::Null,
-                })
+            .map(|it| match it {
+                Some(any) => with_held(ty, any, &mut f),
+                None => f(Src::Null),
             })
             .collect(),
         _ => Err(Miss::NoConvert),

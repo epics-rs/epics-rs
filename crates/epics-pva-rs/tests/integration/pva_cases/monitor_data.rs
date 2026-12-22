@@ -40,7 +40,7 @@ fn golden_pvxs_monitor_whole_struct_bit0_emits_all_fields() {
     let mut bs = BitSet::new();
     bs.set(0);
     let mut out = Vec::new();
-    encode_pv_field_with_bitset(&val, &desc, &bs, 0, ByteOrder::Big, &mut out);
+    encode_pv_field_with_bitset(&val, &desc, &bs, 0, ByteOrder::Big, &mut out).unwrap();
     assert_eq!(hex(&out), "01020304", "whole-struct bit → all leaves");
 }
 
@@ -52,6 +52,6 @@ fn golden_pvxs_monitor_empty_bitset_emits_no_leaves() {
     let (desc, val) = one_int_struct();
     let bs = BitSet::new();
     let mut out = Vec::new();
-    encode_pv_field_with_bitset(&val, &desc, &bs, 0, ByteOrder::Big, &mut out);
+    encode_pv_field_with_bitset(&val, &desc, &bs, 0, ByteOrder::Big, &mut out).unwrap();
     assert!(out.is_empty(), "expected empty body, got {}", hex(&out));
 }

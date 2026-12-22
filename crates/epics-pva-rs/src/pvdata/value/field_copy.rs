@@ -1,16 +1,17 @@
-//! pvxs `Value::copyIn` into a field, for the client's put.
+//! pvxs `Value::copyIn` into a field.
 
 use std::borrow::Cow;
 
-use super::{Src, Ty, copy_in};
+use super::{Ty, copy_field};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, value_matches_descriptor};
 
 /// pvxs `Value::copyIn` of `src`, of type `src_ty`, into a field of type
 /// `dst`, not a structure, that holds `cur` (`data.cpp:544-729`): a union
 /// holding a member takes a scalar or array into it (`:724-727`). `None` is
 /// its `NoConvert`. A union, `any` or structure is copied in as the value
-/// it holds ([`Src::of`]). An undeclared `src` is of type `dst` when it is
+/// it holds ([`copy_field`]). An undeclared `src` is of type `dst` when it is
 /// a value of it, else of the type its value names.
+#[cfg(any(feature = "client", test))]
 pub(crate) fn copy_in_field(
     dst: &FieldDesc,
     cur: Option<&PvField>,
@@ -20,7 +21,7 @@ pub(crate) fn copy_in_field(
     copied_in(dst, cur, src_ty, src).map(Cow::into_owned)
 }
 
-/// [`copy_in_field`], borrowing `src` when it copies in as itself.
+/// `copy_in_field`, borrowing `src` when it copies in as itself.
 pub(crate) fn copied_in<'a>(
     dst: &FieldDesc,
     cur: Option<&PvField>,
@@ -40,8 +41,7 @@ pub(crate) fn copied_in<'a>(
             _ => Ty::Own,
         },
     };
-    let copied = Src::typed(ty, src).and_then(|src| copy_in(dst, cur, src));
-    copied.ok().map(Cow::Owned)
+    copy_field(dst, cur, ty, src).ok().map(Cow::Owned)
 }
 
 /// Whether `v`, of type `d`, copies into a field of type `d` as itself:
@@ -418,10 +418,10 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
-    /// An `any` holding another type than it declares is no value of
-    /// either: nothing takes it, where the encoder would send a default.
+    /// An `any` whose value does not convert to the type it declares is no
+    /// value of either.
     #[test]
-    fn copy_in_field_refuses_an_any_not_holding_its_type() {
+    fn copy_in_field_refuses_an_any_whose_value_is_not_of_its_type() {
         let any = VariantValue {
             desc: Some(FieldDesc::Scalar(ScalarType::Double)),
             value: PvField::Scalar(ScalarValue::String("abc".into())),
@@ -450,6 +450,16 @@ mod tests {
         ] {
             assert_eq!(copy_in_field(&dst, None, None, src), None, "{dst}");
         }
+        let double = |value| {
+            PvField::Variant(Box::new(VariantValue {
+                desc: Some(FieldDesc::Scalar(ScalarType::Double)),
+                value,
+            }))
+        };
+        assert_eq!(
+            copy_in_field(&FieldDesc::Variant, None, None, &double(int(5))),
+            Some(double(PvField::Scalar(ScalarValue::Double(5.0))))
+        );
         let typed_null = Some(VariantValue {
             desc: Some(FieldDesc::Scalar(ScalarType::Double)),
             value: PvField::Null,

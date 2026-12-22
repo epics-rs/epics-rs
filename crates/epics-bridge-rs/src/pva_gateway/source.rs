@@ -4832,7 +4832,8 @@ ASG(DEFAULT) {
                 0,
                 ByteOrder::Little,
                 &mut body,
-            );
+            )
+            .unwrap();
             bytes::Bytes::from(body)
         };
         let value_of = |v: &PvField| match v {

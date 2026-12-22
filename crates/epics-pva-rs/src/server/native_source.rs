@@ -6591,8 +6591,7 @@ ASG(LOCKED) {
     }
 
     /// The GET reply frames a flat read into the bytes it frames the tree
-    /// read into, for every NT shape and request mask, and the flat read
-    /// passes the type gate the tree read passes.
+    /// read into, for every NT shape and request mask.
     #[epics_macros_rs::epics_test]
     async fn a_flat_read_frames_as_the_tree_read() {
         use crate::proto::ByteOrder;
@@ -6687,7 +6686,7 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
             else {
                 panic!("{name}: a record read is flat");
             };
-            assert!(flat.fits(&Arc::new(desc.clone())), "{name}");
+            assert!(flat.lays_out(&Arc::new(desc.clone())), "{name}");
             let tree = source
                 .read_checked(check(name).await, ctx.clone())
                 .await
@@ -6695,7 +6694,8 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
             // Bytes, not `==`: the unset alarm limits are NaN.
             let whole = |v: &PvField| {
                 let mut out = Vec::new();
-                crate::pvdata::encode::encode_pv_field(v, &desc, ByteOrder::Little, &mut out);
+                crate::pvdata::encode::encode_pv_field(v, &desc, ByteOrder::Little, &mut out)
+                    .unwrap();
                 out
             };
             assert_eq!(whole(&flat.to_tree()), whole(&tree.value), "{name}");
@@ -6711,10 +6711,11 @@ record(mbbi, "FL:MB") { field(ZRST, "zero") field(ONST, "one") field(VAL, "1") }
                     let want_bits = marked_wire_changed_bitset(&desc, &marked, &mask);
                     let want = frame(&want_bits, order, &|out| {
                         encode_pv_field_with_bitset(&tree.value, &desc, &want_bits, 0, order, out)
+                            .unwrap()
                     });
                     let got_bits = flat.wire_changed(&mask);
                     let got = frame(&got_bits, order, &|out| {
-                        flat.encode_with_bitset(&got_bits, order, out)
+                        flat.encode_with_bitset(&got_bits, order, out).unwrap()
                     });
                     assert_eq!(got, want, "{name} {req:?} {order:?}");
                     let back_bits = marked_wire_changed_bitset(

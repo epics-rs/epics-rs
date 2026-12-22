@@ -214,7 +214,8 @@ async fn serve_conn(
                         _ => (bits(&[]), value(0.0, 0)),
                     };
                     marked.write_into(ORDER, &mut p);
-                    encode_pv_field_with_bitset(&delta, &desc(), &marked, 0, ORDER, &mut p);
+                    encode_pv_field_with_bitset(&delta, &desc(), &marked, 0, ORDER, &mut p)
+                        .unwrap();
                 } else {
                     let mut cur = Cursor::new(&payload[9..]);
                     let changed = BitSet::decode(&mut cur, ORDER).expect("changed bitset");
@@ -286,7 +287,10 @@ async fn n_puts_on_one_session_ride_one_op() {
     let Seen::PutInit { ioid, pv_request } = next(&mut seen).await else {
         panic!("expected the PUT INIT first");
     };
-    assert_eq!(pv_request, encode_pv_request_value(&request, ORDER));
+    assert_eq!(
+        pv_request,
+        encode_pv_request_value(&request, ORDER).unwrap()
+    );
     for v in [1.0f64, 2.0, 3.0] {
         assert_eq!(
             next(&mut seen).await,

@@ -61,7 +61,8 @@ fn update_body(value: f64) -> Vec<u8> {
         0,
         ORDER,
         &mut body,
-    );
+    )
+    .unwrap();
     body.extend_from_slice(&BitSet::new().encode(ORDER));
     body
 }

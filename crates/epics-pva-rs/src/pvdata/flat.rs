@@ -7,9 +7,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
-use super::encode::{default_value_for, encode_pv_field};
+use super::encode::{EncodeError, default_value_for, encode_pv_field};
 use super::value_check::Pairing;
-use super::{FieldDesc, PvField, PvStructure, value_matches_descriptor};
+use super::{FieldDesc, PvField, PvStructure};
 use crate::proto::{BitSet, ByteOrder};
 
 struct Node {
@@ -343,16 +343,10 @@ impl FlatValue {
         self.slot_mut(i)
     }
 
-    /// Whether the server's tree gate,
-    /// [`value_matches_descriptor`]`(&self.to_tree(), desc)`, admits this
-    /// value: its type lays `desc` out and every leaf meets its descriptor.
-    pub(crate) fn fits(&self, desc: &Arc<FieldDesc>) -> bool {
+    /// Whether this value's type lays `desc` out, so that its changed bits
+    /// and slots are `desc`'s.
+    pub(crate) fn lays_out(&self, desc: &Arc<FieldDesc>) -> bool {
         self.ty.describes(desc)
-            && self.ty.nodes.iter().zip(&self.slots).all(|(n, v)| {
-                n.leaf
-                    .as_ref()
-                    .is_none_or(|leaf| value_matches_descriptor(v, leaf).is_ok())
-            })
     }
 
     pub(crate) fn wire_changed(&self, mask: &BitSet) -> BitSet {
@@ -360,11 +354,25 @@ impl FlatValue {
     }
 
     /// Serialize the leaves `bits` selects, the bytes
-    /// `encode_pv_field_with_bitset` writes for [`Self::to_tree`].
-    pub(crate) fn encode_with_bitset(&self, bits: &BitSet, order: ByteOrder, out: &mut Vec<u8>) {
+    /// `encode_pv_field_with_bitset` writes for [`Self::to_tree`], or its
+    /// error, with `out` as it was.
+    pub(crate) fn encode_with_bitset(
+        &self,
+        bits: &BitSet,
+        order: ByteOrder,
+        out: &mut Vec<u8>,
+    ) -> Result<(), EncodeError> {
+        let start = out.len();
         for (i, leaf) in self.ty.selected(bits) {
-            encode_pv_field(&self.slots[i], leaf, order, out);
+            encode_pv_field(&self.slots[i], leaf, order, out).map_err(|e| {
+                out.truncate(start);
+                match self.ty.lookup.iter().find(|(_, at)| **at == i) {
+                    Some((path, _)) => e.within(path),
+                    None => e,
+                }
+            })?;
         }
+        Ok(())
     }
 }
 
@@ -375,7 +383,7 @@ mod tests {
         canonical_changed_bitset, changed_bitset_paths, encode_pv_field_with_bitset,
         marked_wire_changed_bitset,
     };
-    use crate::pvdata::{ScalarType, ScalarValue};
+    use crate::pvdata::{ScalarType, ScalarValue, value_matches_descriptor};
 
     fn desc() -> Arc<FieldDesc> {
         Arc::new(FieldDesc::Structure {
@@ -499,7 +507,7 @@ mod tests {
         let d = desc();
         let ty = FlatType::new(d.clone());
         let mut flat = FlatValue::new(ty.clone());
-        assert!(flat.fits(&d));
+        assert!(flat.lays_out(&d));
         for (path, v) in [
             ("value", PvField::Scalar(ScalarValue::Double(2.5))),
             ("alarm.severity", PvField::Scalar(ScalarValue::Int(3))),
@@ -518,23 +526,39 @@ mod tests {
             for m in 0u32..(1 << ty.nodes.len()) {
                 let bs = bits(ty.nodes.len(), m);
                 let mut a = Vec::new();
-                encode_pv_field_with_bitset(&tree, &d, &bs, 0, o, &mut a);
+                encode_pv_field_with_bitset(&tree, &d, &bs, 0, o, &mut a).unwrap();
                 let mut b = Vec::new();
-                flat.encode_with_bitset(&bs, o, &mut b);
+                flat.encode_with_bitset(&bs, o, &mut b).unwrap();
                 assert_eq!(a, b, "bits {m:#b}");
             }
         }
     }
 
     #[test]
-    fn a_leaf_off_its_descriptor_does_not_fit() {
+    fn a_leaf_off_its_type_encodes_as_the_tree_does() {
         let d = desc();
-        let mut flat = FlatValue::new(FlatType::new(d.clone()));
-        assert!(flat.set("value", PvField::Scalar(ScalarValue::Int(1))));
-        assert!(!flat.fits(&d));
-        assert!(crate::pvdata::value_matches_descriptor(&flat.to_tree(), &d).is_err());
-        let other = FlatValue::new(FlatType::new(desc()));
-        assert!(other.fits(&d), "an equal descriptor in another Arc fits");
+        for (value, fails) in [
+            (PvField::Scalar(ScalarValue::Int(1)), false),
+            (PvField::Scalar(ScalarValue::String("abc".into())), true),
+            (PvField::Null, true),
+        ] {
+            let mut flat = FlatValue::new(FlatType::new(d.clone()));
+            assert!(flat.set("value", value));
+            let all = bits(flat.ty.nodes.len(), 1);
+            let (mut tree, mut out) = (vec![7u8], vec![7u8]);
+            let want = encode_pv_field_with_bitset(
+                &flat.to_tree(),
+                &d,
+                &all,
+                0,
+                ByteOrder::Big,
+                &mut tree,
+            );
+            let got = flat.encode_with_bitset(&all, ByteOrder::Big, &mut out);
+            assert_eq!(got.is_err(), fails, "{got:?}");
+            assert_eq!((got, &out), (want, &tree));
+            assert_eq!(out == [7], fails, "a failed encode leaves nothing behind");
+        }
     }
 
     #[test]
@@ -542,15 +566,18 @@ mod tests {
         let d = desc();
         let flat = FlatValue::new(FlatType::new(desc()));
         let unequal = Arc::new(FieldDesc::Scalar(ScalarType::Double));
-        assert!(flat.fits(&d));
-        assert!(!flat.fits(&unequal));
-        assert!(flat.fits(&d), "the proven Arc still fits");
+        assert!(flat.lays_out(&d));
+        assert!(!flat.lays_out(&unequal));
+        assert!(flat.lays_out(&d), "the proven Arc is still laid out");
         drop(d);
         assert!(
-            !flat.fits(&unequal),
+            !flat.lays_out(&unequal),
             "a dropped proven Arc admits nothing new"
         );
-        assert!(flat.fits(&desc()), "an equal descriptor is proven afresh");
+        assert!(
+            flat.lays_out(&desc()),
+            "an equal descriptor is proven afresh"
+        );
     }
 
     /// Members of one name each land in their own node.
@@ -585,7 +612,7 @@ mod tests {
             assert!(v.ty().admits(0, &given.wire_descriptor().unwrap()));
             assert!(v.assign(0, given));
             assert_eq!(v.to_tree(), whole);
-            assert!(v.fits(&desc));
+            assert!(v.lays_out(&desc));
         }
         members[2].0 = "y";
         assert!(!v.assign(0, tree(members)));

@@ -206,7 +206,8 @@ fn put_init(sock: &mut TcpStream, sid: u32, ioid: u32) {
         &request,
         ORDER,
         &mut p,
-    );
+    )
+    .unwrap();
     sock.write_all(&message(Command::Put, &p))
         .expect("write PUT INIT");
     let reply = next_of(sock, Command::Put);

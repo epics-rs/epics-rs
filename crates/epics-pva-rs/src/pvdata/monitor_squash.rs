@@ -219,7 +219,8 @@ pub(crate) fn squash_monitor_bodies(
 
     let mut out = Vec::with_capacity(older.bytes.len().max(newer.bytes.len()));
     changed.write_into(out_order, &mut out);
-    encode_pv_field_with_bitset(&value, intro, &changed, 0, out_order, &mut out);
+    encode_pv_field_with_bitset(&value, intro, &changed, 0, out_order, &mut out)
+        .map_err(|e| e.to_string())?;
     overrun.write_into(out_order, &mut out);
     Ok(Squashed::Body(out))
 }
@@ -266,7 +267,8 @@ mod tests {
             0,
             order,
             &mut out,
-        );
+        )
+        .unwrap();
         marked_changed_bitset(&d, &over).write_into(order, &mut out);
         out
     }
@@ -425,7 +427,8 @@ mod tests {
             0,
             o,
             &mut older,
-        );
+        )
+        .unwrap();
         BitSet::new().write_into(o, &mut older);
 
         let newer = body(&["b"], (0, 7, 0), &[], o);
@@ -523,7 +526,8 @@ mod tests {
             0,
             o,
             &mut newer,
-        );
+        )
+        .unwrap();
         BitSet::new().write_into(o, &mut newer);
         let older = body(&["b"], (0, 1, 0), &[], o);
         let s = squash(&older, &newer, o, o);

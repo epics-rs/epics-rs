@@ -2436,15 +2436,9 @@ fn search_targets(
         );
     }
 
-    // pvxs's `bcasts` is every NIC's broadcast whatever the interface list
-    // (`client.cpp:570-574`), and an entry is unicast unless it is multicast
-    // or one of those (`client.cpp:612-615`) — a loopback or `255.255.255.255`
-    // entry included.
-    let bcasts: std::collections::HashSet<IpAddr> =
-        crate::config::env::expand_addr_list_over(host, &wildcard, 0)
-            .into_iter()
-            .map(|sa| sa.ip())
-            .collect();
+    // An entry is unicast unless it is multicast or a NIC's broadcast
+    // (`client.cpp:612-615`) — a loopback or `255.255.255.255` entry included.
+    let bcasts = nic_broadcasts(host);
 
     // First sighting of an `(address, interface)` wins, as `removeDups`.
     let mut seen = std::collections::HashSet::new();
@@ -2455,6 +2449,17 @@ fn search_targets(
             let unicast = !ip.is_multicast() && !bcasts.contains(&ip);
             SearchTarget { ep, unicast }
         })
+        .collect()
+}
+
+/// pvxs's `bcasts`: every NIC's broadcast, whatever the interface list
+/// (`client.cpp:570-574`).
+pub(super) fn nic_broadcasts(
+    host: &[epics_base_rs::net::iface_v4::IfaceV4],
+) -> std::collections::HashSet<IpAddr> {
+    crate::config::env::expand_addr_list_over(host, &[Ipv4Addr::UNSPECIFIED], 0)
+        .into_iter()
+        .map(|sa| sa.ip())
         .collect()
 }
 

@@ -21,12 +21,12 @@ use epics_base_rs::runtime::task::timeout;
 use epics_base_rs::runtime::time::{deadline_after, deadline_from_now};
 use tracing::debug;
 
-use crate::codec::PvaCodec;
+use crate::codec::{PvaCodec, SearchFrame};
 use crate::config::Endpoint;
 use crate::error::{PvaError, PvaResult};
 
 use super::decode::{PeerRole, decode_search_response, try_parse_frame_role};
-use super::search_engine::advertised_server;
+use super::search_engine::{advertised_server, nic_broadcasts};
 
 /// Parse `EPICS_PVA_ADDR_LIST` style strings into a list of `SocketAddr`.
 ///
@@ -101,7 +101,7 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
     let socket = bind_broadcast_socket()?;
     let response_port = socket.local_addrs().first().map(|a| a.port()).unwrap_or(0);
 
-    let codec = PvaCodec { big_endian: false };
+    let mut frame = SearchFrame::new(&PvaCodec { big_endian: false });
     let targets = search_endpoints(&[]);
     if targets.is_empty() {
         return Err(PvaError::Protocol(
@@ -121,30 +121,31 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
         }
         sequence = sequence.wrapping_add(1);
 
-        let pkt = codec.build_search(
-            sequence,
-            search_id,
-            pv_name,
-            [0, 0, 0, 0],
-            response_port,
-            false,
-        );
+        frame.begin(sequence);
+        frame.push(search_id, pv_name, usize::MAX);
+        frame.finish();
+        let bcasts = nic_broadcasts(&epics_base_rs::net::iface_v4::enumerate().unwrap_or_default());
         let ifmap = crate::config::IfaceMap::for_endpoints(targets.iter());
         for ep in &targets {
             let target = ep.addr;
+            let unicast = match target.ip() {
+                IpAddr::V4(ip) if ip.is_broadcast() => false,
+                ip => !ip.is_multicast() && !bcasts.contains(&ip),
+            };
+            let pkt = frame.addressed(unicast, response_port);
             // A multicast group is one send with its endpoint's TTL and
             // `@iface` (pvxs `mcast_prep_sendto`); the limited broadcast fans
             // out per NIC. Per-subnet broadcast and unicast targets go where
             // the OS routes them.
             let result = match target {
                 SocketAddr::V4(v4) if v4.ip().is_multicast() => socket
-                    .send_multicast_v4(&pkt, v4, ep.mcast_ttl(), ep.mcast_iface_v4(&ifmap))
+                    .send_multicast_v4(pkt, v4, ep.mcast_ttl(), ep.mcast_iface_v4(&ifmap))
                     .await
                     .map(|_| ()),
                 SocketAddr::V4(v4) if v4.ip().is_broadcast() => {
-                    socket.fanout_to(&pkt, target).await.map(|_| ())
+                    socket.fanout_to(pkt, target).await.map(|_| ())
                 }
-                _ => socket.send_to(&pkt, target).await.map(|_| ()),
+                _ => socket.send_to(pkt, target).await.map(|_| ()),
             };
             // Non-fatal: a single bad NIC shouldn't kill the whole search.
             if let Err(e) = result {
@@ -268,6 +269,44 @@ mod tests {
         assert!(matches!(outcome, Err(PvaError::Timeout)));
         // Backoff sends at 0, 100 and 300 ms of a 600 ms search.
         assert!(searches <= 4, "{searches} SEARCHes in 600 ms");
+    }
+
+    /// Each destination is told whether it was asked alone: a server answers
+    /// a SEARCH marked unicast for the other servers of its host too.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_search_is_marked_unicast_for_a_unicast_destination_only() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_AUTO_ADDR_LIST", "NO")]) {
+            return;
+        }
+        let alone = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("unicast target");
+        let group = Ipv4Addr::new(224, 0, 9, 43);
+        let member =
+            std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("multicast target");
+        member
+            .join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+            .expect("join");
+        let list = format!(
+            "{} {group}:{}@127.0.0.1",
+            alone.local_addr().expect("addr"),
+            member.local_addr().expect("addr").port()
+        );
+        // SAFETY: this is the test's own process, and nothing else runs yet.
+        unsafe { own_process::set_in_own_process("EPICS_PVA_ADDR_LIST", list) };
+        let searching = tokio::spawn(search("flags", fact_budget::FACT_BUDGET));
+        let [alone, member] = [alone, member].map(|target| {
+            target
+                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .expect("read timeout");
+            tokio::task::spawn_blocking(move || {
+                let mut buf = [0u8; 2048];
+                target.recv(&mut buf).expect("a SEARCH datagram");
+                buf[12] & 0x80
+            })
+        });
+        assert_eq!(alone.await.expect("unicast target"), 0x80);
+        assert_eq!(member.await.expect("multicast target"), 0);
+        searching.abort();
     }
 
     #[test]

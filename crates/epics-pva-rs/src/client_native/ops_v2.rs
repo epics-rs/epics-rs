@@ -219,16 +219,19 @@ impl MonitorFlow {
         default_window: u32,
     ) -> Self {
         use crate::pvdata::{PvField, convert};
+        // An option given twice goes out at its last value, so that is the one
+        // the server negotiates.
+        let last = |key: &str| {
+            record_options
+                .iter()
+                .rfind(|(k, _)| k == key)
+                .map(|(_, v)| v)
+        };
         // The extractor only lifts SCALAR leaves out of `record._options`, so a
         // non-scalar option arrives as absent. That matches pvxs's outcome for
         // one: every `as<T>()` it would run on an array / struct is `NoConvert`,
         // and `as(x)` answers false, leaving the default in place.
-        let get = |key: &str| -> Option<PvField> {
-            record_options
-                .iter()
-                .find(|(k, _)| k == key)
-                .map(|(_, v)| PvField::Scalar(v.clone()))
-        };
+        let get = |key: &str| last(key).map(|v| PvField::Scalar(v.clone()));
 
         // `clientmon.cpp:761-773` — `if(queueSize.as(Q) && Q>1) op->queueSize = Q;`
         // else keep the default. Resolved OUTSIDE any pipeline gate, exactly
@@ -252,11 +255,7 @@ impl MonitorFlow {
 
         // `clientmon.cpp:777-808`. Resolved unconditionally, as pvxs does;
         // only a pipelined monitor ever consumes it.
-        let ack_any = record_options
-            .iter()
-            .find(|(k, _)| k == "ackAny")
-            .map(|(_, v)| v.clone());
-        let ack_at = ack_at_from_request(ack_any.as_ref(), queue_size);
+        let ack_at = ack_at_from_request(last("ackAny"), queue_size);
 
         Self {
             pipeline,
@@ -9780,6 +9779,33 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    /// An option given twice goes out at its last value, so the window the
+    /// client keeps is that one's too.
+    #[test]
+    fn a_repeated_record_option_counts_at_its_last_value() {
+        let flow = |pairs: &[(&str, &str)]| {
+            let f = MonitorFlow::from_record_options(&opts(pairs), DEFAULT_PIPELINE_SIZE);
+            (f.pipeline, f.queue_size, f.ack_at)
+        };
+        assert_eq!(
+            flow(&[
+                ("pipeline", "false"),
+                ("queueSize", "16"),
+                ("ackAny", "4"),
+                ("pipeline", "true"),
+                ("queueSize", "8"),
+                ("ackAny", "2"),
+            ]),
+            (true, 8, 2)
+        );
+        // The last value stands alone: one that says nothing leaves the
+        // default, not the value before it.
+        assert_eq!(
+            flow(&[("queueSize", "16"), ("queueSize", "many")]),
+            flow(&[])
+        );
     }
 
     /// A custom monitor pvRequest's pipeline

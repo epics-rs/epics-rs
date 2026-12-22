@@ -18,7 +18,7 @@
 //! The handle is constructed from any future that returns
 //! `PvaResult<T>`.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::TaskHandle;
@@ -62,6 +62,15 @@ enum ResultState<T> {
     Aborted,
 }
 
+/// How an operation ended. Its first setter decides: the published result, a
+/// [`PvaOperation::cancel`], or the task's end without either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    Completed,
+    Cancelled,
+    Aborted,
+}
+
 /// Handle to an in-flight operation. Pairs with the operation type
 /// returned by `PvaClient::start_*` async methods.
 pub struct PvaOperation<T: Send + 'static> {
@@ -81,15 +90,8 @@ pub struct PvaOperation<T: Send + 'static> {
     /// from `PvaError::Timeout` so callers can tell an operator-driven
     /// wake-up from a real deadline.
     interrupt: Arc<Notify>,
-    /// One-shot cancellation flag. When set, `wait*` short-circuits
-    /// returning the abort error and the spawned task is aborted.
-    cancelled: Arc<std::sync::atomic::AtomicBool>,
-    /// Set exactly once, by [`ResultPublisher::publish`] inside the task, at
-    /// the instant the operation produces its result — the **same event the
-    /// caller observes** when `wait()` hands that result back. This, not the
-    /// termination guard, is what "the operation completed" means; see
-    /// `Self::reached_terminal_state`.
-    completed: Arc<std::sync::atomic::AtomicBool>,
+    /// Unset while the operation is active.
+    end: Arc<OnceLock<End>>,
     /// Receiver whose paired `watch::Sender` lives **inside** the spawned
     /// task. The sender is the operation's RAII termination guard: when
     /// the task's future stops running for any reason (normal completion,
@@ -98,11 +100,9 @@ pub struct PvaOperation<T: Send + 'static> {
     ///
     /// Its **one** job is to be the synchronization point [`Self::cancel`]
     /// awaits, giving pvxs's "blocks until the in-progress callback has
-    /// completed" guarantee — plus, as a corollary, evidence that a task
-    /// which ended *without* a result (abort, panic-unwind) is over. It is
-    /// deliberately NOT the answer to "did this operation complete": the
-    /// result is published strictly before this channel closes, so a closed
-    /// channel lags completion. `watch` is lost-wakeup-safe: a closure that
+    /// completed" guarantee. It is deliberately NOT the answer to "did this
+    /// operation end": that is [`Self::end`], which is set strictly before
+    /// this channel closes. `watch` is lost-wakeup-safe: a closure that
     /// races registration is reported by the next `changed()`/`has_changed()`
     /// rather than missed.
     terminated_rx: watch::Receiver<()>,
@@ -143,37 +143,34 @@ struct Terminating {
     fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
     /// Dropped **last**, closing the watch channel [`PvaOperation::cancel`]
     /// awaits as its synchronization point. Never read directly — its `Drop`
-    /// is the entire point, so it must stay the final field. Note this
-    /// instant is strictly *later* than the result publish inside `fut`, so
-    /// it is not what "the operation completed" means; see
-    /// [`PvaOperation::reached_terminal_state`].
-    _guard: watch::Sender<()>,
+    /// is the entire point, so it must stay the final field.
+    _guard: TerminationGuard,
 }
 
-/// The one and only way the spawned task publishes its result.
-///
-/// Publishing the result and recording "this operation completed" have to be
-/// a single, inseparable act, or the two drift apart and callers disagree
-/// about whether the operation finished. [`Self::publish`] consumes `self`,
-/// so the `oneshot::Sender` cannot be reached without also setting the flag —
-/// the illegal state "result delivered but not marked completed" is not
-/// constructible rather than merely avoided by review.
-///
-/// The flag is stored *before* the value is handed over, which fixes the
-/// direction that matters: any observer that can see the result can also see
-/// the completion. The converse gap is unobservable — [`PvaOperation::wait`]
-/// takes `&mut self` while [`PvaOperation::cancel`] takes `&self`, so no two
-/// callers can inspect one handle concurrently.
+struct TerminationGuard {
+    end: Arc<OnceLock<End>>,
+    _open: watch::Sender<()>,
+}
+
+impl Drop for TerminationGuard {
+    fn drop(&mut self) {
+        let _ = self.end.set(End::Aborted);
+    }
+}
+
+/// The one and only way the spawned task publishes its result: a result that
+/// lost to a [`PvaOperation::cancel`] is dropped, so none can follow a cancel
+/// that reported the operation active.
 struct ResultPublisher<T> {
     tx: oneshot::Sender<PvaResult<T>>,
-    completed: Arc<std::sync::atomic::AtomicBool>,
+    end: Arc<OnceLock<End>>,
 }
 
 impl<T> ResultPublisher<T> {
     fn publish(self, v: PvaResult<T>) {
-        self.completed
-            .store(true, std::sync::atomic::Ordering::Release);
-        let _ = self.tx.send(v);
+        if self.end.set(End::Completed).is_ok() {
+            let _ = self.tx.send(v);
+        }
     }
 }
 
@@ -209,52 +206,31 @@ impl<T: Send + 'static> PvaOperation<T> {
         // because only a struct gives the two a drop order that holds whether
         // or not the task was ever polled — see `Terminating`'s docs.
         let (term_tx, terminated_rx) = watch::channel(());
-        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let end = Arc::new(OnceLock::new());
         let publisher = ResultPublisher {
             tx,
-            completed: completed.clone(),
+            end: end.clone(),
         };
         let join = reactor.spawn(Terminating {
             // The result publish stays *inside* the guarded future, so a
             // normal completion still publishes strictly before the channel
-            // closes — the ordering the `Terminating` fix established, and
-            // exactly why completion cannot be inferred from the guard.
+            // closes.
             fut: Box::pin(async move {
                 let v = fut.await;
                 publisher.publish(v);
             }),
-            _guard: term_tx,
+            _guard: TerminationGuard {
+                end: end.clone(),
+                _open: term_tx,
+            },
         });
         Self {
             join,
             result: ResultState::Pending(rx),
             interrupt: Arc::new(Notify::new()),
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            completed,
+            end,
             terminated_rx,
         }
-    }
-
-    /// **The single owner of "has this operation finished".**
-    ///
-    /// Every caller-visible terminal question — [`Self::cancel`]'s activeness
-    /// answer and [`Self::is_done`] — routes through here, so no site invents
-    /// its own rule. An operation is terminal when either
-    ///
-    /// - it **produced a result** (`completed`, set inseparably with the
-    ///   publish by [`ResultPublisher::publish`]) — the same event `wait()`
-    ///   reports to the caller; or
-    /// - its **task is torn down without one** (the termination guard closed),
-    ///   which is how an abort or a panic-unwind ends the operation.
-    ///
-    /// The guard alone is NOT this question, and using it as one was the
-    /// defect: the result publishes strictly *before* the guard drops, so
-    /// between those two instants an operation that every caller can already
-    /// see as finished still had an open channel. Monotonic — neither
-    /// disjunct ever goes back to false.
-    fn reached_terminal_state(&self) -> bool {
-        self.completed.load(std::sync::atomic::Ordering::Acquire)
-            || self.terminated_rx.has_changed().is_err()
     }
 
     /// Block until the operation completes (matching pvxs
@@ -274,14 +250,6 @@ impl<T: Send + 'static> PvaOperation<T> {
             }
             ResultState::Aborted => return Err(self.abort_error()),
         };
-        // A produced result is terminal and wins over a later cancellation.
-        // pvxs treats a completed `Operation` as final: `cancel()` of it
-        // returns false and leaves the buffered reply intact. `cancel()`
-        // here sets the `cancelled` flag before it can observe that the task
-        // already terminated, so a cancel issued as idempotent cleanup after
-        // completion must not replace the already-buffered Ok/Err result
-        // with `Operation cancelled`. Read the buffered result *before*
-        // honouring the cancellation flag.
         match rx.try_recv() {
             Ok(r) => {
                 self.result = ResultState::Consumed;
@@ -293,8 +261,8 @@ impl<T: Send + 'static> PvaOperation<T> {
             }
             Err(oneshot::error::TryRecvError::Empty) => {}
         }
-        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            return Err(PvaError::Protocol("Operation cancelled".into()));
+        if self.end.get() == Some(&End::Cancelled) {
+            return Err(self.abort_error());
         }
 
         let interrupt = self.interrupt.clone();
@@ -337,10 +305,9 @@ impl<T: Send + 'static> PvaOperation<T> {
 
     /// What `wait` reports for a task that ended without a result.
     fn abort_error(&self) -> PvaError {
-        if self.cancelled.load(std::sync::atomic::Ordering::Acquire) {
-            PvaError::Protocol("Operation cancelled".into())
-        } else {
-            PvaError::Protocol("Operation aborted".into())
+        match self.end.get_or_init(|| End::Aborted) {
+            End::Cancelled => PvaError::Protocol("Operation cancelled".into()),
+            End::Completed | End::Aborted => PvaError::Protocol("Operation aborted".into()),
         }
     }
 
@@ -348,25 +315,15 @@ impl<T: Send + 'static> PvaOperation<T> {
     /// (client.h:127-130, clientget.cpp:173-203):
     ///
     /// - Returns whether the operation was **still active** — `true` iff
-    ///   it had neither already completed nor already been cancelled.
+    ///   it had neither already ended nor already been cancelled.
     /// - Acts as a **synchronization point**: it `.await`s until the
     ///   spawned task has fully torn down, so once it returns no callback
-    ///   captured by the operation future can still be running. A later
-    ///   [`Self::wait`] then reports `PvaError::Protocol("Operation
-    ///   cancelled")` via the cancellation flag.
+    ///   captured by the operation future can still be running. When it
+    ///   returned `true`, a later [`Self::wait`] reports
+    ///   `PvaError::Protocol("Operation cancelled")`; otherwise it reports
+    ///   the end the operation had already come to.
     pub async fn cancel(&self) -> bool {
-        // `swap` makes the "was active" decision exactly once across
-        // repeated cancels: only the first cancel that finds the flag clear
-        // AND the operation not yet terminal reports active.
-        //
-        // Terminality comes from `reached_terminal_state`, never from the
-        // guard directly: the guard closes strictly *after* the result is
-        // published, so reading it here used to report "still active" for an
-        // operation whose result `wait()` had already returned.
-        let already_cancelled = self
-            .cancelled
-            .swap(true, std::sync::atomic::Ordering::AcqRel);
-        let was_active = !already_cancelled && !self.reached_terminal_state();
+        let was_active = self.end.set(End::Cancelled).is_ok();
         self.join.abort();
         // Synchronization point: wait until the task's `watch::Sender` has
         // dropped (channel closed), so cancel() returning means the
@@ -392,25 +349,14 @@ impl<T: Send + 'static> PvaOperation<T> {
         Interrupter(self.interrupt.clone())
     }
 
-    /// True iff the operation has reached a terminal state — it produced a
-    /// result, or its task was torn down without one (abort, panic-unwind).
+    /// True once the operation has ended: it produced a result, was
+    /// cancelled, or its task was torn down without a result. This is exactly
+    /// when [`Self::cancel`] would report it not active.
     ///
-    /// This is deliberately the **same question** [`Self::cancel`] negates to
-    /// answer "was it still active", and it is answered in the one place both
-    /// share, `Self::reached_terminal_state`. So `is_done()` is true exactly
-    /// when a `cancel()` would report not-active, and after `wait()` returns a
-    /// value it is true immediately — the result *is* the terminal event.
-    ///
-    /// It is **not** "the spawned task's future has been dropped". That is a
-    /// strictly later instant (the result publishes before the termination
-    /// guard closes), it is `cancel()`'s synchronization point rather than a
-    /// caller-visible state, and reading it here would make `is_done()`
-    /// briefly false for an operation whose result the caller already holds.
-    /// `join.is_finished()` is rejected for the older reason, unchanged:
-    /// under the exec-model seam the join handle's finished flag flips at yet
-    /// another instant, so it agrees with neither.
+    /// It is **not** "the spawned task's future has been dropped", a later
+    /// instant that only `cancel()` waits for.
     pub fn is_done(&self) -> bool {
-        self.reached_terminal_state()
+        self.end.get().is_some()
     }
 }
 
@@ -428,6 +374,33 @@ mod tests {
     use super::*;
 
     const DONE_WAIT: Duration = Duration::from_secs(10);
+
+    /// An operation whose task is played by hand: what publishes its result,
+    /// and what its end drops.
+    fn in_hand<T: Send>() -> (PvaOperation<T>, ResultPublisher<T>, TerminationGuard) {
+        let (tx, result_rx) = oneshot::channel();
+        let (term_tx, terminated_rx) = watch::channel(());
+        let end = Arc::new(OnceLock::new());
+        let op = PvaOperation {
+            join: crate::test_reactor().spawn(std::future::pending::<()>()),
+            result: ResultState::Pending(result_rx),
+            interrupt: Arc::new(Notify::new()),
+            end: end.clone(),
+            terminated_rx,
+        };
+        let publisher = ResultPublisher {
+            tx,
+            end: end.clone(),
+        };
+        (
+            op,
+            publisher,
+            TerminationGuard {
+                end,
+                _open: term_tx,
+            },
+        )
+    }
 
     #[epics_macros_rs::epics_test]
     async fn wait_returns_value() {
@@ -576,28 +549,12 @@ mod tests {
     /// open for as long as the assertions need, rather than raced for.
     #[epics_macros_rs::epics_test]
     async fn a_published_result_is_terminal_while_the_guard_is_still_open() {
-        use std::sync::atomic::AtomicBool;
-
-        let (tx, result_rx) = oneshot::channel::<PvaResult<i32>>();
-        let (term_tx, terminated_rx) = watch::channel(());
-        let completed = Arc::new(AtomicBool::new(false));
-        let publisher = ResultPublisher {
-            tx,
-            completed: completed.clone(),
-        };
-        let op = PvaOperation::<i32> {
-            join: crate::test_reactor().spawn(std::future::pending::<()>()),
-            result: ResultState::Pending(result_rx),
-            interrupt: Arc::new(Notify::new()),
-            cancelled: Arc::new(AtomicBool::new(false)),
-            completed,
-            terminated_rx,
-        };
+        let (op, publisher, guard) = in_hand::<i32>();
 
         // Nothing has happened yet: neither terminal event.
         assert!(!op.is_done(), "an un-finished operation is not terminal");
 
-        // The operation produces its result. `term_tx` is still held here —
+        // The operation produces its result. `guard` is still held here —
         // this IS the window between publish and task teardown.
         publisher.publish(Ok(11));
         assert!(
@@ -620,11 +577,34 @@ mod tests {
             "cancel() parks on the still-open termination guard"
         );
         // Release the guard so the synchronization point can complete.
-        drop(term_tx);
+        drop(guard);
         assert!(
             !cancel.await,
             "cancel of an operation that already published its result must \
              report not-active, even though the guard was open when it was called"
+        );
+    }
+
+    /// A result produced after a cancel that found the operation active is
+    /// not handed out: `cancel()` and `wait()` agree on how it ended.
+    #[epics_macros_rs::epics_test]
+    async fn a_result_after_an_active_cancel_is_not_returned() {
+        let (mut op, publisher, guard) = in_hand::<i32>();
+        let was_active = {
+            let mut cancel = Box::pin(op.cancel());
+            assert!(
+                futures_util::poll!(cancel.as_mut()).is_pending(),
+                "cancel() waits for the operation's task to end"
+            );
+            publisher.publish(Ok(42));
+            drop(guard);
+            cancel.await
+        };
+        assert!(was_active, "the operation had not ended when cancelled");
+        let r = op.wait(Some(DONE_WAIT)).await;
+        assert!(
+            matches!(r, Err(PvaError::Protocol(ref m)) if m.contains("cancelled")),
+            "{r:?}"
         );
     }
 
@@ -689,7 +669,10 @@ mod tests {
                     let _witness = witness;
                     std::future::pending::<()>().await
                 }),
-                _guard: term_tx,
+                _guard: TerminationGuard {
+                    end: Arc::new(OnceLock::new()),
+                    _open: term_tx,
+                },
             };
             if poll_first {
                 let waker = futures_util::task::noop_waker();
@@ -850,18 +833,10 @@ mod tests {
             );
         }
 
-        let (tx, result_rx) = oneshot::channel::<PvaResult<i32>>();
-        let (_term_tx, terminated_rx) = watch::channel(());
-        let mut op = PvaOperation::<i32> {
-            join: crate::test_reactor().spawn(std::future::pending::<()>()),
-            result: ResultState::Pending(result_rx),
-            interrupt: Arc::new(Notify::new()),
-            cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            completed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            terminated_rx,
-        };
+        let (mut op, publisher, _guard) = in_hand::<i32>();
         let (pending, ()) =
-            futures_util::future::join(op.wait(Some(DONE_WAIT)), async move { drop(tx) }).await;
+            futures_util::future::join(op.wait(Some(DONE_WAIT)), async move { drop(publisher) })
+                .await;
         assert!(matches!(pending, Err(PvaError::Protocol(ref m)) if m.contains("aborted")));
         let retry = op.wait(Some(DONE_WAIT)).await;
         assert!(matches!(retry, Err(PvaError::Protocol(ref m)) if m.contains("aborted")));

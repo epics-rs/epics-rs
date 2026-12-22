@@ -104,25 +104,15 @@ fn stdout_on_a_closed_pipe() {
     thread_outlives(1, closed_pipe(), libc::EPIPE, on_stdout);
 }
 
-const CAPTURED: &str = "a line for the test harness";
-
-#[test]
-#[ignore = "run by a_harness_still_captures_the_stderr_macros"]
-fn prints_for_the_harness() {
-    stderr_println!("{CAPTURED}");
-}
-
 /// libtest shows a passing test's captured output on its own stdout.
 #[test]
 fn a_harness_still_captures_the_stderr_macros() {
-    let printer = std::thread::current().name().unwrap().replace(
-        "a_harness_still_captures_the_stderr_macros",
-        "prints_for_the_harness",
-    );
-    let out = own_process::command(std::env::current_exe().unwrap())
-        .args(["--exact", &printer, "--include-ignored", "--show-output"])
-        .output()
-        .unwrap();
-    let shown = |stream: &[u8]| String::from_utf8_lossy(stream).contains(CAPTURED);
+    const LINE: &str = "a line for the test harness";
+    if own_process::is_child() {
+        stderr_println!("{LINE}");
+        return;
+    }
+    let out = own_process::Child::of_this_test().captured().output();
+    let shown = |stream: &[u8]| String::from_utf8_lossy(stream).contains(LINE);
     assert_eq!((shown(&out.stdout), shown(&out.stderr)), (true, false));
 }

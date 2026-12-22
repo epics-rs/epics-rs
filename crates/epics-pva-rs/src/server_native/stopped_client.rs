@@ -2,23 +2,28 @@
 //! than its send budget and the frame being encoded, however many monitors
 //! and requests the client has.
 
+use std::collections::BTreeSet;
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use epics_base_rs::server::access_security::AccessChecked;
 use epics_base_rs::types::RecordName;
 use fact_budget::FACT_BUDGET;
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 use super::blocking::tests::isolated_config;
+use super::crossed_exec::op as op_frame;
 use super::read_race::{Client, driven_with, op_reply};
 use crate::codec::PvaCodec;
 use crate::proto::{BitSet, ByteOrder, Command, PvaHeader, WriteExt};
 use crate::pv_request::build_pv_request_fields;
 use crate::pvdata::encode::{decode_pv_field_with_bitset, encode_pv_field};
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
+use crate::pvdata::{
+    FieldDesc, PvField, PvStructure, RpcReply, ScalarType, ScalarValue, TypedScalarArray,
+};
 use crate::server_native::config::PvaServerConfig;
 use crate::server_native::driver::DriverKind;
 use crate::server_native::shared_pv::{MonitorRing, SquashTail};
@@ -119,8 +124,13 @@ fn whole_update(body: &[u8]) -> (u32, f64) {
 struct Arrays {
     now: PvField,
     monitors: Mutex<Vec<Box<dyn Fn(&Post) + Send>>>,
+    /// The channel of the PV [`ENDS`], and the RPCs it has served.
+    ends: Mutex<(Option<ChannelControl>, u32)>,
     closed: std::sync::mpsc::Sender<()>,
 }
+
+/// Its source closes its channel as it serves the last of `OPS` RPCs.
+const ENDS: &str = "ends";
 
 const NAMES: [&str; 4] = ["ring", "raw ring", "stream", "raw stream"];
 
@@ -149,6 +159,26 @@ impl ChannelSource for Arrays {
     async fn subscribe_raw(&self, name: &[u8]) -> Option<MonitorStream<RawMonitorEvent>> {
         name.starts_with(b"raw")
             .then(|| self.monitor(name, |post| post.raw.clone()))
+    }
+    async fn rpc_checked(
+        &self,
+        _: AccessChecked,
+        _: FieldDesc,
+        _: PvField,
+        ctx: ChannelContext,
+    ) -> Result<RpcReply, OpError> {
+        ctx.log.warn("served");
+        let mut ends = self.ends.lock();
+        ends.1 += 1;
+        if let (Some(channel), OPS) = &*ends {
+            channel.close();
+        }
+        Ok(RpcReply::Value(desc(), self.now.clone()))
+    }
+    fn notify_channel_open(&self, name: &[u8], _: &ChannelContext, channel: &ChannelControl) {
+        if name == ENDS.as_bytes() {
+            self.ends.lock().0 = Some(channel.clone());
+        }
     }
     fn notify_channel_close(&self, _: &[u8], _: &ChannelContext, _: &ChannelControl) {
         let _ = self.closed.send(());
@@ -206,6 +236,7 @@ impl<S> Served<S> {
         let source = Arc::new(Arrays {
             now: array(0.0),
             monitors: Mutex::default(),
+            ends: Mutex::default(),
             closed: tx,
         });
         let config = PvaServerConfig {
@@ -251,12 +282,16 @@ impl<S> Served<S> {
     }
 
     fn assert_one_budget_held(&self, client: Client, since: &large::Since) {
+        self.assert_held(client, since, send_budget() + 2 * ARRAY);
+    }
+
+    fn assert_held(&self, client: Client, since: &large::Since, limit: usize) {
         self.closed
             .recv_timeout(FACT_BUDGET)
             .expect("the server gives the client up");
         drop(client);
         let held = since.most();
-        assert!(held <= send_budget() + 2 * ARRAY, "{held} bytes held");
+        assert!(held <= limit, "{held} bytes held, not {limit}");
     }
 
     fn first_values_nobody_reads(&self, pv: &str) {
@@ -272,6 +307,56 @@ impl<S> Served<S> {
         let since = large::since_now();
         self.source.post(&post);
         self.assert_one_budget_held(client, &since);
+    }
+
+    /// `OPS` operations of `command` open on `pv`, and an EXEC of each.
+    fn execs(&self, command: Command, subcmd: u8, pv: &str) -> (Client, Vec<u8>) {
+        let mut client = Client::connect(self.addr);
+        client.sid = client.create(2, pv);
+        let request = build_pv_request_fields(&["value", "post"], false);
+        let argument: &[u8] = match command {
+            Command::Rpc => &request,
+            _ => &[],
+        };
+        let mut execs = Vec::new();
+        for ioid in 0..OPS {
+            client.send(&op_frame(command, client.sid, ioid, 0x08, &[&request]));
+            let init = op_reply(&client.reply(command));
+            assert_eq!(init, (ioid, 0x08, true));
+            execs.extend(op_frame(command, client.sid, ioid, subcmd, &[argument]));
+        }
+        (client, execs)
+    }
+
+    fn replies_nobody_reads(&self, command: Command, subcmd: u8) {
+        let (mut client, execs) = self.execs(command, subcmd, "ring");
+        let since = large::since_now();
+        client.send(&execs);
+        // A block is up to twice the frame that grew it.
+        self.assert_held(client, &since, 2 * (send_budget() + 2 * ARRAY));
+    }
+
+    /// Every RPC is served when the channel closes, and few are answered.
+    fn a_close_leaves_every_served_rpc_its_answer(&self) {
+        let (mut client, execs) = self.execs(Command::Rpc, 0x00, ENDS);
+        client.send(&execs);
+        let mut logged = BTreeSet::new();
+        let mut answered = BTreeSet::new();
+        loop {
+            let (command, body) = client.next();
+            let ioid = u32::from_le_bytes(body[..4].try_into().unwrap());
+            if command == Command::Message.code() {
+                assert!(logged.insert(ioid));
+            } else if command == Command::Rpc.code() {
+                assert_eq!(op_reply(&body), (ioid, 0x00, true));
+                assert!(logged.contains(&ioid), "{ioid} before its message");
+                assert!(answered.insert(ioid));
+            } else {
+                assert_eq!(command, Command::DestroyChannel.code());
+                break;
+            }
+        }
+        assert_eq!(answered, (0..OPS).collect());
     }
 
     /// The echo reply leaves right behind what was written when the server
@@ -342,6 +427,13 @@ fn holds_one_send_budget_for_a_stopped_client<S>(
         Served::start(&serve, Duration::from_secs(1)).updates_nobody_reads(pv);
         Served::start(&serve, FACT_BUDGET).an_echo_passes_the_updates_that_wait(pv);
     }
+    for (command, subcmd) in [
+        (Command::Get, 0x00),
+        (Command::Put, 0x40),
+        (Command::Rpc, 0x00),
+    ] {
+        Served::start(&serve, Duration::from_secs(1)).replies_nobody_reads(command, subcmd);
+    }
 }
 
 fn encodes_an_update_at_its_turn<S>(serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr)) {
@@ -391,4 +483,24 @@ fn the_tokio_driver_holds_one_send_budget_for_a_stopped_client() {
 #[test]
 fn the_tokio_driver_encodes_an_update_at_its_turn() {
     encodes_an_update_at_its_turn(super::read_race::driven_by_tokio_with);
+}
+
+#[test]
+fn the_blocking_driver_answers_every_served_rpc_of_a_closed_channel() {
+    Served::start(driven_with(DriverKind::Blocking), FACT_BUDGET)
+        .a_close_leaves_every_served_rpc_its_answer();
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reactor_driver_answers_every_served_rpc_of_a_closed_channel() {
+    Served::start(driven_with(DriverKind::Reactor), FACT_BUDGET)
+        .a_close_leaves_every_served_rpc_its_answer();
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn the_tokio_driver_answers_every_served_rpc_of_a_closed_channel() {
+    Served::start(super::read_race::driven_by_tokio_with, FACT_BUDGET)
+        .a_close_leaves_every_served_rpc_its_answer();
 }

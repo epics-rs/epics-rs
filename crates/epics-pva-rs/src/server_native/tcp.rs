@@ -984,7 +984,7 @@ impl std::future::Future for OpEnded {
 
 /// `body` until it finishes or, once its [`OpEnd`] dropped, a poll leaves it
 /// waiting for anything but the writer's room; then the frames it was dropped
-/// holding ([`Owed`]). After [`OpEnd::kill`], neither.
+/// holding ([`Owed`], [`OwedReply`]). After [`OpEnd::kill`], neither.
 struct UntilEnd<F> {
     body: Option<F>,
     owed: Option<OwedSend>,
@@ -1019,7 +1019,7 @@ impl<F> UntilEnd<F> {
     }
 }
 
-/// The rest of an [`Owed`] frame's send.
+/// The rest of an [`Owed`] or [`OwedReply`] frame's send.
 type OwedSend = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
 thread_local! {
@@ -1027,14 +1027,26 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// While it lives, an [`Owed`] dropped on this thread hands its frame here
-/// instead of dropping it.
+/// While it lives, an [`Owed`] or [`OwedReply`] dropped on this thread hands
+/// its frame here instead of dropping it.
 struct Ending;
 
 impl Ending {
     fn begin() -> Self {
         ENDING.with(|ending| *ending.borrow_mut() = Some(Vec::new()));
         Self
+    }
+
+    /// Hand `send` to the [`Ending`] on this thread, if one lives.
+    fn owe<F>(send: impl FnOnce() -> F)
+    where
+        F: std::future::Future<Output = ()> + Send + 'static,
+    {
+        let _ = ENDING.try_with(|ending| {
+            if let Some(owed) = ending.borrow_mut().as_mut() {
+                owed.push(Box::pin(send()));
+            }
+        });
     }
 
     fn owed(self) -> Vec<OwedSend> {
@@ -1071,12 +1083,115 @@ impl Owed<'_> {
 impl Drop for Owed<'_> {
     fn drop(&mut self) {
         if let Some(frame) = self.frame.take() {
-            let tx = self.tx.clone();
-            let _ = ENDING.try_with(|ending| {
-                if let Some(owed) = ending.borrow_mut().as_mut() {
-                    owed.push(Box::pin(async move {
-                        let _ = tx.send(frame).await;
-                    }));
+            Ending::owe(|| {
+                let tx = self.tx.clone();
+                async move {
+                    let _ = tx.send(frame).await;
+                }
+            });
+        }
+    }
+}
+
+/// The answer to one EXEC: the source's messages, then the reply, as one
+/// frame for the writer, so that neither can be sent without the other.
+struct ExecReply {
+    frame: Vec<u8>,
+    ok: bool,
+}
+
+impl ExecReply {
+    fn done(frame: Vec<u8>) -> Self {
+        Self { frame, ok: true }
+    }
+
+    fn error(kind: OpKind, ioid: u32, subcmd: u8, status: Status, order: ByteOrder) -> Self {
+        Self {
+            frame: build_op_error_frame(kind, ioid, subcmd, status, order),
+            ok: false,
+        }
+    }
+
+    /// `self` behind what the source logged while it served the EXEC
+    /// ([`message_frames`]).
+    fn after(
+        mut self,
+        log: &crate::server_native::source::RemoteLog,
+        ioid: u32,
+        order: ByteOrder,
+    ) -> Self {
+        let mut head = Vec::new();
+        for message in message_frames(log, ioid, order) {
+            head.extend_from_slice(&message);
+        }
+        if !head.is_empty() {
+            head.append(&mut self.frame);
+            self.frame = head;
+        }
+        self
+    }
+}
+
+/// [`Owed`] for an [`ExecReply`] ([`ChannelTx::reserve_reply`]).
+struct OwedReply<'a, E>
+where
+    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+{
+    tx: &'a ChannelTx,
+    reply: UnsentReply<E>,
+}
+
+enum UnsentReply<E> {
+    /// Waiting for the turn to encode.
+    Waiting(E),
+    /// Waiting for the writer's bounds; no other reply is encoded meanwhile.
+    Encoded(ExecReply, ReplyTurn),
+    Released,
+}
+
+impl<E> OwedReply<'_, E>
+where
+    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+{
+    /// Encode the reply, which has its turn from then on; its length.
+    async fn encode(&mut self) -> usize {
+        if let UnsentReply::Waiting(_) = self.reply {
+            let turn = self.tx.tx.reply_turn().await;
+            if let UnsentReply::Waiting(encode) =
+                std::mem::replace(&mut self.reply, UnsentReply::Released)
+            {
+                self.reply = UnsentReply::Encoded(encode(&self.tx.tx), turn);
+            }
+        }
+        match &self.reply {
+            UnsentReply::Encoded(reply, _) => reply.frame.len(),
+            UnsentReply::Waiting(_) | UnsentReply::Released => 0,
+        }
+    }
+
+    fn release(mut self) -> ExecReply {
+        match std::mem::replace(&mut self.reply, UnsentReply::Released) {
+            UnsentReply::Encoded(reply, _turn) => reply,
+            UnsentReply::Waiting(_) | UnsentReply::Released => {
+                unreachable!("an OwedReply is released once, by value, after encode")
+            }
+        }
+    }
+}
+
+impl<E> Drop for OwedReply<'_, E>
+where
+    E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+{
+    fn drop(&mut self) {
+        let reply = std::mem::replace(&mut self.reply, UnsentReply::Released);
+        if !matches!(reply, UnsentReply::Released) {
+            Ending::owe(|| {
+                let tx = self.tx.clone();
+                async move {
+                    if let (_, Some(permit)) = tx.reserve_reply(reply).await {
+                        permit.send();
+                    }
                 }
             });
         }
@@ -1718,36 +1833,22 @@ impl ExecFinishGuard {
     /// reaches the writer through this method or not at all, so no site can
     /// enqueue a body while its own op is still marked `Executing`.
     ///
-    /// An error is not sent on a channel its source has closed, as in
-    /// [`refuse_init`]. A result is: the client would run the PUT or RPC again.
-    async fn reply(mut self, tx: &ChannelTx, buf: Vec<u8>, success: bool) {
-        let permit = tx.reserve(buf).await;
-        let sent = success || !tx.channel.ends_ops();
+    /// `encode` runs once the reply has its turn
+    /// ([`ChannelTx::reserve_reply`]). An error it gives keeps a
+    /// `last_request` GPR op `Idle` with the marker preserved for a later
+    /// EXEC (pvxs `serverget.cpp:89-90`).
+    async fn reply<E>(mut self, tx: &ChannelTx, encode: E)
+    where
+        E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+    {
+        let (ok, permit) = tx.reserve_reply(UnsentReply::Waiting(encode)).await;
         if let Some(mut fin) = self.fin.take() {
-            fin.success = success;
+            fin.success = ok;
             let _ = self.tx.send(fin);
         }
-        if let Ok(permit) = permit
-            && sent
-        {
+        if let Some(permit) = permit {
             permit.send();
         }
-    }
-
-    /// [`Self::reply`] for the error frames a data-phase task emits instead of
-    /// its data reply. `success = false` keeps a `last_request` GPR op `Idle`
-    /// with the marker preserved for a later EXEC (pvxs `serverget.cpp:89-90`).
-    async fn reply_error(
-        self,
-        tx: &ChannelTx,
-        kind: OpKind,
-        ioid: u32,
-        subcmd: u8,
-        status: Status,
-        order: ByteOrder,
-    ) {
-        let buf = build_op_error_frame(kind, ioid, subcmd, status, order);
-        self.reply(tx, buf, false).await;
     }
 }
 
@@ -4903,7 +5004,18 @@ impl TxBudget {
             .map(TxBytes)
             .map_err(|_closed| ())
     }
+
+    fn acquire_now(&self, len: usize) -> Option<TxBytes> {
+        self.sem
+            .clone()
+            .try_acquire_many_owned(self.charge(len))
+            .ok()
+            .map(TxBytes)
+    }
 }
+
+/// [`SrvTx::reply_turn`], given up when dropped.
+struct ReplyTurn(#[expect(dead_code)] tokio::sync::OwnedSemaphorePermit);
 
 /// Bytes of [`TxBudget`] held for one frame, from the producer's reservation
 /// until the writer has written it ([`WriteBatch::write_to`]); dropping them
@@ -4980,6 +5092,8 @@ impl Drop for TxBudgetCloseGuard {
 struct SrvTx {
     tx: tokio::sync::mpsc::Sender<Outbound>,
     budget: TxBudget,
+    /// Held by the one reply that is encoded and not yet in `budget`.
+    replies: Arc<tokio::sync::Semaphore>,
     host: Arc<HostQueue>,
     sink: TxSink,
     bufs: Arc<FrameBufs>,
@@ -5129,6 +5243,7 @@ impl SrvTx {
             Self {
                 tx,
                 budget: budget.clone(),
+                replies: Arc::new(tokio::sync::Semaphore::new(1)),
                 host: host.clone(),
                 sink: TxSink::Writer,
                 bufs: Arc::default(),
@@ -5253,11 +5368,25 @@ impl SrvTx {
         .await
     }
 
+    /// Wait to be the one reply that is encoded ahead of its room, in the
+    /// order of the calls.
+    async fn reply_turn(&self) -> ReplyTurn {
+        let permit = self.replies.clone().acquire_owned().await;
+        ReplyTurn(permit.expect("a connection's reply turn is never closed"))
+    }
+
     /// Both bounds for a `len`-byte entry in `rx`: the bytes, then a slot.
     async fn reserve_rx(&self, len: usize) -> Result<RxSlot<'_>, ()> {
         let bytes = self.budget.acquire(len).await?;
         let permit = self.tx.reserve().await.map_err(|_closed| ())?;
         Ok(RxSlot { bytes, permit })
+    }
+
+    /// [`Self::reserve_rx`], if neither bound has to be waited for.
+    fn reserve_rx_now(&self, len: usize) -> Option<RxSlot<'_>> {
+        let bytes = self.budget.acquire_now(len)?;
+        let permit = self.tx.try_reserve().ok()?;
+        Some(RxSlot { bytes, permit })
     }
 
     async fn send(
@@ -6113,6 +6242,59 @@ impl ChannelTx {
         let buf = buf.into();
         self.stat.add_tx(buf.len());
         self.tx.reserve(buf).await
+    }
+
+    /// `reply` encoded and its room, if neither has to be waited for.
+    fn reserve_reply_now<E>(
+        &self,
+        reply: UnsentReply<E>,
+    ) -> Result<(ExecReply, RxSlot<'_>), UnsentReply<E>>
+    where
+        E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+    {
+        let UnsentReply::Waiting(encode) = reply else {
+            return Err(reply);
+        };
+        let Ok(turn) = self.tx.replies.clone().try_acquire_owned() else {
+            return Err(UnsentReply::Waiting(encode));
+        };
+        let reply = encode(&self.tx);
+        match self.tx.reserve_rx_now(reply.frame.len()) {
+            Some(slot) => Ok((reply, slot)),
+            None => Err(UnsentReply::Encoded(reply, ReplyTurn(turn))),
+        }
+    }
+
+    /// [`SrvTx::reserve`] for the reply of an EXEC, and whether it is a
+    /// success. It is encoded at its turn ([`SrvTx::reply_turn`]) and holds the
+    /// turn until the writer has room, so the EXECs a client pipelines without
+    /// reading hold one encoded reply between them beyond the writer's budget,
+    /// as a monitor's updates do ([`SrvTx::turn`]).
+    ///
+    /// There is no permit for an error on a channel its source has closed, as
+    /// in [`refuse_init`]. For a result there is: the client would run the PUT
+    /// or RPC again.
+    async fn reserve_reply<E>(&self, reply: UnsentReply<E>) -> (bool, Option<TxPermit<'_>>)
+    where
+        E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
+    {
+        let (ExecReply { frame, ok }, slot) = match self.reserve_reply_now(reply) {
+            Ok((reply, slot)) => (reply, Some(slot)),
+            Err(reply) => {
+                let mut owed = OwedReply { tx: self, reply };
+                let len = owed.encode().await;
+                let slot = self.tx.reserve_rx(len).await;
+                (owed.release(), slot.ok())
+            }
+        };
+        let permit = slot.filter(|_| ok || !self.channel.ends_ops()).map(|slot| {
+            self.stat.add_tx(frame.len());
+            TxPermit {
+                slot: TxSlot::Writer(slot),
+                frame: frame.into(),
+            }
+        });
+        (ok, permit)
     }
 
     /// [`SrvTx::send_hosting`] for a subscriber emitting on this channel;
@@ -9628,38 +9810,27 @@ async fn handle_op(
                     Ok(Err(e)) => Err(e.wire_status()),
                     Err(msg) => Err(Status::error(msg.to_string())),
                 };
-                flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-                let read = match got {
-                    Ok(v) => v,
-                    Err(status) => {
-                        exec_fin_guard
-                            .reply_error(&tx_clone, OpKind::Get, ioid, subcmd, status, order)
-                            .await;
-                        return;
-                    }
-                };
-                let buf = match read_reply(
-                    &tx_clone,
-                    OpKind::Get,
-                    ioid,
-                    subcmd,
-                    &intro_t,
-                    &mask_t,
-                    read,
-                    order,
-                ) {
-                    Ok(buf) => buf,
-                    Err(status) => {
-                        exec_fin_guard
-                            .reply_error(&tx_clone, OpKind::Get, ioid, subcmd, status, order)
-                            .await;
-                        return;
-                    }
-                };
-                // Successful GET data reply: a last_request op is cleaned up by
-                // the completion owner (pvxs serverget.cpp:112-114). Every
-                // error path above returned before reaching here.
-                exec_fin_guard.reply(&tx_clone, buf, true).await;
+                exec_fin_guard
+                    .reply(&tx_clone, move |tx| {
+                        got.and_then(|read| {
+                            read_reply(
+                                tx,
+                                OpKind::Get,
+                                ioid,
+                                subcmd,
+                                &intro_t,
+                                &mask_t,
+                                read,
+                                order,
+                            )
+                        })
+                        .map_or_else(
+                            |status| ExecReply::error(OpKind::Get, ioid, subcmd, status, order),
+                            ExecReply::done,
+                        )
+                        .after(&op_log, ioid, order)
+                    })
+                    .await;
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, end);
         }
@@ -9732,38 +9903,27 @@ async fn handle_op(
                     let got = catch_handler_panic(read)
                         .await
                         .unwrap_or_else(|msg| Err(Status::error(msg)));
-                    flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-                    let read = match got {
-                        Ok(v) => v,
-                        Err(status) => {
-                            exec_fin_guard
-                                .reply_error(&tx_clone, OpKind::Put, ioid, subcmd, status, order)
-                                .await;
-                            return;
-                        }
-                    };
-                    let buf = match read_reply(
-                        &tx_clone,
-                        OpKind::Put,
-                        ioid,
-                        subcmd,
-                        &intro_t,
-                        &mask_t,
-                        FlatRead::Tree(read),
-                        order,
-                    ) {
-                        Ok(buf) => buf,
-                        Err(status) => {
-                            exec_fin_guard
-                                .reply_error(&tx_clone, OpKind::Put, ioid, subcmd, status, order)
-                                .await;
-                            return;
-                        }
-                    };
-                    // Successful PUT/Get readback reply (subcmd & 0x40): a
-                    // last_request op is cleaned up by the completion owner;
-                    // every error path above returned before reaching here.
-                    exec_fin_guard.reply(&tx_clone, buf, true).await;
+                    exec_fin_guard
+                        .reply(&tx_clone, move |tx| {
+                            got.and_then(|read| {
+                                read_reply(
+                                    tx,
+                                    OpKind::Put,
+                                    ioid,
+                                    subcmd,
+                                    &intro_t,
+                                    &mask_t,
+                                    FlatRead::Tree(read),
+                                    order,
+                                )
+                            })
+                            .map_or_else(
+                                |status| ExecReply::error(OpKind::Put, ioid, subcmd, status, order),
+                                ExecReply::done,
+                            )
+                            .after(&op_log, ioid, order)
+                        })
+                        .await;
                 });
                 finish_exec_data_task(&mut ch, ioid, subcmd, end);
                 return Ok(());
@@ -9857,31 +10017,26 @@ async fn handle_op(
                 // completion signal (every later exit path goes through
                 // the guard's Drop).
                 exec_fin_guard.set_scratch((intro_t.clone(), delta));
-                flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-                let mut payload = tx_clone.frame();
-                payload.put_u32(ioid, order);
-                payload.put_u8(subcmd);
-                // `replied_ok` mirrors the single status word written below:
-                // pvxs `ServerGPR::doReply` decides the op disposition from
-                // `sts.isSuccess()` (serverget.cpp:86-116). A successful
-                // last_request PUT is cleaned up by the completion
-                // owner; an error reply keeps the op Idle with the sticky
-                // marker for a later EXEC.
                 // This is the EXEC-only leg: the 0x40 readback returned at
                 // the top of the arm, so a PUT reply here is a bare status
                 // word and the readback has exactly one framing owner.
-                let replied_ok = match result {
-                    Ok(()) => {
-                        Status::ok().write_into(order, &mut payload);
-                        true
-                    }
-                    Err(e) => {
-                        e.wire_status().write_into(order, &mut payload);
-                        false
-                    }
-                };
-                let buf = payload.seal(true, order, Command::Put.code());
-                exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
+                exec_fin_guard
+                    .reply(&tx_clone, move |tx| {
+                        match result {
+                            Ok(()) => {
+                                let mut payload = tx.frame();
+                                payload.put_u32(ioid, order);
+                                payload.put_u8(subcmd);
+                                Status::ok().write_into(order, &mut payload);
+                                ExecReply::done(payload.seal(true, order, Command::Put.code()))
+                            }
+                            Err(e) => {
+                                ExecReply::error(OpKind::Put, ioid, subcmd, e.wire_status(), order)
+                            }
+                        }
+                        .after(&op_log, ioid, order)
+                    })
+                    .await;
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, end);
         }
@@ -10079,46 +10234,47 @@ async fn handle_op(
                     .await
                     .map_err(OpError::failed)
                     .and_then(|r| r);
-                flush_remote_log(&op_log, ioid, order, &tx_clone).await;
-
-                let mut payload = tx_clone.frame();
-                payload.put_u32(ioid, order);
-                // pvxs `serverget.cpp:83` echoes the request subcmd.
-                payload.put_u8(subcmd);
-                // `replied_ok` mirrors the status word written below; pvxs
-                // `ServerGPR::doReply` cleans up a last_request RPC only after
-                // success and otherwise returns it to Idle (serverget.cpp:86-116).
-                let replied_ok = match result {
-                    // pvxs `serverget.cpp:105-109`:
-                    //     auto type = Value::Helper::desc(value);
-                    //     to_wire(R, type);
-                    //     if(value) to_wire_full(R, value);
-                    // — the descriptor is ALWAYS written, the value body only
-                    // when the reply carries one. `ExecOp::reply()` (the
-                    // no-argument overload, `srvcommon.h:108`) replies with a
-                    // default-constructed `Value`, so `desc()` is `nullptr`
-                    // and `to_wire(Buf&, const FieldDesc*)` writes the single
-                    // `0xFF` NULL type code (`dataencode.cpp:29-33`).
-                    Ok(RpcReply::Empty) => {
-                        Status::ok().write_into(order, &mut payload);
-                        payload.put_u8(crate::pvdata::encode::TAG_NULL);
-                        true
-                    }
-                    Ok(RpcReply::Value(resp_desc, resp_value)) => {
-                        Status::ok().write_into(order, &mut payload);
-                        // Spawned task cannot hold &mut EncodeTypeCache; use inline
-                        // encode_type_desc (no cache) for RPC responses.
-                        encode_type_desc(&resp_desc, order, &mut payload);
-                        encode_pv_field(&resp_value, &resp_desc, order, &mut payload);
-                        true
-                    }
-                    Err(e) => {
-                        e.wire_status().write_into(order, &mut payload);
-                        false
-                    }
-                };
-                let buf = payload.seal(true, order, Command::Rpc.code());
-                exec_fin_guard.reply(&tx_clone, buf, replied_ok).await;
+                exec_fin_guard
+                    .reply(&tx_clone, move |tx| {
+                        match result {
+                            Ok(reply) => {
+                                let mut payload = tx.frame();
+                                payload.put_u32(ioid, order);
+                                // pvxs `serverget.cpp:83` echoes the request subcmd.
+                                payload.put_u8(subcmd);
+                                Status::ok().write_into(order, &mut payload);
+                                // pvxs `serverget.cpp:105-109`:
+                                //     auto type = Value::Helper::desc(value);
+                                //     to_wire(R, type);
+                                //     if(value) to_wire_full(R, value);
+                                // — the descriptor is ALWAYS written, the value
+                                // body only when the reply carries one.
+                                // `ExecOp::reply()` (the no-argument overload,
+                                // `srvcommon.h:108`) replies with a
+                                // default-constructed `Value`, so `desc()` is
+                                // `nullptr` and `to_wire(Buf&, const FieldDesc*)`
+                                // writes the single `0xFF` NULL type code
+                                // (`dataencode.cpp:29-33`).
+                                match reply {
+                                    RpcReply::Empty => {
+                                        payload.put_u8(crate::pvdata::encode::TAG_NULL);
+                                    }
+                                    RpcReply::Value(desc, value) => {
+                                        // Inline, not through the connection's
+                                        // EncodeTypeCache: that is the read loop's.
+                                        encode_type_desc(&desc, order, &mut payload);
+                                        encode_pv_field(&value, &desc, order, &mut payload);
+                                    }
+                                }
+                                ExecReply::done(payload.seal(true, order, Command::Rpc.code()))
+                            }
+                            Err(e) => {
+                                ExecReply::error(OpKind::Rpc, ioid, subcmd, e.wire_status(), order)
+                            }
+                        }
+                        .after(&op_log, ioid, order)
+                    })
+                    .await;
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, end);
         }
@@ -10243,7 +10399,7 @@ async fn refuse_init(
 
 /// Encode a single op error reply frame (`kind` command, `ioid`,
 /// `subcmd`, error `Status`), shared by [`refuse_init`] and
-/// [`ExecFinishGuard::reply_error`] so the two cannot drift on framing.
+/// [`ExecReply::error`] so the two cannot drift on framing.
 fn build_op_error_frame(
     kind: OpKind,
     ioid: u32,
@@ -10291,33 +10447,38 @@ fn build_message_frame(
 /// diagnostics (`ioc/groupsource.cpp:560`, `ioc/singlesource.cpp:129`,
 /// `ioc/iocsource.cpp:447`).
 ///
-/// The single owner of that transition: a source records, the
-/// connection emits. Called immediately after EVERY `ChannelSource` op
-/// call that carries an IOID and BEFORE that op's reply frame is
-/// enqueued, so a diagnostic always precedes the reply it qualifies —
-/// the order pvxs produces, where `logRemote` runs inside the source
-/// callback and the reply is sent when it returns.
+/// Called immediately after every `ChannelSource` INIT call and before that
+/// INIT's reply is enqueued, so a diagnostic always precedes the reply it
+/// qualifies — the order pvxs produces, where `logRemote` runs inside the
+/// source callback and the reply is sent when it returns. An EXEC's
+/// diagnostics are part of its reply ([`ExecReply::after`]).
 async fn flush_remote_log(
     log: &crate::server_native::source::RemoteLog,
     ioid: u32,
     order: ByteOrder,
     tx: &ChannelTx,
 ) {
-    for m in log.take() {
-        if tx
-            .send(build_message_frame(
-                tx.frame(),
-                ioid,
-                m.level,
-                &m.message,
-                order,
-            ))
-            .await
-            .is_err()
-        {
+    for frame in message_frames(log, ioid, order) {
+        if tx.send(frame).await.is_err() {
             return;
         }
     }
+}
+
+fn message_frames(
+    log: &crate::server_native::source::RemoteLog,
+    ioid: u32,
+    order: ByteOrder,
+) -> impl Iterator<Item = Vec<u8>> {
+    log.take().into_iter().map(move |m| {
+        build_message_frame(
+            FrameBuf::reusing(Vec::new()),
+            ioid,
+            m.level,
+            &m.message,
+            order,
+        )
+    })
 }
 
 /// **The one wire changed-bitset rule**, shared by every framed value the
@@ -10379,7 +10540,7 @@ fn read_changed_bitset(intro: &FieldDesc, mask: &BitSet, marked: Option<&[String
 /// type does not fit, which the encoder would coerce or send as defaults.
 #[allow(clippy::too_many_arguments)]
 fn read_reply(
-    tx: &ChannelTx,
+    tx: &SrvTx,
     kind: OpKind,
     ioid: u32,
     subcmd: u8,
@@ -25998,7 +26159,7 @@ mod bfr15_tests {
             },
         );
 
-        let mut reply = std::pin::pin!(guard.reply(&chan_tx, vec![1u8], true));
+        let mut reply = std::pin::pin!(guard.reply(&chan_tx, |_| ExecReply::done(vec![1u8])));
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert!(
             reply.as_mut().poll(&mut cx).is_pending(),
@@ -26031,6 +26192,48 @@ mod bfr15_tests {
             fin_rx.try_recv().is_err(),
             "the guard signals exactly once, not again from Drop"
         );
+    }
+
+    /// Boundary: the channel closes while the reply waits for a full writer
+    /// queue.
+    #[epics_macros_rs::epics_test]
+    async fn a_waiting_exec_error_is_not_sent_once_its_channel_closed() {
+        for ok in [true, false] {
+            let (srv_tx, mut wire_rx, _budget, _subscribers) = SrvTx::channel(1, 1 << 20);
+            let chan_tx = ChannelTx::new(
+                srv_tx,
+                crate::server_native::peers::ChannelStat::new(String::new()),
+            );
+            chan_tx.send(vec![0u8]).await.expect("first frame fits");
+
+            let (fin_tx, mut fin_rx) = mpsc::unbounded_channel();
+            let guard = ExecFinishGuard::new(
+                fin_tx,
+                ExecFinished {
+                    sid: 1,
+                    ioid: 500,
+                    op_id: 7,
+                    success: false,
+                    scratch: None,
+                },
+            );
+            let mut reply = std::pin::pin!(guard.reply(&chan_tx, move |_| ExecReply {
+                frame: vec![1u8],
+                ok,
+            }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(reply.as_mut().poll(&mut cx).is_pending());
+
+            chan_tx.channel.close();
+            wire_rx.recv().await.expect("the first frame");
+            reply.await;
+            assert_eq!(fin_rx.try_recv().expect("the op's end").success, ok);
+            if !ok {
+                chan_tx.send(vec![2u8]).await.expect("room");
+            }
+            let next = wire_rx.recv().await.map(Outbound::into_frame);
+            assert_eq!(next.as_deref(), Some(&[if ok { 1u8 } else { 2 }][..]));
+        }
     }
 
     /// The defect this reservation exists to close, end to end: the owner
@@ -26086,7 +26289,7 @@ mod bfr15_tests {
         let reply_tx = chan_tx.clone();
         let (end, state) = OpEnd::new();
         let reply = Box::pin(async move {
-            guard.reply(&reply_tx, vec![1u8], true).await;
+            guard.reply(&reply_tx, |_| ExecReply::done(vec![1u8])).await;
         });
         tokio::spawn(UntilEnd::new(reply, state));
         op.data_task_end = Some(Arc::new(end));
@@ -26994,7 +27197,7 @@ mod tx_byte_budget_tests {
         let tx = tx.clone();
         let (end, state) = OpEnd::new();
         let body: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            Box::pin(async move { guard.reply(&tx, reply, true).await });
+            Box::pin(async move { guard.reply(&tx, move |_| ExecReply::done(reply)).await });
         (UntilEnd::new(body, state), end)
     }
 
@@ -27102,7 +27305,7 @@ mod tx_byte_budget_tests {
         let reply_tx = tx.clone();
         let (end, state) = OpEnd::new();
         let body: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
-            Box::pin(async move { guard.reply(&reply_tx, vec![1u8], true).await });
+            Box::pin(async move { guard.reply(&reply_tx, |_| ExecReply::done(vec![1u8])).await });
         let mut producer = std::pin::pin!(UntilEnd::new(body, state));
         op.data_task_end = Some(Arc::new(end));
         let mut channels = ChannelTable::new();

@@ -38,7 +38,7 @@ pub struct RemoteLogMessage {
 /// A source records a diagnostic while it serves an operation; the wire
 /// layer drains this sink once the source call returns and emits one
 /// IOID-tagged `CMD_MESSAGE` Warning/Fatal frame per message *before*
-/// that operation's reply (see `tcp.rs` `flush_remote_log`). This is the
+/// that operation's reply (see `tcp.rs` `message_frames`). This is the
 /// only path by which a source can talk to the client outside the
 /// operation's own status/value — pvxs's IOC source layer uses it for
 /// "present but unusable option" diagnostics that do NOT change the

@@ -20,8 +20,8 @@ pub struct Iface {
     /// The v4 broadcast addresses; pvxs's `byAddr` names the interface by
     /// these too (`evhelper.cpp:823-829`).
     pub bcast: Vec<Ipv4Addr>,
-    /// The lowest v6 address, `address_of`'s answer on a v6-only interface.
-    pub v6: Option<Ipv6Addr>,
+    /// Lowest first, which is `address_of`'s on a v6-only interface.
+    pub v6: Vec<Ipv6Addr>,
 }
 
 /// The key pvxs's `std::map<SockAddr>` orders v4 addresses by: `s_addr`
@@ -65,6 +65,7 @@ impl IfaceMap {
         ifaces.sort_by(|a, b| a.name.cmp(&b.name));
         for i in &mut ifaces {
             i.v4.sort_by_key(pvxs_v4_order);
+            i.v6.sort();
         }
         Self { ifaces }
     }
@@ -80,24 +81,36 @@ impl IfaceMap {
                     index,
                     v4: vec![ip],
                     bcast: Vec::new(),
-                    v6: None,
+                    v6: Vec::new(),
                 })
                 .collect(),
         )
     }
 
-    fn by_name(&self, name: &str) -> Option<&Iface> {
-        self.ifaces.iter().find(|i| i.name == name)
+    /// The interface an `@iface` stands for: the one of that name, else the
+    /// one holding the address it spells.
+    fn find(&self, iface: &str) -> Option<&Iface> {
+        self.ifaces
+            .iter()
+            .find(|i| i.name == iface)
+            .or_else(|| self.holder_of(iface.parse().ok()?))
     }
 
     /// `name_of(SockAddr)`: the interface owning `addr` as an address or a
-    /// broadcast.
-    pub fn name_of_v4(&self, addr: Ipv4Addr) -> Option<&str> {
+    /// broadcast, the lowest index of several.
+    fn holder_of(&self, addr: IpAddr) -> Option<&Iface> {
         self.ifaces
             .iter()
-            .filter(|i| i.v4.contains(&addr) || i.bcast.contains(&addr))
+            .filter(|i| match addr {
+                IpAddr::V4(v4) => i.v4.contains(&v4) || i.bcast.contains(&v4),
+                IpAddr::V6(v6) => i.v6.contains(&v6),
+            })
             .min_by_key(|i| i.index)
-            .map(|i| i.name.as_str())
+    }
+
+    /// The name of the interface owning `addr` as an address or a broadcast.
+    pub fn name_of_v4(&self, addr: Ipv4Addr) -> Option<&str> {
+        self.holder_of(addr.into()).map(|i| i.name.as_str())
     }
 
     /// The interface a v6 scope id stands for.
@@ -110,8 +123,9 @@ impl IfaceMap {
 
     /// `address_of(name)`: the lowest v4 address, else the lowest v6.
     pub fn address_of(&self, name: &str) -> Option<IpAddr> {
-        let i = self.by_name(name)?;
-        i.v4.first().map(|&v4| v4.into()).or(i.v6.map(IpAddr::V6))
+        let i = self.find(name)?;
+        let v4 = i.v4.first().map(|&v4| v4.into());
+        v4.or(i.v6.first().map(|&v6| v6.into()))
     }
 
     /// [`Self::address_of`] to bind, with a port of 0: a link-local v6 one
@@ -121,14 +135,15 @@ impl IfaceMap {
         Some(self.scope_link_local(addr, name))
     }
 
-    /// `addr` on the interface `name` if it is a link-local v6 address that
-    /// names none itself: no such address binds without its interface.
+    /// `addr` with the interface `name` as its scope if it is a link-local v6
+    /// address, which neither binds nor sends without one. The scope it has
+    /// stays when `name` is not up.
     pub(crate) fn scope_link_local(&self, mut addr: SocketAddr, name: &str) -> SocketAddr {
         if let SocketAddr::V6(v6) = &mut addr
             && v6.ip().is_unicast_link_local()
-            && v6.scope_id() == 0
+            && let index @ 1.. = self.index_of(name)
         {
-            v6.set_scope_id(self.index_of(name));
+            v6.set_scope_id(index);
         }
         addr
     }
@@ -150,7 +165,7 @@ impl IfaceMap {
 
     /// `index_of(name)`: 0 when there is none.
     pub fn index_of(&self, name: &str) -> u32 {
-        self.by_name(name).map_or(0, |i| i.index)
+        self.find(name).map_or(0, |i| i.index)
     }
 
     /// `all_external()` resolved for a join: each interface's v4 join
@@ -162,23 +177,33 @@ impl IfaceMap {
             .collect()
     }
 
-    /// The `SockEndpoint` ctor's `@iface` (`config.cpp:64-85`): a v4
-    /// multicast endpoint's IP literal becomes the name of the interface
-    /// owning it, or none; a name nothing knows is kept and warned about.
-    pub fn normalize(&self, addr: SocketAddr, iface: Option<String>) -> Option<String> {
-        let mut iface = iface?;
-        if let (true, Ok(lit)) = (
-            addr.is_ipv4() && addr.ip().is_multicast(),
-            iface.parse::<Ipv4Addr>(),
-        ) {
-            iface = self.name_of_v4(lit)?.to_string();
+    /// The `SockEndpoint` ctor's `@iface` (`config.cpp:64-85`): an address
+    /// becomes the name of the interface owning it, whatever `dest` is, where
+    /// pvxs maps a v4 group's alone. One that no interface has is kept and
+    /// warned about; the wildcard address names none.
+    pub fn normalize(&self, dest: SocketAddr, iface: Option<String>) -> Option<String> {
+        let iface = iface?;
+        let addr = iface.parse::<IpAddr>().ok();
+        if addr.is_some_and(|ip| ip.is_unspecified()) {
+            return None;
         }
-        if self.by_name(&iface).is_none() {
-            crate::pvxs_log::log(
-                crate::pvxs_log::CONFIG,
-                crate::pvxs_log::Level::Warn,
-                format_args!("Invalid interface address or name: \"{iface}\""),
-            );
+        if let Some(i) = self.find(&iface) {
+            return Some(i.name.clone());
+        }
+        let warn = |message: std::fmt::Arguments<'_>| {
+            use crate::pvxs_log::{CONFIG, Level, log};
+            log(CONFIG, Level::Warn, message);
+        };
+        if addr.is_some() && dest.ip().is_multicast() {
+            let group = super::env::sock_addr_text(dest);
+            warn(format_args!(
+                "{group}@{iface}: no interface holds {iface}; where the group is listened for, it \
+                 is joined on the interface the system picks"
+            ));
+        } else {
+            warn(format_args!(
+                "Invalid interface address or name: \"{iface}\""
+            ));
         }
         Some(iface)
     }
@@ -186,16 +211,13 @@ impl IfaceMap {
 
 #[cfg(not(epics_embedded_target))]
 fn enumerate() -> std::io::Result<Vec<Iface>> {
-    let mut out: Vec<Iface> = epics_base_rs::net::all_external()?
-        .into_iter()
-        .map(|e| Iface {
-            name: e.name,
-            index: e.index,
-            v4: Vec::new(),
-            bcast: Vec::new(),
-            v6: e.v6,
-        })
-        .collect();
+    let mut out = Vec::new();
+    for a in epics_base_rs::net::external_addrs()? {
+        let i = named(&mut out, &a.name, a.index);
+        if let IpAddr::V6(v6) = a.ip {
+            i.v6.push(v6);
+        }
+    }
     add_v4(&mut out)?;
     Ok(out)
 }
@@ -210,26 +232,27 @@ fn enumerate() -> std::io::Result<Vec<Iface>> {
 
 fn add_v4(out: &mut Vec<Iface>) -> std::io::Result<()> {
     for v4 in epics_base_rs::net::iface_v4::enumerate()? {
-        let pos = match out.iter().position(|i| i.name == v4.name) {
-            Some(pos) => pos,
-            None => {
-                out.push(Iface {
-                    name: v4.name.clone(),
-                    index: 0,
-                    v4: Vec::new(),
-                    bcast: Vec::new(),
-                    v6: None,
-                });
-                out.len() - 1
-            }
-        };
-        let i = &mut out[pos];
+        let i = named(out, &v4.name, 0);
         i.v4.push(v4.ip);
         if let Some(b) = v4.dest.filter(|_| v4.is_broadcast()) {
             i.bcast.push(b);
         }
     }
     Ok(())
+}
+
+fn named<'a>(out: &'a mut Vec<Iface>, name: &str, index: u32) -> &'a mut Iface {
+    let pos = out.iter().position(|i| i.name == name).unwrap_or_else(|| {
+        out.push(Iface {
+            name: name.to_string(),
+            index,
+            v4: Vec::new(),
+            bcast: Vec::new(),
+            v6: Vec::new(),
+        });
+        out.len() - 1
+    });
+    &mut out[pos]
 }
 
 #[cfg(test)]
@@ -247,14 +270,16 @@ mod tests {
                     Ipv4Addr::new(10, 10, 0, 1),
                 ],
                 bcast: vec![Ipv4Addr::new(10, 10, 0, 255)],
-                v6: None,
+                v6: vec!["fe80::1".parse().unwrap()],
             },
             Iface {
                 name: "v6only".into(),
                 index: 7,
                 v4: Vec::new(),
                 bcast: Vec::new(),
-                v6: Some("fd00::7".parse().unwrap()),
+                v6: ["fe80::1", "fd00::7", "fe80::7"]
+                    .map(|a| a.parse().unwrap())
+                    .into(),
             },
         ])
     }
@@ -269,7 +294,7 @@ mod tests {
         assert_eq!(m.address_of("d5"), Some(lowest.into()));
         assert_eq!(m.address_of_v4("d5"), lowest);
         assert_eq!(
-            m.by_name("d5").unwrap().v4[1],
+            m.find("d5").unwrap().v4[1],
             if cfg!(target_endian = "little") {
                 Ipv4Addr::new(10, 10, 1, 1)
             } else {
@@ -283,21 +308,50 @@ mod tests {
         assert_eq!((m.index_of("v6only"), m.index_of("nosuch")), (7, 0));
     }
 
-    /// The ctor's literal mapping applies to v4 multicast alone, and an
-    /// address or broadcast names its interface; an unknown literal is no
-    /// interface; a name is kept whether known or not.
+    /// One case per way an address names its interface: v4, broadcast, any
+    /// of several v6, the lowest index of two holders; then what is kept and
+    /// what is no interface.
     #[test]
-    fn normalize_maps_a_multicast_literal_to_its_name() {
+    fn normalize_maps_an_address_to_its_interface_beside_any_destination() {
         let m = map();
-        let mc: SocketAddr = "239.1.1.1:5076".parse().unwrap();
-        let uc: SocketAddr = "10.10.0.1:5076".parse().unwrap();
-        let n = |a, s: &str| m.normalize(a, Some(s.to_string()));
-        assert_eq!(n(mc, "10.10.0.9").as_deref(), Some("d5"));
-        assert_eq!(n(mc, "10.10.0.255").as_deref(), Some("d5"));
-        assert_eq!(n(mc, "192.0.2.7"), None);
-        assert_eq!(n(uc, "192.0.2.7").as_deref(), Some("192.0.2.7"));
-        assert_eq!(n(mc, "nosuch").as_deref(), Some("nosuch"));
-        assert_eq!(m.normalize(mc, None), None);
+        for dest in [
+            "239.1.1.1:5076",
+            "10.10.0.1:5076",
+            "[ff02::42:1]:5076",
+            "[fe80::9]:5076",
+        ] {
+            let n = |s: &str| m.normalize(dest.parse().unwrap(), Some(s.to_string()));
+            for (iface, name) in [
+                ("10.10.0.9", "d5"),
+                ("10.10.0.255", "d5"),
+                ("fd00::7", "v6only"),
+                ("fe80::7", "v6only"),
+                ("fe80::1", "d5"),
+                ("v6only", "v6only"),
+                ("192.0.2.7", "192.0.2.7"),
+                ("fe80::2", "fe80::2"),
+                ("nosuch", "nosuch"),
+            ] {
+                assert_eq!(n(iface).as_deref(), Some(name), "{dest}@{iface}");
+            }
+            assert_eq!((n("0.0.0.0"), n("::")), (None, None), "{dest}");
+            assert_eq!(m.normalize(dest.parse().unwrap(), None), None);
+        }
+    }
+
+    /// An endpoint built by hand, or parsed before its interface had the
+    /// address, still names it by that address.
+    #[test]
+    fn an_address_resolves_as_its_interfaces_name_does() {
+        let m = map();
+        for (addr, name) in [("10.10.0.9", "d5"), ("fe80::7", "v6only")] {
+            assert_eq!(m.index_of(addr), m.index_of(name));
+            assert_eq!(m.address_of(addr), m.address_of(name));
+            assert_eq!(m.address_of_v4(addr), m.address_of_v4(name));
+            assert_eq!(m.bind_address_of(addr), m.bind_address_of(name));
+        }
+        assert_eq!((m.index_of("192.0.2.7"), m.index_of("fe80::2")), (0, 0));
+        assert_eq!(m.address_of("192.0.2.7"), None);
     }
 
     /// The host table holds loopback with its address and an index.

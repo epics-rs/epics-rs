@@ -10,7 +10,7 @@ consulted in the source tree.
 |----------|---------|-------|
 | `EPICS_PVA_BROADCAST_PORT` | 5076 | UDP search + beacon port (`client_native/search_engine.rs::DEFAULT_BROADCAST_PORT`, `server_native/runtime.rs::PvaServerConfig::default`) |
 | `EPICS_PVA_SERVER_PORT` | 5075 | downstream TCP port (`PvaServerConfig::default`) |
-| `EPICS_PVAS_INTF_ADDR_LIST` | `""` (auto) | server bind / multicast join list (`config/env.rs::server_intf_addr_list`) |
+| `EPICS_PVAS_INTF_ADDR_LIST` | `""` (auto) | server bind / multicast join list (`config/env.rs::server_intf_addr_list`). A group is joined on the interface it names, and where no other entry accepts them the server also listens for connections to the address of its `@name`, or to every address if it has none or a `%scope` (`[ff02::42:1%eth1]`). A group whose `@address` no interface holds (`224.0.2.3@10.0.0.5`) is joined on the interface the system picks and opens the server on all, which the start warns of; an `@name` that no interface has fails the start |
 | `EPICS_PVA_ADDR_LIST` | `""` (auto-broadcast) | client unicast/broadcast targets (`SearchEngine::extra_targets`) |
 | `EPICS_PVA_AUTO_ADDR_LIST` | `YES` | when `NO`, suppress per-NIC broadcast fan-out (server beacon + client search) |
 | `EPICS_PVA_NAME_SERVERS` | `""` | space-separated `host:port` list for TCP-via-name-server search (`PvaClientBuilder::name_servers`) |

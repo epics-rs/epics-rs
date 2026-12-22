@@ -927,6 +927,12 @@ pub(crate) struct ServerInterfaces {
     /// entry — its `@iface` address, else the wildcard of its family
     /// (`:497-509`). Empty is the unconfigured default, pvxs's `0.0.0.0`.
     pub(crate) addrs: Vec<SocketAddr>,
+    /// Those of `addrs` the server listens on for TCP: the listed ones and the
+    /// [`group_listeners`](crate::config::env::group_listeners).
+    pub(crate) listeners: Vec<SocketAddr>,
+    /// The groups that alone put a wildcard in `listeners`, as no interface
+    /// holds the address given for theirs.
+    pub(crate) opened_to_all_by: Vec<Endpoint>,
     /// `(group, interface)` to join: the listed multicast entries, then
     /// under `auto_beacon` the multicast beacon destinations (`addGroups`,
     /// `:310-335`). The interface is `0.0.0.0` where pvxs joins on
@@ -938,24 +944,28 @@ pub(crate) struct ServerInterfaces {
 }
 
 impl ServerInterfaces {
-    /// [`Self::new`] against this host's interfaces.
+    /// [`Self::new`] against this host's interfaces. A failed read is an error
+    /// for a group on an interface, which would open the server on all.
     pub(crate) fn resolve(
         interfaces: &[crate::config::Endpoint],
         beacon_dests: &[crate::config::Endpoint],
         auto_beacon: bool,
     ) -> io::Result<Self> {
-        Self::new(
-            interfaces,
-            beacon_dests,
-            auto_beacon,
-            &crate::config::IfaceMap::current(),
-        )
+        let on_iface = |ep: &Endpoint| ep.addr.ip().is_multicast() && ep.iface.is_some();
+        let ifmap = if interfaces.iter().any(on_iface) {
+            crate::config::IfaceMap::read()?
+        } else {
+            crate::config::IfaceMap::current()
+        };
+        Self::new(interfaces, beacon_dests, auto_beacon, &ifmap)
     }
 
-    /// A multicast entry's `@iface` adds `ifmap`'s `address_of` it, v4 or
-    /// v6. One that owns no address fails the start as pvxs's does: its
+    /// A multicast entry adds its [`group_bind_addr`], v4 or v6. An `@iface`
+    /// name that owns no address fails the start as pvxs's does: its
     /// `AF_UNSPEC` address prints as `<>` into the expanded list, which the
     /// server then cannot parse back (`config.cpp:505`, `util.cpp:705`).
+    ///
+    /// [`group_bind_addr`]: crate::config::Endpoint::group_bind_addr
     pub(crate) fn new(
         interfaces: &[crate::config::Endpoint],
         beacon_dests: &[crate::config::Endpoint],
@@ -969,28 +979,31 @@ impl ServerInterfaces {
             ..Self::default()
         };
         let mut derived = Vec::new();
+        let mut unheld = Vec::new();
+        let mut asks_for_all = false;
         for ep in interfaces {
             if !ep.addr.ip().is_multicast() {
-                out.addrs.push(match ep.iface.as_deref() {
-                    Some(name) => ifmap.scope_link_local(ep.addr, name),
-                    None => ep.addr,
-                });
+                let addr = ep.scoped_addr(ifmap)?;
+                asks_for_all |= addr.ip().is_unspecified();
+                out.addrs.push(addr);
                 continue;
             }
-            let addr = match ep.iface.as_deref() {
-                Some(name) => ifmap.bind_address_of(name).ok_or_else(|| {
-                    // libevent's `evutil_gai_strerror(EAI_NONAME)` text.
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "Error resolving \"<>\" : nodename nor servname provided, or not known",
-                    )
-                })?,
-                None => match ep.addr {
-                    SocketAddr::V4(_) => (Ipv4Addr::UNSPECIFIED, 0).into(),
-                    SocketAddr::V6(_) => (Ipv6Addr::UNSPECIFIED, 0).into(),
-                },
-            };
+            let addr = ep.group_bind_addr(ifmap).ok_or_else(|| {
+                // libevent's `evutil_gai_strerror(EAI_NONAME)` text.
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Error resolving \"<>\" : nodename nor servname provided, or not known",
+                )
+            })?;
+            if ep.is_on_unheld_address(ifmap) {
+                unheld.push(ep.clone());
+            } else {
+                asks_for_all |= addr.ip().is_unspecified();
+            }
             derived.push(addr);
+        }
+        if !asks_for_all {
+            out.opened_to_all_by = unheld;
         }
         out.addrs.extend(derived);
         // pvxs `removeDups`: first appearance kept.
@@ -1512,8 +1525,51 @@ mod tests {
         );
     }
 
-    /// A link-local address names its interface wherever that came from; one
-    /// of any other kind needs none.
+    /// A group's `@address` is the interface that holds it, and none while
+    /// nobody does: `EPICS_PVAS_INTF_ADDR_LIST` may name one that comes later.
+    #[test]
+    fn a_group_interface_at_an_address_nobody_holds_takes_the_wildcard() {
+        let held = Ipv4Addr::new(10, 9, 0, 1);
+        let map = IfaceMap::of_v4(&[(held, 2)]);
+        let any = Ipv4Addr::UNSPECIFIED;
+        for (entry, bind, join) in [
+            ("239.3.3.6@10.9.0.1", held, held),
+            ("239.3.3.6@192.0.2.7", any, any),
+            ("239.3.3.6@fd00::dead", any, any),
+        ] {
+            let got = ServerInterfaces::new(&intf(&[entry]), &[], false, &map).unwrap();
+            assert_eq!(got.addrs, [SocketAddr::from((bind, 0))], "{entry}");
+            assert_eq!(got.groups, [(Ipv4Addr::new(239, 3, 3, 6), join)], "{entry}");
+        }
+        for entry in ["[ff02::42:1]@192.0.2.7", "[ff02::42:1]@fd00::dead"] {
+            let got = ServerInterfaces::new(&intf(&[entry]), &[], false, &map).unwrap();
+            let any = SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0));
+            assert_eq!((got.addrs, got.groups_v6[0].1), (vec![any], 0), "{entry}");
+        }
+    }
+
+    /// Interfaces that cannot be read do not count as held by nobody; a list
+    /// that needs none of them resolves all the same.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_interface_that_cannot_be_looked_up_is_an_error() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_ADDR_LIST", None::<&str>)]) {
+            return;
+        }
+        let on_iface = ["239.3.3.6@192.0.2.7", "[ff02::42:1]@fd00::dead"].map(|e| intf(&[e]));
+        let plain = intf(&["127.0.0.1", "239.3.3.6", "[::1]"]);
+        let resolve = |list: &[_]| ServerInterfaces::resolve(list, &[], false);
+        assert!(on_iface.iter().all(|list| resolve(list).is_ok()));
+        let _held = own_process::NoFdLeft::hold();
+        for list in &on_iface {
+            let e = resolve(list).expect_err("no descriptor left");
+            assert_eq!(e.raw_os_error(), Some(libc::EMFILE), "{list:?}");
+        }
+        assert_eq!(resolve(&plain).unwrap().addrs.len(), 3);
+    }
+
+    /// A link-local address has the interface its entry names as its scope;
+    /// one of any other kind needs none.
     #[test]
     fn a_link_local_interface_is_listed_with_its_scope() {
         let map = IfaceMap::from_ifaces(vec![crate::config::iface::Iface {
@@ -1521,7 +1577,7 @@ mod tests {
             index: 7,
             v4: Vec::new(),
             bcast: Vec::new(),
-            v6: Some("fe80::7".parse().unwrap()),
+            v6: vec!["fe80::7".parse().unwrap()],
         }]);
         let v6 = |ip: &str, port, scope| {
             SocketAddr::V6(std::net::SocketAddrV6::new(
@@ -1537,14 +1593,17 @@ mod tests {
             iface: Some("v6only".into()),
         };
         for (entry, want) in [
-            (vec![scoped], v6("fe80::1", 0, 3)),
+            (vec![scoped], v6("fe80::1", 0, 7)),
             (intf(&["[fe80::1]@v6only"]), v6("fe80::1", 0, 7)),
             (intf(&["[fe80::1]:9@v6only"]), v6("fe80::1", 9, 7)),
+            (intf(&["[fe80::1]@fe80::7"]), v6("fe80::1", 0, 7)),
             (intf(&["[fd00::1]@v6only"]), v6("fd00::1", 0, 0)),
+            (intf(&["[ff02::42:1]@fe80::7"]), v6("fe80::7", 0, 7)),
             (intf(&["[ff02::42:1]@v6only"]), v6("fe80::7", 0, 7)),
         ] {
             let got = ServerInterfaces::new(&entry, &[], false, &map).unwrap();
             assert_eq!(got.addrs, [want]);
+            assert!(got.groups_v6.iter().all(|&(_, index)| index == 7));
         }
     }
 
@@ -1568,7 +1627,7 @@ mod tests {
             ServerInterfaces {
                 addrs: vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))],
                 groups: vec![(group, Ipv4Addr::UNSPECIFIED)],
-                groups_v6: Vec::new(),
+                ..Default::default()
             }
         );
         assert!(got.any());
@@ -1590,7 +1649,7 @@ mod tests {
                     SocketAddr::from((nic, 0)),
                 ],
                 groups: vec![(group, nic)],
-                groups_v6: Vec::new(),
+                ..Default::default()
             }
         );
         assert!(!got.any());

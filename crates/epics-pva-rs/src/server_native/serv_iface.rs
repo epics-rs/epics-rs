@@ -12,6 +12,8 @@ use tracing::{debug, error, warn};
 
 use super::config::PvaServerConfig;
 use super::search_engine::ServerInterfaces;
+use crate::config::Endpoint;
+use crate::config::env::sock_addr_text;
 use crate::error::{PvaError, PvaResult};
 use crate::pvxs_log::{self, Level, TCP_SETUP};
 use crate::sock_attach::can_ipv6;
@@ -80,6 +82,7 @@ pub(crate) struct TcpRequests {
     plain: Vec<SocketAddr>,
     port: u16,
     tls_port: Option<u16>,
+    opened_to_all_by: Vec<Endpoint>,
 }
 
 impl TcpRequests {
@@ -87,14 +90,15 @@ impl TcpRequests {
     /// are none, and its port the one an interface without a port takes.
     /// `tls_port` is `None` without TLS.
     pub(crate) fn new(
-        interfaces: &[SocketAddr],
+        interfaces: &ServerInterfaces,
         default: SocketAddr,
         tls_port: Option<u16>,
     ) -> Self {
         Self {
-            plain: tcp_bind_addresses(interfaces, default, can_ipv6()),
+            plain: tcp_bind_addresses(&interfaces.listeners, default, can_ipv6()),
             port: default.port(),
             tls_port,
+            opened_to_all_by: interfaces.opened_to_all_by.clone(),
         }
     }
 
@@ -109,6 +113,19 @@ impl TcpRequests {
     /// The plaintext listeners, the first one's port being the server's, and
     /// what [`bind_tls`] gives for them.
     pub(crate) fn bind(self) -> PvaResult<(Vec<TcpListener>, Option<(Vec<TcpListener>, u16)>)> {
+        // First, as it is also why a start may fail.
+        for group in &self.opened_to_all_by {
+            pvxs_log::log(
+                TCP_SETUP,
+                Level::Warn,
+                format_args!(
+                    "No interface holds {}, given for the group {}: the server is to listen on every \
+                     interface",
+                    group.iface.as_deref().unwrap_or_default(),
+                    sock_addr_text(group.addr)
+                ),
+            );
+        }
         let (plain, _) = bind_serv_ifaces(self.plain.iter().copied(), self.port)?;
         let bound = std::iter::zip(&self.plain, &plain)
             .map(|(&addr, listener)| Ok(with_port(addr, listener.local_addr()?.port())))
@@ -543,7 +560,7 @@ impl ServListeners {
             &config.beacon_destinations,
             config.auto_beacon,
         )?;
-        let (listeners, _) = TcpRequests::new(&interfaces.addrs, default, None)
+        let (listeners, _) = TcpRequests::new(&interfaces, default, None)
             .bind()
             .map_err(|e| match e {
                 PvaError::Io(e) => e,
@@ -756,6 +773,30 @@ pub(crate) mod tests {
         assert_eq!(tried.len(), 1, "{tried:?}");
     }
 
+    /// A burst of clients is queued, not lost, while the accept loop has yet
+    /// to take the first: on the plaintext listener and on the TLS one.
+    // Linux only: the others cap the queue at 128 themselves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_listener_queues_a_burst_of_clients() {
+        let cap = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+        let burst = cap.trim().parse::<usize>().unwrap().min(400);
+        let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+        let tls_port = named_port::HeldPort::tcp();
+        let interfaces = ServerInterfaces::default();
+        let (plain, tls) = TcpRequests::new(&interfaces, loopback, Some(tls_port.port))
+            .bind()
+            .unwrap();
+        let (tls, _) = tls.expect("TLS was asked for");
+        for listener in plain.iter().chain(&tls) {
+            let addr = listener.local_addr().unwrap();
+            let queued: Vec<_> = (0..burst)
+                .map_while(|_| TcpStream::connect_timeout(&addr, fact_budget::FACT_BUDGET).ok())
+                .collect();
+            assert_eq!(queued.len(), burst, "{addr}");
+        }
+    }
+
     /// An interface with a link-local address, and that address on port 0.
     /// `None`, said on stderr, where the host has none.
     pub(crate) fn link_local() -> Option<(String, SocketAddr)> {
@@ -798,7 +839,7 @@ pub(crate) mod tests {
                 .map(|entry| crate::config::Endpoint::parse(entry, 0).unwrap())
                 .collect();
             let interfaces = ServerInterfaces::resolve(&interfaces, &[], false).unwrap();
-            let requests = TcpRequests::new(&interfaces.listeners, default, Some(0));
+            let requests = TcpRequests::new(&interfaces, default, Some(0));
             assert_eq!(requests.addresses(), [addr, addr], "{entry:?}");
             let (mut listeners, tls) = requests.bind().unwrap();
             listeners.extend(tls.unwrap().0);

@@ -424,7 +424,7 @@ impl PvaServerConfig {
 
     pub(crate) fn tcp_requests(&self, interfaces: &ServerInterfaces) -> TcpRequests {
         TcpRequests::new(
-            &interfaces.addrs,
+            interfaces,
             SocketAddr::new(self.bind_ip, self.tcp_port),
             self.tls.is_some().then_some(self.tls_port),
         )
@@ -726,6 +726,82 @@ mod tests {
         assert_eq!(tls_settings(&all), named);
         assert_eq!(others(&tls), others(&before));
         assert_eq!(all.tcp_port, 15075);
+    }
+
+    /// An address that no interface holds does not stop the server, and is
+    /// said once; a name that no interface has does stop it.
+    #[test]
+    fn a_group_interface_at_an_unheld_address_listens_on_every_interface() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_INTF_ADDR_LIST", "224.0.2.3@192.0.2.7"),
+            ("EPICS_PVAS_SERVER_PORT", "15075"),
+        ]) {
+            return;
+        }
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let mut config = PvaServerConfig::isolated().with_env().unwrap();
+        let listeners = config.tcp_listeners().unwrap();
+        let said = errlog.finish();
+        let entry = std::mem::replace(
+            &mut config.interfaces,
+            vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)).into()],
+        );
+        assert_eq!(listeners, config.tcp_listeners().unwrap(), "{entry:?}");
+        let [line] = &said[..] else {
+            panic!("{said:?}")
+        };
+        assert!(
+            line.contains("224.0.2.3@192.0.2.7: no interface holds 192.0.2.7; where the group"),
+            "{line}"
+        );
+
+        config.interfaces = vec![crate::config::Endpoint::parse("224.0.2.3@nosuch", 0).unwrap()];
+        config.tcp_listeners().unwrap_err();
+    }
+
+    /// The start itself says it, as the address may have gone since the list
+    /// was read, and only of a group that nothing else in the list outdoes.
+    #[test]
+    fn a_start_says_once_which_group_opens_it_on_every_interface() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_INTF_ADDR_LIST", "")]) {
+            return;
+        }
+        for (entries, groups) in [
+            ("224.0.2.3@192.0.2.7", &["224.0.2.3"][..]),
+            ("[ff02::42:1]@2001:db8::7", &["[ff02::42:1]"]),
+            (
+                "224.0.2.3@192.0.2.7 224.0.2.4@192.0.2.8",
+                &["224.0.2.3", "224.0.2.4"],
+            ),
+            ("127.0.0.1 224.0.2.3@192.0.2.7", &["224.0.2.3"]),
+            ("224.0.2.3@192.0.2.7 224.0.2.4", &[]),
+            ("0.0.0.0 224.0.2.3@192.0.2.7", &[]),
+            ("224.0.2.3@127.0.0.1", &[]),
+        ] {
+            let config = listening_for(entries);
+            let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+            config.tcp_listeners().unwrap();
+            let mut started = [start_plain(&config), start_tokio(&config)].concat();
+            let said = errlog.finish();
+            // It listens on the address it is given, not on the list.
+            started.retain(|(way, _)| *way != "run_tcp_server");
+            let starts = started.len();
+            match entries.starts_with("127.0.0.1 ") {
+                true => all_refuse(started, "Address already in use"),
+                false => all_serve(started),
+            }
+            let opened = |line: &&String| line.contains("the server is to listen on every");
+            assert_eq!(
+                said.iter().filter(opened).count(),
+                starts * groups.len(),
+                "{entries}: {said:?}"
+            );
+            for group in groups {
+                let named = format!("given for the group {group}:");
+                let lines = said.iter().filter(|line| line.contains(&named));
+                assert_eq!(lines.count(), starts, "{entries}: {said:?}");
+            }
+        }
     }
 
     type Started = Vec<(&'static str, Result<(), String>)>;

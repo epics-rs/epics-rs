@@ -234,6 +234,7 @@ impl PvaServer {
     /// listeners disabled) and `start()`. The ports are final here, ephemeral
     /// and fallen-back ones included, and a held search port fails here.
     pub fn bind(config: PvaServerConfig) -> PvaResult<BoundPvaServer> {
+        config.check_tls_is_served(true)?;
         let mut config = config;
         // `EPICS_PVAS_INTF_ADDR_LIST` expanded once, for TCP, UDP and beacons.
         let interfaces = ServerInterfaces::resolve(

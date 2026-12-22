@@ -299,6 +299,7 @@ impl ServListeners {
     /// the listener when that list is empty and the port an entry without
     /// one takes, the tokio runtime's `bind_ip` and `tcp_port`.
     pub(crate) fn bind(default: impl ToSocketAddrs, config: &PvaServerConfig) -> io::Result<Self> {
+        config.check_tls_is_served(false)?;
         let default = default
             .to_socket_addrs()?
             .next()

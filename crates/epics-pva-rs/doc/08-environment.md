@@ -25,7 +25,8 @@ consulted in the source tree.
 `auth::load_server_config` and `auth::load_client_config`. A keychain is a PEM
 or PKCS#12 file. One that is named but cannot be loaded is an error, never a
 plaintext server or client; so is any named keychain in a build without the
-`tls` feature, and a server keychain where the server has no TLS (RTEMS).
+`tls` feature. A server whose driver has no TLS (RTEMS, or a host build on the
+thread backend) does not start with a server keychain.
 
 `EPICS_PVA_TLS_KEYCHAIN` is shared by the clients and servers of a host. When a
 server takes its keychain from there, and the file loads but has no certificate
@@ -41,7 +42,7 @@ options say `client_cert=require`.
 | `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | unset | password for a client keychain named without `;password` |
 | `EPICS_PVAS_TLS_KEYCHAIN` | `EPICS_PVA_TLS_KEYCHAIN` | server: certificate, private key, and the root CAs its clients' certificates must lead to |
 | `EPICS_PVAS_TLS_KEYCHAIN_PASSWORD` | `EPICS_PVA_TLS_KEYCHAIN_PASSWORD` | password for a server keychain named without `;password` |
-| `EPICS_PVAS_TLS_OPTIONS` | `EPICS_PVA_TLS_OPTIONS` | server options, separated by whitespace: `client_cert=optional` (default) or `client_cert=require`; `disable_plaintext=true` refuses connections without TLS |
+| `EPICS_PVAS_TLS_OPTIONS` | `EPICS_PVA_TLS_OPTIONS` | server options, separated by whitespace: `client_cert=optional` (default) or `client_cert=require`; `disable_plaintext=true` refuses connections without TLS, and a server with no TLS to serve does not start |
 | `EPICS_PVAS_TLS_PORT` | `EPICS_PVA_TLS_PORT`, else 5076 | server TLS port, besides the TCP port, which serves TLS too |
 | `EPICS_PVAS_TLS_HANDSHAKE_TMO` | 10 (s) | server limit for one TLS handshake |
 | `EPICS_PVA_TLS_DISABLE` | `NO` | `YES`, `1` or `TRUE`: ignore every keychain above, server and client |

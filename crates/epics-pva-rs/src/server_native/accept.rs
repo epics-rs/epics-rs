@@ -169,6 +169,7 @@ pub async fn run_tcp_server_on_listener(
     // See [`ChannelSource::set_channel_invalidator`].
     channel_invalidator: ChannelInvalidator,
 ) -> PvaResult<()> {
+    config.check_tls_is_served(true)?;
     let claims = Arc::new(Claims::new(source.clone()));
     let server = Serving {
         source,

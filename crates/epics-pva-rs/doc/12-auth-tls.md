@@ -95,6 +95,13 @@ client's: `load_server_config()` logs a warning and gives `Ok(None)`, and the
 server runs without TLS. In `EPICS_PVAS_TLS_KEYCHAIN`, or with
 `client_cert=require`, it is an error.
 
+A server that asks for TLS it cannot serve does not start. That is
+`disable_plaintext` on a server without TLS, whatever the reason: no keychain
+is named, the shared one is a client's, `EPICS_PVA_TLS_DISABLE` is set, or the
+build or driver has none. It is also `PvaServerConfig::tls` on a driver that
+serves plain TCP only (`BlockingPvaServer`, `ReactorPvaServer` and
+`BoundPva`, the ones RTEMS runs).
+
 ## Threading
 
 TLS handshake is synchronous-async (`tokio_rustls::TlsConnector` /

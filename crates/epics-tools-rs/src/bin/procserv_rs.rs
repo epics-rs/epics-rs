@@ -26,7 +26,7 @@ mod app {
     use std::process::ExitCode;
     use std::time::Duration;
 
-    use epics_base_rs::runtime::crt_errno;
+    use epics_base_rs::runtime::{crt_errno, log::StagedStderr};
     use epics_tools_rs::procserv::{
         ProcServ, ProcServConfig, ProcServError,
         config::{ChildConfig, KeyBindings, ListenConfig, LoggingConfig},
@@ -34,7 +34,7 @@ mod app {
         daemon::{DaemonParent, HeldSignals, fork_and_go, install_signal_handlers},
         endpoint::{Endpoint, UnixEndpoint, parse_endpoint},
         listener::bind_endpoints,
-        outlet::DetachedStderr,
+        outlet::{DetachedStderr, say},
         restart::RestartPolicy,
         sidecar::LogFile,
     };
@@ -115,9 +115,9 @@ mod app {
 
         let mut said = String::new();
         let command_line = command_line::read(&argv, &mut said);
-        epics_base_rs::stderr_print!("{said}");
+        // As C's printf, here and below: a reader that has gone is no error.
+        let _ = StagedStderr.write_all(said.as_bytes());
         let print = |text: String, code| {
-            // As C's printf: a reader that has gone is not an error.
             let _ = std::io::stdout().write_all(text.as_bytes());
             code
         };
@@ -158,7 +158,7 @@ mod app {
         let cfg = match build_config(args) {
             Ok(c) => c,
             Err(e) => {
-                epics_base_rs::stderr_println!("{program}: {e}");
+                say(format_args!("{program}: {e}"));
                 return ExitCode::FAILURE;
             }
         };
@@ -175,7 +175,7 @@ mod app {
         // validation owner (`ProcServConfig::validate`) as the library path,
         // run at the foreground gate here for both modes.
         if let Err(e) = cfg.validate() {
-            epics_base_rs::stderr_println!("{program}: {e}");
+            say(format_args!("{program}: {e}"));
             return ExitCode::FAILURE;
         }
 
@@ -204,7 +204,7 @@ mod app {
             {
                 Ok(r) => r,
                 Err(e) => {
-                    epics_base_rs::stderr_println!("procserv-rs: bind runtime build failed: {e}");
+                    say(format_args!("procserv-rs: bind runtime build failed: {e}"));
                     return ExitCode::FAILURE;
                 }
             };
@@ -217,16 +217,16 @@ mod app {
                     endpoint,
                     source,
                 }) => {
-                    epics_base_rs::stderr_println!(
+                    say(format_args!(
                         "Caught an exception creating the initial {role} telnet port ({endpoint}): {}",
                         crt_errno::strerror(&source)
-                    );
+                    ));
                     let errno = crt_errno::errno(&source).unwrap_or(1);
-                    epics_base_rs::stderr_println!("{program}: Exiting with error code: {errno}");
+                    say(format_args!("{program}: Exiting with error code: {errno}"));
                     return ExitCode::from(errno as u8);
                 }
                 Err(e) => {
-                    epics_base_rs::stderr_println!("{program}: {e}");
+                    say(format_args!("{program}: {e}"));
                     return ExitCode::FAILURE;
                 }
             }
@@ -255,7 +255,7 @@ mod app {
             launcher = match fork_and_go(parent) {
                 Ok(launcher) => Some(launcher),
                 Err(e) => {
-                    epics_base_rs::stderr_println!("procserv-rs: daemonize failed: {e}");
+                    say(format_args!("procserv-rs: daemonize failed: {e}"));
                     return ExitCode::FAILURE;
                 }
             };

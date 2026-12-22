@@ -32,6 +32,7 @@ use crate::procserv::config::LoggingConfig;
 use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::listener::{BoundAddr, PreboundListener};
 use crate::procserv::messages::{format_time, program_name};
+use crate::procserv::outlet::say;
 
 /// Prefix every new line in `chunk` with `stamp`, tracking mid-line
 /// state across calls via `in_line`. This is the one stamp-at-newline
@@ -305,11 +306,11 @@ impl Drop for SideFile {
 /// C's word for a side-car file it goes on without (`procServ.cc:131-136`,
 /// `:925-929`).
 pub(crate) fn cannot_open(what: &str, path: &Path) {
-    epics_base_rs::stderr_println!(
+    say(format_args!(
         "{}: unable to open {what} file {}",
         program_name(),
         path.display()
-    );
+    ));
 }
 
 /// Write the supervisor's pid to the configured pid file.

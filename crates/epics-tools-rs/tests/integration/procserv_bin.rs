@@ -353,6 +353,26 @@ fn the_launching_process_does_not_wait_for_the_info_file() {
     until(|| launch.try_wait().unwrap().is_some());
 }
 
+/// `procserv-rs ... 2>&1 | head -0`.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_does_not_depend_on_a_reader_of_its_messages() {
+    let unread = || std::io::pipe().unwrap().1;
+    let dir = tempfile::tempdir().unwrap();
+    let mut launch = procserv(&["-p", "pid", "-L", "no/log", "unix:s", "/bin/cat"]);
+    let launch = launch.current_dir(dir.path()).stderr(unread());
+    let ended = launch.status().unwrap();
+    let _daemon = Daemon(pid_in(&dir.path().join("pid")));
+    assert_eq!(ended.code(), Some(0), "{ended}");
+    UnixStream::connect(dir.path().join("s")).unwrap();
+
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port().to_string();
+    let mut refused = procserv(&["-f", "-P", &port, "/bin/true"]);
+    let ended = refused.stderr(unread()).status().unwrap();
+    assert_eq!(ended.code(), Some(libc::EADDRINUSE), "{ended}");
+}
+
 /// tokio refuses to start without a worker, which is after the fork.
 #[test]
 fn a_daemon_that_does_not_come_to_run_fails_the_launch() {

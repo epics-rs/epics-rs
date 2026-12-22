@@ -8,6 +8,14 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
+use epics_base_rs::runtime::log::StagedStderr;
+
+/// One line to stderr. As with C's `fprintf` a reader that has gone is no
+/// error; `eprintln!` would panic.
+pub fn say(line: impl std::fmt::Display) {
+    let _ = writeln!(StagedStderr, "{line}");
+}
+
 /// The bytes that may wait for one terminal.
 const LIMIT: usize = 1 << 20;
 

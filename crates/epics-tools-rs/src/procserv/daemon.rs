@@ -18,7 +18,7 @@
 //!      must keep running. C `OnSigHup` sets a flag the main loop turns
 //!      into `openLogFile()` (`procServ.cc:641-645`), never a shutdown.
 
-use std::io::{PipeWriter, Read, Write};
+use std::io::{PipeReader, PipeWriter, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
@@ -28,6 +28,7 @@ use tokio::sync::oneshot;
 
 use crate::procserv::child::closed_by_exec;
 use crate::procserv::error::{ProcServError, ProcServResult};
+use crate::procserv::outlet::say;
 use crate::procserv::sidecar::cannot_open;
 
 /// What the foreground command says before it exits, as C `forkAndGo`'s
@@ -95,51 +96,14 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<Launcher> {
         .open("/dev/null")
         .map_err(|e| ProcServError::Forkpty(format!("open /dev/null: {e}")))?;
 
-    let (mut pid_file_told, tell_pid_file) = std::io::pipe().map_err(ProcServError::Io)?;
+    let (pid_file_told, tell_pid_file) = std::io::pipe().map_err(ProcServError::Io)?;
 
     // SAFETY: the tokio runtime has not started, so the process is
     // single-threaded; fork is safe per POSIX.
     match unsafe { fork() }.map_err(|e| ProcServError::Forkpty(format!("fork: {e}")))? {
         ForkResult::Parent { child } => {
             drop(tell_pid_file);
-            // It outlives a daemon that is stopped at once, and an abstract
-            // socket is in use until its last copy is closed.
-            for fd in closed_by_exec() {
-                if fd != pid_file_told.as_raw_fd() {
-                    // SAFETY: this branch ends in `exit`, which drops nothing.
-                    unsafe { libc::close(fd) };
-                }
-            }
-            let daemon_pid = child.as_raw();
-            if !parent.quiet {
-                epics_base_rs::stderr_println!(
-                    "{}: spawning daemon process: {daemon_pid}",
-                    parent.name
-                );
-                if !parent.has_logfile {
-                    epics_base_rs::stderr_println!(
-                        "Warning: No log file{} specified.",
-                        if parent.has_logport {
-                            ""
-                        } else {
-                            " and no port for log connections"
-                        }
-                    );
-                }
-            }
-            let mut written = [0];
-            if pid_file_told.read_exact(&mut written).is_err() {
-                epics_base_rs::stderr_println!(
-                    "{}: the daemon process ended before it was running",
-                    parent.name
-                );
-                std::process::exit(1);
-            }
-            if let Some(path) = parent.pid_path.filter(|_| written == [0]) {
-                cannot_open("PID", path);
-            }
-            forward_held(child);
-            std::process::exit(0);
+            launching_process(&parent, child, pid_file_told)
         }
         ForkResult::Child => {
             // The background daemon. Deliberately NO `chdir("/")`: C
@@ -161,20 +125,59 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<Launcher> {
                 // comes from the PTY, not the daemon's 0/1/2, so a failed
                 // redirect doesn't break it — warn and continue.
                 if let Err(e) = dup2(null_fd, fd) {
-                    epics_base_rs::stderr_println!(
+                    say(format_args!(
                         "procserv-rs: dup2(/dev/null, {fd}) failed: {e}; continuing"
-                    );
+                    ));
                 }
             }
             // C `setsid();` (procServ.cc:910) — also unchecked. Failing to
             // detach from the controlling terminal does not break the daemon;
             // warn and continue.
             if let Err(e) = setsid() {
-                epics_base_rs::stderr_println!("procserv-rs: setsid failed: {e}; continuing");
+                say(format_args!("procserv-rs: setsid failed: {e}; continuing"));
             }
             Ok(Launcher(tell_pid_file))
         }
     }
+}
+
+/// The rest of the foreground command. The daemon owns the sockets now, so
+/// nothing of this process may be dropped: it ends in `exit`.
+fn launching_process(parent: &DaemonParent<'_>, daemon: Pid, mut pid_file_told: PipeReader) -> ! {
+    // It outlives a daemon that is stopped at once, and an abstract socket is
+    // in use until its last copy is closed.
+    for fd in closed_by_exec() {
+        if fd != pid_file_told.as_raw_fd() {
+            // SAFETY: their owners are never dropped nor used again.
+            unsafe { libc::close(fd) };
+        }
+    }
+    let name = parent.name;
+    if !parent.quiet {
+        say(format_args!("{name}: spawning daemon process: {daemon}"));
+        if !parent.has_logfile {
+            say(format_args!(
+                "Warning: No log file{} specified.",
+                if parent.has_logport {
+                    ""
+                } else {
+                    " and no port for log connections"
+                }
+            ));
+        }
+    }
+    let mut written = [0];
+    if pid_file_told.read_exact(&mut written).is_err() {
+        say(format_args!(
+            "{name}: the daemon process ended before it was running"
+        ));
+        std::process::exit(1);
+    }
+    if let Some(path) = parent.pid_path.filter(|_| written == [0]) {
+        cannot_open("PID", path);
+    }
+    forward_held(daemon);
+    std::process::exit(0);
 }
 
 /// Set up the signal-handling layer. Returns a future that resolves

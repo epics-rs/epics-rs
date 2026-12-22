@@ -106,10 +106,9 @@ pub struct Channel {
     /// first server, it pops the next alternative before falling back to
     /// a fresh UDP search.
     alternatives: parking_lot::Mutex<Vec<Candidate>>,
-    /// Earliest instant at which `ensure_active` may attempt a fresh connect,
-    /// set per failure class (see `reconnect_holdoff`): a forced-server
-    /// channel's, or either kind's after a local dial failure. A searched
-    /// channel is otherwise held off in the search ring.
+    /// Earliest instant at which `ensure_active` may dial a forced server
+    /// again, set per failure class (see `reconnect_holdoff`). A searched
+    /// channel is held off in the search ring.
     holdoff_until: parking_lot::Mutex<Option<std::time::Instant>>,
     /// What the bindings of the channel's SIDs share.
     link: Arc<Link>,
@@ -1185,12 +1184,11 @@ const DIRECT_RECONNECT_HOLDOFF: std::time::Duration = std::time::Duration::from_
 /// circuit-rebuild cadence.
 const DIRECT_REFUSAL_HOLDOFF: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How long a channel waits after a dial this process could not make, on
-/// either resolver. pvxs paces none: a socket it cannot open throws out of
-/// `Connection::build` (clientconn.cpp:62, evhelper.cpp:401-409) before the
-/// channel leaves its search bucket, so the ring's own backoff paces the next
-/// reply. Here the search has ended by then, so a wait of the ring's own scale
-/// stands in, and no server's holdoff is taken for it.
+/// How long a forced-server channel waits after a dial this process could not
+/// make: the ring's own holdoff, which a searched channel takes, as no
+/// server's reconnect timer applies. pvxs paces none: a socket it cannot open
+/// throws out of `Connection::build` (clientconn.cpp:62, evhelper.cpp:401-409)
+/// before the channel leaves its search bucket.
 const LOCAL_FAILURE_HOLDOFF: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How a single candidate attempt failed inside `ensure_active`. pvxs
@@ -1228,15 +1226,14 @@ enum Holdoff {
 /// paces a searched channel by where it lands in the search ring and a
 /// forced-server channel by the circuit's own reconnect timer.
 ///
-/// - searched, Connecting-stage TCP failure → [`Holdoff::Ring`]
-///   (pvxs src/client.cpp:156-165 / :206-213).
+/// - searched, Connecting-stage TCP failure or a dial this process could not
+///   make → [`Holdoff::Ring`] (pvxs src/client.cpp:156-165 / :206-213).
 /// - searched, `CREATE_CHANNEL` refusal → no holdoff; pvxs sets the channel
 ///   back to Searching in the current bucket and the ≤1 s ring tick paces
 ///   the re-search (clientconn.cpp:368-378).
 /// - direct, TCP failure → [`DIRECT_RECONNECT_HOLDOFF`], pvxs's flat
 ///   connection-layer 2 s (clientconn.cpp:26-32).
-/// - either, a dial this process could not make → [`LOCAL_FAILURE_HOLDOFF`],
-///   no server's holdoff.
+/// - direct, a dial this process could not make → [`LOCAL_FAILURE_HOLDOFF`].
 /// - direct, `CREATE_CHANNEL` refusal → [`DIRECT_REFUSAL_HOLDOFF`], the one
 ///   deviation (clientconn.cpp:386-392).
 /// - circuit lost while Creating: `Channel::disconnect` gives a Creating
@@ -1245,9 +1242,9 @@ enum Holdoff {
 ///   searched, [`DIRECT_RECONNECT_HOLDOFF`] when direct.
 fn reconnect_holdoff(class: Option<FailureClass>, is_direct: bool) -> Option<Holdoff> {
     match class {
-        Some(FailureClass::Local) => Some(Holdoff::Wait(LOCAL_FAILURE_HOLDOFF)),
+        Some(FailureClass::Local) if is_direct => Some(Holdoff::Wait(LOCAL_FAILURE_HOLDOFF)),
         Some(FailureClass::Connect) if is_direct => Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF)),
-        Some(FailureClass::Connect) => Some(Holdoff::Ring),
+        Some(FailureClass::Local | FailureClass::Connect) => Some(Holdoff::Ring),
         Some(FailureClass::CreateRefusal) if is_direct => {
             Some(Holdoff::Wait(DIRECT_REFUSAL_HOLDOFF))
         }
@@ -1564,9 +1561,8 @@ impl Channel {
                 return Ok(live);
             }
 
-            // Sleep out the wait the last failure armed: a forced-server
-            // channel's, or a local dial failure's. A searched channel's
-            // server failure waits in the ring instead.
+            // Sleep out the wait a forced-server channel's last failure
+            // armed. A searched channel's waits in the ring instead.
             let now = std::time::Instant::now();
             let wait = {
                 let mut h = self.holdoff_until.lock();
@@ -2321,14 +2317,16 @@ mod tests {
         );
         // No classified failure → the conservative searched default.
         assert_eq!(reconnect_holdoff(None, false), Some(Holdoff::Ring));
-        // A dial this process could not make → its own wait, on either
-        // resolver, and not the server's ring placement or 2 s.
-        for is_direct in [false, true] {
-            assert_eq!(
-                reconnect_holdoff(Some(FailureClass::Local), is_direct),
-                Some(Holdoff::Wait(LOCAL_FAILURE_HOLDOFF))
-            );
-        }
+        // A dial this process could not make → the ring when searched, its
+        // own wait and not the server's 2 s when direct.
+        assert_eq!(
+            reconnect_holdoff(Some(FailureClass::Local), false),
+            Some(Holdoff::Ring)
+        );
+        assert_eq!(
+            reconnect_holdoff(Some(FailureClass::Local), true),
+            Some(Holdoff::Wait(LOCAL_FAILURE_HOLDOFF))
+        );
     }
 
     /// A dial failure is the server's unless the dial says this process
@@ -3199,7 +3197,6 @@ mod tests {
     }
 
     /// The ticket of `ch`'s search in the ring, which the engine answers.
-    #[cfg(tokio_backend)]
     fn pending_ticket(ch: &Channel) -> Arc<dyn SearchWaiter> {
         match &*ch.search.lock() {
             Search::Pending { ticket, .. } => ticket.clone(),
@@ -3743,6 +3740,79 @@ mod tests {
             );
             epics_base_rs::runtime::task::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// A connect handle's channel this process had no socket to dial with is
+    /// held off in the ring too: a search entering for the next tick goes out
+    /// before its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_connect_with_no_socket_left_is_held_off_in_the_ring() {
+        const NAME: &str = "NOSOCKET:CONNECT:PV";
+        const CONTROL: &str = "NOSOCKET:CONTROL:PV";
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let hit = SearchHit {
+            server: listener.local_addr().unwrap(),
+            guid: [0; 12],
+            proto: "tcp".into(),
+            peer_version: crate::proto::PVA_VERSION,
+        };
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let sink = Arc::new(sink);
+        // The next SEARCH naming either channel: which of them it names.
+        let next_search = |sink: &Arc<std::net::UdpSocket>| {
+            let sink = Arc::clone(sink);
+            async move {
+                epics_base_rs::runtime::task::spawn_blocking(move || {
+                    let mut buf = [0u8; 2048];
+                    loop {
+                        let n = sink.recv(&mut buf).expect("no SEARCH went out");
+                        let names =
+                            |pv: &str| buf[..n].windows(pv.len()).any(|w| w == pv.as_bytes());
+                        let named = (names(NAME), names(CONTROL));
+                        if named != (false, false) {
+                            return named;
+                        }
+                    }
+                })
+                .await
+                .unwrap()
+            }
+        };
+        epics_base_rs::runtime::task::test_block_on(async {
+            let client = quiet_client(&sink);
+            let ch = client.channel(NAME).await.unwrap();
+            let control = client.channel(CONTROL).await.unwrap();
+            let _handle = client.connect(NAME).exec().await.unwrap();
+            assert_eq!(next_search(&sink).await, (true, false));
+
+            {
+                let _held = own_process::NoFdLeft::hold();
+                pending_ticket(&ch).found(hit);
+                let start = std::time::Instant::now();
+                while !matches!(*ch.search.lock(), Search::Pending { .. }) {
+                    assert!(
+                        start.elapsed() < fact_budget::FACT_BUDGET,
+                        "the channel left the ring after its failed dial"
+                    );
+                    epics_base_rs::runtime::task::yield_now().await;
+                }
+            }
+            let Resolver::Search(engine) = &control.resolver else {
+                unreachable!("a searched channel")
+            };
+            assert!(control.ensure_search(engine, Entry::Reason(SearchReason::Reconnect), false));
+            assert_eq!(
+                next_search(&sink).await,
+                (false, true),
+                "the channel searched again on the next tick"
+            );
+        });
     }
 
     /// Binds `ch` through an op on its search, answered with `hit`.

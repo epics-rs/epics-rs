@@ -656,7 +656,11 @@ fn a_server_that_is_refused_every_thread_runs_logs_and_ends() {
         let mut server = server.spawn().unwrap();
         until(|| {
             let log = std::fs::read_to_string(&log).unwrap();
-            log.contains("could not be started") || log.contains("The PID of new child")
+            let refused = log
+                .matches("without a thread: Resource temporarily")
+                .count()
+                == 1;
+            refused && log.contains("could not be started") || log.contains("The PID of new child")
         });
         Daemon(server.id() as i32).signal(nix::sys::signal::SIGTERM);
         until(|| server.try_wait().unwrap().is_some());
@@ -689,20 +693,19 @@ fn a_parent_that_ignores_sigchld_hides_no_exit_status() {
     assert_eq!(server.status().unwrap().code(), Some(5));
 }
 
-/// Under `-L -`, on a terminal stopped by ^S or a pipe that nobody reads.
-/// The descriptors `server` may have open. It keeps those it has.
+/// How much of `resource` the running `server` may have, or again all that it
+/// could. It keeps what it has.
 #[cfg(target_os = "linux")]
-fn descriptors_of(server: &std::process::Child, soft: Option<u64>) {
-    let pid = server.id() as i32;
+fn limit_of(server: &Daemon, resource: nix::sys::resource::Resource, soft: Option<libc::rlim_t>) {
     let mut limit = libc::rlimit {
         rlim_cur: 0,
         rlim_max: 0,
     };
     // SAFETY: `limit` is there for both calls.
     unsafe {
-        let old = libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &mut limit);
+        let old = libc::prlimit(server.0, resource as _, std::ptr::null(), &mut limit);
         limit.rlim_cur = soft.unwrap_or(limit.rlim_max);
-        let new = libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut());
+        let new = libc::prlimit(server.0, resource as _, &limit, std::ptr::null_mut());
         assert_eq!((old, new), (0, 0));
     }
 }
@@ -710,6 +713,8 @@ fn descriptors_of(server: &std::process::Child, soft: Option<u64>) {
 #[test]
 #[cfg(target_os = "linux")]
 fn a_child_that_cannot_be_started_is_told_and_only_a_oneshot_ends() {
+    use nix::sys::resource::Resource;
+
     const REASON: &str = "\"/bin/cat\" could not be started: forkpty failed: EMFILE";
     for (mode, ends) in [("--oneshot", true), ("--noautorestart", false)] {
         let dir = tempfile::tempdir().unwrap();
@@ -737,11 +742,11 @@ fn a_child_that_cannot_be_started_is_told_and_only_a_oneshot_ends() {
         };
         told("(plus you)");
 
-        descriptors_of(&server, Some(3));
+        limit_of(&running, Resource::RLIMIT_NOFILE, Some(3));
         keys.write_all(b"\x12").unwrap();
         told(REASON);
         if !ends {
-            descriptors_of(&server, None);
+            limit_of(&running, Resource::RLIMIT_NOFILE, None);
             keys.write_all(b"\x12").unwrap();
             told("The PID of new child");
             running.signal(nix::sys::signal::SIGTERM);
@@ -751,6 +756,44 @@ fn a_child_that_cannot_be_started_is_told_and_only_a_oneshot_ends() {
         let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
         assert!(log.contains(REASON), "{log}");
     }
+}
+
+/// As under systemd's `TasksMax`. Root is refused nothing, but counts threads.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_restart_needs_no_thread_and_comes_once_a_process_is_allowed_again() {
+    use nix::sys::resource::Resource;
+
+    const REFUSED: &str = "could not be started: forkpty failed: EAGAIN";
+    const STARTED: &str = "The PID of new child";
+    let dir = tempfile::tempdir().unwrap();
+    let server = just_started(
+        dir.path(),
+        &["--holdoff", "0", "-L", "log"],
+        &["/bin/sh", "-c", "read x"],
+    );
+    let logged = |text: &str| {
+        assert!(runs(server.0), "the server ended");
+        let log = std::fs::read_to_string(dir.path().join("log")).unwrap();
+        log.matches(text).count()
+    };
+    let threads = || {
+        let tasks = std::fs::read_dir(format!("/proc/{}/task", server.0));
+        tasks.unwrap().count()
+    };
+    until(|| logged(STARTED) == 1);
+    let before = threads();
+
+    limit_of(&server, Resource::RLIMIT_NPROC, Some(0));
+    let mut client = UnixStream::connect(dir.path().join("s")).unwrap();
+    client.write_all(b"\n").unwrap();
+    until(|| logged(REFUSED) >= 2 || logged(STARTED) == 2);
+    limit_of(&server, Resource::RLIMIT_NPROC, None);
+    until(|| logged(STARTED) == 2);
+    assert_eq!(threads(), before);
+
+    server.signal(nix::sys::signal::SIGTERM);
+    until(|| !runs(server.0));
 }
 
 /// Until it takes nothing more.

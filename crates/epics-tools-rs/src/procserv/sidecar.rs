@@ -31,7 +31,7 @@ use tokio::sync::oneshot;
 use crate::procserv::config::LoggingConfig;
 use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::listener::{BoundAddr, PreboundListener};
-use crate::procserv::messages::{format_time, program_name};
+use crate::procserv::messages::{format_time, log_without_thread, program_name};
 use crate::procserv::outlet::say;
 
 /// Prefix every new line in `chunk` with `stamp`, tracking mid-line
@@ -109,25 +109,37 @@ type Job = Box<dyn FnOnce() + Send>;
 
 /// Runs the writes in their order on one thread, away from the event loop: a
 /// terminal can stop reading for ever. A system that refuses the thread has
-/// them run where they are given, as in C.
+/// them run where they are given, as in C, until it allows one.
 #[derive(Default)]
-struct LogThread(Option<mpsc::Sender<Job>>);
+enum LogThread {
+    #[default]
+    NotStarted,
+    Refused,
+    Running(mpsc::Sender<Job>),
+}
 
 impl LogThread {
-    fn run(&mut self, job: Job) {
-        let thread = self.0.take().or_else(|| {
+    /// The reason, the first time that the thread is refused.
+    fn run(&mut self, job: Job) -> Option<io::Error> {
+        let mut refusal = None;
+        if !matches!(self, Self::Running(_)) {
             let (jobs, given) = mpsc::channel::<Job>();
-            std::thread::Builder::new()
+            let started = std::thread::Builder::new()
                 .name("procserv-log".into())
-                .spawn(move || given.into_iter().for_each(|job| job()))
-                .ok()
-                .map(|_| jobs)
-        });
-        match &thread {
-            Some(jobs) => jobs.send(job).expect("no write panics"),
-            None => job(),
+                .spawn(move || given.into_iter().for_each(|job| job()));
+            *self = match started {
+                Ok(_) => Self::Running(jobs),
+                Err(e) => {
+                    refusal = matches!(self, Self::NotStarted).then_some(e);
+                    Self::Refused
+                }
+            };
         }
-        self.0 = thread;
+        match self {
+            Self::Running(jobs) => jobs.send(job).expect("no write panics"),
+            _ => job(),
+        }
+        refusal
     }
 }
 
@@ -259,9 +271,12 @@ impl LogFile {
             let write = self.sink.write(std::mem::take(&mut self.owed));
             let (written, writing) = oneshot::channel();
             self.writing = Some(writing);
-            self.thread.run(Box::new(move || {
+            let refusal = self.thread.run(Box::new(move || {
                 let _ = written.send(write());
             }));
+            if let Some(reason) = refusal {
+                self.queue(log_without_thread(&reason).as_bytes());
+            }
         }
     }
 

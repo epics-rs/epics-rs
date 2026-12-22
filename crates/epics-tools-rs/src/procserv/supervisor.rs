@@ -42,9 +42,9 @@ use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
 
-use epics_base_rs::runtime::task::{Instant, Sleep};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::procserv::child::{ChildEvent, ChildExit, ChildHandle, ChildSpec};
 use crate::procserv::client::{
@@ -200,9 +200,6 @@ struct SupervisorState {
     clients: HashMap<ClientId, ClientEntry>,
     child: Option<ChildSlot>,
     gate: LaunchGate,
-    /// The gate's hold-off as a timer, held across the passes of the event
-    /// loop that keep its deadline. `None` unless the gate says [`Due::At`].
-    holdoff: Option<Sleep>,
     restart_tracker: RestartTracker,
     log: Option<LogFile>,
     debug_output: Option<LogFile>,
@@ -416,7 +413,6 @@ impl SupervisorState {
 
         Ok(Self {
             gate: LaunchGate::new(config.restart_mode, config.wait_for_manual_start),
-            holdoff: None,
             config,
             inbound_tx,
             inbound_rx,
@@ -498,20 +494,24 @@ impl SupervisorState {
                 None => self.gate.due(Instant::now()),
                 Some(_) => Due::Nothing,
             };
-            match due {
+            let holdoff = match due {
                 Due::Launch { automatic } => {
                     self.launch_child(automatic)?;
                     continue;
                 }
                 Due::Shutdown if self.launch_failed => return Ok(1),
                 Due::Shutdown => return Ok(self.child_exit_code),
-                Due::At(at) => {
-                    if self.holdoff.as_ref().map(Sleep::deadline) != Some(at) {
-                        self.holdoff = Some(Sleep::until(at));
-                    }
+                Due::At(at) => Some(at),
+                Due::Nothing => None,
+            };
+            // Not a timer of `epics_base_rs`: that one starts the threads of an
+            // IOC, and aborts where the system refuses one.
+            let held_off = async {
+                match holdoff {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
                 }
-                Due::Nothing => self.holdoff = None,
-            }
+            };
 
             // The arms of the child wait for ever while there is none.
             let (rx, input) = match &mut self.child {
@@ -581,7 +581,7 @@ impl SupervisorState {
                 }
 
                 // The hold-off is over: ask the gate again.
-                _ = elapsed(&mut self.holdoff) => {}
+                () = held_off => {}
             }
         }
     }
@@ -1013,7 +1013,6 @@ impl SupervisorState {
         );
         Self {
             gate: LaunchGate::new(config.restart_mode, config.wait_for_manual_start),
-            holdoff: None,
             config: Arc::new(config),
             inbound_tx,
             inbound_rx,
@@ -1038,14 +1037,6 @@ async fn deliver_to_logs(logs: impl Iterator<Item = &mut LogFile>) {
         if let Err(e) = log.deliver().await {
             tracing::warn!(error = %e, "procserv-rs: log write failed");
         }
-    }
-}
-
-/// Resolves when the hold-off is over; never when there is none.
-async fn elapsed(holdoff: &mut Option<Sleep>) {
-    match holdoff {
-        Some(sleep) => sleep.await,
-        None => std::future::pending().await,
     }
 }
 
@@ -1734,71 +1725,5 @@ mod tests {
             let ended = state.event_loop(Box::pin(std::future::pending())).await;
             assert_eq!(ended.unwrap(), status, "{program:?}");
         }
-    }
-
-    /// A loop pass that does not reschedule the relaunch arms no timer: the
-    /// holdoff sleep is armed once and held across passes. Driven on a thread
-    /// with no runtime, so it lands on the background timer, whose arms are
-    /// counted.
-    #[test]
-    fn a_pass_that_keeps_the_holdoff_arms_no_timer() {
-        use crate::procserv::client::{ClientId, InboundEvent};
-        use epics_base_rs::runtime::task;
-
-        // Only `for_test`'s SIGHUP registration needs a runtime.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut cfg = min_config();
-        cfg.keys = full_keys();
-        let mut state = {
-            let _entered = rt.enter();
-            SupervisorState::for_test(cfg)
-        };
-        state.sighup = None;
-        let tx = state.inbound_tx.clone();
-        let base = task::background_timer_scheduled_total();
-        let supervisor = std::thread::spawn(move || {
-            task::block_on_sync(async move {
-                state
-                    .gate
-                    .launched(Instant::now(), Duration::from_secs(3600));
-                state.event_loop(Box::pin(std::future::pending())).await
-            })
-            .expect("a plain thread parks")
-        });
-        // The holdoff is armed by the first pass that polls it.
-        let started = std::time::Instant::now();
-        while task::background_timer_scheduled_total() == base {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "holdoff never armed"
-            );
-            std::thread::yield_now();
-        }
-        let before = task::background_timer_scheduled_total();
-        let stranger = ClientId::new();
-        for _ in 0..8 {
-            tx.try_send((stranger, InboundEvent::Disconnected)).unwrap();
-            // Drained, then a moment to park on the holdoff arm again.
-            while tx.capacity() < tx.max_capacity() {
-                std::thread::yield_now();
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        tx.try_send((
-            stranger,
-            InboundEvent::Data {
-                bytes: vec![full_keys().quit.unwrap()],
-            },
-        ))
-        .unwrap();
-        assert_eq!(supervisor.join().unwrap().unwrap(), 0);
-        assert_eq!(
-            task::background_timer_scheduled_total() - before,
-            0,
-            "timers armed by passes that kept the holdoff"
-        );
     }
 }

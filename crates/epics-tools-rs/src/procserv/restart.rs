@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use epics_base_rs::runtime::task::{Instant, deadline_after};
+use tokio::time::Instant;
 
 pub use epics_base_rs::runtime::supervise::{RestartPolicy, RestartTracker};
 
@@ -54,6 +54,11 @@ impl RestartMode {
 /// C looks for a child to launch once per 0.5 s poll (procServ.cc:624), so
 /// `--holdoff 0` does not fork as fast as a broken child exits.
 const SHORTEST_HOLDOFF: Duration = Duration::from_millis(500);
+
+/// `d` after `base`, or as good as never.
+fn deadline_after(base: Instant, d: Duration) -> Instant {
+    epics_base_rs::runtime::time::deadline_after(base.into_std(), d).into()
+}
 
 /// What is due while no child runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

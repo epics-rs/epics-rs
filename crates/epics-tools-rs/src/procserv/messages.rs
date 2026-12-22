@@ -199,6 +199,10 @@ pub(crate) fn not_started(name: &str, reason: &ProcServError) -> String {
     format!("@@@ Child \"{name}\" could not be started: {reason}{NL}")
 }
 
+pub(crate) fn log_without_thread(reason: &std::io::Error) -> String {
+    format!("@@@ Writing the log without a thread: {reason}{NL}")
+}
+
 /// Post-fork birth announcement — C `processClass` constructor
 /// (processFactory.cc:193-196): the new child's PID followed by the ruler.
 pub fn new_child_pid(name: &str, pid: i32) -> String {

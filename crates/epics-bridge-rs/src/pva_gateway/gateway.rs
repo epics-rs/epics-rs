@@ -113,10 +113,10 @@ pub struct PvaGatewayConfig {
     /// they reach the upstream proxy. `None` installs no ACL layer.
     pub acl: Option<AclConfig>,
 
-    /// optional PUT (and, if the sink opts in, GET /
+    /// optional PUT (and, if the sink [opts in](AuditSink::audits), GET /
     /// MONITOR / RPC) audit sink. When `Some`, an [`AuditLayer`]
     /// emits a structured [`super::middleware::AuditEvent`] for every
-    /// PUT, carrying the downstream peer's credentials and the
+    /// audited operation, carrying the downstream peer's credentials and the
     /// outcome. `None` installs no audit layer.
     pub audit: Option<Arc<dyn AuditSink>>,
 

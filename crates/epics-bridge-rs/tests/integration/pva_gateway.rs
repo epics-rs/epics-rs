@@ -4376,6 +4376,83 @@ fn rpc_upstream() -> (
     (server, calls, answer)
 }
 
+/// An audit sink that opts into more than PUTs gets the rows of both gateways'
+/// other operations, with the peer that asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_gateway_audits_the_operations_its_sink_asks_for() {
+    use epics_bridge_rs::pva_gateway::{AuditEvent, AuditEventKind, AuditSink};
+
+    struct GetsAndRpcs(tokio::sync::mpsc::UnboundedSender<AuditEvent>);
+    impl AuditSink for GetsAndRpcs {
+        fn record(&self, event: AuditEvent) {
+            let _ = self.0.send(event);
+        }
+        fn audits(&self, event: AuditEventKind) -> bool {
+            matches!(event, AuditEventKind::Get | AuditEventKind::Rpc)
+        }
+    }
+
+    let source = SharedSource::new();
+    let pv = SharedPV::build_mailbox();
+    pv.open(nt_double_desc(), nt_double_value(1.0)).unwrap();
+    pv.on_rpc(|_, desc, value| Ok((desc, value)));
+    source.add("AUDITED:PV", pv);
+    let (us, us_addr) = spawn_upstream_source(source);
+    let upstream = || {
+        Arc::new(
+            PvaClient::builder()
+                .server_addr(us_addr)
+                .timeout(FACT_BUDGET)
+                .build(),
+        )
+    };
+    let (sent, mut rows) = tokio::sync::mpsc::unbounded_channel();
+    let sink: Arc<dyn AuditSink> = Arc::new(GetsAndRpcs(sent));
+
+    let mut cfg = gateway_cfg(upstream());
+    cfg.audit = Some(sink.clone());
+    let single = PvaGateway::start(&test_reactor(), cfg).expect("gateway start");
+    let multi = MultiTenantPvaGatewayBuilder::new()
+        .add_upstream("U", upstream())
+        .add_downstream("d", PvaServerConfig::isolated(), &["U"], None)
+        .downstream_access(None, false, Some(sink))
+        .connect_timeout(FACT_BUDGET)
+        .start(&test_reactor())
+        .expect("multi-tenant start");
+
+    for (label, port) in [
+        ("single-tenant", single.report().tcp_port),
+        (
+            "multi-tenant",
+            multi.downstream("d").unwrap().tcp_addr().port(),
+        ),
+    ] {
+        let alice = peer(SocketAddr::from(([127, 0, 0, 1], port)), "alice");
+        alice.pvget("AUDITED:PV").await.expect("GET");
+        alice.pvput("AUDITED:PV", "2").await.expect("PUT");
+        alice
+            .pvrpc("AUDITED:PV", &nt_double_desc(), &nt_double_value(3.0))
+            .await
+            .expect("RPC");
+        // The RPC is the last operation, so its row ends the ones to expect;
+        // the client's own readback before a PUT may add a GET.
+        let mut kinds = Vec::new();
+        while kinds.last() != Some(&AuditEventKind::Rpc) {
+            let row = tokio::time::timeout(FACT_BUDGET, rows.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{label}: no RPC row after {kinds:?}"))
+                .expect("the sink lives");
+            assert_eq!(row.pv, "AUDITED:PV", "{label}");
+            assert_eq!(row.user, "alice", "{label}");
+            kinds.push(row.event);
+        }
+        for kind in [AuditEventKind::Get, AuditEventKind::Put] {
+            assert!(kinds.contains(&kind), "{label}: no {kind:?} in {kinds:?}");
+        }
+    }
+    drop(us);
+}
+
 /// An RPC that outlasts the upstream client's own operation timeout is
 /// answered: `rpc_timeout` is its only limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

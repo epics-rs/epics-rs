@@ -240,8 +240,10 @@ impl MultiTenantPvaGatewayBuilder {
     /// access control. The control/diagnostic source stays unwrapped
     /// (its PVs are read-only diagnostics).
     ///
-    /// `acl: None` ⇒ permissive; `audit: None` ⇒ no audit. Panics if
-    /// called before any [`Self::add_downstream`].
+    /// `acl: None` ⇒ permissive; `audit: None` ⇒ no audit. A sink is
+    /// handed every PUT, and the other operations it
+    /// [opts into](AuditSink::audits). Panics if called before any
+    /// [`Self::add_downstream`].
     pub fn downstream_access(
         mut self,
         acl: Option<AclConfig>,

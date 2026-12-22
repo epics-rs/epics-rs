@@ -1032,14 +1032,15 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
 
 // ── AuditLayer ───────────────────────────────────────────────────
 
-/// Hook fired on every PUT. Ops typically wire this into a file
+/// Hook fired on every PUT, and on the other operations the sink
+/// [audits](Self::audits). Ops typically wire this into a file
 /// sink (line-based JSON, libca-asLib text, etc.) — the layer
 /// stays format-agnostic.
 ///
 /// **Implementation contract**: `record` is called synchronously
-/// from inside the `put_value` async path. Any blocking I/O the
+/// from inside the operation's async path. Any blocking I/O the
 /// implementation does (file write, network send) blocks the
-/// calling tokio worker thread for the duration of the PUT, so
+/// calling tokio worker thread for the duration of the record, so
 /// real-world implementations should either:
 /// - keep `record` purely in-memory (counter increment, mpsc
 ///   try_send into a background drain task), or
@@ -1049,6 +1050,40 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
 /// The default `ClosureAudit` is fine for tests and counters.
 pub trait AuditSink: Send + Sync + 'static {
     fn record(&self, event: AuditEvent);
+
+    /// Whether a layer over this sink also audits operations of `event`'s
+    /// kind. Asked once, when the layer is built; a PUT is audited whatever
+    /// the answer.
+    fn audits(&self, event: AuditEventKind) -> bool {
+        event == AuditEventKind::Put
+    }
+}
+
+/// The kinds of operation a layer audits. A PUT always is.
+#[derive(Clone, Copy)]
+struct AuditedKinds {
+    get: bool,
+    subscribe: bool,
+    rpc: bool,
+}
+
+impl AuditedKinds {
+    fn of(sink: &impl AuditSink) -> Self {
+        Self {
+            get: sink.audits(AuditEventKind::Get),
+            subscribe: sink.audits(AuditEventKind::Subscribe),
+            rpc: sink.audits(AuditEventKind::Rpc),
+        }
+    }
+
+    fn contains(self, event: AuditEventKind) -> bool {
+        match event {
+            AuditEventKind::Put => true,
+            AuditEventKind::Get => self.get,
+            AuditEventKind::Subscribe => self.subscribe,
+            AuditEventKind::Rpc => self.rpc,
+        }
+    }
 }
 
 /// Default no-op sink — useful when wiring a layer chain in tests.
@@ -1065,6 +1100,9 @@ impl AuditSink for NoopAudit {
 impl<A: AuditSink + ?Sized> AuditSink for Arc<A> {
     fn record(&self, event: AuditEvent) {
         (**self).record(event);
+    }
+    fn audits(&self, event: AuditEventKind) -> bool {
+        (**self).audits(event)
     }
 }
 
@@ -1100,6 +1138,8 @@ pub struct MpscAuditSink {
     /// sustained overload is strictly better than pinning a
     /// downstream PUT.
     drops: Arc<std::sync::atomic::AtomicU64>,
+    /// What the wrapped sink audits.
+    audits: AuditedKinds,
 }
 
 impl MpscAuditSink {
@@ -1110,6 +1150,7 @@ impl MpscAuditSink {
     /// `record()` is allowed to block.
     pub fn wrap<A: AuditSink>(reactor: &Reactor, capacity: usize, inner: A) -> Self {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<AuditEvent>(capacity.max(1));
+        let audits = AuditedKinds::of(&inner);
         reactor.spawn(async move {
             while let Some(ev) = rx.recv().await {
                 inner.record(ev);
@@ -1118,6 +1159,7 @@ impl MpscAuditSink {
         Self {
             tx,
             drops: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            audits,
         }
     }
 
@@ -1137,15 +1179,16 @@ impl AuditSink for MpscAuditSink {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
+    fn audits(&self, event: AuditEventKind) -> bool {
+        self.audits.contains(event)
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct AuditEvent {
     /// PV name the operation targeted.
     pub pv: String,
-    /// Operation type. Currently only PUT triggers the layer; new
-    /// variants will be additive when other op types start
-    /// auditing.
+    /// Operation type.
     pub event: AuditEventKind,
     /// Authenticated user from the downstream peer's
     /// `ChannelContext`. Empty for `put_value` (non-credentialed)
@@ -1168,15 +1211,17 @@ pub struct AuditEvent {
 pub enum AuditEventKind {
     /// PUT operation — the layer always audits these.
     Put,
-    /// GET operation. Audited only when [`AuditLayer::with_get`]
+    /// GET operation. Audited only when the sink
+    /// [audits](AuditSink::audits) it or [`AuditLayer::with_get`]
     /// is enabled; defaults off because GET frequency is
     /// typically much higher than PUT.
     Get,
-    /// Subscribe / monitor INIT. Logged when an audit-enabled
-    /// layer wraps a source whose `subscribe` returns a fresh
-    /// receiver. Distinct from individual update events.
+    /// Subscribe / monitor INIT, distinct from individual update
+    /// events. Audited only when the sink audits it or
+    /// [`AuditLayer::with_subscribe`] is enabled.
     Subscribe,
-    /// RPC dispatch.
+    /// RPC dispatch. Audited only when the sink audits it or
+    /// [`AuditLayer::with_rpc`] is enabled.
     Rpc,
 }
 
@@ -1302,15 +1347,14 @@ fn served<T>(result: &Option<T>, pv: impl AsRef<[u8]>, unserved: &str) -> Result
 
 pub struct AuditLayer<A: AuditSink> {
     sink: Arc<A>,
-    audit_get: bool,
-    audit_subscribe: bool,
-    audit_rpc: bool,
+    audits: AuditedKinds,
 }
 
 impl<A: AuditSink> AuditLayer<A> {
-    /// New layer that audits PUT only (high-signal events).
+    /// New layer that audits every PUT and the other operations `sink`
+    /// [audits](AuditSink::audits), by default none.
     ///
-    /// **Note**: `sink.record()` runs synchronously inside the PUT
+    /// **Note**: `sink.record()` runs synchronously inside the operation's
     /// path. If your sink does blocking I/O (file write, syslog,
     /// HTTP), wrap it with [`MpscAuditSink::wrap`] first or use the
     /// [`AuditLayer::with_blocking_sink`] convenience constructor —
@@ -1318,10 +1362,8 @@ impl<A: AuditSink> AuditLayer<A> {
     /// `record()` that panics loses only its own event.
     pub fn new(sink: A) -> Self {
         Self {
+            audits: AuditedKinds::of(&sink),
             sink: Arc::new(sink),
-            audit_get: false,
-            audit_subscribe: false,
-            audit_rpc: false,
         }
     }
 }
@@ -1334,12 +1376,7 @@ impl AuditLayer<MpscAuditSink> {
     /// services the blocking I/O. Audit events past `capacity` are
     /// dropped (counted via [`MpscAuditSink::drops`]).
     pub fn with_blocking_sink<I: AuditSink>(reactor: &Reactor, capacity: usize, inner: I) -> Self {
-        Self {
-            sink: Arc::new(MpscAuditSink::wrap(reactor, capacity, inner)),
-            audit_get: false,
-            audit_subscribe: false,
-            audit_rpc: false,
-        }
+        Self::new(MpscAuditSink::wrap(reactor, capacity, inner))
     }
 }
 
@@ -1348,20 +1385,20 @@ impl<A: AuditSink> AuditLayer<A> {
     /// because GET frequency dominates real workloads (a Phoebus
     /// dashboard polls dozens per second).
     pub fn with_get(mut self) -> Self {
-        self.audit_get = true;
+        self.audits.get = true;
         self
     }
 
     /// Also audit subscribe (monitor INIT). One event per
     /// subscriber connect — distinct from per-update events.
     pub fn with_subscribe(mut self) -> Self {
-        self.audit_subscribe = true;
+        self.audits.subscribe = true;
         self
     }
 
     /// Also audit RPC dispatch.
     pub fn with_rpc(mut self) -> Self {
-        self.audit_rpc = true;
+        self.audits.rpc = true;
         self
     }
 }
@@ -1369,9 +1406,7 @@ impl<A: AuditSink> AuditLayer<A> {
 pub struct Audited<S, A> {
     inner: Arc<S>,
     sink: Arc<A>,
-    audit_get: bool,
-    audit_subscribe: bool,
-    audit_rpc: bool,
+    audits: AuditedKinds,
 }
 
 /// The inner source's PUT sink behind an [`Audited`]: every put records the
@@ -1441,9 +1476,7 @@ impl<S: ChannelSource, A: AuditSink> Layer<S> for AuditLayer<A> {
         Audited {
             inner: Arc::new(inner),
             sink: self.sink,
-            audit_get: self.audit_get,
-            audit_subscribe: self.audit_subscribe,
-            audit_rpc: self.audit_rpc,
+            audits: self.audits,
         }
     }
 }
@@ -1456,13 +1489,9 @@ impl<S, A: AuditSink> Audited<S, A> {
         pv: impl Into<RecordName>,
         creds: Option<&Arc<ClientCredentials>>,
     ) -> Option<AuditRow<'_, A>> {
-        let audited = match event {
-            AuditEventKind::Put => true,
-            AuditEventKind::Get => self.audit_get,
-            AuditEventKind::Subscribe => self.audit_subscribe,
-            AuditEventKind::Rpc => self.audit_rpc,
-        };
-        audited.then(|| AuditRow::open(&*self.sink, event, pv.into(), creds.cloned()))
+        self.audits
+            .contains(event)
+            .then(|| AuditRow::open(&*self.sink, event, pv.into(), creds.cloned()))
     }
 }
 
@@ -1586,7 +1615,7 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
             Box::new(AuditedPutSink {
                 inner,
                 audit: self.sink.clone(),
-                audit_get: self.audit_get,
+                audit_get: self.audits.get,
             }) as Box<dyn PutSink>
         }))
     }
@@ -3095,10 +3124,7 @@ mod tests {
             let value = PvField::Scalar(ScalarValue::Double(1.0));
             let pv = epics_pva_rs::server_native::SharedPV::new();
             pv.open(desc.clone(), value.clone()).unwrap();
-            pv.on_put(|pv, value| {
-                let _ = pv.try_post(value);
-                Ok(())
-            });
+            pv.on_put(|_, _| Ok(()));
             pv.on_rpc(|_, desc, value| Ok((desc, value)));
             let source = epics_pva_rs::server_native::SharedSource::new();
             source.add("X", pv);
@@ -3954,7 +3980,7 @@ mod tests {
 
     // ── GetHoldoff ───────────────────────────────────────────────────
 
-    // RTEMS-EXEC-MODEL-ALLOW(12): checked to pass on the exec backend under
+    // RTEMS-EXEC-MODEL-ALLOW(13): checked to pass on the exec backend under
     // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p epics-bridge-rs
     // --features pva-gateway`.
 

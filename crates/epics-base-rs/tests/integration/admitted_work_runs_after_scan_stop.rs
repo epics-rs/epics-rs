@@ -16,14 +16,18 @@ use std::time::{Duration, Instant};
 use epics_base_rs::error::CaResult;
 use epics_base_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_base_rs::runtime::task::{
-    CallbackPriority, background_scan_once, background_scan_once_stop, request_cell,
+    BlockingBridge, CallbackPriority, background_scan_once, background_scan_once_stats,
+    background_scan_once_stop, request_cell,
 };
 use epics_base_rs::server::database::{DeviceDone, DeviceDoneSource, ProcStack, PvDatabase};
 use epics_base_rs::server::device_support::{
     DeviceReadOutcome, DeviceSupport, DeviceUdf, ReadStart,
 };
+use epics_base_rs::server::ioc_app::{ioc_pause, ioc_shutdown};
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::iocsh::IocShell;
 use epics_base_rs::server::record::Record;
+use epics_base_rs::server::scan::{ScanCtl, ScanOwner};
 use epics_base_rs::types::EpicsValue;
 
 const DB: &str = r#"
@@ -374,4 +378,65 @@ async fn a_scan_once_beside_the_stop_runs_before_the_drain_ends_or_never() {
         });
         assert_eq!(late, None, "C processed after the drain of this round");
     });
+}
+
+/// An IOC over a database claimed before its `iocInit`, so the lifecycle's
+/// scan owner is parked and its drop stops no scan.
+fn claimed_ioc() -> (Arc<PvDatabase>, ScanOwner) {
+    let db = Arc::new(PvDatabase::new());
+    let claim = ScanOwner::start(Arc::clone(&db));
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("c.db");
+    std::fs::write(&file, "record(calc, \"C\") { field(CALC, \"VAL+1\") }\n").unwrap();
+    let st_cmd = dir.path().join("st.cmd");
+    std::fs::write(
+        &st_cmd,
+        format!("dbLoadRecords(\"{}\")\niocInit\n", file.display()),
+    )
+    .unwrap();
+    let bridge = BlockingBridge::capture();
+    let shell_db = db.clone();
+    std::thread::spawn(move || {
+        IocShell::new(shell_db, bridge).execute_script(st_cmd.to_str().unwrap())
+    })
+    .join()
+    .unwrap()
+    .unwrap();
+    (db, claim)
+}
+
+/// `iocShutdown` with `meanwhile` run while it waits for the `scanOnce`
+/// worker.
+async fn shut_down_beside(meanwhile: impl FnOnce()) {
+    let busy = Busy::scan_once();
+    background_scan_once("QUEUED", Box::new(|| {})).unwrap();
+    let shutdown = std::thread::spawn(ioc_shutdown);
+    until("the shutdown took the worker out", || {
+        background_scan_once_stats(false).unwrap().num_used == 0
+    })
+    .await;
+    meanwhile();
+    drop(busy);
+    assert_eq!(shutdown.join().unwrap(), 0);
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_scan_once_beside_a_waiting_shutdown_of_a_claimed_database_never_runs() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (db, _claim) = claimed_ioc();
+    shut_down_beside(|| db.scan_once(b"C")).await;
+    background_scan_once_stop();
+    assert_eq!(read(&db, "C"), 0.0);
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_pause_beside_a_waiting_shutdown_leaves_the_scan_stopped() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (db, _claim) = claimed_ioc();
+    shut_down_beside(|| assert_eq!(ioc_pause(), 0)).await;
+    assert_eq!(db.scan_control().ctl(), ScanCtl::Exit);
 }

@@ -258,13 +258,8 @@ pub enum Discovered {
 /// pvxs decodes `{guid, server, proto, peerVersion}` from every
 /// `SEARCH_RESPONSE` and, while the channel is still `Searching`, stores
 /// the reply GUID directly on the channel (`chan->guid = guid`,
-/// src/client.cpp:925-927) so later duplicate / server-replacement checks
-/// compare against the GUID that *actually resolved the channel*. Returning
-/// a bare `SocketAddr` from `find()` forced the channel to re-derive the
-/// GUID from the beacon tracker (`guid_for(addr)`), which can be absent
-/// (no beacon yet) or — since the tracker is keyed by `(server, proto)` —
-/// an arbitrary protocol's GUID. Carrying the hit makes the channel's
-/// `expected_guid` come from the search reply, as pvxs intends.
+/// src/client.cpp:925-927), so a later duplicate reply is told from the GUID
+/// that *actually resolved the channel*.
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     /// Advertised TCP server endpoint (loopback-rewritten to the UDP peer
@@ -1147,11 +1142,8 @@ impl SearchEngine {
             .await;
     }
 
-    /// Most recent GUID this engine's BeaconTracker has observed for
-    /// `addr`. Used by Channel::ensure_active to detect server
-    /// replacement at the same address. None when the
-    /// address has never produced a beacon (or we have no beacon
-    /// listener for it).
+    /// Most recent GUID this engine heard in a beacon from `addr`; see
+    /// [`BeaconTracker::guid_for`].
     pub fn beacon_guid_for(&self, addr: SocketAddr) -> Option<[u8; 12]> {
         self.beacons.guid_for(addr)
     }
@@ -2992,9 +2984,7 @@ fn apply_search_response(
                 // Single responder: deliver the resolving hit and remove.
                 // pvxs likewise moves the channel to Connecting on the first
                 // reply (src/client.cpp:921-933); subsequent same-round replies
-                // are only diagnostic. The channel captures `expected_guid`
-                // from this hit, so a later reconnect that resolves to a
-                // different GUID is what surfaces server replacement.
+                // are only diagnostic.
                 let p = pending.remove(&cid).unwrap();
                 if let Responder::Single(once) = p.responder {
                     once.send(hit);
@@ -4702,8 +4692,7 @@ mod tests {
     /// decoded from *that reply*, even when no beacon has ever been observed
     /// for the server. pvxs stores `chan->guid = guid` straight off the reply
     /// (src/client.cpp:925-927); the Rust engine hands the resolving `SearchHit`
-    /// (carrying `resp.guid`) to `find()` so the channel's `expected_guid`
-    /// comes from the search reply, not a (possibly absent) beacon.
+    /// (carrying `resp.guid`) to `find()`.
     #[test]
     fn found_reply_delivers_search_hit_guid_without_beacon() {
         use tokio::sync::oneshot;
@@ -4764,14 +4753,7 @@ mod tests {
     /// Point 3: a transient
     /// `tls` beacon recorded for the *same server address* with a different
     /// GUID must NOT influence the GUID a `tcp` `SEARCH_RESPONSE` resolves
-    /// with. The beacon tracker is keyed by `(server, proto)` and
-    /// `guid_for(addr)` collapses by address alone, so an `expected_guid`
-    /// taken from `last_guid_for(addr)` could be the tls beacon's GUID. The
-    /// resolving `SearchHit` carries the reply's own GUID, and the channel
-    /// sets `expected_guid: cand.guid.or_else(|| last_guid_for(..))` — so with
-    /// a present hit GUID the beacon fallback is never consulted. The
-    /// `guid_for` precondition shows the contrast: address-only lookup yields
-    /// the *tls* GUID.
+    /// with: the resolving `SearchHit` carries the reply's own GUID.
     #[test]
     fn found_tcp_reply_guid_unaffected_by_tls_beacon_same_addr() {
         use tokio::sync::oneshot;

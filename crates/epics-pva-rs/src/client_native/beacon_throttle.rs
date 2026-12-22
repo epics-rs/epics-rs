@@ -163,10 +163,9 @@ impl BeaconTracker {
         }
     }
 
-    /// Most recent GUID observed for `server` on any protocol, or `None`
-    /// if we haven't seen a beacon from it yet. Used by Channel reconnect
-    /// to detect server replacement at the same address; the GUID is the
-    /// same across protocols for one server incarnation.
+    /// Most recent GUID a beacon gave for `server` on any protocol, or `None`
+    /// if none has been seen. A beacon is unauthenticated and may be older
+    /// than the circuit to `server`, so this says nothing about that circuit.
     pub fn guid_for(&self, server: SocketAddr) -> Option<[u8; 12]> {
         self.inner
             .read()

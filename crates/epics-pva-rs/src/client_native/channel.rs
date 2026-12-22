@@ -52,14 +52,9 @@ pub enum ChannelState {
     Active {
         server: Arc<ServerConn>,
         sid: u32,
-        /// GUID expected for this server, captured from the
-        /// SEARCH_RESPONSE that resolved the address. on
-        /// reconnect via beacon-poke, we compare this against the
-        /// current `BeaconTracker` view; if a different GUID is
-        /// observed at the same address (server replacement at the
-        /// same host:port within the channel's reconnect window) we
-        /// log a warning and invalidate — the next ensure_active
-        /// will re-search instead of reconnecting blind.
+        /// GUID of the SEARCH_RESPONSE that resolved the address; `None` for
+        /// a forced server. A beacon naming another one ends nothing: a
+        /// replaced server is noticed by its circuit ending.
         expected_guid: Option<[u8; 12]>,
     },
     Closed,
@@ -69,8 +64,7 @@ pub enum ChannelState {
 /// it, when known. Search hits carry `Some(guid)` from the resolving
 /// `SEARCH_RESPONSE`; direct-connect resolvers carry `None` (no search,
 /// hence no reply GUID — matching pvxs forced-server, which also has no
-/// channel GUID). `ChannelState::Active::expected_guid` is taken from this
-/// `guid`, NOT re-derived from the beacon tracker.
+/// channel GUID).
 #[derive(Debug, Clone, Copy)]
 struct Candidate {
     addr: std::net::SocketAddr,
@@ -623,20 +617,6 @@ enum Resolver {
     Direct(std::net::SocketAddr),
 }
 
-impl Resolver {
-    /// Return the most recent GUID the SearchEngine's BeaconTracker
-    /// has observed at `addr`, or None for direct-connect resolvers
-    /// (we never learn a GUID for a hard-coded address). Used by
-    /// `ChannelState::Active::expected_guid` to detect server
-    /// replacement at the same address.
-    fn last_guid_for(&self, addr: std::net::SocketAddr) -> Option<[u8; 12]> {
-        match self {
-            Resolver::Search(se) => se.beacon_guid_for(addr),
-            Resolver::Direct(_) => None,
-        }
-    }
-}
-
 /// Pool of live `ServerConn`s, keyed by server address.
 ///
 /// Optionally configured with a TLS client config — when present, every
@@ -1133,9 +1113,9 @@ impl ConnectionPool {
     }
 
     /// Drop `server` from the pool regardless of liveness, so no channel
-    /// resolving to its address reuses it after a GUID mismatch there. Only
-    /// if it is still the circuit pooled for that address: a channel bound
-    /// to an older circuit must not evict the one another channel rebound to.
+    /// resolving to its address reuses it. Only if it is still the circuit
+    /// pooled for that address: a channel bound to an older circuit must not
+    /// evict the one another channel rebound to.
     pub fn invalidate(&self, server: &Arc<ServerConn>) {
         let mut inner = self.inner.lock();
         if inner
@@ -1521,65 +1501,31 @@ impl Channel {
     /// Searching → Connecting as needed. Returns the live `(ServerConn, sid)`
     /// pair.
     pub async fn ensure_active(self: &Arc<Self>) -> PvaResult<(Arc<ServerConn>, u32)> {
-        // Quick happy-path check. also verify that the
-        // current server's GUID still matches the GUID we expected
-        // for its address. If beacons report a different GUID at the
-        // same address, the upstream server was replaced — drop the
-        // cached state and fall through to a fresh search.
-        // Server-initiated CMD_DESTROY_CHANNEL (pvxs e668038): the
-        // route_frame handler sets `server_destroyed = true` when the
-        // server tears down our SID; without this check the quick
-        // path here would happily hand the dead SID back to the next
-        // op, which the server then rejects with "unknown channel
-        // sid" — the whole point of the destroyed-flag plumbing was
-        // to avoid that round-trip.
-        let mut force_research = None;
+        let mut ended = None;
         {
             let s = self.state.read();
-            if let ChannelState::Active {
-                server,
-                sid,
-                expected_guid,
-            } = &*s
-            {
-                let destroyed = self.bound_ended();
-                if !destroyed && server.is_alive() {
-                    let mismatched = match (
-                        expected_guid.as_ref(),
-                        self.resolver.last_guid_for(server.addr),
-                    ) {
-                        (Some(exp), Some(obs)) => exp != &obs,
-                        _ => false,
-                    };
-                    if mismatched {
-                        tracing::warn!(
+            match &*s {
+                ChannelState::Active { server, sid, .. } => {
+                    if self.bound_ended() {
+                        tracing::debug!(
+                            sid = *sid,
                             addr = %server.addr,
-                            "PVA server identity changed at same address; \
-                             re-searching to validate channel"
+                            "channel destroyed by server — re-searching"
                         );
-                        // Only a replaced server drops the pool entry; a
-                        // server's DESTROY_CHANNEL leaves its circuit live for
-                        // the re-search to reuse (pvxs connByAddr,
-                        // clientconn.cpp:44-56).
-                        self.pool.invalidate(server);
-                        force_research = self.held();
-                    } else {
+                        // Its circuit stays pooled for the re-search to reuse
+                        // (pvxs connByAddr, clientconn.cpp:44-56).
+                        ended = self.held();
+                    } else if server.is_alive() {
                         return Ok((server.clone(), *sid));
                     }
-                } else if destroyed {
-                    tracing::debug!(
-                        sid = *sid,
-                        addr = %server.addr,
-                        "channel destroyed by server — re-searching"
-                    );
-                    force_research = self.held();
                 }
-            }
-            if let ChannelState::Closed = &*s {
-                return Err(PvaError::Protocol("channel closed".into()));
+                ChannelState::Closed => {
+                    return Err(PvaError::Protocol("channel closed".into()));
+                }
+                _ => {}
             }
         }
-        if let Some(observed) = force_research {
+        if let Some(observed) = ended {
             self.unbind(&observed)?;
             self.alternatives.lock().clear();
         }
@@ -1795,22 +1741,7 @@ impl Channel {
                 // A channel closed meanwhile ends the connect (`?`), as every
                 // other refused transition here does.
                 Ok((this, created, binding)) => this
-                    .activate(
-                        created,
-                        binding,
-                        &server,
-                        // Capture the GUID the resolving SEARCH_RESPONSE
-                        // carried for this PV (`cand.guid`), so the stored
-                        // `expected_guid` is the identity of the server that
-                        // actually claimed the name — pvxs `procSearchReply`
-                        // parity, where `chan->guid` is set from the reply,
-                        // not from a beacon. For a `Direct` resolver (no
-                        // search) fall back to the beacon tracker's last GUID
-                        // for the address. If a future reconnect observes a
-                        // different GUID, the ensure_active path detects it.
-                        cand.guid
-                            .or_else(|| this.resolver.last_guid_for(server.addr)),
-                    )?
+                    .activate(created, binding, &server, cand.guid)?
                     .ok_or(PvaError::Disconnected),
                 Err(e) => Err(e),
             };
@@ -3824,6 +3755,34 @@ mod tests {
             .await
             .expect("the op never took its answer")
             .expect("the op connected nowhere");
+    }
+
+    /// A beacon with another GUID at the bound address, stale or forged, ends
+    /// neither the channel nor the circuit under it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_beacon_with_another_guid_leaves_a_live_channel_bound() {
+        const NAME: &str = "OTHER:GUID:PV";
+        let (_server, hit) = serve_one(NAME);
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+        let ch = client.channel(NAME).await.unwrap();
+        bind_on(&ch, hit.clone()).await;
+        let bound = ch.held().unwrap();
+        let (circuit, _) = ch.ensure_active().await.unwrap();
+
+        ch.beacon_tracker()
+            .unwrap()
+            .observe(hit.server, "tcp", hit.guid.map(|b| !b), 2, 0);
+        let (again, _) = futures_poll_once(Box::pin(ch.ensure_active()).as_mut())
+            .await
+            .expect("the channel searched again")
+            .unwrap();
+        assert!(Arc::ptr_eq(&again, &circuit), "the circuit was replaced");
+        assert!(
+            Arc::ptr_eq(&ch.held().unwrap(), &bound) && !bound.is_destroyed(),
+            "the beacon ended the channel"
+        );
     }
 
     /// A late end of a SID the channel has replaced, as a lost circuit's

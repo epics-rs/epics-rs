@@ -1245,6 +1245,17 @@ impl HostIdentity {
     }
 }
 
+/// The user of a circuit, replaced whole by each `CA_PROTO_CLIENT_NAME`: a
+/// token's issuer vouches for that token's subject and for no other name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UserIdentity {
+    /// C `client_name_action` keeps the `CLIENT_NAME` bytes as sent.
+    Claimed(Vec<u8>),
+    /// A verified capability token's `sub` and `iss`.
+    #[cfg(feature = "cap-tokens")]
+    Token { subject: Vec<u8>, issuer: String },
+}
+
 /// Who the peer is to access security: the arguments of C `asAddClient`
 /// and `asChangeClient`.
 #[derive(Debug, Clone)]
@@ -1252,20 +1263,30 @@ struct ClientIdentity {
     /// See [`HostIdentity`] — the variant, not a runtime check at the write
     /// site, decides whether `CA_PROTO_HOST_NAME` may replace it.
     hostname: HostIdentity,
-    /// C `client_name_action` keeps the `CLIENT_NAME` bytes as sent.
-    username: Vec<u8>,
-    /// Authentication method for ACF `METHOD()` clause matching.
-    /// `"x509"` for mTLS-authenticated peers (epics-base PR #641);
-    /// `"ca"` (or empty for backwards compat) for plaintext peers.
-    /// ACF rules without a `METHOD()` clause ignore this field
-    /// — the legacy `check_access_asl()` codepath continues to work.
-    auth_method: String,
-    /// Authority for ACF `AUTHORITY()` clause matching. mTLS peers
-    /// carry their cert's *issuer* DN here so rules like
-    /// `RULE(1, WRITE) { METHOD("x509") AUTHORITY("CN=ops-ca, …") }`
-    /// can pin write access to certs minted by a specific CA.
-    /// Empty for plaintext peers.
-    auth_authority: String,
+    user: UserIdentity,
+    /// The issuer DN of an mTLS peer's certificate (epics-base PR #641).
+    tls_authority: Option<String>,
+}
+
+impl ClientIdentity {
+    fn username(&self) -> &[u8] {
+        match &self.user {
+            UserIdentity::Claimed(name) => name,
+            #[cfg(feature = "cap-tokens")]
+            UserIdentity::Token { subject, .. } => subject,
+        }
+    }
+
+    /// What ACF `METHOD()` and `AUTHORITY()` clauses match: the token's
+    /// issuer, else the certificate's, else nothing for a plaintext peer.
+    fn auth(&self) -> (&str, &str) {
+        match (&self.user, &self.tls_authority) {
+            #[cfg(feature = "cap-tokens")]
+            (UserIdentity::Token { issuer, .. }, _) => ("cap-token", issuer),
+            (UserIdentity::Claimed(_), Some(authority)) => ("x509", authority),
+            (UserIdentity::Claimed(_), None) => ("", ""),
+        }
+    }
 }
 
 /// The circuit's asLib identity and policy, which every channel's
@@ -1286,9 +1307,8 @@ impl CircuitRights {
         Self {
             identity: arc_swap::ArcSwap::from_pointee(ClientIdentity {
                 hostname: HostIdentity::Claimed(Vec::new()),
-                username: Vec::new(),
-                auth_method: String::new(),
-                auth_authority: String::new(),
+                user: UserIdentity::Claimed(Vec::new()),
+                tls_authority: None,
             }),
             acf: db.acf().clone(),
         }
@@ -1307,14 +1327,15 @@ impl CircuitRights {
         asl: u8,
         id: &ClientIdentity,
     ) -> (AccessLevel, bool) {
+        let (method, authority) = id.auth();
         cfg.compute_for_name(
             asg_name,
             id.hostname.as_bytes(),
-            &id.username,
+            id.username(),
             &[],
             asl,
-            &id.auth_method,
-            &id.auth_authority,
+            method,
+            authority,
         )
     }
 
@@ -1441,7 +1462,7 @@ impl ChannelRights {
             // no generation here, so it is asked every time. The gateway
             // audits/traps writes in its own write hook, so no TRAPWRITE
             // rule resolves here.
-            let decision = hook(&identity.username, identity.hostname.as_bytes());
+            let decision = hook(identity.username(), identity.hostname.as_bytes());
             let level = match (decision.read, decision.write) {
                 (_, true) => AccessLevel::ReadWrite,
                 (true, false) => AccessLevel::Read,
@@ -1598,10 +1619,7 @@ impl ClientState {
         // rule (no METHOD/AUTHORITY clause) ignores them.
         self.update_identity(|id| {
             id.hostname = hostname;
-            if let Some(authority) = tls_authority {
-                id.auth_method = "x509".to_string();
-                id.auth_authority = authority;
-            }
+            id.tls_authority = tls_authority;
         });
         self.peer = peer.to_string();
     }
@@ -1668,7 +1686,7 @@ impl ClientState {
                 event,
                 peer: &self.peer,
                 // The audit log is Rust-only JSON, which needs text.
-                user: &String::from_utf8_lossy(&id.username),
+                user: &String::from_utf8_lossy(id.username()),
                 host: &String::from_utf8_lossy(id.hostname.as_bytes()),
                 pv: &String::from_utf8_lossy(pv.as_ref()),
                 value,
@@ -3673,12 +3691,7 @@ pub(crate) async fn dispatch_message(
             // usernames pass through unchanged for backwards compat.
             #[cfg(feature = "cap-tokens")]
             {
-                // M1: TokenVerifier::verify expects the full `cap:`-
-                // prefixed form (it strips the prefix internally).
-                // The previous double-strip yielded MissingPrefix on
-                // every well-formed token; cap-tokens was non-
-                // functional whenever a verifier was configured.
-                let username = match (&state.cap_token_verifier, raw.starts_with(b"cap:")) {
+                let user = match (&state.cap_token_verifier, raw.starts_with(b"cap:")) {
                     // A token is base64 after the prefix, so non-UTF-8 bytes
                     // fail verification like any other malformed token.
                     (Some(v), true) => match std::str::from_utf8(&raw)
@@ -3688,21 +3701,10 @@ pub(crate) async fn dispatch_message(
                         Ok(claims) => {
                             tracing::debug!(peer = %state.peer, sub = %claims.sub,
                                 "cap-token verified");
-                            // propagate auth_method / authority so
-                            // ACF rules of the form
-                            // `RULE(1, WRITE) { METHOD("cap-token")
-                            //                   AUTHORITY("ops-issuer-1") }`
-                            // can scope by authenticator subsystem and
-                            // issuer key id. Pre-fix only `state.username
-                            // = claims.sub` was set, leaving auth_method
-                            // empty (or `"x509"` if mTLS is also active),
-                            // so cap-token METHOD/AUTHORITY clauses
-                            // could not match a verified token.
-                            state.update_identity(|id| {
-                                id.auth_method = "cap-token".to_string();
-                                id.auth_authority = claims.iss.clone();
-                            });
-                            claims.sub.into_bytes()
+                            UserIdentity::Token {
+                                subject: claims.sub.into_bytes(),
+                                issuer: claims.iss,
+                            }
                         }
                         Err(e) => {
                             // Do NOT fold the raw token into the username:
@@ -3715,16 +3717,16 @@ pub(crate) async fn dispatch_message(
                             // deny; the reason is in the warn log.
                             tracing::warn!(peer = %state.peer, error = %e,
                                 "cap-token verification failed");
-                            b"unverified".to_vec()
+                            UserIdentity::Claimed(b"unverified".to_vec())
                         }
                     },
-                    _ => raw,
+                    _ => UserIdentity::Claimed(raw),
                 };
-                state.update_identity(|id| id.username = username);
+                state.update_identity(|id| id.user = user);
             }
             #[cfg(not(feature = "cap-tokens"))]
             {
-                state.update_identity(|id| id.username = raw);
+                state.update_identity(|id| id.user = UserIdentity::Claimed(raw));
             }
             // Re-evaluate access rights for all existing channels
             reeval_access_rights(state, writer)?;
@@ -5250,7 +5252,7 @@ async fn write_admitted(
                 // C passes `pciu->dbch`, whose name is the one the client
                 // opened (`dbChannel.c:467-472`).
                 pv_name: entry.map(|e| e.pv_name.to_vec()).unwrap_or_default(),
-                user: id.username.clone(),
+                user: id.username().to_vec(),
                 host: id.hostname.as_bytes().to_vec(),
                 peer: state.peer.clone(),
                 value_str: display_value.clone(),
@@ -5304,13 +5306,13 @@ async fn write_admitted(
                 write,
                 is_notify,
                 || epics_base_rs::server::pv::WriteContext {
-                    user: id.username.clone(),
+                    user: id.username().to_vec(),
                     host: id.hostname.as_bytes().to_vec(),
                     peer: state.peer.clone(),
                 },
             );
             let result =
-                crate::server::current_client::attached(&id.username, id.hostname.as_bytes(), put)
+                crate::server::current_client::attached(id.username(), id.hostname.as_bytes(), put)
                     .await;
             let (tail, result) = match result {
                 Ok(PutStarted::Started(completion)) => (WriteTail::chain(completion), Ok(())),
@@ -8406,7 +8408,7 @@ mod delivery_reads_options {
         let m = monitor(&db, field(&db), DBR_DOUBLE);
         let identity = |user: &str| {
             let mut id = ClientIdentity::clone(&m.rights.circuit.identity.load());
-            id.username = user.into();
+            id.user = UserIdentity::Claimed(user.into());
             m.rights.circuit.identity.store(Arc::new(id));
         };
         identity("ops");
@@ -9755,7 +9757,7 @@ fn pcas_log_bad_id(
     // `caServerI::dumpMsg` (`caServerI.cc:312-321`) puts this one on stderr.
     let id = state.identity();
     let mut request = b"CAS Request: ".to_vec();
-    request.extend_from_slice(&id.username);
+    request.extend_from_slice(id.username());
     request.extend_from_slice(b" on ");
     request.extend_from_slice(id.hostname.as_bytes());
     let _ = writeln!(
@@ -19178,7 +19180,7 @@ mod access_change_walk_tests {
             epics_base_rs::server::access_security::parse_acf(ACF).unwrap(),
         )));
         let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
-        state.update_identity(|id| id.username = "ops".into());
+        state.update_identity(|id| id.user = UserIdentity::Claimed("ops".into()));
         let (outbox, mut drain) = crate::server::outbox::channel();
         let peer: SocketAddr = "127.0.0.1:55990".parse().unwrap();
 
@@ -19221,7 +19223,7 @@ mod access_change_walk_tests {
         assert_eq!(next_event(&state), Some((false, 1.5)), "initial value");
 
         // Revoke: AR 0, then one post, delivered as `no_read_access_event`.
-        state.update_identity(|id| id.username = "nobody".into());
+        state.update_identity(|id| id.user = UserIdentity::Claimed("nobody".into()));
         reeval_access_rights(&mut state, &outbox).unwrap();
         let out = frames(&mut drain);
         assert_eq!(out.len(), 1);
@@ -19233,7 +19235,7 @@ mod access_change_walk_tests {
         );
 
         // Restore: AR 3, then the current value.
-        state.update_identity(|id| id.username = "ops".into());
+        state.update_identity(|id| id.user = UserIdentity::Claimed("ops".into()));
         reeval_access_rights(&mut state, &outbox).unwrap();
         let out = frames(&mut drain);
         assert_eq!(out.len(), 1);
@@ -19256,7 +19258,7 @@ mod access_change_walk_tests {
             epics_base_rs::server::access_security::parse_acf(ACF).unwrap(),
         )));
         let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
-        state.update_identity(|id| id.username = "ops".into());
+        state.update_identity(|id| id.user = UserIdentity::Claimed("ops".into()));
         let (outbox, mut drain) = crate::server::outbox::channel();
         let mut version = CaHeader::new(CA_PROTO_VERSION);
         version.count = CA_MINOR_VERSION;
@@ -19322,7 +19324,7 @@ mod access_change_walk_tests {
             "the update waits for room"
         );
 
-        state.update_identity(|id| id.username = "nobody".into());
+        state.update_identity(|id| id.user = UserIdentity::Claimed("nobody".into()));
         reeval_access_rights(&mut state, &outbox).unwrap();
         wire.extend(frames(&mut drain));
         assert!(futures_util::poll!(delivery.as_mut()).is_ready());
@@ -19439,7 +19441,7 @@ mod access_change_walk_tests {
         )
         .await
         .unwrap();
-        assert_eq!(state.identity().username, b"op\xff");
+        assert_eq!(state.identity().username(), b"op\xff");
         assert_eq!(
             CircuitRights::access_for_asg(
                 &parse_acf(acf).unwrap(),
@@ -19463,6 +19465,108 @@ mod access_change_walk_tests {
             .0,
             AccessLevel::ReadWrite
         );
+    }
+}
+
+#[cfg(all(test, feature = "cap-tokens"))]
+mod cap_token_identity_tests {
+    use super::*;
+    use crate::cap_token::{ChannelBinding, TokenIssuer, TokenVerifier};
+    use epics_base_rs::server::access_security::parse_acf;
+
+    const NAME_AND_TOKEN: &str = "UAG(admins) { admin }\nASG(DEFAULT) {\n    RULE(1, READ)\n    \
+        RULE(1, WRITE) { UAG(admins) METHOD(\"cap-token\") AUTHORITY(\"iss1\") }\n}\n";
+    const ANY_TOKEN: &str =
+        "ASG(DEFAULT) {\n    RULE(1, READ)\n    RULE(1, WRITE) { METHOD(\"cap-token\") }\n}\n";
+    const CERT: &str = "ASG(DEFAULT) {\n    RULE(1, READ)\n    \
+        RULE(1, WRITE) { METHOD(\"x509\") AUTHORITY(\"CN=site-ca\") }\n}\n";
+    const RO: u32 = 1;
+    const RW: u32 = 3;
+
+    /// The rights an mTLS peer is sent for a channel it creates after giving
+    /// `names` in turn. `{bob}` and `{admin}` stand for tokens issued to them.
+    async fn rights_after(acf: &str, names: &[&str]) -> u32 {
+        let issuer = TokenIssuer::generate("iss1");
+        let mut verifier = TokenVerifier::new();
+        verifier.trust("iss1", issuer.verifying_key());
+        let binding = ChannelBinding::from_peer_cert_der(b"peer");
+        let token = |sub| issuer.issue(sub, &[], 3600, "ioc", Some(&binding));
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("CT:VAL", EpicsValue::Double(1.5)).await.unwrap();
+        db.acf().store(Some(Arc::new(parse_acf(acf).unwrap())));
+        let peer: SocketAddr = "127.0.0.1:55993".parse().unwrap();
+        let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
+        state.apply_connection_identity(peer, Some("opi".into()), Some("CN=site-ca".into()));
+        state.cap_token_verifier = Some(Arc::new(verifier));
+        state.tls_channel_binding = Some(binding);
+        let (outbox, mut drain) = crate::server::outbox::channel();
+
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        let mut requests = vec![(version, Vec::new())];
+        for name in names {
+            let name = match *name {
+                "{bob}" => token("bob"),
+                "{admin}" => token("admin"),
+                plain => plain.to_owned(),
+            };
+            requests.push((CaHeader::new(CA_PROTO_CLIENT_NAME), pad_string(&name)));
+        }
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.cid = 7;
+        create.available = CA_MINOR_VERSION as u32;
+        requests.push((create, pad_string("CT:VAL")));
+        for (mut hdr, payload) in requests {
+            hdr.postsize = payload.len() as u16;
+            dispatch_message(
+                &hdr,
+                &payload,
+                &mut state,
+                &db,
+                &outbox,
+                peer,
+                None,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
+            )
+            .await
+            .unwrap();
+        }
+        let sent = drain.take().to_vec();
+        let rights = sent
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .find(|f| f[..2] == CA_PROTO_ACCESS_RIGHTS.to_be_bytes())
+            .expect("ACCESS_RIGHTS precedes the CREATE_CHAN reply");
+        u32::from_be_bytes(rights[12..16].try_into().unwrap())
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_token_vouches_for_its_own_subject_only() {
+        for (names, want) in [
+            (&["{admin}"][..], RW),
+            (&["admin"], RO),
+            (&["{bob}"], RO),
+            (&["{bob}", "admin"], RO),
+            (&["{admin}", "admin"], RO),
+            (&["{bob}", "{admin}"], RW),
+            (&["{admin}", "{bob}"], RO),
+        ] {
+            assert_eq!(rights_after(NAME_AND_TOKEN, names).await, want, "{names:?}");
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_refused_token_drops_the_one_before_it() {
+        assert_eq!(rights_after(ANY_TOKEN, &["{bob}"]).await, RW);
+        assert_eq!(rights_after(ANY_TOKEN, &["{bob}", "cap:bad"]).await, RO);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_plain_name_after_a_token_is_back_on_the_certificate() {
+        assert_eq!(rights_after(CERT, &["{bob}"]).await, RO);
+        assert_eq!(rights_after(CERT, &["{bob}", "bob"]).await, RW);
     }
 }
 

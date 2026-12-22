@@ -202,7 +202,7 @@ Highlights:
 |--------|-----------|
 | `VERSION` | Set `state.minor`. No reply: the server's one VERSION is the greeting sent at connect. |
 | `HOST_NAME` | `state.hostname.claim(name)` — taken unless the identity is `Pinned` (C `host_name_action`). Re-evaluate access rights. |
-| `CLIENT_NAME` | Update `state.username`. Re-evaluate access rights. |
+| `CLIENT_NAME` | Replace `state.identity.user` whole: a verified token's subject and issuer, or a claimed name, whose METHOD/AUTHORITY are the certificate's. Re-evaluate access rights. |
 | `CREATE_CHAN` | DoS guard: refuse if `len(channels) >= EPICS_CAS_MAX_CHANNELS`. Look up PV in `db`, allocate sid, build `ChannelEntry`, send `ACCESS_RIGHTS` + `CREATE_CHAN` response (or `CREATE_CH_FAIL` on miss). |
 | `READ` / `READ_NOTIFY` | Same data path; only the response header differs (deprecated `READ` puts sid in `cid`, while `READ_NOTIFY` puts ECA status in `cid`). |
 | `WRITE` / `WRITE_NOTIFY` | Decode payload, route to `pv.set` (simple PV) or `db.put_record_field_from_ca` (record). For DBR_PUT_ACKT/PUT_ACKS, route to record's ACKT/ACKS field. Reply with WRITE_NOTIFY when `is_notify`. |

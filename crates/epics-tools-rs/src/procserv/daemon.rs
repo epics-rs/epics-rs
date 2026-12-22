@@ -21,9 +21,7 @@
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-use nix::fcntl::{OFlag, open};
 use nix::sys::signal::{SigHandler, Signal, signal};
-use nix::sys::stat::Mode;
 use nix::unistd::{ForkResult, dup2, fork, setsid};
 use tokio::sync::oneshot;
 
@@ -76,7 +74,10 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
     // procServ.cc:875-880) so a failure is reported by the foreground
     // process rather than the detached daemon. With 0/1/2 still bound to
     // the launching tty, this fd is >= 3.
-    let null = open("/dev/null", OFlag::O_RDWR, Mode::empty())
+    let null = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/null")
         .map_err(|e| ProcServError::Forkpty(format!("open /dev/null: {e}")))?;
 
     // SAFETY: the tokio runtime has not started, so the process is
@@ -105,8 +106,6 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
             if let Some(p) = parent.pid_path {
                 publish_pid_file(p, daemon_pid);
             }
-            // `exit(0)` skips destructors, so the /dev/null OwnedFd is left
-            // for the OS to reclaim; that is fine, the parent is leaving.
             std::process::exit(0);
         }
         ForkResult::Child => {
@@ -118,8 +117,8 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
             // against it (procServ PS-15).
             //
             // Redirect stdio to /dev/null, then detach (C order,
-            // procServ.cc:904-910). The `null` OwnedFd closes when it drops
-            // at function return, after the dup2s have copied it onto 0/1/2.
+            // procServ.cc:904-910). `null` closes when it drops at
+            // function return, after the dup2s have copied it onto 0/1/2.
             let null_fd = null.as_raw_fd();
             for fd in [0, 1, 2] {
                 // C `ignore_result( dup(fh) )` (procServ.cc:906) — unchecked.

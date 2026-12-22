@@ -176,3 +176,22 @@ fn the_launching_process_tells_which_side_files_did_not_open() {
         "{console}"
     );
 }
+
+#[test]
+fn the_child_of_a_daemon_has_its_terminal_alone_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = "read x; (true <&3) 2>/dev/null && echo leaked || echo clean";
+    let options = ["-q", "--oneshot", "--holdoff", "0", "unix:s"];
+    let status = procserv(&[&options[..], &["/bin/sh", "-c", script]].concat())
+        .current_dir(dir.path())
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let mut client = UnixStream::connect(dir.path().join("s")).unwrap();
+    client.write_all(b"\n").unwrap();
+    let mut console = Vec::new();
+    client.read_to_end(&mut console).unwrap();
+    let console = String::from_utf8_lossy(&console);
+    assert!(console.contains("clean\r\n"), "{console}");
+}

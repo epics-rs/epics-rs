@@ -202,11 +202,12 @@ pub struct CollectedDatagram {
 ///
 /// The v4 socket is also the ORIGIN_TAG channel where the build has one —
 /// joined to `224.0.0.128` on loopback, its multicast sends looped back and
-/// kept on the host (`:157-161`) — and receives broadcasts. The v6 socket
-/// is `IPV6_V6ONLY`, which pvxs leaves at the OS default: Darwin and the BSDs
-/// check a v4 bind against only the first socket on the port that takes v4
-/// (`in_pcbbind`), so a dual-stack one there lets the v4 socket bind beside
-/// a holder that shares nothing.
+/// kept on the host (`:157-161`) — and receives broadcasts. It may send none,
+/// `SO_BROADCAST` being off: a SEARCH names the address of its answer. The v6
+/// socket is `IPV6_V6ONLY`, which pvxs leaves at the OS default: Darwin and
+/// the BSDs check a v4 bind against only the first socket on the port that
+/// takes v4 (`in_pcbbind`), so a dual-stack one there lets the v4 socket bind
+/// beside a holder that shares nothing.
 ///
 /// Blocking, read by its owner's thread: a receive returns `Ok(None)` once
 /// [`COLLECTOR_WAKE`] passes with nothing, so the reader sees a stop, and
@@ -525,7 +526,6 @@ mod collector {
         }
         PortUse::Shared.bind(&sock, addr, PortOrigin::Configured)?;
         if v4 {
-            sock.set_broadcast(true)?;
             crate::net::enable_loopback_mcast(SockRef::from(&sock));
         }
         let sock = std::net::UdpSocket::from(sock);
@@ -622,9 +622,6 @@ mod collector {
             },
             bind,
         )?;
-        if v4 {
-            sock.set_broadcast(true)?;
-        }
         sock.set_read_timeout(Some(super::COLLECTOR_WAKE))?;
         Ok(sock)
     }

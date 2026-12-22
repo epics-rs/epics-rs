@@ -1019,12 +1019,19 @@ impl SearchListener {
     /// interfaces were read, or its interface may have no route to `dest`;
     /// the reply then goes out as the routing table chooses, and the
     /// interfaces are read again.
+    ///
+    /// The SEARCH names `dest`, and no answer may be multiplied: a group is
+    /// refused here, a broadcast by the OS, the socket having no
+    /// `SO_BROADCAST`.
     pub(crate) fn reply(
         &self,
         bytes: &[u8],
         dest: SocketAddr,
         from: ReplyFrom,
     ) -> io::Result<usize> {
+        if dest.ip().is_multicast() {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
         let socket = &self.listener.collector.socket.socket;
         #[cfg(target_os = "linux")]
         if !from.is_any() {
@@ -2141,6 +2148,110 @@ pub(crate) mod tests {
         use std::net::UdpSocket;
         use std::time::Duration;
 
+        fn replier() -> SearchReplier {
+            SearchReplier {
+                claims: Arc::new(Claims::new(
+                    Arc::new(crate::server_native::SharedSource::new()) as DynSource,
+                )),
+                reactor: crate::test_reactor(),
+                transports: Transports::Tcp(5075),
+                guid: [0; 12],
+            }
+        }
+
+        /// Send `to` one datagram of SEARCHes that name each of `replies` as
+        /// where the answer goes, until the last one's came; which were
+        /// answered, by place. `client` hears every address among them.
+        fn answered_at(
+            listener: &mut SearchListener,
+            client: &UdpSocket,
+            to: SocketAddr,
+            replies: &[&str],
+        ) -> Vec<u32> {
+            let port = client.local_addr().expect("the client's address").port();
+            let codec = PvaCodec { big_endian: false };
+            let mut searches = Vec::new();
+            for (seq, reply) in (0..).zip(replies) {
+                let mut search =
+                    PvaCodec::search_frame_unicast_copy(&codec.build_discover_search(seq, port));
+                let reply = reply.parse().expect("an address");
+                search[PvaHeader::SIZE + 8..][..16]
+                    .copy_from_slice(&crate::proto::ip_to_bytes(reply));
+                searches.extend(search);
+            }
+            let last = replies.len() as u32 - 1;
+            let (mut got, mut buf) = (Vec::new(), [0u8; 1024]);
+            let until = deadline();
+            while !got.contains(&last) {
+                assert!(Instant::now() < until, "no answer from {to}");
+                client
+                    .set_read_timeout(Some(Duration::from_millis(10)))
+                    .expect("a read timeout");
+                client.send_to(&searches, to).expect("send the SEARCHes");
+                while let Some(search) = listener.try_recv() {
+                    answer_search(listener, &search, &[], Some(&replier()));
+                }
+                while let Ok(n) = client.recv(&mut buf) {
+                    if n > PvaHeader::SIZE && buf[3] == Command::SearchResponse.code() {
+                        let seq = &buf[PvaHeader::SIZE + 12..][..4];
+                        got.push(u32::from_le_bytes(seq.try_into().expect("four bytes")));
+                    }
+                }
+            }
+            got.sort_unstable();
+            got.dedup();
+            got
+        }
+
+        /// The address a SEARCH names for its answer is anyone's to write,
+        /// and one datagram must not become one for every host of a network.
+        #[epics_macros_rs::epics_test]
+        async fn no_answer_goes_to_a_broadcast_or_a_group() {
+            let mut listener = UdpManager::instance(false)
+                .on_search(Family::V4, 0, Dests::Any, &[])
+                .expect("a collector binds");
+            let client = UdpSocket::bind("0.0.0.0:0").expect("a client");
+            client
+                .join_multicast_v4(&Ipv4Addr::new(239, 255, 9, 9), &Ipv4Addr::LOCALHOST)
+                .expect("join the group on loopback");
+            let to = (Ipv4Addr::LOCALHOST, listener.port()).into();
+            let replies = ["127.255.255.255", "239.255.9.9", "127.0.0.1"];
+            assert_eq!(answered_at(&mut listener, &client, to, &replies), [2]);
+        }
+
+        /// The same on a link, by each family.
+        #[epics_macros_rs::epics_test]
+        async fn no_answer_is_multiplied_on_a_link() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::twin_links();
+            test_netns::ip("addr add 10.1.0.2/24 dev s0\n");
+            let mut listener = UdpManager::instance(false)
+                .on_search(Family::V4, 0, Dests::Any, &[])
+                .expect("a collector binds");
+            let client = UdpSocket::bind("0.0.0.0:0").expect("a client");
+            client.set_broadcast(true).expect("SO_BROADCAST");
+            client
+                .join_multicast_v4(&Ipv4Addr::new(239, 255, 9, 9), &Ipv4Addr::LOCALHOST)
+                .expect("join the group on loopback");
+            let to = (Ipv4Addr::new(10, 1, 0, 255), listener.port()).into();
+            let replies = ["10.1.0.255", "255.255.255.255", "239.255.9.9", "10.1.0.2"];
+            assert_eq!(answered_at(&mut listener, &client, to, &replies), [3]);
+
+            let mut listener = v6_listener();
+            let client = UdpSocket::bind("[::]:0").expect("a client");
+            let to = on(SERVER, "c0", listener.port());
+            client
+                .join_multicast_v6(&"ff02::9".parse().expect("a group"), to.scope_id())
+                .expect("join the group on c0");
+            let replies = ["ff02::9", CLIENT];
+            assert_eq!(
+                answered_at(&mut listener, &client, to.into(), &replies),
+                [1]
+            );
+        }
+
         /// Search `to` from `client`, answering what `listener` is sent as a
         /// server does, until `client` has the answer to this one; from where.
         /// A link just set up may drop the first ones sent.
@@ -2161,14 +2272,7 @@ pub(crate) mod tests {
             beside: &dyn Fn(),
             seq: u32,
         ) -> SocketAddr {
-            let replier = SearchReplier {
-                claims: Arc::new(Claims::new(
-                    Arc::new(crate::server_native::SharedSource::new()) as DynSource,
-                )),
-                reactor: crate::test_reactor(),
-                transports: Transports::Tcp(5075),
-                guid: [0; 12],
-            };
+            let replier = replier();
             let port = client.local_addr().expect("the client's address").port();
             let codec = PvaCodec { big_endian: false };
             let search =

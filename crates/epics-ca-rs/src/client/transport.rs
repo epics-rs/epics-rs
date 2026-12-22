@@ -4529,6 +4529,12 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         }
                     }));
                 }
+                // The server's last word on a channel the client cleared,
+                // which it names in `m_available` (`camessage.c:1966-1968`).
+                CA_PROTO_CLEAR_CHANNEL => {
+                    known_cids.remove(&hdr.available);
+                    pending_access.remove(&hdr.available);
+                }
                 // opcodes that C `libca/cac.cpp:60-89`
                 // dispatches through its TCP jump table but Rust
                 // didn't have a per-opcode arm for. Rust once made
@@ -4548,10 +4554,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                 //     `cac::readRespAction`. Rust never sends
                 //     CA_PROTO_READ (only READ_NOTIFY), so any
                 //     reply on this opcode is informational.
-                //   * CA_PROTO_CLEAR_CHANNEL (12) — `cac.cpp:
-                //     1000-1003` `clearChannelRespAction` is
-                //     currently a documented no-op in C.
-                CA_PROTO_SEARCH | CA_PROTO_READ | CA_PROTO_CLEAR_CHANNEL => {
+                CA_PROTO_SEARCH | CA_PROTO_READ => {
                     tracing::trace!(
                         server = %server_addr,
                         cmd = hdr.cmmd,
@@ -10650,6 +10653,44 @@ mod reply_fence_tests {
             .expect("the write read after the update is answered")
             .expect("answered, not dropped");
         assert!(matches!(c.sub.rx.take_deliverable(), Some(Ok(_))));
+    }
+
+    /// A channel the client cleared is forgotten with the server's
+    /// confirmation: rights that name it later are no update of a channel.
+    #[tokio::test]
+    async fn a_cleared_channel_is_forgotten() {
+        let (mut c, mut event_rx) = circuit();
+        c.io.set_server_minor(crate::protocol::CA_MINOR_VERSION);
+        let named = |cmmd: u16, cid: u32, available: u32| {
+            let mut hdr = CaHeader::new(cmmd);
+            hdr.cid = cid;
+            hdr.available = available;
+            hdr.data_type = epics_base_rs::types::DBR_DOUBLE;
+            hdr.count = 1;
+            hdr.to_bytes().to_vec()
+        };
+        const SID: u32 = 70;
+        send(
+            &mut c.client,
+            &[
+                named(CA_PROTO_CREATE_CHAN, 1, SID),
+                named(CA_PROTO_CREATE_CHAN, 2, SID + 1),
+                named(CA_PROTO_CLEAR_CHANNEL, SID, 1),
+                named(CA_PROTO_ACCESS_RIGHTS, 1, 1),
+                named(CA_PROTO_ACCESS_RIGHTS, 2, 1),
+            ],
+        )
+        .await;
+        let mut rights = Vec::new();
+        while rights.is_empty() {
+            match tokio::time::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await {
+                Ok(Some(TransportEvent::AccessRightsChanged(update))) => rights.push(update.cid),
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the circuit stays open"),
+                Err(_) => panic!("the installed channel's rights are handed on"),
+            }
+        }
+        assert_eq!(rights, [2]);
     }
 
     /// A reply with no update read before it waits for no callback.

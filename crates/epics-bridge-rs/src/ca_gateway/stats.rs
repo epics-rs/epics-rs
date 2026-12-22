@@ -89,7 +89,7 @@
 //! | `<prefix>postEventCount` | Long | Cumulative monitor posts fanned downstream |
 //! | `<prefix>loopCount` | Long | Cumulative gateway run-loop iterations |
 
-// RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(11): checked - these run and pass in the exec-backend
 // suite.
 
 use std::collections::HashMap;
@@ -621,10 +621,10 @@ impl Stats {
             db.put_pv_and_post(&n_inactive, EpicsValue::Long(inactive as i32)),
             db.put_pv_and_post(&n_dead, EpicsValue::Long(dead as i32)),
             db.put_pv_and_post(&n_rate, EpicsValue::Double(event_rate)),
-            db.put_pv_and_post(&n_events, EpicsValue::Long(total_events as i32)),
-            db.put_pv_and_post(&n_heartbeat, EpicsValue::Long(heartbeat as i32)),
-            db.put_pv_and_post(&n_put, EpicsValue::Long(put_count as i32)),
-            db.put_pv_and_post(&n_readonly, EpicsValue::Long(readonly as i32)),
+            db.put_pv_and_post(&n_events, counted(total_events)),
+            db.put_pv_and_post(&n_heartbeat, counted(heartbeat)),
+            db.put_pv_and_post(&n_put, counted(put_count)),
+            db.put_pv_and_post(&n_readonly, counted(readonly)),
             db.put_pv_and_post(&n_hosts, EpicsValue::Long(host_count as i32)),
             // C-name compat aliases are served as DBR_DOUBLE to match C
             // ca-gateway (gateStat STAT_DOUBLE). `vctotal` counts only
@@ -645,15 +645,9 @@ impl Stats {
             db.put_pv_and_post(&n_client_event_rate, EpicsValue::Double(event_rate)),
             db.put_pv_and_post(&n_exist_test_rate, EpicsValue::Double(exist_test_rate)),
             // B5 RATE_STATS internals.
-            db.put_pv_and_post(
-                &n_client_event_count,
-                EpicsValue::Long(client_event_count as i32),
-            ),
-            db.put_pv_and_post(
-                &n_post_event_count,
-                EpicsValue::Long(post_event_count as i32),
-            ),
-            db.put_pv_and_post(&n_loop_count, EpicsValue::Long(loop_count as i32)),
+            db.put_pv_and_post(&n_client_event_count, counted(client_event_count),),
+            db.put_pv_and_post(&n_post_event_count, counted(post_event_count),),
+            db.put_pv_and_post(&n_loop_count, counted(loop_count)),
             // C RATE_STATS / CAS_DIAGNOSTICS rate PVs. clientPostRate and
             // loopRate carry the live rates computed above. cpuFract/load
             // are posted separately below (their procfs source can be
@@ -698,10 +692,7 @@ impl Stats {
         let n = self.heartbeat.fetch_add(1, Ordering::Relaxed) + 1;
         if !self.prefix.is_empty() {
             let _ = db
-                .put_pv_and_post(
-                    &format!("{}heartbeat", self.prefix),
-                    EpicsValue::Long(n as i32),
-                )
+                .put_pv_and_post(&format!("{}heartbeat", self.prefix), counted(n))
                 .await;
         }
     }
@@ -709,6 +700,12 @@ impl Stats {
     pub fn prefix(&self) -> &str {
         &self.prefix
     }
+}
+
+/// A counter as its `DBR_LONG` PV serves it: past `i32::MAX` it starts
+/// again at 0, never negative. The reports give the whole count.
+fn counted(n: u64) -> EpicsValue {
+    EpicsValue::Long((n & i32::MAX as u64) as i32)
 }
 
 /// Seconds per scheduler jiffy used to scale `/proc/<pid>/stat`
@@ -1058,6 +1055,53 @@ mod tests {
                 "{name} must be served (C default RATE_STATS/CAS_DIAGNOSTICS name)"
             );
         }
+    }
+
+    /// A counter that outgrew its `DBR_LONG` starts again at 0, and none
+    /// reads negative.
+    #[tokio::test]
+    async fn a_counter_past_a_long_is_never_negative() {
+        let stats = Stats::new("g:".into());
+        let db = PvDatabase::new();
+        stats.publish_initial(&db).await;
+        let cache = RwLock::new(PvCache::new());
+        const LAST: u64 = i32::MAX as u64;
+        for (count, served) in [
+            (LAST, i32::MAX),
+            (LAST + 1, 0),
+            (LAST + 8, 7),
+            (2 * LAST + 2, 0),
+        ] {
+            for counter in [
+                &stats.total_events,
+                &stats.heartbeat,
+                &stats.put_count,
+                &stats.read_only_rejects,
+                &stats.post_event_count,
+                &stats.loop_count,
+            ] {
+                counter.store(count, Ordering::Relaxed);
+            }
+            stats.refresh(&cache, &db, 0, 0).await;
+            for name in [
+                "g:totalEvents",
+                "g:heartbeat",
+                "g:putCount",
+                "g:readOnlyRejects",
+                "g:clientEventCount",
+                "g:postEventCount",
+                "g:loopCount",
+            ] {
+                assert_eq!(
+                    db.get_pv(name).unwrap(),
+                    EpicsValue::Long(served),
+                    "{name} at {count}"
+                );
+            }
+        }
+        stats.heartbeat.store(LAST, Ordering::Relaxed);
+        stats.heartbeat_tick(&db).await;
+        assert_eq!(db.get_pv("g:heartbeat").unwrap(), EpicsValue::Long(0));
     }
 
     #[tokio::test]

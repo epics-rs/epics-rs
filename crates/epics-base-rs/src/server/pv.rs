@@ -1347,8 +1347,8 @@ pub struct ProcessVariable {
     /// The writes held, the put callbacks in flight, and the writes
     /// postponed on them.
     writes: Arc<WriteIo>,
-    /// The element count the PV was declared with; see [`Self::no_elements`].
-    declared_elements: u32,
+    /// See [`Self::no_elements`].
+    elements: Elements,
     /// See [`Self::under_whole_name`].
     whole_name: bool,
 }
@@ -1413,10 +1413,17 @@ impl DeferredWrite {
     }
 }
 
+/// The element count a PV was declared with.
+enum Elements {
+    /// A value that holds more raises it.
+    AtLeast(u32),
+    Exactly(u32),
+}
+
 impl ProcessVariable {
     pub fn new(name: impl Into<RecordName>, initial: EpicsValue) -> Self {
         Self {
-            declared_elements: initial.count() as u32,
+            elements: Elements::AtLeast(initial.count() as u32),
             whole_name: false,
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
@@ -1449,9 +1456,16 @@ impl ProcessVariable {
     }
 
     /// This PV declaring `n` elements, where the value it starts with holds
-    /// fewer: a ca-gateway shadow of a waveform whose `NORD` is below `NELM`.
+    /// fewer, as a waveform's does whose `NORD` is below `NELM`.
     pub fn with_no_elements(mut self, n: u32) -> Self {
-        self.declared_elements = n;
+        self.elements = Elements::AtLeast(n);
+        self
+    }
+
+    /// This PV announcing `n` elements whatever value it holds: a proxy's PV
+    /// for an upstream channel, whose count the upstream announced.
+    pub fn announcing(mut self, n: u32) -> Self {
+        self.elements = Elements::Exactly(n);
         self
     }
 
@@ -1473,9 +1487,13 @@ impl ProcessVariable {
     /// C `dbAddr.no_elements`: what a channel to this PV advertises at create
     /// and clamps a request's count to. A shorter value does not lower it, so
     /// a fixed-count reply is zero-filled past the value as rsrv pads past
-    /// `NORD` (camessage.c:563-567); a longer value raises it.
+    /// `NORD` (camessage.c:563-567); a longer value raises it, unless the PV
+    /// is [`Self::announcing`] its count.
     pub fn no_elements(&self) -> u32 {
-        self.declared_elements.max(self.value.read().count() as u32)
+        match self.elements {
+            Elements::AtLeast(n) => n.max(self.value.read().count() as u32),
+            Elements::Exactly(n) => n,
+        }
     }
 
     /// The elements the value holds now.
@@ -3430,7 +3448,7 @@ mod destruction_tests {
     }
 
     /// A shorter value keeps the declared count, from `new` or
-    /// `with_no_elements`; a longer one raises it.
+    /// `with_no_elements`; a longer one raises it, but not an announced one.
     #[test]
     fn no_elements_is_the_declared_count_unless_the_value_holds_more() {
         let pv = ProcessVariable::new("D:ne", EpicsValue::DoubleArray(vec![1.0; 4].into()));
@@ -3440,6 +3458,7 @@ mod destruction_tests {
         assert_eq!(pv.no_elements(), 8);
         pv.set(EpicsValue::DoubleArray(vec![1.0; 12].into()));
         assert_eq!(pv.no_elements(), 12);
+        assert_eq!(pv.announcing(0).no_elements(), 0);
     }
 
     #[epics_macros_rs::epics_test]

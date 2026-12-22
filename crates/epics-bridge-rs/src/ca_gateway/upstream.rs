@@ -105,8 +105,8 @@ use super::stats::Stats;
 /// first monitor event overwrites the value, but a client that sizes its
 /// buffer from the create reply in that window now sees the real type.
 fn native_placeholder(native_type: DbFieldType, element_count: u32) -> EpicsValue {
-    let n = element_count.max(1) as usize;
-    let scalar = element_count <= 1;
+    let n = element_count as usize;
+    let scalar = element_count == 1;
     match native_type {
         DbFieldType::String if scalar => EpicsValue::String(PvString::new()),
         DbFieldType::String => EpicsValue::StringArray(vec![PvString::new(); n].into()),
@@ -159,7 +159,7 @@ fn channel_placeholder(channel: &CaChannel) -> EpicsValue {
     }
 }
 
-/// The element count a shadow PV declares: the upstream's
+/// The element count a shadow PV announces: the upstream's
 /// `ca_element_count`, which the C vc serves as its `maxBound` whatever its
 /// cached value holds (gatePv.cc:1313, gateVc.cc:1565-1577). The value is
 /// the autosized monitor event, `NORD` elements long.
@@ -199,17 +199,26 @@ async fn connect_read(channel: &CaChannel, pv: impl std::fmt::Display) -> Option
 
 /// The shadow PV a life starts from: the connect read's value, alarm and
 /// time, or with none a placeholder of the type the channel connected with.
+///
+/// It announces what the upstream would announce to a new channel now: a PV of
+/// a Rust IOC that has grown announces its longer value. A `long_string`, an
+/// upstream `X$`, never grows, and its one NUL for an empty range is no element.
 fn shadow_pv(
     name: impl Into<RecordName>,
+    long_string: bool,
     read: Option<Snapshot>,
     channel: &CaChannel,
 ) -> epics_base_rs::server::pv::ProcessVariable {
-    match read {
+    let pv = match read {
         Some(snap) => epics_base_rs::server::pv::ProcessVariable::from_snapshot(name, snap),
         None => epics_base_rs::server::pv::ProcessVariable::new(name, channel_placeholder(channel)),
     }
-    .with_no_elements(channel_elements(channel))
-    .under_whole_name()
+    .under_whole_name();
+    let elements = channel_elements(channel);
+    match long_string {
+        true => pv.announcing(elements),
+        false => pv.with_no_elements(elements),
+    }
 }
 
 /// The C gateway's `ca_array_get_callback` of a `class` of the native type
@@ -1229,6 +1238,8 @@ impl Monitor {
 struct PvTask {
     channel: std::sync::Weak<CaChannel>,
     name: RecordName,
+    /// See [`shadow_pv`].
+    long_string: bool,
     cache: Arc<RwLock<PvCache>>,
     /// The name's cache entry, which `ensure_subscribed` created with the
     /// task.
@@ -1519,7 +1530,12 @@ impl PvTask {
             return;
         };
         let shadow = dead
-            .respawn(shadow_pv(self.name.clone(), None, channel))
+            .respawn(shadow_pv(
+                self.name.clone(),
+                self.long_string,
+                None,
+                channel,
+            ))
             .pending();
         let Some(pv) = self.register(shadow).await else {
             return;
@@ -2758,7 +2774,8 @@ impl UpstreamManager {
         // registered under `served_name` (the alias) so a
         // downstream lookup of the alias resolves; the hook above still
         // forwards puts to `upstream_name` (the real PV).
-        let pv = shadow_pv(served_name, None, &channel).pending();
+        let long_string = parse_channel_name(upstream_name.as_bytes()).string_view;
+        let pv = shadow_pv(served_name, long_string, None, &channel).pending();
         pv.set_write_hook(hook);
         pv.set_access_hook(access_hook);
         pv.set_attach_hook(attachments.hook());
@@ -2834,6 +2851,7 @@ impl UpstreamManager {
         let mut pv_task = PvTask {
             channel: Arc::downgrade(&channel),
             name: RecordName::from(served_name),
+            long_string,
             cache: self.cache.clone(),
             entry,
             db: self.shadow_db.clone(),
@@ -4032,7 +4050,7 @@ mod tests {
         // The GET-timeout fallback must advertise the upstream native DBF
         // type + element count, never DBF_DOUBLE/1. CREATE_CHANNEL derives
         // the advertised type/count from value.dbr_type()/value.count(),
-        // so pin both for every native CA field type, scalar and array.
+        // so pin both for every native CA field type, scalar, array and empty.
         for dbf in [
             DbFieldType::String,
             DbFieldType::Short,
@@ -4049,10 +4067,11 @@ mod tests {
             let array = native_placeholder(dbf, 100);
             assert_eq!(array.dbr_type(), dbf, "array dbr_type for {dbf:?}");
             assert_eq!(array.count(), 100, "array count for {dbf:?}");
+
+            let empty = native_placeholder(dbf, 0);
+            assert_eq!(empty.dbr_type(), dbf, "empty dbr_type for {dbf:?}");
+            assert_eq!(empty.count(), 0, "empty count for {dbf:?}");
         }
-        // A zero/absent native count collapses to a 1-element scalar — an
-        // empty array would be rejected downstream as a LINK_ALARM.
-        assert_eq!(native_placeholder(DbFieldType::Long, 0).count(), 1);
     }
 
     #[test]
@@ -6559,6 +6578,7 @@ ASG(NewGroup) {
         PvTask {
             channel,
             name: RecordName::from(name),
+            long_string: false,
             cache,
             entry,
             db,

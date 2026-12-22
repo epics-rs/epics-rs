@@ -4779,6 +4779,67 @@ mod tests {
         }
     }
 
+    /// A range that holds no element is announced with the type and the count
+    /// of 0 its IOC announces, to the client that opens it first as to the
+    /// next one, and the elements a server posts there later arrive.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_channel_announced_empty_is_empty_to_its_first_client_too() {
+        use epics_base_rs::types::{DbFieldType, EpicsValue};
+        use epics_ca_rs::protocol::CA_PROTO_EVENT_ADD;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let ioc = ioc_of_strings(port).await;
+        let empty = EpicsValue::DoubleArray(Vec::<f64>::new().into());
+        ioc.database().add_pv("A:late", empty).await.expect("add");
+        let config = GatewayConfig {
+            pvlist_content: Some(".* ALLOW\n".into()),
+            ..Default::default()
+        };
+        beside_its_ioc(config, &ioc, |shadow_db, through, direct| {
+            for name in ["A:wf.VAL[3:1]", "A:wf.VAL[9:9]", "A:so.VAL$[7:2]"] {
+                let of_ioc = channel_on(direct, name).expect(name);
+                assert_eq!(of_ioc.1, 0, "{name}");
+                assert!(searched(shadow_db, name), "{name}");
+                for client in ["first", "second"] {
+                    assert_eq!(
+                        channel_on(through, name).as_ref(),
+                        Some(&of_ioc),
+                        "{client} {name}"
+                    );
+                }
+            }
+
+            let subscribed = |circuit: &mut raw_ca::Circuit| {
+                let (sid, dbr, count) = created_on(circuit, "A:late").expect("A:late");
+                assert_eq!((dbr, count), (DbFieldType::Double as u16, 0));
+                let mut subscribe = raw_ca::event_add_frame_with_mask(sid, 7, DBE_VALUE);
+                // As many elements as the channel has at each event.
+                subscribe[6..8].fill(0);
+                circuit.send(&subscribe);
+                circuit.expect(CA_PROTO_EVENT_ADD, "the empty value").len()
+            };
+            assert_eq!([subscribed(direct), subscribed(through)], [16, 16]);
+            let late = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
+            tokio::runtime::Handle::current()
+                .block_on(ioc.database().put_pv_and_post("A:late", late))
+                .expect("the server posts");
+            for circuit in [&mut *direct, &mut *through] {
+                let event = circuit.expect(CA_PROTO_EVENT_ADD, "the elements that came later");
+                assert_eq!(event.len(), 16 + 3 * 8);
+            }
+            for name in ["A:late", "A:late.[0:1]"] {
+                let of_ioc = channel_on(direct, name).expect(name);
+                assert_ne!(of_ioc.1, 0, "{name}");
+                assert_eq!(channel_on(through, name), Some(of_ioc), "{name}");
+            }
+        })
+        .await;
+    }
+
     /// The gateway applies a filter to a PV of its own itself, whichever of
     /// the two names is opened first, under an alias as well. An alias spelled
     /// with a `$` serves the PV it names.

@@ -1362,19 +1362,24 @@ struct ProtocolStart {
 }
 
 /// Stops the runner wherever the lifecycle holds its [`ProtocolServer`]: an
-/// `iocInit` still waiting for the servers has it on the shell's thread.
+/// `iocInit` still waiting for the servers has it on the shell's thread. The
+/// runner runs only while this is held: with [`told_to_stop`] gone, as after a
+/// signal at the prompt the `iocInit` was typed at, it never starts.
 struct RunnerStop {
     stop: crate::runtime::sync::oneshot::Sender<()>,
-    /// Closed once the runner has ended or been dropped.
-    gone: crate::runtime::sync::oneshot::Receiver<()>,
+    /// There once the call of the runner has returned, and closed once what it
+    /// returned has ended or been dropped. A call still under way is left like
+    /// any line already running: nothing can stop it, and what it returns
+    /// never starts.
+    gone: crate::runtime::sync::oneshot::Receiver<crate::runtime::sync::oneshot::Receiver<()>>,
 }
 
 /// Resolves once a SIGTERM or SIGINT that arrived after [`BuiltIoc::run`]
 /// began to start the runner has stopped it, also while a script or prompt is
 /// in its `iocInit` or goes on after it. With no runner it resolves on one that
 /// arrives once `prompt` is sent, for the prompt [`run_uninitialized_tail`]
-/// opens: only the exit callbacks give the terminal back. One that arrives
-/// earlier ends the process as it ends a C IOC.
+/// opens: a death by a signal gives the terminal back only from the exit
+/// callbacks. One that arrives earlier ends the process as it ends a C IOC.
 async fn told_to_stop(
     starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>,
     prompt: crate::runtime::sync::oneshot::Receiver<()>,
@@ -1404,14 +1409,16 @@ async fn told_to_stop(
             Err(_) => std::future::pending().await,
         }
     };
-    let RunnerStop { stop, gone } = tokio::select! {
+    let RunnerStop { stop, mut gone } = tokio::select! {
         biased;
         runner = runner => runner,
         () = told_at_prompt => return RunOutcome::NeverInitialised,
     };
     told().await;
     let _ = stop.send(());
-    let _ = gone.await;
+    if let Ok(gone) = gone.try_recv() {
+        let _ = gone.await;
+    }
     RunOutcome::Served
 }
 
@@ -2531,25 +2538,35 @@ impl BuiltIoc {
             catch(ShutdownSignal::Terminate);
             catch(ShutdownSignal::Interrupt);
         }
-        let serve = runner(config);
         let (stop, stopped) = crate::runtime::sync::oneshot::channel();
+        let (called, gone) = crate::runtime::sync::oneshot::channel();
+        // A runner may open its sockets in the call itself.
+        let held = starting.send(RunnerStop { stop, gone }).is_ok();
+        let serve = held.then(|| runner(config));
         let (here, gone) = crate::runtime::sync::oneshot::channel::<()>();
+        let _ = called.send(gone);
+        let serve = async {
+            let Some(serve) = serve else {
+                return Ok(());
+            };
+            tokio::select! {
+                biased;
+                _ = stopped => Ok(()),
+                ended = serve => ended,
+            }
+        };
         let mut server = ProtocolServer {
             handle: bridge.spawn(async move {
                 // The task the first `create_*_set` started (save_restore.c:
                 // 2335-2351).
                 let task = || autosave_startup.as_ref()?.lock().unwrap().task();
-                let ended = tokio::select! {
-                    ended = autosave::run::saving_while(task, serve) => ended,
-                    Ok(()) = stopped => Ok(()),
-                };
+                let ended = autosave::run::saving_while(task, serve).await;
                 drop(here);
                 ended
             }),
             finished: None,
             live: true,
         };
-        let _ = starting.send(RunnerStop { stop, gone });
         server.await_serving(mark).await;
 
         RunningIoc { server }

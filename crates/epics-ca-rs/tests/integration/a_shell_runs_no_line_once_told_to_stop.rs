@@ -495,6 +495,98 @@ mod of_its_own {
         files.assert_not_run_on("an exit callback");
     }
 
+    /// The build that a typed `iocInit` is in when the signal comes may go on
+    /// as long as the exit callbacks take, but no server starts after it.
+    #[test]
+    fn a_build_under_way_at_the_prompt_starts_no_runner() {
+        const TEST: &str = "a_build_under_way_at_the_prompt_starts_no_runner";
+        if own_process::is_child() {
+            struct LeavesA(&'static str);
+            impl Drop for LeavesA {
+                fn drop(&mut self) {
+                    std::fs::write(dir().join(self.0), "").unwrap();
+                }
+            }
+            epics_base_rs::runtime::exit::at_exit("a slow end", || {
+                let _go = File::open(dir().join("go")).unwrap();
+                until("the runner has started or been given up", || {
+                    ["started", "given up"].map(|f| dir().join(f).exists()) != [false, false]
+                });
+            });
+            let script = dir().join("st.cmd");
+            let ioc = IocApplication::new()
+                .startup_script(script.to_str().unwrap())
+                .register_after_init_database(|_| async {
+                    for fifo in ["begun", "go"] {
+                        File::create(dir().join(fifo)).unwrap();
+                    }
+                });
+            let given_up = LeavesA("given up");
+            let runner = move |_| {
+                std::fs::write(dir().join("started"), "").unwrap();
+                async move {
+                    let _given_up = given_up;
+                    std::future::pending().await
+                }
+            };
+            let workers = tokio::runtime::Runtime::new().unwrap();
+            workers.block_on(ioc.run(runner)).unwrap();
+            unreachable!("nothing ends the prompt");
+        }
+        for sig in SIGNALS {
+            let files = Files::new();
+            files.write("st.cmd", &["# no iocInit"]);
+            let mut ioc = child(TEST, &files).spawn();
+            let mut stdin = ioc.process().stdin.take().unwrap();
+            stdin.write_all(b"iocInit\n").unwrap();
+            let _begun = files.open("begun");
+            kill(&mut ioc, sig);
+            let ended = ioc.wait_with_output().status;
+            assert_eq!(ended.signal(), Some(sig), "{ended:?}");
+            let started = files.path("started").exists();
+            assert!(!started, "signal {sig}: the runner started");
+            assert!(files.path("given up").exists(), "signal {sig}");
+        }
+    }
+
+    /// A runner may open its sockets in the call itself, and wait there.
+    #[test]
+    fn a_runner_still_in_its_call_keeps_no_signal() {
+        const TEST: &str = "a_runner_still_in_its_call_keeps_no_signal";
+        if own_process::is_child() {
+            epics_base_rs::runtime::exit::at_exit("a callback", || {
+                std::fs::write(dir().join("called back"), "").unwrap()
+            });
+            let script = dir().join("st.cmd");
+            let ioc = IocApplication::new().startup_script(script.to_str().unwrap());
+            let runner = |_| {
+                File::create(dir().join("begun")).unwrap();
+                File::create(dir().join("go")).unwrap();
+                std::future::pending()
+            };
+            let workers = tokio::runtime::Runtime::new().unwrap();
+            workers.block_on(ioc.run(runner)).unwrap();
+            unreachable!("the runner's call does not return");
+        }
+        for (script, typed) in [("iocInit", ""), ("# no iocInit", "iocInit\n")] {
+            for sig in SIGNALS {
+                let files = Files::new();
+                files.write("st.cmd", &[script]);
+                let mut ioc = child(TEST, &files).spawn();
+                let mut stdin = ioc.process().stdin.take().unwrap();
+                stdin.write_all(typed.as_bytes()).unwrap();
+                let _begun = files.open("begun");
+                kill(&mut ioc, sig);
+                until(&format!("signal {sig} ends it, script {script:?}"), || {
+                    ioc.process().try_wait().unwrap().is_some()
+                });
+                let ended = ioc.wait_with_output().status;
+                assert_eq!(ended.signal(), Some(sig), "{script}: {ended:?}");
+                assert!(files.path("called back").exists(), "{script}: {sig}");
+            }
+        }
+    }
+
     /// A program that opens a shell by itself answers its signals itself.
     #[epics_base_rs::epics_test]
     async fn a_program_s_shell_runs_on() {

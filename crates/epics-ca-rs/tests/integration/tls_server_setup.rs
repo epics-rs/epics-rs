@@ -383,6 +383,8 @@ async fn a_reload_reads_the_files_of_the_command_line() {
         ],
     );
     let new = pem();
+    // An answered connection means the files were read.
+    assert!(!answers(port, &new.cert, Some(&client)).await);
     std::fs::copy(new.cert.path(), own.cert.path()).unwrap();
     std::fs::copy(new.key.path(), own.key.path()).unwrap();
     assert!(!answers(port, &new.cert, Some(&client)).await);

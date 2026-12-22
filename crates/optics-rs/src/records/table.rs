@@ -2708,17 +2708,36 @@ impl TableRecord {
 
 /// `special()`'s and `process()`'s literal-`DBE_VALUE` posts, in
 /// [`TableRecord::special_posts`] bit order.
-static SPECIAL_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 5] =
-    epics_base_rs::server::record::declared_post_table(
+static SPECIAL_POSTS: [(epics_base_rs::server::record::FieldIx, CyclePostMask); 36] =
+    epics_base_rs::server::record::uniform_post_table(
         dbd_generated::TABLE_FIELDS,
-        [
-            ("SET", CyclePostMask::Value),
-            ("SYNC", CyclePostMask::Value),
-            ("INIT", CyclePostMask::Value),
-            ("ZERO", CyclePostMask::Value),
-            ("READ", CyclePostMask::Value),
+        &[
+            "SET", "SYNC", "INIT", "ZERO", "READ", "AEGU", //
+            "UHAX", "ULAX", "UHAXR", "ULAXR", "AX0", //
+            "UHAY", "ULAY", "UHAYR", "ULAYR", "AY0", //
+            "UHAZ", "ULAZ", "UHAZR", "ULAZR", "AZ0", //
+            "UHX", "ULX", "UHXR", "ULXR", "X0", //
+            "UHY", "ULY", "UHYR", "ULYR", "Y0", //
+            "UHZ", "ULZ", "UHZR", "ULZR", "Z0",
         ],
+        CyclePostMask::Value,
     );
+
+/// The [`SPECIAL_POSTS`] bits of what `special()` derives for one axis.
+#[derive(Clone, Copy)]
+enum AxisPost {
+    Hi,
+    Lo,
+    HiRel,
+    LoRel,
+    Offset,
+}
+
+impl AxisPost {
+    const fn bit(self, axis: usize) -> u64 {
+        1 << (6 + 5 * axis + self as usize)
+    }
+}
 
 /// The fields C `monitor()` posts when they moved since `process()` saved
 /// them (tableRecord.c:882-915), the thirteen six-element arrays in their
@@ -3169,11 +3188,13 @@ impl Record for TableRecord {
                     let mut uhaxr = self.user_hi_rel();
                     uhaxr[idx] = uhax[idx] - ax0[idx];
                     self.set_user_hi_rel(&uhaxr);
+                    self.special_posts |= AxisPost::HiRel.bit(idx);
                 } else if let Some(idx) = abs_lo.iter().position(|&f| f == field) {
                     let ulax = self.user_lo_abs();
                     let mut ulaxr = self.user_lo_rel();
                     ulaxr[idx] = ulax[idx] - ax0[idx];
                     self.set_user_lo_rel(&ulaxr);
+                    self.special_posts |= AxisPost::LoRel.bit(idx);
                 }
             }
             // Relative user limits -> update absolute
@@ -3188,11 +3209,13 @@ impl Record for TableRecord {
                     let mut uhax = self.user_hi_abs();
                     uhax[idx] = uhaxr[idx] + ax0[idx];
                     self.set_user_hi_abs(&uhax);
+                    self.special_posts |= AxisPost::Hi.bit(idx);
                 } else if let Some(idx) = rel_lo.iter().position(|&f| f == field) {
                     let ulaxr = self.user_lo_rel();
                     let mut ulax = self.user_lo_abs();
                     ulax[idx] = ulaxr[idx] + ax0[idx];
                     self.set_user_lo_abs(&ulax);
+                    self.special_posts |= AxisPost::Lo.bit(idx);
                 }
             }
             "SSET" => {
@@ -3223,6 +3246,7 @@ impl Record for TableRecord {
                 // Update angle unit label and conversion
                 self.aegu = self.aunit.label().into();
                 self.torad = self.aunit.torad();
+                self.special_posts |= 1 << 5;
 
                 // Convert user limits if unit changed
                 if self.curr_aunit != self.aunit {
@@ -3243,6 +3267,15 @@ impl Record for TableRecord {
                         uhaxr[i] *= convert_fact;
                         ulaxr[i] *= convert_fact;
                         ax0[i] *= convert_fact;
+                        for derived in [
+                            AxisPost::Hi,
+                            AxisPost::Lo,
+                            AxisPost::HiRel,
+                            AxisPost::LoRel,
+                            AxisPost::Offset,
+                        ] {
+                            self.special_posts |= derived.bit(i);
+                        }
                     }
 
                     self.set_user_hi_abs(&uhax);
@@ -3276,10 +3309,10 @@ impl Record for TableRecord {
         m.post_marks(marks, mask);
     }
 
-    /// C `tableRecord.c::special()` posts SET on an `SSET`/`SUSE` write, and
-    /// SYNC, INIT, ZERO or READ on its own write, each with a literal
-    /// `DBE_VALUE` (tableRecord.c:658-679); `process()` posts the one it
-    /// clears (449-503).
+    /// C `tableRecord.c::special()` posts SET on an `SSET`/`SUSE` write, SYNC,
+    /// INIT, ZERO or READ on its own write and what it derives from a limit or
+    /// AUNIT, each with a literal `DBE_VALUE` (tableRecord.c:634-712);
+    /// `process()` posts the one it clears (449-503).
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         CycleMarks::of(
             &SPECIAL_POSTS,

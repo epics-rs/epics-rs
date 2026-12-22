@@ -19,7 +19,8 @@
 //!   `CTL=`/`LOG=` per listener (`writeAddressEnv`,
 //!   `acceptFactory.cc:52-61,88-98`) and the trailing `;` stripped.
 
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -309,23 +310,100 @@ pub(crate) fn cannot_open(what: &str, path: &Path) {
 }
 
 /// Write the supervisor's pid to the configured pid file.
-///
-/// Atomic via tmp-file + rename so concurrent readers (e.g.
-/// `manage-procs status`) never observe a partial write.
 pub fn write_pid_file(path: &Path, pid: i32) -> ProcServResult<()> {
     write_sidecar(path, &format!("{pid}\n"))
 }
 
+fn dir_of(path: &Path) -> &Path {
+    path.parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+/// How long another program that has a lock on the directory is waited for.
+const LOCK_WAIT: Duration = Duration::from_millis(100);
+
+/// `change` what `path` names while no other procserv-rs does: between the look
+/// at whose it is and its removal, another server would put its own there.
+///
+/// Without the lock where there is none to be had: the server starts and stops
+/// all the same.
+pub(crate) fn alone_in_dir_of<T>(path: &Path, change: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let locked = std::fs::File::open(dir_of(path)).ok().filter(|dir| {
+        loop {
+            match dir.try_lock() {
+                Ok(()) => return true,
+                Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                Err(_) => return false,
+            }
+        }
+    });
+    let changed = change();
+    drop(locked);
+    changed
+}
+
+/// A new file that has `text` from the moment it has its name. Nothing if
+/// `path` is there already, or if the filesystem has no nameless files (NFS).
+#[cfg(target_os = "linux")]
+fn create_whole(path: &Path, text: &str) {
+    use nix::{fcntl::AtFlags, unistd::linkat};
+    use std::os::fd::AsRawFd;
+
+    let create = || -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_TMPFILE)
+            .open(dir_of(path))?;
+        file.write_all(text.as_bytes())?;
+        let nameless = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let follow = AtFlags::AT_SYMLINK_FOLLOW;
+        Ok(linkat(None, Path::new(&nameless), None, path, follow)?)
+    };
+    let _ = create();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn create_whole(_: &Path, _: &str) {}
+
+/// Into the file that `path` names, also through a link, as C's
+/// `fopen(path, "w")`: that takes no right to write to the directory.
+///
+/// The end of a longer text is written over with newlines and then cut off: a
+/// reader finds a file that was there never empty, and between the two steps
+/// nothing of the old text. A new one is empty for a moment, as with C, where
+/// [`create_whole`] cannot make it; where it can, the text is written again by
+/// name, for who watches that name for a write (`inotifywait -e close_write`).
 fn write_sidecar(path: &Path, text: &str) -> ProcServResult<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = parent.join(format!(
-        ".{}.tmp",
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("procserv")
-    ));
-    std::fs::write(&tmp, text).map_err(ProcServError::Io)?;
-    std::fs::rename(&tmp, path).map_err(ProcServError::Io)?;
+    alone_in_dir_of(path, || write_unlocked(path, text))
+}
+
+fn write_unlocked(path: &Path, text: &str) -> ProcServResult<()> {
+    create_whole(path, text);
+    let write = || -> std::io::Result<bool> {
+        let mut options = std::fs::OpenOptions::new();
+        let mut file = options
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)?;
+        let old = file.metadata()?;
+        let mut over = text.as_bytes().to_vec();
+        over.resize(text.len().max(old.len().min(4096) as usize), b'\n');
+        file.write_all(&over)?;
+        if old.len() > text.len() as u64 {
+            file.set_len(text.len() as u64)?;
+        }
+        Ok(std::fs::metadata(path)
+            .is_ok_and(|now| (now.dev(), now.ino()) == (old.dev(), old.ino())))
+    };
+    // The server before this one may have removed the file since it was opened.
+    if !write()? {
+        write()?;
+    }
     Ok(())
 }
 
@@ -361,8 +439,6 @@ pub fn remove_info_file(path: &Path) {
 /// tcp:127.0.0.1:5000
 /// unix:/run/ioc.sock
 /// ```
-///
-/// Atomic via tmp+rename.
 pub fn write_info_file(path: &Path, info: &InfoSnapshot) -> ProcServResult<()> {
     write_sidecar(path, &render_info_file(info))
 }
@@ -780,11 +856,92 @@ mod tests {
     }
 
     #[test]
-    fn pid_file_atomic_write() {
+    fn a_pid_file_is_written_where_it_is() {
+        use std::os::unix::fs::PermissionsExt;
+
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("test.pid");
-        write_pid_file(&path, 12345).unwrap();
-        let content = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(content.trim(), "12345");
+        let (file, link) = (dir.path().join("file"), dir.path().join("link"));
+        std::os::unix::fs::symlink("file", &link).unwrap();
+        for pid in [12345, 7, 123456] {
+            write_pid_file(&link, pid).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), format!("{pid}\n"));
+            assert!(link.is_symlink());
+            let mode = |mode| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode));
+            mode(0o500).unwrap();
+            write_pid_file(&link, pid + 1).unwrap();
+            mode(0o700).unwrap();
+            let now = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(now, format!("{}\n", pid + 1));
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o640)).unwrap();
+        }
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o640);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    fn read_while(path: &Path, write: impl Fn() + Sync) {
+        std::thread::scope(|threads| {
+            let writer = threads.spawn(|| (0..2000).for_each(|_| write()));
+            while !writer.is_finished() {
+                assert!(std::fs::read(path).map_or(true, |pid| !pid.is_empty()));
+            }
+        });
+    }
+
+    #[test]
+    fn a_reader_never_finds_a_pid_file_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pid");
+        write_pid_file(&path, 1234567).unwrap();
+        read_while(&path, || {
+            write_pid_file(&path, 89).unwrap();
+            write_pid_file(&path, 1234567).unwrap();
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_reader_never_finds_a_new_pid_file_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pid");
+        read_while(&path, || {
+            write_pid_file(&path, 89).unwrap();
+            remove_pid_file(&path);
+        });
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn who_watches_for_a_written_pid_file_is_told_its_name() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let name = std::ffi::CString::new(dir.path().as_os_str().as_bytes()).unwrap();
+        // SAFETY: the descriptor is new and has no other owner; `name` ends in
+        // a NUL and outlives the call.
+        let watch = unsafe {
+            let watch = OwnedFd::from_raw_fd(libc::inotify_init1(libc::IN_NONBLOCK));
+            let added =
+                libc::inotify_add_watch(watch.as_raw_fd(), name.as_ptr(), libc::IN_CLOSE_WRITE);
+            assert_ne!(added, -1);
+            watch
+        };
+        for _new_then_there in 0..2 {
+            write_pid_file(&dir.path().join("pid"), 89).unwrap();
+            let mut events = [0; 4096];
+            let n = nix::unistd::read(watch.as_raw_fd(), &mut events).unwrap();
+            assert!(events[..n].windows(5).any(|name| name == b"\0pid\0"));
+        }
+    }
+
+    #[test]
+    fn a_link_to_nothing_gets_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("file"), dir.path().join("link"));
+        std::os::unix::fs::symlink("file", &link).unwrap();
+        write_pid_file(&link, 89).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "89\n");
     }
 }

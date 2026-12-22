@@ -336,6 +336,38 @@ fn the_child_has_the_signals_of_the_child_of_c() {
     }
 }
 
+/// The files of a server that may write to them and not to their directory.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_directory_it_cannot_write_to_keeps_no_pid_or_info_file_from_being_written() {
+    use std::os::unix::fs::PermissionsExt;
+
+    for args in [&[][..], &["-f"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        for file in ["pid", "info"] {
+            std::fs::write(run.join(file), "of a server long gone\n").unwrap();
+        }
+        let mode = |mode| std::fs::set_permissions(&run, PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o500);
+        let files = [
+            "-q", "-p", "run/pid", "-I", "run/info", "unix:s", "/bin/cat",
+        ];
+        let mut started = procserv(&[args, &files].concat());
+        let mut started = started.current_dir(dir.path()).spawn().unwrap();
+        let launched = started.id() as i32;
+        std::thread::spawn(move || started.wait());
+        let info = || std::fs::read_to_string(run.join("info")).unwrap();
+        until(|| info().starts_with("pid:"));
+
+        let server = Daemon(pid_in(&run.join("pid")));
+        assert_eq!(server.0 == launched, args.contains(&"-f"));
+        until(|| info() == format!("pid:{}\nunix:s\n", server.0));
+        mode(0o700);
+    }
+}
+
 #[test]
 fn a_child_that_never_stops_printing_does_not_keep_a_client_out() {
     let dir = tempfile::tempdir().unwrap();

@@ -263,7 +263,7 @@ impl Endpoint {
             && (iface.is_some() || v6.scope_id() != 0)
         {
             let map = super::IfaceMap::current();
-            iface = iface.or_else(|| map.name_of_index(v6.scope_id()));
+            iface = iface.or_else(|| super::iface::name_of_index(v6.scope_id()));
             if let Some(name) = &iface {
                 v6.set_scope_id(0);
                 addr = map.scope_link_local(addr, name);
@@ -2139,6 +2139,18 @@ mod tests {
         assert_eq!(ported.addr, "224.0.2.3:9999".parse().unwrap());
         assert_eq!(ported.ttl, 5);
         assert_eq!(ported.iface.as_deref(), Some("eth0"));
+    }
+
+    /// Fails without the rule only on a host that has an interface down.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_v6_scope_names_an_interface_that_is_not_up() {
+        for (name, index) in epics_base_rs::net::iface_indexes().unwrap() {
+            for addr in ["ff02::1:77", "fe80::1"] {
+                let ep = Endpoint::parse(&format!("[{addr}%{index}]:45990"), 5076).unwrap();
+                assert_eq!(ep.iface.as_deref(), Some(name.as_str()), "{addr}");
+            }
+        }
     }
 
     /// The `%scope` of a v6 group or link-local address names its interface

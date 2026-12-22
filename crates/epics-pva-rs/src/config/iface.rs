@@ -131,14 +131,6 @@ impl IfaceMap {
         self.holder_of(addr.into()).map(|i| i.name.as_str())
     }
 
-    /// The interface a v6 scope id stands for.
-    pub(crate) fn name_of_index(&self, index: u32) -> Option<String> {
-        self.ifaces
-            .iter()
-            .find(|i| i.index == index)
-            .map(|i| i.name.clone())
-    }
-
     /// `address_of(name)`: the lowest v4 address, else the lowest v6.
     pub fn address_of(&self, name: &str) -> Option<IpAddr> {
         let i = self.find(name)?;
@@ -227,6 +219,15 @@ impl IfaceMap {
     }
 }
 
+/// The interface a v6 scope id stands for, up or not.
+#[cfg(not(epics_embedded_target))]
+pub(crate) fn name_of_index(index: u32) -> Option<String> {
+    let ifaces = epics_base_rs::net::iface_indexes().ok()?;
+    ifaces
+        .into_iter()
+        .find_map(|(n, i)| (i == index).then_some(n))
+}
+
 #[cfg(not(epics_embedded_target))]
 fn enumerate() -> io::Result<Vec<Iface>> {
     let mut out = Vec::new();
@@ -241,6 +242,11 @@ fn enumerate() -> io::Result<Vec<Iface>> {
 }
 
 /// No v6 and no index enumeration on the embedded targets.
+#[cfg(epics_embedded_target)]
+pub(crate) fn name_of_index(_index: u32) -> Option<String> {
+    None
+}
+
 #[cfg(epics_embedded_target)]
 fn enumerate() -> io::Result<Vec<Iface>> {
     let mut out = Vec::new();

@@ -112,6 +112,15 @@ pub enum Group {
     V6 { group: Ipv6Addr, index: u32 },
 }
 
+impl std::fmt::Display for Group {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Group::V4 { group, iface } => write!(f, "{group} on interface {iface}"),
+            Group::V6 { group, index } => write!(f, "{group} on interface index {index}"),
+        }
+    }
+}
+
 /// A SEARCH as a server answers it.
 #[derive(Clone, Debug)]
 pub struct Search {
@@ -508,7 +517,11 @@ impl Collector {
             };
             match result {
                 Ok(()) => joined.push(group),
-                Err(e) => debug!("UDP collector on {}: join {group:?}: {e}", self.port),
+                Err(e) => tracing::warn!(
+                    "UDP collector on {}: cannot join multicast group {group}: {e}; what is sent \
+                     to it is not received there",
+                    self.port
+                ),
             }
         }
     }
@@ -1470,9 +1483,38 @@ mod tests {
         assert_eq!(idle_rx.len(), 4);
     }
 
+    /// The WARN messages logged on this thread while `f` runs.
+    fn warnings(f: impl FnOnce()) -> Vec<String> {
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        struct Warnings(Arc<Mutex<Vec<String>>>);
+        impl<S: tracing::Subscriber> Layer<S> for Warnings {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut message = Message(String::new());
+                    event.record(&mut message);
+                    self.0.lock().push(message.0);
+                }
+            }
+        }
+
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let subscriber = tracing_subscriber::registry().with(Warnings(Arc::clone(&seen)));
+        tracing::subscriber::with_default(subscriber, f);
+        std::mem::take(&mut *seen.lock())
+    }
+
     /// A join that failed is not recorded, so the next listener tries it
-    /// again (`udp_collector.cpp:186-197`); one that went through is not
-    /// tried twice.
+    /// again (`udp_collector.cpp:186-197`), and each attempt says which group
+    /// and interface it was; one that went through is not tried twice.
     #[test]
     fn only_a_group_that_joined_is_recorded() {
         let joins = Group::V4 {
@@ -1492,7 +1534,14 @@ mod tests {
                 mpsc::channel(1).0,
             )
             .expect("a collector binds");
-        listener.collector.join(&[joins, fails]);
+        for attempt in 1..=2 {
+            let warned = warnings(|| listener.collector.join(&[joins, fails]));
+            assert_eq!(warned.len(), 1, "attempt {attempt}: {warned:?}");
+            assert!(
+                warned[0].contains("239.255.7.8 on interface 192.0.2.1"),
+                "attempt {attempt}: {warned:?}"
+            );
+        }
         assert_eq!(*listener.collector.joined.lock(), [joins]);
     }
 

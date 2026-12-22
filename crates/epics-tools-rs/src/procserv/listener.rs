@@ -22,6 +22,7 @@ use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
 use crate::procserv::config::ListenConfig;
 use crate::procserv::endpoint::{Endpoint, UnixEndpoint};
 use crate::procserv::error::{ProcServError, ProcServResult};
+use crate::procserv::sidecar::{alone_in_dir_of, remove_alone_in_dir_of};
 
 /// `listen(2)` backlog. C uses 5 (`acceptFactory.cc:216,363`); the Rust
 /// port keeps tokio's larger default so a connection burst is queued
@@ -79,9 +80,11 @@ impl SocketNode {
 
 impl Drop for SocketNode {
     fn drop(&mut self) {
-        if Self::id(&self.path).is_ok_and(|id| id == self.id) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        remove_alone_in_dir_of(&self.path, || {
+            if Self::id(&self.path).is_ok_and(|id| id == self.id) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        });
     }
 }
 
@@ -363,14 +366,16 @@ fn bind_unix(ep: UnixEndpoint) -> io::Result<UnixBound> {
     let (node, listener) = if ep.abstract_socket {
         (None, bind_abstract(&ep.name)?)
     } else {
-        match std::fs::remove_file(&ep.name) {
-            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-        let listener = UnixListener::bind(&ep.name)?;
-        let node = SocketNode::just_bound(&ep.name);
-        apply_unix_perms(&ep);
-        (node, listener)
+        alone_in_dir_of(&ep.name, || {
+            match std::fs::remove_file(&ep.name) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            let listener = UnixListener::bind(&ep.name)?;
+            let node = SocketNode::just_bound(&ep.name);
+            apply_unix_perms(&ep);
+            Ok((node, listener))
+        })?
     };
     Ok(UnixBound {
         node,
@@ -618,6 +623,46 @@ mod tests {
             !path.exists(),
             "socket file should be unlinked after the listener task ends"
         );
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_ends_leaves_the_socket_of_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let bound = || bind_unix(UnixEndpoint::filesystem(dir.path().join("s"))).unwrap();
+        for spins in (0..8000).map(|i| i * 41 % 1000) {
+            let old = bound();
+            let both = std::sync::Barrier::new(2);
+            let next = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    both.wait();
+                    (0..spins).for_each(|_| std::hint::spin_loop());
+                    drop(old);
+                });
+                both.wait();
+                bound()
+            });
+            std::os::unix::net::UnixStream::connect(&next.endpoint.name).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_locked_directory_stops_no_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let bound = || bind_unix(UnixEndpoint::filesystem(path.clone())).unwrap();
+        let connect = || std::os::unix::net::UnixStream::connect(&path);
+        let locked = std::fs::File::open(dir.path()).unwrap();
+        locked.lock().unwrap();
+        let old = bound();
+        connect().unwrap();
+        drop(old);
+        let left = connect().unwrap_err();
+        assert_eq!(left.kind(), io::ErrorKind::ConnectionRefused);
+        let next = bound();
+        connect().unwrap();
+        drop(locked);
+        drop(next);
+        assert!(!path.exists());
     }
 
     /// PS-24: C `chmod`s a filesystem socket to its `perms` after bind

@@ -19,10 +19,11 @@
 //!   `CTL=`/`LOG=` per listener (`writeAddressEnv`,
 //!   `acceptFactory.cc:52-61,88-98`) and the trailing `;` stripped.
 
+use std::fs::TryLockError;
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use tokio::fs::File;
 use tokio::io::{AsyncWrite, AsyncWriteExt};
@@ -293,9 +294,11 @@ impl SideFile {
 
 impl Drop for SideFile {
     fn drop(&mut self) {
-        if self.is_ours() {
-            remove_sidecar(&self.path, self.what);
-        }
+        remove_alone_in_dir_of(&self.path, || {
+            if self.is_ours() {
+                remove_sidecar(&self.path, self.what);
+            }
+        });
     }
 }
 
@@ -323,27 +326,40 @@ fn dir_of(path: &Path) -> &Path {
 /// How long another program that has a lock on the directory is waited for.
 const LOCK_WAIT: Duration = Duration::from_millis(100);
 
+/// The lock on the directory of `path`, or `None` where there is none to be
+/// had: on NFS, or in a directory that this server may not read. An error if
+/// another program has it for longer than [`LOCK_WAIT`].
+fn lock_dir_of(path: &Path) -> Result<Option<File>, TryLockError> {
+    let start = Instant::now();
+    let Ok(dir) = File::open(dir_of(path)) else {
+        return Ok(None);
+    };
+    loop {
+        match dir.try_lock() {
+            Ok(()) => return Ok(Some(dir)),
+            Err(TryLockError::Error(_)) => return Ok(None),
+            Err(taken) if start.elapsed() >= LOCK_WAIT => return Err(taken),
+            Err(_) => std::thread::sleep(Duration::from_micros(100)),
+        }
+    }
+}
+
 /// `change` what `path` names while no other procserv-rs does: between the look
 /// at whose it is and its removal, another server would put its own there.
 ///
-/// Without the lock where there is none to be had: the server starts and stops
-/// all the same.
+/// Without the lock if another program keeps it: the server starts all the same.
 pub(crate) fn alone_in_dir_of<T>(path: &Path, change: impl FnOnce() -> T) -> T {
-    let start = Instant::now();
-    let locked = std::fs::File::open(dir_of(path)).ok().filter(|dir| {
-        loop {
-            match dir.try_lock() {
-                Ok(()) => return true,
-                Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_WAIT => {
-                    std::thread::sleep(Duration::from_micros(100));
-                }
-                Err(_) => return false,
-            }
-        }
-    });
-    let changed = change();
-    drop(locked);
-    changed
+    let _locked = lock_dir_of(path);
+    change()
+}
+
+/// `remove` what `path` names, as [`alone_in_dir_of`], but not if another
+/// program keeps the lock: that can be the next server, whose file would go.
+/// It replaces the one that is left.
+pub(crate) fn remove_alone_in_dir_of(path: &Path, remove: impl FnOnce()) {
+    if let Ok(_locked) = lock_dir_of(path) {
+        remove();
+    }
 }
 
 /// A new file that has `text` from the moment it has its name. Nothing if
@@ -933,6 +949,72 @@ mod tests {
             let n = nix::unistd::read(watch.as_raw_fd(), &mut events).unwrap();
             assert!(events[..n].windows(5).any(|name| name == b"\0pid\0"));
         }
+    }
+
+    #[test]
+    fn a_server_that_ends_leaves_the_file_of_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let of = |pid: u32| {
+            let file = SideFile {
+                what: "PID",
+                path: dir.path().join("pid"),
+                text: format!("{pid}\n"),
+            };
+            assert!(file.publish());
+            file
+        };
+        for spins in (0..1000).map(|i| i * 41 % 1000) {
+            let old = of(1);
+            let start = Instant::now();
+            let both = std::sync::Barrier::new(2);
+            let next = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    both.wait();
+                    (0..spins).for_each(|_| std::hint::spin_loop());
+                    drop(old);
+                });
+                both.wait();
+                of(2)
+            });
+            // In a longer round the next may have gone on without the lock, while
+            // the old one was between its look and the removal.
+            assert!(next.is_ours() || start.elapsed() >= LOCK_WAIT);
+        }
+    }
+
+    #[test]
+    fn a_locked_directory_stops_no_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked = std::fs::File::open(dir.path()).unwrap();
+        locked.lock().unwrap();
+        let file = |text: &str| SideFile {
+            what: "PID",
+            path: dir.path().join("pid"),
+            text: text.to_string(),
+        };
+        let old = file("123456\n");
+        assert!(old.publish() && old.is_ours());
+        drop(old);
+        assert!(file("123456\n").is_ours());
+        let next = file("89\n");
+        assert!(next.publish() && next.is_ours());
+        drop(locked);
+        drop(next);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_server_removes_its_file_where_there_is_no_lock() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |mode| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(mode));
+        let file = SideFile::pid(&dir.path().join("pid"));
+        mode(0o300).unwrap();
+        assert!(file.publish() && file.is_ours());
+        drop(file);
+        mode(0o700).unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
     #[test]

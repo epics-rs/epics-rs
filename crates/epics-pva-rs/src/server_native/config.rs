@@ -404,10 +404,9 @@ impl PvaServerConfig {
         }
     }
 
-    /// The one decision whether a server may start with its TLS settings,
-    /// taken by every way of starting one: what they ask for is served, or
-    /// the start fails. Plaintext is never the fallback.
-    pub(crate) fn check_tls_is_served(&self, driver_serves_tls: bool) -> std::io::Result<()> {
+    /// Refuses TLS settings that a server would not serve; every server start
+    /// runs it too. `driver_serves_tls` is true for `PvaServer`.
+    pub fn check_tls_is_served(&self, driver_serves_tls: bool) -> std::io::Result<()> {
         let asked = if driver_serves_tls && self.tls.is_some() {
             return Ok(());
         } else if self.disable_plaintext {
@@ -447,34 +446,13 @@ impl PvaServerConfig {
     /// An invalid interface or ignore entry fails it with pvxs's `what()`,
     /// as `required=true` throws out of `Config::fromEnv`
     /// (`config.cpp:172-173`), so no server binds a configuration pvxs
-    /// refuses. So does a TLS keychain that is named but cannot be loaded:
-    /// pvxs goes on in plaintext there.
-    /// So do we, with a warning, only on a shared `EPICS_PVA_TLS_KEYCHAIN`
-    /// that is fit for clients alone ([`crate::auth::load_server_config`]).
+    /// refuses. So does a TLS keychain ([`Self::with_tls_env`]).
     pub fn with_env(mut self) -> std::io::Result<Self> {
         use crate::config::env;
         let invalid = |what| std::io::Error::new(std::io::ErrorKind::InvalidInput, what);
         env::server_port_logged(env::SERVER_PORT_VARS, &mut self.tcp_port);
         env::server_port_logged(env::SERVER_BROADCAST_PORT_VARS, &mut self.udp_port);
-        if let Some(tls) = crate::auth::load_server_config()
-            .map_err(|e| invalid(format!("TLS configuration: {e}")))?
-        {
-            self.tls = Some(std::sync::Arc::new(tls));
-        }
-        // Server TLS listen port: EPICS_PVAS_TLS_PORT first, then the shared
-        // EPICS_PVA_TLS_PORT (pvxs config.cpp:495-501 PickOne, `tls`
-        // `b3a10bf0`). Only takes effect when `tls` is configured (see
-        // `tls_port`).
-        if let Some(v) = env::pvas_tls_port_opt() {
-            self.tls_port = v;
-        }
-        // Anti-downgrade: `disable_plaintext=true` in the TLS options makes
-        // the server refuse plaintext (parseTLSOptions, config.cpp:453-460 on
-        // the personal fork branch `fork/fix/tls-peer-identity-and-downgrade`
-        // `6547f25` — upstream pvxs has no such option).
-        if let Some(v) = env::server_tls_disable_plaintext_opt() {
-            self.disable_plaintext = v;
-        }
+        self = self.with_tls_env()?;
         if let Some(v) = env::max_connections_opt() {
             self.max_connections = v;
         }
@@ -520,9 +498,6 @@ impl PvaServerConfig {
         if let Some(v) = env::auto_beacon_addr_list_enabled_opt() {
             self.auto_beacon = v;
         }
-        if let Some(v) = env::tls_handshake_timeout_secs_opt() {
-            self.tls_handshake_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
-        }
         // Effective inactivity timeout = configured CONN_TMO × 4/3, then
         // pvxs `enforceTimeout` — BOTH bounds, via the single owner
         // `env::effective_tcp_timeout_secs`. The scaling gives a client
@@ -543,6 +518,45 @@ impl PvaServerConfig {
         }
         if let Some(v) = env::send_timeout_secs_opt() {
             self.send_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
+        }
+        Ok(self)
+    }
+
+    /// The TLS part of [`Self::with_env`] alone: the keychain, the TLS port,
+    /// the TLS options and the handshake timeout. For a server whose other
+    /// settings come from elsewhere, such as a gateway's.
+    ///
+    /// A keychain that is named but cannot be loaded is an error, where pvxs
+    /// goes on in plaintext. So do we, with a warning, only on a shared
+    /// `EPICS_PVA_TLS_KEYCHAIN` that is fit for clients alone
+    /// ([`crate::auth::load_server_config`]).
+    pub fn with_tls_env(mut self) -> std::io::Result<Self> {
+        use crate::config::env;
+        let tls = crate::auth::load_server_config().map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("TLS configuration: {e}"),
+            )
+        })?;
+        if let Some(tls) = tls {
+            self.tls = Some(std::sync::Arc::new(tls));
+        }
+        // Server TLS listen port: EPICS_PVAS_TLS_PORT first, then the shared
+        // EPICS_PVA_TLS_PORT (pvxs config.cpp:495-501 PickOne, `tls`
+        // `b3a10bf0`). Only takes effect when `tls` is configured (see
+        // `tls_port`).
+        if let Some(v) = env::pvas_tls_port_opt() {
+            self.tls_port = v;
+        }
+        // Anti-downgrade: `disable_plaintext=true` in the TLS options makes
+        // the server refuse plaintext (parseTLSOptions, config.cpp:453-460 on
+        // the personal fork branch `fork/fix/tls-peer-identity-and-downgrade`
+        // `6547f25` — upstream pvxs has no such option).
+        if let Some(v) = env::server_tls_disable_plaintext_opt() {
+            self.disable_plaintext = v;
+        }
+        if let Some(v) = env::tls_handshake_timeout_secs_opt() {
+            self.tls_handshake_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
         }
         Ok(self)
     }
@@ -620,11 +634,43 @@ mod tests {
         if own_process::rerun_with_env(&[("EPICS_PVAS_TLS_KEYCHAIN", missing)]) {
             return;
         }
-        let refused = PvaServerConfig::isolated().with_env().err().unwrap();
-        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
-        let what = refused.to_string();
-        assert!(what.contains("TLS configuration"), "{what}");
-        assert!(what.contains(missing), "{what}");
+        for load in [PvaServerConfig::with_env, PvaServerConfig::with_tls_env] {
+            let refused = load(PvaServerConfig::isolated()).err().unwrap();
+            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+            let what = refused.to_string();
+            assert!(what.contains("TLS configuration"), "{what}");
+            assert!(what.contains(missing), "{what}");
+        }
+    }
+
+    #[test]
+    fn with_tls_env_takes_the_tls_settings_and_no_other() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_KEYCHAIN", ""),
+            ("EPICS_PVAS_TLS_PORT", "15076"),
+            ("EPICS_PVAS_TLS_OPTIONS", "disable_plaintext=true"),
+            ("EPICS_PVAS_TLS_HANDSHAKE_TMO", "3"),
+            ("EPICS_PVAS_SERVER_PORT", "15075"),
+            ("EPICS_PVAS_BROADCAST_PORT", "15077"),
+            ("EPICS_PVAS_INTF_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_PVA_CONN_TMO", "7"),
+        ]) {
+            return;
+        }
+        let tls_settings =
+            |c: &PvaServerConfig| (c.tls_port, c.disable_plaintext, c.tls_handshake_timeout);
+        let others = |c: &PvaServerConfig| {
+            let ports = (c.tcp_port, c.udp_port);
+            (ports, c.interfaces.clone(), c.idle_timeout)
+        };
+        let before = PvaServerConfig::isolated();
+        let tls = before.clone().with_tls_env().unwrap();
+        let all = before.clone().with_env().unwrap();
+        let named = (15076, true, Duration::from_secs(3));
+        assert_eq!(tls_settings(&tls), named);
+        assert_eq!(tls_settings(&all), named);
+        assert_eq!(others(&tls), others(&before));
+        assert_eq!(all.tcp_port, 15075);
     }
 
     type Started = Vec<(&'static str, Result<(), String>)>;

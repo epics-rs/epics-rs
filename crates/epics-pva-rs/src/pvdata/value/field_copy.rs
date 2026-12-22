@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use super::{Src, copy_in};
+use super::{Src, Ty, copy_in};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, value_matches_descriptor};
 
 /// pvxs `Value::copyIn` of `src`, of type `src_ty`, into a field of type
@@ -32,11 +32,15 @@ pub(crate) fn copied_in<'a>(
     }
     // A scalar array is copied by its elements' type whatever it is
     // declared, so it is not walked for one.
-    let src_ty = src_ty.or_else(|| {
-        (!matches!(dst, FieldDesc::ScalarArray(_)) && value_matches_descriptor(src, dst).is_ok())
-            .then_some(dst)
-    });
-    let copied = Src::of(src_ty, src).and_then(|src| copy_in(dst, cur, src));
+    let ty = match (src_ty, dst) {
+        (Some(_), _) => Ty::of(src_ty, src),
+        (None, FieldDesc::ScalarArray(_)) => Ty::Own,
+        (None, _) => match Ty::of(Some(dst), src) {
+            ty @ Ty::Is(_) => ty,
+            _ => Ty::Own,
+        },
+    };
+    let copied = Src::typed(ty, src).and_then(|src| copy_in(dst, cur, src));
     copied.ok().map(Cow::Owned)
 }
 

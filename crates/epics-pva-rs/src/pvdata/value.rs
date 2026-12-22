@@ -31,6 +31,7 @@ use std::sync::Arc;
 use epics_base_rs::types::PvString;
 
 use crate::proto::BitSet;
+use crate::pvdata::value_check::{Pairing, structure_matches};
 use crate::pvdata::{
     FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, UnionItem, VariantValue,
 };
@@ -247,37 +248,15 @@ impl Value {
     /// marked field is copied in as pvxs `copyIn` copies it; a union or
     /// `any` source passes the value it holds (data.cpp:750).
     pub fn assign(&mut self, other: &Value) -> Result<(), ValueError> {
-        for member in other.marked_members() {
-            let src_desc = member_desc(&other.desc, &member);
-            let is_node = matches!(src_desc, Some(FieldDesc::Structure { .. }));
-            let Some(dst_desc) = member_desc(&self.desc, &member) else {
-                if is_node {
-                    continue;
-                }
-                return Err(ValueError::NoField(member.join(".")));
-            };
-            let Some(src_field) = member_field(&other.field, &member) else {
-                continue;
-            };
-            if !is_node {
-                let out = Src::of(src_desc, src_field)
-                    .and_then(|src| copy_in(dst_desc, member_field(&self.field, &member), src))
-                    .map_err(|miss| match miss {
-                        Miss::NoField => ValueError::NoField(member.join(".")),
-                        Miss::NoConvert => ValueError::NoConvert {
-                            path: member.join("."),
-                            target: dst_desc.to_string(),
-                        },
-                    })?;
-                if let Some(held) = member_field_mut(&mut self.field, &member) {
-                    *held = out;
-                }
-            }
-            if let Some((bit, _)) = self.desc.bit_span_of(member) {
-                self.marks.set(bit);
-            }
-        }
-        Ok(())
+        let mut assign = Assign {
+            from: &other.marks,
+            to: &mut self.marks,
+            path: Vec::new(),
+        };
+        assign.members(
+            (&other.desc, 0, Some(&other.field)),
+            (Some(&self.desc), 0, Some(&mut self.field)),
+        )
     }
 
     /// Iterate every field path — structure nodes AND leaves — in
@@ -506,28 +485,96 @@ fn walk_members(desc: &FieldDesc) -> Vec<Vec<&str>> {
     out
 }
 
-/// The type of a member [`walk_members`] names.
-fn member_desc<'a>(desc: &'a FieldDesc, member: &[&str]) -> Option<&'a FieldDesc> {
-    member.iter().try_fold(desc, |desc, name| match desc {
-        FieldDesc::Structure { .. } => struct_child_desc(Some(desc), name),
-        _ => None,
-    })
+/// One [`Value::assign`]: the marks it reads and those it sets, and the names
+/// leading to the member it is at.
+struct Assign<'a, 'b> {
+    from: &'a BitSet,
+    to: &'b mut BitSet,
+    path: Vec<&'a str>,
 }
 
-/// What `field` holds for a member [`walk_members`] names.
-fn member_field<'a>(field: &'a PvField, member: &[&str]) -> Option<&'a PvField> {
-    member.iter().try_fold(field, |field, name| match field {
-        PvField::Structure(s) => s.get_field(name),
-        _ => None,
-    })
-}
+impl<'a> Assign<'a, '_> {
+    /// Copy the marked members of a source structure into a destination, each
+    /// given as its type, bit and value. The destination has no type where
+    /// the source has a structure it lacks.
+    fn members(
+        &mut self,
+        (src_desc, src_bit, src): (&'a FieldDesc, usize, Option<&PvField>),
+        (dst_desc, dst_bit, dst): (Option<&FieldDesc>, usize, Option<&mut PvField>),
+    ) -> Result<(), ValueError> {
+        let FieldDesc::Structure { fields, .. } = src_desc else {
+            return Ok(());
+        };
+        let held = match src {
+            Some(PvField::Structure(s)) => &s.fields[..],
+            _ => &[],
+        };
+        let dst_fields = match dst_desc {
+            Some(FieldDesc::Structure { fields, .. }) => &fields[..],
+            _ => &[],
+        };
+        let slots = match dst {
+            Some(PvField::Structure(s)) => &mut s.fields[..],
+            _ => &mut [],
+        };
+        let mut pairings: [Pairing; 3] = Default::default();
+        let [in_held, in_dst, in_slots] = &mut pairings;
+        let mut next = src_bit + 1;
+        for (i, (name, desc)) in fields.iter().enumerate() {
+            let bit = next;
+            next += desc.total_bits();
+            if !self.from.any_in(bit..next) {
+                continue;
+            }
+            self.path.push(name);
+            let value = in_held.find(fields, i, held).map(|at| &held[at].1);
+            let to = counterpart(in_dst, fields, i, dst_fields);
+            let to_desc = to.map(|to| &dst_fields[to].1);
+            let to_bit = dst_fields[..to.unwrap_or(0)]
+                .iter()
+                .fold(dst_bit + 1, |bit, (_, d)| bit + d.total_bits());
+            let mut slot = to
+                .and_then(|to| in_slots.find(dst_fields, to, slots))
+                .map(|at| &mut slots[at].1);
+            let is_node = matches!(desc, FieldDesc::Structure { .. });
+            if self.from.get(bit) {
+                match (to_desc, value) {
+                    (None, _) if !is_node => return Err(ValueError::NoField(self.path.join("."))),
+                    (Some(to_desc), Some(value)) => {
+                        if !is_node {
+                            self.leaf((desc, value), to_desc, slot.as_deref_mut())?;
+                        }
+                        self.to.set(to_bit);
+                    }
+                    _ => {}
+                }
+            }
+            self.members((desc, bit, value), (to_desc, to_bit, slot))?;
+            self.path.pop();
+        }
+        Ok(())
+    }
 
-/// Mutable counterpart of [`member_field`].
-fn member_field_mut<'a>(field: &'a mut PvField, member: &[&str]) -> Option<&'a mut PvField> {
-    member.iter().try_fold(field, |field, name| match field {
-        PvField::Structure(s) => s.get_field_mut(name),
-        _ => None,
-    })
+    fn leaf(
+        &self,
+        (src_desc, src): (&FieldDesc, &PvField),
+        dst_desc: &FieldDesc,
+        dst: Option<&mut PvField>,
+    ) -> Result<(), ValueError> {
+        let out = Src::of(Some(src_desc), src)
+            .and_then(|src| copy_in(dst_desc, dst.as_deref(), src))
+            .map_err(|miss| match miss {
+                Miss::NoField => ValueError::NoField(self.path.join(".")),
+                Miss::NoConvert => ValueError::NoConvert {
+                    path: self.path.join("."),
+                    target: dst_desc.to_string(),
+                },
+            })?;
+        if let Some(dst) = dst {
+            *dst = out;
+        }
+        Ok(())
+    }
 }
 
 /// One parsed segment of a high-level value path.
@@ -860,51 +907,120 @@ enum Miss {
     NoConvert,
 }
 
+/// The type of a source value, always checked against the value by
+/// [`Ty::of`]: converting by a type the value is not one of need not end.
+#[derive(Clone, Copy)]
+enum Ty<'a> {
+    /// The value is one of this type.
+    Is(&'a FieldDesc),
+    /// Declared of this type, and not one: converted where a type is needed.
+    Not(&'a FieldDesc),
+    /// Read off the value: none is declared, or an `any` or a union, which
+    /// says nothing of a value given without one.
+    Own,
+}
+
+impl<'a> Ty<'a> {
+    fn of(decl: Option<&'a FieldDesc>, v: &PvField) -> Self {
+        match decl {
+            Some(FieldDesc::Variant) if !matches!(v, PvField::Variant(_)) => Ty::Own,
+            Some(FieldDesc::Union { .. }) if !matches!(v, PvField::Union { .. }) => Ty::Own,
+            _ => Self::checked(decl, |d| super::value_matches_descriptor(v, d).is_ok()),
+        }
+    }
+
+    fn checked(decl: Option<&'a FieldDesc>, is: impl FnOnce(&FieldDesc) -> bool) -> Self {
+        match decl {
+            None => Ty::Own,
+            Some(d) if is(d) => Ty::Is(d),
+            Some(d) => Ty::Not(d),
+        }
+    }
+
+    /// The type of `v`, which a value of type `self` holds in a member
+    /// declared `decl`.
+    fn part(self, decl: Option<&'a FieldDesc>, v: &PvField) -> Self {
+        match (self, decl) {
+            (Ty::Is(_), Some(d)) => Ty::Is(d),
+            _ => Self::of(decl, v),
+        }
+    }
+
+    /// [`Ty::part`] of a row of a structure array.
+    fn row(self, decl: Option<&'a FieldDesc>, s: &PvStructure) -> Self {
+        match (self, decl) {
+            (Ty::Is(_), Some(d)) => Ty::Is(d),
+            _ => Self::checked(decl, |d| {
+                matches!(d, FieldDesc::Structure { struct_id, fields }
+                    if structure_matches(s, struct_id, fields).is_ok())
+            }),
+        }
+    }
+
+    fn declared(self) -> Option<&'a FieldDesc> {
+        match self {
+            Ty::Is(d) | Ty::Not(d) => Some(d),
+            Ty::Own => None,
+        }
+    }
+}
+
 /// A source as pvxs `copyIn` receives it (`data.cpp:154-166`, `:750`):
 /// null, a scalar or array it unpacks (`Plain`), or a typed compound
 /// `Value`: a structure, or the non-structure value an `any` holds
 /// (`Held`), or what a union holds and the member it selected (`Member`).
-/// Each carries its declared type when the source has a descriptor;
-/// without one the type is read off the value.
 #[derive(Clone, Copy)]
 enum Src<'a> {
     Null,
-    Plain(Option<&'a FieldDesc>, &'a PvField),
-    Struct(Option<&'a FieldDesc>, &'a PvStructure),
-    Held(Option<&'a FieldDesc>, &'a PvField),
+    Plain(Ty<'a>, &'a PvField),
+    Struct(Ty<'a>, &'a PvStructure),
+    Held(Ty<'a>, &'a PvField),
     Member(Member<'a>),
 }
 
-/// The value a union holds, and its choice of member: `name` and `ty` as
-/// the source's own type declares them, or without one the name the value
-/// carries and no type.
+/// The value a union holds, and its choice of member: out of `decl` where
+/// the source's own type declares one, else by the name the value carries.
 #[derive(Clone, Copy)]
 struct Member<'a> {
     selector: usize,
     name: &'a str,
-    ty: Option<&'a FieldDesc>,
+    decl: Option<&'a [(String, FieldDesc)]>,
+    ty: Ty<'a>,
     value: &'a PvField,
 }
 
 impl<'a> Member<'a> {
+    /// What a union declared of `variants` holds, in a value of type `ty`.
     fn of(
-        decl: Option<&'a [(String, FieldDesc)]>,
+        ty: Ty<'a>,
+        variants: Option<&'a [(String, FieldDesc)]>,
         selector: i32,
         name: &'a str,
         value: &'a PvField,
     ) -> Src<'a> {
-        match usize::try_from(selector) {
-            Ok(selector) if !matches!(value, PvField::Null) => {
-                let member = decl.and_then(|v| v.get(selector));
-                Src::Member(Member {
-                    selector,
-                    name: member.map_or(name, |(n, _)| n),
-                    ty: member.map(|(_, d)| d),
-                    value,
-                })
-            }
-            _ => Src::Null,
+        let Ok(selector) = usize::try_from(selector) else {
+            return Src::Null;
+        };
+        if matches!(value, PvField::Null) {
+            return Src::Null;
         }
+        let decl = variants.and_then(|variants| Some((variants, variants.get(selector)?)));
+        Src::Member(match decl {
+            Some((variants, (name, d))) => Member {
+                selector,
+                name,
+                decl: Some(variants),
+                ty: ty.part(Some(d), value),
+                value,
+            },
+            None => Member {
+                selector,
+                name,
+                decl: None,
+                ty: Ty::Own,
+                value,
+            },
+        })
     }
 
     /// The member of `variants` this one goes into. A choice made in a
@@ -913,18 +1029,24 @@ impl<'a> Member<'a> {
     /// value counts in `variants`, unless both its name and what it holds
     /// say it was selected in another type.
     fn index_in(&self, variants: &[(String, FieldDesc)]) -> Option<usize> {
-        let named = variants.iter().position(|(n, _)| n == self.name);
-        let is_of = |i: usize| super::value_matches_descriptor(self.value, &variants[i].1).is_ok();
-        if self.ty.is_none() {
-            let i = self.selector;
-            if i < variants.len() && (self.name.is_empty() || named == Some(i) || is_of(i)) {
-                return Some(i);
-            }
-            if self.name.is_empty() || named.is_some_and(|i| !is_of(i)) {
-                return None;
-            }
+        let i = self.selector;
+        if let Some(decl) = self.decl {
+            return counterpart(&mut Pairing::default(), decl, i, variants)
+                .or_else(|| first_of_type(variants, &decl[i].1));
         }
-        named.or_else(|| first_of_type(variants, &*Src::held(self.ty, self.value).ty()?))
+        let is_of = |i: usize| super::value_matches_descriptor(self.value, &variants[i].1).is_ok();
+        let is_named = |i: usize| variants[i].0 == self.name;
+        if i < variants.len() && (self.name.is_empty() || is_named(i) || is_of(i)) {
+            return Some(i);
+        }
+        let mut named = (0..variants.len()).filter(|&i| is_named(i)).peekable();
+        if self.name.is_empty() {
+            None
+        } else if named.peek().is_some() {
+            named.find(|&i| is_of(i))
+        } else {
+            first_of_type(variants, &type_of(self.value)?)
+        }
     }
 }
 
@@ -933,40 +1055,59 @@ fn first_of_type(variants: &[(String, FieldDesc)], ty: &FieldDesc) -> Option<usi
     variants.iter().position(|(_, d)| same_type(ty, d))
 }
 
+/// Where `here[i]` goes among the members `there` of another type: the one
+/// it pairs with, or the last of its name, as pvxs looks one up, where
+/// `there` repeats the name less often.
+fn counterpart<A, B>(
+    pairing: &mut Pairing,
+    here: &[(String, A)],
+    i: usize,
+    there: &[(String, B)],
+) -> Option<usize> {
+    pairing
+        .find(here, i, there)
+        .or_else(|| there.iter().rposition(|(n, _)| *n == here[i].0))
+}
+
 impl<'a> Src<'a> {
     fn of(decl: Option<&'a FieldDesc>, v: &'a PvField) -> Result<Self, Miss> {
+        Self::typed(Ty::of(decl, v), v)
+    }
+
+    fn typed(ty: Ty<'a>, v: &'a PvField) -> Result<Self, Miss> {
         Ok(match v {
             PvField::Null => Src::Null,
-            PvField::Structure(s) => Src::Struct(decl, s),
+            PvField::Structure(s) => Src::Struct(ty, s),
             PvField::Union {
                 selector,
                 variant_name,
                 value,
             } => {
-                let decl = match decl {
+                let variants = match ty.declared() {
                     Some(FieldDesc::Union { variants, .. }) => Some(&variants[..]),
                     _ => None,
                 };
-                Member::of(decl, *selector, variant_name, value)
+                Member::of(ty, variants, *selector, variant_name, value)
             }
-            PvField::Variant(vv) => Src::any(vv)?,
-            _ => Src::Plain(decl, v),
+            PvField::Variant(vv) => Src::any(ty, vv)?,
+            _ => Src::Plain(ty, v),
         })
     }
 
-    /// What an `any` passes: the value it holds, which must be of the type
-    /// it declares, or null without either.
-    fn any(vv: &'a VariantValue) -> Result<Self, Miss> {
-        match &vv.desc {
-            Some(d) if !matches!(vv.value, PvField::Null) => {
-                super::value_matches_descriptor(&vv.value, d).map_err(|_| Miss::NoConvert)?;
-                Ok(Src::held(Some(d), &vv.value))
-            }
-            _ => Ok(Src::Null),
+    /// What an `any`, or an element of an `any[]`, of type `ty` passes: the
+    /// value it holds, which must be of the type it declares, or null
+    /// without either.
+    fn any(ty: Ty<'a>, vv: &'a VariantValue) -> Result<Self, Miss> {
+        if matches!(vv.value, PvField::Null) || vv.desc.is_none() {
+            return Ok(Src::Null);
+        }
+        match ty.part(vv.desc.as_ref(), &vv.value) {
+            Ty::Not(_) => Err(Miss::NoConvert),
+            ty => Ok(Src::held(ty, &vv.value)),
         }
     }
 
-    fn held(ty: Option<&'a FieldDesc>, v: &'a PvField) -> Self {
+    fn held(ty: Ty<'a>, v: &'a PvField) -> Self {
         match v {
             PvField::Null => Src::Null,
             PvField::Structure(s) => Src::Struct(ty, s),
@@ -983,31 +1124,30 @@ impl<'a> Src<'a> {
     }
 
     fn ty(&self) -> Option<Cow<'a, FieldDesc>> {
-        match self.deref() {
-            Src::Null | Src::Member(_) => None,
-            Src::Plain(Some(d), _) | Src::Struct(Some(d), _) | Src::Held(Some(d), _) => {
-                Some(Cow::Borrowed(d))
-            }
-            Src::Struct(None, s) => struct_type(s).map(Cow::Owned),
-            Src::Plain(None, v) | Src::Held(None, v) => type_of(v).map(Cow::Owned),
-        }
-    }
-
-    fn value(&self) -> PvField {
-        match *self {
-            Src::Null => PvField::Null,
-            Src::Struct(_, s) => PvField::Structure(s.clone()),
-            Src::Plain(_, v) | Src::Held(_, v) | Src::Member(Member { value: v, .. }) => v.clone(),
-        }
+        let own = match self.deref() {
+            Src::Null | Src::Member(_) => return None,
+            Src::Struct(Ty::Own, s) => struct_type(s)?,
+            Src::Plain(Ty::Own, v) | Src::Held(Ty::Own, v) => type_of(v)?,
+            Src::Struct(Ty::Is(d) | Ty::Not(d), _)
+            | Src::Plain(Ty::Is(d) | Ty::Not(d), _)
+            | Src::Held(Ty::Is(d) | Ty::Not(d), _) => return Some(Cow::Borrowed(d)),
+        };
+        Some(Cow::Owned(own))
     }
 }
 
-/// The type of a value with no declared type. A null `any` is still of
-/// type `any`.
+/// The type of a value with no declared type, an array's that of its first
+/// element. A null `any` is still of type `any`.
 fn type_of(v: &PvField) -> Option<FieldDesc> {
     match v {
         PvField::Variant(_) => Some(FieldDesc::Variant),
         PvField::Structure(s) => struct_type(s),
+        PvField::StructureArray(items) => match struct_type(items.iter().flatten().next()?)? {
+            FieldDesc::Structure { struct_id, fields } => {
+                Some(FieldDesc::StructureArray { struct_id, fields })
+            }
+            _ => None,
+        },
         _ => v.wire_descriptor(),
     }
 }
@@ -1054,9 +1194,7 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
             _ => Err(Miss::NoConvert),
         },
         FieldDesc::Structure { struct_id, fields } => match src {
-            Src::Struct(decl, s) => {
-                struct_in(struct_id, fields, cur, decl, s).map(PvField::Structure)
-            }
+            Src::Struct(ty, s) => struct_in(struct_id, fields, cur, ty, s).map(PvField::Structure),
             _ => Err(Miss::NoConvert),
         },
         FieldDesc::Union { variants, .. } => union_in(variants, cur, src),
@@ -1068,29 +1206,29 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
             _ => any_of(src)?,
         }))),
         FieldDesc::StructureArray { struct_id, fields } => {
-            let (decl, arr) = array_src(src)?;
+            let (ty, arr) = array_src(src)?;
             if is_empty_array(arr) {
                 return Ok(PvField::StructureArray(Vec::new()));
             }
-            if decl == Some(dst) && super::value_matches_descriptor(arr, dst).is_ok() {
+            if matches!(ty, Ty::Is(d) if d == dst) {
                 return Ok(arr.clone());
             }
-            map_elems(decl, arr, |e| match e.deref() {
+            map_elems(ty, arr, |e| match e.deref() {
                 Src::Null => Ok(None),
-                Src::Struct(d, s) => struct_in(struct_id, fields, None, d, s).map(Some),
+                Src::Struct(ty, s) => struct_in(struct_id, fields, None, ty, s).map(Some),
                 _ => Err(Miss::NoConvert),
             })
             .map(PvField::StructureArray)
         }
         FieldDesc::UnionArray { variants, .. } => {
-            let (decl, arr) = array_src(src)?;
+            let (ty, arr) = array_src(src)?;
             if is_empty_array(arr) {
                 return Ok(PvField::UnionArray(Vec::new()));
             }
-            if decl == Some(dst) && super::value_matches_descriptor(arr, dst).is_ok() {
+            if matches!(ty, Ty::Is(d) if d == dst) {
                 return Ok(arr.clone());
             }
-            map_elems(decl, arr, |e| {
+            map_elems(ty, arr, |e| {
                 Ok(match union_in(variants, None, e)? {
                     PvField::Union {
                         selector,
@@ -1109,18 +1247,18 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
         // An `any[]` holds the source elements as is (`data.cpp:623`,
         // `:642-643`): a union[] element stays a union.
         FieldDesc::VariantArray => {
-            let (decl, arr) = array_src(src)?;
+            let (ty, arr) = array_src(src)?;
             match arr {
                 _ if is_empty_array(arr) => Ok(PvField::VariantArray(Vec::new())),
                 PvField::UnionArray(items) => {
                     let Some(FieldDesc::UnionArray {
                         struct_id,
                         variants,
-                    }) = decl
+                    }) = ty.declared()
                     else {
                         return Err(Miss::NoConvert);
                     };
-                    let ty = FieldDesc::Union {
+                    let one = FieldDesc::Union {
                         struct_id: struct_id.clone(),
                         variants: variants.clone(),
                     };
@@ -1130,9 +1268,13 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
                             variant_name: u.variant_name.clone(),
                             value: Box::new(u.value.clone()),
                         };
+                        let value = match ty.part(Some(&one), &value) {
+                            Ty::Is(_) => value,
+                            ty => of_type(Src::held(ty, &value), &one)?,
+                        };
                         Ok(VariantValue {
-                            value: of_type(value, &ty)?,
-                            desc: Some(ty.clone()),
+                            value,
+                            desc: Some(one.clone()),
                         })
                     };
                     items
@@ -1141,7 +1283,7 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
                         .collect::<Result<_, _>>()
                         .map(PvField::VariantArray)
                 }
-                _ => map_elems(decl, arr, |e| {
+                _ => map_elems(ty, arr, |e| {
                     Ok(match e {
                         Src::Null => None,
                         _ => Some(any_of(e)?),
@@ -1153,23 +1295,38 @@ fn copy_in(dst: &FieldDesc, cur: Option<&PvField>, src: Src<'_>) -> Result<PvFie
     }
 }
 
-/// An `any` holding `src`. An undeclared array is typed by its first
-/// element, which the rest must convert into.
+/// An `any` holding `src`, whose elements an undeclared array's first one
+/// types: the rest must convert into it.
 fn any_of(src: Src<'_>) -> Result<VariantValue, Miss> {
-    let ty = src.ty().ok_or(Miss::NoConvert)?.into_owned();
+    let ty = src.ty().ok_or(Miss::NoConvert)?;
     Ok(VariantValue {
-        value: of_type(src.value(), &ty)?,
-        desc: Some(ty),
+        value: of_type(src, &ty)?,
+        desc: Some(ty.into_owned()),
     })
 }
 
-/// `v`, declared to be of type `ty` but for ids, as a value of it: itself
-/// where it is one, else converted member by member.
-fn of_type(v: PvField, ty: &FieldDesc) -> Result<PvField, Miss> {
-    if super::value_matches_descriptor(&v, ty).is_ok() {
-        return Ok(v);
+/// What `src` holds as a value of `ty`: itself where it is one, else
+/// converted.
+fn of_type(src: Src<'_>, ty: &FieldDesc) -> Result<PvField, Miss> {
+    let is_one = |t| matches!(t, Ty::Is(d) if d == ty);
+    match src.deref() {
+        Src::Struct(t, s) => {
+            let is_one = is_one(t)
+                || matches!(ty, FieldDesc::Structure { struct_id, fields }
+                    if structure_matches(s, struct_id, fields).is_ok());
+            if is_one {
+                return Ok(PvField::Structure(s.clone()));
+            }
+            copy_in(ty, None, src)
+        }
+        Src::Plain(t, v) | Src::Held(t, v) => {
+            if is_one(t) || super::value_matches_descriptor(v, ty).is_ok() {
+                return Ok(v.clone());
+            }
+            copy_in(ty, None, Src::typed(t, v)?)
+        }
+        src => copy_in(ty, None, src),
     }
-    copy_in(ty, None, Src::of(Some(ty), &v)?)
 }
 
 /// A structure `src` copied into one of type `struct_id`/`fields` holding
@@ -1180,41 +1337,36 @@ fn struct_in(
     struct_id: &str,
     fields: &[(String, FieldDesc)],
     cur: Option<&PvField>,
-    decl: Option<&FieldDesc>,
+    ty: Ty<'_>,
     src: &PvStructure,
 ) -> Result<PvStructure, Miss> {
-    let mut out = match cur {
-        Some(PvField::Structure(s)) => s.clone(),
-        _ => PvStructure {
-            struct_id: struct_id.to_string(),
-            fields: fields
-                .iter()
-                .map(|(n, d)| (n.clone(), default_for(d)))
-                .collect(),
-        },
+    let cur = match cur {
+        Some(PvField::Structure(s)) => &s.fields[..],
+        _ => &[],
     };
-    let src_fields = match decl {
-        Some(FieldDesc::Structure { fields, .. }) => Some(fields),
-        _ => None,
+    let mut pairing = Pairing::default();
+    let mut out: Vec<_> = (0..fields.len())
+        .map(|i| {
+            let (name, d) = &fields[i];
+            let held = pairing.find(fields, i, cur).map(|at| cur[at].1.clone());
+            (name.clone(), held.unwrap_or_else(|| default_for(d)))
+        })
+        .collect();
+    let decl = match ty.declared() {
+        Some(FieldDesc::Structure { fields, .. }) => &fields[..],
+        _ => &[],
     };
-    for (name, sval) in &src.fields {
-        let (_, d) = fields
-            .iter()
-            .find(|(n, _)| n == name)
-            .ok_or(Miss::NoField)?;
-        let sdecl = src_fields
-            .and_then(|f| f.iter().find(|(n, _)| n == name))
-            .map(|(_, d)| d);
-        let i = match out.fields.iter().position(|(n, _)| n == name) {
-            Some(i) => i,
-            None => {
-                out.fields.push((name.clone(), default_for(d)));
-                out.fields.len() - 1
-            }
-        };
-        out.fields[i].1 = copy_in(d, Some(&out.fields[i].1), Src::of(sdecl, sval)?)?;
+    let (mut typed, mut placed) = (Pairing::default(), Pairing::default());
+    for (i, (_, value)) in src.fields.iter().enumerate() {
+        let to = counterpart(&mut placed, &src.fields, i, fields).ok_or(Miss::NoField)?;
+        let d = typed.find(&src.fields, i, decl).map(|at| &decl[at].1);
+        let value = Src::typed(ty.part(d, value), value)?;
+        out[to].1 = copy_in(&fields[to].1, Some(&out[to].1), value)?;
     }
-    Ok(out)
+    Ok(PvStructure {
+        struct_id: struct_id.to_string(),
+        fields: out,
+    })
 }
 
 /// pvxs `copyIn` into a union (`data.cpp:683-727`): a scalar or array
@@ -1255,21 +1407,21 @@ fn union_in(
         }
         Src::Member(m) => {
             let i = m.index_in(variants).ok_or(Miss::NoConvert)?;
-            copy_in(&variants[i].1, None, Src::of(m.ty, m.value)?).map(|v| select(i, v))
+            copy_in(&variants[i].1, None, Src::typed(m.ty, m.value)?).map(|v| select(i, v))
         }
         Src::Struct(..) | Src::Held(..) => {
             let ty = src.ty().ok_or(Miss::NoConvert)?;
             let i = first_of_type(variants, &ty).ok_or(Miss::NoConvert)?;
-            of_type(src.value(), &variants[i].1).map(|v| select(i, v))
+            of_type(src, &variants[i].1).map(|v| select(i, v))
         }
     }
 }
 
 /// The array a compound-array field takes: pvxs copies only an array into
 /// one (`data.cpp:659`).
-fn array_src(src: Src<'_>) -> Result<(Option<&FieldDesc>, &PvField), Miss> {
+fn array_src(src: Src<'_>) -> Result<(Ty<'_>, &PvField), Miss> {
     match src {
-        Src::Plain(decl, v) => Ok((decl, v)),
+        Src::Plain(ty, v) => Ok((ty, v)),
         _ => Err(Miss::NoConvert),
     }
 }
@@ -1277,13 +1429,13 @@ fn array_src(src: Src<'_>) -> Result<(Option<&FieldDesc>, &PvField), Miss> {
 /// `f` over the elements of compound array `arr`, each as the value it
 /// holds: a structure, a union's member, an `any`'s value.
 fn map_elems<T>(
-    decl: Option<&FieldDesc>,
+    ty: Ty<'_>,
     arr: &PvField,
     mut f: impl FnMut(Src<'_>) -> Result<T, Miss>,
 ) -> Result<Vec<T>, Miss> {
     match arr {
         PvField::StructureArray(items) => {
-            let ty = match decl {
+            let one = match ty.declared() {
                 Some(FieldDesc::StructureArray { struct_id, fields }) => {
                     Some(FieldDesc::Structure {
                         struct_id: struct_id.clone(),
@@ -1296,14 +1448,14 @@ fn map_elems<T>(
                 .iter()
                 .map(|it| {
                     f(match it {
-                        Some(s) => Src::Struct(ty.as_ref(), s),
+                        Some(s) => Src::Struct(ty.row(one.as_ref(), s), s),
                         None => Src::Null,
                     })
                 })
                 .collect()
         }
         PvField::UnionArray(items) => {
-            let variants = match decl {
+            let variants = match ty.declared() {
                 Some(FieldDesc::UnionArray { variants, .. }) => Some(&variants[..]),
                 _ => None,
             };
@@ -1311,7 +1463,7 @@ fn map_elems<T>(
                 .iter()
                 .map(|it| {
                     f(match it {
-                        Some(u) => Member::of(variants, u.selector, &u.variant_name, &u.value),
+                        Some(u) => Member::of(ty, variants, u.selector, &u.variant_name, &u.value),
                         None => Src::Null,
                     })
                 })
@@ -1321,7 +1473,7 @@ fn map_elems<T>(
             .iter()
             .map(|it| {
                 f(match it {
-                    Some(vv) => Src::any(vv)?,
+                    Some(vv) => Src::any(ty, vv)?,
                     None => Src::Null,
                 })
             })
@@ -1634,6 +1786,9 @@ impl IntoScalarValue for String {
         coerce_scalar(&ScalarValue::String(self.into()), target, ScalarCopy::In).ok_or(())
     }
 }
+
+#[cfg(test)]
+mod copy_in_model;
 
 #[cfg(test)]
 mod tests {
@@ -2615,6 +2770,107 @@ mod tests {
                 assert!(items[1].is_none());
             }
             other => panic!("expected UnionArray, got {other:?}"),
+        }
+    }
+
+    /// The name a hand-built union carries does not say what it selected:
+    /// its selector does, wherever the union stands and whatever it goes into.
+    #[test]
+    fn a_union_goes_by_its_selector_into_an_any_as_into_a_union() {
+        let variants = vec![
+            ("i".to_string(), FieldDesc::Scalar(ScalarType::Int)),
+            ("s".to_string(), FieldDesc::Scalar(ScalarType::String)),
+        ];
+        let union_type = FieldDesc::Union {
+            struct_id: "u_t".into(),
+            variants: variants.clone(),
+        };
+        let choice = |selector: i32, name: &str, value: ScalarValue| PvField::Union {
+            selector,
+            variant_name: name.into(),
+            value: Box::new(PvField::Scalar(value)),
+        };
+        let item = |u: &PvField| match u.clone() {
+            PvField::Union {
+                selector,
+                variant_name,
+                value,
+            } => UnionItem {
+                selector,
+                variant_name,
+                value: *value,
+            },
+            _ => unreachable!(),
+        };
+        let row = |u: &PvField| PvStructure {
+            struct_id: "row_t".into(),
+            fields: vec![("u".into(), u.clone())],
+        };
+        let row_fields = || vec![("u".to_string(), union_type.clone())].into();
+        for (sent, stored) in [
+            (
+                choice(0, "s", ScalarValue::Double(5.0)),
+                choice(0, "i", ScalarValue::Int(5)),
+            ),
+            (
+                choice(1, "i", ScalarValue::Double(5.0)),
+                choice(1, "s", ScalarValue::String("5".into())),
+            ),
+            (
+                choice(1, "", ScalarValue::Double(5.0)),
+                choice(1, "s", ScalarValue::String("5".into())),
+            ),
+        ] {
+            for (decl, held, expected) in [
+                (
+                    FieldDesc::UnionArray {
+                        struct_id: "u_t".into(),
+                        variants: variants.clone(),
+                    },
+                    PvField::UnionArray(vec![Some(item(&sent))]),
+                    PvField::UnionArray(vec![Some(item(&stored))]),
+                ),
+                (
+                    FieldDesc::StructureArray {
+                        struct_id: "row_t".into(),
+                        fields: row_fields(),
+                    },
+                    PvField::StructureArray(vec![Some(row(&sent))]),
+                    PvField::StructureArray(vec![Some(row(&stored))]),
+                ),
+            ] {
+                let as_declared =
+                    super::field_copy::copied_in(&decl, None, Some(&decl), &held).unwrap();
+                assert_eq!(*as_declared, expected);
+                let any = super::field_copy::copied_in(
+                    &FieldDesc::VariantArray,
+                    None,
+                    Some(&decl),
+                    &held,
+                )
+                .unwrap();
+                let PvField::VariantArray(any) = &*any else {
+                    panic!("not an any[]: {any:?}");
+                };
+                let (desc, value) = match expected {
+                    PvField::UnionArray(_) => (union_type.clone(), stored.clone()),
+                    _ => (
+                        FieldDesc::Structure {
+                            struct_id: "row_t".into(),
+                            fields: row_fields(),
+                        },
+                        PvField::Structure(row(&stored)),
+                    ),
+                };
+                assert_eq!(
+                    any[..],
+                    [Some(crate::pvdata::VariantValue {
+                        desc: Some(desc),
+                        value
+                    })],
+                    "from {held:?}"
+                );
+            }
         }
     }
 

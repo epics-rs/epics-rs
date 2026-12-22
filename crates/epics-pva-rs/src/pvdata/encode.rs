@@ -28,6 +28,7 @@ use std::sync::Arc;
 use epics_base_rs::types::PvString;
 
 use super::TypedScalarArray;
+use super::value_check::Pairing;
 use super::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, UnionItem, VariantValue};
 use crate::decode_err;
 
@@ -1772,21 +1773,12 @@ fn encode_structure_fields(
     order: ByteOrder,
     out: &mut Vec<u8>,
 ) {
-    for (i, (name, child_desc)) in fields.iter().enumerate() {
-        match member_at(s, i, name) {
-            Some(v) => encode_pv_field(v, child_desc, order, out),
+    let mut pairing = Pairing::default();
+    for (i, (_, child_desc)) in fields.iter().enumerate() {
+        match pairing.find(fields, i, &s.fields) {
+            Some(at) => encode_pv_field(&s.fields[at].1, child_desc, order, out),
             None => encode_pv_field(&default_value_for(child_desc), child_desc, order, out),
         }
-    }
-}
-
-/// The member of `s` the descriptor names `name` at index `i`. A value
-/// built from its descriptor holds it at `i`; one assembled by hand in
-/// another order is still found by name.
-fn member_at<'a>(s: &'a PvStructure, i: usize, name: &str) -> Option<&'a PvField> {
-    match s.fields.get(i) {
-        Some((n, v)) if n == name => Some(v),
-        _ => s.get_field(name),
     }
 }
 
@@ -1837,12 +1829,15 @@ fn encode_marked(
         return;
     }
     let mut child_bit = bit_offset + 1;
-    for (i, (name, child_desc)) in fields.iter().enumerate() {
+    let mut pairing = Pairing::default();
+    for (i, (_, child_desc)) in fields.iter().enumerate() {
         let span = child_desc.total_bits();
         if bitset.any_in(child_bit..child_bit + span) {
             let missing;
             let child_value = match value {
-                PvField::Structure(s) => member_at(s, i, name),
+                PvField::Structure(s) => {
+                    pairing.find(fields, i, &s.fields).map(|at| &s.fields[at].1)
+                }
                 _ => None,
             };
             let child_value = match child_value {
@@ -1899,11 +1894,15 @@ fn put_marked(
     };
     let bitset = bitset.filter(|b| !b.get(bit_offset));
     let mut child_bit = bit_offset + 1;
-    for (i, (name, child_desc)) in fields.iter().enumerate() {
+    let mut pairing = Pairing::default();
+    for (i, (_, child_desc)) in fields.iter().enumerate() {
         let span = child_desc.total_bits();
         if bitset.is_none_or(|b| b.any_in(child_bit..child_bit + span)) {
-            match member_at(s, i, name) {
-                Some(child) => put_marked(child, child_desc, bitset, child_bit, order, out)?,
+            match pairing.find(fields, i, &s.fields) {
+                Some(at) => {
+                    let child = &s.fields[at].1;
+                    put_marked(child, child_desc, bitset, child_bit, order, out)?
+                }
                 None => encode_pv_field(&default_value_for(child_desc), child_desc, order, out),
             }
         }
@@ -2532,18 +2531,17 @@ pub fn fill_unmarked_from_prior(
             };
             let mut out = structure_with_room(struct_id, fields.len());
             let mut child_bit = bit_offset + 1;
-            for (name, child_desc) in fields {
+            let (mut fresh, mut carried) = (Pairing::default(), Pairing::default());
+            for (i, (name, child_desc)) in fields.iter().enumerate() {
                 // Take this child's decoded value out of the moved
                 // vec; default-fill if it's missing (defensive — the
                 // decoder always emits every field).
-                let decoded_child = decoded_children
-                    .iter()
-                    .position(|(n, _)| n == name)
-                    .map(|idx| decoded_children.swap_remove(idx).1)
+                let decoded_child = fresh
+                    .find(fields, i, &decoded_children)
+                    .map(|at| std::mem::replace(&mut decoded_children[at].1, PvField::Null))
                     .unwrap_or_else(|| default_value_for(child_desc));
                 let prior_child = prior_struct
-                    .and_then(|s| s.get_field(name))
-                    .cloned()
+                    .and_then(|s| Some(s.fields[carried.find(fields, i, &s.fields)?].1.clone()))
                     .unwrap_or_else(|| default_value_for(child_desc));
                 let merged = fill_unmarked_from_prior(
                     child_desc,
@@ -2608,7 +2606,8 @@ pub fn prune_to_marked(
             };
             let mut out = PvStructure::new(struct_id);
             let mut child_bit = bit_offset + 1;
-            for (name, child_desc) in fields {
+            let mut pairing = Pairing::default();
+            for (i, (name, child_desc)) in fields.iter().enumerate() {
                 // Borrow this child's decoded value; only marked leaves
                 // below are cloned into the pruned output, so the cost is
                 // proportional to what the client actually sent. The
@@ -2616,7 +2615,9 @@ pub fn prune_to_marked(
                 // field — and cheap here because an unmarked default is
                 // pruned without cloning.
                 let default_child;
-                let decoded_child = match decoded_struct.and_then(|s| s.get_field(name)) {
+                let paired = decoded_struct
+                    .and_then(|s| Some(&s.fields[pairing.find(fields, i, &s.fields)?].1));
+                let decoded_child = match paired {
                     Some(c) => c,
                     None => {
                         default_child = default_value_for(child_desc);
@@ -5501,5 +5502,50 @@ mod tests {
             let bs = bits(&marks);
             assert_eq!(encode(&sparse, &bs), encode(&full, &bs), "marks {marks:?}");
         }
+    }
+
+    /// Marks, a prior value and a pruned one each go with the member in their
+    /// place when a type names it twice.
+    #[test]
+    fn a_marked_member_of_a_repeated_name_is_its_own() {
+        let int = |x| PvField::Scalar(ScalarValue::Int(x));
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("x".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("x".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let pair = |a, b| {
+            PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields: vec![("x".into(), int(a)), ("x".into(), int(b))],
+            })
+        };
+        let mut second = crate::proto::BitSet::new();
+        second.set(2);
+        let order = ByteOrder::Little;
+
+        let mut whole = Vec::new();
+        encode_pv_field(&pair(1, 2), &desc, order, &mut whole);
+        assert_eq!(whole, [1, 0, 0, 0, 2, 0, 0, 0]);
+
+        let mut delta = Vec::new();
+        encode_pv_field_with_bitset(&pair(1, 2), &desc, &second, 0, order, &mut delta);
+        assert_eq!(delta, [2, 0, 0, 0]);
+        let mut cur = Cursor::new(&delta[..]);
+        let read = decode_pv_field_with_bitset(&desc, &second, 0, &mut cur, order).unwrap();
+        assert_eq!(
+            fill_unmarked_from_prior(&desc, &second, 0, read, &pair(7, 8)),
+            pair(7, 2)
+        );
+        assert_eq!(
+            prune_to_marked(&desc, &second, 0, &pair(1, 2)),
+            Some(PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields: vec![("x".into(), int(2))],
+            }))
+        );
     }
 }

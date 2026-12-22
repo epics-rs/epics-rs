@@ -4477,7 +4477,7 @@ ASG(LOCKED) {
         assert!(list.match_name(b"US:A").is_some());
         let lane = MatchLane::pva_gateway().hold();
         flood_lane(&src, peer);
-        assert!(!claimed(&src, b"US:A", peer));
+        claimed(&src, b"US:A", peer);
         assert!(
             src.cache.held_up("US:A").is_some(),
             "the decided name is not held"

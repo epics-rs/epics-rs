@@ -1252,22 +1252,17 @@ impl ConnectionPool {
     }
 }
 
-/// A *forced-server* channel has no search ring, so the bucket count above
-/// is a coordinate in a space that does not exist here. pvxs paces it in the
-/// connection instead: `Channel::disconnect` rebuilds the circuit at once
-/// (src/client.cpp:206-224, `Connection::build(context, forcedServer, true)`)
-/// and the `reconn` flag arms a flat 2 s timer before `startConnecting()`
-/// (clientconn.cpp:26-32).
+/// How long a forced-server channel waits after its server refused or lost
+/// its connection, or refused its CREATE_CHANNEL. It has no search ring to
+/// pace it, so pvxs paces the connection: `Channel::disconnect` rebuilds the
+/// circuit at once (src/client.cpp:206-224) and the `reconn` flag arms a flat
+/// 2 s timer before `startConnecting()` (clientconn.cpp:26-32).
+///
+/// A refused create is a deliberate deviation: pvxs asks again only when the
+/// circuit is next rebuilt (clientconn.cpp:386-392), which never comes while
+/// another channel keeps it up, so a PV that was away for a moment would stay
+/// lost. The wait is shorter than an op's default timeout, so an op outlives it.
 const DIRECT_RECONNECT_HOLDOFF: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Deliberate deviation, and the one holdoff with no pvxs duration behind
-/// it: pvxs drops a refused direct CREATE_CHANNEL on the floor and retries
-/// only when the circuit is next rebuilt (clientconn.cpp:386-392), which for
-/// our pooled, pull-driven reconnect may never come — `get_or_connect` keeps
-/// handing back the same live connection. A long fixed wait stands in for
-/// that unbounded one and keeps a refusing server from being re-asked at the
-/// circuit-rebuild cadence.
-const DIRECT_REFUSAL_HOLDOFF: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long a forced-server channel waits after a dial this process could not
 /// make: the ring's own holdoff, which a searched channel takes, as no
@@ -1317,10 +1312,9 @@ enum Holdoff {
 ///   back to Searching in the current bucket and the ≤1 s ring tick paces
 ///   the re-search (clientconn.cpp:368-378).
 /// - direct, TCP failure → [`DIRECT_RECONNECT_HOLDOFF`], pvxs's flat
-///   connection-layer 2 s (clientconn.cpp:26-32).
+///   connection-layer 2 s (clientconn.cpp:26-32), and a `CREATE_CHANNEL`
+///   refusal the same, the one deviation (clientconn.cpp:386-392).
 /// - direct, a dial this process could not make → [`LOCAL_FAILURE_HOLDOFF`].
-/// - direct, `CREATE_CHANNEL` refusal → [`DIRECT_REFUSAL_HOLDOFF`], the one
-///   deviation (clientconn.cpp:386-392).
 /// - circuit lost while Creating: `Channel::disconnect` gives a Creating
 ///   channel no ring holdoff (src/client.cpp:166-168) and rebuilds a forced
 ///   server's circuit through the 2 s reconnect timer (:219-223) → none when
@@ -1328,16 +1322,13 @@ enum Holdoff {
 fn reconnect_holdoff(class: Option<FailureClass>, is_direct: bool) -> Option<Holdoff> {
     match class {
         Some(FailureClass::Local) if is_direct => Some(Holdoff::Wait(LOCAL_FAILURE_HOLDOFF)),
-        Some(FailureClass::Connect) if is_direct => Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF)),
-        Some(FailureClass::Local | FailureClass::Connect) => Some(Holdoff::Ring),
-        Some(FailureClass::CreateRefusal) if is_direct => {
-            Some(Holdoff::Wait(DIRECT_REFUSAL_HOLDOFF))
-        }
-        Some(FailureClass::CreateRefusal) => None,
-        Some(FailureClass::CircuitLost) if is_direct => {
+        Some(FailureClass::Connect | FailureClass::CreateRefusal | FailureClass::CircuitLost)
+            if is_direct =>
+        {
             Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF))
         }
-        Some(FailureClass::CircuitLost) => None,
+        Some(FailureClass::Local | FailureClass::Connect) => Some(Holdoff::Ring),
+        Some(FailureClass::CreateRefusal | FailureClass::CircuitLost) => None,
         // No candidate: the search engine dropped the find. Unreachable for
         // a direct resolver, whose candidate list is never empty.
         None => Some(Holdoff::Ring),
@@ -2373,16 +2364,14 @@ mod tests {
             reconnect_holdoff(Some(FailureClass::CreateRefusal), false),
             None
         );
-        // Direct CREATE_CHANNEL refusal → the long stand-in for pvxs's
-        // unbounded "retry on reconnect"; deliberately not the 2 s above,
-        // which would re-ask a refusing server at the circuit cadence.
+        // Direct CREATE_CHANNEL refusal → the same 2 s: pvxs's "retry on
+        // reconnect" never comes on a circuit that stays up.
         assert_eq!(
             reconnect_holdoff(Some(FailureClass::CreateRefusal), true),
-            Some(Holdoff::Wait(DIRECT_REFUSAL_HOLDOFF))
+            Some(Holdoff::Wait(DIRECT_RECONNECT_HOLDOFF))
         );
         // Circuit lost while Creating → no ring holdoff when searched, the
-        // circuit's 2 s when direct (src/client.cpp:166-168, :219-223). The refusal's
-        // 10 s here held a direct op past its deadline after a bad reply.
+        // circuit's 2 s when direct (src/client.cpp:166-168, :219-223).
         assert_eq!(
             reconnect_holdoff(Some(FailureClass::CircuitLost), false),
             None

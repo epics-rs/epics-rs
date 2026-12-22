@@ -3574,7 +3574,7 @@ async fn an_acf_revoking_read_ends_a_quiet_monitor() {
 
 /// A reload that allows a name the gateway refused serves it. The client
 /// asked again is a new one: a refused direct CREATE holds its client off
-/// for `DIRECT_REFUSAL_HOLDOFF`, which no reload shortens.
+/// for `DIRECT_RECONNECT_HOLDOFF`, which no reload shortens.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reload_allowing_a_name_serves_it() {
     let (_us, us_addr, _pv) = spawn_upstream("US:LATER", 6.25);

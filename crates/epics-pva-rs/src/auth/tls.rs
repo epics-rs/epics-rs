@@ -30,15 +30,15 @@
 //!
 //! pvxs (`src/ossl.cpp:252`) calls OpenSSL `PKCS12_parse`, which splits a
 //! keychain into a leaf certificate, its private key, and a stack of CA
-//! certificates. The `pkcs12` feature, on by default, reproduces that split:
+//! certificates. The `pkcs12` feature, on by default, reproduces that split,
+//! and a PEM bundle, in whatever order, is split the same way:
 //!
 //! - the certificate for the private key is the leaf, presented on the wire;
 //!   of several for that key it is the one with the key's `localKeyID`;
 //! - of the others, as in `ossl_setup_common`, a self-signed CA is
 //!   *trusted* (added to the verifier root store), any other CA is only
 //!   sent along so that a peer can build the path to the leaf, and a
-//!   certificate that is no CA is ignored. A PEM bundle is sorted by the
-//!   same rule.
+//!   certificate that is no CA is ignored.
 //!
 //! The MAC, each `SafeContents` and each key bag name their own algorithm,
 //! and any combination of these loads, whichever OpenSSL wrote it:
@@ -133,9 +133,9 @@ pub enum TlsConfigError {
     /// ("extendedKeyUsage does not permit usage by SSL Client/Server").
     #[error("keychain {path:?} leaf extendedKeyUsage does not permit usage by {role}")]
     LeafEkuForbidsRole { path: PathBuf, role: &'static str },
-    /// The loaded keychain leaf failed to parse as X.509 for the
-    /// config-time role/CA sanity check.
-    #[error("keychain {path:?} leaf is not a valid X.509 certificate: {reason}")]
+    /// The keychain has a private key but no certificate for it, or one that
+    /// failed to parse for the config-time role/CA sanity check.
+    #[error("keychain {path:?} has no valid leaf certificate: {reason}")]
     LeafInvalid { path: PathBuf, reason: String },
 }
 
@@ -507,6 +507,69 @@ struct Identity {
     key: PrivateKeyDer<'static>,
 }
 
+/// A PKCS#12 `localKeyID`, which a certificate shares with its private key.
+type LocalKeyId = Option<Vec<u8>>;
+
+/// What a keychain file holds, in its order.
+#[derive(Default)]
+struct Contents {
+    certs: Vec<(CertificateDer<'static>, LocalKeyId)>,
+    /// The first key; there is one identity to a keychain.
+    key: Option<(PrivateKeyDer<'static>, LocalKeyId)>,
+}
+
+impl Contents {
+    fn into_keychain(self, path: &Path) -> Result<Keychain, TlsConfigError> {
+        let Contents { certs, key } = self;
+        if certs.is_empty() {
+            return Err(TlsConfigError::NoCert(path.to_path_buf()));
+        }
+        let leaf = match &key {
+            Some((key, id)) => {
+                let leaf = leaf_index(&certs, &public_key(key)?, id);
+                Some(leaf.ok_or_else(|| TlsConfigError::LeafInvalid {
+                    path: path.to_path_buf(),
+                    reason: "no certificate is for its private key".to_string(),
+                })?)
+            }
+            None => None,
+        };
+        let mut others: Vec<_> = certs.into_iter().map(|(cert, _)| cert).collect();
+        let identity = leaf.zip(key).map(|(leaf, (key, _))| Identity {
+            leaf: others.remove(leaf),
+            key,
+        });
+        Ok(Keychain { identity, others })
+    }
+}
+
+/// The DER `SubjectPublicKeyInfo` of a private key.
+fn public_key(key: &PrivateKeyDer<'static>) -> Result<Vec<u8>, rustls::Error> {
+    let key = crypto_provider()
+        .key_provider
+        .load_private_key(key.clone_key())?;
+    key.public_key()
+        .map(|spki| spki.to_vec())
+        .ok_or_else(|| rustls::Error::General("private key without a public key".to_string()))
+}
+
+/// The first certificate for the public key, as `PKCS12_parse` takes it
+/// (`X509_check_private_key`), unless another one for that key has the
+/// key's `localKeyID`.
+fn leaf_index(
+    certs: &[(CertificateDer<'static>, LocalKeyId)],
+    public_key: &[u8],
+    key_id: &LocalKeyId,
+) -> Option<usize> {
+    let certifies = |cert: &CertificateDer<'_>| {
+        X509Certificate::from_der(cert).is_ok_and(|(_, cert)| cert.public_key().raw == public_key)
+    };
+    certs
+        .iter()
+        .position(|(cert, id)| key_id.is_some() && id == key_id && certifies(cert))
+        .or_else(|| certs.iter().position(|(cert, _)| certifies(cert)))
+}
+
 /// The certificates a keychain holds beside its leaf, sorted as pvxs
 /// `ossl.cpp:287-326` (`tls` `b3a10bf0`) sorts them.
 struct CaCerts {
@@ -590,11 +653,12 @@ fn load_keychain(path: &Path, password: Option<&OsStr>) -> Result<Keychain, TlsC
             source,
         })?;
 
-    if is_pem(&bytes) {
-        load_pem_keychain(path, &bytes)
+    let contents = if is_pem(&bytes) {
+        pem_contents(path, &bytes)
     } else {
-        load_pkcs12_keychain(path, &bytes, password)
-    }
+        pkcs12_contents(path, &bytes, password)
+    }?;
+    contents.into_keychain(path)
 }
 
 /// True iff `bytes` looks like PEM — i.e. contains a `-----BEGIN`
@@ -605,39 +669,26 @@ fn is_pem(bytes: &[u8]) -> bool {
     bytes.windows(11).any(|w| w == b"-----BEGIN ")
 }
 
-fn load_pem_keychain(path: &Path, bytes: &[u8]) -> Result<Keychain, TlsConfigError> {
-    let mut reader = BufReader::new(bytes);
-    let mut others: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|source| TlsConfigError::Pem {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    if others.is_empty() {
-        return Err(TlsConfigError::NoCert(path.to_path_buf()));
-    }
-
-    let mut reader = BufReader::new(bytes);
-    let key = match rustls_pemfile::private_key(&mut reader) {
-        Ok(None) => match unread_pem_key(bytes) {
-            Some(label) => Err(std::io::Error::other(format!(
-                "a key in the form {label:?} cannot be read"
-            ))),
-            None => Ok(None),
-        },
-        key => key,
-    }
-    .map_err(|source| TlsConfigError::Pem {
+fn pem_contents(path: &Path, bytes: &[u8]) -> Result<Contents, TlsConfigError> {
+    let refuse = |source| TlsConfigError::Pem {
         path: path.to_path_buf(),
         source,
-    })?;
-
-    // A PEM bundle with a key starts with the certificate the key is for.
-    let identity = key.map(|key| Identity {
-        leaf: others.remove(0),
-        key,
-    });
-    Ok(Keychain { identity, others })
+    };
+    let certs = rustls_pemfile::certs(&mut BufReader::new(bytes))
+        .map(|cert| Ok((cert.map_err(refuse)?, None)))
+        .collect::<Result<_, TlsConfigError>>()?;
+    let key = rustls_pemfile::private_key(&mut BufReader::new(bytes)).map_err(refuse)?;
+    if key.is_none()
+        && let Some(label) = unread_pem_key(bytes)
+    {
+        return Err(refuse(std::io::Error::other(format!(
+            "a key in the form {label:?} cannot be read"
+        ))));
+    }
+    Ok(Contents {
+        certs,
+        key: key.map(|key| (key, None)),
+    })
 }
 
 /// The label of a private key that `rustls_pemfile` passes over because it
@@ -665,11 +716,10 @@ mod pkcs12 {
     use der::asn1::{Any, ObjectIdentifier, OctetString, SetOfVec};
     use der::{Decode, Encode, Sequence};
     use rc_hmac::{EagerHash, Hmac, KeyInit as _, Mac as _};
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::pki_types::PrivateKeyDer;
     use spki::AlgorithmIdentifierOwned;
-    use x509_parser::prelude::{FromDer as _, X509Certificate};
 
-    use super::{Identity, Keychain, TlsConfigError, crypto_provider};
+    use super::{Contents, LocalKeyId, TlsConfigError};
 
     const fn oid(dotted: &str) -> ObjectIdentifier {
         ObjectIdentifier::new_unwrap(dotted)
@@ -867,76 +917,19 @@ mod pkcs12 {
         }
     }
 
-    /// A `localKeyID`, which a certificate shares with its private key.
-    type LocalKeyId = Option<Vec<u8>>;
-
-    #[derive(Default)]
-    struct Bags {
-        certs: Vec<(CertificateDer<'static>, LocalKeyId)>,
-        /// The first key; there is one identity to a keychain.
-        key: Option<(PrivateKeyDer<'static>, LocalKeyId)>,
-    }
-
     pub(super) fn load(
         path: &Path,
         bytes: &[u8],
         password: Option<&OsStr>,
-    ) -> Result<Keychain, TlsConfigError> {
-        let refuse = |reason| TlsConfigError::Pkcs12 {
+    ) -> Result<Contents, TlsConfigError> {
+        let raw = password.unwrap_or_default().as_encoded_bytes();
+        open(bytes, raw).map_err(|reason| TlsConfigError::Pkcs12 {
             path: path.to_path_buf(),
             reason,
-        };
-        let raw = password.unwrap_or_default().as_encoded_bytes();
-        let Bags { certs, key } = open(bytes, raw).map_err(refuse)?;
-        if certs.is_empty() {
-            return Err(TlsConfigError::NoCert(path.to_path_buf()));
-        }
-        let leaf = match &key {
-            Some((key, id)) => {
-                let spki = public_key(key)?;
-                Some(leaf_index(&certs, &spki, id).ok_or_else(|| {
-                    refuse("the keychain has no certificate for its private key".to_string())
-                })?)
-            }
-            None => None,
-        };
-        let mut others: Vec<_> = certs.into_iter().map(|(cert, _)| cert).collect();
-        let identity = leaf.zip(key).map(|(leaf, (key, _))| Identity {
-            leaf: others.remove(leaf),
-            key,
-        });
-        Ok(Keychain { identity, others })
+        })
     }
 
-    /// The DER `SubjectPublicKeyInfo` of a private key.
-    fn public_key(key: &PrivateKeyDer<'static>) -> Result<Vec<u8>, rustls::Error> {
-        let key = crypto_provider()
-            .key_provider
-            .load_private_key(key.clone_key())?;
-        key.public_key()
-            .map(|spki| spki.to_vec())
-            .ok_or_else(|| rustls::Error::General("private key without a public key".to_string()))
-    }
-
-    /// The first certificate for the public key, as `PKCS12_parse` takes it
-    /// (`X509_check_private_key`), unless another one for that key has the
-    /// key's `localKeyID`.
-    fn leaf_index(
-        certs: &[(CertificateDer<'static>, LocalKeyId)],
-        public_key: &[u8],
-        key_id: &LocalKeyId,
-    ) -> Option<usize> {
-        let certifies = |cert: &CertificateDer<'_>| {
-            X509Certificate::from_der(cert)
-                .is_ok_and(|(_, cert)| cert.public_key().raw == public_key)
-        };
-        certs
-            .iter()
-            .position(|(cert, id)| key_id.is_some() && id == key_id && certifies(cert))
-            .or_else(|| certs.iter().position(|(cert, _)| certifies(cert)))
-    }
-
-    fn open(bytes: &[u8], raw_password: &[u8]) -> Result<Bags, String> {
+    fn open(bytes: &[u8], raw_password: &[u8]) -> Result<Contents, String> {
         let pfx =
             Pfx::from_der(bytes).map_err(|e| format!("not a valid PKCS#12 structure: {e}"))?;
         if pfx.auth_safe.content_type != DATA {
@@ -956,7 +949,7 @@ mod pkcs12 {
 
         let safes = Vec::<ContentInfo>::from_der(auth_safe.as_bytes())
             .map_err(|e| format!("AuthenticatedSafe decode failed: {e}"))?;
-        let mut bags = Bags::default();
+        let mut contents = Contents::default();
         for safe in &safes {
             let Some(content) = &safe.content else {
                 continue;
@@ -986,13 +979,13 @@ mod pkcs12 {
             for bag in Vec::<SafeBag>::from_der(&safe_contents)
                 .map_err(|e| format!("SafeContents decode failed: {e}"))?
             {
-                bags.take(&bag, &mut password)?;
+                contents.take(&bag, &mut password)?;
             }
         }
-        Ok(bags)
+        Ok(contents)
     }
 
-    impl Bags {
+    impl Contents {
         fn take(&mut self, bag: &SafeBag, password: &mut Password<'_>) -> Result<(), String> {
             let pkcs8 = match bag.bag_id {
                 CERT_BAG => {
@@ -1198,14 +1191,14 @@ mod pkcs12 {
 }
 
 #[cfg(feature = "pkcs12")]
-use pkcs12::load as load_pkcs12_keychain;
+use pkcs12::load as pkcs12_contents;
 
 #[cfg(not(feature = "pkcs12"))]
-fn load_pkcs12_keychain(
+fn pkcs12_contents(
     path: &Path,
     _bytes: &[u8],
     _password: Option<&OsStr>,
-) -> Result<Keychain, TlsConfigError> {
+) -> Result<Contents, TlsConfigError> {
     Err(TlsConfigError::Pkcs12Disabled(path.to_path_buf()))
 }
 
@@ -1665,24 +1658,55 @@ mod tests {
         assert_eq!(keychain.others, [root.der()]);
     }
 
-    #[cfg(feature = "pkcs12")]
     #[test]
     fn a_key_without_its_certificate_is_refused() {
         let root = Party::root("root");
         let (leaf, stranger) = (root.leaf("leaf"), root.leaf("stranger"));
-        let bags = [
-            cert_bag(&root.der(), None),
-            cert_bag(&stranger.der(), Some(b"id")),
-            key_bag(&leaf.key, Some(b"id")),
-        ];
-        let (_dir, path) = write_temp(&legacy_p12(&bags, &bmp_password("")));
-        let Err(e) = load_keychain(&path, None) else {
-            panic!("no certificate in the keychain is for its key");
+        let pem = root.cert.pem() + &stranger.cert.pem() + &leaf.key.serialize_pem();
+        let mut files = vec![write_temp(pem.as_bytes())];
+        #[cfg(feature = "pkcs12")]
+        {
+            let bags = [
+                cert_bag(&root.der(), None),
+                cert_bag(&stranger.der(), Some(b"id")),
+                key_bag(&leaf.key, Some(b"id")),
+            ];
+            files.push(write_temp(&legacy_p12(&bags, &bmp_password(""))));
+        }
+        for (_dir, path) in &files {
+            let refused = load_keychain(path, None).unwrap_err().to_string();
+            assert!(
+                refused.contains("no certificate is for its private key"),
+                "{refused}"
+            );
+            assert!(refused.contains(path.to_str().unwrap()), "{refused}");
+        }
+    }
+
+    /// `cat ca.pem server.pem server.key`, in every order.
+    #[test]
+    fn the_leaf_of_a_pem_bundle_is_the_certificate_of_its_key() {
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Site Issuing CA");
+        let (ioc, alice) = (issuing.leaf("ioc"), issuing.leaf("alice"));
+        let bundle = |own: &Party, order: [usize; 4]| {
+            let parts = [
+                own.cert.pem(),
+                own.key.serialize_pem(),
+                issuing.cert.pem(),
+                site.cert.pem(),
+            ];
+            write_temp(order.map(|part| parts[part].as_str()).concat().as_bytes())
         };
-        assert!(
-            e.to_string().contains("no certificate for its private key"),
-            "{e}"
-        );
+        for order in [[0, 1, 2, 3], [2, 3, 0, 1], [1, 3, 2, 0], [3, 0, 2, 1]] {
+            let (_dir, path) = bundle(&ioc, order);
+            let server = server_config(&path, None, true).unwrap();
+            let (_dir, path) = bundle(&alice, order);
+            let client = client_config(Some((path, None)), None).unwrap().unwrap();
+            let chain = handshake(&server.config, (*client.config).clone()).unwrap();
+            let creds = server.peer_credentials(&chain.unwrap()).unwrap();
+            assert_eq!((&*creds.account, &*creds.authority), ("alice", "Site Root"));
+        }
     }
 
     /// Two certificates for one key, as after a renewal.

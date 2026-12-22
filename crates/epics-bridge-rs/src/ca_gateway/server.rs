@@ -3025,11 +3025,14 @@ mod tests {
         let preload = dir.path().join("preload");
         std::fs::write(&preload, "GW:absent\nGW:a\n").expect("preload file");
         gw.config.preload_path = Some(preload);
-        let preloaded =
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, gw.preload_pvs())
-                .await
-                .expect("the preload ends");
-        assert_eq!(preloaded.ok(), Some(1));
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            // Its one try may end before a live upstream has connected.
+            while gw.preload_pvs().await.expect("the miss is skipped") != 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the name after the miss is subscribed");
         until_serving(&gw, "GW:a", 1.0, false).await;
     }
 

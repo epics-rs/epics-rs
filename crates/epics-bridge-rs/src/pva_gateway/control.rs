@@ -69,7 +69,7 @@ use epics_pva_rs::server_native::source::{
 };
 use tokio::sync::mpsc;
 
-use super::policy::{GatewayPolicy, PolicyFiles};
+use super::policy::{GatewayPolicy, PolicyFiles, Reloads};
 use super::source::GatewayChannelSource;
 use super::source::ServerPolicy;
 
@@ -114,6 +114,7 @@ pub struct ControlSource {
     /// `access` for that call; with neither file nor argument, `reload`
     /// fails.
     policy_files: PolicyFiles,
+    reloads: Arc<Reloads>,
     /// The executor the diagnostic-refresh task in `subscribe` is spawned
     /// through. Taken from the first registered `GatewayChannelSource`, so
     /// the control surface and the namespace it administers spawn on one
@@ -156,6 +157,7 @@ impl ControlSource {
             // surface denies every caller (see `control_gate`).
             control_gate: None,
             policy_files: PolicyFiles::default(),
+            reloads: Arc::default(),
         }
     }
 
@@ -450,21 +452,24 @@ impl ControlSource {
             }
             // Both files load before either is swapped in: an unreadable
             // pvlist must not leave a new ACF running over the old pvlist.
+            let reload = self.reloads.ask();
             let policy = GatewayPolicy::load(files)
                 .await
                 .map_err(|e| format!("reload: {e}"))?;
-            for server in &self.policies {
-                policy.install_on(server).await;
+            for server in self.reloads.install(reload, &policy, &self.policies) {
+                server.await;
             }
             let files = policy.files();
-            let shown = |p: &Option<PathBuf>| {
-                p.as_ref()
-                    .map_or_else(|| "-".to_string(), |p| format!("'{}'", p.display()))
+            let (acf_stands, pvlist_stands) = self.reloads.stands(reload);
+            let shown = |path: &Option<PathBuf>, stands| match path {
+                None => "-".to_string(),
+                Some(p) if stands => format!("'{}'", p.display()),
+                Some(p) => format!("'{}' (replaced by a later reload's)", p.display()),
             };
             let msg = format!(
                 "reloaded ACF policy from {} and pvlist from {}",
-                shown(&files.access),
-                shown(&files.pvlist)
+                shown(&files.access, acf_stands),
+                shown(&files.pvlist, pvlist_stands)
             );
             tracing::info!(gateway_control = %name, "pva-gateway: operator {msg} via RPC");
             Ok((Self::control_reply_desc(), Self::control_reply(0, msg)))
@@ -1310,6 +1315,115 @@ mod tests {
         );
         reloaded.expect("reload of a valid ACF must succeed");
         assert_eq!(client.watched(), ["x", "y", "x", "z"]);
+    }
+
+    #[cfg(tokio_backend)]
+    async fn reload(ctrl: ControlSource, request: PvField) -> String {
+        let (desc, _) = empty_request();
+        let (_, reply) = ctrl
+            .rpc_checked(checked("gw:reload").await, desc, request, ctx("ops", "ca"))
+            .await
+            .expect("reload of a valid ACF must succeed")
+            .into_value()
+            .expect("value reply");
+        reply_message(&reply)
+    }
+
+    #[cfg(tokio_backend)]
+    fn reloaded(acf: &std::path::Path, note: &str) -> String {
+        let acf = acf.display();
+        format!("reloaded ACF policy from '{acf}'{note} and pvlist from -")
+    }
+
+    #[cfg(tokio_backend)]
+    const REPLACED: &str = " (replaced by a later reload's)";
+
+    #[cfg(tokio_backend)]
+    const READ_ONLY: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n}\n";
+    #[cfg(tokio_backend)]
+    const READ_WRITE: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
+
+    /// A reload still waiting for one server's `INP*` inputs has already
+    /// handed its policy to the servers after it, so a later reload is the
+    /// one every server ends up enforcing, and the earlier one's reply says so.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_later_reload_stands_on_every_server() {
+        use crate::acf_inp::recording::Recording;
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        let files = PolicyFiles {
+            access: Some(acf.clone()),
+            pvlist: None,
+        };
+        let client = Recording::new();
+        let waiting = GatewayPolicy::default().source(make_cache(), Some(client.clone()));
+        let other = make_source();
+        let ctrl = ControlSource::new("gw", waiting.clone())
+            .with_source(other.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(&files, None);
+        let request = || empty_request().1;
+
+        std::fs::write(&acf, "ASG(DEFAULT) { INPA(x) RULE(1,READ) }").unwrap();
+        let mut older = std::pin::pin!(reload(ctrl.clone(), request()));
+        tokio::select! {
+            biased;
+            _ = &mut older => panic!("the reload did not wait for its input"),
+            () = client.live_until(&["x"]) => {}
+        }
+        std::fs::write(&acf, READ_WRITE).unwrap();
+        assert_eq!(reload(ctrl, request()).await, reloaded(&acf, ""));
+        assert_eq!(older.await, reloaded(&acf, REPLACED));
+        for (server, src) in [("waiting", &waiting), ("other", &other)] {
+            assert_eq!(
+                proxied_level(src, "X").await,
+                AccessLevel::ReadWrite,
+                "{server}"
+            );
+        }
+    }
+
+    /// A reload slow to read its files neither holds up one asked for after
+    /// it nor installs them over that one's, and its reply says so.
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_reload_slow_to_read_its_files_does_not_land_over_a_later_one() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let acf = dir.path().join("gw.acf");
+        std::fs::write(&acf, READ_WRITE).unwrap();
+        let slow = dir.path().join("slow.acf");
+        let path = std::ffi::CString::new(slow.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `path` is a NUL-terminated string that outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let gw = make_source();
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_acf_path(acf.to_str().unwrap());
+
+        let older = tokio::spawn(reload(
+            ctrl.clone(),
+            nturi_with_arg("path", slow.to_str().unwrap()),
+        ));
+        // Opening the write end returns once the reload has the read end.
+        let pipe = slow.clone();
+        let write_end = tokio::task::spawn_blocking(move || {
+            std::fs::File::options().write(true).open(pipe).unwrap()
+        })
+        .await
+        .unwrap();
+        let later = tokio::time::timeout(fact_budget::FACT_BUDGET, reload(ctrl, empty_request().1))
+            .await
+            .expect("the later reload waits for the earlier one's file");
+        assert_eq!(later, reloaded(&acf, ""));
+        tokio::task::spawn_blocking(move || {
+            std::io::Write::write_all(&mut { write_end }, READ_ONLY.as_bytes()).unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(older.await.unwrap(), reloaded(&slow, REPLACED));
+        assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
     }
 
     #[tokio::test]

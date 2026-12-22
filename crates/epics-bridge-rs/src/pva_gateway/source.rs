@@ -17,8 +17,10 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwapOption;
@@ -503,6 +505,12 @@ struct SourcePolicy {
     gate: epics_base_rs::server::access_security::AccessGate,
     /// Every ACF reaches the `INP*` watcher here before `acf` takes it.
     publisher: PolicyPublisher,
+    /// The pvlists of the stores not yet in force, each under its store's
+    /// number: [`Self::enforce`] takes them.
+    waiting_pvlists: Mutex<Vec<(u64, Arc<PvList>)>>,
+    /// The number of the last [`Self::store`]. Held while one hands over, so
+    /// that ACFs are published in the order of their stores' numbers.
+    stores: Mutex<u64>,
     /// Where every change to what `gate` decides is announced.
     rights: Arc<PolicyRights>,
 }
@@ -550,6 +558,10 @@ impl PolicyRights {
     }
 }
 
+/// The rest of a [`SourcePolicy::store`]: done once the policy is enforced
+/// or superseded.
+pub(crate) type Installing = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// The upstream names a server's policy never forwards.
 pub(crate) type BannedNames = Arc<HashSet<Box<str>>>;
 
@@ -586,6 +598,8 @@ impl SourcePolicy {
             banned,
             gate,
             publisher,
+            waiting_pvlists: Mutex::default(),
+            stores: Mutex::default(),
             rights,
         }
     }
@@ -605,25 +619,57 @@ impl SourcePolicy {
     /// Hand `acf`, with `pvlist` when given, to the gate once `acf`'s
     /// `INP*` inputs hold their first readings or 4 s pass. Until then the
     /// gate keeps the pair it has, as C serves the old groups until
-    /// `gateAsCa` ends, so no CALC rule reads a not-yet-connected input. A
-    /// later store supersedes one still waiting.
-    async fn store(&self, acf: Option<Arc<AccessSecurityConfig>>, pvlist: Option<Arc<PvList>>) {
-        let committed = self
-            .publisher
-            .publish(acf.clone(), || {
-                self.acf.store(acf);
-                if let Some(pvlist) = pvlist {
-                    self.pvlist.store(Some(pvlist));
-                }
-            })
-            .await;
-        if committed {
-            self.rights.changed();
+    /// `gateAsCa` ends, so no CALC rule reads a not-yet-connected input.
+    ///
+    /// Stores take the order of their calls, not of their first polls: a
+    /// later one supersedes the ACF of one still waiting, and a later
+    /// pvlist, [`Self::set_pvlist`]'s included, supersedes its pvlist.
+    fn store(
+        self: &Arc<Self>,
+        acf: Option<Arc<AccessSecurityConfig>>,
+        pvlist: Option<Arc<PvList>>,
+    ) -> Installing {
+        let mut stores = self.stores.lock();
+        *stores += 1;
+        let store = *stores;
+        if let Some(pvlist) = pvlist {
+            self.waiting_pvlists.lock().push((store, pvlist));
+        }
+        let policy = Arc::clone(self);
+        let mut installing: Installing = Box::pin(async move {
+            let enforce = || policy.enforce(store, acf.clone());
+            if policy.publisher.publish(acf.clone(), enforce).await {
+                policy.rights.changed();
+            }
+        });
+        // The first poll publishes the ACF.
+        match installing
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+        {
+            Poll::Ready(()) => Box::pin(std::future::ready(())),
+            Poll::Pending => installing,
+        }
+    }
+
+    /// Put the ACF of the store numbered `store` in force, with the newest
+    /// pvlist that came with it or with a store it superseded. One that came
+    /// with a later store waits for that store's ACF.
+    fn enforce(&self, store: u64, acf: Option<Arc<AccessSecurityConfig>>) {
+        self.acf.store(acf);
+        let mut waiting = self.waiting_pvlists.lock();
+        let due = waiting.partition_point(|(of, _)| *of <= store);
+        if let Some((_, pvlist)) = waiting.drain(..due).next_back() {
+            self.pvlist.store(Some(pvlist));
         }
     }
 
     fn set_pvlist(&self, pvlist: Option<Arc<PvList>>) {
-        self.pvlist.store(pvlist);
+        {
+            let mut waiting = self.waiting_pvlists.lock();
+            waiting.clear();
+            self.pvlist.store(pvlist);
+        }
         self.rights.changed();
     }
 
@@ -2019,12 +2065,12 @@ impl ChannelSource for GatewayChannelSource {
 
 impl ServerPolicy {
     /// [`SourcePolicy::store`].
-    pub(crate) async fn store(
+    pub(crate) fn store(
         &self,
         acf: Option<Arc<AccessSecurityConfig>>,
         pvlist: Option<Arc<PvList>>,
-    ) {
-        self.policy.store(acf, pvlist).await;
+    ) -> Installing {
+        self.policy.store(acf, pvlist)
     }
 
     /// [`SourcePolicy::set_pvlist`].
@@ -3233,6 +3279,276 @@ ASG(LOCKED) {
         };
         tokio::join!(reload, between);
         assert!(check(&src, "GW:PV", &ctx).await.allows_write());
+    }
+
+    /// The newest pvlist stands whatever became of the ACF it came with: a
+    /// store still waiting for its inputs does not put its own back over a
+    /// later one, and a superseded store's is not lost with its ACF.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn the_newest_pvlist_stands_over_a_store_still_waiting() {
+        const GATED: &str = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n}\n";
+        const OPEN: &str = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
+        let acf = |text| Some(Arc::new(parse_acf(text).unwrap()));
+        let to = |ioc| pvlist(&format!(".* ALLOW\nGW:N ALIAS {ioc}\n"));
+        for (what, later_acf, later_pvlist, upstream, writable) in [
+            ("a pvlist alone", None, to("US:NEW"), "US:NEW", false),
+            ("an ACF alone", acf(OPEN), None, "US:OLD", true),
+            ("both", acf(OPEN), to("US:NEW"), "US:NEW", true),
+        ] {
+            let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+            client.live_until(&["gw:enable"]).await;
+            client.sink("gw:enable").post(reading(1.0));
+            src.policy.publisher.served().await;
+
+            let policy = src.server_policy();
+            let older = policy.store(acf(GATED), to("US:OLD"));
+            if later_acf.is_some() {
+                policy.store(later_acf, later_pvlist).await;
+            } else {
+                policy.set_pvlist(later_pvlist);
+                tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+                    while client.watched().len() < 2 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the older ACF's input is subscribed");
+                client.sink("gw:enable").post(reading(1.0));
+            }
+            older.await;
+            let peer = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            assert_eq!(
+                src.upstream_name(b"GW:N", peer),
+                Some(upstream.into()),
+                "{what}: the pvlist in force"
+            );
+            let ctx = make_ctx("h", "alice", "ca");
+            assert_eq!(
+                check(&src, "GW:N", &ctx).await.allows_write(),
+                writable,
+                "{what}: the ACF in force"
+            );
+        }
+    }
+
+    /// An ACF goes into force with its own pvlist, not with one whose ACF
+    /// is still to come: a later store may be handing over just then.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_acf_goes_into_force_without_a_later_stores_pvlist() {
+        const GATED: &str = "ASG(DEFAULT) {\n INPA(gw:enable)\n RULE(1, READ)\n}\n";
+        let to = |ioc| pvlist(&format!(".* ALLOW\nGW:N ALIAS {ioc}\n"));
+        let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+        client.live_until(&["gw:enable"]).await;
+        client.sink("gw:enable").post(reading(1.0));
+        src.policy.publisher.served().await;
+        let ctx = make_ctx("h", "alice", "ca");
+        let in_force = async || {
+            let peer = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+            let upstream = src.upstream_name(b"GW:N", peer);
+            let writable = check(&src, "GW:N", &ctx).await.allows_write();
+            (upstream.expect("a listed name"), writable)
+        };
+
+        let first = src
+            .server_policy()
+            .store(Some(Arc::new(parse_acf(GATED).unwrap())), to("US:FIRST"));
+        let second = *src.policy.stores.lock() + 1;
+        let theirs = to("US:SECOND").expect("a pvlist");
+        src.policy.waiting_pvlists.lock().push((second, theirs));
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            while client.watched().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the first store's input is subscribed");
+        client.sink("gw:enable").post(reading(1.0));
+        first.await;
+        assert_eq!(in_force().await, ("US:FIRST".into(), false));
+
+        let open = "ASG(DEFAULT) {\n RULE(1, READ)\n RULE(1, WRITE)\n}\n";
+        src.set_acf(Some(parse_acf(open).unwrap())).await;
+        assert_eq!(in_force().await, ("US:SECOND".into(), true));
+    }
+
+    /// A reload whose client left while it waited for its inputs is still
+    /// enforced: its ACF is the one the `INP*` watcher serves.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_store_whose_caller_left_is_still_enforced() {
+        let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+        client.live_until(&["gw:enable"]).await;
+        client.sink("gw:enable").post(reading(0.0));
+        let ctx = make_ctx("h", "alice", "ca");
+        write_right_becomes(&src, "GW:PV", &ctx, false).await;
+
+        let mut reload = Box::pin(src.set_acf(Some(
+            parse_acf(ENABLE_GATED_WRITE.replace("gw:enable", "gw:other")).unwrap(),
+        )));
+        tokio::select! {
+            biased;
+            () = &mut reload => panic!("the reload did not wait for its input"),
+            () = client.live_until(&["gw:other"]) => {}
+        }
+        drop(reload);
+        client.sink("gw:other").post(reading(1.0));
+        write_right_becomes(&src, "GW:PV", &ctx, true).await;
+    }
+
+    /// An ACF and its pvlist, which puts every PV in `group`: `rule` is all
+    /// the ACF grants there, but anybody may write in `writable`.
+    #[cfg(tokio_backend)]
+    fn half_of_a_reload(
+        group: &str,
+        rule: &str,
+        writable: &str,
+    ) -> (Option<Arc<AccessSecurityConfig>>, Option<Arc<PvList>>) {
+        let acf = format!(
+            "ASG(DEFAULT)\nASG({group}) {{\n{rule}\n}}\n\
+             ASG({writable}) {{\n RULE(1, READ)\n RULE(1, WRITE)\n}}\n"
+        );
+        (
+            Some(Arc::new(parse_acf(&acf).unwrap())),
+            pvlist(&format!(".* ALLOW {group}\n")),
+        )
+    }
+
+    /// A check made while reloads of an ACF and its pvlist go into force is
+    /// one of the two pairs, never the ACF of one with the pvlist of the
+    /// other, which would let anybody write.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_check_racing_a_reload_never_sees_one_half_new() {
+        const RELOADS: usize = 5_000;
+        let pairs = [
+            half_of_a_reload("READS", " RULE(1, READ)", "NOTHING"),
+            half_of_a_reload("NOTHING", " RULE(1, NONE)", "READS"),
+        ];
+        let src = make_source();
+        let policy = src.server_policy();
+        let (acf, list) = pairs[0].clone();
+        policy.store(acf, list).await;
+        let reloading = src.server_policy();
+        let reloads = tokio::spawn(async move {
+            for (acf, list) in pairs.iter().cycle().skip(1).take(RELOADS) {
+                reloading.store(acf.clone(), list.clone()).await;
+            }
+        });
+
+        let ctx = make_ctx("h", "alice", "ca");
+        let host = PolicyHost::from_peer(ctx.peer);
+        while !reloads.is_finished() {
+            assert!(!check(&src, "GW:N", &ctx).await.allows_write());
+            let tested = policy
+                .access_test(b"GW:N", &host, b"alice", &[], "ca", "")
+                .await
+                .expect("a listed name");
+            let level = match tested.asg.as_str() {
+                "READS" => AccessLevel::Read,
+                _ => AccessLevel::NoAccess,
+            };
+            assert_eq!(tested.checked.level(), level, "in {}", tested.asg);
+        }
+        reloads.await.unwrap();
+    }
+
+    /// An operation checked before a reload goes by the policy the reload put
+    /// in force: to the upstream PV of the new pvlist when the new ACF grants
+    /// that one, and nowhere when it does not. A monitor is left to the
+    /// channel's close.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_op_checked_before_a_reload_goes_by_the_new_policy() {
+        let double = |v| PvField::Scalar(epics_pva_rs::pvdata::ScalarValue::Double(v));
+        let value_of = |field: PvField| match field {
+            PvField::Structure(s) => s.get_field("value").cloned(),
+            other => Some(other),
+        };
+        let to = |ioc| pvlist(&format!(".* ALLOW\nGW:N ALIAS {ioc}\n"));
+        let (us, [old, new]) = writable_upstreams(["US:OLD", "US:NEW"]);
+        new.put(nt_double(2.0).0).unwrap();
+        let src = source_pinned_at(us.tcp_addr());
+        let acf = "ASG(DEFAULT) {\n RULE(1, WRITE)\n}\nASG(SHUT) {\n RULE(1, NONE)\n}\n";
+        src.set_acf(Some(parse_acf(acf).unwrap())).await;
+        let ctx = make_ctx("127.0.0.1", "alice", "ca");
+        let checked_then_reloaded = async |new| {
+            src.set_pvlist(to("US:OLD"));
+            let checked = check(&src, "GW:N", &ctx).await;
+            src.set_pvlist(to(new));
+            checked
+        };
+
+        let read = src
+            .read_checked(checked_then_reloaded("US:NEW").await, ctx.clone())
+            .await
+            .expect("a GET");
+        assert_eq!(value_of(read.value), Some(double(2.0)), "GET");
+
+        let checked = checked_then_reloaded("US:NEW").await;
+        src.put_value_checked(checked, nt_double(3.0).0, ctx.clone())
+            .await
+            .expect("a PUT");
+        assert_eq!(value_of(new.current().unwrap()), Some(double(3.0)), "PUT");
+
+        let checked = checked_then_reloaded("US:NEW").await;
+        let opened = src.open_put(checked, double_desc(), ctx.clone()).await;
+        let mut sink = opened.expect("a PUT op").expect("a sink");
+        let read = sink
+            .get(checked_then_reloaded("US:NEW").await, ctx.clone())
+            .await
+            .expect("a PUT op's GET");
+        assert_eq!(value_of(read.value), Some(double(3.0)), "GET of a PUT op");
+        let (value, changed) = nt_double(4.0);
+        let checked = checked_then_reloaded("US:NEW").await;
+        sink.put(checked, changed.clone(), &value, ctx.clone())
+            .await
+            .expect("a PUT op's PUT");
+        assert_eq!(
+            value_of(new.current().unwrap()),
+            Some(double(4.0)),
+            "PUT op"
+        );
+
+        const SHUT: &str = "US:NEW SHUT 1";
+        let read = src.read_checked(checked_then_reloaded(SHUT).await, ctx.clone());
+        assert!(read.await.is_none(), "GET");
+        let (put, _) = nt_double(5.0);
+        let checked = checked_then_reloaded(SHUT).await;
+        let refused = src
+            .put_value_checked(checked, put.clone(), ctx.clone())
+            .await;
+        assert_eq!(refused.expect_err("PUT").kind, OpErrorKind::Denied);
+        let checked = checked_then_reloaded(SHUT).await;
+        let refused = sink.put(checked, changed, &put, ctx.clone()).await;
+        assert_eq!(refused.expect_err("PUT op").kind, OpErrorKind::Denied);
+        let checked = checked_then_reloaded(SHUT).await;
+        let refused = src.rpc_checked(checked, put.descriptor(), put, ctx.clone());
+        assert_eq!(refused.await.expect_err("RPC").kind, OpErrorKind::Denied);
+        assert_eq!(value_of(new.current().unwrap()), Some(double(4.0)));
+
+        let mut monitor = src
+            .subscribe_seeded(
+                checked_then_reloaded("US:NEW").await,
+                ctx.clone(),
+                Default::default(),
+            )
+            .await
+            .expect("a MONITOR")
+            .expect("an open monitor");
+        let first = match monitor.initial {
+            Some(seed) => seed.value,
+            None => loop {
+                let next = tokio::time::timeout(fact_budget::FACT_BUDGET, monitor.updates.recv());
+                let update = next.await.expect("the first event").expect("an update");
+                if !update.rights_changed {
+                    break update.value.into_owned();
+                }
+            },
+        };
+        assert_eq!(value_of(first), Some(double(1.0)), "MONITOR");
+        assert_eq!(value_of(old.current().unwrap()), Some(double(1.0)));
     }
 
     /// The pvlist must be hot-swappable after the gateway is wrapped

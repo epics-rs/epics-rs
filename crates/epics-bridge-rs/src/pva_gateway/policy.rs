@@ -4,10 +4,11 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use epics_base_rs::server::access_security::{AccessSecurityConfig, parse_acf};
+use parking_lot::Mutex;
 
 use super::channel_cache::ChannelCache;
 use super::error::{GwError, GwResult};
-use super::source::{GatewayChannelSource, ServerPolicy};
+use super::source::{GatewayChannelSource, Installing, ServerPolicy};
 use crate::acf_inp::InpClient;
 use crate::error::BridgeError;
 use crate::pvlist::{PvList, PvListSyntax, parse_pvlist};
@@ -30,6 +31,58 @@ pub struct GatewayPolicy {
     files: PolicyFiles,
     acf: Option<Arc<AccessSecurityConfig>>,
     pvlist: Option<Arc<PvList>>,
+}
+
+/// The order `<prefix>:reload`s take effect in, that of their asking: one
+/// slow to read its files neither holds up a later one nor replaces what
+/// that one installed.
+#[derive(Default)]
+pub(crate) struct Reloads(Mutex<ReloadNumbers>);
+
+/// The number of the last reload asked for, and of the ones the servers'
+/// ACF and pvlist come from.
+#[derive(Default)]
+struct ReloadNumbers {
+    asked: u64,
+    acf: u64,
+    pvlist: u64,
+}
+
+impl Reloads {
+    pub(crate) fn ask(&self) -> u64 {
+        let mut numbers = self.0.lock();
+        numbers.asked += 1;
+        numbers.asked
+    }
+
+    /// Hand the parts of `policy`, loaded by the reload numbered `reload`,
+    /// that no later reload has replaced to every one of `servers`.
+    pub(crate) fn install(
+        &self,
+        reload: u64,
+        policy: &GatewayPolicy,
+        servers: &[ServerPolicy],
+    ) -> Vec<Installing> {
+        fn newest<T>(part: &Option<Arc<T>>, installed: &mut u64, reload: u64) -> Option<Arc<T>> {
+            let part = part.clone().filter(|_| *installed < reload)?;
+            *installed = reload;
+            Some(part)
+        }
+        let mut numbers = self.0.lock();
+        let policy = GatewayPolicy {
+            files: policy.files.clone(),
+            acf: newest(&policy.acf, &mut numbers.acf, reload),
+            pvlist: newest(&policy.pvlist, &mut numbers.pvlist, reload),
+        };
+        servers.iter().map(|s| policy.install_on(s)).collect()
+    }
+
+    /// Whether the last ACF, and the last pvlist, handed to the servers are
+    /// those of the reload numbered `reload`.
+    pub(crate) fn stands(&self, reload: u64) -> (bool, bool) {
+        let numbers = self.0.lock();
+        (numbers.acf == reload, numbers.pvlist == reload)
+    }
 }
 
 impl GatewayPolicy {
@@ -126,18 +179,16 @@ impl GatewayPolicy {
         self.install_on(&source.server_policy()).await;
     }
 
-    /// [`Self::install`] on one server's policy.
-    pub(crate) async fn install_on(&self, policy: &ServerPolicy) {
+    /// [`Self::install`] on one server's policy, handed over by the call
+    /// itself.
+    pub(crate) fn install_on(&self, policy: &ServerPolicy) -> Installing {
         match &self.acf {
-            Some(acf) => {
-                policy
-                    .store(Some(Arc::clone(acf)), self.pvlist.clone())
-                    .await
-            }
+            Some(acf) => policy.store(Some(Arc::clone(acf)), self.pvlist.clone()),
             None => {
                 if let Some(pvlist) = &self.pvlist {
                     policy.set_pvlist(Some(Arc::clone(pvlist)));
                 }
+                Box::pin(std::future::ready(()))
             }
         }
     }

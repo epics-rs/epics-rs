@@ -96,6 +96,7 @@ mod cli_env_timeout;
 mod cli_hyphen_option_values;
 mod cli_monitor_disconnect_stderr;
 mod cli_monitor_separator;
+mod cli_monitor_stalled_stdout;
 mod cli_negative_timeout;
 mod cli_non_finite;
 mod cli_option_order;

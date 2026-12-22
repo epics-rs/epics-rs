@@ -1,15 +1,17 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::SystemTime;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Instant, SystemTime};
 
 use clap::{CommandFactory, FromArgMatches, Parser};
-use epics_base_rs::runtime::sync::broadcast;
+use epics_base_rs::error::CaError;
+use epics_base_rs::runtime::sync::{Notify, broadcast};
+use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{PvString, WallTime};
 use epics_ca_rs::cli::{
     CountPrefix, FloatFormat, FloatStyle, ValueFormat, format_time, format_value_segment,
     name_column, println_named, sevr_to_str, stat_to_str,
 };
-use epics_ca_rs::client::{CaChannel, CaClient, ConnectionEvent, EnumReadback};
+use epics_ca_rs::client::{CaClient, ConnectionEvent, EnumReadback, MonitorHandle};
 use epics_ca_rs::copt::{self, CTool};
 use epics_libcom_rs::cfmt::CFloat;
 
@@ -295,10 +297,9 @@ async fn main() {
     let mut scan = parsed.scan();
     let ca_timeout = scan.timeout("timeout", epics_ca_rs::cli::env_default_timeout());
     let priority = scan.priority("priority");
-    let fmt = Arc::new(args.value_format(&mut scan));
+    let fmt = args.value_format(&mut scan);
     // The `-m <msk>` DBE_* mask + the `-t` timestamp mode, resolved once for
-    // all PVs. `prev_all`/`start` back the relative and incremental timestamp
-    // renderings.
+    // all PVs.
     let mask = parse_event_mask(&mut scan, "event_mask");
     let spec = parse_timestamp_spec(&mut scan, "timestamp_key");
     // End of C's getopt loop: warnings out in command-line order, then `-h` /
@@ -316,10 +317,6 @@ async fn main() {
 
     let client = CaClient::new().await.expect("failed to create CA client");
 
-    let connected_flags: Vec<Arc<AtomicBool>> = pv_names
-        .iter()
-        .map(|_| Arc::new(AtomicBool::new(false)))
-        .collect();
     // `-s` (`floatAsString`): request DBR_TIME_STRING for FLOAT/DOUBLE
     // fields so the server renders the value at record precision
     // (C `camonitor.c:162-166`).
@@ -336,141 +333,6 @@ async fn main() {
         0 => None,
         n => Some(u32::try_from(n).unwrap_or(u32::MAX)),
     };
-    let start = SystemTime::now();
-    // `tsFirst` (`tool_lib.c:40`): the first SERVER stamp seen across all
-    // channels, captured once — the server-relative (`-t sr`) baseline.
-    let first_server = Arc::new(std::sync::Mutex::new(None::<SystemTime>));
-    // `i` (incremental across ALL channels) shares the previous-event
-    // time across PVs; one slot per source.
-    let prev_all_server = Arc::new(std::sync::Mutex::new(None::<SystemTime>));
-    let prev_all_client = Arc::new(std::sync::Mutex::new(None::<SystemTime>));
-
-    // C `camonitor.c:392-395` calls `create_pvs` itself — not the
-    // `connect_pvs` barrier, because camonitor has no all-channels wait —
-    // and returns its code before the event loop starts. The name gate is
-    // the same one, so it lives in the same owner.
-    let channels = match epics_ca_rs::cli::create_pvs(&client, &pv_names, priority) {
-        Ok(channels) => channels,
-        Err(e) => e.exit(),
-    };
-
-    let mut handles = Vec::new();
-    for (i, (pv_name, (channel, conn_rx))) in pv_names.iter().zip(channels).enumerate() {
-        let pv = pv_name.clone();
-        let flag = connected_flags[i].clone();
-        let fmt = fmt.clone();
-        let first_server = first_server.clone();
-        let prev_all_server = prev_all_server.clone();
-        let prev_all_client = prev_all_client.clone();
-        handles.push(tokio::spawn(async move {
-            monitor_pv(
-                channel,
-                conn_rx,
-                pv,
-                flag,
-                fmt,
-                float_as_string,
-                req_count,
-                mask,
-                spec,
-                start,
-                first_server,
-                prev_all_server,
-                prev_all_client,
-            )
-            .await;
-        }));
-    }
-
-    // Initial connection wait (C: ca_pend_event(caTimeout))
-    tokio::time::sleep(epics_ca_rs::cli::timeout_duration(ca_timeout)).await;
-
-    // Print "*** Not connected" for PVs that didn't connect within
-    // the wait window. Mirrors `tool_lib.c::print_time_val_sts` line
-    // 521 — "*** Not connected (PV not found)". Honor `-F`: emit the
-    // field separator between the name and the message, and pad the
-    // name to 30 only with the default space separator. C's full rule
-    // also suppresses padding for an array PV (`nElems > 1`); a
-    // not-connected PV carries no element count here, so we gate on
-    // the separator alone — identical to C for the common scalar /
-    // no-`-#` case.
-    // Taken off `fmt`, which is where `-F` was already resolved through the
-    // owner — re-reading the raw argument here would be a second source for
-    // one C global (`fieldSeparator`).
-    let sep = fmt.field_separator;
-    for (i, pv_name) in pv_names.iter().enumerate() {
-        if !connected_flags[i].load(Ordering::Acquire) {
-            let name_col = name_column(pv_name.as_bytes(), sep == ' ');
-            println_named(
-                &name_col,
-                format_args!("{sep}*** Not connected (PV not found)"),
-            );
-        }
-    }
-
-    for handle in handles {
-        let _ = handle.await;
-    }
-}
-
-/// camonitor's whole timestamp domain is `SystemTime` (it diffs client and
-/// server stamps for `-t r`/`-t i`), so this adapts into the shared
-/// `epicsTimeToStrftime` owner rather than re-implementing its rounding.
-fn format_server_timestamp(ts: SystemTime) -> String {
-    format_time(ts.into())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn monitor_pv(
-    channel: CaChannel,
-    mut conn_rx: broadcast::Receiver<ConnectionEvent>,
-    pv_name: PvString,
-    connected_flag: Arc<AtomicBool>,
-    fmt: Arc<ValueFormat>,
-    float_as_string: bool,
-    req_count: Option<u32>,
-    mask: u16,
-    spec: TimestampSpec,
-    start: SystemTime,
-    first_server: Arc<std::sync::Mutex<Option<SystemTime>>>,
-    prev_all_server: Arc<std::sync::Mutex<Option<SystemTime>>>,
-    prev_all_client: Arc<std::sync::Mutex<Option<SystemTime>>>,
-) {
-    // Per-channel previous timestamps for `-t I`, one per source.
-    let mut prev_chan_server: Option<SystemTime> = None;
-    let mut prev_chan_client: Option<SystemTime> = None;
-    // Per-channel `firstStampPrinted` gate: the leading event of THIS
-    // channel always prints an absolute stamp (C `tool_lib.c:414`).
-    let mut first_printed = false;
-    let pv = pv_name.clone();
-    let flag = connected_flag.clone();
-    let sep = fmt.field_separator;
-    tokio::spawn(async move {
-        while let Ok(evt) = conn_rx.recv().await {
-            match evt {
-                ConnectionEvent::Connected => {
-                    flag.store(true, Ordering::Release);
-                }
-                ConnectionEvent::Disconnected => {
-                    // C `tool_lib.c:515` stamps this line with
-                    // `epicsTimeGetCurrent` through the same formatter.
-                    let now = format_server_timestamp(SystemTime::now());
-                    // C `tool_lib.c::print_time_val_sts` ECA_DISCONN
-                    // branch: `name <sep> ts *** disconnected`. Pad the
-                    // name to 30 only with the default space separator.
-                    // C also suppresses padding for an array PV; the
-                    // disconnect event carries no element count, so we
-                    // gate on the separator alone — identical to C for
-                    // the common scalar case.
-                    let name_col = name_column(pv.as_bytes(), sep == ' ');
-                    println_named(&name_col, format_args!("{sep}{now} *** disconnected"));
-                }
-                _ => {}
-            }
-        }
-    });
-
-    // honour `-m <msk>` via the caller-resolved DBE_* mask.
     // C `camonitor.c:155-162` ALWAYS substitutes an ENUM field's request
     // type (it never reads native DBR_TIME_ENUM): `-n` (`enumAsNr`) →
     // DBR_TIME_INT (the numeric index, `camonitor.c:158`), otherwise
@@ -484,90 +346,310 @@ async fn monitor_pv(
     } else {
         EnumReadback::Label
     };
-    let Ok(mut monitor) = channel
-        .subscribe_with_mask_readback_count(0.0, mask, enum_readback, float_as_string, req_count)
-        .await
-    else {
-        return;
+    let start = SystemTime::now();
+
+    // C `camonitor.c:392-395` calls `create_pvs` itself — not the
+    // `connect_pvs` barrier, because camonitor has no all-channels wait —
+    // and returns its code before the event loop starts. The name gate is
+    // the same one, so it lives in the same owner.
+    let channels = match epics_ca_rs::cli::create_pvs(&client, &pv_names, priority) {
+        Ok(channels) => channels,
+        Err(e) => e.exit(),
     };
-    while let Some(result) = monitor.recv().await {
-        match result {
-            Ok(snap) => {
-                // capture the client receive time as close to
-                // arrival as possible — this is the `c` (client) source,
-                // distinct from the server-supplied `snap.timestamp`.
-                let recv_time = SystemTime::now();
-                // `-t` selects source(s) + rendering kind. `tsFirst`
-                // (the server-relative baseline) is global, so it is
-                // always locked. `IncrAll` shares the previous-event
-                // time across channels; `IncrChan`/the others use the
-                // per-channel slots.
-                let mut fs = first_server.lock().unwrap();
-                let time_seg = if spec.kind == TimestampKind::IncrAll {
-                    let mut ps = prev_all_server.lock().unwrap();
-                    let mut pc = prev_all_client.lock().unwrap();
-                    let mut st = TimestampState {
-                        first_server: &mut fs,
-                        first_printed: &mut first_printed,
-                        prev_server: &mut ps,
-                        prev_client: &mut pc,
-                    };
-                    render_timestamp(spec, snap.timestamp, recv_time, start, &mut st)
-                } else {
-                    let mut st = TimestampState {
-                        first_server: &mut fs,
-                        first_printed: &mut first_printed,
-                        prev_server: &mut prev_chan_server,
-                        prev_client: &mut prev_chan_client,
-                    };
-                    render_timestamp(spec, snap.timestamp, recv_time, start, &mut st)
-                };
-                drop(fs);
-                let enum_strings = snap.enums.as_ref().map(|e| e.strings.as_slice());
-                // C's separator is a PREFIX of the value's items, not a suffix
-                // of the timestamp (`tool_lib.c:481-489`), so `-t n` — whose
-                // timestamp is empty — still prints it.
-                let value_seg = format_value_segment(
-                    &snap.value,
-                    &fmt,
-                    enum_strings,
-                    CountPrefix::IfRequestedOrArray,
-                );
-                let is_scalar = snap.value.count() == 1;
-                let name_col = name_column(pv_name.as_bytes(), is_scalar && sep == ' ');
-                let stat = snap.alarm.status;
-                let sevr = snap.alarm.severity;
-                if stat == 0 && sevr == 0 {
-                    // C `tool_lib.c` line 500: print `<sep><sep>` —
-                    // two empty alarm fields trailing the value.
-                    println_named(
-                        &name_col,
-                        format_args!("{sep}{time_seg}{value_seg}{sep}{sep}"),
-                    );
-                } else {
-                    println_named(
-                        &name_col,
-                        format_args!(
-                            "{sep}{time_seg}{value_seg}{sep}{stat_str}{sep}{sevr_str}",
-                            stat_str = stat_to_str(stat),
-                            sevr_str = sevr_to_str(sevr),
-                        ),
-                    );
+
+    // C's initial wait (`ca_pend_event(caTimeout)`) begins once the channels
+    // are created.
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(
+        epics_ca_rs::cli::timeout_duration(ca_timeout),
+    );
+    let feed = Arc::new(Feed::new(pv_names.len()));
+    let mut connections = Vec::with_capacity(pv_names.len());
+    for (pv, (channel, conn_rx)) in channels.into_iter().enumerate() {
+        connections.push(conn_rx);
+        let feed = feed.clone();
+        tokio::spawn(async move {
+            let Ok(monitor) = channel
+                .subscribe_with_mask_readback_count(
+                    0.0,
+                    mask,
+                    enum_readback,
+                    float_as_string,
+                    req_count,
+                )
+                .await
+            else {
+                return;
+            };
+            feed_updates(monitor, pv, &feed).await;
+        });
+    }
+    tokio::spawn(feed_unconnected(connections, deadline, feed.clone()));
+
+    let mut printer = Printer::new(pv_names, fmt, spec, start);
+    loop {
+        let (pv, event) = feed.next().await;
+        printer.print(pv, event);
+    }
+}
+
+/// camonitor's whole timestamp domain is `SystemTime` (it diffs client and
+/// server stamps for `-t r`/`-t i`), so this adapts into the shared
+/// `epicsTimeToStrftime` owner rather than re-implementing its rounding.
+fn format_server_timestamp(ts: SystemTime) -> String {
+    format_time(ts.into())
+}
+
+/// What one of C's handlers prints a line for.
+#[derive(Debug)]
+enum Event {
+    /// `event_handler` with `ECA_NORMAL`, and when it was received: the `c`
+    /// (client) timestamp source.
+    Value(Box<Snapshot>, SystemTime),
+    /// `connection_handler` with `CA_OP_CONN_DOWN`, and when.
+    Disconnected(SystemTime),
+    /// Not connected once the initial wait was over (`camonitor.c:401-405`).
+    NotConnected,
+}
+
+/// Values of one PV waiting for the printer before the newest is replaced by
+/// a later one.
+const MAX_QUEUED_VALUES: usize = 256;
+
+/// The events of every PV in the order they arrived, for the one printer: C
+/// prints from both its handlers on one thread, so a PV's last line is its
+/// last state however long stdout was blocked. Only a value is ever
+/// replaced, and only by a later one with no disconnect of its PV between.
+struct Feed {
+    queue: Mutex<Queue>,
+    ready: Notify,
+}
+
+struct Queue {
+    events: VecDeque<(usize, Event)>,
+    /// The position of `events[0]` among all events ever queued.
+    front: u64,
+    pvs: Vec<Queued>,
+}
+
+#[derive(Clone, Default)]
+struct Queued {
+    values: usize,
+    /// The position of the newest value, while a later one may replace it.
+    newest: Option<u64>,
+    /// Something of this PV was queued, so it has been connected.
+    heard: bool,
+}
+
+impl Feed {
+    fn new(pvs: usize) -> Self {
+        Self {
+            queue: Mutex::new(Queue {
+                events: VecDeque::new(),
+                front: 0,
+                pvs: vec![Queued::default(); pvs],
+            }),
+            ready: Notify::new(),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().expect("camonitor feed poisoned")
+    }
+
+    fn push(&self, pv: usize, event: Event) {
+        let mut guard = self.lock();
+        let Queue { events, front, pvs } = &mut *guard;
+        let queued = &mut pvs[pv];
+        match &event {
+            Event::Value(..) => {
+                if queued.values >= MAX_QUEUED_VALUES
+                    && let Some(newest) = queued.newest
+                {
+                    events[(newest - *front) as usize].1 = event;
+                    return;
+                }
+                queued.values += 1;
+                queued.newest = Some(*front + events.len() as u64);
+            }
+            Event::Disconnected(_) => queued.newest = None,
+            Event::NotConnected if queued.heard => return,
+            Event::NotConnected => {}
+        }
+        queued.heard = true;
+        events.push_back((pv, event));
+        drop(guard);
+        self.ready.notify_one();
+    }
+
+    fn take(&self) -> Option<(usize, Event)> {
+        let mut queue = self.lock();
+        let (pv, event) = queue.events.pop_front()?;
+        let taken = queue.front;
+        queue.front += 1;
+        if let Event::Value(..) = event {
+            let queued = &mut queue.pvs[pv];
+            queued.values -= 1;
+            queued.newest = queued.newest.filter(|newest| *newest != taken);
+        }
+        Some((pv, event))
+    }
+
+    async fn next(&self) -> (usize, Event) {
+        loop {
+            if let Some(event) = self.take() {
+                return event;
+            }
+            self.ready.notified().await;
+        }
+    }
+}
+
+/// Queue what `monitor` receives for the printer. It never waits for stdout,
+/// so the client's own queue holds nothing back.
+async fn feed_updates(mut monitor: MonitorHandle, pv: usize, feed: &Feed) {
+    while let Some(update) = monitor.recv().await {
+        match update {
+            Ok(snapshot) => feed.push(pv, Event::Value(Box::new(snapshot), SystemTime::now())),
+            Err(CaError::Disconnected) => feed.push(pv, Event::Disconnected(SystemTime::now())),
+            // C `camonitor.c:108-124` `event_handler` prints ONLY when the
+            // status is ECA_NORMAL.
+            Err(_) => {}
+        }
+    }
+}
+
+/// At `deadline`, queue a "Not connected" line for each PV that has never
+/// connected, in argv order. `connections` are the receivers the channels
+/// were created with, so no connect is missed.
+async fn feed_unconnected(
+    connections: Vec<broadcast::Receiver<ConnectionEvent>>,
+    deadline: Instant,
+    feed: Arc<Feed>,
+) {
+    for (pv, mut events) in connections.into_iter().enumerate() {
+        let connected = async {
+            loop {
+                match events.recv().await {
+                    // A receiver lags only on a channel that has connected.
+                    Ok(ConnectionEvent::Connected)
+                    | Err(broadcast::error::RecvError::Lagged(_)) => return,
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Closed) => std::future::pending().await,
                 }
             }
-            Err(_status) => {
-                // C `camonitor.c:108-124` `event_handler` records the status
-                // on the pv and prints ONLY when it is ECA_NORMAL — nothing in
-                // the tool ever reads that status back, so a non-normal event
-                // costs zero bytes of output. The port printed a line here,
-                // which meant every IOC restart emitted a diagnostic C does
-                // not emit (`TST:AI: server reported ECA status 0x00c0` once
-                // the disconnect fan-out started landing here). The lost IOC
-                // *is* reported — on stdout, as C's `*** disconnected` line,
-                // from the connection callback, which is the only place C
-                // reports it.
+        };
+        if tokio::time::timeout_at(deadline.into(), connected)
+            .await
+            .is_err()
+        {
+            feed.push(pv, Event::NotConnected);
+        }
+    }
+}
+
+/// The one writer of stdout, with the state C keeps in `tool_lib.c`'s
+/// globals and its `pv` structs.
+struct Printer {
+    fmt: ValueFormat,
+    spec: TimestampSpec,
+    /// `tsStart`.
+    start: SystemTime,
+    /// `tsFirst` (`tool_lib.c:40`): the first SERVER stamp printed.
+    first_server: Option<SystemTime>,
+    /// `-t i`'s previous event on ANY channel, one slot per source.
+    prev_all_server: Option<SystemTime>,
+    prev_all_client: Option<SystemTime>,
+    pvs: Vec<PrintedPv>,
+}
+
+struct PrintedPv {
+    name: PvString,
+    /// `firstStampPrinted` (`tool_lib.c:414`).
+    first_printed: bool,
+    /// `-t I`'s previous event on THIS channel, one slot per source.
+    prev_server: Option<SystemTime>,
+    prev_client: Option<SystemTime>,
+}
+
+impl Printer {
+    fn new(names: Vec<PvString>, fmt: ValueFormat, spec: TimestampSpec, start: SystemTime) -> Self {
+        Self {
+            fmt,
+            spec,
+            start,
+            first_server: None,
+            prev_all_server: None,
+            prev_all_client: None,
+            pvs: names
+                .into_iter()
+                .map(|name| PrintedPv {
+                    name,
+                    first_printed: false,
+                    prev_server: None,
+                    prev_client: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// C `print_time_val_sts` (`tool_lib.c:500-560`).
+    fn print(&mut self, pv: usize, event: Event) {
+        let sep = self.fmt.field_separator;
+        match event {
+            Event::Value(snapshot, received) => self.print_value(pv, &snapshot, received),
+            Event::Disconnected(at) => {
+                let name_col = name_column(self.pvs[pv].name.as_bytes(), sep == ' ');
+                let now = format_server_timestamp(at);
+                println_named(&name_col, format_args!("{sep}{now} *** disconnected"));
+            }
+            Event::NotConnected => {
+                let name_col = name_column(self.pvs[pv].name.as_bytes(), sep == ' ');
+                println_named(
+                    &name_col,
+                    format_args!("{sep}*** Not connected (PV not found)"),
+                );
             }
         }
+    }
+
+    fn print_value(&mut self, pv: usize, snap: &Snapshot, received: SystemTime) {
+        let sep = self.fmt.field_separator;
+        let pv = &mut self.pvs[pv];
+        let (prev_server, prev_client) = if self.spec.kind == TimestampKind::IncrAll {
+            (&mut self.prev_all_server, &mut self.prev_all_client)
+        } else {
+            (&mut pv.prev_server, &mut pv.prev_client)
+        };
+        let mut state = TimestampState {
+            first_server: &mut self.first_server,
+            first_printed: &mut pv.first_printed,
+            prev_server,
+            prev_client,
+        };
+        let time_seg =
+            render_timestamp(self.spec, snap.timestamp, received, self.start, &mut state);
+        // C's separator is a PREFIX of the value's items, not a suffix
+        // of the timestamp (`tool_lib.c:481-489`), so `-t n` — whose
+        // timestamp is empty — still prints it.
+        let value_seg = format_value_segment(
+            &snap.value,
+            &self.fmt,
+            snap.enums.as_ref().map(|e| e.strings.as_slice()),
+            CountPrefix::IfRequestedOrArray,
+        );
+        let is_scalar = snap.value.count() == 1;
+        let name_col = name_column(pv.name.as_bytes(), is_scalar && sep == ' ');
+        let (stat, sevr) = (snap.alarm.status, snap.alarm.severity);
+        // C `tool_lib.c:500`: no alarm prints two empty alarm fields.
+        let (stat_str, sevr_str) = if stat == 0 && sevr == 0 {
+            ("", "")
+        } else {
+            (stat_to_str(stat), sevr_to_str(sevr))
+        };
+        println_named(
+            &name_col,
+            format_args!("{sep}{time_seg}{value_seg}{sep}{stat_str}{sep}{sevr_str}"),
+        );
     }
 }
 
@@ -847,10 +929,12 @@ mod tests {
         assert_eq!(u.len(), 2193);
     }
     use super::{
-        Args, TOOL, TimestampKind, TimestampSpec, TimestampState, parse_event_mask,
-        parse_timestamp_spec, render_timestamp,
+        Args, Event, Feed, MAX_QUEUED_VALUES, TOOL, TimestampKind, TimestampSpec, TimestampState,
+        parse_event_mask, parse_timestamp_spec, render_timestamp,
     };
     use clap::CommandFactory;
+    use epics_base_rs::server::snapshot::Snapshot;
+    use epics_base_rs::types::EpicsValue;
     use std::time::{Duration, SystemTime};
 
     /// The real command line, parsed by the real spec — the only way to reach a
@@ -1229,27 +1313,107 @@ mod tests {
         assert_eq!(second, format!("{}{}", srv_diff(3.0), cli_diff(10.0)));
     }
 
-    /// `monitor_pv` decides "*** Not connected" from the receiver it is
-    /// handed, so it must be the one `create_pvs` made with the channel. The
-    /// monitor starts only after the connect is over (`wait_connected`, then
-    /// a second `WaitConnected` the coordinator answers after the handler
-    /// that sent `Connected`), the window a slow first `await` used to open:
-    /// a receiver taken now holds nothing, and a `monitor_pv` that subscribed
-    /// for itself would never set the flag.
+    fn value(v: i32) -> Event {
+        let snapshot = Snapshot::new(EpicsValue::Long(v), 0, 0, SystemTime::UNIX_EPOCH);
+        Event::Value(Box::new(snapshot), SystemTime::UNIX_EPOCH)
+    }
+
+    /// What `feed` holds, as `(pv, Some(value))`, or `None` for a line of no
+    /// value.
+    fn drain(feed: &Feed) -> Vec<(usize, Option<EpicsValue>)> {
+        std::iter::from_fn(|| feed.take())
+            .map(|(pv, event)| match event {
+                Event::Value(snapshot, _) => (pv, Some(snapshot.value)),
+                Event::Disconnected(_) | Event::NotConnected => (pv, None),
+            })
+            .collect()
+    }
+
+    /// The PVs share one order, so a disconnect stays behind the values that
+    /// came before it on any of them.
+    #[test]
+    fn the_feed_keeps_the_arrival_order_across_pvs() {
+        let feed = Feed::new(2);
+        feed.push(0, value(1));
+        feed.push(1, value(2));
+        feed.push(0, value(3));
+        feed.push(0, Event::Disconnected(SystemTime::UNIX_EPOCH));
+        feed.push(1, value(4));
+        let long = |v| Some(EpicsValue::Long(v));
+        assert_eq!(
+            drain(&feed),
+            [
+                (0, long(1)),
+                (1, long(2)),
+                (0, long(3)),
+                (0, None),
+                (1, long(4))
+            ]
+        );
+    }
+
+    /// At the bound a value replaces the newest one queued of its PV, and
+    /// never one queued before a disconnect. No disconnect is dropped,
+    /// whatever their number.
+    #[test]
+    fn a_full_feed_drops_values_and_no_disconnect() {
+        let feed = Feed::new(2);
+        let full = MAX_QUEUED_VALUES as i32;
+        for v in 0..full {
+            feed.push(0, value(v));
+        }
+        feed.push(1, value(-1));
+        feed.push(0, value(full));
+        feed.push(0, value(full + 1));
+        for outage in 0..100 {
+            feed.push(0, Event::Disconnected(SystemTime::UNIX_EPOCH));
+            feed.push(0, value(1000 + 2 * outage));
+            feed.push(0, value(1001 + 2 * outage));
+        }
+
+        let lines = drain(&feed);
+        let long = |v| Some(EpicsValue::Long(v));
+        let mut want: Vec<_> = (0..full - 1).map(|v| (0, long(v))).collect();
+        want.push((0, long(full + 1)));
+        want.push((1, long(-1)));
+        for outage in 0..100 {
+            want.push((0, None));
+            want.push((0, long(1001 + 2 * outage)));
+        }
+        assert_eq!(lines, want);
+
+        // Drained, it queues each value again.
+        feed.push(0, value(1));
+        feed.push(0, value(2));
+        assert_eq!(drain(&feed), [(0, long(1)), (0, long(2))]);
+    }
+
+    /// "Not connected" is decided at the deadline, by when the PV's first
+    /// line may already be queued.
+    #[test]
+    fn a_pv_heard_of_is_never_queued_as_not_connected() {
+        let feed = Feed::new(2);
+        feed.push(0, value(1));
+        feed.push(0, Event::NotConnected);
+        feed.push(1, Event::NotConnected);
+        assert_eq!(drain(&feed), [(0, Some(EpicsValue::Long(1))), (1, None)]);
+    }
+
+    /// "*** Not connected" is decided from the receiver `create_pvs` made
+    /// with the channel, so a connect over before anything looked at it
+    /// counts. One taken now holds nothing.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
-    async fn monitor_pv_counts_a_connect_that_beat_it() {
+    async fn a_connect_that_beat_the_wait_counts() {
         let Some([port]) =
             named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
         else {
             return;
         };
         use epics_base_rs::runtime::sync::broadcast::error::TryRecvError;
-        use epics_ca_rs::EpicsValue;
         use epics_ca_rs::client::{CaClient, CaClientConfig};
         use epics_ca_rs::server::CaServer;
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
 
         let server = CaServer::builder()
             .port(port)
@@ -1263,52 +1427,33 @@ mod tests {
             .await
             .expect("CA client");
 
-        let (channel, conn_rx) = epics_ca_rs::cli::create_pvs(&client, &["CAMON:PIN".into()], 0)
-            .expect("a creatable name")
-            .pop()
-            .unwrap();
+        let names = ["CAMON:PIN".into(), "CAMON:ABSENT".into()];
+        let (channels, connections): (Vec<_>, Vec<_>) =
+            epics_ca_rs::cli::create_pvs(&client, &names, 0)
+                .expect("creatable names")
+                .into_iter()
+                .unzip();
+        // `wait_connected`, then a second `WaitConnected` the coordinator
+        // answers after the handler that sent `Connected`.
         for _ in 0..2 {
-            channel
+            channels[0]
                 .wait_connected(fact_budget::FACT_BUDGET)
                 .await
                 .expect("connects");
         }
         assert_eq!(
-            channel.connection_events().try_recv(),
+            channels[0].connection_events().try_recv(),
             Err(TryRecvError::Empty),
             "a receiver taken after the connect holds nothing"
         );
 
-        let flag = Arc::new(AtomicBool::new(false));
-        let m = matches_of(&["CAMON:PIN"]);
-        let fmt = <Args as clap::FromArgMatches>::from_arg_matches(&m)
-            .unwrap()
-            .value_format(&mut TOOL.scan(&m));
-        let task = tokio::spawn(super::monitor_pv(
-            channel,
-            conn_rx,
-            "CAMON:PIN".into(),
-            flag.clone(),
-            Arc::new(fmt),
-            false,
-            None,
-            mask_of(&[]),
-            spec_of(&[]),
-            SystemTime::now(),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-        ));
-        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while !flag.load(Ordering::Acquire) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "monitor_pv missed the connect: camonitor would print \
-                 \"*** Not connected (PV not found)\" for a connected PV"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        task.abort();
+        let feed = Arc::new(Feed::new(2));
+        super::feed_unconnected(connections, std::time::Instant::now(), feed.clone()).await;
+        assert_eq!(
+            drain(&feed),
+            [(1, None)],
+            "only the PV that never connected is reported"
+        );
     }
 }
 

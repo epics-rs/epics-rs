@@ -9,7 +9,7 @@
 #![cfg(all(feature = "discovery-dns-update", tokio_backend))]
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -21,8 +21,11 @@ use epics_ca_rs::discovery::{DnsRegistration, DnsUpdater, TsigAlgo, TsigKey, Zon
 use epics_ca_rs::server::CaServer;
 use fact_budget::FACT_BUDGET;
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
-use hickory_proto::rr::rdata::{A, SRV};
-use hickory_proto::rr::{DNSClass, Name, RData, Record};
+use hickory_proto::rr::dnssec::rdata::DNSSECRData;
+use hickory_proto::rr::dnssec::rdata::tsig::{TSIG, make_tsig_record, message_tbs};
+use hickory_proto::rr::dnssec::tsig::TSigner;
+use hickory_proto::rr::rdata::{A, AAAA, NS, SOA, SRV, TXT};
+use hickory_proto::rr::{DNSClass, Name, RData, Record, RecordType};
 use named_port::HeldPort;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -32,7 +35,8 @@ use tokio::sync::Notify;
 /// response code of each request, and on `None` the connection closes without
 /// a reply; the zone changes only on NOERROR. [`DnsServer::start_polled`] may
 /// also leave a request, and those after it on its connection, for later, with
-/// `Poll::Pending`; it is asked again on `ask_again`.
+/// `Poll::Pending`; it is asked again on `ask_again`. `sends` makes the messages
+/// that are sent for a request of the reply to it.
 struct DnsServer {
     addr: SocketAddr,
     zone: Arc<Mutex<Vec<Record>>>,
@@ -50,6 +54,13 @@ impl DnsServer {
     async fn start_polled(
         answer: impl Fn(&Message) -> Poll<Option<ResponseCode>> + Send + Sync + 'static,
     ) -> Self {
+        Self::start_sending(answer, |_, reply| vec![bytes(&reply)]).await
+    }
+
+    async fn start_sending(
+        answer: impl Fn(&Message) -> Poll<Option<ResponseCode>> + Send + Sync + 'static,
+        sends: impl Fn(&Message, Message) -> Vec<Vec<u8>> + Send + Sync + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("DNS server bind");
@@ -61,7 +72,7 @@ impl DnsServer {
         };
         let (zone, requests) = (server.zone.clone(), server.requests.clone());
         let ask_again = server.ask_again.clone();
-        let answer = Arc::new(answer);
+        let (answer, sends) = (Arc::new(answer), Arc::new(sends));
         tokio::spawn(async move {
             while let Ok((conn, _)) = listener.accept().await {
                 tokio::spawn(serve(
@@ -69,6 +80,7 @@ impl DnsServer {
                     zone.clone(),
                     requests.clone(),
                     Arc::clone(&answer),
+                    Arc::clone(&sends),
                     ask_again.clone(),
                 ));
             }
@@ -96,11 +108,40 @@ fn line(r: &Record) -> String {
 }
 
 /// Each message on the wire is a 2-byte length, then the message.
+async fn read_request(conn: &mut TcpStream) -> Option<Message> {
+    let len = conn.read_u16().await.ok()?;
+    let mut body = vec![0u8; len.into()];
+    conn.read_exact(&mut body).await.expect("read a request");
+    Some(Message::from_vec(&body).expect("decode a request"))
+}
+
+fn bytes(message: &Message) -> Vec<u8> {
+    message.to_vec().expect("encode a message")
+}
+
+async fn send(conn: &mut TcpStream, reply: &[u8]) {
+    // The client may be gone; what it sent before that still counts.
+    let _ = conn.write_u16(reply.len() as u16).await;
+    let _ = conn.write_all(reply).await;
+}
+
+fn reply_to(request: &Message, code: ResponseCode) -> Message {
+    let mut reply = Message::new();
+    reply
+        .set_id(request.id())
+        .set_message_type(MessageType::Response)
+        .set_op_code(request.op_code())
+        .set_response_code(code)
+        .add_queries(request.queries().iter().cloned());
+    reply
+}
+
 async fn serve(
     mut conn: TcpStream,
     zone: Arc<Mutex<Vec<Record>>>,
     requests: Arc<Mutex<Vec<Message>>>,
     answer: Arc<impl Fn(&Message) -> Poll<Option<ResponseCode>>>,
+    sends: Arc<impl Fn(&Message, Message) -> Vec<Vec<u8>>>,
     ask_again: Arc<Notify>,
 ) {
     while let Ok(len) = conn.read_u16().await {
@@ -115,7 +156,7 @@ async fn serve(
                 Poll::Pending => asked_again.await,
             }
         };
-        let mut reply = Message::new();
+        let (mut answers, mut authority) = (Vec::new(), Vec::new());
         if code == Some(ResponseCode::NoError) {
             let mut zone = zone.lock().unwrap();
             if request.op_code() == OpCode::Update {
@@ -123,11 +164,19 @@ async fn serve(
             } else {
                 let asked = request.queries()[0].clone();
                 let of_name = zone.iter().filter(|r| r.name() == asked.name());
-                if of_name.clone().next().is_none() {
+                // A server for the zone only, asked for a name delegated by it.
+                let delegation = |r: &&Record| {
+                    r.record_type() == RecordType::NS && r.name().zone_of(asked.name())
+                };
+                authority.extend(zone.iter().filter(delegation).cloned());
+                if of_name.clone().next().is_none() && authority.is_empty() {
                     code = Some(ResponseCode::NXDomain);
                 }
                 let found = of_name.filter(|r| r.record_type() == asked.query_type());
-                reply.add_answers(found.cloned());
+                answers.extend(found.cloned());
+                if answers.is_empty() && authority.is_empty() {
+                    authority.push(start_of(asked.name().base_name()));
+                }
             }
         }
         reply
@@ -136,12 +185,20 @@ async fn serve(
             .set_op_code(request.op_code())
             .add_queries(request.queries().iter().cloned());
         let Some(code) = code else { return };
-        reply.set_response_code(code);
-        let reply = reply.to_vec().expect("encode a reply");
-        // The client may be gone; what it sent before that still counts.
-        let _ = conn.write_u16(reply.len() as u16).await;
-        let _ = conn.write_all(&reply).await;
+        let mut reply = reply_to(&request, code);
+        reply.add_answers(answers);
+        reply.add_name_servers(authority);
+        for message in sends(&request, reply) {
+            send(&mut conn, &message).await;
+        }
     }
+}
+
+/// The record with which a server proves that a name in the zone has no record
+/// of a type (RFC 2308 2.2).
+fn start_of(zone: Name) -> Record {
+    let soa = SOA::new(zone.clone(), zone.clone(), 1, 60, 60, 60, 60);
+    Record::from_rdata(zone, 60, RData::SOA(soa))
 }
 
 /// RFC 2136. The only prerequisite any test sends is "RRset does not exist"
@@ -481,35 +538,210 @@ async fn a_registration_replaces_the_srv_record_with_the_zone_twice_in_its_host(
 /// own port is one that this registration replaces.
 #[tokio::test]
 async fn the_record_of_our_own_port_with_the_zone_twice_goes_without_an_address() {
-    let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
-    let (own, ended) = (HeldPort::udp(), HeldPort::udp());
     let (host, doubled) = (
         "motor-host.test.local.",
         "motor-host.test.local.test.local.",
     );
-    let old = [own.port, ended.port].map(|port| srv(0, port, doubled));
-    dns.zone.lock().unwrap().extend(old);
+    let text = RData::TXT(TXT::new(vec!["no address".into()]));
+    let text = Record::from_rdata(doubled.parse().unwrap(), 60, text);
+    // The server answers NXDOMAIN, or that the name has other records only.
+    for of_doubled in [None, Some(text)] {
+        let dns = DnsServer::start(|_| Some(ResponseCode::NoError)).await;
+        let (own, ended) = (HeldPort::udp(), HeldPort::udp());
+        let old = [own.port, ended.port].map(|port| srv(0, port, doubled));
+        dns.zone.lock().unwrap().extend(old);
+        dns.zone.lock().unwrap().extend(of_doubled);
 
-    let seen = Seen::default();
-    let _log = tracing::subscriber::set_default(seen.clone());
-    let _updater = DnsUpdater::register(DnsRegistration {
-        host: host.into(),
-        port: own.port,
-        ..registration(&dns)
-    })
-    .await
-    .unwrap();
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let _updater = DnsUpdater::register(DnsRegistration {
+            host: host.into(),
+            port: own.port,
+            ..registration(&dns)
+        })
+        .await
+        .unwrap();
 
-    until("the other port's record is judged", &seen, || {
-        seen.logged(&["INFO", "kept an SRV record", &ended.port.to_string()])
-    })
-    .await;
-    let mut expected = vec![
-        (own.port, host.to_owned()),
-        (ended.port, doubled.to_owned()),
-    ];
-    expected.sort();
-    assert_eq!(srvs(&dns), expected);
+        until("the other port's record is judged", &seen, || {
+            seen.logged(&["INFO", "kept an SRV record", &ended.port.to_string()])
+        })
+        .await;
+        let mut expected = vec![
+            (own.port, host.to_owned()),
+            (ended.port, doubled.to_owned()),
+        ];
+        expected.sort();
+        assert_eq!(srvs(&dns), expected);
+    }
+}
+
+/// With a zone of one label, a host may well have the zone's name in its own.
+/// It is on this machine here, so nothing but its address tells it is another.
+#[tokio::test]
+async fn a_host_whose_name_has_the_zone_twice_keeps_its_records() {
+    let (host, other) = ("h.lab.", "h.lab.lab.");
+    let v6 = RData::AAAA(AAAA(Ipv6Addr::LOCALHOST));
+    let v6 = Record::from_rdata(other.parse().unwrap(), 60, v6);
+    let v4 = address(other, Ipv4Addr::LOCALHOST);
+    let ns = RData::NS(NS("ns.lab.".parse().unwrap()));
+    let delegated = Record::from_rdata("lab.lab.".parse().unwrap(), 60, ns);
+    let refused = Poll::Ready(Some(ResponseCode::Refused));
+    for (of_other, answer, answered) in [
+        (Some(v4), None, true),
+        (Some(v6), None, true),
+        (Some(delegated), None, false),
+        (None, Some((RecordType::A, refused)), false),
+        (None, Some((RecordType::AAAA, refused)), false),
+        (None, Some((RecordType::A, Poll::Ready(None))), false),
+        (None, Some((RecordType::A, Poll::Pending)), false),
+    ] {
+        let case = format!("{of_other:?} {answer:?}");
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let dns = DnsServer::start_polled(move |request| {
+            let asked = request.queries()[0].clone();
+            match answer {
+                Some((of, answer))
+                    if asked.query_type() == of && asked.name().to_string() == other =>
+                {
+                    answer
+                }
+                _ => Poll::Ready(Some(ResponseCode::NoError)),
+            }
+        })
+        .await;
+        let (own, ended) = (HeldPort::udp(), HeldPort::udp());
+        let srv = |port, host| {
+            let mut record = srv(0, port, host);
+            record.set_name("motor-ioc._epics-ca._tcp.lab.".parse().unwrap());
+            record
+        };
+        dns.zone.lock().unwrap().extend([
+            address(host, Ipv4Addr::LOCALHOST),
+            srv(ended.port, host),
+            srv(own.port, other),
+            srv(ended.port, other),
+        ]);
+        dns.zone.lock().unwrap().extend(of_other);
+
+        let _updater = DnsUpdater::register(DnsRegistration {
+            zone: "lab.".into(),
+            host: host.into(),
+            port: own.port,
+            ..registration(&dns)
+        })
+        .await
+        .unwrap();
+        if let Some((_, Poll::Pending)) = answer {
+            // The question is given up after 5 s.
+            until("the question", &seen, || {
+                count(&dns, |r| r.queries()[0].name().to_string() == other) > 0
+            })
+            .await;
+            tokio::time::pause();
+            until("no answer", &seen, || seen.logged(&["no answer in time"])).await;
+            tokio::time::resume();
+        }
+
+        until("our own old record is gone", &seen, || {
+            seen.logged(&["INFO", "deleted the SRV record of an earlier run"])
+        })
+        .await;
+        let mut expected = vec![
+            (own.port, host.to_owned()),
+            (own.port, other.to_owned()),
+            (ended.port, other.to_owned()),
+        ];
+        expected.sort();
+        assert_eq!(srvs(&dns), expected, "{case}");
+        let said = seen.logged(&["WARN", "kept the SRV records", other, "DNS server"]);
+        assert_eq!(said, !answered, "{case}");
+        let said = seen.logged(&["INFO", "kept the SRV records", other, "has an address"]);
+        assert_eq!(said, answered, "{case}");
+    }
+}
+
+/// An empty answer says that there is no such record only if it is whole and
+/// has the SOA record.
+#[tokio::test]
+async fn an_answer_that_does_not_prove_there_is_no_record_deletes_none() {
+    let (host, doubled) = (
+        "motor-host.test.local.",
+        "motor-host.test.local.test.local.",
+    );
+    let v6 = RData::AAAA(AAAA(Ipv6Addr::LOCALHOST));
+    let v6 = Record::from_rdata(doubled.parse().unwrap(), 60, v6);
+    let cut_short: fn(&mut Message) = |reply| {
+        let mut answers = reply.take_answers();
+        answers.pop();
+        reply.add_answers(answers).set_truncated(true);
+    };
+    let unproven: fn(&mut Message) = |reply| {
+        reply.take_answers();
+        reply.take_name_servers();
+        reply.set_response_code(ResponseCode::NoError);
+    };
+    for (name, of, of_doubled) in [
+        (INSTANCE, RecordType::SRV, None),
+        (doubled, RecordType::A, None),
+        (doubled, RecordType::A, Some(&v6)),
+        (doubled, RecordType::AAAA, None),
+        (doubled, RecordType::AAAA, Some(&v6)),
+        (host, RecordType::A, None),
+    ] {
+        for (says, edit) in [("is cut short", cut_short), ("does not say", unproven)] {
+            let case = format!("{name} {of} {of_doubled:?} {says}");
+            let seen = Seen::default();
+            let _log = tracing::subscriber::set_default(seen.clone());
+            let dns = DnsServer::start_sending(
+                |_| Poll::Ready(Some(ResponseCode::NoError)),
+                move |request, mut reply| {
+                    let asked = &request.queries()[0];
+                    if asked.name().to_string() == name && asked.query_type() == of {
+                        edit(&mut reply);
+                    }
+                    vec![bytes(&reply)]
+                },
+            )
+            .await;
+            let (own, ended) = (HeldPort::udp(), HeldPort::udp());
+            dns.zone.lock().unwrap().extend([
+                address(host, Ipv4Addr::LOCALHOST),
+                // Another machine's, where no port can be judged.
+                address(host, Ipv4Addr::new(192, 0, 2, 1)),
+                srv(0, ended.port, host),
+                srv(0, own.port, doubled),
+                srv(0, ended.port, doubled),
+            ]);
+            dns.zone.lock().unwrap().extend(of_doubled.cloned());
+
+            let _updater = DnsUpdater::register(DnsRegistration {
+                host: host.into(),
+                port: own.port,
+                ..registration(&dns)
+            })
+            .await
+            .unwrap();
+
+            until(&case, &seen, || {
+                let judged = seen.logged(&["INFO", "kept an SRV record", &ended.port.to_string()]);
+                seen.logged(&["WARN", "DNS server", says]) && (judged || name != doubled)
+            })
+            .await;
+            let mut expected = vec![
+                (own.port, host.to_owned()),
+                (own.port, doubled.to_owned()),
+                (ended.port, host.to_owned()),
+                (ended.port, doubled.to_owned()),
+            ];
+            expected.sort();
+            if name == host {
+                // Our own port's record is replaced before the host is asked for.
+                expected.retain(|record| *record != (own.port, doubled.to_owned()));
+            }
+            assert_eq!(srvs(&dns), expected, "{case}");
+        }
+    }
 }
 
 /// `motor-host.bl2` may be a host in the zone as well as a full name.
@@ -696,6 +928,15 @@ async fn a_port_can_be_bound_while_its_record_is_judged() {
 /// registration changes nothing in the zone, where the record still is.
 #[tokio::test]
 async fn an_ioc_that_takes_its_port_during_the_delete_keeps_its_record() {
+    for old_host in [
+        "motor-host.test.local.",
+        "motor-host.test.local.test.local.",
+    ] {
+        an_ioc_takes_its_port_during_the_delete(old_host).await;
+    }
+}
+
+async fn an_ioc_takes_its_port_during_the_delete(old_host: &str) {
     let ended = HeldPort::udp();
     let port = ended.port;
     let restarted = Mutex::new(None);
@@ -710,7 +951,7 @@ async fn an_ioc_that_takes_its_port_during_the_delete_keeps_its_record() {
     })
     .await;
     let host = "motor-host.test.local.";
-    let records = [address(host, Ipv4Addr::LOCALHOST), srv(0, port, host)];
+    let records = [address(host, Ipv4Addr::LOCALHOST), srv(0, port, old_host)];
     dns.zone.lock().unwrap().extend(records);
 
     let _updater = DnsUpdater::register(registration(&dns)).await.unwrap();
@@ -720,7 +961,7 @@ async fn an_ioc_that_takes_its_port_during_the_delete_keeps_its_record() {
     })
     .await;
     until("the record is back", &Seen::default(), || {
-        srvs(&dns).contains(&(port, host.to_owned()))
+        srvs(&dns).contains(&(port, old_host.to_owned()))
     })
     .await;
 }

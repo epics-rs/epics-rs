@@ -454,9 +454,10 @@ impl Registration {
     /// a port that nothing there holds any more. The rest are other IOCs'.
     ///
     /// Up to 0.38.2 the zone was added to the full name of a host in it too, so
-    /// ours may be there under that name as well. At our own port that record is
-    /// one we have replaced. With the zone added to a name outside it, such as
-    /// `ioc7.bl2.`, the record may be the right one of a host in the zone.
+    /// ours may be there under that name as well, unless another host has the
+    /// name. At our own port that record is one we have replaced. With the zone
+    /// added to a name outside it, such as `ioc7.bl2.`, the record may be the
+    /// right one of a host in the zone.
     async fn delete_stale(
         &self,
         unanswered: &mut Option<Sent>,
@@ -465,19 +466,40 @@ impl Registration {
         let Some(RData::SRV(own)) = self.srv.data() else {
             unreachable!("made from SRV rdata")
         };
-        let in_zone = self.zone.zone_of(own.target());
-        let doubled = in_zone.then(|| own.target().clone().append_domain(&self.zone));
-        let doubled = doubled.and_then(Result::ok);
-        let mut replaced = Vec::new();
-        let mut records = self.lookup(self.srv.name(), RecordType::SRV).await?;
-        records.retain(|record| match record.data() {
-            Some(RData::SRV(srv)) => {
+        let found = self.lookup(self.srv.name(), RecordType::SRV).await?;
+        let at = |target: &Name| {
+            let ours = |record: &&Record| {
                 record.name() == self.srv.name()
-                    && srv.port() != own.port()
-                    && *srv == SRV::new(0, 0, srv.port(), own.target().clone())
+                    && matches!(record.data(), Some(RData::SRV(srv))
+                        if *srv == SRV::new(0, 0, srv.port(), target.clone()))
+            };
+            found.iter().filter(ours).cloned().collect::<Vec<_>>()
+        };
+        let mut doubled = Vec::new();
+        if self.zone.zone_of(own.target())
+            && let Ok(name) = own.target().clone().append_domain(&self.zone)
+        {
+            doubled = at(&name);
+            if !doubled.is_empty() && self.may_be_a_host(&name).await {
+                doubled.clear();
             }
+        }
+        let on_own_port = |record: &Record| match record.data() {
+            Some(RData::SRV(srv)) => srv.port() == own.port(),
             _ => false,
-        });
+        };
+        let mut records = at(own.target());
+        records.retain(|record| !on_own_port(record));
+        let (replaced, old): (Vec<_>, Vec<_>) = doubled.into_iter().partition(on_own_port);
+        records.extend(old);
+        if !replaced.is_empty() {
+            let mut update = self.update();
+            update.add_updates(replaced.iter().map(deletion));
+            self.accepted(self.ask(update, None).await?)?;
+            for record in &replaced {
+                tracing::info!(%record, "DNS UPDATE: deleted the SRV record of an earlier run");
+            }
+        }
         if records.is_empty() {
             return Ok(());
         }
@@ -535,6 +557,27 @@ impl Registration {
         Ok(())
     }
 
+    /// Whether the server has an address of `name` or does not say.
+    async fn may_be_a_host(&self, name: &Name) -> bool {
+        for of in [RecordType::A, RecordType::AAAA] {
+            match self.lookup(name, of).await {
+                Ok(answers) if answers.is_empty() => {}
+                Ok(_) => {
+                    tracing::info!(host = %name,
+                        "DNS UPDATE: kept the SRV records of another host, which has an address");
+                    return true;
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, host = %name,
+                        "DNS UPDATE: kept the SRV records of what may be another host");
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// No records only if the server says in full that there are none.
     async fn lookup(&self, name: &Name, of: RecordType) -> Result<Vec<Record>, ClientError> {
         let mut lookup = Message::new();
         // The host may be in a zone that the server only resolves.
@@ -542,10 +585,20 @@ impl Registration {
         lookup.add_query(Query::query(name.clone(), of));
         let mut reply = self.ask(lookup, None).await?;
         let answers = reply.take_answers();
-        match reply.response_code() {
-            ResponseCode::NXDomain => Ok(Vec::new()),
-            _ => self.accepted(reply).map(|()| answers),
-        }
+        let authority = reply.name_servers();
+        let proves_none = authority.iter().any(|r| r.record_type() == RecordType::SOA);
+        let how = match reply.response_code() {
+            ResponseCode::NoError | ResponseCode::NXDomain if reply.truncated() => {
+                format!("its answer for {name} is cut short")
+            }
+            ResponseCode::NXDomain => return Ok(Vec::new()),
+            // RFC 2308 2.2: without the SOA record it may be a referral.
+            ResponseCode::NoError if answers.is_empty() && !proves_none => {
+                format!("does not say whether {name} has {of} records")
+            }
+            _ => return Ok(self.accepted(reply).map(|()| answers)?),
+        };
+        Err(self.failed(Cause::Silent, how))?
     }
 
     fn addition(&self) -> Message {

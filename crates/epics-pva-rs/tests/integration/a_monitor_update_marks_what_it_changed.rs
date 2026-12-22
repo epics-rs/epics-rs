@@ -1,6 +1,5 @@
-//! A monitor's first update is a complete snapshot that marks nothing; a
-//! later one marks exactly the leaves the server changed, and its value keeps
-//! every leaf it did not change.
+//! Every monitor update marks exactly the leaves the server sent, the first
+//! included, and a later one's value keeps every leaf it did not change.
 
 #![cfg(test)]
 #![cfg(feature = "client")]
@@ -14,7 +13,7 @@ async fn a_monitor_update_marks_what_it_changed() {
     use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
     use epics_pva_rs::nt::NTScalar;
     use epics_pva_rs::proto::BitSet;
-    use epics_pva_rs::pvdata::{PvField, ScalarType, ScalarValue};
+    use epics_pva_rs::pvdata::{PvField, ScalarType, ScalarValue, Value};
     use epics_pva_rs::server_native::{PvaServer, SharedPV, SharedSource};
     use parking_lot::Mutex;
 
@@ -34,20 +33,11 @@ async fn a_monitor_update_marks_what_it_changed() {
     };
 
     let desc = NTScalar::new(ScalarType::Double).build();
-    let mut initial = epics_pva_rs::pvdata::encode::default_value_for(&desc);
-    let PvField::Structure(s) = &mut initial else {
-        panic!("NTScalar is a structure");
-    };
-    s.set("value", PvField::Scalar(ScalarValue::Double(1.0)));
-    let Some(PvField::Structure(alarm)) = s.get_field_mut("alarm") else {
-        panic!("NTScalar has an alarm");
-    };
-    alarm.set(
-        "message",
-        PvField::Scalar(ScalarValue::String("start".into())),
-    );
+    let mut initial = Value::create_from(desc.clone());
+    initial.set("value", 1.0).unwrap();
+    initial.set("alarm.message", "start").unwrap();
     let pv = SharedPV::build_mailbox();
-    pv.open(desc.clone(), initial).expect("open");
+    pv.open_value(initial).expect("open");
     let source = SharedSource::new();
     source.add(PV, pv.clone());
     let server = PvaServer::isolated(Arc::new(source)).expect("isolated server");
@@ -98,7 +88,14 @@ async fn a_monitor_update_marks_what_it_changed() {
 
     let seen = seen.lock();
     let (first, first_marks) = &seen[0];
-    assert_eq!(*first_marks, None, "a snapshot marks nothing");
+    assert_eq!(
+        *first_marks,
+        Some(HashSet::from([
+            "value".to_string(),
+            "alarm.message".to_string()
+        ])),
+        "the first update marks the leaves the server sent"
+    );
     assert_eq!(leaf(first, "value"), Some(ScalarValue::Double(1.0)));
     let (second, second_marks) = &seen[1];
     assert_eq!(

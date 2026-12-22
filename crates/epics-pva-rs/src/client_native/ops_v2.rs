@@ -2377,15 +2377,12 @@ pub enum MonitorEvent {
     /// like pvxs (`tools/monitor.cpp:152`).
     Connected { peer: std::net::SocketAddr },
     /// Server pushed a value update. `value` is the full prior-merged
-    /// snapshot; `marked` carries the leaf paths the server flagged
-    /// changed in *this* update — the decoded changed `BitSet` resolved
-    /// to dotted leaf paths (the shape `format::format_value`'s `marked`
-    /// argument expects). It is `None` on the first update of a connect
-    /// cycle (a complete snapshot, no prior to delta against) so a delta
-    /// renderer shows every leaf, then `Some(set)` on later updates so it
-    /// prints only the changed leaves. pvxs renders a monitor delta from
-    /// the update's own marked set (`Value::imarked()`, datafmt.cpp:112-120;
-    /// the first monitor post is a full value).
+    /// snapshot; `marked` is what the server marked in *this* update, as
+    /// the dotted paths `format::format_value` takes: every leaf sent, and
+    /// each structure marked by its own bit, the top one as `""`, which
+    /// stands for the whole value. It is `Some` for every update, the first
+    /// of a connect cycle included: a server need not mark every field
+    /// there, and one never marked has its type's default in `value`.
     Data {
         intro: Arc<FieldDesc>,
         value: PvField,
@@ -3500,7 +3497,7 @@ where
             (callback.lock())(MonitorEvent::Data {
                 intro: Arc::clone(intro),
                 value: value.clone(),
-                marked: marks.paths(),
+                marked: Some(marks.paths()),
             });
         };
         run_monitor_loop(
@@ -3936,7 +3933,6 @@ where
         td: &MonitorTeardown<'_>,
     ) -> Result<FrameStep, PvaError> {
         let intro: &FieldDesc = shared;
-        let first = self.value.is_none();
         let value = self
             .value
             .get_or_insert_with(|| crate::pvdata::encode::default_value_for(intro));
@@ -3952,21 +3948,8 @@ where
                 overrun,
                 last,
             }) => {
-                // pvxs renders a monitor delta from the update's own changed
-                // set (`Value::imarked()`, datafmt.cpp:112-120). The first
-                // post of a connect cycle is a complete snapshot with no
-                // prior to delta against, so it marks nothing (every leaf
-                // shown); later posts carry only the server-marked changed
-                // leaves. A non-structure top has no addressable leaves —
-                // the value itself is the datum, always shown — so it marks
-                // nothing either (the delta formatter hides a struct-less top
-                // when a marked subset is supplied).
-                let delta = !first && matches!(intro, FieldDesc::Structure { .. });
-                let marks = UpdateMarks {
-                    intro,
-                    changed: delta.then_some(&changed),
-                };
-                (self.callback)(shared, value, marks);
+                let changed = &changed;
+                (self.callback)(shared, value, UpdateMarks { intro, changed });
                 // A non-empty overrun bitset means the server coalesced
                 // updates because we fell behind. An update riding on a
                 // FINISH is queued ahead of the `Finished()` marker
@@ -4646,33 +4629,30 @@ impl MonitorTeardown<'_> {
     }
 }
 
-/// The leaves one update marked, resolved to paths only for a consumer
-/// that asks.
+/// What one update marked, resolved to paths only for a consumer that asks.
 struct UpdateMarks<'a> {
     intro: &'a FieldDesc,
-    /// `None` for an update delivered as a complete snapshot.
-    changed: Option<&'a BitSet>,
+    changed: &'a BitSet,
 }
 
 impl UpdateMarks<'_> {
-    fn paths(&self) -> Option<std::collections::HashSet<String>> {
-        self.changed
-            .map(|changed| changed_bitset_to_marked_paths(self.intro, changed))
+    fn paths(&self) -> std::collections::HashSet<String> {
+        changed_bitset_to_marked_paths(self.intro, self.changed)
     }
 }
 
-/// Resolve a decoded monitor changed `BitSet` to the set of dotted leaf
-/// paths it marks — the shape `format::format_value`'s `marked` argument
-/// expects (a `Structure` is a container; every other field is a leaf, so
-/// a leaf path is `value` / `alarm.severity` / `timeStamp.userTag`).
+/// Resolve a decoded monitor changed `BitSet` to the set of dotted paths it
+/// marks — the shape `format::format_value`'s `marked` argument expects:
+/// every leaf (`value` / `alarm.severity` / `timeStamp.userTag`), and each
+/// structure whose own bit is set, the top as `""`.
 ///
 /// `bit_offset` uses the same depth-first numbering as
 /// `decode_pv_field_with_bitset` / `fill_unmarked_from_prior` (pvData spec
 /// §5.4): a structure occupies its own bit and its children follow. A
 /// structure whose own bit is set means the whole subtree was sent fresh
 /// (pvData BitSet compression), so every descendant leaf is marked — the
-/// same propagation `prune_to_marked` applies. pvxs builds a monitor delta
-/// from exactly these marked leaves (`Value::imarked()`, datafmt.cpp:112-120).
+/// same propagation `prune_to_marked` applies. A bit under a marked structure
+/// says nothing more, and pvxs does not read it (dataencode.cpp:729-737).
 fn changed_bitset_to_marked_paths(
     desc: &FieldDesc,
     bitset: &BitSet,
@@ -4687,7 +4667,11 @@ fn changed_bitset_to_marked_paths(
     ) {
         match desc {
             FieldDesc::Structure { fields, .. } => {
-                let here_marked = ancestor_marked || bitset.get(bit_offset);
+                let own = !ancestor_marked && bitset.get(bit_offset);
+                if own {
+                    out.insert(path.clone());
+                }
+                let here_marked = ancestor_marked || own;
                 let mut child_bit = bit_offset + 1;
                 for (name, child) in fields {
                     let span = child.total_bits();
@@ -4708,7 +4692,7 @@ fn changed_bitset_to_marked_paths(
             // Leaf (scalar/array/union/any/struct-array): marked iff its own
             // bit or any enclosing structure bit is set.
             _ => {
-                if (ancestor_marked || bitset.get(bit_offset)) && !path.is_empty() {
+                if ancestor_marked || bitset.get(bit_offset) {
                     out.insert(path.clone());
                 }
             }
@@ -6349,33 +6333,44 @@ mod tests {
             assert_eq!(marks(&[3]), set_of(&["alarm.severity"]));
         }
 
-        /// A set structure bit (bit 2 = the `alarm` sub-struct) marks every
-        /// descendant leaf (BitSet compression), not the struct itself.
+        /// A set structure bit (bit 2 = the `alarm` sub-struct) marks the
+        /// struct and every descendant leaf (BitSet compression).
         #[test]
         fn struct_bit_marks_whole_subtree() {
             assert_eq!(
                 marks(&[2]),
-                set_of(&["alarm.severity", "alarm.status", "alarm.message"])
+                set_of(&["alarm", "alarm.severity", "alarm.status", "alarm.message"])
             );
         }
 
-        /// The root bit (bit 0) marks every leaf — the first-snapshot /
-        /// full-value case (here surfaced explicitly; the live loop sends
-        /// `marked=None` on the first update instead).
+        /// The root bit (bit 0) marks the top, `""`, and every leaf, and a
+        /// bit set beside it adds nothing.
         #[test]
-        fn root_bit_marks_all_leaves() {
-            assert_eq!(
-                marks(&[0]),
-                set_of(&[
-                    "value",
-                    "alarm.severity",
-                    "alarm.status",
-                    "alarm.message",
-                    "timeStamp.secondsPastEpoch",
-                    "timeStamp.nanoseconds",
-                    "timeStamp.userTag",
-                ])
-            );
+        fn root_bit_marks_the_top_and_all_leaves() {
+            let whole = set_of(&[
+                "",
+                "value",
+                "alarm.severity",
+                "alarm.status",
+                "alarm.message",
+                "timeStamp.secondsPastEpoch",
+                "timeStamp.nanoseconds",
+                "timeStamp.userTag",
+            ]);
+            assert_eq!(marks(&[0]), whole);
+            assert_eq!(marks(&[0, 1, 2, 9]), whole);
+        }
+
+        /// A value that is no structure is its own top.
+        #[test]
+        fn a_scalar_top_is_marked_as_the_top() {
+            let of = |bits: &BitSet| {
+                changed_bitset_to_marked_paths(&FieldDesc::Scalar(ScalarType::Int), bits)
+            };
+            let mut top = BitSet::new();
+            assert_eq!(of(&top), set_of(&[]));
+            top.set(0);
+            assert_eq!(of(&top), set_of(&[""]));
         }
 
         /// A multi-leaf update (value + timeStamp.userTag) marks exactly

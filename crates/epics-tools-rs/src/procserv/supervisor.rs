@@ -394,9 +394,8 @@ impl SupervisorState {
     /// pid or info file and no socket. The sockets are the last, so that no
     /// other server can take over before.
     ///
-    /// The clients have [`CLIENT_SEND_TIMEOUT`] in all to take what they are
-    /// still to be told, and so has the child to die; the end of the server
-    /// waits for none beyond that.
+    /// The log and each client have [`CLIENT_SEND_TIMEOUT`] to take what they
+    /// are still to be told, whatever the others do, and so has the child to die.
     async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
         let ended = self.event_loop(shutdown).await;
         let dying = self.stop_child();
@@ -406,17 +405,19 @@ impl SupervisorState {
                 while slot.rx.recv().await.is_some() {}
             }
         };
-        let told = async {
-            self.deliver().await;
-            let mut closing = JoinSet::new();
-            for (_, client) in self.clients.drain() {
-                closing.spawn(client.handle.close());
-            }
-            closing.join_all().await;
-        };
-        if tokio::time::timeout(CLIENT_SEND_TIMEOUT, async { tokio::join!(gone, told) })
-            .await
-            .is_err()
+        let logs = self.log.iter_mut().chain(&mut self.debug_output);
+        let mut closing = JoinSet::new();
+        for (_, mut client) in self.clients.drain() {
+            closing.spawn(async move {
+                client.handle.deliver(&mut client.owed).await;
+                client.handle.close().await;
+            });
+        }
+        if tokio::time::timeout(CLIENT_SEND_TIMEOUT, async {
+            tokio::join!(gone, deliver_to_logs(logs), closing.join_all())
+        })
+        .await
+        .is_err()
         {
             tracing::warn!(
                 "procserv-rs: ending with a client that does not read or a child that does not die"
@@ -920,11 +921,7 @@ impl SupervisorState {
     /// The log is first, as in C, and a client with a full queue last: no
     /// other recipient waits for it.
     async fn deliver(&mut self) {
-        for log in self.log.iter_mut().chain(&mut self.debug_output) {
-            if let Err(e) = log.deliver().await {
-                tracing::warn!(error = %e, "procserv-rs: log write failed");
-            }
-        }
+        deliver_to_logs(self.log.iter_mut().chain(&mut self.debug_output)).await;
         for entry in self.clients.values_mut() {
             entry.handle.queue(&mut entry.owed);
         }
@@ -982,6 +979,14 @@ impl SupervisorState {
             child_exit_code: 0,
             proc_started: SystemTime::now(),
             startup_dir: ".".to_string(),
+        }
+    }
+}
+
+async fn deliver_to_logs(logs: impl Iterator<Item = &mut LogFile>) {
+    for log in logs {
+        if let Err(e) = log.deliver().await {
+            tracing::warn!(error = %e, "procserv-rs: log write failed");
         }
     }
 }
@@ -1287,6 +1292,53 @@ mod tests {
             told = told => assert!(told < CLIENT_SEND_TIMEOUT, "{told:?}"),
             ended = ended => panic!("{ended:?}"),
         }
+    }
+
+    /// The log is a pipe that is full.
+    #[tokio::test]
+    async fn a_client_is_told_of_the_end_whatever_the_log_and_the_others_do() {
+        use std::io::Write;
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a path that ends in NUL.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        while pipe.write(&[b'.'; 4096]).is_ok() {}
+
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/sleep".into();
+        cfg.child.args = vec!["600".into()];
+        cfg.logging.log_path = Some(path);
+        let mut state = SupervisorState::for_test(cfg);
+        let _stalled = connect_stalled(&mut state, 1, 1).await;
+        let mut viewer = connect(&mut state).await;
+        state.log = super::LogFile::new(&state.config.logging);
+        assert!(state.log.as_ref().unwrap().is_open());
+        state.launch_child(false).unwrap();
+
+        let told = async {
+            let mut screen = Vec::new();
+            viewer.read_to_end(&mut screen).await.unwrap();
+            String::from_utf8_lossy(&screen).into_owned()
+        };
+        tokio::select! {
+            screen = told => {
+                assert!(screen.contains("The PID"), "{screen}");
+                assert!(screen.contains("is shutting down"), "{screen}");
+            }
+            ended = state.run_until(Box::pin(std::future::ready(()))) => panic!("{ended:?}"),
+        }
+        // The runtime waits for the write to the log: it has no reader now.
+        drop(pipe);
     }
 
     #[tokio::test]

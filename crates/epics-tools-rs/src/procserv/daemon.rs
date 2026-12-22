@@ -22,8 +22,8 @@ use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
-use nix::sys::signal::{SigHandler, Signal, signal};
-use nix::unistd::{ForkResult, dup2, fork, setsid};
+use nix::sys::signal::{SigHandler, SigSet, Signal, kill, signal};
+use nix::unistd::{ForkResult, Pid, dup2, fork, setsid};
 use tokio::sync::oneshot;
 
 use crate::procserv::error::{ProcServError, ProcServResult};
@@ -108,6 +108,7 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
                     cannot_open("PID", path);
                 }
             }
+            forward_held(child);
             std::process::exit(0);
         }
         ForkResult::Child => {
@@ -188,58 +189,15 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
 /// Registration is non-fatal. C installs every handler in the foreground
 /// parent before `forkAndGo` (`procServ.cc:477,551`) with **unchecked**
 /// `sigaction` (`procServ.cc:496-509`). Rust must register post-fork — the
-/// tokio reactor can't survive `fork()` — so a failure here lands in the
+/// tokio reactor can't survive `fork()`, and [`HeldSignals`] keeps what comes
+/// before that — so a failure here lands in the
 /// daemon child, after the parent already reported success; aborting would be
 /// a headless-daemon false-success. Match C's
 /// "never checks": a failed registration is logged and the corresponding
 /// handler is dropped, leaving the daemon running. Hence the infallible
 /// return type — sibling of the PS-48 pidfile/log warn-continue policy.
 pub async fn install_signal_handlers(in_fg_mode: bool) -> ShutdownSignal {
-    // SIGPIPE → ignore. tokio::signal doesn't expose SIG_IGN
-    // directly, so use nix.
-    // SAFETY: signal(SIGPIPE, SIG_IGN) is async-signal-safe and
-    // disposition-only — no userspace handler installed.
-    unsafe {
-        if let Err(e) = signal(Signal::SIGPIPE, SigHandler::SigIgn) {
-            tracing::error!(error = %e, "procserv-rs: unable to ignore SIGPIPE; continuing");
-        }
-    }
-
-    // C `procServ.cc:502-503`: SIGXFSZ → SIG_IGN in the parent, in both
-    // modes. The child then inherits it ignored (SIG_IGN survives
-    // `execve`), which is why `child::restore_c_child_signal_environment`
-    // must not reset it.
-    // SAFETY: disposition-only (SIG_IGN); no userspace handler.
-    unsafe {
-        if let Err(e) = signal(Signal::SIGXFSZ, SigHandler::SigIgn) {
-            tracing::error!(error = %e, "procserv-rs: unable to ignore SIGXFSZ; continuing");
-        }
-    }
-
-    // Ignored, as a parent can leave it, a dead child is gone before
-    // `child::ProcessTree::reap` has its exit status and its group.
-    // SAFETY: disposition-only (SIG_DFL); no userspace handler.
-    unsafe {
-        if let Err(e) = signal(Signal::SIGCHLD, SigHandler::SigDfl) {
-            tracing::error!(error = %e, "procserv-rs: unable to reset SIGCHLD; continuing");
-        }
-    }
-
-    // C `procServ.cc:503-509`: in foreground mode both SIGINT and
-    // SIGQUIT are SIG_IGN, so the console's ^C / ^\ belong to the
-    // operator's session and never reach the supervisor as a shutdown.
-    // Unchecked in C; logged-and-continued here, like every other
-    // registration in this function.
-    if in_fg_mode {
-        for sig in [Signal::SIGINT, Signal::SIGQUIT] {
-            // SAFETY: disposition-only (SIG_IGN); no userspace handler.
-            unsafe {
-                if let Err(e) = signal(sig, SigHandler::SigIgn) {
-                    tracing::error!(error = %e, signal = ?sig, "procserv-rs: unable to ignore signal in foreground mode; continuing");
-                }
-            }
-        }
-    }
+    set_dispositions(in_fg_mode);
 
     let mut term = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
         Ok(s) => Some(s),
@@ -297,6 +255,111 @@ pub(crate) async fn recv_optional_signal(s: &mut Option<tokio::signal::unix::Sig
 pub enum ShutdownReason {
     Terminate,
     Interrupt,
+}
+
+/// The signals that stop the server or make it open its log anew.
+const HELD: [Signal; 3] = [Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP];
+
+/// The signals of [`HELD`], kept from before the first socket until the server
+/// has its handlers: tokio's cannot be there before the fork, where C has its
+/// own (`procServ.cc:474-509`).
+///
+/// The thread that calls [`Self::hold`] and the threads started from it keep
+/// the signals blocked, and so does a child forked from one of them. That
+/// thread is therefore the one that must run the server.
+pub struct HeldSignals(SigSet);
+
+impl HeldSignals {
+    /// `in_fg_mode` as in [`install_signal_handlers`]; with it `SIGINT` is
+    /// ignored from here on.
+    pub fn hold(in_fg_mode: bool) -> Self {
+        set_dispositions(in_fg_mode);
+        let mut held = SigSet::empty();
+        for signal in HELD {
+            if !(in_fg_mode && signal == Signal::SIGINT) {
+                held.add(signal);
+            }
+        }
+        if let Err(e) = held.thread_block() {
+            tracing::error!(error = %e, "procserv-rs: unable to hold the signals of the start; continuing");
+        }
+        Self(held)
+    }
+
+    /// Those that came until now are delivered before this returns.
+    pub(crate) fn release(self) {
+        if let Err(e) = self.0.thread_unblock() {
+            tracing::error!(error = %e, "procserv-rs: unable to take the signals held since the start; continuing");
+        }
+    }
+}
+
+/// Hand what was held in the launching process on to the daemon: signals that
+/// wait do not go through a fork.
+fn forward_held(daemon: Pid) {
+    // SAFETY: `pending` is a sigset_t of this frame, which sigpending fills.
+    let pending = unsafe {
+        let mut pending = std::mem::zeroed();
+        if libc::sigpending(&mut pending) != 0 {
+            return;
+        }
+        pending
+    };
+    for signal in HELD {
+        // SAFETY: reads `pending`, filled above.
+        if unsafe { libc::sigismember(&pending, signal as libc::c_int) } == 1 {
+            let _ = kill(daemon, signal);
+        }
+    }
+}
+
+/// See [`install_signal_handlers`].
+fn set_dispositions(in_fg_mode: bool) {
+    // SIGPIPE → ignore. tokio::signal doesn't expose SIG_IGN
+    // directly, so use nix.
+    // SAFETY: signal(SIGPIPE, SIG_IGN) is async-signal-safe and
+    // disposition-only — no userspace handler installed.
+    unsafe {
+        if let Err(e) = signal(Signal::SIGPIPE, SigHandler::SigIgn) {
+            tracing::error!(error = %e, "procserv-rs: unable to ignore SIGPIPE; continuing");
+        }
+    }
+
+    // C `procServ.cc:502-503`: SIGXFSZ → SIG_IGN in the parent, in both
+    // modes. The child then inherits it ignored (SIG_IGN survives
+    // `execve`), which is why `child::restore_c_child_signal_environment`
+    // must not reset it.
+    // SAFETY: disposition-only (SIG_IGN); no userspace handler.
+    unsafe {
+        if let Err(e) = signal(Signal::SIGXFSZ, SigHandler::SigIgn) {
+            tracing::error!(error = %e, "procserv-rs: unable to ignore SIGXFSZ; continuing");
+        }
+    }
+
+    // Ignored, as a parent can leave it, a dead child is gone before
+    // `child::ProcessTree::reap` has its exit status and its group.
+    // SAFETY: disposition-only (SIG_DFL); no userspace handler.
+    unsafe {
+        if let Err(e) = signal(Signal::SIGCHLD, SigHandler::SigDfl) {
+            tracing::error!(error = %e, "procserv-rs: unable to reset SIGCHLD; continuing");
+        }
+    }
+
+    // C `procServ.cc:503-509`: in foreground mode both SIGINT and
+    // SIGQUIT are SIG_IGN, so the console's ^C / ^\ belong to the
+    // operator's session and never reach the supervisor as a shutdown.
+    // Unchecked in C; logged-and-continued here, like every other
+    // registration in this function.
+    if in_fg_mode {
+        for sig in [Signal::SIGINT, Signal::SIGQUIT] {
+            // SAFETY: disposition-only (SIG_IGN); no userspace handler.
+            unsafe {
+                if let Err(e) = signal(sig, SigHandler::SigIgn) {
+                    tracing::error!(error = %e, signal = ?sig, "procserv-rs: unable to ignore signal in foreground mode; continuing");
+                }
+            }
+        }
+    }
 }
 
 /// Future-like handle that resolves when a graceful-shutdown signal

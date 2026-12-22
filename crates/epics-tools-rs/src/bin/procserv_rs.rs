@@ -31,7 +31,7 @@ mod app {
         ProcServ, ProcServConfig, ProcServError,
         config::{ChildConfig, KeyBindings, ListenConfig, LoggingConfig},
         console,
-        daemon::{DaemonParent, fork_and_go, install_signal_handlers},
+        daemon::{DaemonParent, HeldSignals, fork_and_go, install_signal_handlers},
         endpoint::{Endpoint, UnixEndpoint, parse_endpoint},
         listener::bind_endpoints,
         restart::RestartPolicy,
@@ -178,6 +178,8 @@ mod app {
             return ExitCode::FAILURE;
         }
 
+        let held_signals = HeldSignals::hold(has_console);
+
         // Bind every control + log listener in THIS (foreground) process,
         // before daemonizing, so a bind failure (EADDRINUSE, abstract socket
         // on a non-Linux host, bad UNIX path) aborts startup with a real
@@ -269,7 +271,10 @@ mod app {
         // Before anything else can fail: `server` owns the listeners and the
         // pid file from here.
         let server = match ProcServ::new(cfg) {
-            Ok(s) => s.with_prebound(prebound).with_log(log),
+            Ok(s) => s
+                .with_prebound(prebound)
+                .with_log(log)
+                .with_held_signals(held_signals),
             Err(e) => {
                 tracing::error!(error = %e, "procserv-rs: build failed");
                 return ExitCode::FAILURE;

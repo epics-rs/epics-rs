@@ -124,6 +124,7 @@ fn sigterm_says_goodbye_and_ends_it_with_the_last_exit_of_the_child() {
     );
 }
 
+#[cfg(target_os = "linux")]
 fn runs(pid: i32) -> bool {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
     stat.is_ok_and(|stat| {
@@ -136,20 +137,24 @@ fn runs(pid: i32) -> bool {
     })
 }
 
+#[cfg(target_os = "linux")]
 fn pid_in(pid_file: &std::path::Path) -> i32 {
     let pid = std::fs::read_to_string(pid_file).unwrap();
     pid.trim().parse().unwrap()
 }
 
 /// A server that a test that fails must not leave behind.
+#[cfg(target_os = "linux")]
 struct Daemon(i32);
 
+#[cfg(target_os = "linux")]
 impl Daemon {
     fn signal(&self, signal: nix::sys::signal::Signal) {
         nix::sys::signal::kill(nix::unistd::Pid::from_raw(self.0), signal).unwrap();
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Drop for Daemon {
     fn drop(&mut self) {
         if runs(self.0) {
@@ -160,6 +165,7 @@ impl Drop for Daemon {
 
 /// A server at `s`, a TCP port, `pid` and `info` in `dir`, whose child ignores
 /// the kill signal; and the pid of that child.
+#[cfg(target_os = "linux")]
 fn restartable(dir: &std::path::Path, port: &str) -> (Daemon, i32) {
     let script = "trap '' TERM; while read x; do echo $$ runs; done";
     let files = ["-q", "-p", "pid", "-I", "info", "--killsig", "15"];
@@ -208,6 +214,126 @@ fn a_server_starts_while_the_last_one_waits_for_its_child() {
     assert!(info.contains(&format!("pid:{}\n", next.0)), "{info}");
     assert!(UnixStream::connect(dir.path().join("s")).is_ok());
     assert!(std::net::TcpStream::connect(format!("127.0.0.1:{port}")).is_ok());
+}
+
+fn until(condition: impl Fn() -> bool) {
+    let start = std::time::Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < FACT_BUDGET);
+        std::thread::yield_now();
+    }
+}
+
+/// `procServ <args> -p pid -I info unix:s <child>`, in `dir`, and its server
+/// as soon as another process can know of it.
+#[cfg(target_os = "linux")]
+fn just_started(dir: &std::path::Path, args: &[&str], child: &[&str]) -> Daemon {
+    let files = ["-q", "-p", "pid", "-I", "info", "unix:s"];
+    let mut started = procserv(&[args, &files, child].concat());
+    let mut started = started.current_dir(dir).spawn().unwrap();
+    let launched = started.id() as i32;
+    std::thread::spawn(move || started.wait());
+    if args.contains(&"-f") {
+        until(|| dir.join("s").exists());
+        return Daemon(launched);
+    }
+    let pid_file = dir.join("pid");
+    let pid = || std::fs::read_to_string(&pid_file).ok()?.trim().parse().ok();
+    until(|| pid().is_some());
+    Daemon(pid().unwrap())
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_server_that_is_known_has_its_handlers() {
+    use nix::sys::signal::Signal;
+
+    for args in [&["-L", "log"][..], &["-L", "log", "-f"]] {
+        for _ in 0..10 {
+            let dir = tempfile::tempdir().unwrap();
+            let there = |file: &str| dir.path().join(file).exists();
+            let server = just_started(dir.path(), args, &["/bin/cat"]);
+            server.signal(Signal::SIGHUP);
+            until(|| there("info"));
+            std::fs::rename(dir.path().join("log"), dir.path().join("old")).unwrap();
+            server.signal(Signal::SIGHUP);
+            until(|| there("log"));
+
+            server.signal(Signal::SIGTERM);
+            until(|| !runs(server.0));
+            assert_eq!(["s", "info", "pid"].map(there), [false; 3], "{args:?}");
+
+            let server = just_started(dir.path(), args, &["/bin/cat"]);
+            server.signal(Signal::SIGTERM);
+            until(|| !runs(server.0));
+            assert_eq!(["s", "info", "pid"].map(there), [false; 3], "{args:?}");
+        }
+    }
+}
+
+/// SIGTERM blocked and sent before the server has run one instruction.
+#[test]
+#[cfg(target_os = "linux")]
+fn a_signal_that_comes_before_the_server_is_there_stops_it() {
+    use nix::sys::signal::{SigSet, Signal, raise};
+
+    for args in [&[][..], &["-f"]] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut command = procserv(args);
+        command.args(["-q", "-p", "pid", "unix:s", "/bin/cat"]);
+        // SAFETY: a signal mask and a signal, between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                let mut term = SigSet::empty();
+                term.add(Signal::SIGTERM);
+                term.thread_block()?;
+                Ok(raise(Signal::SIGTERM)?)
+            });
+        }
+        let status = command.current_dir(dir.path()).status().unwrap();
+        let left = std::fs::read_to_string(dir.path().join("pid")).unwrap_or_default();
+        let _left = left.trim().parse().ok().map(Daemon);
+        assert_eq!(status.code(), Some(0));
+        until(|| std::fs::read_dir(dir.path()).unwrap().count() == 0);
+    }
+}
+
+/// `procServ.cc:474-509` as its child sees it.
+#[test]
+#[cfg(target_os = "linux")]
+fn the_child_has_the_signals_of_the_child_of_c() {
+    let bits = |signals: &[i32]| signals.iter().fold(0, |set, s| set | 1u64 << (s - 1));
+    let blocked = bits(&[libc::SIGPIPE, libc::SIGTERM, libc::SIGHUP]);
+    let in_background = bits(&[libc::SIGXFSZ]);
+    let on_the_terminal = in_background | bits(&[libc::SIGINT, libc::SIGQUIT]);
+    for (args, ignored) in [(&[][..], in_background), (&["-f"], on_the_terminal)] {
+        let dir = tempfile::tempdir().unwrap();
+        let script = "exec cat /proc/self/status > status";
+        let options = [
+            "-q",
+            "--oneshot",
+            "--holdoff",
+            "0",
+            "unix:s",
+            "/bin/sh",
+            "-c",
+            script,
+        ];
+        let mut server = procserv(&[args, &options].concat());
+        server.current_dir(dir.path()).status().unwrap();
+        until(|| !dir.path().join("s").exists());
+
+        let status = std::fs::read_to_string(dir.path().join("status")).unwrap();
+        let set = |name: &str| {
+            let line = status.lines().find(|line| line.starts_with(name)).unwrap();
+            u64::from_str_radix(line.split_whitespace().nth(1).unwrap(), 16).unwrap()
+        };
+        assert_eq!(
+            (set("SigBlk:"), set("SigIgn:")),
+            (blocked, ignored),
+            "{args:?}"
+        );
+    }
 }
 
 #[test]

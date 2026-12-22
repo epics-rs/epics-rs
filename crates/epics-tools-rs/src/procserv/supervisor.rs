@@ -52,7 +52,7 @@ use crate::procserv::client::{
     OutboundFrame, spawn_client,
 };
 use crate::procserv::config::{KeyBindings, ProcServConfig};
-use crate::procserv::daemon::recv_optional_signal;
+use crate::procserv::daemon::{HeldSignals, recv_optional_signal};
 use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::listener::{PreboundListener, bind_endpoints};
 use crate::procserv::menu::{Action, scan as menu_scan};
@@ -83,6 +83,7 @@ pub struct ProcServ {
     log: Option<LogFile>,
     debug_output: Option<LogFile>,
     shutdown: Shutdown,
+    held_signals: Option<HeldSignals>,
 }
 
 /// The request to end the server.
@@ -102,7 +103,15 @@ impl ProcServ {
             log: None,
             debug_output: None,
             shutdown: Box::pin(std::future::pending()),
+            held_signals: None,
         })
+    }
+
+    /// Let these signals through once [`Self::run`] handles SIGHUP and before
+    /// it launches a child. The other handlers have to be there by then.
+    pub fn with_held_signals(mut self, signals: HeldSignals) -> Self {
+        self.held_signals = Some(signals);
+        self
     }
 
     /// Take over the log that the launching process opened before it went to
@@ -160,6 +169,9 @@ impl ProcServ {
         let mut state =
             SupervisorState::bootstrap(self.config, self.prebound, self.pid_file, self.log).await?;
         state.debug_output = self.debug_output;
+        if let Some(signals) = self.held_signals {
+            signals.release();
+        }
         // C adds the console connection to the same list the accept items
         // feed (`AddConnection`, `procServ.cc:568`), before the loop that
         // launches the first child — so the greeting and the launch are on
@@ -292,6 +304,22 @@ impl SupervisorState {
         pid_file: Option<SideFile>,
         log: Option<LogFile>,
     ) -> ProcServResult<Self> {
+        // SIGHUP → reopen the log (logrotate). Registered here, before anyone
+        // can know of this server, and not in the daemon shutdown layer, so a
+        // hangup never tears down the IOC.
+        // This runs post-fork in the daemon child; C installs its SIGHUP
+        // handler pre-fork and unchecked (procServ.cc:501). A failure must
+        // not abort the already-daemonized child (PS-50, sibling of the
+        // PS-48 pidfile/log warn-continue policy) — log it and run without
+        // log-reopen-on-HUP.
+        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!(error = %e, "procserv-rs: unable to register SIGHUP handler; log reopen on HUP disabled");
+                None
+            }
+        };
+
         let (inbound_tx, inbound_rx) = mpsc::channel::<(ClientId, InboundEvent)>(256);
         let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingClient>(8);
 
@@ -371,21 +399,6 @@ impl SupervisorState {
         }
         // Drop our copy so listeners' txs are the only owners.
         drop(incoming_tx);
-
-        // SIGHUP → reopen the log (logrotate). Registered here, not in
-        // the daemon shutdown layer, so a hangup never tears down the IOC.
-        // This runs post-fork in the daemon child; C installs its SIGHUP
-        // handler pre-fork and unchecked (procServ.cc:501). A failure must
-        // not abort the already-daemonized child (PS-50, sibling of the
-        // PS-48 pidfile/log warn-continue policy) — log it and run without
-        // log-reopen-on-HUP.
-        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::error!(error = %e, "procserv-rs: unable to register SIGHUP handler; log reopen on HUP disabled");
-                None
-            }
-        };
 
         Ok(Self {
             gate: LaunchGate::new(config.restart_mode, config.wait_for_manual_start),

@@ -148,6 +148,17 @@ pub fn tcp_listener(
     sys::tcp_listener(local, opts, backlog)
 }
 
+/// How many clients a server's listener asks the kernel to queue before it
+/// accepts them: as many as the kernel allows, which caps it (`somaxconn`).
+/// Past the queue a client can believe itself connected and never be served.
+pub const LISTEN_BACKLOG: i32 = i32::MAX;
+
+/// A server's listener on `local`: [`TcpListener::bind`] with
+/// [`LISTEN_BACKLOG`] for the queue, where std asks for 128.
+pub fn server_listener(local: SocketAddr) -> io::Result<TcpListener> {
+    sys::server_listener(local)
+}
+
 /// The setup call that failed before any `connect()`. C `connectIt` words each
 /// one differently (`drvAsynIPPort.c:443-523`), so the caller needs to know which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1020,6 +1031,16 @@ mod sys {
         Ok(TcpListener::from(socket))
     }
 
+    pub(super) fn server_listener(local: SocketAddr) -> io::Result<TcpListener> {
+        // On Windows the option lets another program take the port, so std
+        // leaves it off there too.
+        let opts = SocketOptions {
+            reuse_address: cfg!(unix),
+            ..Default::default()
+        };
+        Ok(tcp_listener(local, opts, super::LISTEN_BACKLOG)?)
+    }
+
     pub(super) fn tcp_connect(
         remote: SocketAddr,
         local: Option<SocketAddr>,
@@ -1168,7 +1189,7 @@ mod sys {
     use super::{ConnectError, SetupError, SetupStep, SocketOptions, TcpConnectError};
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
-    use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
+    use std::os::fd::{AsRawFd as _, FromRawFd, IntoRawFd, RawFd};
     use std::time::Duration;
 
     /// RTEMS takes C's `USE_BY` `gethostbyname` (osdSock.c:44-48); it has not
@@ -1367,6 +1388,17 @@ mod sys {
         }
         // SAFETY: as in `udp_socket`.
         Ok(unsafe { TcpListener::from_raw_fd(owned.into_raw()) })
+    }
+
+    /// Through std, which binds IPv6 as well; a second `listen` sets the
+    /// queue of a socket that listens already.
+    pub(super) fn server_listener(local: SocketAddr) -> io::Result<TcpListener> {
+        let listener = TcpListener::bind(local)?;
+        // SAFETY: a valid listening socket, held by `listener`.
+        if unsafe { libc::listen(listener.as_raw_fd(), super::LISTEN_BACKLOG) } != 0 {
+            return Err(last_error());
+        }
+        Ok(listener)
     }
 
     // This module's target set is exactly {rtems} — that is what
@@ -1980,6 +2012,46 @@ mod tests {
         let accepted = joiner.join().unwrap().unwrap();
         assert_eq!(accepted.local_addr().unwrap().port(), addr.port());
         assert_eq!(client.peer_addr().unwrap().port(), addr.port());
+    }
+
+    /// Every connect up to the kernel's own cap completes while nothing
+    /// accepts, on both families.
+    // Linux only: the others cap the queue at 128 themselves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_listener_queues_what_the_kernel_allows() {
+        let cap = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+        let burst = cap.trim().parse::<usize>().unwrap().min(400);
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = match server_listener(local.parse().unwrap()) {
+                Err(e) if local.starts_with('[') => {
+                    eprintln!("no {local} here: {e}");
+                    continue;
+                }
+                bound => bound.unwrap(),
+            };
+            let addr = listener.local_addr().unwrap();
+            let queued: Vec<_> = (0..burst)
+                .map_while(|_| TcpStream::connect_timeout(&addr, fact_budget::FACT_BUDGET).ok())
+                .collect();
+            assert_eq!(queued.len(), burst, "{local}");
+        }
+    }
+
+    /// The options are std's: a port whose connections are in TIME_WAIT binds
+    /// again, one that is listened on does not.
+    #[test]
+    fn server_listener_takes_a_port_as_std_does() {
+        let listener = server_listener(localhost(0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = server_listener(addr).expect_err("bound twice");
+        assert!(crate::net::bind_falls_back(&held), "{held}");
+        let client = TcpStream::connect(addr).unwrap();
+        // This end closes first, so it is the one in TIME_WAIT.
+        drop(listener.accept().unwrap());
+        std::io::copy(&mut &client, &mut std::io::sink()).unwrap();
+        drop((client, listener));
+        server_listener(addr).expect("bind over TIME_WAIT");
     }
 
     /// A connect to a port nothing listens on must fail rather than hang.

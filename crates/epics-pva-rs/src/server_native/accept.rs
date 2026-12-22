@@ -142,7 +142,9 @@ pub async fn run_tcp_server_with_peers(
     config: PvaServerConfig,
     peers: Arc<crate::server_native::peers::PeerRegistry>,
 ) -> PvaResult<()> {
-    let listener = TcpListener::bind(bind_addr).await.map_err(PvaError::Io)?;
+    let listener = server_listener(bind_addr)?;
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
     // Standalone single-listener path (not driven by `PvaServer`): create
     // and wire the channel invalidator here so a source served this way —
     // e.g. a PVA gateway — still force-disconnects downstream channels on an

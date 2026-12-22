@@ -7,7 +7,7 @@ use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketA
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use epics_libcom_rs::runtime::socket::AcceptWaker;
+use epics_libcom_rs::runtime::socket::{AcceptWaker, server_listener};
 use tracing::{debug, error, warn};
 
 use super::config::PvaServerConfig;
@@ -164,7 +164,7 @@ fn tls_addresses(plain: &[SocketAddr], port: u16) -> Vec<SocketAddr> {
 pub(crate) fn bind_tls(plain: &[SocketAddr], port: u16) -> PvaResult<(Vec<TcpListener>, u16)> {
     if port != 0 {
         let asked = tls_addresses(plain, port).into_iter();
-        match asked.map(TcpListener::bind).collect::<io::Result<_>>() {
+        match asked.map(server_listener).collect::<io::Result<_>>() {
             Ok(listeners) => return Ok((listeners, port)),
             Err(e) => pvxs_log::log(
                 TCP_SETUP,
@@ -288,7 +288,7 @@ fn bind_serv_ifaces_once(
 fn bind_serv_iface(addr: SocketAddr, mut fallback: bool) -> PvaResult<(TcpListener, u16)> {
     let mut bind_addr = addr;
     loop {
-        match TcpListener::bind(bind_addr) {
+        match server_listener(bind_addr) {
             Ok(listener) => {
                 // On RTEMS `bind` succeeds and `local_addr` fails (libc omits
                 // the BSD `sin_len` byte); the two must stay distinguishable.

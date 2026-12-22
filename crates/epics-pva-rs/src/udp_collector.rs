@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::thread::JoinHandle;
@@ -92,6 +92,13 @@ impl Dest {
         }
     }
 
+    fn socket_addr(self, port: u16) -> SocketAddr {
+        match self.ip {
+            IpAddr::V4(ip) => (ip, port).into(),
+            IpAddr::V6(ip) => SocketAddrV6::new(ip, port, 0, self.ifindex).into(),
+        }
+    }
+
     fn matches(self, other: Self) -> bool {
         self.ip == other.ip
             && (self.ifindex == other.ifindex || self.ifindex == 0 || other.ifindex == 0)
@@ -128,16 +135,16 @@ impl Takes {
     /// listener takes there. Where the build reads no destination, a
     /// listener of one address takes it by its own collector bound to it,
     /// and one of several is refused.
-    fn scope(self, family: Family, reads_dest: bool) -> io::Result<(IpAddr, Self)> {
+    fn scope(self, family: Family, port: u16, reads_dest: bool) -> io::Result<(SocketAddr, Self)> {
         match self {
             Self::Only(dests) if !reads_dest => match dests[..] {
-                [dest] => Ok((dest.ip, Self::Any)),
+                [dest] => Ok((dest.socket_addr(port), Self::Any)),
                 _ => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "this build reads no UDP destination, so it listens on one address a socket",
                 )),
             },
-            dests => Ok((family.any(), dests)),
+            dests => Ok((SocketAddr::new(family.any(), port), dests)),
         }
     }
 }
@@ -191,11 +198,11 @@ pub struct Beacon {
 #[derive(Clone)]
 pub struct UdpManager(Arc<Registry>);
 
-/// Open collectors by bound address and port, held weakly: the last
+/// Open collectors by bound address, held weakly: the last
 /// [`Listener`] of one closes it, as pvxs's last `UDPListener` destroys its
 /// `UDPCollector` (`udp_collector.cpp:724-731`).
 struct Registry {
-    open: Mutex<HashMap<(IpAddr, u16), Weak<Collector>>>,
+    open: Mutex<HashMap<SocketAddr, Weak<Collector>>>,
     reads_dest: bool,
 }
 
@@ -282,8 +289,8 @@ impl UdpManager {
         joins: &[Group],
         deliver: Deliver,
     ) -> io::Result<Listener> {
-        let (bind, takes) = takes.scope(family, self.0.reads_dest)?;
-        let collector = self.collector(bind, port)?;
+        let (bind, takes) = takes.scope(family, port, self.0.reads_dest)?;
+        let collector = self.collector(bind)?;
         collector.join(joins);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         collector
@@ -293,16 +300,17 @@ impl UdpManager {
         Ok(Listener { collector, id })
     }
 
-    fn collector(&self, bind: IpAddr, port: u16) -> io::Result<Arc<Collector>> {
+    fn collector(&self, mut bind: SocketAddr) -> io::Result<Arc<Collector>> {
         let mut open = self.0.open.lock();
-        if port != 0
-            && let Some(collector) = open.get(&(bind, port)).and_then(Weak::upgrade)
+        if bind.port() != 0
+            && let Some(collector) = open.get(&bind).and_then(Weak::upgrade)
         {
             return Ok(collector);
         }
-        let collector = Arc::new(Collector::open(bind, port, Arc::clone(&self.0))?);
+        let collector = Arc::new(Collector::open(bind, Arc::clone(&self.0))?);
         open.retain(|_, c| c.strong_count() > 0);
-        open.insert((bind, collector.port), Arc::downgrade(&collector));
+        bind.set_port(collector.port);
+        open.insert(bind, Arc::downgrade(&collector));
         Ok(collector)
     }
 }
@@ -500,19 +508,19 @@ struct Collector {
 }
 
 impl Collector {
-    fn open(bind: IpAddr, port: u16, registry: Arc<Registry>) -> io::Result<Self> {
+    fn open(bind: SocketAddr, registry: Arc<Registry>) -> io::Result<Self> {
         let family = match bind {
-            IpAddr::V4(_) => Family::V4,
-            IpAddr::V6(_) => Family::V6,
+            SocketAddr::V4(_) => Family::V4,
+            SocketAddr::V6(_) => Family::V6,
         };
-        let socket = Arc::new(CollectorUdpSocket::bind(SocketAddr::new(bind, port))?);
+        let socket = Arc::new(CollectorUdpSocket::bind(bind)?);
         let port = socket.local_addr()?.port();
         #[cfg(not(epics_embedded_target))]
         let ifaces_stale = Arc::new(AtomicBool::new(false));
         let mut routes = Routes {
             port,
             #[cfg(not(epics_embedded_target))]
-            host: (bind == Family::V4.any())
+            host: (bind.ip() == Family::V4.any())
                 .then(|| HostRoutes::new(port, Arc::clone(&ifaces_stale))),
         };
         let search_bytes = socket.recv_buffer_size().unwrap_or_else(|e| {
@@ -972,15 +980,36 @@ pub(crate) mod tests {
         assert!(Takes::from(Dests::Only(vec![ip])).take(Some(at(2))));
     }
 
+    /// The collectors of a build that reads no destination.
+    fn blind() -> UdpManager {
+        UdpManager(Arc::new(Registry {
+            reads_dest: false,
+            ..Registry::default()
+        }))
+    }
+
+    #[test]
+    fn the_address_bound_where_no_destination_is_read_keeps_its_interface() {
+        let dest = Dest {
+            ip: "fe80::2".parse().unwrap(),
+            ifindex: 7,
+        };
+        let bound = |reads_dest| {
+            let takes = Takes::Only(vec![dest]);
+            takes.scope(Family::V6, 5076, reads_dest).unwrap()
+        };
+        let on_7 = "[fe80::2%7]:5076".parse().unwrap();
+        assert_eq!(bound(false), (on_7, Takes::Any));
+        let wildcard = "[::]:5076".parse().unwrap();
+        assert_eq!(bound(true), (wildcard, Takes::Only(vec![dest])));
+    }
+
     /// Where the build reads no destination, a listener of one address has
     /// its own collector bound to it, which takes none of what is sent to
     /// the host's other addresses on the port: the wildcard's.
     #[test]
     fn a_listener_of_one_address_binds_it_where_no_destination_is_read() {
-        let blind = UdpManager(Arc::new(Registry {
-            reads_dest: false,
-            ..Registry::default()
-        }));
+        let blind = blind();
         let two = Ipv4Addr::new(127, 0, 0, 2);
         // The wildcard picks the number: one free on 127.0.0.2 alone may be
         // somebody's on another address.
@@ -1415,6 +1444,51 @@ pub(crate) mod tests {
             }
         }
 
+        /// Where no destination is read each link's address has a socket of
+        /// its own, bound to that link.
+        #[test]
+        fn an_address_binds_on_its_interface_where_no_destination_is_read() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::twin_links();
+            let blind = blind();
+            let server = |link, port| {
+                let interfaces = ServerInterfaces {
+                    addrs: vec![on(SERVER, link, 0).into()],
+                    ..ServerInterfaces::default()
+                };
+                let listeners = interfaces.listen(&blind, port);
+                listeners.expect("a server's listeners").v6.expect("on v6")
+            };
+            let mut first = server("s0", 0);
+            let port = first.port();
+            let mut second = server("s1", port);
+            let same = server("s0", port);
+            let collector = |l: &SearchListener| Arc::clone(&l.listener.collector);
+            assert!(Arc::ptr_eq(&collector(&first), &collector(&same)));
+            let client = |link| UdpSocket::bind(on(CLIENT, link, 0)).expect("a client");
+            let clients = [("c0", client("c0")), ("c1", client("c1"))];
+            let (mut got_first, mut got_second) = (Vec::new(), Vec::new());
+            let until = deadline();
+            while got_first.is_empty() || got_second.is_empty() {
+                assert!(
+                    Instant::now() < until,
+                    "s0's server took {got_first:?}, s1's {got_second:?}"
+                );
+                for (id, (link, client)) in (1..).zip(&clients) {
+                    client
+                        .send_to(&search_frame(id), on(SERVER, link, port))
+                        .expect("send a SEARCH");
+                }
+                std::thread::yield_now();
+                drain(&mut first, &mut got_first);
+                drain(&mut second, &mut got_second);
+            }
+            assert!(got_first.iter().all(|&id| id == 1), "{got_first:?}");
+            assert!(got_second.iter().all(|&id| id == 2), "{got_second:?}");
+        }
+
         /// The client connects to the address an answer came from, so that is
         /// the one it asked, not the one the routing table would choose.
         #[epics_macros_rs::epics_test]
@@ -1472,7 +1546,7 @@ pub(crate) mod tests {
                 .0
                 .open
                 .lock()
-                .get(&(Family::V4.any(), port))
+                .get(&SocketAddr::new(Family::V4.any(), port))
                 .is_some_and(|c| c.strong_count() > 0)
         };
         drop(a);

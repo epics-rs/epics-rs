@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use crate::server::database::field_io::PutAt;
+use crate::server::database::filters::channel::db_channel_create_at;
 use crate::server::database::filters::{ChannelCreateError, FilterChain};
 use crate::server::database::{PvDatabase, PvEntry};
 use crate::server::event_queue::{DeliveryContext, EventReader, EventUser};
@@ -149,36 +150,18 @@ pub async fn channel_create(
     pv_name: &[u8],
     peer: Option<std::net::SocketAddr>,
 ) -> Result<DbAccessChannel, CreateRefusal> {
-    // epics-base 3.15.7 channel-filter suffix
-    // (`REC.{"dbnd":{"d":0.5}}`). Split the JSON suffix off
-    // for the record lookup, but keep `pv_name` verbatim so
-    // the audit log and `ChannelCreated`/`ChannelCleared`
-    // events still surface the literal string the client
-    // used. `filter_suffix` is stashed on the channel so
-    // EVENT_ADD can build a `FilterChain` from it later.
-    //
-    // The `$` long-string modifier (C dbChannel.c:486-505) is peeled
-    // there too, after the suffix and before the `record.FIELD`
-    // split — including for a bare `REC$` with no explicit `.FIELD`.
-    // `long_string` makes every delivery path convert the value to
-    // DBR_CHAR with a NUL terminator.
-    let spelled = crate::server::database::filters::parse_channel_name(pv_name);
-
     // thread the connection peer into the search
     // resolver so the CA gateway applies host-scoped `.pvlist`
     // `DENY FROM host` admission on CREATE_CHANNEL (parity with C
     // `pvExistTest` → `gateAs::findEntry(pvname, hostname)`).
-    let Some(entry) = db
-        .find_channel_entry(pv_name, &spelled.record_path, peer)
-        .await
-    else {
+    let Some((entry, name)) = db.channel_entry_from(pv_name, peer).await else {
         return Err(CreateRefusal::NotFound);
     };
 
     // C `dbChannelCreate` returning NULL — a field or `$` the
     // record refuses, or a filter suffix `chf_parse` stops on —
     // is CREATE_CH_FAIL on the CA wire.
-    let channel = match crate::server::database::filters::db_channel_create(db, pv_name) {
+    let channel = match db_channel_create_at(db, pv_name, &entry, name) {
         Ok(channel) => channel,
         Err(e) => {
             tracing::debug!(
@@ -189,7 +172,7 @@ pub async fn channel_create(
             return Err(CreateRefusal::Channel(e));
         }
     };
-    // As resolved, not as spelled: a PV under its whole name leaves no
+    // As resolved, not as spelled: a `$` in the name of the PV served is no
     // modifier to apply here.
     let long_string = channel.name.string_view;
     let record_path = channel.name.record_path.as_slice();

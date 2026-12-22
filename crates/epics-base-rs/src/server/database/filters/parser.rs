@@ -180,7 +180,8 @@ pub fn split_channel_name(raw: impl AsRef<[u8]>) -> ParsedChannelName {
     // record path it makes the field the EMPTY string, which resolves
     // nowhere — `src.[2]` then fails every existence and locality test in
     // the port while C answers all of them.
-    let mut record_path = if field_len == 0 {
+    // `RECORD.$` keeps it: `RECORD$` is another name.
+    let mut record_path = if field_len == 0 && !string_view {
         raw[..dot].to_vec()
     } else {
         raw[..dot + 1 + field_len].to_vec()
@@ -242,6 +243,18 @@ pub struct ChannelName {
 }
 
 impl ChannelName {
+    /// The channel at `record_path`, which keeps no modifier.
+    pub(crate) fn of(record_path: &[u8], string_view: bool, json_suffix: Option<String>) -> Self {
+        let (record, field) = crate::server::database::parse_pv_name(record_path);
+        Self {
+            record: RecordName::from(record),
+            field: field.to_ascii_uppercase(),
+            record_path: record_path.to_vec(),
+            string_view,
+            json_suffix,
+        }
+    }
+
     /// C `dbChannelFinalFieldType` of this channel over a field
     /// `dbNameToAddr` types `field_type`: the DBR type it is served as,
     /// `DBR_CHAR` at a `$` address (`dbAccess.c:690-695`), unless a filter
@@ -295,22 +308,15 @@ pub fn parse_channel_name(raw: impl AsRef<[u8]>) -> ChannelName {
     // `split_channel_name` decided whether the trailing `$` is a modifier;
     // re-deriving it here with `strip_suffix` would strip the last character
     // off a record actually named `REC$`.
-    let core = if parsed.string_view {
-        parsed
-            .record_path
-            .strip_suffix(b"$")
-            .unwrap_or(&parsed.record_path)
-    } else {
-        parsed.record_path.as_slice()
+    let path = parsed.record_path.as_slice();
+    let core = match parsed.string_view {
+        true => path
+            .strip_suffix(b".$")
+            .or(path.strip_suffix(b"$"))
+            .unwrap_or(path),
+        false => path,
     };
-    let (record, field) = crate::server::database::parse_pv_name(core);
-    ChannelName {
-        record: RecordName::from(record),
-        field: field.to_ascii_uppercase(),
-        record_path: core.to_vec(),
-        string_view: parsed.string_view,
-        json_suffix: parsed.json_suffix,
-    }
+    ChannelName::of(core, parsed.string_view, parsed.json_suffix)
 }
 
 /// Parse the interior of a `[...]` array-range modifier into

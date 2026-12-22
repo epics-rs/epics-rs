@@ -513,6 +513,8 @@ struct SourcePolicy {
     stores: Mutex<u64>,
     /// Where every change to what `gate` decides is announced.
     rights: Arc<PolicyRights>,
+    /// Runs a [`Self::store`] waiting for its ACF's first readings.
+    reactor: Reactor,
 }
 
 /// The ACF and pvlist one downstream server enforces (p4p's per-server
@@ -601,6 +603,7 @@ impl SourcePolicy {
             waiting_pvlists: Mutex::default(),
             stores: Mutex::default(),
             rights,
+            reactor: reactor.clone(),
         }
     }
 
@@ -623,7 +626,10 @@ impl SourcePolicy {
     ///
     /// Stores take the order of their calls, not of their first polls: a
     /// later one supersedes the ACF of one still waiting, and a later
-    /// pvlist, [`Self::set_pvlist`]'s included, supersedes its pvlist.
+    /// pvlist, [`Self::set_pvlist`]'s included, supersedes its pvlist. A
+    /// store runs to its end though its caller is gone: the watcher serves
+    /// the inputs of the published ACF alone, so the one in force would
+    /// keep the readings it had.
     fn store(
         self: &Arc<Self>,
         acf: Option<Arc<AccessSecurityConfig>>,
@@ -648,7 +654,12 @@ impl SourcePolicy {
             .poll(&mut Context::from_waker(Waker::noop()))
         {
             Poll::Ready(()) => Box::pin(std::future::ready(())),
-            Poll::Pending => installing,
+            Poll::Pending => {
+                let installed = self.reactor.spawn(installing);
+                Box::pin(async move {
+                    let _ = installed.await;
+                })
+            }
         }
     }
 

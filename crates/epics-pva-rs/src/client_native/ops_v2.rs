@@ -651,13 +651,7 @@ impl<'a> OneShotOp for OneShotGet<'a> {
         })
     }
 
-    fn init_frame(
-        codec: &PvaCodec,
-        sid: u32,
-        ioid: u32,
-        _: ByteOrder,
-        pv_request: &[u8],
-    ) -> Vec<u8> {
+    fn init_frame(codec: &PvaCodec, sid: u32, ioid: u32, pv_request: &[u8]) -> Vec<u8> {
         codec.build_get_init(sid, ioid, pv_request)
     }
 
@@ -1172,13 +1166,7 @@ where
         (self.pv_request)(order)
     }
 
-    fn init_frame(
-        codec: &PvaCodec,
-        sid: u32,
-        ioid: u32,
-        _: ByteOrder,
-        pv_request: &[u8],
-    ) -> Vec<u8> {
+    fn init_frame(codec: &PvaCodec, sid: u32, ioid: u32, pv_request: &[u8]) -> Vec<u8> {
         codec.build_put_init(sid, ioid, pv_request)
     }
 
@@ -1213,7 +1201,7 @@ where
     }
 }
 
-/// What one op kind brings to [`run_one_shot`]: the branches pvxs's `GPROp`
+/// What a GET or PUT brings to [`one_shot_on`]: the branches pvxs's `GPROp`
 /// takes on its `op` (`clientget.cpp:110`). Every hook is sync, so the
 /// engine stays one async body.
 trait OneShotOp: Copy {
@@ -1229,16 +1217,10 @@ trait OneShotOp: Copy {
     /// The INIT pvRequest, for the server's byte order.
     fn pv_request(&self, order: ByteOrder) -> PvaResult<Self::Request>;
 
-    fn init_frame(
-        codec: &PvaCodec,
-        sid: u32,
-        ioid: u32,
-        order: ByteOrder,
-        pv_request: &[u8],
-    ) -> Vec<u8>;
+    fn init_frame(codec: &PvaCodec, sid: u32, ioid: u32, pv_request: &[u8]) -> Vec<u8>;
 
-    /// The INIT reply's type as the op holds it. A GET or PUT fails alone
-    /// on a NULL type ([`reply_type`]).
+    /// The INIT reply's type as the op holds it. A NULL type fails the op
+    /// alone ([`reply_type`]).
     fn intro(init: Option<FieldDesc>) -> PvaResult<Self::Intro>;
 
     /// The type to read the present value against when the exec needs it
@@ -1324,7 +1306,7 @@ async fn one_shot_on<O: OneShotOp>(
     // gets the whole circuit reset with no MESSAGE and no Status
     // (serverget.cpp:429-434). The INIT reply is the proof the op left
     // `Creating`.
-    server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, order, pv_req))?;
+    server.send_for_channel_sync(sid, O::init_frame(&codec, sid, ioid, pv_req))?;
     ioid_guard.sent();
     let init_frame = await_oneshot_frame(init_rx).await?;
     let init = op_init_reply(&server, sid, &init_frame, O::NAME)?;
@@ -4822,6 +4804,26 @@ fn encode_rpc_exec_arg(arg: &RpcArg<'_>, order: ByteOrder, out: &mut Vec<u8>) {
     }
 }
 
+/// One RPC frame of the op on `ioid`.
+fn rpc_frame(
+    sid: u32,
+    ioid: u32,
+    subcmd: u8,
+    order: ByteOrder,
+    body: impl FnOnce(&mut Vec<u8>),
+) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.put_u32(sid, order);
+    payload.put_u32(ioid, order);
+    payload.put_u8(subcmd);
+    body(&mut payload);
+    let header = PvaHeader::application(false, order, Command::Rpc.code(), payload.len() as u32);
+    let mut frame = Vec::with_capacity(PvaHeader::SIZE + payload.len());
+    header.write_into(&mut frame);
+    frame.extend_from_slice(&payload);
+    frame
+}
+
 pub async fn op_rpc(
     channel: &Arc<Channel>,
     request_desc: &FieldDesc,
@@ -4844,6 +4846,8 @@ pub(crate) async fn op_rpc_with_request_value(
     run_rpc(channel, &desc, &value, arg, op_timeout).await
 }
 
+/// The one-call RPC: an [`RpcOp`] opened and executed, both again on a lost
+/// channel, as pvxs re-queues its `autoExec` op at any stage.
 async fn run_rpc(
     channel: &Arc<Channel>,
     request_desc: &FieldDesc,
@@ -4851,106 +4855,162 @@ async fn run_rpc(
     arg: RpcArg<'_>,
     op_timeout: Duration,
 ) -> PvaResult<RpcReply> {
-    if let RpcArg::Typed { desc, value } = arg {
-        value_fits(value, desc, "RPC argument")?;
-    }
-    let rpc = OneShotRpc {
-        request_desc,
-        request_value,
-        arg,
-    };
-    run_one_shot(channel, op_timeout, rpc).await
+    arg.fits()?;
+    requeue_on_disconnect(channel, op_timeout, || async {
+        let op = op_rpc_open_attempt(channel, request_desc, request_value).await?;
+        Ok(op.exec(arg).await?)
+    })
+    .await
 }
 
-/// The RPC through [`run_one_shot`].
-#[derive(Clone, Copy)]
-struct OneShotRpc<'a> {
-    request_desc: &'a FieldDesc,
-    request_value: &'a PvField,
-    arg: RpcArg<'a>,
+/// Open an RPC for [`RpcOp::execute`]: the channel and the INIT with
+/// `request`, bounded by `op_timeout` and re-queued on a lost circuit, as
+/// [`op_put_open`]'s are.
+pub(crate) async fn op_rpc_open(
+    channel: &Arc<Channel>,
+    request: &PvField,
+    op_timeout: Duration,
+) -> PvaResult<RpcOp> {
+    let (desc, value) = typed_pv_request(request)?;
+    requeue_on_disconnect(channel, op_timeout, || {
+        op_rpc_open_attempt(channel, &desc, &value)
+    })
+    .await
 }
 
-impl OneShotOp for OneShotRpc<'_> {
-    type Request = Vec<u8>;
+/// One attempt of [`op_rpc_open`].
+async fn op_rpc_open_attempt(
+    channel: &Arc<Channel>,
+    request_desc: &FieldDesc,
+    request_value: &PvField,
+) -> PvaResult<RpcOp> {
+    let (server, sid) = channel.ensure_active().await?;
+    let order = server.byte_order();
+    let (ioid, init_rx, reply_rx) = server.register_ioid_twoshot(sid, Command::Rpc.code());
+    let mut guard = IoidGuard::new(server.clone(), ioid);
+
+    // pvxs serverget.cpp:369 calls from_wire_type_value (type+value);
+    // type-only fails.
+    let init = rpc_frame(sid, ioid, QosFlags::INIT, order, |out| {
+        out.extend(encode_type_and_value(request_desc, request_value, order));
+    });
+    server.send_for_channel_sync(sid, init)?;
+    guard.sent();
+    let init_frame = await_oneshot_frame(init_rx).await?;
     // An RPC INIT reply carries no prototype: the data reply brings its own
     // type.
-    type Intro = ();
-    type Out = RpcReply;
-    const COMMAND: Command = Command::Rpc;
-    const NAME: &'static str = "RPC";
+    guard.done_on_err(op_init_reply(&server, sid, &init_frame, "RPC")?)?;
+    Ok(RpcOp {
+        server,
+        sid,
+        ioid,
+        order,
+        reply_rx,
+        guard,
+        _channel: channel.clone(),
+    })
+}
 
-    fn pv_request(&self, order: ByteOrder) -> PvaResult<Vec<u8>> {
-        // pvxs serverget.cpp:369 calls from_wire_type_value (type+value); type-only fails.
-        Ok(encode_type_and_value(
-            self.request_desc,
-            self.request_value,
+/// An RPC held open between its INIT and its argument
+/// ([`PvaClient::pvrpc_open`]). Dropping it sends DESTROY_REQUEST and
+/// releases the ioid.
+///
+/// [`PvaClient::pvrpc_open`]: super::context::PvaClient::pvrpc_open
+pub struct RpcOp {
+    server: Arc<super::server_conn::ServerConn>,
+    sid: u32,
+    ioid: u32,
+    order: ByteOrder,
+    reply_rx: tokio::sync::oneshot::Receiver<Reply>,
+    guard: IoidGuard,
+    /// See [`PutOp`]'s.
+    _channel: Arc<Channel>,
+}
+
+impl std::fmt::Debug for RpcOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RpcOp")
+            .field("sid", &self.sid)
+            .field("ioid", &self.ioid)
+            .finish()
+    }
+}
+
+impl RpcOp {
+    /// Send `arg` and await the answer, with no deadline. The first poll
+    /// queues the frame or, once the channel is lost, answers
+    /// [`RpcError::NotSent`]: it never waits for a reconnect.
+    pub async fn execute(self, arg: RpcArg<'_>) -> Result<RpcReply, RpcError> {
+        arg.fits().map_err(RpcError::NotSent)?;
+        self.exec(arg).await
+    }
+
+    /// [`Self::execute`] of an argument [`RpcArg::fits`] passed.
+    async fn exec(self, arg: RpcArg<'_>) -> Result<RpcReply, RpcError> {
+        let Self {
+            server,
+            sid,
+            ioid,
             order,
-        ))
+            reply_rx,
+            mut guard,
+            _channel,
+        } = self;
+        let frame = rpc_frame(sid, ioid, 0x00, order, |out| {
+            encode_rpc_exec_arg(&arg, order, out);
+        });
+        if !server.send_for_op(ioid, frame) {
+            return Err(RpcError::NotSent(PvaError::Disconnected));
+        }
+        let reply = await_oneshot_frame(reply_rx)
+            .await
+            .map_err(RpcError::Sent)?;
+        let result = rpc_reply(&server, sid, &reply).map_err(RpcError::Sent)?;
+        guard.done();
+        result.map_err(RpcError::Sent)
     }
+}
 
-    fn intro(_: Option<FieldDesc>) -> PvaResult<()> {
-        Ok(())
-    }
+/// A failed [`RpcOp::execute`], by whether its argument went out: one that
+/// did not can go out on a new op without calling twice.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum RpcError {
+    /// Nothing went out: the op ended first, with its channel or circuit
+    /// ([`PvaError::Disconnected`]), or the argument is not of its type.
+    #[error(transparent)]
+    NotSent(PvaError),
+    /// The argument was queued on the circuit: the server refused the call,
+    /// or its answer was lost and the call may have been made.
+    #[error(transparent)]
+    Sent(PvaError),
+}
 
-    fn init_frame(_: &PvaCodec, sid: u32, ioid: u32, order: ByteOrder, pv_req: &[u8]) -> Vec<u8> {
-        let mut init = Vec::with_capacity(9 + pv_req.len());
-        init.put_u32(sid, order);
-        init.put_u32(ioid, order);
-        init.put_u8(QosFlags::INIT);
-        init.extend_from_slice(pv_req);
-        let init_h = PvaHeader::application(false, order, Command::Rpc.code(), init.len() as u32);
-        let mut init_frame = Vec::with_capacity(8 + init.len());
-        init_h.write_into(&mut init_frame);
-        init_frame.extend_from_slice(&init);
-        init_frame
+impl From<RpcError> for PvaError {
+    fn from(e: RpcError) -> Self {
+        match e {
+            RpcError::NotSent(e) | RpcError::Sent(e) => e,
+        }
     }
+}
 
-    fn exec_frame(
-        &self,
-        _: &PvaCodec,
-        sid: u32,
-        ioid: u32,
-        order: ByteOrder,
-        _: &(),
-        _: Option<&PvField>,
-    ) -> PvaResult<Vec<u8>> {
-        // DATA — RPC argument. pvxs clientget.cpp:307-311 writes the
-        // argument descriptor then the value body *only when the arg is
-        // valid*; a top-level null arg is the single 0xff null-type tag
-        // with no body. `encode_rpc_exec_arg` owns that distinction.
-        let mut data = Vec::new();
-        data.put_u32(sid, order);
-        data.put_u32(ioid, order);
-        data.put_u8(0x00);
-        encode_rpc_exec_arg(&self.arg, order, &mut data);
-        let data_h = PvaHeader::application(false, order, Command::Rpc.code(), data.len() as u32);
-        let mut data_frame = Vec::with_capacity(8 + data.len());
-        data_h.write_into(&mut data_frame);
-        data_frame.extend_from_slice(&data);
-        Ok(data_frame)
-    }
-
-    fn exec_reply(
-        server: &ServerConn,
-        sid: u32,
-        frame: &Frame,
-        _: &(),
-    ) -> PvaResult<PvaResult<RpcReply>> {
-        accept_op_reply(server, sid, frame, None, "RPC data", |r| match r {
-            // An RPC DATA response carries its own type descriptor, so
-            // `response_desc == None` here means the server sent the NULL
-            // (`0xFF`) type code — pvxs's no-argument `ExecOp::reply()`,
-            // which its client decodes to an empty `Value`
-            // (`clientget.cpp:415-421`).
-            OpResponse::Data(d) if d.status.is_success() => Ok(Ok(match d.response_desc {
-                Some(desc) => RpcReply::Value(desc, d.value),
-                None => RpcReply::Empty,
-            })),
-            OpResponse::Data(d) => Ok(Err(PvaError::RemoteError(d.status))),
-            OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
-            other => Err(Box::new(other)),
-        })
-    }
+/// The exec reply. The outer error is a reply that faulted the circuit
+/// ([`fault_circuit`]); the inner result is the call's own outcome.
+fn rpc_reply(server: &ServerConn, sid: u32, frame: &Frame) -> PvaResult<PvaResult<RpcReply>> {
+    accept_op_reply(server, sid, frame, None, "RPC data", |r| match r {
+        // An RPC DATA response carries its own type descriptor, so
+        // `response_desc == None` here means the server sent the NULL
+        // (`0xFF`) type code — pvxs's no-argument `ExecOp::reply()`,
+        // which its client decodes to an empty `Value`
+        // (`clientget.cpp:415-421`).
+        OpResponse::Data(d) if d.status.is_success() => Ok(Ok(match d.response_desc {
+            Some(desc) => RpcReply::Value(desc, d.value),
+            None => RpcReply::Empty,
+        })),
+        OpResponse::Data(d) => Ok(Err(PvaError::RemoteError(d.status))),
+        OpResponse::Status(s) => Ok(Err(PvaError::RemoteError(s.status))),
+        other => Err(Box::new(other)),
+    })
 }
 
 // ── Helpers ────────────────────────────────────────────────────────────

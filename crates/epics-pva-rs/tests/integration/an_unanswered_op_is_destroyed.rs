@@ -192,6 +192,25 @@ impl Rig {
         assert!(self.pokes.send(poke).is_ok(), "the server stopped");
     }
 
+    /// Ends the circuit of the connected [`PV`] and waits until the client
+    /// has seen it end.
+    pub(crate) async fn lose_circuit(&self) {
+        let (lost, mut on_lost) = mpsc::unbounded_channel();
+        let _watch = self
+            .client
+            .connect(PV)
+            .on_disconnect(move || {
+                let _ = lost.send(());
+            })
+            .exec()
+            .await
+            .expect("watch the channel");
+        self.poke(Poke::CloseCircuit);
+        tokio::time::timeout(FACT_BUDGET, on_lost.recv())
+            .await
+            .expect("the client never saw its circuit end");
+    }
+
     pub(crate) async fn next(&mut self, what: &str) -> Seen {
         tokio::time::timeout(FACT_BUDGET, self.seen.recv())
             .await

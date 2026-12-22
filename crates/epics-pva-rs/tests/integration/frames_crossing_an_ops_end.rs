@@ -36,7 +36,7 @@ fn block_on<T>(test: impl Future<Output = T>) -> T {
         .block_on(test)
 }
 
-fn op_reply(cmd: Command, ioid: u32, subcmd: u8, body: &[u8]) -> Poke {
+pub(crate) fn op_reply(cmd: Command, ioid: u32, subcmd: u8, body: &[u8]) -> Poke {
     let mut p = Vec::new();
     p.put_u32(ioid, ORDER);
     p.put_u8(subcmd);

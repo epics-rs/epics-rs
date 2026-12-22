@@ -32,10 +32,10 @@ use crate::pvdata::{FieldDesc, PvField, RpcReply};
 use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector, Resolver};
 use super::login::Login;
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg, RpcOp,
     SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
-    op_rpc_with_request_value, sentinel_all_fields, take_cached_get, warm_exec_reply,
+    op_rpc_open, op_rpc_with_request_value, sentinel_all_fields, take_cached_get, warm_exec_reply,
 };
 use super::search_engine::{ClientSearchConfig, IgnoreGuids, NameServerConfig, SearchEngine};
 
@@ -2110,6 +2110,19 @@ impl PvaClient {
             timeout,
         )
         .await
+    }
+
+    /// Open an RPC for [`RpcOp::execute`] to call: `timeout` bounds the
+    /// channel and the INIT. `None` sends [`Self::pvrpc`]'s empty pvRequest.
+    pub async fn pvrpc_open(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+        timeout: Duration,
+    ) -> PvaResult<RpcOp> {
+        let ch = self.channel(pv_name).await?;
+        let (_, empty) = empty_pv_request();
+        op_rpc_open(&ch, pv_request.unwrap_or(&empty), timeout).await
     }
 
     /// RPC with pvxs's **top-level null** argument

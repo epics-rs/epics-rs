@@ -174,10 +174,11 @@ impl Default for PutOptions {
 /// IOC source as pvxs `SingleSource::onPut` decides it
 /// (`singlesource.cpp:347-383`): a blocking put whose `value` is unmarked is
 /// `processRequest`, which neither writes nor processes (`dbNotify.c:233-252`);
-/// a non-blocking one whose unmarked `value` is a numeric array writes
-/// nothing (`putArray` of a null array) and still post-processes; any other
-/// put writes `value`, its type default when unmarked
-/// (`iocsource.cpp:589-591`).
+/// a non-blocking one whose unmarked `value` is an array writes nothing
+/// (`putArray` of a null array) and still post-processes; any other put
+/// writes `value`, its type default when unmarked (`iocsource.cpp:589-591`).
+/// pvxs empties a string array there (`putStringArray`), where this keeps it
+/// as it does any other array.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordPutKind {
     Write,
@@ -189,20 +190,19 @@ impl RecordPutKind {
     /// `desc` is the channel's type; `value_marked` whether the client
     /// marked its `value`.
     pub fn decide(desc: &FieldDesc, value_marked: bool, opts: &PutOptions) -> Self {
-        let numeric_array = match desc {
-            FieldDesc::Structure { fields, .. } => fields.iter().any(|(n, d)| {
-                n == "value"
-                    && matches!(d, FieldDesc::ScalarArray(t) if *t != crate::pvdata::ScalarType::String)
-            }),
+        let array = match desc {
+            FieldDesc::Structure { fields, .. } => fields
+                .iter()
+                .any(|(n, d)| n == "value" && matches!(d, FieldDesc::ScalarArray(_))),
             _ => false,
         };
         // `forceProcessing == False` clears `doWait` (`singlesource.cpp:349-351`).
-        if opts.block && opts.process != ProcessMode::Inhibit && !value_marked {
-            Self::Nothing
-        } else if !opts.block && !value_marked && numeric_array {
-            Self::PostProcess
-        } else {
-            Self::Write
+        let waits = opts.block && opts.process != ProcessMode::Inhibit;
+        match (value_marked, waits) {
+            (true, _) => Self::Write,
+            (false, true) => Self::Nothing,
+            (false, false) if array => Self::PostProcess,
+            (false, false) => Self::Write,
         }
     }
 }

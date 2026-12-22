@@ -1920,8 +1920,8 @@ impl ChannelSource for PvDatabaseSource {
     /// A blocking put whose `value` is unmarked is `processRequest`
     /// (`singlesource.cpp:363-364`), which `dbNotify.c:233-252` answers with
     /// neither a write nor a process; a non-blocking one whose unmarked
-    /// `value` is a numeric array writes nothing (`putArray` of a null array)
-    /// and still post-processes.
+    /// `value` is an array writes nothing (`putArray` of a null array) and
+    /// still post-processes ([`RecordPutKind`]).
     ///
     /// A mailbox PV takes the marked fields alone, as `SharedPV::post`
     /// assigns them (`sharedpv.cpp:417-431`).
@@ -3001,7 +3001,10 @@ fn to_held_type(leaf: &PvField, held: &EpicsValue) -> Result<EpicsValue, OpError
 fn pv_field_to_epics(field: &PvField) -> Option<EpicsValue> {
     match field {
         PvField::Scalar(sv) => Some(scalar_to_epics(sv)),
-        PvField::ScalarArray(items) => scalar_array_to_epics(items),
+        PvField::ScalarArray(items) => {
+            let element = items.first()?.scalar_type();
+            TypedScalarArray::from_scalar_values(items, element).map(|t| typed_array_to_epics(&t))
+        }
         // the PVA wire decoder delivers a decoded scalar array
         // as the refcount-shared `ScalarArrayTyped` form, not the
         // generic `ScalarArray`. Convert it directly from the typed
@@ -3050,80 +3053,6 @@ fn typed_array_to_epics(t: &TypedScalarArray) -> EpicsValue {
             EpicsValue::EnumArray(a.iter().map(|b| u16::from(*b)).collect())
         }
         TypedScalarArray::String(a) => EpicsValue::StringArray(a.to_shared()),
-    }
-}
-
-fn scalar_array_to_epics(items: &[ScalarValue]) -> Option<EpicsValue> {
-    if items.is_empty() {
-        return None;
-    }
-    match &items[0] {
-        ScalarValue::Double(_) => Some(EpicsValue::DoubleArray(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::Double(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        ScalarValue::Int(_) => Some(EpicsValue::LongArray(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::Int(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        ScalarValue::Long(_) => Some(EpicsValue::Int64Array(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::Long(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        // PVA `uint[]` has no array arm here, so a `DBF_ULONG`
-        // waveform PUT fell through to `None` and was rejected as
-        // "PUT value not representable as EpicsValue". Mirror the
-        // scalar `UInt -> Int64` rule: `Int64Array` carries the full
-        // `epicsUInt32` range of every element losslessly.
-        ScalarValue::UInt(_) => Some(EpicsValue::Int64Array(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::UInt(x) => Some(*x as i64),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        ScalarValue::Float(_) => Some(EpicsValue::FloatArray(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::Float(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        // PVA `ulong[]` has no array arm here, so a
-        // `DBF_UINT64` waveform PUT fell through to `None` and was
-        // rejected as "PUT value not representable as EpicsValue".
-        // Preserve the unsigned 64-bit elements as
-        // `EpicsValue::UInt64Array`; `convert_to(DBF_UINT64)` is
-        // then a no-op and any other array target still coerces.
-        ScalarValue::ULong(_) => Some(EpicsValue::UInt64Array(
-            items
-                .iter()
-                .filter_map(|v| match v {
-                    ScalarValue::ULong(x) => Some(*x),
-                    _ => None,
-                })
-                .collect(),
-        )),
-        _ => None,
     }
 }
 
@@ -5834,7 +5763,7 @@ ASG(LOCKED) {
     }
 
     /// Regression: a native PVA `uint[]` PUT was rejected outright —
-    /// `scalar_array_to_epics` had no `ScalarValue::UInt` arm, so the
+    /// the untyped conversion had no `ScalarValue::UInt` arm, so the
     /// PUT fell through to `None` ("PUT value not representable as
     /// EpicsValue"). `Int64Array` carries every `epicsUInt32` element.
     #[epics_macros_rs::epics_test]
@@ -7719,27 +7648,26 @@ ASG(PLAIN) {
         assert!(has_processed(&db, "MB"));
     }
 
-    /// pvxs's `putArray` drops a null array before any `dbPut`
-    /// (`iocsource.cpp:542-543`) and `doPostProcessing` still runs, so a put
-    /// marking nothing leaves a waveform's elements and processes it.
-    #[epics_macros_rs::epics_test]
-    async fn unmarked_array_put_writes_nothing_and_processes() {
+    /// A put on the waveform `WF` that marks nothing, `ctx` carrying its
+    /// options.
+    async fn unmarked_waveform_put(
+        ftvl: &str,
+        held: EpicsValue,
+        ctx: ChannelContext,
+    ) -> Arc<PvDatabase> {
         let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
             .db_string(
-                r#"record(waveform, "WF") { field(FTVL, "DOUBLE") field(NELM, "4") }"#,
+                &format!(r#"record(waveform, "WF") {{ field(FTVL, "{ftvl}") field(NELM, "4") }}"#),
                 &std::collections::HashMap::new(),
             )
             .unwrap()
             .build()
             .await
             .unwrap();
-        db.put_pv("WF", EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into()))
-            .await
-            .unwrap();
+        db.put_pv("WF", held).await.unwrap();
         let source = PvDatabaseSource::new(db.clone());
         let desc = Arc::new(source.get_introspection(b"WF").await.expect("desc"));
         let delta = crate::pvdata::encode::default_value_for(&desc);
-        let ctx = make_ctx("lab-pc1", "op", "ca");
         let checked = source
             .access()
             .check(
@@ -7754,9 +7682,71 @@ ASG(PLAIN) {
             .put_delta_checked(checked, desc, crate::proto::BitSet::new(), &delta, ctx)
             .await
             .expect("PUT must succeed");
-        let val = db.get_record("WF").unwrap().read().resolve_field("VAL");
-        assert_eq!(val.map(|v| v.count()), Some(3), "elements untouched");
-        assert!(has_processed(&db, "WF"));
+        db
+    }
+
+    fn three_strings() -> EpicsValue {
+        EpicsValue::StringArray(["a", "b", "c"].map(Into::into).to_vec().into())
+    }
+
+    /// pvxs's `putArray` drops a null array before any `dbPut`
+    /// (`iocsource.cpp:542-543`) and `doPostProcessing` still runs, so a put
+    /// marking nothing leaves a waveform's elements and processes it.
+    #[epics_macros_rs::epics_test]
+    async fn unmarked_array_put_writes_nothing_and_processes() {
+        let doubles = EpicsValue::DoubleArray(vec![1.0, 2.0, 3.0].into());
+        for (ftvl, held) in [("DOUBLE", doubles), ("STRING", three_strings())] {
+            let db =
+                unmarked_waveform_put(ftvl, held.clone(), make_ctx("lab-pc1", "op", "ca")).await;
+            let val = db.get_record("WF").unwrap().read().resolve_field("VAL");
+            assert_eq!(val, Some(held), "{ftvl} elements untouched");
+            assert!(has_processed(&db, "WF"), "{ftvl}");
+        }
+    }
+
+    /// `process=false` takes back the wait `block` asked for, so an unmarked
+    /// array is written no more than without either option.
+    #[epics_macros_rs::epics_test]
+    async fn unmarked_array_put_with_process_false_keeps_the_elements() {
+        for block in [false, true] {
+            let ctx = ctx_with_options(&[
+                ("block", PvField::Scalar(ScalarValue::Boolean(block))),
+                ("process", PvField::Scalar(ScalarValue::Boolean(false))),
+            ]);
+            let db = unmarked_waveform_put("STRING", three_strings(), ctx).await;
+            let val = db.get_record("WF").unwrap().read().resolve_field("VAL");
+            assert_eq!(val, Some(three_strings()), "block={block}");
+            assert!(!has_processed(&db, "WF"), "block={block}");
+        }
+    }
+
+    /// An untyped array converts as the typed one the wire decodes to, for
+    /// every element type.
+    #[test]
+    fn an_untyped_array_converts_as_its_typed_form() {
+        let arrays = [
+            TypedScalarArray::Boolean(vec![true, false].into()),
+            TypedScalarArray::Byte(vec![-1i8, 2].into()),
+            TypedScalarArray::UByte(vec![1u8, 255].into()),
+            TypedScalarArray::Short(vec![-1i16, 2].into()),
+            TypedScalarArray::UShort(vec![1u16, 2].into()),
+            TypedScalarArray::Int(vec![-1i32, 2].into()),
+            TypedScalarArray::UInt(vec![1u32, u32::MAX].into()),
+            TypedScalarArray::Long(vec![-1i64, 2].into()),
+            TypedScalarArray::ULong(vec![1u64, u64::MAX].into()),
+            TypedScalarArray::Float(vec![1.5f32, 2.0].into()),
+            TypedScalarArray::Double(vec![1.5f64, 2.0].into()),
+            TypedScalarArray::String(["a", "b"].map(Into::into).to_vec().into()),
+        ];
+        for typed in arrays {
+            let untyped = PvField::ScalarArray(typed.to_scalar_values());
+            let element = typed.scalar_type();
+            assert_eq!(
+                pv_field_to_epics(&untyped),
+                pv_field_to_epics(&PvField::ScalarArrayTyped(typed)),
+                "{element:?}"
+            );
+        }
     }
 
     /// `record[process=false]` — pvxs `setForceProcessingFlag` maps it to

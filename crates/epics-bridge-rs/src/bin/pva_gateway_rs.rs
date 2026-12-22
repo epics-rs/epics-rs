@@ -196,8 +196,8 @@ struct ClientSpec {
     provider: String,
     addrlist: Option<String>,
     autoaddrlist: Option<bool>,
-    serverport: Option<u16>,
-    bcastport: Option<u16>,
+    serverport: Option<Port>,
+    bcastport: Option<Port>,
     #[serde(flatten)]
     other: BTreeMap<String, serde_json::Value>,
 }
@@ -212,8 +212,8 @@ struct ServerSpec {
     autoaddrlist: Option<bool>,
     /// p4p: the peers whose searches and connections are dropped.
     ignoreaddr: Option<AddrList>,
-    serverport: Option<u16>,
-    bcastport: Option<u16>,
+    serverport: Option<Port>,
+    bcastport: Option<Port>,
     #[serde(default)]
     control_prefix: Option<String>,
     /// B6 (gateway-rs extension): ACF file gating the writable control
@@ -423,7 +423,6 @@ fn omitted_autoaddrlist(version: u32) -> &'static str {
 /// port is left to the environment, as p4p's client reads it.
 fn client_defs(c: &ClientSpec, version: u32) -> Defs {
     let v1 = |port| (version != 2).then_some(port);
-    let port = |p: Option<u16>| p.map(|p| p.to_string());
     let mut d = Defs::default();
     d.set(
         "EPICS_PVA_ADDR_LIST",
@@ -439,9 +438,9 @@ fn client_defs(c: &ClientSpec, version: u32) -> Defs {
         auto,
         auto_default,
     );
-    let bcast = port(c.bcastport);
+    let bcast = c.bcastport.map(Port::text);
     d.set("EPICS_PVA_BROADCAST_PORT", "bcastport", bcast, v1("5076"));
-    let server = port(c.serverport);
+    let server = c.serverport.map(Port::text);
     d.set("EPICS_PVA_SERVER_PORT", "serverport", server, v1("5075"));
     d.pass_through(&c.other, CLIENT_PASS_THROUGH);
     d
@@ -449,7 +448,6 @@ fn client_defs(c: &ClientSpec, version: u32) -> Defs {
 
 /// p4p's server settings (`gw.py:610-622`).
 fn server_defs(s: &ServerSpec, version: u32) -> Defs {
-    let port = |p: Option<u16>| p.map(|p| p.to_string());
     let mut d = Defs::default();
     // One server for every entry, where p4p starts one per entry and drops
     // `addrlist`: one GUID keeps beacons to `addrlist` from flapping.
@@ -479,13 +477,13 @@ fn server_defs(s: &ServerSpec, version: u32) -> Defs {
     d.set(
         "EPICS_PVAS_BROADCAST_PORT",
         "bcastport",
-        port(s.bcastport),
+        s.bcastport.map(Port::text),
         None,
     );
     d.set(
         "EPICS_PVAS_SERVER_PORT",
         "serverport",
-        port(s.serverport),
+        s.serverport.map(Port::text),
         None,
     );
     d.pass_through(&s.other, SERVER_PASS_THROUGH);
@@ -503,6 +501,42 @@ fn other_key_warnings(
         .filter(|key| !pass_through.is_some_and(|p| key.starts_with(p)))
         .map(|key| format!("Warning: {entry}unknown key '{key}', ignored"))
         .collect()
+}
+
+/// A port key: a number, or the text p4p's `str(..)` accepts in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize)]
+#[serde(try_from = "PortKey")]
+struct Port(u16);
+
+#[derive(Deserialize)]
+#[serde(untagged, expecting = "a port number, or one in a string")]
+enum PortKey {
+    Number(u64),
+    Text(String),
+}
+
+impl TryFrom<PortKey> for Port {
+    type Error = String;
+
+    fn try_from(key: PortKey) -> Result<Self, String> {
+        let (port, given) = match key {
+            PortKey::Number(port) => (port, port.to_string()),
+            PortKey::Text(text) => {
+                let port = epics_pva_rs::pvdata::convert::parse_to_u64(&text)
+                    .map_err(|e| format!("port '{text}': {e}"))?;
+                (port, text)
+            }
+        };
+        u16::try_from(port)
+            .map(Self)
+            .map_err(|_| format!("port '{given}' is not in 0 to 65535"))
+    }
+}
+
+impl Port {
+    fn text(self) -> String {
+        self.0.to_string()
+    }
 }
 
 /// A server's `interface` or `ignoreaddr`: one address list string, or a
@@ -1268,7 +1302,7 @@ mod tests {
         assert!(!cfg.read_only);
         assert_eq!(cfg.clients.len(), 1);
         assert_eq!(cfg.servers.len(), 1);
-        assert_eq!(cfg.clients[0].serverport, Some(5085));
+        assert_eq!(cfg.clients[0].serverport, Some(Port(5085)));
         assert_eq!(cfg.servers[0].clients, vec!["theclient".to_string()]);
         validate(&cfg).expect("loopback.conf must validate");
     }
@@ -1897,7 +1931,7 @@ mod tests {
         for s in &mut cfg.servers {
             s.interface = Some(AddrList::One("127.0.0.1".to_owned()));
             s.addrlist = None;
-            (s.serverport, s.bcastport) = (Some(0), Some(0));
+            (s.serverport, s.bcastport) = (Some(Port(0)), Some(Port(0)));
         }
         let files = load_server_files(&cfg, Path::new("/nonexistent"))
             .await
@@ -1989,6 +2023,17 @@ mod tests {
             ("", "", ExitCode::SUCCESS),
             ("", r#","EPICS_PVA_CONN_TMO":"soon""#, ExitCode::FAILURE),
             ("", r#","EPICS_PVAS_SERVER_PORT":"x""#, ExitCode::FAILURE),
+            ("", r#","serverport":"x""#, ExitCode::FAILURE),
+            (r#","bcastport":70000"#, "", ExitCode::FAILURE),
+            (r#","bcastport":"70000""#, "", ExitCode::FAILURE),
+            ("", r#","serverport":"65536""#, ExitCode::FAILURE),
+            ("", r#","serverport":"65535""#, ExitCode::SUCCESS),
+            ("", r#","serverport":"-1""#, ExitCode::FAILURE),
+            (
+                r#","bcastport":"5086""#,
+                r#","serverport":"5085""#,
+                ExitCode::SUCCESS,
+            ),
             (
                 r#","EPICS_PVA_AUTO_ADDR_LIST":"maybe""#,
                 "",

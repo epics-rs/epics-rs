@@ -2418,17 +2418,54 @@ impl std::fmt::Debug for OpPutSink {
 /// (pause) crossing.
 fn cross_watermark(state: &std::sync::atomic::AtomicU64, want_above: bool) -> Option<u64> {
     use std::sync::atomic::Ordering;
-    let mut cur = state.load(Ordering::Acquire);
+    let mut cur = state.load(Ordering::SeqCst);
     loop {
         let is_above = cur & 1 == 1;
         if is_above == want_above {
             return None;
         }
         let next = cur + 1;
-        match state.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+        match state.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => return Some(next),
             Err(observed) => cur = observed,
         }
+    }
+}
+
+/// Bring an op's watermark side ([`cross_watermark`]) in step with its
+/// `window`, handing `fire` each crossing. Whoever changes the window calls
+/// this after the change: the subscriber takes from it on one task and the
+/// ACK dispatch adds to it on another, so a side chosen from one reading of
+/// the window can be stale by the time it is stored. Reading the window again
+/// after every crossing leaves the side the last change calls for, and a
+/// source is never left paused over a refilled window.
+fn settle_watermark(
+    window: &std::sync::atomic::AtomicU32,
+    (low, high): (usize, usize),
+    seq: &std::sync::atomic::AtomicU64,
+    mut fire: impl FnMut(crate::server_native::source::WatermarkKind, u64),
+) {
+    use crate::server_native::source::WatermarkKind;
+    loop {
+        // SeqCst with the window's writers and `cross_watermark`: of two
+        // tasks that each change one of the pair and then read the other, one
+        // sees the other's change.
+        let w = window.load(std::sync::atomic::Ordering::SeqCst) as usize;
+        #[cfg(test)]
+        if let Some(race) = WATERMARK_RACE.take() {
+            race();
+        }
+        let (kind, above) = if w <= low {
+            (WatermarkKind::Pause, false)
+        } else if w > high {
+            (WatermarkKind::Resume, true)
+        } else {
+            return;
+        };
+        let Some(seq) = cross_watermark(seq, above) else {
+            return;
+        };
+        fire(kind, seq);
     }
 }
 
@@ -2538,61 +2575,41 @@ impl MonitorPipelineCredit<'_> {
         // rust#135894, stable since 1.98). `fetch_sub` is not the answer:
         // it wraps to `u32::MAX` at zero, which would hand the emit gate
         // four billion credits at exactly the moment the window is empty.
-        if w.update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        if w.update(Ordering::SeqCst, Ordering::Relaxed, |cur| {
             cur.saturating_sub(1)
         }) == 0
         {
             return;
         }
-        // LOW fires when consuming this credit drained the
-        // window to `<= low` (pvxs `onLowMark`).
-        // `cross_watermark` checks-and-marks the above→below crossing AND
-        // mints the ordering token in one CAS, returning `Some(seq)`
-        // exactly on the edge so LOW fires once per crossing even though
-        // the companion HIGH lives on the ACK dispatch path.
-        if let Some((lo, _hi)) = self.wm_levels {
-            let w_after = w.load(Ordering::Relaxed) as usize;
-            if w_after <= lo
-                && let Some(seq) = cross_watermark(self.wm_seq, false)
-            {
+        // LOW fires when consuming this credit drained the window to `<= low`
+        // (pvxs `onLowMark`).
+        if let Some(levels) = self.wm_levels {
+            settle_watermark(w, levels, self.wm_seq, |kind, seq| {
                 self.src.notify_watermark(
                     self.pv_name,
                     self.mon_ctx,
                     crate::server_native::source::WatermarkEvent {
                         op_id: self.monitor_op_id,
                         seq,
-                        kind: crate::server_native::source::WatermarkKind::Pause,
+                        kind,
                     },
                 );
-            }
+            });
         }
     }
 }
 
 /// A MONITOR ACK's `count` added to the window, waking a credit-parked
-/// monitor when the window was empty. Returns the window now.
-fn refill_monitor_window(
-    w: &std::sync::atomic::AtomicU32,
-    n: &tokio::sync::Notify,
-    count: u32,
-) -> u32 {
-    let mut prev = w.load(std::sync::atomic::Ordering::Relaxed);
-    let w_now = loop {
-        let next = prev.saturating_add(count);
-        match w.compare_exchange_weak(
-            prev,
-            next,
-            std::sync::atomic::Ordering::Relaxed,
-            std::sync::atomic::Ordering::Relaxed,
-        ) {
-            Ok(_) => break next,
-            Err(observed) => prev = observed,
-        }
-    };
+/// monitor when the window was empty.
+fn refill_monitor_window(w: &std::sync::atomic::AtomicU32, n: &tokio::sync::Notify, count: u32) {
+    let prev = w.update(
+        std::sync::atomic::Ordering::SeqCst,
+        std::sync::atomic::Ordering::Relaxed,
+        |cur| cur.saturating_add(count),
+    );
     if prev == 0 {
         n.notify_waiters();
     }
-    w_now
 }
 
 /// The ACK a test lands between the emit gate's window read and the park,
@@ -2600,6 +2617,14 @@ fn refill_monitor_window(
 #[cfg(test)]
 static ACK_AFTER_WINDOW_READ: std::sync::Mutex<Option<(&'static str, u32)>> =
     std::sync::Mutex::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// The window change a test lands between [`settle_watermark`]'s reading
+    /// of the window and the crossing it chooses from it, on this thread.
+    static WATERMARK_RACE: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
 
 /// Await a pipeline-credit refill. Only ever polled from the emit loop's
 /// credit arm, which runs solely when the window is exhausted — and an
@@ -9248,76 +9273,42 @@ async fn handle_op(
             // and resumes emission. ACKs can arrive before OR after the START —
             // we always honour them.
             if let Some(ack_count) = ack_count {
-                // fire HIGH (resume) from the ACK path —
-                // pvxs `servermon.cpp:653-666` fires `onHighMark` when
-                // ACKs add enough credit. A gateway source that paused
-                // its single upstream monitor on LOW receives no further
-                // events while paused, so the event-loop HIGH check could
-                // never re-fire; the resume MUST be driven by the credit
-                // refill here. `fire_high` (the crossing's ordering
-                // token) is computed under the `op` borrow, then the
-                // callback runs after it is dropped so `source` can
-                // borrow `ch.name` freely.
-                let mut fire_high: Option<(u64, u64)> = None;
-                if let Some(op) = ch.ops().get(&ioid) {
-                    if let (Some(w), Some(n)) = (
+                // HIGH (resume) fires from the ACK path — pvxs
+                // `servermon.cpp:653-666` fires `onHighMark` when ACKs add
+                // enough credit. A gateway source that paused its single
+                // upstream monitor on LOW receives no further events while
+                // paused, so the subscriber could never fire it.
+                if let Some(op) = ch.ops().get(&ioid)
+                    && let (Some(w), Some(n)) = (
                         op.monitor_window.as_ref(),
                         op.monitor_window_notify.as_ref(),
-                    ) {
-                        // pvxs `servermon.cpp:653` refills a `size_t`
-                        // window (`op->window += nack`) and tests that SAME
-                        // post-add value against `op->high`. Mirror it with
-                        // a SATURATING add: a raw `AtomicU32::fetch_add`
-                        // wraps past `u32::MAX`, leaving the stored credit
-                        // (which `acquire` decrements) far below the value
-                        // the HIGH-watermark check computed in `usize` — the
-                        // two then disagree on how much credit exists. An
-                        // un-acked window above `u32::MAX` is nonsensical
-                        // (it counts in-flight monitor updates), so capping
-                        // is strictly safer than wrapping and keeps the
-                        // stored window and the watermark decision derived
-                        // from one number.
-                        let w_now = refill_monitor_window(w, n, ack_count);
-                        // HIGH fires once per crossing: the refilled
-                        // window stands above `high`. `cross_watermark`
-                        // both checks-and-marks the crossing and mints the
-                        // ordering token in one CAS, returning `Some(seq)`
-                        // exactly on the below→above edge. The companion
-                        // LOW (event loop) crosses back when a DATA
-                        // emission drains to `<= low`. The check uses the
-                        // saturated `w_now` — the same value now stored —
-                        // so credit and watermark cannot diverge.
-                        if let Some((_lo, hi)) = op.monitor_wm {
-                            if w_now as usize > hi {
-                                fire_high = cross_watermark(&op.monitor_wm_seq, true)
-                                    .map(|seq| (seq, op.monitor_op_id));
-                            }
-                        }
+                    )
+                {
+                    refill_monitor_window(w, n, ack_count);
+                    if let Some(levels) = op.monitor_wm {
+                        settle_watermark(w, levels, &op.monitor_wm_seq, |kind, seq| {
+                            // This connection's credential context, so a
+                            // gateway scopes the resume to the firing
+                            // credential's own upstream cache layer.
+                            // `pv_request` is irrelevant to cache selection,
+                            // so it is omitted.
+                            let wm_ctx = crate::server_native::source::ChannelContext {
+                                peer,
+                                creds: cred.clone(),
+                                pv_request: None,
+                                log: Default::default(),
+                            };
+                            source.notify_watermark(
+                                &ch.name,
+                                &wm_ctx,
+                                crate::server_native::source::WatermarkEvent {
+                                    op_id: op.monitor_op_id,
+                                    seq,
+                                    kind,
+                                },
+                            );
+                        });
                     }
-                }
-                if let Some((seq, op_id)) = fire_high {
-                    // thread this connection's
-                    // credential context so a gateway scopes the resume to
-                    // the firing credential's own upstream cache layer, the
-                    // crossing `seq` so it orders this op's transitions, and
-                    // `op_id` so it releases THIS op's pause vote (not a
-                    // co-subscriber's). `pv_request` is irrelevant to cache
-                    // selection, so it is omitted.
-                    let wm_ctx = crate::server_native::source::ChannelContext {
-                        peer,
-                        creds: cred.clone(),
-                        pv_request: None,
-                        log: Default::default(),
-                    };
-                    source.notify_watermark(
-                        &ch.name,
-                        &wm_ctx,
-                        crate::server_native::source::WatermarkEvent {
-                            op_id,
-                            seq,
-                            kind: crate::server_native::source::WatermarkKind::Resume,
-                        },
-                    );
                 }
             }
 
@@ -16195,6 +16186,122 @@ mod tests {
             .and_then(|op| op.monitor_start_ctl.as_ref())
             .expect("a MONITOR op with its start control")
             .is_executing()
+    }
+
+    /// The window is drained by the subscriber and refilled by the ACK
+    /// dispatch, on two tasks. Whichever change comes last decides whether
+    /// the source is left paused, also when it lands while the other task is
+    /// still acting on the window it read before.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn the_last_window_change_decides_whether_the_source_stays_paused() {
+        use std::sync::atomic::AtomicU32;
+
+        use futures_util::FutureExt;
+
+        const IDS: (u32, u32) = (3, 88);
+        const LEVELS: (usize, usize) = (1, 4);
+        const FULL: u32 = 8;
+
+        /// The op's window, and the two tasks that change it.
+        #[derive(Clone)]
+        struct Dut {
+            src: DynSource,
+            window: Arc<AtomicU32>,
+            wm_seq: Arc<std::sync::atomic::AtomicU64>,
+            channels: Arc<parking_lot::Mutex<ChannelTable>>,
+        }
+
+        impl Dut {
+            fn ack(&self, count: u32) {
+                let order = ByteOrder::Little;
+                let mut payload = Vec::new();
+                payload.put_u32(IDS.0, order);
+                payload.put_u32(IDS.1, order);
+                payload.put_u8(0x80);
+                payload.put_u32(count, order);
+                let peer: SocketAddr = "127.0.0.1:5075".parse().unwrap();
+                let cred = Arc::new(ClientCredentials::anonymous(peer));
+                handle_op(
+                    &crate::test_reactor(),
+                    &synth_frame(Command::Monitor, order, payload),
+                    &test_srv_tx(8).0,
+                    &mut self.channels.lock(),
+                    order,
+                    &fixed_out_order(order),
+                    OpKind::Monitor,
+                    &crate::server_native::runtime::PvaServerConfig::default(),
+                    &mut crate::pvdata::encode::EncodeTypeCache::new(),
+                    &mut TypeCache::new(),
+                    peer,
+                    &cred,
+                    &discard_mon_fin(),
+                    &discard_exec_fin(),
+                    &ParkCtx {
+                        peer,
+                        cred: &cred,
+                        ready_tx: &discard_park_ready(),
+                    },
+                )
+                .now_or_never()
+                .expect("an ACK is applied without a wait")
+                .expect("a well-formed ACK");
+            }
+
+            fn send(&self, updates: u32) {
+                let credit = MonitorPipelineCredit {
+                    window: Some(&self.window),
+                    window_notify: None,
+                    wm_levels: Some(LEVELS),
+                    wm_seq: &self.wm_seq,
+                    monitor_op_id: 1,
+                    src: &self.src,
+                    pv_name: &RecordName::from("dut"),
+                    mon_ctx: &test_channel_ctx(),
+                };
+                (0..updates).for_each(|_| credit.take());
+            }
+        }
+
+        // The last watermark `change` fires, with `race` landing between its
+        // reading of a window `sent` updates below full and the mark it makes.
+        let last_mark = |sent: u32, change: fn(&Dut), race: fn(&Dut)| {
+            let log = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+            let intro = three_field_intro();
+            let src: DynSource = Arc::new(AckOrderSource {
+                intro: intro.clone(),
+                value: three_field_value(0, 0, 0),
+                log: log.clone(),
+            });
+            let window = Arc::new(AtomicU32::new(0));
+            let channels =
+                ack_order_channels(IDS, true, window.clone(), Some(LEVELS), &src, &intro);
+            let dut = Dut {
+                src,
+                window,
+                wm_seq: channels[&IDS.0].ops()[&IDS.1].monitor_wm_seq.clone(),
+                channels: Arc::new(parking_lot::Mutex::new(channels)),
+            };
+            dut.ack(FULL);
+            dut.send(sent);
+            log.lock().clear();
+            let racer = dut.clone();
+            WATERMARK_RACE.set(Some(Box::new(move || race(&racer))));
+            change(&dut);
+            assert!(WATERMARK_RACE.take().is_none(), "the race landed");
+            log.lock().pop()
+        };
+
+        assert_eq!(
+            last_mark(FULL - 2, |dut| dut.send(1), |dut| dut.ack(FULL)).as_deref(),
+            Some("watermark:Resume"),
+            "refilled while the subscriber marked it drained"
+        );
+        assert_eq!(
+            last_mark(FULL, |dut| dut.ack(FULL), |dut| dut.send(FULL)).as_deref(),
+            Some("watermark:Pause"),
+            "drained while the ACK dispatch marked it refilled"
+        );
     }
 
     #[cfg(tokio_backend)]

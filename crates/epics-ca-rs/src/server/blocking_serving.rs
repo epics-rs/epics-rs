@@ -906,7 +906,9 @@ pub(super) mod tests {
                 beacon_sink.local_addr().unwrap().to_string(),
             )
         };
-        let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
+        let mut sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
+        // std's backlog of 128, which these clients can fill.
+        sockets.listeners[0] = TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp = sockets.listeners[0].local_addr().unwrap();
         // Up to the first connect the full backlog leaves unanswered.
         let waiting: Vec<TcpStream> = std::iter::from_fn(|| {

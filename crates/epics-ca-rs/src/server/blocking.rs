@@ -2882,8 +2882,12 @@ mod tests {
     fn a_stop_behind_a_full_backlog_returns_while_the_loop_is_busy() {
         use fact_budget::FACT_BUDGET;
 
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db(&[])).unwrap());
-        let addr = server.local_addr().unwrap();
+        // std's backlog of 128, which these clients can fill.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stats = Arc::new(ServerStats::default());
+        let server = BlockingCaServer::from_listener(listener, seed_db(&[]), stats).unwrap();
+        let server = Arc::new(server);
         // Up to the first connect the full backlog leaves unanswered.
         let waiting: Vec<TcpStream> = std::iter::from_fn(|| {
             // absence-window: a full backlog drops the SYN, so no reply can

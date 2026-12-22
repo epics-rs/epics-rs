@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use epics_base_rs::runtime::accept::AcceptBackoff;
+use epics_base_rs::runtime::socket::server_listener;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
@@ -176,14 +177,16 @@ impl IntrospectionState {
 /// belongs on the tokio runtime and nowhere else; handing it the seam
 /// `Reactor` puts it on a background-executor worker under `exec_backend` and
 /// it panics on the first poll. The ambient read is safe here because the
-/// `TcpListener::bind` below has already succeeded on this task, which is only
+/// `TcpListener::from_std` below has already succeeded on this task, which is only
 /// possible inside a tokio runtime — reaching the spawn proves the context the
 /// spawn needs.
 pub async fn run_introspection(
     addr: SocketAddr,
     state: Arc<IntrospectionState>,
 ) -> std::io::Result<()> {
-    let listener = TcpListener::bind(addr).await?;
+    let listener = server_listener(addr)?;
+    listener.set_nonblocking(true)?;
+    let listener = TcpListener::from_std(listener)?;
     tracing::info!(bind = %addr, "introspection HTTP server listening");
     // Aborted with this future, as the CA circuits are with their listener.
     let mut requests = tokio::task::JoinSet::new();
@@ -237,7 +240,7 @@ pub async fn run_introspection(
 /// the default backend, so only the exec-backend suite catches it.
 ///
 /// The ambient read is sound here, and only here, because
-/// [`run_introspection`]'s `TcpListener::bind` has already succeeded on this
+/// [`run_introspection`]'s `TcpListener::from_std` has already succeeded on this
 /// same task: that is possible only inside a tokio runtime, so reaching this
 /// call proves the context the call needs. Nothing else in this file has that
 /// proof, and `ambient_spawn_is_confined_to_one_documented_site` fails if a
@@ -578,7 +581,7 @@ mod ambient_spawn_exemption {
             1,
             "this file is exempt from the held-Reactor rule for exactly one \
              call, in `spawn_on_the_listeners_runtime`. A second `{needle}` \
-             has no `TcpListener::bind` above it to prove the runtime it \
+             has no `TcpListener::from_std` above it to prove the runtime it \
              reads; give it the reactor its caller holds, or extend the \
              exemption here with the proof that makes it sound."
         );

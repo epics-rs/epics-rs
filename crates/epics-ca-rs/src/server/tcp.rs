@@ -2063,7 +2063,8 @@ async fn bind_tcp_set(
             #[cfg(not(windows))]
             socket.set_reuseaddr(true)?;
             socket.bind(addr.into())?;
-            Ok(Arc::new(socket.listen(1024)?))
+            let backlog = epics_base_rs::runtime::socket::LISTEN_BACKLOG as u32;
+            Ok(Arc::new(socket.listen(backlog)?))
         },
         |l| Ok(l.local_addr()?.port()),
     )

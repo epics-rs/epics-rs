@@ -353,7 +353,7 @@ mod spawn_capability_guard {
     //! else — routing it through the seam `Reactor` puts it on a callback
     //! worker under `exec_backend`, where it panics on the first poll
     //! (`end_to_end_healthz` measures exactly that). The ambient read is sound
-    //! there because a successful `TcpListener::bind` earlier on the same task
+    //! there because a successful `TcpListener::from_std` earlier on the same task
     //! already proves the runtime it reads.
     //!
     //! Needles are assembled with `concat!` so this module's own text cannot

@@ -141,7 +141,7 @@ use std::time::Duration;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::blocking_io;
-use epics_base_rs::runtime::socket::AcceptWaker;
+use epics_base_rs::runtime::socket::{AcceptWaker, server_listener};
 use epics_base_rs::runtime::task::{
     ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
 };
@@ -539,11 +539,14 @@ impl BlockingCaServer {
     /// Bind the accept socket. The server does not start accepting until
     /// [`serve`](Self::serve) is called.
     pub fn bind<A: ToSocketAddrs>(addr: A, db: Arc<PvDatabase>) -> std::io::Result<Self> {
-        Self::from_listener(
-            TcpListener::bind(addr)?,
-            db,
-            Arc::new(ServerStats::default()),
-        )
+        let mut refused = std::io::Error::other("no address to listen on");
+        for addr in addr.to_socket_addrs()? {
+            match server_listener(addr) {
+                Ok(l) => return Self::from_listener(l, db, Arc::new(ServerStats::default())),
+                Err(e) => refused = e,
+            }
+        }
+        Err(refused)
     }
 
     /// Serve on `listener`, already bound, counting clients into `stats`.

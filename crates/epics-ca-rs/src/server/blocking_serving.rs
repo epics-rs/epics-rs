@@ -12,6 +12,7 @@ use std::thread;
 
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_printf, errlog_sev_printf};
+use epics_base_rs::runtime::socket::server_listener;
 use epics_base_rs::runtime::task::StackSizeClass;
 use epics_base_rs::runtime::worker_pool::ThreadCharge;
 use epics_base_rs::server::database::PvDatabase;
@@ -111,14 +112,16 @@ impl BlockingRsrvSockets {
         let caps = tcp::ServerCaps::from_env();
         let requested_udp = udp_port;
         let intf = tcp::rsrv_intf_addrs().map_err(ServeError::Config)?;
-        let (mut listeners, bound_tcp) =
-            tcp::bind_tcp_set_with(intf, tcp_port, TcpListener::bind, |l| {
-                Ok(l.local_addr()?.port())
-            })
-            .map_err(|cause| ServeError::Tcp {
-                port: tcp_port,
-                cause,
-            })?;
+        let (mut listeners, bound_tcp) = tcp::bind_tcp_set_with(
+            intf,
+            tcp_port,
+            |addr| server_listener(addr.into()),
+            |l| Ok(l.local_addr()?.port()),
+        )
+        .map_err(|cause| ServeError::Tcp {
+            port: tcp_port,
+            cause,
+        })?;
         tcp::announce_tcp_port(tcp_port, bound_tcp);
 
         // The responders take the TCP set's interfaces, which have already

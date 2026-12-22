@@ -13,6 +13,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
 use std::path::{Path, PathBuf};
 
+use epics_base_rs::runtime::socket::LISTEN_BACKLOG;
 use tokio::io::Interest;
 use tokio::io::unix::AsyncFd;
 use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener};
@@ -23,12 +24,6 @@ use crate::procserv::config::ListenConfig;
 use crate::procserv::endpoint::{Endpoint, UnixEndpoint};
 use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::sidecar::{alone_in_dir_of, remove_alone_in_dir_of};
-
-/// `listen(2)` backlog. C uses 5 (`acceptFactory.cc:216,363`); the Rust
-/// port keeps tokio's larger default so a connection burst is queued
-/// rather than refused past the 6th — a deliberate, strictly-more-tolerant
-/// divergence (PS-34), not bug-copied down to 5.
-const LISTEN_BACKLOG: u32 = 1024;
 
 /// Backoff after a transient accept error. A *persistent* failure (e.g.
 /// `EMFILE` until a descriptor frees) would otherwise tight-loop
@@ -303,7 +298,7 @@ fn tcp_listen(bind: SocketAddr) -> io::Result<TcpListener> {
     }?;
     socket.set_reuseaddr(true)?;
     socket.bind(bind)?;
-    socket.listen(LISTEN_BACKLOG)
+    socket.listen(LISTEN_BACKLOG as u32)
 }
 
 /// UNIX-socket accept loop on a pre-bound listener (C `acceptItemUNIX`,

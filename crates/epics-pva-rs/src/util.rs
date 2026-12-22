@@ -20,6 +20,10 @@
 //! directly.
 
 use std::fmt;
+#[cfg(tokio_backend)]
+use std::future::Future;
+#[cfg(tokio_backend)]
+use std::task::{Context, Poll, Waker};
 
 /// Server identity emitted in BEACON / SEARCH_RESPONSE frames.
 /// 12-byte opaque token chosen per server-instance. A plain alias, not
@@ -112,10 +116,12 @@ pub struct Detailed(pub bool);
 /// RAII Ctrl-C handler matching pvxs `SigInt`. Wraps
 /// `tokio::signal::ctrl_c` so callers can `await` it like a one-shot.
 ///
-/// Like pvxs's `SigInt`, the trap is undone on drop: dropping the
-/// `SigInt` aborts the background signal task. The task holds only the
-/// shared `Notify` (not the `SigInt` itself), so there is no
-/// strong-reference cycle keeping it alive.
+/// The trap is set when [`SigInt::new`] returns, and the first Ctrl-C after
+/// that completes every [`SigInt::wait`], one called later included.
+///
+/// Unlike pvxs's, dropping it does not give SIGINT back its default action:
+/// tokio never takes out a signal handler it has installed, so from the
+/// first `SigInt` on the process has to end itself on a Ctrl-C.
 ///
 /// `tokio_backend`, and structurally rather than by doc comment:
 /// [`SigInt::new`] spawns a task, so calling it with no reactor panics
@@ -126,21 +132,28 @@ pub struct Detailed(pub bool);
 /// cannot compile, design doc §8.1) is a strictly narrower case of it.
 #[cfg(tokio_backend)]
 pub struct SigInt {
-    triggered: std::sync::Arc<tokio::sync::Notify>,
+    triggered: tokio::sync::watch::Receiver<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
 #[cfg(tokio_backend)]
 impl SigInt {
     pub fn new() -> std::sync::Arc<Self> {
-        let triggered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let notify = triggered.clone();
+        let (trigger, triggered) = tokio::sync::watch::channel(false);
+        // `ctrl_c` installs its handler at its first poll, which a spawned
+        // task alone would leave for later.
+        let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
+        let first = ctrl_c
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()));
         let task = tokio::spawn(async move {
-            // tokio::signal::ctrl_c only succeeds on platforms with
-            // signal support (Unix/Windows). Errors are non-fatal:
-            // SigInt simply never fires.
-            if (tokio::signal::ctrl_c().await).is_ok() {
-                notify.notify_waiters();
+            let caught = match first {
+                Poll::Ready(caught) => caught,
+                Poll::Pending => ctrl_c.await,
+            };
+            // Errors are non-fatal: SigInt simply never fires.
+            if caught.is_ok() {
+                trigger.send_replace(true);
             }
         });
         std::sync::Arc::new(Self { triggered, task })
@@ -148,15 +161,16 @@ impl SigInt {
 
     /// Block until SIGINT (or Ctrl-C on Windows) is received.
     pub async fn wait(&self) {
-        self.triggered.notified().await;
+        let mut triggered = self.triggered.clone();
+        if triggered.wait_for(|fired| *fired).await.is_err() {
+            std::future::pending::<()>().await;
+        }
     }
 }
 
 #[cfg(tokio_backend)]
 impl Drop for SigInt {
     fn drop(&mut self) {
-        // Undo the trap: stop the background ctrl_c task so it doesn't
-        // outlive the SigInt (pvxs restores the handler in its dtor).
         self.task.abort();
     }
 }
@@ -268,5 +282,28 @@ mod tests {
         assert!(r.is_err(), "wait() must not fire without a signal");
         // RAII: dropping aborts the background task, must not panic.
         drop(sig);
+    }
+
+    /// A Ctrl-C before anything waits is not lost, however soon it comes.
+    #[cfg(all(unix, tokio_backend))]
+    #[test]
+    fn sigint_before_wait_completes_every_wait() {
+        if own_process::rerun_with_env(&[] as &[(&str, Option<&str>)]) {
+            return;
+        }
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let sig = SigInt::new();
+            // SAFETY: `raise` has no preconditions.
+            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+            for wait in 1..=2 {
+                tokio::time::timeout(fact_budget::FACT_BUDGET, sig.wait())
+                    .await
+                    .unwrap_or_else(|_| panic!("wait {wait} missed the signal"));
+            }
+        });
     }
 }

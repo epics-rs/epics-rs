@@ -305,6 +305,98 @@ fn value_of(value: &PvField) -> Option<f64> {
     }
 }
 
+/// An NTScalar string PV at `value`.
+fn text_pv(value: &str) -> SharedPV {
+    let pv = SharedPV::new();
+    let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+    s.set("value", PvField::Scalar(ScalarValue::String(value.into())));
+    pv.open(
+        FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::String))].into(),
+        },
+        PvField::Structure(s),
+    )
+    .unwrap();
+    pv
+}
+
+/// A reload that aliases a name elsewhere while its channel waits for the old
+/// upstream's type: a get, a monitor and a type query waiting then, and those
+/// made later, all have the new upstream's type and value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_while_the_type_is_awaited_gives_the_new_upstreams() {
+    let late = SharedPV::new();
+    let source = SharedSource::new();
+    source.add("US:OLD", late.clone());
+    source.add("US:NEW", text_pv("new"));
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+    let (gw, ds) = gateway(Arc::new(client(us.tcp_addr())), Duration::from_secs(60));
+    gw.source().set_pvlist(pvlist("GW:N ALIAS US:OLD\n"));
+
+    let (tx, mut first) = tokio::sync::mpsc::unbounded_channel();
+    let monitoring = ds.clone();
+    let monitor = tokio::spawn(async move {
+        monitoring
+            .pvmonitor_events("GW:N", None, Default::default(), move |event| {
+                if let MonitorEvent::Data { value, .. } = event {
+                    let _ = tx.send(format!("{value:?}"));
+                }
+            })
+            .await
+    });
+    let getting = ds.clone();
+    let get = tokio::spawn(async move { getting.pvget("GW:N").await });
+    let asking = ds.clone();
+    let info = tokio::spawn(async move { asking.pvinfo("GW:N").await });
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    while created(&us) < 1 {
+        assert!(Instant::now() < deadline, "nothing waits on the old PV");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    gw.source().set_pvlist(pvlist("GW:N ALIAS US:NEW\n"));
+    let (_h, mut up) = watch(&ds, "GW:N").await;
+    assert!(wait_for(&mut up, "up").await, "the name never came back");
+    let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+    s.set("value", PvField::Scalar(ScalarValue::Double(1.0)));
+    late.open(
+        FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        },
+        PvField::Structure(s),
+    )
+    .unwrap();
+
+    let is_new = |what: &str, got: String| {
+        assert!(got.contains("String"), "{what}: {got}");
+        assert!(!got.contains("Double"), "{what}: {got}");
+    };
+    is_new(
+        "the waiting get",
+        format!("{:?}", get.await.unwrap().unwrap()),
+    );
+    is_new(
+        "the waiting query",
+        format!("{:?}", info.await.unwrap().unwrap()),
+    );
+    let value = tokio::time::timeout(FACT_BUDGET, first.recv())
+        .await
+        .expect("the waiting monitor got no value")
+        .expect("the waiting monitor ended");
+    is_new("the waiting monitor", value);
+    monitor.abort();
+    is_new(
+        "a later get",
+        format!("{:?}", ds.pvget("GW:N").await.unwrap()),
+    );
+    is_new(
+        "a later query",
+        format!("{:?}", ds.pvinfo("GW:N").await.unwrap()),
+    );
+}
+
 /// Two peers open two names on two upstreams: the loss of the first upstream
 /// closes the first peer's channel and leaves the second peer's, open on the
 /// upstream still there.

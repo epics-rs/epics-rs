@@ -23,6 +23,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 
 use epics_base_rs::runtime::task::Reactor;
@@ -75,8 +76,12 @@ async fn get_upstream(client: &PvaClient, name: &str) -> Result<SourceRead, OpEr
 
 /// The pvlist (p4p's per-server `pvlist`): which names each peer is answered
 /// for, the upstream name each forwards to, and the ASG/ASL of its ACF check.
-/// `None` serves every name unchanged.
-struct ServedNames(Option<Arc<PvList>>);
+/// No list serves every name unchanged.
+struct ServedNames {
+    list: Option<Arc<PvList>>,
+    /// Which of the policy's lists it is, in the order they came in force.
+    number: u64,
+}
 
 impl AsgMap for ServedNames {
     /// With no pvlist, and for a name the pvlist refuses, this is p4p's
@@ -84,7 +89,7 @@ impl AsgMap for ServedNames {
     /// The group is text, as p4p's syntax keeps no word that is not UTF-8.
     fn asg_asl(&self, name: &[u8]) -> (String, u8) {
         let m = self
-            .0
+            .list
             .as_ref()
             .and_then(|list| list.match_name(name))
             .unwrap_or_else(|| PvListMatch {
@@ -535,6 +540,9 @@ struct SourcePolicy {
     /// The open channels of the sources enforcing this policy. A pvlist put
     /// in force closes each one whose name it forwards elsewhere.
     channels: Mutex<HashMap<ChannelControl, Arc<OpenChannel>>>,
+    /// The pvlists put in force whose [`Self::close_moved`] is not through:
+    /// [`Self::end_if_moved`] checks an operation's channel against them.
+    unsettled: ArcSwap<Vec<Arc<ServedNames>>>,
     /// Runs a [`Self::store`] waiting for its ACF's first readings, and
     /// [`Self::close_moved`].
     reactor: Reactor,
@@ -546,6 +554,16 @@ struct OpenChannel {
     name: Box<[u8]>,
     peer: SocketAddr,
     upstream: Box<str>,
+    /// That pvlist's [`ServedNames::number`].
+    opened_by: u64,
+}
+
+impl OpenChannel {
+    /// Whether `to`, where a pvlist forwards its name, is another upstream
+    /// name. One the list no longer serves is not moved.
+    fn moved(&self, to: Option<Cow<'_, str>>) -> bool {
+        to.is_some_and(|to| *to != *self.upstream)
+    }
 }
 
 /// The ACF and pvlist one downstream server enforces (p4p's per-server
@@ -609,7 +627,11 @@ impl SourcePolicy {
         inputs: Option<Arc<dyn InpClient>>,
         banned: BannedNames,
     ) -> Self {
-        let access = AcfPairCell::new(acf.clone(), Arc::new(ServedNames(pvlist)));
+        let names = ServedNames {
+            list: pvlist,
+            number: 0,
+        };
+        let access = AcfPairCell::new(acf.clone(), Arc::new(names));
         let gate = epics_base_rs::server::access_security::AccessGate::paired(&access);
         let publisher = PolicyPublisher::new(acf);
         let rights = Arc::new(PolicyRights {
@@ -632,6 +654,7 @@ impl SourcePolicy {
             stores: Mutex::default(),
             rights,
             channels: Mutex::default(),
+            unsettled: ArcSwap::default(),
             reactor: reactor.clone(),
         }
     }
@@ -689,9 +712,7 @@ impl SourcePolicy {
         let due = waiting.partition_point(|(of, _)| *of <= store);
         match waiting.drain(..due).next_back() {
             Some((_, pvlist)) => {
-                let names = Arc::new(ServedNames(Some(pvlist.clone())));
-                self.access.store(acf, names);
-                self.close_moved(Some(pvlist));
+                self.put_in_force(Some(pvlist), |names| self.access.store(acf, names))
             }
             None => self.access.acf().store(acf),
         }
@@ -701,20 +722,37 @@ impl SourcePolicy {
         {
             let mut waiting = self.waiting_pvlists.lock();
             waiting.clear();
-            let names = Arc::new(ServedNames(pvlist.clone()));
-            self.access.store_map(names);
+            self.put_in_force(pvlist, |names| self.access.store_map(names));
         }
-        self.close_moved(pvlist);
         self.rights.changed();
     }
 
-    /// Close the channels open now whose name `pvlist`, just put in force,
+    /// Have `store` put `pvlist` in force, and close the channels it moves:
+    /// unsettled first, so that no operation is checked against a list that
+    /// is neither unsettled nor through. Called with [`Self::waiting_pvlists`]
+    /// locked, which numbers the lists in the order they come in force.
+    fn put_in_force(
+        self: &Arc<Self>,
+        pvlist: Option<Arc<PvList>>,
+        store: impl FnOnce(Arc<ServedNames>),
+    ) {
+        let names = Arc::new(ServedNames {
+            list: pvlist,
+            number: self.access.load().map().number + 1,
+        });
+        self.unsettled
+            .rcu(|lists| [lists.as_slice(), std::slice::from_ref(&names)].concat());
+        store(names.clone());
+        self.close_moved(names);
+    }
+
+    /// Close the channels open now whose name `names`, just put in force,
     /// forwards to another upstream name than they opened on: their monitors
     /// are on the old one, and the peer's next open goes to the new. A put or
     /// RPC running on one is answered first, as its client would send it again
     /// on the new. One the list no longer serves stays, its monitors ending in
     /// their streams.
-    fn close_moved(self: &Arc<Self>, pvlist: Option<Arc<PvList>>) {
+    fn close_moved(self: &Arc<Self>, names: Arc<ServedNames>) {
         let open: Vec<_> = {
             let channels = self.channels.lock();
             channels
@@ -723,19 +761,50 @@ impl SourcePolicy {
                 .collect()
         };
         if open.is_empty() {
+            self.settled(names.number);
             return;
         }
         let policy = Arc::clone(self);
         self.reactor.spawn(async move {
             for (channel, open) in open {
                 let to = policy
-                    .admit_by(pvlist.clone(), &open.name, Some(open.peer))
+                    .admit_by(names.list.clone(), &open.name, Some(open.peer))
                     .await;
-                if to.is_some_and(|to| *to != *open.upstream) {
+                if open.moved(to) {
                     channel.close_when_answered();
                 }
             }
+            policy.settled(names.number);
         });
+    }
+
+    fn settled(&self, number: u64) {
+        self.unsettled.rcu(|lists| {
+            let left = lists.iter().filter(|names| names.number != number);
+            left.cloned().collect::<Vec<_>>()
+        });
+    }
+
+    /// Close `channel`, ahead of its next operation, when a pvlist put in
+    /// force since it opened moves it and [`Self::close_moved`] has not come
+    /// to it yet: the client knows the operation by the type of the upstream
+    /// the channel is on.
+    fn end_if_moved(&self, channel: &ChannelControl) {
+        let unsettled = self.unsettled.load();
+        if unsettled.is_empty() {
+            return;
+        }
+        let Some(open) = self.channels.lock().get(channel).cloned() else {
+            return;
+        };
+        let host = PolicyHost::from_peer(open.peer);
+        let moved = unsettled
+            .iter()
+            .filter(|names| names.number > open.opened_by)
+            .any(|names| open.moved(self.upstream_in(names, &open.name, Some(&host))));
+        if moved {
+            channel.close_when_answered();
+        }
     }
 
     /// The upstream name `channel`, just opened by `peer` as `name`, is on
@@ -753,9 +822,10 @@ impl SourcePolicy {
             name: name.into(),
             peer,
             upstream: upstream.as_ref().into(),
+            opened_by: access.map().number,
         };
         self.channels.lock().insert(channel.clone(), Arc::new(open));
-        std::ptr::eq(access.map(), self.access.load().map()).then_some(upstream)
+        (access.map().number == self.access.load().map().number).then_some(upstream)
     }
 
     fn channel_closed(&self, channel: &ChannelControl) {
@@ -798,7 +868,7 @@ impl SourcePolicy {
         if !answerable(name) {
             return None;
         }
-        let Some(list) = &names.0 else {
+        let Some(list) = &names.list else {
             return self.unlisted(name);
         };
         let m = match host {
@@ -814,7 +884,7 @@ impl SourcePolicy {
             return Searched::Refused;
         }
         let access = self.access.load();
-        let Some(list) = &access.map().0 else {
+        let Some(list) = &access.map().list else {
             return self
                 .unlisted(name)
                 .map_or(Searched::Refused, Searched::Upstream);
@@ -830,7 +900,7 @@ impl SourcePolicy {
 
     /// [`Self::upstream_of`], matched on [`SearchLane`].
     async fn admit<'a>(&self, name: &'a [u8], peer: Option<SocketAddr>) -> Option<Cow<'a, str>> {
-        let pvlist = self.access.load().map().0.clone();
+        let pvlist = self.access.load().map().list.clone();
         self.admit_by(pvlist, name, peer).await
     }
 
@@ -1491,6 +1561,15 @@ impl ChannelSource for GatewayChannelSource {
             Some(upstream) => self.cache.attach_downstream(&upstream, channel),
             None => channel.close_when_answered(),
         }
+    }
+
+    fn notify_channel_operation(
+        &self,
+        _name: &[u8],
+        _ctx: &ChannelContext,
+        channel: &ChannelControl,
+    ) {
+        self.policy.end_if_moved(channel);
     }
 
     fn notify_channel_close(&self, _name: &[u8], _ctx: &ChannelContext, channel: &ChannelControl) {
@@ -2523,6 +2602,157 @@ mod tests {
                 assert_eq!(next_closed(&mut closed).await, channel);
             }
             src.notify_channel_close(b"GW:N", &ctx, &channel);
+        }
+    }
+
+    /// Until `close_moved` has gone through every list it still has to, the
+    /// operation itself finds a channel one of them moved, though a later one
+    /// moved it back, and ends it. Not one the lists leave where it opened,
+    /// nor one they stop serving, nor one opened by the newest of them.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_operation_ends_a_moved_channel_ahead_of_close_moved() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let src = make_source();
+        for upstream in ["US:A", "US:B"] {
+            src.cache.insert_test_connection(upstream).await;
+        }
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let on_a = ".* ALLOW\nGW:N ALIAS US:A\nGW:M ALIAS US:A\n";
+        src.set_pvlist(pvlist(on_a));
+        let moved = open_channel(&src, 1, "GW:N", &tx);
+        let same = open_channel(&src, 2, "GW:M", &tx);
+        let gone = open_channel(&src, 3, "US:A", &tx);
+        let ctx = make_ctx("", "", "anonymous");
+        let mut ended_by_operation = |name: &str, channel: &ChannelControl| {
+            src.notify_channel_operation(name.as_bytes(), &ctx, channel);
+            closed.try_recv().ok()
+        };
+
+        let lane = MatchLane::pva_gateway().hold();
+        assert_eq!(ended_by_operation("GW:N", &moved), None, "before a reload");
+        src.set_pvlist(pvlist(
+            ".* ALLOW\nGW:N ALIAS US:B\nGW:(M) ALIAS US:A\nUS:A DENY\n",
+        ));
+        src.set_pvlist(pvlist(on_a));
+        let reopened = open_channel(&src, 4, "GW:N", &tx);
+        assert_eq!(ended_by_operation("GW:M", &same), None);
+        assert_eq!(ended_by_operation("US:A", &gone), None);
+        assert_eq!(ended_by_operation("GW:N", &reopened), None);
+        assert_eq!(ended_by_operation("GW:N", &moved), Some(moved.clone()));
+
+        drop(lane);
+        until("close_moved never went through its lists", || {
+            src.policy.unsettled.load().is_empty()
+        })
+        .await;
+        assert!(closed.try_recv().is_err(), "a second close, or another's");
+    }
+
+    /// A GET, a PUT, an RPC and a put on a held session that reach a channel
+    /// a reload moved, ahead of the reload's own close: the channel ends
+    /// instead of running them with the old PV's type, so the client's next
+    /// channel gives each the new PV's, once, and the held put runs nowhere.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_operation_ahead_of_a_moved_channels_close_runs_on_the_new_upstream() {
+        use epics_pva_rs::client_native::ops_v2::PutError;
+        use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
+        use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let typed = |ty, value| {
+            let mut s = PvStructure::new("epics:nt/NTScalar:1.0");
+            s.set("value", PvField::Scalar(value));
+            let desc = FieldDesc::Structure {
+                struct_id: "epics:nt/NTScalar:1.0".into(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ty))].into(),
+            };
+            (desc, PvField::Structure(s))
+        };
+        let ran = Arc::new(Mutex::new(Vec::new()));
+        let source = SharedSource::new();
+        for (name, (desc, value)) in [
+            (
+                "US:OLD",
+                typed(ScalarType::Double, ScalarValue::Double(1.0)),
+            ),
+            (
+                "US:NEW",
+                typed(ScalarType::String, ScalarValue::String("new".into())),
+            ),
+        ] {
+            let pv = SharedPV::new();
+            let puts = ran.clone();
+            pv.on_put(move |_, _| {
+                puts.lock().push(format!("PUT {name}"));
+                Ok(())
+            });
+            let (rpcs, reply) = (ran.clone(), (desc.clone(), value.clone()));
+            pv.on_rpc(move |_, _, _| {
+                rpcs.lock().push(format!("RPC {name}"));
+                Ok(reply.clone())
+            });
+            pv.open(desc, value).unwrap();
+            source.add(name, pv);
+        }
+        let upstream = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+        let value_in = |field: PvField| match field {
+            PvField::Structure(s) => s.get_field("value").cloned(),
+            _ => None,
+        };
+        let new = Some(PvField::Scalar(ScalarValue::String("new".into())));
+
+        for op in ["GET", "PUT", "RPC", "held PUT"] {
+            let src = Arc::new(source_pinned_at(upstream.tcp_addr()));
+            src.set_pvlist(pvlist("GW:N ALIAS US:OLD\n"));
+            let gateway = PvaServer::start(src.clone(), PvaServerConfig::isolated()).unwrap();
+            let ds = PvaClient::builder()
+                .server_addr(gateway.tcp_addr())
+                .timeout(fact_budget::FACT_BUDGET)
+                .build();
+            ds.pvget("GW:N").await.expect("a get of the old PV");
+            let mut held = ds.pvput_open("GW:N", None).await.expect("a session");
+
+            let lane = MatchLane::pva_gateway().hold();
+            src.set_pvlist(pvlist("GW:N ALIAS US:NEW\n"));
+            match op {
+                "GET" => {
+                    let got = ds.pvget("GW:N").await.expect("a get of the new PV");
+                    assert_eq!(value_in(got), new);
+                }
+                "PUT" => ds.pvput("GW:N", "text").await.expect("a put"),
+                "RPC" => {
+                    let (desc, arg) = typed(ScalarType::Double, ScalarValue::Double(3.0));
+                    let reply = ds.pvrpc("GW:N", &desc, &arg).await.expect("an RPC");
+                    assert_eq!(value_in(reply.into_value().unwrap().1), new);
+                }
+                _ => {
+                    let (delta, changed) = nt_double(3.0);
+                    let put =
+                        tokio::time::timeout(fact_budget::FACT_BUDGET, held.put(&delta, &changed));
+                    let put = put.await.expect("the held put never ended");
+                    assert!(
+                        matches!(put, Err(PutError::Sent(_) | PutError::NotSent(_))),
+                        "{put:?}"
+                    );
+                }
+            }
+            drop(lane);
+            until("close_moved never went through its list", || {
+                src.policy.unsettled.load().is_empty()
+            })
+            .await;
+            let got = ds.pvget("GW:N").await.expect("a get after the close");
+            assert_eq!(value_in(got), new, "{op}");
+            let want = match op {
+                "PUT" | "RPC" => vec![format!("{op} US:NEW")],
+                _ => Vec::new(),
+            };
+            assert_eq!(std::mem::take(&mut *ran.lock()), want, "{op}");
         }
     }
 
@@ -5259,7 +5489,7 @@ ASG(DEFAULT) {
         /// The list `src` enforces.
         fn list_of(src: &GatewayChannelSource) -> Arc<PvList> {
             let access = src.policy.access.load();
-            access.map().0.clone().expect("the model's pvlist")
+            access.map().list.clone().expect("the model's pvlist")
         }
 
         /// SEARCH every name searched so far from every requester, each

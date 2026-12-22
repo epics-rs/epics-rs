@@ -344,6 +344,14 @@ impl<S: ChannelSource> ChannelSource for ReadOnly<S> {
     ) {
         self.inner.notify_channel_close(name, ctx, channel);
     }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_operation(name, ctx, channel);
+    }
     // R17-33: the delegation contract of a transparent layer — EVERY
     // trait method whose behaviour an inner source can override must be
     // forwarded, or the trait default silently replaces the inner's
@@ -1104,6 +1112,14 @@ impl<S: ChannelSource> ChannelSource for Acl<S> {
         channel: &epics_pva_rs::server_native::ChannelControl,
     ) {
         self.inner.notify_channel_close(name, ctx, channel);
+    }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_operation(name, ctx, channel);
     }
     // R17-33 (see `ReadOnly`): forward every method whose inner override
     // the trait default would mask — applying this layer's deny-list where
@@ -2020,6 +2036,14 @@ impl<S: ChannelSource, A: AuditSink> ChannelSource for Audited<S, A> {
     ) {
         self.inner.notify_channel_close(name, ctx, channel);
     }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_operation(name, ctx, channel);
+    }
     // R17-33 (see `ReadOnly`): forward every method whose inner override
     // the trait default would mask; the subscribe path keeps recording its
     // audit row, so forwarding never loses an event.
@@ -2523,6 +2547,14 @@ impl<S: ChannelSource> ChannelSource for GetHoldoff<S> {
         channel: &epics_pva_rs::server_native::ChannelControl,
     ) {
         self.inner.notify_channel_close(name, ctx, channel);
+    }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        self.inner.notify_channel_operation(name, ctx, channel);
     }
     fn set_channel_invalidator(
         &self,
@@ -3737,7 +3769,8 @@ mod tests {
     /// A source's descriptive / advertisement / channel-lifecycle methods
     /// must survive the full `Audited<ReadOnly<Acl<S>>>` wrapper stack.
     /// `channel_report_info`, `searchable`/`searchable_from`,
-    /// `beacon_change`, and `notify_channel_open`/`notify_channel_close`
+    /// `beacon_change`, and
+    /// `notify_channel_open`/`notify_channel_close`/`notify_channel_operation`
     /// are all queried or fired on the BOUND OWNER — the wrapper itself,
     /// since `resolve_owner` stays the default `None`. Without the per-layer
     /// forwarders each wrapper returns the trait default (None / has_pv / 0
@@ -3746,6 +3779,7 @@ mod tests {
     struct ReportInfoSource {
         opened: Arc<AtomicBool>,
         closed: Arc<AtomicBool>,
+        operated: Arc<AtomicBool>,
     }
     impl ChannelSource for ReportInfoSource {
         fn list_pvs(&self) -> Vec<RecordName> {
@@ -3803,15 +3837,25 @@ mod tests {
         ) {
             self.closed.store(true, Ordering::SeqCst);
         }
+        fn notify_channel_operation(
+            &self,
+            _name: &[u8],
+            _ctx: &ChannelContext,
+            _channel: &epics_pva_rs::server_native::ChannelControl,
+        ) {
+            self.operated.store(true, Ordering::SeqCst);
+        }
     }
 
     #[tokio::test]
     async fn wrapper_stack_forwards_channel_report_info_and_lifecycle_family() {
         let opened = Arc::new(AtomicBool::new(false));
         let closed = Arc::new(AtomicBool::new(false));
+        let operated = Arc::new(AtomicBool::new(false));
         let inner = ReportInfoSource {
             opened: opened.clone(),
             closed: closed.clone(),
+            operated: operated.clone(),
         };
         let stack = GetHoldoffLayer::new(
             Duration::ZERO,
@@ -3857,6 +3901,7 @@ mod tests {
             tokio::sync::mpsc::unbounded_channel().0,
         );
         stack.notify_channel_open(b"X", &test_ctx(), &channel);
+        stack.notify_channel_operation(b"X", &test_ctx(), &channel);
         stack.notify_channel_close(b"X", &test_ctx(), &channel);
         assert!(
             opened.load(Ordering::SeqCst),
@@ -3865,6 +3910,10 @@ mod tests {
         assert!(
             closed.load(Ordering::SeqCst),
             "notify_channel_close must reach the inner through every wrapper"
+        );
+        assert!(
+            operated.load(Ordering::SeqCst),
+            "notify_channel_operation must reach the inner through every wrapper"
         );
     }
 

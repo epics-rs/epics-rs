@@ -1782,6 +1782,44 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
+    #[test]
+    fn an_option_of_a_feature_that_is_not_built_in_is_refused() {
+        let options: [(bool, &str, &[[&str; 2]]); 2] = [
+            (
+                cfg!(feature = "discovery-dns-update"),
+                "discovery-dns-update",
+                &[
+                    ["--dns-update-server", "127.0.0.1:53"],
+                    ["--dns-update-zone", "facility.test."],
+                    ["--dns-update-instance", "motor-ioc"],
+                    ["--dns-update-host", "motor-host"],
+                    ["--dns-update-tsig-key", "ioc.key"],
+                    ["--dns-update-ttl", "60"],
+                    ["--dns-update-keepalive", "30"],
+                ],
+            ),
+            (
+                cfg!(feature = "experimental-rust-tls"),
+                "experimental-rust-tls",
+                &[
+                    ["--tls-cert", "ioc.pem"],
+                    ["--tls-key", "ioc.key"],
+                    ["--tls-client-ca", "ca.pem"],
+                ],
+            ),
+        ];
+        for (built, feature, options) in options {
+            for [option, value] in options.iter().filter(|_| !built) {
+                let args = Args::from_argv(["softioc-rs", option, value]).unwrap();
+                let refused = ServerOptions::from_args(&args).map(|_| ());
+                let why = refused.expect_err(option).to_string();
+                let needs = format!("require building with --features {feature}");
+                assert!(why.ends_with(&needs), "{option}: {why}");
+            }
+        }
+    }
+
+    #[cfg(tokio_backend)]
     /// The server-side options reach the same struct whichever route
     /// builds the database, so a `--mdns` beside an `st.cmd` is carried
     /// rather than refused by name.

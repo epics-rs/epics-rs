@@ -96,7 +96,9 @@ pub struct DnsRegistration {
     /// SRV `host:port` to its SEARCH destinations. `CaServer` overwrites it
     /// with the port it serves.
     pub port: u16,
-    /// TXT records (key=value).
+    /// Strings of the TXT record (key=value), each of up to 255 bytes. All of them
+    /// go out in one message, which has up to 65535 bytes with the names and the
+    /// signature.
     pub txt: Vec<(String, String)>,
     /// TTL on every record we add, in whole seconds and up to 2147483647.
     pub ttl: Duration,
@@ -120,6 +122,10 @@ const MAX_TTL: u32 = i32::MAX as u32;
 
 /// How many connections a server that answers none of them is given.
 const MAX_UNANSWERED: usize = 16;
+
+/// SRV records that fit in one message whatever their names are: each takes up
+/// to 526 bytes.
+const FIT_ONE_MESSAGE: usize = 100;
 
 /// A port of this machine that nothing holds refuses a datagram at once.
 const REFUSAL_BOUND: Duration = Duration::from_secs(1);
@@ -461,12 +467,33 @@ impl Registration {
             ptr: Record::from_rdata(svc_type, ttl, ptr),
             signer,
         };
-        // A TXT string over 255 bytes is found only by encoding it.
+        // Everything else in the UPDATE is short enough by now.
         registration
-            .addition()
-            .to_vec()
+            .can_send(registration.addition())
             .map_err(|e| ClientError::from(format!("bad TXT record: {e}")))?;
         Ok(registration)
+    }
+
+    /// Builds `message` as it would go out. One that is too long would do so
+    /// without the records that do not fit, which hickory only marks in it.
+    fn can_send(&self, mut message: Message) -> Result<(), String> {
+        let signed = match &self.signer {
+            Some(signer) => message.finalize(signer.as_ref(), 0).map(drop),
+            None => Ok(()),
+        };
+        let cut = signed
+            .and_then(|()| message.to_vec())
+            .and_then(|built| Ok(Header::read(&mut BinDecoder::new(&built))?.truncated()));
+        match cut {
+            Ok(false) => Ok(()),
+            Err(e) if !matches!(e.kind(), ProtoErrorKind::MaxBufferSizeExceeded(_)) => {
+                Err(e.to_string())
+            }
+            _ => Err(format!(
+                "with it the UPDATE does not fit in the {} bytes of a DNS message",
+                u16::MAX
+            )),
+        }
     }
 
     /// The console gets one line when this begins to fail, when the cause
@@ -513,20 +540,28 @@ impl Registration {
 
     /// Without `by`, each step has its own bound.
     async fn unregister(&self, mut open: Open, by: Option<Instant>) -> Result<(), ClientError> {
-        let doubtful = &open.doubtful;
+        let (own, shared) = self.farewell(&open.doubtful);
+        // The server gets these after the UPDATEs, however late it reads them
+        // and even if this process is gone by then. BIND then applies the first
+        // one only, so that is the one that undoes the UPDATE.
+        let mut behind = Vec::new();
+        for sent in &open.additions {
+            for message in own.iter().chain([&shared]) {
+                behind.push(sent.connection.send(message.clone()));
+            }
+        }
+        if let Some(sent) = &open.deletion {
+            for message in own.iter().rev().chain([&shared]) {
+                behind.push(sent.connection.send(message.clone()));
+            }
+        }
+        // On a new connection too: the ones above may never be read.
+        let deleted = self.delete(&own, &shared, by).await;
         let mut unanswered: Vec<_> = open
             .additions
             .iter_mut()
             .chain(&mut open.deletion)
             .collect();
-        // The server gets these after the UPDATEs, however late it reads them
-        // and even if this process is gone by then.
-        let _behind: Vec<_> = unanswered
-            .iter()
-            .flat_map(|sent| self.farewell(doubtful).map(|m| sent.connection.send(m)))
-            .collect();
-        // On a new connection too: the ones above may never be read.
-        let deleted = self.delete(doubtful, by).await;
         if unanswered.is_empty() {
             return deleted;
         }
@@ -538,31 +573,50 @@ impl Registration {
             };
             return Err(ClientError::from(format!(
                 "{so_far}; an earlier UPDATE is still unanswered, \
-                 and so are the deletes sent after it on its connection"
+                 and so are the ones sent after it on its connection"
             )));
         }
         // For a server that applies the messages of a connection out of order,
         // which RFC 7766 6.2.1.1 allows.
-        self.delete(doubtful, by).await
+        self.delete(&own, &shared, by).await
     }
 
-    async fn delete(&self, doubtful: &[Record], by: Option<Instant>) -> Result<(), ClientError> {
-        let [own, shared] = self.farewell(doubtful);
-        self.accepted(self.ask(own, by).await?)?;
-        let reply = self.ask(shared, by).await?;
+    async fn delete(
+        &self,
+        own: &[Message],
+        shared: &Message,
+        by: Option<Instant>,
+    ) -> Result<(), ClientError> {
+        // Side by side, so that two take no longer than one.
+        let replies = join_all(own.iter().map(|message| self.ask(message.clone(), by)));
+        for reply in replies.await {
+            self.accepted(reply?)?;
+        }
+        let reply = self.ask(shared.clone(), by).await?;
         match reply.response_code() {
             ResponseCode::YXRRSet => Ok(()),
             _ => Ok(self.accepted(reply)?),
         }
     }
 
-    /// Deletes our records and puts the `doubtful` ones back. The PTR record
-    /// belongs to the instance name, which another IOC may be registered under
-    /// too, so it goes only with the name's last SRV record.
-    fn farewell(&self, doubtful: &[Record]) -> [Message; 2] {
-        let mut own = self.update();
-        own.add_updates([deletion(&self.srv), deletion(&self.txt)]);
-        own.add_updates(doubtful.iter().cloned());
+    /// Deletes our records and puts the `doubtful` ones back, in two messages if
+    /// one cannot hold both. Each of the two fits: the first is shorter than the
+    /// addition, and the second no longer than the deletion it undoes.
+    ///
+    /// Then deletes the PTR record. That belongs to the instance name, which
+    /// another IOC may be registered under too, so it goes only with the name's
+    /// last SRV record.
+    fn farewell(&self, doubtful: &[Record]) -> (Vec<Message>, Message) {
+        let ours = [deletion(&self.srv), deletion(&self.txt)];
+        let of = |records: &[&[Record]]| {
+            let mut update = self.update();
+            update.add_updates(records.concat());
+            update
+        };
+        let mut own = vec![of(&[&ours, doubtful])];
+        if self.can_send(own[0].clone()).is_err() {
+            own = vec![of(&[&ours]), of(&[doubtful])];
+        }
 
         let mut shared = self.update();
         // "RRset does not exist" (RFC 2136 2.4.3).
@@ -570,7 +624,7 @@ impl Registration {
         no_srv.set_dns_class(DNSClass::NONE);
         shared.add_pre_requisite(no_srv);
         shared.add_update(deletion(&self.ptr));
-        [own, shared]
+        (own, shared)
     }
 
     /// Deletes the SRV records at our instance name that point at our host, on
@@ -615,11 +669,11 @@ impl Registration {
         records.retain(|record| !on_own_port(record));
         let (replaced, old): (Vec<_>, Vec<_>) = doubled.into_iter().partition(on_own_port);
         records.extend(old);
-        if !replaced.is_empty() {
+        for records in replaced.chunks(FIT_ONE_MESSAGE) {
             let mut update = self.update();
-            update.add_updates(replaced.iter().map(deletion));
+            update.add_updates(records.iter().map(deletion));
             self.accepted(self.ask(update, None).await?)?;
-            for record in &replaced {
+            for record in records {
                 tracing::info!(%record, "DNS UPDATE: deleted the SRV record of an earlier run");
             }
         }
@@ -632,9 +686,7 @@ impl Registration {
                 addresses.push(address.0);
             }
         }
-        let (kept, stale) = if addresses.is_empty() {
-            (records, Vec::new())
-        } else {
+        if !addresses.is_empty() {
             // An IOC may listen on another address of this machine only.
             let interfaces = IfaceMap::new()
                 .map_err(|e| {
@@ -646,43 +698,51 @@ impl Registration {
                 .all();
             let interfaces = interfaces.iter().map(|interface| interface.ip);
             addresses = with_refusing(addresses, interfaces).await;
-            by_port_held(records, &addresses).await
-        };
-        for record in &kept {
-            tracing::info!(%record, "DNS UPDATE: kept an SRV record whose port may be in use");
         }
-        if stale.is_empty() {
-            return Ok(());
-        }
-        let mut update = self.update();
-        update.add_updates(stale.iter().map(deletion));
-        let connection = self.connect(None).await?;
-        *doubtful = stale;
-        let sent = unanswered.insert(Sent::new(connection, update));
-        // Unbounded, since the records are open until then. The registration is
-        // kept meanwhile, and a shutdown settles them.
-        let reply = sent.reply().await;
-        *unanswered = None;
-        let deleted = match reply {
-            Ok(reply) => {
-                self.accepted(reply)?;
-                Ok(())
+        for records in records.chunks(FIT_ONE_MESSAGE) {
+            // Not before the last deletion is answered, which can take long.
+            let (kept, stale) = match addresses.is_empty() {
+                true => (records.to_vec(), Vec::new()),
+                false => by_port_held(records.to_vec(), &addresses).await,
+            };
+            for record in &kept {
+                tracing::info!(%record, "DNS UPDATE: kept an SRV record whose port may be in use");
             }
-            // It may have been applied all the same.
-            Err(e) => Err(self.no_reply(e)),
-        };
-
-        // An IOC binds its port before it registers, so one whose record this
-        // has deleted holds the port by now.
-        let (live, gone) = by_port_held(doubtful.clone(), &addresses).await;
-        if !live.is_empty() {
+            if stale.is_empty() {
+                continue;
+            }
             let mut update = self.update();
-            update.add_updates(live);
-            self.accepted(self.ask(update, None).await?)?;
-        }
-        deleted?;
-        for record in &gone {
-            tracing::info!(%record, "DNS UPDATE: deleted the SRV record of an earlier run");
+            update.add_updates(stale.iter().map(deletion));
+            let connection = self.connect(None).await?;
+            *doubtful = stale;
+            let sent = unanswered.insert(Sent::new(connection, update));
+            // Unbounded, since the records are open until then. The registration
+            // is kept meanwhile, and a shutdown settles them.
+            let reply = sent.reply().await;
+            *unanswered = None;
+            let deleted = match reply {
+                Ok(reply) => {
+                    self.accepted(reply)?;
+                    Ok(())
+                }
+                // It may have been applied all the same.
+                Err(e) => Err(self.no_reply(e)),
+            };
+
+            // An IOC binds its port before it registers, so one whose record this
+            // has deleted holds the port by now.
+            let (live, gone) = by_port_held(doubtful.clone(), &addresses).await;
+            if !live.is_empty() {
+                let mut update = self.update();
+                update.add_updates(live);
+                self.accepted(self.ask(update, None).await?)?;
+            }
+            deleted?;
+            for record in &gone {
+                tracing::info!(%record, "DNS UPDATE: deleted the SRV record of an earlier run");
+            }
+            // Or a shutdown during the next one would put them back.
+            doubtful.clear();
         }
         Ok(())
     }

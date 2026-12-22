@@ -9,9 +9,10 @@
 #![cfg(all(feature = "discovery-dns-update", tokio_backend))]
 
 use std::collections::HashMap;
+use std::iter;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -366,6 +367,11 @@ fn count(dns: &DnsServer, of: impl Fn(&Message) -> bool) -> usize {
         .iter()
         .filter(|r| of(r))
         .count()
+}
+
+/// The delete of the PTR record, if the name has no SRV record.
+fn is_shared_delete(request: &Message) -> bool {
+    !request.answers().is_empty()
 }
 
 fn is_add(request: &Message) -> bool {
@@ -1003,6 +1009,194 @@ async fn a_shutdown_that_overtakes_the_delete_leaves_the_record() {
     .await;
 }
 
+/// The records to put back do not fit in one message with the deletion of ours,
+/// which has the longest TXT record there may be. Once the IOC is gone, the
+/// server closes the connection after the first message behind the delete, as
+/// BIND does.
+#[tokio::test]
+async fn a_shutdown_deletes_our_records_and_leaves_every_old_one() {
+    let secret = [7; 32];
+    for key in [None, Some(tsig_key(secret))] {
+        let seen = Seen::default();
+        let _log = tracing::subscriber::set_default(seen.clone());
+        let keyed = key.is_some();
+        let ended: Vec<HeldPort> = (0..20).map(|_| HeldPort::udp()).collect();
+        let late = Arc::new(AtomicBool::new(false));
+        let taken_late = AtomicUsize::new(0);
+        let deletes = |request: &Message, of: RecordType| {
+            let mut changes = request.name_servers().iter();
+            changes.any(|r| (r.dns_class(), r.record_type()) == (DNSClass::NONE, of))
+        };
+        let dns = DnsServer::start_sending(
+            {
+                let late = late.clone();
+                move |request| {
+                    let of_old = deletes(request, RecordType::SRV);
+                    let of_ours = deletes(request, RecordType::TXT);
+                    let late = late.load(Ordering::Relaxed);
+                    if of_old && !of_ours && !late {
+                        return Poll::Pending;
+                    }
+                    let gone = late && taken_late.fetch_add(1, Ordering::Relaxed) >= 2;
+                    Poll::Ready((!gone).then_some(ResponseCode::NoError))
+                }
+            },
+            move |request, reply| {
+                let whole = !request.truncated();
+                vec![bytes(&match keyed && whole {
+                    true => signed(reply, request, secret),
+                    false => reply,
+                })]
+            },
+        )
+        .await;
+        let host = "motor-host.test.local.";
+        let mut old: Vec<_> = ended.iter().map(|p| (p.port, host.to_owned())).collect();
+        old.sort();
+        let mut records = vec![address(host, Ipv4Addr::LOCALHOST)];
+        records.extend(ended.iter().map(|p| srv(0, p.port, host)));
+        dns.zone.lock().unwrap().extend(records.clone());
+        let with_txt = |bytes| DnsRegistration {
+            txt: txt_of(bytes),
+            tsig: key.clone(),
+            ..registration(&dns)
+        };
+        let longest = with_txt(most_taken(with_txt));
+        let updater = DnsUpdater::register(longest).await.unwrap();
+        until("the delete", &seen, || count(&dns, is_delete) == 1).await;
+
+        let begun = Instant::now();
+        updater.shutdown().await;
+
+        let took = begun.elapsed();
+        assert!(took < Duration::from_millis(2500), "key {keyed}: {took:?}");
+        assert_eq!(srvs(&dns), old, "key {keyed}: before the late delete");
+        late.store(true, Ordering::Relaxed);
+        dns.ask_again.notify_waiters();
+        // One on a new connection, and one behind the delete.
+        let puts_back = |request: &Message| {
+            let mut changes = request.name_servers().iter();
+            changes.any(|r| r.dns_class() == DNSClass::IN && *r == records[1])
+        };
+        until("the records are added back", &seen, || {
+            count(&dns, puts_back) == 2
+        })
+        .await;
+        until("the late delete is settled", &seen, || srvs(&dns) == old).await;
+        let cut = count(&dns, Message::truncated);
+        assert_eq!(cut, 0, "key {keyed}: messages without some records");
+        let left = dns.records();
+        assert!(!left.iter().any(|r| r.contains(" TXT ")), "key {keyed}");
+        let ptr = |r: &&String| r.contains(" PTR ");
+        assert_eq!(left.iter().filter(ptr).count(), 1, "key {keyed}");
+    }
+}
+
+/// More than the 100 that go in one message.
+#[tokio::test]
+async fn a_shutdown_leaves_only_the_old_records_whose_delete_is_unanswered() {
+    let ended: Vec<HeldPort> = (0..101).map(|_| HeldPort::udp()).collect();
+    let deletes = |request: &Message| {
+        let changes = request.name_servers().iter();
+        changes.filter(|r| r.dns_class() == DNSClass::NONE).count()
+    };
+    let dns = DnsServer::start_polled(move |request| match deletes(request) {
+        // Two are ours.
+        1 if !is_shared_delete(request) => Poll::Pending,
+        _ => Poll::Ready(Some(ResponseCode::NoError)),
+    })
+    .await;
+    let host = "motor-host.test.local.";
+    let old = ended.iter().map(|p| srv(0, p.port, host));
+    let records = iter::once(address(host, Ipv4Addr::LOCALHOST)).chain(old);
+    dns.zone.lock().unwrap().extend(records);
+    let updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    until("both deletes", &Seen::default(), || {
+        count(&dns, is_delete) == 2
+    })
+    .await;
+
+    updater.shutdown().await;
+
+    let last = (ended[100].port, host.to_owned());
+    assert_eq!(srvs(&dns), [last]);
+}
+
+/// The deletes behind the unanswered one are then the only ones it gets.
+#[tokio::test]
+async fn a_shutdown_deletes_our_records_when_the_server_takes_no_new_connection() {
+    let ended = HeldPort::udp();
+    let late = Arc::new(AtomicBool::new(false));
+    let dns = DnsServer::start_polled({
+        let late = late.clone();
+        move |request| {
+            let ok = Some(ResponseCode::NoError);
+            if late.load(Ordering::Relaxed) || !is_delete(request) {
+                Poll::Ready(ok)
+            } else if request.name_servers().len() == 1 && !is_shared_delete(request) {
+                Poll::Pending
+            } else {
+                Poll::Ready(None)
+            }
+        }
+    })
+    .await;
+    let host = "motor-host.test.local.";
+    let records = [address(host, Ipv4Addr::LOCALHOST), srv(0, ended.port, host)];
+    dns.zone.lock().unwrap().extend(records);
+    let updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+    until("the delete", &Seen::default(), || {
+        count(&dns, is_delete) == 1
+    })
+    .await;
+
+    updater.shutdown().await;
+    assert_eq!(srvs(&dns).len(), 2);
+    late.store(true, Ordering::Relaxed);
+    dns.ask_again.notify_waiters();
+
+    until("only the old record is left", &Seen::default(), || {
+        srvs(&dns) == [(ended.port, host.to_owned())]
+    })
+    .await;
+    assert!(!dns.records().iter().any(|r| r.contains(" TXT ")));
+}
+
+/// The 101st record goes in another delete than the first 100.
+#[tokio::test]
+async fn an_ioc_that_takes_its_port_before_the_next_delete_keeps_its_record() {
+    let seen = Seen::default();
+    let _log = tracing::subscriber::set_default(seen.clone());
+    let ended: Vec<HeldPort> = (0..101).map(|_| HeldPort::udp()).collect();
+    let port = ended[100].port;
+    let restarted = Mutex::new(None);
+    let dns = DnsServer::start(move |request| {
+        if is_delete(request) {
+            restarted
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| UdpSocket::bind(("0.0.0.0", port)).unwrap());
+        }
+        Some(ResponseCode::NoError)
+    })
+    .await;
+    let host = "motor-host.test.local.";
+    let old = ended.iter().map(|p| srv(0, p.port, host));
+    let records = iter::once(address(host, Ipv4Addr::LOCALHOST)).chain(old);
+    dns.zone.lock().unwrap().extend(records);
+
+    let _updater = DnsUpdater::register(registration(&dns)).await.unwrap();
+
+    until("the record is kept", &seen, || {
+        let log = seen.log.lock().unwrap();
+        log.iter()
+            .any(|l| l.contains("kept an SRV record") && l.contains(&format!(" {port} ")))
+    })
+    .await;
+    assert_eq!(count(&dns, is_delete), 1);
+    assert!(srvs(&dns).contains(&(port, host.to_owned())));
+}
+
 /// A server may take UPDATEs from hosts it does not answer lookups of.
 #[tokio::test]
 async fn a_failed_lookup_does_not_stop_the_registration() {
@@ -1220,7 +1414,10 @@ fn signed(mut reply: Message, request: &Message, secret: [u8; 32]) -> Message {
     let (algorithm, name) = (asked.algorithm().clone(), record.name().clone());
     let signer = TSigner::new(secret.to_vec(), algorithm.clone(), name.clone(), 300).unwrap();
     let tsig = TSIG::new(algorithm, asked.time(), 300, vec![], reply.id(), 0, vec![]);
-    let covered = message_tbs(Some(asked.mac()), &reply, &tsig, &name).unwrap();
+    // Not given to `message_tbs`, which would move what names are compressed to.
+    let mut covered = (asked.mac().len() as u16).to_be_bytes().to_vec();
+    covered.extend(asked.mac());
+    covered.extend(message_tbs(None, &reply, &tsig, &name).unwrap());
     let tsig = tsig.set_mac(signer.sign(&covered).unwrap());
     reply.add_tsig(make_tsig_record(name, tsig));
     reply
@@ -2076,6 +2273,84 @@ async fn a_registration_dns_cannot_carry_is_an_error_and_sends_nothing() {
     .await
     .expect("the longest label and TXT string");
     assert_eq!(dns.records().len(), 3);
+}
+
+/// The first message that goes out for it, as it is on the wire.
+async fn first_message(registration: DnsRegistration) -> Vec<u8> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let registration = DnsRegistration {
+        server: listener.local_addr().unwrap(),
+        ..registration
+    };
+    let received = async move {
+        let (mut conn, _) = listener.accept().await.unwrap();
+        let mut message = vec![0; conn.read_u16().await.unwrap().into()];
+        conn.read_exact(&mut message).await.unwrap();
+        message
+    };
+    let (registered, message) = tokio::join!(DnsUpdater::register(registration), received);
+    registered.expect("a registration that check() takes");
+    message
+}
+
+/// TXT strings that take `bytes` in a message. Each has a byte for its length and
+/// two for `k=`.
+fn txt_of(mut bytes: usize) -> Vec<(String, String)> {
+    let mut strings = Vec::new();
+    while bytes > 0 {
+        let len = if bytes > 256 {
+            256.min(bytes - 3)
+        } else {
+            bytes
+        };
+        strings.push(("k".to_string(), "v".repeat(len - 3)));
+        bytes -= len;
+    }
+    strings
+}
+
+/// How long a TXT record a registration may have.
+fn most_taken(with_txt: impl Fn(usize) -> DnsRegistration) -> usize {
+    let taken = |bytes: &usize| with_txt(*bytes).check().is_ok();
+    (3..=65535).rev().find(taken).expect("a TXT that fits")
+}
+
+/// A message over TCP has up to 65535 bytes. A little less can be used, since
+/// hickory needs room for a name in full before it shortens it.
+#[tokio::test]
+async fn an_update_goes_out_whole_or_is_refused() {
+    let instance = "i".repeat(63);
+    let in_zone = format!("{instance}._epics-ca._tcp.test.local.");
+    for key in [None, Some("epics-key"), Some(&*in_zone)] {
+        let with_txt = |bytes| DnsRegistration {
+            zone: "test.local.".into(),
+            instance: instance.clone(),
+            host: "motor-host".into(),
+            txt: txt_of(bytes),
+            tsig: key.map(|name| TsigKey {
+                name: name.into(),
+                algorithm: TsigAlgo::HmacSha256,
+                secret: vec![7; 32],
+            }),
+            ..Default::default()
+        };
+        let most = most_taken(with_txt);
+
+        let sent = first_message(with_txt(most)).await;
+        let message = Message::from_vec(&sent).unwrap();
+        assert!(!message.truncated(), "{key:?}: records left out");
+        assert_eq!(message.name_servers().len(), 3, "{key:?}");
+        assert_eq!(message.signature().len(), key.iter().len(), "{key:?}");
+        let unused = 65535 - sent.len();
+        assert!(unused < 255, "{key:?}: {unused}");
+
+        for bytes in [most + 1, 100_000] {
+            let refused = DnsUpdater::register(with_txt(bytes)).await.err();
+            let error = refused.expect("too long").to_string();
+            let named = error.starts_with("bad TXT record: ") && error.contains("65535 bytes");
+            assert!(named, "{key:?}, {bytes}: {error}");
+        }
+    }
 }
 
 /// A zone may be bad by itself, or too long only below the service name.

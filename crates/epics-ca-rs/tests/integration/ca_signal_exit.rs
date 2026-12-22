@@ -738,7 +738,7 @@ mod with_a_write_open {
                     a_line_comes_in().await;
                     exit::exit(3)
                 });
-                saving().await.run().await.unwrap();
+                server.run().await.unwrap();
             });
         }
         check(
@@ -1289,11 +1289,99 @@ mod with_a_save_under_way {
     }
 }
 
+/// A program that runs the exit callbacks and goes on, as `call_at_exits`
+/// lets it, still ends by a signal.
+mod after_the_exit_callbacks {
+    use super::with_a_write_open::{a_line, a_line_comes_in, child};
+    use super::*;
+
+    use epics_base_rs::runtime::{exit, task};
+    use epics_ca_rs::server::CaServer;
+
+    const GONE_ON: &str = "ca-signal-exit: gone on";
+
+    async fn goes_on() {
+        let server = CaServer::builder().port(0).tcp_port(0);
+        let server = server.build().await.unwrap();
+        let callbacks = async {
+            a_line_comes_in().await;
+            task::spawn_blocking(exit::call_at_exits).await.unwrap();
+            println!("{GONE_ON}");
+        };
+        let _ = tokio::join!(server.run(), callbacks);
+        unreachable!("the run returns to no main");
+    }
+
+    /// `asks_to_end` before or after the callbacks have run.
+    fn check(test: &str, drain: Option<&str>, asks_to_end: fn(&mut Ioc, &dyn Fn()), sig: i32) {
+        let (mut child, rx) = spawn_child(test, drain, None);
+        wait_caught(&mut child, sig);
+        asks_to_end(&mut child, &|| {
+            while !rx.recv().expect("the child ended").contains(GONE_ON) {}
+        });
+        let st = ended(&mut child, Duration::from_secs(10)).expect("the program outlived it");
+        assert_eq!(st.signal(), Some(sig), "{st:?}");
+    }
+
+    #[test]
+    fn a_sigterm_ends_the_program() {
+        if own_process::is_child() {
+            child(goes_on());
+        }
+        check(
+            "ca_signal_exit::after_the_exit_callbacks::a_sigterm_ends_the_program",
+            None,
+            |child, gone_on| {
+                a_line(child);
+                gone_on();
+                kill(child, libc::SIGTERM);
+            },
+            libc::SIGTERM,
+        );
+    }
+
+    #[test]
+    fn a_sigint_ends_the_program() {
+        if own_process::is_child() {
+            child(goes_on());
+        }
+        check(
+            "ca_signal_exit::after_the_exit_callbacks::a_sigint_ends_the_program",
+            None,
+            |child, gone_on| {
+                a_line(child);
+                gone_on();
+                kill(child, libc::SIGINT);
+            },
+            libc::SIGINT,
+        );
+    }
+
+    /// The callbacks run while the server drains.
+    #[test]
+    fn a_drain_still_ends_the_program() {
+        if own_process::is_child() {
+            child(goes_on());
+        }
+        check(
+            "ca_signal_exit::after_the_exit_callbacks::a_drain_still_ends_the_program",
+            Some("1"),
+            |child, gone_on| {
+                kill(child, libc::SIGTERM);
+                a_line(child);
+                gone_on();
+            },
+            libc::SIGTERM,
+        );
+    }
+}
+
 /// `main` cannot end the process while another thread is ending it.
 mod while_the_exit_callbacks_run {
     use super::with_a_write_open::{by_exit, by_sigterm, child, ended_within_the_budget};
     use super::*;
 
+    use std::convert::Infallible;
     use std::io::Write;
 
     use epics_base_rs::runtime::exit;
@@ -1302,6 +1390,7 @@ mod while_the_exit_callbacks_run {
         ArgValue, CommandContext, CommandDef, CommandOutcome,
     };
     use epics_base_rs::server::records::sub_record::SubRecord;
+    use epics_base_rs::server::shutdown_signal::{self, ShutdownSignal};
     use epics_ca_rs::server::CaServer;
     use fact_budget::FACT_BUDGET;
     use tokio::runtime::Handle;
@@ -1350,18 +1439,18 @@ mod while_the_exit_callbacks_run {
         })
     }
 
+    fn wait_begun(rx: &Receiver<String>) {
+        let next = || rx.recv_timeout(FACT_BUDGET).expect("no callback begins");
+        while !next().contains(BEGUN) {}
+    }
+
     /// Have the child's shell run `command`, end its input once the exit
     /// callbacks have begun, and return its status and what it printed since.
     fn ended_at_eof(test: &str, command: &str) -> (ExitStatus, Vec<String>) {
         let (mut child, rx) = spawn_child(test, None, None);
         let mut stdin = child.0.process().stdin.take().unwrap();
         writeln!(stdin, "{command}").unwrap();
-        loop {
-            let line = rx.recv_timeout(FACT_BUDGET).expect("no callback begins");
-            if line.contains(BEGUN) {
-                break;
-            }
-        }
+        wait_begun(&rx);
         drop(stdin);
         let status = ended_within_the_budget(&mut child);
         (status, rx.iter().collect())
@@ -1494,6 +1583,80 @@ mod while_the_exit_callbacks_run {
              a_record_exits_an_ioc_that_runs_a_shell_alone",
             "dbpf LEAVE.PROC 1",
             by_exit,
+        );
+    }
+
+    /// Have a drain end the child, send `sig` once the exit callbacks have
+    /// begun, and check that they end as if it had not come.
+    fn check_signalled(test: &str, sig: i32) {
+        let (mut child, rx) = spawn_child(test, Some("0"), None);
+        wait_caught(&mut child, sig);
+        kill(&mut child, libc::SIGTERM);
+        wait_begun(&rx);
+        kill(&mut child, sig);
+        let status = ended_within_the_budget(&mut child);
+        let rest: Vec<String> = rx.iter().collect();
+        assert!(by_sigterm(status), "{status:?}: {rest:?}");
+        assert!(has(&rest, DONE) && has(&rest, AT_EXIT), "{rest:?}");
+    }
+
+    /// As a gateway does, which waits for the signals beside its server and
+    /// drops that one in an exit callback of its own.
+    fn a_program_that_waits_for(sig: ShutdownSignal) -> ! {
+        child(async move {
+            slow_at_exit();
+            let server = CaServer::builder().port(0).tcp_port(0).build().await;
+            let server = server.unwrap();
+            let (stop, mut stopped) = tokio::sync::mpsc::channel::<Infallible>(1);
+            exit::at_exit("program", move || drop(stop));
+            let serve = async {
+                tokio::select! {
+                    ended = server.run() => panic!("{ended:?}"),
+                    _ = stopped.recv() => {}
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                () = serve => {}
+                () = shutdown_signal::recv(sig) => {}
+            }
+            shutdown_signal::exit_if_received();
+        })
+    }
+
+    #[test]
+    fn a_drained_program_gets_a_sigint() {
+        if own_process::is_child() {
+            a_program_that_waits_for(ShutdownSignal::Interrupt);
+        }
+        check_signalled(
+            "ca_signal_exit::while_the_exit_callbacks_run::a_drained_program_gets_a_sigint",
+            libc::SIGINT,
+        );
+    }
+
+    /// The drain's own signal is the program's once the server is dropped.
+    #[test]
+    fn a_drained_program_gets_a_second_sigterm() {
+        if own_process::is_child() {
+            a_program_that_waits_for(ShutdownSignal::Terminate);
+        }
+        check_signalled(
+            "ca_signal_exit::while_the_exit_callbacks_run::a_drained_program_gets_a_second_sigterm",
+            libc::SIGTERM,
+        );
+    }
+
+    #[test]
+    fn a_drained_ioc_gets_a_sigint() {
+        if own_process::is_child() {
+            child(async {
+                epics_ca_rs::server::run_ca_ioc_app(ioc()).await.unwrap();
+            });
+        }
+        check_signalled(
+            "ca_signal_exit::while_the_exit_callbacks_run::a_drained_ioc_gets_a_sigint",
+            libc::SIGINT,
         );
     }
 

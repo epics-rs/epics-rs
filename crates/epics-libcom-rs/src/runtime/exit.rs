@@ -35,14 +35,15 @@
 //! no caller here and is not ported: Rust's thread-local `Drop` already runs
 //! at thread exit, which is the service that half exists to provide.
 
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::thread::{self, ThreadId};
 
-static EXITING: AtomicBool = AtomicBool::new(false);
+/// The thread that ends the process.
+static EXITING: OnceLock<ThreadId> = OnceLock::new();
 
 /// Whether this process will end, so that nothing may return to `main`.
 pub fn exiting() -> bool {
-    EXITING.load(Ordering::SeqCst)
+    EXITING.get().is_some()
 }
 
 /// One registered callback, with the name that identifies it in diagnostics —
@@ -54,9 +55,40 @@ struct ExitNode {
 }
 
 /// C's `pExitPvtPerProcess` (`epicsExit.c:53`) behind its `exitPvtLock`
-/// (`:54`). `Vec` rather than a list because the only two operations are
-/// "append" and "drain from the tail".
-static EXIT_LIST: Mutex<Vec<ExitNode>> = Mutex::new(Vec::new());
+/// (`:54`).
+struct Exits {
+    registered: Vec<ExitNode>,
+    /// The threads that run callbacks they took from `registered`.
+    running: Vec<ThreadId>,
+}
+
+static EXITS: Mutex<Exits> = Mutex::new(Exits {
+    registered: Vec::new(),
+    running: Vec::new(),
+});
+
+/// A thread left [`Exits::running`].
+static RAN: Condvar = Condvar::new();
+
+/// Poison-tolerant: a thread that panicked holding this lock must not be able
+/// to disarm every teardown in the process.
+fn exits() -> MutexGuard<'static, Exits> {
+    EXITS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// This thread's place in [`Exits::running`].
+struct Running;
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let this = thread::current().id();
+        let mut exits = exits();
+        if let Some(at) = exits.running.iter().rposition(|t| *t == this) {
+            exits.running.remove(at);
+        }
+        RAN.notify_all();
+    }
+}
 
 /// Register `func` to run at process shutdown — C `epicsAtExit3`
 /// (`epicsExit.c:158-171`).
@@ -75,12 +107,7 @@ where
         name: name.into(),
         func: Box::new(func),
     };
-    // Poison-tolerant throughout this module: a thread that panicked holding
-    // this lock must not be able to disarm every teardown in the process.
-    EXIT_LIST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(node);
+    exits().registered.push(node);
 }
 
 /// Run every registered callback, most recent first, and clear the list — C
@@ -95,9 +122,11 @@ where
 /// caller decides what happens next. [`exit`] is the pairing C's `main` uses.
 pub fn call_at_exits() {
     let nodes = {
-        let mut list = EXIT_LIST.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *list)
+        let mut exits = exits();
+        exits.running.push(thread::current().id());
+        std::mem::take(&mut exits.registered)
     };
+    let _running = Running;
     for node in nodes.into_iter().rev() {
         tracing::debug!(target: "epics_libcom_rs::exit", name = %node.name, "atExit");
         (node.func)();
@@ -112,7 +141,7 @@ pub fn call_at_exits() {
 /// joins those threads, so the pause is all the grace they get — a callback
 /// that needs its subject actually gone must wait for it itself.
 pub fn exit(status: i32) -> ! {
-    EXITING.store(true, Ordering::SeqCst);
+    let _ = EXITING.set(thread::current().id());
     call_at_exits();
     std::thread::sleep(std::time::Duration::from_millis(100));
     std::process::exit(status)
@@ -121,10 +150,25 @@ pub fn exit(status: i32) -> ! {
 /// [`exit`], ending the way `signo`'s default disposition ends a C IOC: the
 /// exit callbacks run, then `signo` is re-raised at `SIG_DFL`, so the parent
 /// sees the process killed by it (status 143 for SIGTERM, 130 for SIGINT).
+///
+/// It cuts no exit callback short. Those another thread runs through
+/// [`call_at_exits`] are waited for, however long they take. While another
+/// thread ends the process this only never returns: a further signal asks for
+/// nothing that is not under way.
 #[cfg(unix)]
 pub fn exit_by_signal(signo: i32) -> ! {
-    EXITING.store(true, Ordering::SeqCst);
+    let this = thread::current().id();
+    // Called from a callback, that callback is over: it gets no return.
+    exits().running.retain(|t| *t != this);
+    RAN.notify_all();
+    while *EXITING.get_or_init(|| this) != this {
+        thread::park();
+    }
     call_at_exits();
+    drop(
+        RAN.wait_while(exits(), |exits| !exits.running.is_empty())
+            .unwrap_or_else(|e| e.into_inner()),
+    );
     std::thread::sleep(std::time::Duration::from_millis(100));
     // SAFETY: plain libc calls on a valid signal number and a local set.
     unsafe {
@@ -206,5 +250,103 @@ mod tests {
             rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok(),
             "call_at_exits must not hold the list lock while a callback runs"
         );
+    }
+
+    /// End this process by `first` on another thread, then by `second` while
+    /// the exit callbacks run.
+    #[cfg(unix)]
+    fn ended_twice<R: 'static>(first: fn() -> R, second: fn() -> !) -> ! {
+        let (begun, begins) = std::sync::mpsc::channel();
+        at_exit("slow", move || {
+            begun.send(()).unwrap();
+            // absence-window: the second end must not come in it
+            thread::sleep(std::time::Duration::from_millis(500));
+            println!("callback done");
+        });
+        thread::spawn(move || {
+            first();
+        });
+        begins.recv().unwrap();
+        second()
+    }
+
+    #[cfg(unix)]
+    fn output_of_this_test() -> (std::process::ExitStatus, String) {
+        let output = own_process::Child::of_this_test().output();
+        (
+            output.status,
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_second_signal_leaves_the_first_its_end() {
+        use std::os::unix::process::ExitStatusExt;
+        if own_process::is_child() {
+            ended_twice(
+                || exit_by_signal(libc::SIGTERM),
+                || exit_by_signal(libc::SIGINT),
+            );
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{stdout}");
+        assert!(stdout.contains("callback done"), "{stdout}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_leaves_an_exit_its_status() {
+        if own_process::is_child() {
+            ended_twice(|| exit(3), || exit_by_signal(libc::SIGTERM));
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.code(), Some(3), "{stdout}");
+        assert!(stdout.contains("callback done"), "{stdout}");
+    }
+
+    /// An IOC that failed runs the callbacks before it returns to `main`.
+    #[cfg(unix)]
+    #[test]
+    fn a_signal_waits_for_callbacks_run_without_an_exit() {
+        use std::os::unix::process::ExitStatusExt;
+        if own_process::is_child() {
+            ended_twice(call_at_exits, || exit_by_signal(libc::SIGTERM));
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{stdout}");
+        assert!(stdout.contains("callback done"), "{stdout}");
+    }
+
+    /// The first signal waits for the callback the second comes from.
+    #[cfg(unix)]
+    #[test]
+    fn a_callback_a_signal_waits_for_may_signal_too() {
+        use std::os::unix::process::ExitStatusExt;
+        if own_process::is_child() {
+            at_exit("signals", || {
+                thread::spawn(|| exit_by_signal(libc::SIGTERM));
+                while !exiting() {
+                    thread::yield_now();
+                }
+                exit_by_signal(libc::SIGINT)
+            });
+            call_at_exits();
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{stdout}");
+    }
+
+    /// Nothing else would end the process then.
+    #[cfg(unix)]
+    #[test]
+    fn a_callback_may_end_the_process_by_a_signal() {
+        use std::os::unix::process::ExitStatusExt;
+        if own_process::is_child() {
+            at_exit("signals", || exit_by_signal(libc::SIGTERM));
+            exit(3);
+        }
+        let (status, stdout) = output_of_this_test();
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{stdout}");
     }
 }

@@ -104,7 +104,8 @@ when a `main` drops the future and returns without running the exit callbacks.
 
 Once a thread has called `runtime::exit::exit(status)`, neither `run()` nor
 `run_with_shell` returns, so `main` cannot end the process with another status
-or before the exit callbacks are done.
+or before the exit callbacks are done. A SIGTERM or SIGINT that comes while
+they run does not cut them short either.
 
 Record scanning is not the server's: the IOC core runs it
 (`epics_base_rs::server::scan::ScanOwner`).

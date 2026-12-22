@@ -87,8 +87,8 @@ pub use fanout::{PortOrigin, PortUse, bind_falls_back, bind_fanout, port_held};
 pub use iface_v4::{IfaceV4, broadcast_addrs, local_addr};
 pub use mcast_prep::{McastSocket, mcast_prep_v4, mcast_prep_v6};
 pub use search_udp::{
-    COLLECTOR_WAKE, CollectedDatagram, CollectorUdpSocket, SearchDatagram, SearchUdpSocket,
-    SearchUdpSocketV6,
+    COLLECTOR_WAKE, CollectedDatagram, CollectorUdpSocket, Membership, SearchDatagram,
+    SearchUdpSocket, SearchUdpSocketV6,
 };
 
 #[cfg(tokio_backend)]

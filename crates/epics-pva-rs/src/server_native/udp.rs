@@ -2231,40 +2231,43 @@ mod tests {
         );
     }
 
-    /// The groups [`ServerInterfaces`] joins for `dests` alone.
-    fn beacon_groups(dests: &[Endpoint], nics: &[Ipv4Addr]) -> Vec<(Ipv4Addr, Ipv4Addr)> {
-        let nics: Vec<_> = nics.iter().map(|&ip| (ip, 0)).collect();
-        ServerInterfaces::new(&[], dests, true, &crate::config::IfaceMap::of_v4(&nics))
-            .unwrap()
-            .groups
+    /// The groups [`ServerInterfaces`] joins for `dests` alone, as
+    /// `group` or `group@iface`.
+    fn beacon_groups(dests: &[Endpoint]) -> Vec<String> {
+        let map = crate::config::IfaceMap::default();
+        let interfaces = ServerInterfaces::new(&[], dests, true, &map).unwrap();
+        let groups = interfaces.groups.into_iter();
+        groups
+            .map(|g| match g.iface {
+                Some(iface) => format!("{}@{iface}", g.group),
+                None => g.group.to_string(),
+            })
+            .collect()
     }
 
-    /// The server's multicast SEARCH-listener joins are derived from its
-    /// effective beacon destinations (pvxs `addGroups`): only IPv4
-    /// multicast destinations become group joins. Broadcast, unicast, and
-    /// IPv6 destinations are dropped. A modifier-less destination is joined
-    /// on the (single) external NIC supplied here.
+    /// The groups joined are the multicast ones of the effective beacon
+    /// destinations (pvxs `addGroups`), each once, with the interface it was
+    /// asked for on; a unicast or broadcast destination is none.
     #[test]
-    fn multicast_join_plan_selects_only_v4_multicast_beacon_destinations() {
-        use std::net::{Ipv6Addr, SocketAddrV6};
-        let nics = [Ipv4Addr::new(10, 0, 0, 1)];
-        let dests: Vec<Endpoint> = vec![
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 1, 1, 1)), 5076).into(), // mcast
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 255)), 5076).into(), // broadcast
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)), 5076).into(),  // unicast
-            SocketAddr::V6(SocketAddrV6::new(
-                Ipv6Addr::new(0xff0e, 0, 0, 0, 0, 0, 0, 0x400),
-                5076,
-                0,
-                0,
-            ))
-            .into(), // v6 mcast — not joinable on the v4 socket
+    fn multicast_joins_are_the_multicast_beacon_destinations() {
+        let on = |addr: &str, iface: Option<&str>| Endpoint {
+            iface: iface.map(String::from),
+            ..Endpoint::from(SocketAddr::new(addr.parse().unwrap(), 5076))
+        };
+        let dests = [
+            on("224.1.1.1", None),
+            on("192.168.1.255", None),
+            on("10.0.0.5", None),
+            on("ff0e::400", None),
+            on("224.0.2.9", Some("n1")),
+            on("224.1.1.1", Some("nosuch")),
+            on("224.1.1.1", None),
         ];
         assert_eq!(
-            beacon_groups(&dests, &nics),
-            vec![(Ipv4Addr::new(224, 1, 1, 1), Ipv4Addr::new(10, 0, 0, 1))]
+            beacon_groups(&dests),
+            ["224.1.1.1", "ff0e::400", "224.0.2.9@n1", "224.1.1.1@nosuch"]
         );
-        assert!(beacon_groups(&[], &nics).is_empty());
+        assert!(beacon_groups(&[]).is_empty());
     }
 
     /// PVA-33 regression: a server configured with
@@ -2283,90 +2286,7 @@ mod tests {
         }
         let dests =
             crate::config::env::server_beacon_endpoints_opt().expect("PVAS beacon list present");
-        let nics = [Ipv4Addr::new(10, 0, 0, 1)];
-        assert_eq!(
-            beacon_groups(&dests, &nics),
-            vec![(Ipv4Addr::new(224, 0, 7, 7), Ipv4Addr::new(10, 0, 0, 1))],
-            "PVAS_BEACON_ADDR_LIST multicast group must be joined even with PVA_ADDR_LIST unset"
-        );
-    }
-
-    /// PVA-33 regression: a programmatic `PvaServerConfig::beacon_destinations`
-    /// (no env at all) must also produce the multicast join — the old
-    /// env-only join ignored programmatic destinations entirely.
-    #[test]
-    fn programmatic_beacon_destinations_join_multicast() {
-        let dests: Vec<Endpoint> =
-            vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::new(239, 1, 2, 3)), 5076).into()];
-        let nics = [Ipv4Addr::new(10, 0, 0, 1)];
-        assert_eq!(
-            beacon_groups(&dests, &nics),
-            vec![(Ipv4Addr::new(239, 1, 2, 3), Ipv4Addr::new(10, 0, 0, 1))]
-        );
-    }
-
-    /// The join plan must honour
-    /// the `@iface` modifier exactly like pvxs `addGroups`
-    /// (`config.cpp:310-335`):
-    ///
-    /// * an explicit `@iface` multicast destination is joined on *that one*
-    ///   interface only — NOT fanned out across every NIC (the pre-fix
-    ///   `multicast_v4_groups` dropped the `@iface` and `join_multicast_v4`
-    ///   joined every NIC), and NOT expanded over the external-NIC set;
-    ///   one the map does not know joins on `INADDR_ANY`.
-    /// * a modifier-less multicast destination expands over *every* external
-    ///   NIC — one join target per NIC — even NICs outside
-    ///   `EPICS_PVAS_INTF_ADDR_LIST` (the `external_nics` argument is the
-    ///   full external set, not the bound interface set).
-    ///
-    /// `(group, iface)` pairs are deduplicated, first-appearance order kept.
-    #[test]
-    fn multicast_join_plan_respects_iface_modifier_and_expands_modifierless() {
-        let external = [Ipv4Addr::new(10, 0, 0, 1), Ipv4Addr::new(10, 0, 1, 1)];
-
-        // Explicit @iface: joined on that NIC alone.
-        let explicit = Endpoint {
-            addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 2, 9)), 5076),
-            ttl: -1,
-            iface: Some("n1".to_string()),
-        };
-        assert_eq!(
-            beacon_groups(std::slice::from_ref(&explicit), &external),
-            vec![(Ipv4Addr::new(224, 0, 2, 9), Ipv4Addr::new(10, 0, 1, 1))],
-            "explicit @iface joins exactly that interface, not every NIC"
-        );
-        let unknown = Endpoint {
-            iface: Some("nosuch".to_string()),
-            ..explicit.clone()
-        };
-        assert_eq!(
-            beacon_groups(std::slice::from_ref(&unknown), &external),
-            vec![(Ipv4Addr::new(224, 0, 2, 9), Ipv4Addr::UNSPECIFIED)],
-        );
-
-        // Modifier-less: expands over every external NIC.
-        let wildcard: Endpoint =
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 3, 3)), 5076).into();
-        assert_eq!(
-            beacon_groups(std::slice::from_ref(&wildcard), &external),
-            vec![
-                (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 0, 1)),
-                (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 1, 1)),
-            ],
-            "modifier-less multicast joins every external NIC"
-        );
-
-        // Both together, plus a duplicate wildcard entry: dedup keeps each
-        // (group, iface) pair once, in first-appearance order.
-        let plan = beacon_groups(&[explicit.clone(), wildcard.clone(), wildcard], &external);
-        assert_eq!(
-            plan,
-            vec![
-                (Ipv4Addr::new(224, 0, 2, 9), Ipv4Addr::new(10, 0, 1, 1)),
-                (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 0, 1)),
-                (Ipv4Addr::new(224, 0, 3, 3), Ipv4Addr::new(10, 0, 1, 1)),
-            ],
-        );
+        assert_eq!(beacon_groups(&dests), ["224.0.7.7"]);
     }
 
     /// A responder answers only what it can answer while handling a SEARCH:

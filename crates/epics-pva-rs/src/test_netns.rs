@@ -81,18 +81,21 @@ pub(crate) fn ip(commands: &str) {
     assert!(ip.wait().expect("ip").success(), "ip refused {commands}");
 }
 
-/// Two links that only their interfaces tell apart: on each, the server's end
-/// (`s0`, `s1`) is [`SERVER`] and the client's (`c0`, `c1`) is [`CLIENT`].
+/// Two of [`link`] that only their interfaces tell apart.
 pub(crate) fn twin_links() {
-    for n in 0..2 {
-        ip(&format!(
-            "link add s{n} type veth peer name c{n}\n\
-             link set s{n} addrgenmode none up\n\
-             link set c{n} addrgenmode none up\n\
-             addr add {SERVER}/64 dev s{n} nodad\n\
-             addr add {CLIENT}/64 dev c{n} nodad\n"
-        ));
-    }
+    (0..2).for_each(link);
+}
+
+/// A link of which the server's end `s{n}` is [`SERVER`] and the client's
+/// `c{n}` is [`CLIENT`].
+pub(crate) fn link(n: usize) {
+    ip(&format!(
+        "link add s{n} type veth peer name c{n}\n\
+         link set s{n} addrgenmode none up\n\
+         link set c{n} addrgenmode none up\n\
+         addr add {SERVER}/64 dev s{n} nodad\n\
+         addr add {CLIENT}/64 dev c{n} nodad\n"
+    ));
 }
 
 pub(crate) const SERVER: &str = "fe80::2";

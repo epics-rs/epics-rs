@@ -31,7 +31,7 @@
 //! One thread per search engine, and a CA client has one.
 
 use std::io;
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// One received SEARCH datagram, and what the receiving path knows about it.
@@ -244,6 +244,110 @@ impl WakeSocket {
     }
 }
 
+/// A multicast membership of a [`CollectorUdpSocket`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Membership {
+    V4OnIndex { group: Ipv4Addr, index: u32 },
+    V4OnAddr { group: Ipv4Addr, iface: Ipv4Addr },
+    V6 { group: Ipv6Addr, index: u32 },
+}
+
+impl Membership {
+    /// `group` on interface `index`, whose first IPv4 address is `addr`:
+    /// by index where the OS takes one and there is one, else by the
+    /// address; `None` where there is neither.
+    pub fn v4(group: Ipv4Addr, index: u32, addr: Option<Ipv4Addr>) -> Option<Self> {
+        if v4_by_index::SUPPORTED && index != 0 {
+            return Some(Self::V4OnIndex { group, index });
+        }
+        addr.map(|iface| Self::V4OnAddr { group, iface })
+    }
+
+    /// Where the routing table puts `group` for a join that names no
+    /// interface: the one of `among` that is there, else that join itself.
+    pub fn routed(group: IpAddr, among: impl IntoIterator<Item = Self>) -> io::Result<Self> {
+        let (any, unnamed) = match group {
+            IpAddr::V4(group) => {
+                let iface = Ipv4Addr::UNSPECIFIED;
+                (IpAddr::V4(iface), Self::V4OnAddr { group, iface })
+            }
+            IpAddr::V6(group) => (
+                IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                Self::V6 { group, index: 0 },
+            ),
+        };
+        // Nothing reads back where a socket joined, but it can only leave there.
+        let socket = std::net::UdpSocket::bind((any, 0))?;
+        unnamed.set(&socket, true)?;
+        let left = among.into_iter().find(|at| at.set(&socket, false).is_ok());
+        Ok(left.unwrap_or(unnamed))
+    }
+
+    fn set(self, socket: &std::net::UdpSocket, member: bool) -> io::Result<()> {
+        match self {
+            Self::V4OnIndex { group, index } => v4_by_index::set(socket, group, index, member),
+            Self::V4OnAddr { group, iface } if member => socket.join_multicast_v4(&group, &iface),
+            Self::V4OnAddr { group, iface } => socket.leave_multicast_v4(&group, &iface),
+            Self::V6 { group, index } if member => socket.join_multicast_v6(&group, index),
+            Self::V6 { group, index } => socket.leave_multicast_v6(&group, index),
+        }
+    }
+}
+
+/// IPv4 memberships that name their interface by index (`ip_mreqn`).
+#[cfg(all(
+    not(epics_embedded_target),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        windows
+    )
+))]
+mod v4_by_index {
+    use super::{Ipv4Addr, io};
+
+    pub(super) const SUPPORTED: bool = true;
+
+    pub(super) fn set(
+        socket: &std::net::UdpSocket,
+        group: Ipv4Addr,
+        index: u32,
+        member: bool,
+    ) -> io::Result<()> {
+        let socket = socket2::SockRef::from(socket);
+        let on = socket2::InterfaceIndexOrAddress::Index(index);
+        if member {
+            socket.join_multicast_v4_n(&group, &on)
+        } else {
+            socket.leave_multicast_v4_n(&group, &on)
+        }
+    }
+}
+
+#[cfg(not(all(
+    not(epics_embedded_target),
+    any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        windows
+    )
+)))]
+mod v4_by_index {
+    use super::{Ipv4Addr, io};
+
+    pub(super) const SUPPORTED: bool = false;
+
+    pub(super) fn set(_: &std::net::UdpSocket, _: Ipv4Addr, _: u32, _: bool) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// The longest a [`CollectorUdpSocket`] receive waits before returning
 /// `Ok(None)`.
 pub const COLLECTOR_WAKE: std::time::Duration = std::time::Duration::from_millis(200);
@@ -295,6 +399,37 @@ impl CollectorUdpSocket {
     /// table's choice.
     pub fn join_multicast_v6(&self, group: Ipv6Addr, iface: u32) -> io::Result<()> {
         self.socket.join_multicast_v6(&group, iface)
+    }
+
+    /// Take `membership`. One the socket has already is `AddrInUse`, as long
+    /// as its interface takes the group. On Linux one more than a socket may
+    /// have is `QuotaExceeded`.
+    pub fn join(&self, membership: Membership) -> io::Result<()> {
+        match self.add(membership) {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && !on_device::takes(membership) => {
+                self.leave(membership)?;
+                self.add(membership)
+            }
+            done => done,
+        }
+    }
+
+    fn add(&self, membership: Membership) -> io::Result<()> {
+        let done = membership.set(&self.socket, true);
+        // `igmp_max_memberships` for IPv4, `optmem_max` for IPv6.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let done = done.map_err(|e| match e.raw_os_error() {
+            Some(libc::ENOBUFS | libc::ENOMEM) => io::Error::new(io::ErrorKind::QuotaExceeded, e),
+            _ => e,
+        });
+        done
+    }
+
+    /// Give `membership` up, also one whose interface no longer exists,
+    /// which Linux counts against `igmp_max_memberships` until then.
+    pub fn leave(&self, membership: Membership) -> io::Result<()> {
+        membership.set(&self.socket, false)
     }
 
     /// The next datagram, or `None` once [`COLLECTOR_WAKE`] passed without

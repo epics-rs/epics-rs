@@ -15,12 +15,13 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tracing::debug;
 
-use epics_base_rs::net::search_udp::{CollectedDatagram, CollectorUdpSocket};
+use epics_base_rs::net::search_udp::{CollectedDatagram, CollectorUdpSocket, Membership};
 use epics_base_rs::runtime::task::{StackSizeClass, ThreadPriority, enter_ioc_thread};
 use epics_base_rs::runtime::worker_pool::ThreadCharge;
 
@@ -47,8 +48,11 @@ const DATAGRAM_OVERHEAD: usize = 0;
 
 /// The age at which a collector reads the host's interfaces again, the
 /// period of pvxs's `IfMapDaemon` (`evhelper.cpp:766`).
-#[cfg(not(epics_embedded_target))]
-const IFACE_RECHECK: std::time::Duration = std::time::Duration::from_secs(15);
+const IFACE_RECHECK: Duration = Duration::from_secs(15);
+
+/// The same after a failed reading, or once a datagram came in on an
+/// interface the last one did not list.
+const IFACE_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Family {
@@ -105,28 +109,128 @@ impl Dest {
     }
 }
 
-/// [`Dests`], each on its interface.
+/// [`Dests`], each as it was asked for: what it takes is looked up in the
+/// interfaces as last read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Takes {
     Any,
-    Only(Vec<Dest>),
+    Only(Vec<Asked>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    Addr(Dest),
+    /// This address of the host and the broadcast address it has there.
+    Nic(Ipv4Addr),
+    Group(McastGroup),
+}
+
+impl Asked {
+    fn takes(&self, dest: Dest, host: Option<&Host>) -> bool {
+        match self {
+            Self::Addr(asked) => asked.matches(dest),
+            Self::Nic(ip) => {
+                dest.ip == *ip
+                    || host
+                        .iter()
+                        .flat_map(|host| &host.v4)
+                        .any(|i| i.ip == *ip && i.broadcast.is_some_and(|b| dest.ip == b))
+            }
+            Self::Group(group) => {
+                dest.ip == group.group
+                    && match &group.iface {
+                        None => true,
+                        Some(iface) => {
+                            let on = host.and_then(|host| host.on(group.group, iface));
+                            dest.ifindex == 0
+                                || on.is_some_and(|at| [0, dest.ifindex].contains(&placed(at).1))
+                        }
+                    }
+            }
+        }
+    }
+
+    /// Where a build that reads no destination binds for this alone.
+    fn bind_addr(&self, port: u16) -> io::Result<SocketAddr> {
+        let dest = match self {
+            Self::Addr(dest) => *dest,
+            Self::Nic(ip) => Dest::anywhere(*ip),
+            Self::Group(McastGroup { group, iface: None }) => Dest::anywhere(*group),
+            Self::Group(McastGroup {
+                group,
+                iface: Some(iface),
+            }) => Dest {
+                ip: *group,
+                ifindex: Host::read()?.named(iface).map_or(0, |i| i.0),
+            },
+        };
+        Ok(dest.socket_addr(port))
+    }
+}
+
+/// A multicast group as an address list asks for it: on the interface its
+/// `@iface` names, whichever that is now, or on every one. While the host
+/// has none of that name it is on the one the group is routed to, where
+/// pvxs joins it for good.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct McastGroup {
+    pub(crate) group: IpAddr,
+    pub(crate) iface: Option<String>,
+}
+
+impl McastGroup {
+    /// The groups of `listed`, then under `expand` those of `dests`, pvxs
+    /// `addGroups` (`config.cpp:310-335`): the server's interfaces and
+    /// `auto_beacon` beacon destinations, or the client's interfaces and
+    /// `autoAddrList` address list (`:517`, `:642`).
+    pub(crate) fn asked(
+        listed: &[crate::config::Endpoint],
+        dests: &[crate::config::Endpoint],
+        expand: bool,
+    ) -> Vec<Self> {
+        let dests = dests.iter().filter(|_| expand);
+        let mut out = Vec::new();
+        for ep in listed.iter().chain(dests) {
+            let group = Self {
+                group: ep.addr.ip(),
+                iface: ep.iface.clone(),
+            };
+            if group.group.is_multicast() && !out.contains(&group) {
+                out.push(group);
+            }
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for McastGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.iface {
+            Some(iface) => write!(f, "{} on interface {iface}", self.group),
+            None => write!(f, "{}", self.group),
+        }
+    }
 }
 
 impl From<Dests> for Takes {
     fn from(dests: Dests) -> Self {
         match dests {
             Dests::Any => Self::Any,
-            Dests::Only(ips) => Self::Only(ips.into_iter().map(Dest::anywhere).collect()),
+            Dests::Only(ips) => Self::Only(
+                ips.into_iter()
+                    .map(|ip| Asked::Addr(Dest::anywhere(ip)))
+                    .collect(),
+            ),
         }
     }
 }
 
 impl Takes {
-    fn take(&self, dest: Option<Dest>) -> bool {
+    fn take(&self, dest: Option<Dest>, host: Option<&Host>) -> bool {
         match self {
             Self::Any => true,
-            Self::Only(dests) => {
-                dest.is_some_and(|dest| dests.iter().any(|&asked| asked.matches(dest)))
+            Self::Only(asked) => {
+                dest.is_some_and(|dest| asked.iter().any(|asked| asked.takes(dest, host)))
             }
         }
     }
@@ -137,14 +241,14 @@ impl Takes {
     /// and one of several is refused.
     fn scope(self, family: Family, port: u16, reads_dest: bool) -> io::Result<(SocketAddr, Self)> {
         match self {
-            Self::Only(dests) if !reads_dest => match dests[..] {
-                [dest] => Ok((dest.socket_addr(port), Self::Any)),
+            Self::Only(asked) if !reads_dest => match &asked[..] {
+                [asked] => Ok((asked.bind_addr(port)?, Self::Any)),
                 _ => Err(io::Error::new(
                     io::ErrorKind::Unsupported,
                     "this build reads no UDP destination, so it listens on one address a socket",
                 )),
             },
-            dests => Ok((SocketAddr::new(family.any(), port), dests)),
+            takes => Ok((SocketAddr::new(family.any(), port), takes)),
         }
     }
 }
@@ -167,6 +271,420 @@ impl std::fmt::Display for Group {
             Group::V6 { group, index } => write!(f, "{group} on interface index {index}"),
         }
     }
+}
+
+/// A [`Group`] its caller resolved, or one of an address list, which the
+/// collector resolves at each reading of the interfaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Join {
+    At(Group),
+    Listed(McastGroup),
+}
+
+/// The host's interfaces as last read.
+#[derive(Debug, Default)]
+struct Host {
+    /// Every interface, up or not, with an address or without, so that one
+    /// that is down keeps what it joined.
+    indexes: Vec<(String, u32)>,
+    v4: Vec<HostV4>,
+    #[cfg(not(epics_embedded_target))]
+    v6: Vec<epics_base_rs::net::ExternalAddr>,
+    /// The groups asked for on no interface of the host, where each is
+    /// routed: [`Members::renew`]'s.
+    routed: Vec<Membership>,
+}
+
+#[cfg(not(epics_embedded_target))]
+type HostV4 = epics_base_rs::net::IfaceInfo;
+
+/// The embedded targets number no interface: `index` is 0.
+#[cfg(epics_embedded_target)]
+#[derive(Debug)]
+struct HostV4 {
+    index: u32,
+    name: String,
+    ip: Ipv4Addr,
+    broadcast: Option<Ipv4Addr>,
+}
+
+impl Host {
+    #[cfg(not(epics_embedded_target))]
+    fn read() -> io::Result<Self> {
+        Ok(Self {
+            indexes: epics_base_rs::net::iface_indexes()?,
+            v4: epics_base_rs::net::IfaceMap::new()?.all(),
+            v6: epics_base_rs::net::external_addrs()?
+                .into_iter()
+                .filter(|a| a.ip.is_ipv6())
+                .collect(),
+            routed: Vec::new(),
+        })
+    }
+
+    #[cfg(epics_embedded_target)]
+    fn read() -> io::Result<Self> {
+        let v4: Vec<HostV4> = epics_base_rs::net::iface_v4::enumerate()?
+            .into_iter()
+            .map(|i| HostV4 {
+                index: 0,
+                ip: i.ip,
+                broadcast: i.dest.filter(|_| i.is_broadcast()),
+                name: i.name,
+            })
+            .collect();
+        Ok(Self {
+            indexes: v4.iter().map(|i| (i.name.clone(), i.index)).collect(),
+            v4,
+            routed: Vec::new(),
+        })
+    }
+
+    /// The interface called `iface`, or holding the address `iface` spells.
+    fn named(&self, iface: &str) -> Option<(u32, &str)> {
+        let mut v4 = self.v4.iter().map(|i| (i.ip, i.index, i.name.as_str()));
+        match iface.parse::<IpAddr>() {
+            Ok(IpAddr::V4(ip)) => v4.find(|i| i.0 == ip).map(|i| (i.1, i.2)),
+            #[cfg(not(epics_embedded_target))]
+            Ok(ip) => {
+                let held = self.v6.iter().find(|a| a.ip == ip);
+                held.map(|a| (a.index, a.name.as_str()))
+            }
+            #[cfg(epics_embedded_target)]
+            Ok(_) => None,
+            // The second finds the label of an IPv4 alias (`eth0:1`).
+            Err(_) => self
+                .indexes
+                .iter()
+                .find(|(name, _)| name == iface)
+                .map(|(name, index)| (*index, name.as_str()))
+                .or_else(|| v4.find(|i| i.2 == iface).map(|i| (i.1, i.2))),
+        }
+    }
+
+    /// Where the caller of the public API asked for: an address stands for
+    /// the interface that holds it now, none for the one it is routed to.
+    fn at(&self, group: Group) -> Option<Membership> {
+        match group {
+            Group::V6 { group, index: 0 } => self.routed(group.into()),
+            Group::V6 { group, index } => Some(Membership::V6 { group, index }),
+            Group::V4 { group, iface } if iface.is_unspecified() => self.routed(group.into()),
+            Group::V4 { group, iface } => {
+                let holds = self.v4.iter().find(|i| i.ip == iface);
+                let index = holds.map_or(0, |i| i.index);
+                Membership::v4(group, index, Some(iface))
+                    .or(Some(Membership::V4OnAddr { group, iface }))
+            }
+        }
+    }
+
+    /// Where a `group` listed for `iface` is: there, or else where it is
+    /// routed.
+    fn on(&self, group: IpAddr, iface: &str) -> Option<Membership> {
+        self.named_at(group, iface).or_else(|| self.routed(group))
+    }
+
+    fn named_at(&self, group: IpAddr, iface: &str) -> Option<Membership> {
+        let (index, name) = self.named(iface)?;
+        self.membership(group, index, name)
+    }
+
+    fn routed(&self, group: IpAddr) -> Option<Membership> {
+        let mut routed = self.routed.iter().copied();
+        routed.find(|at| placed(*at).0 == group)
+    }
+
+    /// The group of `join` if that names no interface to join it on.
+    fn unplaced(&self, join: &Join) -> Option<IpAddr> {
+        match join {
+            Join::At(Group::V4 { group, iface }) => {
+                iface.is_unspecified().then_some(IpAddr::V4(*group))
+            }
+            Join::At(Group::V6 { group, index }) => (*index == 0).then_some(IpAddr::V6(*group)),
+            Join::Listed(McastGroup { group, iface }) => {
+                let iface = iface.as_ref()?;
+                self.named_at(*group, iface).is_none().then_some(*group)
+            }
+        }
+    }
+
+    /// Read where `group` is routed now. With no route it stays where it
+    /// was, in `before`, as on an interface that is down.
+    fn route(&mut self, group: IpAddr, before: &[Membership]) -> io::Result<()> {
+        let on = self.indexes.iter();
+        let on = on.filter_map(|(name, index)| self.membership(group, *index, name));
+        let at = Membership::routed(group, on).or_else(|e| {
+            let stays = before.iter().find(|at| {
+                let (of, index) = placed(**at);
+                of == group && (index == 0 || self.indexes.iter().any(|&(_, i)| i == index))
+            });
+            stays.copied().ok_or(e)
+        })?;
+        self.routed.push(at);
+        Ok(())
+    }
+
+    /// `group` on interface `index`, called `name`.
+    fn membership(&self, group: IpAddr, index: u32, name: &str) -> Option<Membership> {
+        match group {
+            IpAddr::V4(group) => {
+                let first = self
+                    .v4
+                    .iter()
+                    .filter(|i| i.index == index && (index != 0 || i.name == name))
+                    .map(|i| i.ip)
+                    .min_by_key(crate::config::iface::pvxs_v4_order);
+                Membership::v4(group, index, first)
+            }
+            IpAddr::V6(group) => Some(Membership::V6 { group, index }),
+        }
+    }
+
+    /// Every up interface with an address of `group`'s family.
+    fn with_address(&self, group: IpAddr) -> Vec<(u32, &str)> {
+        let mut on: Vec<(u32, &str)> = Vec::new();
+        let mut push = |index: u32, name| {
+            if !on
+                .iter()
+                .any(|&(i, n)| i == index && (index != 0 || n == name))
+            {
+                on.push((index, name));
+            }
+        };
+        if group.is_ipv4() {
+            self.v4.iter().for_each(|i| push(i.index, i.name.as_str()));
+        } else {
+            #[cfg(not(epics_embedded_target))]
+            self.v6.iter().for_each(|a| push(a.index, a.name.as_str()));
+            #[cfg(epics_embedded_target)]
+            push(0, "");
+        }
+        on
+    }
+
+    /// The interface the host sends `group` out of, for the order of the
+    /// joins: unlike [`Self::route`] this puts nothing on the link.
+    fn route_to(&self, group: Ipv4Addr) -> Option<u32> {
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+        socket.connect((group, 9)).ok()?;
+        let from = socket.local_addr().ok()?.ip();
+        self.v4.iter().find(|i| i.ip == from).map(|i| i.index)
+    }
+
+    /// What `group` is joined on now. One of `joined` on an interface that
+    /// went down stays: the kernel takes it up again with the interface.
+    fn resolve(&self, group: &McastGroup, joined: &[Membership]) -> Vec<Wanted> {
+        if let Some(iface) = &group.iface {
+            let at = self.on(group.group, iface);
+            return Vec::from_iter(at.map(|at| Wanted::new(Turn::Named, at, group)));
+        }
+        let on = self.with_address(group.group);
+        let routed = match group.group {
+            IpAddr::V4(group) if on.len() > 1 => self.route_to(group),
+            _ => None,
+        };
+        let up = on.iter().filter_map(|&(index, name)| {
+            let turn = match routed {
+                Some(routed) if routed == index => Turn::Routed,
+                _ => Turn::Other(index),
+            };
+            let named = McastGroup {
+                iface: Some(name.into()),
+                ..group.clone()
+            };
+            let at = self.membership(group.group, index, name)?;
+            Some(Wanted::new(turn, at, named))
+        });
+        let down = joined.iter().filter(|at| {
+            let (of, index) = placed(**at);
+            of == group.group
+                && self.indexes.iter().any(|&(_, i)| i == index)
+                && !on.iter().any(|&(i, _)| i == index)
+        });
+        up.chain(down.map(|&at| Wanted::new(Turn::Down, at, group)))
+            .collect()
+    }
+}
+
+/// The group of `at` and its interface, 0 where no index says which.
+fn placed(at: Membership) -> (IpAddr, u32) {
+    match at {
+        Membership::V4OnIndex { group, index } => (group.into(), index),
+        Membership::V4OnAddr { group, .. } => (group.into(), 0),
+        Membership::V6 { group, index } => (group.into(), index),
+    }
+}
+
+/// Whose membership goes first: Linux gives a socket 20 IPv4 ones
+/// (`net.ipv4.igmp_max_memberships`), and a group without an interface asks
+/// for as many as the host has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Turn {
+    Named,
+    Routed,
+    Other(u32),
+    /// On an interface that is down, where nothing arrives.
+    Down,
+}
+
+struct Wanted {
+    turn: Turn,
+    at: Membership,
+    /// For the log.
+    group: String,
+}
+
+impl Wanted {
+    fn new(turn: Turn, at: Membership, group: impl std::fmt::Display) -> Self {
+        let group = group.to_string();
+        Self { turn, at, group }
+    }
+}
+
+/// A collector's listeners and the memberships they need: the one owner of
+/// what its socket is a member of.
+#[derive(Default)]
+struct Members {
+    entries: Vec<Entry>,
+    /// `None` until a reading succeeds.
+    host: Option<Host>,
+    joined: Vec<Membership>,
+    /// The joins that failed the last time, so that one is logged once for
+    /// as long as it fails.
+    said: Vec<String>,
+}
+
+impl Members {
+    fn add(&mut self, entry: Entry, host: io::Result<Host>, on: &Socket) {
+        self.entries.push(entry);
+        self.said.clear();
+        self.renew(host, on);
+    }
+
+    /// Brings the memberships in line with `host`: the ones on an interface
+    /// that came joined, those no listener asks for any more left. A failed
+    /// reading keeps the last one.
+    fn renew(&mut self, host: io::Result<Host>, on: &Socket) {
+        let mut failed = Vec::new();
+        let mut before = Vec::new();
+        if let Some(host) = &mut self.host {
+            before = std::mem::take(&mut host.routed);
+        }
+        match host {
+            Ok(host) => self.host = Some(host),
+            Err(e) if self.host.is_none() => failed.push(format!(
+                "no interface list ({e}); a SEARCH sent to this host is not forwarded to its \
+                 other processes, and no multicast group is joined"
+            )),
+            Err(e) => debug!("UDP collector on {}: interface list: {e}", on.port),
+        }
+        let read = self.host.is_some();
+        let joins = self.entries.iter().flat_map(|e| &e.joins);
+        let joins = joins.filter(|join| {
+            let group = match join {
+                Join::At(Group::V4 { group, .. }) => IpAddr::V4(*group),
+                Join::At(Group::V6 { group, .. }) => IpAddr::V6(*group),
+                Join::Listed(_) if !read => return false,
+                Join::Listed(listed) => listed.group,
+            };
+            group.is_ipv4() == (on.family == Family::V4)
+        });
+        let mut none = Host::default();
+        let host = self.host.as_mut().unwrap_or(&mut none);
+        for join in joins.clone() {
+            let Some(group) = host.unplaced(join) else {
+                continue;
+            };
+            match (join, host.route(group, &before)) {
+                (Join::At(_), Ok(())) => {}
+                (Join::At(at), Err(e)) => failed.push(not_joined(at, e)),
+                (Join::Listed(listed), Ok(())) => failed.push(format!(
+                    "multicast group {listed}: no such interface to join it on; until there is \
+                     one, it is joined where the routing table sends it"
+                )),
+                (Join::Listed(listed), Err(e)) => failed.push(not_joined(
+                    listed,
+                    format!("no such interface, and nowhere it is routed to: {e}"),
+                )),
+            }
+        }
+        let host = &*host;
+        let mut wanted = Vec::new();
+        for join in joins {
+            match join {
+                Join::At(at) => {
+                    let on = host.at(*at);
+                    wanted.extend(on.map(|on| Wanted::new(Turn::Named, on, at)));
+                }
+                Join::Listed(listed) => wanted.extend(host.resolve(listed, &self.joined)),
+            }
+        }
+        wanted.sort_by_key(|w| w.turn);
+        let mut asked: Vec<Wanted> = Vec::new();
+        for w in wanted {
+            if !asked.iter().any(|a| a.at == w.at) {
+                asked.push(w);
+            }
+        }
+        self.joined.retain(|at| {
+            let wanted = asked.iter().any(|w| w.at == *at);
+            if !wanted {
+                let _ = on.socket.leave(*at);
+            }
+            wanted
+        });
+        // One joined already is asked for again: the kernel ends a membership
+        // with its interface, and an index can come back as another one.
+        for Wanted { turn, at, group } in &asked {
+            let held = self.joined.contains(at);
+            let mut done = on.socket.join(*at);
+            while let Err(e) = &done
+                && e.kind() == io::ErrorKind::QuotaExceeded
+            {
+                let later = |w: &&Wanted| w.turn > *turn && self.joined.contains(&w.at);
+                let Some(last) = asked.iter().rev().find(later) else {
+                    break;
+                };
+                let _ = on.socket.leave(last.at);
+                self.joined.retain(|at| *at != last.at);
+                done = on.socket.join(*at);
+            }
+            match done {
+                Ok(()) if !held => self.joined.push(*at),
+                Ok(()) => {}
+                // Held, or not ours to leave: the ORIGIN_TAG group on loopback,
+                // or one joined as another spelling of the same interface.
+                Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+                Err(e) => failed.push(not_joined(group, e)),
+            }
+        }
+        let before = std::mem::take(&mut self.said);
+        for text in failed {
+            if self.said.contains(&text) {
+                continue;
+            }
+            if !before.contains(&text) {
+                tracing::warn!("UDP collector on {}: {text}", on.port);
+            }
+            self.said.push(text);
+        }
+    }
+
+    /// The listeners of what was sent to `dest`.
+    fn taking(&mut self, dest: Option<Dest>) -> impl Iterator<Item = &mut Entry> {
+        let host = self.host.as_ref();
+        self.entries
+            .iter_mut()
+            .filter(move |e| e.takes.take(dest, host))
+    }
+
+    fn remove(&mut self, id: u64) {
+        self.entries.retain(|e| e.id != id);
+    }
+}
+
+fn not_joined(group: impl std::fmt::Display, e: impl std::fmt::Display) -> String {
+    format!("cannot join multicast group {group}: {e}; what is sent to it is not received there")
 }
 
 /// A SEARCH as a server answers it.
@@ -245,16 +763,26 @@ impl UdpManager {
         dests: Dests,
         joins: &[Group],
     ) -> io::Result<SearchListener> {
-        self.on_search_of(family, port, dests.into(), joins)
+        self.search(family, port, dests.into(), at(joins))
     }
 
-    /// [`Self::on_search`], of destinations each on its interface.
+    /// [`Self::on_search`], of an address list.
     pub(crate) fn on_search_of(
         &self,
         family: Family,
         port: u16,
         takes: Takes,
-        joins: &[Group],
+        joins: &[McastGroup],
+    ) -> io::Result<SearchListener> {
+        self.search(family, port, takes, listed(joins))
+    }
+
+    fn search(
+        &self,
+        family: Family,
+        port: u16,
+        takes: Takes,
+        joins: Vec<Join>,
     ) -> io::Result<SearchListener> {
         let (tx, rx) = mpsc::unbounded_channel();
         let held = Arc::<AtomicUsize>::default();
@@ -278,7 +806,20 @@ impl UdpManager {
         joins: &[Group],
         to: mpsc::Sender<Beacon>,
     ) -> io::Result<Listener> {
-        self.listen(family, port, dests.into(), joins, Deliver::Beacon(to))
+        self.listen(family, port, dests.into(), at(joins), Deliver::Beacon(to))
+    }
+
+    /// [`Self::on_beacon`] of every destination, joining an address list's
+    /// groups.
+    #[cfg(feature = "client")]
+    pub(crate) fn on_beacon_of(
+        &self,
+        family: Family,
+        port: u16,
+        joins: &[McastGroup],
+        to: mpsc::Sender<Beacon>,
+    ) -> io::Result<Listener> {
+        self.listen(family, port, Takes::Any, listed(joins), Deliver::Beacon(to))
     }
 
     fn listen(
@@ -286,17 +827,21 @@ impl UdpManager {
         family: Family,
         port: u16,
         takes: Takes,
-        joins: &[Group],
+        joins: Vec<Join>,
         deliver: Deliver,
     ) -> io::Result<Listener> {
         let (bind, takes) = takes.scope(family, port, self.0.reads_dest)?;
         let collector = self.collector(bind)?;
-        collector.join(joins);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        collector
-            .listeners
-            .lock()
-            .push(Entry { id, takes, deliver });
+        let entry = Entry {
+            id,
+            takes,
+            joins,
+            deliver,
+        };
+        let mut members = collector.members.lock();
+        members.add(entry, Host::read(), &collector.socket);
+        drop(members);
         Ok(Listener { collector, id })
     }
 
@@ -315,6 +860,14 @@ impl UdpManager {
     }
 }
 
+fn at(joins: &[Group]) -> Vec<Join> {
+    joins.iter().copied().map(Join::At).collect()
+}
+
+fn listed(joins: &[McastGroup]) -> Vec<Join> {
+    joins.iter().cloned().map(Join::Listed).collect()
+}
+
 /// A listener's hold on its collector, pvxs's `UDPListener`: the collector
 /// stays open while one is held, and dropping it ends the deliveries.
 pub struct Listener {
@@ -331,7 +884,7 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        self.collector.listeners.lock().retain(|e| e.id != self.id);
+        self.collector.members.lock().remove(self.id);
     }
 }
 
@@ -390,7 +943,7 @@ impl SearchListener {
         dest: SocketAddr,
         from: ReplyFrom,
     ) -> io::Result<usize> {
-        let socket = &self.listener.collector.socket;
+        let socket = &self.listener.collector.socket.socket;
         #[cfg(target_os = "linux")]
         if !from.is_any() {
             return match crate::server_native::search_engine::send_from(
@@ -426,7 +979,7 @@ impl SearchListener {
     /// A [`SearchStop`] for this listener.
     pub fn stop(&self) -> SearchStop {
         SearchStop {
-            listeners: Arc::downgrade(&self.listener.collector.listeners),
+            members: Arc::downgrade(&self.listener.collector.members),
             id: self.listener.id,
         }
     }
@@ -436,14 +989,14 @@ impl SearchListener {
 /// waiting in [`SearchListener::blocking_recv`] gets `None` once the queue
 /// is drained, without the reader dropping its listener.
 pub struct SearchStop {
-    listeners: Weak<Mutex<Vec<Entry>>>,
+    members: Weak<Mutex<Members>>,
     id: u64,
 }
 
 impl Drop for SearchStop {
     fn drop(&mut self) {
-        if let Some(listeners) = self.listeners.upgrade() {
-            listeners.lock().retain(|e| e.id != self.id);
+        if let Some(members) = self.members.upgrade() {
+            members.lock().remove(self.id);
         }
     }
 }
@@ -451,6 +1004,7 @@ impl Drop for SearchStop {
 struct Entry {
     id: u64,
     takes: Takes,
+    joins: Vec<Join>,
     deliver: Deliver,
 }
 
@@ -491,15 +1045,17 @@ impl SearchQueue {
     }
 }
 
-struct Collector {
+struct Socket {
     port: u16,
     family: Family,
-    socket: Arc<CollectorUdpSocket>,
-    listeners: Arc<Mutex<Vec<Entry>>>,
-    /// The groups joined on `socket`, none ever left, as pvxs never leaves
-    /// one (`udp_collector.cpp:208`).
-    joined: Mutex<Vec<Group>>,
-    /// Shared with [`HostRoutes::stale`].
+    socket: CollectorUdpSocket,
+}
+
+struct Collector {
+    port: u16,
+    socket: Arc<Socket>,
+    members: Arc<Mutex<Members>>,
+    /// Shared with [`Schedule::stale`].
     #[cfg(target_os = "linux")]
     ifaces_stale: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -513,15 +1069,14 @@ impl Collector {
             SocketAddr::V4(_) => Family::V4,
             SocketAddr::V6(_) => Family::V6,
         };
-        let socket = Arc::new(CollectorUdpSocket::bind(bind)?);
+        let socket = CollectorUdpSocket::bind(bind)?;
         let port = socket.local_addr()?.port();
-        #[cfg(not(epics_embedded_target))]
-        let ifaces_stale = Arc::new(AtomicBool::new(false));
+        let ifaces_stale = Arc::<AtomicBool>::default();
+        let mut schedule = Schedule::new(Arc::clone(&ifaces_stale));
         let mut routes = Routes {
             port,
             #[cfg(not(epics_embedded_target))]
-            host: (bind.ip() == Family::V4.any())
-                .then(|| HostRoutes::new(port, Arc::clone(&ifaces_stale))),
+            host: (bind.ip() == Family::V4.any()).then(HostRoutes::default),
         };
         let search_bytes = socket.recv_buffer_size().unwrap_or_else(|e| {
             debug!(
@@ -529,14 +1084,16 @@ impl Collector {
             );
             SEARCH_BYTES_UNREAD
         });
-        let listeners: Arc<Mutex<Vec<Entry>>> = Arc::default();
+        let socket = Arc::new(Socket {
+            port,
+            family,
+            socket,
+        });
+        let members = Arc::<Mutex<Members>>::default();
         let stop = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (socket, listeners, stop) = (
-                Arc::clone(&socket),
-                Arc::clone(&listeners),
-                Arc::clone(&stop),
-            );
+            let (socket, members, stop) =
+                (Arc::clone(&socket), Arc::clone(&members), Arc::clone(&stop));
             let charge = ThreadCharge::fixed(StackSizeClass::Medium);
             std::thread::Builder::new()
                 .name("PVXUDP".into())
@@ -544,15 +1101,20 @@ impl Collector {
                 .spawn(move || {
                     let _charge = charge;
                     let _ = enter_ioc_thread(PVXUDP_PRIORITY);
-                    receive(&socket, &mut routes, &listeners, &stop, search_bytes);
+                    receive(
+                        &socket,
+                        &mut schedule,
+                        &mut routes,
+                        &members,
+                        &stop,
+                        search_bytes,
+                    );
                 })?
         };
         Ok(Self {
             port,
-            family,
             socket,
-            listeners,
-            joined: Mutex::default(),
+            members,
             #[cfg(target_os = "linux")]
             ifaces_stale,
             stop,
@@ -560,58 +1122,90 @@ impl Collector {
             _registry: registry,
         })
     }
-
-    /// Join each of `joins` of this socket's family not joined yet. One that
-    /// fails stays out of `joined`, so the next listener tries it again, as
-    /// pvxs's `addListener` does (`udp_collector.cpp:186-197`).
-    fn join(&self, joins: &[Group]) {
-        let mut joined = self.joined.lock();
-        for &group in joins {
-            if joined.contains(&group) {
-                continue;
-            }
-            let result = match (group, self.family) {
-                (Group::V4 { group, iface }, Family::V4) => {
-                    self.socket.join_multicast_v4(group, iface)
-                }
-                (Group::V6 { group, index }, Family::V6) => {
-                    self.socket.join_multicast_v6(group, index)
-                }
-                _ => continue,
-            };
-            match result {
-                Ok(()) => joined.push(group),
-                Err(e) => tracing::warn!(
-                    "UDP collector on {}: cannot join multicast group {group}: {e}; what is sent \
-                     to it is not received there",
-                    self.port
-                ),
-            }
-        }
-    }
 }
 
 impl Drop for Collector {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
-        self.socket.wake();
+        self.socket.socket.wake();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
+/// When a collector reads the host's interfaces: from the receiving thread,
+/// which wakes without a datagram too, since a group on an interface not
+/// joined yet brings none.
+struct Schedule {
+    /// Set by a reply whose source address was gone.
+    stale: Arc<AtomicBool>,
+    last: Option<Reading>,
+}
+
+struct Reading {
+    at: Instant,
+    /// The interfaces it listed; `None` where it failed.
+    listed: Option<Vec<u32>>,
+}
+
+impl Schedule {
+    fn new(stale: Arc<AtomicBool>) -> Self {
+        Self { stale, last: None }
+    }
+
+    /// Whether to read them now, a datagram having come in on `ifindex`, 0
+    /// for none.
+    fn due(&self, ifindex: u32) -> bool {
+        let Some(last) = &self.last else {
+            return true;
+        };
+        let wait = match &last.listed {
+            Some(listed) if ifindex == 0 || listed.contains(&ifindex) => IFACE_RECHECK,
+            _ => IFACE_RETRY,
+        };
+        self.stale.load(Ordering::Acquire) || last.at.elapsed() >= wait
+    }
+
+    fn read(&mut self) -> io::Result<Host> {
+        self.stale.store(false, Ordering::Release);
+        let host = Host::read();
+        self.last = Some(Reading {
+            at: Instant::now(),
+            listed: host
+                .as_ref()
+                .ok()
+                .map(|host| host.indexes.iter().map(|&(_, index)| index).collect()),
+        });
+        host
+    }
+}
+
 fn receive(
-    socket: &CollectorUdpSocket,
+    on: &Socket,
+    schedule: &mut Schedule,
     routes: &mut Routes,
-    listeners: &Mutex<Vec<Entry>>,
+    members: &Mutex<Members>,
     stop: &AtomicBool,
     search_bytes: usize,
 ) {
     let mut buf = vec![0u8; 0x10000];
     let mut drops = 0u32;
     while !stop.load(Ordering::Acquire) {
-        let datagram = match socket.recv(&mut buf) {
+        let received = on.socket.recv(&mut buf);
+        let ifindex = match &received {
+            Ok(Some(datagram)) => datagram.ifindex,
+            _ => 0,
+        };
+        if schedule.due(ifindex) {
+            let host = schedule.read();
+            #[cfg(not(epics_embedded_target))]
+            if let (Some(routes), Ok(host)) = (&mut routes.host, &host) {
+                routes.take(&host.v4);
+            }
+            members.lock().renew(host, on);
+        }
+        let datagram = match received {
             Ok(Some(d)) => d,
             Ok(None) => continue,
             Err(e) => {
@@ -629,16 +1223,16 @@ fn receive(
         match routes.route(&buf[..datagram.n], &datagram) {
             Routed::Drop => {}
             #[cfg(not(epics_embedded_target))]
-            Routed::Forward(bytes) => routes.forward(socket, &bytes, datagram.src),
+            Routed::Forward(bytes) => routes.forward(&on.socket, &bytes, datagram.src),
             Routed::Search(search, dest) => {
-                for entry in listeners.lock().iter_mut().filter(|e| e.takes.take(dest)) {
+                for entry in members.lock().taking(dest) {
                     if let Deliver::Search(queue) = &mut entry.deliver {
                         queue.offer(&search, search_bytes, routes.port);
                     }
                 }
             }
             Routed::Beacon(beacon, dest) => {
-                for entry in listeners.lock().iter().filter(|e| e.takes.take(dest)) {
+                for entry in members.lock().taking(dest) {
                     if let Deliver::Beacon(tx) = &entry.deliver {
                         let _ = tx.try_send(beacon.clone());
                     }
@@ -687,54 +1281,17 @@ struct Routes {
     host: Option<HostRoutes>,
 }
 
-/// The host's interfaces, read by the receiving thread alone: before a
-/// datagram when the last reading is [`IFACE_RECHECK`] old or found stale.
+/// The host's IPv4 interfaces as last read, the receiving thread's.
 #[cfg(not(epics_embedded_target))]
+#[derive(Default)]
 struct HostRoutes {
-    port: u16,
     ifaces: crate::server_native::search_engine::IfaceRoutes,
     loopback: Vec<u32>,
     local_v4: std::collections::HashSet<Ipv4Addr>,
-    /// `None` until a reading succeeds.
-    read: Option<std::time::Instant>,
-    /// Set by a reply whose source address was gone.
-    stale: Arc<AtomicBool>,
 }
 
 #[cfg(not(epics_embedded_target))]
 impl HostRoutes {
-    fn new(port: u16, stale: Arc<AtomicBool>) -> Self {
-        let mut routes = Self {
-            port,
-            ifaces: crate::server_native::search_engine::IfaceRoutes::new(&[]),
-            loopback: Vec::new(),
-            local_v4: std::collections::HashSet::new(),
-            read: None,
-            stale,
-        };
-        routes.refresh();
-        routes
-    }
-
-    fn due(&self) -> bool {
-        self.stale.load(Ordering::Acquire)
-            || self.read.is_none_or(|read| read.elapsed() >= IFACE_RECHECK)
-    }
-
-    /// A failed reading keeps the last one, and the next datagram reads
-    /// again.
-    fn refresh(&mut self) {
-        match epics_base_rs::net::IfaceMap::new() {
-            Ok(map) => self.take(&map.all()),
-            Err(e) if self.read.is_none() => tracing::warn!(
-                "UDP collector on {}: no interface list ({e}); a SEARCH sent to this host is not \
-                 forwarded to its other processes",
-                self.port
-            ),
-            Err(e) => debug!("UDP collector on {}: interface list: {e}", self.port),
-        }
-    }
-
     fn take(&mut self, ifaces: &[epics_base_rs::net::IfaceInfo]) {
         self.ifaces = crate::server_native::search_engine::IfaceRoutes::new(ifaces);
         self.loopback = ifaces
@@ -743,8 +1300,6 @@ impl HostRoutes {
             .map(|i| i.index)
             .collect();
         self.local_v4 = ifaces.iter().map(|i| i.ip).collect();
-        self.read = Some(std::time::Instant::now());
-        self.stale.store(false, Ordering::Release);
     }
 
     /// pvxs `handle_one` (`udp_collector.cpp:273-318`); `None` for the group
@@ -818,13 +1373,8 @@ impl Routes {
             return Routed::Drop;
         }
         #[cfg(not(epics_embedded_target))]
-        let arrival = match &mut self.host {
-            Some(host) => {
-                if host.due() {
-                    host.refresh();
-                }
-                host.arrival(datagram)
-            }
+        let arrival = match &self.host {
+            Some(host) => host.arrival(datagram),
             None => Some(unrouted(datagram)),
         };
         #[cfg(epics_embedded_target)]
@@ -966,18 +1516,207 @@ pub(crate) mod tests {
             ip: "fe80::3".parse().unwrap(),
             ifindex: 1,
         };
-        assert!(Takes::Any.take(Some(other)));
-        assert!(Takes::Any.take(None));
-        let on_1 = Takes::Only(vec![at(1)]);
-        assert!(on_1.take(Some(at(1))));
-        assert!(!on_1.take(Some(at(2))), "the address on another interface");
-        assert!(on_1.take(Some(at(0))), "an interface no one reported");
-        assert!(!on_1.take(Some(other)));
+        assert!(Takes::Any.take(Some(other), None));
+        assert!(Takes::Any.take(None, None));
+        let on_1 = Takes::Only(vec![Asked::Addr(at(1))]);
+        assert!(on_1.take(Some(at(1)), None));
         assert!(
-            !on_1.take(None),
+            !on_1.take(Some(at(2)), None),
+            "the address on another interface"
+        );
+        assert!(on_1.take(Some(at(0)), None), "an interface no one reported");
+        assert!(!on_1.take(Some(other), None));
+        assert!(
+            !on_1.take(None, None),
             "a datagram with no destination to tell is no address's"
         );
-        assert!(Takes::from(Dests::Only(vec![ip])).take(Some(at(2))));
+        assert!(Takes::from(Dests::Only(vec![ip])).take(Some(at(2)), None));
+    }
+
+    /// Interfaces by index, name, IPv4 address and broadcast address.
+    #[cfg(not(epics_embedded_target))]
+    fn host(ifaces: &[(u32, &str, [u8; 4], Option<[u8; 4]>)]) -> Host {
+        Host {
+            indexes: ifaces.iter().map(|i| (i.1.into(), i.0)).collect(),
+            v4: ifaces
+                .iter()
+                .map(|&(index, name, ip, broadcast)| HostV4 {
+                    index,
+                    name: name.into(),
+                    ip: ip.into(),
+                    netmask: Ipv4Addr::new(255, 255, 255, 0),
+                    broadcast: broadcast.map(Ipv4Addr::from),
+                    up_non_loopback: true,
+                })
+                .collect(),
+            v6: ifaces
+                .iter()
+                .map(|&(index, name, ..)| epics_base_rs::net::ExternalAddr {
+                    name: name.into(),
+                    index,
+                    ip: Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, index as u16).into(),
+                })
+                .collect(),
+            routed: Vec::new(),
+        }
+    }
+
+    /// `group` joined on the interface `index`.
+    #[cfg(not(epics_embedded_target))]
+    fn to(group: &str, index: u32) -> Membership {
+        match group.parse().expect("a group") {
+            IpAddr::V4(group) => Membership::V4OnIndex { group, index },
+            IpAddr::V6(group) => Membership::V6 { group, index },
+        }
+    }
+
+    fn group(group: &str, iface: Option<&str>) -> McastGroup {
+        McastGroup {
+            group: group.parse().expect("a group"),
+            iface: iface.map(String::from),
+        }
+    }
+
+    /// A listed IPv4 address takes the broadcast address it has now, whichever
+    /// link of the same address it came in on, and no other's.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_listed_address_takes_the_broadcast_it_has_now() {
+        let at = |ip: [u8; 4]| {
+            Some(Dest {
+                ip: Ipv4Addr::from(ip).into(),
+                ifindex: 2,
+            })
+        };
+        let takes = Takes::Only(vec![Asked::Nic(Ipv4Addr::new(10, 1, 0, 1))]);
+        let narrow = host(&[
+            (1, "s0", [10, 1, 0, 1], Some([10, 1, 0, 255])),
+            (2, "s1", [10, 2, 0, 1], Some([10, 2, 0, 255])),
+        ]);
+        assert!(takes.take(at([10, 1, 0, 1]), None));
+        assert!(!takes.take(at([10, 1, 0, 255]), None));
+        assert!(takes.take(at([10, 1, 0, 255]), Some(&narrow)));
+        assert!(!takes.take(at([10, 2, 0, 255]), Some(&narrow)));
+        let wide = host(&[(1, "s0", [10, 1, 0, 1], Some([10, 1, 255, 255]))]);
+        assert!(takes.take(at([10, 1, 255, 255]), Some(&wide)));
+        assert!(!takes.take(at([10, 1, 0, 255]), Some(&wide)));
+    }
+
+    /// A group without an interface is taken from any; one with an interface
+    /// from the one of that name as last read, or while there is none from
+    /// the one it is routed to.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_listed_group_is_taken_from_the_interface_of_its_name() {
+        let nic = [10, 1, 0, 1];
+        let dest = |ip: &str, ifindex| {
+            Some(Dest {
+                ip: ip.parse().unwrap(),
+                ifindex,
+            })
+        };
+        for g in ["ff05::4242", "239.1.1.1"] {
+            let first = host(&[(4, "s0", nic, None), (5, "s1", nic, None)]);
+            let again = host(&[(5, "s1", nic, None), (9, "s0", nic, None)]);
+            let gone = Host {
+                routed: vec![to(g, 5)],
+                ..host(&[(5, "s1", nic, None)])
+            };
+            let any = Takes::Only(vec![Asked::Group(group(g, None))]);
+            let on_s0 = Takes::Only(vec![Asked::Group(group(g, Some("s0")))]);
+            assert!(any.take(dest(g, 77), None));
+            assert!(!any.take(dest("ff05::4243", 4), Some(&first)));
+            for (host, from) in [
+                (Some(&first), Some(4)),
+                (Some(&again), Some(9)),
+                (Some(&gone), Some(5)),
+                (None, None),
+            ] {
+                for index in [4, 5, 9] {
+                    let takes = on_s0.take(dest(g, index), host);
+                    assert_eq!(takes, from == Some(index), "{g} {index} {host:?}");
+                }
+                assert!(on_s0.take(dest(g, 0), host), "an interface no one reported");
+            }
+        }
+    }
+
+    /// Where a group is joined, by what the interfaces are: on the one it
+    /// names, or where it is routed while there is none, or on all, one that
+    /// is down kept and one that is gone not.
+    #[cfg(not(epics_embedded_target))]
+    #[test]
+    fn a_group_is_joined_by_the_interfaces_there_are() {
+        let on = |index| to("ff05::4242", index);
+        let joins = |host: &Host, asked: &McastGroup, joined: &[Membership]| {
+            let wanted = host.resolve(asked, joined);
+            wanted.into_iter().map(|w| w.at).collect::<Vec<_>>()
+        };
+        let mut both = host(&[
+            (4, "s0", [10, 1, 0, 1], None),
+            (5, "s1", [10, 2, 0, 1], None),
+        ]);
+        let every = group("ff05::4242", None);
+        assert_eq!(joins(&both, &every, &[]), vec![on(4), on(5)]);
+        for name in ["s0", "10.1.0.1", "fe80::4"] {
+            let named = group("ff05::4242", Some(name));
+            assert_eq!(joins(&both, &named, &[]), vec![on(4)], "@{name}");
+        }
+        for (routed, there) in [
+            (vec![], vec![]),
+            (vec![to("ff05::4243", 4), on(5)], vec![on(5)]),
+        ] {
+            both.routed = routed;
+            for name in ["s2", "10.3.0.1", "fe80::6"] {
+                let named = group("ff05::4242", Some(name));
+                assert_eq!(joins(&both, &named, &[on(4)]), there, "@{name}");
+            }
+        }
+        let mut down = host(&[(5, "s1", [10, 2, 0, 1], None)]);
+        assert_eq!(joins(&down, &every, &[on(4), on(5)]), vec![on(5)]);
+        down.indexes.push(("s0".into(), 4));
+        assert_eq!(joins(&down, &every, &[on(5)]), vec![on(5)]);
+        assert_eq!(joins(&down, &every, &[on(4), on(5)]), vec![on(5), on(4)]);
+        assert_eq!(
+            joins(&down, &group("ff05::4242", Some("s0")), &[]),
+            vec![on(4)]
+        );
+        assert_eq!(
+            joins(&Host::default(), &every, &[]),
+            Vec::new(),
+            "no interface yet is no failure"
+        );
+    }
+
+    /// Read again when old, and a second after the last where that one failed
+    /// or does not know the interface a datagram came in on.
+    #[test]
+    fn the_interfaces_are_read_again_when_the_last_reading_no_longer_fits() {
+        const EARLY: Duration = Duration::from_millis(500);
+        let read = |listed: Option<Vec<u32>>, ago| Schedule {
+            stale: Arc::default(),
+            last: Some(Reading {
+                at: Instant::now().checked_sub(ago).expect("a host up so long"),
+                listed,
+            }),
+        };
+        assert!(Schedule::new(Arc::default()).due(0), "never read");
+        let known = |ago| read(Some(vec![1, 2]), ago);
+        for ifindex in [0, 2] {
+            assert!(!known(IFACE_RECHECK - EARLY).due(ifindex));
+            assert!(known(IFACE_RECHECK).due(ifindex));
+        }
+        assert!(!known(IFACE_RETRY - EARLY).due(3), "an unknown one");
+        assert!(known(IFACE_RETRY).due(3), "an unknown one");
+        for ifindex in [0, 2] {
+            assert!(!read(None, IFACE_RETRY - EARLY).due(ifindex), "it failed");
+            assert!(read(None, IFACE_RETRY).due(ifindex), "it failed");
+        }
+        let mut found_one_gone = known(Duration::ZERO);
+        found_one_gone.stale.store(true, Ordering::Release);
+        assert!(found_one_gone.due(0));
+        found_one_gone.read().expect("the interfaces");
+        assert!(!found_one_gone.due(0), "read once for it");
     }
 
     /// The collectors of a build that reads no destination.
@@ -995,13 +1734,16 @@ pub(crate) mod tests {
             ifindex: 7,
         };
         let bound = |reads_dest| {
-            let takes = Takes::Only(vec![dest]);
+            let takes = Takes::Only(vec![Asked::Addr(dest)]);
             takes.scope(Family::V6, 5076, reads_dest).unwrap()
         };
         let on_7 = "[fe80::2%7]:5076".parse().unwrap();
         assert_eq!(bound(false), (on_7, Takes::Any));
         let wildcard = "[::]:5076".parse().unwrap();
-        assert_eq!(bound(true), (wildcard, Takes::Only(vec![dest])));
+        assert_eq!(
+            bound(true),
+            (wildcard, Takes::Only(vec![Asked::Addr(dest)]))
+        );
     }
 
     /// Where the build reads no destination, a listener of one address has
@@ -1059,7 +1801,8 @@ pub(crate) mod tests {
         const PORT: u16 = 5076;
 
         fn v4() -> (Routes, u32) {
-            let host = HostRoutes::new(PORT, Arc::default());
+            let mut host = HostRoutes::default();
+            host.take(&Host::read().expect("the interfaces").v4);
             let lo = *host.loopback.first().expect("a loopback interface");
             let routes = Routes {
                 port: PORT,
@@ -1087,7 +1830,7 @@ pub(crate) mod tests {
         }
 
         fn forwarded() -> (Routes, u32, Vec<u8>) {
-            let (mut routes, lo) = v4();
+            let (routes, lo) = v4();
             let to_host = arrived(peer(), IpAddr::V4(Ipv4Addr::LOCALHOST), lo);
             let Routed::Forward(bytes) = routes.route(&search_frame(7), &to_host) else {
                 panic!("a SEARCH sent to this host is forwarded");
@@ -1108,7 +1851,7 @@ pub(crate) mod tests {
 
         #[test]
         fn a_tagged_search_through_the_group_is_sent_to_its_origin() {
-            let (mut routes, lo, bytes) = forwarded();
+            let (routes, lo, bytes) = forwarded();
             let Routed::Search(search, dest) = routes.route(&bytes, &arrived(peer(), group(), lo))
             else {
                 panic!("the forward is delivered");
@@ -1122,7 +1865,7 @@ pub(crate) mod tests {
         /// pvxs joins the group on loopback only (`:157`, `:278`).
         #[test]
         fn the_group_on_another_interface_is_dropped() {
-            let (mut routes, lo, bytes) = forwarded();
+            let (routes, lo, bytes) = forwarded();
             let elsewhere = arrived(peer(), group(), lo.wrapping_add(1000));
             assert!(matches!(routes.route(&bytes, &elsewhere), Routed::Drop));
         }
@@ -1148,38 +1891,25 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn an_address_gained_since_is_this_hosts_once_the_reading_is_old() {
+        fn an_address_gained_since_is_this_hosts_after_the_next_reading() {
             let (mut routes, to_host) = renumbered();
             let Routed::Search(search, _) = routes.route(&search_frame(1), &to_host) else {
                 panic!("not an address of the last reading");
             };
             assert_eq!(search.reply_from, Ipv4Addr::new(127, 0, 0, 9).into());
             let host = routes.host.as_mut().expect("the interfaces");
-            host.read = Instant::now().checked_sub(IFACE_RECHECK);
+            host.take(&Host::read().expect("the interfaces").v4);
             assert!(matches!(
                 routes.route(&search_frame(2), &to_host),
                 Routed::Forward(_)
             ));
         }
 
-        #[test]
-        fn an_address_gained_since_is_this_hosts_once_a_reply_found_one_gone() {
-            let (mut routes, to_host) = renumbered();
-            let host = routes.host.as_ref().expect("the interfaces");
-            host.stale.store(true, Ordering::Release);
-            assert!(matches!(
-                routes.route(&search_frame(1), &to_host),
-                Routed::Forward(_)
-            ));
-            let host = routes.host.as_ref().expect("the interfaces");
-            assert!(!host.due(), "read once for it, not before every datagram");
-        }
-
         /// A tag that did not come through the group is not honoured
         /// (`:522-533`).
         #[test]
         fn a_tag_sent_to_an_address_is_dropped() {
-            let (mut routes, lo, bytes) = forwarded();
+            let (routes, lo, bytes) = forwarded();
             let direct = arrived(peer(), IpAddr::V4(Ipv4Addr::LOCALHOST), lo);
             assert!(matches!(routes.route(&bytes, &direct), Routed::Drop));
         }
@@ -1188,7 +1918,7 @@ pub(crate) mod tests {
         /// so only a listener on every destination takes it.
         #[test]
         fn an_untagged_search_through_the_group_is_sent_to_the_wildcard() {
-            let (mut routes, lo) = v4();
+            let (routes, lo) = v4();
             let Routed::Search(search, dest) =
                 routes.route(&search_frame(3), &arrived(peer(), group(), lo))
             else {
@@ -1202,7 +1932,7 @@ pub(crate) mod tests {
         /// to this host, so it is answered where it arrived, not forwarded.
         #[test]
         fn a_search_with_no_destination_is_delivered_not_forwarded() {
-            let (mut routes, _) = v4();
+            let (routes, _) = v4();
             let unknown = CollectedDatagram {
                 n: 0,
                 src: peer(),
@@ -1218,7 +1948,7 @@ pub(crate) mod tests {
 
         #[test]
         fn a_beacon_sent_to_this_host_is_delivered_not_forwarded() {
-            let (mut routes, lo) = v4();
+            let (routes, lo) = v4();
             let to_host = arrived(peer(), IpAddr::V4(Ipv4Addr::LOCALHOST), lo);
             let Routed::Beacon(beacon, dest) = routes.route(&beacon_frame(), &to_host) else {
                 panic!("a BEACON is delivered");
@@ -1232,7 +1962,7 @@ pub(crate) mod tests {
         /// is sent.
         #[test]
         fn a_search_on_the_v6_socket_is_delivered_where_it_was_sent() {
-            let mut routes = Routes {
+            let routes = Routes {
                 port: PORT,
                 host: None,
             };
@@ -1258,7 +1988,7 @@ pub(crate) mod tests {
         /// that reports no interface leaves the sender's.
         #[test]
         fn a_search_on_the_v6_socket_is_answered_where_it_arrived() {
-            let mut routes = Routes {
+            let routes = Routes {
                 port: PORT,
                 host: None,
             };
@@ -1287,7 +2017,7 @@ pub(crate) mod tests {
 
         #[test]
         fn forged_and_v4_mapped_sources_are_dropped() {
-            let (mut routes, lo) = v4();
+            let (routes, lo) = v4();
             let forged = SocketAddr::new(group(), 40000);
             let to_host = IpAddr::V4(Ipv4Addr::LOCALHOST);
             assert!(matches!(
@@ -1295,7 +2025,7 @@ pub(crate) mod tests {
                 Routed::Drop
             ));
             let mapped = SocketAddr::new(IpAddr::V6(Ipv4Addr::LOCALHOST.to_ipv6_mapped()), 40000);
-            let mut v6 = Routes {
+            let v6 = Routes {
                 port: PORT,
                 host: None,
             };
@@ -1331,6 +2061,17 @@ pub(crate) mod tests {
             to: SocketAddr,
             seq: u32,
         ) -> SocketAddr {
+            answer_beside(listener, client, to, &|| {}, seq)
+        }
+
+        /// [`answer_to`], doing `beside` before each SEARCH.
+        fn answer_beside(
+            listener: &mut SearchListener,
+            client: &UdpSocket,
+            to: SocketAddr,
+            beside: &dyn Fn(),
+            seq: u32,
+        ) -> SocketAddr {
             let replier = SearchReplier {
                 claims: Arc::new(Claims::new(
                     Arc::new(crate::server_native::SharedSource::new()) as DynSource,
@@ -1350,6 +2091,7 @@ pub(crate) mod tests {
                 client
                     .set_read_timeout(Some(Duration::from_millis(10)))
                     .expect("a read timeout");
+                beside();
                 client.send_to(&search, to).expect("send a SEARCH");
                 while let Some(search) = listener.try_recv() {
                     answer_search(listener, &search, &[], Some(&replier));
@@ -1393,6 +2135,433 @@ pub(crate) mod tests {
             answered(&second, "c1", 3);
         }
 
+        /// A group is answered on an interface that came after the listener,
+        /// and again after that was deleted and made anew, whether the list
+        /// names it or no interface. What comes in on an interface not read
+        /// yet has them read again, so something else is sent there too.
+        #[epics_macros_rs::epics_test]
+        async fn a_group_is_joined_on_an_interface_made_later() {
+            const SERVER_V4: Ipv4Addr = Ipv4Addr::new(10, 1, 0, 2);
+            const CLIENT_V4: Ipv4Addr = Ipv4Addr::new(10, 1, 0, 1);
+            const GROUP_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 42);
+            const GROUP_V6: &str = "ff02::4242";
+            if !test_netns::enter() {
+                return;
+            }
+            let manager = UdpManager::instance(false);
+            let listen = |addrs, asked| {
+                let groups = vec![asked];
+                let interfaces = ServerInterfaces { addrs, groups };
+                interfaces.listen(&manager, 0).expect("listeners")
+            };
+            let v4 = |iface| {
+                let asked = group(&GROUP_V4.to_string(), iface);
+                let listeners = listen(vec![(SERVER_V4, 0).into()], asked);
+                listeners.v4.expect("on v4")
+            };
+            let v6 = |iface| {
+                let listeners = listen(Vec::new(), group(GROUP_V6, iface));
+                listeners.v6.expect("on v6")
+            };
+            let mut on_v4 = [v4(None), v4(Some("s0"))];
+            let mut on_v6 = [v6(None), v6(Some("s0"))];
+            for seq in 1..=2 {
+                test_netns::link(0);
+                test_netns::ip(&format!(
+                    "addr add {SERVER_V4}/24 brd + dev s0\naddr add {CLIENT_V4}/24 dev c0\n"
+                ));
+                // Both ends are this host's, whose own addresses it takes
+                // from no link.
+                std::fs::write("/proc/sys/net/ipv4/conf/s0/accept_local", "1")
+                    .expect("accept_local");
+                for listener in &mut on_v4 {
+                    let port = listener.port();
+                    let client = UdpSocket::bind((CLIENT_V4, 0)).expect("a client");
+                    let options = socket2::SockRef::from(&client);
+                    options
+                        .set_multicast_if_v4(&CLIENT_V4)
+                        .expect("IP_MULTICAST_IF");
+                    let by_link = UdpSocket::bind((CLIENT_V4, 0)).expect("a socket of c0");
+                    by_link.set_broadcast(true).expect("SO_BROADCAST");
+                    socket2::SockRef::from(&by_link)
+                        .bind_device(Some(b"c0"))
+                        .expect("SO_BINDTODEVICE");
+                    let beside = || {
+                        let sent = by_link.send_to(b"?", (Ipv4Addr::new(10, 1, 0, 255), port));
+                        sent.expect("send no message");
+                    };
+                    let to = (GROUP_V4, port).into();
+                    answer_beside(listener, &client, to, &beside, seq);
+                }
+                for listener in &mut on_v6 {
+                    let port = listener.port();
+                    let client = UdpSocket::bind(on(CLIENT, "c0", 0)).expect("a client");
+                    let beside = || {
+                        let sent = client.send_to(b"?", on(SERVER, "c0", port));
+                        sent.expect("send no message");
+                    };
+                    let to = on(GROUP_V6, "c0", port).into();
+                    answer_beside(listener, &client, to, &beside, seq);
+                }
+                test_netns::ip("link del s0\n");
+            }
+        }
+
+        /// A socket's IPv4 memberships are counted, and an interface that is
+        /// gone gives back the ones it took.
+        #[epics_macros_rs::epics_test]
+        async fn a_group_gives_back_the_membership_of_an_interface_gone() {
+            if !test_netns::enter() {
+                return;
+            }
+            let link = |n: usize| {
+                format!(
+                    "link add d{n} type dummy\nlink set d{n} up\naddr add 10.1.{n}.1/24 dev d{n}\n"
+                )
+            };
+            test_netns::ip(&(0..25).map(link).collect::<String>());
+            let groups = [
+                group("239.255.42.42", None),
+                group("239.255.42.42", Some("d24")),
+            ];
+            let listener = UdpManager::instance(false)
+                .on_search_of(Family::V4, 0, Takes::Any, &groups)
+                .expect("a collector binds");
+            let collector = &listener.listener.collector;
+            let joined = |name: &str| {
+                let host = Host::read().expect("the interfaces");
+                let (index, name) = host.named(name).expect("the interface");
+                let at = host.membership(groups[0].group, index, name);
+                let members = collector.members.lock();
+                members.joined.contains(&at.expect("a membership"))
+            };
+            assert!(joined("d24"), "the one named comes first");
+            assert!(!joined("d23"), "more than a socket may have");
+            test_netns::ip(
+                &(0..10)
+                    .map(|n| format!("link del d{n}\n"))
+                    .collect::<String>(),
+            );
+            let renewed = |host| collector.members.lock().renew(host, &collector.socket);
+            renewed(Host::read());
+            assert!(joined("d23"));
+        }
+
+        const LINK_GROUP: &str = "ff02::4242";
+        const SITE_GROUP: &str = "239.255.42.42";
+
+        /// `s0` and `c0`, with an IPv4 address each too, and `more`.
+        fn dual_link(more: &str) {
+            test_netns::link(0);
+            dual(0, more);
+        }
+
+        /// The IPv4 addresses of `s{n}` and `c{n}`, and `more`.
+        fn dual(n: usize, more: &str) {
+            let net = format!("10.{}.0", n + 1);
+            test_netns::ip(&format!(
+                "addr add {net}.2/24 brd + dev s{n}\naddr add {net}.1/24 dev c{n}\n{more}"
+            ));
+            // Both ends are this host's, whose own addresses it takes from no
+            // link.
+            let accept = format!("/proc/sys/net/ipv4/conf/s{n}/accept_local");
+            std::fs::write(accept, "1").expect("accept_local");
+        }
+
+        /// `s0` and `c0` made anew, `s0` under the index it has, and `more`.
+        fn remake_dual_link(more: &str) {
+            let index = on(SERVER, "s0", 0).scope_id();
+            test_netns::ip(&format!(
+                "link del s0\n\
+                 link add s0 index {index} type veth peer name c0\n\
+                 link set s0 addrgenmode none up\n\
+                 link set c0 addrgenmode none up\n\
+                 addr add {SERVER}/64 dev s0 nodad\n\
+                 addr add {CLIENT}/64 dev c0 nodad\n"
+            ));
+            dual(0, more);
+        }
+
+        /// Both groups' routes, by `s{n}` alone.
+        fn dual_route(n: usize) -> String {
+            format!(
+                "route replace {SITE_GROUP}/32 dev s{n}\n\
+                 route replace {LINK_GROUP}/128 dev s{n} table local metric 1\n"
+            )
+        }
+
+        /// A client of `c{n}` by each family, and `group` as it sends to it.
+        fn dual_clients(n: u8, ports: [u16; 2]) -> [(UdpSocket, SocketAddr); 2] {
+            let addr = Ipv4Addr::new(10, n + 1, 0, 1);
+            let link = format!("c{n}");
+            let v4 = UdpSocket::bind((addr, 0)).expect("a client");
+            let options = socket2::SockRef::from(&v4);
+            options.set_multicast_if_v4(&addr).expect("IP_MULTICAST_IF");
+            v4.set_multicast_loop_v4(false).expect("IP_MULTICAST_LOOP");
+            v4.set_broadcast(true).expect("SO_BROADCAST");
+            let v6 = UdpSocket::bind(on(CLIENT, &link, 0)).expect("a client");
+            v6.set_multicast_loop_v6(false)
+                .expect("IPV6_MULTICAST_LOOP");
+            let site = SocketAddr::new(SITE_GROUP.parse().expect("a group"), ports[0]);
+            [(v4, site), (v6, on(LINK_GROUP, &link, ports[1]).into())]
+        }
+
+        /// A listener of a group by each family, `iface` named by both.
+        fn dual_listeners(manager: &UdpManager, iface: Option<&str>) -> [SearchListener; 2] {
+            dual_listeners_at(manager, [0; 2], iface)
+        }
+
+        fn dual_listeners_at(
+            manager: &UdpManager,
+            ports: [u16; 2],
+            iface: Option<&str>,
+        ) -> [SearchListener; 2] {
+            let [v4, v6] = ports;
+            let each = [(Family::V4, v4, SITE_GROUP), (Family::V6, v6, LINK_GROUP)];
+            each.map(|(family, port, asked)| {
+                let asked = group(asked, iface);
+                let takes = Takes::Only(vec![Asked::Group(asked.clone())]);
+                manager
+                    .on_search_of(family, port, takes, &[asked], Listened::Any)
+                    .expect("a collector binds")
+            })
+        }
+
+        /// The interfaces the collector of `listener` has its groups on.
+        fn joined_on(listener: &SearchListener) -> Vec<u32> {
+            let members = listener.listener.collector.members.lock();
+            members.joined.iter().map(|at| at.index()).collect()
+        }
+
+        fn renew(listener: &SearchListener) {
+            let collector = &listener.listener.collector;
+            let mut members = collector.members.lock();
+            members.renew(Host::read(), &collector.socket);
+        }
+
+        /// An address can be on a tunnel too, which has no broadcast address.
+        #[epics_macros_rs::epics_test]
+        async fn a_broadcast_is_answered_where_two_interfaces_hold_the_address() {
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::ip("link add t0 type dummy\nlink set t0 up\naddr add 10.1.0.2/32 dev t0\n");
+            dual_link("");
+            let interfaces = ServerInterfaces {
+                addrs: vec![(Ipv4Addr::new(10, 1, 0, 2), 0).into()],
+                groups: Vec::new(),
+            };
+            let listeners = interfaces.listen(&UdpManager::instance(false), 0);
+            let mut listener = listeners.expect("listeners").v4.expect("on v4");
+            let [(client, _), _] = dual_clients(0, [0; 2]);
+            let to = (Ipv4Addr::new(10, 1, 0, 255), listener.port()).into();
+            let from = answer_to(&mut listener, &client, to, 1);
+            assert_eq!(from.ip(), Ipv4Addr::new(10, 1, 0, 2));
+        }
+
+        /// Linux keeps the membership of an interface that went on the
+        /// socket, and one that comes back under the same index before the
+        /// next reading does not know of it.
+        #[epics_macros_rs::epics_test]
+        async fn a_group_is_joined_again_on_an_interface_remade_under_its_index() {
+            if !test_netns::enter() {
+                return;
+            }
+            dual_link("");
+            let manager = UdpManager::instance(false);
+            for iface in [None, Some("s0")] {
+                let mut listeners = dual_listeners(&manager, iface);
+                remake_dual_link("");
+                listeners.iter().for_each(renew);
+                let clients = dual_clients(0, listeners.each_ref().map(|l| l.port()));
+                for (listener, (client, to)) in listeners.iter_mut().zip(&clients) {
+                    answer_to(listener, client, *to, 1);
+                }
+            }
+        }
+
+        /// A group lost with its interface is one that cannot be joined, and
+        /// is said to be once until it can.
+        #[test]
+        fn a_group_that_cannot_be_joined_again_is_logged_once_an_outage() {
+            if !test_netns::enter() {
+                return;
+            }
+            dual_link("");
+            let [listener, _v6] = dual_listeners(&UdpManager::instance(false), Some("s0"));
+            let collector = &listener.listener.collector;
+            // The receiving thread may read the interfaces too, and say it.
+            let mut members = std::mem::take(&mut *collector.members.lock());
+            let mut warned = || warnings(|| members.renew(Host::read(), &collector.socket));
+            let room = |n: &str| {
+                std::fs::write("/proc/sys/net/ipv4/igmp_max_memberships", n)
+                    .expect("igmp_max_memberships");
+            };
+            for outage in 1..=2 {
+                room("0");
+                assert_eq!(warned(), [""; 0], "outage {outage}, still joined");
+                remake_dual_link("");
+                let said = warned();
+                assert_eq!(said.len(), 1, "outage {outage}: {said:?}");
+                assert!(
+                    said[0].contains("239.255.42.42 on interface s0"),
+                    "{said:?}"
+                );
+                assert_eq!(warned(), [""; 0], "outage {outage}, said already");
+                room("20");
+                assert_eq!(warned(), [""; 0], "outage {outage}, over");
+            }
+        }
+
+        /// A socket has room for 20 IPv4 memberships, which a group without
+        /// an interface can take all of, and keep on interfaces that went
+        /// down.
+        #[epics_macros_rs::epics_test]
+        async fn a_group_on_a_named_interface_takes_the_room_of_one_on_any() {
+            if !test_netns::enter() {
+                return;
+            }
+            let link = |n: usize| {
+                format!(
+                    "link add d{n} type dummy\nlink set d{n} up\naddr add 10.1.{n}.1/24 dev d{n}\n"
+                )
+            };
+            test_netns::ip(&(0..25).map(link).collect::<String>());
+            let manager = UdpManager::instance(false);
+            let listen = |port, iface| {
+                let groups = [group(SITE_GROUP, iface)];
+                manager
+                    .on_search_of(Family::V4, port, Takes::Any, &groups, Listened::Any)
+                    .expect("a collector binds")
+            };
+            let mut every = listen(0, None);
+            let mut named = listen(every.port(), Some("d24"));
+            let answered = |listener: &mut SearchListener, n| {
+                let addr = Ipv4Addr::new(10, 1, n, 1);
+                let client = UdpSocket::bind((addr, 0)).expect("a client");
+                socket2::SockRef::from(&client)
+                    .set_multicast_if_v4(&addr)
+                    .expect("IP_MULTICAST_IF");
+                let to = SocketAddr::new(SITE_GROUP.parse().expect("a group"), listener.port());
+                answer_to(listener, &client, to, 1);
+            };
+            answered(&mut named, 24);
+            answered(&mut every, 0);
+            let down = |n: usize| format!("link set d{n} down\n");
+            test_netns::ip(&(0..20).map(down).collect::<String>());
+            renew(&every);
+            (20..25).for_each(|n| answered(&mut every, n));
+        }
+
+        /// What is sent to a group on an interface the host does not have
+        /// goes where the routing table says, so the group is taken there
+        /// until the interface comes, with a warning.
+        #[epics_macros_rs::epics_test]
+        async fn a_group_on_no_interface_of_the_host_is_taken_where_it_is_routed() {
+            if !test_netns::enter() {
+                return;
+            }
+            dual_link(&dual_route(0));
+            let manager = UdpManager::instance(false);
+            let mut listeners = None;
+            let warned = warnings(|| listeners = Some(dual_listeners(&manager, Some("late0"))));
+            let mut listeners = listeners.expect("the listeners");
+            for (warned, group) in warned.iter().zip([SITE_GROUP, LINK_GROUP]) {
+                let said = format!("{group} on interface late0: no such interface");
+                assert!(warned.contains(&said), "{warned}");
+            }
+            assert_eq!(warned.len(), 2, "{warned:?}");
+            let ports = listeners.each_ref().map(|l| l.port());
+            let mut more = None;
+            let again = warnings(|| more = Some(dual_listeners_at(&manager, ports, Some("late0"))));
+            assert_eq!(again, warned, "said once, whoever asks for the same");
+            let clients = dual_clients(0, ports);
+            for (listener, (client, to)) in listeners.iter_mut().zip(&clients) {
+                answer_to(listener, client, *to, 1);
+            }
+            test_netns::ip("link add late0 type dummy\nlink set late0 up\n");
+            for listener in &listeners {
+                renew(listener);
+                assert_eq!(joined_on(listener), [on(SERVER, "late0", 0).scope_id()]);
+            }
+        }
+
+        /// The interface a group is routed to is one of the host's like any
+        /// other: beside the same group on another, and only for what comes
+        /// in on it. It follows the route, and stays where there is none.
+        #[epics_macros_rs::epics_test]
+        async fn a_routed_group_is_on_the_interface_of_its_route() {
+            if !test_netns::enter() {
+                return;
+            }
+            dual_link("");
+            test_netns::link(1);
+            dual(1, &dual_route(1));
+            let manager = UdpManager::instance(false);
+            let mut named = dual_listeners(&manager, Some("s0"));
+            let ports = named.each_ref().map(|l| l.port());
+            let mut routed = dual_listeners_at(&manager, ports, Some("late0"));
+            for (listener, (client, to)) in named.iter_mut().zip(&dual_clients(0, ports)) {
+                answer_to(listener, client, *to, 1);
+            }
+            for (listener, (client, to)) in routed.iter_mut().zip(&dual_clients(1, ports)) {
+                let from = client.local_addr().expect("the client's address");
+                let until = deadline();
+                let mut taken = false;
+                while !taken {
+                    assert!(Instant::now() < until, "nothing taken from {from}");
+                    let codec = PvaCodec { big_endian: false };
+                    client
+                        .send_to(&codec.build_discover_search(1, from.port()), to)
+                        .expect("send a SEARCH");
+                    std::thread::yield_now();
+                    while let Some(search) = listener.try_recv() {
+                        let src = (search.src.ip(), search.src.port());
+                        assert_eq!(src, (from.ip(), from.port()));
+                        taken = true;
+                    }
+                }
+            }
+            drop(named);
+            let index = |link| on(SERVER, link, 0).scope_id();
+            let down = ["s0", "c0", "s1", "c1"].map(|link| format!("link set {link} down\n"));
+            for (change, link) in [(dual_route(0), "s0"), (down.concat(), "s0")] {
+                test_netns::ip(&change);
+                for listener in &routed {
+                    renew(listener);
+                    assert_eq!(joined_on(listener), [index(link)], "{change}");
+                }
+            }
+        }
+
+        /// As above, where only the routing table names the interface, and
+        /// another socket has the group on another one.
+        #[epics_macros_rs::epics_test]
+        async fn a_routed_group_is_joined_again_on_an_interface_remade_under_its_index() {
+            if !test_netns::enter() {
+                return;
+            }
+            dual_link(&dual_route(0));
+            test_netns::link(1);
+            dual(1, "");
+            let other = UdpSocket::bind("0.0.0.0:0").expect("a socket");
+            let site = SITE_GROUP.parse().expect("a group");
+            let joined = other.join_multicast_v4(&site, &Ipv4Addr::new(10, 2, 0, 2));
+            joined.expect("join on s1");
+            let other = UdpSocket::bind("[::]:0").expect("a socket");
+            let link = on(LINK_GROUP, "s1", 0);
+            let joined = other.join_multicast_v6(link.ip(), link.scope_id());
+            joined.expect("join on s1");
+            let manager = UdpManager::instance(false);
+            let mut listeners = dual_listeners(&manager, Some("late0"));
+            remake_dual_link(&dual_route(0));
+            listeners.iter().for_each(renew);
+            let clients = dual_clients(0, listeners.each_ref().map(|l| l.port()));
+            for (listener, (client, to)) in listeners.iter_mut().zip(&clients) {
+                answer_to(listener, client, *to, 1);
+            }
+        }
+
         /// Two servers of one port, each on its own link: only the interface
         /// tells the address and the group of one from the other's.
         #[epics_macros_rs::epics_test]
@@ -1407,8 +2576,7 @@ pub(crate) mod tests {
                 let addr = on(SERVER, link, 0);
                 let interfaces = ServerInterfaces {
                     addrs: vec![addr.into()],
-                    groups_v6: vec![(GROUP.parse().expect("a group"), addr.scope_id())],
-                    ..ServerInterfaces::default()
+                    groups: vec![group(GROUP, Some(link))],
                 };
                 let listeners = interfaces.listen(&manager, port);
                 listeners.expect("a server's listeners").v6.expect("on v6")
@@ -1598,8 +2766,9 @@ pub(crate) mod tests {
 
     /// The SEARCHes `listener`'s queue dropped.
     fn dropped(listener: &SearchListener) -> u32 {
-        let listeners = listener.listener.collector.listeners.lock();
+        let listeners = listener.listener.collector.members.lock();
         let entry = listeners
+            .entries
             .iter()
             .find(|e| e.id == listener.listener.id)
             .expect("the listener's entry");
@@ -1652,6 +2821,7 @@ pub(crate) mod tests {
         let fits = idle
             .listener
             .collector
+            .socket
             .socket
             .recv_buffer_size()
             .expect("SO_RCVBUF")
@@ -1769,7 +2939,7 @@ pub(crate) mod tests {
             (Ipv4Addr::new(192, 0, 2, 1), libc::ENETUNREACH),
             (Ipv4Addr::new(224, 0, 0, 1), libc::EINVAL),
         ] {
-            let socket = &listener.listener.collector.socket;
+            let socket = &listener.listener.collector.socket.socket;
             let refused = crate::server_native::search_engine::send_from(
                 socket.socket(),
                 b"pin",
@@ -1809,7 +2979,7 @@ pub(crate) mod tests {
         let listener = UdpManager::instance(false)
             .on_search(Family::V4, 0, Dests::Any, &[])
             .expect("a collector binds");
-        let socket = socket2::SockRef::from(listener.listener.collector.socket.socket());
+        let socket = socket2::SockRef::from(listener.listener.collector.socket.socket.socket());
         assert!(!socket.multicast_all_v4().expect("IP_MULTICAST_ALL"));
     }
 
@@ -1872,11 +3042,10 @@ pub(crate) mod tests {
         std::mem::take(&mut *seen.lock())
     }
 
-    /// A join that failed is not recorded, so the next listener tries it
-    /// again (`udp_collector.cpp:186-197`), and each attempt says which group
-    /// and interface it was; one that went through is not tried twice.
+    /// A join that fails is said once to each listener that asks for it,
+    /// however often it is tried again, and holds up no other.
     #[test]
-    fn only_a_group_that_joined_is_recorded() {
+    fn a_failed_join_is_logged_once_for_each_listener() {
         let joins = Group::V4 {
             group: Ipv4Addr::new(239, 255, 7, 7),
             iface: Ipv4Addr::LOCALHOST,
@@ -1885,24 +3054,31 @@ pub(crate) mod tests {
             group: Ipv4Addr::new(239, 255, 7, 8),
             iface: Ipv4Addr::new(192, 0, 2, 1),
         };
-        let listener = UdpManager::instance(false)
-            .on_beacon(
-                Family::V4,
-                0,
-                Dests::Any,
-                &[joins, fails],
-                mpsc::channel(1).0,
-            )
-            .expect("a collector binds");
-        for attempt in 1..=2 {
-            let warned = warnings(|| listener.collector.join(&[joins, fails]));
-            assert_eq!(warned.len(), 1, "attempt {attempt}: {warned:?}");
-            assert!(
-                warned[0].contains("239.255.7.8 on interface 192.0.2.1"),
-                "attempt {attempt}: {warned:?}"
-            );
-        }
-        assert_eq!(*listener.collector.joined.lock(), [joins]);
+        let manager = UdpManager::instance(false);
+        let listen = |port| {
+            manager
+                .on_beacon(
+                    Family::V4,
+                    port,
+                    Dests::Any,
+                    &[fails, joins],
+                    mpsc::channel(1).0,
+                )
+                .expect("a collector binds")
+        };
+        let first = listen(0);
+        let mut second = None;
+        let warned = warnings(|| second = Some(listen(first.port())));
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].contains("239.255.7.8 on interface 192.0.2.1"),
+            "{warned:?}"
+        );
+        let mut members = first.collector.members.lock();
+        let again = warnings(|| members.renew(Host::read(), &first.collector.socket));
+        assert!(again.is_empty(), "{again:?}");
+        let joined = Host::read().expect("the interfaces").at(joins);
+        assert_eq!(members.joined, Vec::from_iter(joined));
     }
 
     /// A collector whose thread cannot start is not registered, so the next

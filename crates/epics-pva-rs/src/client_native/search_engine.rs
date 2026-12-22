@@ -40,7 +40,6 @@ use std::time::Duration;
 // The IPv6 half binds through `SearchUdpSocketV6` on both backends, over the
 // same receive pump.
 use crate::config::Endpoint;
-use crate::server_native::search_engine::McastJoins;
 use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket, SearchUdpSocketV6};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
@@ -539,28 +538,21 @@ impl Beacons {
 const BEACON_BACKLOG: usize = 256;
 
 impl Beacons {
-    fn bind(config: &ClientSearchConfig, joins: &McastJoins) -> Self {
-        use crate::udp_collector::{Dests, Family, Group, UdpManager};
+    fn bind(config: &ClientSearchConfig) -> Self {
+        use crate::udp_collector::{Family, McastGroup, UdpManager};
         let manager = UdpManager::instance(config.share_udp);
         let (tx, rx) = mpsc::channel(BEACON_BACKLOG);
-        let groups: Vec<Group> = joins
-            .v4
-            .iter()
-            .map(|&(group, iface)| Group::V4 { group, iface })
-            .chain(
-                joins
-                    .v6
-                    .iter()
-                    .map(|&(group, index)| Group::V6 { group, index }),
-            )
-            .collect();
+        // pvxs `Config::expand` (`config.cpp:640-643`): the address list's
+        // groups join only under `autoAddrList`.
+        let groups =
+            McastGroup::asked(&config.interfaces, &config.addr_list, config.auto_addr_list);
         let port = config.broadcast_port;
         // pvxs `client.cpp:640-651`: the wildcard of each family.
         let listeners = [Family::V4, Family::V6]
             .into_iter()
             .filter_map(|family| {
                 manager
-                    .on_beacon(family, port, Dests::Any, &groups, tx.clone())
+                    .on_beacon_of(family, port, &groups, tx.clone())
                     .inspect_err(|e| debug!("{family:?} beacon receive on {port}: {e}"))
                     .ok()
             })
@@ -625,11 +617,7 @@ impl SearchTransport {
         let search_socket_v6 = bind_search_udp_v6()
             .await
             .map(|socket| Rebinding::new("v6 search socket", socket, bind_search_udp_v6));
-        // pvxs `Config::expand` (`config.cpp:640-643`): the address list's
-        // groups join only under `autoAddrList`, on every external interface.
-        let joins =
-            McastJoins::resolve(&config.interfaces, &config.addr_list, config.auto_addr_list);
-        let beacons = Beacons::bind(config, &joins);
+        let beacons = Beacons::bind(config);
 
         // The programmatic extras, then the per-client address list. The
         // list was parsed once (DNS-resolved, `$(VAR)`-expanded) at

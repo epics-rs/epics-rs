@@ -1609,13 +1609,15 @@ fn introspection_from_env() -> Option<std::net::SocketAddr> {
         .and_then(|s| s.parse().ok())
 }
 
-/// Drain grace seconds from the env; `None` (no drain, as C) when unset.
+/// Drain grace seconds from the env; `None` (no drain, as C) when unset or
+/// empty.
 /// A value that does not parse keeps the former default of 30 — long
 /// enough for a rolling restart to finish active monitor batches, short
 /// enough that a Kubernetes terminationGracePeriodSeconds of 60 still
 /// leaves headroom for SIGKILL.
 fn drain_grace_from_env() -> Option<u64> {
     epics_base_rs::runtime::env::get_lossy("EPICS_CAS_DRAIN_GRACE_SECS")
+        .filter(|s| !s.is_empty())
         .map(|s| s.trim().parse().unwrap_or(30))
 }
 

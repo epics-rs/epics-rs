@@ -69,7 +69,7 @@ without a key, a client CA without both, and a file that cannot be read
 or holds no certificate are startup errors: `CaServer::run()` returns
 one, and no plaintext server starts. The variables are read when the
 server starts serving, so the startup script may set them with
-`epicsEnvSet`. The blocking server of an
+`epicsEnvSet`. An empty one is an unset one. The blocking server of an
 `exec_backend` build has no TLS, so it refuses to start when any of the
 files is set. Adding `CLIENT_CA_FILE` enables mTLS:
 the server requires every client to present a certificate signed by

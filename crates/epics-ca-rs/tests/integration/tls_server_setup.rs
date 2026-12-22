@@ -7,6 +7,7 @@ use epics_ca_rs::server::CaServer;
 use epics_ca_rs::server::blocking_serving::BlockingRsrvSockets;
 use epics_ca_rs::tls::{self, TlsConfig};
 use std::io::Write;
+use std::path::Path;
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,10 +40,10 @@ fn path(file: &NamedTempFile) -> &str {
     file.path().to_str().unwrap()
 }
 
-/// Whether a client that trusts `server`, and shows `client` when given, has
+/// Whether a client that trusts the certificate in `server`, and shows `client` when given, has
 /// its CA_PROTO_ECHO answered.
-async fn answers(port: u16, server: &Pem, client: Option<&Pem>) -> bool {
-    let roots = tls::load_root_store(server.cert.path()).unwrap();
+async fn answers(port: u16, server: impl AsRef<Path>, client: Option<&Pem>) -> bool {
+    let roots = tls::load_root_store(server.as_ref()).unwrap();
     let config = match client {
         None => TlsConfig::client_from_roots(roots),
         Some(own) => TlsConfig::client_mtls(
@@ -102,7 +103,8 @@ async fn an_environment_that_cannot_serve_tls_stops_the_start() {
         (Some(cert), Some(key), Some("/nonexistent/ca.pem")),
         (Some(cert), Some(key), Some(path(&empty))),
         (Some(path(&empty)), Some(key), None),
-        (Some(""), Some(""), None),
+        (Some(cert), Some(""), None),
+        (Some(""), Some(key), Some("")),
     ];
     for (cert, key, client_ca) in cases {
         if own_process::rerun_with_env(&[(CERT, cert), (KEY, key), (CLIENT_CA, client_ca)]) {
@@ -111,6 +113,51 @@ async fn an_environment_that_cannot_serve_tls_stops_the_start() {
         let server = builder().build().await.unwrap();
         let refused = server.run().await.expect_err("nothing is served");
         assert!(refused.to_string().contains("TLS"), "{refused}");
+        return;
+    }
+}
+
+/// An empty variable is an unset one: with every one empty the server is a
+/// plaintext one, and with an empty client CA it asks for no client
+/// certificate.
+#[epics_macros_rs::epics_test]
+async fn an_empty_variable_is_an_unset_one() {
+    let own = pem();
+    let (cert, key) = (path(&own.cert), path(&own.key));
+    for (cert, key) in [("", ""), (cert, key)] {
+        if own_process::rerun_with_env(&[(CERT, cert), (KEY, key), (CLIENT_CA, "")]) {
+            continue;
+        }
+        let (server, _running) = serve(builder().build().await.unwrap());
+        let port = server.tcp_port();
+        match std::env::var(CERT).unwrap().as_str() {
+            "" => drop(
+                tokio::task::spawn_blocking(move || {
+                    raw_ca::connect_and_handshake(([127, 0, 0, 1], port).into())
+                })
+                .await
+                .unwrap(),
+            ),
+            cert => assert!(answers(port, cert, None).await),
+        }
+        return;
+    }
+}
+
+/// The client's three variables follow the same rule.
+#[epics_macros_rs::epics_test]
+async fn an_empty_client_variable_is_an_unset_one() {
+    let roots = pem();
+    for roots in ["", path(&roots.cert)] {
+        if own_process::rerun_with_env(&[
+            ("EPICS_CA_TLS_ROOTS_FILE", roots),
+            ("EPICS_CA_TLS_CLIENT_CERT", ""),
+            ("EPICS_CA_TLS_CLIENT_KEY", ""),
+        ]) {
+            continue;
+        }
+        let given = !std::env::var("EPICS_CA_TLS_ROOTS_FILE").unwrap().is_empty();
+        assert_eq!(tls::client_from_env().unwrap().is_some(), given);
         return;
     }
 }
@@ -143,7 +190,7 @@ async fn a_given_config_keeps_an_incomplete_environment_out() {
         after.set_tls(config);
         for server in [before, after] {
             let (server, _running) = serve(server);
-            assert!(answers(server.tcp_port(), &own, None).await);
+            assert!(answers(server.tcp_port(), &own.cert, None).await);
         }
         return;
     }
@@ -190,15 +237,15 @@ async fn a_server_with_tls_from_the_environment_reloads_its_files() {
 
     let new = pem();
     // An accepted connection means the files were read.
-    assert!(!answers(port, &new, None).await);
+    assert!(!answers(port, &new.cert, None).await);
     std::fs::copy(new.cert.path(), &served[0]).unwrap();
     std::fs::copy(new.key.path(), &served[1]).unwrap();
     server.reload_tls().expect("reload");
-    assert!(answers(port, &new, None).await);
+    assert!(answers(port, &new.cert, None).await);
 
     std::fs::write(&served[1], "").unwrap();
     assert!(server.reload_tls().is_err());
-    assert!(answers(port, &new, None).await, "the config is kept");
+    assert!(answers(port, &new.cert, None).await, "the config is kept");
 }
 
 /// softioc-rs with `args`, its server up, serving TCP on `port`. Killed on
@@ -279,12 +326,12 @@ async fn a_startup_script_completes_the_files_of_the_command_line() {
     let st_cmd = script(&[(CLIENT_CA, &client.cert)]);
     let key = ["--tls-key", path(&own.key)];
     let _mtls = softioc(ca_port, &[&cert[..], &key, &[path(&st_cmd)]].concat(), &[]);
-    assert!(!answers(ca_port, &own, None).await);
-    assert!(answers(ca_port, &own, Some(&client)).await);
+    assert!(!answers(ca_port, &own.cert, None).await);
+    assert!(answers(ca_port, &own.cert, Some(&client)).await);
 
     let st_cmd = script(&[(KEY, &own.key)]);
     let _keyed = softioc(key_port, &[&cert[..], &[path(&st_cmd)]].concat(), &[]);
-    assert!(answers(key_port, &own, None).await);
+    assert!(answers(key_port, &own.cert, None).await);
 }
 
 #[epics_macros_rs::epics_test]
@@ -301,8 +348,8 @@ async fn a_client_ca_of_the_environment_binds_a_certificate_of_the_command_line(
         &["--tls-cert", path(&own.cert), "--tls-key", path(&own.key)],
         &[(CLIENT_CA, path(&client.cert))],
     );
-    assert!(!answers(port, &own, None).await);
-    assert!(answers(port, &own, Some(&client)).await);
+    assert!(!answers(port, &own.cert, None).await);
+    assert!(answers(port, &own.cert, Some(&client)).await);
 }
 
 /// The files a reload reads are the command line's, not the environment's,
@@ -338,12 +385,12 @@ async fn a_reload_reads_the_files_of_the_command_line() {
     let new = pem();
     std::fs::copy(new.cert.path(), own.cert.path()).unwrap();
     std::fs::copy(new.key.path(), own.key.path()).unwrap();
-    assert!(!answers(port, &new, Some(&client)).await);
+    assert!(!answers(port, &new.cert, Some(&client)).await);
 
     let reply = post(admin, "/reload-tls").await;
     assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
-    assert!(answers(port, &new, Some(&client)).await);
-    assert!(!answers(port, &new, None).await);
+    assert!(answers(port, &new.cert, Some(&client)).await);
+    assert!(!answers(port, &new.cert, None).await);
 }
 
 /// A server given a config has no files, whatever the environment names.
@@ -365,7 +412,7 @@ async fn a_reload_of_a_given_config_reads_nothing() {
     .unwrap();
     let (server, _running) = serve(builder().with_tls(given).build().await.unwrap());
     assert!(server.reload_tls().is_err());
-    assert!(answers(server.tcp_port(), &own, None).await);
+    assert!(answers(server.tcp_port(), &own.cert, None).await);
 }
 
 async fn post(port: u16, route: &str) -> String {

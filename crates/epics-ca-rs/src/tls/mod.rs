@@ -187,6 +187,14 @@ pub fn load_root_store(path: impl AsRef<Path>) -> io::Result<RootCertStore> {
     Ok(store)
 }
 
+/// The file `var` names. An empty variable is an unset one, as in C's
+/// `envGetConfigParamPtr`.
+#[cfg(feature = "experimental-rust-tls")]
+fn file_var(var: &str) -> Option<PathBuf> {
+    let value = epics_base_rs::runtime::env::get(var)?;
+    (!value.is_empty()).then(|| value.into())
+}
+
 /// The PEM files a server's TLS setup is read from. With a client CA the
 /// server requires a client certificate (mTLS).
 #[cfg(feature = "experimental-rust-tls")]
@@ -212,9 +220,7 @@ impl TlsPaths {
         key: Option<PathBuf>,
         client_ca: Option<PathBuf>,
     ) -> Result<Option<Self>, TlsError> {
-        let or_var = |given: Option<PathBuf>, var| {
-            given.or_else(|| epics_base_rs::runtime::env::get(var).map(PathBuf::from))
-        };
+        let or_var = |given: Option<PathBuf>, var| given.or_else(|| file_var(var));
         let cert = or_var(cert, "EPICS_CAS_TLS_CERT_FILE");
         let key = or_var(key, "EPICS_CAS_TLS_KEY_FILE");
         let client_ca = or_var(client_ca, "EPICS_CAS_TLS_CLIENT_CA_FILE");
@@ -277,11 +283,10 @@ pub fn server_from_env() -> Result<Option<TlsConfig>, TlsError> {
 /// for TLS never dials plaintext.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn client_from_env() -> Result<Option<TlsConfig>, TlsError> {
-    use epics_base_rs::runtime::env::get;
     match (
-        get("EPICS_CA_TLS_ROOTS_FILE"),
-        get("EPICS_CA_TLS_CLIENT_CERT"),
-        get("EPICS_CA_TLS_CLIENT_KEY"),
+        file_var("EPICS_CA_TLS_ROOTS_FILE"),
+        file_var("EPICS_CA_TLS_CLIENT_CERT"),
+        file_var("EPICS_CA_TLS_CLIENT_KEY"),
     ) {
         (None, None, None) => Ok(None),
         (Some(roots), None, None) => {

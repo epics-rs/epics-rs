@@ -159,6 +159,22 @@ async fn standalone_sigterm_without_drain_ends_at_once() {
     );
 }
 
+/// An empty variable is an unset one, not a value that does not parse.
+#[epics_base_rs::epics_test]
+async fn standalone_sigterm_with_an_empty_drain_ends_at_once() {
+    if own_process::is_child() {
+        return standalone().await;
+    }
+    let (mut child, rx) = spawn_child(
+        "ca_signal_exit::standalone_sigterm_with_an_empty_drain_ends_at_once",
+        Some(""),
+        None,
+    );
+    wait_caught(&mut child, libc::SIGTERM);
+    kill(&mut child, libc::SIGTERM);
+    killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(5));
+}
+
 #[epics_base_rs::epics_test]
 async fn standalone_sigint_ends_at_once() {
     if own_process::is_child() {

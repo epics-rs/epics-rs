@@ -1353,16 +1353,19 @@ impl SearchTransport {
         }
     }
 
-    /// Drop a unicast UDP SEARCH destination (a discovery backend reporting
-    /// `DiscoveryEvent::Removed`).
-    #[cfg(feature = "client")]
-    fn remove_address(&mut self, addr: SocketAddr) {
+    #[cfg(all(feature = "client", tokio_backend))]
+    fn scanned(&mut self, backend: usize, addrs: Vec<SocketAddr>) {
         match self {
-            Self::Udp(u) => u.dests.remove(addr),
-            Self::NameServersOnly => {
-                let _ = addr;
-                log_dropped_udp_mutation("RemoveAddress");
-            }
+            Self::Udp(u) => u.dests.scanned(backend, addrs),
+            Self::NameServersOnly => log_dropped_udp_mutation("Scanned"),
+        }
+    }
+
+    #[cfg(all(feature = "client", tokio_backend))]
+    fn discovery(&mut self, backend: usize, event: &crate::discovery::DiscoveryEvent) {
+        match self {
+            Self::Udp(u) => u.dests.discovery(backend, event),
+            Self::NameServersOnly => log_dropped_udp_mutation("Discovery"),
         }
     }
 
@@ -2309,8 +2312,10 @@ fn handle_request_or_addr(
 ) {
     match req {
         SearchRequest::AddAddress(addr) => transport.add_address(addr),
-        #[cfg(feature = "client")]
-        SearchRequest::RemoveAddress(addr) => transport.remove_address(addr),
+        #[cfg(all(feature = "client", tokio_backend))]
+        SearchRequest::Scanned { backend, addrs } => transport.scanned(backend, addrs),
+        #[cfg(all(feature = "client", tokio_backend))]
+        SearchRequest::Discovery { backend, event } => transport.discovery(backend, &event),
         SearchRequest::SetAddressList(list) => transport.set_address_list(list),
         other => handle_request(state, other, Instant::now()),
     }
@@ -2412,8 +2417,8 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
         // Defensive no-op so adding new variants doesn't crash if
         // future code paths plumb them straight to handle_request.
         SearchRequest::AddAddress(_) | SearchRequest::SetAddressList(_) => {}
-        #[cfg(feature = "client")]
-        SearchRequest::RemoveAddress(_) => {}
+        #[cfg(all(feature = "client", tokio_backend))]
+        SearchRequest::Scanned { .. } | SearchRequest::Discovery { .. } => {}
     }
 }
 
@@ -4318,19 +4323,15 @@ mod tests {
         }
     }
 
-    /// `SearchRequest::RemoveAddress` must drop an entry that
-    /// `AddAddress` previously appended — this is the path a discovery
-    /// backend's `DiscoveryEvent::Removed` feeds. A removal for an
-    /// address not in the list is a silent no-op.
+    /// Each address-list request reaches the destinations.
     ///
     /// Async because the destination list lives inside `UdpTransport`,
     /// whose construction binds the SEARCH socket — the point of the sum type
     /// is that there is no way to hold UDP destinations without the socket
     /// that would transmit to them. Runs on both backends, which is what makes
     /// it the mutation-path coverage for the exec backend's pumped socket too.
-    #[cfg(feature = "client")]
     #[epics_macros_rs::epics_test]
-    async fn add_then_remove_address_round_trip() {
+    async fn an_address_list_request_reaches_the_destinations() {
         let mut state = SearchEngineState::new();
         let mut transport =
             SearchTransport::bind_udp(SearchDests::default()).expect("bind UDP transport");
@@ -4338,18 +4339,31 @@ mod tests {
         let b: SocketAddr = "10.0.0.8:5064".parse().unwrap();
 
         handle_request_or_addr(&mut state, &mut transport, SearchRequest::AddAddress(a));
-        handle_request_or_addr(&mut state, &mut transport, SearchRequest::AddAddress(b));
-        assert_eq!(transport.dests(), [a, b]);
+        assert_eq!(transport.dests(), [a]);
+        #[cfg(all(feature = "client", tokio_backend))]
+        {
+            use crate::discovery::DiscoveryEvent;
+            let scan = SearchRequest::Scanned {
+                backend: 0,
+                addrs: vec![b],
+            };
+            handle_request_or_addr(&mut state, &mut transport, scan);
+            assert_eq!(transport.dests(), [a, b]);
+            let event = DiscoveryEvent::Removed {
+                instance: "ioc".into(),
+                addr: b,
+            };
+            let removed = SearchRequest::Discovery { backend: 0, event };
+            handle_request_or_addr(&mut state, &mut transport, removed);
+            assert_eq!(transport.dests(), [a]);
+        }
 
-        handle_request_or_addr(&mut state, &mut transport, SearchRequest::RemoveAddress(a));
-        assert_eq!(transport.dests(), [b]);
-
-        // Removing an address not present is a no-op, not a panic.
-        handle_request_or_addr(&mut state, &mut transport, SearchRequest::RemoveAddress(a));
+        let set = SearchRequest::SetAddressList(vec![b]);
+        handle_request_or_addr(&mut state, &mut transport, set);
         assert_eq!(transport.dests(), [b]);
     }
 
-    /// The same three requests on a [`SearchTransport::NameServersOnly`]
+    /// The same requests on a [`SearchTransport::NameServersOnly`]
     /// engine have nowhere to go: an `EPICS_CA_ADDR_LIST` entry is a UDP
     /// SEARCH destination, and that variant binds no UDP socket. They must
     /// be dropped (with a debug line) rather than accumulating in a list
@@ -4368,8 +4382,14 @@ mod tests {
             &mut transport,
             SearchRequest::SetAddressList(vec![a]),
         );
-        #[cfg(feature = "client")]
-        handle_request_or_addr(&mut state, &mut transport, SearchRequest::RemoveAddress(a));
+        #[cfg(all(feature = "client", tokio_backend))]
+        {
+            let scan = SearchRequest::Scanned {
+                backend: 0,
+                addrs: vec![a],
+            };
+            handle_request_or_addr(&mut state, &mut transport, scan);
+        }
         assert!(
             transport.dests().is_empty(),
             "NameServersOnly must hold no UDP SEARCH destinations"

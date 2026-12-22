@@ -507,8 +507,7 @@ pub struct CaClient {
     _discovery_backends: Vec<Box<dyn crate::discovery::Backend>>,
     /// Per-backend forwarder tasks: drain each backend's
     /// `subscribe()` stream and feed `DiscoveryEvent`s into the
-    /// search engine as `AddAddress` / `RemoveAddress`. Aborted on
-    /// drop so they don't outlive the client.
+    /// search engine. Aborted on drop so they don't outlive the client.
     #[cfg(all(feature = "client", tokio_backend))]
     _discovery_forwarders: Vec<epics_base_rs::runtime::task::TaskHandle<()>>,
 }
@@ -804,28 +803,18 @@ impl CaClient {
         // gate — it names `backends` and `DiscoveryEvent`, so it cannot
         // outlive the module. What it does *not* carry is the TRANSPORT
         // predicate: the search engine absorbs its requests on either
-        // transport (`SearchTransport::add_address` logs and drops them
-        // once, through `log_dropped_udp_mutation`, when no UDP socket is
-        // bound).
+        // transport (`SearchTransport::scanned` logs and drops them once,
+        // through `log_dropped_udp_mutation`, when no UDP socket is bound).
         #[cfg(all(feature = "client", tokio_backend))]
-        if !backends.is_empty() {
-            let mut discovered: Vec<SocketAddr> = Vec::new();
-            for b in &backends {
-                for addr in b.discover().await {
-                    if !discovered.contains(&addr) {
-                        discovered.push(addr);
-                    }
-                }
-            }
-            if !discovered.is_empty() {
+        for (backend, scan) in backends.iter().enumerate() {
+            let addrs = scan.discover().await;
+            if !addrs.is_empty() {
                 tracing::info!(
-                    count = discovered.len(),
+                    count = addrs.len(),
                     "discovered IOCs via service discovery: {:?}",
-                    discovered
+                    addrs
                 );
-            }
-            for addr in discovered {
-                let _ = search_tx.send(SearchRequest::AddAddress(addr));
+                let _ = search_tx.send(SearchRequest::Scanned { backend, addrs });
             }
         }
 
@@ -905,53 +894,14 @@ impl CaClient {
         let mut discovery_forwarders: Vec<epics_base_rs::runtime::task::TaskHandle<()>> =
             Vec::new();
         #[cfg(all(feature = "client", tokio_backend))]
-        for backend in &backends {
-            if let Some(mut rx) = backend.subscribe() {
+        for (backend, live) in backends.iter().enumerate() {
+            if let Some(mut rx) = live.subscribe() {
                 let fwd_search_tx = search_tx.clone();
                 discovery_forwarders.push(reactor.spawn(async move {
-                    // Ref-count each address by how many discovery deltas
-                    // currently back it. A backend emits one `Added` per
-                    // `(instance, address)` pair and a matching `Removed`
-                    // carrying that exact address — so a multi-homed IOC
-                    // contributes one ref per interface, two IOCs sharing
-                    // an address contribute two refs, and an instance
-                    // re-bind is a `Removed` of the old plus an `Added` of
-                    // the new. `AddAddress`/`RemoveAddress` are forwarded
-                    // only on the 0↔1 edge, so a shared address is
-                    // retracted from the search engine only once the last
-                    // backer is gone.
-                    let mut addr_refs: std::collections::HashMap<SocketAddr, usize> =
-                        std::collections::HashMap::new();
-                    while let Some(evt) = rx.recv().await {
-                        match evt {
-                            crate::discovery::DiscoveryEvent::Added { addr, .. } => {
-                                let n = addr_refs.entry(addr).or_insert(0);
-                                *n += 1;
-                                if *n == 1
-                                    && fwd_search_tx.send(SearchRequest::AddAddress(addr)).is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            crate::discovery::DiscoveryEvent::Removed { addr, .. } => {
-                                if let Some(n) = addr_refs.get_mut(&addr) {
-                                    *n -= 1;
-                                    if *n == 0 {
-                                        addr_refs.remove(&addr);
-                                        if fwd_search_tx
-                                            .send(SearchRequest::RemoveAddress(addr))
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    tracing::debug!(
-                                        %addr,
-                                        "discovery Removed for untracked address — ignored"
-                                    );
-                                }
-                            }
+                    while let Some(event) = rx.recv().await {
+                        let update = SearchRequest::Discovery { backend, event };
+                        if fwd_search_tx.send(update).is_err() {
+                            break;
                         }
                     }
                 }));

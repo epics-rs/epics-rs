@@ -6,6 +6,7 @@
 
 #![cfg(feature = "discovery")]
 
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -22,10 +23,58 @@ const MDNS_TYPE: &str = "_epics-ca._tcp.local.";
 
 /// Cap on tracked mDNS service instances. mDNS is unauthenticated, so
 /// without a cap a hostile LAN responder could flood unique instance
-/// names and grow the browser's `known` map — and the downstream
-/// `addr_refs` / search-engine `addr_list` — without bound. Mirrors
-/// the DNS-SD `MAX_INSTANCES`.
+/// names and grow the browser's [`Known`] map — and the search engine's
+/// address list after it — without bound. Mirrors the DNS-SD
+/// `MAX_INSTANCES`.
 const MAX_MDNS_INSTANCES: usize = 256;
+
+/// The addresses each instance last advertised, by its mDNS fullname. A
+/// `ServiceResolved` carries an instance's complete current set, so what it
+/// adds and withdraws is the difference from the last one; the goodbye packet
+/// carries none, so its withdrawals are what is held here.
+#[derive(Default)]
+struct Known(HashMap<String, HashSet<SocketAddr>>);
+
+impl Known {
+    /// `None` for an instance that would be past [`MAX_MDNS_INSTANCES`].
+    fn resolved(
+        &mut self,
+        fullname: &str,
+        now: HashSet<SocketAddr>,
+    ) -> Option<Vec<DiscoveryEvent>> {
+        if !self.0.contains_key(fullname) && self.0.len() >= MAX_MDNS_INSTANCES {
+            return None;
+        }
+        let before = self.0.insert(fullname.into(), now).unwrap_or_default();
+        let now = &self.0[fullname];
+        let added = now.difference(&before).map(|&addr| DiscoveryEvent::Added {
+            instance: fullname.into(),
+            addr,
+        });
+        let withdrawn = before.difference(now).map(|&addr| removed(fullname, addr));
+        Some(added.chain(withdrawn).collect())
+    }
+
+    fn gone(&mut self, fullname: &str) -> Vec<DiscoveryEvent> {
+        let held = self.0.remove(fullname).unwrap_or_default();
+        held.into_iter()
+            .map(|addr| removed(fullname, addr))
+            .collect()
+    }
+
+    /// Every address some instance advertises, once.
+    fn addresses(&self) -> Vec<SocketAddr> {
+        let all: HashSet<SocketAddr> = self.0.values().flatten().copied().collect();
+        all.into_iter().collect()
+    }
+}
+
+fn removed(fullname: &str, addr: SocketAddr) -> DiscoveryEvent {
+    DiscoveryEvent::Removed {
+        instance: fullname.into(),
+        addr,
+    }
+}
 
 /// Client-side mDNS discovery backend.
 ///
@@ -64,81 +113,36 @@ impl MdnsBackend {
 
         let snap_clone = snapshot.clone();
         let browser = tokio::spawn(async move {
-            // Per-instance set of addresses last advertised under that
-            // mDNS fullname. Each `ServiceResolved` carries the instance's
-            // *complete* current address set, so we diff against this to
-            // emit precise per-address `Added`/`Removed` deltas: a
-            // multi-homed IOC keeps every interface, and an instance that
-            // re-binds to a new address has the old one retracted. This is
-            // also how `Removed` gets a real address — the mdns-sd goodbye
-            // packet itself carries none.
-            let mut known: std::collections::HashMap<
-                String,
-                std::collections::HashSet<SocketAddr>,
-            > = std::collections::HashMap::new();
+            let mut known = Known::default();
             while let Ok(event) = receiver.recv_async().await {
-                match event {
+                let deltas = match event {
                     ServiceEvent::ServiceResolved(info) => {
-                        let fullname = info.get_fullname().to_string();
-                        // Cap distinct instances against an mDNS flood.
-                        // An update to an already-tracked instance is
-                        // always allowed; only brand-new names past the
-                        // cap are dropped.
-                        if !known.contains_key(&fullname) && known.len() >= MAX_MDNS_INSTANCES {
+                        let fullname = info.get_fullname();
+                        let now = resolve_addresses(&info).into_iter().collect();
+                        let Some(deltas) = known.resolved(fullname, now) else {
                             tracing::warn!(instance = %fullname,
                                 cap = MAX_MDNS_INSTANCES,
                                 "mDNS: instance cap reached; ignoring new instance");
                             continue;
-                        }
-                        let resolved: std::collections::HashSet<SocketAddr> =
-                            resolve_addresses(&info).into_iter().collect();
-                        let prev = known.entry(fullname.clone()).or_default();
-                        // Newly-advertised addresses.
-                        for &addr in resolved.difference(prev) {
-                            if let Ok(mut snap) = snap_clone.lock() {
-                                if !snap.contains(&addr) {
-                                    snap.push(addr);
-                                }
-                            }
-                            let _ = event_tx.send(DiscoveryEvent::Added {
-                                instance: fullname.clone(),
-                                addr,
-                            });
-                            tracing::info!(addr = %addr, instance = %fullname,
-                                "mDNS discovered IOC");
-                        }
-                        // Addresses this instance no longer advertises
-                        // (interface removed, or a host/port re-bind).
-                        for &addr in prev.difference(&resolved) {
-                            if let Ok(mut snap) = snap_clone.lock() {
-                                snap.retain(|a| *a != addr);
-                            }
-                            let _ = event_tx.send(DiscoveryEvent::Removed {
-                                instance: fullname.clone(),
-                                addr,
-                            });
-                            tracing::info!(addr = %addr, instance = %fullname,
-                                "mDNS IOC address withdrawn");
-                        }
-                        *prev = resolved;
+                        };
+                        deltas
                     }
-                    ServiceEvent::ServiceRemoved(_, fullname) => {
-                        // The goodbye packet carries no address; emit a
-                        // `Removed` for every address the instance held.
-                        if let Some(addrs) = known.remove(&fullname) {
-                            for addr in addrs {
-                                if let Ok(mut snap) = snap_clone.lock() {
-                                    snap.retain(|a| *a != addr);
-                                }
-                                let _ = event_tx.send(DiscoveryEvent::Removed {
-                                    instance: fullname.clone(),
-                                    addr,
-                                });
-                            }
+                    ServiceEvent::ServiceRemoved(_, fullname) => known.gone(&fullname),
+                    _ => continue,
+                };
+                if let Ok(mut snapshot) = snap_clone.lock() {
+                    *snapshot = known.addresses();
+                }
+                for delta in deltas {
+                    match &delta {
+                        DiscoveryEvent::Added { instance, addr } => {
+                            tracing::info!(%addr, %instance, "mDNS discovered IOC");
                         }
-                        tracing::info!(instance = %fullname, "mDNS IOC went away");
+                        DiscoveryEvent::Removed { instance, addr } => {
+                            tracing::info!(%addr, %instance, "mDNS IOC address withdrawn");
+                        }
                     }
-                    _ => {}
+                    let _ = event_tx.send(delta);
                 }
             }
         });
@@ -248,3 +252,58 @@ fn resolve_addresses(info: &ServiceInfo) -> Vec<SocketAddr> {
 const _: fn() = || {
     let _ = CA_SERVICE_TYPE;
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `+addr` and `-addr`, sorted.
+    fn shown(deltas: Vec<DiscoveryEvent>) -> Vec<String> {
+        let mut shown: Vec<_> = deltas
+            .iter()
+            .map(|delta| match delta {
+                DiscoveryEvent::Added { addr, .. } => format!("+{addr}"),
+                DiscoveryEvent::Removed { addr, .. } => format!("-{addr}"),
+            })
+            .collect();
+        shown.sort();
+        shown
+    }
+
+    /// Two IOCs of one host answer SEARCH at one address: the scan has it
+    /// until both are gone.
+    #[test]
+    fn an_address_two_instances_share_outlives_one_of_them() {
+        let shared: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+        let other: SocketAddr = "127.0.0.1:5001".parse().unwrap();
+        let mut known = Known::default();
+        for ioc in ["a", "b"] {
+            let deltas = known.resolved(ioc, HashSet::from([shared])).unwrap();
+            assert_eq!(shown(deltas), ["+127.0.0.1:5000"], "{ioc}");
+        }
+        let moved = known.resolved("a", HashSet::from([other])).unwrap();
+        assert_eq!(shown(moved), ["+127.0.0.1:5001", "-127.0.0.1:5000"]);
+        let mut held = known.addresses();
+        held.sort();
+        assert_eq!(held, [shared, other]);
+
+        assert_eq!(shown(known.gone("a")), ["-127.0.0.1:5001"]);
+        assert_eq!(known.addresses(), [shared]);
+        assert_eq!(shown(known.gone("b")), ["-127.0.0.1:5000"]);
+        assert_eq!(known.addresses(), []);
+    }
+
+    /// Past the cap a new instance is refused and a known one still updates.
+    #[test]
+    fn the_instance_cap_refuses_only_new_instances() {
+        let at = |port: usize| SocketAddr::from(([127, 0, 0, 1], port as u16));
+        let mut known = Known::default();
+        for i in 0..MAX_MDNS_INSTANCES {
+            assert!(known.resolved(&i.to_string(), [at(i)].into()).is_some());
+        }
+        assert!(known.resolved("new", [at(9999)].into()).is_none());
+        assert!(known.resolved("0", [at(9999)].into()).is_some());
+        known.gone("0");
+        assert!(known.resolved("new", [at(9999)].into()).is_some());
+    }
+}

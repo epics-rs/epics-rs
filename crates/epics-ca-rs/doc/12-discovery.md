@@ -219,7 +219,8 @@ EPICS_CA_DISCOVERY="static:10.0.0.5:5064,10.0.0.6:5064"      # explicit
 Discovery is purely additive — discovered addresses are merged with
 whatever `EPICS_CA_ADDR_LIST` / `EPICS_CA_AUTO_ADDR_LIST` already
 provide. There's no way for discovery to *prevent* search from
-reaching a previously-known address.
+reaching a previously-known address: an address a backend reports gone
+stays while the environment, the application or another backend names it.
 
 ## Subnet boundaries (the honest answer)
 

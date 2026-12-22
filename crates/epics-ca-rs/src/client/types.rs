@@ -2520,28 +2520,19 @@ pub(crate) enum SearchRequest {
     /// neither does libca, whose `addAddrToChannelAccessAddressList`
     /// only fills a list and never touches a live `cac`.
     AddAddress(SocketAddr),
-    /// Remove a unicast address from the search engine's working
-    /// address list. Used when a discovery backend reports an IOC
-    /// went away (`DiscoveryEvent::Removed`). No-op if the address
-    /// isn't present. Already-pending searches against the removed
-    /// address run to their natural retry; only future search rounds
-    /// stop targeting it.
-    ///
-    /// `client` only: a `DiscoveryEvent::Removed` is the sole producer —
-    /// there is no `CaClient::remove_address` counterpart to
-    /// [`super::CaClient::add_address`], because libca has no
-    /// `removeAddrFromChannelAccessAddressList` either.
-    ///
-    /// That sole producer is `tokio_backend`-only (discovery awaits on
-    /// `mdns-sd`/`hickory` sockets), so on the reactor-free backend nothing
-    /// can construct this variant. The variant itself does NOT follow it: its
-    /// consumer — `SearchTransport::remove_address`, the UDP destination-list
-    /// mutation — is live on both backends and is covered on both by
-    /// `search::tests::add_then_remove_address_round_trip`. The `allow` is
-    /// scoped to the producer's absence, not to the code below it.
-    #[cfg(feature = "client")]
-    #[cfg_attr(exec_backend, allow(dead_code))]
-    RemoveAddress(SocketAddr),
+    /// What the startup scan of discovery backend `backend` found.
+    #[cfg(all(feature = "client", tokio_backend))]
+    Scanned {
+        backend: usize,
+        addrs: Vec<SocketAddr>,
+    },
+    /// A live update from discovery backend `backend`. Searches already
+    /// scheduled run to their natural retry; only later rounds follow it.
+    #[cfg(all(feature = "client", tokio_backend))]
+    Discovery {
+        backend: usize,
+        event: crate::discovery::DiscoveryEvent,
+    },
     /// Replace the entire working address list. Mirrors libca
     /// `configureChannelAccessAddressList` (iocinf.cpp:166). Use
     /// when the application has authoritative knowledge of the

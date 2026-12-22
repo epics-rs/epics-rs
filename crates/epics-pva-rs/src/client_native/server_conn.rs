@@ -16,8 +16,8 @@
 //! handshake, are pvxs's bufferevent read and write timeouts
 //! (clientconn.cpp:71-72): each restarts on every byte that moves.
 //!
-//! When any task exits (read EOF, write error, or a timeout) the
-//! cancellation token fires and the connection is torn down. Channels
+//! When any task exits (read EOF, write error, or a timeout), or a sender's
+//! own write fails, the `Outbox` shuts and the connection is torn down. Channels
 //! holding an `Arc<ServerConn>` observe the closed state via [`ServerConn::is_alive`]
 //! and transition to "Reconnecting".
 
@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::Duration;
 
 use dashmap::DashMap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use tokio::io::AsyncWriteExt;
 // NOT `use tokio::net::TcpStream`. An unconditional import is resolved whether
 // or not anything reaches the item, so on `armv7-rtems-eabihf` — where
@@ -490,13 +490,19 @@ impl WriteSide {
 /// later frame waits behind it.
 pub(super) struct Outbox {
     state: Mutex<Outgoing>,
+    /// Whether the circuit is up, and whether a frame is taken: one bit, so
+    /// no sender is refused on a circuit that still reads as alive. Cleared
+    /// only by [`Self::shut`], under `state`.
+    open: AtomicBool,
+    /// Ends the circuit's tasks; cancelled only by [`Self::shut`].
+    ended: CancellationToken,
     /// Wakes the writer task for frames a sender left waiting.
     kick: tokio::sync::Notify,
     bytes_tx: Arc<AtomicU64>,
 }
 
 struct Outgoing {
-    /// Taken only by [`Outbox::retire`], which closes the queue with it.
+    /// Taken only by [`Outbox::retire`], which shuts the outbox with it.
     writer: Option<Box<dyn CircuitWrite>>,
     queue: Queue,
     /// Frames sent while the reader routes one read; see [`Outbox::hold`].
@@ -509,18 +515,13 @@ enum Put {
     Sent,
     /// The first to wait: the writer task must be woken for it.
     Wake,
-    /// The circuit is closed.
-    Refused,
-    /// The write failed, which closed the circuit; the writer task must be
-    /// woken to end it.
+    /// The write failed: the outbox must be shut.
     Failed,
 }
 
 impl Outgoing {
+    /// Puts `frame` to an open outbox.
     fn put(&mut self, frame: Vec<u8>, bytes_tx: &AtomicU64) -> Put {
-        if matches!(self.queue, Queue::Closed) {
-            return Put::Refused;
-        }
         if let Some(held) = &mut self.held {
             held.push(frame);
             return Put::Sent;
@@ -531,7 +532,7 @@ impl Outgoing {
                 return Put::Sent;
             }
             (Queue::Idle, Some(writer)) => writer,
-            _ => return Put::Refused,
+            (Queue::Idle, None) => return Put::Failed,
         };
         let head = match writer.try_write(&frame) {
             Ok(n) => {
@@ -542,10 +543,7 @@ impl Outgoing {
                 n
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => 0,
-            Err(_) => {
-                self.queue = Queue::Closed;
-                return Put::Failed;
-            }
+            Err(_) => return Put::Failed,
         };
         self.queue = Queue::Draining {
             frames: VecDeque::from([frame]),
@@ -564,8 +562,6 @@ enum Queue {
         frames: VecDeque<Vec<u8>>,
         head: usize,
     },
-    /// Nothing more goes out.
-    Closed,
 }
 
 /// At most this many frames go into one vectored write.
@@ -579,6 +575,8 @@ impl Outbox {
                 queue: Queue::Idle,
                 held: None,
             }),
+            open: AtomicBool::new(true),
+            ended: CancellationToken::new(),
             kick: tokio::sync::Notify::new(),
             bytes_tx,
         }
@@ -587,19 +585,26 @@ impl Outbox {
     /// Sends `frame` behind every frame sent before it, written here if none
     /// waits. False once the circuit is closed.
     fn send(&self, frame: Vec<u8>) -> bool {
-        let put = self.state.lock().put(frame, &self.bytes_tx);
-        match put {
+        let mut out = self.state.lock();
+        if !self.is_open() {
+            return false;
+        }
+        match out.put(frame, &self.bytes_tx) {
             Put::Sent => true,
             Put::Wake => {
+                drop(out);
                 self.kick.notify_one();
                 true
             }
-            Put::Refused => false,
             Put::Failed => {
-                self.kick.notify_one();
+                self.shut(out);
                 false
             }
         }
+    }
+
+    fn is_open(&self) -> bool {
+        self.open.load(Ordering::SeqCst)
     }
 
     /// Holds every frame sent until [`Held::release`], so what routing one
@@ -622,11 +627,7 @@ impl Outbox {
             match out.put(frame, &self.bytes_tx) {
                 Put::Sent => {}
                 Put::Wake => wake = true,
-                Put::Refused => break,
-                Put::Failed => {
-                    wake = true;
-                    break;
-                }
+                Put::Failed => return self.shut(out),
             }
         }
         drop(out);
@@ -640,14 +641,14 @@ impl Outbox {
     fn poll_drain(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
         use std::task::{Poll, ready};
         let mut out = self.state.lock();
+        if !self.is_open() {
+            return Poll::Ready(Err(std::io::ErrorKind::BrokenPipe.into()));
+        }
         let Outgoing { writer, queue, .. } = &mut *out;
         loop {
             let (Queue::Draining { frames, head }, Some(writer)) = (&mut *queue, writer.as_mut())
             else {
-                return Poll::Ready(match queue {
-                    Queue::Idle => Ok(()),
-                    _ => Err(std::io::ErrorKind::BrokenPipe.into()),
-                });
+                return Poll::Ready(Ok(()));
             };
             if frames.is_empty() {
                 ready!(std::pin::Pin::new(&mut **writer).poll_flush(cx))?;
@@ -678,20 +679,30 @@ impl Outbox {
         }
     }
 
-    /// Ends sending: what waits is dropped, and nothing more goes out.
+    /// Ends the circuit: what waits is dropped, nothing more goes out, and
+    /// its tasks end.
     fn close(&self) {
-        let mut out = self.state.lock();
-        out.queue = Queue::Closed;
-        out.held = None;
+        self.shut(self.state.lock());
     }
 
     /// [`Self::close`], handing over the write half, whose drop shuts the
     /// socket.
     fn retire(&self) -> Option<Box<dyn CircuitWrite>> {
         let mut out = self.state.lock();
-        out.queue = Queue::Closed;
+        let writer = out.writer.take();
+        self.shut(out);
+        writer
+    }
+
+    /// The one way a circuit goes down. What its channels and ops hold on it
+    /// ends with its reader, in [`Circuit::end`], which a sender cannot run:
+    /// it may be the reader, routing.
+    fn shut(&self, mut out: MutexGuard<'_, Outgoing>) {
+        out.queue = Queue::Idle;
         out.held = None;
-        out.writer.take()
+        self.open.store(false, Ordering::SeqCst);
+        drop(out);
+        self.ended.cancel();
     }
 }
 
@@ -707,17 +718,11 @@ impl Held<'_> {
 
 /// The writer task's hold on its circuit: however the task ends, its write
 /// half is retired and dropped there, and the circuit ends.
-struct WriterEnd {
-    outbox: Arc<Outbox>,
-    alive: Arc<AtomicBool>,
-    cancel: CancellationToken,
-}
+struct WriterEnd(Arc<Outbox>);
 
 impl Drop for WriterEnd {
     fn drop(&mut self) {
-        drop(self.outbox.retire());
-        self.alive.store(false, Ordering::SeqCst);
-        self.cancel.cancel();
+        drop(self.0.retire());
     }
 }
 
@@ -1352,7 +1357,6 @@ impl ServerConn {
         .await?;
 
         // Spawn background tasks.
-        let cancel = CancellationToken::new();
         // Outbound byte order as a shared, mutable per-connection cell,
         // seeded from the handshake SET_BYTE_ORDER. The reader task latches
         // a new value if the server sends another SET_BYTE_ORDER mid-stream
@@ -1360,7 +1364,6 @@ impl ServerConn {
         // read it at each send. `true` = Big. Single writer (reader task),
         // many readers.
         let out_order = Arc::new(AtomicBool::new(byte_order.is_big()));
-        let alive = Arc::new(AtomicBool::new(true));
         let bytes_rx = Arc::new(AtomicU64::new(0));
         let bytes_tx = Arc::new(AtomicU64::new(0));
         let outbox = Arc::new(Outbox::new(writer_owned, bytes_tx.clone()));
@@ -1374,32 +1377,29 @@ impl ServerConn {
         let chan_stats: Arc<DashMap<u32, Arc<ChanStat>>> = Arc::new(DashMap::new());
         let route_gate = Arc::new(Mutex::new(()));
 
-        // Writer task. Teardown (`cancel`) outranks queued frames and an
+        // Writer task. Teardown (`ended`) outranks queued frames and an
         // unfinished write: pvxs frees the bufferevent, output buffer and all,
         // and `BEV_OPT_CLOSE_ON_FREE` closes the socket (clientconn.cpp:64-65,
         // 183-184). Ending here drops the write half, which shuts the socket.
-        let writer_end = WriterEnd {
-            outbox: outbox.clone(),
-            alive: alive.clone(),
-            cancel: cancel.clone(),
-        };
+        let writer_end = WriterEnd(outbox.clone());
         let writer_clock = liveness_clock.clone();
         reactor.spawn(async move {
-            let end = writer_end;
+            let writer_end = writer_end;
+            let outbox = &writer_end.0;
             loop {
                 tokio::select! {
                     biased;
-                    _ = end.cancel.cancelled() => break,
-                    () = end.outbox.kick.notified() => {}
+                    _ = outbox.ended.cancelled() => break,
+                    () = outbox.kick.notified() => {}
                 }
                 let res = tokio::select! {
                     biased;
-                    _ = end.cancel.cancelled() => break,
+                    _ = outbox.ended.cancelled() => break,
                     res = within_progress(
                         &writer_clock,
                         &written,
                         stall_after,
-                        std::future::poll_fn(|cx| end.outbox.poll_drain(cx)),
+                        std::future::poll_fn(|cx| outbox.poll_drain(cx)),
                     ) => res,
                 };
                 match res {
@@ -1415,8 +1415,6 @@ impl ServerConn {
 
         // Reader task
         let shared = Arc::new(Circuit {
-            alive: alive.clone(),
-            cancel: cancel.clone(),
             outbox: outbox.clone(),
             route_gate,
             by_ioid,
@@ -1465,7 +1463,7 @@ impl ServerConn {
                 // waiting: pvxs routes nothing once `cleanup` has run.
                 tokio::select! {
                     biased;
-                    _ = circuit.cancel.cancelled() => break,
+                    _ = circuit.outbox.ended.cancelled() => break,
                     res = rx.read_from(&mut reader) => match res {
                         Ok(None) => {
                             debug!("server closed");
@@ -1476,7 +1474,7 @@ impl ServerConn {
                             // thread: a read is routed before `close`
                             // returns or not at all.
                             let _routing = circuit.route_gate.lock();
-                            if circuit.cancel.is_cancelled() {
+                            if !circuit.outbox.is_open() {
                                 break;
                             }
                             let held = circuit.outbox.hold();
@@ -1584,8 +1582,6 @@ impl ServerConn {
         });
 
         // Heartbeat task
-        let cancel_hb = cancel.clone();
-        let alive_hb = alive.clone();
         let hb_clock = liveness_clock.clone();
         let outbox_hb = outbox;
         let out_order_hb = out_order.clone();
@@ -1595,7 +1591,7 @@ impl ServerConn {
             tick.tick().await; // skip first immediate tick
             loop {
                 tokio::select! {
-                    _ = cancel_hb.cancelled() => break,
+                    _ = outbox_hb.ended.cancelled() => break,
                     _ = tick.tick() => {
                         // Heartbeat probe = application CMD_ECHO with an
                         // empty payload, matching pvxs clientconn.cpp:494
@@ -1622,8 +1618,6 @@ impl ServerConn {
                     }
                 }
             }
-            alive_hb.store(false, Ordering::SeqCst);
-            cancel_hb.cancel();
         });
 
         Ok(Arc::new(Self {
@@ -1645,7 +1639,7 @@ impl ServerConn {
     }
 
     pub fn is_alive(&self) -> bool {
-        self.circuit.alive.load(Ordering::SeqCst)
+        self.circuit.outbox.is_open()
     }
 
     /// Current negotiated outbound byte order. Latched from the server's
@@ -2085,7 +2079,7 @@ impl ServerConn {
     /// Wait for the connection to terminate (returns when reader/writer/heartbeat
     /// all have stopped).
     pub async fn wait_closed(&self) {
-        self.circuit.cancel.cancelled().await;
+        self.circuit.outbox.ended.cancelled().await;
     }
 
     /// Time elapsed since the last incoming byte.
@@ -2340,14 +2334,13 @@ fn handle_control_frame(frame: &Frame, out_order: &Arc<AtomicBool>) {
 /// [`Self::end`] is its one teardown, run by whichever ends the circuit first:
 /// [`ServerConn::close`] or the reader's end.
 struct Circuit {
-    cancel: CancellationToken,
-    /// Every frame of the circuit goes out through it.
+    /// Every frame of the circuit goes out through it, and it owns whether
+    /// the circuit is up.
     outbox: Arc<Outbox>,
     /// Held by the reader while it routes one read and by [`Self::end`]
     /// throughout, so nothing is routed once an end begins and a second end
     /// returns after the first.
     route_gate: Arc<Mutex<()>>,
-    alive: Arc<AtomicBool>,
     /// Per-IOID routing: DashMap for lock-free access.
     by_ioid: Arc<DashMap<u32, IoidSlot>>,
     /// CREATE_CHANNEL response routing by CID.
@@ -2398,8 +2391,6 @@ impl Circuit {
     fn end(&self) {
         let _routing = self.route_gate.lock();
         self.outbox.close();
-        self.alive.store(false, Ordering::SeqCst);
-        self.cancel.cancel();
         // Each channel's SID ends here as at any other end, so its waiters
         // wake once, as pvxs runs every channel of a lost circuit through
         // `Channel::disconnect` (clientconn.cpp:186-203). Nothing goes out.
@@ -3561,54 +3552,100 @@ pub(crate) mod tests {
         assert!(wire.take().is_empty());
     }
 
-    /// A sender's own write that fails refuses the frame and every later one,
-    /// and ends the writer task, which ends the circuit.
+    /// A socket its peer has reset.
+    struct Reset;
+
+    impl tokio::io::AsyncWrite for Reset {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl CircuitWrite for Reset {
+        fn writer_owns_stall(&self) -> bool {
+            true
+        }
+        fn try_write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::ConnectionReset.into())
+        }
+    }
+
+    /// A sender's own write that fails takes the circuit down before the
+    /// sender returns, so nobody is refused on one that reads as alive.
     #[test]
-    fn a_failed_send_ends_the_writer_task() {
-        struct Reset;
-        impl tokio::io::AsyncWrite for Reset {
-            fn poll_write(
-                self: std::pin::Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-                _buf: &[u8],
-            ) -> std::task::Poll<std::io::Result<usize>> {
-                std::task::Poll::Ready(Err(std::io::ErrorKind::ConnectionReset.into()))
-            }
-            fn poll_flush(
-                self: std::pin::Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-            fn poll_shutdown(
-                self: std::pin::Pin<&mut Self>,
-                _cx: &mut std::task::Context<'_>,
-            ) -> std::task::Poll<std::io::Result<()>> {
-                std::task::Poll::Ready(Ok(()))
-            }
-        }
-        impl CircuitWrite for Reset {
-            fn writer_owns_stall(&self) -> bool {
-                true
-            }
-            fn try_write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::ConnectionReset.into())
-            }
-        }
+    fn a_failed_send_shuts_the_circuit() {
         let outbox = Outbox::new(Box::new(Reset), Arc::default());
+        assert!(outbox.is_open());
         assert!(!outbox.send(b"lost".to_vec()));
+        assert!(!outbox.is_open());
+        assert!(outbox.ended.is_cancelled());
         assert!(!outbox.send(b"after".to_vec()));
         assert!(matches!(drain(&outbox), std::task::Poll::Ready(Err(_))));
+    }
+
+    /// The same for a frame held while a read was routed.
+    #[test]
+    fn a_failed_release_shuts_the_circuit() {
+        let outbox = Outbox::new(Box::new(Reset), Arc::default());
+        let held = outbox.hold();
+        assert!(outbox.send(b"held".to_vec()));
+        assert!(outbox.is_open());
+        held.release();
+        assert!(!outbox.is_open());
+        assert!(outbox.ended.is_cancelled());
+    }
+
+    /// A GET whose circuit the peer reset, sent before the client's own tasks
+    /// have seen it, is answered over a new circuit.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn a_get_on_a_reset_circuit_is_answered_over_a_new_one() {
+        use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open(
+            FieldDesc::Scalar(ScalarType::Double),
+            PvField::Scalar(ScalarValue::Double(1.0)),
+        )
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("RESET:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+        client.pvget("RESET:PV").await.expect("the first GET");
+        let channel = client.channel("RESET:PV").await.unwrap();
+        let (first, _) = channel.ensure_active().await.unwrap();
+
+        first.circuit.outbox.state.lock().writer = Some(Box::new(Reset));
+        let read = client.pvget("RESET:PV").await;
+        assert!(read.is_ok(), "{read:?}");
+        let (second, _) = channel.ensure_active().await.unwrap();
+        assert_ne!(first.id(), second.id());
     }
 
     /// A circuit with no tasks, and what its outbox writes.
     fn fresh_router() -> (Circuit, Wire) {
         let wire = Wire::default();
         let circuit = Circuit {
-            cancel: CancellationToken::new(),
             outbox: Arc::new(Outbox::new(Box::new(wire.clone()), Arc::default())),
             route_gate: Arc::default(),
-            alive: Arc::new(AtomicBool::new(true)),
             by_ioid: Arc::default(),
             by_cid: Arc::default(),
             by_sid_close: Arc::default(),
@@ -4626,7 +4663,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(r, Ok(Err(_))),
                 "after a {what} the GET in flight still waits (circuit cancelled: {})",
-                conn.circuit.cancel.is_cancelled()
+                !conn.is_alive()
             );
         }
     }

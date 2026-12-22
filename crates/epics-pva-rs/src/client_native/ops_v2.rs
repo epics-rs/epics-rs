@@ -579,7 +579,7 @@ where
     F: Fn() -> Fut,
     Fut: std::future::Future<Output = PvaResult<T>>,
 {
-    use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at};
+    use epics_base_rs::runtime::task::{Instant, deadline_from_now, timeout_at, yield_now};
     let deadline = deadline_from_now(op_timeout);
     loop {
         if deadline <= Instant::now() {
@@ -592,6 +592,9 @@ where
                     pv = %channel.pv_name,
                     "channel lost mid-op — re-queueing (pvxs GPROp::disconnected)"
                 );
+                // An attempt can fail without once suspending, and what ends
+                // or replaces its circuit may need this thread to run.
+                yield_now().await;
             }
             Ok(other) => return other,
         }

@@ -132,7 +132,7 @@ pub(crate) enum Takes {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     Addr(Dest),
-    /// This address of the host and the broadcast address it has there.
+    /// This address of the host and the broadcast addresses it has there.
     Nic(Ipv4Addr),
     Group(McastGroup),
 }
@@ -142,7 +142,7 @@ impl Asked {
         match self {
             Self::Addr(asked) => asked.matches(dest),
             Self::Nic(ip) => {
-                dest.ip == *ip || host.is_some_and(|host| host.broadcast(*ip) == Some(dest.ip))
+                dest.ip == *ip || host.is_some_and(|host| host.is_broadcast_of(*ip, dest.ip))
             }
             Self::Group(group) => {
                 dest.ip == group.group
@@ -285,7 +285,7 @@ impl Listened {
         }
         let held = |addr: &Dest| host.holds(dest.map_or(0, |dest| dest.ifindex), *addr);
         let fits = |addr: &Dest| match addr.ip {
-            IpAddr::V4(ip) => dest.is_some_and(|dest| host.broadcast(ip) == Some(dest.ip)),
+            IpAddr::V4(ip) => dest.is_some_and(|dest| host.is_broadcast_of(ip, dest.ip)),
             ip => of_one_link(ip) == of_one_link(search.src.ip()),
         };
         let best = addrs
@@ -418,10 +418,11 @@ impl Host {
         }
     }
 
-    /// The broadcast address `ip` has, where it is this host's.
-    fn broadcast(&self, ip: Ipv4Addr) -> Option<IpAddr> {
-        let held = self.v4.iter().find(|i| i.ip == ip)?;
-        held.broadcast.map(IpAddr::V4)
+    /// Whether `dest` is the broadcast address of `ip` on one of the
+    /// interfaces that hold it.
+    fn is_broadcast_of(&self, ip: Ipv4Addr, dest: IpAddr) -> bool {
+        let mut held = self.v4.iter().filter(|i| i.ip == ip);
+        held.any(|i| i.broadcast.map(IpAddr::V4) == Some(dest))
     }
 
     /// Whether `addr` is on interface `index`.
@@ -1696,6 +1697,11 @@ pub(crate) mod tests {
         let wide = host(&[(1, "s0", [10, 1, 0, 1], Some([10, 1, 255, 255]))]);
         assert!(takes.take(at([10, 1, 255, 255]), Some(&wide)));
         assert!(!takes.take(at([10, 1, 0, 255]), Some(&wide)));
+        let twice = host(&[
+            (1, "tun0", [10, 1, 0, 1], None),
+            (2, "s0", [10, 1, 0, 1], Some([10, 1, 0, 255])),
+        ]);
+        assert!(takes.take(at([10, 1, 0, 255]), Some(&twice)));
     }
 
     /// A group without an interface is taken from any; one with an interface

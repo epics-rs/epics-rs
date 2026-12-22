@@ -365,7 +365,8 @@ pub struct GatewayConfig {
     /// TLS connections. Forwarded to `CaClientConfig::tls_server_name`.
     /// When `None`, the upstream client falls back to the IOC's IP
     /// literal (which only validates IP-bound certs). Set this to the
-    /// DNS name embedded in the upstream IOC's server certificate.
+    /// DNS name embedded in the upstream IOC's server certificate; an
+    /// error without [`Self::upstream_tls`].
     /// Available with the `ca-gateway-tls` feature.
     #[cfg(feature = "ca-gateway-tls")]
     pub upstream_tls_server_name: Option<String>,

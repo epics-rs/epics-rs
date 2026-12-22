@@ -213,18 +213,19 @@ struct Args {
     /// Server certificate chain (PEM). Required for TLS termination.
     /// Pair with --tls-key. Available with `--features ca-gateway-tls`.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "tls_key")]
     tls_cert: Option<PathBuf>,
 
-    /// Server private key (PEM).
+    /// Server private key (PEM). Pair with --tls-cert.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "tls_cert")]
     tls_key: Option<PathBuf>,
 
     /// Optional client CA bundle (PEM) — when set, the gateway
     /// requires mTLS (client cert verified against this trust pool).
+    /// Needs --tls-cert and --tls-key.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "tls_cert")]
     tls_client_ca: Option<PathBuf>,
 
     /// B10: CA-authority bundle (PEM) for verifying the *upstream*
@@ -237,24 +238,25 @@ struct Args {
     upstream_tls_roots: Option<PathBuf>,
 
     /// B10: client certificate (PEM) presented to the upstream IOC
-    /// for mTLS. Pair with --upstream-tls-client-key. Optional —
-    /// omit for server-auth-only upstream TLS.
+    /// for mTLS. Pair with --upstream-tls-client-key and
+    /// --upstream-tls-roots. Optional — omit for server-auth-only
+    /// upstream TLS.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires_all = ["upstream_tls_roots", "upstream_tls_client_key"])]
     upstream_tls_client_cert: Option<PathBuf>,
 
-    /// B10: client private key (PEM) for upstream mTLS. Required when
-    /// --upstream-tls-client-cert is set.
+    /// B10: client private key (PEM) for upstream mTLS. Pair with
+    /// --upstream-tls-client-cert.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "upstream_tls_client_cert")]
     upstream_tls_client_key: Option<PathBuf>,
 
     /// B10: SNI / cert-hostname-verification name for the upstream
     /// TLS connection. Set to the DNS name in the upstream IOC's
     /// server certificate when it is hostname-bound rather than
-    /// IP-bound.
+    /// IP-bound. Needs --upstream-tls-roots.
     #[cfg(feature = "ca-gateway-tls")]
-    #[arg(long)]
+    #[arg(long, requires = "upstream_tls_roots")]
     upstream_tls_server_name: Option<String>,
 }
 
@@ -263,12 +265,8 @@ fn build_tls(
     args: &Args,
 ) -> Result<Option<std::sync::Arc<epics_ca_rs::tls::ServerConfig>>, String> {
     use epics_ca_rs::tls::{TlsConfig, load_certs, load_private_key, load_root_store};
-    let (cert_path, key_path) = match (&args.tls_cert, &args.tls_key) {
-        (Some(c), Some(k)) => (c, k),
-        (None, None) => return Ok(None),
-        _ => {
-            return Err("--tls-cert and --tls-key must both be set or both unset".into());
-        }
+    let (Some(cert_path), Some(key_path)) = (&args.tls_cert, &args.tls_key) else {
+        return Ok(None);
     };
     let chain = load_certs(cert_path.to_str().unwrap_or_default())
         .map_err(|e| format!("loading cert chain: {e}"))?;
@@ -305,7 +303,6 @@ fn build_upstream_tls(args: &Args) -> Result<Option<epics_ca_rs::tls::TlsConfig>
         &args.upstream_tls_client_cert,
         &args.upstream_tls_client_key,
     ) {
-        (None, None) => TlsConfig::client_from_roots(roots),
         (Some(cert), Some(key)) => {
             let chain = load_certs(cert.to_str().unwrap_or_default())
                 .map_err(|e| format!("loading upstream client cert: {e}"))?;
@@ -314,13 +311,7 @@ fn build_upstream_tls(args: &Args) -> Result<Option<epics_ca_rs::tls::TlsConfig>
             TlsConfig::client_mtls(roots, chain, priv_key)
                 .map_err(|e| format!("upstream mTLS build: {e}"))?
         }
-        _ => {
-            return Err(
-                "--upstream-tls-client-cert and --upstream-tls-client-key must both be \
-                 set or both unset"
-                    .into(),
-            );
-        }
+        _ => TlsConfig::client_from_roots(roots),
     };
     Ok(Some(cfg))
 }
@@ -545,6 +536,52 @@ mod tests {
         .expect("1 s is the floor");
         assert_eq!(u64::from(args.cleanup_interval), 1);
         assert_eq!(u64::from(args.stats_interval), 1);
+    }
+
+    /// A TLS option that does nothing without another is a usage error
+    /// without it, so no gateway serves or connects in plaintext that was
+    /// asked for TLS.
+    #[cfg(feature = "ca-gateway-tls")]
+    #[test]
+    fn an_incomplete_tls_option_set_is_a_usage_error() {
+        let parse = |flags: &str| {
+            Args::try_parse_from(
+                std::iter::once("ca-gateway-rs")
+                    .chain(flags.split_whitespace().flat_map(|flag| [flag, "x"])),
+            )
+        };
+        for flags in [
+            "--tls-client-ca",
+            "--tls-cert",
+            "--tls-key",
+            "--tls-client-ca --tls-cert",
+            "--tls-client-ca --tls-key",
+            "--upstream-tls-client-cert",
+            "--upstream-tls-client-key",
+            "--upstream-tls-server-name",
+            "--upstream-tls-client-cert --upstream-tls-client-key",
+            "--upstream-tls-roots --upstream-tls-client-cert",
+            "--upstream-tls-roots --upstream-tls-client-key",
+            "--tls-cert --tls-key --upstream-tls-server-name",
+        ] {
+            let e = parse(flags).expect_err(flags);
+            assert_eq!(
+                e.kind(),
+                clap::error::ErrorKind::MissingRequiredArgument,
+                "{flags}"
+            );
+            assert_eq!(e.exit_code(), 2, "{flags}");
+        }
+        for flags in [
+            "",
+            "--tls-cert --tls-key",
+            "--tls-cert --tls-key --tls-client-ca",
+            "--upstream-tls-roots",
+            "--upstream-tls-roots --upstream-tls-server-name",
+            "--upstream-tls-roots --upstream-tls-client-cert --upstream-tls-client-key",
+        ] {
+            parse(flags).unwrap_or_else(|e| panic!("{flags}: {e}"));
+        }
     }
 }
 

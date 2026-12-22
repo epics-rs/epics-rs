@@ -1137,8 +1137,8 @@ pub struct UpstreamManagerConfig {
     #[cfg(feature = "ca-gateway-tls")]
     pub upstream_tls: Option<epics_ca_rs::tls::TlsConfig>,
     /// B10: SNI / cert-hostname-verification override for the
-    /// upstream TLS connections. Available with the `ca-gateway-tls`
-    /// feature.
+    /// upstream TLS connections. An error without [`Self::upstream_tls`].
+    /// Available with the `ca-gateway-tls` feature.
     #[cfg(feature = "ca-gateway-tls")]
     pub upstream_tls_server_name: Option<String>,
 }
@@ -2368,17 +2368,23 @@ impl UpstreamManager {
         // upstream-TLS config we keep `CaClient::new()` so the env-var
         // path still works for operators who prefer it.
         #[cfg(feature = "ca-gateway-tls")]
-        let client = if cfg.upstream_tls.is_some() || cfg.upstream_tls_server_name.is_some() {
-            let mut client_cfg = epics_ca_rs::client::CaClientConfig::default();
-            client_cfg.tls = cfg.upstream_tls.clone();
-            client_cfg.tls_server_name = cfg.upstream_tls_server_name.clone();
-            CaClient::new_with_config(client_cfg)
+        let client = match (&cfg.upstream_tls, &cfg.upstream_tls_server_name) {
+            (Some(tls), server_name) => {
+                let mut client_cfg = epics_ca_rs::client::CaClientConfig::default();
+                client_cfg.tls = Some(tls.clone());
+                client_cfg.tls_server_name = server_name.clone();
+                CaClient::new_with_config(client_cfg)
+                    .await
+                    .map_err(|e| BridgeError::PutRejected(format!("CaClient init (TLS): {e}")))?
+            }
+            (None, Some(name)) => {
+                return Err(BridgeError::Ca(CaError::InvalidValue(format!(
+                    "upstream TLS server name {name:?} is set without an upstream TLS config"
+                ))));
+            }
+            (None, None) => CaClient::new()
                 .await
-                .map_err(|e| BridgeError::PutRejected(format!("CaClient init (TLS): {e}")))?
-        } else {
-            CaClient::new()
-                .await
-                .map_err(|e| BridgeError::PutRejected(format!("CaClient init: {e}")))?
+                .map_err(|e| BridgeError::PutRejected(format!("CaClient init: {e}")))?,
         };
         #[cfg(not(feature = "ca-gateway-tls"))]
         let client = CaClient::new()
@@ -4169,13 +4175,9 @@ mod tests {
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let db = Arc::new(PvDatabase::new());
         let env = dummy_env();
-        // An empty root store is sufficient to exercise the
-        // server-auth client-config build path — no actual TLS
-        // handshake happens without a connection.
-        let tls = TlsConfig::client_from_roots(Roots::empty());
-        let mgr = UpstreamManager::new(UpstreamManagerConfig {
-            cache,
-            shadow_db: db,
+        let config = |upstream_tls| UpstreamManagerConfig {
+            cache: cache.clone(),
+            shadow_db: db.clone(),
             access: env.access.clone(),
             pvlist: env.pvlist.clone(),
             putlog: None,
@@ -4187,16 +4189,24 @@ mod tests {
             event_mask: crate::ca_gateway::server::DEFAULT_EVENT_MASK,
             archive: false,
             beacon_anomaly: env.beacon_anomaly.clone(),
-            upstream_tls: Some(tls),
+            upstream_tls,
             upstream_tls_server_name: Some("ioc.example.com".to_string()),
-        })
-        .await;
+        };
+        // An empty root store is sufficient to exercise the
+        // server-auth client-config build path — no actual TLS
+        // handshake happens without a connection.
+        let tls = TlsConfig::client_from_roots(Roots::empty());
+        let mgr = UpstreamManager::new(config(Some(tls))).await;
         assert!(
             mgr.is_ok(),
             "upstream TLS-configured CaClient failed to build: {:?}",
             mgr.err()
         );
         assert_eq!(mgr.unwrap().subscription_count(), 0);
+        assert!(
+            UpstreamManager::new(config(None)).await.is_err(),
+            "a TLS server name alone would connect in plaintext"
+        );
     }
 
     #[test]

@@ -518,3 +518,22 @@ fn auth_methods_take_room_as_they_arrive() {
     assert!(!decoded);
     assert!(peak < 8 << 20, "refused after taking {peak} bytes");
 }
+
+/// A SEARCH announcing more names than its datagram holds takes memory for
+/// those that came.
+#[test]
+fn a_search_takes_room_as_its_names_arrive() {
+    let mut p = Vec::new();
+    p.put_u32(1, ORDER);
+    p.extend_from_slice(&[0; 4 + 16]);
+    p.put_u16(5076, ORDER);
+    p.push(0);
+    p.put_u16(u16::MAX, ORDER);
+    p.put_u32(1, ORDER);
+    encode_string_into(&"n".repeat(60_000), ORDER, &mut p);
+    let datagram = frame_from(false, Command::Search, &p);
+    let (parsed, peak) =
+        peak_bytes(|| crate::server_native::search::parse_search_request(&datagram).is_some());
+    assert!(!parsed, "it ends before its second name");
+    assert!(peak < 4 * datagram.len(), "took {peak} bytes");
+}

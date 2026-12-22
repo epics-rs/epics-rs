@@ -546,8 +546,9 @@ impl PvaServerConfig {
     /// settings come from elsewhere, such as a gateway's.
     ///
     /// A keychain that is named but cannot be loaded is an error, where pvxs
-    /// goes on in plaintext. So do we, with a warning, only on a shared
-    /// `EPICS_PVA_TLS_KEYCHAIN` that is fit for clients alone
+    /// goes on in plaintext. So do we only on a shared
+    /// `EPICS_PVA_TLS_KEYCHAIN` that is fit for clients alone, with a warning,
+    /// and on a certificate that has expired, with an error on the console
     /// ([`crate::auth::load_server_config`]). A TLS option whose value cannot
     /// be read is an error too.
     pub fn with_tls_env(mut self) -> std::io::Result<Self> {
@@ -558,7 +559,10 @@ impl PvaServerConfig {
                 format!("TLS configuration: {e}"),
             )
         };
-        let options = env::ServerTlsOptions::from_env().map_err(invalid)?;
+        let mut options = env::ServerTlsOptions::from_env().map_err(invalid)?;
+        self.disable_plaintext = *options
+            .disable_plaintext
+            .get_or_insert(self.disable_plaintext);
         let tls =
             crate::auth::load_server_config_with(&options).map_err(|e| invalid(e.to_string()))?;
         if let Some(tls) = tls {
@@ -570,9 +574,6 @@ impl PvaServerConfig {
         // `tls_port`).
         if let Some(v) = env::pvas_tls_port_opt() {
             self.tls_port = v;
-        }
-        if let Some(v) = options.disable_plaintext {
-            self.disable_plaintext = v;
         }
         if let Some(v) = env::tls_handshake_timeout_secs_opt() {
             self.tls_handshake_timeout = epics_base_rs::runtime::time::duration_from_secs(v);
@@ -1115,6 +1116,100 @@ mod tests {
             own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", "disable_plaintext=true");
         }
         no_server_starts(&with_keychain(&dir, &ca_only(), "EPICS_PVA_TLS_KEYCHAIN"));
+    }
+
+    /// [`server_identity`], valid for the one year from `year`.
+    #[cfg(feature = "tls")]
+    fn server_identity_of(year: i32) -> [String; 2] {
+        let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
+        params.not_before = rcgen::date_time_ymd(year, 1, 1);
+        params.not_after = rcgen::date_time_ymd(year + 1, 1, 1);
+        let key = rcgen::KeyPair::generate().unwrap();
+        [params.self_signed(&key).unwrap().pem(), key.serialize_pem()]
+    }
+
+    #[cfg(feature = "tls")]
+    fn an_expired_certificate_is_not_served(variable: &str) {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+        let plain = with_keychain(&dir, &server_identity_of(2020), variable);
+        let said = said.finish();
+        let why = |what: &str| {
+            what.contains(&format!("{variable}: keychain"))
+                && what.contains("keychain.pem")
+                && what.contains("expired on Fri, 01 Jan 2021")
+        };
+        assert!(plain.tls.is_none());
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("Disabled for server"), "{said:?}");
+        assert!(why(&said[0]), "{said:?}");
+
+        let tls_only = || PvaServerConfig {
+            disable_plaintext: true,
+            ..PvaServerConfig::isolated()
+        };
+        let mut refused = vec![tls_only().with_env()];
+        for (options, config) in [
+            ("disable_plaintext=true", PvaServerConfig::isolated()),
+            ("client_cert=require", PvaServerConfig::isolated()),
+            ("client_cert=require disable_plaintext=false", tls_only()),
+        ] {
+            // SAFETY: no other thread of this process reads the environment.
+            unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options) };
+            refused.push(config.with_env());
+        }
+        for refused in refused {
+            let what = refused.err().unwrap().to_string();
+            assert!(why(&what), "{what}");
+        }
+        // SAFETY: as above.
+        unsafe {
+            own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", "disable_plaintext=no");
+        }
+        let allowed = tls_only().with_env().unwrap();
+        for config in [plain, allowed] {
+            assert!(config.tls.is_none() && !config.disable_plaintext);
+            all_serve(start_tokio(&config));
+            all_serve(start_plain(&config));
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn an_expired_certificate_of_the_servers_is_not_served() {
+        an_expired_certificate_is_not_served("EPICS_PVAS_TLS_KEYCHAIN");
+    }
+
+    #[cfg(feature = "tls")]
+    #[test]
+    fn an_expired_certificate_of_the_host_is_not_served() {
+        an_expired_certificate_is_not_served("EPICS_PVA_TLS_KEYCHAIN");
+    }
+
+    /// As on a board that starts before its clock is set.
+    #[cfg(feature = "tls")]
+    #[test]
+    fn a_certificate_that_is_not_valid_yet_is_served() {
+        let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+            return;
+        };
+        let pems = [&server_identity_of(2200)[..], &ca_only()].concat();
+        for variable in ["EPICS_PVA_TLS_KEYCHAIN", "EPICS_PVAS_TLS_KEYCHAIN"] {
+            for options in ["", "client_cert=require", "disable_plaintext=true"] {
+                // SAFETY: no other thread of this process reads the environment.
+                unsafe { own_process::set_in_own_process("EPICS_PVAS_TLS_OPTIONS", options) };
+                let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+                let config = with_keychain(&dir, &pems, variable);
+                let said = said.finish();
+                assert!(config.tls.is_some(), "{variable} {options}");
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert!(said[0].contains(&format!("{variable}: keychain")));
+                assert!(said[0].contains("not valid before Wed, 01 Jan 2200"));
+                all_serve(start_tokio(&config));
+            }
+        }
     }
 
     #[cfg(feature = "tls")]

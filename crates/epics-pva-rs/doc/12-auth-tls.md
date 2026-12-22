@@ -109,6 +109,30 @@ root CA is an error, and a client given its TLS by
 `PvaClientBuilder::with_tls` never goes without. The warning and the error say
 of each certificate in the file why it is not a root CA.
 
+A keychain's own certificate that has expired is shown to nobody, since every
+peer refuses it. A server then starts and serves plaintext, by whichever
+variable the keychain is named, because a date passes without anybody touching
+the setup. An error on the console names the variable, the file, the certificate
+and the date. With `client_cert=require` or `disable_plaintext=true` the server
+does not start, with the same text. A client goes on with TLS and shows servers
+no certificate, with the same error. The dates are looked at when the keychain
+is loaded, not while a server runs.
+
+Some peers accept any other certificate, so it is shown and TLS stays, whatever
+the options. One error on the console says what is wrong and who accepts it:
+
+- It is not valid yet, by this host's clock. That may be wrong, as on a board
+  that starts before its clock is set, and peers with a right clock accept the
+  certificate. Setting the clock is enough; the server need not be restarted.
+- An intermediate in the file has expired, and the file has no other way to a
+  root. Peers that hold another certificate of that CA accept it, such as the
+  self-signed one of a CA whose certificate from an older root has run out.
+- The file has a root CA, but not the certificate of the CA that issued its own
+  certificate. Peers that hold that CA accept it. If it is an intermediate, add
+  its certificate to the file, as no peer can do without it.
+- The root CA in the file has expired. This crate's peers accept it, pvxs's do
+  not.
+
 A server's self-signed certificate is not a root CA unless it is a CA's
 (`basicConstraints` has `CA:TRUE`), and neither pvxs nor this client trusts it.
 Up to 0.38 `EPICS_PVA_TLS_CA_KEYCHAIN` did, together with whatever that

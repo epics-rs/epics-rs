@@ -63,6 +63,7 @@ use std::io::Read;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
@@ -81,7 +82,7 @@ use x509_parser::oid_registry::{
     OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER, OID_X509_EXT_SUBJECT_KEY_IDENTIFIER,
 };
 use x509_parser::prelude::{
-    FromDer as _, GeneralName, ParsedExtension, X509Certificate, X509Version,
+    ASN1Time, FromDer as _, GeneralName, ParsedExtension, X509Certificate, X509Version,
 };
 
 use crate::config::env::{SHARED_TLS_KEYCHAIN, ServerTlsOptions};
@@ -137,6 +138,14 @@ pub enum TlsConfigError {
     /// failed to parse for the config-time role/CA sanity check.
     #[error("keychain {path:?} has no valid leaf certificate: {reason}")]
     LeafInvalid { path: PathBuf, reason: String },
+    /// The keychain's own certificate has expired, so that every peer refuses
+    /// it.
+    #[error("{variable}: keychain {path:?}: {reason}")]
+    OutOfDate {
+        variable: &'static str,
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 /// Server-side TLS configuration.
@@ -199,7 +208,9 @@ fn crypto_provider() -> Arc<CryptoProvider> {
 /// `EPICS_PVAS_TLS_KEYCHAIN` nor `EPICS_PVA_TLS_KEYCHAIN` set, or the first
 /// one set is empty) or explicitly disabled. So it does, with a warning, for
 /// an `EPICS_PVA_TLS_KEYCHAIN` that loads but holds no certificate and key a
-/// server can use, unless the options say `client_cert=require`.
+/// server can use, unless the options say `client_cert=require`; and, with an
+/// error on the console, for a certificate from either variable that has
+/// expired, unless they say that or `disable_plaintext=true`.
 pub fn load_server_config() -> Result<Option<TlsServerConfig>, TlsConfigError> {
     let options = ServerTlsOptions::from_env().map_err(TlsConfigError::Verifier)?;
     load_server_config_with(&options)
@@ -219,8 +230,9 @@ pub(crate) fn load_server_config_with(
     let (path, password) =
         keychain_spec(keychain, crate::config::env::server_tls_keychain_password);
     let require_client_cert = options.require_client_cert == Some(true);
+    let plaintext_will_do = !require_client_cert && options.disable_plaintext != Some(true);
 
-    match server_config(&path, password.as_deref(), require_client_cert) {
+    match server_config(variable, &path, password.as_deref(), require_client_cert) {
         // The normal keychain of a host's clients, which must not keep the
         // IOC beside them from starting.
         Err(
@@ -235,11 +247,22 @@ pub(crate) fn load_server_config_with(
             );
             Ok(None)
         }
+        // The date passes without anybody touching the setup, and the IOC
+        // must still start.
+        Err(e @ TlsConfigError::OutOfDate { .. }) if plaintext_will_do => {
+            pvxs_log::log(
+                pvxs_log::SERVER_SETUP,
+                pvxs_log::Level::Err,
+                format_args!("Unable to setup TLS.  Disabled for server : {e}"),
+            );
+            Ok(None)
+        }
         loaded => loaded.map(Some),
     }
 }
 
 fn server_config(
+    variable: &'static str,
     path: &Path,
     password: Option<&OsStr>,
     require_client_cert: bool,
@@ -249,6 +272,7 @@ fn server_config(
         identity.ok_or_else(|| TlsConfigError::NoKey(path.to_path_buf()))?;
     validate_leaf_cert(&leaf, path, false)?;
     let ca_certs = CaCerts::sort(path, others);
+    ca_certs.admit(&leaf, variable, path, pvxs_log::SERVER_SETUP)?;
     if require_client_cert && ca_certs.roots.is_empty() {
         return Err(TlsConfigError::Verifier(format!(
             "client_cert=require, but {}",
@@ -311,8 +335,9 @@ fn keychain_spec(
 /// `EPICS_PVA_TLS_KEYCHAIN` gives the root CAs to verify servers with and, if
 /// it holds a private key, the certificate to show a server that asks for
 /// one. If that certificate is a CA's, or for servers only, a warning says so
-/// and none is shown. `EPICS_PVA_TLS_CA_KEYCHAIN`, which pvxs does not have,
-/// names further root CAs.
+/// and none is shown; one that has expired is not shown either, with an error
+/// on the console. `EPICS_PVA_TLS_CA_KEYCHAIN`, which pvxs does not
+/// have, names further root CAs.
 ///
 /// Returns `Ok(None)` when both are unset or empty, or TLS is explicitly
 /// disabled. So it does, with a warning, for an `EPICS_PVA_TLS_KEYCHAIN` that
@@ -376,14 +401,29 @@ fn client_config(
             );
             return Ok(None);
         }
-        sent_along = ca_certs.all;
-        trust_roots.roots.extend(ca_certs.roots.roots);
         if let Some(e) = not_shown {
             warn(
                 "Servers are shown no client certificate",
                 format_args!("{e}"),
             );
         }
+        if let Some(own) = &identity
+            && let Err(e) = ca_certs.admit(
+                &own.leaf,
+                SHARED_TLS_KEYCHAIN,
+                &path,
+                pvxs_log::CLIENT_SETUP,
+            )
+        {
+            pvxs_log::log(
+                pvxs_log::CLIENT_SETUP,
+                pvxs_log::Level::Err,
+                format_args!("Servers are shown no client certificate : {e}"),
+            );
+            identity = None;
+        }
+        sent_along = ca_certs.all;
+        trust_roots.roots.extend(ca_certs.roots.roots);
     }
 
     let trust_roots = Arc::new(trust_roots);
@@ -643,12 +683,193 @@ impl CaCerts {
         }
         wrong
     }
+
+    /// The one gate between an own certificate and the peers it is shown to.
+    /// An error for one that every peer refuses; a line on the console for one
+    /// that some do.
+    fn admit(
+        &self,
+        leaf: &CertificateDer<'_>,
+        variable: &'static str,
+        path: &Path,
+        log: &'static str,
+    ) -> Result<(), TlsConfigError> {
+        match self.standing(leaf, unix_now()) {
+            Standing::Good => Ok(()),
+            Standing::Doubtful(why) => {
+                pvxs_log::log(
+                    log,
+                    pvxs_log::Level::Err,
+                    format_args!("{variable}: keychain {path:?}: {why}"),
+                );
+                Ok(())
+            }
+            Standing::OutOfDate(reason) => Err(TlsConfigError::OutOfDate {
+                variable,
+                path: path.to_path_buf(),
+                reason,
+            }),
+        }
+    }
+
+    /// What peers make of `leaf`, judged by dates, names and key ids alone:
+    /// webpki also refuses certificates that OpenSSL's peers accept.
+    fn standing(&self, leaf: &CertificateDer<'_>, now: i64) -> Standing {
+        let Ok((_, leaf)) = x509_parser::parse_x509_certificate(leaf) else {
+            return Standing::Good;
+        };
+        let own = format!("its certificate {}", leaf.subject());
+        if let Some(when) = expired_on(&leaf, now) {
+            return Standing::OutOfDate(format!("{own} {when}"));
+        }
+        // Ahead of its issuers: a clock that is not set makes them early too.
+        if let Some(when) = not_valid_before(&leaf, now) {
+            return Standing::Doubtful(format!(
+                "{own} {when}: only peers whose clock is past that date accept it"
+            ));
+        }
+        // It is its own root, which a peer has or has not.
+        if is_self_signed(&leaf) {
+            return Standing::Good;
+        }
+        let certs: Vec<_> = self
+            .all
+            .iter()
+            .filter_map(|der| Some(x509_parser::parse_x509_certificate(der).ok()?.1))
+            .collect();
+        let chain = Chain::of(&leaf, &certs, now);
+        if chain.root {
+            return Standing::Good;
+        }
+        if !chain.old_roots.is_empty() {
+            return Standing::Doubtful(format!(
+                "{own} leads to {}: pvxs refuses it, and only peers that hold a newer root \
+                 of that name, or do not look at a root's dates, accept it",
+                chain.old_roots.join(" and ")
+            ));
+        }
+        if !chain.missing.is_empty() {
+            // Without a root in the file it is the usual one, whose root the
+            // peers have. With one, it may be an intermediate left out, or a
+            // site with one CA for its servers and another for its clients.
+            if self.roots.is_empty() {
+                return Standing::Good;
+            }
+            let issuer = chain.missing.join(" or ");
+            return Standing::Doubtful(format!(
+                "{own} leads to no root in the file, which has no CA certificate of {issuer}: \
+                 only peers that already hold {issuer} accept this certificate; \
+                 add the certificate of {issuer} to the file if it is an intermediate"
+            ));
+        }
+        if chain.out_of_date.is_empty() {
+            return Standing::Good;
+        }
+        Standing::Doubtful(format!(
+            "{own} leads to its root through {}: only peers that already hold another \
+             certificate of that CA accept this certificate",
+            chain.out_of_date.join(" and ")
+        ))
+    }
+}
+
+/// What the peers will make of an own certificate, as far as its keychain
+/// tells.
+#[derive(Debug, PartialEq)]
+enum Standing {
+    Good,
+    /// Accepted only by peers that hold more of its chain than the keychain,
+    /// or have another time.
+    Doubtful(String),
+    /// Expired, so that every peer refuses it.
+    OutOfDate(String),
+}
+
+/// Where the ways up from a certificate end.
+#[derive(Default)]
+struct Chain {
+    /// One at a root.
+    root: bool,
+    /// Roots that are out of date, and since when. webpki does not look at
+    /// that, OpenSSL does.
+    old_roots: Vec<String>,
+    /// Issuers that are not among the certificates.
+    missing: Vec<String>,
+    /// Certificates that are out of date, and since when.
+    out_of_date: Vec<String>,
+}
+
+impl Chain {
+    fn of(leaf: &X509Certificate<'_>, certs: &[X509Certificate<'_>], now: i64) -> Self {
+        let mut ends = Self::default();
+        let mut seen = vec![false; certs.len()];
+        let mut below = vec![leaf];
+        while let Some(cert) = below.pop() {
+            let mut issuers = (0..certs.len())
+                .filter(|&i| may_have_issued(&certs[i], cert))
+                .peekable();
+            let issuer = cert.issuer().to_string();
+            if issuers.peek().is_none() && !ends.missing.contains(&issuer) {
+                ends.missing.push(issuer);
+            }
+            for i in issuers {
+                let issuer = &certs[i];
+                if std::mem::replace(&mut seen[i], true) {
+                    continue;
+                }
+                let old = expired_on(issuer, now)
+                    .or_else(|| not_valid_before(issuer, now))
+                    .map(|when| format!("{}, which {when}", issuer.subject()));
+                match (is_self_signed(issuer), old) {
+                    (true, None) => ends.root = true,
+                    (true, Some(old)) => ends.old_roots.push(old),
+                    (false, None) => below.push(issuer),
+                    (false, Some(old)) => ends.out_of_date.push(old),
+                }
+            }
+        }
+        ends
+    }
+}
+
+/// The time as rustls takes it to a certificate's dates. A clock before 1970
+/// has not been set yet.
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs() as i64)
+}
+
+fn expired_on(cert: &X509Certificate<'_>, now: i64) -> Option<String> {
+    let end = cert.validity().not_after;
+    (now > end.timestamp()).then(|| format!("expired on {}", date(end)))
+}
+
+fn not_valid_before(cert: &X509Certificate<'_>, now: i64) -> Option<String> {
+    let start = cert.validity().not_before;
+    (now < start.timestamp()).then(|| {
+        let clock = ASN1Time::from_timestamp(now).map_or_else(|_| now.to_string(), date);
+        format!(
+            "is not valid before {}, and this host's clock, which may be wrong, says {clock}",
+            date(start)
+        )
+    })
+}
+
+fn date(time: ASN1Time) -> String {
+    time.to_rfc2822().unwrap_or_else(|_| time.to_string())
 }
 
 /// OpenSSL's `EXFLAG_SS`. The key ids tell a root from a rollover
 /// certificate, which has the root's name on both ends but another signer.
 fn is_self_signed(cert: &X509Certificate<'_>) -> bool {
-    let id_of = |oid: &Oid<'_>| {
+    may_have_issued(cert, cert)
+}
+
+/// OpenSSL's `X509_check_issued`, less its key usage: by the names and, where
+/// both certificates have one, the key id.
+fn may_have_issued(issuer: &X509Certificate<'_>, cert: &X509Certificate<'_>) -> bool {
+    fn id_of<'a>(cert: &'a X509Certificate<'_>, oid: &Oid<'_>) -> Option<&'a [u8]> {
         let ext = cert.get_extension_unique(oid).ok().flatten()?;
         match ext.parsed_extension() {
             ParsedExtension::SubjectKeyIdentifier(id) => Some(id.0),
@@ -657,10 +878,10 @@ fn is_self_signed(cert: &X509Certificate<'_>) -> bool {
             }
             _ => None,
         }
-    };
-    let own = id_of(&OID_X509_EXT_SUBJECT_KEY_IDENTIFIER);
-    let signer = id_of(&OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER);
-    cert.subject().as_raw() == cert.issuer().as_raw()
+    }
+    let own = id_of(issuer, &OID_X509_EXT_SUBJECT_KEY_IDENTIFIER);
+    let signer = id_of(cert, &OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER);
+    issuer.subject().as_raw() == cert.issuer().as_raw()
         && (own.is_none() || signer.is_none() || own == signer)
 }
 
@@ -2438,6 +2659,14 @@ mod tests {
         key: rcgen::KeyPair,
     }
 
+    fn server_config(
+        path: &Path,
+        password: Option<&OsStr>,
+        require_client_cert: bool,
+    ) -> Result<TlsServerConfig, TlsConfigError> {
+        super::server_config(SHARED_TLS_KEYCHAIN, path, password, require_client_cert)
+    }
+
     fn named(cn: &str, is_ca: rcgen::IsCa) -> rcgen::CertificateParams {
         let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
         params.distinguished_name = rcgen::DistinguishedName::new();
@@ -2475,6 +2704,13 @@ mod tests {
 
         fn leaf(&self, cn: &str) -> Self {
             self.issue(named(cn, rcgen::IsCa::ExplicitNoCa))
+        }
+
+        /// Another certificate for the name and key of `ca`.
+        fn certify(&self, ca: &Self, params: rcgen::CertificateParams) -> Self {
+            let key = rcgen::KeyPair::try_from(ca.key.serialize_der()).unwrap();
+            let cert = params.signed_by(&key, &self.cert, &self.key).unwrap();
+            Self { cert, key }
         }
 
         fn der(&self) -> CertificateDer<'static> {
@@ -2898,6 +3134,328 @@ mod tests {
                 "alice"
             );
         }
+    }
+
+    fn expired(mut params: rcgen::CertificateParams) -> rcgen::CertificateParams {
+        params.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        params
+    }
+
+    fn not_yet_valid(mut params: rcgen::CertificateParams) -> rcgen::CertificateParams {
+        params.not_before = rcgen::date_time_ymd(2200, 1, 1);
+        params.not_after = rcgen::date_time_ymd(2201, 1, 1);
+        params
+    }
+
+    /// A peer's clock.
+    #[derive(Debug)]
+    struct Clock(i64);
+
+    impl rustls::time_provider::TimeProvider for Clock {
+        fn current_time(&self) -> Option<UnixTime> {
+            let now = std::time::Duration::from_secs(self.0 as u64);
+            Some(UnixTime::since_unix_epoch(now))
+        }
+    }
+
+    /// What becomes of a server and of a client whose keychain holds `leaf`,
+    /// its key and `others`. One that shows `leaf` is accepted by whoever
+    /// trusts any of `by` and has the time `clock`; one that does not is a
+    /// client without a certificate or no TLS server. Returns what was said on
+    /// the console.
+    fn shown_at(
+        clock: i64,
+        leaf: &Party,
+        others: &[&Party],
+        by: &[&Party],
+        is_shown: bool,
+    ) -> Vec<String> {
+        let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+        for (_dir, path) in keychains(leaf, others) {
+            for peer in by {
+                let (_peer_dir, peer_path) = keychains(&peer.leaf("peer"), &[peer]).remove(0);
+                let (_ca_dir, peer_ca) = ca_keychains(&[peer]).remove(0);
+                let server = server_config(&path, None, false);
+                assert_eq!(server.is_ok(), is_shown, "{:?}", server.err());
+                match server {
+                    Ok(server) => {
+                        let client = client_config(None, Some((peer_ca.clone(), None)));
+                        let mut client = (*client.unwrap().unwrap().config).clone();
+                        client.time_provider = Arc::new(Clock(clock));
+                        handshake(&server.config, client).unwrap();
+                    }
+                    Err(e) => assert!(matches!(e, TlsConfigError::OutOfDate { .. }), "{e}"),
+                }
+                let client = client_config(Some((path.clone(), None)), Some((peer_ca, None)));
+                let client = (*client.unwrap().unwrap().config).clone();
+                let server = server_config(&peer_path, None, false).unwrap();
+                let mut server = (*server.config).clone();
+                server.time_provider = Arc::new(Clock(clock));
+                let took = handshake(&server, client).unwrap();
+                assert_eq!(took.is_some(), is_shown);
+            }
+        }
+        let mut said = said.finish();
+        said.retain(|line| !line.contains("CN=peer"));
+        said
+    }
+
+    /// `leaf` is shown, accepted by those who trust any of `by`, and nothing
+    /// is said about it.
+    fn shown_in_silence(leaf: &Party, others: &[&Party], by: &[&Party]) {
+        let said = shown_at(unix_now(), leaf, others, by, true);
+        assert!(said.is_empty(), "{said:?}");
+    }
+
+    fn shown_with_an_error(leaf: &Party, others: &[&Party], by: &[&Party], words: &[&str]) {
+        shown_with_an_error_at(unix_now(), leaf, others, by, words);
+    }
+
+    /// It is one line for each server and each client.
+    fn shown_with_an_error_at(
+        clock: i64,
+        leaf: &Party,
+        others: &[&Party],
+        by: &[&Party],
+        words: &[&str],
+    ) {
+        let said = shown_at(clock, leaf, others, by, true);
+        let formats = if cfg!(feature = "pkcs12") { 2 } else { 1 };
+        assert_eq!(said.len(), 2 * formats * by.len(), "{said:?}");
+        for line in said {
+            assert!(line.contains("EPICS_PVA_TLS_KEYCHAIN: keychain"), "{line}");
+            assert!(words.iter().all(|words| line.contains(words)), "{line}");
+        }
+    }
+
+    fn not_shown(leaf: &Party, others: &[&Party], root: &Party, words: &[&str]) {
+        let said = shown_at(unix_now(), leaf, others, &[root], false);
+        assert!(!said.is_empty());
+        for line in said {
+            assert!(line.contains("Servers are shown no client"), "{line}");
+            assert!(line.contains("EPICS_PVA_TLS_KEYCHAIN: keychain"), "{line}");
+            assert!(words.iter().all(|words| line.contains(words)), "{line}");
+        }
+        // Nor would the peer have taken it.
+        let mut chain = vec![leaf.der()];
+        chain.extend(others.iter().map(|other| other.der()));
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(chain, leaf.private_key())
+            .unwrap();
+        let (_dir, ca) = ca_keychains(&[root]).remove(0);
+        let client = client_config(None, Some((ca, None))).unwrap().unwrap();
+        handshake(&server, (*client.config).clone()).expect_err("it has expired");
+    }
+
+    #[test]
+    fn an_expired_certificate_is_not_shown() {
+        let site = Party::root("Site Root");
+        let dated = expired(named("ioc", rcgen::IsCa::ExplicitNoCa));
+        let words = ["its certificate CN=ioc expired on Fri, 01 Jan 2021 00:00:00 +0000"];
+        let leaf = site.issue(dated.clone());
+        for others in [&[&site][..], &[]] {
+            not_shown(&leaf, others, &site, &words);
+        }
+        not_shown(&Party::self_signed(dated.clone()), &[], &site, &words);
+        // The root it names is not its own.
+        not_shown(&leaf, &[&Party::root("Other Root")], &site, &words);
+        let issuing = site.issue(expired(named("Issuing CA", CA)));
+        not_shown(&issuing.issue(dated), &[&issuing, &site], &site, &words);
+    }
+
+    /// The clock of this host may be the wrong one, whatever else it makes
+    /// look early.
+    #[test]
+    fn a_certificate_that_is_not_valid_yet_is_shown() {
+        let site = Party::root("Site Root");
+        let other = Party::root("Other Root");
+        let early = |cn, is_ca| not_yet_valid(named(cn, is_ca));
+        let leaf = site.issue(early("ioc", rcgen::IsCa::ExplicitNoCa));
+        let words = [
+            "its certificate CN=ioc is not valid before Wed, 01 Jan 2200 00:00:00 +0000, \
+             and this host's clock, which may be wrong, says ",
+            "only peers whose clock is past that date accept it",
+        ];
+        let start = rcgen::date_time_ymd(2200, 1, 1).unix_timestamp();
+        for others in [&[&site][..], &[], &[&other]] {
+            shown_with_an_error_at(start, &leaf, others, &[&site], &words);
+        }
+        let issuing = site.issue(early("Issuing CA", CA));
+        let leaf = issuing.issue(early("ioc", rcgen::IsCa::ExplicitNoCa));
+        shown_with_an_error_at(start, &leaf, &[&issuing, &site], &[&site], &words);
+    }
+
+    /// What this host makes of a keychain at the time `now`.
+    fn standing_at(now: i64, leaf: &Party, others: &[&Party]) -> Standing {
+        let others = others.iter().map(|other| other.der()).collect();
+        CaCerts::sort(Path::new("keychain"), others).standing(&leaf.der(), now)
+    }
+
+    #[test]
+    fn a_certificate_is_held_back_from_the_second_that_every_peer_refuses_it() {
+        let site = Party::root("Site Root");
+        let mut dated = named("ioc", rcgen::IsCa::ExplicitNoCa);
+        dated.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        dated.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        let (start, end) = (
+            dated.not_before.unix_timestamp(),
+            dated.not_after.unix_timestamp(),
+        );
+        let leaf = site.issue(dated);
+        let peer = site.leaf("peer");
+        let accepted_at = |now: i64| {
+            let own = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![leaf.der()], leaf.private_key())
+                .unwrap();
+            let (_dir, ca) = ca_keychains(&[&site]).remove(0);
+            let client = client_config(None, Some((ca, None))).unwrap().unwrap();
+            let mut client = (*client.config).clone();
+            client.time_provider = Arc::new(Clock(now));
+            let as_server = handshake(&own, client).is_ok();
+
+            let (_dir, path) = keychains(&peer, &[&site]).remove(0);
+            let server = server_config(&path, None, true).unwrap();
+            let mut server = (*server.config).clone();
+            server.time_provider = Arc::new(Clock(now));
+            let as_client = handshake(&server, client_of(&site, &leaf, &[])).is_ok();
+            assert_eq!(as_server, as_client);
+            as_server
+        };
+        for now in [start, end - 1, end] {
+            assert_eq!(standing_at(now, &leaf, &[&site]), Standing::Good);
+            assert!(accepted_at(now));
+        }
+        for now in [end + 1, end + 2] {
+            let standing = standing_at(now, &leaf, &[&site]);
+            assert!(matches!(standing, Standing::OutOfDate(_)), "{standing:?}");
+            assert!(!accepted_at(now));
+        }
+        // Refused for now, and accepted once the date is past.
+        let standing = standing_at(start - 1, &leaf, &[&site]);
+        assert!(matches!(standing, Standing::Doubtful(_)), "{standing:?}");
+        assert!(!accepted_at(start - 1));
+    }
+
+    #[test]
+    fn a_clock_that_is_not_set_holds_no_certificate_back() {
+        let site = Party::root("Site Root");
+        let issuing = site.intermediate("Issuing CA");
+        let leaf = issuing.leaf("ioc");
+        let own_root = Party::self_signed(named("ioc", rcgen::IsCa::ExplicitNoCa));
+        let said = "its certificate CN=ioc is not valid before Wed, 01 Jan 1975 00:00:00 +0000, \
+                    and this host's clock, which may be wrong, says Thu, 01 Jan 1970 00:00:00 \
+                    +0000: only peers whose clock is past that date accept it";
+        for (leaf, others) in [
+            (&leaf, &[&issuing, &site][..]),
+            (&leaf, &[&issuing]),
+            (&leaf, &[&site]),
+            (&own_root, &[]),
+        ] {
+            let standing = standing_at(0, leaf, others);
+            assert_eq!(standing, Standing::Doubtful(said.to_string()));
+        }
+    }
+
+    #[test]
+    fn an_expired_intermediate_is_an_error_where_the_file_has_no_other_way_to_a_root() {
+        let site = Party::root("Site Root");
+        let issuing = site.issue(expired(named("Issuing CA", CA)));
+        let leaf = issuing.leaf("ioc");
+        let renewed = site.certify(&issuing, named("Issuing CA", CA));
+        shown_in_silence(&leaf, &[&issuing, &renewed, &site], &[&site]);
+        shown_in_silence(&leaf, &[&renewed, &issuing], &[&site]);
+
+        let words = [
+            "its certificate CN=ioc leads to its root through CN=Issuing CA, \
+             which expired on Fri, 01 Jan 2021 00:00:00 +0000",
+            "only peers that already hold another certificate of that CA accept",
+        ];
+        // Its CA is a root by now, whose certificate under an older one has
+        // run out.
+        let itself = Party::self_signed(named("Issuing CA", CA));
+        let under_older = site.certify(&itself, expired(named("Issuing CA", CA)));
+        let leaf = itself.leaf("ioc");
+        for others in [
+            &[&under_older, &site][..],
+            &[&site, &under_older],
+            &[&under_older],
+        ] {
+            shown_with_an_error(&leaf, others, &[&itself], &words);
+        }
+        let early = site.certify(&itself, not_yet_valid(named("Issuing CA", CA)));
+        let words = [
+            "through CN=Issuing CA, which is not valid before Wed, 01 Jan 2200 00:00:00 +0000",
+            "this host's clock, which may be wrong",
+        ];
+        shown_with_an_error(&leaf, &[&early, &site], &[&itself], &words);
+    }
+
+    #[test]
+    fn a_certificate_some_peers_accept_is_shown() {
+        let site = Party::root("Site Root");
+        let other = Party::root("Other Root");
+        let issuing = site.intermediate("Issuing CA");
+        let leaf = issuing.leaf("ioc");
+        shown_in_silence(&leaf, &[&issuing, &site], &[&site]);
+        shown_in_silence(&leaf, &[&issuing, &site, &other], &[&site]);
+        shown_in_silence(&leaf, &[&other, &site, &issuing], &[&site]);
+        shown_in_silence(&leaf, &[&issuing], &[&site]);
+        shown_in_silence(&site.leaf("ioc"), &[], &[&site]);
+
+        let words = [
+            "no CA certificate of CN=Site Root",
+            "already hold CN=Site Root",
+        ];
+        shown_with_an_error(&site.leaf("ioc"), &[&other], &[&site], &words);
+        shown_with_an_error(&leaf, &[&issuing, &other], &[&site], &words);
+
+        let crossed = other.certify(&issuing, named("Issuing CA", CA));
+        shown_in_silence(&leaf, &[&issuing, &crossed, &site], &[&site, &other]);
+        shown_in_silence(&leaf, &[&crossed, &issuing, &site], &[&site, &other]);
+        let old = site.certify(&issuing, expired(named("Issuing CA", CA)));
+        let words = ["no CA certificate of CN=Other Root"];
+        shown_with_an_error(&leaf, &[&old, &crossed, &site], &[&other], &words);
+
+        let old_root = Party::self_signed(expired(named("Old Root", CA)));
+        let words = ["CN=Old Root, which expired", "pvxs refuses it"];
+        shown_with_an_error(&old_root.leaf("ioc"), &[&old_root], &[&old_root], &words);
+    }
+
+    #[test]
+    fn an_intermediate_left_out_beside_its_root_is_an_error_on_the_console() {
+        let site = Party::root("Site Root");
+        let leaf = site.intermediate("Issuing CA").leaf("ioc");
+        for (_dir, path) in keychains(&leaf, &[&site]) {
+            for load in [
+                (|path| server_config(path, None, true).map(drop)) as fn(&Path) -> _,
+                |path| client_config(Some((path.to_path_buf(), None)), None).map(drop),
+            ] {
+                let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+                load(&path).unwrap();
+                let said = said.finish();
+                assert_eq!(said.len(), 1, "{said:?}");
+                assert!(said[0].contains("no CA certificate of CN=Issuing CA"));
+                assert!(said[0].contains("if it is an intermediate"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_self_signed_certificate_is_its_own_root() {
+        let leaf = Party::self_signed(named("ioc", rcgen::IsCa::ExplicitNoCa));
+        let other = Party::root("Other Root");
+        let said = epics_base_rs::runtime::log::ErrlogCapture::start();
+        for others in [&[][..], &[&other]] {
+            for (_dir, path) in keychains(&leaf, others) {
+                let server = server_config(&path, None, false).unwrap();
+                handshake(&server.config, client_of(&leaf, &other.leaf("peer"), &[])).unwrap();
+            }
+        }
+        let said = said.finish();
+        assert!(said.is_empty(), "{said:?}");
     }
 
     #[test]

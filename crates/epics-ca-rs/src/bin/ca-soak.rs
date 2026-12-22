@@ -158,6 +158,13 @@ async fn main() {
     let mut next = deadline_from_now(report_interval);
     let interrupted = tokio::signal::ctrl_c();
     tokio::pin!(interrupted);
+    let finished = async {
+        match stop_at {
+            Some(deadline) => tokio::time::sleep_until(deadline.into()).await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(finished);
     loop {
         let sleep = tokio::time::sleep_until(next.into());
         tokio::pin!(sleep);
@@ -184,12 +191,8 @@ async fn main() {
                     snap.unresponsive_events,
                     snap.beacon_anomalies,
                 );
-                if let Some(deadline) = stop_at
-                    && Instant::now() >= deadline
-                {
-                    break;
-                }
             }
+            _ = &mut finished => break,
             _ = &mut interrupted => {
                 epics_libcom_rs::stderr_println!("\nSIGINT received, stopping...");
                 break;

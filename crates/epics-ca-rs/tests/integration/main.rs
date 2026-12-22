@@ -63,6 +63,7 @@ mod ca_filter_pre_post;
 mod ca_lint_accepts_valid_setups;
 mod ca_out_link_write_access_gate;
 mod ca_signal_exit;
+mod ca_soak_duration;
 mod ca_string_put_to_enum_matches_softioc;
 mod ca_time_tag_is_raw;
 mod ca_ts_filter_get_time;

@@ -6,7 +6,7 @@ above it.
 | module | C counterpart | what it is |
 |---|---|---|
 | `runtime` | `epicsThread`, `epicsTime`, `errlog`, `envDefs`, `epicsString`, `epicsStdlib`, `taskwd`, `macLib`, `epicsExit` | the task spawn/sleep/interval seam and its two backends, EPICS priority bands, the general-time provider, the environment-parameter table, `errlog` and its log client, the task watchdog, macro expansion, C `strtod`/`strtol` (`runtime::stdlib`), the exit and `cantProceed` paths |
-| `net` | `osiSock` | the EPICS protocols' shared socket layer — per-NIC async UDP with TX/RX accuracy, interface enumeration, loopback multicast, the SEARCH datagram socket |
+| `net` | `osiSock` | the EPICS protocols' shared socket layer — async UDP by NIC or by the routing table, interface enumeration, loopback multicast, the SEARCH datagram socket |
 | `shared_array` | `shared_vector` (pvxs) | the array payload an `EpicsValue`, an asyn array read and a monitor queue all share without copying |
 | `walltime` | `epicsTimeStamp` | a wall-clock instant with EPICS nanosecond precision on every platform |
 | `cfmt` | `printf` (glibc) | C's float and integer conversions: `CFloat` prints a double as `%f`/`%e`/`%g` do |

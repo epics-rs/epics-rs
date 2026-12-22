@@ -32,11 +32,9 @@
 //!   `ifindex`, broadcast/netmask info, and multicast capability.
 //!   Used by every UDP search/beacon path to plan per-NIC fanout.
 //!
-//! * `async_udp_v4` — cross-platform async UDP socket with
-//!   per-NIC TX/RX accuracy. On Unix (Linux + macOS) we use a single
-//!   wildcard socket plus `IP_PKTINFO` cmsg (pvxs convention); on
-//!   Windows we use a `Vec` of per-NIC bound sockets (libca
-//!   convention). Both paths expose the same `AsyncUdpV4` surface.
+//! * `async_udp_v4` — cross-platform async UDP sockets: one per NIC on
+//!   a fixed port, or one wildcard socket plus per-NIC fanout senders on
+//!   an ephemeral port.
 
 use std::net::Ipv4Addr;
 

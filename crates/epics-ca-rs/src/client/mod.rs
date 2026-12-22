@@ -12,7 +12,7 @@
 // whether the client has a repeater port, a name-server list or an address
 // list, and a site that needs one of those takes `feature = "client"` instead.
 // The second term is not redundant: the monitor's socket
-// (`AsyncUdpV4::bind_ephemeral_same_port`) and its repeater registration
+// (a `tokio::net::UdpSocket`) and its repeater registration
 // (`repeater::try_register`, a `tokio::net::UdpSocket`) both need a reactor,
 // and `run_beacon_monitor` is started through `runtime::task::spawn`, which on
 // `exec_backend` lands it on a callback-pool worker that has none. A hosted
@@ -28,6 +28,7 @@ mod circuit_breaker;
 #[cfg(exec_backend)]
 pub(crate) mod context;
 mod search;
+mod search_dests;
 mod state;
 mod subscription;
 mod sync_group;
@@ -771,24 +772,17 @@ impl CaClient {
         #[cfg(all(feature = "client", not(ca_beacon_monitor)))]
         let _ = repeater_port;
 
-        // Build the address list with hostname
-        // info preserved so the search-engine refresh task can
-        // re-resolve entries whose DNS name maps to a different IP
-        // after IOC migration. Pre-fix `parse_addr_list()` returned
-        // bare `Vec<SocketAddr>` resolved exactly once at startup,
-        // permanently pinning the client to the first-resolved IPs.
         // `mut` only for the discovery merge below, which a `client-core` or
         // reactor-free build does not have — stated as two bindings rather
         // than one binding and a silenced lint.
         #[cfg(all(feature = "client", tokio_backend))]
-        let mut addr_list = parse_addr_list_with_hostnames()?;
+        let mut search_dests = search_dests::SearchDests::from_env();
         #[cfg(not(all(feature = "client", tokio_backend)))]
-        let addr_list = parse_addr_list_with_hostnames()?;
+        let search_dests = search_dests::SearchDests::from_env();
 
         // Service discovery: explicit config wins; otherwise honour
         // EPICS_CA_DISCOVERY env var. Custom `extra_backends` are then
-        // appended. Results are merged with addr_list (deduped by
-        // SocketAddr).
+        // appended. Results are merged with `search_dests`.
         #[cfg(all(feature = "client", tokio_backend))]
         let discovery_cfg = config.discovery.clone().or_else(crate::discovery::from_env);
         #[cfg(all(feature = "client", tokio_backend))]
@@ -798,8 +792,8 @@ impl CaClient {
         };
         #[cfg(all(feature = "client", tokio_backend))]
         backends.extend(config.extra_backends);
-        // The one-shot scan merges into `addr_list`, the UDP SEARCH
-        // destination list. The `subscribe()` wiring below carries this same
+        // The one-shot scan merges into `search_dests`, the UDP SEARCH
+        // destinations. The `subscribe()` wiring below carries this same
         // gate — it names `backends` and `DiscoveryEvent`, so it cannot
         // outlive the module. What it does *not* carry is the TRANSPORT
         // predicate: its deltas go to the search engine, which absorbs them
@@ -825,16 +819,7 @@ impl CaClient {
                 );
             }
             for addr in discovered {
-                if !addr_list.iter().any(|e| e.sock == addr) {
-                    let port = match addr {
-                        SocketAddr::V4(a) => a.port(),
-                        SocketAddr::V6(a) => a.port(),
-                    };
-                    // Backend-discovered addresses have no DNS name
-                    // attached — store them as IP literals (no
-                    // refresh).
-                    addr_list.push(AddrEntry::new(addr, None, port));
-                }
+                search_dests.add(addr);
             }
         }
 
@@ -896,7 +881,7 @@ impl CaClient {
         // gate — a target IOC's CA links now resolve the way a C IOC's do.
         let search_task = reactor.spawn(search::run_search_engine(
             reactor.clone(),
-            addr_list,
+            search_dests,
             nameserver_entries,
             search_rx,
             search_resp_tx,
@@ -5155,102 +5140,6 @@ impl AddrEntry {
     }
 }
 
-/// `parse_addr_list` variant that retains hostname per entry.
-/// This is the live caller from
-/// `new_with_config()`; the search engine periodically calls
-/// `AddrEntry::refresh_dns` on each entry so that an
-/// `EPICS_CA_ADDR_LIST` hostname whose DNS resolution changes
-/// (e.g. an IOC migrates between hosts) is picked up at runtime
-/// instead of permanently pinning the client to the first-resolved
-/// IP. Closes upstream epics-base#488.
-pub(crate) fn parse_addr_list_with_hostnames() -> CaResult<Vec<AddrEntry>> {
-    let mut addrs: Vec<AddrEntry> = Vec::new();
-    let default_port = epics_base_rs::runtime::net::ca_server_port();
-    // EPICS_RS_CLIENT_IGNORE — Rust-only client-side IP quarantine
-    // (NOT the C EPICS_IOC_IGNORE_SERVERS, which is server-side and
-    // operates on server NAMES, not IPs — see epics_rs_client_ignore
-    // docstring for the naming rationale).
-    let ignore_ips = epics_rs_client_ignore();
-
-    // C `configureChannelAccessAddressList` (`iocinf.cpp:195-227`) builds this
-    // list in ONE order: the auto-discovered broadcasts first (deduped among
-    // themselves, silently), the operator's `EPICS_CA_ADDR_LIST` appended
-    // after them, and a single `removeDuplicateAddresses(…, silent=0)` over the
-    // result. The port had the two halves the other way round, so an operator
-    // entry that names a broadcast address C would report as a duplicate would
-    // instead have silenced the auto entry.
-    // C `ca/src/client/iocinf.cpp:186-193` uses substring
-    // semantics: `yes = true; if (strstr(pstr,"no") || strstr(pstr,
-    // "NO")) yes = false`. Any value not containing "no"/"NO" keeps
-    // auto-discovery enabled — so `"1"`, `"true"`, `"on"`, `"bogus"`
-    // all enable on C. Pre-fix Rust used strict `eq_ignore_ascii_case
-    // ("YES")`, silently disabling auto-discovery on those values.
-    // Server-side `addr_list::from_env` keeps the strict semantic
-    // because the C server var uses `envGetBoolConfigParam` (strict);
-    // only the CLIENT var has the strstr quirk that Rust must mirror.
-    let auto_addr = epics_base_rs::runtime::env_table::EPICS_CA_AUTO_ADDR_LIST
-        .get()
-        .unwrap_or_default();
-    let auto_addr_enabled = !(auto_addr.contains("no") || auto_addr.contains("NO"));
-    if auto_addr_enabled {
-        let bcasts = crate::server::addr_list::discover_broadcast_addrs();
-        append_auto_addr_entries(&mut addrs, &bcasts, default_port);
-    }
-
-    if let Some(list) = epics_base_rs::runtime::env_table::EPICS_CA_ADDR_LIST.get() {
-        // C `iocinf.cpp:225`. The tokenizer owns the bad-token diagnostic; the
-        // only thing left to do here is the Rust-only IP quarantine.
-        for tok in crate::iocinf::add_addr_to_channel_access_address_list(
-            &list,
-            "EPICS_CA_ADDR_LIST",
-            default_port,
-        ) {
-            if let SocketAddr::V4(v4) = tok.sock {
-                if ignore_ips.contains(v4.ip()) {
-                    tracing::debug!(
-                        target: "epics_ca_rs::client",
-                        ip = %v4.ip(),
-                        "EPICS_RS_CLIENT_IGNORE: dropping ADDR_LIST entry"
-                    );
-                    continue;
-                }
-            }
-            addrs.push(AddrEntry::new(tok.sock, tok.hostname, tok.port));
-        }
-    }
-
-    // C `iocinf.cpp:227`: `removeDuplicateAddresses ( pList, &tmpList, 0 )`.
-    // The port kept every duplicate token, so `EPICS_CA_ADDR_LIST="A A"` sent
-    // two copies of every search datagram to A for the life of the client.
-    Ok(crate::iocinf::remove_duplicate_addresses(addrs, |e| e.sock))
-}
-
-/// AUTO_ADDR_LIST=YES expansion: append broadcast NICs, or the C-parity
-/// loopback fallback when bcast enumeration is empty. Extracted from
-/// `parse_addr_list_with_hostnames` so the bcast list can be injected
-/// in unit tests (real-NIC enumeration is environment-dependent).
-fn append_auto_addr_entries(addrs: &mut Vec<AddrEntry>, bcasts: &[Ipv4Addr], server_port: u16) {
-    for bcast in bcasts {
-        let sock = SocketAddr::V4(SocketAddrV4::new(*bcast, server_port));
-        if !addrs.iter().any(|e| e.sock == sock) {
-            addrs.push(AddrEntry::new(sock, None, server_port));
-        }
-    }
-    // C parity (libca `iocinf.cpp::configureChannelAccessAddressList`,
-    // lines 199-223): when AUTO=YES AND broadcast-interface
-    // enumeration returns nothing, add `INADDR_LOOPBACK` so a
-    // pure-localhost setup (CI container, single-NIC dev box, host
-    // with only `lo`) still surfaces an in-host IOC. Distinct from the
-    // explicit `EPICS_CA_ADDR_LIST` path above — that one already
-    // handles operators who name their loopback IOC explicitly.
-    if bcasts.is_empty() {
-        let loopback = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, server_port));
-        if !addrs.iter().any(|e| e.sock == loopback) {
-            addrs.push(AddrEntry::new(loopback, None, server_port));
-        }
-    }
-}
-
 #[cfg(test)]
 mod enum_readback_tests {
     use super::*;
@@ -5482,74 +5371,6 @@ mod ignore_servers_tests {
         assert!(v.contains(&Ipv4Addr::new(1, 2, 3, 4)));
         assert!(v.contains(&Ipv4Addr::new(5, 6, 7, 8)));
         assert_eq!(v.len(), 2);
-    }
-}
-
-// `tokio_backend`: `append_auto_addr_entries` and `AddrEntry` are the UDP
-// SEARCH destination surface, compiled out on `exec_backend`.
-#[cfg(all(test, tokio_backend))]
-mod auto_addr_list_tests {
-    use super::*;
-
-    fn sock(ip: Ipv4Addr, port: u16) -> SocketAddr {
-        SocketAddr::V4(SocketAddrV4::new(ip, port))
-    }
-
-    fn socks(addrs: &[AddrEntry]) -> Vec<SocketAddr> {
-        addrs.iter().map(|e| e.sock).collect()
-    }
-
-    /// C parity — `iocinf.cpp::configureChannelAccessAddressList`
-    /// lines 199-223 add INADDR_LOOPBACK, and only it, when broadcast
-    /// enumeration returns nothing.
-    #[test]
-    fn loopback_added_when_no_broadcasts() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[], 5064);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5064)]);
-    }
-
-    /// When real broadcast NICs exist, the auto list is exactly their
-    /// broadcasts: no loopback (C's `if ellCount(&tmpList) == 0` gate) and
-    /// no limited broadcast, which C never adds and which would reach an
-    /// IOC on one of those subnets a second time.
-    #[test]
-    fn loopback_not_added_when_broadcasts_present() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        let bcasts = [
-            Ipv4Addr::new(192, 168, 1, 255),
-            Ipv4Addr::new(10, 0, 0, 255),
-        ];
-        append_auto_addr_entries(&mut addrs, &bcasts, 5064);
-        assert_eq!(
-            socks(&addrs),
-            [sock(bcasts[0], 5064), sock(bcasts[1], 5064)]
-        );
-    }
-
-    /// Dedup: pre-populated entries (e.g. explicit ADDR_LIST) are not
-    /// re-added even when AUTO=YES would otherwise propose them.
-    #[test]
-    fn does_not_duplicate_existing_entries() {
-        let mut addrs: Vec<AddrEntry> =
-            vec![AddrEntry::new(sock(Ipv4Addr::LOCALHOST, 5064), None, 5064)];
-        append_auto_addr_entries(&mut addrs, &[], 5064);
-        let count = addrs
-            .iter()
-            .filter(|e| e.sock == sock(Ipv4Addr::LOCALHOST, 5064))
-            .count();
-        assert_eq!(count, 1, "loopback must not be duplicated");
-    }
-
-    /// Custom EPICS_CA_SERVER_PORT carries into the synthesized entries.
-    #[test]
-    fn respects_custom_server_port() {
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[], 5066);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::LOCALHOST, 5066)]);
-        let mut addrs: Vec<AddrEntry> = Vec::new();
-        append_auto_addr_entries(&mut addrs, &[Ipv4Addr::new(192, 168, 1, 255)], 5066);
-        assert_eq!(socks(&addrs), [sock(Ipv4Addr::new(192, 168, 1, 255), 5066)]);
     }
 }
 
@@ -5812,13 +5633,6 @@ pub(crate) fn parse_nameserver_list() -> Vec<AddrEntry> {
     // otherwise buys a second TCP circuit to that name server.
     crate::iocinf::remove_duplicate_addresses(out, |e| e.sock)
 }
-
-// Legacy `parse_addr_list() -> Vec<SocketAddr>`
-// removed. The hostname-preserving `parse_addr_list_with_hostnames()`
-// (line ~2944) is the only live caller — it carries DNS context
-// for the search engine's periodic refresh loop and matches the
-// legacy function's AUTO_ADDR_LIST + per-NIC broadcast + limited-
-// broadcast fallback semantics.
 
 /// Parse `EPICS_RS_CLIENT_IGNORE` — whitespace-separated IPv4
 /// literals or hostnames whose resolved addresses should be ignored

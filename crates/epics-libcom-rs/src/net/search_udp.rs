@@ -2,26 +2,18 @@
 //!
 //! One type, two implementations, chosen by whether a tokio reactor exists:
 //!
-//! * `tokio_backend` — delegates to `AsyncUdpV4` (`super::async_udp_v4`),
-//!   the per-NIC bundle. Unchanged behaviour: the same sockets, the same
-//!   `IP_PKTINFO` receive metadata, the same per-NIC fanout.
+//! * `tokio_backend` — `AsyncUdpV4` (`super::async_udp_v4`): one wildcard
+//!   socket for unicasts, plus a sender per NIC for `255.255.255.255` and
+//!   multicast, with `IP_PKTINFO` receive metadata.
 //! * `exec_backend` — **one wildcard socket** plus a receive pump thread.
 //!
-//! # Why the exec arm is one socket
-//!
-//! Because that is libca's own model. `udpiiu.cpp:174` creates a *single*
-//! datagram socket bound to `INADDR_ANY:0` and reaches every subnet through
-//! the address list, not through a socket per NIC — the per-NIC bundle is an
-//! epics-rs elaboration over libca that buys accurate `RecvMeta.iface_ip` and
-//! a `255.255.255.255` fanout. Neither is a parity requirement, and neither is
-//! reachable on the embedded targets anyway: `tokio::net` and `socket2`
-//! build for neither of them.
-//!
-//! The one thing the bundle bought that the target still needs is *reaching
-//! every subnet's broadcast address*. That comes from
-//! [`super::iface_v4::broadcast_addrs`] instead — the same list C's
-//! `osiSockDiscoverBroadcastAddresses` builds, which is what libca sends its
-//! SEARCHes to. So the exec arm is closer to C here than the host arm is.
+//! Both have libca's single datagram socket on `INADDR_ANY:0`
+//! (`udpiiu.cpp:174`), so the routing table picks each unicast's source
+//! address, and one port that every reply comes back to. The embedded targets
+//! have neither `tokio::net` nor `socket2`; there, a `255.255.255.255` fanout
+//! goes to every subnet's broadcast address instead
+//! ([`super::iface_v4::broadcast_addrs`]), the list C's
+//! `osiSockDiscoverBroadcastAddresses` builds.
 //!
 //! # Why the exec arm needs a thread
 //!
@@ -55,23 +47,18 @@ pub struct SearchDatagram {
     pub n: usize,
     /// Sender address.
     pub src: SocketAddr,
-    /// IPv4 address of the NIC that received it, when the receive path
-    /// reports one.
-    ///
-    /// `None` on a single wildcard socket with no `IP_PKTINFO` receive path —
-    /// libca's model, and the only one available on the embedded targets. It
-    /// keys the per-NIC `SO_RXQ_OVFL` drop log, so `None` means "this
-    /// datagram's drop counter is not per-NIC attributable" rather than
-    /// naming a NIC the platform never told us about.
+    /// The bound address of the socket that received it, `0.0.0.0` for the
+    /// wildcard one, and what [`Self::drops`] counts for. `None` where the
+    /// platform has no drop counter to attribute.
     pub iface_ip: Option<Ipv4Addr>,
     /// The v4 address the datagram was sent to and the index of the interface
     /// it arrived on (0: not reported), when the receive path reports them
-    /// (`IP_PKTINFO`, or the bound address of the per-NIC bundle's socket):
+    /// (`IP_PKTINFO`, or the bound address of a NIC's own socket):
     /// pvxs's `origDest` and `dstif`, which decide a forward. `None` on the
     /// embedded targets' plain `recv_from` and on v6.
     pub pktinfo: Option<(Ipv4Addr, u32)>,
-    /// The receiving NIC's kernel drop counter (`SO_RXQ_OVFL`), or 0 where the
-    /// platform has no such counter.
+    /// The receiving socket's kernel drop counter (`SO_RXQ_OVFL`), or 0 where
+    /// the platform has no such counter.
     pub drops: u32,
 }
 
@@ -122,8 +109,8 @@ impl SearchUdpSocket {
         self.0.enable_so_rxq_ovfl()
     }
 
-    /// Every local address this socket bound. One entry on the exec arm, one
-    /// per NIC on the host arm.
+    /// Every local address this socket bound: first the one whose port every
+    /// reply comes to, then the host arm's fanout senders.
     pub fn local_addrs(&self) -> Vec<SocketAddr> {
         self.0.local_addrs()
     }
@@ -763,13 +750,10 @@ mod sys {
         ) -> io::Result<Self> {
             // No pump: the reactor is the pump.
             let _ = (pump_name, pump_priority);
-            // *Same* ephemeral port on every NIC, not a port per NIC. A PVA
-            // SEARCH advertises the port its reply must be sent to
-            // (`response_port`, pvxs `udp_collector.cpp:380`), and a server
-            // reached over NIC B would answer a port that only NIC A holds.
-            // The exec arm has one port by construction; binding the bundle
-            // this way makes `local_addrs().first()` a fact about the socket
-            // on both arms rather than about which NIC happens to be first.
+            // A PVA SEARCH advertises the port its reply must be sent to
+            // (`response_port`, pvxs `udp_collector.cpp:380`):
+            // `local_addrs().first()`, the wildcard's, which receives on
+            // every NIC.
             // No reuse options, as pvxs `searchTx4` and libca `udpiiu`.
             AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, broadcast).map(Self)
         }

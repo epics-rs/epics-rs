@@ -45,6 +45,7 @@ use epics_base_rs::runtime::task::{Period, interval};
 use crate::protocol::*;
 
 use super::circuit_breaker::CircuitBreakerRegistry;
+use super::search_dests::SearchDests;
 use super::types::{ReplySetUp, SearchAttempts, SearchReason, SearchRequest, SearchResponse};
 use epics_libcom_rs::cfmt::CFloat;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -1201,32 +1202,24 @@ fn release_governed(state: &mut SearchEngineState, now: Instant) {
 ///
 /// Bundled into one value so a socket and the addresses it would transmit
 /// to cannot be configured independently. The membership test is whether a
-/// field can outlive the socket it describes: `addr_list` holds UDP SEARCH
+/// field can outlive the socket it describes: `dests` holds UDP SEARCH
 /// destinations (CA never opens a TCP circuit to an `EPICS_CA_ADDR_LIST`
 /// entry — only `EPICS_CA_NAME_SERVERS` entries get one), `send_errors`
 /// keys the libca `_lastError` suppression by those same destinations, and
-/// `prev_drops_per_iface` keys the `SO_RXQ_OVFL` transition log by the NIC
-/// of the socket that received the datagram. None of the three survives the
+/// `prev_drops_per_iface` keys the `SO_RXQ_OVFL` transition log by the
+/// address of the socket that received the datagram. None of the three survives the
 /// socket's absence.
 struct UdpTransport {
-    /// The SEARCH socket this backend has: a per-NIC bound bundle on the host,
-    /// one wildcard socket with a receive pump on `exec_backend`.
     socket: SearchUdpSocket,
-    /// Working UDP SEARCH destination list — `EPICS_CA_ADDR_LIST` as
-    /// parsed at startup, plus any discovery / programmatic mutation
-    /// applied since (libca `addAddrToChannelAccessAddressList`,
-    /// `configureChannelAccessAddressList`, `iocinf.cpp:45`, `:166`).
-    addr_list: Vec<super::AddrEntry>,
+    dests: SearchDests,
     /// Per-destination last UDP send-error kind. Mirrors libca cae597d
     /// (`udpiiu::SearchDestUDP::_lastError`): a persistent sendto()
     /// failure (e.g. firewall, unreachable broadcast) repeats at search
     /// rate (~30 ms) and would otherwise spam logs. We log on first
     /// occurrence, on errno change, and on recovery; suppress repeats.
     send_errors: HashMap<SocketAddr, std::io::ErrorKind>,
-    /// pvxs parity: per-NIC `SO_RXQ_OVFL` counters, logged on transitions
-    /// only. Keyed on the receiving NIC's `iface_ip`, which
-    /// [`SearchDatagram`] carries whenever the receive path reports one — the
-    /// per-NIC bundle always does, a single wildcard socket never does.
+    /// `SO_RXQ_OVFL` counters, logged on transitions only, keyed by the
+    /// receiving socket's `iface_ip`: `0.0.0.0` for the wildcard socket.
     prev_drops_per_iface: HashMap<Ipv4Addr, u32>,
 }
 
@@ -1295,9 +1288,7 @@ impl SearchTransport {
     /// so that binding a socket and deciding where it transmits are one step.
     ///
     /// `None` when the bind fails; the caller abandons the engine.
-    fn bind_udp(addr_list: Vec<super::AddrEntry>) -> Option<Self> {
-        // SO_REUSEADDR + (Linux) IP_MULTICAST_ALL=0 are applied to every
-        // per-NIC socket inside the host arm's `AsyncUdpV4::bind`.
+    fn bind_udp(dests: SearchDests) -> Option<Self> {
         let socket = SearchUdpSocket::bind_ephemeral(true, "CAC-UDP", CAC_UDP_PRIORITY).ok()?;
         // Larger receive buffer absorbs multi-PV SEARCH response bursts.
         let _ = socket.set_recv_buffer_size(256 * 1024);
@@ -1306,7 +1297,7 @@ impl SearchTransport {
         // setting it unconditionally is safe and lets sites that
         // multicast SEARCH across routed segments raise the TTL via env.
         let _ = socket.set_multicast_ttl_v4(epics_base_rs::runtime::net::ca_mcast_ttl());
-        // pvxs `client.cpp` parity (commit a064677e3625): opt every per-NIC
+        // pvxs `client.cpp` parity (commit a064677e3625): opt every
         // SEARCH socket into SO_RXQ_OVFL so a sustained reply backlog
         // (slow main-loop, undersized SO_RCVBUF, mass-disconnect storm)
         // surfaces as a debug log instead of silent reply loss. No-op on
@@ -1316,12 +1307,12 @@ impl SearchTransport {
             tracing::trace!(
                 target: "epics_ca_rs::client::search",
                 error = %e,
-                "SO_RXQ_OVFL enable on per-NIC SEARCH bundle failed (non-fatal)"
+                "SO_RXQ_OVFL enable on the SEARCH socket failed (non-fatal)"
             );
         }
         Some(Self::Udp(Box::new(UdpTransport {
             socket,
-            addr_list,
+            dests,
             send_errors: HashMap::new(),
             prev_drops_per_iface: HashMap::new(),
         })))
@@ -1353,16 +1344,7 @@ impl SearchTransport {
     /// `addAddrToChannelAccessAddressList` (`iocinf.cpp:45`).
     fn add_address(&mut self, addr: SocketAddr) {
         match self {
-            Self::Udp(u) => {
-                if !u.addr_list.iter().any(|e| e.sock == addr) {
-                    let port = match addr {
-                        SocketAddr::V4(a) => a.port(),
-                        SocketAddr::V6(a) => a.port(),
-                    };
-                    u.addr_list.push(super::AddrEntry::new(addr, None, port));
-                    tracing::info!(?addr, "ca-rs: addr_list += (programmatic)");
-                }
-            }
+            Self::Udp(u) => u.dests.add(addr),
             Self::NameServersOnly => {
                 let _ = addr;
                 log_dropped_udp_mutation("AddAddress");
@@ -1375,13 +1357,7 @@ impl SearchTransport {
     #[cfg(feature = "client")]
     fn remove_address(&mut self, addr: SocketAddr) {
         match self {
-            Self::Udp(u) => {
-                let before = u.addr_list.len();
-                u.addr_list.retain(|e| e.sock != addr);
-                if u.addr_list.len() != before {
-                    tracing::info!(?addr, "ca-rs: addr_list -= (discovery removal)");
-                }
-            }
+            Self::Udp(u) => u.dests.remove(addr),
             Self::NameServersOnly => {
                 let _ = addr;
                 log_dropped_udp_mutation("RemoveAddress");
@@ -1393,19 +1369,7 @@ impl SearchTransport {
     /// `configureChannelAccessAddressList` (`iocinf.cpp:166`).
     fn set_address_list(&mut self, list: Vec<SocketAddr>) {
         match self {
-            Self::Udp(u) => {
-                tracing::info!(count = list.len(), "ca-rs: addr_list replaced");
-                u.addr_list = list
-                    .into_iter()
-                    .map(|sock| {
-                        let port = match sock {
-                            SocketAddr::V4(a) => a.port(),
-                            SocketAddr::V6(a) => a.port(),
-                        };
-                        super::AddrEntry::new(sock, None, port)
-                    })
-                    .collect();
-            }
+            Self::Udp(u) => u.dests.set(list),
             Self::NameServersOnly => {
                 let _ = list;
                 log_dropped_udp_mutation("SetAddressList");
@@ -1449,7 +1413,7 @@ impl SearchTransport {
                         %iface_ip,
                         prev,
                         drops,
-                        "CA client SEARCH per-NIC socket buffer overflow"
+                        "CA client SEARCH socket buffer overflow"
                     );
                 }
             }
@@ -1471,12 +1435,12 @@ impl SearchTransport {
                 // be updated while the socket is borrowed for the send.
                 let UdpTransport {
                     socket,
-                    addr_list,
+                    dests,
                     send_errors,
                     ..
                 } = &mut **u;
-                for entry in addr_list.iter() {
-                    send_with_fanout(socket, frame, entry.sock, site, send_errors).await;
+                for dest in dests.current() {
+                    send_with_fanout(socket, frame, *dest, site, send_errors).await;
                 }
             }
             Self::NameServersOnly => {
@@ -1490,34 +1454,7 @@ impl SearchTransport {
     /// the entries being refreshed are UDP destinations.
     fn refresh_dns(&mut self) {
         match self {
-            // `refresh_dns()` is a no-op for IP-literal entries; for DNS
-            // entries it does a fresh `to_socket_addrs()` and replaces the
-            // cached IP when it differs. Changes are logged at info so
-            // operators can correlate an IOC migration with the client's
-            // discovery of the new address.
-            Self::Udp(u) => {
-                for entry in u.addr_list.iter_mut() {
-                    let prev_sock = entry.sock;
-                    match entry.refresh_dns() {
-                        Ok(new_sock) if new_sock != prev_sock => {
-                            tracing::info!(
-                                hostname = ?entry.hostname,
-                                old = %prev_sock,
-                                new = %new_sock,
-                                "ca-rs: EPICS_CA_ADDR_LIST entry re-resolved"
-                            );
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            tracing::debug!(
-                                hostname = ?entry.hostname,
-                                error = %e,
-                                "ca-rs: DNS refresh failed; keeping cached IP"
-                            );
-                        }
-                    }
-                }
-            }
+            Self::Udp(u) => u.dests.refresh_dns(),
             Self::NameServersOnly => {}
         }
     }
@@ -1541,31 +1478,13 @@ impl SearchTransport {
         }
     }
 
-    /// How many UDP SEARCH destinations this transport holds. Zero for
-    /// [`Self::NameServersOnly`] by construction.
-    ///
-    /// Separate from [`Self::addr_list`] because it answers the question
-    /// without handing out `AddrEntry`: a test that asserts "this transport
-    /// holds no UDP destinations" wants the count, not the list.
-    #[cfg(test)]
-    fn udp_dest_count(&self) -> usize {
-        match self {
-            Self::NameServersOnly => 0,
-            Self::Udp(u) => u.addr_list.len(),
-        }
-    }
-
     /// The current UDP SEARCH destinations. Empty for
     /// [`Self::NameServersOnly`], which has none by construction.
-    ///
-    /// `feature = "client"` because its one caller —
-    /// `add_then_remove_address_round_trip` — is the runtime address-list
-    /// mutation path, which `client-core` does not have.
-    #[cfg(all(test, feature = "client"))]
-    fn addr_list(&self) -> &[super::AddrEntry] {
+    #[cfg(test)]
+    fn dests(&mut self) -> &[SocketAddr] {
         match self {
             Self::NameServersOnly => &[],
-            Self::Udp(u) => &u.addr_list,
+            Self::Udp(u) => u.dests.current(),
         }
     }
 }
@@ -1582,7 +1501,7 @@ impl SearchTransport {
 /// reachable by broadcast alone (design §4.5).
 pub(crate) async fn run_search_engine(
     reactor: epics_base_rs::runtime::task::Reactor,
-    addr_list: Vec<super::AddrEntry>,
+    dests: SearchDests,
     nameserver_entries: Vec<super::AddrEntry>,
     request_rx: mpsc::UnboundedReceiver<SearchRequest>,
     response_tx: mpsc::UnboundedSender<SearchResponse>,
@@ -1590,7 +1509,7 @@ pub(crate) async fn run_search_engine(
     conn_tmo: Duration,
 ) {
     let normal_tick = normal_tick_for(resolve_max_search_period_secs());
-    let Some(transport) = SearchTransport::bind_udp(addr_list) else {
+    let Some(transport) = SearchTransport::bind_udp(dests) else {
         return;
     };
     run_engine(
@@ -1729,8 +1648,8 @@ async fn run_engine(
 
     // Periodic DNS refresh for `EPICS_CA_ADDR_LIST`
     // entries whose `hostname` was set at startup (i.e. non-IP-literal
-    // entries). On each tick the engine walks `addr_list` and calls
-    // `AddrEntry::refresh_dns`; a changed resolution updates the
+    // entries). On each tick the engine calls
+    // `SearchDests::refresh_dns`; a changed resolution updates the
     // entry's `sock` so subsequent `fire_searches` use the new IP.
     // Period is operator-tunable via `EPICS_CA_DNS_REFRESH_SECS`;
     // default 60 s balances responsiveness against DNS load. Literal
@@ -1773,7 +1692,6 @@ async fn run_engine(
                 // is always observed first; this drain restores that
                 // ordering for the decoupled search-engine task.
                 drain_pending_requests(&mut state, &mut transport, &mut request_rx);
-                // Surface per-NIC kernel drop transitions.
                 transport.note_drops(meta.iface_ip, meta.drops);
                 handle_udp_response(&mut state, &recv_buf[..meta.n], meta.src, &response_tx);
             }
@@ -2383,15 +2301,8 @@ impl super::transport::SendWatch for PumpWatch<'_> {
 // ---------------------------------------------------------------------------
 
 /// Wrapper that handles the address-list mutation variants
-/// inline (they need mutable access to `addr_list` which
+/// inline (they need mutable access to the transport's destinations, which
 /// `handle_request` doesn't have) and delegates everything else.
-///
-/// `addr_list` is `Vec<AddrEntry>` so the
-/// engine carries the original hostname (if any) for DNS
-/// re-resolution. Programmatic adds via `SearchRequest::AddAddress`
-/// arrive as `SocketAddr` (no hostname context) and are wrapped
-/// as `AddrEntry` with `hostname=None` — they're effectively IP
-/// literals on the wire.
 fn handle_request_or_addr(
     state: &mut SearchEngineState,
     transport: &mut SearchTransport,
@@ -4422,21 +4333,21 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn add_then_remove_address_round_trip() {
         let mut state = SearchEngineState::new();
-        let mut transport = SearchTransport::bind_udp(Vec::new()).expect("bind UDP transport");
+        let mut transport =
+            SearchTransport::bind_udp(SearchDests::default()).expect("bind UDP transport");
         let a: SocketAddr = "10.0.0.7:5064".parse().unwrap();
         let b: SocketAddr = "10.0.0.8:5064".parse().unwrap();
 
         handle_request_or_addr(&mut state, &mut transport, SearchRequest::AddAddress(a));
         handle_request_or_addr(&mut state, &mut transport, SearchRequest::AddAddress(b));
-        assert_eq!(transport.addr_list().len(), 2);
+        assert_eq!(transport.dests(), [a, b]);
 
         handle_request_or_addr(&mut state, &mut transport, SearchRequest::RemoveAddress(a));
-        assert_eq!(transport.addr_list().len(), 1);
-        assert!(transport.addr_list().iter().all(|e| e.sock == b));
+        assert_eq!(transport.dests(), [b]);
 
         // Removing an address not present is a no-op, not a panic.
         handle_request_or_addr(&mut state, &mut transport, SearchRequest::RemoveAddress(a));
-        assert_eq!(transport.addr_list().len(), 1);
+        assert_eq!(transport.dests(), [b]);
     }
 
     /// The same three requests on a [`SearchTransport::NameServersOnly`]
@@ -4460,9 +4371,8 @@ mod tests {
         );
         #[cfg(feature = "client")]
         handle_request_or_addr(&mut state, &mut transport, SearchRequest::RemoveAddress(a));
-        assert_eq!(
-            transport.udp_dest_count(),
-            0,
+        assert!(
+            transport.dests().is_empty(),
             "NameServersOnly must hold no UDP SEARCH destinations"
         );
         assert!(
@@ -4748,12 +4658,8 @@ mod tests {
 
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
-        let transport = SearchTransport::bind_udp(vec![crate::client::AddrEntry::new(
-            sniffer_addr,
-            None,
-            sniffer_addr.port(),
-        )])
-        .expect("bind the engine's UDP socket");
+        let transport = SearchTransport::bind_udp(SearchDests::of(&[sniffer_addr]))
+            .expect("bind the engine's UDP socket");
         let engine_handle = tokio::spawn(run_engine(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
@@ -4850,12 +4756,8 @@ mod tests {
 
         let (req_tx, req_rx) = mpsc::unbounded_channel();
         let (resp_tx, _resp_rx) = mpsc::unbounded_channel();
-        let transport = SearchTransport::bind_udp(vec![crate::client::AddrEntry::new(
-            sniffer_addr,
-            None,
-            sniffer_addr.port(),
-        )])
-        .expect("bind the engine's UDP socket");
+        let transport = SearchTransport::bind_udp(SearchDests::of(&[sniffer_addr]))
+            .expect("bind the engine's UDP socket");
         let engine_handle = tokio::spawn(run_engine(
             epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor"),
@@ -4949,7 +4851,7 @@ mod tests {
     ///
     /// The runtime half is guarded against being a tautology: the same
     /// environment is first pushed through the real
-    /// `parse_addr_list_with_hostnames` and then through
+    /// `SearchDests::from_env` and then through
     /// `SearchTransport::bind_udp`, which **does** bind — so an empty list
     /// below is a property of the variant, not of the test's configuration.
     ///
@@ -5016,20 +4918,19 @@ mod tests {
             return;
         }
 
-        let addr_list =
-            super::super::parse_addr_list_with_hostnames().expect("parse EPICS_CA_ADDR_LIST");
+        let mut dests = SearchDests::from_env();
         assert!(
-            addr_list.is_empty(),
+            dests.current().is_empty(),
             "precondition: an empty EPICS_CA_ADDR_LIST with AUTO_ADDR_LIST=NO \
-             must yield no UDP SEARCH destination; got {addr_list:?}"
+             must yield no UDP SEARCH destination; got {dests:?}"
         );
 
         // Control, and the reason the assertion below is not a tautology: the
         // UDP transport built from this very configuration DOES bind sockets.
-        let udp = SearchTransport::bind_udp(addr_list).expect("bind_udp must succeed on the host");
+        let udp = SearchTransport::bind_udp(dests).expect("bind_udp must succeed on the host");
         assert!(
             !udp.bound_udp_addrs().is_empty(),
-            "control: the UDP transport must bind at least one per-NIC SEARCH \
+            "control: the UDP transport must bind a SEARCH \
              socket, otherwise the NameServersOnly assertion proves nothing"
         );
         drop(udp);

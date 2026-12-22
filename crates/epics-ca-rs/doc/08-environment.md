@@ -27,7 +27,9 @@ EPICS_CA_ADDR_LIST="10.0.0.1 10.0.0.2:5064 ioc.example.com"
 
 `YES` (default) → also include the broadcast address of every up,
 non-loopback IPv4 interface, or the loopback address when there is
-none, as libca does.
+none, as libca does. A running client looks at the interfaces again
+when it searches, at most every 15 s, so one started before the network
+is up finds its servers without a restart; libca reads them once.
 
 `NO` → use **only** what's in `EPICS_CA_ADDR_LIST` (which must be
 non-empty, otherwise the search engine will silently send no traffic).

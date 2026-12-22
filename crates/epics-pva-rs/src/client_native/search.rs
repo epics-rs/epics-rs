@@ -26,7 +26,7 @@ use crate::config::Endpoint;
 use crate::error::{PvaError, PvaResult};
 
 use super::decode::{PeerRole, decode_search_response, try_parse_frame_role};
-use super::search_engine::{advertised_server, nic_broadcasts};
+use super::search_engine::{Egress, advertised_server, egress, nic_broadcasts, read_ifaces};
 
 /// Parse `EPICS_PVA_ADDR_LIST` style strings into a list of `SocketAddr`.
 ///
@@ -114,6 +114,7 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
     let mut sequence = 0u32;
     let mut attempt: u32 = 0;
     let mut buf = vec![0u8; 64 * 1024];
+    let mut ifaces = None;
 
     loop {
         if Instant::now() >= deadline {
@@ -126,7 +127,7 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
         frame.push(search_id, pv_name, usize::MAX);
         frame.finish();
         let bcasts = nic_broadcasts(&epics_base_rs::net::iface_v4::enumerate().unwrap_or_default());
-        let ifmap = crate::config::IfaceMap::for_endpoints(targets.iter());
+        ifaces = read_ifaces(&targets).or(ifaces);
         for ep in &targets {
             let target = ep.addr;
             let unicast = match target.ip() {
@@ -134,19 +135,19 @@ pub async fn search(pv_name: &str, total_timeout: Duration) -> PvaResult<SocketA
                 ip => !ip.is_multicast() && !bcasts.contains(&ip),
             };
             let pkt = frame.addressed(unicast, response_port);
-            // A multicast group is one send with its endpoint's TTL and
-            // `@iface` (pvxs `mcast_prep_sendto`); the limited broadcast fans
-            // out per NIC. Per-subnet broadcast and unicast targets go where
-            // the OS routes them.
-            let result = match target {
-                SocketAddr::V4(v4) if v4.ip().is_multicast() => socket
-                    .send_multicast_v4(pkt, v4, ep.mcast_ttl(), ep.mcast_iface_v4(&ifmap))
+            // The limited broadcast fans out per NIC. Per-subnet broadcast and
+            // unicast targets go where the OS routes them.
+            let result = match egress(ep, ifaces.as_ref()) {
+                Err(e) => Err(e),
+                Ok(Egress::GroupV4(to, iface)) => socket
+                    .send_multicast_v4(pkt, to, ep.mcast_ttl(), iface)
                     .await
                     .map(|_| ()),
-                SocketAddr::V4(v4) if v4.ip().is_broadcast() => {
+                Ok(Egress::Routed(SocketAddr::V4(v4))) if v4.ip().is_broadcast() => {
                     socket.fanout_to(pkt, target).await.map(|_| ())
                 }
-                _ => socket.send_to(pkt, target).await.map(|_| ()),
+                Ok(Egress::Routed(to)) => socket.send_to(pkt, to).await.map(|_| ()),
+                Ok(Egress::GroupV6(to, _)) => socket.send_to(pkt, to.into()).await.map(|_| ()),
             };
             // Non-fatal: a single bad NIC shouldn't kill the whole search.
             if let Err(e) = result {

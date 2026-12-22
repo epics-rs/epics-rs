@@ -26,7 +26,7 @@
 // suite.
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -404,24 +404,15 @@ struct SearchAddrList {
 #[derive(PartialEq)]
 struct HostIfaces {
     v4: Vec<epics_base_rs::net::iface_v4::IfaceV4>,
-    /// Interface names to addresses and indices, for a multicast entry's
-    /// `@iface`; empty when no entry names one.
-    names: crate::config::IfaceMap,
+    /// [`read_ifaces`] of the listed entries.
+    names: Option<crate::config::IfaceMap>,
 }
 
 impl HostIfaces {
-    /// Before the interfaces are first read.
-    fn unread(list: &SearchAddrList) -> Self {
-        Self {
-            v4: Vec::new(),
-            names: crate::config::IfaceMap::for_endpoints(list.extra_targets.iter()),
-        }
-    }
-
     fn sample(list: &SearchAddrList) -> std::io::Result<Self> {
         Ok(Self {
             v4: epics_base_rs::net::iface_v4::enumerate()?,
-            ..Self::unread(list)
+            names: read_ifaces(&list.extra_targets),
         })
     }
 }
@@ -434,7 +425,7 @@ impl HostIfaces {
 struct SearchDestinations {
     list: SearchAddrList,
     host: HostIfaces,
-    /// When `host` was read; `None` until the interfaces are.
+    /// When all of `host` was last read; `None` until it is.
     sampled: Option<Instant>,
     targets: Vec<SearchTarget>,
 }
@@ -442,7 +433,10 @@ struct SearchDestinations {
 impl SearchDestinations {
     fn new(list: SearchAddrList, host: std::io::Result<HostIfaces>) -> Self {
         let mut destinations = Self {
-            host: HostIfaces::unread(&list),
+            host: HostIfaces {
+                v4: Vec::new(),
+                names: None,
+            },
             targets: search_targets(&list, &[]),
             list,
             sampled: None,
@@ -462,30 +456,42 @@ impl SearchDestinations {
         }
     }
 
-    /// Takes `host` as read now; returns whether the destinations changed. A
-    /// failed read keeps the last one, and the next burst reads again.
+    /// Takes `host` as read now; returns whether the destinations changed.
+    /// What could not be read stays as last read, and the next burst reads
+    /// again.
     fn refresh_from(&mut self, host: std::io::Result<HostIfaces>) -> bool {
-        let Ok(host) = host else {
+        let Ok(mut host) = host else {
             return false;
         };
-        self.sampled = Some(Instant::now());
+        if host.names.is_some() {
+            self.sampled = Some(Instant::now());
+        } else {
+            host.names = self.host.names.clone();
+        }
         if host == self.host {
             return false;
         }
-        self.targets = search_targets(&self.list, &host.v4);
+        let mut targets = search_targets(&self.list, &host.v4);
+        for st in &mut targets {
+            st.failing = self
+                .targets
+                .iter()
+                .any(|old| old.failing && old.ep == st.ep);
+        }
+        self.targets = targets;
         self.host = host;
         true
     }
 }
 
 impl UdpTransport {
-    fn burst(&self) -> UdpBurst<'_> {
+    fn burst(&mut self) -> UdpBurst<'_> {
         UdpBurst {
-            destinations: &self.destinations,
             v4: self.search_socket.serving(),
             v6: self.search_socket_v6.as_ref().map(|s| s.serving()),
             port_v4: self.response_port(),
             port_v6: self.response_port_v6(),
+            destinations: &mut self.destinations,
         }
     }
 
@@ -809,19 +815,15 @@ impl SearchTransport {
     /// an empty SEARCH with the `MustReply` flag, zero protocols and zero
     /// channels, which every reachable PVA server answers. UDP-only by
     /// nature — discovery has no name-server equivalent.
-    async fn broadcast_discover(
-        &mut self,
-        frame: &mut SearchFrame,
-        send_errs: &mut HashSet<SocketAddr>,
-    ) {
-        if let Some(udp) = self.udp_burst() {
+    async fn broadcast_discover(&mut self, frame: &mut SearchFrame) {
+        if let Some(mut udp) = self.udp_burst() {
             // Stamp the fixed pvxs `search_seq` ("find") rather than a fresh
             // randomized id: the discovery-pong receive path gates on this
             // exact value (src/client.cpp:889) so an unrelated found=false reply
             // is not promoted to a fake beacon.
             frame.begin_discover(SEARCH_SEQ);
             frame.finish();
-            udp.send(frame, send_errs).await;
+            udp.send(frame).await;
         }
     }
 }
@@ -1890,7 +1892,6 @@ async fn run_engine(
     let mut search_buf = vec![0u8; 64 * 1024];
     let mut search_buf_v6 = vec![0u8; 64 * 1024];
     let mut beacon_buf = vec![0u8; 64 * 1024];
-    let mut search_send_errs: HashSet<SocketAddr> = HashSet::new();
     let mut search_frame = SearchFrame::new(&codec);
 
     loop {
@@ -2028,7 +2029,7 @@ async fn run_engine(
                     // in `SearchTransport::broadcast_discover`; a
                     // name-servers-only engine emits nothing, discovery
                     // being UDP-only.
-                    transport.broadcast_discover(&mut search_frame, &mut search_send_errs).await;
+                    transport.broadcast_discover(&mut search_frame).await;
                 }
                 None => break,
             },
@@ -2180,7 +2181,6 @@ async fn run_engine(
                         &entries,
                         &ns_senders,
                         &mut replies,
-                        &mut search_send_errs,
                     )
                     .await;
                     if replies.poke {
@@ -2298,7 +2298,6 @@ async fn run_engine(
                         &to_send,
                         &ns_senders,
                         &mut replies,
-                        &mut search_send_errs,
                     )
                     .await;
                     poked_by_replies = replies.poke;
@@ -2415,6 +2414,104 @@ fn maybe_poke(
 struct SearchTarget {
     ep: Endpoint,
     unicast: bool,
+    /// Whether its last SEARCH failed: one group on two interfaces is two
+    /// destinations, each with its own outage.
+    failing: bool,
+}
+
+impl SearchTarget {
+    /// Record a send; a failure warns once per outage.
+    fn sent(&mut self, result: std::io::Result<()>) {
+        let Err(e) = result else {
+            self.failing = false;
+            return;
+        };
+        let to = match &self.ep.iface {
+            Some(iface) => format!("{}@{iface}", self.ep.addr),
+            None => self.ep.addr.to_string(),
+        };
+        if std::mem::replace(&mut self.failing, true) {
+            debug!("search broadcast to {to} failed: {e}");
+        } else {
+            warn!("search broadcast to {to} failed: {e}");
+        }
+    }
+}
+
+/// The host's interfaces for the `@iface` of `eps`, `None` when they could not
+/// be read: [`crate::config::IfaceMap`] turns that into an empty map, and one
+/// that was read lists the loopback at least. Empty when none is named.
+pub(super) fn read_ifaces(eps: &[Endpoint]) -> Option<crate::config::IfaceMap> {
+    let map = crate::config::IfaceMap::for_endpoints(eps.iter());
+    let named = eps.iter().any(|ep| ep.iface.is_some());
+    (!named || map != crate::config::IfaceMap::default()).then_some(map)
+}
+
+/// Where a SEARCH goes, a group with the interface it leaves by.
+#[derive(Debug, PartialEq)]
+pub(super) enum Egress {
+    /// The interface holds the address; `0.0.0.0` leaves it to the routing
+    /// table.
+    GroupV4(SocketAddrV4, Ipv4Addr),
+    /// The interface has the index; 0 leaves it to the routing table.
+    GroupV6(SocketAddrV6, u32),
+    Routed(SocketAddr),
+}
+
+/// Where the SEARCH to `ep` goes: a group leaves by the endpoint's interface,
+/// as pvxs `evsocket::mcast_prep_sendto` has it (`evhelper.cpp:573-609`), and
+/// a link-local address takes that interface as its scope.
+///
+/// An interface that is not up, or not known because none could be read, is
+/// an error. pvxs asks for none then, and the SEARCH leaves by whichever one
+/// the routing table has first.
+pub(super) fn egress(
+    ep: &Endpoint,
+    read: Option<&crate::config::IfaceMap>,
+) -> std::io::Result<Egress> {
+    let unread = crate::config::IfaceMap::default();
+    let ifmap = read.unwrap_or(&unread);
+    // `Endpoint::parse` turns an address into its interface's name for a v4
+    // group alone, and `IfaceMap` cannot say which holds a v6 one: that is
+    // left to the routing table.
+    let iface = ep
+        .iface
+        .as_deref()
+        .and_then(|iface| match iface.parse::<IpAddr>() {
+            Ok(IpAddr::V4(held)) => ifmap.name_of_v4(held).or(Some(iface)),
+            Ok(IpAddr::V6(_)) => None,
+            Err(_) => Some(iface),
+        });
+    let down = |iface: &str| {
+        let why = match read {
+            Some(_) => "is not up or has no address of this family",
+            None => "is not known: the interfaces could not be read",
+        };
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("{iface} {why}"),
+        )
+    };
+    let index = || match iface.map(|name| (name, ifmap.index_of(name))) {
+        Some((name, 0)) => Err(down(name)),
+        Some((_, index)) => Ok(index),
+        None => Ok(0),
+    };
+    Ok(match ep.addr {
+        SocketAddr::V4(v4) if v4.ip().is_multicast() => {
+            let held = iface.map_or(Ipv4Addr::UNSPECIFIED, |name| ifmap.address_of_v4(name));
+            match iface {
+                Some(name) if held.is_unspecified() => return Err(down(name)),
+                _ => Egress::GroupV4(v4, held),
+            }
+        }
+        SocketAddr::V6(v6) if v6.ip().is_multicast() => Egress::GroupV6(v6, index()?),
+        SocketAddr::V6(mut v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0 => {
+            v6.set_scope_id(index()?);
+            Egress::Routed(v6.into())
+        }
+        addr => Egress::Routed(addr),
+    })
 }
 
 /// Build the deduplicated UDP SEARCH destination list over `host`'s
@@ -2464,7 +2561,11 @@ fn search_targets(
         .map(|ep| {
             let ip = ep.addr.ip();
             let unicast = !ip.is_multicast() && !bcasts.contains(&ip);
-            SearchTarget { ep, unicast }
+            SearchTarget {
+                ep,
+                unicast,
+                failing: false,
+            }
         })
         .collect()
 }
@@ -2484,7 +2585,7 @@ pub(super) fn nic_broadcasts(
 /// the response ports they advertise. A stopped socket's destinations get
 /// nothing until it is bound again.
 struct UdpBurst<'a> {
-    destinations: &'a SearchDestinations,
+    destinations: &'a mut SearchDestinations,
     v4: Option<Arc<SearchUdpSocket>>,
     /// `None` without a v6 socket, `Some(None)` while it is stopped.
     v6: Option<Option<Arc<SearchUdpSocketV6>>>,
@@ -2497,50 +2598,34 @@ impl UdpBurst<'_> {
     /// with the Unicast flag set or clear for it (`src/client.cpp:1180-1187`);
     /// the response port is written per family too, the v6 socket having a
     /// port of its own.
-    async fn send(&self, frame: &mut SearchFrame, send_errs: &mut HashSet<SocketAddr>) {
-        let ifmap = &self.destinations.host.names;
-        for st in &self.destinations.targets {
-            let ep = &st.ep;
-            let t = ep.addr;
-            let port = if t.is_ipv4() {
-                self.port_v4
-            } else {
-                self.port_v6
-            };
+    async fn send(&mut self, frame: &mut SearchFrame) {
+        let SearchDestinations { host, targets, .. } = &mut *self.destinations;
+        for st in targets {
+            let is_v4 = st.ep.addr.is_ipv4();
+            if is_v4 && self.v4.is_none() || !is_v4 && matches!(self.v6, Some(None)) {
+                continue;
+            }
+            let port = if is_v4 { self.port_v4 } else { self.port_v6 };
             let pkt = frame.addressed(st.unicast, port);
-            // A multicast group is one send with its endpoint's TTL and
-            // `@iface`, pvxs `mcast_prep_sendto` (`client.cpp:1182-1194`). A v6
-            // destination reaching here without a v6 socket was let through
-            // by a programmatic list; it errs for visibility.
-            let result = match (t, self.v4.as_deref(), &self.v6) {
-                (SocketAddr::V4(_), None, _) | (SocketAddr::V6(_), _, Some(None)) => continue,
-                (SocketAddr::V4(v4), Some(s4), _) if v4.ip().is_multicast() => s4
-                    .send_multicast_v4(pkt, v4, ep.mcast_ttl(), ep.mcast_iface_v4(ifmap))
-                    .await
-                    .map(|_| ()),
-                (SocketAddr::V4(_), Some(s4), _) => s4.send_to(pkt, t).await.map(|_| ()),
-                (SocketAddr::V6(v6), _, Some(Some(s6))) if v6.ip().is_multicast() => s6
-                    .send_multicast_v6(pkt, v6, ep.mcast_ttl(), ep.mcast_iface_v6(ifmap))
-                    .await
-                    .map(|_| ()),
-                (SocketAddr::V6(_), _, Some(Some(s6))) => s6.send_to(pkt, t).await.map(|_| ()),
-                (SocketAddr::V6(_), _, None) => Err(std::io::Error::new(
+            let ttl = st.ep.mcast_ttl();
+            let result = match (egress(&st.ep, host.names.as_ref()), &self.v4, &self.v6) {
+                (Err(e), ..) => Err(e),
+                (Ok(Egress::GroupV4(to, iface)), Some(s4), _) => {
+                    s4.send_multicast_v4(pkt, to, ttl, iface).await
+                }
+                (Ok(Egress::GroupV6(to, index)), _, Some(Some(s6))) => {
+                    s6.send_multicast_v6(pkt, to, ttl, index).await
+                }
+                (Ok(Egress::Routed(to)), Some(s4), _) if is_v4 => s4.send_to(pkt, to).await,
+                (Ok(Egress::Routed(to)), _, Some(Some(s6))) if !is_v4 => s6.send_to(pkt, to).await,
+                // A programmatic list may hold a v6 destination without there
+                // being a v6 socket.
+                (Ok(_), ..) => Err(std::io::Error::new(
                     std::io::ErrorKind::AddrNotAvailable,
                     "no IPv6 search socket; v6 entry routed despite v6 disabled",
                 )),
             };
-            match result {
-                Ok(()) => {
-                    send_errs.remove(&t);
-                }
-                Err(e) => {
-                    if send_errs.insert(t) {
-                        warn!("search broadcast to {t} failed: {e}");
-                    } else {
-                        debug!("search broadcast to {t} failed: {e}");
-                    }
-                }
-            }
+            st.sent(result.map(|_| ()));
         }
     }
 }
@@ -2626,9 +2711,8 @@ async fn send_searches(
     entries: &[(u32, String)],
     name_servers: &[NsHandle],
     replies: &mut Replies<'_>,
-    send_errs: &mut HashSet<SocketAddr>,
 ) {
-    let udp = transport.udp_burst();
+    let mut udp = transport.udp_burst();
     let mut rest = entries;
     while !rest.is_empty() {
         // pvxs stamps the fixed `search_seq` ("find") into every SEARCH
@@ -2640,8 +2724,8 @@ async fn send_searches(
             .take_while(|(cid, name)| frame.push(*cid, name, MAX_SEARCH_PAYLOAD))
             .count();
         frame.finish();
-        if let Some(udp) = &udp {
-            udp.send(frame, send_errs).await;
+        if let Some(udp) = &mut udp {
+            udp.send(frame).await;
         }
         ns_forward(name_servers, frame);
         if let Some(udp) = &udp {
@@ -3613,7 +3697,7 @@ mod tests {
             },
             Ok(HostIfaces {
                 v4: Vec::new(),
-                names: Default::default(),
+                names: Some(Default::default()),
             }),
         )
     }
@@ -3710,7 +3794,6 @@ mod tests {
                 &[(1, "OFFERED:PV".into())],
                 &[],
                 &mut state.replies(),
-                &mut HashSet::new(),
             )
             .await;
             let mut buf = [0u8; 2048];
@@ -3763,7 +3846,7 @@ mod tests {
     fn the_search_destinations_change_only_with_the_interfaces() {
         let host = |bcast| HostIfaces {
             v4: vec![broadcast_nic(Ipv4Addr::new(192, 0, 2, 1), bcast)],
-            names: Default::default(),
+            names: Some(Default::default()),
         };
         let mut dests = SearchDestinations::new(
             SearchAddrList {
@@ -3802,7 +3885,7 @@ mod tests {
                 Ipv4Addr::new(192, 0, 2, 1),
                 Ipv4Addr::new(192, 0, 2, 255),
             )],
-            names: Default::default(),
+            names: Some(Default::default()),
         });
         let failed = || Err(std::io::Error::other("getifaddrs failed"));
         let mut dests = SearchDestinations::new(list(), host);
@@ -3840,7 +3923,7 @@ mod tests {
                 Ipv4Addr::new(192, 0, 2, 1),
                 Ipv4Addr::LOCALHOST,
             )],
-            names: Default::default(),
+            names: Some(Default::default()),
         };
         let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
             search_socket: Rebinding::new(
@@ -3861,7 +3944,6 @@ mod tests {
             &entries,
             &[],
             &mut ReplyState::new().replies(),
-            &mut HashSet::new(),
         )
         .await;
         let (mut datagrams, mut names) = (0usize, 0usize);
@@ -4000,19 +4082,22 @@ mod tests {
                 }
             }
         };
-        let u = UdpTransport {
-            search_socket: Rebinding::new(
-                "test search socket",
-                SearchUdpSocket::bind_ephemeral_on(true, &stopping).expect("search socket"),
-                rebind,
-            ),
-            search_socket_v6: None,
-            beacons: Beacons::none(),
-            destinations: unicast_to(target.local_addr().expect("target addr")),
-        };
+        let search_socket = Rebinding::new(
+            "test search socket",
+            SearchUdpSocket::bind_ephemeral_on(true, &stopping).expect("search socket"),
+            rebind,
+        );
+        let mut destinations = unicast_to(target.local_addr().expect("target addr"));
         stopping.shutdown();
-        let stopped = u.search_socket.current();
-        let mut rebinding = std::pin::pin!(u.search_socket.received(
+        let stopped = search_socket.current();
+        let mut burst = UdpBurst {
+            destinations: &mut destinations,
+            v4: None,
+            v6: None,
+            port_v4: 0,
+            port_v6: 0,
+        };
+        let mut rebinding = std::pin::pin!(search_socket.received(
             &stopped,
             Err::<(), _>(std::io::ErrorKind::BrokenPipe.into())
         ));
@@ -4025,13 +4110,14 @@ mod tests {
         let mut frame = SearchFrame::new(&PvaCodec { big_endian: false });
         frame.begin_discover(SEARCH_SEQ);
         frame.finish();
-        let mut send_errs = HashSet::new();
-        u.burst().send(&mut frame, &mut send_errs).await;
+        burst.v4 = search_socket.serving();
+        burst.send(&mut frame).await;
         bind_again.notify_one();
         assert!(rebinding.await.is_none());
-        let bound_again = u.search_socket.current();
+        let bound_again = search_socket.current();
         assert!(!Arc::ptr_eq(&bound_again, &stopped));
-        u.burst().send(&mut frame, &mut send_errs).await;
+        burst.v4 = search_socket.serving();
+        burst.send(&mut frame).await;
         let mut buf = [0u8; 2048];
         let (_, from) = target.recv_from(&mut buf).expect("the search goes out");
         assert_eq!(
@@ -7887,6 +7973,258 @@ mod tests {
         );
     }
 
+    fn on_iface(addr: &str, ttl: i32, iface: &str) -> Endpoint {
+        Endpoint {
+            addr: addr.parse().expect("an address"),
+            ttl,
+            iface: Some(iface.to_owned()),
+        }
+    }
+
+    /// A transport that sends to `extra_targets` alone, on a host whose one
+    /// interface is a `lo` with the index 7.
+    async fn sends_to(extra_targets: Vec<Endpoint>) -> UdpTransport {
+        let list = SearchAddrList {
+            extra_targets,
+            client_interfaces: Vec::new(),
+            broadcast_port: 0,
+            auto_addr_list: false,
+        };
+        let host = HostIfaces {
+            v4: Vec::new(),
+            names: Some(only_lo()),
+        };
+        UdpTransport {
+            search_socket: Rebinding::new(
+                "test search socket",
+                bind_ephemeral_udp().await.expect("search socket"),
+                || async { None },
+            ),
+            search_socket_v6: None,
+            beacons: Beacons::none(),
+            destinations: SearchDestinations::new(list, Ok(host)),
+        }
+    }
+
+    fn only_lo() -> crate::config::IfaceMap {
+        crate::config::IfaceMap::from_ifaces(vec![crate::config::iface::Iface {
+            name: "lo".to_owned(),
+            index: 7,
+            v4: vec![Ipv4Addr::LOCALHOST],
+            bcast: Vec::new(),
+            v6: None,
+        }])
+    }
+
+    /// The WARN messages logged on this thread while `f` runs.
+    fn warnings(f: impl FnOnce()) -> Vec<String> {
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        struct Warnings(std::sync::mpsc::Sender<String>);
+        impl<S: tracing::Subscriber> Layer<S> for Warnings {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut message = Message(String::new());
+                    event.record(&mut message);
+                    let _ = self.0.send(message.0);
+                }
+            }
+        }
+
+        let (tx, seen) = std::sync::mpsc::channel();
+        let subscriber = tracing_subscriber::registry().with(Warnings(tx));
+        tracing::subscriber::with_default(subscriber, f);
+        seen.try_iter().collect()
+    }
+
+    fn discover() -> SearchFrame {
+        let mut frame = SearchFrame::new(&PvaCodec { big_endian: false });
+        frame.begin_discover(SEARCH_SEQ);
+        frame.finish();
+        frame
+    }
+
+    /// One group on two interfaces is two destinations: each has its own
+    /// outage, which warns once and names its interface, whatever the other
+    /// does and however often the list is worked out again.
+    #[epics_macros_rs::epics_test]
+    async fn an_outage_on_one_interface_is_not_the_others() {
+        use futures_util::FutureExt;
+        let group = "224.0.0.1:9";
+        let mut u = sends_to(vec![on_iface(group, 0, "a"), on_iface(group, 0, "b")]).await;
+        let burst = |u: &mut UdpTransport| {
+            warnings(|| {
+                u.burst()
+                    .send(&mut discover())
+                    .now_or_never()
+                    .expect("nothing is sent")
+            })
+        };
+        let first = burst(&mut u);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert!(first[0].contains("224.0.0.1:9@a"), "{first:?}");
+        assert!(first[1].contains("224.0.0.1:9@b"), "{first:?}");
+
+        let changed = HostIfaces {
+            v4: vec![broadcast_nic(
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 255),
+            )],
+            names: Some(only_lo()),
+        };
+        assert!(u.destinations.refresh_from(Ok(changed)));
+        u.destinations.targets[1].sent(Ok(()));
+        let second = burst(&mut u);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!(second[0].contains("224.0.0.1:9@b"), "{second:?}");
+    }
+
+    /// Every host has joined 224.0.0.1 on every interface, so the test's
+    /// socket takes a SEARCH sent by any of them; a TTL of 0 keeps it here.
+    #[cfg(target_os = "linux")]
+    #[epics_macros_rs::epics_test]
+    async fn a_group_on_an_interface_that_is_down_is_not_sent_by_another() {
+        let rx = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("receiver");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
+        let port = rx.local_addr().expect("addr").port();
+        let group = format!("224.0.0.1:{port}");
+        let mut u = sends_to(vec![
+            on_iface(&group, 0, "gone0"),
+            on_iface(&group, 0, "lo"),
+            Endpoint::from(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+        ])
+        .await;
+        u.burst().send(&mut discover()).await;
+        let mut buf = [0u8; 2048];
+        let mut unicast = [0, 1].map(|_| {
+            rx.recv(&mut buf).expect("a SEARCH");
+            buf[12] & 0x80 != 0
+        });
+        unicast.sort();
+        assert_eq!(unicast, [false, true]);
+        rx.set_nonblocking(true).expect("nonblocking");
+        assert!(rx.recv(&mut buf).is_err(), "a SEARCH by another interface");
+    }
+
+    /// A read of the interfaces that failed says of none that it is down: the
+    /// SEARCH goes on by the last read, and the next burst reads again.
+    #[cfg(target_os = "linux")]
+    #[epics_macros_rs::epics_test]
+    async fn a_group_is_still_sent_after_a_failed_read_of_its_interface() {
+        let rx = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("receiver");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
+        let port = rx.local_addr().expect("addr").port();
+        let mut u = sends_to(vec![on_iface(&format!("224.0.0.1:{port}"), 0, "lo")]).await;
+        u.destinations.sampled = None;
+        let unread = HostIfaces {
+            v4: vec![broadcast_nic(
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 255),
+            )],
+            names: None,
+        };
+        assert!(
+            u.destinations.refresh_from(Ok(unread)),
+            "the v4 half is taken"
+        );
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
+        u.burst().send(&mut discover()).await;
+        sender
+            .send_to(b"end", (Ipv4Addr::LOCALHOST, port))
+            .expect("the end");
+        let mut buf = [0u8; 2048];
+        let n = rx.recv(&mut buf).expect("a datagram");
+        assert_ne!(&buf[..n], b"end", "no SEARCH went out");
+        assert!(u.destinations.due());
+    }
+
+    /// Until the interfaces are read, a group on a named one is refused for
+    /// that reason and not as one that is down; others go out.
+    #[test]
+    fn an_interface_not_yet_read_is_not_called_down() {
+        let e = egress(&on_iface("224.0.0.1:9", 0, "lo"), None).expect_err("unknown");
+        assert!(e.to_string().contains("could not be read"), "{e}");
+        let addr = SocketAddr::from(([192, 0, 2, 1], 9));
+        for ep in [on_iface("192.0.2.1:9", -1, "lo"), addr.into()] {
+            assert_eq!(egress(&ep, None).expect("routed"), Egress::Routed(addr));
+        }
+    }
+
+    /// A process out of file descriptors cannot read its interfaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_read_of_the_interfaces_is_not_an_empty_host() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_ADDR_LIST", None::<&str>)]) {
+            return;
+        }
+        let named = [on_iface("224.0.0.1:9", 0, "lo")];
+        assert!(read_ifaces(&named).is_some());
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `none` outlives the call; the limit is this child's own.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &none) }, 0);
+        assert_eq!(read_ifaces(&named), None);
+        assert!(read_ifaces(&[]).is_some(), "nothing to read");
+    }
+
+    /// Only a destination that needs the interface it names, a group or a
+    /// link-local address, is refused while that one is not up.
+    #[test]
+    fn a_destination_leaves_by_the_interface_it_names() {
+        let ifmap = only_lo();
+        let to = |addr: &str, iface: &str| egress(&on_iface(addr, -1, iface), Some(&ifmap));
+        for addr in ["239.255.7.7:5076", "[ff02::1]:5076", "[fe80::1]:5076"] {
+            for gone in ["gone0", "192.0.2.7"] {
+                let refused = to(addr, gone).expect_err(addr);
+                assert!(refused.to_string().contains(gone), "{refused}");
+            }
+        }
+        let v4: SocketAddrV4 = "239.255.7.7:5076".parse().unwrap();
+        let v6: SocketAddrV6 = "[ff02::1]:5076".parse().unwrap();
+        for lo in ["lo", "127.0.0.1"] {
+            assert_eq!(
+                to("239.255.7.7:5076", lo).unwrap(),
+                Egress::GroupV4(v4, Ipv4Addr::LOCALHOST)
+            );
+            assert_eq!(to("[ff02::1]:5076", lo).unwrap(), Egress::GroupV6(v6, 7));
+            assert_eq!(
+                to("[fe80::1]:5076", lo).unwrap(),
+                Egress::Routed("[fe80::1%7]:5076".parse().unwrap())
+            );
+        }
+        for addr in ["192.0.2.1:5076", "[2001:db8::1]:5076", "[fe80::1%3]:5076"] {
+            assert_eq!(
+                to(addr, "gone0").expect(addr),
+                Egress::Routed(addr.parse().unwrap())
+            );
+        }
+        let routed = |addr: &str| {
+            let ep = Endpoint::from(addr.parse::<SocketAddr>().unwrap());
+            egress(&ep, Some(&ifmap)).expect(addr)
+        };
+        assert_eq!(
+            routed("239.255.7.7:5076"),
+            Egress::GroupV4(v4, Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(routed("[ff02::1]:5076"), Egress::GroupV6(v6, 0));
+        assert_eq!(
+            routed("[fe80::1]:5076"),
+            Egress::Routed("[fe80::1]:5076".parse().unwrap())
+        );
+    }
+
     /// PVX-81 classification edge: a multicast address in EPICS_PVA_ADDR_LIST
     /// is NOT a unicast destination (pvxs `isucast = !isMCast()`), so its
     /// SEARCH keeps the Unicast bit clear; a plain host alongside it is
@@ -8206,7 +8544,7 @@ mod tests {
                 Ipv4Addr::new(192, 0, 2, 1),
                 Ipv4Addr::LOCALHOST,
             )],
-            names: Default::default(),
+            names: Some(Default::default()),
         };
         let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
             search_socket: Rebinding::new(
@@ -8238,7 +8576,6 @@ mod tests {
             &entries,
             std::slice::from_ref(&name_server),
             &mut ReplyState::new().replies(),
-            &mut HashSet::new(),
         )
         .await;
 
@@ -8346,7 +8683,7 @@ mod tests {
                 },
                 Ok(HostIfaces {
                     v4: Vec::new(),
-                    names: Default::default(),
+                    names: Some(Default::default()),
                 }),
             ),
         }));
@@ -8388,7 +8725,6 @@ mod tests {
             &entries,
             &[],
             &mut state.replies(),
-            &mut HashSet::new(),
         )
         .await;
         let answered = awaiting
@@ -8421,7 +8757,7 @@ mod tests {
                 },
                 Ok(HostIfaces {
                     v4: Vec::new(),
-                    names: Default::default(),
+                    names: Some(Default::default()),
                 }),
             ),
         }));

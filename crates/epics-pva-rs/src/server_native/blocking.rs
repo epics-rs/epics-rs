@@ -3623,8 +3623,7 @@ pub(super) mod tests {
         thread::JoinHandle<()>,
         thread::JoinHandle<()>,
     ) {
-        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
-            .expect("bind the blocking search socket");
+        let (socket, lease) = leased_search_socket(Ipv4Addr::LOCALHOST, &config);
         let (server, accept) = start_server(config);
         let search_addr = socket.local_addr().expect("search addr");
         let responding = server.clone();
@@ -3633,6 +3632,7 @@ pub(super) mod tests {
             PVA_UDP_PRIORITY,
             StackSizeClass::Medium,
             move || {
+                let _lease = lease;
                 responding
                     .serve_udp_search(socket, &harness_reactor())
                     .expect("UDP responder");
@@ -3670,11 +3670,21 @@ pub(super) mod tests {
         (server, accept, udp)
     }
 
-    fn wildcard_search_socket(config: &PvaServerConfig) -> (SearchSocket, u16) {
-        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0), config)
-            .expect("bind the wildcard search socket");
-        let port = socket.local_addr().expect("search addr").port();
-        (socket, port)
+    fn wildcard_search_socket(config: &PvaServerConfig) -> (SearchSocket, named_port::HeldPort) {
+        leased_search_socket(Ipv4Addr::UNSPECIFIED, config)
+    }
+
+    /// A search socket that must receive every unicast sent to it: a number
+    /// picked by `bind(0)` can also be given to a process that sets the reuse
+    /// options before its own `bind(0)`, as pvxs does.
+    fn leased_search_socket(
+        ip: Ipv4Addr,
+        config: &PvaServerConfig,
+    ) -> (SearchSocket, named_port::HeldPort) {
+        let lease = named_port::HeldPort::udp();
+        let socket = bind_udp_search(SocketAddrV4::new(ip, lease.port), config)
+            .expect("bind the blocking search socket");
+        (socket, lease)
     }
 
     /// The ORIGIN_TAG channel is joined when `bind_udp_search` returns, as
@@ -3682,7 +3692,7 @@ pub(super) mod tests {
     /// the group before the responder thread first runs is still answered.
     #[test]
     fn the_origin_tag_group_is_joined_when_the_bind_returns() {
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let client = SearchClient::new();
         socket2::SockRef::from(&client.0)
             .set_multicast_if_v4(&Ipv4Addr::LOCALHOST)
@@ -3690,7 +3700,7 @@ pub(super) mod tests {
         let codec = PvaCodec { big_endian: false };
         client.send(
             &codec.build_search(3, 9, "dut", [127, 0, 0, 1], client.port(), false),
-            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port)),
+            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, lease.port)),
         );
 
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
@@ -3704,13 +3714,13 @@ pub(super) mod tests {
     /// the copy that loops back, as the hosted responder's is.
     #[test]
     fn a_unicast_search_is_forwarded_through_the_group_and_answered() {
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = SearchClient::new();
         let codec = PvaCodec { big_endian: false };
         client.send(
             &codec.build_search(5, 11, "dut", [127, 0, 0, 1], client.port(), true),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port)),
         );
         let reply = client.recv();
         let golden = build_search_response_proto(
@@ -3731,10 +3741,10 @@ pub(super) mod tests {
     /// replies, and a client of the other server never hears it.
     #[test]
     fn a_unicast_search_reaches_every_server_sharing_the_port() {
-        let (first, port) = wildcard_search_socket(&isolated_config());
+        let (first, lease) = wildcard_search_socket(&isolated_config());
         let second = bind_udp_search_on(
             &UdpManager::instance(false),
-            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port),
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, lease.port),
             &isolated_config(),
         )
         .expect("bind the second search socket on the shared port");
@@ -3746,7 +3756,7 @@ pub(super) mod tests {
         let codec = PvaCodec { big_endian: false };
         client.send(
             &codec.build_search(7, 13, "dut", [127, 0, 0, 1], client.port(), true),
-            SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port)),
         );
         let golden = |server: &BlockingPvaServer| {
             build_search_response_proto(
@@ -3773,7 +3783,7 @@ pub(super) mod tests {
     /// thread, so the groups must be joined by the bind.
     #[cfg(target_os = "linux")]
     fn answers_search_to(config: PvaServerConfig, dest: Ipv4Addr) -> bool {
-        let (socket, port) = wildcard_search_socket(&config);
+        let (socket, lease) = wildcard_search_socket(&config);
         let client = group_client();
         client
             .0
@@ -3781,7 +3791,7 @@ pub(super) mod tests {
             .expect("requester read timeout");
         let codec = PvaCodec { big_endian: false };
         let frame = codec.build_search(3, 9, "dut", [127, 0, 0, 1], client.port(), true);
-        client.send(&frame, SocketAddr::from((dest, port)));
+        client.send(&frame, SocketAddr::from((dest, lease.port)));
         let (server, accept, udp) = start_udp_responder_on(socket, config);
         let answered = client.0.recv_from(&mut [0u8; 1500]).is_ok();
         stop_all(&server, accept, udp);
@@ -3852,7 +3862,7 @@ pub(super) mod tests {
         thread::JoinHandle<()>,
         thread::JoinHandle<()>,
     ) {
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = group_client();
         let codec = PvaCodec { big_endian: false };
@@ -3869,7 +3879,7 @@ pub(super) mod tests {
         ));
         client.send(
             &datagram,
-            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port)),
+            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, lease.port)),
         );
         (client, server, accept, udp)
     }
@@ -3916,7 +3926,7 @@ pub(super) mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_tagged_search_sent_to_the_unicast_port_gets_no_reply() {
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = SearchClient::new();
         let codec = PvaCodec { big_endian: false };
@@ -3929,7 +3939,10 @@ pub(super) mod tests {
             client.port(),
             false,
         ));
-        client.send(&datagram, SocketAddr::from((Ipv4Addr::LOCALHOST, port)));
+        client.send(
+            &datagram,
+            SocketAddr::from((Ipv4Addr::LOCALHOST, lease.port)),
+        );
         client.expect_silence();
         stop_all(&server, accept, udp);
     }
@@ -3950,7 +3963,7 @@ pub(super) mod tests {
         else {
             return;
         };
-        let (socket, port) = wildcard_search_socket(&isolated_config());
+        let (socket, lease) = wildcard_search_socket(&isolated_config());
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = group_client();
         let codec = PvaCodec { big_endian: false };
@@ -3965,7 +3978,7 @@ pub(super) mod tests {
         ));
         client.send(
             &datagram,
-            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, port)),
+            SocketAddr::from((epics_base_rs::net::ORIGIN_TAG_MCAST_GROUP, lease.port)),
         );
         let mut buf = [0u8; 1500];
         let (_, from) = client.0.recv_from(&mut buf).expect("SEARCH_RESPONSE");
@@ -4006,11 +4019,7 @@ pub(super) mod tests {
     #[test]
     fn a_name_found_later_is_answered_by_its_next_search() {
         use crate::server_native::search::held::HeldSource;
-        let socket = bind_udp_search(
-            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
-            &isolated_config(),
-        )
-        .expect("bind the blocking search socket");
+        let (socket, _lease) = leased_search_socket(Ipv4Addr::LOCALHOST, &isolated_config());
         let search_addr = socket.local_addr().expect("search addr");
         let source = Arc::new(HeldSource::default());
         let replier = SearchReplier {
@@ -4121,8 +4130,7 @@ pub(super) mod tests {
         serve_udp_search: fn(&S, SearchSocket, &Reactor) -> PvaResult<()>,
     ) {
         let config = isolated_config();
-        let socket = bind_udp_search(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0), &config)
-            .expect("bind the blocking search socket");
+        let (socket, _lease) = leased_search_socket(Ipv4Addr::LOCALHOST, &config);
         let search_addr = socket.local_addr().expect("search addr");
         let source = Arc::new(StopsOnSearch::default());
         let server = bind(source.clone());

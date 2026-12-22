@@ -349,10 +349,11 @@ fn flood_event(_: &Flood) -> Option<&Snapshot> {
 const MIN_BACKOFF: Duration = Duration::from_millis(250);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// How long a shutdown waits for the subscriptions to end. They wait on no
-/// peer, so it runs out only on a machine too busy to run them.
+/// How long a shutdown waits for the subscriptions to end, and then for the
+/// put log. Both wait on no peer, so it runs out only on a machine too busy
+/// to run them.
 #[cfg(tokio_backend)]
-const ENDS_BOUND: Duration = Duration::from_secs(2);
+pub(super) const ENDS_BOUND: Duration = Duration::from_secs(2);
 
 /// One upstream monitor of a PV, the value or the property one, with the
 /// exponential re-subscribe backoff that C leaves to the CA library.
@@ -1044,6 +1045,8 @@ struct WriteHookEnv {
     /// transitions in the forwarding task. Mirrors C++ ca-gateway's
     /// `gateServer::generateBeaconAnomaly`.
     beacon_anomaly: Arc<super::beacon::BeaconAnomaly>,
+    /// Shared by the client writes whose last put log line is still to come.
+    unlogged: Arc<RwLock<()>>,
 }
 
 impl WriteHookEnv {
@@ -2435,6 +2438,7 @@ impl UpstreamManager {
                 cache: cfg.cache,
                 stats: cfg.stats,
                 beacon_anomaly: cfg.beacon_anomaly,
+                unlogged: Arc::default(),
             },
             conforming: tokio::sync::Mutex::new(()),
             own: std::sync::OnceLock::new(),
@@ -3286,7 +3290,8 @@ impl UpstreamManager {
     }
 
     /// End every subscription as an eviction does, its shadow PV and cache
-    /// entry with it, and shut the upstream client down.
+    /// entry with it, shut the upstream client down, which fails the writes
+    /// it still held, and wait until each write is in the put log.
     pub async fn shutdown(&self) {
         let names: Vec<RecordName> = self.slots.map.lock().keys().cloned().collect();
         let ended = epics_base_rs::runtime::task::timeout(ENDS_BOUND, async {
@@ -3312,12 +3317,17 @@ impl UpstreamManager {
             );
         }
         self.client.shutdown().await;
+        let logged = self.write_env.unlogged.write();
+        let logged = epics_base_rs::runtime::task::timeout(ENDS_BOUND, logged).await;
+        if logged.is_err() {
+            tracing::warn!("ca-gateway-rs: writes still to be logged after {ENDS_BOUND:?}");
+        }
     }
 
     /// The longest [`Self::shutdown`] takes, counted as
     /// [`CaClient::shutdown_bound`] counts.
     pub fn shutdown_bound(&self) -> Duration {
-        ENDS_BOUND + self.client.shutdown_bound()
+        ENDS_BOUND + self.client.shutdown_bound() + ENDS_BOUND
     }
 }
 
@@ -3505,6 +3515,8 @@ struct ClientWrite {
     ctx: WriteContext,
     value_str: String,
     old_str: String,
+    /// Held where there is a put log.
+    _unlogged: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
 }
 
 impl ClientWrite {
@@ -3517,7 +3529,10 @@ impl ClientWrite {
         old: impl std::future::Future<Output = Option<String>>,
     ) -> Self {
         let env = &target.env;
-        let _unlogged = env.unlogged.clone().read_owned().await;
+        let _unlogged = match env.putlog {
+            Some(_) => Some(env.unlogged.clone().read_owned().await),
+            None => None,
+        };
         let (value_str, old_str) = if env.audits_every_write() {
             let (PvWrite::Value(value) | PvWrite::AlarmAck(_, value)) = write;
             (
@@ -3532,6 +3547,7 @@ impl ClientWrite {
             ctx,
             value_str,
             old_str,
+            _unlogged,
         }
     }
 
@@ -4057,6 +4073,7 @@ mod tests {
             cache: Arc::new(RwLock::new(PvCache::new())),
             stats: Arc::new(Stats::new("gw:".into())),
             beacon_anomaly: Arc::new(crate::ca_gateway::beacon::BeaconAnomaly::new()),
+            unlogged: Arc::default(),
         }
     }
 

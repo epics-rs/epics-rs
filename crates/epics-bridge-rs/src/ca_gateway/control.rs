@@ -71,8 +71,8 @@ pub enum RunEnd {
     /// This gateway ended, by `quitFlag` or of itself: C's parent forks the
     /// next one.
     Quit,
-    /// `quitServerFlag`, SIGINT or a `ShutdownHandle` asked for the end: no
-    /// gateway follows.
+    /// `quitServerFlag`, SIGTERM, SIGINT or a `ShutdownHandle` asked for the
+    /// end: no gateway follows.
     QuitServer,
 }
 

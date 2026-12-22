@@ -22,6 +22,10 @@ use clap::Parser;
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
 #[cfg(tokio_backend)]
+use epics_base_rs::server::shutdown_signal::{
+    ShutdownSignal, exit_if_received, recv, set_application_owns,
+};
+#[cfg(tokio_backend)]
 use epics_bridge_rs::ca_gateway::{GatewayConfig, GatewayServer, RunEnd};
 use epics_bridge_rs::ca_gateway::{PutLogScope, RestartPolicy, supervise};
 
@@ -361,44 +365,76 @@ fn run_once(config: GatewayConfig, workers: NonZeroUsize) -> Result<RunEnd, Stri
     end
 }
 
-/// Runs gateways one after the other until one asks for the end of the
-/// supervisor too, the policy refuses the next, or SIGTERM or SIGINT arrives,
-/// which between two gateways only the supervisor can answer.
+/// [`run_once`] on a thread of its own.
 #[cfg(tokio_backend)]
-fn run_supervised(
+async fn run_apart(config: GatewayConfig, workers: NonZeroUsize) -> Result<RunEnd, String> {
+    epics_base_rs::runtime::task::spawn_blocking(move || run_once(config, workers))
+        .await
+        .unwrap_or_else(|e| Err(format!("gateway task: {e}")))
+}
+
+/// Runs gateways one after the other until one asks for the end of the
+/// supervisor too, or the policy refuses the next.
+#[cfg(tokio_backend)]
+async fn run_supervised(
     policy: RestartPolicy,
     config: GatewayConfig,
     workers: NonZeroUsize,
 ) -> Result<(), String> {
-    use epics_base_rs::server::shutdown_signal::{ShutdownSignal, exit_if_received, recv};
-
-    let supervisor = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("failed to build tokio runtime: {e}"))?;
-    let gateways = supervise(policy, || {
+    supervise(policy, || {
         let config = config.clone();
         async move {
-            let run =
-                epics_base_rs::runtime::task::spawn_blocking(move || run_once(config, workers));
-            match run.await {
-                Ok(Ok(RunEnd::QuitServer)) => Ok(()),
-                Ok(Ok(RunEnd::Quit)) => Err("the gateway quit".to_string()),
-                Ok(Err(e)) => Err(e),
-                Err(e) => Err(format!("gateway task: {e}")),
+            match run_apart(config, workers).await? {
+                RunEnd::QuitServer => Ok(()),
+                RunEnd::Quit => Err("the gateway quit".to_string()),
             }
         }
-    });
-    let ended = supervisor.block_on(async {
-        tokio::select! {
-            r = gateways => r.map_err(|e| e.to_string()),
-            () = recv(ShutdownSignal::Terminate) => Ok(()),
-            () = recv(ShutdownSignal::Interrupt) => Ok(()),
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// Waits for `gateways` and, from before the first is built, for SIGTERM and
+/// SIGINT. The exit on either waits for the gateway running, see
+/// [`GatewayServer::run_to_end`].
+#[cfg(tokio_backend)]
+fn until_signalled(gateways: impl Future<Output = ExitCode>) -> ExitCode {
+    set_application_owns();
+    let main = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            tracing::error!(error = %e, "ca-gateway-rs: failed to build tokio runtime");
+            return ExitCode::FAILURE;
         }
+    };
+    let ended = main.block_on(async {
+        let by = tokio::select! {
+            code = gateways => return Some(code),
+            () = recv(ShutdownSignal::Terminate) => "SIGTERM",
+            () = recv(ShutdownSignal::Interrupt) => "SIGINT",
+        };
+        tracing::info!("ca-gateway-rs: {by} received");
+        None
     });
     exit_if_received();
-    supervisor.shutdown_timeout(TEARDOWN_BOUND);
-    ended
+    let Some(code) = ended else {
+        // No POSIX signal to end by, nor a default action for a second Ctrl-C.
+        main.block_on(async {
+            tokio::select! {
+                _ = epics_base_rs::runtime::task::spawn_blocking(
+                    epics_base_rs::runtime::exit::call_at_exits,
+                ) => {}
+                () = recv(ShutdownSignal::Interrupt) => {}
+            }
+        });
+        main.shutdown_background();
+        return ExitCode::SUCCESS;
+    };
+    main.shutdown_timeout(TEARDOWN_BOUND);
+    code
 }
 
 #[cfg(tokio_backend)]
@@ -525,21 +561,25 @@ fn main() -> ExitCode {
             window_secs = args.restart_window,
             "ca-gateway-rs: running under supervisor"
         );
-        match run_supervised(policy, config, workers) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                tracing::error!(error = %e, "ca-gateway-rs: supervisor exit");
-                ExitCode::FAILURE
+        until_signalled(async move {
+            match run_supervised(policy, config, workers).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!(error = %e, "ca-gateway-rs: supervisor exit");
+                    ExitCode::FAILURE
+                }
             }
-        }
+        })
     } else {
-        match run_once(config, workers) {
-            Ok(_) => ExitCode::SUCCESS,
-            Err(e) => {
-                tracing::error!(error = %e, "ca-gateway-rs: error");
-                ExitCode::FAILURE
+        until_signalled(async move {
+            match run_apart(config, workers).await {
+                Ok(_) => ExitCode::SUCCESS,
+                Err(e) => {
+                    tracing::error!(error = %e, "ca-gateway-rs: error");
+                    ExitCode::FAILURE
+                }
             }
-        }
+        })
     }
 }
 

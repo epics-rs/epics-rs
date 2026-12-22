@@ -585,6 +585,19 @@ pub fn resolve_event_mask(spec: Option<&str>) -> u16 {
     }
 }
 
+/// Told by a run to the exit callback of [`GatewayServer::hold_exit`].
+#[cfg(tokio_backend)]
+struct Stopping;
+
+/// A run that is polled takes up a request to stop well within this.
+#[cfg(tokio_backend)]
+const TAKES_UP_A_STOP: Duration = Duration::from_secs(10);
+
+/// Signals this close together are one request: `timeout` signals its child
+/// and then the child's group.
+#[cfg(tokio_backend)]
+const ONE_REQUEST: Duration = Duration::from_secs(1);
+
 /// See [`GatewayServer::shutdown_handle`].
 #[cfg(tokio_backend)]
 #[derive(Clone)]
@@ -1180,8 +1193,8 @@ impl GatewayServer {
         self.downstream.tcp_port()
     }
 
-    /// A handle that asks [`Self::run`] for the teardown SIGINT gets, for an
-    /// embedder that owns the process's signals.
+    /// A handle that asks [`Self::run`] for the teardown SIGTERM and SIGINT
+    /// get, for an embedder that owns the process's signals.
     pub fn shutdown_handle(&self) -> ShutdownHandle {
         ShutdownHandle(self.shutdown.clone())
     }
@@ -1206,30 +1219,73 @@ impl GatewayServer {
         // rather than re-deriving it from its own thread.
         let reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("the CA gateway run loop is awaited on its reactor");
+        let running = self.hold_exit();
         // The default action of either signal ends the process, so they are
         // caught before a start that waits on an upstream.
         let signals = self.spawn_signal_handler(&reactor).map(AbortOnDrop);
-        let ended = self.serve(&reactor).await;
+        let ended = tokio::select! {
+            ended = self.serve(&reactor) => ended,
+            by = self.stop_asked() => {
+                tracing::info!("ca-gateway-rs: {by} — shutting down");
+                Ok(RunEnd::QuitServer)
+            }
+        };
+        let _ = running.send(Stopping);
         drop(signals);
         self.upstream.shutdown().await;
         self.downstream.stop_connection_events().await;
         ended
     }
 
-    async fn serve(&self, reactor: &epics_base_rs::runtime::task::Reactor) -> BridgeResult<RunEnd> {
-        let started = async {
-            // `gateServer::mainLoop` runs `gateAsCa` before it serves a
-            // client (gateServer.cc:226).
-            self.access.served().await;
-            self.preload_pvs().await
-        };
-        let preloaded = tokio::select! {
-            r = started => r?,
-            () = self.shutdown.notified() => {
-                tracing::info!("ca-gateway-rs: shutdown requested before serving");
-                return Ok(RunEnd::QuitServer);
+    /// Wait for a [`ShutdownHandle`] to ask for the end, or a signal that is
+    /// not the application's.
+    async fn stop_asked(&self) -> &'static str {
+        use epics_base_rs::server::shutdown_signal::{ShutdownSignal, application_owns, recv};
+        let ours = !application_owns();
+        tokio::select! {
+            () = recv(ShutdownSignal::Terminate), if ours => "SIGTERM received",
+            () = recv(ShutdownSignal::Interrupt), if ours => "SIGINT received",
+            () = self.shutdown.notified() => "shutdown requested",
+        }
+    }
+
+    /// Until the sender returned drops, the exit callbacks ask this run for
+    /// its end and wait for that, so whoever ends the process, the CA server
+    /// after a drain too, does not cut the teardown short. The wait has no
+    /// bound, as [`Self::shutdown_bound`] is not one while an upstream goes on
+    /// taking puts; a further signal ends it, and the process.
+    fn hold_exit(&self) -> std::sync::mpsc::Sender<Stopping> {
+        use std::sync::mpsc::RecvTimeoutError;
+        let (running, run) = std::sync::mpsc::channel();
+        let stop = self.shutdown_handle();
+        let only_thread = tokio::runtime::Handle::try_current()
+            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+            .then(|| std::thread::current().id());
+        epics_base_rs::runtime::exit::at_exit("CA gateway", move || {
+            stop.request();
+            // The run gets no further while its runtime's only thread waits.
+            if only_thread == Some(std::thread::current().id()) {
+                return;
             }
-        };
+            epics_base_rs::runtime::task::run_blocking(|| {
+                // The caller may be the one task that polls the run.
+                if run.recv_timeout(TAKES_UP_A_STOP).is_err() {
+                    return;
+                }
+                if let Err(RecvTimeoutError::Timeout) = run.recv_timeout(ONE_REQUEST) {
+                    epics_base_rs::server::shutdown_signal::restore_default_action();
+                    let _ = run.recv();
+                }
+            });
+        });
+        running
+    }
+
+    async fn serve(&self, reactor: &epics_base_rs::runtime::task::Reactor) -> BridgeResult<RunEnd> {
+        // `gateServer::mainLoop` runs `gateAsCa` before it serves a client
+        // (gateServer.cc:226).
+        self.access.served().await;
+        let preloaded = self.preload_pvs().await?;
         tracing::info!(preloaded, "ca-gateway-rs: preloaded upstream PVs");
 
         let downstream = self.downstream.clone();
@@ -1363,21 +1419,8 @@ impl GatewayServer {
             }))
         });
 
-        // Run downstream CaServer until either the server returns
-        // (fatal I/O) or SIGINT/SIGTERM arrives (graceful
-        // shutdown).
         tokio::select! {
             r = downstream.run() => r.map(|()| RunEnd::Quit),
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("ca-gateway-rs: SIGINT received — shutting down");
-                Ok(RunEnd::QuitServer)
-            }
-            // A stored Notify permit is honored even if it fired before
-            // we reached this select. Same teardown as SIGINT.
-            _ = self.shutdown.notified() => {
-                tracing::info!("ca-gateway-rs: shutdown requested");
-                Ok(RunEnd::QuitServer)
-            }
             end = quit_put => Ok(end),
         }
     }
@@ -4184,6 +4227,143 @@ mod tests {
                 .await;
             }
         }
+    }
+
+    /// The search and circuit of an upstream whose clients give up on it 1 s
+    /// after it stops answering.
+    #[cfg(tokio_backend)]
+    fn short_conn_tmo<const N: usize>(ports: [u16; N]) -> Vec<(&'static str, String)> {
+        let mut env = own_process::ca_search(ports);
+        env.push(("EPICS_CA_CONN_TMO", "1".into()));
+        env
+    }
+
+    /// How long `gw` went on after a request to stop, and its bound.
+    #[cfg(tokio_backend)]
+    async fn stopped(gw: GatewayServer) -> (Duration, Duration) {
+        let (stop, bound) = (gw.shutdown_handle(), gw.shutdown_bound());
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], gw.tcp_port()));
+        let served = tokio::spawn(gw.run());
+        tokio::task::block_in_place(|| drop(raw_ca::connect_and_handshake(addr)));
+        let asked = std::time::Instant::now();
+        stop.request();
+        tokio::time::timeout(bound + fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the gateway ends")
+            .expect("no panic")
+            .expect("a clean end");
+        (asked.elapsed(), bound)
+    }
+
+    /// The task that polls the run may be the one that ends the process: the
+    /// run then gets no further, and the exit does not wait for it for good.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exit_goes_on_without_a_run_nobody_polls() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], short_conn_tmo)
+        else {
+            return;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        let mut run = std::pin::pin!(gw.run());
+        assert!(futures_util::poll!(&mut run).is_pending());
+        epics_base_rs::runtime::exit::call_at_exits();
+        run.await
+            .expect("the request the exit made is still taken up");
+    }
+
+    /// An upstream server stuck in a put reads no more of its circuit and
+    /// never closes it: a gateway with more puts queued to it than the kernel
+    /// takes still ends within its bound.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_gives_up_on_a_server_that_takes_no_more() {
+        use epics_base_rs::types::EpicsValue;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], short_conn_tmo)
+        else {
+            return;
+        };
+        let (gw, upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:x", 1.0).await;
+        let array = EpicsValue::DoubleArray(vec![1.0; 2000].into());
+        upstream
+            .add_pv("GW:stuck", array.clone())
+            .await
+            .expect("upstream gains the array");
+        upstream
+            .database()
+            .find_pv("GW:stuck")
+            .expect("upstream PV")
+            .set_write_hook(Arc::new(|_, _| Box::pin(std::future::pending())));
+        let ch = gw.upstream.client().create_channel("GW:stuck");
+        ch.wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("the array connects");
+        let mut queued = 0;
+        while let std::task::Poll::Ready(put) =
+            futures_util::poll!(std::pin::pin!(ch.put_nowait(&array)))
+        {
+            put.expect("a put on a live circuit");
+            queued += 1;
+            assert!(queued < 100_000, "the server goes on reading");
+        }
+
+        let (took, bound) = stopped(gw).await;
+        assert!(took <= bound, "{took:?} of {bound:?}, {queued} puts queued");
+    }
+
+    /// A subscription that does not end holds a stop up no longer than the
+    /// bound counts for it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stop_gives_up_on_a_subscription_that_does_not_end() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], short_conn_tmo)
+        else {
+            return;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:x", 1.0).await;
+        let (arrived, _held) = gw.upstream.hold_next_end();
+
+        let (took, bound) = stopped(gw).await;
+        assert!(took <= bound, "{took:?} of {bound:?}");
+        arrived.await.expect("the subscription was ending");
+    }
+
+    /// An exit from another current-thread runtime than the run's waits for
+    /// the run like any other.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exit_on_another_runtime_waits_for_the_run() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], short_conn_tmo)
+        else {
+            return;
+        };
+        let (gw, _upstream) =
+            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
+        until_served(&gw, "GW:x", 1.0).await;
+        let (_arrived, _held) = gw.upstream.hold_next_end();
+        let mut run = std::pin::pin!(gw.run());
+        assert!(futures_util::poll!(&mut run).is_pending());
+
+        let exit = tokio::task::spawn_blocking(|| {
+            let asked = std::time::Instant::now();
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(async { epics_base_rs::runtime::exit::call_at_exits() });
+            asked.elapsed()
+        });
+        run.await.expect("the run ends");
+        let took = exit.await.unwrap();
+        assert!(took >= super::super::upstream::ENDS_BOUND, "{took:?}");
     }
 
     /// `--putlog-all` records the put a read-only gateway or the access file

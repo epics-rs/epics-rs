@@ -2,16 +2,23 @@
 //! and on the default files of its working directory, as `dual-gateway-rs` too.
 #![cfg(all(feature = "ca-gateway-bin", tokio_backend, unix))]
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::time::deadline_from_now;
-use epics_ca_rs::protocol::CA_PROTO_WRITE;
+use epics_base_rs::server::pv::{PvWrite, forward_at_once};
+use epics_base_rs::types::EpicsValue;
+use epics_ca_rs::protocol::{
+    CA_MINOR_VERSION, CA_PROTO_ECHO, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
+};
+use epics_ca_rs::server::CaServer;
+use epics_ca_rs::server::tcp::ServerConnectionEvent;
 use fact_budget::FACT_BUDGET;
 
 struct Gateway {
@@ -33,6 +40,11 @@ impl Gateway {
 
     /// Started with `args` in a directory holding `files`.
     fn started(args: &[&str], files: &[(&str, &str)]) -> Self {
+        Self::started_under(&[], args, files)
+    }
+
+    /// [`Self::started`] with `env` set.
+    fn started_under(env: &[(&str, &str)], args: &[&str], files: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join("gateway.pvlist"),
@@ -52,7 +64,8 @@ impl Gateway {
         program
             .args(["--port", &port.port.to_string()])
             .args(["--stats-prefix", "gw", "--workers", "2", "--no-report"])
-            .args(args);
+            .args(args)
+            .envs(env.iter().copied());
         Self::spawned(program, dir, port)
     }
 
@@ -318,14 +331,19 @@ fn a_dual_gateway_starts_in_a_directory_it_cannot_search() {
     }
 }
 
+/// A FIFO nobody writes to, at `path`.
+fn make_fifo(path: &std::path::Path) {
+    let path = std::ffi::CString::new(path.to_str().unwrap()).unwrap();
+    // SAFETY: `path` is NUL-terminated.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+}
+
 /// A FIFO nobody writes to ends the start, which an open of it would hold.
 #[test]
 fn a_fifo_for_a_default_file_ends_the_start() {
     for name in ["gateway.pvlist", "gateway.access", "gateway.command"] {
         let dir = tempfile::tempdir().unwrap();
-        let fifo = std::ffi::CString::new(dir.path().join(name).to_str().unwrap()).unwrap();
-        // SAFETY: `fifo` is a NUL-terminated path.
-        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        make_fifo(&dir.path().join(name));
         let port = named_port::HeldPort::tcp_and_udp();
         let mut program = own_process::command(CA_GATEWAY);
         program.args(["--port", &port.port.to_string(), "--no-report"]);
@@ -333,4 +351,284 @@ fn a_fifo_for_a_default_file_ends_the_start() {
         gateway.until_printed(&format!("{name}: not a regular file"));
         assert_eq!(gateway.end().code(), Some(1));
     }
+}
+
+/// The elements of `gw:held`: with 16 kB a put, a server that reads none has
+/// the kernel's buffers full after some hundred.
+const HELD_LEN: usize = 2000;
+
+/// An upstream server whose array `gw:held` takes no put before
+/// [`Self::release`].
+struct HeldUpstream {
+    port: u16,
+    gate: Arc<tokio::sync::Semaphore>,
+    /// The first element of each put it took.
+    taken: Arc<Mutex<Vec<f64>>>,
+    events: tokio::sync::broadcast::Receiver<ServerConnectionEvent>,
+}
+
+impl HeldUpstream {
+    async fn started() -> Self {
+        let mut server = CaServer::builder()
+            .port(0)
+            .pv(
+                "gw:held",
+                EpicsValue::DoubleArray(vec![0.0; HELD_LEN].into()),
+            )
+            .build()
+            .await
+            .expect("CA server");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let taken = Arc::new(Mutex::new(Vec::new()));
+        let held = server.database().find_pv("gw:held").expect("its PV");
+        held.set_write_hook({
+            let (gate, taken) = (gate.clone(), taken.clone());
+            Arc::new(move |put, _| {
+                let (gate, taken) = (gate.clone(), taken.clone());
+                Box::pin(async move {
+                    drop(gate.acquire().await.expect("the gate is not closed"));
+                    let PvWrite::Value(EpicsValue::DoubleArray(value)) = put else {
+                        panic!("{put:?} put to gw:held");
+                    };
+                    taken.lock().unwrap().push(value[0]);
+                    Ok(forward_at_once(|done| {
+                        drop(done);
+                        Ok(())
+                    }))
+                })
+            })
+        });
+        let (port, events) = (server.udp_port(), server.connection_events());
+        tokio::spawn(async move { server.run().await });
+        Self {
+            port,
+            gate,
+            taken,
+            events,
+        }
+    }
+
+    fn release(&self) {
+        self.gate.add_permits(1);
+    }
+
+    /// The puts taken by the time the gateway's circuit has ended.
+    async fn all_taken(mut self) -> Vec<f64> {
+        let ended = async {
+            while !matches!(
+                self.events.recv().await.expect("the server runs"),
+                ServerConnectionEvent::Disconnected(_)
+            ) {}
+        };
+        tokio::time::timeout(FACT_BUDGET, ended)
+            .await
+            .expect("the gateway's circuit ends");
+        std::mem::take(&mut self.taken.lock().unwrap())
+    }
+}
+
+/// A put to `gw:held` with `value` first.
+fn held_put(cmmd: u16, sid: u32, ioid: u32, value: f64) -> Vec<u8> {
+    let mut header = CaHeader::new(cmmd);
+    header.data_type = raw_ca::DBR_DOUBLE;
+    header.count = HELD_LEN as u16;
+    header.cid = sid;
+    header.available = ioid;
+    header
+        .set_payload_size(8 * HELD_LEN, HELD_LEN as u32, CA_MINOR_VERSION)
+        .unwrap();
+    let mut frame = header.to_bytes().to_vec();
+    frame.extend(value.to_be_bytes());
+    frame.resize(frame.len() + 8 * (HELD_LEN - 1), 0);
+    frame
+}
+
+/// A gateway to `upstream` logging every put, started with `args` too under
+/// `env`, and a circuit to it with the id of its `gw:held`.
+fn logging_puts(
+    upstream: &HeldUpstream,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> (Gateway, raw_ca::Circuit, u32) {
+    let server = format!("127.0.0.1:{}", upstream.port);
+    let mut all = vec!["--cip", &server, "--preload", "preload"];
+    all.extend(["--putlog", "puts", "--putlog-all"]);
+    all.extend(args);
+    let mut gateway = Gateway::started_under(env, &all, &[("preload", "gw:held\n")]);
+    gateway.until_printed("preloaded upstream PVs preloaded=1");
+    let addr = gateway.connected().peer_addr().unwrap();
+    let mut circuit = raw_ca::connect_and_handshake(addr);
+    let sid = raw_ca::create_channel(&mut circuit, 1, "gw:held");
+    (gateway, circuit, sid)
+}
+
+/// Puts to `gw:held`, the first elements counting up from 0, until the
+/// gateway takes no more.
+fn put_until_refused(circuit: &raw_ca::Circuit, sid: u32) {
+    // not-a-wait: how long a put is refused before the gateway counts as
+    // full; one that is not yet only makes the stop easier.
+    let refused = Some(Duration::from_secs(1));
+    circuit.stream().set_write_timeout(refused).unwrap();
+    let mut sent = 0;
+    while circuit
+        .stream()
+        .write_all(&held_put(CA_PROTO_WRITE, sid, 0, f64::from(sent)))
+        .is_ok()
+    {
+        sent += 1;
+        assert!(sent < 100_000, "the gateway goes on reading");
+    }
+}
+
+/// The first element of each put with an outcome among `outcomes` in the
+/// gateway's put log, in order of it.
+fn logged(gateway: &Gateway, outcomes: &[&str]) -> Vec<f64> {
+    let log = std::fs::read_to_string(gateway.dir.path().join("puts")).unwrap();
+    let mut puts: Vec<f64> = log
+        .lines()
+        .filter(|line| outcomes.iter().any(|outcome| line.ends_with(outcome)))
+        .map(|line| {
+            let (_, value) = line.split_once(" gw:held [").expect(line);
+            value.split(',').next().unwrap().parse().expect(line)
+        })
+        .collect();
+    puts.sort_by(f64::total_cmp);
+    puts
+}
+
+/// Every put a gateway forwarded reaches an upstream that reads again only
+/// after the signal, and the put log.
+async fn a_signal_loses_no_put(args: &[&str]) {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let upstream = HeldUpstream::started().await;
+        let (mut gateway, circuit, sid) = logging_puts(&upstream, &[], args);
+        put_until_refused(&circuit, sid);
+        // As `timeout` does, which signals its child and then its group.
+        gateway.signal(signal);
+        gateway.signal(signal);
+        gateway.until_printed("shutting down");
+        upstream.release();
+        assert_eq!(gateway.end().signal(), Some(signal));
+
+        let taken = upstream.all_taken().await;
+        let expected: Vec<_> = (0..taken.len()).map(|i| i as f64).collect();
+        assert_eq!(taken, expected);
+        assert_eq!(logged(&gateway, &["OK"]), taken);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_to_a_gateway_loses_no_put() {
+    a_signal_loses_no_put(&[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_to_a_supervised_gateway_loses_no_put() {
+    a_signal_loses_no_put(&["--supervised"]).await;
+}
+
+/// The put callbacks an upstream never answers are in the put log as failed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_signal_logs_the_put_callbacks_under_way() {
+    const PUTS: u32 = 50;
+    let env = [("EPICS_CA_CONN_TMO", "1")];
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let upstream = HeldUpstream::started().await;
+        let (mut gateway, mut circuit, sid) = logging_puts(&upstream, &env, &[]);
+        for put in 0..PUTS {
+            circuit.send(&held_put(CA_PROTO_WRITE_NOTIFY, sid, put, f64::from(put)));
+        }
+        circuit.send(&CaHeader::new(CA_PROTO_ECHO).to_bytes());
+        circuit.expect(CA_PROTO_ECHO, "the gateway has read the puts");
+        gateway.signal(signal);
+        assert_eq!(gateway.end().signal(), Some(signal));
+
+        let sent: Vec<_> = (0..PUTS).map(f64::from).collect();
+        assert_eq!(logged(&gateway, &["FAILED"]), sent);
+    }
+}
+
+/// A gateway that is stopping, held up by an upstream that takes no more puts,
+/// ends at once by a second signal, `quitServerFlag` counting as none.
+async fn a_second_signal_ends_the_stop(args: &[&str]) {
+    for (first, second, drain) in [
+        (Some(libc::SIGTERM), libc::SIGTERM, None),
+        (Some(libc::SIGINT), libc::SIGTERM, None),
+        (None, libc::SIGINT, None),
+        (Some(libc::SIGTERM), libc::SIGTERM, Some("1")),
+    ] {
+        let upstream = HeldUpstream::started().await;
+        let mut env = vec![("EPICS_CA_CONN_TMO", "3600")];
+        env.extend(drain.map(|grace| ("EPICS_CAS_DRAIN_GRACE_SECS", grace)));
+        let (mut gateway, circuit, sid) = logging_puts(&upstream, &env, args);
+        put_until_refused(&circuit, sid);
+        if let Some(first) = first {
+            gateway.signal(first);
+            gateway.until_printed("shutting down");
+        } else {
+            let addr = gateway.connected().peer_addr().unwrap();
+            let mut circuit = raw_ca::connect_and_handshake(addr);
+            let quit = raw_ca::create_channel(&mut circuit, 1, "gw:quitServerFlag");
+            circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE, quit, 1, 1.0));
+            gateway.until_printed("quit_server=true");
+        }
+        let deadline = deadline_from_now(FACT_BUDGET);
+        let status = loop {
+            if let Some(status) = gateway.child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "the gateway is still running");
+            gateway.signal(second);
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status.signal(), Some(second), "{first:?} {drain:?}");
+    }
+}
+
+/// The FIFO at `path`, opened to write once a reader has it open.
+fn until_read(path: &std::path::Path) -> std::fs::File {
+    use std::os::unix::fs::OpenOptionsExt;
+    let deadline = deadline_from_now(FACT_BUDGET);
+    loop {
+        let mut options = std::fs::OpenOptions::new();
+        match options
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(writer) => return writer,
+            Err(e) => {
+                assert_eq!(e.raw_os_error(), Some(libc::ENXIO), "{e}");
+                assert!(Instant::now() < deadline, "nobody reads {path:?}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+}
+
+/// The build waits for a pvlist nobody writes.
+#[test]
+fn a_signal_ends_a_gateway_still_being_built() {
+    for args in [&[][..], &["--supervised"]] {
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            let dir = tempfile::tempdir().unwrap();
+            let fifo = dir.path().join("fifo");
+            make_fifo(&fifo);
+            let args = [args, &["--pvlist", fifo.to_str().unwrap()]].concat();
+            let mut gateway = Gateway::started(&args, &[]);
+            let _writer = until_read(&fifo);
+            gateway.signal(signal);
+            assert_eq!(gateway.end().signal(), Some(signal), "{args:?}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_signal_ends_a_stopping_gateway() {
+    a_second_signal_ends_the_stop(&[]).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_signal_ends_a_stopping_supervised_gateway() {
+    a_second_signal_ends_the_stop(&["--supervised"]).await;
 }

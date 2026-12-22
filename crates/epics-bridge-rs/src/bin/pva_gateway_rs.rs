@@ -84,7 +84,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -758,19 +758,65 @@ struct Plan<'a> {
 
 fn plan(cfg: &GatewayConfigFile) -> Result<Plan<'_>, String> {
     validate(cfg)?;
+    let clients = cfg
+        .clients
+        .iter()
+        .map(|c| upstream_client(c, cfg.version))
+        .collect::<Result<_, _>>()?;
+    let mut servers = cfg
+        .servers
+        .iter()
+        .map(|s| downstream_config(s, cfg.version))
+        .collect::<Result<Vec<_>, _>>()?;
+    give_way_with_tls_ports(&cfg.servers, &mut servers)?;
     Ok(Plan {
         cfg,
-        clients: cfg
-            .clients
-            .iter()
-            .map(|c| upstream_client(c, cfg.version))
-            .collect::<Result<_, _>>()?,
-        servers: cfg
-            .servers
-            .iter()
-            .map(|s| downstream_config(s, cfg.version))
-            .collect::<Result<_, _>>()?,
+        clients,
+        servers,
     })
+}
+
+/// Give each server whose TLS port another listener of `servers` has, on an
+/// address they share, port 0 instead: one the system picks and its search
+/// replies name. The environment has one TLS port for all of them, and
+/// without this the server started first takes it, even where it is the port
+/// a later entry asks for, whose clients then reach the wrong server.
+fn give_way_with_tls_ports(
+    entries: &[ServerSpec],
+    servers: &mut [PvaServerConfig],
+) -> Result<(), String> {
+    let shared = |a: &SocketAddr, b: &SocketAddr| {
+        let wildcard = a.ip().is_unspecified() || b.ip().is_unspecified();
+        a.port() != 0 && a.port() == b.port() && (a.ip() == b.ip() || wildcard)
+    };
+    let mut taken = Vec::new();
+    let mut tls = Vec::new();
+    for (entry, config) in entries.iter().zip(&*servers) {
+        let listeners = |config: &PvaServerConfig| {
+            config
+                .tcp_listeners()
+                .map_err(|e| format!("server '{}': {e}", entry.name))
+        };
+        let plaintext = listeners(&PvaServerConfig {
+            tls: None,
+            ..config.clone()
+        })?;
+        tls.push(listeners(config)?.split_off(plaintext.len()));
+        taken.extend(plaintext);
+    }
+    for ((entry, config), tls) in entries.iter().zip(servers).zip(tls) {
+        if tls.iter().any(|a| taken.iter().any(|b| shared(a, b))) {
+            config.tls_port = 0;
+            epics_base_rs::stderr_println!(
+                "Warning: server '{}': another listener of this config has its TLS port, \
+                 so it serves TLS on a free one",
+                entry.name
+            );
+        } else {
+            taken.extend(tls);
+        }
+    }
+    Ok(())
 }
 
 /// pvxs takes every definition as text, and p4p fails on any other.
@@ -2149,6 +2195,99 @@ mod tests {
             return;
         }
         assert_servers_are_configured_but_for(7001);
+    }
+
+    /// The one TLS port the environment names goes to no server whose address
+    /// has it taken by another listener: a later entry's `serverport`, an
+    /// earlier entry's TLS or another of its own interfaces.
+    #[test]
+    fn a_tls_port_gives_way_to_the_config_s_other_listeners() {
+        let keychain = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../epics-pva-rs/tests/fixtures/pkcs12/aes-sha384.p12;pw"
+        );
+        if own_process::rerun_with_env(&[
+            ("EPICS_PVAS_TLS_KEYCHAIN", keychain),
+            ("EPICS_PVAS_TLS_PORT", "7001"),
+        ]) {
+            return;
+        }
+        let tls_ports = |servers: &[(&str, u16)]| -> Vec<u16> {
+            let servers: Vec<_> = servers
+                .iter()
+                .enumerate()
+                .map(|(i, (interface, port))| {
+                    format!(
+                        r#"{{"name":"s{i}","clients":["c"],"interface":"{interface}",
+                            "serverport":{port}}}"#
+                    )
+                })
+                .collect();
+            let cfg = parse_config(&format!(
+                r#"{{"version":2,"clients":[{{"name":"c","provider":"pva"}}],
+                    "servers":[{}]}}"#,
+                servers.join(",")
+            ))
+            .expect("parse");
+            let plan = plan(&cfg).expect("plan");
+            assert!(plan.servers.iter().all(|s| s.tls.is_some()));
+            let asked: Vec<_> = cfg.servers.iter().map(|s| s.serverport).collect();
+            let given: Vec<_> = plan.servers.iter().map(|s| s.tcp_port).collect();
+            assert_eq!(
+                given,
+                asked.into_iter().map(|p| p.unwrap().0).collect::<Vec<_>>()
+            );
+            plan.servers.iter().map(|s| s.tls_port).collect()
+        };
+        for (servers, expected) in [
+            (&[("127.0.0.1", 7000)][..], &[7001][..]),
+            (&[("127.0.0.1", 7001)], &[7001]),
+            (&[("127.0.0.1", 7000), ("127.0.0.1", 7001)], &[0, 7001]),
+            (&[("127.0.0.1", 7001), ("127.0.0.1", 7000)], &[7001, 0]),
+            (&[("127.0.0.1", 7000), ("127.0.0.2", 7001)], &[7001, 7001]),
+            (&[("0.0.0.0", 7000), ("127.0.0.2", 7001)], &[0, 7001]),
+            (&[("127.0.0.1", 7000), ("0.0.0.0", 7001)], &[0, 7001]),
+            (&[("127.0.0.1", 7000), ("127.0.0.1", 7002)], &[7001, 0]),
+            (&[("127.0.0.1", 7000), ("127.0.0.2", 7002)], &[7001, 7001]),
+            (&[("127.0.0.1:7000 127.0.0.2:7001", 7000)], &[0]),
+            (&[("127.0.0.1:7001 127.0.0.2", 7000)], &[7001]),
+            (
+                &[("127.0.0.1", 7000), ("127.0.0.1 127.0.0.2:7001", 7002)],
+                &[7001, 0],
+            ),
+            // A wildcard's own port is not used.
+            (&[("0.0.0.0:7001", 7000), ("127.0.0.1", 7001)], &[0, 7001]),
+            (&[("0.0.0.0:7002", 7001)], &[7001]),
+            // An entry without a port takes `serverport`, not its neighbour's.
+            (
+                &[("127.0.0.2", 7000), ("127.0.0.1:7100 127.0.0.2", 7001)],
+                &[0, 0],
+            ),
+            // A wildcard takes its neighbour's, not `serverport`.
+            (&[("127.0.0.1:7001 0.0.0.0", 7000)], &[7001]),
+            // A multicast entry listens on the wildcard or its interface.
+            (&[("224.0.1.1", 7000), ("127.0.0.1", 7001)], &[0, 7001]),
+            (&[("127.0.0.2:7100 224.0.1.1@127.0.0.1", 7001)], &[0]),
+            (
+                &[("127.0.0.2", 7000), ("224.0.1.1@127.0.0.1", 7001)],
+                &[7001, 7001],
+            ),
+        ] {
+            assert_eq!(tls_ports(servers), expected, "{servers:?}");
+        }
+    }
+
+    /// The check refuses an interface that startup cannot listen on.
+    #[test]
+    fn plan_refuses_a_multicast_interface_this_host_does_not_have() {
+        let cfg = parse_config(
+            r#"{"version":2,"clients":[{"name":"c","provider":"pva"}],
+                "servers":[{"name":"s","clients":["c"],
+                    "interface":"224.0.1.1@no-such-nic"}]}"#,
+        )
+        .expect("parse");
+        let refused = plan(&cfg).err().expect("refused");
+        assert!(refused.starts_with("server 's': "), "{refused}");
     }
 
     /// Policy files resolve from the config file's directory, and servers

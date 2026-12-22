@@ -98,7 +98,9 @@ server runs without TLS. In `EPICS_PVAS_TLS_KEYCHAIN`, or with
 
 `load_client_config()` does the same for an `EPICS_PVA_TLS_KEYCHAIN` that
 loads but leaves the client without a root CA to verify a server with: one
-warning, and a client without TLS. An `EPICS_PVA_TLS_CA_KEYCHAIN` without a
+warning, and a client without TLS. With a root, but a certificate of its own
+that is a CA's or for servers only, the client uses TLS and shows servers no
+certificate, also with one warning. An `EPICS_PVA_TLS_CA_KEYCHAIN` without a
 root CA is an error, and a client given its TLS by
 `PvaClientBuilder::with_tls` never goes without.
 

@@ -926,7 +926,10 @@ async fn child_exit_sigkills_orphaned_process_group() {
 
     let mut cfg = cat_config(0); // Disabled: child exits, server stays up
     cfg.child.program = PathBuf::from("/bin/sh");
-    cfg.child.args = vec!["-c".into(), format!("sleep 30 & echo $! > '{pf}'; exit 0")];
+    cfg.child.args = vec![
+        "-c".into(),
+        format!("sleep 30 & echo $! > '{pf}'; exit 0").into(),
+    ];
     let (server, _ports) = spawn_bound(cfg).await;
     let server_task = tokio::spawn(async move { server.run().await });
 
@@ -974,7 +977,7 @@ async fn teardown_sigkills_a_child_that_traps_the_configurable_kill_signal() {
     cfg.child.program = PathBuf::from("/bin/sh");
     cfg.child.args = vec![
         "-c".into(),
-        format!("trap '' TERM; echo $$ > '{pf}'; while true; do sleep 1; done"),
+        format!("trap '' TERM; echo $$ > '{pf}'; while true; do sleep 1; done").into(),
     ];
     let (server, _ports) = spawn_bound(cfg).await;
     let server_task = tokio::spawn(async move { server.run().await });
@@ -1022,7 +1025,7 @@ async fn norestart_keeps_server_alive_after_child_exit() {
     let mf = marker.to_str().unwrap().to_string();
     let mut cfg = cat_config(0); // Disabled == norestart
     cfg.child.program = PathBuf::from("/bin/sh");
-    cfg.child.args = vec!["-c".into(), format!("touch '{mf}'; exit 0")];
+    cfg.child.args = vec!["-c".into(), format!("touch '{mf}'; exit 0").into()];
     let (server, ports) = spawn_bound(cfg).await;
     let port = ports[0];
     let server_task = tokio::spawn(async move { server.run().await });

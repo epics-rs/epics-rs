@@ -256,7 +256,7 @@ mod app {
         /// Program to launch and its arguments: the first argument that is
         /// not an option, and everything after it. A `--` may stand in front.
         #[arg(trailing_var_arg = true, required = true)]
-        cmd: Vec<String>,
+        cmd: Vec<OsString>,
     }
 
     impl Args {
@@ -359,7 +359,7 @@ mod app {
         }
         let mut iter = args.cmd.into_iter();
         let program = PathBuf::from(iter.next().unwrap());
-        let argv: Vec<String> = iter.collect();
+        let argv: Vec<OsString> = iter.collect();
         // C defaults `childName` to the WHOLE command string (argv[optind]),
         // not its basename: with no `-n`, `childName == command`, so the
         // banner shows the bare `@@@ Child started as: <cmd>` /

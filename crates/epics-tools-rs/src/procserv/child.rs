@@ -15,7 +15,7 @@
 //!   bare-pid fallback C lacks (see [`ChildHandle::signal`])
 //! - SIGCHLD-style reap via blocking `waitpid` on a side task
 
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
@@ -68,7 +68,7 @@ pub struct ChildSpec {
     /// The positional command — presented as `argv[0]` to the child, and
     /// the exec target unless [`Self::child_exec`] overrides it.
     pub program: PathBuf,
-    pub args: Vec<String>,
+    pub args: Vec<OsString>,
     pub cwd: Option<PathBuf>,
     pub ignore_chars: Vec<u8>,
     /// `RLIMIT_CORE` soft limit to set in the child before `exec`
@@ -373,7 +373,7 @@ impl ChildExecImage {
         let mut argv: Vec<CString> = Vec::with_capacity(1 + spec.args.len());
         argv.push(arg0);
         for a in &spec.args {
-            argv.push(cstr(a.as_bytes(), "argument")?);
+            argv.push(cstr(a.as_encoded_bytes(), "argument")?);
         }
         let mut argv_ptrs: Vec<*const libc::c_char> = argv.iter().map(|c| c.as_ptr()).collect();
         argv_ptrs.push(std::ptr::null());
@@ -635,6 +635,23 @@ mod tests {
         assert!(!handle.is_alive(), "alive flag should flip false");
         let text = String::from_utf8_lossy(&output);
         assert!(text.contains("hello procserv"), "got: {text:?}");
+    }
+
+    #[tokio::test]
+    async fn child_gets_an_argument_that_is_not_utf8_byte_for_byte() {
+        use std::os::unix::ffi::OsStringExt;
+        let spec = ChildSpec {
+            program: PathBuf::from("/bin/echo"),
+            args: vec![OsString::from_vec(b"caf\xe9".to_vec())],
+            cwd: None,
+            ignore_chars: Vec::new(),
+            core_size: None,
+            child_exec: None,
+        };
+        let (_handle, mut rx) = ChildHandle::spawn(&spec).expect("spawn");
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(Duration::from_secs(3));
+        let (output, _exited) = drain_until_closed(&mut rx, deadline).await;
+        assert_eq!(output, b"caf\xe9\r\n");
     }
 
     /// Drain until the channel closes, returning the final exit

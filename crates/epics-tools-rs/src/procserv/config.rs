@@ -4,6 +4,7 @@
 //! deployments can switch to `procserv-rs` with the same wrapper
 //! scripts. Defaults match C procServ's defaults.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -68,7 +69,7 @@ pub struct ChildConfig {
     /// and as the exec target unless [`Self::child_exec`] overrides it.
     pub program: PathBuf,
     /// Remaining argv.
-    pub args: Vec<String>,
+    pub args: Vec<OsString>,
     /// Override executable to `exec` instead of [`Self::program`]
     /// (`--exec`). `None` ⇒ exec `program` itself (the default). When
     /// set, the child still sees `argv[0]` = `program`, so it runs a

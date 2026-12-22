@@ -43,3 +43,31 @@ fn a_port_in_use_ends_it_with_the_errno() {
     assert_eq!(code, Some(errno), "{stderr}");
     assert!(stderr.contains("the initial log telnet port"), "{stderr}");
 }
+
+#[test]
+fn a_usage_error_ends_it_with_1_and_help_and_version_with_0() {
+    let (code, stdout, stderr) = run(&["-P", "0", "--bogus"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(
+        stderr,
+        "procServ: unrecognized option '--bogus'\nprocServ: missing argument\n"
+    );
+    let usage = "Usage: procServ [options] -P <endpoint>... <command args ...>";
+    assert!(stdout.starts_with(usage), "{stdout}");
+
+    let (code, stdout, stderr) = run(&["-h"]);
+    assert_eq!((code, &*stderr), (Some(0), ""));
+    assert!(stdout.starts_with(usage), "{stdout}");
+    assert!(stdout.contains("--holdoff <n>"), "{stdout}");
+
+    let (code, stdout, stderr) = run(&["--version"]);
+    assert_eq!((code, &*stderr), (Some(0), ""));
+    assert_eq!(
+        stdout,
+        concat!("procserv-rs ", env!("CARGO_PKG_VERSION"), "\n")
+    );
+
+    let (code, _, stderr) = run(&["", "/bin/true"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(stderr, "procServ: Invalid socket spec ''\n");
+}

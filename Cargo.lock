@@ -1501,7 +1501,6 @@ name = "epics-tools-rs"
 version = "0.38.2"
 dependencies = [
  "chrono",
- "clap",
  "ctor",
  "epics-base-rs",
  "libc",

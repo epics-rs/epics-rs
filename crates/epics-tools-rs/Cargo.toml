@@ -15,8 +15,8 @@ default = ["procserv", "procserv-bin"]
 # fan-out + per-connection readonly flag + restart policy + putlog.
 procserv = []
 
-# Daemon binary `procserv-rs`. Enables CLI parsing + tracing subscriber.
-procserv-bin = ["procserv", "dep:clap", "dep:tracing-subscriber"]
+# Daemon binary `procserv-rs`. Enables the tracing subscriber.
+procserv-bin = ["procserv", "dep:tracing-subscriber"]
 
 [dependencies]
 epics-base-rs = { workspace = true }
@@ -27,7 +27,6 @@ chrono = "0.4"
 thiserror = "2"
 
 # Optional bin-only deps
-clap = { version = "4", features = ["derive"], optional = true }
 tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
 
 # forkpty + signal forwarding. `cfg(unix)` here means "libc and nix are in the

@@ -6,10 +6,8 @@ dumpers, config validators.
 First tenant: **`procserv`** — a pure-Rust port of
 [`epics-modules/procServ`](https://github.com/epics-modules/procServ)
 at `v2.8.0-50-ge106eb8`. PTY-based process supervisor with a multi-client
-telnet console. It takes every C `procServ` option, so wrapper scripts and
-systemd units keep their flags, with one exception: the control endpoint
-must be given with `-P`. C's positional form, `procServ 4051 softIoc ...`,
-is not accepted.
+telnet console. It reads a command line as C `procServ` does, so wrapper
+scripts and systemd units run with only the name of the binary changed.
 
 Host platforms only, and `build.rs` owns that decision as an allowlist
 (`PROCSERV_HOST_TARGETS`: linux, macos, the four BSDs, solaris, illumos,
@@ -60,7 +58,7 @@ cargo build -p epics-tools-rs --release --bin procserv-rs
 
 The default features (`procserv`, `procserv-bin`) already pull in the
 binary; no extra `--features` flag is needed. To use the library only
-without the CLI dependencies (`clap`, `tracing-subscriber`):
+without the CLI dependency (`tracing-subscriber`):
 
 ```toml
 [dependencies]
@@ -69,11 +67,13 @@ epics-tools-rs = { version = "0.36", default-features = false, features = ["proc
 
 ## Run
 
-`procserv-rs` mirrors the C `procServ` flag surface. Common shapes:
+The command line is C's: `procserv-rs [options] -P <endpoint>... <command>
+<args...>`, or `procserv-rs [options] <endpoint> <command> <args...>` when no
+option names a control endpoint. Common shapes:
 
 ```bash
 # Foreground, port 4051, supervising a softIoc
-procserv-rs -f -P 4051 -- softIoc -d my.db
+procserv-rs -f 4051 softIoc -d my.db
 
 # Daemonized with log/pid/info files
 procserv-rs -P 4051 \
@@ -90,7 +90,11 @@ procserv-rs -f -P 4051 --allow -- softIoc -d my.db
 procserv-rs -f --unixpath /tmp/ioc.sock -- softIoc -d my.db
 ```
 
-Everything after `--` is the child program and its argv.
+The options end at the first argument that is not one, or at a `--`: what
+follows, options included, is the child's. A long option may be shortened to
+any beginning no other option shares, and the last of a repeated option holds,
+except that each `-P` adds an endpoint. A usage error exits 1, and an endpoint
+that cannot be bound exits with its errno (98 for a port in use).
 
 ### Flags
 
@@ -127,6 +131,7 @@ Everything after `--` is the child program and its argv.
 
 Not in C: `--unixpath`, `--max-restarts` and `--restart-window`, and the
 short forms `-S`, `-F`, `-N`, `-T`, `-C` and `-K`, which C spells long only.
+A shortened long option means what it means in C, so `--rest` is `--restrict`.
 
 ### Connecting to the console
 
@@ -187,7 +192,7 @@ hands them over with `ProcServ::with_prebound`, which is what the binary does so
 a bind failure fail-fasts before `fork_and_go`; library use as above lets `run`
 bind them.
 
-`cargo nextest run -p epics-tools-rs` runs 173 tests, the e2e ones over
+`cargo nextest run -p epics-tools-rs` runs its tests, the e2e ones over
 a real socket against a real `/bin/cat`.
 
 ## Architecture

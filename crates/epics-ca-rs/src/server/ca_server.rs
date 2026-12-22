@@ -16,6 +16,7 @@ use epics_base_rs::runtime::net::cas_server_port;
 use epics_base_rs::runtime::task::BlockingBridge;
 use epics_base_rs::server::record::Record;
 use epics_base_rs::types::EpicsValue;
+use parking_lot::Mutex;
 
 use super::acf_reload::{AcfReload, Load};
 #[cfg(feature = "experimental-rust-tls")]
@@ -1038,8 +1039,7 @@ impl CaServer {
         // will drive the sockets `run` starts.
         let runtime = tokio::runtime::Handle::try_current()
             .expect("CaServer::run is awaited on the runtime its listeners bind sockets to");
-        let (exiting, left) = leave_at_exit();
-        let (mut started, left_writes) = Started::new(runtime, self.audit.clone(), left);
+        let (started, left_writes, exiting) = Started::new(runtime, self.audit.clone());
         tokio::pin!(stop);
 
         // Drain coordination — shared between the TCP listener
@@ -1081,7 +1081,6 @@ impl CaServer {
             (false, RunEnd::Ended(_)) => RunEnd::Exiting,
             (false, end) => end,
         };
-        started.stop().await;
         match end {
             RunEnd::Ended(ended) => ended,
             RunEnd::Told => Ok(()),
@@ -1101,7 +1100,7 @@ impl CaServer {
     /// stops the server.
     async fn serve(
         &self,
-        started: &mut Started,
+        started: &Started,
         left_writes: tcp::LeftWrites,
         drain: Arc<std::sync::atomic::AtomicBool>,
     ) -> CaResult<()> {
@@ -1222,14 +1221,13 @@ impl CaServer {
 
         let udp_cfg = addr_list::from_env()?;
 
-        // mDNS announce: held for the lifetime of run(). Drops when
-        // the function returns, deregistering us from the network.
+        // mDNS announce, withdrawn when the run ends.
         // The announced port is the UDP search port: a client adds the
         // discovered address to its SEARCH destinations, so a TCP port
         // announced here is searched on a socket nothing listens on
         // whenever the two differ (`port(0)`, or a split configuration).
         #[cfg(feature = "discovery")]
-        let _mdns = if let Some(ref instance) = self.mdns_instance {
+        if let Some(ref instance) = self.mdns_instance {
             match crate::discovery::MdnsBackend::announce_helper(
                 instance,
                 self.port,
@@ -1239,16 +1237,15 @@ impl CaServer {
                     tracing::info!(instance = %instance, port = self.port,
                         "mDNS announce active");
                     metrics::counter!("ca_server_mdns_announces_total").increment(1);
-                    Some(announcer)
+                    if let Some(going) = &mut *started.going.lock() {
+                        going.mdns = Some(announcer);
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, "mDNS announce failed; continuing without it");
-                    None
                 }
             }
-        } else {
-            None
-        };
+        }
         #[cfg(not(feature = "discovery"))]
         if self.mdns_instance.is_some() {
             tracing::warn!(
@@ -1257,10 +1254,9 @@ impl CaServer {
             );
         }
 
-        // RFC 2136 dynamic DNS UPDATE — held for run() lifetime.
-        // Drop sends DELETE updates to clean up the records.
+        // RFC 2136 dynamic DNS UPDATE, withdrawn when the run ends.
         #[cfg(feature = "discovery-dns-update")]
-        let _dns_updater = if let Some(ref reg) = self.dns_update {
+        if let Some(ref reg) = self.dns_update {
             // The configured port may differ from the actual listening
             // port (e.g. when binding 0 for ephemeral). Patch the
             // registration with the UDP search `port` before sending: a
@@ -1268,16 +1264,17 @@ impl CaServer {
             let mut reg = reg.clone();
             reg.port = self.port;
             match crate::discovery::DnsUpdater::register(reg).await {
-                Ok(updater) => Some(updater),
+                Ok(updater) => {
+                    if let Some(going) = &mut *started.going.lock() {
+                        going.leaving.dns = Some(updater);
+                    }
+                }
                 Err(e) => {
                     tracing::warn!(error = %e,
                         "RFC 2136 dynamic DNS registration failed; continuing");
-                    None
                 }
             }
-        } else {
-            None
-        };
+        }
         #[cfg(not(feature = "discovery-dns-update"))]
         {
             // No-op when feature is off.
@@ -1436,62 +1433,111 @@ async fn exit_signal(
 
 /// Everything one [`CaServer::run`] starts in the background. Dropping it
 /// stops all of it, so a run that ends, fails part-way or is itself dropped
-/// leaves no task behind.
+/// leaves no task behind. So do the exit callbacks of the process, which may
+/// run on the very task that polls the run.
 struct Started {
     runtime: tokio::runtime::Handle,
+    /// `None` once the run has ended.
+    going: Arc<Mutex<Option<Going>>>,
+    /// Closes when [`Leaving`] is done.
+    left: tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+}
+
+/// What a run has going, taken by whoever ends it.
+struct Going {
+    runtime: tokio::runtime::Handle,
+    /// Closes when the exit callbacks end the run, which may be going on in
+    /// another thread.
+    running: tokio::sync::oneshot::Sender<std::convert::Infallible>,
     tasks: Vec<tokio::task::AbortHandle>,
-    /// Taken when the run ends.
-    leaving: Option<Leaving>,
+    #[cfg(feature = "discovery")]
+    mdns: Option<crate::discovery::MdnsAnnouncer>,
+    leaving: Leaving,
+}
+
+impl Going {
+    /// Stop it all. The leaving is a task of its own, so whoever gives up on
+    /// the run does not cut it short.
+    fn end(self) {
+        // Before the tasks, or the run would report them as failed.
+        drop(self.running);
+        for task in self.tasks {
+            task.abort();
+        }
+        #[cfg(feature = "discovery")]
+        drop(self.mdns);
+        self.runtime.spawn(self.leaving.finish());
+    }
 }
 
 impl Started {
+    /// The third value closes when the exit callbacks end the run.
     fn new(
         runtime: tokio::runtime::Handle,
         audit: Option<crate::audit::AuditLogger>,
-        left: std::sync::mpsc::Sender<std::convert::Infallible>,
-    ) -> (Self, tcp::LeftWrites) {
+    ) -> (
+        Self,
+        tcp::LeftWrites,
+        tokio::sync::oneshot::Receiver<std::convert::Infallible>,
+    ) {
         let (left_writes, all_logged) = tcp::LeftWrites::new();
-        let started = Self {
-            runtime,
+        let (running, exiting) = tokio::sync::oneshot::channel();
+        let (left_at_exit, all_left) = std::sync::mpsc::channel();
+        let (left_run, left) = tokio::sync::oneshot::channel();
+        let going = Arc::new(Mutex::new(Some(Going {
+            runtime: runtime.clone(),
+            running,
             tasks: Vec::new(),
-            leaving: Some(Leaving {
+            #[cfg(feature = "discovery")]
+            mdns: None,
+            leaving: Leaving {
                 all_logged,
                 audit,
-                _left: left,
-            }),
+                #[cfg(feature = "discovery-dns-update")]
+                dns: None,
+                _left: (left_at_exit, left_run),
+            },
+        })));
+        end_at_exit(&runtime, going.clone(), all_left);
+        let started = Self {
+            runtime,
+            going,
+            left,
         };
-        (started, left_writes)
+        (started, left_writes, exiting)
     }
 
     fn spawn<T: Send + 'static>(
-        &mut self,
+        &self,
         task: impl std::future::Future<Output = T> + Send + 'static,
     ) -> tokio::task::JoinHandle<T> {
         let handle = self.runtime.spawn(task);
-        self.tasks.push(handle.abort_handle());
+        match &mut *self.going.lock() {
+            Some(going) => going.tasks.push(handle.abort_handle()),
+            None => handle.abort(),
+        }
         handle
     }
 
-    /// Stop it all. The leaving is a task of its own, so whoever gives up on
-    /// the run does not cut it short.
-    fn end(&mut self) -> Option<tokio::task::JoinHandle<()>> {
-        for task in self.tasks.drain(..) {
-            task.abort();
+    /// Stop it all and wait until it has left. False when the exit callbacks
+    /// have ended the run.
+    async fn stop(mut self) -> bool {
+        let going = self.going.lock().take();
+        let by_this = going.is_some();
+        if let Some(going) = going {
+            going.end();
         }
-        let leaving = self.leaving.take()?;
-        Some(self.runtime.spawn(leaving.finish()))
-    }
-
-    async fn stop(mut self) {
-        if let Some(left) = self.end() {
-            let _ = left.await;
-        }
+        let _ = (&mut self.left).await;
+        by_this
     }
 }
 
 impl Drop for Started {
     fn drop(&mut self) {
-        self.end();
+        let going = self.going.lock().take();
+        if let Some(going) = going {
+            going.end();
+        }
     }
 }
 
@@ -1499,7 +1545,7 @@ impl Drop for Started {
 enum RunEnd {
     /// The server did, or it was told to.
     Ended(CaResult<()>),
-    /// The process is ending; see [`leave_at_exit`].
+    /// The process is ending; see [`end_at_exit`].
     Exiting,
     Signal(ExitSignal),
 }
@@ -1510,8 +1556,13 @@ struct Leaving {
     /// See [`tcp::LeftWrites::new`].
     all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
     audit: Option<crate::audit::AuditLogger>,
-    /// Closes when this is done; see [`leave_at_exit`].
-    _left: std::sync::mpsc::Sender<std::convert::Infallible>,
+    #[cfg(feature = "discovery-dns-update")]
+    dns: Option<crate::discovery::DnsUpdater>,
+    /// Close when this is done, for [`end_at_exit`] and [`Started::stop`].
+    _left: (
+        std::sync::mpsc::Sender<std::convert::Infallible>,
+        tokio::sync::oneshot::Sender<std::convert::Infallible>,
+    ),
 }
 
 impl Leaving {
@@ -1520,6 +1571,8 @@ impl Leaving {
     const LOGGED_WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
     async fn finish(mut self) {
+        #[cfg(feature = "discovery-dns-update")]
+        drop(self.dns.take());
         let logged = async {
             let _ = self.all_logged.recv().await;
             if let Some(audit) = &self.audit {
@@ -1538,26 +1591,27 @@ impl Leaving {
     }
 }
 
-/// Have the exit callbacks end a run that is still going, and wait until it
-/// has left. Gives the run what tells it to end, and what it closes once it
-/// has left.
-fn leave_at_exit() -> (
-    tokio::sync::oneshot::Receiver<std::convert::Infallible>,
-    std::sync::mpsc::Sender<std::convert::Infallible>,
+/// Have the exit callbacks end the run if it is still `going`, and wait until
+/// `all_left` closes.
+fn end_at_exit(
+    runtime: &tokio::runtime::Handle,
+    going: Arc<Mutex<Option<Going>>>,
+    all_left: std::sync::mpsc::Receiver<std::convert::Infallible>,
 ) {
-    let (running, exiting) = tokio::sync::oneshot::channel();
-    let (left, all_left) = std::sync::mpsc::channel();
+    let only_thread = (runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread)
+        .then(|| std::thread::current().id());
     epics_base_rs::runtime::exit::at_exit("CA server", move || {
-        drop(running);
-        // A runtime with one thread, this one, cannot get the run any further
-        // while this waits.
-        let on_the_only_thread = tokio::runtime::Handle::try_current()
-            .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::CurrentThread);
-        if !on_the_only_thread {
-            let _ = all_left.recv_timeout(2 * Leaving::LOGGED_WITHIN);
+        let going = going.lock().take();
+        if let Some(going) = going {
+            going.end();
+        }
+        // The only thread that gets the run any further cannot wait for it.
+        if only_thread != Some(std::thread::current().id()) {
+            epics_base_rs::runtime::task::run_blocking(|| {
+                let _ = all_left.recv_timeout(2 * Leaving::LOGGED_WITHIN);
+            });
         }
     });
-    (exiting, left)
 }
 
 #[cfg(feature = "experimental-rust-tls")]
@@ -1909,6 +1963,71 @@ mod bind_sockets_tests {
         let (tcp, udp) = bind_sockets(0, 0).await.expect("127.0.0.1 serves");
         assert_eq!(udp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);
         assert_eq!(tcp.interfaces(), [std::net::Ipv4Addr::LOCALHOST]);
+    }
+}
+
+#[cfg(test)]
+#[cfg(tokio_backend)]
+mod told_to_stop_tests {
+    use super::*;
+    use crate::audit::{AuditEvent, AuditLogger, AuditSink, AuditWriter};
+    use epics_base_rs::server::db_server::{serving_mark, serving_or_ended};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Run `server`, and tell it to stop as the exit callbacks run.
+    async fn stop_at_exit(server: CaServerBuilder) {
+        let server = server.port(0).tcp_port(0).build().await;
+        let server = server.unwrap();
+        let mark = serving_mark([crate::server::RSRV_SERVER]);
+        let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        let run = server.run_until(async { drop(stopped.await) });
+        let mut run = std::pin::pin!(run);
+        assert!(serving_or_ended(&mark, &mut run).await.is_none());
+        drop(serving);
+        epics_base_rs::runtime::exit::call_at_exits();
+        run.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn as_the_exit_callbacks_run_it_ends() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+            return;
+        }
+        stop_at_exit(CaServer::builder()).await;
+    }
+
+    struct SlowDisk(Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl AuditWriter for SlowDisk {
+        async fn write_line(&self, _line: &str) {
+            // not-a-wait: the time the disk takes
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn as_the_exit_callbacks_run_it_writes_its_audit_log() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1")]) {
+            return;
+        }
+        let written = Arc::new(AtomicBool::new(false));
+        let audit = AuditLogger::new(
+            &epics_base_rs::runtime::task::Reactor::current().unwrap(),
+            AuditSink::Custom(Box::new(SlowDisk(written.clone()))),
+        );
+        audit.log(AuditEvent {
+            event: "caput",
+            peer: "",
+            user: "",
+            host: "",
+            pv: "",
+            value: "",
+            result: "",
+        });
+        stop_at_exit(CaServer::builder().audit(audit)).await;
+        assert!(written.load(Ordering::SeqCst));
     }
 }
 

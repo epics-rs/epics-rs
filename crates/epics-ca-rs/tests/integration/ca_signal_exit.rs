@@ -351,9 +351,13 @@ mod registered_in_dns {
         }
     }
 
-    /// The child: `server`, registered with the parent's DNS server. Its exit
-    /// callback ends when the parent says so.
-    async fn serve_registered(server: CaServerBuilder) -> epics_base_rs::error::CaResult<()> {
+    /// The child: `server`, registered with the parent's DNS server, and once
+    /// it serves `then` on the task that runs it. Its exit callback ends when
+    /// the parent says so.
+    async fn serve_registered(
+        server: CaServerBuilder,
+        then: impl FnOnce(),
+    ) -> epics_base_rs::error::CaResult<()> {
         epics_base_rs::runtime::exit::at_exit("ca_signal_exit", || {
             let _ = std::io::stdin().read_line(&mut String::new());
             println!("{AT_EXIT}");
@@ -373,12 +377,17 @@ mod registered_in_dns {
             return ended;
         }
         println!("{SERVING}");
+        then();
         run.await
     }
 
-    /// End the child with SIGTERM, letting its exit callback end only once
-    /// the records are deleted.
-    fn stopped_by_sigterm(test: &str, drain: Option<&str>) {
+    /// `end` the child, letting its exit callback end only once the records
+    /// are deleted.
+    fn unregistered(
+        test: &str,
+        drain: Option<&str>,
+        end: impl FnOnce(&mut Ioc),
+    ) -> (Ioc, Receiver<String>) {
         let (dns, deleted) = dns();
         let (mut child, rx) = spawn_child_with(test, drain, None, &[(DNS, dns.to_string())]);
         loop {
@@ -389,24 +398,29 @@ mod registered_in_dns {
                 break;
             }
         }
-        kill(&mut child, libc::SIGTERM);
+        end(&mut child);
 
         let mut left = vec![RecordType::SRV, RecordType::TXT, RecordType::PTR];
         while !left.is_empty() {
             let types = deleted
                 .recv_timeout(fact_budget::FACT_BUDGET)
-                .unwrap_or_else(|_| panic!("still registered after the signal: {left:?}"));
+                .unwrap_or_else(|_| panic!("still registered after the end: {left:?}"));
             left.retain(|t| !types.contains(t));
         }
         let stdin = child.0.process().stdin.as_mut().unwrap();
         writeln!(stdin).unwrap();
+        (child, rx)
+    }
+
+    fn stopped_by_sigterm(test: &str, drain: Option<&str>) {
+        let (child, rx) = unregistered(test, drain, |child| kill(child, libc::SIGTERM));
         killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(5));
     }
 
     #[epics_base_rs::epics_test]
     async fn a_server_run_alone_unregisters() {
         if own_process::is_child() {
-            serve_registered(CaServer::builder().port(0).tcp_port(0))
+            serve_registered(CaServer::builder().port(0).tcp_port(0), || ())
                 .await
                 .unwrap();
             unreachable!("the server never stops");
@@ -415,6 +429,26 @@ mod registered_in_dns {
             "ca_signal_exit::registered_in_dns::a_server_run_alone_unregisters",
             None,
         );
+    }
+
+    #[test]
+    fn a_server_whose_own_task_exits_unregisters() {
+        if own_process::is_child() {
+            with_a_write_open::child(async {
+                serve_registered(CaServer::builder().port(0).tcp_port(0), || {
+                    epics_base_rs::runtime::exit::exit(3)
+                })
+                .await
+                .unwrap();
+            });
+        }
+        let (mut child, _rx) = unregistered(
+            "ca_signal_exit::registered_in_dns::a_server_whose_own_task_exits_unregisters",
+            None,
+            |_| (),
+        );
+        let status = ended(&mut child, fact_budget::FACT_BUDGET).expect("the IOC outlived its end");
+        assert_eq!(status.code(), Some(3), "{status:?}");
     }
 
     #[epics_base_rs::epics_test]
@@ -428,7 +462,7 @@ mod registered_in_dns {
                         config.autosave_config,
                         config.autosave_manager,
                     );
-                    serve_registered(server.port(0).tcp_port(0)).await
+                    serve_registered(server.port(0).tcp_port(0), || ()).await
                 })
                 .await
                 .unwrap();
@@ -513,12 +547,11 @@ mod with_a_write_open {
     /// Run `server` until a line comes in, and end the process from the task
     /// that runs it.
     pub(super) async fn exit_from_the_task_of(server: CaServer) {
-        let line = epics_base_rs::runtime::task::spawn_blocking(|| {
-            std::io::stdin().read_line(&mut String::new())
-        });
+        // `select!` drops a run it owns before it exits.
+        let mut run = std::pin::pin!(server.run());
         tokio::select! {
-            ended = server.run() => panic!("{ended:?}"),
-            _ = line => exit::exit(3),
+            ended = &mut run => panic!("{ended:?}"),
+            () = a_line_comes_in() => exit::exit(3),
         }
     }
 
@@ -558,9 +591,26 @@ mod with_a_write_open {
         }
     }
 
-    /// Leave the child with a write open, `end` it, and check its audit log
-    /// and how it ended.
+    /// Leave the child with a write open, `end` it, and check how it ended and
+    /// that its audit log tells of the write.
     fn check(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
+        let rest = ended_with_a_write_open(test, end, ended_by);
+        let puts: Vec<_> = rest
+            .iter()
+            .filter(|line| line.contains("\"ev\":\"caput\""))
+            .collect();
+        assert!(
+            matches!(&puts[..], [put] if put.contains("\"result\":\"unknown\"")),
+            "{rest:?}"
+        );
+    }
+
+    /// What the child printed from its `end` on.
+    fn ended_with_a_write_open(
+        test: &str,
+        end: fn(&mut Ioc),
+        ended_by: fn(ExitStatus) -> bool,
+    ) -> Vec<String> {
         let (mut child, rx) = spawn_child(test, None, None);
         let port = line_with(&rx, PORT);
         let (_, port) = port.split_once(PORT).unwrap();
@@ -578,15 +628,8 @@ mod with_a_write_open {
         let status = ended_within_the_budget(&mut child);
         assert!(ended_by(status), "{status:?}");
         let rest: Vec<String> = rx.iter().collect();
-        let puts: Vec<_> = rest
-            .iter()
-            .filter(|line| line.contains("\"ev\":\"caput\""))
-            .collect();
-        assert!(
-            matches!(&puts[..], [put] if put.contains("\"result\":\"unknown\"")),
-            "{rest:?}"
-        );
         assert!(rest.iter().any(|line| line.contains(AT_EXIT)), "{rest:?}");
+        rest
     }
 
     pub(super) fn ended_within_the_budget(child: &mut Ioc) -> ExitStatus {
@@ -655,24 +698,99 @@ mod with_a_write_open {
         );
     }
 
-    /// The IOC's exit code is the caller's, not that of a `main` that returns
-    /// because its server stopped.
+    pub(super) fn exit_on_a_line() -> ! {
+        let _ = std::io::stdin().read_line(&mut String::new());
+        exit::exit(3)
+    }
+
+    pub(super) fn a_line(child: &mut Ioc) {
+        writeln!(child.0.process().stdin.as_mut().unwrap()).unwrap();
+    }
+
+    /// The caller's status, not that of a `main` that returns because its
+    /// server stopped.
+    pub(super) fn by_exit(status: ExitStatus) -> bool {
+        status.code() == Some(3)
+    }
+
     #[test]
     fn a_thread_exits_the_process() {
         if own_process::is_child() {
             child(async {
                 let server = auditing(CaServer::builder()).await;
-                std::thread::spawn(|| {
-                    let _ = std::io::stdin().read_line(&mut String::new());
+                std::thread::spawn(|| exit_on_a_line());
+                server.run().await.unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_write_open::a_thread_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn the_only_worker_exits_the_process() {
+        if own_process::is_child() {
+            child_on(1, async {
+                let server = auditing(CaServer::builder()).await;
+                tokio::spawn(async {
+                    a_line_comes_in().await;
                     exit::exit(3)
                 });
                 saving().await.run().await.unwrap();
             });
         }
         check(
-            "ca_signal_exit::with_a_write_open::a_thread_exits_the_process",
-            |child| writeln!(child.0.process().stdin.as_mut().unwrap()).unwrap(),
-            |status| status.code() == Some(3),
+            "ca_signal_exit::with_a_write_open::the_only_worker_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn the_task_of_the_server_exits_the_process() {
+        if own_process::is_child() {
+            child(async {
+                exit_from_the_task_of(auditing(CaServer::builder()).await).await;
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_write_open::the_task_of_the_server_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    #[test]
+    fn a_blocking_task_beside_the_only_thread_exits_the_process() {
+        if own_process::is_child() {
+            child_on_its_only_thread(async {
+                let server = auditing(CaServer::builder()).await;
+                tokio::task::spawn_blocking(|| exit_on_a_line());
+                server.run().await.unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_write_open::\
+             a_blocking_task_beside_the_only_thread_exits_the_process",
+            a_line,
+            by_exit,
+        );
+    }
+
+    /// Nothing can write the audit log then, but the process does end.
+    #[test]
+    fn the_only_thread_exits_the_process() {
+        if own_process::is_child() {
+            child_on_its_only_thread(async {
+                exit_from_the_task_of(auditing(CaServer::builder()).await).await;
+            });
+        }
+        ended_with_a_write_open(
+            "ca_signal_exit::with_a_write_open::the_only_thread_exits_the_process",
+            a_line,
+            by_exit,
         );
     }
 }
@@ -843,17 +961,6 @@ mod with_a_save_under_way {
             .unwrap();
     }
 
-    fn exit_on_a_line() {
-        std::thread::spawn(|| {
-            let _ = std::io::stdin().read_line(&mut String::new());
-            exit::exit(3)
-        });
-    }
-
-    fn a_line(child: &mut Ioc) {
-        writeln!(child.0.process().stdin.as_mut().unwrap()).unwrap();
-    }
-
     #[test]
     fn sigterm_ends_a_server_run_alone() {
         if own_process::is_child() {
@@ -922,14 +1029,14 @@ mod with_a_save_under_way {
     fn a_thread_exits_the_process() {
         if own_process::is_child() {
             child(async {
-                exit_on_a_line();
+                std::thread::spawn(|| exit_on_a_line());
                 saving().await.run().await.unwrap();
             });
         }
         check(
             "ca_signal_exit::with_a_save_under_way::a_thread_exits_the_process",
             a_line,
-            |status| status.code() == Some(3),
+            by_exit,
         );
     }
 
@@ -988,14 +1095,14 @@ mod with_a_save_under_way {
     fn a_thread_exits_a_scripted_ioc() {
         if own_process::is_child() {
             child(async {
-                exit_on_a_line();
+                std::thread::spawn(|| exit_on_a_line());
                 scripted().await;
             });
         }
         check(
             "ca_signal_exit::with_a_save_under_way::a_thread_exits_a_scripted_ioc",
             a_line,
-            |status| status.code() == Some(3),
+            by_exit,
         );
     }
 
@@ -1124,7 +1231,7 @@ mod with_a_save_under_way {
         check_left(
             "ca_signal_exit::with_a_save_under_way::that_never_ends_is_left_by_an_only_worker",
             a_line,
-            |status| status.code() == Some(3),
+            by_exit,
         );
     }
 

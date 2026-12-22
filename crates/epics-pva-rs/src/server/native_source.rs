@@ -26,7 +26,7 @@ use epics_base_rs::server::database::char_view::{
 
 use crate::server_native::source::{MonitorStream, UpstreamMonitor};
 use epics_base_rs::server::database::filters::{
-    ChannelName, FilterChain, db_channel_create, parse_channel_name,
+    ChannelName, FilterChain, db_channel_create_served, split_channel_name,
 };
 use epics_base_rs::server::database::{
     ClientPutStarted, ExistenceGate, Lookup, OpeningHold, OpeningWatch, PvDatabase, PvEntry,
@@ -169,7 +169,7 @@ impl Openings {
         // name finds it: one found here is still to end, and takes `channel`
         // along.
         let mut open = self.0.lock();
-        match db.find_entry_no_resolve(&parse_channel_name(name).record_path) {
+        match db.find_entry_no_resolve(name) {
             Some(target) => {
                 open.insert(channel.clone(), target);
             }
@@ -232,34 +232,30 @@ impl DatabaseSearches {
         }
     }
 
-    /// Leave `name`'s record path to `resolver`, for a later SEARCH to
-    /// find: a resolved simple PV is found by its record path whatever
-    /// filter suffix a channel names
-    /// ([`PvDatabase::has_name_no_resolve`]), so one job serves them all.
-    fn resolve(&self, search: &SearchContext<'_>, resolver: Arc<SearchResolver>, name: &[u8]) {
-        let path = RecordName::from(
-            epics_base_rs::server::database::filters::split_channel_name(name).record_path,
-        );
+    /// Leave `name` to `resolver`, for a later SEARCH to find: one job for
+    /// all the channels it is asked about by that name
+    /// ([`PvDatabase::search_resolver_for`]).
+    fn resolve(&self, search: &SearchContext<'_>, resolver: Arc<SearchResolver>, name: RecordName) {
         let requester = search.requester();
-        let key = (Installed(Arc::clone(&resolver)), path.clone(), requester);
+        let key = (Installed(Arc::clone(&resolver)), name.clone(), requester);
         self.resolving.start(search, key, async move {
-            resolver(path, Some(requester), Lookup::Search).await;
+            resolver(name, Some(requester), Lookup::Search).await;
         });
     }
 }
 
-/// The existence gate's latest answer for each record path and requester,
-/// of the gate installed then: read by every SEARCH of the path the gate
-/// does not answer at once, and refreshed by each answer, one given at once
-/// or one an ask, a [`SearchWork`] job, waited for. One ask of a path for a
-/// requester is under way at a time, its key reserved before the gate is
+/// The existence gate's latest answer for each channel name, as spelled, and
+/// requester, of the gate installed then: read by every SEARCH of the name the
+/// gate does not answer at once, and refreshed by each answer, one given at
+/// once or one an ask, a [`SearchWork`] job, waited for. One ask of a name for
+/// a requester is under way at a time, its key reserved before the gate is
 /// called, so the answers are kept in the order they were asked.
 struct GateAnswers {
     answers: Arc<parking_lot::Mutex<Answers>>,
     asking: SearchWork<(Installed<ExistenceGate>, Asked)>,
 }
 
-/// A record path as one requester asks about it.
+/// A name as one requester asks about it.
 type Asked = (RecordName, SocketAddr);
 
 #[derive(Default)]
@@ -269,6 +265,8 @@ struct Answers {
     latest: HashMap<Asked, bool>,
     /// `latest`'s keys, oldest first.
     order: std::collections::VecDeque<Asked>,
+    /// How many spellings of a record path `latest` admits, where any.
+    admitted: HashMap<Asked, usize>,
 }
 
 impl Answers {
@@ -283,21 +281,55 @@ impl Answers {
         self
     }
 
+    /// What a SEARCH goes by while the gate decides `asked`: its latest
+    /// answer, or, for a filter suffix it has not answered yet, whether it
+    /// admits the name with another. `X$` is no spelling of `X`, but a name
+    /// that may be a PV's own. A create asks it by name either way.
+    fn meanwhile(&self, asked: &Asked) -> bool {
+        self.latest
+            .get(asked)
+            .copied()
+            .unwrap_or_else(|| self.admitted.contains_key(&record_path_of(asked)))
+    }
+
     /// `exists` is `asked`'s latest answer, the oldest dropped when
     /// [`GATE_ANSWERS`] are kept already.
     fn keep(&mut self, asked: Asked, exists: bool) {
-        if let Some(latest) = self.latest.get_mut(&asked) {
-            *latest = exists;
-            return;
+        if !self.latest.contains_key(&asked) {
+            if self.latest.len() >= GATE_ANSWERS
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.set(oldest, None);
+            }
+            self.order.push_back(asked.clone());
         }
-        if self.latest.len() >= GATE_ANSWERS
-            && let Some(oldest) = self.order.pop_front()
-        {
-            self.latest.remove(&oldest);
-        }
-        self.order.push_back(asked.clone());
-        self.latest.insert(asked, exists);
+        self.set(asked, Some(exists));
     }
+
+    /// The one writer of `latest`, which `admitted` counts.
+    fn set(&mut self, asked: Asked, answer: Option<bool>) {
+        use std::collections::hash_map::Entry;
+        let admits = answer == Some(true);
+        if admits != (self.latest.get(&asked) == Some(&true)) {
+            let spellings = self.admitted.entry(record_path_of(&asked));
+            if admits {
+                *spellings.or_default() += 1;
+            } else if let Entry::Occupied(mut left) = spellings {
+                *left.get_mut() -= 1;
+                if *left.get() == 0 {
+                    left.remove();
+                }
+            }
+        }
+        match answer {
+            Some(exists) => self.latest.insert(asked, exists),
+            None => self.latest.remove(&asked),
+        };
+    }
+}
+
+fn record_path_of((name, requester): &Asked) -> Asked {
+    (split_channel_name(name).record_path.into(), *requester)
 }
 
 impl GateAnswers {
@@ -308,38 +340,32 @@ impl GateAnswers {
         }
     }
 
-    /// `gate`'s answer for `path` when it comes at once; otherwise the latest
-    /// it gave, and an ask of it for the next SEARCH. While an ask is under
-    /// way the gate is not called; the latest it gave is read.
+    /// `gate`'s answer for `name` when it comes at once; otherwise what
+    /// [`Answers::meanwhile`] has, and an ask of it for the next SEARCH. While
+    /// an ask is under way the gate is not called.
     fn admits(
         &self,
         search: &SearchContext<'_>,
         gate: Arc<ExistenceGate>,
-        path: RecordName,
+        name: RecordName,
     ) -> bool {
         let requester = search.requester();
         let installed = Installed(Arc::clone(&gate));
-        let asked = (path, requester);
+        let asked = (name, requester);
         let Some(asking) = self.asking.reserve((installed.clone(), asked.clone())) else {
-            let mut answers = self.answers.lock();
-            return answers
-                .of(&installed)
-                .latest
-                .get(&asked)
-                .copied()
-                .unwrap_or(false);
+            return self.answers.lock().of(&installed).meanwhile(&asked);
         };
         let mut answer = gate(asked.0.clone(), Some(requester), Lookup::Search);
         let ready = poll_now(&mut answer);
         let gate = installed;
-        let latest = {
+        let meanwhile = {
             let mut held = self.answers.lock();
             let answers = held.of(&gate);
             if let std::task::Poll::Ready(exists) = ready {
                 answers.keep(asked, exists);
                 return exists;
             }
-            answers.latest.get(&asked).copied()
+            answers.meanwhile(&asked)
         };
         let answers = Arc::clone(&self.answers);
         asking.run(search, async move {
@@ -349,10 +375,10 @@ impl GateAnswers {
                 answers.keep(asked, exists);
             }
         });
-        latest.unwrap_or(false)
+        meanwhile
     }
 
-    /// The paths the gate is being asked about.
+    /// The names the gate is being asked about.
     #[cfg(test)]
     fn asking(&self) -> usize {
         self.asking.running()
@@ -381,7 +407,7 @@ impl PvDatabaseSource {
             // [`NativeChannel`]).
             let ch = channel_for(&db, &cache, &name, peer)?;
             let (snap, nsec_mask) =
-                channel_snapshot(&db, &ch.cn, &ch.value_filters, Some(peer)).await?;
+                channel_snapshot(&db, &name, &ch.cn, &ch.value_filters, Some(peer)).await?;
             Some((ch, snap, nsec_mask))
         }
     }
@@ -415,7 +441,7 @@ impl PvDatabaseSource {
         let property_filters = &ch.property_filters;
         // A mailbox SharedPV posts a wholly-assigned value and has no
         // record events to classify — keep the unmarked default.
-        let rec = match channel_entry(&db, cn, Some(peer)).await? {
+        let rec = match channel_entry(&db, &name, cn, Some(peer)).await? {
             PvEntry::Record(rec) => rec,
             PvEntry::Simple(pv) => {
                 let updates = mailbox_updates(pv).await;
@@ -538,11 +564,10 @@ impl PvDatabaseSource {
                 // so the name is resolved the same way every operation on
                 // it resolves it; a `$` or filter-suffixed name used to miss
                 // the record entirely and fall through to DEFAULT/ASL 0.
-                resolve_channel(&db, &pv_name)
-                    .and_then(|(cn, _filters)| {
-                        Some(db.get_record(&cn.record)?.access_security(&cn.field))
-                    })
-                    .unwrap_or_else(|| ("DEFAULT".to_string(), 0))
+                match db_channel_create_served(&db, &pv_name) {
+                    Ok((PvEntry::Record(rec), channel)) => rec.access_security(&channel.name.field),
+                    _ => ("DEFAULT".to_string(), 0),
+                }
             })
         });
         match acl_version {
@@ -1368,14 +1393,14 @@ fn read_leaves(snap: &Snapshot, is_value_field: bool) -> Vec<String> {
 /// The one place a raw channel name becomes a record, a field and a
 /// [`FilterChain`], so every operation on the channel — create, read, put,
 /// monitor and the ASG lookup — agrees on what it addressed. It is
-/// C's `dbChannelCreate` ([`db_channel_create`]), whose NULL pvxs answers
+/// C's `dbChannelCreate` ([`db_channel_create_served`]), whose NULL pvxs answers
 /// at create. `{}` is a valid no-filter request and yields an empty chain.
 ///
 /// Filters are read-side. C runs the pre/post chains from `dbChannelGet`
 /// and from the event queue, never from `dbChannelPut`, so the PUT path
 /// resolves the name and drops the chain on the floor.
 fn resolve_channel(db: &PvDatabase, name: &[u8]) -> Option<(ChannelName, FilterChain)> {
-    let channel = db_channel_create(db, name).ok()?;
+    let (_, channel) = db_channel_create_served(db, name).ok()?;
     Some((channel.name, channel.chain))
 }
 
@@ -1391,11 +1416,13 @@ fn resolve_channel(db: &PvDatabase, name: &[u8]) -> Option<(ChannelName, FilterC
 /// it filtered.
 async fn channel_entry(
     db: &PvDatabase,
+    name: &[u8],
     cn: &ChannelName,
     peer: Option<SocketAddr>,
 ) -> Option<PvEntry> {
-    let entry = db.find_entry_from(&cn.record_path, peer).await?;
-    if cn.json_suffix.is_some() && matches!(entry, PvEntry::Simple(_)) {
+    let (entry, read) = db.channel_entry_from(name, peer).await?;
+    // Read otherwise, `name` is no longer what the channel was created to.
+    if read != *cn || cn.json_suffix.is_some() && matches!(entry, PvEntry::Simple(_)) {
         return None;
     }
     Some(entry)
@@ -1404,7 +1431,7 @@ async fn channel_entry(
 #[cfg(test)]
 async fn snapshot_for(db: &PvDatabase, name: &[u8]) -> Option<Snapshot> {
     let (cn, filters) = resolve_channel(db, name)?;
-    channel_snapshot(db, &cn, &filters, None)
+    channel_snapshot(db, name, &cn, &filters, None)
         .await
         .map(|(snap, _)| snap)
 }
@@ -1426,11 +1453,12 @@ async fn snapshot_for(db: &PvDatabase, name: &[u8]) -> Option<Snapshot> {
 /// the serving step alone: the snapshot keeps the raw stamp the chain read.
 async fn channel_snapshot(
     db: &PvDatabase,
+    name: &[u8],
     cn: &ChannelName,
     filters: &FilterChain,
     peer: Option<SocketAddr>,
 ) -> Option<(Snapshot, u64)> {
-    let mut snap = match channel_entry(db, cn, peer).await? {
+    let mut snap = match channel_entry(db, name, cn, peer).await? {
         // A mailbox SharedPV has no field to address; `$` re-views a
         // string as a character array, so it is the same value and only
         // the eligibility gate applies (C `dbChannel.c:486-505`).
@@ -1620,12 +1648,12 @@ fn record_channel_desc(
 /// from its address and takes no lock, as `onCreate` takes none.
 async fn channel_desc(db: &PvDatabase, name: &[u8], peer: Option<SocketAddr>) -> Option<FieldDesc> {
     let (cn, filters) = resolve_channel(db, name)?;
-    if let PvEntry::Record(rec) = channel_entry(db, &cn, peer).await? {
+    if let PvEntry::Record(rec) = channel_entry(db, name, &cn, peer).await? {
         let addr = ChannelAddr::of(db, &rec, &cn.field)?;
         let render = record_channel_render(&addr, &cn, &filters)?;
         return Some(record_channel_desc(&addr, render, &filters));
     }
-    let (snap, _) = channel_snapshot(db, &cn, &filters, peer).await?;
+    let (snap, _) = channel_snapshot(db, name, &cn, &filters, peer).await?;
     Some(snapshot_to_field_desc(&snap))
 }
 
@@ -1759,14 +1787,14 @@ impl ChannelSource for PvDatabaseSource {
     /// finish, each for a later SEARCH to find.
     fn claims(&self, name: &[u8], search: &SearchContext<'_>) -> bool {
         if !self.db.has_name_no_resolve(name) {
-            if let Some(resolver) = self.db.search_resolver() {
+            if let Some((resolver, name)) = self.db.search_resolver_for(name) {
                 self.searches.resolve(search, resolver, name);
             }
             return false;
         }
         match self.db.existence_gate_for(name) {
             None => true,
-            Some((gate, path)) => self.searches.gate.admits(search, gate, path),
+            Some((gate, name)) => self.searches.gate.admits(search, gate, name),
         }
     }
 
@@ -1794,7 +1822,7 @@ impl ChannelSource for PvDatabaseSource {
         let name = RecordName::from(name);
         async move {
             let (cn, filters) = resolve_channel(&db, &name)?;
-            let (snap, nsec_mask) = channel_snapshot(&db, &cn, &filters, None).await?;
+            let (snap, nsec_mask) = channel_snapshot(&db, &name, &cn, &filters, None).await?;
             Some(snapshot_to_pv_field(&snap, nsec_mask))
         }
     }
@@ -1909,7 +1937,7 @@ impl ChannelSource for PvDatabaseSource {
             let Some((cn, filters)) = resolve_channel(&db, &name) else {
                 return Err(OpError::failed(format!("PUT: no such PV '{name}'")));
             };
-            match channel_entry(&db, &cn, None).await {
+            match channel_entry(&db, &name, &cn, None).await {
                 Some(PvEntry::Simple(pv)) => pv.update_snapshot(|held| put_mailbox(held, &value)),
                 // A record-backed channel is an EXTERNAL client put, so it
                 // owes C `dbPutField` (`dbAccess.c:1242-1282`), not `dbPut`:
@@ -1984,7 +2012,7 @@ impl ChannelSource for PvDatabaseSource {
             let name = checked.pv_name().clone();
             let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
             let (cn, filters) = resolve_channel(&db, &name).ok_or_else(no_such_pv)?;
-            let entry = channel_entry(&db, &cn, Some(ctx.peer)).await;
+            let entry = channel_entry(&db, &name, &cn, Some(ctx.peer)).await;
             let rec = match entry.ok_or_else(no_such_pv)? {
                 PvEntry::Record(rec) => rec,
                 PvEntry::Simple(pv) => {
@@ -2034,7 +2062,7 @@ impl ChannelSource for PvDatabaseSource {
             let name = checked.pv_name();
             let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
             let (cn, filters) = resolve_channel(&db, name).ok_or_else(no_such_pv)?;
-            let entry = channel_entry(&db, &cn, Some(ctx.peer)).await;
+            let entry = channel_entry(&db, name, &cn, Some(ctx.peer)).await;
             let rec = match entry.ok_or_else(no_such_pv)? {
                 PvEntry::Record(rec) => rec,
                 PvEntry::Simple(pv) => {
@@ -2111,7 +2139,7 @@ impl ChannelSource for PvDatabaseSource {
             let Some((cn, _filters)) = resolve_channel(&db, &name) else {
                 return Ok(());
             };
-            let entry = channel_entry(&db, &cn, Some(peer)).await;
+            let entry = channel_entry(&db, &name, &cn, Some(peer)).await;
             if !matches!(entry, Some(PvEntry::Record(_))) {
                 return Ok(());
             }
@@ -2208,7 +2236,7 @@ impl PvDatabaseSource {
         let name = RecordName::from(name);
         async move {
             let (cn, filters) = resolve_channel(&db, &name)?;
-            let entry = channel_entry(&db, &cn, peer).await?;
+            let entry = channel_entry(&db, &name, &cn, peer).await?;
             match entry {
                 PvEntry::Simple(pv) => Some(mailbox_updates(pv).await),
                 PvEntry::Record(rec) => {
@@ -4681,6 +4709,372 @@ mod tests {
         assert!(src.claims(b"GATED:PV", &from(allowed)));
         assert!(!src.claims(b"GATED:PV", &from(denied)));
         assert!(db.has_name_no_resolve(b"LAZY:PV"));
+    }
+
+    /// A gate that records the names it is asked about and answers `admits`
+    /// of each after a yield.
+    fn recording_gate(
+        asked: &Arc<parking_lot::Mutex<Vec<RecordName>>>,
+        admits: fn(&[u8]) -> bool,
+    ) -> epics_base_rs::server::database::ExistenceGate {
+        let asked = asked.clone();
+        Arc::new(move |name, _, _| {
+            asked.lock().push(name.clone());
+            Box::pin(async move {
+                epics_base_rs::runtime::task::yield_now().await;
+                admits(&name)
+            })
+        })
+    }
+
+    /// The gate is asked about the name the client gave, on the search and on
+    /// every operation, so one that refuses `X$` refuses it whether or not it
+    /// admits `X`.
+    #[epics_macros_rs::epics_test]
+    async fn the_gate_is_asked_about_the_whole_name() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("TEXT:PV", EpicsValue::String("abc".into()))
+            .await
+            .unwrap();
+        let asked = Arc::default();
+        db.set_existence_gate(recording_gate(&asked, |name| !name.ends_with(b"$")))
+            .await;
+        let src = PvDatabaseSource::new(db);
+        let peer = requester();
+        assert_eq!(
+            served(&src, b"TEXT:PV$", peer).await,
+            Vec::<&str>::new(),
+            "served against the gate"
+        );
+        let whole = RecordName::from("TEXT:PV$");
+        let asked = std::mem::take(&mut *asked.lock());
+        assert!(asked.iter().all(|name| *name == whole), "{asked:?}");
+        assert!(served(&src, b"TEXT:PV", peer).await.contains(&"get"));
+    }
+
+    /// A gate that admits only one of `S$` and `S` has every request on the one
+    /// served as without a gate, and every request on the other refused,
+    /// whether `S$` is the long string of `S` or a PV of its own.
+    #[epics_macros_rs::epics_test]
+    async fn a_gate_admitting_one_of_two_names_is_answered_alike() {
+        for own in [false, true] {
+            let admits: [(&[u8], fn(&[u8]) -> bool); 2] = [
+                (b"TEXT:PV$", |name| name.ends_with(b"$")),
+                (b"TEXT:PV", |name| !name.ends_with(b"$")),
+            ];
+            for (admitted, gate) in admits {
+                let db = Arc::new(PvDatabase::new());
+                let text = || EpicsValue::String("abc".into());
+                db.add_pv("TEXT:PV", text()).await.unwrap();
+                if own {
+                    db.add_pv("TEXT:PV$", text()).await.unwrap();
+                }
+                let src = PvDatabaseSource::new(db.clone());
+                let ungated = served(&src, admitted, requester()).await;
+                assert!(ungated.contains(&"get") && ungated.contains(&"monitor"));
+                db.set_existence_gate(recording_gate(&Arc::default(), gate))
+                    .await;
+                for name in [&b"TEXT:PV$"[..], b"TEXT:PV"] {
+                    let expected = match name == admitted {
+                        true => ungated.clone(),
+                        false => Vec::new(),
+                    };
+                    let served = served(&src, name, requester()).await;
+                    let name = String::from_utf8_lossy(name);
+                    assert_eq!(served, expected, "{name}, `$` its own PV: {own}");
+                }
+            }
+        }
+    }
+
+    /// A trailing `$` belongs to the name of the PV registered with it and is
+    /// the long-string modifier otherwise, on PVA as on CA.
+    #[epics_macros_rs::epics_test]
+    async fn a_dollar_name_is_served_as_ca_serves_it() {
+        use epics_base_rs::server::database::channel_io::{ChannelTarget, channel_create};
+        use epics_base_rs::server::records::{ai::AiRecord, stringin::StringinRecord};
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Serves {
+            Pv(&'static str),
+            Record,
+            Nothing,
+        }
+        use Serves::*;
+        let pvs = ["P:h", "P:h$", "REC.DESC$", "REC.$"];
+        // The PVs registered beside the records, and what then serves a name.
+        let cases: [(&[usize], &[(&str, Serves)]); 5] = [
+            (
+                &[],
+                &[
+                    ("P:h$", Nothing),
+                    ("REC$", Nothing),
+                    ("REC.$", Nothing),
+                    ("REC.VAL$", Nothing),
+                    ("REC.DESC$", Record),
+                    ("TEXT$", Record),
+                    ("TEXT.$", Record),
+                    ("TEXT.VAL$", Record),
+                    ("NONE.$", Nothing),
+                ],
+            ),
+            (&[0], &[("P:h", Pv("P:h")), ("P:h$", Pv("P:h"))]),
+            (&[1], &[("P:h", Nothing), ("P:h$", Pv("P:h$"))]),
+            (&[0, 1], &[("P:h", Pv("P:h")), ("P:h$", Pv("P:h$"))]),
+            (
+                &[2, 3],
+                &[
+                    ("REC.DESC", Record),
+                    ("REC.DESC$", Pv("REC.DESC$")),
+                    ("REC.$", Pv("REC.$")),
+                    ("REC", Record),
+                ],
+            ),
+        ];
+        for (registered, names) in cases {
+            let db = Arc::new(PvDatabase::new());
+            db.add_record("REC", Box::new(AiRecord::new(1.0)))
+                .await
+                .unwrap();
+            db.add_record("TEXT", Box::new(StringinRecord::new("record")))
+                .await
+                .unwrap();
+            for &n in registered {
+                db.add_pv(pvs[n], EpicsValue::String(pvs[n].into()))
+                    .await
+                    .unwrap();
+            }
+            let src = PvDatabaseSource::new(db.clone());
+            for &(name, serves) in names {
+                let what = format!("{name} beside {registered:?}");
+                let ca = channel_create(&db, name.as_bytes(), Some(requester())).await;
+                let ca = match ca.map(|channel| channel.target) {
+                    Ok(ChannelTarget::SimplePv(pv)) => {
+                        let is = |n: &&&str| *pv.name == *n.as_bytes();
+                        Pv(pvs.iter().find(is).unwrap())
+                    }
+                    Ok(ChannelTarget::RecordField { .. }) => Record,
+                    Err(_) => Nothing,
+                };
+                assert_eq!(ca, serves, "CA, {what}");
+
+                let mut ctx = make_ctx("lab-pc1", "op", "ca");
+                ctx.peer = requester();
+                let created = src.has_pv_checked(name.as_bytes(), ctx.clone()).await;
+                assert_eq!(created, serves != Nothing, "{what}");
+                let checked = check_as(&src, name.as_bytes(), &ctx).await;
+                let read = src.get_value_checked(checked, ctx).await;
+                let text = match &read {
+                    Some(PvField::Structure(s)) => match s.get_field("value") {
+                        Some(PvField::Scalar(ScalarValue::String(text))) => Some(text.to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                match serves {
+                    Nothing => assert!(read.is_none(), "{what}"),
+                    Pv(pv) => assert_eq!(text.as_deref(), Some(pv), "{what}"),
+                    // The number, or the `DBR_CHAR` image of the text.
+                    Record => {
+                        assert!(read.is_some(), "{what}");
+                        let of_pv = pvs.iter().any(|pv| text.as_deref() == Some(*pv));
+                        assert!(!of_pv, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A spelling of a PV's name not searched before is claimed by its first
+    /// SEARCH, the gate still deciding, when the gate admits another spelling
+    /// for that requester; the gate's own answer for it holds from then on.
+    #[epics_macros_rs::epics_test]
+    async fn a_new_spelling_is_claimed_while_the_gate_decides_it() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        let asked = Arc::default();
+        db.set_existence_gate(recording_gate(&asked, |name| {
+            !name.ends_with(br#"{"no":{}}"#) && !name.ends_with(br#"{"off":{}}"#)
+        }))
+        .await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        let other = SearchContext::new("127.0.0.2:5076".parse().unwrap(), &reactor);
+        let [bare, first, second, refused, off] = [
+            &b"GATED:PV"[..],
+            br#"GATED:PV.{"dbnd":{"d":1}}"#,
+            br#"GATED:PV.{"arr":{}}"#,
+            br#"GATED:PV.{"no":{}}"#,
+            br#"GATED:PV.{"off":{}}"#,
+        ];
+
+        assert!(!src.claims(refused, &search), "no spelling is admitted yet");
+        settled(&src).await;
+        assert!(!src.claims(first, &search), "no spelling is admitted yet");
+        settled(&src).await;
+        assert!(src.claims(second, &search), "a filter spelling");
+        assert!(src.claims(bare, &search), "the bare name");
+        assert!(src.claims(off, &search), "one the gate will refuse");
+        assert!(!src.claims(second, &other), "another requester");
+        settled(&src).await;
+        assert!(!src.claims(off, &search), "refused since");
+        assert!(!src.claims(refused, &search), "refused before");
+        assert!(src.claims(second, &search));
+        let asked = asked.lock();
+        for name in [bare, first, second, refused, off] {
+            assert!(asked.iter().any(|asked| **asked == *name), "{asked:?}");
+        }
+    }
+
+    /// `X$` may be a PV of its own: its first SEARCH does not go by the gate's
+    /// admission of `X`, nor that of `X` by an admission of `X$`.
+    #[epics_macros_rs::epics_test]
+    async fn an_admission_carries_no_string_view() {
+        use epics_base_rs::server::pv::ProcessVariable;
+        for admitted in ["GATED:PV", "GATED:PV$"] {
+            let db = Arc::new(PvDatabase::new());
+            for name in ["GATED:PV", "GATED:PV$"] {
+                let pv = ProcessVariable::new(name, EpicsValue::String("abc".into()));
+                db.add_simple_pv(pv.under_whole_name()).unwrap();
+            }
+            let asked = Arc::default();
+            db.set_existence_gate(recording_gate(&asked, |_| true))
+                .await;
+            let src = PvDatabaseSource::new(db);
+            let reactor = crate::test_reactor();
+            let search = SearchContext::new(requester(), &reactor);
+            assert!(!src.claims(admitted.as_bytes(), &search));
+            settled(&src).await;
+            assert!(src.claims(admitted.as_bytes(), &search));
+            settled(&src).await;
+            let other = match admitted {
+                "GATED:PV" => "GATED:PV$",
+                _ => "GATED:PV",
+            };
+            assert!(!src.claims(other.as_bytes(), &search), "{admitted}");
+            settled(&src).await;
+            assert!(src.claims(other.as_bytes(), &search), "{admitted}");
+        }
+    }
+
+    /// Another spelling's admission carries a new spelling only while it is
+    /// the gate's latest answer for that spelling.
+    #[epics_macros_rs::epics_test]
+    async fn a_spelling_refused_since_carries_no_new_one() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED:PV", EpicsValue::Double(1.0))
+            .await
+            .unwrap();
+        let open = Arc::new(AtomicBool::new(true));
+        db.set_existence_gate({
+            let open = open.clone();
+            Arc::new(move |_, _, _| {
+                let open = open.clone();
+                Box::pin(async move {
+                    epics_base_rs::runtime::task::yield_now().await;
+                    open.load(Ordering::SeqCst)
+                })
+            })
+        })
+        .await;
+        let src = PvDatabaseSource::new(db);
+        let reactor = crate::test_reactor();
+        let search = SearchContext::new(requester(), &reactor);
+        assert!(!src.claims(b"GATED:PV", &search));
+        settled(&src).await;
+        assert!(src.claims(br#"GATED:PV.{"arr":{}}"#, &search));
+        settled(&src).await;
+        open.store(false, Ordering::SeqCst);
+        for name in [&b"GATED:PV"[..], br#"GATED:PV.{"arr":{}}"#] {
+            assert!(src.claims(name, &search));
+            settled(&src).await;
+            assert!(!src.claims(name, &search));
+            settled(&src).await;
+        }
+        assert!(!src.claims(br#"GATED:PV.{"dbnd":{"d":1}}"#, &search));
+    }
+
+    /// `admitted` is the count of the spellings `latest` admits, for each
+    /// record path that has any, through refusals and evictions.
+    #[test]
+    fn the_admitted_spellings_are_counted() {
+        let mut answers = Answers::default();
+        let requester = requester();
+        let mut step = 1u64;
+        for _ in 0..4 * GATE_ANSWERS {
+            step = step
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let n = (step >> 33) as usize % (2 * GATE_ANSWERS);
+            let name = format!(r#"PV:{}.{{"arr":{{"s":{}}}}}"#, n % 7, n);
+            answers.keep((name.as_str().into(), requester), step >> 62 != 0);
+        }
+        assert_eq!(answers.latest.len(), GATE_ANSWERS);
+        assert_eq!(answers.order.len(), GATE_ANSWERS);
+        let mut counted = HashMap::new();
+        for (asked, _) in answers.latest.iter().filter(|(_, exists)| **exists) {
+            *counted.entry(record_path_of(asked)).or_insert(0) += 1;
+        }
+        assert_eq!(answers.admitted, counted);
+        for n in 0..GATE_ANSWERS {
+            answers.keep((format!("OTHER:{n}").as_str().into(), requester), false);
+        }
+        assert!(answers.admitted.is_empty(), "{:?}", answers.admitted);
+    }
+
+    /// A proxy's resolver is asked about the name the client gave, and the PV
+    /// it registers under that whole name serves the channel, which stays open
+    /// until that PV ends; a resolver of record paths is asked for the path.
+    #[epics_macros_rs::epics_test]
+    async fn a_proxys_resolver_is_asked_about_the_whole_name() {
+        use epics_base_rs::server::database::SearchResolver;
+        use epics_base_rs::server::pv::ProcessVariable;
+        for (name, whole_names, resolved) in [
+            ("LAZY:PV$", true, "LAZY:PV$"),
+            (r#"LAZY:PV.{"arr":{}}"#, true, r#"LAZY:PV.{"arr":{}}"#),
+            (r#"LAZY:PV.{"arr":{}}"#, false, "LAZY:PV"),
+        ] {
+            let db = Arc::new(PvDatabase::new());
+            let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let resolver: SearchResolver = {
+                let (db, asked) = (db.clone(), asked.clone());
+                Arc::new(move |name, _, _| {
+                    asked.lock().push(name.clone());
+                    let mut pv = ProcessVariable::new(name, EpicsValue::String("abc".into()));
+                    if whole_names {
+                        pv = pv.under_whole_name();
+                    }
+                    let added = db.add_simple_pv(pv).is_ok();
+                    Box::pin(std::future::ready(added))
+                })
+            };
+            if whole_names {
+                db.set_whole_name_resolver(resolver).await;
+            } else {
+                db.set_search_resolver(resolver).await;
+            }
+            let src = PvDatabaseSource::new(db.clone());
+            let reactor = crate::test_reactor();
+            let search = SearchContext::new(requester(), &reactor);
+            let name = name.as_bytes();
+            assert!(!src.claims(name, &search));
+            settled(&src).await;
+            assert!(src.claims(name, &search), "{whole_names}");
+            assert_eq!(*asked.lock(), [RecordName::from(resolved)]);
+            let served = served(&src, name, requester()).await;
+            assert_eq!(served.contains(&"get"), whole_names, "{served:?}");
+
+            let mut ctx = make_ctx("lab-pc1", "op", "ca");
+            ctx.peer = requester();
+            let (close, mut closed) = tokio::sync::mpsc::unbounded_channel();
+            src.notify_channel_open(name, &ctx, &ChannelControl::new(1, close));
+            assert!(closed.try_recv().is_err(), "closed at its open");
+            assert!(db.remove_simple_pv(resolved).await.is_some());
+            assert!(closed.try_recv().is_ok(), "open past its PV's end");
+        }
     }
 
     /// The operations `src` serves the client at `peer` on `name`, a mailbox

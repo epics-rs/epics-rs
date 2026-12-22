@@ -2420,7 +2420,8 @@ impl ProcessVariable {
         CaError::ChannelNotFound(self.name.to_string())
     }
 
-    /// `fresh`, LIVE, given this PV's identity: its name, and each of its
+    /// `fresh`, LIVE, given this PV's identity: its name, whole
+    /// ([`Self::under_whole_name`]) if it is, and each of its
     /// write / access / read / attach hooks, display, control and enum
     /// metadata that `fresh` has none of its own for.
     ///
@@ -2436,6 +2437,7 @@ impl ProcessVariable {
             *own = own.take().or(old);
         }
         fresh.name = self.name.clone();
+        fresh.whole_name |= self.whole_name;
         fill(fresh.write_hook.get_mut(), self.write_hook());
         fill(fresh.access_hook.get_mut(), self.access_hook());
         fill(fresh.read_hook.get_mut(), self.read_hook());

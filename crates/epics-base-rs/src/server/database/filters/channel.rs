@@ -137,6 +137,19 @@ pub(crate) fn db_channel_create_unreported(
     with_filters(name)
 }
 
+/// [`db_channel_create`] in all `db` serves, its simple PVs by the names they
+/// are registered under: the entry serving `raw`, and the channel to it.
+pub fn db_channel_create_served(
+    db: &PvDatabase,
+    raw: &[u8],
+) -> Result<(PvEntry, DbChannel), ChannelCreateError> {
+    let (entry, name) = db
+        .channel_entry_no_resolve(raw)
+        .ok_or(ChannelCreateError::NotFound)?;
+    let channel = db_channel_create_at(db, raw, &entry, name)?;
+    Ok((entry, channel))
+}
+
 /// [`db_channel_create`] of the channel `raw` a server found `entry` for,
 /// `name` being `raw` as that lookup read it.
 pub(crate) fn db_channel_create_at(

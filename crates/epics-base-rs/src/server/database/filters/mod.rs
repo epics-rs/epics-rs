@@ -39,7 +39,7 @@ pub mod ts;
 pub mod utag;
 
 pub use arr::{ArrayFilter, ArrayFilterConfig};
-pub use channel::{ChannelCreateError, DbChannel, db_channel_create};
+pub use channel::{ChannelCreateError, DbChannel, db_channel_create, db_channel_create_served};
 pub use dbnd::{DeadbandFilter, DeadbandMode};
 pub use decimate::DecimateFilter;
 pub use parser::{

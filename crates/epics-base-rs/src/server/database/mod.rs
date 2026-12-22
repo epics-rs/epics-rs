@@ -465,10 +465,10 @@ impl<T> OpeningHold for T {}
 /// the caller (UDP search responder, TCP CREATE_CHANNEL handler) will
 /// `.await` it.
 ///
-/// On a search the name is the channel's as the client spelled it, `$`
-/// modifier and filter suffix included. On a create it is the name without
-/// the filter suffix, `X.VAL$` for `X.VAL$[0:1]`, whose PV the server
-/// applies it to; a resolver installed by
+/// On a CA search the name is the channel's as the client spelled it, `$`
+/// modifier and filter suffix included. On a PVA search and on a create it is
+/// the name without the filter suffix, `X.VAL$` for `X.VAL$[0:1]`, whose PV
+/// the server applies it to; a resolver installed by
 /// [`PvDatabase::set_whole_name_resolver`] is asked about the whole name
 /// there too.
 ///
@@ -558,6 +558,16 @@ struct InstalledResolver {
     resolver: Arc<SearchResolver>,
     /// Installed by [`PvDatabase::set_whole_name_resolver`].
     whole_names: bool,
+}
+
+impl InstalledResolver {
+    /// What a create, or a PVA search, for the channel `name` asks it about.
+    fn name_asked(&self, name: &[u8]) -> RecordName {
+        match self.whole_names {
+            true => name.into(),
+            false => filters::split_channel_name(name).record_path.into(),
+        }
+    }
 }
 
 /// Internal state of [`PvDatabase`].
@@ -2111,6 +2121,14 @@ impl PvDatabase {
         installed
             .as_ref()
             .map(|installed| installed.resolver.clone())
+    }
+
+    /// [`Self::search_resolver`] and the name a PVA search for the channel
+    /// `name` asks it about.
+    pub fn search_resolver_for(&self, name: &[u8]) -> Option<(Arc<SearchResolver>, RecordName)> {
+        let installed = self.inner.search_resolver.load();
+        let installed = installed.as_ref()?;
+        Some((installed.resolver.clone(), installed.name_asked(name)))
     }
 
     /// Install the per-request existence gate (see [`ExistenceGate`]).
@@ -4599,9 +4617,10 @@ impl PvDatabase {
         found.map(|(entry, _)| entry)
     }
 
-    /// [`Self::find_entry_from`] and `name` as [`Self::channel_entry_no_resolve`]
-    /// reads it.
-    pub(crate) async fn channel_entry_from(
+    /// [`Self::find_entry_from`] and `name` as that entry reads it: a trailing
+    /// `$` is part of the name of a PV registered with it, and the long-string
+    /// modifier otherwise.
+    pub async fn channel_entry_from(
         &self,
         name: &[u8],
         peer: Option<std::net::SocketAddr>,
@@ -4630,10 +4649,7 @@ impl PvDatabase {
                 return Some((entry, read));
             }
             let installed = self.inner.search_resolver.load_full()?;
-            let asked = match installed.whole_names {
-                true => name.into(),
-                false => filters::split_channel_name(name).record_path.into(),
-            };
+            let asked = installed.name_asked(name);
             let removed = self.simple_pvs_removed();
             if !(installed.resolver)(asked, peer, Lookup::Create).await {
                 return None;
@@ -6027,6 +6043,23 @@ mod tests {
         let served = new.metadata();
         assert_eq!(served.display.unwrap().units, "cm", "its own units");
         assert_eq!(served.enums.unwrap().strings, ["OLD"], "the old labels");
+    }
+
+    /// A PV under a whole name stays one, however its replacement was made: a
+    /// create of that name finds it, and the server applies no modifier to it.
+    #[epics_macros_rs::epics_test]
+    async fn reopen_simple_pv_keeps_the_whole_name() {
+        let db = PvDatabase::new();
+        let name = "X.VAL[0:1]";
+        let longs = |n| EpicsValue::LongArray(vec![n; 4].into());
+        db.add_simple_pv(ProcessVariable::new(name, longs(1)).under_whole_name())
+            .unwrap();
+        let new = db
+            .reopen_simple_pv(ProcessVariable::new(name, longs(2)))
+            .expect("it is there");
+        let (entry, read) = db.channel_entry_from(name.as_bytes(), None).await.unwrap();
+        assert!(matches!(entry, PvEntry::Simple(pv) if Arc::ptr_eq(&pv, &new)));
+        assert_eq!(read.json_suffix, None);
     }
 
     /// The new opening has the element count its owner declares, whatever the

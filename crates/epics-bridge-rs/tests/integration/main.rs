@@ -20,6 +20,7 @@ mod b106_transform_refusal_is_status_one;
 mod dbjlr_prints_the_pvxs_pva_report;
 mod dbpvar_prints_the_pvxs_channel_report;
 mod dual_ioc_rs_resolves_a_pva_link;
+mod gateways_end_by_the_signal_that_stopped_them;
 mod gateways_refuse_tls_they_cannot_serve;
 mod gw_upstream_unresponsive_window;
 mod pva_gateway;

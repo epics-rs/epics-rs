@@ -109,6 +109,10 @@ let server = CaServer::builder()
 server.run().await?;
 ```
 
+`with_tls_files(TlsPaths)` names the files instead, which lets
+`reload_tls()` and `POST /reload-tls` read them again. A server given a
+ready `TlsConfig` has no files to reload until `set_tls_paths(...)`.
+
 When the server starts with TLS active it logs a multi-line warning
 to draw attention to the non-standard nature.
 

@@ -1210,7 +1210,7 @@ struct ServerOptions {
     /// `None` leaves the builder's own EPICS-environment seeding alone.
     port: Option<u16>,
     #[cfg(feature = "experimental-rust-tls")]
-    tls: Option<epics_ca_rs::tls::TlsConfig>,
+    tls: Option<epics_ca_rs::tls::TlsPaths>,
     mdns: Option<String>,
     mdns_txt: Vec<(String, String)>,
     #[cfg(feature = "discovery-dns-update")]
@@ -1229,14 +1229,18 @@ impl ServerOptions {
             let [cert, key, client_ca] =
                 flags.map(|flag| flag.as_ref().map(std::path::PathBuf::from));
             if flags.iter().any(|flag| flag.is_some()) {
-                epics_ca_rs::tls::TlsPaths::or_env(cert, key, client_ca)
-                    .and_then(|paths| paths.map(|paths| paths.load()).transpose())
+                let paths = epics_ca_rs::tls::TlsPaths::or_env(cert, key, client_ca);
+                // Loaded here only to refuse a bad file before the script runs.
+                paths
+                    .and_then(|paths| match paths {
+                        Some(paths) => paths.load().map(|_| Some(paths)),
+                        None => Ok(None),
+                    })
                     .map_err(|e| {
                         epics_base_rs::error::CaError::InvalidValue(format!(
                             "--tls-cert, --tls-key, --tls-client-ca: {e}"
                         ))
                     })?
-                    .map(epics_ca_rs::tls::TlsConfig::Server)
             } else {
                 None
             }
@@ -1368,7 +1372,7 @@ impl ServerOptions {
         }
         #[cfg(feature = "experimental-rust-tls")]
         if let Some(tls) = self.tls {
-            builder = builder.with_tls(tls);
+            builder = builder.with_tls_files(tls);
         }
         if let Some(ref instance) = self.mdns {
             builder = builder.announce_mdns(instance);

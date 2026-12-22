@@ -46,7 +46,7 @@ pub struct CaServerBuilder {
     /// connections are wrapped in a `tokio_rustls::server::TlsStream`
     /// before the CA handshake runs.
     #[cfg(feature = "experimental-rust-tls")]
-    tls: Option<crate::tls::TlsConfig>,
+    tls: Option<TlsSource>,
     /// Optional mDNS instance name for service discovery. When set
     /// (and `discovery` feature is enabled), the server announces
     /// itself as `<instance>._epics-ca._tcp.local.` on the link-local
@@ -200,7 +200,15 @@ impl CaServerBuilder {
     /// Built with the `experimental-rust-tls` cargo feature.
     #[cfg(feature = "experimental-rust-tls")]
     pub fn with_tls(mut self, tls: crate::tls::TlsConfig) -> Self {
-        self.tls = Some(tls);
+        self.tls = Some(TlsSource::Config(tls));
+        self
+    }
+
+    /// Enable CA over TLS with the files `paths` names instead of the
+    /// environment's. [`CaServer::reload_tls`] reads them again.
+    #[cfg(feature = "experimental-rust-tls")]
+    pub fn with_tls_files(mut self, paths: TlsPaths) -> Self {
+        self.tls = Some(TlsSource::Files(paths));
         self
     }
 
@@ -1480,19 +1488,28 @@ pub use crate::tls::TlsPaths;
 #[cfg(feature = "experimental-rust-tls")]
 type TlsSlot = Arc<std::sync::RwLock<Arc<tokio_rustls::rustls::ServerConfig>>>;
 
+/// Where a builder was told to take its TLS from.
+#[cfg(feature = "experimental-rust-tls")]
+enum TlsSource {
+    Config(crate::tls::TlsConfig),
+    Files(TlsPaths),
+}
+
 /// The TLS this server serves: `given`, or else the environment's, with the
 /// files it was read from. `None` only when neither asks for TLS.
 #[cfg(feature = "experimental-rust-tls")]
 fn resolve_tls(
-    given: Option<crate::tls::TlsConfig>,
+    given: Option<TlsSource>,
 ) -> Result<(Option<TlsSlot>, Option<TlsPaths>), crate::tls::TlsError> {
-    let (config, paths) = match given {
-        Some(given) => (Some(given.into_server()?), None),
-        None => {
-            let paths = TlsPaths::from_env()?;
-            (paths.as_ref().map(TlsPaths::load).transpose()?, paths)
+    let paths = match given {
+        Some(TlsSource::Config(config)) => {
+            let config = config.into_server()?;
+            return Ok((Some(Arc::new(std::sync::RwLock::new(config))), None));
         }
+        Some(TlsSource::Files(paths)) => Some(paths),
+        None => TlsPaths::from_env()?,
     };
+    let config = paths.as_ref().map(TlsPaths::load).transpose()?;
     let slot = config.map(|c| Arc::new(std::sync::RwLock::new(c)));
     Ok((slot, paths))
 }

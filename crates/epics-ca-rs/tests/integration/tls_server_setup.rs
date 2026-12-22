@@ -230,3 +230,77 @@ async fn a_client_ca_of_the_environment_binds_a_certificate_of_the_command_line(
     assert!(!answers(port, &own, None).await);
     assert!(answers(port, &own, Some(&client)).await);
 }
+
+/// The files a reload reads are the command line's, not the environment's,
+/// and they keep the client CA.
+#[epics_macros_rs::epics_test]
+async fn a_reload_reads_the_files_of_the_command_line() {
+    let Some([port, admin]) = named_port::rerun_holding_ports(
+        [named_port::HeldPort::tcp_and_udp, named_port::HeldPort::tcp],
+        |[port, _]| own_process::ca_search([port]),
+    ) else {
+        return;
+    };
+    let (own, client, other) = (pem(), pem(), pem());
+    let _ioc = softioc(
+        port,
+        &[
+            "--tls-cert",
+            path(&own.cert),
+            "--tls-key",
+            path(&own.key),
+            "--tls-client-ca",
+            path(&client.cert),
+        ],
+        &[
+            (
+                "EPICS_CAS_INTROSPECTION_ADDR",
+                &format!("127.0.0.1:{admin}"),
+            ),
+            (CERT, path(&other.cert)),
+            (KEY, path(&other.key)),
+        ],
+    );
+    let new = pem();
+    std::fs::copy(new.cert.path(), own.cert.path()).unwrap();
+    std::fs::copy(new.key.path(), own.key.path()).unwrap();
+    assert!(!answers(port, &new, Some(&client)).await);
+
+    let reply = post(admin, "/reload-tls").await;
+    assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    assert!(answers(port, &new, Some(&client)).await);
+    assert!(!answers(port, &new, None).await);
+}
+
+/// A server given a config has no files, whatever the environment names.
+#[epics_macros_rs::epics_test]
+async fn a_reload_of_a_given_config_reads_nothing() {
+    let other = pem();
+    if own_process::rerun_with_env(&[
+        (CERT, Some(path(&other.cert))),
+        (KEY, Some(path(&other.key))),
+        (CLIENT_CA, None),
+    ]) {
+        return;
+    }
+    let own = pem();
+    let given = TlsConfig::server_from_pem(
+        tls::load_certs(own.cert.path()).unwrap(),
+        tls::load_private_key(own.key.path()).unwrap(),
+    )
+    .unwrap();
+    let (server, _running) = serve(builder().with_tls(given).build().await.unwrap());
+    assert!(server.reload_tls().is_err());
+    assert!(answers(server.tcp_port(), &own, None).await);
+}
+
+async fn post(port: u16, route: &str) -> String {
+    let mut http = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let request = format!("POST {route} HTTP/1.1\r\nHost: ioc\r\nContent-Length: 0\r\n\r\n");
+    http.write_all(request.as_bytes()).await.unwrap();
+    let mut reply = String::new();
+    http.read_to_string(&mut reply).await.unwrap();
+    reply
+}

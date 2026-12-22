@@ -822,10 +822,17 @@ impl CaServer {
         self.tls.reload()
     }
 
-    /// Settle what this server serves with, once; the error of a setup that
-    /// cannot serve TLS.
+    /// The error of a TLS setup that this server cannot serve.
+    pub(crate) fn check_tls(&self) -> CaResult<()> {
+        #[cfg(feature = "experimental-rust-tls")]
+        return self.resolve_tls().map(drop);
+        #[cfg(not(feature = "experimental-rust-tls"))]
+        crate::tls::none_for_server("this build has no TLS (cargo feature experimental-rust-tls)")
+    }
+
+    /// Settle what this server serves with, once.
     #[cfg(feature = "experimental-rust-tls")]
-    pub(crate) fn resolve_tls(&self) -> CaResult<Option<TlsSlot>> {
+    fn resolve_tls(&self) -> CaResult<Option<TlsSlot>> {
         self.tls.resolve()
     }
 
@@ -1010,8 +1017,7 @@ impl CaServer {
         runner: impl std::future::Future<Output = CaResult<()>>,
     ) -> CaResult<()> {
         let ended = async {
-            #[cfg(feature = "experimental-rust-tls")]
-            self.resolve_tls()?;
+            self.check_tls()?;
             let (manager, config) = (self.autosave_manager.clone(), self.autosave_config.clone());
             autosave::with_autosave(&self.db, manager, config, runner).await
         }

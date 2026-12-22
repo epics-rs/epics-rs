@@ -22,7 +22,8 @@
 #[cfg(feature = "experimental-rust-tls")]
 use std::io;
 #[cfg(feature = "experimental-rust-tls")]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 #[cfg(feature = "experimental-rust-tls")]
 use std::sync::Arc;
 
@@ -187,9 +188,25 @@ pub fn load_root_store(path: impl AsRef<Path>) -> io::Result<RootCertStore> {
     Ok(store)
 }
 
+const SERVER_CERT: &str = "EPICS_CAS_TLS_CERT_FILE";
+const SERVER_KEY: &str = "EPICS_CAS_TLS_KEY_FILE";
+const SERVER_CLIENT_CA: &str = "EPICS_CAS_TLS_CLIENT_CA_FILE";
+
+/// For a server that has no TLS, which `why` says: an error when the
+/// environment asks it for TLS, so that it never serves plaintext instead.
+pub(crate) fn none_for_server(why: &str) -> epics_base_rs::error::CaResult<()> {
+    let asked = [SERVER_CERT, SERVER_KEY, SERVER_CLIENT_CA]
+        .into_iter()
+        .find(|var| file_var(var).is_some());
+    asked.map_or(Ok(()), |var| {
+        Err(epics_base_rs::error::CaError::InvalidValue(format!(
+            "CA server TLS setup: {var} is set, but {why}"
+        )))
+    })
+}
+
 /// The file `var` names. An empty variable is an unset one, as in C's
 /// `envGetConfigParamPtr`.
-#[cfg(feature = "experimental-rust-tls")]
 fn file_var(var: &str) -> Option<PathBuf> {
     let value = epics_base_rs::runtime::env::get(var)?;
     (!value.is_empty()).then(|| value.into())
@@ -221,9 +238,9 @@ impl TlsPaths {
         client_ca: Option<PathBuf>,
     ) -> Result<Option<Self>, TlsError> {
         let or_var = |given: Option<PathBuf>, var| given.or_else(|| file_var(var));
-        let cert = or_var(cert, "EPICS_CAS_TLS_CERT_FILE");
-        let key = or_var(key, "EPICS_CAS_TLS_KEY_FILE");
-        let client_ca = or_var(client_ca, "EPICS_CAS_TLS_CLIENT_CA_FILE");
+        let cert = or_var(cert, SERVER_CERT);
+        let key = or_var(key, SERVER_KEY);
+        let client_ca = or_var(client_ca, SERVER_CLIENT_CA);
         match (cert, key, client_ca) {
             (None, None, None) => Ok(None),
             (Some(cert), Some(key), client_ca) => Ok(Some(Self {
@@ -238,7 +255,7 @@ impl TlsPaths {
                     _ => "a key is",
                 };
                 Err(TlsError::Build(format!(
-                    "{missing} missing: EPICS_CAS_TLS_CERT_FILE and EPICS_CAS_TLS_KEY_FILE \
+                    "{missing} missing: {SERVER_CERT} and {SERVER_KEY} \
                      must both be set, or no EPICS_CAS_TLS_*_FILE at all"
                 )))
             }

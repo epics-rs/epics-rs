@@ -5,6 +5,7 @@
 mod a_bad_channel_name_is_refused_at_create;
 mod a_bad_native_type_refuses_only_its_channel;
 mod a_blocked_user_callback_leaves_other_clients_answering;
+mod a_build_without_tls_refuses_a_tls_setup;
 mod a_c_repeater_finds_a_live_client_alive;
 mod a_ca_forward_link_processes_the_remote_record;
 mod a_ca_link_waits_on_its_put_callback;

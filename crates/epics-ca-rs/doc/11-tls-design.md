@@ -70,11 +70,12 @@ or holds no certificate are startup errors: `CaServer::run()` returns
 one, and no plaintext server starts. The variables are read when the
 server starts serving, so the startup script may set them with
 `epicsEnvSet`. An empty one is an unset one. The blocking server of an
-`exec_backend` build has no TLS, so it refuses to start when any of the
-files is set. Adding `CLIENT_CA_FILE` enables mTLS:
-the server requires every client to present a certificate signed by
-that CA bundle, and the cert's identity (SAN dNSName / SAN URI / CN
-/ SHA-256 fingerprint, in that order) becomes the ACF hostname.
+`exec_backend` build has no TLS, and neither has any server built without
+the feature, so these refuse to start when any of the files is set.
+Adding `CLIENT_CA_FILE` enables mTLS: the server requires every client to
+present a certificate signed by that CA bundle, and the cert's identity
+(SAN dNSName / SAN URI / CN / SHA-256 fingerprint, in that order) becomes
+the ACF hostname.
 
 ### Server: CLI flags (override env)
 
@@ -157,7 +158,10 @@ let client = CaClient::new_with_config(CaClientConfig {
 
 To disable TLS again:
 
-- **Build-time**: drop the `experimental-rust-tls` feature.
+- **Build-time**: drop the `experimental-rust-tls` feature and unset the
+  variables below too. A server or a client built without the feature
+  refuses to start while one of the files, or the client's server name, is
+  set.
 - **Runtime (server)**: unset all `EPICS_CAS_TLS_*` env vars and don't
   pass `--tls-*` flags. The server falls back to plaintext.
 - **Runtime (client)**: unset the four `EPICS_CA_TLS_*` variables above.

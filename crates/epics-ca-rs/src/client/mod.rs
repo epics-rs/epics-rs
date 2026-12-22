@@ -1150,8 +1150,9 @@ impl CaClient {
     /// End the client, and return once its circuits are gone. Each first sends
     /// every put accepted on it, then closes its sending side and waits up to
     /// 2 s for the server to close the other. One whose server takes no more
-    /// is given up after `EPICS_CA_CONN_TMO`, one already unresponsive at
-    /// once. Requests made from now on fail.
+    /// is given up after `EPICS_CA_CONN_TMO`, or up to twice that on the
+    /// thread backend, one already unresponsive at once. Requests made from
+    /// now on fail.
     pub async fn shutdown(&self) {
         let _ = self.coord_tx.send(CoordRequest::Shutdown);
         let _ = self.circuits.clone().changed().await;

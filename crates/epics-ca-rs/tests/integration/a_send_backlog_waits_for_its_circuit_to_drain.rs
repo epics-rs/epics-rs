@@ -51,8 +51,10 @@ const WAIT_ABOVE: usize = 0x58000;
 enum Ask {
     /// The bytes the circuit holds unread.
     Unread(oneshot::Sender<usize>),
-    /// An update for the subscription.
-    Post,
+    /// An update for the subscription, answered once it is sent. A circuit
+    /// that cannot send it is dropped, as RSRV drops it, unread requests and
+    /// all.
+    Post(oneshot::Sender<()>),
 }
 
 /// A server for `ARRAY` (DOUBLE × `ELEMENTS`) and `SCALAR` (DOUBLE, read as
@@ -204,11 +206,12 @@ impl Circuit {
                         let mut all = vec![0u8; 64 << 20];
                         let _ = tx.send(stream.peek(&mut all).unwrap_or(0));
                     }
-                    Ok(Ask::Post) => {
+                    Ok(Ask::Post(tx)) => {
                         let subid = subscription.expect("subscribed before the post");
                         if stream.write_all(&update(subid, 2.0)).is_err() {
                             return;
                         }
+                        let _ = tx.send(());
                     }
                     Err(_) => thread::sleep(Duration::from_millis(20)),
                 }
@@ -521,6 +524,89 @@ async fn a_shutdown_sends_every_queued_put_and_refuses_the_waiting_one() {
     assert_eq!(written, queued, "every queued put reaches the server");
 }
 
+/// Whether a socket connected to `port` has closed its own half: FIN_WAIT1 or
+/// FIN_WAIT2 in `/proc/net/tcp`.
+#[cfg(target_os = "linux")]
+fn half_closed_towards(port: u16) -> bool {
+    let remote = format!(":{port:04X}");
+    std::fs::read_to_string("/proc/net/tcp")
+        .expect("read /proc/net/tcp")
+        .lines()
+        .map(|line| line.split_whitespace().collect::<Vec<_>>())
+        .any(|f| f.len() > 3 && f[2].ends_with(&remote) && matches!(f[3], "04" | "05"))
+}
+
+/// Updates that arrive once the client has closed its half must not reset the
+/// circuit: the server would drop the puts it has yet to read.
+#[cfg(target_os = "linux")]
+#[epics_macros_rs::epics_test]
+async fn a_shutdown_leaves_its_puts_to_a_server_that_posts_before_it_reads_them() {
+    const PUTS: usize = 3;
+    let Some(ports) = rerun() else {
+        return;
+    };
+    let mock = Mock::start(ports);
+    let (client, ch) = connected().await;
+    let scalar = client.create_channel(SCALAR);
+    scalar
+        .wait_connected(FACT_BUDGET)
+        .await
+        .expect("SCALAR connects");
+    let (first_tx, first) = oneshot::channel::<()>();
+    let mut first_tx = Some(first_tx);
+    let _monitor = scalar
+        .subscribe_callback_dbr_type(
+            epics_ca_rs::protocol::DBE_VALUE,
+            DbrType::new(DBR_DOUBLE).unwrap(),
+            1,
+            move |_| {
+                if let Some(tx) = first_tx.take() {
+                    let _ = tx.send(());
+                }
+            },
+        )
+        .await
+        .expect("subscribe SCALAR");
+    timeout(FACT_BUDGET, first)
+        .await
+        .expect("the first update inside the budget")
+        .expect("the callback runs");
+    mock.answering.store(false, Ordering::SeqCst);
+    let _ = mock.unread().await;
+
+    let value = array();
+    for _ in 0..PUTS {
+        ch.put_nowait(&value)
+            .await
+            .expect("a put on a live circuit");
+    }
+    let mut shutdown = Box::pin(client.shutdown());
+    let early = poll_once(shutdown.as_mut());
+    let deadline = epics_libcom_rs::runtime::task::deadline_from_now(FACT_BUDGET);
+    while !half_closed_towards(ports[1]) {
+        assert!(
+            epics_libcom_rs::runtime::task::Instant::now() < deadline,
+            "the client never closed its half"
+        );
+        epics_libcom_rs::runtime::task::sleep(Duration::from_millis(5)).await;
+    }
+    // A reset the first one draws is the second one's error.
+    for _ in 0..2 {
+        let (posted, sent) = oneshot::channel();
+        mock.asks.send(Ask::Post(posted)).expect("mock running");
+        let _ = timeout(FACT_BUDGET, sent).await;
+    }
+    mock.answering.store(true, Ordering::SeqCst);
+    let ended = timeout(FACT_BUDGET, shutdown).await;
+    let written = mock.writes.load(Ordering::SeqCst);
+    drop(client);
+    mock.stop();
+
+    assert!(early.is_none(), "returned with the puts unread");
+    assert!(ended.is_ok(), "still shutting down with the puts read");
+    assert_eq!(written, PUTS, "every put reaches the server");
+}
+
 #[epics_macros_rs::epics_test]
 async fn a_dropped_client_sends_every_queued_put() {
     let Some(ports) = rerun() else {
@@ -647,7 +733,8 @@ async fn a_put_from_a_callback_does_not_wait_for_the_backlog() {
 
     let (tx, polled) = oneshot::channel();
     *armed.lock().unwrap() = Some(tx);
-    mock.asks.send(Ask::Post).expect("mock running");
+    let (posted, _) = oneshot::channel();
+    mock.asks.send(Ask::Post(posted)).expect("mock running");
     let callback_put = timeout(FACT_BUDGET, polled).await;
 
     mock.answering.store(true, Ordering::SeqCst);

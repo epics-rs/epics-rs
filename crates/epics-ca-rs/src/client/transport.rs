@@ -488,6 +488,13 @@ pub(super) type CaCircuit = TcpStream;
 #[cfg(any(exec_backend, ca_blocking_client))]
 pub(super) type CaCircuit = PumpedCircuit;
 
+/// How many times `conn_tmo` closing a [`CaCircuit`]'s send side may take: a
+/// blocking one may still hold two chunks, each with `conn_tmo` to leave in.
+#[cfg(not(any(exec_backend, ca_blocking_client)))]
+const CLOSE_SENDS: u32 = 1;
+#[cfg(any(exec_backend, ca_blocking_client))]
+const CLOSE_SENDS: u32 = 2;
+
 /// A test peer's receive window, kept above the socket: the write half it
 /// gates runs at most this many bytes ahead of what the peer has read. The
 /// macOS and Windows kernels keep taking bytes from a loopback peer that reads
@@ -2098,8 +2105,9 @@ pub(super) mod close {
     /// End every circuit for a client that is done: each once it has sent what
     /// the client queued on it, an unresponsive one at once, as C aborts it.
     /// Returns when the last is gone, which a server that takes nothing holds
-    /// up for one `EPICS_CA_CONN_TMO`, and one that does not close its side
-    /// for [`CLOSE_LINGER`](super::CLOSE_LINGER).
+    /// up for one `EPICS_CA_CONN_TMO`, or two behind a blocking writer, and
+    /// one that does not close its side for
+    /// [`CLOSE_LINGER`](super::CLOSE_LINGER).
     pub(super) async fn finish(
         mut circuits: Circuits,
         mut dead_rx: mpsc::UnboundedReceiver<DeadCircuit>,
@@ -3546,12 +3554,12 @@ async fn write_loop<W: AsyncWrite + Unpin + Send + 'static>(
     // to read on a reset: half-close, as C does, and let `read_loop` end the
     // circuit at the server's close.
     use tokio::io::AsyncWriteExt;
-    let _ = epics_base_rs::runtime::task::timeout(CLOSE_LINGER, async move {
-        let _ = writer.shutdown().await;
-        drop(writer);
-        std::future::pending::<()>().await
-    })
-    .await;
+    let bound = conn_tmo.saturating_mul(CLOSE_SENDS);
+    let closed = epics_base_rs::runtime::task::timeout(bound, writer.shutdown()).await;
+    drop(writer);
+    if let Ok(Ok(())) = closed {
+        epics_base_rs::runtime::task::sleep(CLOSE_LINGER).await;
+    }
 }
 
 /// How long a finished circuit waits for the server to close its side, where
@@ -8029,6 +8037,55 @@ mod write_loop_timeout_tests {
             "the gate must be set once the idle-recv stall fires"
         );
         task.abort();
+    }
+
+    /// A writer whose close has bytes to send first, as TLS's has its
+    /// close_notify, to a peer that takes none.
+    #[cfg(not(ca_blocking_client))]
+    struct NeverClosesWriter;
+
+    #[cfg(not(ca_blocking_client))]
+    impl AsyncWrite for NeverClosesWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            Poll::Pending
+        }
+    }
+
+    #[cfg(not(ca_blocking_client))]
+    #[tokio::test(start_paused = true)]
+    async fn a_close_the_peer_takes_nothing_of_ends_after_one_conn_tmo() {
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let io = crate::client::types::CircuitIo::new();
+        drop(DirectServerWriter::new(write_tx, io.clone()));
+
+        let started = tokio::time::Instant::now();
+        write_loop(
+            NeverClosesWriter,
+            write_rx,
+            io.clone(),
+            CircuitSendWatch::new(
+                (test_addr(), 0),
+                mpsc::unbounded_channel().0,
+                Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new())),
+                mpsc::unbounded_channel::<WatchdogNotice>().0,
+            ),
+            TEST_CONN_TMO,
+        )
+        .await;
+
+        assert_eq!(started.elapsed(), TEST_CONN_TMO);
     }
 
     /// A peer that never drains must not park the sender forever.

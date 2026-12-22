@@ -76,6 +76,10 @@
 //! | [`ReaderPumpGuard`] | inside a blocking `read` behind an effectively-infinite `SO_RCVTIMEO` | `shutdown(Shutdown::Both)` on the shared socket, then `join` |
 //! | [`WriterPumpGuard`] | inside `recv()` on the frame channel | drop the only strong sender, then `join` |
 //!
+//! A writer that is shut down before it is dropped ends its pump itself, and
+//! then only our half of the socket closes: the reader goes on until the peer
+//! closes too or [`ReaderPumpGuard`] drops.
+//!
 //! A caller that needs a specific teardown *order* — writer down first so
 //! frames emitted on the way out reach the wire, then reader — gets it by
 //! dropping the guards in that order, or by declaring them in the reverse of
@@ -665,8 +669,57 @@ impl WriteRoom {
 /// whenever the runtime gets round to reaping an aborted task.
 pub struct ChannelWriter {
     tx: mpsc::WeakSender<Vec<u8>>,
+    gate: Arc<FrameGate>,
     room: Arc<WriteRoom>,
     stall: SendStallOwner,
+    end: PumpEnd,
+}
+
+/// The frame channel's only strong sender, and who let it go.
+struct FrameGate(Mutex<GateState>);
+
+enum GateState {
+    Open(mpsc::Sender<Vec<u8>>),
+    /// [`ChannelWriter`] was shut down: our half of the socket closes.
+    ShutDown,
+    /// [`WriterPumpGuard`] was dropped first: the connection is over.
+    Dropped,
+}
+
+impl FrameGate {
+    fn new(frames: mpsc::Sender<Vec<u8>>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(GateState::Open(frames))))
+    }
+
+    /// End the frame channel for `why`, which the pump then acts on once it
+    /// has drained it. The first caller decides.
+    fn close(&self, why: GateState) {
+        let mut state = self.0.lock().expect("frame gate poisoned");
+        match std::mem::replace(&mut *state, why) {
+            GateState::Open(frames) => {
+                // Dropping it wakes the pump, which then takes this lock.
+                drop(state);
+                drop(frames);
+            }
+            ended => *state = ended,
+        }
+    }
+
+    fn is_shut_down(&self) -> bool {
+        matches!(
+            *self.0.lock().expect("frame gate poisoned"),
+            GateState::ShutDown
+        )
+    }
+}
+
+/// What a [`ChannelWriter`] knows of how its pump ended.
+enum PumpEnd {
+    /// Nothing yet. A pump that is lost drops its sender, so this resolves
+    /// whatever becomes of the thread.
+    Awaited(oneshot::Receiver<io::Result<()>>),
+    Sent,
+    Failed,
 }
 
 impl ChannelWriter {
@@ -716,8 +769,28 @@ impl tokio::io::AsyncWrite for ChannelWriter {
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    /// `Ok` once the pump has written every queued frame and closed our half of
+    /// the socket. The peer may still send, and [`ReaderPumpGuard`] ends the
+    /// socket.
+    ///
+    /// Bounded by the pump's `send_timeout` for each queued frame, whoever the
+    /// [`SendStallOwner`]; a frame that misses it, or a pump that is lost, is
+    /// an `Err`.
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        let ended = match &mut this.end {
+            PumpEnd::Awaited(end) => {
+                this.gate.close(GateState::ShutDown);
+                std::task::ready!(Pin::new(end).poll(cx)).unwrap_or_else(|_| Err(write_closed()))
+            }
+            PumpEnd::Sent => Ok(()),
+            PumpEnd::Failed => Err(write_closed()),
+        };
+        this.end = match ended {
+            Ok(()) => PumpEnd::Sent,
+            Err(_) => PumpEnd::Failed,
+        };
+        Poll::Ready(ended)
     }
 }
 
@@ -1031,7 +1104,7 @@ pub fn write_frame_deadline(
 }
 
 /// [`write_frame_deadline`] under `stall`'s rule for `send_timeout`; `held`
-/// says whether the guard still holds its sender, which is all
+/// says whether the frame channel is still open, which is all
 /// [`SendStallOwner::Caller`] asks.
 fn write_frame(
     sock: &TcpStream,
@@ -1100,66 +1173,80 @@ pub enum SendStallOwner {
     PumpSinceProgress,
     /// The protocol above, which watches its own sends and may keep a stalled
     /// connection open while it probes (CA's `send_on_circuit`, C's
-    /// `tcpSendWatchdog`). While the guard holds its sender the pump only
-    /// re-arms `send_timeout`; once the guard lets go, `send_timeout` bounds
-    /// each frame of the drain as under [`Pump`](Self::Pump), which is what
-    /// bounds [`WriterPumpGuard`]'s join.
+    /// `tcpSendWatchdog`). While the writer is held the pump only re-arms
+    /// `send_timeout`; once it is shut down or its guard dropped,
+    /// `send_timeout` bounds each frame of the drain as under
+    /// [`Pump`](Self::Pump), which is what bounds the shutdown and
+    /// [`WriterPumpGuard`]'s join.
     Caller,
 }
 
-/// Drain frames to the socket in order. Ends when the guard drops the last
-/// strong sender, or on the first write error / send-deadline expiry that
-/// `stall` gives the pump.
+/// Drain frames to the socket in order. Ends when the frame channel closes,
+/// or on the first write error / send-deadline expiry that `stall` gives the
+/// pump; `Ok` means every frame was written.
 ///
-/// Whichever of those ends it, it shuts the socket on the way out. A dead
-/// writer means the connection is over, and the consumer must not wait up to a
-/// heartbeat period to find that out — but the fix is the socket shutdown, not
-/// an extra `select!` arm in the protocol loop: the reader pump's `read` then
-/// returns 0 and the consumer unwinds down its existing EOF path, leaving the
-/// protocol module and the hosted timing alone.
+/// Unless the writer was shut down and all it queued is written, it shuts the
+/// whole socket on the way out. A dead writer means the connection is over,
+/// and the consumer must not wait up to a heartbeat period to find that out —
+/// but the fix is the socket shutdown, not an extra `select!` arm in the
+/// protocol loop: the reader pump's `read` then returns 0 and the consumer
+/// unwinds down its existing EOF path, leaving the protocol module and the
+/// hosted timing alone.
 fn writer_pump(
-    sock: Arc<TcpStream>,
+    sock: &TcpStream,
     mut rx: mpsc::Receiver<Vec<u8>>,
-    room: Arc<WriteRoom>,
+    gate: &FrameGate,
+    room: &WriteRoom,
     send_timeout: Duration,
     stall: SendStallOwner,
-    label: String,
-) {
-    // `Ok(None)` = the guard let go of its sender; `Err(_)` = this thread
-    // cannot block here at all. Both end the pump.
-    while let Ok(Some(frame)) = block_on_sync(rx.recv()) {
+    label: &str,
+) -> io::Result<()> {
+    let drained = loop {
+        let frame = match block_on_sync(rx.recv()) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break Ok(()),
+            // This thread cannot block here at all.
+            Err(e) => break Err(io::Error::other(e)),
+        };
         // A slot just opened; let a parked `poll_write` retry.
         room.wake();
         // `is_closed` counts strong senders only, so [`ChannelWriter`]'s weak
-        // one does not hold it open: it turns when the guard lets go.
-        if let Err(e) = write_frame(&sock, &frame, send_timeout, stall, || !rx.is_closed()) {
+        // one does not hold it open: it turns when the gate closes.
+        if let Err(e) = write_frame(sock, &frame, send_timeout, stall, || !rx.is_closed()) {
             debug!(label, error = %e, "blocking writer: send failed, ending connection");
-            break;
+            break Err(e);
         }
-    }
+    };
     // Whatever parked the producer, it must not stay parked on a dead writer:
     // woken with the receiver still there, it would find the queue full and
     // park again.
     drop(rx);
     room.wake();
-    // Uniform, not special-cased on *why* the pump ended: the only thing that
-    // ends it is the connection being over. On the error paths this is what
-    // retires the connection at once; on the normal path the owner is already
-    // tearing down and repeats the same shutdown a moment later, harmlessly —
-    // every frame this thread was given has been written before it gets here.
+    if drained.is_ok() && gate.is_shut_down() {
+        // Not both halves: a reply still on its way would then draw a reset,
+        // and the peer would lose what it has yet to read of these frames.
+        return match sock.shutdown(Shutdown::Write) {
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            closed => closed,
+        };
+    }
+    // The connection is over. On the error paths this is what retires it at
+    // once; when the guard was dropped its owner is already tearing down and
+    // repeats the same shutdown a moment later, harmlessly.
     let _ = sock.shutdown(Shutdown::Both);
+    drained
 }
 
 /// The spawned writer pump and the only strong frame sender, retired together
 /// on **every** exit path.
 ///
-/// The sender lives here rather than beside the guard because the pump parks on
+/// The guard closes the sender's gate itself because the pump parks on
 /// `rx.recv()` and leaves only when the last strong sender drops. A guard that
-/// joined without dropping the sender would hang; keeping the two in one value
+/// joined without dropping the sender would hang; doing both in one `Drop`
 /// means the order cannot be got wrong, and does not depend on the declaration
 /// order of two separate locals.
 pub struct WriterPumpGuard {
-    frames: Option<mpsc::Sender<Vec<u8>>>,
+    gate: Arc<FrameGate>,
     label: String,
     /// The pooled job running `writer_pump`; joining it returns the worker.
     job: Option<Job>,
@@ -1167,10 +1254,11 @@ pub struct WriterPumpGuard {
 
 impl Drop for WriterPumpGuard {
     fn drop(&mut self) {
-        // Decisive because it is the only strong sender — [`ChannelWriter`]
-        // holds a weak handle. The pump drains what is queued, sees `None`, and
-        // exits; on its way out it shuts the socket.
-        drop(self.frames.take());
+        // Decisive because the gate holds the only strong sender —
+        // [`ChannelWriter`] has a weak handle. The pump drains what is queued,
+        // sees `None`, and exits; on its way out it shuts the socket, or only
+        // our half if the writer was shut down first.
+        self.gate.close(GateState::Dropped);
         if let Some(job) = self.job.take() {
             // Same reading as [`ReaderPumpGuard`]'s: an `Err` is a panicked
             // pump, and a pump that unwound with frames still queued dropped
@@ -1200,21 +1288,34 @@ pub fn spawn_writer_pump(
     queue_depth: usize,
 ) -> (ChannelWriter, WriterPumpGuard) {
     let (tx, rx) = mpsc::channel::<Vec<u8>>(queue_depth);
+    let (ended, end) = oneshot::channel();
     let room = Arc::new(WriteRoom::default());
+    let weak = tx.downgrade();
+    let gate = FrameGate::new(tx);
     let adapter = ChannelWriter {
-        tx: tx.downgrade(),
+        tx: weak,
+        gate: gate.clone(),
         room: room.clone(),
         stall,
+        end: PumpEnd::Awaited(end),
     };
     let pump_label = label.to_string();
-    let job = worker.run(move || writer_pump(sock, rx, room, send_timeout, stall, pump_label));
+    let pump_gate = gate.clone();
+    let job = worker.run(move || {
+        let _ = ended.send(writer_pump(
+            &sock,
+            rx,
+            &pump_gate,
+            &room,
+            send_timeout,
+            stall,
+            &pump_label,
+        ));
+    });
     (
         adapter,
         WriterPumpGuard {
-            // The only strong sender moves into the guard, so it cannot be
-            // dropped out of order with the join. `adapter` above already took
-            // its weak handle.
-            frames: Some(tx),
+            gate,
             label: label.to_string(),
             job: Some(job),
         },
@@ -1595,18 +1696,19 @@ mod tests {
     #[epics_macros_rs::epics_test]
     async fn channel_writer_does_not_keep_the_frame_channel_open() {
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(1);
-        let room = Arc::new(WriteRoom::default());
         let mut writer = ChannelWriter {
             tx: tx.downgrade(),
-            room,
+            gate: FrameGate::new(tx),
+            room: Arc::new(WriteRoom::default()),
             stall: SendStallOwner::Pump,
+            end: PumpEnd::Awaited(oneshot::channel().1),
         };
         writer.write_all(b"frame").await.expect("queued");
         assert_eq!(rx.recv().await.as_deref(), Some(&b"frame"[..]));
 
         // The guard's sender goes; the adapter is still alive and holding only
         // a weak handle.
-        drop(tx);
+        writer.gate.close(GateState::Dropped);
         assert!(
             rx.recv().await.is_none(),
             "a live ChannelWriter must not keep the channel open once the only \
@@ -1963,7 +2065,6 @@ mod tests {
             .unwrap_or_else(|_| panic!("still waiting for {what}"))
     }
 
-    #[cfg(unix)]
     fn poll_once<T>(fut: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
         fut.poll(&mut Context::from_waker(Waker::noop()))
     }
@@ -2080,7 +2181,10 @@ mod tests {
                 Poll::Ready(ended) => break ended,
                 Poll::Pending => waited += 1,
             }
-            block.send(()).expect("the peer reads until our close");
+            // The peer sees our half close before the pump has reported it.
+            if block.send(()).is_err() {
+                break in_budget("the shutdown", shutdown).await;
+            }
         };
         drop(block);
         let got = peer.join().expect("peer").expect("read to our close");
@@ -2221,7 +2325,7 @@ mod tests {
         let (lease, _reader_worker, writer_worker) = lease_pair();
         let lines = lines_while(|| {
             let _guard = WriterPumpGuard {
-                frames: Some(frames),
+                gate: FrameGate::new(frames),
                 label: "PVA connection 127.0.0.1:0".to_string(),
                 job: Some(writer_worker.run(|| panic!("writer blew up"))),
             };

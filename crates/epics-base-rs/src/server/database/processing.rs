@@ -10405,23 +10405,14 @@ impl PvDatabase {
             (link, instance.common.putf, instance.notify.clone())
         };
         let Some(parsed) = parsed else {
-            // No link to put through: C `dbPutLink` on an
-            // unresolved link is a failure, and the emitter is
-            // told so — every emitted action reports exactly once,
-            // so a record deriving a field from the result cannot
-            // be left holding a stale one.
+            // No link, no put to fail: C's is an empty CONSTANT link, whose
+            // `dbConstPutValue` answers 0. The emitter is told all the same.
             let more = {
                 let mut inst = rec.write();
                 let inst = &mut *inst;
-                inst.record.set_out_link_write_status(
-                    link_field,
-                    &value,
-                    Err(DbStatus::FAILED),
-                    &mut inst.dpvt,
-                )
+                inst.record
+                    .set_out_link_write_status(link_field, &value, Ok(()), &mut inst.dpvt)
             };
-            // The status, though, is an empty CONSTANT link's: 0
-            // (`dbConstPutValue`).
             Self::fold_status(rec, link_field, Ok(()), returned);
             return (Ok(()), more);
         };

@@ -6934,8 +6934,9 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     ///
     /// Called after the put, while the cycle's monitor snapshot is still
     /// ahead, so a field set here is posted by this cycle. Every emitted
-    /// action reports exactly once, an unresolvable link included (reported
-    /// as failed). Additive, framework-set-hook pattern (same shape as
+    /// action reports exactly once: a link that resolves to nothing as failed,
+    /// a blank or constant one as landed (`dbConstPutValue`). Additive,
+    /// framework-set-hook pattern (same shape as
     /// [`Record::set_process_context`]). Default: ignore — most records
     /// derive nothing from the put's result, as their C originals do not.
     ///

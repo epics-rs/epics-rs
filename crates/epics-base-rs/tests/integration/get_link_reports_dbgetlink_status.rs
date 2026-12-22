@@ -301,3 +301,14 @@ async fn a_write_through_a_constant_link_lands_as_a_no_op() {
     assert_eq!(run.heard[0], Heard::Wrote(true));
     assert_eq!(run.sevr, AlarmSeverity::NoAlarm);
 }
+
+/// An unset or blank link is an empty constant one in C (`dbParseLink`,
+/// `dbStaticLib.c:2336-2340`), whose put answers 0 the same way.
+#[epics_macros_rs::epics_test]
+async fn a_write_through_an_absent_link_lands_as_a_no_op() {
+    for out in ["", " "] {
+        let run = cycle(Mode::WriteThenGet, "SRC.VAL", out).await;
+        assert_eq!(run.heard[0], Heard::Wrote(true), "OUT {out:?}");
+        assert_eq!(run.sevr, AlarmSeverity::NoAlarm);
+    }
+}

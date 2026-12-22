@@ -14,8 +14,9 @@ use epics_base_rs::server::database::AsyncDbHandle;
 use epics_base_rs::server::device_support::Dpvt;
 use epics_base_rs::server::record::{
     ConstantInitLink, CycleHooks, CycleMarks, CyclePostMask, CycleValue, FieldDesc, FieldIx,
-    FieldMetadataOverride, InputLinkRequest, LinkRead, LinkReadAs, PostStage, ProcessAction,
-    ProcessActions, ProcessOutcome, ProcessStatusRule, Record, ReturnPact, StampPoint,
+    FieldMetadataOverride, InputLinkRequest, LinkRead, LinkReadAs, LinkType, PostStage,
+    ProcessAction, ProcessActions, ProcessOutcome, ProcessStatusRule, Record, ReturnPact,
+    StampPoint,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue, PvString, RecordName};
 
@@ -151,6 +152,10 @@ pub struct ScanparmRecord {
     name: String,
     #[state]
     in_flight: InFlight,
+    /// The output links that are there, by [`output_bit`], as the database
+    /// parsed them ([`Record::set_link_type`]).
+    #[state]
+    wired: u16,
     #[state]
     process_posts: u128,
     #[state]
@@ -158,33 +163,10 @@ pub struct ScanparmRecord {
 }
 
 impl ScanparmRecord {
-    fn link_text(&self, link: &str) -> &PvString {
-        match link {
-            "OPRE" => &self.opre,
-            "OSM" => &self.osm,
-            "OAR" => &self.oar,
-            "OAFT" => &self.oaft,
-            "OPPV" => &self.oppv,
-            "ORPV" => &self.orpv,
-            "ODPV" => &self.odpv,
-            "OTPV" => &self.otpv,
-            "OSP" => &self.osp,
-            "OEP" => &self.oep,
-            "ONP" => &self.onp,
-            "OSC" => &self.osc,
-            "OAQT" => &self.oaqt,
-            "OLOAD" => &self.oload,
-            "OGO" => &self.ogo,
-            "IMP" => &self.imp,
-            "IACT" => &self.iact,
-            _ => unreachable!("{link} is not a scanparm link"),
-        }
-    }
-
     /// C's `plink->value.pv_link.pvname && pvname[0]`: only a link that names
-    /// something is put through.
+    /// something is put through. A blank or constant one names nothing.
     fn names_a_target(&self, link: &str) -> bool {
-        !self.link_text(link).as_ref().is_empty()
+        output_bit(link).is_some_and(|bit| self.wired & bit != 0)
     }
 
     /// `process()`'s put group from entry `from` on, then what follows it.
@@ -272,6 +254,17 @@ impl ScanparmRecord {
     fn step_size(&self) -> f64 {
         (self.ep - self.sp) / f64::from(self.np - 1)
     }
+}
+
+/// The bit of an output link in [`ScanparmRecord::wired`].
+fn output_bit(link: &str) -> Option<u16> {
+    LOAD_LINKS
+        .iter()
+        .chain(&GO_LINKS)
+        .map(|(link_field, _)| *link_field)
+        .chain(["OGO", "OLOAD"])
+        .position(|output| output == link)
+        .map(|at| 1 << at)
 }
 
 /// `field = 0; db_post_events(&field, DBE_VALUE)`, at its place among the puts.

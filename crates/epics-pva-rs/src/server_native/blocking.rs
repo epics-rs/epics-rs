@@ -4038,7 +4038,11 @@ pub(super) mod tests {
         else {
             return;
         };
-        let (socket, lease) = wildcard_search_socket(&isolated_config());
+        let on_every_address = PvaServerConfig {
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            ..isolated_config()
+        };
+        let (socket, lease) = wildcard_search_socket(&on_every_address);
         let (server, accept, udp) = start_udp_responder_on(socket, isolated_config());
         let client = group_client();
         let codec = PvaCodec { big_endian: false };

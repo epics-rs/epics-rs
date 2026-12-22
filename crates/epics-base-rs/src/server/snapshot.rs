@@ -227,6 +227,47 @@ impl EnumInfo {
     }
 }
 
+/// Whether a put's target takes one value, an array, or whichever comes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PutShape {
+    Scalar,
+    Array,
+    Either,
+}
+
+impl PutShape {
+    pub(crate) fn of(held: &EpicsValue) -> Self {
+        match held.is_array() {
+            true => Self::Array,
+            false => Self::Scalar,
+        }
+    }
+}
+
+/// `put` as a target of type `to` and `shape`, whose states are `enums`,
+/// stores it ([`Snapshot::put_value`]).
+pub(crate) fn put_converted(
+    put: EpicsValue,
+    to: DbFieldType,
+    shape: PutShape,
+    enums: Option<&EnumInfo>,
+) -> Result<EpicsValue, DbStatus> {
+    let no_convert = DbStatus::CAS_NO_CONVERT;
+    let put = match shape == PutShape::Scalar && put.is_array() {
+        true => put.first_element().ok_or(no_convert)?,
+        false => put,
+    };
+    let put = match enums {
+        Some(states) if to == DbFieldType::Enum => states.index_labels(put),
+        _ => put,
+    };
+    let value = put.get_convert(to).map_err(|_| no_convert)?;
+    Ok(match shape {
+        PutShape::Array => value.one_element_buffer().unwrap_or(value),
+        PutShape::Scalar | PutShape::Either => value,
+    })
+}
+
 /// Unified internal state representation for a PV read.
 ///
 /// `#[non_exhaustive]` so future field additions (e.g. another DBR
@@ -344,21 +385,8 @@ impl Snapshot {
     /// `dbPut` clamps the request (`dbAccess.c:1365-1366`). `Err`, pcas's
     /// status, when it has no conversion; the value then stands.
     pub fn put_value(&mut self, put: EpicsValue) -> DbResult {
-        let no_convert = DbStatus::CAS_NO_CONVERT;
-        let to = self.value.db_field_type();
-        let put = match put.is_array() && !self.value.is_array() {
-            true => put.first_element().ok_or(no_convert)?,
-            false => put,
-        };
-        let put = match &self.enums {
-            Some(states) if to == DbFieldType::Enum => states.index_labels(put),
-            _ => put,
-        };
-        let value = put.get_convert(to).map_err(|_| no_convert)?;
-        self.value = match self.value.is_array() {
-            true => value.one_element_buffer().unwrap_or(value),
-            false => value,
-        };
+        let shape = PutShape::of(&self.value);
+        self.value = put_converted(put, self.value.db_field_type(), shape, self.enums.as_ref())?;
         Ok(())
     }
 

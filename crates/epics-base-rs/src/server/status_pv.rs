@@ -344,7 +344,9 @@ fn push_once(published: &[Published]) -> bool {
         published.iter().map(|(read, pv)| (read(), pv)).collect();
     block_on_sync(async {
         for (value, pv) in samples {
-            pv.set(value);
+            if let Err(status) = pv.set(value) {
+                crate::runtime::log::errlog_vprintf(format_args!("{}: {status}\n", pv.name));
+            }
         }
     })
     .is_ok()

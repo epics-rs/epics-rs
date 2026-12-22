@@ -725,6 +725,12 @@ pub enum OpErrorKind {
     Failed,
 }
 
+impl From<epics_base_rs::error::DbStatus> for OpError {
+    fn from(status: epics_base_rs::error::DbStatus) -> Self {
+        Self::failed(status.text())
+    }
+}
+
 impl OpError {
     /// An access-control / policy refusal (`Denied` bucket).
     pub fn denied(message: impl Into<String>) -> Self {
@@ -2616,7 +2622,8 @@ impl PlainMonitor {
     fn sealer(&self) -> Option<Arc<dyn SealQueue>> {
         match &self.0 {
             PlainMonitorKind::Ring(ring) => Some(ring.sealer()),
-            PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => None,
+            PlainMonitorKind::Upstream(up) => Some(up.sealed.clone()),
+            PlainMonitorKind::Channel(_) => None,
         }
     }
 
@@ -2717,8 +2724,10 @@ impl<T> MonitorStream<T> {
         }
     }
 
-    /// What closes the op's own queue when the op ends; `None` for a stream
-    /// the server drains, which its reader closes ([`Self::close`]).
+    /// What closes the op's own queue when the op ends; a stream the server
+    /// drains is closed by its reader ([`Self::close`]), and what an
+    /// [`UpstreamMonitor`] has here only keeps the end of its subscription
+    /// from being the end of the monitor.
     pub(crate) fn sealer(&self) -> Option<Arc<dyn SealQueue>>
     where
         T: Send + 'static,
@@ -2726,7 +2735,8 @@ impl<T> MonitorStream<T> {
         match self {
             Self::Ring(ring) => Some(ring.sealer()),
             Self::Mapped { inner, .. } => inner.sealer(),
-            Self::Channel(_) | Self::Upstream(_) => None,
+            Self::Upstream(up) => Some(up.sealed.clone()),
+            Self::Channel(_) => None,
         }
     }
 
@@ -2934,6 +2944,25 @@ pub struct UpstreamMonitor<T> {
     seed: Option<T>,
     /// Once closed, the subscription's events still to hand out.
     left: Option<usize>,
+    sealed: Arc<Sealed>,
+}
+
+/// Set once the channel of an [`UpstreamMonitor`] closed. The monitor has no
+/// end from then on: its subscription ends next, with the PV, and its reader
+/// stops it, and neither is the source finishing it.
+#[derive(Default)]
+struct Sealed(std::sync::atomic::AtomicBool);
+
+impl SealQueue for Sealed {
+    fn seal(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Sealed {
+    fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// A subscription's transform. `None` = this event marks nothing and is
@@ -2980,6 +3009,7 @@ impl<T> UpstreamMonitor<T> {
             upstream: UpstreamSub::Db(sub, Box::new(map)),
             seed: None,
             left: None,
+            sealed: Default::default(),
         }
     }
 
@@ -2992,6 +3022,7 @@ impl<T> UpstreamMonitor<T> {
             upstream: UpstreamSub::Pv(sub, Box::new(map)),
             seed: None,
             left: None,
+            sealed: Default::default(),
         }
     }
 
@@ -3041,12 +3072,17 @@ impl<T> UpstreamMonitor<T> {
         }
         while self.next_is_due() {
             let mapped = match &mut self.upstream {
-                UpstreamSub::Db(s, map) => map(s.recv_event().await?),
-                UpstreamSub::Pv(s, map) => map(s.recv_snapshot().await?),
+                UpstreamSub::Db(s, map) => s.recv_event().await.map(map),
+                UpstreamSub::Pv(s, map) => s.recv_snapshot().await.map(map),
             };
-            if let Some(v) = mapped {
-                return Some(v);
+            match mapped {
+                Some(Some(v)) => return Some(v),
+                Some(None) => {}
+                None => break,
             }
+        }
+        if self.sealed.is_set() {
+            return std::future::pending().await;
         }
         None
     }
@@ -3057,14 +3093,20 @@ impl<T> UpstreamMonitor<T> {
         }
         while self.next_is_due() {
             let mapped = match &mut self.upstream {
-                UpstreamSub::Db(s, map) => map(s.try_recv_event().map_err(from_queue_err)?),
-                UpstreamSub::Pv(s, map) => map(s.try_recv_snapshot().map_err(from_queue_err)?),
+                UpstreamSub::Db(s, map) => s.try_recv_event().map(map),
+                UpstreamSub::Pv(s, map) => s.try_recv_snapshot().map(map),
             };
-            if let Some(v) = mapped {
-                return Ok(v);
+            match mapped.map_err(from_queue_err) {
+                Ok(Some(v)) => return Ok(v),
+                Ok(None) => {}
+                Err(TryRecvError::Empty) => return Err(TryRecvError::Empty),
+                Err(TryRecvError::Disconnected) => break,
             }
         }
-        Err(TryRecvError::Disconnected)
+        Err(match self.sealed.is_set() {
+            true => TryRecvError::Empty,
+            false => TryRecvError::Disconnected,
+        })
     }
 }
 
@@ -4095,10 +4137,12 @@ mod tests {
                 .with_seed(-1),
             );
             if queued {
-                pv.set(EpicsValue::Long(1));
+                pv.set(EpicsValue::Long(1))
+                    .expect("a value of the PV's type");
             }
             stream.close();
-            pv.set(EpicsValue::Long(2));
+            pv.set(EpicsValue::Long(2))
+                .expect("a value of the PV's type");
             let mut got = Vec::new();
             while let Some(v) = stream.recv().await {
                 got.push(v);

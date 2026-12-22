@@ -16,15 +16,20 @@ use crate::pvdata::flat::{FlatType, FlatValue};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
 use crate::server_native::search_work::poll_now;
 use crate::server_native::source::{FlatRead, PutOptions, RecordPutKind, SourceRead};
-use crate::server_native::{ChannelSource, OpError, SEARCH_WORK_LIMIT, SearchContext, SearchWork};
+use crate::server_native::{
+    ChannelControl, ChannelSource, OpError, SEARCH_WORK_LIMIT, SearchContext, SearchWork,
+};
 use epics_base_rs::server::database::char_view::{
     ChannelAddr, CharServed, DollarView, long_string_field_text,
 };
 
 use crate::server_native::source::{MonitorStream, UpstreamMonitor};
-use epics_base_rs::server::database::filters::{ChannelName, FilterChain, db_channel_create};
+use epics_base_rs::server::database::filters::{
+    ChannelName, FilterChain, db_channel_create, parse_channel_name,
+};
 use epics_base_rs::server::database::{
-    ClientPutStarted, ExistenceGate, Lookup, PvDatabase, PvEntry, SearchResolver,
+    ClientPutStarted, ExistenceGate, Lookup, OpeningHold, OpeningWatch, PvDatabase, PvEntry,
+    SearchResolver,
 };
 use epics_base_rs::server::pv::MonitorEvent;
 use epics_base_rs::server::recgbl::{alarm_condition_string, alarm_status};
@@ -141,6 +146,45 @@ pub struct PvDatabaseSource {
     events: Arc<RecordEvents>,
     /// See [`DatabaseSearches`].
     searches: DatabaseSearches,
+    openings: Arc<Openings>,
+}
+
+/// The open channels with the PV or record each was opened on, so that a
+/// channel ends with it ([`PvDatabase::watch_openings`]): the operations find
+/// their target by name, and would go on with the next PV of that name.
+#[derive(Default)]
+struct Openings(parking_lot::Mutex<HashMap<ChannelControl, PvEntry>>);
+
+impl Openings {
+    fn watching(db: &PvDatabase) -> Arc<Self> {
+        let openings = Arc::new(Self::default());
+        db.watch_openings(Arc::downgrade(&openings) as std::sync::Weak<dyn OpeningWatch>);
+        openings
+    }
+
+    /// `channel` was opened as `name`, or closes if `name` is gone since.
+    fn open(&self, db: &PvDatabase, name: &[u8], channel: &ChannelControl) {
+        // Looked up under the lock, which the end of a target holds until no
+        // name finds it: one found here is still to end, and takes `channel`
+        // along.
+        let mut open = self.0.lock();
+        match db.find_entry_no_resolve(&parse_channel_name(name).record_path) {
+            Some(target) => {
+                open.insert(channel.clone(), target);
+            }
+            None => channel.close(),
+        }
+    }
+}
+
+impl OpeningWatch for Openings {
+    fn end<'a>(&'a self, entry: &PvEntry) -> Box<dyn OpeningHold + 'a> {
+        let mut open = self.0.lock();
+        for (channel, _) in open.extract_if(|_, target| target.is(entry)) {
+            channel.close();
+        }
+        Box::new(open)
+    }
 }
 
 /// A hook the database has installed, the same while it stays installed.
@@ -452,6 +496,7 @@ impl PvDatabaseSource {
         let gate = Self::build_gate(db.clone(), None);
         Self {
             searches: DatabaseSearches::new(),
+            openings: Openings::watching(&db),
             db,
             gate,
             channels: Default::default(),
@@ -471,6 +516,7 @@ impl PvDatabaseSource {
         let gate = Self::build_gate(db.clone(), Some(acl_version));
         Self {
             searches: DatabaseSearches::new(),
+            openings: Openings::watching(&db),
             db,
             gate,
             channels: Default::default(),
@@ -1587,6 +1633,15 @@ impl ChannelSource for PvDatabaseSource {
         &self.gate
     }
 
+    fn notify_channel_open(
+        &self,
+        name: &[u8],
+        _ctx: &crate::server_native::ChannelContext,
+        channel: &ChannelControl,
+    ) {
+        self.openings.open(&self.db, name, channel);
+    }
+
     /// Drop this peer's channel object for `name`, so its filter state dies
     /// with the channel exactly as `dbChannelDelete` frees the filter pvt
     /// (`dbChannel.c:714-725`). The wire layer fires this once per opened
@@ -1595,8 +1650,9 @@ impl ChannelSource for PvDatabaseSource {
         &self,
         name: &[u8],
         ctx: &crate::server_native::ChannelContext,
-        _channel: &crate::server_native::ChannelControl,
+        channel: &ChannelControl,
     ) {
+        self.openings.0.lock().remove(channel);
         let mut cache = self.channels.lock();
         if let Some(by_name) = cache.get_mut(&ctx.peer) {
             by_name.remove(name);
@@ -3168,6 +3224,7 @@ mod tests {
     use super::*;
     use crate::server_native::ChannelContext;
     use epics_base_rs::server::access_security::parse_acf;
+    use epics_base_rs::server::pv::ProcessVariable;
     use epics_base_rs::server::snapshot::PropertySupport;
     use epics_base_rs::types::PvString;
 
@@ -5812,6 +5869,42 @@ ASG(LOCKED) {
             source.channels.lock().contains_key(&ctx_b.peer),
             "the other peer's channel is untouched"
         );
+    }
+
+    /// The end of a PV closes the channels opened on it, and no other: one
+    /// opened while it ends waits for what the name finds next.
+    #[epics_macros_rs::epics_test]
+    async fn a_channel_is_opened_on_the_pv_the_name_finds() {
+        let db = PvDatabase::new();
+        db.add_pv("PV", EpicsValue::Double(1.0)).await.unwrap();
+        let openings = Openings::watching(&db);
+        let open = || {
+            let channel = crate::server_native::ChannelControl::new(
+                1,
+                tokio::sync::mpsc::unbounded_channel().0,
+            );
+            openings.open(&db, b"PV", &channel);
+            channel
+        };
+        let live = open();
+        assert!(!live.is_closed());
+
+        let old = db.find_entry_no_resolve(b"PV").unwrap();
+        let held = openings.end(&old);
+        assert!(live.is_closed(), "opened before the end");
+        assert!(openings.0.try_lock().is_none(), "no channel opens");
+        drop(held);
+
+        db.reopen_simple_pv(ProcessVariable::new("PV", EpicsValue::String("new".into())))
+            .unwrap();
+        let next = open();
+        drop(openings.end(&old));
+        assert!(!next.is_closed(), "opened on the PV that took the name");
+
+        db.remove_simple_pv("PV").await.unwrap();
+        assert!(next.is_closed());
+        assert!(open().is_closed(), "the name finds nothing");
+        assert!(openings.0.lock().is_empty());
     }
 
     /// Regression: a native PVA scalar `ulong` PUT into a

@@ -3599,8 +3599,7 @@ impl PvDatabase {
         let name = name.as_ref();
         let simple = self.inner.simple_pvs.lock().get(name).cloned();
         if let Some(pv) = simple {
-            pv.set_snapshot(snapshot);
-            return Ok(());
+            return pv.set_snapshot(snapshot).map_err(|_| not_its_type(&pv));
         }
         Err(CaError::ChannelNotFound(
             String::from_utf8_lossy(name).into_owned(),
@@ -3663,8 +3662,10 @@ impl PvDatabase {
         let simple = self.inner.simple_pvs.lock().get(name).cloned();
         if let Some(pv) = simple {
             pv.set_metadata(metadata_from_snapshot(&snapshot));
-            pv.post_property(snapshot).await;
-            return Ok(());
+            return pv
+                .post_property(snapshot)
+                .await
+                .map_err(|_| not_its_type(&pv));
         }
         Err(CaError::ChannelNotFound(
             String::from_utf8_lossy(name).into_owned(),
@@ -3707,8 +3708,9 @@ impl PvDatabase {
         // all we need here is to delegate.
         let simple = self.simple_pv_bytes(name);
         if let Some(pv) = simple {
-            pv.set_with_origin(value, origin);
-            return Ok(());
+            return pv
+                .set_with_origin(value, origin)
+                .map_err(|_| not_its_type(&pv));
         }
 
         // A public record-write API takes the same advisory write gate
@@ -5538,8 +5540,12 @@ pub struct RestoreTarget {
 
 /// The simple-PV arm of every `dbPut` analogue here.
 fn put_simple_pv(pv: &crate::server::pv::ProcessVariable, value: EpicsValue) -> CaResult<()> {
-    pv.put(value)
-        .map_err(|_| CaError::TypeMismatch(pv.name.to_string()))
+    pv.put(value).map_err(|_| not_its_type(pv))
+}
+
+/// The refusal of a value with no conversion to `pv`'s type.
+fn not_its_type(pv: &crate::server::pv::ProcessVariable) -> CaError {
+    CaError::TypeMismatch(pv.name.to_string())
 }
 
 /// Project a decoded `DBR_CTRL_*` / `DBR_GR_*` snapshot's metadata fields
@@ -7052,8 +7058,8 @@ record(ai, "OTHER") {
         assert_eq!(ids(), before);
     }
 
-    /// The `dbPut` analogues put a simple PV in the type it has; the driver's
-    /// `put_pv_and_post` is its owner's and sets the type.
+    /// Every put of a simple PV is in the type it has, its owner's
+    /// `put_pv_and_post` too.
     #[epics_macros_rs::epics_test]
     async fn a_put_of_a_simple_pv_keeps_its_type() {
         let db = PvDatabase::new();
@@ -7068,6 +7074,7 @@ record(ai, "OTHER") {
         for refused in [
             db.put_pv("P", text("abc")).await,
             db.put_pv_no_process("P", text("abc")).await,
+            db.put_pv_and_post("P", text("abc")).await,
         ] {
             assert!(matches!(
                 refused,
@@ -7075,8 +7082,8 @@ record(ai, "OTHER") {
             ));
         }
         assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(3.0));
-        db.put_pv_and_post("P", text("abc")).await.unwrap();
-        assert_eq!(db.get_pv("P").unwrap(), text("abc"));
+        db.put_pv_and_post("P", text("4.5")).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(4.5));
     }
 
     /// The `dbPutField` routes accept link fields, but their DISP, request

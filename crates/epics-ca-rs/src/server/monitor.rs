@@ -530,7 +530,8 @@ mod tests {
             let (task, _reader) = start_circuit(&pv, false, &stats, outbox);
 
             for (i, v) in [1.0_f64, 2.0, 3.0].into_iter().enumerate() {
-                pv.set(EpicsValue::Double(v));
+                pv.set(EpicsValue::Double(v))
+                    .expect("a value of the PV's type");
                 wait_for(&stats.subscription_events_processed, i as u64 + 1).await;
             }
 
@@ -559,7 +560,8 @@ mod tests {
             let (outbox, _drain) = live_outbox();
             let (task, _reader) = start_circuit(&pv, true, &stats, outbox); // read access denied
 
-            pv.set(EpicsValue::Double(1.0));
+            pv.set(EpicsValue::Double(1.0))
+                .expect("a value of the PV's type");
             wait_for(&stats.subscription_events_posted, 1).await;
             // Give the task ample opportunity to (wrongly) process it.
             for _ in 0..16 {

@@ -83,6 +83,9 @@ mod put_cross_impl;
 #[path = "interop_pvxs_mods/put_get_cmd12.rs"]
 mod put_get_cmd12;
 #[cfg(unix)]
+#[path = "interop_pvxs_mods/pv_end.rs"]
+mod pv_end;
+#[cfg(unix)]
 #[path = "interop_pvxs_mods/reverse_complex_types.rs"]
 mod reverse_complex_types;
 #[cfg(unix)]

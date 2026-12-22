@@ -5256,7 +5256,9 @@ mod tests {
             drain_one_event_add(&mut drain)
         };
         let initial = next_frame();
-        simple_pv(&db, "REF:MON").set(EpicsValue::Double(update));
+        simple_pv(&db, "REF:MON")
+            .set(EpicsValue::Double(update))
+            .expect("a value of the PV's type");
         let update_frame = next_frame();
         (initial, update_frame)
     }
@@ -5288,7 +5290,8 @@ mod tests {
 
         // db_post_events: the event thread delivers the update over the socket.
         let pv = simple_pv(&db, "BLK:MON");
-        pv.set(EpicsValue::Double(99.0));
+        pv.set(EpicsValue::Double(99.0))
+            .expect("a value of the PV's type");
         let update = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
         assert_eq!(monitor_reply_value(&update), 99.0, "posted monitor update");
 
@@ -5339,10 +5342,12 @@ mod tests {
         let initial = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
         assert_eq!(get_fail(&initial), (16, vec![0, 0, 0, 0, 0, 152]));
         let pv = simple_pv(&db, "BLK:GF");
-        pv.set(EpicsValue::String("def".into()));
+        pv.set(EpicsValue::String("def".into()))
+            .expect("a value of the PV's type");
         let update = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
         assert_eq!(get_fail(&update), (16, vec![0, 0, 0, 0, 0, 152]));
-        pv.set(EpicsValue::String("1.5".into()));
+        pv.set(EpicsValue::String("1.5".into()))
+            .expect("a value of the PV's type");
         let value = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
         assert_eq!(&value[6..12], &[0, 1, 0, 0, 0, 1]);
         assert_eq!(monitor_reply_value(&value), 1.5);
@@ -5466,7 +5471,8 @@ mod tests {
 
         // Post an update while flow control is on: it must be held, not sent.
         let pv = simple_pv(&db, "BLK:GATE");
-        pv.set(EpicsValue::Double(2.0));
+        pv.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
 
         // A second READ_NOTIFY barrier: the dispatch thread has now cycled past
         // the post. Under EVENTS_OFF the ONLY frame that may follow is this
@@ -5526,7 +5532,8 @@ mod tests {
             c.write_all(&event_add_double_frame(sid, 0x01)).unwrap();
             let _ = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD); // initial
             let pv = simple_pv(&db, "BLK:LEAK");
-            pv.set(EpicsValue::Double(8.0));
+            pv.set(EpicsValue::Double(8.0))
+                .expect("a value of the PV's type");
             let upd = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
             assert_eq!(monitor_reply_value(&upd), 8.0);
             // Drop `c`: the client thread's read loop exits; its teardown
@@ -5566,7 +5573,8 @@ mod tests {
             "second subscriber sees the current value"
         );
         let pv2 = simple_pv(&db, "BLK:LEAK");
-        pv2.set(EpicsValue::Double(9.0));
+        pv2.set(EpicsValue::Double(9.0))
+            .expect("a value of the PV's type");
         let upd2 = read_until_cmmd(&mut c2, CA_PROTO_EVENT_ADD);
         assert_eq!(monitor_reply_value(&upd2), 9.0);
         drop(c2);
@@ -6933,7 +6941,8 @@ mod tests {
         );
 
         // And no update may reach the wire for the cleared channel.
-        pv.set(EpicsValue::Double(2.0));
+        pv.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
         c.set_read_timeout(Some(Duration::from_millis(400)))
             .unwrap();
         let mut probe = [0u8; 1];

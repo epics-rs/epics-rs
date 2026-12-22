@@ -1628,8 +1628,9 @@ impl PvTask {
         let post = self.value_post(alarm_changed);
         match self.life.shadow().cloned() {
             Some(pv) => {
-                self.store(&pv, snapshot, post);
-                self.stats.record_post_event();
+                if self.store(&pv, snapshot, post) {
+                    self.stats.record_post_event();
+                }
             }
             None => tracing::debug!(
                 pv = %self.name,
@@ -1656,12 +1657,24 @@ impl PvTask {
     /// Store `snapshot` in the life's PV, posting it to the monitors that
     /// select `post`: one leaving out `DBE_LOG` and moving the stored value
     /// or time passes by the open `DBE_LOG` monitors, which a monitor opened
-    /// after it does not, as it takes the stored snapshot.
-    fn store(&mut self, pv: &ProcessVariable, snapshot: Snapshot, post: EventMask) {
+    /// after it does not, as it takes the stored snapshot. `false`: the value
+    /// has no conversion to the type the life opened with, and nothing changed.
+    fn store(&mut self, pv: &ProcessVariable, snapshot: Snapshot, post: EventMask) -> bool {
         let stored = pv.snapshot();
         let unmoved = snapshot.value == stored.value && snapshot.timestamp == stored.timestamp;
-        pv.set_snapshot_as(snapshot, post);
+        if let Err(status) = pv.set_snapshot_as(snapshot, post) {
+            self.unfit(status);
+            return false;
+        }
         self.step_log(post.contains(EventMask::LOG) || (self.log_in_step && unmoved));
+        true
+    }
+
+    fn unfit(&self, status: epics_base_rs::error::DbStatus) {
+        tracing::debug!(
+            pv = %self.name,
+            "ca-gateway-rs: upstream value does not convert to the shadow PV's type: {status}"
+        );
     }
 
     /// Ready the life's PV with `snapshot`, which every monitor takes.
@@ -1787,10 +1800,12 @@ impl PvTask {
                             let held =
                                 meta.value == stored.value && meta.timestamp == stored.timestamp;
                             pv.set_metadata(ctrl_metadata(&meta));
-                            pv.post_property(meta).await;
-                            self.step_log(
-                                self.log_in_step && (held || self.open().log_property == 0),
-                            );
+                            match pv.post_property(meta).await {
+                                Ok(()) => self.step_log(
+                                    self.log_in_step && (held || self.open().log_property == 0),
+                                ),
+                                Err(status) => self.unfit(status),
+                            }
                         }
                         None => tracing::debug!(
                             pv = %self.name,
@@ -7570,7 +7585,8 @@ ASG(NewGroup) {
         .await;
         // Make the stored shadow value a sentinel the fresh fetch must
         // override — proving the GET goes upstream, not to the cache.
-        pv.set(EpicsValue::Double(SENTINEL));
+        pv.set(EpicsValue::Double(SENTINEL))
+            .expect("a value of the PV's type");
 
         let read = pv.read_snapshot().await.expect("no-cache GET forwards");
         assert_eq!(
@@ -7627,7 +7643,9 @@ ASG(NewGroup) {
             !pv.is_pending()
         })
         .await;
-        upstream_pv.set(EpicsValue::Double(5.0));
+        upstream_pv
+            .set(EpicsValue::Double(5.0))
+            .expect("a value of the PV's type");
         let read = pv.read_snapshot().await.expect("the read forwards");
         assert_eq!(read.value, EpicsValue::Double(5.0));
         let entry = cache.read().await.get(name).expect("its entry");
@@ -7722,7 +7740,8 @@ ASG(NewGroup) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
 
-        pv.set(EpicsValue::Double(SENTINEL));
+        pv.set(EpicsValue::Double(SENTINEL))
+            .expect("a value of the PV's type");
 
         let read = pv.read_snapshot().await.expect("cached GET never errors");
         assert_eq!(
@@ -8790,12 +8809,14 @@ ASG(NewGroup) {
         let mut alarm = shadow_monitor(&db, name, 2, DBE_ALARM);
         let mut values = values_through(&mut value, 0.0).await;
         for (v, status, severity) in alarm_steps() {
-            upstream.set_snapshot(Snapshot::new(
-                EpicsValue::Double(v),
-                status,
-                severity,
-                std::time::SystemTime::now(),
-            ));
+            upstream
+                .set_snapshot(Snapshot::new(
+                    EpicsValue::Double(v),
+                    status,
+                    severity,
+                    std::time::SystemTime::now(),
+                ))
+                .expect("a value of the PV's type");
             values.extend(values_through(&mut value, v).await);
         }
         let alarms = values_through(&mut alarm, 10.0).await;
@@ -8880,7 +8901,8 @@ ASG(NewGroup) {
         upstream_db
             .find_pv(name)
             .expect("upstream PV")
-            .set_snapshot(major(0.0));
+            .set_snapshot(major(0.0))
+            .expect("a value of the PV's type");
         let db = Arc::new(PvDatabase::new());
         let cache = Arc::new(RwLock::new(PvCache::new()));
         let mgr = pinned_manager_full(
@@ -8941,9 +8963,13 @@ ASG(NewGroup) {
             upstream.subscriber_count() == 1
         })
         .await;
-        upstream.set_snapshot(major(1.0));
+        upstream
+            .set_snapshot(major(1.0))
+            .expect("a value of the PV's type");
         values_through(&mut value, 1.0).await;
-        upstream.set_snapshot(no_alarm(2.0));
+        upstream
+            .set_snapshot(no_alarm(2.0))
+            .expect("a value of the PV's type");
         values_through(&mut value, 2.0).await;
 
         assert_eq!(
@@ -9015,7 +9041,9 @@ ASG(NewGroup) {
             upstream.subscriber_count() == 1
         })
         .await;
-        upstream.set_snapshot(no_alarm(8.0));
+        upstream
+            .set_snapshot(no_alarm(8.0))
+            .expect("a value of the PV's type");
         values_through(&mut value, 8.0).await;
 
         let alarms = alarms_through(&mut alarm, 8.0).await;

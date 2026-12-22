@@ -3170,7 +3170,8 @@ mod tests {
         let pv = user.context(owner.id()).unwrap();
         pv.downcast_ref::<Arc<crate::server::pv::ProcessVariable>>()
             .unwrap()
-            .set(EpicsValue::Double(2.0));
+            .set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
         drop(pv);
         assert_eq!(owner.npend(), 1);
         drop(owner);

@@ -15276,7 +15276,8 @@ mod tests {
             .expect("MONITOR START/STOP ok");
         }
         for a in 1..=8 {
-            pv.set(EpicsValue::Long(a));
+            pv.set(EpicsValue::Long(a))
+                .expect("a value of the PV's type");
         }
         pvx61_until_squashed(&stat, 6).await;
         pvx61_drive(
@@ -15294,7 +15295,8 @@ mod tests {
         .expect("MONITOR START ok");
 
         let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
-            pv.set(EpicsValue::Long(PVX61_END));
+            pv.set(EpicsValue::Long(PVX61_END))
+                .expect("a value of the PV's type");
         })
         .await;
         assert_eq!(

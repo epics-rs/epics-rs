@@ -8,7 +8,9 @@ use crate::server::event_queue::{
     SubscriberList, TryRecvError, no_context,
 };
 use crate::server::record::{AlarmAck, ProcessCompletion};
-use crate::server::snapshot::{ControlInfo, DisplayInfo, EnumInfo, PropertySupport, Snapshot};
+use crate::server::snapshot::{
+    ControlInfo, DisplayInfo, EnumInfo, PropertySupport, PutShape, Snapshot, put_converted,
+};
 use crate::types::{DbFieldType, EpicsValue, RecordName, WallTime};
 
 /// Why a monitor was not installed. C `db_add_event` returns NULL for both and
@@ -1283,7 +1285,9 @@ pub struct ProcessVariable {
     /// lock work with no reactor dependency — the sans-io READ path. Its
     /// hold also orders `posted_meta` and the monitor posts: a writer keeps
     /// it over all three, a reader over the value and the alarm it pairs.
-    pub value: parking_lot::RwLock<EpicsValue>,
+    /// Its type and shape are the PV's from the first value on
+    /// ([`Self::fitted`]).
+    value: parking_lot::RwLock<EpicsValue>,
     /// Monitor fan-out list, C's `mlis` for this PV — every monitor under
     /// field 0. The post path walks a loaded map and takes no lock; only
     /// add, remove and [`Self::destroy`] take the list's writer mutex, from
@@ -1345,6 +1349,8 @@ pub struct ProcessVariable {
     writes: Arc<WriteIo>,
     /// The element count the PV was declared with; see [`Self::no_elements`].
     declared_elements: u32,
+    /// The PV was built [`Self::with_no_elements`].
+    either_shape: bool,
 }
 
 /// What [`ProcessVariable::forward_write`] does with a write, decided under
@@ -1411,6 +1417,7 @@ impl ProcessVariable {
     pub fn new(name: impl Into<RecordName>, initial: EpicsValue) -> Self {
         Self {
             declared_elements: initial.count() as u32,
+            either_shape: false,
             name: name.into(),
             value: parking_lot::RwLock::new(initial),
             subscribers: SubscriberList::default(),
@@ -1443,8 +1450,11 @@ impl ProcessVariable {
 
     /// This PV declaring `n` elements, where the value it starts with holds
     /// fewer: a ca-gateway shadow of a waveform whose `NORD` is below `NELM`.
+    /// Its value may be a scalar now and an array next, as CA counts its
+    /// elements and does not tell a scalar from an array of one.
     pub fn with_no_elements(mut self, n: u32) -> Self {
         self.declared_elements = n;
+        self.either_shape = true;
         self
     }
 
@@ -1867,9 +1877,29 @@ impl ProcessVariable {
         }
     }
 
-    /// Set a new value and notify all subscribers.
-    pub fn set(&self, new_value: EpicsValue) {
-        self.set_with_origin(new_value, 0);
+    /// `value` in the type and shape of `held`, which the PV's clients opened
+    /// it with, converted as [`Snapshot::put_value`] converts a put. The rule
+    /// of every value this PV stores or posts after its first.
+    fn fitted(&self, held: &EpicsValue, value: EpicsValue) -> Result<EpicsValue, DbStatus> {
+        let to = held.db_field_type();
+        let shape = match self.either_shape {
+            true => PutShape::Either,
+            false => PutShape::of(held),
+        };
+        let fits = shape == PutShape::Either || shape == PutShape::of(&value);
+        if fits && value.db_field_type() == to {
+            return Ok(value);
+        }
+        put_converted(value, to, shape, self.metadata.read().enums.as_ref())
+    }
+
+    /// The owner's write: store `new_value` in the type and shape the PV has
+    /// ([`Snapshot::put_value`]) and notify all subscribers. On `Err` it has no
+    /// conversion, and the PV keeps what it holds and posts nothing. To give a
+    /// PV another type,
+    /// [`PvDatabase::reopen_simple_pv`](crate::server::database::PvDatabase::reopen_simple_pv).
+    pub fn set(&self, new_value: EpicsValue) -> DbResult {
+        self.set_with_origin(new_value, 0)
     }
 
     /// [`Self::set`] tagged with the writer's origin: the value post carries
@@ -1877,23 +1907,22 @@ impl ProcessVariable {
     /// writer's own event — the simple-PV side of the
     /// `put_pv_and_post_with_origin` self-write contract. Origin 0 is the
     /// untagged default (never filtered).
-    pub fn set_with_origin(&self, new_value: EpicsValue, origin: u64) {
+    pub fn set_with_origin(&self, new_value: EpicsValue, origin: u64) -> DbResult {
         let mut value = self.value.write();
+        let new_value = self.fitted(&value, new_value)?;
         *value = new_value.clone();
         // A plain value write carries no explicit alarm/time — revert to
         // the bare-PV default so a stale full-snapshot's metadata does
         // not linger on a value the client never stamped.
         *self.posted_meta.write() = None;
         self.notify_subscribers(new_value, origin);
+        Ok(())
     }
 
-    /// A put by anyone but the PV's owner: `value` in the type and shape the
-    /// PV has ([`Snapshot::put_value`]), with no alarm and the time now. On
-    /// `Err` the PV keeps what it holds and posts nothing. [`Self::set`] is the
-    /// owner's write, which defines the type.
-    pub fn put(&self, value: EpicsValue) -> crate::error::DbResult {
+    /// A client's put: [`Self::set`], storing no alarm and the time now.
+    pub fn put(&self, value: EpicsValue) -> DbResult {
         self.update_snapshot(|held| {
-            held.put_value(value)?;
+            held.value = value;
             held.alarm = Default::default();
             held.timestamp = crate::runtime::time::now_wall();
             held.user_tag = 0;
@@ -1902,20 +1931,25 @@ impl ProcessVariable {
     }
 
     /// Set value from a full snapshot (value + alarm + timestamp) and post
-    /// it to every value, log and alarm monitor.
-    pub fn set_snapshot(&self, snapshot: Snapshot) {
+    /// it to every value, log and alarm monitor. The value is converted or
+    /// refused as [`Self::set`] does it.
+    pub fn set_snapshot(&self, snapshot: Snapshot) -> DbResult {
         use crate::server::recgbl::EventMask;
         self.set_snapshot_as(
             snapshot,
             EventMask::VALUE | EventMask::LOG | EventMask::ALARM,
-        );
+        )
     }
 
     /// [`Self::set_snapshot`] posting to the monitors that select `post`
     /// alone, as C ca-gateway's `vcPostEvent(mask)` does: the gateway posts
     /// `DBE_ALARM` only on a status or severity change.
-    pub fn set_snapshot_as(&self, snapshot: Snapshot, post: crate::server::recgbl::EventMask) {
-        self.store(self.value.write(), snapshot, post);
+    pub fn set_snapshot_as(
+        &self,
+        snapshot: Snapshot,
+        post: crate::server::recgbl::EventMask,
+    ) -> DbResult {
+        self.store(self.value.write(), snapshot, post)
     }
 
     /// [`Self::set_snapshot`] of what `change` makes of the stored snapshot,
@@ -1923,7 +1957,7 @@ impl ProcessVariable {
     /// it only when the alarm changed. On `Err` the PV keeps what it holds and
     /// posts nothing. `change` runs under the PV's value lock, so it must not
     /// reach for this PV.
-    pub fn update_snapshot<E>(
+    pub fn update_snapshot<E: From<DbStatus>>(
         &self,
         change: impl FnOnce(&mut Snapshot) -> Result<(), E>,
     ) -> Result<(), E> {
@@ -1936,7 +1970,7 @@ impl ProcessVariable {
         if snapshot.alarm != alarm {
             post |= EventMask::ALARM;
         }
-        self.store(value, snapshot, post);
+        self.store(value, snapshot, post)?;
         Ok(())
     }
 
@@ -1946,9 +1980,10 @@ impl ProcessVariable {
     fn store(
         &self,
         mut value: parking_lot::RwLockWriteGuard<'_, EpicsValue>,
-        snapshot: Snapshot,
+        mut snapshot: Snapshot,
         post: crate::server::recgbl::EventMask,
-    ) {
+    ) -> DbResult {
+        snapshot.value = self.fitted(&value, snapshot.value)?;
         *value = snapshot.value.clone();
         // Persist the posted alarm/time/userTag so a later GET reflects
         // the full posted value, not just the live monitor fan-out.
@@ -1958,12 +1993,20 @@ impl ProcessVariable {
             user_tag: snapshot.user_tag,
         });
         self.deliver(post, snapshot, 0, Posted::Stored);
+        Ok(())
     }
 
     /// Post `snapshot` to the monitors that select `post`, leaving the
-    /// stored value, alarm and time as they are.
-    pub fn post_snapshot(&self, snapshot: Snapshot, post: crate::server::recgbl::EventMask) {
+    /// stored value, alarm and time as they are. Its value is converted or
+    /// refused as [`Self::set`] does it.
+    pub fn post_snapshot(
+        &self,
+        mut snapshot: Snapshot,
+        post: crate::server::recgbl::EventMask,
+    ) -> DbResult {
+        snapshot.value = self.fitted(&self.value.read(), snapshot.value)?;
         self.deliver(post, snapshot, 0, Posted::Alone);
+        Ok(())
     }
 
     /// Single delivery owner: emit `snapshot` to every live subscriber
@@ -2074,9 +2117,8 @@ impl ProcessVariable {
     /// its own); pass `status`/`severity` from the upstream CTRL payload.
     /// Property events are a distinct class from value/alarm: only
     /// `DBE_PROPERTY` subscribers receive them.
-    pub async fn post_property(&self, snapshot: Snapshot) {
-        use crate::server::recgbl::EventMask;
-        self.deliver(EventMask::PROPERTY, snapshot, 0, Posted::Alone);
+    pub async fn post_property(&self, snapshot: Snapshot) -> DbResult {
+        self.post_snapshot(snapshot, crate::server::recgbl::EventMask::PROPERTY)
     }
 
     /// Notify all subscribers of a new value, tagged with the writer's
@@ -2293,8 +2335,9 @@ impl ProcessVariable {
         CaError::ChannelNotFound(self.name.to_string())
     }
 
-    /// `fresh`, LIVE, given this PV's identity: its name, its write / access /
-    /// read / attach hooks and shadow metadata.
+    /// `fresh`, LIVE, given this PV's identity: its name, and each of its
+    /// write / access / read / attach hooks, display, control and enum
+    /// metadata that `fresh` has none of its own for.
     ///
     /// The replacement a proxy installs when what it fronts comes back —
     /// ca-gateway builds a new `gateVcData` on the next exist-test after
@@ -2304,20 +2347,19 @@ impl ProcessVariable {
     /// channels never held, so no client can be handed the new PV without
     /// a fresh `CREATE_CHANNEL`.
     pub fn respawn(&self, mut fresh: Self) -> Self {
+        fn fill<T>(own: &mut Option<T>, old: Option<T>) {
+            *own = own.take().or(old);
+        }
         fresh.name = self.name.clone();
-        if let Some(h) = self.write_hook() {
-            fresh.set_write_hook(h);
-        }
-        if let Some(h) = self.access_hook() {
-            fresh.set_access_hook(h);
-        }
-        if let Some(h) = self.read_hook() {
-            fresh.set_read_hook(h);
-        }
-        if let Some(h) = self.attach_hook.read().clone() {
-            fresh.set_attach_hook(h);
-        }
-        fresh.set_metadata(self.metadata());
+        fill(fresh.write_hook.get_mut(), self.write_hook());
+        fill(fresh.access_hook.get_mut(), self.access_hook());
+        fill(fresh.read_hook.get_mut(), self.read_hook());
+        fill(fresh.attach_hook.get_mut(), self.attach_hook.read().clone());
+        let old = self.metadata();
+        let own = fresh.metadata.get_mut();
+        fill(&mut own.display, old.display);
+        fill(&mut own.control, old.control);
+        fill(&mut own.enums, old.enums);
         fresh
     }
 }
@@ -2506,7 +2548,7 @@ mod mask_gate_tests {
         let posted_time = WallTime::from_unix(1_600_000_000, 42);
         let mut snap = Snapshot::new(EpicsValue::Double(7.0), 3, 2, posted_time);
         snap.user_tag = 9;
-        pv.set_snapshot(snap);
+        pv.set_snapshot(snap).expect("a value of the PV's type");
 
         let got = pv.snapshot();
         assert_eq!(got.value, EpicsValue::Double(7.0), "value persisted");
@@ -2516,7 +2558,8 @@ mod mask_gate_tests {
         assert_eq!(got.timestamp, posted_time, "timestamp persisted to GET");
 
         // A plain value write reverts to the bare-PV default.
-        pv.set(EpicsValue::Double(8.0));
+        pv.set(EpicsValue::Double(8.0))
+            .expect("a value of the PV's type");
         let after = pv.snapshot();
         assert_eq!(after.value, EpicsValue::Double(8.0));
         assert_eq!(after.alarm.status, 0, "value set clears posted alarm");
@@ -2551,7 +2594,7 @@ mod mask_gate_tests {
     fn concurrent_updates_of_different_parts_both_stand() {
         let pv = pv();
         let update = |change: &dyn Fn(&mut Snapshot)| {
-            let done: Result<(), ()> = pv.update_snapshot(|s| {
+            let done: DbResult = pv.update_snapshot(|s| {
                 change(s);
                 Ok(())
             });
@@ -2578,7 +2621,7 @@ mod mask_gate_tests {
         let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
         pv.update_snapshot(|s| {
             s.value = EpicsValue::Double(9.0);
-            Err("no")
+            Err(DbStatus::FAILED)
         })
         .unwrap_err();
         assert_eq!(pv.get(), EpicsValue::Double(0.0));
@@ -2613,7 +2656,7 @@ mod mask_gate_tests {
         held.alarm.severity = 2;
         held.user_tag = 7;
         held.timestamp = crate::types::WallTime::from_unix(1, 0);
-        pv.set_snapshot(held);
+        pv.set_snapshot(held).expect("a value of the PV's type");
         while alarms.try_recv().is_ok() {}
         pv.put(EpicsValue::Long(4)).unwrap();
         let after = pv.snapshot();
@@ -2621,6 +2664,103 @@ mod mask_gate_tests {
         assert_eq!((after.alarm.severity, after.user_tag), (0, 0));
         assert!(after.timestamp.unix_secs() > 1, "stamped by the put");
         assert!(alarms.try_recv().is_ok(), "the put cleared the alarm");
+    }
+
+    /// Every write of the owner stores and posts in the type and shape the PV
+    /// has, or is refused with nothing stored and nothing posted.
+    #[test]
+    fn an_owners_write_fits_the_pvs_type_or_changes_nothing() {
+        use crate::server::recgbl::EventMask;
+        const DBE_PROPERTY: u16 = 8;
+        type Write = fn(&ProcessVariable, EpicsValue) -> DbResult;
+        fn with(pv: &ProcessVariable, value: EpicsValue) -> Snapshot {
+            let mut snapshot = pv.snapshot();
+            snapshot.value = value;
+            snapshot
+        }
+        let writes: [(&str, bool, Write); 8] = [
+            ("set", true, |pv, v| pv.set(v)),
+            ("set_with_origin", true, |pv, v| pv.set_with_origin(v, 3)),
+            ("put", true, |pv, v| pv.put(v)),
+            ("set_snapshot", true, |pv, v| pv.set_snapshot(with(pv, v))),
+            ("set_snapshot_as", true, |pv, v| {
+                pv.set_snapshot_as(with(pv, v), EventMask::VALUE)
+            }),
+            ("update_snapshot", true, |pv, v| {
+                pv.update_snapshot(|held| {
+                    held.value = v;
+                    Ok(())
+                })
+            }),
+            ("post_snapshot", false, |pv, v| {
+                pv.post_snapshot(with(pv, v), EventMask::VALUE)
+            }),
+            ("post_property", false, |pv, v| {
+                crate::runtime::task::block_on_sync(pv.post_property(with(pv, v)))
+                    .expect("no reactor is needed")
+            }),
+        ];
+
+        let text = |s: &str| EpicsValue::String(s.into());
+        let double = EpicsValue::Double;
+        let doubles = |v: &[f64]| EpicsValue::DoubleArray(v.to_vec().into());
+        let scalar = || ProcessVariable::new("D:fit", double(1.0));
+        let array = || ProcessVariable::new("D:fit", doubles(&[1.0]));
+        let either = || scalar().with_no_elements(4);
+        let switch = || {
+            let pv = ProcessVariable::new("D:fit", EpicsValue::Enum(0));
+            pv.set_metadata(PvMetadata {
+                enums: Some(EnumInfo::new(vec!["OFF".into(), "ON".into()])),
+                ..Default::default()
+            });
+            pv
+        };
+        let cases: [(&dyn Fn() -> ProcessVariable, EpicsValue, Option<EpicsValue>); 18] = [
+            (&scalar, double(2.0), Some(double(2.0))),
+            (&scalar, EpicsValue::Long(3), Some(double(3.0))),
+            (&scalar, text("4.5"), Some(double(4.5))),
+            (&scalar, text("abc"), None),
+            (&scalar, text(""), Some(double(0.0))),
+            (&scalar, doubles(&[5.0, 6.0]), Some(double(5.0))),
+            (&scalar, doubles(&[]), None),
+            (&array, doubles(&[2.0, 3.0]), Some(doubles(&[2.0, 3.0]))),
+            (&array, doubles(&[]), Some(doubles(&[]))),
+            (&array, double(4.0), Some(doubles(&[4.0]))),
+            (&array, EpicsValue::Long(5), Some(doubles(&[5.0]))),
+            (&array, text("abc"), None),
+            (&either, doubles(&[]), Some(doubles(&[]))),
+            (&either, EpicsValue::Long(7), Some(double(7.0))),
+            (&either, doubles(&[8.0, 9.0]), Some(doubles(&[8.0, 9.0]))),
+            (&either, text("abc"), None),
+            (&switch, text("ON"), Some(EpicsValue::Enum(1))),
+            (&switch, text("MAYBE"), None),
+        ];
+        for (new, value, fitted) in cases {
+            for (how, stores, write) in writes {
+                let pv = Arc::new(new());
+                let held = pv.get();
+                let what = format!("{how} of {value:?} on {held:?}");
+                let mut sub = pv
+                    .add_subscriber(1, held.db_field_type(), DBE_VALUE | DBE_PROPERTY)
+                    .expect("subscriber added");
+                while sub.try_recv().is_ok() {}
+                let result = write(&pv, value.clone());
+                assert_eq!(result.is_ok(), fitted.is_some(), "{what}");
+                let now = fitted.clone().filter(|_| stores).unwrap_or(held);
+                assert_eq!(pv.get(), now, "{what}");
+                let posted = sub.try_recv().ok();
+                assert_eq!(posted.is_some(), fitted.is_some(), "{what}");
+                // An array's event is read from the PV at delivery.
+                if let Some(value) = posted
+                    .as_ref()
+                    .map(MonitorEvent::value)
+                    .as_ref()
+                    .and_then(LogValue::as_value)
+                {
+                    assert_eq!(Some(value), fitted.as_ref(), "{what}");
+                }
+            }
+        }
     }
 
     /// The last event a monitor gets is what the PV holds, and a read never
@@ -2633,7 +2773,8 @@ mod mask_gate_tests {
             .expect("subscriber added");
         let write = |n: u16| {
             let time = std::time::SystemTime::UNIX_EPOCH;
-            pv.set_snapshot(Snapshot::new(EpicsValue::Double(n.into()), 0, n, time));
+            pv.set_snapshot(Snapshot::new(EpicsValue::Double(n.into()), 0, n, time))
+                .expect("a value of the PV's type");
             let got = pv.snapshot();
             assert_eq!(got.value, EpicsValue::Double(got.alarm.severity.into()));
         };
@@ -2649,7 +2790,7 @@ mod mask_gate_tests {
         let pv = pv();
         let mut snap = pv.snapshot();
         snap.alarm.amsg = "hello".into();
-        pv.set_snapshot(snap);
+        pv.set_snapshot(snap).expect("a value of the PV's type");
         assert_eq!(pv.snapshot().alarm.amsg, "hello");
     }
 
@@ -2669,7 +2810,7 @@ mod mask_gate_tests {
         ] {
             let pv = Arc::new(ProcessVariable::new("test:ref", old));
             let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
-            pv.set(new.clone());
+            pv.set(new.clone()).expect("a value of the PV's type");
             assert_eq!(sub.recv_snapshot().await.unwrap().value, new);
         }
     }
@@ -2682,7 +2823,8 @@ mod mask_gate_tests {
         let mut rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_ALARM)
             .expect("subscriber added");
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
         assert!(
             rx.try_recv().is_err(),
             "DBE_ALARM-only subscriber must not receive a value post"
@@ -2707,7 +2849,8 @@ mod mask_gate_tests {
             rx.try_recv().is_err(),
             "DBE_VALUE-only subscriber must not receive an alarm post"
         );
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
         assert!(
             rx.try_recv().is_ok(),
             "DBE_VALUE subscriber must receive a value post"
@@ -2726,7 +2869,8 @@ mod mask_gate_tests {
         let mut rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_VALUE)
             .expect("subscriber added");
-        pv.set_snapshot(snapshot());
+        pv.set_snapshot(snapshot())
+            .expect("a value of the PV's type");
         let ev = rx.try_recv().expect("value-class post delivered");
         assert_eq!(
             ev.mask(),
@@ -2739,7 +2883,8 @@ mod mask_gate_tests {
         let mut rx_alarm = pv
             .add_subscriber(2, DbFieldType::Double, DBE_ALARM)
             .expect("subscriber added");
-        pv.set_snapshot(snapshot());
+        pv.set_snapshot(snapshot())
+            .expect("a value of the PV's type");
         let ev = rx_alarm.try_recv().expect("alarm-class post delivered");
         assert_eq!(
             ev.mask(),
@@ -2761,7 +2906,8 @@ mod mask_gate_tests {
             .add_subscriber(2, DbFieldType::Double, DBE_LOG)
             .expect("subscriber added");
 
-        pv.set_snapshot_as(snapshot(), EventMask::VALUE);
+        pv.set_snapshot_as(snapshot(), EventMask::VALUE)
+            .expect("a value of the PV's type");
         let ev = value.try_recv().expect("the VALUE monitor hears it");
         assert_eq!(ev.value().as_value(), Some(&EpicsValue::Double(2.0)));
         assert!(log.try_recv().is_err(), "the LOG monitor does not");
@@ -2772,7 +2918,8 @@ mod mask_gate_tests {
             0,
             std::time::SystemTime::UNIX_EPOCH,
         );
-        pv.post_snapshot(logged, EventMask::LOG);
+        pv.post_snapshot(logged, EventMask::LOG)
+            .expect("a value of the PV's type");
         let ev = log.try_recv().expect("the LOG monitor hears it");
         assert_eq!(ev.value().as_value(), Some(&EpicsValue::Double(3.0)));
         assert!(value.try_recv().is_err(), "the VALUE monitor does not");
@@ -2794,11 +2941,13 @@ mod mask_gate_tests {
         pv.set_snapshot_as(
             Snapshot::new(wave(2.0), 0, 0, std::time::SystemTime::UNIX_EPOCH),
             EventMask::VALUE,
-        );
+        )
+        .expect("a value of the PV's type");
         pv.post_snapshot(
             Snapshot::new(wave(1.0), 0, 0, std::time::SystemTime::UNIX_EPOCH),
             EventMask::LOG,
-        );
+        )
+        .expect("a value of the PV's type");
         let ev = log.try_recv().expect("the LOG monitor hears it");
         assert_eq!(ev.value().as_value(), Some(&wave(1.0)));
         assert_eq!(pv.snapshot().value, wave(2.0));
@@ -2821,7 +2970,8 @@ mod mask_gate_tests {
         pv.post_snapshot(
             Snapshot::new(wave(1.0), 0, 0, std::time::SystemTime::UNIX_EPOCH),
             EventMask::LOG,
-        );
+        )
+        .expect("a value of the PV's type");
         let (a, b) = (
             first.try_recv().expect("the first monitor hears it"),
             second.try_recv().expect("the second monitor hears it"),
@@ -2849,7 +2999,8 @@ mod mask_gate_tests {
             pv.post_snapshot(
                 Snapshot::new(wave(f64::from(v)), 0, 0, std::time::SystemTime::UNIX_EPOCH),
                 EventMask::LOG,
-            );
+            )
+            .expect("a value of the PV's type");
         }
         let ev = log.try_recv().expect("the LOG monitor hears it");
         assert_eq!(ev.value().as_value(), Some(&wave(1000.0)));
@@ -2869,15 +3020,19 @@ mod mask_gate_tests {
             .add_subscriber(1, DbFieldType::Double, DBE_VALUE | DBE_LOG)
             .expect("subscriber added");
 
-        pv.set_snapshot_as(at(1.0), EventMask::VALUE);
-        pv.post_snapshot(at(2.0), EventMask::LOG);
+        pv.set_snapshot_as(at(1.0), EventMask::VALUE)
+            .expect("a value of the PV's type");
+        pv.post_snapshot(at(2.0), EventMask::LOG)
+            .expect("a value of the PV's type");
         let ev = both.try_recv().expect("the monitor hears them");
         assert_eq!(ev.value().as_value(), Some(&wave(2.0)));
         assert_eq!(ev.mask(), EventMask::VALUE | EventMask::LOG);
         assert!(both.try_recv().is_err(), "one entry");
 
-        pv.post_snapshot(at(3.0), EventMask::LOG);
-        pv.set_snapshot_as(at(4.0), EventMask::VALUE);
+        pv.post_snapshot(at(3.0), EventMask::LOG)
+            .expect("a value of the PV's type");
+        pv.set_snapshot_as(at(4.0), EventMask::VALUE)
+            .expect("a value of the PV's type");
         let ev = both.try_recv().expect("the monitor hears them");
         assert_eq!(ev.value().as_value(), None, "read at delivery");
         assert_eq!(ev.mask(), EventMask::VALUE | EventMask::LOG);
@@ -2914,7 +3069,8 @@ mod mask_gate_tests {
             0,
             0,
             std::time::SystemTime::UNIX_EPOCH,
-        ));
+        ))
+        .expect("a value of the PV's type");
         assert!(
             rx.try_recv().is_ok(),
             "first event establishes the baseline"
@@ -2928,7 +3084,8 @@ mod mask_gate_tests {
             7,
             1,
             std::time::SystemTime::UNIX_EPOCH,
-        ));
+        ))
+        .expect("a value of the PV's type");
         assert!(
             rx.try_recv().is_err(),
             "sub-deadband update must stay dropped; the poster's DBE_ALARM \
@@ -2960,7 +3117,8 @@ mod mask_gate_tests {
             pv.post_snapshot(
                 Snapshot::new(text(s), 0, 0, std::time::SystemTime::UNIX_EPOCH),
                 EventMask::LOG,
-            );
+            )
+            .expect("a value of the PV's type");
             let ev = rx.try_recv().expect("the post passes");
             assert_eq!(ev.value().as_value(), Some(&text(s)));
         }
@@ -2984,7 +3142,8 @@ mod mask_gate_tests {
         let mut rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_LOG)
             .expect("subscriber added");
-        pv.set_snapshot(snapshot());
+        pv.set_snapshot(snapshot())
+            .expect("a value of the PV's type");
         assert!(
             rx.try_recv().is_ok(),
             "DBE_LOG subscriber must receive a set_snapshot post"
@@ -2998,7 +3157,8 @@ mod mask_gate_tests {
         let mut rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_ALARM)
             .expect("subscriber added");
-        pv.set_snapshot(snapshot());
+        pv.set_snapshot(snapshot())
+            .expect("a value of the PV's type");
         assert!(
             rx.try_recv().is_ok(),
             "DBE_ALARM-only subscriber must receive a set_snapshot post"
@@ -3012,7 +3172,8 @@ mod mask_gate_tests {
         let mut rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_VALUE)
             .expect("subscriber added");
-        pv.set_snapshot(snapshot());
+        pv.set_snapshot(snapshot())
+            .expect("a value of the PV's type");
         assert!(
             rx.try_recv().is_ok(),
             "DBE_VALUE subscriber must receive a set_snapshot post"
@@ -3026,7 +3187,8 @@ mod mask_gate_tests {
         let mut rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_VALUE | DBE_ALARM)
             .expect("subscriber added");
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
         assert!(rx.try_recv().is_ok(), "value post delivered to VALUE|ALARM");
         pv.post_alarm(2, 3);
         assert!(rx.try_recv().is_ok(), "alarm post delivered to VALUE|ALARM");
@@ -3042,7 +3204,8 @@ mod mask_gate_tests {
         let mut rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_LOG)
             .expect("subscriber added");
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
         assert!(
             rx.try_recv().is_ok(),
             "DBE_LOG subscriber must receive a value post"
@@ -3064,7 +3227,8 @@ mod mask_gate_tests {
         let mut rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_VALUE | DBE_LOG | DBE_ALARM)
             .expect("subscriber added");
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
         assert_eq!(
             rx.try_recv().expect("value event").mask(),
             EventMask::VALUE | EventMask::LOG,
@@ -3098,13 +3262,15 @@ mod mask_gate_tests {
         // threshold; from here every post overwrites the tail entry.
         let appended = event_que_size() - events_per_que();
         for i in 1..=appended {
-            pv.set(EpicsValue::Double(i as f64));
+            pv.set(EpicsValue::Double(i as f64))
+                .expect("a value of the PV's type");
         }
         // Replaces the tail: its class (ALARM|LOG) must not be lost.
         pv.post_alarm(2, 3);
         // Replaces it again with a value post — both classes fold into the
         // survivor.
-        pv.set(EpicsValue::Double(99.0));
+        pv.set(EpicsValue::Double(99.0))
+            .expect("a value of the PV's type");
 
         let mut last = None;
         while let Ok(event) = reader.try_recv() {
@@ -3147,7 +3313,8 @@ mod mask_gate_tests {
         let appended = event_que_size() - events_per_que();
         let burst = appended + 92;
         for i in 1..=burst {
-            pv.set(EpicsValue::Double(i as f64));
+            pv.set(EpicsValue::Double(i as f64))
+                .expect("a value of the PV's type");
         }
         let mut seq = Vec::new();
         while let Ok(Some(snap)) =
@@ -3207,15 +3374,18 @@ mod metadata_tests {
             .add_subscriber(1, DbFieldType::Double, DBE_VALUE)
             .expect("subscriber added");
 
-        pv.set(EpicsValue::Double(2.0));
+        pv.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
         assert_eq!(rx.try_recv().expect("plain set posts").origin(), 0);
 
-        pv.set_with_origin(EpicsValue::Double(3.0), 77);
+        pv.set_with_origin(EpicsValue::Double(3.0), 77)
+            .expect("a value of the PV's type");
         assert_eq!(rx.try_recv().expect("tagged set posts").origin(), 77);
 
         {
             let _scope = crate::server::record::ambient_write_origin_scope(88);
-            pv.set(EpicsValue::Double(4.0));
+            pv.set(EpicsValue::Double(4.0))
+                .expect("a value of the PV's type");
         }
         assert_eq!(
             rx.try_recv().expect("ambient-scoped set posts").origin(),
@@ -3250,7 +3420,8 @@ mod metadata_tests {
     async fn a_queued_value_is_read_with_the_metadata_installed_since() {
         let pv = pv();
         let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
-        pv.set(EpicsValue::Double(1.5));
+        pv.set(EpicsValue::Double(1.5))
+            .expect("a value of the PV's type");
         pv.set_metadata(meta());
         let snap = sub.try_recv_snapshot().expect("set posts the value");
         assert_eq!(snap.value, EpicsValue::Double(1.5));
@@ -3277,7 +3448,8 @@ mod metadata_tests {
             0,
             std::time::SystemTime::UNIX_EPOCH,
         ))
-        .await;
+        .await
+        .expect("a value of the PV's type");
         prop_rx
             .try_recv()
             .expect("DBE_PROPERTY subscriber receives property post");
@@ -3297,14 +3469,15 @@ mod metadata_tests {
         let mut prop_rx = pv
             .add_subscriber(1, DbFieldType::Double, DBE_PROPERTY)
             .expect("subscriber added");
-        pv.set(wave(2.0));
+        pv.set(wave(2.0)).expect("a value of the PV's type");
         pv.post_property(Snapshot::new(
             wave(1.0),
             0,
             0,
             std::time::SystemTime::UNIX_EPOCH,
         ))
-        .await;
+        .await
+        .expect("a value of the PV's type");
         let ev = prop_rx.try_recv().expect("the property post");
         assert_eq!(ev.value().as_value(), Some(&wave(1.0)));
     }
@@ -3335,7 +3508,8 @@ mod metadata_tests {
             MAJOR,
             upstream_ts,
         ))
-        .await;
+        .await
+        .expect("a value of the PV's type");
         let ev = prop_rx.try_recv().expect("property post delivered");
         assert_eq!(
             ev.sevr(),
@@ -3378,7 +3552,8 @@ mod read_hook_tests {
     async fn read_snapshot_fires_hook_for_fresh_value() {
         let pv = pv();
         // Stored shadow value is a sentinel the hook must override.
-        pv.set(EpicsValue::Double(999.0));
+        pv.set(EpicsValue::Double(999.0))
+            .expect("a value of the PV's type");
         pv.set_read_hook(Arc::new(|| {
             Box::pin(async {
                 Ok(Snapshot::new(
@@ -3449,7 +3624,8 @@ mod read_hook_tests {
     #[epics_macros_rs::epics_test]
     async fn snapshot_ignores_read_hook() {
         let pv = pv();
-        pv.set(EpicsValue::Double(7.0));
+        pv.set(EpicsValue::Double(7.0))
+            .expect("a value of the PV's type");
         pv.set_read_hook(Arc::new(|| {
             Box::pin(async {
                 Ok(Snapshot::new(
@@ -3521,7 +3697,8 @@ mod read_hook_tests {
         // monitor post). Make it concrete and DIFFERENT from the upstream
         // GET so a graft-onto-shadow regression is observable.
         let shadow_time = UNIX_EPOCH + Duration::from_secs(1_000);
-        pv.set_snapshot(Snapshot::new(EpicsValue::Double(1.0), 7, 1, shadow_time));
+        pv.set_snapshot(Snapshot::new(EpicsValue::Double(1.0), 7, 1, shadow_time))
+            .expect("a value of the PV's type");
         // The fresh upstream GET reports a different value, alarm, and time.
         let upstream_time = WallTime::from_unix(2_000, 0);
         pv.set_read_hook(Arc::new(move || {
@@ -3607,11 +3784,13 @@ mod destruction_tests {
     #[test]
     fn no_elements_is_the_declared_count_unless_the_value_holds_more() {
         let pv = ProcessVariable::new("D:ne", EpicsValue::DoubleArray(vec![1.0; 4].into()));
-        pv.set(EpicsValue::DoubleArray(Vec::<f64>::new().into()));
+        pv.set(EpicsValue::DoubleArray(Vec::<f64>::new().into()))
+            .expect("a value of the PV's type");
         assert_eq!(pv.no_elements(), 4);
         let pv = pv.with_no_elements(8);
         assert_eq!(pv.no_elements(), 8);
-        pv.set(EpicsValue::DoubleArray(vec![1.0; 12].into()));
+        pv.set(EpicsValue::DoubleArray(vec![1.0; 12].into()))
+            .expect("a value of the PV's type");
         assert_eq!(pv.no_elements(), 12);
     }
 
@@ -4179,7 +4358,8 @@ mod pending_tests {
         let mut value = attach(1, DBE_VALUE);
         let mut property = attach(2, DBE_PROPERTY);
         pv.post_single_event(value.id());
-        pv.set(EpicsValue::Double(5.0));
+        pv.set(EpicsValue::Double(5.0))
+            .expect("a value of the PV's type");
         pv.post_alarm(1, 1);
         assert!(matches!(value.try_recv(), Err(TryRecvError::Empty)));
         assert!(matches!(property.try_recv(), Err(TryRecvError::Empty)));
@@ -4356,7 +4536,8 @@ mod subscriber_list_consumer_tests {
                 let mut v = 0.0;
                 while !stop.load(Ordering::Relaxed) {
                     v += 1.0;
-                    pv.set(EpicsValue::Double(v));
+                    pv.set(EpicsValue::Double(v))
+                        .expect("a value of the PV's type");
                 }
             });
             // Stops the poster on every exit, a failed assertion included.
@@ -4410,7 +4591,8 @@ mod subscriber_list_consumer_tests {
                 let pv = self.0.upgrade().unwrap();
                 let (tx, rx) = std::sync::mpsc::channel();
                 *setter = Some(std::thread::spawn(move || {
-                    pv.set(EpicsValue::Double(1.0));
+                    pv.set(EpicsValue::Double(1.0))
+                        .expect("a value of the PV's type");
                     // Gone once the seed stopped waiting.
                     let _ = tx.send(());
                 }));

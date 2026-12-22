@@ -2390,6 +2390,8 @@ impl Circuit {
     /// Fails every op in flight at once, each queue closed behind what it
     /// holds, and ends the writer, unsent frames discarded and the socket
     /// shut, as pvxs `Connection::cleanup` does (clientconn.cpp:176-205).
+    /// The reader may leave with entries its read queued and never flushed:
+    /// the fence is woken for them here, and no later frame can add one.
     fn end(&self) {
         let _routing = self.route_gate.lock();
         self.outbox.close();
@@ -2413,6 +2415,7 @@ impl Circuit {
         self.ioid_to_cmd.clear();
         self.op_introspection.clear();
         self.chan_stats.clear();
+        self.fence.flush();
     }
 
     /// Keeps the type an op's INIT reply declared, for the op's owner to
@@ -7715,5 +7718,262 @@ pub(crate) mod tests {
             Some(IoidSlot::Gpr(_))
         ));
         assert!(!conn.circuit.by_ioid.contains_key(&stale));
+    }
+
+    /// A bad frame ends the circuit in the read that queued an update for a
+    /// monitor dropped meanwhile: the reader leaves with that update in the
+    /// fence and nothing of the monitor left to wake it.
+    mod a_bad_frame_behind_a_dropped_monitors_update {
+        use super::*;
+        use crate::client_native::context::{ConnectHandle, PvaClient};
+        use crate::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
+        use crate::proto::BitSet;
+        use crate::pvdata::encode::{encode_pv_field_with_bitset, encode_type_desc};
+        use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
+        use epics_base_rs::runtime::task::{TaskHandle, sleep, thread_report};
+        use fact_budget::FACT_BUDGET;
+        use std::io::{Read, Write};
+
+        const ORDER: ByteOrder = ByteOrder::Little;
+        const UNCLAIMED: u32 = 0x7FFF_FFFF;
+
+        fn server_frame(cmd: Command, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            PvaHeader::application(true, ORDER, cmd.code(), payload.len() as u32)
+                .write_into(&mut out);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        fn intro() -> FieldDesc {
+            FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+            }
+        }
+
+        fn structure(v: f64) -> PvField {
+            let mut s = PvStructure::new("");
+            s.set("value", PvField::Scalar(ScalarValue::Double(v)));
+            PvField::Structure(s)
+        }
+
+        /// The value `v` for the MONITOR or GET on `ioid`.
+        fn data(cmd: Command, ioid: u32, v: f64) -> Vec<u8> {
+            let mut p = Vec::new();
+            p.put_u32(ioid, ORDER);
+            p.put_u8(0);
+            if cmd == Command::Get {
+                Status::ok().write_into(ORDER, &mut p);
+            }
+            let mut changed = BitSet::new();
+            changed.set(1);
+            p.extend_from_slice(&changed.encode(ORDER));
+            encode_pv_field_with_bitset(&structure(v), &intro(), &changed, 0, ORDER, &mut p);
+            if cmd == Command::Monitor {
+                p.extend_from_slice(&BitSet::new().encode(ORDER));
+            }
+            server_frame(cmd, &p)
+        }
+
+        /// An op the scripted server was asked to run.
+        enum Asked {
+            Monitor(u32, std::net::TcpStream),
+            Get(u32),
+        }
+
+        /// Answers everything but a GET, which the test answers.
+        fn serve(
+            mut sock: std::net::TcpStream,
+            asked: &mpsc::UnboundedSender<Asked>,
+        ) -> std::io::Result<()> {
+            sock.write_all(&[set_byte_order(), validation_request(&["anonymous"])].concat())?;
+            let (mut buf, mut chunk, mut sid) = (Vec::new(), [0; 4096], 0);
+            loop {
+                let n = sock.read(&mut chunk)?;
+                if n == 0 {
+                    return Ok(());
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                while let Ok(Some((frame, n))) = try_parse_frame_role(&buf, PeerRole::Server) {
+                    buf.drain(..n);
+                    if frame.header.flags.is_control() {
+                        continue;
+                    }
+                    let word = |at| peek_u32(&frame.payload, at, ORDER).unwrap();
+                    let reply = match Command::from_code(frame.header.command).unwrap() {
+                        Command::ConnectionValidation => validated(&[0xFF]),
+                        Command::Echo => server_frame(Command::Echo, &frame.payload),
+                        Command::CreateChannel => {
+                            sid += 1;
+                            let mut p = Vec::new();
+                            p.put_u32(word(2), ORDER);
+                            p.put_u32(sid, ORDER);
+                            Status::ok().write_into(ORDER, &mut p);
+                            server_frame(Command::CreateChannel, &p)
+                        }
+                        cmd @ (Command::Monitor | Command::Get) => {
+                            let ioid = word(4);
+                            match (cmd, frame.payload[8]) {
+                                (_, 0x08) => {
+                                    let mut p = Vec::new();
+                                    p.put_u32(ioid, ORDER);
+                                    p.put_u8(0x08);
+                                    Status::ok().write_into(ORDER, &mut p);
+                                    encode_type_desc(&intro(), ORDER, &mut p);
+                                    server_frame(cmd, &p)
+                                }
+                                (Command::Monitor, 0x44) => {
+                                    let _ = asked.send(Asked::Monitor(ioid, sock.try_clone()?));
+                                    data(cmd, ioid, 1.0)
+                                }
+                                (Command::Get, _) => {
+                                    let _ = asked.send(Asked::Get(ioid));
+                                    continue;
+                                }
+                                _ => continue,
+                            }
+                        }
+                        _ => continue,
+                    };
+                    sock.write_all(&reply)?;
+                }
+            }
+        }
+
+        async fn within<F: Future>(what: &str, f: F) -> F::Output {
+            timeout(FACT_BUDGET, f)
+                .await
+                .unwrap_or_else(|_| panic!("{what}"))
+        }
+
+        /// What else was on the circuit.
+        struct Lost {
+            client: PvaClient,
+            watch: ConnectHandle,
+            edges: mpsc::UnboundedReceiver<&'static str>,
+            get: TaskHandle<PvaResult<PvField>>,
+        }
+
+        /// One read holds a monitor's update, a GET's reply and a bad frame,
+        /// and the monitor's future is dropped while the reader is between
+        /// them.
+        async fn lose_the_circuit() -> Lost {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (ask, mut asked) = mpsc::unbounded_channel();
+            std::thread::spawn(move || {
+                for sock in listener.incoming() {
+                    let ask = ask.clone();
+                    std::thread::spawn(move || serve(sock.unwrap(), &ask));
+                }
+            });
+            let client = PvaClient::builder()
+                .server_addr(addr)
+                .timeout(FACT_BUDGET)
+                .build();
+            let (edge, mut edges) = mpsc::unbounded_channel();
+            let up = edge.clone();
+            let watch = client
+                .connect("WATCHED")
+                .on_connect(move || up.send("up").unwrap_or(()))
+                .on_disconnect(move || edge.send("down").unwrap_or(()))
+                .exec()
+                .await
+                .unwrap();
+            while within("never connected", edges.recv()).await != Some("up") {}
+
+            let (update, mut updates) = mpsc::unbounded_channel();
+            let mut monitor = Box::pin({
+                let client = client.clone();
+                async move {
+                    let on_event = move |event| {
+                        if matches!(event, MonitorEvent::Data { .. }) {
+                            let _ = update.send(());
+                        }
+                    };
+                    client
+                        .pvmonitor_events("MONITORED", None, MonitorEventMask::default(), on_event)
+                        .await
+                }
+            });
+            tokio::select! {
+                end = &mut monitor => panic!("the monitor ended: {end:?}"),
+                first = within("no first update", updates.recv()) => first.unwrap(),
+            }
+            let get = crate::test_reactor().spawn({
+                let client = client.clone();
+                async move { client.pvget("READ").await }
+            });
+            let Some(Asked::Monitor(updated, mut peer)) = asked.recv().await else {
+                panic!("no monitor was started");
+            };
+            let Some(Asked::Get(read)) = within("no GET was sent", asked.recv()).await else {
+                panic!("a second monitor was started");
+            };
+            let watched = client.channel("WATCHED").await.unwrap();
+            let (conn, _) = watched.ensure_active().await.unwrap();
+
+            let bytes = [
+                data(Command::Monitor, updated, 2.0),
+                data(Command::Get, read, 3.0),
+                unclaimed_create_reply(UNCLAIMED),
+                server_frame(Command::Monitor, &[1]),
+            ]
+            .concat();
+            let dropped = std::thread::spawn(move || {
+                // Holds the reader at the CREATE_CHANNEL reply.
+                let held = conn.circuit.by_cid.entry(UNCLAIMED);
+                peer.write_all(&bytes).unwrap();
+                let start = std::time::Instant::now();
+                while conn.circuit.fence.point().is_reached() {
+                    assert!(start.elapsed() < FACT_BUDGET, "the update was never routed");
+                    std::thread::yield_now();
+                }
+                drop(monitor);
+                drop(held);
+            });
+            while !dropped.is_finished() {
+                sleep(Duration::from_millis(1)).await;
+            }
+            dropped.join().unwrap();
+            Lost {
+                client,
+                watch,
+                edges,
+                get,
+            }
+        }
+
+        #[epics_macros_rs::epics_test]
+        async fn another_channel_hears_of_the_loss_and_the_reconnect() {
+            let mut lost = lose_the_circuit().await;
+            for edge in ["down", "up"] {
+                assert_eq!(within(edge, lost.edges.recv()).await, Some(edge));
+            }
+        }
+
+        #[epics_macros_rs::epics_test]
+        async fn a_get_read_with_it_has_its_value() {
+            let lost = lose_the_circuit().await;
+            let read = within("the GET never ended", lost.get).await.unwrap();
+            assert_eq!(read.unwrap(), structure(3.0));
+        }
+
+        #[epics_macros_rs::epics_test]
+        async fn the_callback_thread_ends_with_the_client() {
+            let lost = lose_the_circuit().await;
+            lost.get.abort();
+            drop(lost.watch);
+            drop(lost.client);
+            let start = std::time::Instant::now();
+            while thread_report().iter().any(|t| t.name() == "PVAC-cb") {
+                assert!(
+                    start.elapsed() < FACT_BUDGET,
+                    "the callback thread outlived its client"
+                );
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
     }
 }

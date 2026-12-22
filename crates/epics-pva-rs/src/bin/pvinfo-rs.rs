@@ -218,8 +218,7 @@ async fn main() {
     // `(s)`, which pvput and pvcall do not have. It returns 1; a
     // clap-required argument would have exited 2.
     if args.pv_names.is_empty() {
-        epics_libcom_rs::stderr_println!("No pv name(s) specified. ('pvinfo -h' for help.)");
-        std::process::exit(1);
+        epics_pva_rs::cli::usage_error("No pv name(s) specified. ('pvinfo -h' for help.)");
     }
 
     // Build the client with the parsed `-w` as the operation timeout,

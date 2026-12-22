@@ -56,9 +56,20 @@ pub fn parse_or_exit_styled<T: clap::Parser>(style: UsageErrorStyle) -> T {
                     let _ = e.print();
                 }
             }
-            std::process::exit(i32::from(e.use_stderr()));
+            exit_as_c(e.use_stderr())
         }
     }
+}
+
+/// Report a command line the parser accepted and the tool cannot use, and
+/// exit as [`parse_or_exit`] does for one it refuses.
+pub fn usage_error(message: impl std::fmt::Display) -> ! {
+    epics_libcom_rs::stderr_println!("{message}");
+    exit_as_c(true)
+}
+
+fn exit_as_c(refused: bool) -> ! {
+    std::process::exit(i32::from(refused))
 }
 
 /// The options of `cmd` as `getopt` knows them.

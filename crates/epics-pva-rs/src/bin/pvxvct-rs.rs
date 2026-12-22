@@ -430,8 +430,7 @@ fn main() {
     {
         Ok(p) => p,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("pvxvct-rs: {e}");
-            std::process::exit(1);
+            epics_pva_rs::cli::usage_error(format_args!("pvxvct-rs: {e}"));
         }
     };
 
@@ -449,8 +448,7 @@ fn main() {
     {
         Ok(e) => e,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("pvxvct-rs: {e}");
-            std::process::exit(1);
+            epics_pva_rs::cli::usage_error(format_args!("pvxvct-rs: {e}"));
         }
     };
 

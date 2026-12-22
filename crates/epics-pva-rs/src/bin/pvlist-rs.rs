@@ -452,8 +452,7 @@ async fn main() {
 
     if args.servers.is_empty() {
         if args.info {
-            epics_libcom_rs::stderr_println!("pvlist-rs: -i requires at least one server address");
-            std::process::exit(2);
+            epics_pva_rs::cli::usage_error("pvlist-rs: -i requires at least one server address");
         }
         discover_mode(&args).await;
         return;
@@ -466,8 +465,7 @@ async fn main() {
         match parse_server_addr(raw, default_port) {
             Ok(addr) => addrs.push((raw.clone(), addr)),
             Err(e) => {
-                epics_libcom_rs::stderr_println!("pvlist-rs: {e}");
-                std::process::exit(2);
+                epics_pva_rs::cli::usage_error(format_args!("pvlist-rs: {e}"));
             }
         }
     }
@@ -494,7 +492,7 @@ async fn main() {
     // fail the command — pvxs query mode returns 0 unconditionally
     // (`:200-205`), so `pvlist-rs good bad` still prints `good`'s
     // channels and exits 0. Only invalid invocation (the parse loop
-    // above, exit 2) is a command failure.
+    // above) is a command failure.
     join_all(
         addrs
             .iter()

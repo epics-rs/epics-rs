@@ -131,15 +131,13 @@ async fn main() {
     // pvcall.cpp:172-174 prints the pvput wording, `pvput -h` and all;
     // this is a transcription, not a copy-paste slip.
     let Some(pv_name) = args.pv_name else {
-        epics_libcom_rs::stderr_println!("No pv name specified. ('pvput -h' for help.)");
-        std::process::exit(1);
+        epics_pva_rs::cli::usage_error("No pv name specified. ('pvput -h' for help.)");
     };
 
     let parsed_args: Vec<(String, ScalarValue)> = match collect_args(&args.args) {
         Ok(v) => v,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("pvcall-rs: {e}");
-            std::process::exit(2);
+            epics_pva_rs::cli::usage_error(format_args!("pvcall-rs: {e}"));
         }
     };
 

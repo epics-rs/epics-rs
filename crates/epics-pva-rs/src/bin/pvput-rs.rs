@@ -115,20 +115,17 @@ async fn main() {
     // route `-p ca` through its CA provider (pvput.cpp:368-399); we
     // cannot, so reject it instead of silently writing over PVA.
     if let Err(e) = check_provider(&args.provider) {
-        epics_libcom_rs::stderr_println!("pvput-rs: {e}");
-        std::process::exit(1);
+        cli::usage_error(format_args!("pvput-rs: {e}"));
     }
 
     // C's own two argument checks, in C's order and wording
     // (pvput.cpp:363-377). Both return 1; clap would have exited 2.
     let Some(pv_name) = args.pv_name else {
-        epics_libcom_rs::stderr_println!("No pv name specified. ('pvput -h' for help.)");
-        std::process::exit(1);
+        cli::usage_error("No pv name specified. ('pvput -h' for help.)");
     };
 
     if args.values.is_empty() {
-        epics_libcom_rs::stderr_println!("No value(s) specified. ('pvput -h' for help.)");
-        std::process::exit(1);
+        cli::usage_error("No value(s) specified. ('pvput -h' for help.)");
     }
 
     // Build the client with the parsed `-w` as the operation timeout,
@@ -163,11 +160,10 @@ async fn main() {
         match PvRequestExpr::parse_pvxs_compat(trimmed) {
             Ok(req) => Some(req),
             Err(e) => {
-                epics_libcom_rs::stderr_println!(
+                epics_pva_rs::cli::usage_error(format_args!(
                     "error: invalid pvRequest {:?}: {e}",
                     args.request
-                );
-                std::process::exit(1);
+                ));
             }
         }
     };

@@ -110,11 +110,10 @@ async fn main() {
             match PvRequestExpr::parse_pvxs_compat(trimmed) {
                 Ok(req) => Some(req),
                 Err(e) => {
-                    epics_libcom_rs::stderr_println!(
+                    epics_pva_rs::cli::usage_error(format_args!(
                         "error: invalid pvRequest {:?}: {e}",
                         args.request
-                    );
-                    std::process::exit(1);
+                    ));
                 }
             }
         }

@@ -104,3 +104,44 @@ fn help_still_exits_zero() {
     assert_eq!(out.status.code(), Some(0));
     assert!(!out.stdout.is_empty());
 }
+
+/// So does a command line clap accepts and the tool itself refuses.
+#[test]
+fn arguments_the_tool_refuses_exit_one() {
+    for (exe, args, names) in [
+        (
+            env!("CARGO_BIN_EXE_pvlist-rs"),
+            &["-i"][..],
+            "-i requires at least one server address",
+        ),
+        (
+            env!("CARGO_BIN_EXE_pvcall-rs"),
+            &["TST:NOSUCHPV", "no-equals-sign"],
+            "no-equals-sign",
+        ),
+        (
+            env!("CARGO_BIN_EXE_mshim-rs"),
+            &["-p", "0", "-L", "127.0.0.1", "-F", "127.0.0.1"],
+            "non-zero port number required",
+        ),
+        (
+            env!("CARGO_BIN_EXE_mshim-rs"),
+            &["-L", "127.0.0.1:1", "-F", "not-an-ip:2"],
+            "not-an-ip",
+        ),
+        (
+            env!("CARGO_BIN_EXE_pvxvct-rs"),
+            &["-B", "not-an-ip"],
+            "not-an-ip",
+        ),
+        (
+            env!("CARGO_BIN_EXE_pvput-rs"),
+            &["-p", "nosuch", "TST:NOSUCHPV", "1"],
+            "nosuch",
+        ),
+    ] {
+        let (code, stderr) = run(exe, args);
+        assert_eq!(code, 1, "{exe} {args:?}; stderr: {stderr:?}");
+        assert!(stderr.contains(names), "{exe} {args:?}; stderr: {stderr:?}");
+    }
+}

@@ -328,11 +328,10 @@ async fn main() {
     // (`-p 0` or `EPICS_PVAS_BROADCAST_PORT=0`) cannot be a meaningful
     // PVA broadcast/search port (mshim.cpp:70-72).
     if default_port == 0 {
-        epics_libcom_rs::stderr_println!(
+        epics_pva_rs::cli::usage_error(
             "mshim-rs: non-zero port number required (got 0 from -p, \
-             EPICS_PVAS_BROADCAST_PORT or EPICS_PVA_BROADCAST_PORT)"
+             EPICS_PVAS_BROADCAST_PORT or EPICS_PVA_BROADCAST_PORT)",
         );
-        std::process::exit(2);
     }
 
     let endpoints: Vec<Endpoint> = match args
@@ -343,8 +342,7 @@ async fn main() {
     {
         Ok(v) => v,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("mshim-rs: {e}");
-            std::process::exit(2);
+            epics_pva_rs::cli::usage_error(format_args!("mshim-rs: {e}"));
         }
     };
     let forward: Vec<Endpoint> = match args
@@ -355,8 +353,7 @@ async fn main() {
     {
         Ok(v) => v,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("mshim-rs: {e}");
-            std::process::exit(2);
+            epics_pva_rs::cli::usage_error(format_args!("mshim-rs: {e}"));
         }
     };
 

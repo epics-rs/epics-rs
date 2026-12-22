@@ -222,3 +222,36 @@ async fn a_put_of_the_held_status_class_keeps_the_condition() {
         assert_eq!(snap.alarm.status, condition);
     }
 }
+
+/// A PUT that sends no time is stamped on arrival; one that sends any part
+/// of `timeStamp` changes that part alone.
+#[epics_macros_rs::epics_test]
+async fn a_put_without_a_time_is_stamped_now() {
+    let source = mailbox(EpicsValue::Double(0.0)).await;
+    let long = |v| PvField::Scalar(ScalarValue::Long(v));
+    let old = [
+        ("timeStamp.secondsPastEpoch", long(1_600_000_000)),
+        ("timeStamp.nanoseconds", int(123_456_789)),
+        ("timeStamp.userTag", int(7)),
+    ];
+    put(&source, &old).await.unwrap();
+    put(&source, &[("timeStamp.userTag", int(8))])
+        .await
+        .unwrap();
+    let now = get(&source).await;
+    assert_eq!(leaf(&now, old[0].0), old[0].1);
+    assert_eq!(leaf(&now, old[1].0), old[1].1);
+    assert_eq!(leaf(&now, old[2].0), int(8));
+
+    for sent in [vec![("value", double(1.0))], vec![]] {
+        put(&source, &old).await.unwrap();
+        let before = WallTime::now().unix_secs() as i64;
+        put(&source, &sent).await.unwrap();
+        let now = get(&source).await;
+        let PvField::Scalar(ScalarValue::Long(secs)) = leaf(&now, old[0].0) else {
+            panic!("secondsPastEpoch")
+        };
+        assert!(secs >= before, "{sent:?} stamped {secs}, sent at {before}");
+        assert_eq!(leaf(&now, old[2].0), int(7), "userTag is the sender's");
+    }
+}

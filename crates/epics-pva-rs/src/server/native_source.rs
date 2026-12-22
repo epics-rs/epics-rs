@@ -2948,15 +2948,17 @@ fn scalar_field_i64(s: &PvStructure, field: &str) -> Option<i64> {
 }
 
 /// Assign to a mailbox PV's `held` snapshot the fields present in `put`: the
-/// value, `alarm` and `timeStamp`. The rest stays.
+/// value, `alarm` and `timeStamp`. The rest stays, except that a PUT sending
+/// no time is stamped now (`sharedpv.cpp:113-121`).
 fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
     if let Some(leaf) = extract_put_value_leaf(put) {
         held.value = to_held_type(leaf, &held.value)?;
     }
-    let PvField::Structure(put) = put else {
-        return Ok(());
+    let part = |name| match put {
+        PvField::Structure(put) => put.get_field(name),
+        _ => None,
     };
-    if let Some(PvField::Structure(alarm)) = put.get_field("alarm") {
+    if let Some(PvField::Structure(alarm)) = part("alarm") {
         if let Some(sev) = scalar_field_i64(alarm, "severity") {
             held.alarm.severity = sev as u16;
         }
@@ -2970,20 +2972,22 @@ fn put_mailbox(held: &mut Snapshot, put: &PvField) -> Result<(), OpError> {
             held.alarm.amsg = message.as_str_lossy().into_owned();
         }
     }
-    if let Some(PvField::Structure(ts)) = put.get_field("timeStamp") {
-        let secs = scalar_field_i64(ts, "secondsPastEpoch");
-        let nanos = scalar_field_i64(ts, "nanoseconds");
-        // The exact wire integers: a `SystemTime` rounds `nanos` to 100 ns
-        // on Windows.
-        held.timestamp = WallTime::from_unix(
-            secs.map_or(held.timestamp.unix_secs(), |s| s.max(0) as u64),
-            nanos.map_or(held.timestamp.subsec_nanos(), |n| {
-                n.clamp(0, 999_999_999) as u32
-            }),
-        );
-        if let Some(tag) = scalar_field_i64(ts, "userTag") {
-            held.user_tag = tag as i32;
-        }
+    let Some(PvField::Structure(ts)) = part("timeStamp") else {
+        held.timestamp = epics_base_rs::runtime::time::now_wall();
+        return Ok(());
+    };
+    let secs = scalar_field_i64(ts, "secondsPastEpoch");
+    let nanos = scalar_field_i64(ts, "nanoseconds");
+    // The exact wire integers: a `SystemTime` rounds `nanos` to 100 ns
+    // on Windows.
+    held.timestamp = WallTime::from_unix(
+        secs.map_or(held.timestamp.unix_secs(), |s| s.max(0) as u64),
+        nanos.map_or(held.timestamp.subsec_nanos(), |n| {
+            n.clamp(0, 999_999_999) as u32
+        }),
+    );
+    if let Some(tag) = scalar_field_i64(ts, "userTag") {
+        held.user_tag = tag as i32;
     }
     Ok(())
 }

@@ -1588,6 +1588,12 @@ impl Downstream {
         self.0.lock().by_upstream.contains_key(upstream)
     }
 
+    /// Whether the cache must keep the hold of `upstream` on `link`: a
+    /// downstream channel is open on it, or an admission waits on it.
+    fn needs(&self, upstream: &str, link: &HoldLink) -> bool {
+        link.admitted() || self.in_use(upstream)
+    }
+
     /// Closes the downstream channels open on `upstream`.
     fn close_on(&self, upstream: &str) {
         let open: Vec<ChannelControl> = match self.0.lock().by_upstream.get(upstream) {
@@ -1900,7 +1906,7 @@ impl Entries {
                 .channels
                 .get(name)
                 .and_then(ChannelEntry::opening_alone)
-                .is_some_and(|link| !link.admitted() && !downstream.in_use(name))
+                .is_some_and(|link| !downstream.needs(name, link))
             {
                 return true;
             }
@@ -3189,14 +3195,12 @@ impl ChannelCache {
             // poked hold consumes its grace, an idle one is dropped and
             // releases the upstream channel. A channel with live monitors is
             // retained regardless; a connection-only channel survives
-            // exactly one idle tick, unless a downstream channel is open on
-            // it, as p4p's sweep skips an upstream a downstream channel
-            // holds (pvxs_gw.cpp:919).
-            evicted.holds.extend(
-                channel
-                    .upstream
-                    .take_if(|hold| !self.downstream.in_use(name) && !hold.link.take_poke()),
-            );
+            // exactly one idle tick, unless the downstream side needs it, as
+            // p4p's sweep skips an upstream a downstream channel holds
+            // (pvxs_gw.cpp:919).
+            evicted.holds.extend(channel.upstream.take_if(|hold| {
+                !self.downstream.needs(name, &hold.link) && !hold.link.take_poke()
+            }));
             if channel.opening_alone().is_none() {
                 opening.withdraw(name);
             } else if had_monitors {
@@ -3771,7 +3775,6 @@ mod tests {
         );
     }
 
-    #[cfg(tokio_backend)]
     async fn still_pending<F: std::future::Future + Unpin>(fut: &mut F) -> bool {
         tokio::select! {
             biased;
@@ -6928,6 +6931,38 @@ mod tests {
             matches!(admitted, Err(GwError::Other(_))),
             "admitted {admitted:?}"
         );
+    }
+
+    /// A sweep keeps the hold an admission waits on for as long as it waits,
+    /// however many ticks that is, and ages it out once it left.
+    #[epics_base_rs::epics_test]
+    async fn a_sweep_keeps_the_hold_an_admission_waits_on() {
+        use fact_budget::FACT_BUDGET;
+        let closed = named_port::HeldPort::closed_tcp();
+        let refused = std::net::SocketAddr::from(([127, 0, 0, 1], closed.port));
+        let client = PvaClient::builder()
+            .server_addr(refused)
+            .timeout(FACT_BUDGET)
+            .build();
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(client),
+            Period::new(FACT_BUDGET).unwrap(),
+        );
+        let mut admission = Box::pin(cache.admit_connection("US:SLOW", 2 * FACT_BUDGET));
+        for tick in 0..4 {
+            assert!(
+                still_pending(&mut admission).await,
+                "the admission ended after {tick} sweeps"
+            );
+            cache.cleanup_tick_for_test().await;
+            assert_eq!(cache.names().await, ["US:SLOW"], "after sweep {tick}");
+        }
+        drop(admission);
+        for _ in 0..2 {
+            cache.cleanup_tick_for_test().await;
+        }
+        assert_eq!(cache.entry_count().await, 0, "an unwanted hold stayed");
     }
 
     /// Nothing under the cache's lock spawns a task: a search's and an

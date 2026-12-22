@@ -29,8 +29,14 @@ struct Target {
     puts: Vec<BitSet>,
     /// The puts whose INIT asked `block`.
     blocks: BTreeSet<usize>,
-    /// The puts whose handler may store its DATA.
+    /// The puts whose handler may store its DATA and return.
     let_go: BTreeSet<usize>,
+    /// Those whose handler may store its DATA, and returns once let go.
+    stores: BTreeSet<usize>,
+    /// Those whose DATA is stored.
+    kept: BTreeSet<usize>,
+    /// The puts whose handler stores nothing and fails.
+    refuses: BTreeSet<usize>,
     /// The puts whose handler returned, or was dropped by a DESTROY_REQUEST.
     over: BTreeSet<usize>,
 }
@@ -107,10 +113,16 @@ impl ChannelSource for Source {
         });
         let _over = Handler(&self.target, nth);
         let mut target = self.target.subscribe();
-        let _ = target.wait_for(|t| t.let_go.contains(&nth)).await;
+        let stores = |t: &Target| t.stores.contains(&nth) || t.let_go.contains(&nth);
+        let _ = target.wait_for(stores).await;
+        if self.target.borrow().refuses.contains(&nth) {
+            return Err(OpError::failed("refused"));
+        }
         self.target.send_modify(|t| {
             t.stored = fill_unmarked_from_prior(&desc, &changed, 0, delta.clone(), &t.stored);
+            t.kept.insert(nth);
         });
+        let _ = target.wait_for(|t| t.let_go.contains(&nth)).await;
         Ok(())
     }
 
@@ -141,6 +153,9 @@ impl Puts {
             puts: Vec::new(),
             blocks: BTreeSet::new(),
             let_go: BTreeSet::new(),
+            stores: BTreeSet::new(),
+            kept: BTreeSet::new(),
+            refuses: BTreeSet::new(),
             over: BTreeSet::new(),
         }));
         let server = PvaServer::isolated(Arc::new(Source {
@@ -252,6 +267,58 @@ impl Puts {
         });
         self.until("the put is over", |t| t.over.contains(&nth))
             .await;
+    }
+
+    /// The server stores the `nth` put's DATA, `value` at `path`, and does
+    /// not answer it.
+    async fn store(&self, nth: usize, path: &str, value: f64) {
+        self.target.send_modify(|t| {
+            t.stores.insert(nth);
+        });
+        let stored =
+            |t: &Target| t.kept.contains(&nth) && *extract_field(&t.stored, path) == double(value);
+        self.until("the server stores the put", stored).await;
+    }
+
+    /// The server fails the `nth` put, and stores nothing of it.
+    async fn refuse(&self, nth: usize) {
+        self.target.send_modify(|t| {
+            t.refuses.insert(nth);
+        });
+        self.finish(nth).await;
+    }
+
+    /// Another client's put of `value` to `path`.
+    fn put_theirs(&self, path: &str, value: f64) {
+        self.target.send_modify(|t| {
+            let field = path.split('.').fold(&mut t.stored, |at, name| {
+                let PvField::Structure(s) = at else {
+                    unreachable!("a structure")
+                };
+                s.get_field_mut(name).expect("a field of it")
+            });
+            *field = double(value);
+        });
+    }
+
+    /// The channel built `datas` DATAs, or its put waits for one's reply.
+    async fn until_built_or_waiting(&self, datas: u64) {
+        let outbox = &self.link.channel.outbox;
+        let mut changes = outbox.changes();
+        let waits =
+            |out: &Outbox| (out.put.as_ref()).is_some_and(|put| out.next(&put.op).is_none());
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            loop {
+                let out = outbox.lock();
+                if out.built == datas || waits(&out) {
+                    return;
+                }
+                drop(out);
+                changes.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("neither built {datas} DATAs nor waits"));
     }
 
     /// The put has writes to send, and sends them no INIT.
@@ -449,6 +516,25 @@ async fn a_forward_undoes_no_write_beside_it() {
     ] {
         both_orders(GROUP, writes, want).await;
         first_answered_during_the_seconds_readback(GROUP, writes, want).await;
+    }
+}
+
+/// Nor a structure written into an `any`, which takes it whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_undoes_no_structure_put_into_an_any() {
+    for order in [[0, 1], [1, 0]] {
+        let desc = structure("", vec![("extra", FieldDesc::Variant)]);
+        let stored = default_value_for(&desc);
+        let puts = Puts::to(desc, stored, true);
+        puts.write("extra", doubles("display", 3.0)).await;
+        puts.until_read(1).await;
+        puts.write(">", double(0.0)).await;
+        puts.until_read(2).await;
+        for nth in order {
+            puts.finish(nth).await;
+        }
+        puts.until_unanswered(0).await;
+        assert_eq!(puts.stored("extra"), doubles("display", 3.0), "{order:?}");
     }
 }
 
@@ -1129,4 +1215,354 @@ async fn a_replacing_put_outlasts_either_writers_link() {
         assert_eq!(puts.doubles(), [7., 0., 0., 0.]);
         assert_eq!(puts.target.borrow().puts.len(), 2);
     }
+}
+
+/// How the last write of a link leaves the DATA it is in.
+#[derive(Clone, Copy, Debug)]
+enum Leaves {
+    Detached,
+    /// The link's newer value does not convert.
+    Unconverted,
+}
+
+/// A DATA keeps the value of a write that left it, which the server may have
+/// stored: the next is no way back to the older one beneath that. One that
+/// replaces the DATA, its INIT having asked `block`, sends the value again;
+/// another waits for its reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacing_put_carries_the_value_of_a_write_that_left() {
+    for (waits, leaves) in [
+        (false, Leaves::Detached),
+        (true, Leaves::Detached),
+        (false, Leaves::Unconverted),
+        (true, Leaves::Unconverted),
+    ] {
+        let case = format!("waits={waits} {leaves:?}");
+        let puts = Puts::to_doubles(GROUP, true);
+        puts.target.send_modify(|t| t.held_from = 0);
+        puts.write("display", doubles("display", 5.0)).await;
+        let link = new_link();
+        let nine = double(9.0);
+        if waits {
+            drop(puts.waited(link, "display.limitLow", nine));
+        } else {
+            puts.write_by(link, "display.limitLow", nine).await;
+        }
+        puts.until_unanswered(2).await;
+        puts.target.send_modify(|t| t.held_from = usize::MAX);
+        puts.until_read(1).await;
+        puts.store(0, "display.limitLow", 9.0).await;
+        match leaves {
+            Leaves::Detached => puts.link.detach(link.serial(), &crate::test_reactor()),
+            Leaves::Unconverted => {
+                puts.target.send_modify(|t| t.held_from = t.reads);
+                let text = ScalarValue::String("no number".into());
+                puts.write_by(link, "display.limitLow", PvField::Scalar(text))
+                    .await;
+            }
+        }
+        puts.write("display.limitHigh", double(7.0)).await;
+        puts.target.send_modify(|t| t.held_from = usize::MAX);
+        puts.until_built_or_waiting(2).await;
+        assert!(!waits || puts.link.channel.outbox.lock().built == 2);
+        puts.finish(0).await;
+        puts.until_read(2).await;
+        puts.finish(1).await;
+        puts.until_unanswered(0).await;
+        assert_eq!(puts.doubles(), [0., 0., 9., 7.], "{case}");
+    }
+}
+
+/// Nor does a DATA send back a value read before one a write that left had
+/// the server store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_sends_back_no_value_older_than_one_a_detached_link_wrote() {
+    let puts = Puts::to_doubles(NT_SCALAR, true);
+    let link = new_link();
+    puts.write_by(link, "value", double(5.0)).await;
+    puts.until_read(1).await;
+    puts.target.send_modify(|t| t.held_from = 1);
+    puts.write("display.limitLow", double(1.0)).await;
+    puts.until("the second readback", |t| t.reads == 2).await;
+    puts.store(0, "value", 5.0).await;
+    puts.link.detach(link.serial(), &crate::test_reactor());
+    puts.target.send_modify(|t| t.held_from = usize::MAX);
+    puts.until_read(2).await;
+    puts.finish(1).await;
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [5., 0., 1., 0.]);
+}
+
+/// A write that does not convert leaves nothing of what its link asks to the
+/// DATA that goes out without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_asks_nothing_for_a_write_that_does_not_convert() {
+    for (good, bad, waits) in [
+        (ProcMode::Npp, ProcMode::Pp, false),
+        (ProcMode::Default, ProcMode::Npp, false),
+        (ProcMode::Default, ProcMode::Default, true),
+    ] {
+        let mut asked = Vec::new();
+        for with_bad in [false, true] {
+            let puts = Puts::to_doubles(GROUP, true);
+            puts.target.send_modify(|t| t.held_from = 0);
+            let by = |field: &str, proc| PvaLinkConfig {
+                field: field.into(),
+                proc,
+                ..puts.link.config().clone()
+            };
+            let good = by("value", good);
+            (puts.link)
+                .put_out_field(new_link(), &good, &double(5.0), false)
+                .await
+                .unwrap();
+            let wait = with_bad.then(|| {
+                let (link, bad) = (puts.link.clone(), by("control.minStep", bad));
+                let text = PvField::Scalar(ScalarValue::String("no number".into()));
+                tokio::spawn(
+                    async move { link.put_out_field(new_link(), &bad, &text, waits).await },
+                )
+            });
+            puts.until_unanswered(1 + usize::from(with_bad)).await;
+            puts.target.send_modify(|t| t.held_from = usize::MAX);
+            puts.until_read(1).await;
+            puts.finish(0).await;
+            puts.until_unanswered(0).await;
+            assert_eq!(puts.doubles(), [5., 0., 0., 0.]);
+            if let Some(wait) = wait {
+                assert_eq!(ended(wait).await.is_err(), waits);
+            }
+            let t = puts.target.borrow();
+            asked.push((t.process[0].clone(), t.blocks.contains(&0)));
+        }
+        assert_eq!(asked[0], asked[1], "{good:?} beside {bad:?} waits={waits}");
+    }
+}
+
+/// `value` is written, `second` sends it back, and the first of `replied` is
+/// stored and answered while the other is stored and is not; another client's
+/// put comes, then `third`. After `rounds` such puts and third writes the PV
+/// ends on the last put.
+async fn after_a_reply(id: &str, [second, third]: [&str; 2], replied: [usize; 2], rounds: usize) {
+    let puts = Puts::to_doubles(id, true);
+    puts.write("value", double(5.0)).await;
+    puts.until_read(1).await;
+    puts.write(second, double(1.0)).await;
+    puts.until_read(2).await;
+    let [answered, mut unanswered] = replied;
+    puts.store(answered, "value", 5.0).await;
+    puts.finish(answered).await;
+    puts.until_unanswered(1).await;
+    let mut theirs = 5.0;
+    for nth in 2..2 + rounds {
+        puts.store(unanswered, "value", theirs).await;
+        theirs = 5.0 + nth as f64;
+        puts.put_theirs("value", theirs);
+        puts.write(third, double(2.0)).await;
+        puts.until_read(nth + 1).await;
+        puts.finish(unanswered).await;
+        puts.until_unanswered(1).await;
+        unanswered = nth;
+    }
+    puts.finish(unanswered).await;
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles()[0], theirs);
+}
+
+/// A value a reply said is stored is in every readback since: a forward
+/// beside a DATA that still sends it back sends what it read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_forward_sends_back_no_value_a_reply_said_is_stored() {
+    after_a_reply(GROUP, [">", ">"], [0, 1], 1).await;
+}
+
+/// Nor do later ones take it from each other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_chain_of_forwards_sends_back_a_value_a_reply_said_is_stored() {
+    after_a_reply(GROUP, [">", ">"], [0, 1], 6).await;
+}
+
+/// Nor does a write beside a record's value.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_beside_a_records_value_sends_back_none_a_reply_said_is_stored() {
+    let writes = ["control.minStep", "display.limitLow"];
+    after_a_reply(NT_SCALAR, writes, [0, 1], 1).await;
+}
+
+/// Whichever DATA the reply is to: the one that wrote it may be the one still
+/// unanswered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_value_sent_back_and_stored_is_not_sent_back_from_its_own_data() {
+    after_a_reply(GROUP, [">", ">"], [1, 0], 1).await;
+    let writes = ["control.minStep", "display.limitLow"];
+    after_a_reply(NT_SCALAR, writes, [1, 0], 1).await;
+}
+
+/// A refused DATA stored nothing, but one that sends its value back may: the
+/// value goes back until that one's reply, and no longer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_value_goes_back_until_the_data_that_sent_it_is_answered() {
+    let puts = Puts::to_doubles(GROUP, true);
+    puts.write("value", double(5.0)).await;
+    for nth in 1..3 {
+        puts.until_read(nth).await;
+        puts.write(">", double(0.0)).await;
+    }
+    puts.until_read(3).await;
+    puts.refuse(0).await;
+    puts.until_unanswered(2).await;
+    puts.finish(1).await;
+    puts.until_unanswered(1).await;
+    puts.store(2, "value", 5.0).await;
+    puts.put_theirs("value", 7.0);
+    puts.write(">", double(0.0)).await;
+    puts.until_read(4).await;
+    puts.finish(2).await;
+    puts.finish(3).await;
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles()[0], 7.0);
+}
+
+/// Whichever of two DATAs with a value is refused, the other may still have
+/// it stored, and one built then does not put an older one over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_takes_no_value_from_an_unanswered_data() {
+    for refused in [0, 1] {
+        let puts = Puts::to_doubles(GROUP, true);
+        puts.write("value", double(5.0)).await;
+        puts.until_read(1).await;
+        puts.write(">", double(0.0)).await;
+        puts.until_read(2).await;
+        puts.refuse(refused).await;
+        puts.until_unanswered(1).await;
+        puts.write(">", double(0.0)).await;
+        puts.until_read(3).await;
+        puts.finish(1 - refused).await;
+        puts.finish(2).await;
+        puts.until_unanswered(0).await;
+        assert_eq!(puts.doubles()[0], 5.0, "refused={refused}");
+    }
+}
+
+/// A reply between a readback and its DATA leaves nothing to send over the
+/// readback, which may be older than the value it told of: the put reads
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_readback_from_before_the_reply_does_not_go_back() {
+    for theirs in [None, Some(7.0)] {
+        let puts = Puts::to_doubles(GROUP, true);
+        puts.write("value", double(5.0)).await;
+        puts.until_read(1).await;
+        puts.write(">", double(0.0)).await;
+        puts.until_read(2).await;
+        puts.target.send_modify(|t| t.held_from = 2);
+        puts.write(">", double(0.0)).await;
+        puts.until("the third readback", |t| t.reads == 3).await;
+        puts.finish(0).await;
+        puts.until_unanswered(2).await;
+        puts.store(1, "value", 5.0).await;
+        if let Some(theirs) = theirs {
+            puts.put_theirs("value", theirs);
+        }
+        puts.target.send_modify(|t| t.held_from = usize::MAX);
+        puts.until_read(3).await;
+        puts.finish(1).await;
+        puts.finish(2).await;
+        puts.until_unanswered(0).await;
+        assert_eq!(puts.doubles()[0], theirs.unwrap_or(5.0));
+        assert_eq!(puts.target.borrow().reads, 4, "{theirs:?}");
+    }
+}
+
+/// A DATA that replaces another sends what a reply said that one stored as the
+/// readback has it: marked, so the older one's process and wait are its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacing_put_sends_a_stored_value_as_the_readback_has_it() {
+    let limits = |value| doubles("display", value);
+    let puts = Puts::to_doubles(GROUP, true);
+    let older = puts.waited(new_link(), "display", limits(5.0));
+    puts.until_read(1).await;
+    puts.write(">", double(0.0)).await;
+    puts.until_read(2).await;
+    puts.store(0, "display.limitHigh", 5.0).await;
+    puts.finish(1).await;
+    puts.until_unanswered(1).await;
+    puts.put_theirs("display.limitHigh", 7.0);
+    puts.write("display.limitLow", double(9.0)).await;
+    puts.until_read(3).await;
+    puts.assert_marked(&["display.limitLow", "display.limitHigh"], "both");
+    assert_eq!(puts.target.borrow().blocks, [0, 2].into());
+    assert!(!older.is_finished());
+    puts.finish(2).await;
+    ended(older).await.expect("the reply to both");
+    puts.until_unanswered(0).await;
+    assert_eq!(puts.doubles(), [0., 0., 9., 7.]);
+
+    let record = Puts::to_doubles(NT_SCALAR, true).desc;
+    let desc = structure(
+        GROUP,
+        vec![("sub", structure("", vec![("record", record)]))],
+    );
+    let part = |fields: Vec<(&str, PvField)>| {
+        PvField::Structure(PvStructure {
+            struct_id: String::new(),
+            fields: fields.into_iter().map(|(n, v)| (n.into(), v)).collect(),
+        })
+    };
+    for (newer, want) in [
+        ("display.limitLow", [7., 1., 9., 5.]),
+        ("value", [9., 1., 5., 5.]),
+    ] {
+        let puts = Puts::to(desc.clone(), default_value_for(&desc), true);
+        let written = part(vec![("value", double(5.0)), ("display", limits(5.0))]);
+        puts.write("sub", part(vec![("record", written)])).await;
+        puts.until_read(1).await;
+        puts.write("sub.record.control.minStep", double(1.0)).await;
+        puts.until_read(2).await;
+        puts.store(0, "sub.record.value", 5.0).await;
+        puts.finish(1).await;
+        puts.until_unanswered(1).await;
+        puts.put_theirs("sub.record.value", 7.0);
+        puts.write(&format!("sub.record.{newer}"), double(9.0))
+            .await;
+        puts.until_read(3).await;
+        assert!(puts.target.borrow().over.contains(&0), "{newer}");
+        puts.finish(2).await;
+        puts.until_unanswered(0).await;
+        let fields = [
+            "value",
+            "control.minStep",
+            "display.limitLow",
+            "display.limitHigh",
+        ];
+        for (field, want) in fields.into_iter().zip(want) {
+            let stored = puts.stored(&format!("sub.record.{field}"));
+            assert_eq!(stored, double(want), "{field} after {newer}");
+        }
+    }
+}
+
+/// A record may still process a DATA that a reply to another said is stored:
+/// a write to another field does not end it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_to_another_field_leaves_a_stored_put_none_waits_for() {
+    let puts = Puts::to_doubles(GROUP, true);
+    let leaving = new_link();
+    puts.write_by(leaving, "value", double(5.0)).await;
+    puts.until_read(1).await;
+    puts.write(">", double(0.0)).await;
+    puts.until_read(2).await;
+    puts.store(0, "value", 5.0).await;
+    puts.finish(1).await;
+    puts.until_unanswered(1).await;
+    puts.link.detach(leaving.serial(), &crate::test_reactor());
+    puts.until_unanswered(0).await;
+    puts.write("control.minStep", double(1.0)).await;
+    puts.until_read(3).await;
+    puts.assert_marked(&["control.minStep"], "alone");
+    puts.finish(2).await;
+    puts.until_unanswered(0).await;
+    assert!(!puts.target.borrow().over.contains(&0));
+    puts.finish(0).await;
+    assert_eq!(puts.doubles(), [5., 1., 0., 0.]);
 }

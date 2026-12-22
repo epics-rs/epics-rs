@@ -362,8 +362,9 @@ impl Value {
     /// Supports `.` (structure member), `->` / `->member` (union/`any`
     /// dereference and selection), and `[index]` (compound-array
     /// element) — mirroring pvxs `Value::traverse` (data.cpp:783-950).
+    /// A name after an `any`'s `->` is a member of the structure it holds.
     /// Returns `None` when a segment is missing, a `->member` names a
-    /// variant other than the one currently selected, a union/any is
+    /// variant other than the one currently selected, a union is
     /// null, or an array index is out of range / a null element. The
     /// parent operator `<` is not supported: a root `Value` exposes no
     /// parent handle to walk up to.
@@ -562,7 +563,8 @@ enum PathSeg {
     Field(String),
     /// `[index]` — a compound-array element.
     Index(usize),
-    /// `->` (bare) or `->member` — dereference / select a union or `any`.
+    /// `->` (bare) or `->member`: what a union or `any` holds, or a member
+    /// of the union or of the structure the `any` holds.
     Deref(Option<String>),
 }
 
@@ -657,13 +659,24 @@ fn step<'a>(cur: Cur<'a>, seg: &PathSeg) -> Option<Cur<'a>> {
                 value,
             }),
         ) if deref_union(*selector, variant_name, m) => Some(Cur::Field(value)),
-        (PathSeg::Deref(_), Cur::Field(PvField::Variant(v))) => Some(Cur::Field(&v.value)),
+        (PathSeg::Deref(m), Cur::Field(PvField::Variant(v))) => any_member(v, m),
         (PathSeg::Deref(m), Cur::Union(it)) if deref_union(it.selector, &it.variant_name, m) => {
             Some(Cur::Field(&it.value))
         }
-        (PathSeg::Deref(_), Cur::Variant(v)) => Some(Cur::Field(&v.value)),
+        (PathSeg::Deref(m), Cur::Variant(v)) => any_member(v, m),
         _ => None,
     }
+}
+
+/// What `->` leads to in an `any`: the value it holds, or with a name that
+/// member of the structure it holds (pvxs `data.cpp:877-878`, where the name
+/// is left for the structure step).
+fn any_member<'a>(v: &'a VariantValue, member: &Option<String>) -> Option<Cur<'a>> {
+    Some(Cur::Field(match (member, &v.value) {
+        (None, held) => held,
+        (Some(name), PvField::Structure(s)) => s.get_field(name)?,
+        _ => return None,
+    }))
 }
 
 /// Mutable counterpart of [`Cur`].
@@ -714,8 +727,8 @@ fn step_mut<'f, 'd>(
                 value,
             }),
         ) => select_union_member(selector, variant_name, value, dcur, m),
-        (PathSeg::Deref(_), CurMut::Field(PvField::Variant(v))) => {
-            Some((CurMut::Field(&mut v.value), None))
+        (PathSeg::Deref(m), CurMut::Field(PvField::Variant(v))) => {
+            Some((any_member_mut(v, m)?, None))
         }
         (PathSeg::Deref(m), CurMut::Union(it)) => select_union_member(
             &mut it.selector,
@@ -724,9 +737,18 @@ fn step_mut<'f, 'd>(
             dcur,
             m,
         ),
-        (PathSeg::Deref(_), CurMut::Variant(v)) => Some((CurMut::Field(&mut v.value), None)),
+        (PathSeg::Deref(m), CurMut::Variant(v)) => Some((any_member_mut(v, m)?, None)),
         _ => None,
     }
+}
+
+/// Mutable counterpart of [`any_member`].
+fn any_member_mut<'a>(v: &'a mut VariantValue, member: &Option<String>) -> Option<CurMut<'a>> {
+    Some(CurMut::Field(match (member, &mut v.value) {
+        (None, held) => held,
+        (Some(name), PvField::Structure(s)) => s.get_field_mut(name)?,
+        _ => return None,
+    }))
 }
 
 /// Descend the descriptor cursor into a structure member named `name`.
@@ -2078,6 +2100,77 @@ mod tests {
             })),
         );
         assert_eq!(v.get_as::<i32>("any->").unwrap(), 7);
+    }
+
+    /// `path` names nothing in `v`, to every reader and writer of a path.
+    #[track_caller]
+    fn assert_refused(v: &mut Value, path: &str) {
+        let before = v.field().clone();
+        let missing = Err(ValueError::NoField(path.into()));
+        assert!(v.lookup(path).is_none(), "lookup {path}");
+        assert!(v.lookup_mut(path).is_none(), "lookup_mut {path}");
+        assert_eq!(v.set(path, 1i32), missing, "set {path}");
+        assert_eq!(v.field(), &before, "{path}");
+    }
+
+    /// A name after `any->` is a member of the structure the `any` holds
+    /// (pvxs `testdata.cpp:491-498`).
+    #[test]
+    fn a_name_after_an_any_is_a_member_of_what_it_holds() {
+        let int = || FieldDesc::Scalar(ScalarType::Int);
+        let structure = |fields: Vec<(String, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields.into(),
+        };
+        let held_desc = structure(vec![
+            ("a".into(), int()),
+            ("b".into(), int()),
+            ("sub".into(), structure(vec![("c".into(), int())])),
+        ]);
+        let held = VariantValue {
+            value: default_for(&held_desc),
+            desc: Some(held_desc),
+        };
+        for (at, fdesc, field) in [
+            (
+                "any",
+                FieldDesc::Variant,
+                PvField::Variant(Box::new(held.clone())),
+            ),
+            (
+                "any[0]",
+                FieldDesc::VariantArray,
+                PvField::VariantArray(vec![Some(held)]),
+            ),
+        ] {
+            let mut v = struct_of("any", fdesc, field);
+            let members = [("a", 1), ("b", 2), ("sub.c", 3)];
+            for (member, i) in members {
+                for path in [format!("{at}->.{member}"), format!("{at}->{member}")] {
+                    v.unmark_all();
+                    v.set(&path, i).unwrap();
+                    assert_eq!(v.iter_marked(), ["any"], "{path}");
+                }
+            }
+            for (member, i) in members {
+                for path in [format!("{at}->.{member}"), format!("{at}->{member}")] {
+                    assert_eq!(v.get_as::<i32>(&path), Ok(i), "{path}");
+                }
+            }
+            for name in ["bogus", "bogus.c", "sub.bogus"] {
+                assert_refused(&mut v, &format!("{at}->{name}"));
+            }
+            assert!(matches!(
+                v.lookup(&format!("{at}->")),
+                Some(PvField::Structure(_))
+            ));
+        }
+        // What is no structure has no members.
+        let seven = Box::new(VariantValue::scalar(ScalarValue::Int(7)));
+        let mut v = struct_of("any", FieldDesc::Variant, PvField::Variant(seven));
+        assert_eq!(v.get_as::<i32>("any->"), Ok(7));
+        assert_refused(&mut v, "any->value");
+        assert_refused(&mut Value::create_from(v.desc().clone()), "any->value");
     }
 
     #[test]

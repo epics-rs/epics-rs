@@ -1915,11 +1915,12 @@ pub struct PutOp {
     binding: Arc<Binding>,
 }
 
-/// Whether a put op's SID is still bound on its circuit.
+/// A put op, by its SID's binding on its circuit.
 #[derive(Clone)]
 pub(crate) struct OpLife {
     circuit: Arc<std::sync::atomic::AtomicBool>,
     binding: Arc<Binding>,
+    op: (std::sync::Weak<ServerConn>, u32),
 }
 
 impl OpLife {
@@ -1927,10 +1928,12 @@ impl OpLife {
         self.circuit.load(Ordering::SeqCst) && !self.binding.is_destroyed()
     }
 
-    /// Both ops' SID is the one binding, whose frames the server reads in
-    /// the order they were queued.
-    pub(crate) fn same_binding(&self, other: &OpLife) -> bool {
-        Arc::ptr_eq(&self.binding, &other.binding)
+    /// End the op now, its DESTROY_REQUEST queued when this returns, though
+    /// its owner still waits on it. One that has ended sends nothing.
+    pub(crate) fn cancel(&self) {
+        if let Some(server) = self.op.0.upgrade() {
+            server.cancel_op(self.op.1);
+        }
     }
 }
 
@@ -1941,7 +1944,24 @@ impl OpLife {
         Self {
             circuit,
             binding: Arc::default(),
+            op: Default::default(),
         }
+    }
+
+    /// Another op, `ioid`, on this one's binding.
+    pub(crate) fn op_for_test(&self, ioid: u32) -> Self {
+        Self {
+            op: (Default::default(), ioid),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn ioid(&self) -> u32 {
+        self.op.1
+    }
+
+    pub(crate) fn same_binding(&self, other: &OpLife) -> bool {
+        Arc::ptr_eq(&self.binding, &other.binding)
     }
 }
 
@@ -2061,6 +2081,7 @@ impl PutOp {
         OpLife {
             circuit: self.server.alive_flag(),
             binding: self.binding.clone(),
+            op: (Arc::downgrade(&self.server), self.ioid),
         }
     }
 
@@ -2093,6 +2114,17 @@ impl PutOp {
 
     /// [`Self::send`], the DATA queued when it returns.
     pub(crate) fn send_now(self, value: &PvField, changed: &BitSet) -> PvaResult<PutSent> {
+        self.send_over(value, changed, &[])
+    }
+
+    /// [`Self::send_now`], the ops `superseded` cancelled ahead of the DATA:
+    /// none of them if it does not encode.
+    fn send_over(
+        self,
+        value: &PvField,
+        changed: &BitSet,
+        superseded: &[OpLife],
+    ) -> PvaResult<PutSent> {
         let PutOp {
             server,
             sid,
@@ -2109,6 +2141,7 @@ impl PutOp {
         // A `?` here drops `held`, which sends DESTROY and releases the
         // ioid — the same finalizer every abandoned op reaches.
         let frame = put_data_frame(sid, ioid, order, &intro, value, changed)?;
+        superseded.iter().for_each(OpLife::cancel);
         server.send_for_channel_sync(sid, frame)?;
         Ok(PutSent {
             server,
@@ -2151,27 +2184,34 @@ impl PutOp {
         self.send_now(&value, &changed)?.wait().await
     }
 
+    /// What the readback marked.
+    pub(crate) fn present_marks(&self) -> BitSet {
+        (self.present.as_ref()).map_or_else(BitSet::new, |(_, marks)| marks.clone())
+    }
+
     /// Assign `leaf` to the field at `path` of the readback, or of an empty
-    /// delta with no readback, for [`Self::send_present_now`]: whether it
-    /// assigned anything, which an empty array into a scalar field does
-    /// not. An `Err` leaves the op as it was, to take the next.
-    pub(crate) fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<bool> {
+    /// delta with no readback, for [`Self::send_present_now`]: the bits it
+    /// assigned, none for an empty array into a scalar field. An `Err`
+    /// leaves the op as it was, to take the next.
+    pub(crate) fn assign(&mut self, path: &str, leaf: &PutLeaf) -> PvaResult<BitSet> {
         let bit = (self.intro.bit_for_path(path)).ok_or_else(|| absent_path(path))?;
-        let (value, changed) =
+        let (value, _) =
             (self.present).get_or_insert_with(|| (delta_root(&self.intro), BitSet::new()));
-        // A structure marks its leaves up to the one that fails.
-        let mut marks = BitSet::new();
-        let assigned = assign_field(&self.intro, value, &mut marks, path, bit, leaf)?;
-        changed.union_with(&marks);
+        let mut assigned = BitSet::new();
+        assign_field(&self.intro, value, &mut assigned, path, bit, leaf)?;
         Ok(assigned)
     }
 
-    /// Send the readback as [`Self::assign`] left it, the DATA queued when
+    /// Send what `changed` selects of the readback as [`Self::assign`] left
+    /// it, the ops `superseded` cancelled ahead of it, the DATA queued when
     /// it returns.
-    pub(crate) fn send_present_now(mut self) -> PvaResult<PutSent> {
-        let (value, changed) =
-            (self.present.take()).unwrap_or_else(|| (delta_root(&self.intro), BitSet::new()));
-        self.send_now(&value, &changed)
+    pub(crate) fn send_present_now(
+        mut self,
+        changed: &BitSet,
+        superseded: &[OpLife],
+    ) -> PvaResult<PutSent> {
+        let value = (self.present.take()).map_or_else(|| delta_root(&self.intro), |(v, _)| v);
+        self.send_over(&value, changed, superseded)
     }
 }
 

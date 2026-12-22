@@ -522,6 +522,7 @@ const SCOPE_GATED: &[(&str, &str)] = &[
         "epics-libcom-rs",
         "tests/integration/a_panic_tokio_catches_is_contained.rs",
     ),
+    ("epics-pva-rs", "src/pvalink/link/overlapping_puts.rs"),
     ("epics-pva-rs", "src/server/pva_server.rs"),
     (
         "epics-pva-rs",

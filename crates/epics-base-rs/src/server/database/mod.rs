@@ -465,8 +465,8 @@ pub type SearchResolver = Arc<
 pub enum Lookup {
     /// A name search, UDP or TCP: [`PvDatabase::search`].
     Search,
-    /// A channel create, or a channel's re-check:
-    /// [`PvDatabase::find_entry_from`].
+    /// A channel create ([`PvDatabase::find_entry_from`]), a channel's
+    /// re-check, or a search asked again as the PV it was asked about went.
     Create,
 }
 
@@ -866,6 +866,9 @@ struct PvDatabaseInner {
     /// simple PV spelled `REC.FLD` shadows that field, so a cached link
     /// address must not outlive one appearing.
     simple_pvs_revision: std::sync::atomic::AtomicU64,
+    /// Simple PVs removed so far, counted under the `simple_pvs` lock: who
+    /// misses a PV there reads a count that has it.
+    simple_pvs_removed: std::sync::atomic::AtomicU64,
     /// Wake-up for servers holding channels on this database: something was
     /// removed, re-check what you serve. Carries no name — the receiver
     /// tests the target it already holds
@@ -1692,6 +1695,7 @@ impl PvDatabase {
                         crate::runtime::sync::CMutex::PvdBucket,
                     ),
                     simple_pvs_revision: std::sync::atomic::AtomicU64::new(0),
+                    simple_pvs_removed: std::sync::atomic::AtomicU64::new(0),
                     pv_destroyed_tx: tokio::sync::broadcast::channel(16).0,
                     breakpoints: ArcSwapOption::empty(),
                     debugging: std::sync::atomic::AtomicBool::new(false),
@@ -2639,7 +2643,12 @@ impl PvDatabase {
         let removed = {
             let mut pvs = self.inner.simple_pvs.lock();
             match pvs.get(name) {
-                Some(pv) if which(pv) => pvs.remove(name),
+                Some(pv) if which(pv) => {
+                    self.inner
+                        .simple_pvs_removed
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    pvs.remove(name)
+                }
                 _ => None,
             }
         };
@@ -2649,6 +2658,12 @@ impl PvDatabase {
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         removed
+    }
+
+    fn simple_pvs_removed(&self) -> u64 {
+        self.inner
+            .simple_pvs_removed
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub(crate) fn simple_pvs_revision(&self) -> u64 {
@@ -4516,31 +4531,44 @@ impl PvDatabase {
         name: &[u8],
         peer: Option<std::net::SocketAddr>,
     ) -> Option<(PvEntry, ChannelName)> {
-        if let Some((entry, read)) = self.channel_entry_no_resolve(name) {
-            // A cached simple PV must still pass the per-request
-            // existence gate (CA gateway host/state admission). When the
-            // gate denies it, answer does-not-exist for this requester
-            // instead of returning the stale shadow entry — C ca-gateway
-            // re-runs `gateAs::findEntry`/cache-state on every
-            // `pvExistTest` (gateServer.cc:1516-1637). Records/aliases
-            // bypass the gate (see `existence_gate_for`).
-            if matches!(entry, PvEntry::Simple(_))
-                && let Some(gate) = self.inner.existence_gate.load_full()
-                && !gate(name.into(), peer, Lookup::Create).await
-            {
+        loop {
+            if let Some((entry, read)) = self.channel_entry_no_resolve(name) {
+                // A cached simple PV must still pass the per-request
+                // existence gate (CA gateway host/state admission). When the
+                // gate denies it, answer does-not-exist for this requester
+                // instead of returning the stale shadow entry — C ca-gateway
+                // re-runs `gateAs::findEntry`/cache-state on every
+                // `pvExistTest` (gateServer.cc:1516-1637). Records/aliases
+                // bypass the gate (see `existence_gate_for`). A PV removed
+                // while the gate decided takes the answer with it.
+                if let PvEntry::Simple(pv) = &entry
+                    && let Some(gate) = self.inner.existence_gate.load_full()
+                {
+                    let admitted = gate(name.into(), peer, Lookup::Create).await;
+                    if pv.is_destroyed() {
+                        continue;
+                    }
+                    if !admitted {
+                        return None;
+                    }
+                }
+                return Some((entry, read));
+            }
+            let installed = self.inner.search_resolver.load_full()?;
+            let asked = match installed.whole_names {
+                true => name.into(),
+                false => filters::split_channel_name(name).record_path.into(),
+            };
+            let removed = self.simple_pvs_removed();
+            if !(installed.resolver)(asked, peer, Lookup::Create).await {
                 return None;
             }
-            return Some((entry, read));
+            let found = self.channel_entry_no_resolve(name);
+            // The PV the resolver made may be the one removed since.
+            if found.is_some() || self.simple_pvs_removed() == removed {
+                return found;
+            }
         }
-        let installed = self.inner.search_resolver.load_full()?;
-        let asked = match installed.whole_names {
-            true => name.into(),
-            false => filters::split_channel_name(name).record_path.into(),
-        };
-        if (installed.resolver)(asked, peer, Lookup::Create).await {
-            return self.channel_entry_no_resolve(name);
-        }
-        None
     }
 
     /// Check if a base name exists (for UDP search).
@@ -4570,14 +4598,32 @@ impl PvDatabase {
     /// a record or alias is found at once, and any other name is left to the
     /// [`SearchResolver`]. Which applies is decided by one look at the
     /// simple PVs, so a search with hooks installed asks exactly one of them
-    /// unless the name is a record or alias.
+    /// unless the name is a record or alias, or the PV is removed before the
+    /// answer: the name is then looked up again.
     pub fn search(&self, name: &[u8], peer: Option<std::net::SocketAddr>) -> NameSearch {
+        self.search_as(name, peer, Lookup::Search)
+    }
+
+    fn search_as(
+        &self,
+        name: &[u8],
+        peer: Option<std::net::SocketAddr>,
+        lookup: Lookup,
+    ) -> NameSearch {
         let record_path = filters::split_channel_name(name).record_path;
-        if self.served_by_simple_pv(name, &record_path) {
-            return match self.inner.existence_gate.load_full() {
-                Some(gate) => NameSearch::Deciding(gate(name.into(), peer, Lookup::Search)),
-                None => NameSearch::Answered(true),
+        if let Some(pv) = self.simple_pv_of(name, &record_path) {
+            let Some(gate) = self.inner.existence_gate.load_full() else {
+                return NameSearch::Answered(true);
             };
+            let (db, name) = (self.clone(), RecordName::from(name));
+            let admitted = gate(name.clone(), peer, lookup);
+            return NameSearch::Deciding(Box::pin(async move {
+                let admitted = admitted.await;
+                match pv.is_destroyed() {
+                    true => db.search_as(&name, peer, Lookup::Create).await,
+                    false => admitted,
+                }
+            }));
         }
         if self.channel_test(name) {
             return NameSearch::Answered(true);
@@ -4585,10 +4631,14 @@ impl PvDatabase {
         let Some(resolver) = self.search_resolver() else {
             return NameSearch::Answered(false);
         };
-        let resolving = resolver(name.into(), peer, Lookup::Search);
+        let removed = self.simple_pvs_removed();
+        let resolving = resolver(name.into(), peer, lookup);
         let (db, name) = (self.clone(), RecordName::from(name));
         NameSearch::Deciding(Box::pin(async move {
-            resolving.await && db.has_name_no_resolve(&name)
+            resolving.await
+                && (db.has_name_no_resolve(&name)
+                    || (db.simple_pvs_removed() != removed
+                        && db.search_as(&name, peer, Lookup::Create).await))
         }))
     }
 
@@ -6009,6 +6059,47 @@ mod tests {
                 assert!(created.is_ok(), "{name}");
                 assert_eq!(std::mem::take(&mut *asked.lock()), want, "{name}");
             }
+        }
+    }
+
+    /// A name whose PV is removed between the resolver's answer and the
+    /// lookup is resolved again, and one the resolver answers for without
+    /// making it is not found.
+    #[epics_macros_rs::epics_test]
+    async fn a_name_resolved_to_a_pv_removed_since_is_resolved_again() {
+        for (searching, made) in [(true, true), (true, false), (false, true), (false, false)] {
+            let db = PvDatabase::new();
+            let asked = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            db.set_search_resolver(Arc::new({
+                let (db, asked) = (Arc::downgrade(&db.inner), asked.clone());
+                move |name: RecordName, _, lookup| {
+                    asked.lock().push(lookup);
+                    let first = asked.lock().len() == 1;
+                    let db = PvDatabase {
+                        inner: db.upgrade().unwrap(),
+                    };
+                    Box::pin(async move {
+                        if made {
+                            let pv = ProcessVariable::new(name, EpicsValue::Double(0.0));
+                            let pv = db.add_simple_pv(pv).unwrap();
+                            assert!(!first || db.remove_this_simple_pv(&pv));
+                        }
+                        true
+                    })
+                }
+            }))
+            .await;
+            let (found, first) = match searching {
+                true => (db.has_name_from("L:pv", None).await, Lookup::Search),
+                false => (
+                    db.find_entry_from("L:pv", None).await.is_some(),
+                    Lookup::Create,
+                ),
+            };
+            assert_eq!(found, made, "searching {searching}");
+            let again = made.then_some(Lookup::Create);
+            let want: Vec<_> = [first].into_iter().chain(again).collect();
+            assert_eq!(*asked.lock(), want, "searching {searching}, made {made}");
         }
     }
 

@@ -1079,8 +1079,8 @@ impl GatewayServer {
                         return false;
                     };
                     upstream.conformed_after(&admitted_on).await;
-                    // A PV without an entry is one whose subscription is
-                    // being retired.
+                    // A PV without an entry went with it, and the database
+                    // looks the name up again.
                     let Some(entry) = upstream.entry_serving(&name).await else {
                         return false;
                     };
@@ -2893,49 +2893,90 @@ mod tests {
         );
     }
 
-    /// A name the reaper evicts is refused to a search and to a create from
-    /// its eviction on, though its shadow PV is still being withdrawn: no
-    /// client is handed a PV whose subscription is being retired. Once it is
-    /// gone, the next search subscribes the name anew.
+    /// A search and a create of a name whose shadow PV goes while the gate
+    /// decides on it, to the idle sweep or to a reload that sends the name to
+    /// another upstream PV, are answered with the PV the name has next, as
+    /// are those that come before its old subscription has ended.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_evicted_name_is_refused_while_its_pv_is_withdrawn() {
+    async fn a_lookup_across_the_end_of_a_pv_is_served_the_next_one() {
         let Some([port]) =
             named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
         else {
             return;
         };
-        let (gw, _upstream) =
-            gateway_over(port, &[("GW:x", 1.0)], "GW:.* ALLOW\n", Duration::MAX).await;
-        until_served(&gw, "GW:x", 1.0).await;
-        let (arrived, release) = gw.upstream.hold_next_end();
-        let reaper = tokio::spawn({
-            let upstream = gw.upstream.clone();
-            async move {
-                let idle = CacheTimeouts {
-                    inactive_timeout: Duration::ZERO,
-                    ..Default::default()
-                };
-                upstream.cleanup(&idle).await
-            }
-        });
-        arrived.await.expect("the eviction ends the subscription");
-        assert!(
-            gw.shadow_db.find_pv("GW:x").is_some(),
-            "the shadow PV is still registered"
-        );
-        assert!(
-            !gw.shadow_db.has_name_from("GW:x", None).await,
-            "a search is answered"
-        );
-        assert!(
-            gw.shadow_db.find_entry_from("GW:x", None).await.is_none(),
-            "a create is handed the PV being retired"
-        );
-        let _ = release.send(());
-        let evicted = reaper.await.expect("the pass ends");
-        assert_eq!(evicted, ["GW:x"]);
-        until_served(&gw, "GW:x", 1.0).await;
+        let (gw, _upstream) = gateway_over(
+            port,
+            &[("GW:x", 1.0), ("GW:other", 2.0)],
+            "GW:.* ALLOW\n",
+            Duration::MAX,
+        )
+        .await;
+        let gw = Arc::new(gw);
+        for (searching, retargeted, want) in [
+            (true, false, 1.0),
+            (false, false, 1.0),
+            (true, true, 2.0),
+            (false, true, 1.0),
+        ] {
+            until(&format!("GW:x is served before {want}"), async || {
+                gw.shadow_db.has_name_from("GW:x", None).await
+            })
+            .await;
+            let old = gw.shadow_db.find_pv("GW:x").expect("the shadow PV");
+            let lookup = || {
+                let db = gw.shadow_db.clone();
+                tokio::spawn(async move {
+                    match searching {
+                        true => db.has_name_from("GW:x", None).await,
+                        false => match db.find_entry_from("GW:x", None).await {
+                            Some(epics_base_rs::server::database::PvEntry::Simple(pv)) => {
+                                !pv.is_destroyed()
+                            }
+                            _ => false,
+                        },
+                    }
+                })
+            };
+
+            let (admitted, resume) = super::super::upstream::Pause::arm(&gw.lookup_gates.admitted);
+            let across = lookup();
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, admitted)
+                .await
+                .expect("the gate admitted the lookup")
+                .expect("the hold is kept");
+            let (ending, end) = gw.upstream.hold_next_end();
+            let ended = tokio::spawn({
+                let gw = gw.clone();
+                async move {
+                    if retargeted {
+                        let to = if want == 2.0 {
+                            "ALIAS GW:other"
+                        } else {
+                            "ALLOW"
+                        };
+                        reload(&gw, &format!("GW:.* ALLOW\nGW:x {to}\n")).await;
+                    } else {
+                        let idle = CacheTimeouts {
+                            inactive_timeout: Duration::ZERO,
+                            ..Default::default()
+                        };
+                        assert_eq!(gw.upstream.cleanup(&idle).await, ["GW:x"]);
+                    }
+                }
+            });
+            ending.await.expect("the subscription ends");
+            assert!(old.is_destroyed(), "the shadow PV outlived its entry");
+            let _ = resume.send(());
+            let after = lookup();
+            let _ = end.send(());
+            ended.await.expect("the end ran");
+
+            let case = format!("searching {searching}, retargeted {retargeted}");
+            assert!(across.await.unwrap(), "refused across the end: {case}");
+            assert!(after.await.unwrap(), "refused after the end: {case}");
+            until_served(&gw, "GW:x", want).await;
+        }
     }
 
     /// A reload counts as pruned only the names whose subscriptions it

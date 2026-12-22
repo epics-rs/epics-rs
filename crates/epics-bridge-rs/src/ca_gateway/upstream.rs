@@ -863,14 +863,23 @@ impl Drop for AbortOnDrop {
 
 /// The shadow PV a name's subscription has registered, the only one under the
 /// name it may remove: its task registers and removes each life's PV here,
-/// and its end removes the last one once the task is gone. A PV another
-/// subscription of the name registered stays. Its lock is held across each
-/// registration and removal, so what it holds is what the database holds.
-/// A registration is the entry's `life()` too, in one step under the entry's
-/// lock: a lookup that found the PV and judged the state from before it would
-/// refuse a name that is served.
+/// and its end removes the last one and lets none follow, the task still
+/// stopping. A PV another subscription of the name registered stays. Its lock
+/// is held across each registration and removal, so what it holds is what the
+/// database holds. A registration is the entry's `life()` too, in one step
+/// under the entry's lock: a lookup that found the PV and judged the state
+/// from before it would refuse a name that is served.
 #[derive(Clone, Default)]
-struct Shadow(Arc<parking_lot::Mutex<Option<Arc<ProcessVariable>>>>);
+struct Shadow(Arc<parking_lot::Mutex<Registered>>);
+
+#[derive(Default)]
+enum Registered {
+    #[default]
+    Nothing,
+    Pv(Arc<ProcessVariable>),
+    /// Its subscription is over: nothing is registered here again.
+    Ended,
+}
 
 impl Shadow {
     fn register(
@@ -880,22 +889,35 @@ impl Shadow {
         pv: ProcessVariable,
     ) -> CaResult<Arc<ProcessVariable>> {
         let mut held = self.0.lock();
+        if matches!(*held, Registered::Ended) {
+            return Err(CaError::Shutdown);
+        }
         let pv = db.add_simple_pv(pv)?;
-        *held = Some(pv.clone());
+        *held = Registered::Pv(pv.clone());
         entry.life();
         Ok(pv)
     }
 
     fn holds(&self) -> bool {
-        self.0.lock().is_some()
+        matches!(*self.0.lock(), Registered::Pv(_))
     }
 
     /// Remove the PV registered here if it is still the name's.
     fn withdraw(&self, db: &PvDatabase) {
         let mut held = self.0.lock();
-        if let Some(pv) = held.take() {
-            db.remove_this_simple_pv(&pv);
+        if let Registered::Pv(pv) = &*held {
+            db.remove_this_simple_pv(pv);
+            *held = Registered::Nothing;
         }
+    }
+
+    /// [`Self::withdraw`], for good.
+    fn end(&self, db: &PvDatabase) {
+        let mut held = self.0.lock();
+        if let Registered::Pv(pv) = &*held {
+            db.remove_this_simple_pv(pv);
+        }
+        *held = Registered::Ended;
     }
 }
 
@@ -2002,8 +2024,8 @@ enum Slot {
     Live(UpstreamSubscription),
     /// Its connect missed, and the channel kept goes on searching.
     Missed(Parked),
-    /// Its subscription's task is stopping and its shadow PV going; `done`
-    /// closes once both are gone.
+    /// Its shadow PV went as it came here, and its subscription's task is
+    /// stopping; `done` closes once that is gone.
     Ending {
         done: watch::Sender<bool>,
     },
@@ -2028,7 +2050,7 @@ enum Event<'a> {
 enum Made {
     Live(UpstreamSubscription),
     Missed(Parked),
-    /// Nothing it keeps; a PV it registered is ended.
+    /// Nothing it keeps: a PV it registered goes.
     Nothing(Shadow),
 }
 
@@ -2050,20 +2072,11 @@ enum Step {
     Wait(watch::Receiver<bool>),
     /// The asker runs the name's create, from the channel it kept if any.
     Create(CreateTurn, Option<Arc<CaChannel>>),
-    /// The asker runs the name's end of `Leaving`.
-    End(EndTurn, Leaving),
+    /// The asker runs the end of the name's subscription.
+    End(EndTurn, UpstreamSubscription),
     /// The name holds nothing now.
     Gone,
     Idle,
-}
-
-/// What an end takes down.
-#[cfg(tokio_backend)]
-enum Leaving {
-    /// A subscription: its task, then the shadow PV it registered last.
-    Sub(UpstreamSubscription),
-    /// The PV an abandoned create registered.
-    Registered(Shadow),
 }
 
 /// The names' upstream lifecycles, by served name, each moved only by
@@ -2073,8 +2086,8 @@ struct Slots {
     map: parking_lot::Mutex<HashMap<RecordName, Slot>>,
     db: Arc<PvDatabase>,
     reactor: epics_base_rs::runtime::task::Reactor,
-    /// Test-only hold on the next end, between its task's end and its
-    /// shadow PV's removal.
+    /// Test-only hold on the next end, its task over and the name not yet
+    /// absent.
     #[cfg(test)]
     end_gate: parking_lot::Mutex<Option<Pause>>,
 }
@@ -2102,9 +2115,11 @@ impl Slots {
 
     /// Tell `name`'s slot `event`: a create joins only a create of its own
     /// upstream and waits out any other create or end; a create's end makes
-    /// the slot live, missed, or absent through an end of the PV it
-    /// registered; a release ends a live subscription and waits out an
-    /// end; only an end's own turn leaves its slot absent.
+    /// the slot live, missed or absent; a release ends a live subscription
+    /// and waits out an end; only an end's own turn leaves its slot absent.
+    /// A subscription's shadow PV goes in the step that ends it, so a lookup
+    /// finds the PV of a name that is served or none, and asks for a create
+    /// that waits the end out.
     fn transition(self: &Arc<Self>, name: &[u8], event: Event<'_>) -> Step {
         let mut map = self.map.lock();
         let (key, held) = map.remove_entry(name).unzip();
@@ -2163,16 +2178,16 @@ impl Slots {
                     (Some(Slot::Live(sub)), Step::Idle)
                 }
                 Made::Missed(kept) => (Some(Slot::Missed(kept)), Step::Idle),
-                Made::Nothing(shadow) if shadow.holds() => {
-                    let step = Step::End(EndTurn::new(self, name), Leaving::Registered(shadow));
-                    (Some(Slot::ending()), step)
+                Made::Nothing(shadow) => {
+                    shadow.end(&self.db);
+                    (None, Step::Idle)
                 }
-                Made::Nothing(_) => (None, Step::Idle),
             },
             (Some(Slot::Live(sub)), Event::Release(keep))
                 if keep.is_none_or(|keep| *sub.upstream != *keep) =>
             {
-                let step = Step::End(EndTurn::new(self, name), Leaving::Sub(sub));
+                sub.shadow.end(&self.db);
+                let step = Step::End(EndTurn::new(self, name), sub);
                 (Some(Slot::ending()), step)
             }
             (Some(Slot::Missed(kept)), Event::Release(keep))
@@ -2190,23 +2205,14 @@ impl Slots {
         step
     }
 
-    /// Take `leaving` down on its own task, which no caller's cancel stops:
-    /// its task stopped first, then its shadow PV removed, then the name
-    /// left absent.
-    fn end(self: &Arc<Self>, turn: EndTurn, mut leaving: Leaving) -> TaskHandle<()> {
-        let slots = self.clone();
+    /// Stop the task of `sub`, then leave the name absent, on a task of its
+    /// own that no caller's cancel stops.
+    fn end(&self, turn: EndTurn, mut sub: UpstreamSubscription) -> TaskHandle<()> {
         self.reactor.spawn(async move {
-            let shadow = match &mut leaving {
-                Leaving::Sub(sub) => {
-                    sub.task.0.abort();
-                    let _ = (&mut sub.task.0).await;
-                    &sub.shadow
-                }
-                Leaving::Registered(shadow) => shadow,
-            };
+            sub.task.0.abort();
+            let _ = (&mut sub.task.0).await;
             #[cfg(test)]
-            pause(&slots.end_gate).await;
-            shadow.withdraw(&slots.db);
+            pause(&turn.slots.end_gate).await;
             drop(turn);
         })
     }
@@ -2230,8 +2236,8 @@ impl Slots {
 }
 
 /// The running create of a name, run by whoever holds it: it ends as
-/// [`Self::live`] or [`Self::missed`] tells or, dropped, as nothing, which
-/// ends any PV it registered.
+/// [`Self::live`] or [`Self::missed`] tells or, dropped, as nothing, and any
+/// PV it registered goes.
 #[cfg(tokio_backend)]
 struct CreateTurn {
     slots: Arc<Slots>,
@@ -2260,11 +2266,8 @@ impl CreateTurn {
     }
 
     fn tell(&mut self, made: Made) {
-        let Some(name) = self.name.take() else {
-            return;
-        };
-        if let Step::End(turn, leaving) = self.slots.transition(&name, Event::Created(made)) {
-            drop(self.slots.end(turn, leaving));
+        if let Some(name) = self.name.take() {
+            self.slots.transition(&name, Event::Created(made));
         }
     }
 }
@@ -2311,7 +2314,7 @@ async fn over(mut done: watch::Receiver<bool>) {
 /// What a retire left of a name.
 #[cfg(tokio_backend)]
 enum Retired {
-    /// Its subscription's end, which removes its shadow PV.
+    /// Its shadow PV, and its subscription's end runs.
     Ending(TaskHandle<()>),
     /// It held nothing more.
     Gone,
@@ -2993,8 +2996,8 @@ impl UpstreamManager {
         Pause::arm(&self.conform_gate)
     }
 
-    /// Hold the next subscription end once its task has stopped and before
-    /// its shadow PV is removed: its arrival, and its release.
+    /// Hold the next subscription end, its shadow PV gone and its task over,
+    /// before the name can be subscribed again: its arrival, and its release.
     #[cfg(test)]
     pub(crate) fn hold_next_end(
         &self,
@@ -3041,9 +3044,9 @@ impl UpstreamManager {
     /// runs is left to it.
     fn retire(&self, cache: &mut PvCache, served_name: &[u8], keep: Option<&[u8]>) -> Retired {
         match self.slots.transition(served_name, Event::Release(keep)) {
-            Step::End(turn, leaving) => {
+            Step::End(turn, sub) => {
                 cache.remove(served_name);
-                Retired::Ending(self.slots.end(turn, leaving))
+                Retired::Ending(self.slots.end(turn, sub))
             }
             Step::Gone => {
                 cache.remove(served_name);
@@ -6601,7 +6604,11 @@ ASG(NewGroup) {
         property: Follower,
     ) -> PvTask {
         let entry = cache.write().await.get_or_create(name);
-        let shadow = Shadow(Arc::new(parking_lot::Mutex::new(life.shadow().cloned())));
+        let shadow = Shadow(Arc::new(parking_lot::Mutex::new(
+            life.shadow()
+                .cloned()
+                .map_or(Registered::Nothing, Registered::Pv),
+        )));
         PvTask {
             channel,
             name: RecordName::from(name),
@@ -6914,7 +6921,8 @@ ASG(NewGroup) {
     /// removes, in the step the database takes: neither waits, so no abort
     /// can land between them and leave a registered PV nothing records,
     /// blocking the name. The entry lives from that step on, and is left as
-    /// it was by a registration the database refuses.
+    /// it was by a registration that is refused, the database's or one after
+    /// the shadow's end.
     #[test]
     fn a_shadow_registers_and_withdraws_in_step_with_the_database() {
         let name = "OWN:step";
@@ -6938,6 +6946,15 @@ ASG(NewGroup) {
         shadow.withdraw(&db);
         assert!(!shadow.holds());
         assert!(pv.is_destroyed());
+
+        let last = shadow
+            .register(&db, &mut entry, fresh())
+            .expect("registered again");
+        shadow.end(&db);
+        assert!(!shadow.holds());
+        assert!(last.is_destroyed());
+        assert!(shadow.register(&db, &mut refused, fresh()).is_err());
+        assert_eq!(refused.upstream(), UpstreamState::Connecting);
         assert!(db.add_simple_pv(fresh()).is_ok(), "the name is blocked");
     }
 
@@ -7741,8 +7758,8 @@ ASG(NewGroup) {
     }
 
     /// A create that comes while a reload's release of its name's old
-    /// upstream ends, the old shadow PV still registered, waits for that end
-    /// and then subscribes the name from its own upstream.
+    /// upstream ends, the old shadow PV gone, waits for that end and then
+    /// subscribes the name from its own upstream.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_create_during_a_release_subscribes_once_it_ends() {
@@ -7775,7 +7792,7 @@ ASG(NewGroup) {
             async move { mgr.release_other_than(b"Alias", b"New:pv").await }
         });
         arrived.await.expect("the old subscription's task ended");
-        assert!(!old.is_destroyed(), "the old shadow PV is still registered");
+        assert!(old.is_destroyed(), "the old shadow PV is still registered");
         let create = tokio::spawn({
             let mgr = mgr.clone();
             async move { mgr.ensure_subscribed(b"Alias", b"New:pv", None, 0).await }
@@ -7791,7 +7808,6 @@ ASG(NewGroup) {
             .expect("the create ran")
             .expect("the name subscribes its new target");
 
-        assert!(old.is_destroyed());
         let served = db.find_pv("Alias").expect("the name is served");
         until("the new shadow PV is readied", || !served.is_pending()).await;
         let value = served.read_snapshot().await.expect("a cached read").value;
@@ -9877,9 +9893,8 @@ ASG(NewGroup) {
             Connect(CreateTurn),
             Register(CreateTurn, Arc<CaChannel>),
             Commit(CreateTurn, Arc<CaChannel>),
-            Stop(EndTurn, Leaving),
-            Withdraw(EndTurn, Leaving),
-            Finish(EndTurn, Leaving),
+            Stop(EndTurn, UpstreamSubscription),
+            Finish(EndTurn, UpstreamSubscription),
         }
 
         struct Actor {
@@ -10020,33 +10035,23 @@ ASG(NewGroup) {
                     (&Role::Release { keep, .. }, At::Enter) => {
                         let kept = keep.map(|u| UPSTREAMS[u].as_bytes());
                         match self.tell(Told::Release(keep), Event::Release(kept))? {
-                            Step::End(turn, leaving) => At::Stop(turn, leaving),
+                            Step::End(turn, sub) => At::Stop(turn, sub),
                             Step::Wait(done) => At::Wait(done),
                             _ => return Ok(None),
                         }
                     }
-                    (Role::Release { .. }, At::Stop(turn, leaving)) => {
-                        if let Leaving::Sub(sub) = &leaving {
-                            sub.task.0.abort();
-                            if let Some(task) = &mut self.task
-                                && Arc::ptr_eq(&task.shadow.0, &sub.shadow.0)
-                            {
-                                task.stopped = true;
-                            }
+                    (Role::Release { .. }, At::Stop(turn, sub)) => {
+                        sub.task.0.abort();
+                        if let Some(task) = &mut self.task
+                            && Arc::ptr_eq(&task.shadow.0, &sub.shadow.0)
+                        {
+                            task.stopped = true;
                         }
-                        At::Withdraw(turn, leaving)
+                        At::Finish(turn, sub)
                     }
-                    (Role::Release { .. }, At::Withdraw(turn, leaving)) => {
-                        let shadow = match &leaving {
-                            Leaving::Sub(sub) => &sub.shadow,
-                            Leaving::Registered(shadow) => shadow,
-                        };
-                        shadow.withdraw(&self.db);
-                        At::Finish(turn, leaving)
-                    }
-                    (&Role::Release { then, .. }, At::Finish(turn, leaving)) => {
+                    (&Role::Release { then, .. }, At::Finish(turn, sub)) => {
                         self.created(Told::Ended, || drop(turn))?;
-                        drop(leaving);
+                        drop(sub);
                         let Some((upstream, connects)) = then else {
                             return Ok(None);
                         };
@@ -10090,22 +10095,30 @@ ASG(NewGroup) {
                     let revived =
                         task.shadow
                             .register(&self.db, &mut GwPvEntry::new_connecting(NAME), fresh);
-                    prop_assert!(revived.is_ok(), "a revival found the name registered");
-                    task.dead = false;
+                    prop_assert_eq!(
+                        revived.is_ok(),
+                        self.model != Model::Ending,
+                        "a revival while {:?}",
+                        self.model
+                    );
+                    task.dead = revived.is_err();
                     self.lived(Told::Revived)?;
                 }
                 Ok(())
             }
 
             /// The PV registered under the name is the one a single owner
-            /// holds, none is left once the name is absent or missed, and a
-            /// live subscription whose task lives has its PV registered.
+            /// holds, none is left once the name's subscription is ending, and
+            /// a live subscription whose task lives has its PV registered.
             fn check(&self) -> Result<(), TestCaseError> {
                 let registered = self.db.find_pv(NAME);
                 let held: Vec<_> = self
                     .shadows
                     .iter()
-                    .filter_map(|shadow| shadow.0.lock().clone())
+                    .filter_map(|shadow| match &*shadow.0.lock() {
+                        Registered::Pv(pv) => Some(pv.clone()),
+                        Registered::Nothing | Registered::Ended => None,
+                    })
                     .collect();
                 prop_assert!(held.len() <= 1, "two owners hold a PV");
                 match (&registered, held.first()) {
@@ -10114,7 +10127,7 @@ ASG(NewGroup) {
                     _ => prop_assert!(false, "the registered PV is not its owner's"),
                 }
                 match self.model {
-                    Model::Absent | Model::Missed(_) => {
+                    Model::Absent | Model::Missed(_) | Model::Ending => {
                         prop_assert!(registered.is_none(), "a PV outlived its owner")
                     }
                     Model::Live(..) => {
@@ -10125,7 +10138,7 @@ ASG(NewGroup) {
                             prop_assert!(task.shadow.holds(), "a live task's PV is gone");
                         }
                     }
-                    Model::Creating(_) | Model::Ending => {}
+                    Model::Creating(_) => {}
                 }
                 Ok(())
             }

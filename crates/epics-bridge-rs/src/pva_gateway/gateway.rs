@@ -102,7 +102,8 @@ pub struct PvaGatewayConfig {
     /// [`ReadOnlyLayer`] before it can reach the upstream — a
     /// read-only proxy deployment. Pre-fix the `read_only` intent had
     /// no config surface at all and the middleware was dead code.
-    /// Override via `EPICS_PVA_GW_READONLY` (`YES`/`1`/`true`).
+    /// Override via `EPICS_PVA_GW_READONLY` (`YES`/`TRUE`/`1` or
+    /// `NO`/`FALSE`/`0`, in any case).
     pub read_only: bool,
 
     /// optional pattern-matched access control. When
@@ -188,9 +189,11 @@ impl PvaGatewayConfig {
     /// - `EPICS_PVA_GW_MAX_CACHE_ENTRIES` (usize)
     /// - `EPICS_PVA_GW_MAX_SUBSCRIBERS` (usize)
     /// - `EPICS_PVA_GW_CONTROL_PREFIX` (string)
-    /// - `EPICS_PVA_GW_READONLY` (`YES`/`TRUE`/`1`)
+    /// - `EPICS_PVA_GW_READONLY` (`YES`/`TRUE`/`1` or `NO`/`FALSE`/`0`)
     /// - `EPICS_PVA_GW_CONTROL_ACF` (path — control-RPC authorization)
     /// - `EPICS_PVA_GW_CONTROL_RELOAD_ACF` (path — `:reload` default)
+    ///
+    /// A value a variable does not take leaves the configured one.
     ///
     /// The underlying `PvaServerConfig` is left untouched — call
     /// `.with_env()` on it separately if you also want
@@ -240,9 +243,15 @@ impl PvaGatewayConfig {
         // env in containerised gateways; `acl` / `audit` carry
         // structured state and stay programmatic-only.
         if let Ok(s) = std::env::var("EPICS_PVA_GW_READONLY") {
-            let t = s.trim();
-            self.read_only =
-                t.eq_ignore_ascii_case("YES") || t.eq_ignore_ascii_case("TRUE") || t == "1";
+            match s.trim().to_ascii_uppercase().as_str() {
+                "YES" | "TRUE" | "1" => self.read_only = true,
+                "NO" | "FALSE" | "0" => self.read_only = false,
+                _ => tracing::warn!(
+                    value = %s,
+                    read_only = self.read_only,
+                    "EPICS_PVA_GW_READONLY takes YES/TRUE/1 or NO/FALSE/0; keeping the configured value"
+                ),
+            }
         }
         if let Ok(s) = std::env::var("EPICS_PVA_GW_CONTROL_ACF") {
             let trimmed = s.trim();
@@ -566,6 +575,38 @@ mod tests {
             unsafe { own_process::set_in_own_process(N, raw) };
             let cfg = PvaGatewayConfig::default().with_env();
             assert_eq!(cfg.cleanup_interval.get(), want, "{raw}");
+        }
+    }
+
+    /// `EPICS_PVA_GW_READONLY` replaces the configured read-only only with a
+    /// value it takes.
+    #[test]
+    fn gw_readonly_env_it_does_not_take_keeps_the_configured_value() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        for (raw, takes) in [
+            ("YES", Some(true)),
+            (" true ", Some(true)),
+            ("1", Some(true)),
+            ("no", Some(false)),
+            ("FALSE", Some(false)),
+            ("0", Some(false)),
+            ("on", None),
+            ("y", None),
+            ("", None),
+            ("2", None),
+        ] {
+            // SAFETY: the one test of its process; no other thread exists.
+            unsafe { own_process::set_in_own_process("EPICS_PVA_GW_READONLY", raw) };
+            for read_only in [false, true] {
+                let cfg = PvaGatewayConfig {
+                    read_only,
+                    ..isolated_cfg()
+                }
+                .with_env();
+                assert_eq!(cfg.read_only, takes.unwrap_or(read_only), "{raw:?}");
+            }
         }
     }
 

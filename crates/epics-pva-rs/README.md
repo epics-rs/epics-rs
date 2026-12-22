@@ -286,7 +286,7 @@ cargo test -p epics-pva-rs
 - chrono, thiserror, parking_lot, dashmap, futures-util, tokio-util
 - clap — CLI argument parsing
 - rustls / tokio-rustls / x509-parser — `tls`
-- p12 / pkcs5 / der / spki / sha1 — `pkcs12`
+- p12 / pkcs5 / der / spki / sha2 / sha1 / hmac — `pkcs12`
 
 ## Requirements
 

@@ -67,8 +67,8 @@ pub struct CaServerBuilder {
     drain_grace_secs: Option<u64>,
     /// Optional capability-token verifier. When set, the CLIENT_NAME
     /// payload is treated as a `cap:<token>` and verified before its
-    /// resolved subject is used for ACF matching. Unset = legacy
-    /// "trust the username string" behaviour.
+    /// resolved subject is used for ACF matching. Unset, such a payload
+    /// is the user `unverified`; a plain name is trusted either way.
     #[cfg(feature = "cap-tokens")]
     cap_token_verifier: Option<Arc<crate::cap_token::TokenVerifier>>,
     /// Sockets `iocInit` already bound ([`Self::bound`]); `None` binds in

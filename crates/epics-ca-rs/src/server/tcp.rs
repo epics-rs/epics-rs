@@ -1719,6 +1719,40 @@ impl ClientState {
         entry.rights.access()
     }
 
+    /// The user a `cap:<token>` CLIENT_NAME stands for: the subject and issuer
+    /// of a verified token, else the fixed name `unverified`. Never the raw
+    /// bytes, with or without a verifier: a token refused here (audience,
+    /// binding, expiry) may still be a live credential elsewhere, and the name
+    /// goes to the ACF, the audit log and put-log.
+    fn cap_token_user(&self, raw: &[u8]) -> UserIdentity {
+        #[cfg(feature = "cap-tokens")]
+        let refused = match &self.cap_token_verifier {
+            // A token is base64 after the prefix, so non-UTF-8 bytes fail
+            // verification like any other malformed token.
+            Some(v) => match std::str::from_utf8(raw)
+                .map_err(|_| crate::cap_token::TokenError::Malformed)
+                .and_then(|t| v.verify(t, self.tls_channel_binding.as_ref()))
+            {
+                Ok(claims) => {
+                    tracing::debug!(peer = %self.peer, sub = %claims.sub, "cap-token verified");
+                    return UserIdentity::Token {
+                        subject: claims.sub.into_bytes(),
+                        issuer: claims.iss,
+                    };
+                }
+                Err(e) => e.to_string(),
+            },
+            None => "no verifier is configured".to_owned(),
+        };
+        #[cfg(not(feature = "cap-tokens"))]
+        let refused = {
+            let _ = raw;
+            "this server is built without cap-tokens"
+        };
+        tracing::warn!(peer = %self.peer, error = %refused, "cap-token refused");
+        UserIdentity::Claimed(b"unverified".to_vec())
+    }
+
     /// C `asChangeClient`, run by the client thread alone: the `&mut`
     /// receiver is what keeps the circuit's client loop the identity's
     /// single writer while its monitors read it.
@@ -3683,51 +3717,12 @@ pub(crate) async fn dispatch_message(
                 ));
             }
             let raw = payload[..end].to_vec();
-            // When a capability-token verifier is configured AND the
-            // payload arrives in `cap:<token>` form, verify the token
-            // and store the resolved subject. Unverifiable tokens are
-            // logged and replaced with a fixed `unverified` sentinel
-            // that ACF rules can deliberately deny. Plain (non-`cap:`)
-            // usernames pass through unchanged for backwards compat.
-            #[cfg(feature = "cap-tokens")]
-            {
-                let user = match (&state.cap_token_verifier, raw.starts_with(b"cap:")) {
-                    // A token is base64 after the prefix, so non-UTF-8 bytes
-                    // fail verification like any other malformed token.
-                    (Some(v), true) => match std::str::from_utf8(&raw)
-                        .map_err(|_| crate::cap_token::TokenError::Malformed)
-                        .and_then(|t| v.verify(t, state.tls_channel_binding.as_ref()))
-                    {
-                        Ok(claims) => {
-                            tracing::debug!(peer = %state.peer, sub = %claims.sub,
-                                "cap-token verified");
-                            UserIdentity::Token {
-                                subject: claims.sub.into_bytes(),
-                                issuer: claims.iss,
-                            }
-                        }
-                        Err(e) => {
-                            // Do NOT fold the raw token into the username:
-                            // it then lands in the ACF identity and the
-                            // audit log. A structurally valid but rejected
-                            // token (aud/binding/expiry mismatch) is a real
-                            // bearer credential, and a garbage token is
-                            // attacker-controlled bytes — neither belongs
-                            // there. A fixed sentinel is enough for ACF to
-                            // deny; the reason is in the warn log.
-                            tracing::warn!(peer = %state.peer, error = %e,
-                                "cap-token verification failed");
-                            UserIdentity::Claimed(b"unverified".to_vec())
-                        }
-                    },
-                    _ => UserIdentity::Claimed(raw),
-                };
-                state.update_identity(|id| id.user = user);
-            }
-            #[cfg(not(feature = "cap-tokens"))]
-            {
-                state.update_identity(|id| id.user = UserIdentity::Claimed(raw));
-            }
+            let user = if raw.starts_with(b"cap:") {
+                state.cap_token_user(&raw)
+            } else {
+                UserIdentity::Claimed(raw)
+            };
+            state.update_identity(|id| id.user = user);
             // Re-evaluate access rights for all existing channels
             reeval_access_rights(state, writer)?;
         }
@@ -19465,6 +19460,36 @@ mod access_change_walk_tests {
             .0,
             AccessLevel::ReadWrite
         );
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_token_no_verifier_reads_is_not_the_user_name() {
+        let db = Arc::new(PvDatabase::new());
+        for (name, want) in [
+            ("cap:payload.signature", &b"unverified"[..]),
+            ("cap:", b"unverified"),
+            ("cap", b"cap"),
+            ("Cap:x", b"Cap:x"),
+        ] {
+            let mut state = ClientState::new(5064, db.clone(), None, ServerCaps::from_env());
+            let (outbox, _drain) = crate::server::outbox::channel();
+            let payload = pad_string(name);
+            let mut hdr = CaHeader::new(CA_PROTO_CLIENT_NAME);
+            hdr.postsize = payload.len() as u16;
+            dispatch_message(
+                &hdr,
+                &payload,
+                &mut state,
+                &db,
+                &outbox,
+                "127.0.0.1:55991".parse().unwrap(),
+                None,
+                SubscriptionDelivery::HandOff(&ended_event_thread()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(state.identity().username(), want, "{name}");
+        }
     }
 }
 

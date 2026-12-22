@@ -260,17 +260,12 @@ impl BindEndpoint {
     }
 }
 
-fn now_iso() -> String {
-    let secs = SystemTime::now()
+fn fmt_time(now: SystemTime) -> String {
+    let t = now
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let frac_us = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|d| d.subsec_micros())
-        .unwrap_or(0);
+        .unwrap_or_default();
     // Cheap formatter: "Tssss.uuuuuu" — fine for a debug tool.
-    format!("T{secs}.{frac_us:06}")
+    format!("T{}.{:06}", t.as_secs(), t.subsec_micros())
 }
 
 fn fmt_guid(g: &[u8]) -> String {
@@ -367,7 +362,7 @@ fn show(bytes: &[u8], peer: SocketAddr, filters: &Filters) {
             };
             let line = format!(
                 "{} BEACON   peer={peer:21} server={server_ip}:{} proto={} guid={}\n",
-                now_iso(),
+                fmt_time(SystemTime::now()),
                 beacon.server.port(),
                 beacon.proto,
                 fmt_guid(&beacon.guid)
@@ -386,7 +381,7 @@ fn show(bytes: &[u8], peer: SocketAddr, filters: &Filters) {
             }
             let line = format!(
                 "{} SEARCH   peer={peer:21} seq={} reply={}:{} pvs={:?}\n",
-                now_iso(),
+                fmt_time(SystemTime::now()),
                 search.seq,
                 search.reply.ip(),
                 search.reply.port(),
@@ -544,6 +539,14 @@ fn sniff(endpoints: Vec<BindEndpoint>, filters: &Arc<Filters>) {
 mod tests {
     use super::*;
     use epics_pva_rs::proto::{ByteOrder, PvaHeader};
+
+    #[test]
+    fn a_stamp_s_seconds_and_microseconds_are_of_one_clock_reading() {
+        let at =
+            |micros| fmt_time(SystemTime::UNIX_EPOCH + std::time::Duration::from_micros(micros));
+        assert_eq!(at(1_700_000_000_999_999), "T1700000000.999999");
+        assert_eq!(at(1_700_000_001_000_000), "T1700000001.000000");
+    }
 
     /// `-H` with no mask is an exact-host match (pvxs default
     /// `INADDR_BROADCAST`).

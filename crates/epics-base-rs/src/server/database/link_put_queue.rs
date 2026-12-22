@@ -379,6 +379,7 @@ pub(crate) struct LinkPutQueue {
     /// [`Self::shutdown`]. With none, a staged put is queued and not
     /// serviced, as on C's `workList`, until a `dbCaLinkInit`.
     owner: parking_lot::Mutex<Option<Owner>>,
+    owners: crate::runtime::task::WorkerLine,
     cp_ready: Arc<CpReady>,
     /// The reactor the network half of this queue needs, captured where one is
     /// known to exist — construction time, which for an IOC is inside
@@ -410,6 +411,7 @@ impl Default for LinkPutQueue {
             work,
             idle: tokio::sync::Notify::new(),
             owner: parking_lot::Mutex::new(None),
+            owners: crate::runtime::task::WorkerLine::new(),
             reactor: crate::runtime::task::BlockingBridge::try_capture(),
         }
     }
@@ -868,13 +870,13 @@ impl LinkPutQueue {
             crate::runtime::task::ThreadPriority::Medium,
             crate::runtime::task::StackSizeClass::Big,
         )
-        .spawn(move || {
+        .spawn(self.owners.worker(move || {
             if let Err(e) =
                 crate::runtime::task::block_on_sync(owner_loop(queue, work, told, db, started))
             {
                 unreachable!("a fresh dbCaLink thread can always block: {e:?}");
             }
-        });
+        }));
         *owner = Some(Owner { exit, thread });
         Some(wait)
     }
@@ -914,7 +916,7 @@ impl LinkPutQueue {
     fn end(&self, Owner { exit, thread }: Owner) {
         exit.store(true, std::sync::atomic::Ordering::Release);
         self.work.signal();
-        let _ = crate::runtime::task::join_unless_current(thread);
+        let _ = self.owners.join(thread);
     }
 }
 
@@ -1803,6 +1805,38 @@ mod tests {
             );
             std::thread::yield_now();
         }
+    }
+
+    /// Boundary: the same with the new worker held by what it polls until the
+    /// processing returns, which shuts the queue down once more before.
+    #[epics_macros_rs::epics_test]
+    async fn a_cp_link_s_processing_shuts_down_the_queue_it_rebuilt() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        let inner = Arc::downgrade(&db.inner);
+        db.process_cp_links_on_connect().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _worker = db.inner.link_puts.spawn_cp_worker(async move {
+            let queue = &inner.upgrade().expect("the test holds it").link_puts;
+            let (_until_it_returns, returned) = std::sync::mpsc::channel::<()>();
+            let (begun, runs) = std::sync::mpsc::channel();
+            queue.shutdown();
+            let _ = queue.start_owner(inner.clone()).expect("none runs");
+            let _held = queue.spawn_cp_worker(async move {
+                let _ = begun.send(());
+                let _ = returned.recv();
+            });
+            runs.recv().expect("the new worker runs");
+            queue.shutdown();
+            let _ = tx.send(());
+        });
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, rx)
+            .await
+            .expect("the second shutdown is still waiting")
+            .expect("it returned to what was processing");
     }
 
     /// Boundary: a worker started once a shutdown took the one before out and

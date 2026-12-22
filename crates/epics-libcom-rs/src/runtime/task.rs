@@ -4175,7 +4175,8 @@ where
 /// Wait for `thread` to end; `None` when it is the calling thread, which is
 /// detached and ends once what it runs returns, as C `epicsThreadMustJoin`
 /// has it. For every join that a handler, a callback or a record can reach:
-/// one that drops its own server or exits the IOC is on such a thread.
+/// one that drops its own server or exits the IOC is on such a thread. An
+/// owner that can be started again joins by its [`WorkerLine`].
 pub fn join_unless_current<T>(
     thread: std::thread::JoinHandle<T>,
 ) -> Option<std::thread::Result<T>> {
@@ -4184,6 +4185,47 @@ pub fn join_unless_current<T>(
 
 pub(crate) fn is_current<T>(thread: &std::thread::JoinHandle<T>) -> bool {
     thread.thread().id() == std::thread::current().id()
+}
+
+/// The threads that serve one owner in turn. What a worker runs may stop the
+/// owner and start it again, and is then beside the next worker, which can be
+/// waiting for what it holds: no worker waits for another of its line.
+#[derive(Debug)]
+pub struct WorkerLine(usize);
+
+std::thread_local! {
+    static WORKS_IN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl WorkerLine {
+    pub fn new() -> Self {
+        static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        Self(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1)
+    }
+
+    /// What a thread started as a worker of this line runs.
+    pub fn worker<F, T>(&self, run: F) -> impl FnOnce() -> T + use<F, T>
+    where
+        F: FnOnce() -> T,
+    {
+        let line = self.0;
+        move || {
+            WORKS_IN.set(line);
+            run()
+        }
+    }
+
+    /// Wait for `thread`, a worker of this line, to end; `None`, with
+    /// `thread` detached, when a worker of this line asks.
+    pub fn join<T>(&self, thread: std::thread::JoinHandle<T>) -> Option<std::thread::Result<T>> {
+        (WORKS_IN.get() != self.0).then(|| thread.join())
+    }
+}
+
+impl Default for WorkerLine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// [`spawn_dedicated_thread`] on a [`std::thread::Scope`], for a body that

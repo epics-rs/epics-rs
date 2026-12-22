@@ -15,6 +15,7 @@ use epics_base_rs::server::record::RecordCell;
 use epics_base_rs::types::{DbfCode, EpicsValue, WallTime};
 use epics_libcom_rs::cfmt::CFloat;
 use epics_libcom_rs::runtime::log::{ErrlogSevEnum, errlog_sev_printf};
+use epics_libcom_rs::runtime::task::WorkerLine;
 use epics_libcom_rs::runtime::time::duration_from_secs;
 use epics_libcom_rs::{epics_print, epics_println};
 
@@ -619,6 +620,7 @@ struct Shared {
     log_pv: Mutex<Option<Arc<LogPv>>>,
     /// The `caPutLog` thread `epicsThreadGetId` finds.
     worker: Mutex<Option<Worker>>,
+    workers: WorkerLine,
 }
 
 /// A started `caPutLog` thread.
@@ -731,6 +733,7 @@ impl Task {
                 total_count: AtomicI32::new(0),
                 log_pv: Mutex::new(None),
                 worker: Mutex::new(None),
+                workers: WorkerLine::new(),
             }),
         }
     }
@@ -813,7 +816,7 @@ impl Task {
             "caPutLog".to_string(),
             epics_libcom_rs::runtime::task::ThreadPriority::Low,
             epics_libcom_rs::runtime::task::StackSizeClass::Small,
-            move || task(shared, told),
+            s.workers.worker(move || task(shared, told)),
         ) {
             Ok(thread) => {
                 *worker = Some(Worker { stopped, thread });
@@ -834,7 +837,7 @@ impl Task {
         let worker = lock(&self.shared.worker).take();
         if let Some(Worker { stopped, thread }) = worker {
             stopped.store(true, Ordering::Relaxed);
-            let _ = epics_libcom_rs::runtime::task::join_unless_current(thread);
+            let _ = self.shared.workers.join(thread);
         }
     }
 

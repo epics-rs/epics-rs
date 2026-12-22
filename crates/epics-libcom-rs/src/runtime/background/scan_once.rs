@@ -41,7 +41,7 @@ use std::thread::JoinHandle;
 
 use super::facility::{run_facility_loop, run_isolated};
 use crate::runtime::sync::{Event, UnlistedPriorityInheritanceMutex};
-use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority, join_unless_current};
+use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority, WorkerLine};
 
 /// A queued "process this record" tail. C stores `{prec, cb, usr}`
 /// (`dbScan.c:664-668`); the Rust port boxes a closure that already captures
@@ -101,6 +101,7 @@ struct OnceState {
 
 struct Inner {
     capacity: usize,
+    workers: WorkerLine,
     /// C `onceQ`, an `epicsRingBytesLocked` (`dbScan.c:778`) whose lock is an
     /// `epicsSpin`, so it is not on `epicsMutexShowAll`'s list.
     state: UnlistedPriorityInheritanceMutex<OnceState>,
@@ -148,7 +149,7 @@ impl Inner {
             // dbScan.c:773 — `opts.stackSize = epicsThreadStackBig`.
             StackSizeClass::Big,
         )
-        .spawn(move || {
+        .spawn(self.workers.worker(move || {
             // C `onceTask` registers before it signals `startStopEvent`
             // and removes on the way out (`dbScan.c:698`, `:724`).
             // Unbounded: the loop's normal state is parked on `onceSem`
@@ -169,17 +170,17 @@ impl Inner {
                     drop(lost);
                 },
             );
-        });
+        }));
         st.drain = Drain::Running(Arc::clone(&worker), thread);
         Some(worker)
     }
 
-    /// End the worker there is, and wait for it unless this is its thread.
+    /// End the worker there is, and wait for it unless one is asking.
     fn end_worker(&self, to: Drain) {
         let stopped = self.state.lock().set_drain(to);
         if let Some((worker, thread)) = stopped {
             worker.wake.wake();
-            let _ = join_unless_current(thread);
+            let _ = self.workers.join(thread);
         }
     }
 
@@ -437,6 +438,7 @@ impl ScanOnceQueue {
     pub fn with_capacity(capacity: usize) -> Self {
         let inner = Arc::new(Inner {
             capacity: capacity.max(1),
+            workers: WorkerLine::new(),
             state: UnlistedPriorityInheritanceMutex::new(OnceState {
                 queue: VecDeque::new(),
                 on_ring: 0,
@@ -843,6 +845,36 @@ mod tests {
             );
             std::thread::yield_now();
         }
+    }
+
+    /// Boundary: that later request holds the new worker until the tail
+    /// returns, and the tail stops the queue once more before it does.
+    #[test]
+    fn a_tail_stops_the_worker_started_after_it_stopped_its_own() {
+        let q = Arc::new(ScanOnceQueue::new());
+        let (tx, rx) = mpsc::channel();
+        let me = Arc::clone(&q);
+        q.scan_once(
+            "REC",
+            Box::new(move || {
+                let (_until_it_returns, returned) = mpsc::channel::<()>();
+                let (begun, runs) = mpsc::channel();
+                me.stop();
+                me.scan_once(
+                    "REC",
+                    Box::new(move || {
+                        begun.send(()).unwrap();
+                        let _ = returned.recv();
+                    }),
+                )
+                .unwrap();
+                runs.recv().unwrap();
+                me.stop();
+                tx.send(()).unwrap();
+            }),
+        )
+        .unwrap();
+        rx.recv_timeout(T).expect("the second stop returned");
     }
 
     /// As above for the last handle: the drop returns to its tail, and what

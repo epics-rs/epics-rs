@@ -20,10 +20,6 @@
 //! directly.
 
 use std::fmt;
-#[cfg(tokio_backend)]
-use std::future::Future;
-#[cfg(tokio_backend)]
-use std::task::{Context, Poll, Waker};
 
 /// Server identity emitted in BEACON / SEARCH_RESPONSE frames.
 /// 12-byte opaque token chosen per server-instance. A plain alias, not
@@ -113,15 +109,11 @@ impl fmt::Display for Indented {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Detailed(pub bool);
 
-/// RAII Ctrl-C handler matching pvxs `SigInt`. Wraps
-/// `tokio::signal::ctrl_c` so callers can `await` it like a one-shot.
+/// Catches SIGINT and SIGTERM from its creation, as pvxs `SigInt` does, so
+/// callers can `await` the first of them.
 ///
-/// The trap is set when [`SigInt::new`] returns, and the first Ctrl-C after
-/// that completes every [`SigInt::wait`], one called later included.
-///
-/// Unlike pvxs's, dropping it does not give SIGINT back its default action:
-/// tokio never takes out a signal handler it has installed, so from the
-/// first `SigInt` on the process has to end itself on a Ctrl-C.
+/// Unlike pvxs's, dropping it does not restore the previous disposition:
+/// tokio's handler stays, so a later signal no longer ends the process.
 ///
 /// `tokio_backend`, and structurally rather than by doc comment:
 /// [`SigInt::new`] spawns a task, so calling it with no reactor panics
@@ -132,39 +124,34 @@ pub struct Detailed(pub bool);
 /// cannot compile, design doc §8.1) is a strictly narrower case of it.
 #[cfg(tokio_backend)]
 pub struct SigInt {
-    triggered: tokio::sync::watch::Receiver<bool>,
+    triggered: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
 #[cfg(tokio_backend)]
 impl SigInt {
     pub fn new() -> std::sync::Arc<Self> {
-        let (trigger, triggered) = tokio::sync::watch::channel(false);
-        // `ctrl_c` installs its handler at its first poll, which a spawned
-        // task alone would leave for later.
-        let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
-        let first = ctrl_c
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()));
-        let task = tokio::spawn(async move {
-            let caught = match first {
-                Poll::Ready(caught) => caught,
-                Poll::Pending => ctrl_c.await,
-            };
-            // Errors are non-fatal: SigInt simply never fires.
-            if caught.is_ok() {
-                trigger.send_replace(true);
+        use futures_util::FutureExt as _;
+
+        let triggered = tokio_util::sync::CancellationToken::new();
+        let trigger = triggered.clone();
+        let mut trap = Box::pin(
+            async move {
+                trapped_signal().await;
+                trigger.cancel();
             }
-        });
+            .fuse(),
+        );
+        // The first poll sets the handlers.
+        let _ = trap.as_mut().now_or_never();
+        let task = tokio::spawn(trap);
         std::sync::Arc::new(Self { triggered, task })
     }
 
-    /// Block until SIGINT (or Ctrl-C on Windows) is received.
+    /// Block until SIGINT or SIGTERM (Ctrl-C on Windows) is received; at
+    /// once when it already was.
     pub async fn wait(&self) {
-        let mut triggered = self.triggered.clone();
-        if triggered.wait_for(|fired| *fired).await.is_err() {
-            std::future::pending::<()>().await;
-        }
+        self.triggered.cancelled().await;
     }
 }
 
@@ -172,6 +159,30 @@ impl SigInt {
 impl Drop for SigInt {
     fn drop(&mut self) {
         self.task.abort();
+    }
+}
+
+/// SIGINT or SIGTERM, one the process inherited ignored too: pvxs traps both
+/// whatever their disposition was, so a tool that a script put in the
+/// background still ends on SIGINT.
+#[cfg(all(unix, tokio_backend))]
+async fn trapped_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let interrupt = signal(SignalKind::interrupt());
+    let terminate = signal(SignalKind::terminate());
+    let (Ok(mut interrupt), Ok(mut terminate)) = (interrupt, terminate) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = interrupt.recv() => {}
+        _ = terminate.recv() => {}
+    }
+}
+
+#[cfg(all(not(unix), tokio_backend))]
+async fn trapped_signal() {
+    if tokio::signal::ctrl_c().await.is_err() {
+        std::future::pending().await
     }
 }
 
@@ -284,26 +295,24 @@ mod tests {
         drop(sig);
     }
 
-    /// A Ctrl-C before anything waits is not lost, however soon it comes.
     #[cfg(all(unix, tokio_backend))]
-    #[test]
-    fn sigint_before_wait_completes_every_wait() {
-        if own_process::rerun_with_env(&[] as &[(&str, Option<&str>)]) {
+    #[tokio::test]
+    async fn a_signal_before_the_wait_ends_it() {
+        if own_process::rerun_on_loopback() {
             return;
         }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        rt.block_on(async {
-            let sig = SigInt::new();
+        // SAFETY: this process runs this test alone. A script's background
+        // job starts with SIGINT ignored.
+        unsafe {
+            libc::signal(libc::SIGINT, libc::SIG_IGN);
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        }
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            let trap = SigInt::new();
             // SAFETY: `raise` has no preconditions.
-            assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
-            for wait in 1..=2 {
-                tokio::time::timeout(fact_budget::FACT_BUDGET, sig.wait())
-                    .await
-                    .unwrap_or_else(|_| panic!("wait {wait} missed the signal"));
-            }
-        });
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, trap.wait()).await;
+            ended.expect("still waiting");
+        }
     }
 }

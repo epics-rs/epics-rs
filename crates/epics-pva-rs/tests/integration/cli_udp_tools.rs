@@ -374,3 +374,25 @@ fn mshim_takes_the_servers_broadcast_port_before_the_clients() {
         format!("  listen 127.0.0.1:{clients}")
     );
 }
+
+/// `pvxmshim` traps both signals and returns 0 from `main`.
+#[cfg(unix)]
+#[test]
+fn mshim_exits_0_on_sigterm_as_on_sigint() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let port = named_port::HeldPort::udp();
+        let mut tool = Tool::listening(
+            env!("CARGO_BIN_EXE_mshim-rs"),
+            &[
+                "-L",
+                &format!("127.0.0.1:{}", port.port),
+                "-F",
+                "127.0.0.1:9",
+            ],
+        );
+        // SAFETY: the child is not reaped yet, so the pid is its own.
+        assert_eq!(unsafe { libc::kill(tool.child.id() as i32, signal) }, 0);
+        let status = tool.child.wait().expect("wait for the tool");
+        assert_eq!(status.code(), Some(0), "signal {signal}: {status}");
+    }
+}

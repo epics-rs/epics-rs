@@ -42,6 +42,8 @@ use epics_pva_rs::server_native::udp::ForwardableDatagram;
 #[cfg(tokio_backend)]
 use epics_pva_rs::udp_collector::{Dests, Family, Group, UdpManager};
 #[cfg(tokio_backend)]
+use epics_pva_rs::util::SigInt;
+#[cfg(tokio_backend)]
 use socket2::SockRef;
 
 #[derive(Parser)]
@@ -391,6 +393,7 @@ async fn main() {
         }
     }
 
+    let stop = SigInt::new();
     epics_libcom_rs::stderr_println!(
         "mshim-rs: listening on {} endpoint(s), forwarding to {} target(s)",
         endpoints.len(),
@@ -427,7 +430,7 @@ async fn main() {
         }
     }
 
-    let _ = tokio::signal::ctrl_c().await;
+    stop.wait().await;
     epics_libcom_rs::stderr_println!("mshim-rs: shutting down");
 }
 

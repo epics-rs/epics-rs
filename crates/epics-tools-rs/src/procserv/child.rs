@@ -694,7 +694,7 @@ mod tests {
             child_exec: None,
         };
         let (_handle, mut rx) = ChildHandle::spawn(&spec).expect("spawn");
-        let deadline = epics_base_rs::runtime::task::deadline_from_now(Duration::from_secs(3));
+        let deadline = epics_base_rs::runtime::task::deadline_from_now(fact_budget::FACT_BUDGET);
         let (output, _exited) = drain_until_closed(&mut rx, deadline).await;
         assert_eq!(output, b"caf\xe9\r\n");
     }

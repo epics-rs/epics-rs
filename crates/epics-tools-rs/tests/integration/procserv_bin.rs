@@ -2,8 +2,11 @@
 #![cfg(all(feature = "procserv-bin", procserv_host_platform))]
 
 use std::io::{BufRead, BufReader, Read};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+
+use fact_budget::FACT_BUDGET;
 
 /// `procServ <args>`, by that name, which starts C's messages.
 fn procserv(args: &[&str]) -> Command {
@@ -107,5 +110,31 @@ fn sigterm_says_goodbye_and_ends_it_with_the_last_exit_of_the_child() {
     assert!(
         rest.contains("@@@ Child process is shutting down, a new one will be restarted shortly"),
         "{rest}"
+    );
+}
+
+#[test]
+fn a_child_that_never_stops_printing_does_not_keep_a_client_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut server = procserv(&["-f", "-L", "log", "unix:s", "/usr/bin/yes"])
+        .current_dir(dir.path())
+        .spawn()
+        .unwrap();
+    let log = dir.path().join("log");
+    while !log.metadata().is_ok_and(|log| log.len() > 1 << 16) {
+        assert_eq!(server.try_wait().unwrap(), None, "it ended early");
+        std::thread::yield_now();
+    }
+
+    let client = UnixStream::connect(dir.path().join("s")).unwrap();
+    client.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+    let mut greeting = String::new();
+    let read = BufReader::new(&client).read_line(&mut greeting);
+    server.kill().unwrap();
+    server.wait().unwrap();
+    read.unwrap();
+    assert!(
+        greeting.starts_with("@@@ Welcome to procServ"),
+        "{greeting}"
     );
 }

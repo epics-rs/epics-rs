@@ -1503,6 +1503,7 @@ dependencies = [
  "chrono",
  "ctor",
  "epics-base-rs",
+ "fact-budget",
  "libc",
  "nix 0.29.0",
  "own-process",

@@ -423,16 +423,28 @@ impl SupervisorState {
             };
 
             tokio::select! {
-                biased;
+                // Unordered: a child that prints without pause always has an
+                // event ready, and must not shut the others out.
+
+                // SIGTERM.
+                () = &mut shutdown => return Ok(self.child_exit_code),
+
+                // What was typed before goes to the child first. That one may
+                // take it only when its output is taken, so no other arm waits.
+                fed = child_reads => {
+                    if let Err(e) = fed {
+                        tracing::debug!(error = %e, "procserv-rs: child stdin write failed");
+                    }
+                }
 
                 // Inbound event from a client.
-                Some((peer_id, event)) = self.inbound_rx.recv() => {
-                    if self.handle_inbound(peer_id, event).await? {
+                Some((peer_id, event)) = self.inbound_rx.recv(), if !typed_ahead => {
+                    if self.handle_inbound(peer_id, event) {
                         return Ok(self.child_exit_code); // quit key
                     }
                 }
 
-                // 2. PTY child output.
+                // PTY child output.
                 ev = child_event => {
                     if let Some(ev) = ev {
                         self.handle_child_event(ev).await;
@@ -442,19 +454,19 @@ impl SupervisorState {
                     }
                 }
 
-                // 3. New client accepted.
+                // New client accepted.
                 Some(incoming) = self.incoming_rx.recv() => {
                     self.handle_new_client(incoming).await;
                 }
 
-                // 4. SIGHUP → reopen the log file (logrotate). Never a
-                //    shutdown — the loop continues. C OnSigHup →
-                //    openLogFile() (procServ.cc:641-645).
+                // SIGHUP → reopen the log file (logrotate). Never a
+                // shutdown — the loop continues. C OnSigHup →
+                // openLogFile() (procServ.cc:641-645).
                 _ = recv_optional_signal(&mut self.sighup) => {
                     self.reopen_log().await;
                 }
 
-                // 5. The hold-off is over: ask the gate again.
+                // The hold-off is over: ask the gate again.
                 _ = elapsed(&mut self.holdoff) => {}
             }
         }

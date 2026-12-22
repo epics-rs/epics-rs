@@ -42,6 +42,7 @@ libc = "0.2"
 
 [dev-dependencies]
 ctor = { workspace = true }
+fact-budget = { path = "../fact-budget" }
 own-process = { path = "../own-process" }
 tempfile = "3"
 

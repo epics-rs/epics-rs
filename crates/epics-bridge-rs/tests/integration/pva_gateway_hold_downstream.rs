@@ -13,6 +13,7 @@ use epics_bridge_rs::pva_gateway::{PvaGateway, PvaGatewayConfig};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::context::ConnectHandle;
 use epics_pva_rs::client_native::ops_v2::MonitorEvent;
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
@@ -395,6 +396,51 @@ async fn a_reload_while_the_type_is_awaited_gives_the_new_upstreams() {
         "a later query",
         format!("{:?}", ds.pvinfo("GW:N").await.unwrap()),
     );
+}
+
+/// The same wait on a name the reload takes away: refused then, and that on a
+/// name still served goes on until the upstream has the type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_while_the_type_is_awaited_refuses_a_name_no_longer_served() {
+    let source = SharedSource::new();
+    let late = SharedPV::new();
+    source.add("GOES", SharedPV::new());
+    source.add("STAYS", late.clone());
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).unwrap();
+    let (gw, ds) = gateway(Arc::new(client(us.tcp_addr())), Duration::from_secs(60));
+    gw.source().set_pvlist(pvlist(".* ALLOW\n"));
+    let get = |pv: &'static str| {
+        let ds = ds.clone();
+        tokio::spawn(async move { ds.pvget(pv).await })
+    };
+    let (goes, stays) = (get("GOES"), get("STAYS"));
+    let asked = || {
+        let peers = us.report().peers.into_iter();
+        let channels = peers.flat_map(|(_, p)| p.channels_detail);
+        channels.filter(|channel| channel.rx > 0).count()
+    };
+    let deadline = epics_base_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+    while asked() < 2 {
+        assert!(Instant::now() < deadline, "the gets do not wait");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    gw.source().set_pvlist(pvlist(".* ALLOW\nGOES DENY\n"));
+    let refused = tokio::time::timeout(FACT_BUDGET / 2, goes)
+        .await
+        .expect("the refusal arrives")
+        .unwrap();
+    assert!(
+        matches!(refused, Err(PvaError::RemoteError(_))),
+        "{refused:?}"
+    );
+    assert!(!stays.is_finished());
+    late.open(
+        FieldDesc::Scalar(ScalarType::Double),
+        PvField::Scalar(ScalarValue::Double(1.0)),
+    )
+    .unwrap();
+    stays.await.unwrap().expect("the type came");
 }
 
 /// Two peers open two names on two upstreams: the loss of the first upstream

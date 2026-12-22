@@ -579,10 +579,12 @@ pub(crate) struct ServerPolicy {
 /// version moves first, so a check made after the change misses the gate's
 /// cache, then every cache the policy serves marks the change in its
 /// fan-outs' streams, where a downstream monitor re-checks read access in
-/// order with the frames published around it.
+/// order with the frames published around it, then what still waits for its
+/// upstream ([`Self::while_allowed`]), which has no such stream yet.
 struct PolicyRights {
     gate: epics_base_rs::server::access_security::AccessGate,
     caches: parking_lot::Mutex<Vec<Weak<ChannelCache>>>,
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 impl PolicyRights {
@@ -595,6 +597,28 @@ impl PolicyRights {
             }
             None => false,
         });
+        self.changes.send_replace(());
+    }
+
+    /// What `waited` gives, or `None` once a change has `allowed` say no.
+    async fn while_allowed<T, F: Future<Output = bool>>(
+        &self,
+        waited: impl Future<Output = T>,
+        allowed: impl Fn() -> F,
+    ) -> Option<T> {
+        let refused = async {
+            let mut changes = self.changes.subscribe();
+            while allowed().await {
+                if changes.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            () = refused => None,
+            given = waited => Some(given),
+        }
     }
 
     /// Announce the policy's changes on `cache` from now on.
@@ -637,6 +661,7 @@ impl SourcePolicy {
         let rights = Arc::new(PolicyRights {
             gate: gate.clone(),
             caches: parking_lot::Mutex::default(),
+            changes: Default::default(),
         });
         if let Some(client) = inputs {
             let rights = rights.clone();
@@ -1220,6 +1245,26 @@ impl GatewayChannelSource {
         }
     }
 
+    /// What `open` gives, or `None`, a refusal like one at the start, once
+    /// the policy no longer lets the peer `checked` was made for read the PV:
+    /// the upstream may take any time to answer.
+    async fn open_while_readable<T>(
+        &self,
+        checked: &AccessChecked,
+        ctx: &ChannelContext,
+        open: impl Future<Output = Result<Option<T>, OpError>>,
+    ) -> Result<Option<T>, OpError> {
+        let name = checked.pv_name().as_bytes();
+        self.policy
+            .rights
+            .while_allowed(open, || async {
+                checked.is_current(&self.policy.gate)
+                    || self.revalidate_read(name, ctx.clone()).await.is_some()
+            })
+            .await
+            .unwrap_or(Ok(None))
+    }
+
     /// Internal raw-subscribe helper behind `subscribe_raw` and the
     /// `_checked` / `_seeded` raw monitors.
     async fn subscribe_raw_inner(
@@ -1697,10 +1742,20 @@ impl ChannelSource for GatewayChannelSource {
     /// The type a downstream channel's first operation needs, waited for
     /// however late the upstream answers: a refusal here ends the client's
     /// operation for good. Losing the upstream channel closes the downstream
-    /// one, which drops this wait.
+    /// one, which drops this wait; so does a pvlist that moves it, and one
+    /// that no longer serves the name to the peer ends the wait refused.
     async fn await_introspection(&self, name: &[u8], ctx: ChannelContext) -> Option<FieldDesc> {
-        let name = self.upstream_of(name, Some(ctx.peer))?;
-        self.upstream_type(&name).await
+        let in_force = || self.policy.access.load().map().number;
+        let served_by = in_force();
+        let upstream = self.upstream_of(name, Some(ctx.peer))?;
+        self.policy
+            .rights
+            .while_allowed(self.upstream_type(&upstream), || {
+                std::future::ready(
+                    served_by == in_force() || self.upstream_of(name, Some(ctx.peer)).is_some(),
+                )
+            })
+            .await?
     }
 
     async fn get_value(&self, name: &[u8]) -> Option<PvField> {
@@ -2107,17 +2162,18 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        self.subscribe_inner(
+        let open = self.subscribe_inner(
             self.cache.clone(),
             &name,
             ctx.pv_request.as_deref(),
             opts.queue_size,
             plain_value,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        );
+        self.open_while_readable(&checked, &ctx, open)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Raw-path counterpart of [`Self::subscribe_checked_opts`]. Same
@@ -2132,16 +2188,17 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return None;
         }
-        self.subscribe_raw_inner(
+        let open = self.subscribe_raw_inner(
             self.cache.clone(),
             &name,
             ctx.pv_request.as_deref(),
             opts.queue_size,
-        )
-        .await
-        .ok()
-        .flatten()
-        .map(|(_initial, updates)| MonitorStream::Ring(updates))
+        );
+        self.open_while_readable(&checked, &ctx, open)
+            .await
+            .ok()
+            .flatten()
+            .map(|(_initial, updates)| MonitorStream::Ring(updates))
     }
 
     /// Single-seed MONITOR (the server's monitor START dispatch path).
@@ -2169,16 +2226,14 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return Ok(None);
         }
-        let Some((initial, updates)) = self
-            .subscribe_inner(
-                self.cache.clone(),
-                &name,
-                ctx.pv_request.as_deref(),
-                opts.queue_size,
-                Some,
-            )
-            .await?
-        else {
+        let open = self.subscribe_inner(
+            self.cache.clone(),
+            &name,
+            ctx.pv_request.as_deref(),
+            opts.queue_size,
+            Some,
+        );
+        let Some((initial, updates)) = self.open_while_readable(&checked, &ctx, open).await? else {
             return Ok(None);
         };
         // `subscribe_inner` already yields a `MonitorUpdate` stream that
@@ -2226,15 +2281,13 @@ impl ChannelSource for GatewayChannelSource {
         if !checked.allows_read() {
             return Ok(None);
         }
-        let Some((initial, updates)) = self
-            .subscribe_raw_inner(
-                self.cache.clone(),
-                &name,
-                ctx.pv_request.as_deref(),
-                opts.queue_size,
-            )
-            .await?
-        else {
+        let open = self.subscribe_raw_inner(
+            self.cache.clone(),
+            &name,
+            ctx.pv_request.as_deref(),
+            opts.queue_size,
+        );
+        let Some((initial, updates)) = self.open_while_readable(&checked, &ctx, open).await? else {
             return Ok(None);
         };
         Ok(Some(
@@ -2858,39 +2911,42 @@ mod tests {
     }
 
     /// A monitor checked before the gate's ACF was swapped re-checks read
-    /// access before its seed, though the swap moved no version.
+    /// access before its seed, though the swap moved no version: refused by
+    /// an ACF that denies it, and by one that does not still asked again for
+    /// the swap its open may have missed.
     #[epics_base_rs::epics_test]
     async fn a_monitor_checked_before_an_acf_swap_rechecks_before_its_seed() {
         use epics_pva_rs::server_native::MonitorOptions;
         use epics_pva_rs::server_native::source::RightsChanges;
-        let src = make_source();
-        src.set_acf(Some(
-            parse_acf("ASG(DEFAULT) {\n    RULE(1, READ)\n}\n").unwrap(),
-        ))
-        .await;
-        src.cache.insert_test_entry("SWAP:PV").await;
-        let ctx = make_ctx("h", "u", "anonymous");
-        let checked = check(&src, "SWAP:PV", &ctx).await;
-        src.policy
-            .access
-            .acf()
-            .store(Some(Arc::new(parse_acf("ASG(DEFAULT)\n").unwrap())));
+        const READS: &str = "ASG(DEFAULT) {\n    RULE(1, READ)\n}\n";
+        for (swapped, reads) in [("ASG(DEFAULT)\n", false), (READS, true)] {
+            let src = make_source();
+            src.set_acf(Some(parse_acf(READS).unwrap())).await;
+            src.cache.insert_test_entry("SWAP:PV").await;
+            let ctx = make_ctx("h", "u", "anonymous");
+            let checked = check(&src, "SWAP:PV", &ctx).await;
+            src.policy
+                .access
+                .acf()
+                .store(Some(Arc::new(parse_acf(swapped).unwrap())));
 
-        let decoded = src
-            .subscribe_seeded(checked.clone(), ctx.clone(), MonitorOptions::default())
-            .await
-            .expect("the decoded monitor opens")
-            .expect("and is seeded");
-        let raw = src
-            .subscribe_raw_seeded(checked, ctx, MonitorOptions::default())
-            .await
-            .expect("the raw monitor opens")
-            .expect("and is seeded");
-        for rights in [decoded.rights, raw.rights] {
-            assert!(
-                matches!(rights, RightsChanges::InStream { stale_check: true }),
-                "{rights:?}"
-            );
+            let decoded = src
+                .subscribe_seeded(checked.clone(), ctx.clone(), MonitorOptions::default())
+                .await
+                .expect("the decoded monitor's answer")
+                .map(|seed| seed.rights);
+            let raw = src
+                .subscribe_raw_seeded(checked, ctx, MonitorOptions::default())
+                .await
+                .expect("the raw monitor's answer")
+                .map(|seed| seed.rights);
+            for rights in [decoded, raw] {
+                match rights {
+                    None => assert!(!reads, "refused by {swapped}"),
+                    Some(RightsChanges::InStream { stale_check: true }) => assert!(reads),
+                    rights => panic!("{rights:?}"),
+                }
+            }
         }
     }
 
@@ -5008,6 +5064,26 @@ ASG(DEFAULT) {
             rx.is_none(),
             "raw subscribe must be denied for a NoAccess peer"
         );
+    }
+
+    /// A monitor whose check a reload made stale before its open started to
+    /// wait: refused, and nothing asked of the upstream, on both paths.
+    #[epics_base_rs::epics_test]
+    async fn a_monitor_checked_before_a_reload_does_not_wait_for_what_it_denies() {
+        let src = make_source();
+        src.set_pvlist(pvlist(".* ALLOW\n"));
+        let ctx = make_ctx("", "", "anonymous");
+        let checked = check(&src, "PV", &ctx).await;
+        src.set_pvlist(pvlist(".* ALLOW\nPV DENY\n"));
+        let opened = epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            let raw = src.subscribe_raw_seeded(checked.clone(), ctx.clone(), Default::default());
+            let raw = raw.await.unwrap().is_some();
+            let decoded = src.subscribe_seeded(checked, ctx, Default::default());
+            (raw, decoded.await.unwrap().is_some())
+        });
+        assert_eq!(opened.await.expect("it waits"), (false, false));
+        assert_eq!(src.cache.entry_count().await, 0);
+        assert_eq!(src.live_subscribers(), 0);
     }
 
     /// a downstream peer authenticating with `x509` cannot be

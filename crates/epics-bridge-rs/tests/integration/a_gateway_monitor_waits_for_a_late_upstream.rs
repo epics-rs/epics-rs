@@ -1,6 +1,7 @@
 //! An upstream that takes longer than the gateway's `connect_timeout` to
 //! answer a monitor has not refused it: the gateway's client waits as long as
-//! it wants to, and only the upstream's own refusal ends its monitor.
+//! it wants to, and only a refusal ends its monitor: the upstream's own, or
+//! that of a policy reloaded meanwhile.
 #![cfg(all(feature = "pva-gateway", tokio_backend))]
 
 use std::net::SocketAddr;
@@ -8,13 +9,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use epics_base_rs::runtime::task::{Period, Reactor};
-use epics_base_rs::server::access_security::AccessChecked;
+use epics_base_rs::server::access_security::{AccessChecked, parse_acf};
 use epics_base_rs::types::RecordName;
 use epics_bridge_rs::pva_gateway::{PvaGateway, PvaGatewayConfig};
+use epics_bridge_rs::pvlist::{PvListSyntax, parse_pvlist};
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::context::CacheAction;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use epics_pva_rs::error::PvaError;
+use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::source::{
     MonitorOpen, MonitorUpdate, RightsChanges, SourceRead, SubscriptionSeed,
@@ -157,10 +160,19 @@ fn gateway_to(
 
 /// A monitor of `pv` until its first value.
 fn monitor(client: &PvaClient, pv: String) -> JoinHandle<Result<(), PvaError>> {
+    monitor_as(client, pv, None)
+}
+
+fn monitor_as(
+    client: &PvaClient,
+    pv: String,
+    request: Option<PvRequestExpr>,
+) -> JoinHandle<Result<(), PvaError>> {
     let client = client.clone();
     tokio::spawn(async move {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let run = client.pvmonitor_events(&pv, None, MonitorEventMask::default(), move |event| {
+        let mask = MonitorEventMask::default();
+        let run = client.pvmonitor_events(&pv, request.as_ref(), mask, move |event| {
             if let MonitorEvent::Data { .. } = event {
                 let _ = tx.send(());
             }
@@ -230,6 +242,51 @@ async fn a_refused_monitor_ends_at_once_with_the_upstreams_error() {
             assert!(status.message().unwrap().contains(REFUSAL), "{status:?}");
         }
         ended => panic!("{ended:?}"),
+    }
+}
+
+/// A reload may end one that waits, by the name and by the read right, and
+/// leaves the others waiting: the plain monitors take the upstream's frames,
+/// the pipelined ones its decoded values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reload_ends_the_waiting_monitors_it_no_longer_lets_read() {
+    const OPS_ONLY: &str = "UAG(ops) { nobody_here }\n\
+        ASG(DEFAULT) { RULE(0, READ) }\n\
+        ASG(OPS) { RULE(0, READ) { UAG(ops) } }\n";
+    let pvlist = |text: &str| Some(Arc::new(parse_pvlist(text, PvListSyntax::P4P).unwrap()));
+    let pipelined = PvRequestExpr::parse("record[pipeline=true,queueSize=4]").unwrap();
+    for by_name in [true, false] {
+        let mut bench = upstream();
+        let pool = client(bench.upstream.tcp_addr());
+        let (gateway, client) = gateway_to(&pool, CONNECT_TIMEOUT, FACT_BUDGET, 8);
+        let source = gateway.source();
+        source.set_pvlist(pvlist(".* ALLOW\nGOES ALLOW OPS 0\n"));
+        let both =
+            |pv: &str| [None, Some(pipelined.clone())].map(|r| monitor_as(&client, pv.into(), r));
+        let (goes, stays) = (both("GOES"), both("STAYS"));
+        bench.waiting_reach(4..=4).await;
+
+        if by_name {
+            source.set_pvlist(pvlist(".* ALLOW\nGOES DENY\n"));
+        } else {
+            source.set_acf(Some(parse_acf(OPS_ONLY).unwrap())).await;
+        }
+        for monitor in goes {
+            let ended = tokio::time::timeout(FACT_BUDGET, monitor)
+                .await
+                .expect("the refusal arrives")
+                .unwrap();
+            assert!(matches!(ended, Err(PvaError::RemoteError(_))), "{ended:?}");
+        }
+        bench.waiting_reach(2..=2).await;
+        assert_eq!(source.live_subscribers(), 2);
+        let [mut plain, mut pipelined] = stays;
+        still_waits(&mut plain).await;
+        still_waits(&mut pipelined).await;
+        // Not one by one: the upstream answers whichever asked it first.
+        bench.source.answers.add_permits(2);
+        is_answered(plain).await;
+        is_answered(pipelined).await;
     }
 }
 

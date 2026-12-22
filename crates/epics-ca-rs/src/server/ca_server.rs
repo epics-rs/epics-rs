@@ -846,8 +846,7 @@ impl CaServer {
     }
 
     /// Live connect/disconnect counters + uptime. Backs the `casr`
-    /// iocsh command. The counters update once `start()` has spawned
-    /// the connection-event subscriber; before that they read zero.
+    /// iocsh command.
     pub fn stats(&self) -> Arc<ServerStats> {
         self.stats.clone()
     }
@@ -1011,30 +1010,6 @@ impl CaServer {
         // Pin the started_at timestamp on first run() so subsequent
         // re-entries don't reset uptime accounting.
         let _ = self.stats.started_at.set(std::time::Instant::now());
-
-        // Spawn the connect/disconnect counter that backs `casr`.
-        // Subscribes to the always-on `conn_events` broadcast set up in
-        // the constructors.
-        if let Some(tx) = &self.conn_events {
-            let mut rx = tx.subscribe();
-            let stats_for_task = self.stats.clone();
-            started.spawn(&reactor, async move {
-                while let Ok(evt) = rx.recv().await {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    // Channel and subscription counts are the circuit
-                    // table's (`tcp::TableCount`), on both drivers.
-                    match evt {
-                        crate::server::tcp::ServerConnectionEvent::Connected(_) => {
-                            stats_for_task.connects_total.fetch_add(1, Relaxed);
-                        }
-                        crate::server::tcp::ServerConnectionEvent::Disconnected(_) => {
-                            stats_for_task.disconnects_total.fetch_add(1, Relaxed);
-                        }
-                        _ => {}
-                    }
-                }
-            });
-        }
 
         let db_udp = self.db.clone();
         let db_tcp = self.db.clone();

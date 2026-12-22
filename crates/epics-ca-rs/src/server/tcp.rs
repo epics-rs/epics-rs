@@ -2193,11 +2193,8 @@ async fn accept_loop(
         }
         tracing::info!(peer = %peer, intf = %intf, "CA client connected");
         metrics::counter!("ca_server_accepts_total").increment(1);
-        metrics::gauge!("ca_server_clients_active").increment(1.0);
+        let served = ServedClient::new(peer, conn_events.clone(), stats.clone());
         let db = db.clone();
-        if let Some(tx) = &conn_events {
-            let _ = tx.send(ServerConnectionEvent::Connected(peer));
-        }
         let conn_events = conn_events.clone();
         let acf_reload_rx = acf_reload_tx.subscribe();
         let audit = audit.clone();
@@ -2247,6 +2244,7 @@ async fn accept_loop(
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_for_client = cap_token_verifier.clone();
         conn_tasks.spawn(async move {
+            let _served = served;
             // TLS dispatch: when configured, wrap the accepted TCP
             // stream in a TlsAcceptor handshake. The client cert (if
             // any) is harvested afterwards for mTLS identity.
@@ -2376,11 +2374,6 @@ async fn accept_loop(
                     .await
                 }
             };
-            if let Some(tx) = &conn_events {
-                let _ = tx.send(ServerConnectionEvent::Disconnected(peer));
-            }
-            metrics::gauge!("ca_server_clients_active").decrement(1.0);
-            metrics::counter!("ca_server_disconnects_total").increment(1);
             if let Err(e) = result {
                 // Suppress normal disconnection errors (client closed connection)
                 let is_disconnect = matches!(
@@ -2396,6 +2389,48 @@ async fn accept_loop(
                 tracing::debug!(peer = %peer, "client disconnected cleanly");
             }
         });
+    }
+}
+
+/// An accepted client as the counters and [`ServerConnectionEvent`] report it,
+/// until the task that serves it ends, aborted or not.
+#[cfg(tokio_backend)]
+struct ServedClient {
+    peer: SocketAddr,
+    conn_events: Option<broadcast::Sender<ServerConnectionEvent>>,
+    slot: Option<super::stats::ClientSlot>,
+}
+
+#[cfg(tokio_backend)]
+impl ServedClient {
+    fn new(
+        peer: SocketAddr,
+        conn_events: Option<broadcast::Sender<ServerConnectionEvent>>,
+        stats: Option<Arc<super::stats::ServerStats>>,
+    ) -> Self {
+        metrics::gauge!("ca_server_clients_active").increment(1.0);
+        let slot = stats.map(|stats| super::stats::ClientSlot::take(stats, peer));
+        if let Some(tx) = &conn_events {
+            let _ = tx.send(ServerConnectionEvent::Connected(peer));
+        }
+        Self {
+            peer,
+            conn_events,
+            slot,
+        }
+    }
+}
+
+#[cfg(tokio_backend)]
+impl Drop for ServedClient {
+    fn drop(&mut self) {
+        // Out of the counts before the event, whose reader may look at them.
+        drop(self.slot.take());
+        metrics::gauge!("ca_server_clients_active").decrement(1.0);
+        metrics::counter!("ca_server_disconnects_total").increment(1);
+        if let Some(tx) = &self.conn_events {
+            let _ = tx.send(ServerConnectionEvent::Disconnected(self.peer));
+        }
     }
 }
 

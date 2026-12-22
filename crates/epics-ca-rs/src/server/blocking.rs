@@ -158,7 +158,7 @@ use crate::server::frame::{FrameBuf, PooledFrame};
 use crate::server::outbox::{self, Credit, FrameSink, Outbox, OutboxDrain};
 use crate::server::pause;
 use crate::server::recv::{Admit, Gate, RecvAccumulator};
-use crate::server::stats::ServerStats;
+use crate::server::stats::{ClientSlot, ServerStats};
 use crate::server::tcp::{
     Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl, ReadStep,
     Resume, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write, is_peer_disconnect,
@@ -512,29 +512,6 @@ impl RunControl {
             .wait_timeout_while(self.lock(), period, |s| !s.is_stopped())
             .unwrap_or_else(|e| e.into_inner());
         state.is_stopped()
-    }
-}
-
-/// One served client's place in [`BlockingCaServer::active_connections`],
-/// returned however the client thread ends.
-///
-/// Taken *inside* the client thread rather than in the accept loop, and that
-/// placement is the whole design: a client that was refused because its thread
-/// could not be created was never served and must not be counted, and a client
-/// thread that panics must still give the slot back. Owning the decrement in a
-/// `Drop` is what covers the second — no cleanup on the normal exit path can.
-struct ClientSlot(Arc<ServerStats>);
-
-impl ClientSlot {
-    fn take(stats: Arc<ServerStats>) -> Self {
-        stats.connects_total.fetch_add(1, Ordering::AcqRel);
-        Self(stats)
-    }
-}
-
-impl Drop for ClientSlot {
-    fn drop(&mut self) {
-        self.0.disconnects_total.fetch_add(1, Ordering::AcqRel);
     }
 }
 

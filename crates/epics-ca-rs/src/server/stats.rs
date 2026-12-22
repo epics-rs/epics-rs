@@ -6,6 +6,9 @@
 //! RTEMS blocking driver (`server::blocking`) threads the same counters through
 //! the shared `tcp`/`monitor` delivery logic.
 
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
 /// Lightweight live-connection counters surfaced by `CaServer::stats`
 /// and the `casr` iocsh command. Mirrors RSRV's `casr` output at the
 /// summary level — total connects / disconnects since startup, plus
@@ -97,5 +100,27 @@ impl ServerStats {
             .get()
             .map(|t| t.elapsed())
             .unwrap_or_default()
+    }
+}
+
+/// One served client's place in [`ServerStats::active_clients`], returned
+/// however its task or thread ends.
+///
+/// Held by the task or thread that serves the client, and that placement is
+/// the whole design: a client that was refused because its thread could not be
+/// created was never served and must not be counted, and one whose thread
+/// panics or whose task is aborted must still give the slot back.
+pub(crate) struct ClientSlot(Arc<ServerStats>);
+
+impl ClientSlot {
+    pub(crate) fn take(stats: Arc<ServerStats>) -> Self {
+        stats.connects_total.fetch_add(1, Ordering::AcqRel);
+        Self(stats)
+    }
+}
+
+impl Drop for ClientSlot {
+    fn drop(&mut self) {
+        self.0.disconnects_total.fetch_add(1, Ordering::AcqRel);
     }
 }

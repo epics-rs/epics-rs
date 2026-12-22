@@ -420,24 +420,26 @@ fn reject_unusable_identity(s: String) -> Option<String> {
 /// back to a fingerprint identity.
 #[cfg(feature = "experimental-rust-tls")]
 fn parse_san_dns_or_cn(der: &[u8]) -> Option<String> {
+    use x509_parser::extensions::GeneralName;
     let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
 
-    // Prefer SAN dNSName / URI.
     if let Ok(Some(san_ext)) = cert.tbs_certificate.subject_alternative_name() {
-        for name in &san_ext.value.general_names {
-            match name {
-                x509_parser::extensions::GeneralName::DNSName(s)
-                | x509_parser::extensions::GeneralName::URI(s) => {
-                    // A NUL-bearing or empty name is not a usable
-                    // identity (CVE-2009-2408 vector / pvxs len<=0 rule);
-                    // skip this entry and let a later SAN entry or the
-                    // fingerprint fallback supply the identity.
-                    if let Some(name) = reject_unusable_identity(s.to_string()) {
-                        return Some(name);
-                    }
-                }
-                _ => continue,
-            }
+        let names = &san_ext.value.general_names;
+        let dns = names.iter().filter_map(|name| match name {
+            GeneralName::DNSName(s) => Some(*s),
+            _ => None,
+        });
+        let uris = names.iter().filter_map(|name| match name {
+            GeneralName::URI(s) => Some(*s),
+            _ => None,
+        });
+        // A NUL-bearing or empty name is not a usable identity
+        // (CVE-2009-2408 vector / pvxs len<=0 rule): the next one is tried.
+        if let Some(name) = dns
+            .chain(uris)
+            .find_map(|s| reject_unusable_identity(s.to_string()))
+        {
+            return Some(name);
         }
     }
 
@@ -523,6 +525,30 @@ mod nul_identity_tests {
             Some("operator-bob")
         );
         assert_eq!(identity_from_cert(&cert), "operator-bob");
+    }
+
+    /// A certificate lists its names in any order; the DNS name is the host
+    /// identity, a URI only without a usable one.
+    #[test]
+    fn identity_prefers_a_dns_name_to_a_uri_listed_before_it() {
+        let named = |names: &[rcgen::SanType]| {
+            let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
+            params.subject_alt_names = names.to_vec();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "the-cn");
+            let key = rcgen::KeyPair::generate().expect("key");
+            let cert = params.self_signed(&key).expect("self-signed");
+            identity_from_cert(&CertificateDer::from(cert.der().to_vec()))
+        };
+        let uri = rcgen::SanType::URI("spiffe://site/ioc".try_into().expect("a URI"));
+        let dns = |name: &str| rcgen::SanType::DnsName(name.try_into().expect("a DNS name"));
+        let host = dns("ioc.example.org");
+        assert_eq!(named(&[uri.clone(), host.clone()]), "ioc.example.org");
+        assert_eq!(named(&[host, uri.clone()]), "ioc.example.org");
+        assert_eq!(named(&[uri.clone(), dns("a\0.evil")]), "spiffe://site/ioc");
+        assert_eq!(named(&[uri]), "spiffe://site/ioc");
+        assert_eq!(named(&[]), "the-cn");
     }
 
     /// The issuer DN feeds the ACF `AUTHORITY()` clause; an embedded NUL

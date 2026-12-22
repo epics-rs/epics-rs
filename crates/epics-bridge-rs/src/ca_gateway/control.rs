@@ -213,7 +213,7 @@ fn control_write_hook(trigger: ControlTrigger, flags: Arc<ControlFlags>) -> Writ
         let flags = flags.clone();
         Box::pin(async move {
             let number = match &write {
-                PvWrite::Value(value) => put_number(value).ok_or(DbStatus::CAS_BAD_TYPE)?,
+                PvWrite::Value(value) => put_number(value).ok_or(DbStatus::CAS_NO_CONVERT)?,
                 PvWrite::AlarmAck(..) => 0.0,
             };
             // `gateStat::write` completes at once (S_casApp_success). An
@@ -411,7 +411,8 @@ mod tests {
 
     /// A put to any flag PV raises its flag where it reads as a number above
     /// zero, whatever type the client puts, the string of a plain `caput`
-    /// among them; one with no number to read is refused.
+    /// among them; one with no number to read is refused as a value that does
+    /// not convert, for which a plain put is answered ECA_NOCONVERT.
     #[tokio::test]
     async fn a_put_raises_its_flag_by_the_number_it_reads_as() {
         use EpicsValue::*;
@@ -454,14 +455,18 @@ mod tests {
         for (suffix, _, trigger) in CONTROL_FLAGS {
             let pv = db.find_pv(format!("gw:{suffix}")).unwrap();
             for (values, want) in [
-                (&raised[..], (true, true)),
-                (&inert[..], (true, false)),
-                (&refused[..], (false, false)),
+                (&raised[..], (None, true)),
+                (&inert[..], (None, false)),
+                (&refused[..], (Some(DbStatus::CAS_NO_CONVERT), false)),
             ] {
                 for value in values {
-                    let taken = fire(&pv, value.clone()).await.is_ok();
+                    let refusal = match fire(&pv, value.clone()).await {
+                        Ok(()) => None,
+                        Err(CaError::ProcessStatus(status)) => Some(status),
+                        Err(e) => panic!("{suffix} {value:?}: {e}"),
+                    };
                     let raised = flags.cell(*trigger).swap(false, Ordering::Relaxed);
-                    assert_eq!((taken, raised), want, "{suffix} {value:?}");
+                    assert_eq!((refusal, raised), want, "{suffix} {value:?}");
                 }
             }
         }

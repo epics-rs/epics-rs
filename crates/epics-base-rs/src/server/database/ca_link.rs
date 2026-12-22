@@ -19,8 +19,8 @@ use std::time::Duration;
 use arc_swap::ArcSwapOption;
 use parking_lot::RwLock;
 
-use super::channel_io::{self, ChannelTarget, DbAccessChannel};
-use super::dbr_delivery::{DeliveryStage, prepare_read, with_live_options};
+use super::channel_io::{self, ChannelTarget, DbAccessChannel, decode_counted};
+use super::dbr_delivery::{DeliveryStage, with_live_options};
 use super::filters::FilterChain;
 use super::link_set::{
     DynLinkSet, EnumString, LinkDbfType, LinkDiagnostics, LinkMetadata, LinkPutDone, LinkPutOp,
@@ -38,7 +38,6 @@ use crate::server::record::{ProcessCompletion, RecordCell};
 use crate::server::snapshot::Snapshot;
 use crate::types::{
     DBR_CTRL_DOUBLE, DBR_TIME_STRING, DbFieldType, EpicsValue, PvString, RecordName,
-    dbr_buffer_size, decode_dbr, encode_dbr_into, native_type_for_dbr,
 };
 
 /// dbCa's monitor mask, `ca_add_array_event`'s `DBE_VALUE | DBE_ALARM`
@@ -1380,20 +1379,7 @@ impl LocalChannel {
     /// (`dbContextReadNotifyCache.cpp:60-110`): `dbChannel_get` of
     /// `dbr_type`, `count` elements, completed synchronously.
     pub(super) fn read(&self, dbr_type: u16, count: u32) -> Option<Snapshot> {
-        let snapshot = channel_io::get_full_snapshot(&self.db()?, &self.chan.target)?;
-        let snapshot = prepare_read(
-            &self.chan.target,
-            self.chan.filter_chain(),
-            self.chan.long_string_mode,
-            self.chan.field_element_count,
-            dbr_type,
-            count,
-            snapshot,
-        )
-        .ok()?;
-        let mut buf = Vec::new();
-        encode_dbr_into(&mut buf, dbr_type, &snapshot).ok()?;
-        decode_counted(dbr_type, buf, snapshot.value.count(), count)
+        self.chan.get(&self.db()?, dbr_type, count)
     }
 
     /// A `dbr_type` subscription's `callStateNotify`, and the pre chain its
@@ -1651,18 +1637,6 @@ impl StateNotify {
         delivery.encode_dbr_into(&mut buf, self.dbr_type).ok()?;
         decode_counted(self.dbr_type, buf, delivery.count(), count)
     }
-}
-
-/// `buf`, an encode of `carried` elements, as the `dbr_type` buffer
-/// `dbChannel_get` fills for `count` (`db_access.c:121-138`): cut to
-/// `count`, or zero padded to it; 0 keeps `carried`, `dbChannel_get_count`.
-fn decode_counted(dbr_type: u16, mut buf: Vec<u8>, carried: u32, count: u32) -> Option<Snapshot> {
-    let n = if count == 0 { carried } else { count } as usize;
-    let size = dbr_buffer_size(dbr_type, native_type_for_dbr(dbr_type).ok()?, n);
-    if buf.len() < size {
-        buf.resize(size, 0);
-    }
-    decode_dbr(dbr_type, &buf, n).ok()
 }
 
 impl From<DbFieldType> for LinkDbfType {

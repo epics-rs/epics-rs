@@ -10,14 +10,18 @@
 
 use std::sync::Arc;
 
+use crate::server::database::dbr_delivery::prepare_read;
 use crate::server::database::field_io::PutAt;
-use crate::server::database::filters::{ChannelCreateError, FilterChain};
+use crate::server::database::filters::{ChannelCreateError, ChannelName, FilterChain};
 use crate::server::database::{PvDatabase, PvEntry};
 use crate::server::event_queue::{DeliveryContext, EventReader, EventUser};
 use crate::server::pv::{ProcessVariable, PutStarted, PvWrite, SubscribeRefused};
 use crate::server::record::RecordCell;
 use crate::server::record::{ProcessCompletion, PutRefused};
-use crate::types::{DbFieldType, EpicsValue};
+use crate::server::snapshot::Snapshot;
+use crate::types::{
+    DbFieldType, EpicsValue, dbr_buffer_size, decode_dbr, encode_dbr_into, native_type_for_dbr,
+};
 
 /// What a database channel addresses: a simple PV, or one field of a record.
 #[derive(Clone)]
@@ -115,6 +119,57 @@ impl DbAccessChannel {
     pub fn filter_chain(&self) -> FilterChain {
         filter_chain_of(self.filter_suffix.as_deref())
     }
+
+    /// C `dbChannel_get_count` (`db_access.c:143`): the channel read as
+    /// `dbr_type`, `count` elements long, 0 for as many as the read holds.
+    /// `None` is its negative status.
+    pub(crate) fn get(&self, db: &PvDatabase, dbr_type: u16, count: u32) -> Option<Snapshot> {
+        let snapshot = prepare_read(
+            &self.target,
+            self.filter_chain(),
+            self.long_string_mode,
+            self.field_element_count,
+            dbr_type,
+            count,
+            get_full_snapshot(db, &self.target)?,
+        )
+        .ok()?;
+        let mut buf = Vec::new();
+        encode_dbr_into(&mut buf, dbr_type, &snapshot).ok()?;
+        decode_counted(dbr_type, buf, snapshot.value.count(), count)
+    }
+
+    /// C `dbChannel_put` (`db_access.c:833`), a `dbPutField`: the put
+    /// processes a record its field's `pp` asks for.
+    pub(crate) async fn put(&self, db: &PvDatabase, value: EpicsValue) -> bool {
+        put(
+            db,
+            &self.target,
+            self.long_string_mode,
+            value,
+            false,
+            Default::default,
+        )
+        .await
+        .is_ok()
+    }
+}
+
+/// `buf`, an encode of `carried` elements, as the `dbr_type` buffer
+/// `dbChannel_get` fills for `count` (`db_access.c:121-138`): cut to
+/// `count`, or zero padded to it; 0 keeps `carried`, `dbChannel_get_count`.
+pub(super) fn decode_counted(
+    dbr_type: u16,
+    mut buf: Vec<u8>,
+    carried: u32,
+    count: u32,
+) -> Option<Snapshot> {
+    let n = if count == 0 { carried } else { count } as usize;
+    let size = dbr_buffer_size(dbr_type, native_type_for_dbr(dbr_type).ok()?, n);
+    if buf.len() < size {
+        buf.resize(size, 0);
+    }
+    decode_dbr(dbr_type, &buf, n).ok()
 }
 
 /// The chain a channel's stored `.{...}` suffix parses to. The suffix was
@@ -163,19 +218,44 @@ pub async fn channel_create(
     // which used to leave `$` on the record key so `find_entry_from`
     // missed the record entirely. `long_string` makes every delivery
     // path convert the value to DBR_CHAR with a NUL terminator.
-    let parsed_channel = crate::server::database::filters::parse_channel_name(pv_name);
-    let filter_suffix = parsed_channel.json_suffix;
-    let long_string = parsed_channel.string_view;
-    let record_path = parsed_channel.record_path.as_slice();
-    let field = parsed_channel.field.clone();
+    let name = crate::server::database::filters::parse_channel_name(pv_name);
 
     // thread the connection peer into the search
     // resolver so the CA gateway applies host-scoped `.pvlist`
     // `DENY FROM host` admission on CREATE_CHANNEL (parity with C
     // `pvExistTest` → `gateAs::findEntry(pvname, hostname)`).
-    let Some(entry) = db.find_entry_from(record_path, peer).await else {
+    let Some(entry) = db.find_entry_from(&name.record_path, peer).await else {
         return Err(CreateRefusal::NotFound);
     };
+    open_channel(db, pv_name, name, entry)
+}
+
+/// [`channel_create`] on a record of this database alone, as `gft`, `pft` and
+/// `tpn` call it: no search resolver is asked.
+pub(crate) fn record_channel_create(
+    db: &PvDatabase,
+    pv_name: &[u8],
+) -> Result<DbAccessChannel, CreateRefusal> {
+    let name = crate::server::database::filters::parse_channel_name(pv_name);
+    let Some(record) = db.get_record(&name.record[..]) else {
+        return Err(CreateRefusal::NotFound);
+    };
+    open_channel(db, pv_name, name, PvEntry::Record(record))
+}
+
+fn open_channel(
+    db: &PvDatabase,
+    pv_name: &[u8],
+    name: ChannelName,
+    entry: PvEntry,
+) -> Result<DbAccessChannel, CreateRefusal> {
+    let ChannelName {
+        field,
+        record_path,
+        string_view: long_string,
+        json_suffix: filter_suffix,
+        ..
+    } = name;
 
     // C `dbChannelCreate` returning NULL — a field or `$` the
     // record refuses, or a filter suffix `chf_parse` stops on —
@@ -231,7 +311,7 @@ pub async fn channel_create(
         PvEntry::Record(rec) => {
             // `field` is upper-cased; C finds only the spelling
             // declared.
-            let spelled = crate::server::database::parse_pv_name(record_path).1;
+            let spelled = crate::server::database::parse_pv_name(&record_path).1;
             if !crate::server::database::filters::spells_a_field(spelled) {
                 return Err(CreateRefusal::Refused);
             }
@@ -355,7 +435,7 @@ pub fn record_field_snapshot_scan_locked(
     record: &Arc<RecordCell>,
     field: &str,
     string_view: bool,
-) -> Option<crate::server::snapshot::Snapshot> {
+) -> Option<Snapshot> {
     let _scan_lock = db.lock_instance(record);
     db.channel_snapshot_for_field(record, field, string_view)
 }
@@ -379,7 +459,7 @@ pub fn record_channel_read(
     rec: &Arc<RecordCell>,
     field: &str,
     mode: LongStringMode,
-) -> Option<crate::server::snapshot::Snapshot> {
+) -> Option<Snapshot> {
     let string_view = matches!(mode, LongStringMode::DollarChar { .. });
     let mut snap = record_field_snapshot_scan_locked(db, rec, field, string_view)?;
     if mode == LongStringMode::NativeString {
@@ -388,10 +468,7 @@ pub fn record_channel_read(
     Some(snap)
 }
 
-pub fn get_full_snapshot(
-    db: &PvDatabase,
-    target: &ChannelTarget,
-) -> Option<crate::server::snapshot::Snapshot> {
+pub fn get_full_snapshot(db: &PvDatabase, target: &ChannelTarget) -> Option<Snapshot> {
     match target {
         ChannelTarget::SimplePv(pv) => Some(pv.snapshot()),
         // `PvDatabase`, not the record: a link-backed field's units/precision/
@@ -429,7 +506,7 @@ pub fn get_full_snapshot(
 pub async fn get_read_snapshot(
     db: &PvDatabase,
     target: &ChannelTarget,
-) -> Result<Option<crate::server::snapshot::Snapshot>, crate::error::CaError> {
+) -> Result<Option<Snapshot>, crate::error::CaError> {
     match target {
         ChannelTarget::SimplePv(pv) => pv.read_snapshot().await.map(Some),
         ChannelTarget::RecordField { record, field } => {
@@ -458,7 +535,7 @@ pub async fn get_read_snapshot(
 pub fn try_get_read_snapshot_local(
     db: &PvDatabase,
     target: &ChannelTarget,
-) -> Option<Option<crate::server::snapshot::Snapshot>> {
+) -> Option<Option<Snapshot>> {
     match target {
         ChannelTarget::RecordField { record, field } => {
             Some(record_field_snapshot_scan_locked(db, record, field, false))

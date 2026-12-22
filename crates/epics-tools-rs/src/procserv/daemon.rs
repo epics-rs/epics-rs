@@ -28,7 +28,7 @@ use nix::unistd::{ForkResult, dup2, fork, setsid};
 use tokio::sync::oneshot;
 
 use crate::procserv::error::{ProcServError, ProcServResult};
-use crate::procserv::sidecar::write_pid_file;
+use crate::procserv::sidecar::publish_pid_file;
 
 /// Side-effects the foreground command performs _on behalf of_ the
 /// daemon child before it exits, mirroring C `forkAndGo`'s parent branch
@@ -44,7 +44,7 @@ pub struct DaemonParent<'a> {
     /// `--quiet`: suppress the spawn notice and no-log-file warning
     /// (C gates both on `!quiet`, procServ.cc:889).
     pub quiet: bool,
-    /// Whether a `--logfile` was configured (drives the warning text).
+    /// Whether the `--logfile` is open (drives the warning text).
     pub has_logfile: bool,
     /// Whether a log *port* exists (refines the warning, procServ.cc:892).
     pub has_logport: bool,
@@ -102,16 +102,8 @@ pub fn fork_and_go(parent: DaemonParent<'_>) -> ProcServResult<()> {
                     );
                 }
             }
-            if let Some(p) = parent.pid_path
-                && let Err(e) = write_pid_file(p, daemon_pid)
-            {
-                // C `writePidFile` logs and continues on failure
-                // (procServ.cc:130-137); match that best-effort behavior.
-                epics_base_rs::stderr_println!(
-                    "{}: cannot write pid file {}: {e}",
-                    parent.name,
-                    p.display()
-                );
+            if let Some(p) = parent.pid_path {
+                publish_pid_file(p, daemon_pid);
             }
             // `exit(0)` skips destructors, so the /dev/null OwnedFd is left
             // for the OS to reclaim; that is fine, the parent is leaving.

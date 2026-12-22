@@ -45,6 +45,21 @@ pub fn ctl_sc(c: u8) -> Vec<u8> {
     }
 }
 
+/// The log file, for a connecting client (procServ.cc:589-595).
+#[derive(Debug, Clone, Copy)]
+pub enum LogLine<'a> {
+    Open(&'a str),
+    NotOpen(&'a str),
+}
+
+/// The name this program was run by, which starts C's messages on stderr
+/// (`procservName`, procServ.cc:236).
+pub fn program_name() -> String {
+    std::env::args_os()
+        .next()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
 /// Identity lines for a connecting client — C `infoMessage1`
 /// (procServ.cc:572-595): server PID, the server + child startup
 /// directories, how the child was launched, and the log file if any.
@@ -54,7 +69,7 @@ pub fn info_message1(
     child_dir: &str,
     name: &str,
     command: &str,
-    log_path: Option<&str>,
+    log: Option<LogLine>,
 ) -> String {
     let mut s = format!(
         "@@@ procServ server PID: {pid}{NL}\
@@ -68,11 +83,12 @@ pub fn info_message1(
     } else {
         s.push_str(&format!("@@@ Child started as: {command}{NL}"));
     }
-    // C also has an "unable to open log file" variant, but the port aborts
-    // startup if the log can't open, so a running server only ever has a
-    // good path to report here.
-    if let Some(p) = log_path {
-        s.push_str(&format!("@@@ Child log file: {p}{NL}"));
+    match log {
+        Some(LogLine::Open(p)) => s.push_str(&format!("@@@ Child log file: {p}{NL}")),
+        Some(LogLine::NotOpen(p)) => s.push_str(&format!(
+            "@@@ Child log file: unable to open log file {p}{NL}"
+        )),
+        None => {}
     }
     s
 }
@@ -179,7 +195,7 @@ pub struct WelcomeCtx<'a> {
     pub child_dir: &'a str,
     pub name: &'a str,
     pub command: &'a str,
-    pub log_path: Option<&'a str>,
+    pub log: Option<LogLine<'a>>,
     pub proc_started: &'a str,
     pub child: Option<ChildLine<'a>>,
     pub users: usize,
@@ -209,7 +225,7 @@ pub fn welcome(ctx: &WelcomeCtx) -> Vec<u8> {
             ctx.child_dir,
             ctx.name,
             ctx.command,
-            ctx.log_path,
+            ctx.log,
         )
         .as_bytes(),
     );
@@ -454,7 +470,7 @@ mod tests {
             "/srv",
             "ioc",
             "/bin/st.cmd",
-            Some("/var/log/ioc"),
+            Some(LogLine::Open("/var/log/ioc")),
         );
         assert_eq!(
             named,
@@ -487,7 +503,7 @@ mod tests {
             child_dir: "/srv",
             name: "/bin/st.cmd",
             command: "/bin/st.cmd",
-            log_path: None,
+            log: None,
             proc_started: "Mon Jun 28 10:00:00 2026",
             child: Some(ChildLine {
                 pid: 200,
@@ -526,7 +542,7 @@ mod tests {
             child_dir: "/srv",
             name: "ioc",
             command: "/bin/st.cmd",
-            log_path: None,
+            log: None,
             proc_started: "Mon Jun 28 10:00:00 2026",
             child: None,
             users: 2,

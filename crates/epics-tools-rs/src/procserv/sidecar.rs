@@ -19,16 +19,17 @@
 //!   `CTL=`/`LOG=` per listener (`writeAddressEnv`,
 //!   `acceptFactory.cc:52-61,88-98`) and the trailing `;` stripped.
 
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use chrono::Local;
-use parking_lot::Mutex as SyncMutex;
-use tokio::fs::{File, OpenOptions};
+use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex as AsyncMutex;
 
+use crate::procserv::config::LoggingConfig;
 use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::listener::{BoundAddr, PreboundListener};
+use crate::procserv::messages::program_name;
 
 /// Prefix every new line in `chunk` with `stamp`, tracking mid-line
 /// state across calls via `in_line`. This is the one stamp-at-newline
@@ -65,9 +66,8 @@ pub(crate) fn stamp_lines(chunk: &[u8], stamp: &[u8], in_line: &mut bool) -> Vec
 /// port of that fork. Both arms implement `AsyncWrite`, so the writer
 /// path is identical once the sink is chosen.
 enum LogSink {
-    /// Regular append-mode log file. Keeps its own path so
-    /// [`LogFile::reopen`] (logrotate) can re-open the same target.
-    File { handle: File, path: PathBuf },
+    /// Regular append-mode log file; `None` if it did not open.
+    File { handle: Option<File>, path: PathBuf },
     /// `--logfile -` → fd 1. In daemon mode fd 1 is `/dev/null`
     /// (`daemon::fork_and_go`), in foreground it is the terminal — the
     /// same as C, which writes to whatever fd 1 points at.
@@ -78,7 +78,11 @@ impl LogSink {
     /// Append `buf` and flush, regardless of the underlying sink.
     async fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
         match self {
-            LogSink::File { handle, .. } => {
+            LogSink::File { handle: None, .. } => Ok(()),
+            LogSink::File {
+                handle: Some(handle),
+                ..
+            } => {
                 handle.write_all(buf).await?;
                 handle.flush().await?;
                 // C `fsync(logFileFD)` after every log write
@@ -97,12 +101,9 @@ impl LogSink {
 
 /// Per-line writer to the supervisor log. Wraps a `LogSink` with
 /// timestamp prefixing — every line emitted by the child PTY is
-/// prefixed with the configured timestamp format. Multiple writers are
-/// serialized via a parking_lot mutex around the sink, but the typical
-/// case is single-supervisor → single-log so contention is nil.
+/// prefixed with the configured timestamp format.
 pub struct LogFile {
-    /// Async mutex because the sink write is held across `.await`.
-    sink: AsyncMutex<LogSink>,
+    sink: LogSink,
     /// Whether to prefix each line with a timestamp. C `stampLog`
     /// (`procServ.cc:82`), default off: when `false` the chunk is written
     /// verbatim (`procServ.cc:744`) and [`Self::stamp_format`] is unused.
@@ -117,44 +118,43 @@ pub struct LogFile {
     /// Matches the C `_log_stamp_sent` per-connection flag at
     /// procServ.h:138 — a stamp only fires at the start of
     /// each new line, even when the PTY writes partial chunks.
-    /// Sync mutex (parking_lot) because the critical section is
-    /// pure CPU — no .await held while inspecting / mutating.
-    in_line: SyncMutex<bool>,
+    in_line: bool,
 }
 
 impl LogFile {
-    /// Open / create the log at `path` in append mode. The path `-` is
-    /// special-cased to stdout (fd 1), matching C `openLogFile`
-    /// (`procServ.cc:920-922`, help text "'-' logs to stdout"); without
-    /// it the Rust port would create a regular file literally named `-`
-    /// in the cwd. For a real file, errors if the parent directory
-    /// doesn't exist (we don't `mkdir -p`; matches C procServ which
-    /// expects the operator to set up the directory).
-    pub async fn open(
-        path: &Path,
-        stamp_log: bool,
-        stamp_format: impl Into<String>,
-    ) -> ProcServResult<Self> {
+    /// The log that `config` asks for, opened as [`Self::reopen`] does.
+    ///
+    /// The path `-` is stdout (fd 1), matching C `openLogFile`
+    /// (`procServ.cc:920-922`, help text "'-' logs to stdout").
+    pub fn new(config: &LoggingConfig) -> Option<Self> {
+        let path = config.log_path.clone()?;
         let sink = if path.as_os_str() == "-" {
             LogSink::Stdout(tokio::io::stdout())
         } else {
-            LogSink::File {
-                handle: Self::open_handle(path).await?,
-                path: path.to_path_buf(),
-            }
+            LogSink::File { handle: None, path }
         };
-        Ok(Self {
-            sink: AsyncMutex::new(sink),
-            stamp_log,
-            stamp_format: stamp_format.into(),
-            in_line: SyncMutex::new(false),
-        })
+        let mut log = Self {
+            sink,
+            stamp_log: config.stamp_log,
+            stamp_format: config.stamp_format.clone(),
+            in_line: false,
+        };
+        log.reopen();
+        Some(log)
     }
 
-    /// Open (create + append) a handle to `path`. Shared by [`Self::open`]
-    /// and [`Self::reopen`].
-    async fn open_handle(path: &Path) -> ProcServResult<File> {
-        OpenOptions::new()
+    /// Open the file at its path, in append mode; again on SIGHUP, when
+    /// logrotate has moved the open one away (C `openLogFile`,
+    /// `procServ.cc:641-645`, `915-933`).
+    ///
+    /// A failure is told on stderr and stops nothing ("Don't stop here -
+    /// just go without", `procServ.cc:925`): the next SIGHUP tries again,
+    /// and until then the output goes to the file that was open, if any.
+    pub fn reopen(&mut self) {
+        let LogSink::File { handle, path } = &mut self.sink else {
+            return;
+        };
+        let file = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             // C opens the log 0644 (S_IRUSR|S_IWUSR|S_IRGRP|S_IROTH,
@@ -164,66 +164,38 @@ impl LogFile {
             // `mode()` applies only when the file is created, exactly like
             // the mode arg to C's `open()`.
             .mode(0o644)
-            .open(path)
-            .await
-            .map_err(ProcServError::Io)
+            .open(&*path);
+        match file {
+            Ok(file) => {
+                *handle = Some(File::from_std(file));
+                // The new file starts with a stamp.
+                self.in_line = false;
+            }
+            Err(_) => cannot_open("log", path),
+        }
     }
 
-    /// Re-open the log file in place, replacing the current handle.
-    ///
-    /// This is the SIGHUP / logrotate path: C procServ's `OnSigHup`
-    /// raises a flag the main loop turns into `openLogFile()`, which
-    /// closes the old fd and re-opens the configured path
-    /// (`procServ.cc:641-645`, `915-933`). After `logrotate` has
-    /// renamed the live file out from under us, the next write must go
-    /// to a freshly-created file at the original path, not the renamed
-    /// inode the old handle still points at. Resets the mid-line state
-    /// so the new file starts with a timestamp on its first line.
-    ///
-    /// For a stdout sink (`--logfile -`) this is a no-op: C `openLogFile`
-    /// guards `1 != logFileFD` before `close()` and re-sets
-    /// `logFileFD = 1` (`procServ.cc:917,920-921`), so fd 1 is never
-    /// closed or reopened.
-    pub async fn reopen(&self) -> ProcServResult<()> {
-        let mut sink = self.sink.lock().await;
-        if let LogSink::File { handle, path } = &mut *sink {
-            *handle = Self::open_handle(path).await?;
-            *self.in_line.lock() = false;
-        }
-        Ok(())
+    /// Whether there is a file, or stdout, to write to.
+    pub fn is_open(&self) -> bool {
+        !matches!(self.sink, LogSink::File { handle: None, .. })
     }
 
     /// Append a chunk of PTY output to the log, prefixing each new
     /// line with a timestamp. The chunk may contain zero or more
     /// `\n`s; partial lines are appended without a stamp until the
     /// next newline.
-    pub async fn write_chunk(&self, chunk: &[u8]) -> ProcServResult<()> {
+    pub async fn write_chunk(&mut self, chunk: &[u8]) -> ProcServResult<()> {
         // C default `stampLog == false`: write the child's bytes verbatim,
         // no per-line timestamp (`procServ.cc:744`). The log is then
         // byte-identical to the child output.
-        if !self.stamp_log {
-            let mut sink = self.sink.lock().await;
-            sink.write_all(chunk).await.map_err(ProcServError::Io)?;
-            return Ok(());
-        }
-
-        // Build the output buffer inside an inner block so the
-        // parking_lot guard is unambiguously dropped before the
-        // first `.await`. parking_lot's `MutexGuard` is `!Send`, so
-        // a guard that lingers in scope across an await poisons the
-        // outer future's `Send` bound — the supervisor's `tokio::spawn`
-        // would refuse to schedule it.
-        let out: Vec<u8> = {
+        let written = if self.stamp_log {
             let stamp = self.format_stamp();
-            let mut in_line = self.in_line.lock();
-            stamp_lines(chunk, stamp.as_bytes(), &mut in_line)
-        }; // in_line guard dropped here
-
-        // Hold the sink lock across the IO; tokio mutex serializes
-        // concurrent writers without blocking other tasks.
-        let mut sink = self.sink.lock().await;
-        sink.write_all(&out).await.map_err(ProcServError::Io)?;
-        Ok(())
+            let out = stamp_lines(chunk, stamp.as_bytes(), &mut self.in_line);
+            self.sink.write_all(&out).await
+        } else {
+            self.sink.write_all(chunk).await
+        };
+        written.map_err(ProcServError::Io)
     }
 
     fn format_stamp(&self) -> String {
@@ -237,8 +209,32 @@ impl LogFile {
 
     /// True when the log was opened against `--logfile -` (fd 1).
     #[cfg(test)]
-    async fn logs_to_stdout(&self) -> bool {
-        matches!(&*self.sink.lock().await, LogSink::Stdout(_))
+    fn logs_to_stdout(&self) -> bool {
+        matches!(self.sink, LogSink::Stdout(_))
+    }
+}
+
+/// C's word for a side-car file it goes on without (`procServ.cc:131-136`,
+/// `:925-929`).
+fn cannot_open(what: &str, path: &Path) {
+    epics_base_rs::stderr_println!(
+        "{}: unable to open {what} file {}",
+        program_name(),
+        path.display()
+    );
+}
+
+/// [`write_pid_file`] for a server that runs without one if it must.
+pub fn publish_pid_file(path: &Path, pid: i32) {
+    if write_pid_file(path, pid).is_err() {
+        cannot_open("PID", path);
+    }
+}
+
+/// [`write_info_file`] for a server that runs without one if it must.
+pub(crate) fn publish_info_file(path: &Path, info: &InfoSnapshot) {
+    if write_info_file(path, info).is_err() {
+        cannot_open("info", path);
     }
 }
 
@@ -259,11 +255,12 @@ pub fn write_pid_file(path: &Path, pid: i32) -> ProcServResult<()> {
     Ok(())
 }
 
-/// Best-effort delete of a side-car file on graceful shutdown. Errors are
-/// logged and swallowed — there's nothing we can do about a missing file at
-/// shutdown anyway.
+/// Best-effort delete of a side-car file on graceful shutdown. A file that
+/// is not there was never written, or is gone already.
 fn remove_sidecar(path: &Path, what: &str) {
-    if let Err(e) = std::fs::remove_file(path) {
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
         tracing::warn!(path = %path.display(), error = %e, "procserv-rs: failed to remove {what}");
     }
 }
@@ -553,15 +550,39 @@ mod tests {
         );
     }
 
+    /// The log at `path`, each line stamped by `stamp`.
+    fn open_log(path: &Path, stamp: Option<&str>) -> LogFile {
+        LogFile::new(&LoggingConfig {
+            log_path: Some(path.into()),
+            stamp_log: stamp.is_some(),
+            stamp_format: stamp.unwrap_or("[%Y] ").into(),
+            ..LoggingConfig::default()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_log_that_does_not_open_is_tried_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs/ioc.log");
+        let mut log = open_log(&path, None);
+        assert!(!log.is_open());
+        log.write_chunk(b"lost\n").await.unwrap();
+
+        std::fs::create_dir(path.parent().unwrap()).unwrap();
+        log.reopen();
+        assert!(log.is_open());
+        log.write_chunk(b"kept\n").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"kept\n");
+    }
+
     #[tokio::test]
     async fn log_file_prefixes_each_line_with_timestamp() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.log");
         // The bracketing is part of the stamp format string (C's default
         // stampFormat shape), applied raw — not added by the writer.
-        let log = LogFile::open(&path, true, "[%Y-%m-%dT%H:%M:%S] ".to_string())
-            .await
-            .unwrap();
+        let mut log = open_log(&path, Some("[%Y-%m-%dT%H:%M:%S] "));
 
         log.write_chunk(b"line1\nline2\n").await.unwrap();
         log.write_chunk(b"partial").await.unwrap();
@@ -586,9 +607,7 @@ mod tests {
         // procServ.cc:721; only the *default* stampFormat is bracketed).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("raw.log");
-        let log = LogFile::open(&path, true, "RAWSTAMP ".to_string())
-            .await
-            .unwrap();
+        let mut log = open_log(&path, Some("RAWSTAMP "));
 
         log.write_chunk(b"hello\n").await.unwrap();
 
@@ -610,9 +629,7 @@ mod tests {
         // a mid-line partial write.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("plain.log");
-        let log = LogFile::open(&path, false, "[%Y] ".to_string())
-            .await
-            .unwrap();
+        let mut log = open_log(&path, None);
 
         log.write_chunk(b"line1\nline2\n").await.unwrap();
         log.write_chunk(b"partial").await.unwrap();
@@ -634,7 +651,7 @@ mod tests {
         let prev = unsafe { libc::umask(0) };
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("mode.log");
-        let log = LogFile::open(&path, false, String::new()).await.unwrap();
+        let mut log = open_log(&path, None);
         log.write_chunk(b"x\n").await.unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         unsafe { libc::umask(prev) };
@@ -645,9 +662,7 @@ mod tests {
     async fn reopen_writes_to_a_fresh_file_after_rotation() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rot.log");
-        let log = LogFile::open(&path, true, "%Y-%m-%dT%H:%M:%S".to_string())
-            .await
-            .unwrap();
+        let mut log = open_log(&path, Some("%Y-%m-%dT%H:%M:%S"));
 
         log.write_chunk(b"before\n").await.unwrap();
 
@@ -658,7 +673,7 @@ mod tests {
 
         // SIGHUP → reopen: subsequent writes must land in a brand-new
         // file at the original path, not the rotated inode.
-        log.reopen().await.unwrap();
+        log.reopen();
         log.write_chunk(b"after\n").await.unwrap();
 
         let fresh = std::fs::read_to_string(&path).unwrap();
@@ -688,14 +703,12 @@ mod tests {
         // a regular file named "-". The sink must be Stdout, no file is
         // created, write succeeds, and reopen (logrotate) is a no-op that
         // never tries to open "-".
-        let log = LogFile::open(Path::new("-"), false, "[%c] ".to_string())
-            .await
-            .unwrap();
-        assert!(log.logs_to_stdout().await, "`-` must map to stdout");
+        let mut log = open_log(Path::new("-"), None);
+        assert!(log.logs_to_stdout(), "`-` must map to stdout");
         // Writing to stdout succeeds and creates no file.
         log.write_chunk(b"to stdout\n").await.unwrap();
         // Reopen is a no-op for stdout; must not error trying to open "-".
-        log.reopen().await.unwrap();
+        log.reopen();
         assert!(
             !Path::new("-").exists(),
             "`--logfile -` must not create a file named `-`"

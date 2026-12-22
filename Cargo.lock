@@ -1507,7 +1507,6 @@ dependencies = [
  "libc",
  "nix 0.29.0",
  "own-process",
- "parking_lot",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

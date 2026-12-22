@@ -55,8 +55,8 @@ use crate::procserv::menu::{Action, scan as menu_scan};
 use crate::procserv::messages;
 use crate::procserv::restart::{Due, LaunchGate, RestartTracker};
 use crate::procserv::sidecar::{
-    InfoSnapshot, LogFile, remove_info_file, remove_pid_file, render_procserv_info_env,
-    stamp_lines, write_info_file, write_pid_file,
+    InfoSnapshot, LogFile, publish_info_file, publish_pid_file, remove_info_file, remove_pid_file,
+    render_procserv_info_env, stamp_lines,
 };
 
 /// Top-level handle. Construct via [`Self::new`], drive with [`Self::run`].
@@ -73,6 +73,7 @@ pub struct ProcServ {
     /// (C `AddConnection(clientFactory(0))`, `procServ.cc:568`). Built by
     /// the binary, which owns the `inFgMode && logFile != "-"` gate.
     console: Option<IncomingClient>,
+    log: Option<LogFile>,
     shutdown: Shutdown,
 }
 
@@ -89,8 +90,16 @@ impl ProcServ {
             config: Arc::new(config),
             prebound: None,
             console: None,
+            log: None,
             shutdown: Box::pin(std::future::pending()),
         })
+    }
+
+    /// Take over the log that the launching process opened before it went to
+    /// the background, where it could still say that it did not open.
+    pub fn with_log(mut self, log: Option<LogFile>) -> Self {
+        self.log = log;
+        self
     }
 
     /// End the server when `shutdown` resolves, as C procServ does on
@@ -131,7 +140,7 @@ impl ProcServ {
     /// - one-shot mode ends the supervisor
     /// - the future of [`Self::with_shutdown`] resolves
     pub async fn run(self) -> ProcServResult<i32> {
-        let mut state = SupervisorState::bootstrap(self.config, self.prebound).await?;
+        let mut state = SupervisorState::bootstrap(self.config, self.prebound, self.log).await?;
         // C adds the console connection to the same list the accept items
         // feed (`AddConnection`, `procServ.cc:568`), before the loop that
         // launches the first child — so the greeting and the launch are on
@@ -217,6 +226,7 @@ impl SupervisorState {
     async fn bootstrap(
         config: Arc<ProcServConfig>,
         prebound: Option<Vec<PreboundListener>>,
+        log: Option<LogFile>,
     ) -> ProcServResult<Self> {
         let (inbound_tx, inbound_rx) = mpsc::channel::<(ClientId, InboundEvent)>(256);
         let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingClient>(8);
@@ -228,50 +238,11 @@ impl SupervisorState {
         // write re-publishes the identical value (atomic rename, no torn
         // read) and is the sole writer in foreground / library use, where
         // there is no parent to write it.
-        if let Some(p) = &config.logging.pid_path
-            && let Err(e) = write_pid_file(p, std::process::id() as i32)
-        {
-            // C `writePidFile` warns and runs anyway on an unwritable path
-            // ("Don't stop here - just go without", procServ.cc:131-136). A
-            // pid file we cannot publish must not abort the IOC — otherwise,
-            // in daemon mode, the foreground parent has already reported
-            // success and exited, so aborting here is a silent false-start.
-            tracing::error!(
-                path = %p.display(),
-                error = %e,
-                "procserv-rs: unable to write PID file; continuing without it"
-            );
+        if let Some(p) = &config.logging.pid_path {
+            publish_pid_file(p, std::process::id() as i32);
         }
 
-        let log = if let Some(p) = &config.logging.log_path {
-            // The LOG uses `stamp_log` + `stamp_format` (raw line prefix),
-            // not the banner-facing `time_format`. With `stamp_log` off
-            // (C default) the log is written verbatim.
-            match LogFile::open(
-                p,
-                config.logging.stamp_log,
-                config.logging.stamp_format.clone(),
-            )
-            .await
-            {
-                Ok(lf) => Some(lf),
-                Err(e) => {
-                    // C `openLogFile` warns and runs anyway ("Don't stop
-                    // here - just go without", procServ.cc:925). Same as the
-                    // pid file above: a log we cannot open must not abort the
-                    // IOC, especially post-fork where the parent already
-                    // exited with success.
-                    tracing::error!(
-                        path = %p.display(),
-                        error = %e,
-                        "procserv-rs: unable to open log file; continuing without a log"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let log = log.or_else(|| LogFile::new(&config.logging));
 
         // Listeners. In daemon mode the foreground parent already bound
         // them (pre-fork, fail-fast — PS-49) and the fds were inherited
@@ -319,15 +290,8 @@ impl SupervisorState {
         // child is spawned, (b) the child gets a fresh copy via execvp at fork
         // time, so a torn read in another supervisor thread is harmless.
         unsafe { std::env::set_var("PROCSERV_INFO", render_procserv_info_env(&info)) };
-        if let Some(p) = &config.logging.info_path
-            && let Err(e) = write_info_file(p, &info)
-        {
-            // Same "warn and run anyway" contract as the pid file above.
-            tracing::error!(
-                path = %p.display(),
-                error = %e,
-                "procserv-rs: unable to write info file; continuing without it"
-            );
+        if let Some(p) = &config.logging.info_path {
+            publish_info_file(p, &info);
         }
 
         // One accept loop task per listener. The readonly flag (set for the
@@ -463,7 +427,7 @@ impl SupervisorState {
                 // shutdown — the loop continues. C OnSigHup →
                 // openLogFile() (procServ.cc:641-645).
                 _ = recv_optional_signal(&mut self.sighup) => {
-                    self.reopen_log().await;
+                    self.reopen_log();
                 }
 
                 // The hold-off is over: ask the gate again.
@@ -476,14 +440,9 @@ impl SupervisorState {
     /// configured (matches C `openLogFile()` short-circuiting on a NULL
     /// `logFile`). A reopen failure is logged but never shuts the
     /// supervisor down.
-    async fn reopen_log(&self) {
-        if let Some(log) = &self.log {
-            match log.reopen().await {
-                Ok(()) => tracing::info!("procserv-rs: reopened log file on SIGHUP"),
-                Err(e) => {
-                    tracing::warn!(error = %e, "procserv-rs: log reopen on SIGHUP failed")
-                }
-            }
+    fn reopen_log(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.reopen();
         }
     }
 
@@ -781,6 +740,13 @@ impl SupervisorState {
             .log_path
             .as_ref()
             .map(|p| p.display().to_string());
+        let log = log_path.as_deref().map(|p| {
+            if self.log.as_ref().is_some_and(LogFile::is_open) {
+                messages::LogLine::Open(p)
+            } else {
+                messages::LogLine::NotOpen(p)
+            }
+        });
         let proc_started = self.proc_started.format(tf).to_string();
         // `Some` ⟹ child alive (its PID + start time); `None` ⟹ shut down.
         let child_started = self
@@ -804,7 +770,7 @@ impl SupervisorState {
             child_dir: &child_dir,
             name: &self.config.child.name,
             command: &command,
-            log_path: log_path.as_deref(),
+            log,
             proc_started: &proc_started,
             child,
             // Counted before the new client is registered, so they exclude
@@ -902,7 +868,7 @@ impl SupervisorState {
             // `Disconnected` remove for the same id is a no-op.
             self.clients.remove(&id);
         }
-        if let Some(log) = &self.log
+        if let Some(log) = &mut self.log
             && let Err(e) = log.write_chunk(bytes).await
         {
             tracing::warn!(error = %e, "procserv-rs: log write failed");

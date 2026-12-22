@@ -1,7 +1,7 @@
 //! `procserv-rs` as a script runs it: its exit code and what it prints.
 #![cfg(all(feature = "procserv-bin", procserv_host_platform))]
 
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -136,5 +136,43 @@ fn a_child_that_never_stops_printing_does_not_keep_a_client_out() {
     assert!(
         greeting.starts_with("@@@ Welcome to procServ"),
         "{greeting}"
+    );
+}
+
+#[test]
+fn the_launching_process_tells_which_side_files_did_not_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let launch = |log: &str, pid: &str| {
+        let args = ["-w", "-L", log, "-p", pid, "unix:s", "/bin/cat"];
+        let out = procserv(&args).current_dir(dir.path()).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let log_exists = dir.path().join(log).exists();
+
+        let mut client = UnixStream::connect(dir.path().join("s")).unwrap();
+        client.write_all(b"\x11").unwrap();
+        let mut console = Vec::new();
+        client.read_to_end(&mut console).unwrap();
+        let console = String::from_utf8_lossy(&console).into_owned();
+        (String::from_utf8(out.stderr).unwrap(), console, log_exists)
+    };
+
+    let (stderr, console, log_exists) = launch("log", "pid");
+    assert!(log_exists);
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(console.contains("@@@ Child log file: log\r\n"), "{console}");
+
+    let (stderr, console, _) = launch("no/log", "no/pid");
+    let said: Vec<_> = stderr.lines().collect();
+    assert_eq!(said.len(), 4, "{stderr}");
+    assert_eq!(said[0], "procServ: unable to open log file no/log");
+    assert!(said[1].starts_with("procServ: spawning daemon process: "));
+    assert_eq!(
+        said[2],
+        "Warning: No log file and no port for log connections specified."
+    );
+    assert_eq!(said[3], "procServ: unable to open PID file no/pid");
+    assert!(
+        console.contains("@@@ Child log file: unable to open log file no/log\r\n"),
+        "{console}"
     );
 }

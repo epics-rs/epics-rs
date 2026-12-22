@@ -35,6 +35,7 @@ mod app {
         endpoint::{Endpoint, UnixEndpoint, parse_endpoint},
         listener::bind_endpoints,
         restart::RestartPolicy,
+        sidecar::LogFile,
     };
 
     use crate::command_line::{self, Args, CommandLine};
@@ -219,6 +220,10 @@ mod app {
             }
         };
 
+        // Here, for its message and for a manager that looks for the file as
+        // soon as this process ends (procServ.cc:553).
+        let log = LogFile::new(&cfg.logging);
+
         // Daemonize BEFORE starting the tokio runtime — the runtime's
         // worker threads don't survive fork(). After fork_and_go returns
         // we're in the daemon child (or directly in foreground mode) and
@@ -231,7 +236,7 @@ mod app {
                 name: &program,
                 pid_path: cfg.logging.pid_path.as_deref(),
                 quiet,
-                has_logfile: cfg.logging.log_path.is_some(),
+                has_logfile: log.as_ref().is_some_and(LogFile::is_open),
                 has_logport: cfg.listen.log.is_some(),
             };
             if let Err(e) = fork_and_go(parent) {
@@ -289,7 +294,7 @@ mod app {
 
             let server = match ProcServ::new(cfg) {
                 Ok(s) => {
-                    let s = s.with_prebound(prebound).with_shutdown(async {
+                    let s = s.with_prebound(prebound).with_log(log).with_shutdown(async {
                         let reason = shutdown.wait().await.ok();
                         tracing::info!(?reason, "procserv-rs: shutdown signal");
                     });

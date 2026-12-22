@@ -145,7 +145,9 @@ let client = CaClient::new_with_config(CaClientConfig {
 
 To disable TLS again:
 
-- **Build-time**: drop the `experimental-rust-tls` feature.
+- **Build-time**: drop the `experimental-rust-tls` feature. A client
+  built without it refuses to start while one of the four
+  `EPICS_CA_TLS_*` variables above is set.
 - **Runtime (server)**: unset all `EPICS_CAS_TLS_*` env vars and don't
   pass `--tls-*` flags. The server falls back to plaintext.
 - **Runtime (client)**: unset the four `EPICS_CA_TLS_*` variables above.

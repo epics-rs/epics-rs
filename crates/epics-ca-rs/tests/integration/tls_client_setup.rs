@@ -1,7 +1,7 @@
 //! What `CaClient` does with the TLS setup it is given: it uses that setup,
 //! or it does not start. It never dials plaintext instead.
 
-#![cfg(feature = "experimental-rust-tls")]
+#![cfg(all(feature = "client-core", feature = "experimental-rust-tls"))]
 
 use epics_ca_rs::client::{CaClient, CaClientConfig};
 use epics_ca_rs::tls::{self, TlsConfig};

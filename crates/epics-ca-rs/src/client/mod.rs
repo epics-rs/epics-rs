@@ -650,7 +650,8 @@ pub struct CaClientConfig {
 impl CaClient {
     /// A client configured by the environment. It is an error when a socket
     /// cannot be opened, or when the `EPICS_CA_TLS_*` files or server name
-    /// cannot be used: a client asked for TLS never dials plaintext.
+    /// cannot be used, as by a build without `experimental-rust-tls`: a
+    /// client asked for TLS never dials plaintext.
     pub async fn new() -> CaResult<Self> {
         Self::new_with_config(Self::env_config()?).await
     }
@@ -663,6 +664,8 @@ impl CaClient {
 
     /// `new_with_config(CaClientConfig::default())` skips this.
     fn env_config() -> CaResult<CaClientConfig> {
+        #[cfg(not(feature = "experimental-rust-tls"))]
+        no_tls_from_env()?;
         Ok(CaClientConfig {
             #[cfg(feature = "experimental-rust-tls")]
             tls: crate::tls::client_from_env().map_err(tls_setup_error)?,
@@ -5994,7 +5997,24 @@ fn env_var_bytes(name: &[u8]) -> Option<Vec<u8>> {
     epics_base_rs::runtime::env::get(name).map(|v| v.into_encoded_bytes())
 }
 
-#[cfg(feature = "experimental-rust-tls")]
+/// The variables a TLS build does not start plaintext with.
+#[cfg(not(feature = "experimental-rust-tls"))]
+fn no_tls_from_env() -> CaResult<()> {
+    for var in [
+        "EPICS_CA_TLS_ROOTS_FILE",
+        "EPICS_CA_TLS_CLIENT_CERT",
+        "EPICS_CA_TLS_CLIENT_KEY",
+        "EPICS_CA_TLS_SERVER_NAME",
+    ] {
+        if epics_base_rs::runtime::env::get(var).is_some_and(|value| !value.is_empty()) {
+            return Err(tls_setup_error(format!(
+                "{var} is set, but this build has no TLS (cargo feature experimental-rust-tls)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn tls_setup_error(why: impl std::fmt::Display) -> CaError {
     CaError::InvalidValue(format!("CA client TLS setup: {why}"))
 }

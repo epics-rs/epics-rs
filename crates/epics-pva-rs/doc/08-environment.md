@@ -16,7 +16,7 @@ consulted in the source tree.
 | `EPICS_PVA_NAME_SERVERS` | `""` | space-separated `host:port` list for TCP-via-name-server search (`PvaClientBuilder::name_servers`) |
 | `EPICS_PVAS_BEACON_PERIOD` | 15 (s) | server beacon period of the first burst (`PvaServerConfig::beacon_period`) |
 | `EPICS_PVAS_BEACON_PERIOD_LONG` | 12 × the period above | server beacon period after the burst (`PvaServerConfig::beacon_period_long`) |
-| `EPICS_PVAS_IGNORE_ADDR_LIST` | `""` | peers the server ignores (`PvaServerConfig::ignore_addrs`); `[fe80::1]@eth0` or `[fe80::1%eth0]` is that address on `eth0` alone |
+| `EPICS_PVAS_IGNORE_ADDR_LIST` | `""` | peers whose UDP searches the server ignores (`PvaServerConfig::ignore_addrs`), TCP connections not included; `[fe80::1]@eth0` or `[fe80::1%eth0]` is that address on `eth0` alone |
 | `EPICS_PVAS_BEACON_ADDR_LIST` | `""` | explicit beacon destinations (`PvaServerConfig::beacon_destinations`) |
 
 ## TLS

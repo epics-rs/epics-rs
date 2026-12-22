@@ -424,11 +424,8 @@ impl IgnoreList {
 }
 
 impl From<SocketAddr> for Endpoint {
-    /// A programmatically-supplied address carries no multicast modifiers
-    /// (a `SocketAddr` cannot express `,ttl`, and `@iface` only as a v6
-    /// scope), so it maps to a modifier-less endpoint. Lets callers that still build `Vec<SocketAddr>`
-    /// (e.g. the gateway's own parser, test fixtures) feed the endpoint-typed
-    /// beacon/destination lists with `.into()`.
+    /// `addr` with the default TTL, the scope of a v6 group or link-local
+    /// address as its `iface`.
     fn from(addr: SocketAddr) -> Self {
         Endpoint::on(addr, None)
     }
@@ -1346,11 +1343,11 @@ pub fn resolve_server_intf_addr_list(
     Ok((!eps.is_empty()).then_some(eps))
 }
 
-/// `EPICS_PVAS_IGNORE_ADDR_LIST`, the peers whose connections (TCP) and
-/// searches (UDP) the server drops, pvxs `Config::ignoreAddrs`: each entry an
-/// IP and a port, 0 matching any port from that IP, and for a link-local IP
-/// the interface it is on. `None` when unset; an invalid entry fails it as
-/// pvxs's `required=true` does (`config.cpp:422-423`).
+/// `EPICS_PVAS_IGNORE_ADDR_LIST`, the peers whose UDP searches the server
+/// drops, pvxs `Config::ignoreAddrs`; their TCP connections are served. Each
+/// entry is an IP and a port, 0 matching any port from that IP, and for a
+/// link-local IP the interface it is on. `None` when unset; an invalid entry
+/// fails it as pvxs's `required=true` does (`config.cpp:422-423`).
 pub fn server_ignore_addr_list_opt() -> Result<Option<Vec<Endpoint>>, String> {
     getenv("EPICS_PVAS_IGNORE_ADDR_LIST")
         .map(|raw| split_addr_list_required(&raw, 0))

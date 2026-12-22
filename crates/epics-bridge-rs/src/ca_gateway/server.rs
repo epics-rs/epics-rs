@@ -4255,4 +4255,105 @@ mod tests {
         assert_eq!(gw.upstream.subscription_count(), 0);
         assert!(gw.cache.read().await.get("gateway:heartbeat").is_none());
     }
+
+    /// A client reads the units and the precision of the gateway's own PVs,
+    /// and the description of each as `<name>.DESC`, under its own name or an
+    /// alias; it writes no description.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_own_pv_describes_itself_to_a_client() {
+        use epics_base_rs::error::CaError;
+        use epics_base_rs::server::snapshot::DbrClass;
+        use epics_base_rs::types::EpicsValue;
+        use epics_ca_rs::protocol::ECA_PUTFAIL;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let gw = gateway_under(
+            ".* ALLOW\n\
+             gateway:.* ALLOW Operators 1\n\
+             MY:RATE ALIAS gateway:clientEventRate\n\
+             MY:RATE.DESC ALIAS gateway:clientEventRate.DESC\n",
+            Some("ASG(DEFAULT) { RULE(1, READ) }\nASG(Operators) { RULE(1, WRITE) }\n"),
+            false,
+        )
+        .await;
+        let downstream = epics_ca_rs::server::CaServer::from_parts(
+            gw.shadow_db.clone(),
+            port,
+            Some(0),
+            None,
+            None,
+        )
+        .await
+        .expect("downstream CA server");
+        tokio::spawn(async move { downstream.run().await });
+        let client = epics_ca_rs::client::CaClient::new()
+            .await
+            .expect("CA client");
+        let read = async |name: &str| {
+            let channel = client.create_channel(name.as_bytes());
+            channel
+                .wait_connected(fact_budget::FACT_BUDGET)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let read = channel
+                .get_with_metadata(DbrClass::Ctrl, fact_budget::FACT_BUDGET)
+                .await
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            (channel, read)
+        };
+
+        for name in [
+            "gateway:totalPvs",
+            "gateway:clientEventRate",
+            "gateway:quitFlag",
+        ] {
+            assert!(gw.shadow_db.find_pv(name).is_some(), "{name}");
+        }
+        for name in gw.shadow_db.all_simple_pv_names() {
+            let name = name.to_string();
+            if !name.ends_with(".DESC") {
+                let (_, desc) = read(&format!("{name}.DESC")).await;
+                assert!(
+                    matches!(&desc.value, EpicsValue::String(desc) if !desc.is_empty()),
+                    "{name}.DESC: {:?}",
+                    desc.value
+                );
+            }
+        }
+        for (name, desc, units, precision) in [
+            ("gateway:vctotal", "Total VCs", "", 0),
+            ("gateway:clientEventRate", "Client Event Rate", "Hz", 2),
+            ("MY:RATE", "Client Event Rate", "Hz", 2),
+            ("gateway:load", "Load", "", 3),
+            ("gateway:quitFlag", "Quit Flag", "", 0),
+        ] {
+            let (_, value) = read(name).await;
+            let display = value.display.expect("display metadata");
+            assert_eq!(
+                (display.units.to_string().as_str(), display.precision),
+                (units, precision),
+                "{name}"
+            );
+            let desc_name = format!("{name}.DESC");
+            let (_, served) = read(&desc_name).await;
+            assert_eq!(served.value, EpicsValue::String(desc.into()), "{desc_name}");
+        }
+
+        let (channel, _) = read("gateway:quitFlag.DESC").await;
+        let put = channel
+            .put_with_timeout(&EpicsValue::String("1".into()), fact_budget::FACT_BUDGET)
+            .await;
+        assert!(
+            matches!(put, Err(CaError::WriteFailed(ECA_PUTFAIL))),
+            "a put to a description answered {put:?}"
+        );
+        assert_eq!(
+            read("gateway:quitFlag.DESC").await.1.value,
+            EpicsValue::String("Quit Flag".into())
+        );
+    }
 }

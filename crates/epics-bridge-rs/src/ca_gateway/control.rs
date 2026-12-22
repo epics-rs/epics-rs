@@ -42,6 +42,7 @@ use tokio::sync::Notify;
 #[cfg(tokio_backend)]
 use super::command::CommandHandler;
 use super::command::GatewayCommand;
+use super::stats::{OwnPvInfo, publish_own_pv};
 
 /// The control action a flag PV triggers when written with a positive
 /// value. Mirrors C `gateServer::processStat`'s flag fan-out.
@@ -160,16 +161,20 @@ impl ControlFlags {
     }
 }
 
-/// Flag PV suffix → trigger mapping. The suffixes match C's stat PV base
+/// Flag PV suffix, description and trigger. The suffixes match C's stat PV base
 /// names (`gateServer.h:136-147`); published as `<prefix><suffix>`.
-const CONTROL_FLAGS: &[(&str, ControlTrigger)] = &[
-    ("commandFlag", ControlTrigger::CommandFile),
-    ("report1Flag", ControlTrigger::Report1),
-    ("report2Flag", ControlTrigger::Report2),
-    ("report3Flag", ControlTrigger::Report3),
-    ("newAsFlag", ControlTrigger::NewAs),
-    ("quitFlag", ControlTrigger::Quit),
-    ("quitServerFlag", ControlTrigger::QuitServer),
+const CONTROL_FLAGS: &[(&str, &str, ControlTrigger)] = &[
+    ("commandFlag", "Command Flag", ControlTrigger::CommandFile),
+    ("report1Flag", "Report 1 Flag", ControlTrigger::Report1),
+    ("report2Flag", "Report 2 Flag", ControlTrigger::Report2),
+    ("report3Flag", "Report 3 Flag", ControlTrigger::Report3),
+    ("newAsFlag", "New AS Flag", ControlTrigger::NewAs),
+    ("quitFlag", "Quit Flag", ControlTrigger::Quit),
+    (
+        "quitServerFlag",
+        "Quit Server Flag",
+        ControlTrigger::QuitServer,
+    ),
 ];
 
 /// The number `value` puts to a flag PV, by the rule a scalar put to a
@@ -226,8 +231,7 @@ pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<Co
         return None;
     }
     let flags = Arc::new(ControlFlags::new(prefix.to_string()));
-    for (suffix, trigger) in CONTROL_FLAGS {
-        let pv = format!("{prefix}{suffix}");
+    for (suffix, desc, trigger) in CONTROL_FLAGS {
         let hook = control_write_hook(*trigger, flags.clone());
         // C ca-gateway creates the control flag PVs (statCommandFlag /
         // statReport1..3Flag / statNewAsFlag / statQuitFlag /
@@ -237,16 +241,13 @@ pub async fn publish_control_pvs(db: &PvDatabase, prefix: &str) -> Option<Arc<Co
         // NOT the write-disabled string `gateStatDesc`. Register as Double
         // so the native type seen at CREATE_CHANNEL matches C (same
         // contract stats.rs:246-250 enforces for the gateStat aliases).
-        if let Err(e) = db
-            .add_pv_with_hooks(&pv, EpicsValue::Double(0.0), hook, None)
-            .await
-        {
-            tracing::warn!(
-                pv = %pv,
-                error = %e,
-                "ca_gateway control: pre-register skipped (name already in use)"
-            );
-        }
+        publish_own_pv(
+            db,
+            &format!("{prefix}{suffix}"),
+            EpicsValue::Double(0.0),
+            OwnPvInfo::count(desc),
+            hook,
+        );
     }
     Some(flags)
 }
@@ -460,7 +461,7 @@ mod tests {
         publish_control_pvs(&db, "gw:")
             .await
             .expect("non-empty prefix publishes control PVs");
-        for (suffix, _) in CONTROL_FLAGS {
+        for (suffix, ..) in CONTROL_FLAGS {
             let name = format!("gw:{suffix}");
             assert!(
                 matches!(db.get_pv(&name), Ok(EpicsValue::Double(v)) if v == 0.0),
@@ -480,7 +481,7 @@ mod tests {
             .expect("non-empty prefix publishes control PVs");
 
         // Every flag PV is registered and readable (initial 0).
-        for (suffix, _) in CONTROL_FLAGS {
+        for (suffix, ..) in CONTROL_FLAGS {
             let name = format!("gw:{suffix}");
             assert!(
                 db.find_pv(&name).is_some(),

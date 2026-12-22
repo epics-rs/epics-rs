@@ -152,6 +152,14 @@ in a party-line fashion. The command keys:
   cannot express it — the escape covers `^A`..`^Z` alone, so `^]` parses
   to a literal `^`. Pass the raw byte: `--logoutcmd=$'\x1d'`.
 
+### Signals and exit status
+
+`SIGTERM` stops the child with the kill signal, says so to the clients and the
+log, removes the pid and info files and exits with the last exit status of the
+child. `Ctrl-Q` and the end of `--oneshot` exit with that status too. `SIGHUP`
+opens the log file anew, for log rotation. `SIGINT` does what `SIGTERM` does,
+except with `-f`, where the console has it.
+
 ### Logging
 
 `procserv-rs` uses the `tracing` ecosystem with an `EnvFilter`:

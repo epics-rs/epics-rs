@@ -1783,7 +1783,12 @@ impl ProcessVariable {
     /// (`getOptions`, `dbAccess.c:336-414`), value, alarm, time and utag
     /// from the log.
     fn delivered(&self, event: &MonitorEvent) -> Snapshot {
-        let mut snap = Snapshot::new(EpicsValue::Long(0), 0, 0, std::time::SystemTime::UNIX_EPOCH);
+        // A by-reference log holds no value: the stored one is read here.
+        let value = match event.value() {
+            LogValue::Ref => self.get(),
+            _ => EpicsValue::Long(0),
+        };
+        let mut snap = Snapshot::new(value, 0, 0, std::time::SystemTime::UNIX_EPOCH);
         if let Some(m) = self.posted_meta.read().as_ref() {
             snap.alarm.ackt = m.alarm.ackt;
             snap.alarm.acks = m.alarm.acks;
@@ -2478,6 +2483,27 @@ mod mask_gate_tests {
             after.timestamp, posted_time,
             "value set must restamp the timestamp, not keep the posted one"
         );
+    }
+
+    /// A subscription delivers a value its log does not hold, one per
+    /// by-reference shape.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscription_delivers_a_string_and_an_array() {
+        for (old, new) in [
+            (
+                EpicsValue::String("a".into()),
+                EpicsValue::String("b".into()),
+            ),
+            (
+                EpicsValue::DoubleArray(vec![1.0].into()),
+                EpicsValue::DoubleArray(vec![2.0, 3.0].into()),
+            ),
+        ] {
+            let pv = Arc::new(ProcessVariable::new("test:ref", old));
+            let mut sub = PvSubscription::subscribe(pv.clone()).await.unwrap();
+            pv.set(new.clone());
+            assert_eq!(sub.recv_snapshot().await.unwrap().value, new);
+        }
     }
 
     /// a `DBE_ALARM`-only subscriber must not receive a plain

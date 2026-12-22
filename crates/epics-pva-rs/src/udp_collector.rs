@@ -876,7 +876,7 @@ impl Routes {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::codec::PvaCodec;
     use crate::proto::ByteOrder;
@@ -1655,7 +1655,7 @@ mod tests {
     }
 
     /// The WARN messages logged on this thread while `f` runs.
-    fn warnings(f: impl FnOnce()) -> Vec<String> {
+    pub(crate) fn warnings(f: impl FnOnce()) -> Vec<String> {
         use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 
         struct Message(String);

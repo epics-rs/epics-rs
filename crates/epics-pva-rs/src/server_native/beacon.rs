@@ -3,7 +3,6 @@
 //! beacon task and the native drivers' `PVAS-beacon` thread drive the same
 //! [`BeaconCycle`], so the two backends put the same stream on the wire.
 
-use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
@@ -50,11 +49,43 @@ pub(crate) fn beacon_destinations(
     dests
 }
 
+/// A beacon destination and whether its last beacon failed, as an entry of
+/// pvxs's `beaconDest` holds both (`serverconn.h:250`): one group on two
+/// interfaces is two destinations, each with its own outage.
+pub(crate) struct BeaconDest {
+    pub(crate) ep: Endpoint,
+    failing: bool,
+}
+
+impl From<Endpoint> for BeaconDest {
+    fn from(ep: Endpoint) -> Self {
+        Self { ep, failing: false }
+    }
+}
+
+impl BeaconDest {
+    /// Record a send; a failure warns once per outage.
+    pub(crate) fn sent(&mut self, result: std::io::Result<()>) {
+        let Err(e) = result else {
+            self.failing = false;
+            return;
+        };
+        let to = match &self.ep.iface {
+            Some(iface) => format!("{}@{iface}", self.ep.addr),
+            None => self.ep.addr.to_string(),
+        };
+        if std::mem::replace(&mut self.failing, true) {
+            debug!("beacon TX to {to} failed: {e}");
+        } else {
+            warn!("beacon TX to {to} failed: {e}");
+        }
+    }
+}
+
 /// One server's beacon stream between two sends.
 pub(crate) struct BeaconCycle {
     seq: u8,
     emitted: u32,
-    send_errs: HashSet<SocketAddr>,
     period: Duration,
     period_long: Duration,
     burst: u8,
@@ -65,7 +96,6 @@ impl BeaconCycle {
         Self {
             seq: 0,
             emitted: 0,
-            send_errs: HashSet::new(),
             period,
             period_long,
             burst,
@@ -92,22 +122,6 @@ impl BeaconCycle {
         self.seq = self.seq.wrapping_add(1);
         self.emitted = self.emitted.saturating_add(1);
         beacon
-    }
-
-    /// Record one destination's send; a failure warns once per outage.
-    pub(crate) fn sent(&mut self, dest: SocketAddr, result: std::io::Result<()>) {
-        match result {
-            Ok(()) => {
-                self.send_errs.remove(&dest);
-            }
-            Err(e) => {
-                if self.send_errs.insert(dest) {
-                    warn!("beacon TX to {dest} failed: {e}");
-                } else {
-                    debug!("beacon TX to {dest} failed: {e}");
-                }
-            }
-        }
     }
 
     /// The wait before the next beacon: `beacon_period` for the first
@@ -227,7 +241,7 @@ pub(crate) fn no_v6_socket() -> std::io::Error {
 /// failure is the bind's, not the beacon thread's.
 pub struct BeaconSender {
     source: super::source::DynSource,
-    dests: Vec<Endpoint>,
+    dests: Vec<BeaconDest>,
     v4: std::net::UdpSocket,
     v6: Option<std::net::UdpSocket>,
     cycle: BeaconCycle,
@@ -262,7 +276,7 @@ impl BeaconSender {
             } else {
                 None
             },
-            dests,
+            dests: dests.into_iter().map(BeaconDest::from).collect(),
             cycle: BeaconCycle::new(
                 config.beacon_period,
                 config.beacon_period_long,
@@ -284,8 +298,9 @@ impl BeaconSender {
             let beacon = self
                 .cycle
                 .frame(self.source.beacon_change(), self.guid, self.transport);
-            let ifmap = crate::config::IfaceMap::for_endpoints(self.dests.iter());
-            for ep in &self.dests {
+            let ifmap = crate::config::IfaceMap::for_endpoints(self.dests.iter().map(|d| &d.ep));
+            for dest in &mut self.dests {
+                let ep = &dest.ep;
                 let result = match ep.addr {
                     SocketAddr::V4(_) => {
                         mcast_prep(&self.v4, ep, ep.addr, &ifmap);
@@ -299,7 +314,7 @@ impl BeaconSender {
                         None => Err(no_v6_socket()),
                     },
                 };
-                self.cycle.sent(ep.addr, result);
+                dest.sent(result);
             }
             if sleep(self.cycle.period()) {
                 return;
@@ -330,6 +345,29 @@ mod tests {
             periods.push(cycle.period());
         }
         assert_eq!(periods, [short, short, long], "two short waits, then long");
+    }
+
+    /// One group on two interfaces: each has its own outage, which warns once
+    /// and names its interface, whatever the other's sends do.
+    #[test]
+    fn an_outage_on_one_interface_is_not_the_others() {
+        use crate::udp_collector::tests::warnings;
+        let on = |iface: &str| {
+            BeaconDest::from(Endpoint {
+                addr: "[ff02::1]:5076".parse().unwrap(),
+                ttl: -1,
+                iface: Some(iface.to_owned()),
+            })
+        };
+        let (mut a, mut b) = (on("a"), on("b"));
+        let down = || Err(std::io::ErrorKind::NetworkUnreachable.into());
+        let warned = |dest: &mut BeaconDest, result| warnings(|| dest.sent(result)).join("\n");
+
+        assert!(warned(&mut a, down()).contains("[ff02::1]:5076@a"));
+        assert!(warned(&mut b, down()).contains("[ff02::1]:5076@b"));
+        assert_eq!(warned(&mut b, Ok(())), "");
+        assert_eq!(warned(&mut a, down()), "", "the same outage of a");
+        assert_ne!(warned(&mut b, down()), "", "a new outage of b");
     }
 
     /// An explicit broadcast and the same broadcast from the auto list are

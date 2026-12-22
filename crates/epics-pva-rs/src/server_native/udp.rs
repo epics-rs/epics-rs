@@ -229,14 +229,19 @@ async fn run_beacons(
         None
     };
     debug!(?dests, v6 = v6.is_some(), "beacon emitter config");
+    let mut dests: Vec<_> = dests
+        .into_iter()
+        .map(super::beacon::BeaconDest::from)
+        .collect();
     loop {
         let beacon = cycle.frame(
             serve.claims.source().beacon_change(),
             serve.guid,
             serve.transports.announced(),
         );
-        let ifmap = crate::config::IfaceMap::for_endpoints(dests.iter());
-        for ep in &dests {
+        let ifmap = crate::config::IfaceMap::for_endpoints(dests.iter().map(|d| &d.ep));
+        for dest in &mut dests {
+            let ep = &dest.ep;
             let result = match ep.addr {
                 SocketAddr::V4(_) => {
                     super::beacon::mcast_prep(&v4, ep, ep.addr, &ifmap);
@@ -250,7 +255,7 @@ async fn run_beacons(
                     None => Err(super::beacon::no_v6_socket()),
                 },
             };
-            cycle.sent(ep.addr, result);
+            dest.sent(result);
         }
         tokio::time::sleep(cycle.period()).await;
     }

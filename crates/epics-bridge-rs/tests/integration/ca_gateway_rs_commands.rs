@@ -1,10 +1,12 @@
-//! What `ca-gateway-rs` does as a process on its control flags and signals.
+//! What `ca-gateway-rs` does as a process on its control flags and signals,
+//! and on the default files of its working directory, as `dual-gateway-rs` too.
 #![cfg(all(feature = "ca-gateway-bin", tokio_backend, unix))]
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::process::ExitStatusExt;
-use std::process::{Child, ExitStatus, Stdio};
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
@@ -17,8 +19,12 @@ struct Gateway {
     console: Receiver<String>,
     seen: Vec<String>,
     port: named_port::HeldPort,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
+    /// Files its options name.
+    named: Option<tempfile::TempDir>,
 }
+
+const CA_GATEWAY: &str = env!("CARGO_BIN_EXE_ca-gateway-rs");
 
 impl Gateway {
     fn supervised(restart_delay: &str) -> Self {
@@ -42,18 +48,25 @@ impl Gateway {
             std::fs::write(dir.path().join(name), content).unwrap();
         }
         let port = named_port::HeldPort::tcp_and_udp();
-        let mut child = own_process::command(env!("CARGO_BIN_EXE_ca-gateway-rs"))
+        let mut program = own_process::command(CA_GATEWAY);
+        program
+            .args(["--port", &port.port.to_string()])
+            .args(["--stats-prefix", "gw", "--workers", "2", "--no-report"])
+            .args(args);
+        Self::spawned(program, dir, port)
+    }
+
+    /// `program` started in `dir`, to serve on `port`.
+    fn spawned(mut program: Command, dir: tempfile::TempDir, port: named_port::HeldPort) -> Self {
+        let mut child = program
             .current_dir(dir.path())
             .env("RUST_LOG", "info")
             .env("NO_COLOR", "1")
-            .args(["--port", &port.port.to_string()])
-            .args(["--stats-prefix", "gw", "--workers", "2", "--no-report"])
-            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .expect("spawn ca-gateway-rs");
+            .expect("spawn the gateway");
         let (line, console) = channel();
         let stdout = BufReader::new(child.stdout.take().unwrap());
         std::thread::spawn(move || {
@@ -68,8 +81,72 @@ impl Gateway {
             console,
             seen: Vec::new(),
             port,
-            _dir: dir,
+            dir,
+            named: None,
         }
+    }
+
+    /// The gateway `program`, the CA options of which start with `--{prefix}`,
+    /// serving from a directory it cannot search, with the files of the
+    /// `named` options elsewhere.
+    fn unsearchable(program: &str, prefix: &str, args: &[&str], named: &[&str]) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let files = tempfile::tempdir().unwrap();
+        let port = named_port::HeldPort::tcp_and_udp();
+        let mut program = own_process::command(program);
+        program
+            .args([format!("--{prefix}port"), port.port.to_string()])
+            .args([format!("--{prefix}stats-prefix"), "gw".to_string()])
+            .arg(format!("--{prefix}no-report"))
+            .args(args);
+        for name in named {
+            let file = files.path().join(name);
+            let content = match *name {
+                "pvlist" => "gw:.* ALLOW\n",
+                "access" => "ASG(DEFAULT) { RULE(1,WRITE) }\n",
+                _ => "",
+            };
+            std::fs::write(&file, content).unwrap();
+            program.arg(format!("--{prefix}{name}")).arg(file);
+        }
+        // SAFETY: chmod is async-signal-safe. It runs in the child, already
+        // in its working directory.
+        unsafe {
+            program.pre_exec(|| match libc::chmod(c".".as_ptr(), 0) {
+                0 => Ok(()),
+                _ => Err(std::io::Error::last_os_error()),
+            });
+        }
+        let mut gateway = Self::spawned(program, dir, port);
+        gateway.named = Some(files);
+        gateway.starts_unsearched(named);
+        gateway
+    }
+
+    /// The start under way ends in a gateway that serves, after one warning
+    /// of the directory and the default files the options do not name, if any.
+    fn starts_unsearched(&mut self, named: &[&str]) {
+        let before = self.seen.len();
+        self.until_printed("ca-gateway-rs: configuration files");
+        let warned: Vec<_> = self.seen[before..]
+            .iter()
+            .filter(|line| line.contains("cannot be searched"))
+            .collect();
+        let unnamed: Vec<_> = ["pvlist", "access", "command"]
+            .into_iter()
+            .filter(|name| !named.contains(name))
+            .map(|name| format!("gateway.{name}"))
+            .collect();
+        if unnamed.is_empty() {
+            assert!(warned.is_empty(), "{warned:?}");
+        } else {
+            assert_eq!(warned.len(), 1, "{warned:?}");
+            let dir = self.dir.path().canonicalize().unwrap();
+            assert!(warned[0].contains(&format!("dir={} ", dir.display())));
+            let files = format!("files=\"{}\"", unnamed.join(", "));
+            assert!(warned[0].contains(&files), "{warned:?} not {files}");
+        }
+        drop(self.connected());
     }
 
     fn until_printed(&mut self, what: &str) {
@@ -84,15 +161,31 @@ impl Gateway {
         }
     }
 
-    /// Puts 1 to `flag` of the gateway that printed its start last.
-    fn put(&mut self, flag: &str) {
-        self.until_printed("ca-gateway-rs: starting");
+    /// A connection to the gateway once it listens.
+    fn connected(&mut self) -> TcpStream {
         let addr = SocketAddr::from(([127, 0, 0, 1], self.port.port));
         let deadline = deadline_from_now(FACT_BUDGET);
-        while let Err(e) = TcpStream::connect(addr) {
+        loop {
+            let e = match TcpStream::connect(addr) {
+                Ok(connection) => return connection,
+                Err(e) => e,
+            };
+            let ended = self.child.try_wait().unwrap();
+            assert_eq!(ended, None, "nothing listens on {addr}: {e}");
             assert!(Instant::now() < deadline, "nothing listens on {addr}: {e}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Puts 1 to `flag` of the gateway that printed its start last.
+    fn put(&mut self, flag: &str) {
+        self.until_printed("ca-gateway-rs: starting");
+        self.put_to_the_serving(flag);
+    }
+
+    /// Puts 1 to `flag` of the gateway serving now.
+    fn put_to_the_serving(&mut self, flag: &str) {
+        let addr = self.connected().peer_addr().unwrap();
         let mut circuit = raw_ca::connect_and_handshake(addr);
         let sid = raw_ca::create_channel(&mut circuit, 1, flag);
         circuit.send(&raw_ca::write_frame(CA_PROTO_WRITE, sid, 1, 1.0));
@@ -112,7 +205,7 @@ impl Gateway {
             if let Some(status) = self.child.try_wait().unwrap() {
                 return status;
             }
-            assert!(Instant::now() < deadline, "ca-gateway-rs is still running");
+            assert!(Instant::now() < deadline, "the gateway is still running");
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -122,6 +215,9 @@ impl Drop for Gateway {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // An unsearchable directory cannot be removed.
+        let mode = std::fs::Permissions::from_mode(0o700);
+        let _ = std::fs::set_permissions(self.dir.path(), mode);
     }
 }
 
@@ -164,4 +260,77 @@ fn a_gateway_still_preloading_runs_the_commands_of_its_signals() {
         "the preload ended:\n{}",
         gateway.seen.join("\n")
     );
+}
+
+/// The options naming files a gateway is started with: none, some and all.
+const NAMED: [&[&str]; 3] = [&[], &["access"], &["pvlist", "access", "command"]];
+
+/// Root searches every directory.
+fn skipped_as_root() -> bool {
+    // SAFETY: geteuid cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    if root {
+        epics_base_rs::stderr_println!("SKIPPED: directory modes do not bind root");
+    }
+    root
+}
+
+#[test]
+fn a_gateway_starts_in_a_directory_it_cannot_search() {
+    if skipped_as_root() {
+        return;
+    }
+    for named in NAMED {
+        Gateway::unsearchable(CA_GATEWAY, "", &[], named);
+    }
+}
+
+#[test]
+fn a_supervised_gateway_starts_and_restarts_in_a_directory_it_cannot_search() {
+    if skipped_as_root() {
+        return;
+    }
+    for named in NAMED {
+        let args = ["--supervised", "--restart-delay", "0"];
+        let mut gateway = Gateway::unsearchable(CA_GATEWAY, "", &args, named);
+        // Without an access file every put is refused.
+        if named.contains(&"access") {
+            gateway.put_to_the_serving("gw:quitFlag");
+            gateway.starts_unsearched(named);
+        }
+    }
+}
+
+#[cfg(feature = "dual-gateway-bin")]
+#[test]
+fn a_dual_gateway_starts_in_a_directory_it_cannot_search() {
+    if skipped_as_root() {
+        return;
+    }
+    let program = env!("CARGO_BIN_EXE_dual-gateway-rs");
+    let args = [
+        "--pva-bind=127.0.0.1",
+        "--pva-tcp-port=0",
+        "--pva-udp-port=0",
+    ];
+    for named in NAMED {
+        Gateway::unsearchable(program, "ca-", &args, named);
+    }
+}
+
+/// A FIFO nobody writes to ends the start, which an open of it would hold.
+#[test]
+fn a_fifo_for_a_default_file_ends_the_start() {
+    for name in ["gateway.pvlist", "gateway.access", "gateway.command"] {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = std::ffi::CString::new(dir.path().join(name).to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is a NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let port = named_port::HeldPort::tcp_and_udp();
+        let mut program = own_process::command(CA_GATEWAY);
+        program.args(["--port", &port.port.to_string(), "--no-report"]);
+        let mut gateway = Gateway::spawned(program, dir, port);
+        gateway.until_printed(&format!("{name}: not a regular file"));
+        assert_eq!(gateway.end().code(), Some(1));
+    }
 }

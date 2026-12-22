@@ -1625,7 +1625,7 @@ impl Joins {
 
 /// Parse a `.pvlist` file from disk.
 pub fn parse_pvlist_file(path: &Path, syntax: PvListSyntax) -> BridgeResult<PvList> {
-    let content = std::fs::read(path)?;
+    let content = crate::error::read_file(path)?;
     parse_pvlist(&content, syntax)
 }
 

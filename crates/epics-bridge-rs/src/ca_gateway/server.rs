@@ -405,16 +405,61 @@ impl GatewayConfig {
 
     /// Name the default files in `dir` for what names none, as C
     /// `gateResources::gateResources` does (gateResources.cc:313-327), so
-    /// that a reload reads what the start did.
+    /// that a reload reads what the start did. One is there when `dir` shows
+    /// an entry for it, so none is in a `dir` that cannot be searched. C also
+    /// passes over an entry it cannot read and then serves every name; here
+    /// that stops the start.
     #[cfg(tokio_backend)]
-    fn with_default_files(mut self, dir: &std::path::Path) -> Self {
-        let present = |name| Some(dir.join(name)).filter(|path| path.is_file());
+    fn with_default_files(mut self, dir: &std::path::Path) -> BridgeResult<Self> {
+        use crate::error::{file_error, read_file};
+        use std::io::{Error, ErrorKind};
+
+        let mut unsearched = Vec::new();
+        let mut refusal = None;
+        let mut present = |name: &'static str| -> std::io::Result<Option<PathBuf>> {
+            let path = dir.join(name);
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    unsearched.push(name);
+                    refusal = Some(e);
+                    return Ok(None);
+                }
+                Err(e) => return Err(file_error(&path, e)),
+            }
+            let file = std::fs::metadata(&path).map_err(|e| file_error(&path, e))?;
+            // Its open would wait on a FIFO for a writer.
+            if !file.is_file() {
+                let error = Error::new(ErrorKind::InvalidInput, "not a regular file");
+                return Err(file_error(&path, error));
+            }
+            Ok(Some(path))
+        };
         if self.pvlist_path.is_none() && self.pvlist_content.is_none() {
-            self.pvlist_path = present("gateway.pvlist");
+            self.pvlist_path = present("gateway.pvlist")?;
         }
-        self.access_path = self.access_path.or_else(|| present("gateway.access"));
-        self.command_path = self.command_path.or_else(|| present("gateway.command"));
-        self
+        if self.access_path.is_none() {
+            self.access_path = present("gateway.access")?;
+        }
+        if self.command_path.is_none() {
+            self.command_path = present("gateway.command")?;
+            // Nothing else reads it before the first command.
+            if let Some(path) = &self.command_path {
+                read_file(path)?;
+            }
+        }
+        if let Some(error) = refusal {
+            let dir = dir.join(".");
+            tracing::warn!(
+                dir = %std::path::absolute(&dir).unwrap_or(dir).display(),
+                files = unsearched.join(", "),
+                %error,
+                "ca-gateway-rs: the directory cannot be searched; starting \
+                 without looking for its default files"
+            );
+        }
+        Ok(self)
     }
 }
 
@@ -619,7 +664,7 @@ impl GatewayServer {
 
     /// [`Self::build`] with the default files looked for in `dir`.
     async fn build_in(dir: &std::path::Path, config: GatewayConfig) -> BridgeResult<Self> {
-        let config = config.with_default_files(dir);
+        let config = config.with_default_files(dir)?;
         tracing::info!(
             pvlist = ?config.pvlist_path,
             access = ?config.access_path,
@@ -1944,6 +1989,167 @@ mod tests {
             );
             assert_eq!(&gw.config.command_path, commands);
         }
+    }
+
+    #[cfg(tokio_backend)]
+    const DEFAULT_FILES: [&str; 3] = ["gateway.pvlist", "gateway.access", "gateway.command"];
+
+    /// The configured files of a gateway built in `dir` with none named.
+    #[cfg(tokio_backend)]
+    async fn default_files_in(dir: &std::path::Path) -> Result<[Option<PathBuf>; 3], String> {
+        let config = GatewayConfig {
+            server_port: Some(0),
+            report_path: None,
+            ..Default::default()
+        };
+        let built = GatewayServer::build_in(dir, config).await;
+        let config = built.map_err(|e| e.to_string())?.config;
+        Ok([config.pvlist_path, config.access_path, config.command_path])
+    }
+
+    /// No gateway starts beside any one default file that `make` made, and
+    /// the error names that file.
+    #[cfg(tokio_backend)]
+    async fn each_default_file_refuses_the_start(make: impl Fn(&std::path::Path)) {
+        for name in DEFAULT_FILES {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(name);
+            make(&file);
+            let error = default_files_in(dir.path()).await.expect_err(name);
+            assert!(error.contains(file.to_str().unwrap()), "{name}: {error}");
+        }
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_default_file_with_no_directory_entry_is_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(default_files_in(dir.path()).await, Ok([None, None, None]));
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_regular_default_file_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = DEFAULT_FILES.map(|name| dir.path().join(name));
+        for file in &files {
+            std::fs::write(file, "").unwrap();
+        }
+        assert_eq!(default_files_in(dir.path()).await, Ok(files.map(Some)));
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_dangling_link_for_a_default_file_refuses_the_start() {
+        each_default_file_refuses_the_start(|file| {
+            std::os::unix::fs::symlink("unmounted/file", file).unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_directory_for_a_default_file_refuses_the_start() {
+        each_default_file_refuses_the_start(|file| std::fs::create_dir(file).unwrap()).await;
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_link_to_a_regular_default_file_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("file"), "").unwrap();
+        let files = DEFAULT_FILES.map(|name| dir.path().join(name));
+        for file in &files {
+            std::os::unix::fs::symlink("file", file).unwrap();
+        }
+        assert_eq!(default_files_in(dir.path()).await, Ok(files.map(Some)));
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_link_loop_for_a_default_file_refuses_the_start() {
+        each_default_file_refuses_the_start(|file| {
+            std::os::unix::fs::symlink(file, file).unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    fn set_mode(path: &std::path::Path, mode: u32) {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path, mode).unwrap();
+    }
+
+    /// Root reads every file and searches every directory.
+    #[cfg(all(tokio_backend, unix))]
+    fn skipped_as_root() -> bool {
+        // SAFETY: geteuid cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        if root {
+            epics_base_rs::stderr_println!("SKIPPED: file modes do not bind root");
+        }
+        root
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn an_unreadable_default_file_refuses_the_start() {
+        if skipped_as_root() {
+            return;
+        }
+        each_default_file_refuses_the_start(|file| {
+            std::fs::write(file, "").unwrap();
+            set_mode(file, 0o000);
+        })
+        .await;
+    }
+
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_link_into_an_unsearchable_directory_refuses_the_start() {
+        if skipped_as_root() {
+            return;
+        }
+        each_default_file_refuses_the_start(|file| {
+            let locked = file.with_file_name("locked");
+            std::fs::create_dir(&locked).unwrap();
+            std::os::unix::fs::symlink(locked.join("file"), file).unwrap();
+            // Readable, so that the temporary directory can be removed.
+            set_mode(&locked, 0o600);
+        })
+        .await;
+    }
+
+    /// Whether or not the directory can still be listed.
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_default_file_in_an_unsearchable_directory_is_absent() {
+        if skipped_as_root() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        for name in DEFAULT_FILES {
+            std::fs::write(dir.path().join(name), "not looked at").unwrap();
+        }
+        for mode in [0o000, 0o600] {
+            set_mode(dir.path(), mode);
+            let files = default_files_in(dir.path()).await;
+            set_mode(dir.path(), 0o700);
+            assert_eq!(files, Ok([None, None, None]), "mode {mode:o}");
+        }
+    }
+
+    /// Only a refused permission passes over a default file: after another
+    /// error it may be there, and hold what no client is to reach.
+    #[cfg(all(tokio_backend, unix))]
+    #[tokio::test]
+    async fn a_failed_lookup_of_a_default_file_refuses_the_start() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let error = default_files_in(file.path())
+            .await
+            .expect_err("a file searched");
+        let pvlist = file.path().join("gateway.pvlist");
+        assert!(error.contains(pvlist.to_str().unwrap()), "{error}");
     }
 
     /// A reload matches the cached names on the pvlist's match lane, as a

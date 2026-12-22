@@ -100,7 +100,7 @@ impl AccessConfig {
 
     /// Load an `.access` file from disk.
     pub fn from_file(path: &Path) -> BridgeResult<Self> {
-        let content = std::fs::read(path)?;
+        let content = crate::error::read_file(path)?;
         Self::from_string(&content)
     }
 

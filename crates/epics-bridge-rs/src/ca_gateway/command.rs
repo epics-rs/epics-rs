@@ -13,7 +13,7 @@
 //! 2. **Programmatic**: `CommandHandler::dispatch` for direct invocation
 //!    from tests or REST APIs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -454,8 +454,8 @@ impl CommandHandler {
     /// lowercase) is NOT honored here — those are reported as invalid, so
     /// the command-file path matches C exactly while the control-PV /
     /// programmatic APIs keep the extensions.
-    pub async fn process_file(&self, path: &PathBuf) -> BridgeResult<String> {
-        let content = std::fs::read(path)?;
+    pub async fn process_file(&self, path: &Path) -> BridgeResult<String> {
+        let content = crate::error::read_file(path)?;
         let content = String::from_utf8_lossy(&content);
 
         // Pass 1: collapse the file into C's four flags and report invalid

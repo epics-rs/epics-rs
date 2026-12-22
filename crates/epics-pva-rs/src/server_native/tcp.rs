@@ -53,6 +53,7 @@ use super::monitor_filter::{Filtered, MonitorFilter};
 use super::monitor_turn::{MonitorTurn, Phase, Turn, TurnInput};
 use super::search::Claims;
 use super::search_engine::{Transports, serves_plaintext};
+use super::shared_pv::SealQueue;
 use super::source::{
     ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorStream, OpError,
 };
@@ -767,6 +768,13 @@ impl MonitorSeed {
             Self::Decoded(opening) => opening.first_look(turn),
         }
     }
+
+    fn sealer(&self) -> Option<Arc<dyn SealQueue>> {
+        match self {
+            Self::Raw(opening) => opening.seed.updates.sealer(),
+            Self::Decoded(opening) => opening.seed.updates.sealer(),
+        }
+    }
 }
 
 /// A subscription's seed, and the updates its stream gave up to the
@@ -829,8 +837,9 @@ impl Drop for AbortOnDrop {
 /// Ends an operation's producer — a hosted MONITOR subscriber, a data-phase
 /// body, a parked op's wait — when dropped: the producer gets one more poll
 /// and is then dropped ([`UntilEnd`]), and a frame that poll left waiting
-/// for the writer is sent ([`Owed`]); a subscriber's goes with it
-/// ([`SrvTx::reserve`]).
+/// for the writer is sent ([`Owed`]). A subscriber may have more than one
+/// left: it is polled on for as long as only the writer holds it up
+/// ([`HostQueue::room`]).
 ///
 /// That last poll sends what its source finished before the end: a post, a
 /// closed stream's FINISH, a completed put. pvxs queues each of those on the
@@ -841,19 +850,62 @@ struct OpEnd(Arc<OpEndState>);
 
 #[derive(Debug, Default)]
 struct OpEndState {
-    asked: std::sync::atomic::AtomicU8,
+    /// [`Self::LAST_POLL`], [`Self::DEAD`], [`Self::ADOPTED`] and
+    /// [`Self::ENDED`], each set once.
+    state: std::sync::atomic::AtomicU8,
     producer: futures_util::task::AtomicWaker,
-    ended: std::sync::atomic::AtomicBool,
     waiter: futures_util::task::AtomicWaker,
+    /// The producer's latest poll left it waiting for [`HostQueue::room`].
+    needs_room: std::sync::atomic::AtomicBool,
+    /// The writer's, when it runs the producer.
+    host: Option<Arc<HostQueue>>,
 }
 
 impl OpEndState {
-    const RUNNING: u8 = 0;
     const LAST_POLL: u8 = 1;
     const DEAD: u8 = 2;
+    const ADOPTED: u8 = 4;
+    const ENDED: u8 = 8;
+
+    fn hosted(host: Arc<HostQueue>) -> Self {
+        Self {
+            host: Some(host),
+            ..Self::default()
+        }
+    }
+
+    fn is(&self, state: u8) -> bool {
+        self.state.load(Ordering::Acquire) & state != 0
+    }
+
+    fn asked(&self) -> bool {
+        self.is(Self::LAST_POLL | Self::DEAD)
+    }
+
+    /// The one writer of `state`: with it under the host's lock,
+    /// [`HostedFrames::ending`] counts this producer from the step that finds
+    /// it adopted and asked to end up to the one that ends it.
+    fn set(&self, state: u8) {
+        let Some(host) = &self.host else {
+            self.state.fetch_or(state, Ordering::AcqRel);
+            return;
+        };
+        let ending = |state: u8| {
+            state & Self::ADOPTED != 0
+                && state & (Self::LAST_POLL | Self::DEAD) != 0
+                && state & Self::ENDED == 0
+        };
+        let mut queue = host.lock();
+        let before = self.state.fetch_or(state, Ordering::AcqRel);
+        match (ending(before), ending(before | state)) {
+            (false, true) => queue.ending += 1,
+            (true, false) => queue.ending -= 1,
+            _ => {}
+        }
+    }
 
     fn ask(&self, how: u8) {
-        self.asked.fetch_max(how, Ordering::AcqRel);
+        self.set(how);
         self.producer.wake();
     }
 }
@@ -910,7 +962,7 @@ impl std::future::Future for OpEnded {
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<()> {
         self.0.waiter.register(cx.waker());
-        if self.0.ended.load(Ordering::Acquire) {
+        if self.0.is(OpEndState::ENDED) {
             std::task::Poll::Ready(())
         } else {
             std::task::Poll::Pending
@@ -918,9 +970,9 @@ impl std::future::Future for OpEnded {
     }
 }
 
-/// `body` until it finishes or has had one poll after its [`OpEnd`] dropped,
-/// then the frames it was dropped holding ([`Owed`]); after
-/// [`OpEnd::kill`], neither.
+/// `body` until it finishes or, once its [`OpEnd`] dropped, a poll leaves it
+/// waiting for anything but the writer's room; then the frames it was dropped
+/// holding ([`Owed`]). After [`OpEnd::kill`], neither.
 struct UntilEnd<F> {
     body: Option<F>,
     owed: Option<OwedSend>,
@@ -950,7 +1002,7 @@ impl<F> UntilEnd<F> {
     }
 
     fn finish(&mut self) {
-        self.end.ended.store(true, Ordering::Release);
+        self.end.set(OpEndState::ENDED);
         self.end.waiter.wake();
     }
 }
@@ -1029,18 +1081,20 @@ impl<F: std::future::Future<Output = ()> + Unpin> std::future::Future for UntilE
         let this = self.get_mut();
         if let Some(body) = this.body.as_mut() {
             this.end.producer.register(cx.waker());
-            match this.end.asked.load(Ordering::Acquire) {
-                OpEndState::RUNNING => {
-                    if std::pin::Pin::new(body).poll(cx).is_pending() {
-                        return std::task::Poll::Pending;
-                    }
-                    this.end_body();
+            if this.end.is(OpEndState::DEAD) {
+                this.body = None;
+            } else if this.end.is(OpEndState::LAST_POLL) {
+                this.end.needs_room.store(false, Ordering::Relaxed);
+                let polled = poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx));
+                if polled.is_pending() && this.end.needs_room.load(Ordering::Relaxed) {
+                    return std::task::Poll::Pending;
                 }
-                OpEndState::LAST_POLL => {
-                    let _ = poll_unbudgeted(cx, |cx| std::pin::Pin::new(&mut *body).poll(cx));
-                    this.end_body();
+                this.end_body();
+            } else {
+                if std::pin::Pin::new(body).poll(cx).is_pending() {
+                    return std::task::Poll::Pending;
                 }
-                _ => this.body = None,
+                this.end_body();
             }
         }
         if let Some(owed) = this.owed.as_mut() {
@@ -2371,7 +2425,8 @@ impl OpState {
 
     /// The client ended this op (DESTROY_REQUEST, the destroy bit,
     /// DESTROY_CHANNEL): its subscriber goes with every frame it holds
-    /// ([`OpEnd::kill`]). Any other end leaves it the reply it had due.
+    /// ([`OpEnd::kill`]). After any other end it still sends what was queued
+    /// before it.
     fn destroy(&self) {
         if let Some(ctl) = &self.monitor_start_ctl {
             ctl.client_end();
@@ -2760,21 +2815,24 @@ impl SubscriberTurn {
         self.turn.apply(TurnInput::Took);
     }
 
-    fn holding(&self) {
-        self.turn.apply(TurnInput::Holds);
+    /// `sealed`: what was found is in a queue the op's end seals
+    /// ([`SealQueue`]), so it was there before that end.
+    fn holding(&self, sealed: bool) {
+        self.turn.apply(TurnInput::Holds { sealed });
     }
 
-    /// Check whether `rx` holds an update or its end, taking nothing.
+    /// Check whether `rx`, a [`MonitorStream::Ring`], holds an update or its
+    /// end, taking nothing.
     fn holds<T>(&self, rx: &MonitorStream<T>) -> bool {
         let holds = self.check(|cx| rx.poll_holds(cx));
         if holds {
-            self.holding();
+            self.holding(true);
         }
         holds
     }
 
-    fn ended(&self) {
-        self.turn.apply(TurnInput::Ended);
+    fn ended(&self, sealed: bool) {
+        self.turn.apply(TurnInput::Ended { sealed });
     }
 
     async fn nudged(&self) {
@@ -2814,15 +2872,26 @@ impl MonitorGateDriver {
         }
     }
 
-    async fn apply(&mut self, executing: bool) {
+    /// An ended op's gate is left as it is, a call to it that still waits
+    /// included: what the op has queued goes out without it.
+    async fn apply(&mut self, exec: &SubscriberTurn) {
         let Some(gate) = &self.gate else {
             return;
         };
-        if self.applied == Some(executing) {
+        let executing = exec.executing();
+        if self.applied == Some(executing) || exec.get().outlives_op() {
             return;
         }
         self.applied = Some(executing);
-        gate.set_active(executing).await;
+        let mut set = std::pin::pin!(gate.set_active(executing));
+        std::future::poll_fn(|cx| {
+            if exec.get().outlives_op() {
+                std::task::Poll::Ready(())
+            } else {
+                set.as_mut().poll(cx)
+            }
+        })
+        .await
     }
 }
 
@@ -2856,6 +2925,8 @@ struct MonitorStartControl {
     pv_name: RecordName,
     ctx: crate::server_native::source::ChannelContext,
     turn: Arc<MonitorTurn>,
+    /// The source's own queue, when the op sends from it directly.
+    queue: Option<Arc<dyn SealQueue>>,
 }
 
 impl std::fmt::Debug for MonitorStartControl {
@@ -2873,12 +2944,14 @@ impl MonitorStartControl {
         pv_name: RecordName,
         ctx: crate::server_native::source::ChannelContext,
         turn: Arc<MonitorTurn>,
+        queue: Option<Arc<dyn SealQueue>>,
     ) -> Self {
         Self {
             src,
             pv_name,
             ctx,
             turn,
+            queue,
         }
     }
 
@@ -2901,7 +2974,12 @@ impl MonitorStartControl {
         self.end(TurnInput::ClientEnd);
     }
 
+    /// The queue is sealed first: an ended op still sends what its queue
+    /// holds, which must be what the source posted before the end.
     fn end(&self, input: TurnInput) {
+        if let Some(queue) = &self.queue {
+            queue.seal();
+        }
         if self.turn.apply(input).0.phase() == Phase::Executing {
             self.src
                 .notify_monitor_start(&self.pv_name, &self.ctx, false);
@@ -2916,7 +2994,8 @@ impl MonitorStartControl {
 
 impl Drop for MonitorStartControl {
     /// An end the client did not ask for (a source's close, the
-    /// connection's) leaves the op the reply it had due.
+    /// connection's) leaves the op what its queue held then
+    /// ([`Turn::outlives_op`]).
     fn drop(&mut self) {
         self.end(TurnInput::End);
     }
@@ -3019,7 +3098,7 @@ fn drain_source<T>(
             Err(mpsc::error::TryRecvError::Empty) => break,
             Err(mpsc::error::TryRecvError::Disconnected) => {
                 *source_open = false;
-                turn.ended();
+                turn.ended(false);
                 return false;
             }
         }
@@ -3030,13 +3109,13 @@ fn drain_source<T>(
                 turn.took();
                 accrue(ev);
                 if rx.drain_bound().is_some_and(|held| held > 0) {
-                    turn.holding();
+                    turn.holding(false);
                     return true;
                 }
             }
             std::task::Poll::Ready(None) => {
                 *source_open = false;
-                turn.ended();
+                turn.ended(false);
                 return false;
             }
             std::task::Poll::Pending => return false,
@@ -3060,7 +3139,7 @@ fn take_ring<T>(
         }
         std::task::Poll::Ready(None) => {
             *source_open = false;
-            turn.ended();
+            turn.ended(true);
             false
         }
         std::task::Poll::Pending => false,
@@ -3544,6 +3623,7 @@ fn monitor_subscriber(
         pv_name.clone(),
         credential_ctx,
         turn.clone(),
+        opened.seed.sealer(),
     ));
 
     let mut fin_guard = MonitorFinishGuard::new(
@@ -3711,6 +3791,9 @@ async fn raw_monitor(
         if looked.phase() == Phase::Dead {
             return;
         }
+        if looked.outlives_op() {
+            rx_raw.close();
+        }
         // A ring is taken from only for the frame sent next (see
         // `monitor_subscriber`).
         let held = if drains {
@@ -3779,7 +3862,9 @@ async fn raw_monitor(
         }
         // The stream holds more than the pass took, and no post announces it.
         if drains && held == Some(true) {
-            epics_base_rs::runtime::task::yield_now().await;
+            if !now.outlives_op() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
             continue;
         }
         if let Some(held) = held {
@@ -3830,7 +3915,7 @@ async fn decoded_monitor(
     // fired before the subscription opened is not missed, and an edge
     // landing between here and the first iteration still nudges the loop.
     let mut gate_driver = MonitorGateDriver::new(seed.on_start.take());
-    gate_driver.apply(exec.executing()).await;
+    gate_driver.apply(exec).await;
     let mut frame_size = 0;
     let credit = MonitorPipelineCredit {
         window: window.as_ref(),
@@ -3900,7 +3985,10 @@ async fn decoded_monitor(
         // the loop, so this reaches the source's suspend/resume as promptly
         // as the driver task did — including while the loop waits for an
         // update that a suspended upstream will never send.
-        gate_driver.apply(exec.executing()).await;
+        gate_driver.apply(exec).await;
+        if looked.outlives_op() {
+            rx.close();
+        }
         // pvxs `post` reaches the op's queue whatever the client's state.
         let drained = drains.then(|| {
             drain_source(exec, rx, &mut source_open, |e| {
@@ -4030,7 +4118,9 @@ async fn decoded_monitor(
         chained = false;
         // As in `raw_monitor`.
         if drained == Some(true) {
-            epics_base_rs::runtime::task::yield_now().await;
+            if !now.outlives_op() {
+                epics_base_rs::runtime::task::yield_now().await;
+            }
             continue;
         }
         if let Some(held) = held {
@@ -4580,6 +4670,16 @@ impl TxBudget {
             .map(TxBytes)
             .map_err(|_closed| ())
     }
+
+    /// Bytes for a frame that goes out whatever the queue holds; `Err` as in
+    /// [`Self::acquire`].
+    fn overdraw(&self) -> Result<TxBytes, ()> {
+        self.sem
+            .clone()
+            .try_acquire_many_owned(0)
+            .map(TxBytes)
+            .map_err(|_closed| ())
+    }
 }
 
 /// Bytes of [`TxBudget`] held for one frame, from the producer's reservation
@@ -4742,14 +4842,14 @@ const FRAME_BUF_CAPACITY: usize = 4 * 1024;
 const FRAME_BUFS_KEPT_BYTES: usize = 2 * FRAME_BUF_CAPACITY;
 
 /// Where a [`SrvTx`]'s frames go.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum TxSink {
     /// The writer's `rx`, whose push wakes the writer.
     Writer,
     /// The [`HostQueue`]: the producer is a subscriber the writer is
     /// polling right now, and the writer takes the frame when that poll
     /// returns.
-    Hosted,
+    Hosted(Arc<OpEndState>),
 }
 
 /// An entry in the writer's `rx`.
@@ -4839,19 +4939,20 @@ impl SrvTx {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
+        let end = Arc::new(OpEndState::hosted(self.host.clone()));
         let (task, ret) = make(SrvTx {
-            sink: TxSink::Hosted,
+            sink: TxSink::Hosted(end.clone()),
             ..self.clone()
         });
-        let (end, state) = OpEnd::new();
-        let task: HostedSubscriber = Box::pin(Contained(Some(Box::pin(UntilEnd::new(
-            Box::pin(task),
-            state,
-        )))));
+        let task = Box::pin(UntilEnd::new(Box::pin(task), end.clone()));
+        let subscriber = HostedSubscriber {
+            task: Box::pin(Contained(Some(task))),
+            end: end.clone(),
+        };
         if let Ok(slot) = self.reserve_rx(frame.len()).await {
-            slot.send(frame.into(), |queued| Outbound::Hosting(queued, task));
+            slot.send(frame.into(), |queued| Outbound::Hosting(queued, subscriber));
         }
-        (end, ret)
+        (OpEnd(end), ret)
     }
 
     /// Take both bounds for a frame of `len` bytes up front and hand back
@@ -4867,18 +4968,24 @@ impl SrvTx {
     ///
     /// A hosted producer takes no queue slot: its frames are written
     /// before the writer polls anything else, and one writer pass holds at
-    /// most one write of them ([`HostQueue::room`]). Its end is never waited
-    /// for, so a frame it is dropped waiting with goes with it: pvxs's
-    /// `doReply` deferred to the backlog finds the op Dead
-    /// (`servermon.cpp:115-127`).
+    /// most one write of them ([`HostQueue::room`]). Once its op has ended the
+    /// budget does not hold it back either: the entries behind it wait for it
+    /// ([`WriterQueues::fill`]), and may hold the bytes it would wait for.
     ///
     /// Any other producer's reservation holds `frame` while it waits
     /// ([`Owed`]); `Err` hands it back once the writer is gone.
     async fn reserve(&self, frame: TxFrame) -> Result<TxPermit<'_>, TxFrame> {
         let len = frame.len();
-        if let TxSink::Hosted = self.sink {
-            self.host.room().await;
-            return match self.budget.acquire(len).await {
+        if let TxSink::Hosted(end) = &self.sink {
+            self.host.room(end).await;
+            let mut bytes = std::pin::pin!(self.budget.acquire(len));
+            let bytes = std::future::poll_fn(|cx| match bytes.as_mut().poll(cx) {
+                std::task::Poll::Pending if end.asked() => {
+                    std::task::Poll::Ready(self.budget.overdraw())
+                }
+                polled => polled,
+            });
+            return match bytes.await {
                 Ok(bytes) => Ok(TxPermit {
                     slot: TxSlot::Hosted(&self.host, bytes),
                     frame,
@@ -4934,13 +5041,19 @@ impl SrvTx {
     }
 }
 
-type HostedSubscriber = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+type HostedTask = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// A subscriber for the writer to run, and the end it runs under.
+struct HostedSubscriber {
+    task: HostedTask,
+    end: Arc<OpEndState>,
+}
 
 /// A hosted subscriber polled and dropped under `contain`: a panic in
 /// it, in what it drops as it ends, or in its drop when the writer exits,
 /// must end that subscriber alone, not unwind into the writer and every op
 /// on the connection.
-struct Contained(Option<HostedSubscriber>);
+struct Contained(Option<HostedTask>);
 
 impl std::future::Future for Contained {
     type Output = ();
@@ -4970,17 +5083,30 @@ impl Drop for Contained {
 
 /// The frames hosted subscribers queued while the writer polled them.
 #[derive(Default)]
-struct HostQueue {
-    frames: std::sync::Mutex<VecDeque<Queued>>,
+struct HostQueue(std::sync::Mutex<HostedFrames>);
+
+#[derive(Default)]
+struct HostedFrames {
+    frames: VecDeque<Queued>,
+    /// The subscribers the writer runs whose op has ended
+    /// ([`OpEndState::set`]). An `rx` entry waits for them all
+    /// ([`WriterQueues::fill`]).
+    ending: usize,
+}
+
+impl std::fmt::Debug for HostQueue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HostQueue").finish_non_exhaustive()
+    }
 }
 
 impl HostQueue {
-    fn frames(&self) -> std::sync::MutexGuard<'_, VecDeque<Queued>> {
-        self.frames.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, HostedFrames> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn push(&self, frame: Queued) {
-        self.frames().push_back(frame);
+        self.lock().frames.push_back(frame);
     }
 
     /// Ready while this writer pass's frames fit one write, by the bounds the
@@ -4990,13 +5116,21 @@ impl HostQueue {
     /// source that refills faster than the subscriber encodes ran one poll to
     /// the whole [`TxBudget`], seconds of frames held off the wire while every
     /// other task on the worker waited.
-    async fn room(&self) {
+    ///
+    /// While the op of any subscriber has ended, only such subscribers get
+    /// room: every `rx` entry waits for them, so a neighbour whose source
+    /// never runs dry must not take each pass from them.
+    async fn room(&self, end: &OpEndState) {
         std::future::poll_fn(|cx| {
-            let frames = self.frames();
+            let HostedFrames { frames, ending } = &*self.lock();
             let bytes: usize = frames.iter().map(|Queued(frame, _)| frame.len()).sum();
-            if frames.len() < WRITER_PASS_FRAMES && bytes < WRITER_COALESCE_BYTES {
+            if frames.len() < WRITER_PASS_FRAMES
+                && bytes < WRITER_COALESCE_BYTES
+                && (*ending == 0 || end.asked())
+            {
                 std::task::Poll::Ready(())
             } else {
+                end.needs_room.store(true, Ordering::Relaxed);
                 cx.waker().wake_by_ref();
                 std::task::Poll::Pending
             }
@@ -5009,7 +5143,7 @@ impl HostQueue {
 /// they produced that the writer has not taken yet.
 struct SubscriberSet {
     host: Arc<HostQueue>,
-    live: futures_util::stream::FuturesUnordered<HostedSubscriber>,
+    live: futures_util::stream::FuturesUnordered<HostedTask>,
     ready: VecDeque<Queued>,
 }
 
@@ -5019,9 +5153,15 @@ impl SubscriberSet {
         self.ready.pop_front()
     }
 
-    /// Run `task` from the next poll on.
-    fn adopt(&mut self, task: HostedSubscriber) {
-        self.live.push(task);
+    /// Run `subscriber` from the next poll on.
+    fn adopt(&mut self, subscriber: HostedSubscriber) {
+        subscriber.end.set(OpEndState::ADOPTED);
+        self.live.push(subscriber.task);
+    }
+
+    /// Whether a subscriber whose op has ended may still send.
+    fn ending(&self) -> bool {
+        self.host.lock().ending > 0
     }
 
     /// Poll every woken subscriber until none is ready and take the frames
@@ -5037,11 +5177,11 @@ impl SubscriberSet {
             std::task::Poll::Ready(progressed)
         }) == std::task::Poll::Ready(true);
         {
-            let mut frames = self.host.frames();
+            let frames = &mut self.host.lock().frames;
             if self.ready.is_empty() {
-                std::mem::swap(&mut self.ready, &mut frames);
+                std::mem::swap(&mut self.ready, frames);
             } else {
-                self.ready.append(&mut frames);
+                self.ready.append(frames);
             }
         }
         if progressed || !self.ready.is_empty() {
@@ -5137,7 +5277,10 @@ impl WriterQueues {
     /// update and an op's reply onto one loop in the order they happen
     /// (`servermon.cpp:84`, `serverget.cpp:290`), so a PUT whose source
     /// posted to a subscription (`sharedpv.cpp:127-129`) replies behind that
-    /// update; taking the reply first wrote it ahead.
+    /// update; taking the reply first wrote it ahead. It also waits for all
+    /// that a subscriber whose op has ended still sends, over as many writes
+    /// as that takes: the entry can be the DESTROY_CHANNEL of the close that
+    /// ended the op.
     ///
     /// A subscriber is adopted as its INIT reply is written and polled after
     /// it, so its first frames follow that reply in the same write and never
@@ -5153,8 +5296,11 @@ impl WriterQueues {
             held_bytes += next.len();
             self.held.push_back(next);
         }
-        if self.held.len() > held {
-            self.poll_subscribers().await;
+        if !self.held.is_empty() {
+            let taken = self.held.len() > held;
+            if taken || (self.ahead.is_empty() && self.subscribers.ending()) {
+                self.poll_subscribers().await;
+            }
             self.ahead
                 .extend(std::iter::from_fn(|| self.subscribers.take_frame()));
         }
@@ -5169,17 +5315,22 @@ impl WriterQueues {
         }
         // With nothing held there is nothing new to adopt, and the
         // `select!` polls before the writer waits.
-        if !self.held.is_empty() {
-            for next in self.held.drain(..) {
+        while !self.held.is_empty() {
+            let mut ending = self.subscribers.ending();
+            while !ending && let Some(next) = self.held.pop_front() {
                 match next {
                     Outbound::Frame(frame) => batch.push(frame),
-                    Outbound::Hosting(frame, task) => {
+                    Outbound::Hosting(frame, subscriber) => {
                         batch.push(frame);
-                        self.subscribers.adopt(task);
+                        self.subscribers.adopt(subscriber);
+                        ending = self.subscribers.ending();
                     }
                 }
             }
             self.poll_subscribers().await;
+            if self.subscribers.ending() || !self.subscribers.ready.is_empty() {
+                break;
+            }
         }
         let rx_bytes = batch.len();
         while batch.len() - rx_bytes < WRITER_COALESCE_BYTES {
@@ -16130,6 +16281,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorTurn::new(),
+            None,
         ));
         if executing {
             ctl.set(true); // Idle->Executing edge (records "start:true")
@@ -17012,6 +17164,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorTurn::new(),
+            None,
         ));
         ctl.set(true);
         let mut channels = ChannelTable::new();
@@ -21616,7 +21769,13 @@ mod tests {
         }
 
         let src: DynSource = Arc::new(PanickingSource);
-        let ctl = MonitorStartControl::new(src, "dut".into(), bfr12_anon_ctx(), MonitorTurn::new());
+        let ctl = MonitorStartControl::new(
+            src,
+            "dut".into(),
+            bfr12_anon_ctx(),
+            MonitorTurn::new(),
+            None,
+        );
         // The Idle->Executing edge, so the terminal edge has something to
         // undo and `drop` really calls the callback.
         ctl.set(true);
@@ -21666,6 +21825,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             MonitorTurn::new(),
+            None,
         ));
         ctl.set(true); // record the Idle→Executing edge
         op.monitor_start_ctl = Some(ctl); // op now holds the only Arc ref
@@ -21708,6 +21868,7 @@ mod tests {
             "dut".into(),
             bfr12_anon_ctx(),
             turn.clone(),
+            None,
         ));
         ctl.set(true);
         let (end, state) = OpEnd::new();
@@ -21722,7 +21883,7 @@ mod tests {
         drop(op);
         assert!(matches!(
             *at_end.1.lock().unwrap(),
-            Some(Phase::Closing | Phase::Dead)
+            Some(Phase::Draining | Phase::Closing | Phase::Dead)
         ));
     }
 
@@ -21914,16 +22075,15 @@ mod tests {
             .collect()
     }
 
-    /// The update the subscriber was waiting to send goes with the op it was
-    /// built for, whoever ended it: nothing reaches the client after its
-    /// destroy, so the reply to a re-INIT of the ioid is not followed by an
-    /// update the client would decode against the new op, and nothing
-    /// follows DESTROY_CHANNEL. pvxs's `doReply` deferred to the backlog
-    /// finds the op Dead (`servermon.cpp:115-127`).
+    /// Nothing reaches the client after its destroy, so the reply to a
+    /// re-INIT of the ioid is not followed by an update the client would
+    /// decode against the new op. An update that waits as its source closes
+    /// goes ahead of the DESTROY_CHANNEL, without the bytes that frame may
+    /// hold.
     #[epics_macros_rs::epics_test]
-    async fn an_end_drops_the_update_waiting_for_budget() {
+    async fn only_a_client_end_drops_the_update_waiting_for_budget() {
         assert_eq!(starved_end(true).await, [Starved::Next]);
-        assert_eq!(starved_end(false).await, [Starved::Next]);
+        assert_eq!(starved_end(false).await, [Starved::Update, Starved::Next]);
     }
 
     /// Per-op MONITOR gate wiring: `MonitorStartControl::set` publishes each
@@ -21959,17 +22119,22 @@ mod tests {
         // Stand-in for the subscriber loop, reduced to the two things that
         // matter here: it reads the executing state and applies the gate once
         // per iteration, and it wakes on every edge. The production loop does
-        // exactly this (`gate_driver.apply(exec.executing()).await` with an
+        // exactly this (`gate_driver.apply(exec).await` with an
         // `exec.nudged()` wait); `bfr12_gate_reaches_a_parked_monitor`
         // covers the same path end to end through a real MONITOR.
         let turn = MonitorTurn::new();
-        let ctl =
-            MonitorStartControl::new(src.clone(), "dut".into(), bfr12_anon_ctx(), turn.clone());
+        let ctl = MonitorStartControl::new(
+            src.clone(),
+            "dut".into(),
+            bfr12_anon_ctx(),
+            turn.clone(),
+            None,
+        );
         let mut gate_driver = MonitorGateDriver::new(Some(gate));
         let exec = SubscriberTurn::new(turn);
         crate::test_reactor().spawn(async move {
             loop {
-                gate_driver.apply(exec.executing()).await;
+                gate_driver.apply(&exec).await;
                 if exec.get().phase() == Phase::Dead {
                     return;
                 }
@@ -26469,13 +26634,10 @@ mod tx_byte_budget_tests {
         assert!(channels[&sid].ops().get(&ioid).is_none());
     }
 
-    /// Unlike [`an_ended_reply_waits_for_room_in_a_full_writer_queue`], a
-    /// subscriber the writer hosts ends at its last poll, and the frame that
-    /// poll left waiting on the byte budget goes with it: pvxs's `doReply`
-    /// deferred to the backlog finds the op Dead (`servermon.cpp:115-127`).
-    #[epics_macros_rs::epics_test]
-    async fn an_ended_subscriber_drops_what_waits_for_budget() {
-        use futures_util::future::poll_immediate;
+    /// A subscriber waits for the byte budget with a frame, and its op ends
+    /// while a write still holds the bytes; an entry is queued once they come
+    /// back. Returns the frames written from the end on.
+    async fn ends_waiting_for_budget(end_op: impl FnOnce(&OpEnd)) -> Vec<Vec<u8>> {
         let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 64);
         let mut queues = WriterQueues::new(rx, subscribers);
         tx.send(vec![0u8; 50]).await.expect("most of the budget");
@@ -26492,18 +26654,67 @@ mod tx_byte_budget_tests {
         let first = queues.rx.try_recv().ok();
         queues.fill(first, &mut batch).await;
         assert_eq!(batch.frames(), vec![vec![0u8; 50], b"i".to_vec()]);
-        let mut ended = std::pin::pin!(end.end());
+        end_op(&end);
         queues.poll_subscribers().await;
-        assert!(
-            poll_immediate(ended.as_mut()).await.is_some(),
-            "a hosted subscriber ends at its last poll"
-        );
-        drop(batch);
-        tx.send(vec![3u8; 10]).await.expect("the returned budget");
+        let mut after = WriteBatch::default();
+        queues.fill(None, &mut after).await;
+        let mut wire = after.frames();
+        drop((batch, after));
+        tx.send(vec![3u8; 60]).await.expect("the returned budget");
         let mut batch = WriteBatch::default();
         let next = queues.rx.try_recv().ok();
         queues.fill(next, &mut batch).await;
-        assert_eq!(batch.frames(), vec![vec![3u8; 10]]);
+        wire.extend(batch.frames());
+        wire
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn an_ended_subscriber_sends_what_waits_for_budget() {
+        assert_eq!(
+            ends_waiting_for_budget(OpEnd::ask).await,
+            [vec![2u8; 30], vec![3u8; 60]]
+        );
+    }
+
+    /// pvxs's `doReply` deferred to the backlog finds the op Dead
+    /// (`servermon.cpp:115-127`).
+    #[epics_macros_rs::epics_test]
+    async fn a_destroyed_subscriber_drops_what_waits_for_budget() {
+        assert_eq!(ends_waiting_for_budget(OpEnd::kill).await, [vec![3u8; 60]]);
+    }
+
+    /// The end and the entry behind it can both be queued before the writer
+    /// has adopted the subscriber at all.
+    #[epics_macros_rs::epics_test]
+    async fn a_subscriber_ended_before_its_adoption_sends_ahead_of_the_next_entry() {
+        let (tx, rx, _budget, subscribers) = SrvTx::channel(8, 64);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let (end, ()) = tx
+            .send_hosting(b"init".to_vec(), |tx| {
+                let task = async move {
+                    for n in 1..=3 {
+                        let _ = tx.send(vec![n; 50]).await;
+                    }
+                };
+                (task, ())
+            })
+            .await;
+        end.ask();
+        tx.send(b"destroy".to_vec()).await.expect("queued");
+        let mut wire = Vec::new();
+        let mut batch = WriteBatch::default();
+        let first = queues.rx.try_recv().ok();
+        queues.fill(first, &mut batch).await;
+        wire.extend(batch.frames());
+        while wire.last().is_none_or(|last| last != b"destroy") {
+            let mut batch = WriteBatch::default();
+            queues.fill(None, &mut batch).await;
+            wire.extend(batch.frames());
+        }
+        assert_eq!(
+            wire,
+            [&b"init"[..], &[1; 50], &[2; 50], &[3; 50], b"destroy"].map(<[u8]>::to_vec)
+        );
     }
 }
 

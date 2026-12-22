@@ -10,6 +10,11 @@
 //! through the waker the subscriber leaves in its source, so every input
 //! that decides the turn lands in one cell, in the order it happened, and
 //! [`Turn::step`] is the only place the turn changes.
+//!
+//! One departure: an op the server ends still sends what its source queued
+//! before the end ([`Phase::Draining`]). pvxs sends at most the one reply it
+//! had scheduled and drops the rest with the op, the FINISH of a source that
+//! had closed included.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -22,10 +27,13 @@ use futures_util::task::AtomicWaker;
 pub(super) enum Phase {
     Idle,
     Executing,
-    /// Ended by the server with a reply due. pvxs queues a close behind the
-    /// `doReply` it dispatched before (`serverchan.cpp:130-157`), so that
-    /// reply goes out ahead of DESTROY_CHANNEL if the writer takes it
-    /// without waiting; one deferred to the backlog finds the op Dead.
+    /// Ended by the server while Executing with a reply due: everything the
+    /// source queued before the end goes out ahead of DESTROY_CHANNEL, unless
+    /// the pipeline window runs out first.
+    Draining,
+    /// Ended by the server while Idle with a reply due from before the STOP:
+    /// that reply alone goes out. pvxs queues a close behind the `doReply` it
+    /// dispatched before (`serverchan.cpp:130-157`).
     Closing,
     /// Nothing more for the ioid (`servermon.cpp:115`).
     Dead,
@@ -46,8 +54,9 @@ pub(super) struct Turn {
     /// Something changed that the subscriber has not woken for.
     nudged: bool,
     /// The source's front, its next entry or its end, landed while the op
-    /// lived. A stream end found behind an entry taken since cannot be told
-    /// from one the op's teardown made, which pvxs never queues.
+    /// lived. Once the op has ended, a stream end found behind an entry taken
+    /// since proves that only in a source `sealed` at that end; in any other
+    /// the op's teardown may have made it.
     front: bool,
 }
 
@@ -64,7 +73,8 @@ pub(super) enum TurnInput {
     /// The client ended the op: DESTROY_REQUEST, the destroy bit,
     /// DESTROY_CHANNEL.
     ClientEnd,
-    /// The op ended any other way: a close the server made, its teardown.
+    /// The op ended any other way: a close the server made, its teardown. A
+    /// source that can be sealed was, just before.
     End,
     /// The subscriber is about to check its source. Every check is preceded
     /// by one, so a post the check cannot see is a [`Self::Post`] after it.
@@ -74,16 +84,20 @@ pub(super) enum TurnInput {
     /// (`servermon.cpp:82`).
     Settle { holding: bool, blocked: bool },
     /// The subscriber reserved a reply's frame, which goes out unless this
-    /// step finds the op Dead. `more`: an update stays queued behind it.
+    /// step finds the op Dead. `more`: an update, or the source's end, stays
+    /// queued behind it.
     Reply { more: bool },
     /// The subscriber woke for what nudged it.
     Wake,
     /// The subscriber took its source's front.
     Took,
-    /// A check found the source holding an entry or its end.
-    Holds,
-    /// The subscriber found its source's end.
-    Ended,
+    /// A check found the source holding an entry or its end. `sealed`: the
+    /// source takes nothing after the op's end, so whenever this check ran,
+    /// what it found landed while the op lived.
+    Holds { sealed: bool },
+    /// The subscriber found its source's end; `sealed` as for
+    /// [`Self::Holds`].
+    Ended { sealed: bool },
 }
 
 impl Turn {
@@ -102,10 +116,16 @@ impl Turn {
         self.phase
     }
 
+    /// The server ended the op, and the subscriber may still have replies to
+    /// send.
+    pub(super) fn outlives_op(self) -> bool {
+        matches!(self.phase, Phase::Draining | Phase::Closing)
+    }
+
     /// The subscriber may send a reply now.
     pub(super) fn replies(self) -> bool {
         match self.phase {
-            Phase::Executing | Phase::Closing => true,
+            Phase::Executing | Phase::Draining | Phase::Closing => true,
             Phase::Idle => self.due,
             Phase::Dead => false,
         }
@@ -122,7 +142,7 @@ impl Turn {
     /// The subscriber may send FINISH for the stream end it found now.
     pub(super) fn finishes(self) -> bool {
         match self.phase {
-            Phase::Closing => self.front,
+            Phase::Draining | Phase::Closing => self.front,
             _ => self.replies(),
         }
     }
@@ -160,7 +180,11 @@ impl Turn {
             }
             TurnInput::End => {
                 if matches!(t.phase, Phase::Idle | Phase::Executing) {
-                    t.phase = if t.due { Phase::Closing } else { Phase::Dead };
+                    t.phase = match t.phase {
+                        _ if !t.due => Phase::Dead,
+                        Phase::Executing => Phase::Draining,
+                        _ => Phase::Closing,
+                    };
                     t.nudged = true;
                 }
             }
@@ -175,22 +199,22 @@ impl Turn {
                 if blocked {
                     t.due = false;
                 }
-                if t.phase == Phase::Closing && (blocked || !t.queued) {
+                if t.outlives_op() && (blocked || !t.queued) {
                     t.phase = Phase::Dead;
                 }
             }
             TurnInput::Reply { more } if t.phase != Phase::Dead => {
                 t.queued = more || t.fresh;
-                t.due = t.phase == Phase::Executing && t.queued;
-                if t.phase == Phase::Closing {
+                t.due = t.queued && matches!(t.phase, Phase::Executing | Phase::Draining);
+                if t.outlives_op() && !t.due {
                     t.phase = Phase::Dead;
                 }
             }
             TurnInput::Reply { .. } => {}
             TurnInput::Wake => t.nudged = false,
             TurnInput::Took => t.front = false,
-            TurnInput::Holds | TurnInput::Ended => {
-                if matches!(t.phase, Phase::Idle | Phase::Executing) {
+            TurnInput::Holds { sealed } | TurnInput::Ended { sealed } => {
+                if sealed || matches!(t.phase, Phase::Idle | Phase::Executing) {
                     t.front = true;
                 }
             }
@@ -202,30 +226,32 @@ impl Turn {
         let phase = match self.phase {
             Phase::Idle => 0,
             Phase::Executing => 1,
-            Phase::Closing => 2,
-            Phase::Dead => 3,
+            Phase::Draining => 2,
+            Phase::Closing => 3,
+            Phase::Dead => 4,
         };
         phase
-            | u8::from(self.due) << 2
-            | u8::from(self.queued) << 3
-            | u8::from(self.fresh) << 4
-            | u8::from(self.nudged) << 5
-            | u8::from(self.front) << 6
+            | u8::from(self.due) << 3
+            | u8::from(self.queued) << 4
+            | u8::from(self.fresh) << 5
+            | u8::from(self.nudged) << 6
+            | u8::from(self.front) << 7
     }
 
     fn unpack(bits: u8) -> Self {
         Self {
-            phase: match bits & 3 {
+            phase: match bits & 7 {
                 0 => Phase::Idle,
                 1 => Phase::Executing,
-                2 => Phase::Closing,
+                2 => Phase::Draining,
+                3 => Phase::Closing,
                 _ => Phase::Dead,
             },
-            due: bits & 1 << 2 != 0,
-            queued: bits & 1 << 3 != 0,
-            fresh: bits & 1 << 4 != 0,
-            nudged: bits & 1 << 5 != 0,
-            front: bits & 1 << 6 != 0,
+            due: bits & 1 << 3 != 0,
+            queued: bits & 1 << 4 != 0,
+            fresh: bits & 1 << 5 != 0,
+            nudged: bits & 1 << 6 != 0,
+            front: bits & 1 << 7 != 0,
         }
     }
 }
@@ -346,11 +372,15 @@ mod tests {
     /// pvxs `MonitorOp` without a pipeline window or a queue limit. A null
     /// entry, which pvxs has no form of, is posted and scheduled like the
     /// post it stands for, and a reply passes over it to the next entry.
+    ///
+    /// Its one rule that is not pvxs's is [`Self::close`].
     #[derive(Debug)]
     struct Pvxs {
         state: PvxsState,
         scheduled: bool,
         finished: bool,
+        /// The server closed the op with a reply scheduled.
+        closed: bool,
         queue: VecDeque<Item>,
     }
 
@@ -364,7 +394,7 @@ mod tests {
 
         /// `doPost`, `servermon.cpp:268-293`.
         fn post(&mut self, item: Item) {
-            if self.finished {
+            if self.finished || self.closed {
                 return;
             }
             self.finished = item == Item::End;
@@ -387,6 +417,22 @@ mod tests {
         /// `ServerOp::cleanup`, `serverconn.cpp:487-501`.
         fn cleanup(&mut self) {
             self.state = PvxsState::Dead;
+        }
+
+        /// A close the server makes, where pvxs runs [`Self::cleanup`] at
+        /// once and so loses what the op had queued. Here an op with a reply
+        /// scheduled replies on as if it lived, takes no more posts, and is
+        /// cleaned up when no reply is scheduled any more. `end_seen`: the
+        /// subscriber can tell a queued FINISH from the end of stream the
+        /// close itself makes; one it cannot tell is not sent.
+        fn close(&mut self, end_seen: bool) {
+            if !self.scheduled {
+                self.cleanup();
+            }
+            self.closed = true;
+            if !end_seen && self.queue.back() == Some(&Item::End) {
+                self.queue.pop_back();
+            }
         }
 
         /// The scheduled `doReply`, `servermon.cpp:100-220`: nothing once
@@ -413,17 +459,10 @@ mod tests {
             };
             if self.state == PvxsState::Executing && !self.queue.is_empty() {
                 self.scheduled = true;
+            } else if self.closed {
+                self.cleanup();
             }
             Ok(sent)
-        }
-
-        /// The queue's front frame is the FINISH, behind an entry that sends
-        /// nothing: a stream end the subscriber finds after taking that entry
-        /// looks the same as one a teardown makes, so the server ends the op
-        /// without it.
-        fn ends_behind_null(&self) -> bool {
-            self.queue.front() == Some(&Item::Entry(Entry::Null))
-                && self.queue.iter().find(|i| **i != Item::Entry(Entry::Null)) == Some(&Item::End)
         }
 
         /// A reply is scheduled that would send a frame.
@@ -442,6 +481,12 @@ mod tests {
         items: VecDeque<Entry>,
         closed: bool,
         waker: bool,
+        /// Takes nothing more, the source's own end included: a ring from the
+        /// op's end on, a drained stream from the first pass that finds the
+        /// op ended.
+        sealed: bool,
+        /// The subscriber heard of the stream's end or found it.
+        end_seen: bool,
     }
 
     impl Source {
@@ -454,7 +499,10 @@ mod tests {
             }
             match self.items.pop_front() {
                 Some(e) => std::task::Poll::Ready(Some(e)),
-                None if self.closed => std::task::Poll::Ready(None),
+                None if self.closed => {
+                    self.end_seen = true;
+                    std::task::Poll::Ready(None)
+                }
                 None => std::task::Poll::Pending,
             }
         }
@@ -509,6 +557,14 @@ mod tests {
         /// The client ended the op: the writer drops the subscriber where
         /// its poll next waits, and until then it runs on.
         killed: bool,
+        /// The server closed the op and DESTROY_CHANNEL waits behind it.
+        closing: bool,
+        /// The writer asked for the subscriber's last poll, which goes on
+        /// over a full writer and ends at any other wait.
+        last_poll: bool,
+        /// Updates posted between a close and the pass that finds it. They
+        /// may go out behind what the op owes, or not at all.
+        late: Vec<u16>,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -538,6 +594,8 @@ mod tests {
                     items: VecDeque::new(),
                     closed: false,
                     waker: false,
+                    sealed: false,
+                    end_seen: false,
                 },
                 pending: VecDeque::new(),
                 open: true,
@@ -550,11 +608,15 @@ mod tests {
                     state: PvxsState::Idle,
                     scheduled: false,
                     finished: false,
+                    closed: false,
                     queue: VecDeque::new(),
                 },
                 next: 0,
                 ended: false,
                 killed: false,
+                closing: false,
+                last_poll: false,
+                late: Vec::new(),
             };
             if seed {
                 let e = sim.real();
@@ -581,13 +643,13 @@ mod tests {
                         std::task::Poll::Ready(Some(e)) => {
                             self.took(e);
                             if !self.src.items.is_empty() {
-                                self.input(TurnInput::Holds);
+                                self.input(TurnInput::Holds { sealed: false });
                                 break true;
                             }
                             self.input(TurnInput::Look);
                         }
                         std::task::Poll::Ready(None) => {
-                            self.input(TurnInput::Ended);
+                            self.input(TurnInput::Ended { sealed: false });
                             break true;
                         }
                         std::task::Poll::Pending => break false,
@@ -617,21 +679,32 @@ mod tests {
         fn holds(&mut self) -> bool {
             let holds = self.src.poll_holds();
             if holds {
-                self.input(TurnInput::Holds);
+                self.input(TurnInput::Holds {
+                    sealed: self.src.ring,
+                });
             }
             holds
         }
 
         fn post(&mut self, e: Option<Entry>) {
-            self.pvxs.post(e.map_or(Item::End, Item::Entry));
-            if self.src.closed {
+            if self.src.closed || self.src.sealed {
                 return;
             }
+            self.pvxs.post(e.map_or(Item::End, Item::Entry));
+            let woken = std::mem::take(&mut self.src.waker);
             match e {
                 Some(e) => self.src.items.push_back(e),
-                None => self.src.closed = true,
+                None => {
+                    self.src.closed = true;
+                    self.src.end_seen |= woken;
+                }
             }
-            if std::mem::take(&mut self.src.waker) {
+            if let Some(Entry::Real(n)) = e
+                && self.ended
+            {
+                self.late.push(n);
+            }
+            if woken {
                 self.input(TurnInput::Post);
             }
         }
@@ -645,9 +718,21 @@ mod tests {
             }
         }
 
+        /// The subscriber's poll returns pending where it stands.
+        fn waits(&self) -> bool {
+            !self.runnable() || self.pc == Pc::Yield
+        }
+
         fn emit(&mut self, w: Wire) -> Result<(), String> {
             if self.wire.contains(&Wire::Destroyed) {
                 return Err(format!("{w:?} after DESTROY_CHANNEL"));
+            }
+            if let Wire::Update(n) = w
+                && self.late.contains(&n)
+                && !self.pvxs.owes()
+            {
+                self.wire.push(w);
+                return Ok(());
             }
             let pvxs = self.pvxs.reply()?;
             if pvxs != Some(w) {
@@ -665,6 +750,7 @@ mod tests {
                     } else {
                         self.looked = self.turn.replies();
                         self.held = None;
+                        self.src.sealed |= self.turn.outlives_op();
                         if !self.src.ring {
                             Pc::Drain
                         } else if self.looked && self.open {
@@ -704,13 +790,13 @@ mod tests {
                         if self.src.items.is_empty() {
                             Pc::DrainLook
                         } else {
-                            self.input(TurnInput::Holds);
+                            self.input(TurnInput::Holds { sealed: false });
                             self.held = Some(true);
                             Pc::Decide
                         }
                     }
                     std::task::Poll::Ready(None) => {
-                        self.input(TurnInput::Ended);
+                        self.input(TurnInput::Ended { sealed: false });
                         self.open = false;
                         self.held = Some(false);
                         Pc::Decide
@@ -726,7 +812,7 @@ mod tests {
                         Pc::HoldsLook
                     }
                     std::task::Poll::Ready(None) => {
-                        self.input(TurnInput::Ended);
+                        self.input(TurnInput::Ended { sealed: true });
                         self.open = false;
                         self.held = Some(false);
                         Pc::Decide
@@ -757,7 +843,11 @@ mod tests {
                             ),
                         }
                     } else if self.held == Some(true) && !self.src.ring {
-                        Pc::Yield
+                        if self.turn.outlives_op() {
+                            Pc::Top
+                        } else {
+                            Pc::Yield
+                        }
                     } else if let Some(held) = self.held {
                         Pc::Settle(held || !self.pending.is_empty() || !self.open)
                     } else {
@@ -833,42 +923,49 @@ mod tests {
                     return Ok(());
                 }
                 self.step()?;
+                self.settle_poll()?;
             }
             Err("the subscriber never waits".into())
         }
 
-        /// A close the server made: the subscriber's last poll, in which a
-        /// frame goes out only if the writer takes it without waiting, then
-        /// DESTROY_CHANNEL (`serverchan.cpp:130-157`). A stream the teardown
-        /// ends is no finish of the op's: pvxs's finish after cleanup posts
-        /// nothing.
-        fn end(&mut self, closes: bool) -> Result<(), String> {
+        /// A close the server made: the subscriber is polled once more, for
+        /// as long as only the writer's room holds it up, and DESTROY_CHANNEL
+        /// goes behind what it sends. A stream the teardown ends is no finish
+        /// of the op's: pvxs's finish after cleanup posts nothing.
+        fn end(&mut self, closes: bool) {
+            self.src.sealed = self.src.ring;
             self.input(TurnInput::End);
-            if closes {
-                self.src.closed = true;
-                if std::mem::take(&mut self.src.waker) {
-                    self.input(TurnInput::Post);
-                }
-            }
-            let ahead = self.pvxs.owes() && !self.tx_full;
-            let unplaced = self.pvxs.ends_behind_null();
-            let before = self.wire.len();
-            if self.runnable() {
-                self.step()?;
-            }
-            while self.runnable() && self.pc != Pc::Yield {
-                self.step()?;
-            }
-            self.pc = Pc::Done;
-            if ahead && !unplaced && self.wire.len() == before {
-                return Err("pvxs sends its scheduled reply ahead of DESTROY_CHANNEL".into());
-            }
-            self.wire.push(Wire::Destroyed);
-            self.pvxs.cleanup();
+            self.pvxs.close(self.src.ring || self.src.end_seen);
             self.ended = true;
+            self.closing = true;
+            if closes {
+                self.post(None);
+            }
+        }
+
+        /// A poll of a closed op's subscriber that ended: the next is its
+        /// last, and where that one waits for anything but the writer it is
+        /// over.
+        fn settle_poll(&mut self) -> Result<(), String> {
+            if !self.closing || !self.waits() {
+                return Ok(());
+            }
+            let over = !matches!(self.pc, Pc::Send(..)) && (self.last_poll || !self.runnable());
+            self.last_poll = true;
+            if over {
+                self.pc = Pc::Done;
+                self.closing = false;
+                if self.pvxs.owes() {
+                    return Err(format!("DESTROY_CHANNEL ahead of a reply: {:?}", self.pvxs));
+                }
+                self.pvxs.cleanup();
+                self.wire.push(Wire::Destroyed);
+            }
             Ok(())
         }
 
+        /// Only the subscriber's own step ends one of its polls: what lands
+        /// between two of them does not stand for the next.
         fn act(&mut self, act: Act) -> Result<(), String> {
             match act {
                 Act::Post { real } => {
@@ -892,11 +989,15 @@ mod tests {
                     self.killed = true;
                     self.ended = true;
                 }
-                Act::End { closes } => self.end(closes)?,
+                Act::End { closes } => {
+                    self.end(closes);
+                    self.settle_poll()?;
+                }
                 Act::TxFull(full) => self.tx_full = full,
                 Act::Run => {
                     if self.runnable() {
                         self.step()?;
+                        self.settle_poll()?;
                     }
                 }
             }
@@ -1003,6 +1104,7 @@ mod tests {
                 sim.step().unwrap();
             }
             sim.act(End { closes: false }).unwrap();
+            sim.run_idle().unwrap();
             assert_eq!(sim.wire, [Wire::Update(1), sent, Wire::Destroyed]);
         }
         let acts = [
@@ -1014,35 +1116,125 @@ mod tests {
         run(true, false, &acts.concat()).unwrap();
     }
 
-    /// A reply due at a server's close goes out ahead of DESTROY_CHANNEL
-    /// when the writer has room, and not at all when it has none.
+    /// What a started monitor queued before the server closed it goes out
+    /// ahead of DESTROY_CHANNEL, also when the writer has no room for it at
+    /// the close.
     #[test]
-    fn a_close_sends_the_due_reply_first_or_never() {
+    fn a_close_sends_all_that_was_queued_before_it() {
         use Act::*;
         for ring in [false, true] {
+            for full in [false, true] {
+                let acts = [
+                    Start,
+                    Post { real: true },
+                    Post { real: false },
+                    Post { real: true },
+                    TxFull(full),
+                    End { closes: true },
+                    Post { real: true },
+                ];
+                assert_eq!(
+                    run(ring, false, &acts).unwrap()[..2],
+                    [Wire::Update(1), Wire::Update(2)],
+                    "ring {ring}, writer full {full}"
+                );
+            }
+        }
+    }
+
+    /// A close that finds the subscriber between two polls leaves it a whole
+    /// one, whatever its source takes before that.
+    #[test]
+    fn a_close_between_two_polls_leaves_the_last_one() {
+        use Act::*;
+        let mut sim = Sim::new(false, false);
+        while sim.pc != Pc::DrainPoll {
+            sim.step().unwrap();
+        }
+        sim.act(Post { real: true }).unwrap();
+        sim.act(Post { real: false }).unwrap();
+        while sim.pc != Pc::Yield {
+            sim.step().unwrap();
+        }
+        sim.act(Start).unwrap();
+        sim.act(End { closes: false }).unwrap();
+        sim.act(Post { real: false }).unwrap();
+        sim.act(End { closes: false }).unwrap();
+        sim.run_idle().unwrap();
+        assert_eq!(sim.wire, [Wire::Update(1), Wire::Destroyed]);
+    }
+
+    /// The end a source made behind its last update goes out as the FINISH
+    /// when the server closes the op before either was sent.
+    #[test]
+    fn a_close_sends_the_finish_behind_the_updates() {
+        use Act::*;
+        assert_eq!(
+            run(
+                true,
+                false,
+                &[Start, Post { real: true }, Close, End { closes: false }]
+            )
+            .unwrap(),
+            [Wire::Update(1), Wire::Finish, Wire::Destroyed]
+        );
+        // The stream's end is found after the update was taken, so nothing
+        // tells it from one the close made.
+        assert_eq!(
+            run(
+                false,
+                false,
+                &[Start, Post { real: true }, Close, End { closes: false }]
+            )
+            .unwrap(),
+            [Wire::Update(1), Wire::Destroyed]
+        );
+        let taken = [
+            &[Start, Post { real: true }][..],
+            &[Run; 8],
+            &[Close, End { closes: false }],
+        ];
+        for ring in [false, true] {
             assert_eq!(
-                run(
-                    ring,
-                    false,
-                    &[Start, Post { real: true }, End { closes: false }]
-                )
-                .unwrap(),
+                run(ring, false, &taken.concat()).unwrap(),
+                [Wire::Update(1), Wire::Finish, Wire::Destroyed]
+            );
+        }
+    }
+
+    /// A STOP leaves one reply due, and a close after it does not make it
+    /// more.
+    #[test]
+    fn a_close_of_a_stopped_monitor_sends_the_one_due_reply() {
+        use Act::*;
+        for ring in [false, true] {
+            let acts = [
+                Start,
+                Post { real: true },
+                Post { real: true },
+                Stop,
+                End { closes: false },
+            ];
+            assert_eq!(
+                run(ring, false, &acts).unwrap(),
                 [Wire::Update(1), Wire::Destroyed]
             );
-            assert_eq!(
-                run(
-                    ring,
-                    false,
-                    &[
-                        Start,
-                        Post { real: true },
-                        TxFull(true),
-                        End { closes: false }
-                    ]
-                )
-                .unwrap(),
-                [Wire::Destroyed]
-            );
+        }
+    }
+
+    /// A close leaves an op that owes updates only while its window has
+    /// room: a client that never acknowledges ends it at the first settle.
+    #[test]
+    fn a_closed_op_out_of_window_is_dead() {
+        let steps = |inputs: &[TurnInput]| inputs.iter().fold(Turn::INITIAL, |t, &i| t.step(i));
+        let closed = [TurnInput::Start, TurnInput::Post, TurnInput::End];
+        assert_eq!(steps(&closed).phase(), Phase::Draining);
+        for (blocked, phase) in [(false, Phase::Draining), (true, Phase::Dead)] {
+            let settle = TurnInput::Settle {
+                holding: true,
+                blocked,
+            };
+            assert_eq!(steps(&[&closed[..], &[settle]].concat()).phase(), phase);
         }
     }
 

@@ -2539,6 +2539,21 @@ impl PlainMonitor {
         }
     }
 
+    fn sealer(&self) -> Option<Arc<dyn crate::server_native::shared_pv::SealQueue>> {
+        match &self.0 {
+            PlainMonitorKind::Ring(ring) => Some(ring.sealer()),
+            PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => None,
+        }
+    }
+
+    fn close(&mut self) {
+        match &mut self.0 {
+            PlainMonitorKind::Channel(rx) => rx.close(),
+            PlainMonitorKind::Upstream(up) => up.close(),
+            PlainMonitorKind::Ring(_) => {}
+        }
+    }
+
     fn queued(&self) -> usize {
         match &self.0 {
             PlainMonitorKind::Channel(rx) => rx.len(),
@@ -2619,6 +2634,30 @@ impl<T> MonitorStream<T> {
             Self::Ring(ring) => ring.report_into(stat),
             Self::Mapped { inner, .. } => inner.report_into(stat),
             Self::Channel(_) | Self::Upstream(_) => {}
+        }
+    }
+
+    /// What closes the op's own queue when the op ends; `None` for a stream
+    /// the server drains, which its reader closes ([`Self::close`]).
+    pub(crate) fn sealer(&self) -> Option<Arc<dyn crate::server_native::shared_pv::SealQueue>>
+    where
+        T: Send + 'static,
+    {
+        match self {
+            Self::Ring(ring) => Some(ring.sealer()),
+            Self::Mapped { inner, .. } => inner.sealer(),
+            Self::Channel(_) | Self::Upstream(_) => None,
+        }
+    }
+
+    /// Take nothing more into a stream the server drains, so its drain ends.
+    /// What it holds still comes. A ring's op does this ([`Self::sealer`]).
+    pub(crate) fn close(&mut self) {
+        match self {
+            Self::Channel(rx) => rx.close(),
+            Self::Upstream(up) => up.close(),
+            Self::Mapped { inner, .. } => inner.close(),
+            Self::Ring(_) => {}
         }
     }
 
@@ -2781,6 +2820,8 @@ pub struct UpstreamMonitor<T> {
     upstream: UpstreamSub<T>,
     /// Connect-time value delivered before the subscription's own events.
     seed: Option<T>,
+    /// Once closed, the subscription's events still to hand out.
+    left: Option<usize>,
 }
 
 /// A subscription's transform. `None` = this event marks nothing and is
@@ -2826,6 +2867,7 @@ impl<T> UpstreamMonitor<T> {
         Self {
             upstream: UpstreamSub::Db(sub, Box::new(map)),
             seed: None,
+            left: None,
         }
     }
 
@@ -2837,6 +2879,7 @@ impl<T> UpstreamMonitor<T> {
         Self {
             upstream: UpstreamSub::Pv(sub, Box::new(map)),
             seed: None,
+            left: None,
         }
     }
 
@@ -2848,18 +2891,43 @@ impl<T> UpstreamMonitor<T> {
 
     /// The seed still to hand out and the events queued behind it.
     fn held(&self) -> usize {
-        usize::from(self.seed.is_some())
-            + match &self.upstream {
-                UpstreamSub::Db(s, _) => s.npend(),
-                UpstreamSub::Pv(s, _) => s.npend(),
+        let queued = self.queued();
+        usize::from(self.seed.is_some()) + self.left.map_or(queued, |left| left.min(queued))
+    }
+
+    fn queued(&self) -> usize {
+        match &self.upstream {
+            UpstreamSub::Db(s, _) => s.npend(),
+            UpstreamSub::Pv(s, _) => s.npend(),
+        }
+    }
+
+    /// Hand out what is queued now and then end. The subscription goes on
+    /// queueing until it is dropped.
+    fn close(&mut self) {
+        if self.left.is_none() {
+            self.left = Some(self.queued());
+        }
+    }
+
+    /// Count off the next event; `false` when a closed subscription has none
+    /// left.
+    fn next_is_due(&mut self) -> bool {
+        match &mut self.left {
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
             }
+            None => true,
+        }
     }
 
     async fn recv(&mut self) -> Option<T> {
         if let Some(v) = self.seed.take() {
             return Some(v);
         }
-        loop {
+        while self.next_is_due() {
             let mapped = match &mut self.upstream {
                 UpstreamSub::Db(s, map) => map(s.recv_event().await?),
                 UpstreamSub::Pv(s, map) => map(s.recv_snapshot().await?),
@@ -2868,13 +2936,14 @@ impl<T> UpstreamMonitor<T> {
                 return Some(v);
             }
         }
+        None
     }
 
     fn try_recv(&mut self) -> Result<T, TryRecvError> {
         if let Some(v) = self.seed.take() {
             return Ok(v);
         }
-        loop {
+        while self.next_is_due() {
             let mapped = match &mut self.upstream {
                 UpstreamSub::Db(s, map) => map(s.try_recv_event().map_err(from_queue_err)?),
                 UpstreamSub::Pv(s, map) => map(s.try_recv_snapshot().map_err(from_queue_err)?),
@@ -2883,6 +2952,7 @@ impl<T> UpstreamMonitor<T> {
                 return Ok(v);
             }
         }
+        Err(TryRecvError::Disconnected)
     }
 }
 
@@ -3871,6 +3941,35 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
 mod tests {
     use super::*;
     use crate::server_native::shared_pv::{MonitorRing, SquashTail};
+
+    /// Closing a stream fed by a subscription keeps the seed and what was
+    /// queued, and takes nothing posted after it.
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_upstream_ends_after_what_it_held() {
+        use epics_base_rs::server::pv::{ProcessVariable, PvSubscription};
+        use epics_base_rs::types::EpicsValue;
+        for queued in [false, true] {
+            let pv = Arc::new(ProcessVariable::new("dut", EpicsValue::Long(0)));
+            let sub = PvSubscription::subscribe(pv.clone()).await.expect("sub");
+            let mut stream = MonitorStream::Upstream(
+                UpstreamMonitor::from_pv(sub, |snap| match snap.value {
+                    EpicsValue::Long(v) => Some(v),
+                    _ => None,
+                })
+                .with_seed(-1),
+            );
+            if queued {
+                pv.set(EpicsValue::Long(1));
+            }
+            stream.close();
+            pv.set(EpicsValue::Long(2));
+            let mut got = Vec::new();
+            while let Some(v) = stream.recv().await {
+                got.push(v);
+            }
+            assert_eq!(got, if queued { vec![-1, 1] } else { vec![-1] });
+        }
+    }
 
     /// Boundary, one case per lifecycle callback: every synchronous
     /// notification a source can override is contained at the

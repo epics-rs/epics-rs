@@ -143,8 +143,12 @@ pub type OnStartFn = Arc<dyn Fn(&SharedPV, bool) + Send + Sync>;
 struct MonitorQueueInner<T> {
     items: VecDeque<T>,
     limit: usize,
-    /// True once the producer side (SharedPV) signals no more data.
+    /// True once the producer side (SharedPV) signals no more data. Never set
+    /// after `sealed`.
     producer_done: bool,
+    /// The op this queue serves ended: the producer adds nothing more, its
+    /// own end included.
+    sealed: bool,
     /// The op's request mask, once the server adopted this queue.
     admission: Option<Admission<T>>,
     seat: Seat<T>,
@@ -224,6 +228,19 @@ struct MonitorQueueShared<T> {
     /// The MONITOR op this queue serves, which reports its depth and
     /// squashes (pvxs `maxQueue`/`nSquash`).
     stat: std::sync::OnceLock<Arc<super::peers::MonitorStat>>,
+}
+
+/// A ring's queue as the op it serves holds it.
+pub(crate) trait SealQueue: Send + Sync {
+    /// The op ended: queue nothing from now on. What is queued, the
+    /// producer's end included, stays for the reader.
+    fn seal(&self);
+}
+
+impl<T: Send> SealQueue for MonitorQueueShared<T> {
+    fn seal(&self) {
+        self.inner.lock().sealed = true;
+    }
 }
 
 /// Sender half of a per-subscriber queue. Held by `SharedPV::subscribers`.
@@ -330,6 +347,13 @@ impl<T> MonitorRing<T> {
     pub(crate) fn queued(&self) -> usize {
         self.shared.inner.lock().items.len()
     }
+
+    pub(crate) fn sealer(&self) -> Arc<dyn SealQueue>
+    where
+        T: Send + 'static,
+    {
+        self.shared.clone()
+    }
 }
 
 impl<T: SquashTail> MonitorRing<T> {
@@ -399,6 +423,7 @@ fn make_monitor_queue<T>(limit: usize) -> (MonitorOutbox<T>, MonitorRing<T>) {
             items: VecDeque::new(),
             limit,
             producer_done: false,
+            sealed: false,
             admission: None,
             seat: Seat::Free,
         }),
@@ -490,7 +515,7 @@ impl<T: SquashTail> MonitorOutbox<T> {
             return false;
         }
         let mut inner = self.shared.inner.lock();
-        if inner.producer_done {
+        if inner.producer_done || inner.sealed {
             // Producer already closed; keep outbox alive so Drop delivers the signal.
             return true;
         }
@@ -541,7 +566,9 @@ impl<T> Drop for MonitorOutbox<T> {
         // held in `SharedPV::subscribers` is still alive, so the
         // subscriber's inbox is not closed by an internal clone.
         if self.shared.producer_count.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.shared.inner.lock().producer_done = true;
+            let mut inner = self.shared.inner.lock();
+            inner.producer_done = !inner.sealed;
+            drop(inner);
             self.shared.reader.wake();
         }
     }

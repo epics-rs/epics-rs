@@ -861,8 +861,8 @@ pub(crate) fn decode_monitor_frame_into(
 /// An INIT's descriptor is returned with its IOID rather than stored, for
 /// the caller to store only while the op is still registered: pvxs stores
 /// nothing for an IOID with no op (`clientget.cpp:445-456`). The
-/// introspection entry is dropped on MONITOR FINISH here, and on any op's
-/// teardown via `ServerConn::unregister_ioid`.
+/// introspection entry is dropped on MONITOR FINISH here, and with the op's
+/// slot (`Circuit::forget_ioid`).
 ///
 /// On any parse difficulty the frame payload is left untouched — the per-op
 /// decoder will then surface a precise error rather than this masking it.

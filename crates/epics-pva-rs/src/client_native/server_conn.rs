@@ -116,8 +116,10 @@ pub struct ConnConfig {
 /// `Monitor` — a BOUNDED, tail-squashing backlog.
 ///
 /// An entry holds its IOID from `claim_ioid` until the op's owner releases
-/// it (`forget_ioid`) or the circuit ends: the owner releases by number, so
-/// a number freed earlier could be claimed by a new op that release ends.
+/// it (`Circuit::forget_ioid`), or until [`RetiredOps`] does for an op
+/// released with a reply on its way, or the circuit ends: the owner releases
+/// by number, so a number freed earlier could be claimed by a new op that
+/// release ends.
 ///
 /// The bound belongs to MONITOR alone. Every other slot answers a request
 /// the client itself sent, so its frame count is fixed by the op; a
@@ -145,6 +147,22 @@ pub(crate) enum IoidSlot {
     /// An op its channel's end took (`end_sid`): routes nothing, as pvxs
     /// erases the op from `opByIOID` (`client.cpp:198-203`).
     Ended,
+    /// An op its owner released while a reply was on its way, in
+    /// [`RetiredOps`]: routes nothing either.
+    Retired,
+}
+
+impl IoidSlot {
+    /// Whether a reply may be on its way. For an `Ended` op nothing here
+    /// tells.
+    fn may_be_answered(&self) -> bool {
+        match self {
+            Self::Gpr(op) => !matches!(op.state, GprState::Idle | GprState::Done),
+            Self::Info(to) => to.is_some(),
+            Self::Monitor(_) | Self::Ended => true,
+            Self::Retired => false,
+        }
+    }
 }
 
 /// A GET, PUT or RPC op as its replies find it: pvxs `GPROp::state`
@@ -1463,6 +1481,7 @@ impl ServerConn {
             ioid_to_cmd,
             op_introspection,
             chan_stats,
+            retired: Mutex::default(),
             fence: DeliveryFence::new(),
         });
         let circuit = ReaderCircuit(Arc::clone(&shared));
@@ -1611,7 +1630,7 @@ impl ServerConn {
 
         // Heartbeat task
         let hb_clock = liveness_clock.clone();
-        let outbox_hb = outbox;
+        let circuit_hb = Arc::clone(&shared);
         let out_order_hb = out_order.clone();
         reactor.spawn(async move {
             // pvxs clientconn.cpp:163-165: echo interval = max(1, min(15, tcpTimeout * 3/8))
@@ -1619,7 +1638,7 @@ impl ServerConn {
             tick.tick().await; // skip first immediate tick
             loop {
                 tokio::select! {
-                    _ = outbox_hb.ended.cancelled() => break,
+                    _ = circuit_hb.outbox.ended.cancelled() => break,
                     _ = tick.tick() => {
                         // Heartbeat probe = application CMD_ECHO with an
                         // empty payload, matching pvxs clientconn.cpp:494
@@ -1637,10 +1656,7 @@ impl ServerConn {
                         } else {
                             ByteOrder::Little
                         };
-                        let h = PvaHeader::application(false, order_hb, Command::Echo.code(), 0);
-                        let mut bytes = Vec::with_capacity(8);
-                        h.write_into(&mut bytes);
-                        if !outbox_hb.send(bytes) {
+                        if !circuit_hb.send_echo(order_hb) {
                             break;
                         }
                     }
@@ -2041,7 +2057,7 @@ impl ServerConn {
 
     pub fn unregister_ioid(&self, ioid: u32) {
         self.take_binding(ioid);
-        self.forget_ioid(ioid);
+        self.circuit.forget_ioid(ioid);
     }
 
     /// End the op on `ioid` on the server's last reply: forget it, and send
@@ -2051,7 +2067,7 @@ impl ServerConn {
         if let Some(sid) = self.take_binding(ioid) {
             let _ = self.send_for_channel_sync(sid, self.destroy_request(sid, ioid));
         }
-        self.forget_ioid(ioid);
+        self.circuit.forget_ioid(ioid);
     }
 
     /// End the op on `ioid` any other way: forget it, and send the
@@ -2061,7 +2077,7 @@ impl ServerConn {
         if let Some(sid) = self.take_binding(ioid) {
             let _ = self.while_sid_live(sid, |_| self.send_sync(self.destroy_request(sid, ioid)));
         }
-        self.forget_ioid(ioid);
+        self.circuit.forget_ioid(ioid);
     }
 
     /// The SID `ioid` was still bound to, unbinding it: `None` once the
@@ -2070,16 +2086,6 @@ impl ServerConn {
     /// Both ends send only on `Some`, and the first end takes the binding.
     fn take_binding(&self, ioid: u32) -> Option<u32> {
         self.circuit.ioid_to_sid.take(ioid)
-    }
-
-    fn forget_ioid(&self, ioid: u32) {
-        self.circuit.by_ioid.remove(&ioid);
-        self.circuit.ioid_to_cmd.remove(&ioid);
-        // Drop the reader-captured introspection for this op. The reader is
-        // otherwise the only mutator (insert on INIT, remove on MONITOR
-        // FINISH); this covers GET/PUT/RPC and any op torn down before a
-        // FINISH so the map cannot leak across the op's lifetime.
-        self.circuit.op_introspection.remove(&ioid);
     }
 
     fn destroy_request(&self, sid: u32, ioid: u32) -> Vec<u8> {
@@ -2379,8 +2385,8 @@ struct Circuit {
     /// INIT response (Get/Put/Monitor → the single descriptor). The reader consults it to value-flatten 0xFD/0xFE markers
     /// embedded in an `any` DATA value (see
     /// [`flatten_type_cache_markers`](crate::client_native::decode::flatten_type_cache_markers)).
-    /// Inserted on INIT, dropped on MONITOR FINISH and on
-    /// [`ServerConn::unregister_ioid`]. The connection's single 0xFD/0xFE type-
+    /// Inserted on INIT, dropped on MONITOR FINISH and with the op's slot
+    /// ([`Self::forget_ioid`], [`Self::retired`]). The connection's single 0xFD/0xFE type-
     /// cache lives reader-task-local (`reader_type_cache`) — there is no
     /// shared decode-time cache, so per-op decoders never race over it.
     op_introspection: Arc<DashMap<u32, crate::pvdata::FieldDesc>>,
@@ -2394,6 +2400,7 @@ struct Circuit {
     /// aggregate — the per-channel counters are a subset, exactly as pvxs
     /// keeps both `Connection::statTx` and `Channel::statTx`.
     chan_stats: Arc<DashMap<u32, Arc<ChanStat>>>,
+    retired: Mutex<RetiredOps>,
     /// Hands the monitor updates the reader routes to their subscriptions,
     /// and holds each reply until the updates routed before it are handed on.
     fence: Arc<DeliveryFence>,
@@ -2428,18 +2435,107 @@ impl Circuit {
         self.ioid_to_cmd.clear();
         self.op_introspection.clear();
         self.chan_stats.clear();
+        self.retired.lock().ops.clear();
         self.fence.flush();
     }
 
     /// Keeps the type an op's INIT reply declared, for the op's owner to
-    /// release. Stored under the slot's guard: `forget_ioid` removes the slot
-    /// before the type, so one stored here is removed with it.
+    /// release. Stored under the slot's guard, as [`Self::forget_ioid`]
+    /// removes it.
     fn keep_introspection(&self, ioid: u32, desc: crate::pvdata::FieldDesc) {
         if let Some(slot) = self.by_ioid.get(&ioid)
-            && !matches!(*slot, IoidSlot::Ended)
+            && !matches!(*slot, IoidSlot::Ended | IoidSlot::Retired)
         {
             self.op_introspection.insert(ioid, desc);
         }
+    }
+
+    /// Release the op on `ioid` for its owner, whose DESTROY_REQUEST, or its
+    /// channel's DESTROY_CHANNEL, is queued by now. One that kept its type
+    /// and may be answered yet is retired.
+    fn forget_ioid(&self, ioid: u32) {
+        self.ioid_to_cmd.remove(&ioid);
+        let dashmap::Entry::Occupied(mut op) = self.by_ioid.entry(ioid) else {
+            return;
+        };
+        if matches!(op.get(), IoidSlot::Retired) {
+            return;
+        }
+        // Its waiter wakes with the table unlocked.
+        let _op = if op.get().may_be_answered() && self.op_introspection.contains_key(&ioid) {
+            let was = op.insert(IoidSlot::Retired);
+            drop(op);
+            let mut retired = self.retired.lock();
+            if let Some(oldest) = retired.push(ioid) {
+                self.release_retired(oldest);
+            }
+            was
+        } else {
+            self.op_introspection.remove(&ioid);
+            op.remove()
+        };
+    }
+
+    fn release_retired(&self, ioid: u32) {
+        self.op_introspection.remove(&ioid);
+        self.by_ioid.remove(&ioid);
+    }
+
+    /// Queue the heartbeat's ECHO. Counted first, so an op retired in
+    /// between waits for the next one's answer.
+    fn send_echo(&self, order: ByteOrder) -> bool {
+        self.retired.lock().echoes_sent += 1;
+        let mut echo = Vec::with_capacity(PvaHeader::SIZE);
+        PvaHeader::application(false, order, Command::Echo.code(), 0).write_into(&mut echo);
+        self.outbox.send(echo)
+    }
+
+    /// The server answered an ECHO, behind every reply it had queued.
+    fn echo_answered(&self) {
+        let mut retired = self.retired.lock();
+        if retired.echoes_answered < retired.echoes_sent {
+            retired.echoes_answered += 1;
+        }
+        while let Some(ioid) = retired.pop_answered() {
+            self.release_retired(ioid);
+        }
+    }
+}
+
+/// The ops released while a reply was on its way. That reply is read for the
+/// type definitions the circuit's later replies may name (`0xFD` in an `any`)
+/// and dropped, so each op keeps its type in `op_introspection`, and its slot
+/// with it, until the server answers an ECHO sent behind the op's
+/// DESTROY_REQUEST: what crossed that request came before this answer.
+#[derive(Default)]
+struct RetiredOps {
+    echoes_sent: u64,
+    echoes_answered: u64,
+    /// Oldest first, each with the ECHOs sent before its end.
+    ops: VecDeque<(u32, u64)>,
+}
+
+impl RetiredOps {
+    /// Also what ends an op on a server that answers no ECHO.
+    const BOUND: usize = 1024;
+
+    /// Adds an op, returning the one it takes the place of: the oldest,
+    /// whose reply has had the longest to arrive.
+    fn push(&mut self, ioid: u32) -> Option<u32> {
+        let oldest = if self.ops.len() == Self::BOUND {
+            self.ops.pop_front()
+        } else {
+            None
+        };
+        self.ops.push_back((ioid, self.echoes_sent));
+        oldest.map(|(ioid, _)| ioid)
+    }
+
+    fn pop_answered(&mut self) -> Option<u32> {
+        let answered = self.echoes_answered;
+        self.ops
+            .pop_front_if(|(_, sent_before)| *sent_before < answered)
+            .map(|(ioid, _)| ioid)
     }
 }
 
@@ -2601,6 +2697,9 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
     // validation commands have real handlers, which the reader runs
     // (`handle_validation_frame`) before a frame reaches this router.
     if !is_op_reply(cmd) {
+        if cmd == Command::Echo.code() {
+            circuit.echo_answered();
+        }
         let listed = matches!(
             Command::from_code(cmd),
             Some(
@@ -2656,7 +2755,7 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
     // Before the command check, as pvxs finds no op to check it against.
     match entry.value() {
         IoidSlot::Gpr(op) if op.state == GprState::Done => return Ok(()),
-        IoidSlot::Ended => return Ok(()),
+        IoidSlot::Ended | IoidSlot::Retired => return Ok(()),
         _ => {}
     }
     // verify the incoming frame's command matches the
@@ -2697,7 +2796,7 @@ fn route_frame(frame: Frame, peer: SocketAddr, circuit: &Circuit) -> Result<(), 
             sink.push(frame);
             return Ok(());
         }
-        IoidSlot::Ended => None,
+        IoidSlot::Ended | IoidSlot::Retired => None,
     };
     drop(entry);
     if let Some(to) = recipient {
@@ -3667,6 +3766,7 @@ pub(crate) mod tests {
             ioid_to_cmd: Arc::default(),
             op_introspection: Arc::default(),
             chan_stats: Arc::default(),
+            retired: Mutex::default(),
             fence: DeliveryFence::new(),
         };
         (circuit, wire)
@@ -6533,6 +6633,167 @@ pub(crate) mod tests {
             circuit.op_introspection.is_empty(),
             "an ended op's was kept"
         );
+    }
+
+    /// An op on `ioid` whose INIT reply declared an `any`.
+    fn hold_typed(circuit: &Circuit, ioid: u32, slot: IoidSlot) {
+        circuit.by_ioid.insert(ioid, slot);
+        circuit
+            .op_introspection
+            .insert(ioid, crate::pvdata::FieldDesc::Variant);
+    }
+
+    fn gpr_in(state: GprState) -> IoidSlot {
+        IoidSlot::Gpr(GprOp {
+            state,
+            ..GprOp::new(false, ReplyTo::Armed(None))
+        })
+    }
+
+    fn echo_answer(circuit: &Circuit) {
+        let header = PvaHeader::application(true, ByteOrder::Little, Command::Echo.code(), 0);
+        let payload = Vec::new().into();
+        route_frame(Frame { header, payload }, ROUTER_PEER, circuit).expect("an ECHO routes");
+    }
+
+    /// The IOIDs `circuit` holds, all of them with their op's type.
+    fn held_ioids(circuit: &Circuit) -> Vec<u32> {
+        let mut held: Vec<u32> = circuit.by_ioid.iter().map(|e| *e.key()).collect();
+        held.sort_unstable();
+        let mut typed: Vec<u32> = circuit.op_introspection.iter().map(|e| *e.key()).collect();
+        typed.sort_unstable();
+        assert_eq!(held, typed);
+        held
+    }
+
+    /// A released op is kept only if it holds a type and may be answered yet.
+    #[test]
+    fn only_an_op_that_may_be_answered_is_retired() {
+        let monitor = |circuit: &Circuit| {
+            let sink =
+                crate::client_native::monitor_queue::MonitorSink::new(1, false, &circuit.fence);
+            IoidSlot::Monitor(sink.0)
+        };
+        let (circuit, _) = fresh_router();
+        for (ioid, slot) in [
+            (1, gpr_in(GprState::Exec)),
+            (2, gpr_in(GprState::GetOPut)),
+            (3, monitor(&circuit)),
+            (4, IoidSlot::Ended),
+            (5, gpr_in(GprState::Idle)),
+            (6, gpr_in(GprState::Done)),
+        ] {
+            hold_typed(&circuit, ioid, slot);
+        }
+        circuit.by_ioid.insert(7, gpr_in(GprState::Exec));
+        circuit.by_ioid.insert(8, monitor(&circuit));
+        for ioid in 1..=8 {
+            circuit.forget_ioid(ioid);
+        }
+        assert_eq!(held_ioids(&circuit), [1, 2, 3, 4]);
+        circuit.forget_ioid(1);
+        assert_eq!(held_ioids(&circuit), [1, 2, 3, 4], "released twice");
+        circuit.end();
+        assert!(held_ioids(&circuit).is_empty());
+    }
+
+    /// An ECHO sent before an op's end says nothing of the replies sent
+    /// before the server read that end.
+    #[test]
+    fn a_retired_op_ends_on_the_answer_to_an_echo_behind_it() {
+        let (circuit, _) = fresh_router();
+        let retire = |ioid| {
+            hold_typed(&circuit, ioid, gpr_in(GprState::Exec));
+            circuit.forget_ioid(ioid);
+        };
+        echo_answer(&circuit);
+        retire(1);
+        assert!(circuit.send_echo(ByteOrder::Little));
+        retire(2);
+        retire(3);
+        assert!(circuit.send_echo(ByteOrder::Little));
+        retire(4);
+        assert_eq!(held_ioids(&circuit), [1, 2, 3, 4]);
+        echo_answer(&circuit);
+        assert_eq!(held_ioids(&circuit), [2, 3, 4]);
+        echo_answer(&circuit);
+        assert_eq!(held_ioids(&circuit), [4]);
+        echo_answer(&circuit);
+        assert_eq!(held_ioids(&circuit), [4], "an ECHO nobody asked for");
+        assert!(circuit.send_echo(ByteOrder::Little));
+        echo_answer(&circuit);
+        assert!(held_ioids(&circuit).is_empty());
+    }
+
+    /// A server that answers no ECHO makes the client keep no more than the
+    /// bound, the newest.
+    #[test]
+    fn the_oldest_retired_op_ends_past_the_bound() {
+        let (circuit, _) = fresh_router();
+        let bound = RetiredOps::BOUND as u32;
+        for ioid in 0..bound {
+            hold_typed(&circuit, ioid, gpr_in(GprState::Exec));
+            circuit.forget_ioid(ioid);
+        }
+        assert_eq!(held_ioids(&circuit), Vec::from_iter(0..bound));
+        hold_typed(&circuit, bound, gpr_in(GprState::Exec));
+        circuit.forget_ioid(bound);
+        assert_eq!(held_ioids(&circuit), Vec::from_iter(1..=bound));
+    }
+
+    /// On a live circuit the heartbeat's ECHO is the one that ends a retired
+    /// op, whose IOID no other op gets before.
+    // RTEMS-EXEC-MODEL-ALLOW(1): checked - runs and passes in the exec-backend
+    // suite (hand-built test runtime, mock TCP server).
+    #[tokio::test]
+    async fn a_retired_op_holds_its_ioid_until_the_heartbeat_is_answered() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (conn, mut sock) = validated_circuit().await;
+        let _channel = register(&conn, 1, &ChanStat::new("X"));
+        let codec = crate::codec::PvaCodec { big_endian: false };
+        let (ioid, _replies) = conn.register_ioid_stream(1, Command::Get.code());
+        conn.send_for_channel_sync(1, codec.build_get(1, ioid))
+            .unwrap();
+        conn.circuit
+            .keep_introspection(ioid, crate::pvdata::FieldDesc::Variant);
+        conn.cancel_op(ioid);
+
+        let claim_again = || {
+            conn.next_ioid.store(ioid, Ordering::Relaxed);
+            let (next, _replies) = conn.register_ioid_stream(1, Command::Get.code());
+            conn.unregister_ioid(next);
+            next
+        };
+        assert_ne!(claim_again(), ioid);
+
+        let LivenessClock::Manual(clock) = &conn.liveness_clock else {
+            panic!("a validated circuit runs on a manual clock");
+        };
+        tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+            // The first tick is immediate, and skipped.
+            while clock.ticks().len() < 2 {
+                tokio::task::yield_now().await;
+            }
+            clock.advance(Duration::from_secs(15));
+            let mut header = [0u8; PvaHeader::SIZE];
+            loop {
+                sock.read_exact(&mut header).await.unwrap();
+                let len = u32::from_le_bytes(header[4..].try_into().unwrap());
+                sock.read_exact(&mut vec![0; len as usize]).await.unwrap();
+                if header[3] == Command::Echo.code() {
+                    break;
+                }
+            }
+            assert_ne!(claim_again(), ioid);
+            header[2] |= HeaderFlags::SERVER;
+            sock.write_all(&header).await.unwrap();
+            while claim_again() != ioid {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the answered heartbeat ended no retired op");
+        assert!(held_ioids(&conn.circuit).is_empty());
     }
 
     /// A reply settles once the monitor frame its connection routed before

@@ -15,7 +15,12 @@ use tokio::sync::oneshot;
 
 use epics_pva_rs::client_native::ops_v2::{Pauser, SubscriptionHandle};
 use epics_pva_rs::proto::{BitSet, Command, Status, WriteExt};
-use epics_pva_rs::pvdata::encode::encode_type_desc;
+use epics_pva_rs::pvdata::encode::{
+    EncodeTypeCache, encode_pv_field, encode_type_desc, encode_type_desc_cached,
+};
+use epics_pva_rs::pvdata::{
+    FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, VariantValue,
+};
 use fact_budget::FACT_BUDGET;
 
 use crate::an_unanswered_op_is_destroyed::{
@@ -298,6 +303,146 @@ async fn ops_end_around_their_last_reply(replies: Vec<Reply>, sent: usize, end: 
     assert!(!seen.contains(&Seen::Circuit), "reconnected: {seen:?}");
 }
 
+/// The types an `any` holds here. Each has the one before it for a field.
+const ANY_TYPES: usize = 4;
+
+fn any_value(ty: usize) -> (FieldDesc, PvField) {
+    let mut fields = vec![("n".to_string(), FieldDesc::Scalar(ScalarType::Int))];
+    let mut value = PvStructure::new(&format!("any{ty}"));
+    value.set("n", PvField::Scalar(ScalarValue::Int(ty as i32)));
+    if ty > 0 {
+        let (inner, inner_value) = any_value(ty - 1);
+        fields.push(("inner".to_string(), inner));
+        value.set("inner", inner_value);
+    }
+    let desc = FieldDesc::Structure {
+        struct_id: format!("any{ty}"),
+        fields: fields.into(),
+    };
+    (desc, PvField::Structure(value))
+}
+
+/// The server's side of one circuit whose PV holds an `any`: it defines each
+/// type once, in the first value it sends with it, as pvAccessCPP does
+/// (`introspectionRegistry.cpp:70-101`).
+#[derive(Default)]
+struct AnyServer(EncodeTypeCache);
+
+impl AnyServer {
+    fn init(cmd: Command, ioid: u32) -> Poke {
+        let holder = FieldDesc::Structure {
+            struct_id: "holder".into(),
+            fields: vec![("value".into(), FieldDesc::Variant)].into(),
+        };
+        let mut body = Vec::new();
+        Status::ok().write_into(ORDER, &mut body);
+        encode_type_desc(&holder, ORDER, &mut body);
+        op_reply(cmd, ioid, 0x08, &body)
+    }
+
+    fn value(&mut self, cmd: Command, ioid: u32, ty: usize) -> Poke {
+        let mut body = Vec::new();
+        if cmd == Command::Get {
+            Status::ok().write_into(ORDER, &mut body);
+        }
+        let mut changed = BitSet::new();
+        changed.set(1);
+        body.extend_from_slice(&changed.encode(ORDER));
+        let (desc, value) = any_value(ty);
+        encode_type_desc_cached(&desc, ORDER, &mut self.0, &mut body);
+        encode_pv_field(&value, &desc, ORDER, &mut body);
+        if cmd == Command::Monitor {
+            body.extend_from_slice(&BitSet::new().encode(ORDER));
+        }
+        op_reply(cmd, ioid, 0x00, &body)
+    }
+}
+
+/// An op on the `any`: a monitor, or a GET whose exec is out.
+#[derive(Debug, Clone)]
+struct AnyOp {
+    cmd: Command,
+    /// What the server sent it before its caller ended it, and behind that.
+    before: Vec<usize>,
+    late: Vec<usize>,
+}
+
+fn any_op() -> impl Strategy<Value = AnyOp> {
+    let types = || prop::collection::vec(0..ANY_TYPES, 0..3);
+    prop_oneof![
+        (types(), types()).prop_map(|(before, late)| AnyOp {
+            cmd: Command::Monitor,
+            before,
+            late,
+        }),
+        prop::option::of(0..ANY_TYPES).prop_map(|late| AnyOp {
+            cmd: Command::Get,
+            before: Vec::new(),
+            late: late.into_iter().collect(),
+        }),
+    ]
+}
+
+/// Ends `ops` on one circuit, their late values reaching the client in the
+/// order `mix` puts them in, then reads each type of `then` on that circuit.
+async fn late_values_define_types(ops: Vec<AnyOp>, mix: Vec<usize>, then: Vec<usize>) {
+    let mut rig = Rig::start().await;
+    let client = rig.client.clone();
+    let mut server = AnyServer::default();
+    let mut late = Vec::new();
+    for op in ops {
+        let mut monitor = None;
+        let mut get = None;
+        if op.cmd == Command::Monitor {
+            let handle = client.pvmonitor_handle(PV, |_, _| {}, |_| {}).await;
+            monitor = Some(handle.expect("subscribe"));
+        } else {
+            let client = client.clone();
+            get = Some(tokio::spawn(async move { client.pvget(PV).await }));
+        }
+        let ioid = rig.opened("op", op.cmd).await;
+        rig.poke(AnyServer::init(op.cmd, ioid));
+        assert_eq!(rig.next("exec").await, Seen::Exec { ioid });
+        for ty in op.before {
+            rig.poke(server.value(op.cmd, ioid, ty));
+        }
+        assert_eq!(rig.until_quiet("before the end").await, []);
+        drop(monitor);
+        if let Some(get) = get {
+            get.abort();
+            assert!(get.await.unwrap_err().is_cancelled());
+        }
+        rig.assert_destroyed_once("the ended op", ioid).await;
+        late.push(op.late.into_iter().map(move |ty| (op.cmd, ioid, ty)));
+    }
+    for at in mix {
+        let at = at % late.len();
+        if let Some((cmd, ioid, ty)) = late[at].next() {
+            rig.poke(server.value(cmd, ioid, ty));
+        }
+    }
+    for ty in then {
+        let mut get = std::pin::pin!(client.pvget(PV));
+        let got = loop {
+            tokio::select! {
+                got = &mut get => break got,
+                seen = rig.next("the next GET") => match seen {
+                    Seen::Init { ioid, .. } => rig.poke(AnyServer::init(Command::Get, ioid)),
+                    Seen::Exec { ioid } => rig.poke(server.value(Command::Get, ioid, ty)),
+                    lost => panic!("the next GET, of type {ty}: {lost:?}"),
+                },
+            }
+        };
+        let (desc, value) = any_value(ty);
+        let Ok(PvField::Structure(got)) = got else {
+            panic!("the next GET, of type {ty}: {got:?}");
+        };
+        let desc = Some(desc);
+        let any = PvField::Variant(Box::new(VariantValue { desc, value }));
+        assert_eq!(got.get_field("value"), Some(&any));
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(48))]
 
@@ -325,5 +470,14 @@ proptest! {
         end in prop_oneof![Just(End::Stop), Just(End::Drop), Just(End::Leave)],
     ) {
         block_on(ops_end_around_their_last_reply(replies, sent, end));
+    }
+
+    #[test]
+    fn a_late_value_defines_its_types_for_the_circuit(
+        ops in prop::collection::vec(any_op(), 1..5),
+        mix in prop::collection::vec(0..60usize, 8),
+        then in prop::collection::vec(0..ANY_TYPES, 1..5),
+    ) {
+        block_on(late_values_define_types(ops, mix, then));
     }
 }

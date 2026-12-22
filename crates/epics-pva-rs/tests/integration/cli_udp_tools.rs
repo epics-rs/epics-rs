@@ -350,6 +350,40 @@ fn mshim_sends_each_group_with_its_own_ttl() {
 }
 
 #[test]
+fn mshim_tells_once_that_a_destinations_interface_is_down() {
+    let listen = named_port::HeldPort::udp();
+    let after = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind the last destination");
+    let after_port = after.local_addr().expect("bound").port();
+    let mut tool = Tool::listening(
+        env!("CARGO_BIN_EXE_mshim-rs"),
+        &[
+            "-L",
+            &format!("127.0.0.1:{}", listen.port),
+            "-F",
+            "239.255.76.5:9@192.0.2.7",
+            "-F",
+            "239.255.76.6:9@192.0.2.8",
+            "-F",
+            &format!("127.0.0.1:{after_port}"),
+        ],
+    );
+    let client = client();
+    for guid in 0..3 {
+        client
+            .send_to(&beacon(guid), (Ipv4Addr::LOCALHOST, listen.port))
+            .expect("send");
+        forwarded(&after);
+    }
+    tool.child.kill().expect("end the tool");
+    let lines: Vec<String> = tool.lines.iter().collect();
+    for (group, iface) in [("239.255.76.5", "192.0.2.7"), ("239.255.76.6", "192.0.2.8")] {
+        let told = format!("forward to {group}:9: not by interface {iface}: ");
+        let told = lines.iter().filter(|l| l.contains(&told)).count();
+        assert_eq!(told, 1, "{lines:#?}");
+    }
+}
+
+#[test]
 fn mshim_takes_the_servers_broadcast_port_before_the_clients() {
     let first_listen = |env: &[(&str, &str)]| {
         let tool = Tool::listening_with_env(

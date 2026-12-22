@@ -21,15 +21,18 @@
 //! `@iface` accepts either an interface name (`eth0`) or that
 //! interface's IPv4 address; on the listen side it scopes the
 //! multicast group join, on the forward side it selects the outbound
-//! multicast interface. `,ttl#` sets `IP_MULTICAST_TTL` on forwarded
-//! multicast packets.
+//! multicast interface: while that one is down nothing is sent to the
+//! destination, where pvxs sends by another. `,ttl#` sets
+//! `IP_MULTICAST_TTL` on forwarded multicast packets.
 
 #[cfg(tokio_backend)]
 use std::collections::HashSet;
 #[cfg(tokio_backend)]
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 #[cfg(tokio_backend)]
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+#[cfg(tokio_backend)]
+use std::time::{Duration, Instant};
 
 #[cfg(tokio_backend)]
 use clap::Parser;
@@ -140,7 +143,12 @@ fn parse_endpoint(s: &str, default_port: u16) -> Result<Endpoint, String> {
     if port == 0 {
         return Err("non-zero port number required".into());
     }
-    let iface = epics_pva_rs::config::IfaceMap::current().normalize((ip, port).into(), iface);
+    // An address no interface holds stays, for `ForwardTarget` to refuse.
+    let iface = iface.map(|named| {
+        epics_pva_rs::config::IfaceMap::current()
+            .normalize((ip, port).into(), Some(named.clone()))
+            .unwrap_or(named)
+    });
     Ok(Endpoint {
         ip,
         port,
@@ -199,8 +207,49 @@ fn listen(manager: &UdpManager, ep: &Endpoint, out: &Arc<Forwarder>) -> std::io:
 struct ForwardTarget {
     addr: SocketAddr,
     ttl: Option<u32>,
-    iface_v4: Option<Ipv4Addr>,
+    iface: Option<String>,
     socket: UdpSocket,
+    egress: Mutex<Egress>,
+}
+
+#[cfg(tokio_backend)]
+struct Egress {
+    /// Of the interface named, `None` while it is down.
+    iface_v4: Option<Ipv4Addr>,
+    looked_up: Instant,
+    ttl_refused: Outage,
+    not_sent: Outage,
+}
+
+/// A failure that is told when it begins, not for each datagram.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Outage(bool);
+
+#[cfg(tokio_backend)]
+impl Outage {
+    fn note(&mut self, result: std::io::Result<()>, what: std::fmt::Arguments<'_>) {
+        let known = std::mem::replace(&mut self.0, result.is_err());
+        if let (Err(e), false) = (result, known) {
+            epics_libcom_rs::stderr_println!("mshim-rs: {what}: {e}");
+        }
+    }
+}
+
+/// How old pvxs lets its `IfaceMap` grow (`evhelper.cpp:757`).
+#[cfg(tokio_backend)]
+const IFACES_KEPT: Duration = Duration::from_secs(15);
+/// The same for a destination that nothing is sent to until its interface is
+/// back.
+#[cfg(tokio_backend)]
+const IFACES_KEPT_IN_OUTAGE: Duration = Duration::from_secs(1);
+
+#[cfg(tokio_backend)]
+fn iface_v4(named: &str) -> Option<Ipv4Addr> {
+    let ifmap = epics_pva_rs::config::IfaceMap::current();
+    let name = named.parse().ok().and_then(|held| ifmap.name_of_v4(held));
+    let v4 = ifmap.address_of_v4(name.unwrap_or(named));
+    (!v4.is_unspecified()).then_some(v4)
 }
 
 #[cfg(tokio_backend)]
@@ -211,38 +260,60 @@ impl ForwardTarget {
         Ok(Self {
             addr: (ep.ip, ep.port).into(),
             ttl: ep.ttl,
-            // The wildcard when it names none that resolves (warned about
-            // at parse, as pvxs does).
-            iface_v4: ep
-                .iface
-                .as_deref()
-                .map(|n| epics_pva_rs::config::IfaceMap::current().address_of_v4(n)),
+            iface: ep.iface.clone(),
             socket,
+            egress: Mutex::new(Egress {
+                iface_v4: ep.iface.as_deref().and_then(iface_v4),
+                looked_up: Instant::now(),
+                ttl_refused: Outage::default(),
+                not_sent: Outage::default(),
+            }),
         })
     }
 
-    /// Sets the multicast options every time, as pvxs `mcast_prep_sendto`
-    /// does: the interface may have gone and come back since.
+    /// The lock is held until the datagram is out: another listener's would
+    /// take the interface it sets.
     fn send(&self, frame: &[u8]) {
-        if self.addr.ip().is_multicast() {
-            let socket = SockRef::from(&self.socket);
-            if let Err(e) = socket.set_multicast_ttl_v4(self.ttl.unwrap_or(1)) {
-                epics_libcom_rs::stderr_println!(
-                    "mshim-rs: set multicast ttl for {}: {e}",
-                    self.addr
-                );
-            }
-            let iface = self.iface_v4.unwrap_or(Ipv4Addr::UNSPECIFIED);
-            if let Err(e) = socket.set_multicast_if_v4(&iface) {
-                epics_libcom_rs::stderr_println!(
-                    "mshim-rs: set multicast iface for {}: {e}",
-                    self.addr
-                );
-            }
+        let mut egress = self.egress.lock().unwrap_or_else(PoisonError::into_inner);
+        let sent = self
+            .prepare(&mut egress)
+            .and_then(|()| self.socket.send_to(frame, self.addr).map(drop));
+        egress
+            .not_sent
+            .note(sent, format_args!("forward to {}", self.addr));
+    }
+
+    /// Sets the multicast options every time, as pvxs `mcast_prep_sendto`
+    /// does: the interface may have gone and come back since. An error is the
+    /// interface's, and the datagram must not leave by another.
+    fn prepare(&self, egress: &mut Egress) -> std::io::Result<()> {
+        if !self.addr.ip().is_multicast() {
+            return Ok(());
         }
-        if let Err(e) = self.socket.send_to(frame, self.addr) {
-            epics_libcom_rs::stderr_println!("mshim-rs: forward to {}: {e}", self.addr);
+        let socket = SockRef::from(&self.socket);
+        egress.ttl_refused.note(
+            socket.set_multicast_ttl_v4(self.ttl.unwrap_or(1)),
+            format_args!("set multicast ttl for {}", self.addr),
+        );
+        let Some(named) = &self.iface else {
+            return Ok(());
+        };
+        let kept = if egress.not_sent.0 {
+            IFACES_KEPT_IN_OUTAGE
+        } else {
+            IFACES_KEPT
+        };
+        if egress.looked_up.elapsed() >= kept {
+            egress.iface_v4 = iface_v4(named);
+            egress.looked_up = Instant::now();
         }
+        let refused = |why: &dyn std::fmt::Display| {
+            std::io::Error::other(format!("not by interface {named}: {why}"))
+        };
+        let v4 = egress
+            .iface_v4
+            .ok_or_else(|| refused(&"it is not up or has no IPv4 address"))?;
+        socket.set_multicast_if_v4(&v4).map_err(|e| refused(&e))
     }
 }
 
@@ -420,7 +491,8 @@ async fn main() {
         if let Some(t) = tgt.ttl {
             extras.push(format!("ttl={t}"));
         }
-        if let Some(i) = tgt.iface_v4 {
+        if let Some(i) = &tgt.iface {
+            let i = iface_v4(i).map_or_else(|| i.clone(), |v4| v4.to_string());
             extras.push(format!("iface={i}"));
         }
         if extras.is_empty() {
@@ -570,6 +642,72 @@ mod tests {
     #[test]
     fn parse_endpoint_rejects_empty_iface() {
         assert!(parse_endpoint("224.1.1.1@", 5076).is_err());
+    }
+
+    /// Every host is in 224.0.0.1 on every interface, so `here` takes what
+    /// leaves by any of them, and a TTL of 0 keeps it on this host.
+    #[cfg(target_os = "linux")]
+    fn all_hosts(here: &UdpSocket, ttl: u32, iface: &str) -> ForwardTarget {
+        ForwardTarget::new(&Endpoint {
+            ip: Ipv4Addr::new(224, 0, 0, 1),
+            port: here.local_addr().unwrap().port(),
+            ttl: Some(ttl),
+            iface: Some(iface.to_owned()),
+        })
+        .unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn next(here: &UdpSocket) -> Vec<u8> {
+        let mut frame = [0; 16];
+        let n = here.recv(&mut frame).unwrap();
+        frame[..n].to_vec()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_leaves_by_the_interface_named_or_not_at_all() {
+        let here = UdpSocket::bind(("224.0.0.1", 0)).unwrap();
+        here.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        for unknown in ["gone0", "192.0.2.7"] {
+            all_hosts(&here, 0, unknown).send(b"unknown");
+        }
+        let lo = all_hosts(&here, 0, "lo");
+        lo.send(b"by name");
+        assert_eq!(next(&here), b"by name");
+        all_hosts(&here, 0, "127.0.0.1").send(b"by address");
+        assert_eq!(next(&here), b"by address");
+
+        // The interface has another address since it was looked up `ago`.
+        let changed = |ago| {
+            let mut egress = lo.egress.lock().unwrap();
+            egress.iface_v4 = Some(Ipv4Addr::new(192, 0, 2, 7));
+            egress.looked_up = Instant::now() - ago;
+        };
+        changed(IFACES_KEPT);
+        lo.send(b"in time");
+        assert_eq!(next(&here), b"in time");
+        changed(IFACES_KEPT_IN_OUTAGE);
+        lo.send(b"refused");
+        lo.egress.lock().unwrap().looked_up =
+            epics_base_rs::runtime::time::deadline_from_now(IFACES_KEPT);
+        lo.send(b"refused again");
+        changed(IFACES_KEPT_IN_OUTAGE);
+        lo.send(b"found again");
+        assert_eq!(next(&here), b"found again");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_ttl_alone_still_sends() {
+        let here = UdpSocket::bind(("224.0.0.1", 0)).unwrap();
+        here.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let lo = all_hosts(&here, 256, "lo");
+        lo.send(b"sent");
+        assert!(lo.egress.lock().unwrap().ttl_refused.0);
+        assert_eq!(next(&here), b"sent");
     }
 
     /// pvxs `mshim` clears the SEARCH `Unicast` flag for any destination

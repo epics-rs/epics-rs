@@ -1050,8 +1050,10 @@ impl SharedPV {
     pub fn close(&self) {
         let mut g = self.inner.lock();
         g.state = PvState::Closed;
-        g.subscribers.clear();
+        // The channels first: a subscription dropped before its channel closes
+        // has ended, and the client takes its FINISH for good.
         g.channels.close();
+        g.subscribers.clear();
     }
 
     /// Type descriptor (None while closed).

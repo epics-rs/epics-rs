@@ -15,17 +15,15 @@
 //! Empty sub-structures carry no value bytes — only the descriptor — so the
 //! caller need not append anything after the body.
 
-use crate::proto::ByteOrder;
-use crate::pvdata::encode::{EncodeError, encode_type_desc};
+use std::borrow::Cow;
+
+use crate::proto::{ByteOrder, encode_size_into, encode_string_into};
+use crate::pvdata::encode::{EncodeError, TAG_STRUCTURE, encode_scalar_value, encode_type_desc};
 use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
 
 /// Build a pvRequest selecting `fields` at the top level of "field(...)".
 fn build(fields: &[&str], order: ByteOrder) -> Vec<u8> {
-    PvRequestExpr {
-        fields: fields.iter().map(|s| s.to_string()).collect(),
-        ..Default::default()
-    }
-    .encode(matches!(order, ByteOrder::Big))
+    Selector::request(fields.iter().copied(), &[], []).encode(order)
 }
 
 /// Build the standard pvRequest: `field(value,alarm,timeStamp)`.
@@ -80,18 +78,14 @@ pub fn build_pv_request_pipeline(fields: &[&str], queue_size: u32, big_endian: b
 }
 
 fn build_with_pipeline(fields: &[&str], queue_size: u32, order: ByteOrder) -> Vec<u8> {
-    PvRequestExpr {
-        fields: fields.iter().map(|s| s.to_string()).collect(),
-        // Typed, as pvxs `.record("pipeline", true).record("queueSize", N)`
-        // sends them (clientreq.cpp:312-323), not the string form a parsed
-        // `record[...]` yields.
-        record_options: vec![
-            ("pipeline".into(), ScalarValue::Boolean(true)),
-            ("queueSize".into(), ScalarValue::UInt(queue_size)),
-        ],
-        ..Default::default()
-    }
-    .encode(matches!(order, ByteOrder::Big))
+    // Typed, as pvxs `.record("pipeline", true).record("queueSize", N)`
+    // sends them (clientreq.cpp:312-323), not the string form a parsed
+    // `record[...]` yields.
+    let options = [
+        ("pipeline", &ScalarValue::Boolean(true)),
+        ("queueSize", &ScalarValue::UInt(queue_size)),
+    ];
+    Selector::request(fields.iter().copied(), &[], options).encode(order)
 }
 
 /// Convert a pvRequest *structure* (rooted at `request_desc`) into a
@@ -475,33 +469,15 @@ impl PvRequestExpr {
     /// parsed expression. The resulting structure is what callers feed
     /// to [`encode_type_desc`].
     pub fn to_field_desc(&self) -> FieldDesc {
-        self.request().0
+        self.request().tree().0
     }
 
-    /// The request's type and value, made together: the value has a member
-    /// for each of the type's.
-    fn request(&self) -> (FieldDesc, PvField) {
-        let mut selected = Selector::default();
-        for path in &self.fields {
-            selected.at(path);
-        }
-        // An option selects its field as well: `field(value[deadband=abs:1.0])`.
-        for (path, options) in &self.field_options {
-            let at = selected.at(path);
-            for (key, value) in options {
-                let value = ScalarValue::String(value.clone().into());
-                set_option(&mut at.options, key.clone(), value);
-            }
-        }
-        let mut members = vec![("field", selected.request())];
-        if !self.record_options.is_empty() {
-            let mut record = Selector::default();
-            for (key, value) in &self.record_options {
-                set_option(&mut record.options, key.clone(), value.clone());
-            }
-            members.push(("record", record.request()));
-        }
-        structure(members)
+    fn request(&self) -> Selector<'_> {
+        Selector::request(
+            self.fields.iter().map(String::as_str),
+            &self.field_options,
+            self.record_options.iter().map(|(k, v)| (k.as_str(), v)),
+        )
     }
 
     /// Encode this expression as a wire-format pvRequest body: the
@@ -521,12 +497,7 @@ impl PvRequestExpr {
         } else {
             ByteOrder::Little
         };
-        let (desc, value) = self.request();
-        let mut out = Vec::new();
-        encode_type_desc(&desc, order, &mut out);
-        crate::pvdata::encode::encode_pv_field(&value, &desc, order, &mut out)
-            .expect("an expression's value is of the type built with it");
-        out
+        self.request().encode(order)
     }
 
     /// Build a [`PvField`] tree matching [`Self::to_field_desc`],
@@ -536,14 +507,14 @@ impl PvRequestExpr {
     /// payload — `field(value[deadband=abs:1.0])` puts `"abs:1.0"`
     /// under `field.value._options.deadband`.
     pub fn to_pv_field(&self) -> PvField {
-        self.request().1
+        self.request().tree().1
     }
 }
 
 /// Set an option in a list that holds each name once: a later value replaces
 /// an earlier one. Two members of one name are a type pvData refuses
 /// (`FieldCreateFactory.cpp:540-545`), and a C server drops the connection.
-fn set_option<V>(options: &mut Vec<(String, V)>, key: String, value: V) {
+fn set_option<K: PartialEq, V>(options: &mut Vec<(K, V)>, key: K, value: V) {
     match options.iter_mut().find(|(k, _)| *k == key) {
         Some((_, held)) => *held = value,
         None => options.push((key, value)),
@@ -559,19 +530,51 @@ fn segments(path: &str) -> impl Iterator<Item = &str> {
 /// A structure of a pvRequest: the members selected in it and the options of
 /// its `_options` member, each name once.
 #[derive(Default)]
-struct Selector {
-    members: Vec<(String, Selector)>,
-    options: Vec<(String, ScalarValue)>,
+struct Selector<'a> {
+    members: Vec<(&'a str, Selector<'a>)>,
+    options: Vec<(&'a str, Cow<'a, ScalarValue>)>,
 }
 
-impl Selector {
+impl<'a> Selector<'a> {
+    /// The whole pvRequest.
+    fn request(
+        fields: impl IntoIterator<Item = &'a str>,
+        field_options: &'a [(String, Vec<(String, String)>)],
+        record_options: impl IntoIterator<Item = (&'a str, &'a ScalarValue)>,
+    ) -> Self {
+        let mut field = Self::default();
+        for path in fields {
+            field.at(path);
+        }
+        // An option selects its field as well: `field(value[deadband=abs:1.0])`.
+        for (path, options) in field_options {
+            let at = field.at(path);
+            for (key, value) in options {
+                let value = ScalarValue::String(value.clone().into());
+                set_option(&mut at.options, key, Cow::Owned(value));
+            }
+        }
+        let mut record = Self::default();
+        for (key, value) in record_options {
+            set_option(&mut record.options, key, Cow::Borrowed(value));
+        }
+        let mut members = vec![("field", field)];
+        if !record.options.is_empty() {
+            members.push(("record", record));
+        }
+        Self {
+            members,
+            options: Vec::new(),
+        }
+    }
+
     /// The structure at the dotted `path` below this one, selecting it.
-    fn at(&mut self, path: &str) -> &mut Self {
+    fn at(&mut self, path: &'a str) -> &mut Self {
         segments(path).fold(self, |node, name| {
-            let i = match node.members.iter().position(|(n, _)| n == name) {
+            let i = match node.members.iter().position(|(n, _)| *n == name) {
                 Some(i) => i,
                 None => {
-                    node.members.push((name.to_string(), Self::default()));
+                    node.members.push((name, Self::default()));
                     node.members.len() - 1
                 }
             };
@@ -579,22 +582,68 @@ impl Selector {
         })
     }
 
-    fn request(&self) -> (FieldDesc, PvField) {
-        let mut members: Vec<_> = self
-            .members
+    /// The selected members, but for one whose name the options take.
+    fn selected(&self) -> impl Iterator<Item = &(&'a str, Self)> {
+        self.members
             .iter()
-            .filter(|(name, _)| self.options.is_empty() || name != "_options")
-            .map(|(name, sub)| (name.as_str(), sub.request()))
+            .filter(|(name, _)| self.options.is_empty() || *name != "_options")
+    }
+
+    /// The type and the value of it, as [`Self::encode`] writes them.
+    fn tree(&self) -> (FieldDesc, PvField) {
+        let mut members: Vec<_> = self
+            .selected()
+            .map(|(name, sub)| (*name, sub.tree()))
             .collect();
         if !self.options.is_empty() {
             let options = self.options.iter().map(|(name, value)| {
                 let desc = FieldDesc::Scalar(value.scalar_type());
-                (name.as_str(), (desc, PvField::Scalar(value.clone())))
+                (*name, (desc, PvField::Scalar(value.clone().into_owned())))
             });
             members.push(("_options", structure(options)));
         }
         structure(members)
     }
+
+    fn encode(&self, order: ByteOrder) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64);
+        self.encode_type(order, &mut out);
+        self.encode_value(order, &mut out);
+        out
+    }
+
+    fn encode_type(&self, order: ByteOrder, out: &mut Vec<u8>) {
+        let options = usize::from(!self.options.is_empty());
+        encode_structure_head(self.selected().count() + options, order, out);
+        for (name, sub) in self.selected() {
+            encode_string_into(name, order, out);
+            sub.encode_type(order, out);
+        }
+        if !self.options.is_empty() {
+            encode_string_into("_options", order, out);
+            encode_structure_head(self.options.len(), order, out);
+            for (name, value) in &self.options {
+                encode_string_into(name, order, out);
+                out.push(value.scalar_type().type_code());
+            }
+        }
+    }
+
+    fn encode_value(&self, order: ByteOrder, out: &mut Vec<u8>) {
+        for (_, sub) in self.selected() {
+            sub.encode_value(order, out);
+        }
+        for (_, value) in &self.options {
+            encode_scalar_value(value, order, out);
+        }
+    }
+}
+
+/// The type of an id-less structure, up to its first member.
+fn encode_structure_head(members: usize, order: ByteOrder, out: &mut Vec<u8>) {
+    out.push(TAG_STRUCTURE);
+    encode_string_into("", order, out);
+    encode_size_into(members as u32, order, out);
 }
 
 /// An id-less structure of `members`, each a name with its type and value.
@@ -2185,6 +2234,41 @@ mod tests {
                 ("b".to_string(), "2".to_string()),
             ]
         );
+    }
+
+    /// The bytes sent are the encoding of the type and value an expression
+    /// says it stands for.
+    #[test]
+    fn a_request_is_sent_as_its_type_and_value() {
+        let long = "n".repeat(300);
+        let mut exprs: Vec<PvRequestExpr> = [
+            "",
+            "field(value)",
+            "field(value,alarm.severity,alarm.status)record[pipeline=true]",
+            "field(value[a=1,b=2],value.x,value.y[c=3],value._options.d,_options.e)record[a=1,b=2,a=3]",
+            &format!("field({long}.{long})record[{long}={long}]"),
+        ]
+        .map(|text| PvRequestExpr::parse(text).unwrap())
+        .into();
+        exprs.push(
+            PvRequestBuilder::new()
+                .record("b", true)
+                .record("i", -2i32)
+                .record("d", 1.5f64)
+                .record("s", "text")
+                .build(),
+        );
+        for expr in exprs {
+            for order in [ByteOrder::Little, ByteOrder::Big] {
+                let whole = RawPvRequest::new(expr.to_field_desc(), expr.to_pv_field());
+                let big_endian = order == ByteOrder::Big;
+                assert_eq!(
+                    expr.encode(big_endian),
+                    whole.encode(big_endian).unwrap(),
+                    "{expr:?} {order:?}"
+                );
+            }
+        }
     }
 
     /// A C server refuses a request type with two members of one name and

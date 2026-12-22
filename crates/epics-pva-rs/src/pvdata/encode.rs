@@ -210,7 +210,7 @@ use crate::proto::{
 };
 use epics_base_rs::{Pod, copy_byte_reversed, copy_native, pod_bytes};
 
-const TAG_STRUCTURE: u8 = 0x80;
+pub(crate) const TAG_STRUCTURE: u8 = 0x80;
 const TAG_UNION: u8 = 0x81;
 const TAG_VARIANT: u8 = 0x82;
 const TAG_BOUNDED_STRING: u8 = 0x83;

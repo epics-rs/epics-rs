@@ -1137,7 +1137,10 @@ fn writer_pump(
             break;
         }
     }
-    // Whatever parked the producer, it must not stay parked on a dead writer.
+    // Whatever parked the producer, it must not stay parked on a dead writer:
+    // woken with the receiver still there, it would find the queue full and
+    // park again.
+    drop(rx);
     room.wake();
     // Uniform, not special-cased on *why* the pump ended: the only thing that
     // ends it is the connection being over. On the error paths this is what
@@ -1432,6 +1435,8 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream as StdTcpStream};
     use std::thread;
+    #[cfg(unix)]
+    use tokio::io::AsyncWrite;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     // The workspace's one production-slice rule. `Strip` because both guards
     // below forbid *code* from naming something, and this module's docs name
@@ -1858,6 +1863,319 @@ mod tests {
         );
         drop(lease);
         drop(server);
+    }
+
+    /// A producer parked on a full queue when the pump dies, polling again the
+    /// moment it is woken.
+    ///
+    /// unix-only: a peer that does not read must park the sender; see
+    /// [`the_deadline_loop_ends_a_trickling_peer`].
+    #[cfg(unix)]
+    #[test]
+    fn a_producer_parked_on_a_dying_pump_gets_its_error() {
+        struct Producer {
+            writer: Mutex<ChannelWriter>,
+            got: std::sync::mpsc::Sender<io::Result<usize>>,
+        }
+        impl Producer {
+            fn write(self: &Arc<Self>) {
+                let waker = Waker::from(self.clone());
+                let frame = vec![0u8; 8 << 20];
+                let mut writer = self.writer.lock().unwrap();
+                while let Poll::Ready(got) =
+                    Pin::new(&mut *writer).poll_write(&mut Context::from_waker(&waker), &frame)
+                {
+                    let failed = got.is_err();
+                    let _ = self.got.send(got);
+                    if failed {
+                        return;
+                    }
+                }
+            }
+        }
+        impl std::task::Wake for Producer {
+            fn wake(self: Arc<Self>) {
+                self.write();
+            }
+        }
+
+        let (client, peer) = socket_pair();
+        let (lease, _reader_worker, writer_worker) = lease_pair();
+        let (writer, guard) = spawn_writer_pump(
+            writer_worker,
+            Arc::new(client),
+            "dying",
+            Duration::from_millis(200),
+            SendStallOwner::Pump,
+            1,
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = Arc::new(Producer {
+            writer: Mutex::new(writer),
+            got: tx,
+        });
+        producer.write();
+
+        let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+        let ended = loop {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(_)) => {}
+                other => break other,
+            }
+        };
+        drop(guard);
+        drop(lease);
+        drop(peer);
+        assert!(
+            matches!(&ended, Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe),
+            "a producer left parked on a dead writer: {ended:?}"
+        );
+    }
+
+    // ── the writer's shutdown ───────────────────────────────────────────
+
+    fn driven(
+        send_timeout: Duration,
+        stall_owner: SendStallOwner,
+        queue_depth: usize,
+    ) -> (GuardedReader, GuardedWriter, StdTcpStream) {
+        let (client, peer) = socket_pair();
+        peer.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("rcvtimeo");
+        let (reader, writer) = drive_socket_blocking(
+            &TEST_POOL,
+            client,
+            "shutdown",
+            &PumpConfig {
+                send_timeout,
+                stall_owner,
+                queue_depth,
+                ..PumpConfig::default()
+            },
+        )
+        .expect("pumps started");
+        (reader, writer, peer)
+    }
+
+    async fn in_budget<T>(what: &str, fut: impl Future<Output = T>) -> T {
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, fut)
+            .await
+            .unwrap_or_else(|_| panic!("still waiting for {what}"))
+    }
+
+    #[cfg(unix)]
+    fn poll_once<T>(fut: Pin<&mut impl Future<Output = T>>) -> Poll<T> {
+        fut.poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// `DEPTH + 1` frames of `BIG` bytes, one more than a loopback stream
+    /// holds of each, fill the pump and its queue while the peer reads nothing.
+    #[cfg(unix)]
+    const DEPTH: usize = 2;
+    #[cfg(unix)]
+    const BIG: usize = 32 << 20;
+
+    #[cfg(unix)]
+    async fn fill_the_queue(writer: &mut GuardedWriter) {
+        for i in 0..=DEPTH {
+            in_budget("a slot", writer.write_all(&vec![i as u8; BIG]))
+                .await
+                .expect("queued");
+        }
+        let one_more =
+            Pin::new(writer).poll_write(&mut Context::from_waker(Waker::noop()), &[0xff]);
+        assert!(one_more.is_pending(), "the queue is not full: {one_more:?}");
+    }
+
+    #[cfg(unix)]
+    fn is_the_whole_queue(got: &[u8]) -> bool {
+        got.len() == (DEPTH + 1) * BIG
+            && got
+                .chunks(BIG)
+                .enumerate()
+                .all(|(i, frame)| frame.iter().all(|b| *b == i as u8))
+    }
+
+    /// With nothing queued, and with data still coming in afterwards.
+    #[epics_macros_rs::epics_test]
+    async fn a_shutdown_closes_our_half_and_the_reader_goes_on() {
+        let (mut reader, mut writer, mut peer) =
+            driven(fact_budget::FACT_BUDGET, SendStallOwner::Pump, 1);
+        in_budget("the shutdown", writer.shutdown())
+            .await
+            .expect("shut down");
+        assert_eq!(peer.read(&mut [0u8; 1]).expect("our half closes"), 0);
+
+        peer.write_all(b"late").expect("the peer's half is open");
+        let mut got = [0u8; 4];
+        in_budget("the late data", reader.read_exact(&mut got))
+            .await
+            .expect("read");
+        assert_eq!(&got, b"late");
+
+        in_budget("a second shutdown", writer.shutdown())
+            .await
+            .expect("already shut down");
+        let refused = writer.write_all(b"more").await;
+        assert!(
+            matches!(&refused, Err(e) if e.kind() == io::ErrorKind::BrokenPipe),
+            "a write after the shutdown: {refused:?}"
+        );
+
+        drop(reader);
+        drop(writer);
+        let deadline = deadline_from_now(fact_budget::FACT_BUDGET);
+        while peer.write_all(b"x").is_ok() {
+            assert!(Instant::now() < deadline, "the socket outlived both halves");
+            thread::yield_now();
+        }
+    }
+
+    /// unix-only, as are the two below: a peer that does not read must park
+    /// the sender; see [`the_deadline_loop_ends_a_trickling_peer`].
+    #[cfg(unix)]
+    #[epics_macros_rs::epics_test]
+    async fn a_shutdown_waits_for_a_full_queue_to_reach_the_peer() {
+        let (_reader, mut writer, mut peer) =
+            driven(fact_budget::FACT_BUDGET, SendStallOwner::Pump, DEPTH);
+        fill_the_queue(&mut writer).await;
+        {
+            let mut shutdown = std::pin::pin!(writer.shutdown());
+            let early = poll_once(shutdown.as_mut());
+            assert!(early.is_pending(), "the peer has read nothing: {early:?}");
+
+            let peer = thread::spawn(move || {
+                let mut got = Vec::new();
+                peer.read_to_end(&mut got).map(|_| got)
+            });
+            in_budget("the shutdown", shutdown).await.expect("drained");
+            let got = peer.join().expect("peer").expect("read to our close");
+            assert!(is_the_whole_queue(&got), "{} bytes arrived", got.len());
+        }
+    }
+
+    /// The peer takes one block for each time the shutdown is found waiting.
+    #[cfg(unix)]
+    #[epics_macros_rs::epics_test]
+    async fn a_shutdown_waits_out_a_slow_peer() {
+        let (_reader, mut writer, mut peer) =
+            driven(fact_budget::FACT_BUDGET, SendStallOwner::Caller, DEPTH);
+        fill_the_queue(&mut writer).await;
+        let (block, blocks) = std::sync::mpsc::sync_channel::<()>(0);
+        let peer = thread::spawn(move || {
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let _ = blocks.recv();
+                match peer.read(&mut buf)? {
+                    0 => return Ok::<_, io::Error>(got),
+                    n => got.extend_from_slice(&buf[..n]),
+                }
+            }
+        });
+        let mut shutdown = std::pin::pin!(writer.shutdown());
+        let mut waited = 0;
+        let ended = loop {
+            match poll_once(shutdown.as_mut()) {
+                Poll::Ready(ended) => break ended,
+                Poll::Pending => waited += 1,
+            }
+            block.send(()).expect("the peer reads until our close");
+        };
+        drop(block);
+        let got = peer.join().expect("peer").expect("read to our close");
+        ended.expect("drained");
+        assert!(waited > 1, "ended with the peer {waited} blocks in");
+        assert!(is_the_whole_queue(&got), "{} bytes arrived", got.len());
+    }
+
+    /// Whoever owns the stall, and however often it is asked.
+    #[cfg(unix)]
+    #[epics_macros_rs::epics_test]
+    async fn a_shutdown_gives_up_on_a_peer_that_never_reads() {
+        for stall in [
+            SendStallOwner::Pump,
+            SendStallOwner::PumpSinceProgress,
+            SendStallOwner::Caller,
+        ] {
+            let (_reader, mut writer, _peer) = driven(Duration::from_millis(200), stall, 1);
+            in_budget("a slot", writer.write_all(&vec![0u8; BIG]))
+                .await
+                .expect("queued");
+            let ended = in_budget("the shutdown", writer.shutdown()).await;
+            assert!(
+                matches!(&ended, Err(e) if e.kind() == io::ErrorKind::TimedOut),
+                "{stall:?}: {ended:?}"
+            );
+            let again = in_budget("a second shutdown", writer.shutdown()).await;
+            assert!(
+                matches!(&again, Err(e) if e.kind() == io::ErrorKind::BrokenPipe),
+                "{stall:?}: {again:?}"
+            );
+        }
+    }
+
+    /// The pump had failed, and the caller knew, before it shut down.
+    #[cfg(unix)]
+    #[epics_macros_rs::epics_test]
+    async fn a_shutdown_after_the_pump_failed_is_an_error() {
+        let (_reader, mut writer, _peer) =
+            driven(Duration::from_millis(200), SendStallOwner::Pump, 1);
+        let frame = vec![0u8; BIG];
+        while in_budget("the pump to fail", writer.write_all(&frame))
+            .await
+            .is_ok()
+        {}
+        let ended = in_budget("the shutdown", writer.shutdown()).await;
+        assert!(
+            matches!(&ended, Err(e) if e.kind() == io::ErrorKind::TimedOut),
+            "{ended:?}"
+        );
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_shutdown_of_a_lost_pump_is_an_error() {
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
+        let (ended, end) = oneshot::channel();
+        let (lease, _reader_worker, writer_worker) = lease_pair();
+        let job = writer_worker.run(move || {
+            let _lost_with_the_thread = (rx, ended);
+            panic!("writer blew up")
+        });
+        let mut writer = ChannelWriter {
+            tx: tx.downgrade(),
+            gate: FrameGate::new(tx),
+            room: Arc::new(WriteRoom::default()),
+            stall: SendStallOwner::Pump,
+            end: PumpEnd::Awaited(end),
+        };
+        let ended = in_budget("the shutdown", writer.shutdown()).await;
+        assert!(
+            matches!(&ended, Err(e) if e.kind() == io::ErrorKind::BrokenPipe),
+            "{ended:?}"
+        );
+        assert!(job.join().is_err(), "the pump panicked");
+        drop(lease);
+    }
+
+    /// A writer that is only dropped ends the connection, once its queue has
+    /// gone out.
+    #[epics_macros_rs::epics_test]
+    async fn a_writer_dropped_without_a_shutdown_ends_both_halves() {
+        let (mut reader, mut writer, mut peer) =
+            driven(fact_budget::FACT_BUDGET, SendStallOwner::Caller, 1);
+        writer.write_all(b"last").await.expect("queued");
+        drop(writer);
+        assert_eq!(
+            in_budget("our reader", reader.read(&mut [0u8; 1]))
+                .await
+                .expect("read"),
+            0,
+            "the peer has closed nothing"
+        );
+        let mut got = Vec::new();
+        peer.read_to_end(&mut got).expect("read to our close");
+        assert_eq!(got, b"last");
     }
 
     // ── loss announcements ──────────────────────────────────────────────

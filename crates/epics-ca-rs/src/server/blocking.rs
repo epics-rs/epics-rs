@@ -71,7 +71,7 @@
 //! (`SEND_LOCK`, `server.h:221`), because two threads write it — the
 //! `camsgtask` command thread and the `CAS-event` monitor thread
 //! (`dbEvent.c:1016`). C's per-client send buffer (`client->send`) is the
-//! circuit's [`Outbox`] here, which the client thread appends command replies
+//! circuit's `Outbox` here, which the client thread appends command replies
 //! to and the per-client event thread (`run_event_task`) monitor updates.
 //! Either sends the whole buffer, under an `Arc<Mutex<SendBuf>>` that owns the
 //! socket: the two never interleave a frame, and a reply held for more input

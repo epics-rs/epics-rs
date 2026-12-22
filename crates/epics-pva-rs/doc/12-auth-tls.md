@@ -60,6 +60,11 @@ server-side identity comes from the verified client cert
 the client's certificate, the authority that of the root in
 `trust_roots` it was verified against.
 
+A client with an asserted identity (`PvaClient::with_asserted_identity`,
+which the PVA gateway puts and calls through) presents no certificate, so
+the server sees the user the gateway names and not the gateway itself. A
+server with `client_cert=require` refuses it.
+
 ## TLS (transport layer)
 
 | Direction | Knob |

@@ -26,3 +26,47 @@ pub(super) fn dial_with(tls: &ClientTls, answered_tls: bool) -> Option<Arc<TlsCl
         ClientTls::Required(config) => Some(config.clone()),
     }
 }
+
+/// `tls` with no certificate of the client's own to present. A server takes a
+/// certificate's name over the user a client claims.
+pub(super) fn without_certificate(tls: &ClientTls) -> ClientTls {
+    match tls {
+        ClientTls::Off => ClientTls::Off,
+        ClientTls::Offered(config) => ClientTls::Offered(presenting_none(config)),
+        ClientTls::Required(config) => ClientTls::Required(presenting_none(config)),
+    }
+}
+
+#[cfg(feature = "tls")]
+fn presenting_none(tls: &TlsClientConfig) -> Arc<TlsClientConfig> {
+    let mut config = rustls::ClientConfig::clone(&tls.config);
+    config.client_auth_cert_resolver = Arc::new(NoCertificate);
+    Arc::new(TlsClientConfig {
+        config: Arc::new(config),
+        trust_roots: tls.trust_roots.clone(),
+    })
+}
+
+#[cfg(not(feature = "tls"))]
+fn presenting_none(tls: &TlsClientConfig) -> Arc<TlsClientConfig> {
+    match *tls {}
+}
+
+#[cfg(feature = "tls")]
+#[derive(Debug)]
+struct NoCertificate;
+
+#[cfg(feature = "tls")]
+impl rustls::client::ResolvesClientCert for NoCertificate {
+    fn resolve(
+        &self,
+        _root_hint_subjects: &[&[u8]],
+        _sigschemes: &[rustls::SignatureScheme],
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        None
+    }
+
+    fn has_certs(&self) -> bool {
+        false
+    }
+}

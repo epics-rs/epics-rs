@@ -37,6 +37,7 @@ use super::ops_v2::{
     sentinel_all_fields, take_cached_get, warm_exec_reply,
 };
 use super::search_engine::{ClientSearchConfig, IgnoreGuids, NameServerConfig, SearchEngine};
+use super::transport;
 
 /// The empty pvRequest pvxs sends by default for a parameterless RPC
 /// (`pvRequest()` — an empty top-level structure). Used as the RPC
@@ -315,6 +316,10 @@ impl PvaClientBuilder {
     /// [`PvaClient::asserted_identity`] for audit/diagnostic output so
     /// the conversion is explicit, not silently indistinguishable from
     /// a first-party `ca` login.
+    ///
+    /// Over TLS the client presents no certificate, as a server would take
+    /// that certificate's name over `user`. A server that requires one
+    /// (`client_cert=require`) refuses the client.
     pub fn asserted_identity(mut self, id: AssertedIdentity) -> Self {
         self.asserted_identity = Some(id);
         self
@@ -347,6 +352,9 @@ impl PvaClientBuilder {
         // pvxs `ContextImpl`'s `SockAttach` (`clientimpl.h:234`).
         crate::sock_attach::can_ipv6();
         let pool = ConnectionPool::new();
+        if self.asserted_identity.is_some() {
+            self.tls = self.tls.map(|tls| transport::without_certificate(&tls));
+        }
         if let Ok(tls) = &self.tls {
             pool.set_client_tls(tls.clone());
         }
@@ -670,8 +678,10 @@ impl PvaClient {
     /// `server_addr` (and timeout / TLS / name-server config), so the
     /// derived client would fall back to UDP search and never reach a
     /// pinned or discovery-isolated upstream. This one starts from the
-    /// builder `self` was built from, so every setting carries across, and
-    /// shares `self`'s [`Self::ignore_server_guids`] list.
+    /// builder `self` was built from, so every setting but the TLS
+    /// certificate carries across
+    /// ([`PvaClientBuilder::asserted_identity`]), and shares `self`'s
+    /// [`Self::ignore_server_guids`] list.
     pub fn with_asserted_identity(
         &self,
         user: impl Into<epics_base_rs::types::PvString>,

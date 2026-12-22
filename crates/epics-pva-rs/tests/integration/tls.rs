@@ -27,7 +27,7 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
 use epics_pva_rs::auth::{TlsClientConfig, TlsServerConfig};
-use epics_pva_rs::client_native::context::PvaClient;
+use epics_pva_rs::client_native::context::{AssertedIdentity, PvaClient};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::PvaServer;
 use epics_pva_rs::server_native::{ChannelSource, OpError, PvaServerConfig};
@@ -1383,6 +1383,90 @@ fn a_client_requiring_tls_finds_a_tls_server() {
                 .with_tls(Arc::new(client_config(&[&ca], None)))
                 .build();
             assert_eq!(value_of(client.pvget("SECURE:PV").await.unwrap()), 1.5);
+        }
+        server.stop();
+    });
+}
+
+/// A client under an asserted identity is that user to a TLS server too, the
+/// certificate of the gateway it came from notwithstanding, whether the
+/// certificate is from the environment or was given to `with_tls`.
+#[test]
+fn an_asserted_identity_is_not_overridden_by_a_certificate() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let (ca, ca_key) = make_ca("Site CA");
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "gateway");
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = params.signed_by(&key, &ca, &ca_key).unwrap();
+    name_keychain(
+        "EPICS_PVA_TLS_KEYCHAIN",
+        &dir,
+        &[leaf.pem(), key.serialize_pem(), ca.pem()],
+    );
+    let given = client_config(
+        &[&ca],
+        Some(Identity {
+            chain: vec![leaf.der().clone()],
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        }),
+    );
+
+    let (server_cert, server_key) = make_leaf("server", &ca, &ca_key);
+    let trust_roots = roots_of(&[&ca]);
+    let verifier = rustls::server::WebPkiClientVerifier::builder(trust_roots.clone())
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![server_cert], server_key)
+                .unwrap(),
+        ),
+        require_client_cert: false,
+        trust_roots,
+    };
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let auth_complete: AuthCompleteHook = Arc::new(move |_peer, cred| {
+        let _ = seen_tx.send((cred.method.clone(), cred.account.to_string()));
+    });
+    let config = PvaServerConfig {
+        tls: Some(Arc::new(tls)),
+        disable_plaintext: true,
+        auth_complete: Some(auth_complete),
+        ..PvaServerConfig::isolated()
+    };
+    runtime().block_on(async {
+        let server = serve_from("WHO:PV", 1.5, config).await;
+        let from_env = searching(&[&server]).build();
+        let from_with_tls = searching(&[&server]).with_tls(Arc::new(given)).build();
+        for gateway in [from_env, from_with_tls] {
+            gateway.pvget("WHO:PV").await.unwrap();
+            assert_eq!(
+                seen_rx.recv().await.unwrap(),
+                ("x509".to_string(), "gateway".to_string())
+            );
+            let alice = gateway.with_asserted_identity(
+                "alice",
+                "peer-host",
+                AssertedIdentity {
+                    downstream_method: "x509".into(),
+                    downstream_authority: "Site CA".into(),
+                },
+            );
+            alice.pvget("WHO:PV").await.unwrap();
+            assert_eq!(
+                seen_rx.recv().await.unwrap(),
+                ("ca".to_string(), "alice".to_string())
+            );
         }
         server.stop();
     });

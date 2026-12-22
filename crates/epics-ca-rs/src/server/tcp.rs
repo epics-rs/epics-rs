@@ -347,6 +347,8 @@ use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::frame::{FrameBuf, PooledFrame, size_dbr_reply};
 #[cfg(tokio_backend)]
 use crate::server::outbox::OutboxDrain;
+#[cfg(tokio_backend)]
+use crate::server::pause;
 use epics_base_rs::error::CaResult;
 #[cfg(tokio_backend)]
 use epics_base_rs::server::database::channel_io::get_read_snapshot;
@@ -1978,9 +1980,8 @@ pub(crate) fn announce_tcp_port(configured: u16, bound: u16) {
 /// (`online_notify.c:66` `delay = 0.02`), and restarts it in exactly one other
 /// place: the `beacon_ctl == ctlPause` wait loop (`online_notify.c:126-129`).
 /// A client connect or disconnect never restarts it — accepting a connection
-/// is not a server state change other clients need to hear about. This port has
-/// no `ctlPause` equivalent (no `iocPause` lifecycle), so the ramp's only reset
-/// is its own start, and the beacon-reset signal is reachable solely through
+/// is not a server state change other clients need to hear about. Besides an
+/// `iocPause`, the beacon-reset signal is reachable solely through
 /// [`CaServer::trigger_beacon_anomaly`](super::ca_server::CaServer::trigger_beacon_anomaly)
 /// — the ca-gateway's `generateBeaconAnomaly` analogue.
 #[cfg(tokio_backend)]
@@ -2172,6 +2173,11 @@ async fn accept_loop(
             // starve incoming accepts.
             Some(_) = conn_tasks.join_next() => continue,
         };
+        // C closes this one client and leaves the rest in the backlog
+        // (`caservertask.c:78-88`); held, it is served when the IOC runs again.
+        while pause::paused() {
+            tokio::time::sleep(pause::RECHECK).await;
+        }
         // Reap finished connection tasks promptly. The select! arm on
         // `conn_tasks.join_next()` only fires when `listener.accept()`
         // is Pending, but `biased` makes the accept arm strictly
@@ -2896,8 +2902,7 @@ where
                 // message are discarded before any header parsing) and enforces
                 // the accumulation ceiling before appending.
                 match accumulated.accept(&buf[..n]) {
-                    Admit::Parse => {}
-                    Admit::Draining => continue,
+                    Admit::Parse | Admit::Draining => {}
                     Admit::Overflow(cap) => {
                         log_circuit(&state.peer, format_args!("receive buffer past {cap} bytes"));
                         break 'client_loop Ok(());
@@ -3038,6 +3043,11 @@ where
                     Err(e) if is_peer_disconnect(e.kind()) => break 'client_loop Ok(()),
                     Err(e) => break 'client_loop Err(e.into()),
                 }
+            }
+            // C `camsgtask.c:47`, which it gets to with every byte it received
+            // served: a request that must wait is waited for inside the batch.
+            if postponed.is_none() && pause::paused() {
+                break 'client_loop Ok(CircuitEnd::Paused);
             }
         }
     };
@@ -20561,5 +20571,420 @@ mod circuit_writer_tests {
         }
         let line = disconnect_line(&mut c.audit).await;
         assert!(line.contains("\"result\":\"error\""), "{line}");
+    }
+
+    /// Every frame up to the first `cmmd`, which it returns.
+    async fn answer(c: &mut Circuit, cmmd: u16) -> CaHeader {
+        loop {
+            let (hdr, _) = read_frame(&mut c.client).await;
+            if hdr.cmmd == cmmd {
+                return hdr;
+            }
+        }
+    }
+
+    /// The `result` of the next `ev` line, if it comes before a `barrier` one.
+    async fn result_before(
+        audit: &mut mpsc::UnboundedReceiver<String>,
+        ev: &str,
+        barrier: &str,
+    ) -> Option<String> {
+        loop {
+            let line = tokio::time::timeout(FACT_BUDGET, audit.recv())
+                .await
+                .expect("an audit line")
+                .expect("the audit logger is up");
+            let field = |name: &str| {
+                let (_, rest) = line.split_once(&format!("\"{name}\":\""))?;
+                rest.split_once('"').map(|(value, _)| value.to_string())
+            };
+            let event = field("ev").expect("an event");
+            if event == ev {
+                return field("result");
+            }
+            if event == barrier {
+                return None;
+            }
+        }
+    }
+
+    type OpenWrites = Arc<std::sync::Mutex<Vec<epics_base_rs::server::pv::WriteDone>>>;
+
+    /// A PV that forwards a write upstream, as a gateway's does: a put
+    /// callback ends when the test ends the
+    /// [`WriteDone`](epics_base_rs::server::pv::WriteDone) it finds in the
+    /// list, a plain write when it is sent, which fails for all but the first.
+    /// "aud:side" is a plain channel to ask about meanwhile.
+    async fn gateway_db(pending: bool) -> (Arc<PvDatabase>, OpenWrites) {
+        use epics_base_rs::server::pv::{ProcessVariable, WriteForward, forward_at_once};
+        let db = Arc::new(PvDatabase::new());
+        let mut pv = ProcessVariable::new("aud:gw", EpicsValue::Double(0.0));
+        if pending {
+            pv = pv.pending();
+        }
+        db.add_simple_pv(pv).expect("a new PV");
+        db.add_pv("aud:side", EpicsValue::Double(0.0))
+            .await
+            .expect("a new PV");
+        let open = OpenWrites::default();
+        let sent = open.clone();
+        let plain = Arc::new(AtomicUsize::new(0));
+        db.find_pv("aud:gw")
+            .expect("the PV")
+            .set_write_hook(Arc::new(move |_value, _ctx| {
+                let (sent, plain) = (sent.clone(), plain.clone());
+                Box::pin(async move {
+                    let forward: WriteForward = forward_at_once(move |done| {
+                        match done {
+                            Some(done) => sent.lock().unwrap().push(done),
+                            None if plain.fetch_add(1, Ordering::SeqCst) > 0 => {
+                                return Err(CaError::Disconnected);
+                            }
+                            None => {}
+                        }
+                        Ok(())
+                    });
+                    Ok(forward)
+                })
+            }));
+        (db, open)
+    }
+
+    /// The write the PV has forwarded and not ended.
+    async fn forwarded(open: &OpenWrites) -> epics_base_rs::server::pv::WriteDone {
+        let deadline = std::time::Instant::now() + FACT_BUDGET;
+        loop {
+            if let Some(done) = open.lock().unwrap().pop() {
+                return done;
+            }
+            assert!(std::time::Instant::now() < deadline, "never forwarded");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    use super::non_graceful_disconnect_teardown_tests::create_chan_frame;
+    use super::postponed_put_resume_tests::{AsyncOnce, write_notify_frame};
+
+    fn plain_write(sid: u32, value: f64) -> Vec<u8> {
+        let mut frame = write_notify_frame(sid, 0, value);
+        frame[..2].copy_from_slice(&CA_PROTO_WRITE.to_be_bytes());
+        frame
+    }
+
+    /// A put callback a gateway forwards is audited when upstream ends it,
+    /// with the way it ended; one its channel or its client leaves first was
+    /// cancelled.
+    #[tokio::test]
+    async fn a_forwarded_put_is_audited_when_it_ends() {
+        use epics_base_rs::server::pv::WriteDone;
+        let (db, open) = gateway_db(false).await;
+        let mut c = circuit(db, 8192);
+        let [sid] = connected(&mut c, ["aud:gw"]).await;
+        assert_eq!(
+            result_before(&mut c.audit, "create_chan", "disconnect").await,
+            Some("ok".into())
+        );
+
+        let ends: [(fn(WriteDone), &str, u32); 2] = [
+            (WriteDone::succeed, "ok", ECA_NORMAL),
+            (drop, "fail", ECA_PUTFAIL),
+        ];
+        for (cid, (end, result, status)) in (10..).zip(ends) {
+            for frame in [
+                write_notify_frame(sid, cid, 1.0),
+                create_chan_frame(cid, "aud:side"),
+            ] {
+                c.client.write_all(&frame).await.expect("request");
+            }
+            let done = forwarded(&open).await;
+            assert_eq!(
+                result_before(&mut c.audit, "caput", "create_chan").await,
+                None,
+                "nothing is known of the put yet"
+            );
+            end(done);
+            assert_eq!(answer(&mut c, CA_PROTO_WRITE_NOTIFY).await.cid, status);
+            assert_eq!(
+                result_before(&mut c.audit, "caput", "disconnect").await,
+                Some(result.into())
+            );
+        }
+
+        let mut clear = CaHeader::new(CA_PROTO_CLEAR_CHANNEL);
+        clear.cid = sid;
+        clear.available = 1;
+        for frame in [
+            write_notify_frame(sid, 20, 1.0),
+            clear.to_bytes().to_vec(),
+            create_chan_frame(2, "aud:gw"),
+        ] {
+            c.client.write_all(&frame).await.expect("request");
+        }
+        assert_eq!(
+            result_before(&mut c.audit, "caput", "create_chan").await,
+            Some("cancel".into()),
+            "the client cleared the channel"
+        );
+
+        let sid = answer(&mut c, CA_PROTO_CREATE_CHAN).await.available;
+        c.client
+            .write_all(&write_notify_frame(sid, 21, 1.0))
+            .await
+            .expect("request");
+        let _kept = [forwarded(&open).await, forwarded(&open).await];
+        drop(c.client);
+        assert_eq!(
+            result_before(&mut c.audit, "caput", "disconnect").await,
+            Some("cancel".into()),
+            "the client left"
+        );
+        assert_eq!(
+            result_before(&mut c.audit, "disconnect", "caput").await,
+            Some("ok".into())
+        );
+    }
+
+    /// A plain write its PV holds is logged when it ends too, in the audit
+    /// log and in the put log.
+    #[tokio::test]
+    async fn a_held_plain_write_is_logged_when_it_ends() {
+        use epics_base_rs::server::access_security::{
+            TrapWriteOp, parse_acf, register_trap_write_listener,
+        };
+        let (puts_tx, mut puts) = mpsc::unbounded_channel();
+        // The registry is process-global: keep to this test's PV.
+        let _listener = register_trap_write_listener(Arc::new(move |msg| {
+            if msg.pv_name == b"aud:gw" && msg.op == TrapWriteOp::AfterWrite {
+                let _ = puts_tx.send(msg.status.map(str::to_owned));
+            }
+        }));
+        let (db, _) = gateway_db(true).await;
+        db.acf().store(Some(Arc::new(
+            parse_acf("ASG(DEFAULT) { RULE(1, READ) RULE(1, WRITE, TRAPWRITE) }").expect("policy"),
+        )));
+        let pv = db.find_pv("aud:gw").expect("the PV");
+        let mut c = circuit(db, 8192);
+        let [sid] = connected(&mut c, ["aud:gw"]).await;
+        result_before(&mut c.audit, "create_chan", "disconnect").await;
+
+        for frame in [
+            plain_write(sid, 1.0),
+            plain_write(sid, 2.0),
+            create_chan_frame(2, "aud:side"),
+        ] {
+            c.client.write_all(&frame).await.expect("request");
+        }
+        assert_eq!(
+            result_before(&mut c.audit, "caput", "create_chan").await,
+            None,
+            "the PV holds both"
+        );
+        assert!(puts.try_recv().is_err(), "the PV holds both");
+
+        pv.make_ready(
+            epics_base_rs::server::snapshot::Snapshot::new(
+                EpicsValue::Double(9.0),
+                0,
+                0,
+                std::time::SystemTime::now(),
+            ),
+            &epics_base_rs::runtime::task::Reactor::current().expect("a runtime"),
+        );
+        let ends = [
+            ("ok", "ok".to_string()),
+            ("fail", format!("eca:0x{ECA_PUTFAIL:04x}")),
+        ];
+        for (result, status) in ends {
+            assert_eq!(
+                result_before(&mut c.audit, "caput", "disconnect").await,
+                Some(result.into())
+            );
+            let put = tokio::time::timeout(FACT_BUDGET, puts.recv())
+                .await
+                .expect("an AfterWrite");
+            assert_eq!(put, Some(Some(status)));
+        }
+    }
+
+    /// A record holds the value once the put is served, so its line does not
+    /// wait for the processing the put callback waits for.
+    #[tokio::test]
+    async fn a_record_put_callback_is_audited_when_it_is_served() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_record(
+            "aud:rec",
+            Box::new(AsyncOnce {
+                val: 0.0,
+                pending: true,
+            }),
+        )
+        .await
+        .expect("a new record");
+        let mut c = circuit(db.clone(), 8192);
+        let [sid] = connected(&mut c, ["aud:rec"]).await;
+        c.client
+            .write_all(&write_notify_frame(sid, 1, 1.0))
+            .await
+            .expect("request");
+        assert_eq!(
+            result_before(&mut c.audit, "caput", "disconnect").await,
+            Some("ok".into())
+        );
+        db.complete_async_record("aud:rec")
+            .await
+            .expect("still processing");
+        assert_eq!(answer(&mut c, CA_PROTO_WRITE_NOTIFY).await.cid, ECA_NORMAL);
+    }
+
+    /// The audit log says why the server closed a circuit.
+    #[tokio::test]
+    async fn a_circuit_the_rate_limit_closes_is_audited_as_rate_limited() {
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_RATE_LIMIT_MSGS_PER_SEC", "1"),
+            ("EPICS_CAS_RATE_LIMIT_BURST", "1"),
+            ("EPICS_CAS_RATE_LIMIT_STRIKES", "1"),
+        ]) {
+            return;
+        }
+        let mut c = circuit(Arc::new(PvDatabase::new()), 8192);
+        for _ in 0..3 {
+            c.client
+                .write_all(&super::non_graceful_disconnect_teardown_tests::version_frame())
+                .await
+                .expect("request");
+        }
+        assert_eq!(
+            result_before(&mut c.audit, "disconnect", "caput").await,
+            Some("rate_limited".into())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_circuit_the_idle_timeout_closes_is_audited_as_idle() {
+        if own_process::rerun_with_env(&[("EPICS_CAS_INACTIVITY_TMO", "30")]) {
+            return;
+        }
+        let mut c = circuit(Arc::new(PvDatabase::new()), 8192);
+        assert_eq!(
+            result_before(&mut c.audit, "disconnect", "caput").await,
+            Some("idle".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_circuit_a_paused_ioc_closes_is_audited_as_paused() {
+        use epics_base_rs::server::ioc_app::{InitHookState, init_hook_announce};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        pause::follow_ioc();
+        let mut c = circuit(Arc::new(PvDatabase::new()), 8192);
+        init_hook_announce(InitHookState::AfterCaServerPaused);
+        c.client
+            .write_all(&super::non_graceful_disconnect_teardown_tests::version_frame())
+            .await
+            .expect("request");
+        assert_eq!(
+            result_before(&mut c.audit, "disconnect", "caput").await,
+            Some("paused".into())
+        );
+    }
+
+    /// What a circuit received is served before a paused IOC ends it, a put
+    /// callback that waits for the last one and what is behind it included.
+    #[tokio::test]
+    async fn a_paused_ioc_serves_what_a_circuit_sent() {
+        use epics_base_rs::server::ioc_app::{InitHookState, init_hook_announce};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        pause::follow_ioc();
+        let (db, _) = gateway_db(false).await;
+        db.add_record(
+            "aud:rec",
+            Box::new(AsyncOnce {
+                val: 0.0,
+                pending: true,
+            }),
+        )
+        .await
+        .expect("a new record");
+        let mut c = circuit(db.clone(), 8192);
+        let [rec, side] = connected(&mut c, ["aud:rec", "aud:side"]).await;
+        c.client
+            .write_all(&write_notify_frame(rec, 1, 1.0))
+            .await
+            .expect("request");
+        assert_eq!(
+            result_before(&mut c.audit, "caput", "disconnect").await,
+            Some("ok".into()),
+            "the first put callback is served and holds its channel"
+        );
+
+        init_hook_announce(InitHookState::AfterCaServerPaused);
+        let received = c.stats.bytes_in.load(Ordering::Relaxed);
+        let batch = [write_notify_frame(rec, 2, 2.0), plain_write(side, 7.0)].concat();
+        c.client.write_all(&batch).await.expect("request");
+        let deadline = std::time::Instant::now() + FACT_BUDGET;
+        while c.stats.bytes_in.load(Ordering::Relaxed) < received + batch.len() as u64 {
+            assert!(std::time::Instant::now() < deadline, "never received");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        db.complete_async_record("aud:rec")
+            .await
+            .expect("still processing");
+
+        let served = [
+            result_before(&mut c.audit, "caput", "disconnect").await,
+            result_before(&mut c.audit, "caput", "disconnect").await,
+        ];
+        assert_eq!(served, [Some("ok".into()), Some("ok".into())]);
+        assert_eq!(
+            result_before(&mut c.audit, "disconnect", "caput").await,
+            Some("paused".into())
+        );
+        let value = |name: &str| db.get_pv(name).expect("the PV");
+        assert_eq!(value("aud:rec"), EpicsValue::Double(2.0));
+        assert_eq!(value("aud:side"), EpicsValue::Double(7.0));
+    }
+
+    /// A refused message is part of what was received, body and all, so a
+    /// client still sending one does not keep its circuit through a pause.
+    #[tokio::test]
+    async fn a_paused_ioc_ends_a_circuit_that_sends_a_refused_message() {
+        use epics_base_rs::server::ioc_app::{InitHookState, init_hook_announce};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        pause::follow_ioc();
+        let (db, _) = gateway_db(false).await;
+        let mut c = circuit(db, 8192);
+        let [sid] = connected(&mut c, ["aud:side"]).await;
+        let mut huge = CaHeader::new(CA_PROTO_WRITE);
+        huge.cid = sid;
+        huge.set_payload_size(1 << 30, 1, CA_MINOR_VERSION)
+            .expect("a wire header");
+        c.client
+            .write_all(&huge.to_bytes_extended())
+            .await
+            .expect("request");
+        answer(&mut c, CA_PROTO_ERROR).await;
+
+        init_hook_announce(InitHookState::AfterCaServerPaused);
+        c.client.write_all(&[0; 64]).await.expect("request");
+        assert_eq!(
+            result_before(&mut c.audit, "disconnect", "caput").await,
+            Some("paused".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_circuit_that_ends_with_its_server_is_audited_as_shutdown() {
+        let mut c = circuit(Arc::new(PvDatabase::new()), 8192);
+        drop(c._acf_reload);
+        assert_eq!(
+            result_before(&mut c.audit, "disconnect", "caput").await,
+            Some("shutdown".into())
+        );
     }
 }

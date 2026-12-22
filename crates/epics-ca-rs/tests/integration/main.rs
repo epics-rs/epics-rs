@@ -121,6 +121,7 @@ mod each_ca_link_opens_its_own_channel;
 mod events_per_chan_clamp_is_reported_at_server_start;
 mod interop_c_client_rust_ioc;
 mod interop_rust_client_c_ioc;
+mod ioc_pause_suspends_the_ca_server;
 mod local_cp_link_matches_softioc;
 mod local_cp_link_on_ca_server_builder;
 mod long_string_dollar_monitor_counts;

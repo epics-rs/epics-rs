@@ -344,6 +344,7 @@ pub fn declare_rsrv_registrar() {
 pub fn register_ca_db_server() {
     use epics_base_rs::server::db_server::{DbServer, db_register_server, server_init};
     declare_rsrv_registrar();
+    crate::server::pause::follow_ioc();
     db_register_server(DbServer {
         name: "rsrv",
         report: Some(Box::new(|level, out: &dyn Fn(&str)| {

@@ -156,6 +156,7 @@ use crate::protocol::{
 };
 use crate::server::frame::{FrameBuf, PooledFrame};
 use crate::server::outbox::{self, Credit, FrameSink, Outbox, OutboxDrain};
+use crate::server::pause;
 use crate::server::recv::{Admit, Gate, RecvAccumulator};
 use crate::server::stats::ServerStats;
 use crate::server::tcp::{
@@ -494,6 +495,16 @@ impl RunControl {
         *state == Run::Running
     }
 
+    /// Wait until `iocRun` ends an `iocPause`; `false` once stopped.
+    fn wait_out_pause(&self) -> bool {
+        while pause::paused() {
+            if self.sleep(pause::RECHECK) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Sleep `period` or until stopped; `true` once stopped.
     fn sleep(&self, period: Duration) -> bool {
         let (state, _) = self
@@ -692,7 +703,7 @@ impl BlockingCaServer {
                     // A `shutdown()` wakes the blocking accept by dialing our
                     // own socket; the throwaway connection, or the queued
                     // client a full backlog hands over first, is dropped here.
-                    if self.run.state().is_stopped() {
+                    if self.run.state().is_stopped() || !self.run.wait_out_pause() {
                         break;
                     }
                     let peer = match stream.peer_addr() {
@@ -1223,10 +1234,10 @@ fn handle_udp_search_blocking(
             }
         };
         // A start shows clients nothing until it runs, so a search before
-        // then is dropped, as is one from a `casIgnoreAddrs` source
-        // (`cast_server.c:182-189`); both still reach the FIONREAD flush.
+        // then is dropped, as is one during an `iocPause` (`cast_server.c:192`)
+        // or from a `casIgnoreAddrs` source (`cast_server.c:182-189`); both still reach the FIONREAD flush.
         let ignored = matches!(src, SocketAddr::V4(v4) if ignore.contains(v4.ip()));
-        if !ignored && run.state() == Run::Running {
+        if !ignored && run.state() == Run::Running && !pause::paused() {
             // Peer-change flush (C `cast_server.c:205-214`): a held batch belongs
             // to its source; if this datagram is from a different peer, flush the
             // held batch to the old peer before adopting the new one.
@@ -1645,6 +1656,11 @@ fn handle_client_blocking(
         let mut buf = vec![0u8; 8192];
 
         loop {
+            // C `camsgtask.c:47`.
+            if pause::paused() {
+                let _ = send_staged(&send_lock);
+                break;
+            }
             // C `camsgtask.c:52-67`: before blocking in `recv`, flush accumulated
             // replies only when the socket has no more bytes pending (FIONREAD ==
             // 0) or FIONREAD errors; otherwise hold them so replies to pipelined

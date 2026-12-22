@@ -28,6 +28,7 @@ pub mod ioc_app;
 pub mod iocsh;
 pub mod monitor;
 pub mod outbox;
+pub(crate) mod pause;
 pub mod rate_limit;
 pub(crate) mod recv;
 pub(crate) mod send;

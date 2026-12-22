@@ -10,6 +10,8 @@ use std::sync::Arc;
 use tokio::net::UdpSocket;
 
 use crate::protocol::*;
+#[cfg(tokio_backend)]
+use crate::server::pause;
 use epics_base_rs::error::CaResult;
 use epics_base_rs::net::{PortOrigin, PortUse, port_held};
 #[cfg(tokio_backend)]
@@ -1129,6 +1131,22 @@ pub(crate) fn parse_search_datagram(
 
 #[cfg(tokio_backend)]
 impl SearchResponder {
+    /// Whether a datagram from `src` is read at all: not while the IOC is
+    /// paused (`cast_server.c:192`), not from an
+    /// `EPICS_CAS_IGNORE_ADDR_LIST` address, and within its source's rate.
+    fn admits(&self, src: &SocketAddr) -> bool {
+        if pause::paused()
+            || matches!(src, SocketAddr::V4(v4) if self.ignore_addrs.contains(v4.ip()))
+        {
+            return false;
+        }
+        let allowed = self.udp_rl.allow(src);
+        if !allowed {
+            metrics::counter!("ca_server_udp_search_drops_total").increment(1);
+        }
+        allowed
+    }
+
     /// `role` is C's own name for the thread this loop replaces: `CAS-UDP`
     /// for an interface's primary socket, `CAS-UDP2` for its broadcast
     /// secondary (`caservertask.c:723`, `:733`). It is the watchdog row's
@@ -1139,8 +1157,7 @@ impl SearchResponder {
             db,
             bind_ip,
             tcp_port,
-            ignore_addrs,
-            udp_rl,
+            ..
         } = self;
         // C's UDP name-search thread registers with the watchdog through the same
         // `casAttachThreadToClient` its TCP siblings use — `cast_server.c:151`
@@ -1207,17 +1224,7 @@ impl SearchResponder {
             }
             prev_drops = drops;
 
-            // Apply ignore list (EPICS_CAS_IGNORE_ADDR_LIST). Any datagram
-            // whose source IP appears in the list is silently dropped.
-            if let SocketAddr::V4(v4) = src {
-                if ignore_addrs.contains(v4.ip()) {
-                    continue;
-                }
-            }
-
-            // Per-source-IP rate limit gate.
-            if !udp_rl.allow(&src) {
-                metrics::counter!("ca_server_udp_search_drops_total").increment(1);
+            if !self.admits(&src) {
                 continue;
             }
 
@@ -1291,17 +1298,10 @@ impl SearchResponder {
                 let next_datagram = loop {
                     match socket.try_recv_from(&mut peek_buf) {
                         Ok((peek_len, peek_src)) => {
-                            // Ignore-list / rate-limit rejections discard
-                            // the datagram without changing peer state —
-                            // C skips `camessage()` for `casIgnoreAddrs`
-                            // hits via `status = -1`.
-                            if let SocketAddr::V4(v4) = peek_src {
-                                if ignore_addrs.contains(v4.ip()) {
-                                    continue;
-                                }
-                            }
-                            if !udp_rl.allow(&peek_src) {
-                                metrics::counter!("ca_server_udp_search_drops_total").increment(1);
+                            // A rejection discards the datagram without
+                            // changing peer state — C skips `camessage()`
+                            // for `casIgnoreAddrs` hits via `status = -1`.
+                            if !self.admits(&peek_src) {
                                 continue;
                             }
                             break Some((peek_len, peek_src));

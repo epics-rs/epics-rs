@@ -317,7 +317,7 @@ struct Args {
     /// Values to write, everything after the PV name. In `-a` mode the first
     /// is the count.
     #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
-    values: Vec<String>,
+    values: Vec<std::ffi::OsString>,
 }
 
 impl Args {
@@ -398,6 +398,12 @@ async fn main() {
     if args.values.is_empty() {
         TOOL.no_value();
     }
+
+    let values: Vec<epics_ca_rs::PvString> = args
+        .values
+        .into_iter()
+        .map(|v| v.into_encoded_bytes().into())
+        .collect();
 
     let client = CaClient::new().await.expect("failed to create CA client");
     let timeout = epics_ca_rs::cli::timeout_duration(ca_timeout);
@@ -533,7 +539,7 @@ async fn main() {
     // precedence inside the build is C's own — `-S` (long string) resolved
     // before any native-type parse; see `build_write_value`.
     let parsed_value = match build_write_value(
-        &args.values,
+        &values,
         native_type,
         force_numeric,
         force_string,
@@ -769,8 +775,7 @@ fn classify_readback(
 /// `caput` feeds string- and char-array-destined values through this so a
 /// value like `'a\tb'` is sent with a real TAB byte, matching the C tool
 /// (`caput.c:487,512,520`); the pre-fix Rust left `\n`/`\xNN` literal.
-fn raw_from_escaped(s: &str) -> Vec<u8> {
-    let b = s.as_bytes();
+fn raw_from_escaped(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     'next: while i < b.len() {
@@ -864,7 +869,7 @@ const DBR_STRING_PAYLOAD_MAX: usize = 39;
 /// DBR_CHAR path (`raw_from_escaped`, not this helper) and stay uncapped.
 /// The cut is byte-oriented, exactly matching C's byte buffer — no UTF-8
 /// char-boundary fixup, since the value is bytes, not text.
-fn raw_from_escaped_string(s: &str) -> epics_ca_rs::PvString {
+fn raw_from_escaped_string(s: &[u8]) -> epics_ca_rs::PvString {
     let mut bytes = raw_from_escaped(s);
     bytes.truncate(DBR_STRING_PAYLOAD_MAX);
     epics_ca_rs::PvString::from_bytes(bytes)
@@ -888,7 +893,7 @@ fn raw_from_escaped_string(s: &str) -> epics_ca_rs::PvString {
 /// a number sent as `DBR_DOUBLE` (`caput.c:486-508`). The menu is empty
 /// for non-ENUM fields.
 fn build_write_value(
-    values: &[String],
+    values: &[epics_ca_rs::PvString],
     native_type: epics_ca_rs::DbFieldType,
     force_numeric: bool,
     force_string: bool,
@@ -918,8 +923,10 @@ fn build_write_value(
         // Non-ENUM array: C sends every element as a DBR_STRING after
         // epicsStrnRawFromEscaped (caput.c:540-552), regardless of the
         // native numeric or string field type — the server converts each.
-        let escaped: Vec<epics_ca_rs::PvString> =
-            tokens.iter().map(|t| raw_from_escaped_string(t)).collect();
+        let escaped: Vec<epics_ca_rs::PvString> = tokens
+            .iter()
+            .map(|t| raw_from_escaped_string(t.as_bytes()))
+            .collect();
         return Ok(WriteValue::Wire {
             dbr_type: epics_ca_rs::DbFieldType::String as u16,
             value: epics_ca_rs::EpicsValue::StringArray(escaped.into()),
@@ -927,7 +934,11 @@ fn build_write_value(
     }
 
     // Scalar: C `caput` joins extra positionals with single spaces.
-    let joined = values.join(" ");
+    let joined = values
+        .iter()
+        .map(|v| v.as_bytes())
+        .collect::<Vec<_>>()
+        .join(&b' ');
 
     // (1) ENUM field type is handled FIRST (caput.c:455), BEFORE `-S` —
     // charArrAsStr never applies to an ENUM PV. C reads the menu and
@@ -999,15 +1010,16 @@ enum EnumToken {
 /// state, instead of being sent as a native index that could mean a
 /// different state.
 fn classify_enum_token(
-    token: &str,
+    token: &[u8],
     force_numeric: bool,
     force_string: bool,
     menu: &[epics_ca_rs::PvString],
 ) -> Result<EnumToken, String> {
     if force_numeric {
-        let index = copt::scan_double(token)
+        let token = String::from_utf8_lossy(token);
+        let index = copt::scan_double(&token)
             .ok_or_else(|| format!("Enum index value '{token}' is not a number."))?;
-        warn_if_enum_index_too_large(token, index, menu); // caput.c:477-479
+        warn_if_enum_index_too_large(&token, index, menu); // caput.c:477-479
         return Ok(EnumToken::Number(index));
     }
     // C escapes the value into a fixed EpicsStr buffer before comparing
@@ -1024,7 +1036,7 @@ fn classify_enum_token(
     if force_string {
         return Err(format!("Enum string value '{escaped}' invalid."));
     }
-    let text = String::from_utf8_lossy(escaped.as_bytes()).into_owned();
+    let text = String::from_utf8_lossy(escaped.as_bytes());
     let index = copt::scan_double(&text)
         .ok_or_else(|| format!("Enum string value '{escaped}' invalid."))?;
     // C warns with `sbuf[i]` here — the ESCAPED text, not the raw argv token
@@ -1064,14 +1076,14 @@ fn warn_if_enum_index_too_large(token: &str, index: f64, menu: &[epics_ca_rs::Pv
 /// still resolves (a numeric element falls to the server's index parse),
 /// rather than corrupting name elements to 0.
 fn build_enum_array(
-    tokens: &[String],
+    tokens: &[epics_ca_rs::PvString],
     force_numeric: bool,
     force_string: bool,
     menu: &[epics_ca_rs::PvString],
 ) -> Result<WriteValue, String> {
     let classified: Vec<EnumToken> = tokens
         .iter()
-        .map(|t| classify_enum_token(t, force_numeric, force_string, menu))
+        .map(|t| classify_enum_token(t.as_bytes(), force_numeric, force_string, menu))
         .collect::<Result<_, _>>()?;
 
     let mut numbers = Vec::with_capacity(classified.len());
@@ -1129,11 +1141,7 @@ mod tests {
     use epics_ca_rs::copt::scan_i32;
     use epics_ca_rs::{CaError, DbFieldType, EpicsValue};
 
-    fn vals(s: &[&str]) -> Vec<String> {
-        s.iter().map(|x| x.to_string()).collect()
-    }
-
-    fn menu_vals(s: &[&str]) -> Vec<epics_ca_rs::PvString> {
+    fn vals(s: &[&str]) -> Vec<epics_ca_rs::PvString> {
         s.iter().map(|x| (*x).into()).collect()
     }
 
@@ -1149,9 +1157,9 @@ mod tests {
         // Scalar: `-# 3` parses, and the value list is untouched.
         let a = Args::try_parse_from(["caput", "-#", "3", "PV", "42"])
             .expect("C's getopt accepts -# (caput.c:290); clap must too");
-        assert_eq!(a.max_elements, vals(&["3"]));
+        assert_eq!(a.max_elements, ["3"]);
         assert_eq!(a.pv_name.as_deref(), Some(std::ffi::OsStr::new("PV")));
-        assert_eq!(a.values, vals(&["42"]));
+        assert_eq!(a.values, ["42"]);
         // The count that reaches the wire comes from the values, never from
         // `-#` — C overwrites it at caput.c:441. The scan is still performed
         // (through the shared owner), purely for its warning.
@@ -1161,13 +1169,13 @@ mod tests {
         let a = Args::try_parse_from(["caput", "-a", "-#", "1", "WF", "3", "1", "2", "3"])
             .expect("-# parses alongside -a");
         assert!(a.array_mode > 0);
-        assert_eq!(a.values, vals(&["3", "1", "2", "3"]));
+        assert_eq!(a.values, ["3", "1", "2", "3"]);
 
         // A non-numeric argument: C's `sscanf` fails, warns, and keeps going
         // (caput.c:337-342). It must NOT be a hard error.
         let a = Args::try_parse_from(["caput", "-#", "abc", "PV", "42"])
             .expect("C warns on a bad -# argument, it does not exit");
-        assert_eq!(a.max_elements, vals(&["abc"]));
+        assert_eq!(a.max_elements, ["abc"]);
         assert_eq!(scan_i32("abc"), None, "the owner warns and falls back to 0");
         // C's `sscanf("%d")` takes a LEADING integer and ignores the tail, so
         // `3x` scans fine and warns nothing.
@@ -1397,17 +1405,17 @@ mod tests {
         // (re-processed), an unknown `\c` (literal `c`), a trailing lone
         // backslash (stops), and a literal NUL in the input (stops).
         assert_eq!(
-            raw_from_escaped("\\a\\b\\f\\n\\r\\t\\v"),
+            raw_from_escaped(b"\\a\\b\\f\\n\\r\\t\\v"),
             vec![0x07, 0x08, 0x0C, 0x0A, 0x0D, 0x09, 0x0B]
         );
-        assert_eq!(raw_from_escaped("\\\\\\'\\\""), vec![b'\\', b'\'', b'"']);
-        assert_eq!(raw_from_escaped("\\0"), vec![0]);
-        assert_eq!(raw_from_escaped("\\x41"), vec![0x41]); // two hex digits
-        assert_eq!(raw_from_escaped("\\xA"), vec![0x0A]); // single trailing hex
-        assert_eq!(raw_from_escaped("\\xG"), vec![b'G']); // non-hex re-processed
-        assert_eq!(raw_from_escaped("\\q"), vec![b'q']); // unknown escape → literal
-        assert_eq!(raw_from_escaped("a\\"), vec![b'a']); // trailing lone backslash stops
-        assert_eq!(raw_from_escaped("a\0b"), vec![b'a']); // literal NUL stops decoding
+        assert_eq!(raw_from_escaped(b"\\\\\\'\\\""), vec![b'\\', b'\'', b'"']);
+        assert_eq!(raw_from_escaped(b"\\0"), vec![0]);
+        assert_eq!(raw_from_escaped(b"\\x41"), vec![0x41]); // two hex digits
+        assert_eq!(raw_from_escaped(b"\\xA"), vec![0x0A]); // single trailing hex
+        assert_eq!(raw_from_escaped(b"\\xG"), vec![b'G']); // non-hex re-processed
+        assert_eq!(raw_from_escaped(b"\\q"), vec![b'q']); // unknown escape → literal
+        assert_eq!(raw_from_escaped(b"a\\"), vec![b'a']); // trailing lone backslash stops
+        assert_eq!(raw_from_escaped(b"a\0b"), vec![b'a']); // literal NUL stops decoding
     }
 
     #[test]
@@ -1469,7 +1477,7 @@ mod tests {
         // a menu state name routes to DBR_STRING (server resolves the
         // name), NOT a DBR_CHAR array. Pre-fix the top-level `-S` block
         // hijacked this.
-        let menu = menu_vals(&["Stop", "Run", "not a number"]);
+        let menu = vals(&["Stop", "Run", "not a number"]);
         let r = build_write_value(
             &vals(&["not a number"]),
             DbFieldType::Enum,
@@ -1514,7 +1522,7 @@ mod tests {
         // state — C matches the menu before the numeric fallback
         // (caput.c:487-494). Sending "1" as a native index instead could
         // mean a different state.
-        let menu = menu_vals(&["0", "1", "2"]);
+        let menu = vals(&["0", "1", "2"]);
         match build_write_value(
             &vals(&["1"]),
             DbFieldType::Enum,
@@ -1554,7 +1562,7 @@ mod tests {
         // `-s` (enumAsString) forbids the numeric fallback: a value that
         // matches no state name is an error, not a coerced index
         // (caput.c:499-503).
-        let menu = menu_vals(&["Off", "On"]);
+        let menu = vals(&["Off", "On"]);
         let err = build_write_value(
             &vals(&["3"]),
             DbFieldType::Enum,
@@ -1588,7 +1596,7 @@ mod tests {
         // `-n` (enumAsNr) interprets every value as a number sent as
         // DBR_DOUBLE, never matching the menu (caput.c:467-482) — even a
         // value that IS a state name.
-        let menu = menu_vals(&["1", "2"]);
+        let menu = vals(&["1", "2"]);
         match build_write_value(
             &vals(&["1"]),
             DbFieldType::Enum,
@@ -1626,7 +1634,7 @@ mod tests {
     #[test]
     fn enum_array_homogeneous_and_mixed_wire_types() {
         // ENUM waveform: all-name → DBR_STRING[]; all-number → DBR_DOUBLE[].
-        let menu = menu_vals(&["Stop", "Run"]);
+        let menu = vals(&["Stop", "Run"]);
         // `-a PV 2 Stop Run`: both are state names → DBR_STRING[].
         match build_write_value(
             &vals(&["2", "Stop", "Run"]),
@@ -1966,7 +1974,7 @@ mod tests {
         // `\xff` and `\x80` are not valid standalone UTF-8; a lossy
         // `from_utf8_lossy` would turn each into the 3-byte U+FFFD. The
         // byte-preserving path keeps them as single 0xFF / 0x80 bytes.
-        let pv = raw_from_escaped_string("\\xff\\x80\\x41");
+        let pv = raw_from_escaped_string(b"\\xff\\x80\\x41");
         assert_eq!(
             pv.as_bytes(),
             &[0xff, 0x80, 0x41],
@@ -1974,7 +1982,7 @@ mod tests {
         );
         // The full Latin-1 range (0x00 excluded — a literal NUL stops the
         // decoder) is representable byte-for-byte.
-        let pv = raw_from_escaped_string("\\xc3\\x28");
+        let pv = raw_from_escaped_string(b"\\xc3\\x28");
         assert_eq!(pv.as_bytes(), &[0xc3, 0x28], "invalid UTF-8 pair preserved");
     }
 
@@ -1986,7 +1994,7 @@ mod tests {
     fn escaped_high_bytes_truncate_on_byte_boundary() {
         // 40 `\xff` escapes → 40 raw 0xFF bytes, capped to 39.
         let input: String = "\\xff".repeat(40);
-        let pv = raw_from_escaped_string(&input);
+        let pv = raw_from_escaped_string(input.as_bytes());
         assert_eq!(pv.as_bytes().len(), 39, "byte-oriented cut at 39");
         assert!(
             pv.as_bytes().iter().all(|&b| b == 0xff),

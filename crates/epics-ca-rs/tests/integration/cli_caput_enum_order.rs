@@ -25,13 +25,16 @@
 
 #![cfg(tokio_backend)]
 
+use std::ffi::{OsStr, OsString};
+
 use epics_base_rs::server::records::mbbo::MbboRecord;
+use epics_base_rs::server::records::stringout::StringoutRecord;
 use epics_ca_rs::server::CaServer;
 use serial_test::serial;
 
 /// (stdout, stderr, exit code) of the real `caput-rs`.
-async fn caput(port: u16, args: &[&str]) -> (String, String, i32) {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+async fn caput(port: u16, args: &[impl AsRef<OsStr>]) -> (String, String, i32) {
+    let args: Vec<OsString> = args.iter().map(|s| s.as_ref().to_owned()).collect();
     let out = tokio::task::spawn_blocking(move || {
         own_process::command(env!("CARGO_BIN_EXE_caput-rs"))
             .arg("-w")
@@ -188,4 +191,29 @@ async fn a_hexadecimal_enum_index_is_put() {
         assert_eq!(code, 1, "{value}: {out:?}");
         assert_eq!(err, format!("Enum string value '{value}' invalid.\n"));
     }
+}
+
+/// A value is the argument's bytes (`caput.c:523`), UTF-8 or not.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_value_that_is_not_utf8_is_put_as_its_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let server = CaServer::builder()
+        .port(0)
+        .record("TST:SO", StringoutRecord::new(""))
+        .build()
+        .await
+        .expect("build CA server");
+    let port = server.udp_port();
+    tokio::spawn(async move { server.run().await });
+
+    let args = [
+        "-t".as_ref(),
+        "TST:SO".as_ref(),
+        OsStr::from_bytes(b"a\xe9 b"),
+    ];
+    let (out, err, code) = caput(port, &args).await;
+    assert_eq!((out.as_str(), code), ("a\\xe9 b\n", 0), "{err:?}");
 }

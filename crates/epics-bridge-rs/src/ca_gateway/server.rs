@@ -578,6 +578,8 @@ pub struct GatewayServer {
     stats: Arc<Stats>,
     putlog: Option<Arc<PutLog>>,
     beacon_anomaly: Arc<BeaconAnomaly>,
+    /// Cloned by whoever runs a command, so their reloads take turns.
+    commands: CommandHandler,
     /// Fired by a [`ShutdownHandle`].
     shutdown: Arc<tokio::sync::Notify>,
     /// Shared control-PV flags, drained by the single control owner spawned
@@ -793,6 +795,18 @@ impl GatewayServer {
         // single control owner in `run()`; `None` when stats are disabled.
         let control_flags = super::control::publish_control_pvs(&shadow_db, &stats_prefix).await;
 
+        let commands = CommandHandler::new(
+            cache.clone(),
+            pvlist.clone(),
+            access.clone(),
+            config.pvlist_path.clone(),
+            config.access_path.clone(),
+        )
+        .with_upstream(upstream.clone())
+        .with_beacon_anomaly(beacon_anomaly.clone())
+        .with_stats(stats.clone())
+        .with_report_path(config.report_path.clone());
+
         let server = Self {
             config,
             pvlist,
@@ -805,6 +819,7 @@ impl GatewayServer {
             stats,
             putlog,
             beacon_anomaly,
+            commands,
             shutdown: Arc::new(tokio::sync::Notify::new()),
             control_flags,
             #[cfg(test)]
@@ -1249,7 +1264,7 @@ impl GatewayServer {
             AbortOnDrop(super::control::spawn_control_owner(
                 reactor,
                 flags,
-                self.command_handler(),
+                self.commands.clone(),
                 self.shadow_db.clone(),
                 self.config.command_path.clone(),
                 quit.clone(),
@@ -1327,21 +1342,6 @@ impl GatewayServer {
         }
     }
 
-    /// What runs the commands of the signals and of the control PVs.
-    fn command_handler(&self) -> CommandHandler {
-        CommandHandler::new(
-            self.cache.clone(),
-            self.pvlist.clone(),
-            self.access.clone(),
-            self.config.pvlist_path.clone(),
-            self.config.access_path.clone(),
-        )
-        .with_upstream(self.upstream.clone())
-        .with_beacon_anomaly(self.beacon_anomaly.clone())
-        .with_stats(self.stats.clone())
-        .with_report_path(self.config.report_path.clone())
-    }
-
     /// Spawn the Unix signal watchers.
     ///
     /// - **SIGUSR1** re-reads the command file (when one is configured),
@@ -1360,7 +1360,7 @@ impl GatewayServer {
         use tokio::signal::unix::{SignalKind, signal};
 
         let cmd_path = self.config.command_path.clone();
-        let handler = self.command_handler();
+        let handler = self.commands.clone();
         let mut sigusr1 = signal(SignalKind::user_defined1())
             .inspect_err(|e| {
                 tracing::error!(error = %e, "ca-gateway-rs: failed to install SIGUSR1 handler");
@@ -3865,6 +3865,56 @@ mod tests {
             gw.access.store(acf).await;
         }
         gw
+    }
+
+    /// SIGUSR1's reload and the control PVs' run on tasks of their own: the
+    /// file as the later one read it is what the gateway goes on serving,
+    /// also when the earlier one is still looking up a host.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_reload_replaces_no_later_one() {
+        use super::super::command::GatewayCommand;
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        // One blocking thread, so a held one holds every host lookup.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for command in [GatewayCommand::ReloadPvList, GatewayCommand::ReloadAccess] {
+            runtime.block_on(async {
+                let pvlist = dir.path().join("gw.pvlist");
+                std::fs::write(&pvlist, ".* ALLOW\n").unwrap();
+                let config = GatewayConfig {
+                    pvlist_path: Some(pvlist.clone()),
+                    ..Default::default()
+                };
+                let gw = gateway_of(config, None).await;
+                let (by_signal, by_put) = (gw.commands.clone(), gw.commands.clone());
+
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let lookups = tokio::task::spawn_blocking(move || held.recv());
+                std::fs::write(&pvlist, ".* ALLOW\nOLD DENY FROM 192.0.2.1\n").unwrap();
+                let mut earlier = std::pin::pin!(by_signal.dispatch(command.clone()));
+                assert!(futures_util::poll!(&mut earlier).is_pending());
+                std::fs::write(&pvlist, ".* ALLOW\nSECRET DENY\n").unwrap();
+                let (later, _, earlier) = tokio::join!(
+                    by_put.dispatch(command.clone()),
+                    async { release.send(()) },
+                    earlier
+                );
+                earlier.expect("the earlier reload");
+                later.expect("the later reload");
+                lookups.await.unwrap().unwrap();
+                assert!(
+                    gw.pvlist.load().match_name("SECRET").is_none(),
+                    "{command:?}"
+                );
+            });
+        }
     }
 
     /// However a gateway ends, its upstream client ends with it, and the

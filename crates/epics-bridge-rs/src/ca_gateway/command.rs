@@ -85,7 +85,9 @@ impl GatewayCommand {
 }
 
 #[cfg(tokio_backend)]
-/// Handles runtime commands against a live gateway.
+/// Handles runtime commands against a live gateway. Clones reload one at a
+/// time between them.
+#[derive(Clone)]
 pub struct CommandHandler {
     cache: Arc<RwLock<PvCache>>,
     pvlist: Served,
@@ -107,6 +109,9 @@ pub struct CommandHandler {
     /// append C-compatible sections here and return only a status line;
     /// when `None` they return the rendered section (log-only fallback).
     report_path: Option<PathBuf>,
+    /// Held from reading a file to serving it, so the last reload asked for
+    /// is the one served.
+    reloading: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// What the parts of one command did, each run whatever became of the ones
@@ -146,6 +151,7 @@ impl Parts {
 
 /// The pvlist a handler reports and reloads, held by whoever stores it.
 #[cfg(tokio_backend)]
+#[derive(Clone)]
 enum Served {
     /// The upstream's, which a reload stores as it conforms every cached
     /// name to it.
@@ -182,6 +188,7 @@ impl CommandHandler {
             beacon_anomaly: None,
             stats: None,
             report_path: None,
+            reloading: Arc::default(),
         }
     }
 
@@ -255,16 +262,20 @@ impl CommandHandler {
                 let rules = pvlist.entries().len();
                 self.emit_report("R3", section, format!("{rules} pvlist rules"))
             }
-            GatewayCommand::ReloadPvList => match self.reload_pvlist_and_prune().await? {
-                Some((count, pruned)) => {
-                    self.announce_reload();
-                    Ok(format!(
-                        "Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n"
-                    ))
+            GatewayCommand::ReloadPvList => {
+                let _reloading = self.reloading.lock().await;
+                match self.reload_pvlist_and_prune().await? {
+                    Some((count, pruned)) => {
+                        self.announce_reload();
+                        Ok(format!(
+                            "Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n"
+                        ))
+                    }
+                    None => Ok("No pvlist path configured\n".to_string()),
                 }
-                None => Ok("No pvlist path configured\n".to_string()),
-            },
+            }
             GatewayCommand::ReloadAccess => {
+                let _reloading = self.reloading.lock().await;
                 // C `gateServer::newAs` (gateServer.cc:580) calls
                 // `as->reInitialize(accessFile, listFile)`, which reloads
                 // BOTH the access file (gateAs::initialize) AND the

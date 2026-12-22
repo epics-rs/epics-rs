@@ -2,7 +2,7 @@
 
 // RTEMS-EXEC-MODEL-ALLOW(21): this file does not build on the exec backend -
 // server_native/mod.rs declares it under #[cfg(tokio_backend)] mod runtime;.
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use crate::error::{PvaError, PvaResult};
@@ -71,6 +71,19 @@ where
     server.wait().await
 }
 
+/// `addr`, or for a wildcard the loopback address it serves. A `[::]` socket
+/// serves both families, so there `bind_ip`'s picks one.
+fn on_loopback(mut addr: SocketAddr, bind_ip: IpAddr) -> SocketAddr {
+    if addr.ip().is_unspecified() {
+        addr.set_ip(if addr.is_ipv6() && bind_ip.is_ipv6() {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        });
+    }
+    addr
+}
+
 /// Handle to a running PVA server returned by [`PvaServer::start`].
 ///
 /// [`Self::stop`] ends it, and so does dropping the handle: on return its
@@ -101,16 +114,12 @@ pub struct PvaServer {
     source: DynSource,
     /// The `__builtin` store in [`Self::source`].
     builtin: Arc<super::SharedSource>,
-    /// Bound TCP socket address — useful when the configured port was
-    /// 0, or the requested port was taken, and the OS picked one. This
-    /// is the actually-bound port (`start()` stamps it back from
-    /// `first_listener.local_addr()`), not the requested value —
-    /// query [`Self::report`] for it, never assume `config.tcp_port`.
-    bound_tcp_port: u16,
-    /// Bound dedicated-TLS port, advertised as the `"tls"` SEARCH endpoint.
-    /// Equals [`Self::bound_tcp_port`] when TLS shares the plaintext port
-    /// (no separate listener) and is meaningless when TLS is disabled.
-    bound_tls_port: u16,
+    /// The first TCP listener's address, on loopback for a wildcard. Its
+    /// port is the bound one, not the requested `config.tcp_port`.
+    tcp_addr: SocketAddr,
+    /// The same for the first TLS listener; [`Self::tcp_addr`] when TLS
+    /// shares the plaintext port, and meaningless without TLS.
+    tls_addr: SocketAddr,
     /// Programmatic interrupt for [`Self::run`]. Not used by `wait()`.
     interrupt: Arc<tokio::sync::Notify>,
     /// Per-peer book-keeping registry shared with `run_tcp_server`'s
@@ -227,7 +236,7 @@ impl PvaServer {
         // (e.g. an existing PVA IOC already bound 5075), fall back
         // to ephemeral (port 0) once and let the OS pick, through
         // `bind_serv_iface`. The actually-bound port flows out via
-        // `bound_tcp_port`, which the UDP responder advertises in
+        // `config.tcp_port`, which the UDP responder advertises in
         // SEARCH_RESPONSE / beacons, so clients still find us. UDP
         // 5076 is already SO_REUSEPORT-shareable across local PVA
         // processes (epics-base-rs/net/async_udp_v4.rs:620), so the
@@ -241,7 +250,7 @@ impl PvaServer {
         // (`run_tcp_server_on_listener`): a TLS ClientHello is upgraded; a
         // plaintext peer is served plain unless `disable_plaintext` refuses
         // it.
-        let (listeners, bound_tcp_port, tls_port) = config.tcp_requests(&interfaces).bind()?;
+        let (listeners, tcp_addr, tls_addr) = config.tcp_requests(&interfaces).bind()?;
         let tcp_listeners = listeners
             .into_iter()
             .map(|l| {
@@ -261,18 +270,19 @@ impl PvaServer {
         // handed out 0 or the occupied requested port. The ephemeral
         // fallback above already consumed the original `tcp_port`, so
         // overwriting it here is safe.
-        config.tcp_port = bound_tcp_port;
+        config.tcp_port = tcp_addr.port();
 
-        // The port advertised as the `"tls"` endpoint: without a TLS listener
-        // the plaintext one's, which serves TLS too. Inert with TLS off.
-        let bound_tls_port = tls_port.unwrap_or(bound_tcp_port);
+        // The address advertised as the `"tls"` endpoint: without a TLS
+        // listener the plaintext one's, which serves TLS too. Inert with TLS
+        // off.
+        let tls_addr = on_loopback(tls_addr.unwrap_or(tcp_addr), config.bind_ip);
+        let tcp_addr = on_loopback(tcp_addr, config.bind_ip);
         // Single bound-port source of truth for the TLS endpoint, mirroring
-        // the `config.tcp_port = bound_tcp_port` stamp above. Only meaningful
-        // when TLS is enabled; left untouched otherwise so a disabled-TLS
-        // server's report keeps the configured value rather than aliasing the
-        // plaintext port.
+        // the `config.tcp_port` stamp above. Only meaningful when TLS is
+        // enabled; left untouched otherwise so a disabled-TLS server's report
+        // keeps the configured value rather than aliasing the plaintext port.
         if config.tls.is_some() {
-            config.tls_port = bound_tls_port;
+            config.tls_port = tls_addr.port();
         }
 
         // Bind the search socket synchronously here, for the same reason the
@@ -338,8 +348,8 @@ impl PvaServer {
             guid,
             tcp_listeners,
             sockets,
-            bound_tcp_port,
-            bound_tls_port,
+            tcp_addr,
+            tls_addr,
             udp_handle,
             udp_start,
             udp_alive,
@@ -349,15 +359,9 @@ impl PvaServer {
     }
 
     /// Build a [`crate::client_native::context::PvaClient`] pointed at
-    /// this server on loopback. Mirrors pvxs `Server::clientConfig` —
+    /// [`Self::tcp_addr`]. Mirrors pvxs `Server::clientConfig` —
     /// useful for self-contained tests where you want a client that
     /// talks to the in-process server without UDP discovery.
-    ///
-    /// Loopback family matches the server's `bind_ip` family (PR #205
-    /// IPv6 Stage 1): a v6-bound server hands out a `[::1]:port`
-    /// client target, a v4-bound server hands out `127.0.0.1:port`.
-    /// Otherwise a v6 listener on `[::1]` would be unreachable from
-    /// the test client.
     ///
     /// The one server method whose *return type* is a client — so it is the
     /// one that gates with the client (design doc §9 phase 6, item 2). Use
@@ -365,13 +369,8 @@ impl PvaServer {
     /// hands the builder anyway.
     #[cfg(feature = "client")]
     pub fn client_config(&self) -> crate::client_native::context::PvaClient {
-        let loopback = match self.effective_config.bind_ip {
-            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        };
-        let addr = SocketAddr::new(loopback, self.bound_tcp_port);
         crate::client_native::context::PvaClient::builder()
-            .server_addr(addr)
+            .server_addr(self.tcp_addr)
             .build()
     }
 
@@ -380,31 +379,17 @@ impl PvaServer {
         &self.effective_config
     }
 
-    /// Loopback address the TCP listener actually bound to. Useful
-    /// for tests that want a raw TCP socket against the server
-    /// (e.g. wire-level interop tests that bypass the client
-    /// stack). Mirrors pvxs `Server::bound_tcp_addr`.
+    /// The address of the first TCP listener, which a client on this host
+    /// reaches: for a wildcard `127.0.0.1`, or `::1` with a v6 `bind_ip`.
     pub fn tcp_addr(&self) -> SocketAddr {
-        let loopback = match self.effective_config.bind_ip {
-            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        };
-        SocketAddr::new(loopback, self.bound_tcp_port)
+        self.tcp_addr
     }
 
-    /// Loopback address the dedicated TLS listener bound to, or `None`
-    /// when TLS is disabled. When TLS shares the plaintext port (no
-    /// separate listener) this equals [`Self::tcp_addr`]. Useful for
-    /// raw-socket interop tests that drive a TLS ClientHello at the
-    /// advertised `"tls"` endpoint.
+    /// The same for the first TLS listener, or `None` when TLS is disabled.
+    /// When TLS shares the plaintext port (no separate listener) this equals
+    /// [`Self::tcp_addr`].
     pub fn tls_addr(&self) -> Option<SocketAddr> {
-        // Only present when TLS is configured.
-        self.effective_config.tls.as_ref()?;
-        let loopback = match self.effective_config.bind_ip {
-            std::net::IpAddr::V4(_) => std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-            std::net::IpAddr::V6(_) => std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-        };
-        Some(SocketAddr::new(loopback, self.bound_tls_port))
+        self.effective_config.tls.as_ref().map(|_| self.tls_addr)
     }
 
     /// Block on this server until it stops, SIGINT/SIGTERM is received,
@@ -448,9 +433,9 @@ impl PvaServer {
         // feed the single [`assemble_report`] builder so the struct shape
         // can never drift between the two paths.
         assemble_report(ReportFields {
-            tcp_port: self.bound_tcp_port,
+            tcp_port: self.tcp_addr.port(),
             udp_port: self.effective_config.udp_port,
-            tls_port: self.bound_tls_port,
+            tls_port: self.tls_addr.port(),
             tls_enabled: self.effective_config.tls.is_some(),
             ignore_addrs: self.effective_config.ignore_addrs.len(),
             beacon_period_secs: self.effective_config.beacon_period.as_secs(),
@@ -482,9 +467,9 @@ impl PvaServer {
     /// [`Self::report_zeroed`] reads for the same tasks.
     pub fn report_handle(&self) -> ServerReportHandle {
         ServerReportHandle {
-            bound_tcp_port: self.bound_tcp_port,
+            bound_tcp_port: self.tcp_addr.port(),
             udp_port: self.effective_config.udp_port,
-            bound_tls_port: self.bound_tls_port,
+            bound_tls_port: self.tls_addr.port(),
             tls_enabled: self.effective_config.tls.is_some(),
             ignore_addrs: self.effective_config.ignore_addrs.len(),
             beacon_period_secs: self.effective_config.beacon_period.as_secs(),
@@ -543,8 +528,8 @@ pub struct BoundPvaServer {
     guid: [u8; 12],
     tcp_listeners: Vec<HeldListener>,
     sockets: Sockets,
-    bound_tcp_port: u16,
-    bound_tls_port: u16,
+    tcp_addr: SocketAddr,
+    tls_addr: SocketAddr,
     /// The search responders, reading since the bind ([`serve_udp`]).
     udp_handle: tokio::task::JoinHandle<PvaResult<()>>,
     /// Their started state, sent once by [`Self::start`].
@@ -557,7 +542,7 @@ pub struct BoundPvaServer {
 impl BoundPvaServer {
     /// The TCP port the listeners hold — the requested one, or the fallback.
     pub fn bound_tcp_port(&self) -> u16 {
-        self.bound_tcp_port
+        self.tcp_addr.port()
     }
 
     /// The `__builtin` store: pvxs's `Server::addPV` / `removePV`, which
@@ -570,9 +555,9 @@ impl BoundPvaServer {
     /// only the internal sources and no peers.
     pub fn report_handle(&self) -> ServerReportHandle {
         ServerReportHandle {
-            bound_tcp_port: self.bound_tcp_port,
+            bound_tcp_port: self.tcp_addr.port(),
             udp_port: self.config.udp_port,
-            bound_tls_port: self.bound_tls_port,
+            bound_tls_port: self.tls_addr.port(),
             tls_enabled: self.config.tls.is_some(),
             ignore_addrs: self.config.ignore_addrs.len(),
             beacon_period_secs: self.config.beacon_period.as_secs(),
@@ -594,8 +579,8 @@ impl BoundPvaServer {
             guid,
             tcp_listeners,
             sockets,
-            bound_tcp_port,
-            bound_tls_port,
+            tcp_addr,
+            tls_addr,
             udp_handle,
             udp_start,
             udp_alive,
@@ -637,7 +622,7 @@ impl BoundPvaServer {
             claims: claims.clone(),
             reactor: epics_base_rs::runtime::task::Reactor::current()
                 .expect("PvaServer::start runs on the runtime it spawns its server on"),
-            transports: Transports::of(&config, bound_tcp_port),
+            transports: Transports::of(&config, tcp_addr.port()),
             guid,
         }));
         // One accept loop per bound interface, supervised by a single
@@ -687,8 +672,8 @@ impl BoundPvaServer {
             pvxs_config,
             source: report_source,
             builtin,
-            bound_tcp_port,
-            bound_tls_port,
+            tcp_addr,
+            tls_addr,
             interrupt: Arc::new(tokio::sync::Notify::new()),
             peers,
         })

@@ -1427,6 +1427,39 @@ async fn a_link_local_interface_serves_plaintext_and_tls() {
     server.stop();
 }
 
+/// The addresses a server gives out are ones it listens on, with loopback
+/// among its interfaces or not.
+#[tokio::test]
+async fn a_server_on_one_address_gives_that_address() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (tls, connector) = self_signed_tls();
+    let only = std::net::IpAddr::from([127, 0, 0, 2]);
+    let listed = PvaServerConfig {
+        interfaces: vec![std::net::SocketAddr::new(only, 0).into()],
+        ..PvaServerConfig::isolated()
+    };
+    let bound = PvaServerConfig {
+        interfaces: Vec::new(),
+        bind_ip: only,
+        ..PvaServerConfig::isolated()
+    };
+    for config in [listed, bound] {
+        let source = Arc::new(StaticSource::new());
+        source.put("ONE:PV", 1.5).await;
+        let cfg = PvaServerConfig {
+            tls: Some(tls.clone()),
+            ..config
+        };
+        let server = PvaServer::start(source, cfg).expect("server start");
+        RawClient::connect(server.tcp_addr()).await;
+        assert_serves_tls(server.tls_addr().expect("a TLS server"), &connector).await;
+        let client = server.client_config();
+        let got = tokio::time::timeout(FACT_BUDGET, client.pvget("ONE:PV")).await;
+        got.expect("no reply").expect("pvget");
+        server.stop();
+    }
+}
+
 /// The certificates a peer presents, leaf first, and the leaf's key.
 struct Identity {
     chain: Vec<CertificateDer<'static>>,

@@ -120,18 +120,20 @@ impl TcpRequests {
         addrs
     }
 
-    /// The listeners, the plaintext port, and the port of the TLS listeners
-    /// if there are any.
-    pub(crate) fn bind(self) -> PvaResult<(Vec<TcpListener>, u16, Option<u16>)> {
-        let (mut listeners, port) = bind_serv_ifaces(self.plain, self.port)?;
-        let tls_port = if self.tls.is_empty() {
+    /// The listeners, with the address of the first plaintext one, whose port
+    /// is the server's, and of the first TLS one if there is any.
+    pub(crate) fn bind(self) -> PvaResult<(Vec<TcpListener>, SocketAddr, Option<SocketAddr>)> {
+        let (mut listeners, _) = bind_serv_ifaces(self.plain, self.port)?;
+        let tcp_addr = listeners[0].local_addr()?;
+        let tls_addr = if self.tls.is_empty() {
             None
         } else {
-            let (tls, tls_port) = bind_serv_ifaces(self.tls, self.tls_port)?;
+            let (tls, _) = bind_serv_ifaces(self.tls, self.tls_port)?;
+            let tls_addr = tls[0].local_addr()?;
             listeners.extend(tls);
-            Some(tls_port)
+            Some(tls_addr)
         };
-        Ok((listeners, port, tls_port))
+        Ok((listeners, tcp_addr, tls_addr))
     }
 }
 
@@ -510,7 +512,7 @@ impl ServListeners {
             &config.beacon_destinations,
             config.auto_beacon,
         )?;
-        let (listeners, port, _) = TcpRequests::new(&interfaces.addrs, default, None)
+        let (listeners, tcp_addr, _) = TcpRequests::new(&interfaces.addrs, default, None)
             .bind()
             .map_err(|e| match e {
                 PvaError::Io(e) => e,
@@ -521,7 +523,7 @@ impl ServListeners {
                 .into_iter()
                 .map(ServListener::new)
                 .collect::<io::Result<_>>()?,
-            port,
+            port: tcp_addr.port(),
             gate: Arc::new(ServeGate::new()),
             #[cfg(test)]
             refuse_thread: None,

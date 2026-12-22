@@ -431,6 +431,36 @@ async fn a_dropped_monitor_future_destroys_its_op() {
     drop(client);
 }
 
+/// A subscription whose callback panicked, with its handle still held.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicked_monitor_callback_destroys_its_op_and_fails_its_handle() {
+    let (client, mut seen) = scripted(mpsc::unbounded_channel().1, Init::Typed(0x08)).await;
+    let handle = tokio::time::timeout(
+        FACT_BUDGET,
+        client.pvmonitor_handle("MON:PV", |_, _| panic!("the subscriber's callback"), |_| {}),
+    )
+    .await
+    .expect("monitor setup timed out")
+    .expect("subscribe");
+    let Some(Seen::MonitorInit { ioid }) = tokio::time::timeout(FACT_BUDGET, seen.recv())
+        .await
+        .expect("no MONITOR INIT")
+    else {
+        panic!("the server saw no MONITOR INIT first");
+    };
+    let frames = frames_until_destroy(&mut seen, ioid).await;
+    assert!(
+        frames.contains(&Seen::Destroy { sid: SID, ioid }),
+        "the panicked monitor {ioid:#x} sent no DESTROY_REQUEST: {frames:?}"
+    );
+    let end = tokio::time::timeout(FACT_BUDGET, handle.wait_terminal())
+        .await
+        .expect("the panicked monitor's task never ended");
+    assert!(matches!(end, MonitorTermination::Failed(_)), "{end:?}");
+    drop(client);
+}
+
 /// A monitor whose INIT the server refused.
 #[cfg(tokio_backend)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

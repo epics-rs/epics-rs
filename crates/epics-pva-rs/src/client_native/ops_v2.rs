@@ -2485,8 +2485,8 @@ pub enum MonitorTermination {
     /// end-of-stream, the channel closed, or [`SubscriptionHandle::stop`]
     /// was called.
     Ended,
-    /// The loop died on a remote (per-subscription) error and will not
-    /// re-subscribe.
+    /// The loop died on a remote (per-subscription) error or a panic of the
+    /// subscriber's callback, and will not re-subscribe.
     Failed(PvaError),
 }
 
@@ -2904,7 +2904,10 @@ impl SubscriptionHandle {
         if let Some(t) = self.task.take() {
             match t.await {
                 Ok(r) => MonitorTermination::from_result(r),
-                Err(_) => MonitorTermination::Ended,
+                Err(e) if e.is_cancelled() => MonitorTermination::Ended,
+                Err(_) => MonitorTermination::Failed(PvaError::Protocol(
+                    "monitor callback panicked".into(),
+                )),
             }
         } else {
             MonitorTermination::Ended
@@ -4305,7 +4308,14 @@ impl<S: FrameSink + Send> super::monitor_queue::Deliver for Running<S> {
         ) {
             Ok(None) => return true,
             Ok(Some(end)) => Ended::Cycle(end),
-            Err(panic) => Ended::Panicked(panic),
+            Err(panic) => {
+                let td = MonitorTeardown {
+                    op: &self.op,
+                    state: self.state.as_ref(),
+                };
+                td.cancelled();
+                Ended::Panicked(panic)
+            }
         };
         self.land(ended);
         false
@@ -4531,8 +4541,8 @@ enum MonitorEnd {
 /// The single teardown owner for one MONITOR subscription.
 ///
 /// MUST: every exit from [`run_monitor_loop`] / [`run_raw_monitor_loop`] —
-/// clean end, cancel, connection loss, remote error, invalid frame — passes
-/// through exactly one method here, which ends the cycle's [`MonitorOp`] and
+/// clean end, cancel, callback panic, connection loss, remote error, invalid
+/// frame — passes through exactly one method here, which ends the cycle's [`MonitorOp`] and
 /// unpublishes it from the handle.
 struct MonitorTeardown<'a> {
     op: &'a MonitorOp,
@@ -4555,7 +4565,8 @@ impl MonitorTeardown<'_> {
         Ok(at)
     }
 
-    /// The subscriber cancelled (`stop()` / handle dropped).
+    /// The subscriber cancelled (`stop()` / handle dropped), or its callback
+    /// panicked.
     fn cancelled(&self) -> MonitorEnd {
         self.op.cancel();
         self.release();

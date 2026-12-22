@@ -117,7 +117,7 @@ impl DbAccessChannel {
     /// filters (`dbnd`, `dec`, `sync`) must not share state between a read
     /// and a subscription, nor between two subscriptions.
     pub fn filter_chain(&self) -> FilterChain {
-        filter_chain_of(self.filter_suffix.as_deref())
+        filter_chain_of(self.filter_suffix.as_deref()).open(self.field_element_count as usize)
     }
 
     /// C `dbChannel_get_count` (`db_access.c:143`): the channel read as
@@ -172,8 +172,10 @@ pub(super) fn decode_counted(
     decode_dbr(dbr_type, &buf, n).ok()
 }
 
-/// The chain a channel's stored `.{...}` suffix parses to. The suffix was
-/// validated at [`channel_create`], so the empty fallback is unreachable.
+/// The chain a channel's stored `.{...}` suffix parses to, for its consumer
+/// to [`open`](FilterChain::open) on the channel's `field_element_count`. The
+/// suffix was validated at [`channel_create`], so the empty fallback is
+/// unreachable.
 pub fn filter_chain_of(suffix: Option<&str>) -> FilterChain {
     match suffix {
         Some(json) => {
@@ -448,7 +450,18 @@ pub fn record_channel_mode(
     field: &str,
     string_view: bool,
 ) -> Option<LongStringMode> {
-    record_channel_shape(db, rec, field, string_view, &FilterChain::new()).map(|(_, _, mode)| mode)
+    record_channel_room(db, rec, field, string_view).map(|(_, mode)| mode)
+}
+
+/// [`record_channel_mode`] with the channel's `paddr->no_elements`.
+pub(super) fn record_channel_room(
+    db: &PvDatabase,
+    rec: &Arc<RecordCell>,
+    field: &str,
+    string_view: bool,
+) -> Option<(usize, LongStringMode)> {
+    record_channel_shape(db, rec, field, string_view, &FilterChain::new())
+        .map(|(_, no_elements, mode)| (no_elements as usize, mode))
 }
 
 /// `dbGet` of the whole field through a channel addressed in `mode`, under

@@ -11,6 +11,9 @@ use crate::types::{DbFieldType, EpicsValue};
 #[derive(Debug)]
 pub struct DbChannel {
     pub name: ChannelName,
+    /// As parsed: whoever settles the channel's address
+    /// [`open`](FilterChain::open)s it, as pvxs re-views the address between
+    /// `dbChannelCreate` and `dbChannelOpen` (`ioc/channel.cpp:29-95`).
     pub chain: FilterChain,
 }
 
@@ -26,20 +29,26 @@ impl DbChannel {
     /// they hold. `None` where the read fails. Takes the record's lock; a
     /// caller must hold none.
     pub fn get(&self, db: &PvDatabase) -> Option<EpicsValue> {
-        let read = match db.get_record(&self.name.record) {
+        let (no_elements, read) = match db.get_record(&self.name.record) {
             Some(rec) => {
                 use crate::server::database::channel_io::{
-                    record_channel_mode, record_channel_read,
+                    record_channel_read, record_channel_room,
                 };
                 let field = rec.canonical_field(&self.name.field);
-                let mode = record_channel_mode(db, &rec, &field, self.name.string_view)?;
-                record_channel_read(db, &rec, &field, mode)?
+                let (no_elements, mode) =
+                    record_channel_room(db, &rec, &field, self.name.string_view)?;
+                (no_elements, record_channel_read(db, &rec, &field, mode)?)
             }
-            None => db.simple_pv_bytes(&self.name.record_path)?.snapshot(),
+            None => {
+                let pv = db.simple_pv_bytes(&self.name.record_path)?;
+                (pv.no_elements() as usize, pv.snapshot())
+            }
         };
         let value = read.value.clone();
         Some(
             self.chain
+                .clone()
+                .open(no_elements)
                 .apply_to_read_snapshot(read)
                 .map_or(value, |read| read.value),
         )

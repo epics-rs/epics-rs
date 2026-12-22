@@ -77,7 +77,8 @@ fn simple_pv_read(
     match chain {
         Some(chain) => {
             let read = pv.snapshot();
-            filter_read(chain, crate::server::pv::LogHead::of(&read), read.value)
+            let chain = chain.clone().open(pv.no_elements() as usize);
+            filter_read(&chain, crate::server::pv::LogHead::of(&read), read.value)
         }
         None => pv.get(),
     }
@@ -1402,6 +1403,8 @@ impl PvDatabase {
             let no_elements = rec.no_elements(field).map_or(1, |n| n as usize);
             (PutAddr::resolve_in(&rec, field), no_elements, false)
         };
+        let final_field_type = final_field_type(&rec);
+        let chain = chain.map(|chain| Arc::new(chain.as_ref().clone().open(no_elements)));
         let final_no_elements = chain
             .as_ref()
             .map_or(no_elements, |chain| chain.final_element_count(no_elements));
@@ -1430,7 +1433,7 @@ impl PvDatabase {
             f64_slot: (db.target_is_val() && chain.is_none())
                 .then(|| super::field_io::double_slot(put.field()))
                 .flatten(),
-            final_field_type: final_field_type(&rec),
+            final_field_type,
             rec,
             name,
             put,

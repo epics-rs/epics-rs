@@ -13,10 +13,10 @@
 //!   indices count from the end (`-1` == last element).
 //! * `incr` defaults to `1`. Must be ≥ 1; values < 1 are treated as 1.
 //! * Resulting slice carries the same array variant as the input.
-//! * "Array data only" (C `arr.c:148`, `no_elements > 1`): a scalar — or
-//!   a single-element array — passes through unchanged, and its
-//!   advertised element count stays native. The filter only reshapes
-//!   genuine multi-element arrays.
+//! * "Array data only" (C `arr.c:148`, `no_elements > 1`): on a channel
+//!   with room for one element the filter does not register
+//!   ([`SubscriptionFilter::registers`]). Where it does, an array value is
+//!   sliced whatever it holds now, one element or none included.
 //! * Slicing is unconditional regardless of `mask` — `arr` is a
 //!   transformation filter (`channelRegisterPost`), not a gate. The
 //!   446e0d4a fix applies only to value-gating filters (`dbnd`); an
@@ -131,6 +131,7 @@ impl SubscriptionFilter for ArrayFilter {
             EpicsValue::DoubleArray(v) => EpicsValue::DoubleArray(slice_with(v, cfg)),
             EpicsValue::EnumArray(v) => EpicsValue::EnumArray(slice_with(v, cfg)),
             EpicsValue::CharArray(v) => EpicsValue::CharArray(slice_with(v, cfg)),
+            EpicsValue::UCharArray(v) => EpicsValue::UCharArray(slice_with(v, cfg)),
             EpicsValue::StringArray(v) => EpicsValue::StringArray(slice_with(v, cfg)),
             other => other, // scalar — pass through
         };
@@ -145,7 +146,16 @@ impl SubscriptionFilter for ArrayFilter {
     /// native count — without it a filtered read over-requests and the
     /// server zero-pads the slice back up to the native count.
     fn final_element_count(&self, input: usize) -> usize {
-        slice_len(input as i64, self.config)
+        if self.registers(input) {
+            slice_len(input as i64, self.config)
+        } else {
+            input
+        }
+    }
+
+    /// `arr.c:148`.
+    fn registers(&self, no_elements: usize) -> bool {
+        no_elements > 1
     }
 }
 
@@ -155,15 +165,8 @@ impl SubscriptionFilter for ArrayFilter {
 /// clamps to `[0, len]`, `end` to `[0, len-1]`, so `start > end`
 /// yields 0.
 fn slice_len(len: i64, cfg: ArrayFilterConfig) -> usize {
-    // C arr.c `channelRegisterPost` (arr.c:148): `if (no_elements <= 1)
-    // return; /* array data only */`. For a scalar or single-element
-    // channel the arr filter is never registered, so the advertised
-    // `dbChannelFinalElements` stays the native count. Mirror that here so
-    // the count path agrees with `slice_with` (which passes such inputs
-    // through) — otherwise a scalar channel with `arr` advertises a
-    // reshaped count while READ delivers the untouched scalar.
-    if len <= 1 {
-        return len.max(0) as usize;
+    if len <= 0 {
+        return 0;
     }
     let resolve = |idx: i64, hi: i64| -> i64 {
         let r = if idx < 0 { len + idx } else { idx };
@@ -186,12 +189,7 @@ fn slice_len(len: i64, cfg: ArrayFilterConfig) -> usize {
 /// and yields 0 elements (not 1).
 fn slice_with<T: Clone>(input: SharedArray<T>, cfg: ArrayFilterConfig) -> SharedArray<T> {
     let len = input.len() as i64;
-    // C arr.c "array data only" (arr.c:148, no_elements > 1): a scalar or
-    // single-element array is never sliced. `apply` already routes true
-    // scalar `EpicsValue` variants past this; this guard additionally
-    // covers a 1-element `*Array` variant, so the value and the advertised
-    // count stay consistent at the length-1 boundary.
-    if len <= 1 {
+    if len == 0 {
         return input;
     }
     let resolve_start = |idx: i64| -> i64 {
@@ -407,13 +405,6 @@ mod tests {
             (ArrayFilterConfig::new(10, 1, -1), 3, 0),  // start>len → empty
             (ArrayFilterConfig::new(3, 1, 1), 5, 0),    // inverted → empty
             (ArrayFilterConfig::default(), 0, 0),       // empty input
-            // "Array data only" boundary (C arr.c:148, no_elements <= 1):
-            // a scalar / single-element channel is NOT reshaped even with
-            // a slicing config — the count stays 1 and the value passes
-            // through, so the two agree. A bare count of 1 must not be
-            // collapsed to the slice length (the finding-#4 divergence).
-            (ArrayFilterConfig::new(5, 1, -1), 1, 1),
-            (ArrayFilterConfig::new(0, 1, 0), 1, 1),
         ];
         for (cfg, input, expected) in cases {
             let f = ArrayFilter::new(cfg);
@@ -430,6 +421,26 @@ mod tests {
                 expected,
                 "materialised slice length for {cfg:?} over {input} elements"
             );
+        }
+    }
+
+    /// `arr.c:148` goes by the channel's room and `arr.c:104` by what the
+    /// value holds: a value of one element is sliced, a channel of one is
+    /// not registered on.
+    #[test]
+    fn a_value_of_one_element_is_sliced_and_a_channel_of_one_is_left() {
+        for (cfg, sliced) in [
+            (ArrayFilterConfig::new(5, 1, -1), vec![]),
+            (ArrayFilterConfig::new(1, 1, -1), vec![]),
+            (ArrayFilterConfig::new(0, 1, 0), vec![7.0]),
+            (ArrayFilterConfig::new(-1, 1, -1), vec![7.0]),
+            (ArrayFilterConfig::new(-3, 2, -2), vec![7.0]),
+        ] {
+            let f = ArrayFilter::new(cfg);
+            let out = f.apply(ev_array(vec![7.0])).unwrap();
+            assert_eq!(unpack(out), sliced, "{cfg:?}");
+            assert_eq!(f.final_element_count(1), 1, "{cfg:?}");
+            assert!(!f.registers(1) && !f.registers(0) && f.registers(2));
         }
     }
 

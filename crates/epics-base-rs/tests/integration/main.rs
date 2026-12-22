@@ -160,6 +160,7 @@ mod ao_omod_forces_archive_posts;
 mod ao_omod_loads;
 mod argv_loads_before_the_startup_script;
 mod arr_filter_circular_offset;
+mod arr_goes_by_the_channels_room;
 mod array_channel_native_count;
 mod array_nord_at_init;
 mod array_put_posts_nord;

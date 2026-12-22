@@ -483,15 +483,23 @@ impl DbSubscription {
         let rec = db
             .get_record(record_name)
             .ok_or(SubscribeRefused::NoRecord)?;
+        let no_elements = crate::server::database::channel_io::record_channel_room(
+            db,
+            &rec,
+            &field,
+            channel.name.string_view,
+        )
+        .map_or(1, |(no_elements, _)| no_elements);
+        let chain = channel.chain.open(no_elements);
         let dollar = if channel.name.string_view {
             let view = crate::server::database::char_view::ChannelAddr::of(db, &rec, &field)
-                .and_then(|addr| addr.dollar_view(&field, &channel.chain));
+                .and_then(|addr| addr.dollar_view(&field, &chain));
             Some(view.ok_or(SubscribeRefused::FieldNotFound)?)
         } else {
             None
         };
         let sid = next_sid();
-        let (pre, post) = channel.chain.split();
+        let (pre, post) = chain.split();
         let reader = {
             let mut instance = rec.write();
             let reader = instance.add_subscriber(&field, sid, DbFieldType::Double, mask)?;

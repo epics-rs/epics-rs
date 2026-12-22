@@ -1046,6 +1046,18 @@ impl ChannelAddr {
         ))
     }
 
+    /// The `no_elements` pvxs opens the channel with (`dbChannel.c:577`):
+    /// the char address's where [`Self::channel_field_type`] is `DBR_CHAR`
+    /// for one, else the field's.
+    pub fn channel_no_elements(&self, string_view: bool) -> usize {
+        let view = if string_view {
+            self.dollar
+        } else {
+            self.re_view
+        };
+        view.map_or(self.no_elements, |view| view.no_elements)
+    }
+
     /// pvxs `dbChannelFinalFieldType` before the filters' probe, which C
     /// seeds from `addr.dbr_field_type` (`dbChannel.c:579`): `DBR_CHAR` for a
     /// char address — `$` (`dbChannel.c:486-501`, a link's included) or

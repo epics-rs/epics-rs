@@ -1649,7 +1649,7 @@ impl GroupChannel {
         match member.def.mapping {
             FieldMapping::Scalar => {
                 let mut snapshot = member
-                    .snapshot_in(instance, view, backing)
+                    .snapshot_in(instance, &addr, view, backing)
                     .ok_or_else(not_found)?;
                 if let Some(log) = log {
                     member.write_log_over(&mut snapshot, log, view);
@@ -1670,7 +1670,7 @@ impl GroupChannel {
             FieldMapping::Plain => {
                 let value = log
                     .and_then(|log| member.log_value(log, view))
-                    .or_else(|| member.read_with(instance, view))
+                    .or_else(|| member.read_with(instance, &addr, view))
                     .ok_or_else(not_found)?;
                 // The bare leaf renders through the same classifier the
                 // introspection uses, so the value can never be a shape the
@@ -1689,7 +1689,7 @@ impl GroupChannel {
             }
             FieldMapping::Meta => {
                 let mut snapshot = member
-                    .snapshot_in(instance, view, backing)
+                    .snapshot_in(instance, &addr, view, backing)
                     .ok_or_else(not_found)?;
                 if let Some(log) = log {
                     member.write_log_over(&mut snapshot, log, view);
@@ -1714,7 +1714,7 @@ impl GroupChannel {
             FieldMapping::Any => {
                 let value = log
                     .and_then(|log| member.log_value(log, view))
-                    .or_else(|| member.read_with(instance, view))
+                    .or_else(|| member.read_with(instance, &addr, view))
                     .ok_or_else(not_found)?;
                 // pvxs serves `+type:"any"` as a PVA `any` slot whose
                 // payload carries the concrete DB field type: `IOCSource::
@@ -3305,17 +3305,18 @@ impl super::provider::PvaMonitor for GroupMonitor {
             };
             // The member's `$` render runs on its entries as on a
             // single-record monitor's, so a value event's log is served as is.
-            let dollar = self
+            let addr = self
                 .db
                 .get_record(&member.record)
-                .and_then(|rec| member.addr(&self.db, &rec))
+                .and_then(|rec| member.addr(&self.db, &rec));
+            let dollar = addr
                 .and_then(|addr| member.view_in(&addr))
                 .and_then(pvif::View::dollar);
             match self.pump.attach(
                 &self.db,
                 &member.pv_name,
                 value_mask,
-                &member.value_filters,
+                &member.open(&member.value_filters, addr.as_ref()),
                 dollar,
                 super::group_pump::MemberDelivery {
                     group: delivery.clone(),
@@ -3349,7 +3350,7 @@ impl super::provider::PvaMonitor for GroupMonitor {
                     &self.db,
                     &member.pv_name,
                     prop_mask,
-                    &member.property_filters,
+                    &member.open(&member.property_filters, addr.as_ref()),
                     dollar,
                     super::group_pump::MemberDelivery {
                         group: delivery.clone(),
@@ -7113,6 +7114,80 @@ mod tests {
                 "`[1:2]` must slice the member to 2 elements, got {v:?}"
             ),
             other => panic!("member 'w' must be a scalar array, got {other:?}"),
+        }
+    }
+
+    /// `arr` on a member goes by the elements its channel has room for, not
+    /// by the one its value holds (`arr.c:148`), in the group's get and in
+    /// its updates. `softIocPVX` serves the member empty.
+    #[epics_base_rs::epics_test]
+    async fn arr_slices_a_member_that_holds_one_element() {
+        use super::super::provider::PvaMonitor;
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::ScalarValue;
+
+        let db = Arc::new(PvDatabase::new());
+        db.add_record(
+            "ONE:wf",
+            Box::new(WaveformRecord::new(8, DbFieldType::Double)),
+        )
+        .await
+        .unwrap();
+        let cfg = r#"{
+            "ONE:GRP": {
+                "w": {"+type": "plain", "+channel": "ONE:wf.VAL[1:2]"},
+                "one": {"+type": "plain", "+channel": "ONE:wf.VAL[-2:-1]"}
+            }
+        }"#;
+        let def = super::super::group_config::parse_group_config(cfg)
+            .unwrap()
+            .pop()
+            .unwrap();
+        let members = |group: &PvStructure| {
+            ["w", "one"].map(|m| match get_nested_field(group, m).as_deref() {
+                Some(PvField::ScalarArrayTyped(v)) => {
+                    (0..v.len()).filter_map(|i| v.get(i)).collect::<Vec<_>>()
+                }
+                other => panic!("member '{m}' must be a scalar array, got {other:?}"),
+            })
+        };
+        let doubles = |v: &[f64]| {
+            v.iter()
+                .map(|d| ScalarValue::Double(*d))
+                .collect::<Vec<_>>()
+        };
+        let put = async |held: Vec<f64>| {
+            db.put_record_field_from_ca("ONE:wf", "VAL", EpicsValue::DoubleArray(held.into()))
+                .await
+                .unwrap();
+        };
+        put(vec![1.0, 2.0, 3.0]).await;
+        let full = [doubles(&[2.0, 3.0]), doubles(&[2.0, 3.0])];
+        let of_one = [doubles(&[]), doubles(&[7.0])];
+
+        let mut mon = GroupMonitor::new(db.clone(), def.clone());
+        mon.start().await.expect("the group monitor starts");
+        let channel = GroupChannel::new(db.clone(), def);
+        for (held, before, after) in [
+            (vec![7.0], &full, &of_one),
+            (vec![1.0, 2.0, 3.0], &of_one, &full),
+        ] {
+            put(held).await;
+            let read = channel.read_group().await.expect("group GET");
+            assert_eq!(&members(&read), after);
+            loop {
+                let update =
+                    epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, mon.poll())
+                        .await
+                        .expect("the put updates the group")
+                        .expect("an open monitor");
+                let update = members(&update.value);
+                if &update == after {
+                    break;
+                }
+                assert_eq!(&update, before);
+            }
         }
     }
 

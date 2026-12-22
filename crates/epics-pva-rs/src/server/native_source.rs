@@ -22,7 +22,9 @@ use epics_base_rs::server::database::char_view::{
 };
 
 use crate::server_native::source::{MonitorStream, UpstreamMonitor};
-use epics_base_rs::server::database::filters::{ChannelName, FilterChain, db_channel_create};
+use epics_base_rs::server::database::filters::{
+    ChannelName, DbChannel, FilterChain, db_channel_create,
+};
 use epics_base_rs::server::database::{
     ClientPutStarted, ExistenceGate, Lookup, PvDatabase, PvEntry, SearchResolver,
 };
@@ -1307,14 +1309,23 @@ fn read_leaves(snap: &Snapshot, is_value_field: bool) -> Vec<String> {
 /// [`FilterChain`], so every operation on the channel — create, read, put,
 /// monitor and the ASG lookup — agrees on what it addressed. It is
 /// C's `dbChannelCreate` ([`db_channel_create`]), whose NULL pvxs answers
-/// at create. `{}` is a valid no-filter request and yields an empty chain.
+/// at create, then its `dbChannelOpen` on the address pvxs gives the channel
+/// (`ioc/channel.cpp:29-95`). `{}` is a valid no-filter request and yields
+/// an empty chain.
 ///
 /// Filters are read-side. C runs the pre/post chains from `dbChannelGet`
 /// and from the event queue, never from `dbChannelPut`, so the PUT path
 /// resolves the name and drops the chain on the floor.
 fn resolve_channel(db: &PvDatabase, name: &[u8]) -> Option<(ChannelName, FilterChain)> {
-    let channel = db_channel_create(db, name).ok()?;
-    Some((channel.name, channel.chain))
+    let DbChannel { name, chain } = db_channel_create(db, name).ok()?;
+    if chain.is_empty() {
+        return Some((name, chain));
+    }
+    let no_elements = db
+        .get_record(&name.record)
+        .and_then(|rec| ChannelAddr::of(db, &rec, &name.field))
+        .map_or(1, |addr| addr.channel_no_elements(name.string_view));
+    Some((name, chain.open(no_elements)))
 }
 
 /// The database entry a resolved channel addresses.
@@ -9294,6 +9305,47 @@ ASG(PLAIN) {
             vec![20, 30],
             "the legacy range modifier is an `arr` filter and slices the read"
         );
+    }
+
+    /// `arr` goes by the four elements the channel has room for, not by the
+    /// one its value holds (`arr.c:148`), in the get and in every update.
+    #[epics_macros_rs::epics_test]
+    async fn arr_slices_an_array_channel_that_holds_one_element() {
+        let db = wf_db("WF:ONE").await;
+        let source = PvDatabaseSource::new(db.clone());
+        let put = async |held: Vec<i32>| {
+            let held = EpicsValue::LongArray(held.into());
+            db.put_record_field_from_ca_no_notify("WF:ONE", "VAL", held)
+                .await
+                .expect("put VAL");
+        };
+        for (range, of_one, of_four) in [
+            ("[1:2]", vec![], vec![2, 3]),
+            ("[-2:-1]", vec![7], vec![3, 4]),
+        ] {
+            let name = format!("WF:ONE.VAL{range}");
+            let mut monitor = dbe_monitor(&source, &name, &[]).await;
+            for (held, left) in [
+                (vec![7], &of_one),
+                (vec![1, 2, 3, 4], &of_four),
+                (vec![7], &of_one),
+            ] {
+                put(held).await;
+                let read = source.get_value(name.as_bytes()).await.expect("GET");
+                assert_eq!(&int_value_leaf(&read), left, "{name}");
+                let update = loop {
+                    let next = epics_base_rs::runtime::task::timeout(
+                        fact_budget::FACT_BUDGET,
+                        monitor.recv(),
+                    );
+                    let update = next.await.expect("an update").expect("stream open");
+                    if update.marked.iter().any(|m| m.iter().any(|m| m == "value")) {
+                        break update;
+                    }
+                };
+                assert_eq!(&int_value_leaf(&update.value), left, "{name}");
+            }
+        }
     }
 
     /// The one refusal C keeps: a syntactically-present suffix that will

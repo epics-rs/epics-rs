@@ -109,13 +109,21 @@ impl fmt::Display for Indented {
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Detailed(pub bool);
 
-/// RAII Ctrl-C handler matching pvxs `SigInt`. Wraps
-/// `tokio::signal::ctrl_c` so callers can `await` it like a one-shot.
+/// SIGTERM or SIGINT, whichever comes first.
+#[cfg(tokio_backend)]
+pub(crate) async fn stop_signal() {
+    use epics_base_rs::server::shutdown_signal::{ShutdownSignal, recv};
+    tokio::select! {
+        () = recv(ShutdownSignal::Terminate) => {}
+        () = recv(ShutdownSignal::Interrupt) => {}
+    }
+}
+
+/// Catches SIGINT and SIGTERM from its creation, as pvxs `SigInt` does, so
+/// callers can `await` the first of them.
 ///
-/// Like pvxs's `SigInt`, the trap is undone on drop: dropping the
-/// `SigInt` aborts the background signal task. The task holds only the
-/// shared `Notify` (not the `SigInt` itself), so there is no
-/// strong-reference cycle keeping it alive.
+/// Unlike pvxs's, dropping it does not restore the previous disposition:
+/// tokio's handler stays, so a later signal no longer ends the process.
 ///
 /// `tokio_backend`, and structurally rather than by doc comment:
 /// [`SigInt::new`] spawns a task, so calling it with no reactor panics
@@ -126,37 +134,40 @@ pub struct Detailed(pub bool);
 /// cannot compile, design doc §8.1) is a strictly narrower case of it.
 #[cfg(tokio_backend)]
 pub struct SigInt {
-    triggered: std::sync::Arc<tokio::sync::Notify>,
+    triggered: tokio_util::sync::CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
 
 #[cfg(tokio_backend)]
 impl SigInt {
     pub fn new() -> std::sync::Arc<Self> {
-        let triggered = std::sync::Arc::new(tokio::sync::Notify::new());
-        let notify = triggered.clone();
-        let task = tokio::spawn(async move {
-            // tokio::signal::ctrl_c only succeeds on platforms with
-            // signal support (Unix/Windows). Errors are non-fatal:
-            // SigInt simply never fires.
-            if (tokio::signal::ctrl_c().await).is_ok() {
-                notify.notify_waiters();
+        use futures_util::FutureExt as _;
+
+        let triggered = tokio_util::sync::CancellationToken::new();
+        let trigger = triggered.clone();
+        let mut trap = Box::pin(
+            async move {
+                stop_signal().await;
+                trigger.cancel();
             }
-        });
+            .fuse(),
+        );
+        // The first poll sets the handlers.
+        let _ = trap.as_mut().now_or_never();
+        let task = tokio::spawn(trap);
         std::sync::Arc::new(Self { triggered, task })
     }
 
-    /// Block until SIGINT (or Ctrl-C on Windows) is received.
+    /// Block until SIGINT or SIGTERM (Ctrl-C on Windows) is received; at
+    /// once when it already was.
     pub async fn wait(&self) {
-        self.triggered.notified().await;
+        self.triggered.cancelled().await;
     }
 }
 
 #[cfg(tokio_backend)]
 impl Drop for SigInt {
     fn drop(&mut self) {
-        // Undo the trap: stop the background ctrl_c task so it doesn't
-        // outlive the SigInt (pvxs restores the handler in its dtor).
         self.task.abort();
     }
 }
@@ -268,5 +279,26 @@ mod tests {
         assert!(r.is_err(), "wait() must not fire without a signal");
         // RAII: dropping aborts the background task, must not panic.
         drop(sig);
+    }
+
+    #[cfg(all(unix, tokio_backend))]
+    #[tokio::test]
+    async fn a_signal_before_the_wait_ends_it() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let signals = [libc::SIGINT, libc::SIGTERM];
+        for signal in signals {
+            // SAFETY: this process runs this test alone. It may have
+            // inherited the signal ignored, which `SigInt` leaves ignored.
+            unsafe { libc::signal(signal, libc::SIG_DFL) };
+        }
+        for signal in signals {
+            let trap = SigInt::new();
+            // SAFETY: `raise` has no preconditions.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, trap.wait()).await;
+            ended.expect("still waiting");
+        }
     }
 }

@@ -405,13 +405,17 @@ impl PvaServer {
     /// or an [`Self::interrupt`] ends it. pvxs `Server::run` for CLI
     /// daemons. Returns Ok on graceful shutdown, Err if a subsystem
     /// task panicked or exited abnormally, with the server's ports free.
+    /// Under an `IocApplication` the signals are the application's.
     pub async fn run(mut self) -> PvaResult<()> {
         let interrupter = self.interrupter();
-        let ctrl_c = async {
-            let _ = tokio::signal::ctrl_c().await;
+        let signal = async {
+            if epics_base_rs::server::shutdown_signal::application_owns() {
+                std::future::pending::<()>().await;
+            }
+            crate::util::stop_signal().await;
         };
         tokio::select! {
-            _ = ctrl_c => Ok(()),
+            _ = signal => Ok(()),
             _ = interrupter.0.notified() => Ok(()),
             res = self.ended() => res,
         }

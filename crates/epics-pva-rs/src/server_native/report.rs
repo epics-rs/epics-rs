@@ -262,21 +262,7 @@ pub(crate) fn pvxs_config_text(
     interfaces: &super::search_engine::ServerInterfaces,
     requested_udp_port: u16,
 ) -> String {
-    use crate::config::env::sock_addr_text;
-    // pvxs `operator<<(SockEndpoint)` (`config.cpp:125-135`); its `ttl`
-    // defaults to -1, which prints.
-    let endpoint = |ep: &crate::config::Endpoint| {
-        let mut text = sock_addr_text(ep.addr);
-        if ep.addr.ip().is_multicast() {
-            if ep.ttl != 0 {
-                text.push_str(&format!(",{}", ep.ttl));
-            }
-            if let Some(iface) = &ep.iface {
-                text.push_str(&format!("@{iface}"));
-            }
-        }
-        text
-    };
+    use crate::config::env::{sock_addr_text, sock_endpoint_text};
     let join = |texts: Vec<String>| texts.join(" ");
     let beacon = crate::server_native::beacon::beacon_destinations(
         config.beacon_destinations.clone(),
@@ -292,22 +278,16 @@ pub(crate) fn pvxs_config_text(
                 if ep.addr.port() == requested_udp_port {
                     ep.addr.set_port(0);
                 }
-                endpoint(&ep)
+                sock_endpoint_text(&ep)
             })
             .collect(),
     );
-    let ignore = join(
-        config
-            .ignore_addrs
-            .iter()
-            .map(|&(ip, port)| sock_addr_text(SocketAddr::new(ip, port)))
-            .collect(),
-    );
+    let ignore = join(config.ignore_addrs.iter().map(sock_endpoint_text).collect());
     // An empty list binds `bind_ip`, pvxs's `0.0.0.0` unless a caller set it.
     let intf = if config.interfaces.is_empty() {
         sock_addr_text(SocketAddr::new(config.bind_ip, 0))
     } else {
-        join(config.interfaces.iter().map(endpoint).collect())
+        join(config.interfaces.iter().map(sock_endpoint_text).collect())
     };
     format!(
         "EPICS_PVAS_AUTO_BEACON_ADDR_LIST=NO\n\

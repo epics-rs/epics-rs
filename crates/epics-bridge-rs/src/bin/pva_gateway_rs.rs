@@ -767,10 +767,7 @@ fn downstream_config(s: &ServerSpec, version: u32) -> Result<PvaServerConfig, St
         config.udp_port = port;
     }
     config.interfaces = resolve(SERVER_INTF, config.tcp_port)?;
-    config.ignore_addrs = resolve(SERVER_IGNORE, 0)?
-        .into_iter()
-        .map(|e| (e.addr.ip(), e.addr.port()))
-        .collect();
+    config.ignore_addrs = resolve(SERVER_IGNORE, 0)?;
     // Endpoint-preserving, so a multicast beacon target keeps its
     // `,ttl@iface`; a malformed token is dropped, as pvxs drops it.
     if let Some((_, list)) = defs.pick(SERVER_BEACON) {
@@ -1546,13 +1543,13 @@ mod tests {
         validate(&cfg).expect("validate");
         assert!(config_warnings(&cfg).is_empty());
         let config = downstream_config(&cfg.servers[0], cfg.version).unwrap();
-        let mut ignore = config.ignore_addrs.clone();
+        let mut ignore: Vec<_> = config.ignore_addrs.iter().map(|e| e.addr).collect();
         ignore.sort();
         assert_eq!(
             ignore,
             [
-                ("127.0.0.8".parse().unwrap(), 5000),
-                ("127.0.0.9".parse().unwrap(), 0)
+                "127.0.0.8:5000".parse().unwrap(),
+                "127.0.0.9:0".parse().unwrap()
             ]
         );
         assert_eq!((config.tcp_port, config.udp_port), (5075, 5196));
@@ -1581,15 +1578,14 @@ mod tests {
             .expect("parse");
             validate(&cfg).expect("validate");
             assert!(config_warnings(&cfg).is_empty(), "version {version}");
-            let mut ignore = downstream_config(&cfg.servers[0], cfg.version)
-                .unwrap()
-                .ignore_addrs;
+            let config = downstream_config(&cfg.servers[0], cfg.version).unwrap();
+            let mut ignore: Vec<_> = config.ignore_addrs.iter().map(|e| e.addr).collect();
             ignore.sort();
             assert_eq!(
                 ignore,
                 [
-                    ("127.0.0.8".parse().unwrap(), 5000),
-                    ("127.0.0.9".parse().unwrap(), 0)
+                    "127.0.0.8:5000".parse().unwrap(),
+                    "127.0.0.9:0".parse().unwrap()
                 ],
                 "version {version}"
             );

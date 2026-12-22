@@ -14,6 +14,7 @@ use std::time::Duration;
 use tracing::debug;
 
 use crate::config::Endpoint;
+use crate::config::env::IgnoreList;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::{
     ByteOrder, Command, PvaHeader, ReadExt, WriteExt, decode_size, encode_size_into, ip_from_bytes,
@@ -113,7 +114,7 @@ pub async fn run_udp_responder_with_config(
     beacon_burst_count: u8,
     destinations: Vec<Endpoint>,
     auto_beacon: bool,
-    ignore_addrs: Vec<(IpAddr, u16)>,
+    ignore_addrs: Vec<Endpoint>,
     // `EPICS_PVAS_INTF_ADDR_LIST`; empty = all-NIC default.
     interfaces: Vec<Endpoint>,
 ) -> PvaResult<()> {
@@ -166,7 +167,7 @@ pub(crate) type SearchStarted = tokio::sync::watch::Receiver<Option<SearchReplie
 /// and hands it here, so `bound.port` is always the real one.
 pub(crate) async fn serve_udp(
     bound: SearchListeners,
-    ignore_addrs: Vec<(IpAddr, u16)>,
+    ignore_addrs: Vec<Endpoint>,
     mut started: SearchStarted,
     beacons: Vec<Endpoint>,
     cycle: super::beacon::BeaconCycle,
@@ -259,12 +260,13 @@ async fn run_beacons(
 /// Answer what `listener` is sent, once `started` holds the replier.
 async fn answer_searches(
     mut listener: SearchListener,
-    ignore_addrs: Vec<(IpAddr, u16)>,
+    ignore_addrs: Vec<Endpoint>,
     started: SearchStarted,
 ) -> PvaResult<()> {
+    let mut ignored = IgnoreList::new(ignore_addrs);
     while let Some(search) = listener.recv().await {
         let replier = started.borrow().clone();
-        answer_search(&listener, &search, &ignore_addrs, replier.as_ref());
+        answer_search(&listener, &search, &mut ignored, replier.as_ref());
     }
     Ok(())
 }
@@ -1182,11 +1184,11 @@ mod tests {
         // `ignore_addrs` reads the sender: a direct SEARCH's UDP source, a
         // forwarded one's body address, never the forwarder.
         let forwarder = SocketAddr::from((Ipv4Addr::LOCALHOST, 5076));
-        let body = (IpAddr::V4(Ipv4Addr::LOCALHOST), 9999);
-        let answered = |origin, src: SocketAddr, ignored: (IpAddr, u16)| {
+        let body = SocketAddr::from((Ipv4Addr::LOCALHOST, 9999));
+        let answered = |origin, src: SocketAddr, ignored: SocketAddr| {
             !process_search_datagram(
                 Some(&replier),
-                &[ignored],
+                &[ignored.into()],
                 &frame,
                 src,
                 Ipv4Addr::UNSPECIFIED,
@@ -1194,13 +1196,10 @@ mod tests {
             )
             .is_empty()
         };
-        assert!(!answered(Origin::Direct, udp_src, (udp_src.ip(), 0)));
+        let any_port = SocketAddr::new(udp_src.ip(), 0);
+        assert!(!answered(Origin::Direct, udp_src, any_port));
         assert!(!answered(Origin::Forwarded, forwarder, body));
-        assert!(answered(
-            Origin::Forwarded,
-            forwarder,
-            (forwarder.ip(), forwarder.port())
-        ));
+        assert!(answered(Origin::Forwarded, forwarder, forwarder));
     }
 
     /// `FromOriginTag` origin + isAny() reply addr in the SEARCH
@@ -1830,7 +1829,8 @@ mod tests {
     /// `serverconn.cpp` ignoreAddrs semantics.
     #[test]
     fn filter_inbound_drops_mcast_source_and_blocklist() {
-        let blocklist = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 5076)];
+        let entry = |port| vec![SocketAddr::from(([10, 0, 0, 99], port)).into()];
+        let blocklist: Vec<Endpoint> = entry(5076);
         // Plain unicast peer passes.
         let ok = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5076);
         assert!(filter_inbound(ok, &blocklist));
@@ -1852,8 +1852,7 @@ mod tests {
         let blocked_other_port = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 6000);
         assert!(filter_inbound(blocked_other_port, &blocklist));
         // Wildcard-port (0) entry blocks all ports for the IP.
-        let any_port = vec![(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99)), 0u16)];
-        assert!(!filter_inbound(blocked_other_port, &any_port));
+        assert!(!filter_inbound(blocked_other_port, &entry(0)));
     }
 
     /// build_beacon writes the supplied sequence + change_count into

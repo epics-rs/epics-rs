@@ -1919,7 +1919,7 @@ mod with_env_preserve_tests {
         let cfg = PvaServerConfig {
             udp_port: 6000,
             interfaces: vec![sa("10.0.0.2:0").into(), sa("10.0.0.1:0").into()],
-            ignore_addrs: vec![(sa("10.0.0.2:0").ip(), 0)],
+            ignore_addrs: vec![sa("10.0.0.2:0").into()],
             beacon_destinations: vec![sa("10.0.0.2:6000").into()],
             ..Default::default()
         }
@@ -1932,12 +1932,7 @@ mod with_env_preserve_tests {
             addrs(&cfg.interfaces),
             ["10.0.0.1:0", "10.0.0.2:0", "10.0.0.3:0"]
         );
-        let ignore: Vec<_> = cfg
-            .ignore_addrs
-            .iter()
-            .map(|(ip, _)| ip.to_string())
-            .collect();
-        assert_eq!(ignore, ["10.0.0.1", "10.0.0.2"]);
+        assert_eq!(addrs(&cfg.ignore_addrs), ["10.0.0.1:0", "10.0.0.2:0"]);
         assert_eq!(
             addrs(&cfg.beacon_destinations),
             ["10.0.0.1:6000", "10.0.0.2:6000", "10.0.0.3:7"]

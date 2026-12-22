@@ -7,6 +7,7 @@
 //! index 0). So nothing here returns an error.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 /// One up interface, as pvxs `IfaceMap::Iface` holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,16 +40,16 @@ pub struct IfaceMap {
 }
 
 impl IfaceMap {
-    /// This host's interfaces now. A failed enumeration is an empty map, so
-    /// every interface reads as unknown and resolves to the wildcard.
-    pub fn current() -> Self {
-        match enumerate() {
-            Ok(ifaces) => Self::from_ifaces(ifaces),
-            Err(e) => {
-                tracing::debug!(error = %e, "interface enumeration failed");
-                Self::default()
-            }
-        }
+    /// How old a map may be that a loop goes on with, the period of pvxs's
+    /// `IfMapDaemon` (`evhelper.cpp:766`).
+    pub(crate) const RECHECK: Duration = Duration::from_secs(15);
+
+    /// This host's interfaces now. The read takes a file descriptor, so a
+    /// process that has none left gets an error, not a host whose interfaces
+    /// are all down: a caller that reads again and again keeps its last map with
+    /// [`Self::renew`].
+    pub fn read() -> io::Result<Self> {
+        enumerate().map(Self::from_ifaces)
     }
 
     /// [`Self::current`] when some endpoint of `eps` names an interface,

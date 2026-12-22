@@ -7,7 +7,7 @@
 
 use std::fmt;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
@@ -23,6 +23,7 @@ use super::search_engine::{SearchListeners, SearchReplier, ServerInterfaces, Tra
 use super::serv_iface::{ServListeners, ServeGate};
 use super::shared_pv::SharedSource;
 use super::source::DynSource;
+use crate::config::Endpoint;
 use crate::error::{PvaError, PvaResult};
 use crate::udp_collector::{SearchListener, UdpManager};
 use tokio::sync::mpsc;
@@ -488,7 +489,7 @@ pub async fn run_native_server_reporting(
 /// `listeners` each read on its own thread.
 fn read_search(
     SearchListeners { v4, v6, port }: SearchListeners,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignore_addrs: &[Endpoint],
     run: &Arc<RunGate>,
     ended: &mpsc::UnboundedSender<PvaResult<()>>,
 ) -> Result<SearchSockets, ServeError> {
@@ -508,7 +509,7 @@ fn read_search(
 fn search_thread(
     name: &'static str,
     listener: SearchListener,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignore_addrs: &[Endpoint],
     run: &Arc<RunGate>,
     ended: &mpsc::UnboundedSender<PvaResult<()>>,
 ) -> Result<Liveness, ServeError> {

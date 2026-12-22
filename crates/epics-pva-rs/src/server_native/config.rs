@@ -287,15 +287,15 @@ pub struct PvaServerConfig {
     /// cap is a resource policy rather than the only thing standing between a
     /// peer and the heap.
     pub max_message_size: Option<usize>,
-    /// UDP-SEARCH ignore list. Each entry is `(IpAddr, port_or_zero)` —
-    /// matching UDP SEARCH datagrams are silently dropped before
-    /// admission. `port == 0` matches any port from that IP. Mirrors
+    /// UDP-SEARCH ignore list: SEARCH datagrams from an entry's address are
+    /// silently dropped before admission. A port of 0 matches any port from
+    /// that IP, and a link-local IP with an interface only its own. Mirrors
     /// pvxs `Config::ignoreAddrs`, which is consulted ONLY from the UDP
     /// search path (`Server::Pvt::onSearch`, src/server.cpp:654-670) and NOT
     /// from the TCP accept callback (serverconn.cpp:461-467): a noisy
     /// host's discovery traffic can be suppressed while its direct TCP
     /// clients still connect. Empty = allow all (default).
-    pub ignore_addrs: Vec<(std::net::IpAddr, u16)>,
+    pub ignore_addrs: Vec<crate::config::Endpoint>,
     /// Per-monitor "low" watermark, currently
     /// unused (pvxs notes the `onLowMark` callback isn't fully
     /// implemented either). Reserved for future flow-control logic.
@@ -340,12 +340,12 @@ impl PvaServerConfig {
     /// can opt into one explicitly rather than having the discovery
     /// filter silently double as a transport gate.
     pub fn is_ignored_peer(&self, peer: std::net::SocketAddr) -> bool {
-        for (ip, port) in &self.ignore_addrs {
-            if peer.ip() == *ip && (*port == 0 || peer.port() == *port) {
-                return true;
-            }
-        }
-        false
+        let of_its_ip = |entry: &&crate::config::Endpoint| entry.addr.ip() == peer.ip();
+        let named = self.ignore_addrs.iter().filter(of_its_ip).cloned();
+        crate::config::env::IgnoreList::new(named.collect())
+            .current()
+            .iter()
+            .any(|entry| entry.is_peer(peer))
     }
 }
 
@@ -509,14 +509,7 @@ impl PvaServerConfig {
             env::split_addr_into(&mut self.interfaces, v, self.tcp_port);
         }
         if let Some(v) = env::server_ignore_addr_list_opt().map_err(invalid)? {
-            let ep =
-                |(ip, port)| crate::config::Endpoint::from(std::net::SocketAddr::new(ip, port));
-            let mut ignore: Vec<_> = self.ignore_addrs.iter().copied().map(ep).collect();
-            env::split_addr_into(&mut ignore, v.into_iter().map(ep).collect(), 0);
-            self.ignore_addrs = ignore
-                .iter()
-                .map(|e| (e.addr.ip(), e.addr.port()))
-                .collect();
+            env::split_addr_into(&mut self.ignore_addrs, v, 0);
         }
         if let Some(v) = env::server_beacon_endpoints_on(self.udp_port) {
             env::split_addr_into(&mut self.beacon_destinations, v, self.udp_port);
@@ -653,6 +646,38 @@ mod tests {
     use std::sync::Arc;
 
     use crate::server_native::{SharedSource, blocking::BlockingPvaServer, serving::BoundPva};
+
+    /// `EPICS_PVAS_IGNORE_ADDR_LIST` to the predicate and the filter the
+    /// searches go through: the entry's interface, and no other.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn with_env_ignores_a_link_local_peer_on_the_entrys_interface_alone() {
+        if own_process::rerun_with_env(&[("EPICS_PVAS_IGNORE_ADDR_LIST", "[fe80::1]@lo")]) {
+            return;
+        }
+        let mut config = PvaServerConfig::isolated().with_env().unwrap();
+        let lo = crate::config::IfaceMap::current().index_of("lo");
+        let peer = |scope, port| {
+            let ip = "fe80::1".parse().unwrap();
+            SocketAddr::from(std::net::SocketAddrV6::new(ip, port, 0, scope))
+        };
+        for (scope, ignored) in [(lo, true), (lo + 1, false)] {
+            assert_eq!(config.is_ignored_peer(peer(scope, 7)), ignored);
+            let kept =
+                super::super::search_engine::filter_inbound(peer(scope, 7), &config.ignore_addrs);
+            assert_eq!(kept, !ignored);
+        }
+
+        // The interface was made anew since the configuration was read.
+        config.ignore_addrs[0].addr = peer(lo + 1, 0);
+        assert!(config.is_ignored_peer(peer(lo, 7)));
+        assert!(!config.is_ignored_peer(peer(lo + 1, 7)));
+
+        // Nor may a server that cannot read its interfaces answer the peer.
+        config.ignore_addrs[0].addr = peer(0, 0);
+        let _held = own_process::NoFdLeft::hold();
+        assert!(config.is_ignored_peer(peer(lo, 7)));
+    }
 
     #[test]
     fn a_named_keychain_that_cannot_be_loaded_is_an_error() {

@@ -180,6 +180,8 @@ use super::serv_iface::{ServListener, ServListeners};
 use super::shared_pv::SharedSource;
 use super::source::{ChannelInvalidator, DynSource};
 use super::tcp::{ConnInit, handle_connection_io};
+use crate::config::Endpoint;
+use crate::config::env::IgnoreList;
 use crate::error::{PvaError, PvaResult};
 use crate::liveness_clock::LivenessClock;
 use crate::udp_collector::{Dests, Family, SearchListener, UdpManager};
@@ -1189,15 +1191,16 @@ impl SearchSocket {
 /// `MustReply`-with-no-matches reply that lets `pvlist` see this server at all.
 pub(super) fn handle_udp_search_blocking<'r>(
     mut listener: SearchListener,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignore_addrs: &[Endpoint],
     replier: impl Fn() -> Option<&'r SearchReplier>,
 ) -> PvaResult<()> {
     let park = ParkToken::here().ok_or_else(|| {
         PvaError::Protocol("blocking UDP responder: thread is inside an async runtime".into())
     })?;
     let _ = enter_ioc_thread(PVA_UDP_PRIORITY);
+    let mut ignored = IgnoreList::new(ignore_addrs.to_vec());
     while let Some(search) = park.block_on(listener.recv()) {
-        answer_search(&listener, &search, ignore_addrs, replier());
+        answer_search(&listener, &search, &mut ignored, replier());
     }
     Ok(())
 }
@@ -4525,7 +4528,7 @@ pub(super) mod tests {
     fn an_ignored_peer_gets_no_search_reply() {
         let client = SearchClient::new();
         let config = PvaServerConfig {
-            ignore_addrs: vec![(IpAddr::V4(Ipv4Addr::LOCALHOST), client.port())],
+            ignore_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, client.port())).into()],
             ..isolated_config()
         };
         let (server, search_addr, accept, udp) = start_udp_responder(config);

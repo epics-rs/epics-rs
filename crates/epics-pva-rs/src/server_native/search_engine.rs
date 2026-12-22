@@ -31,6 +31,7 @@ use tracing::debug;
 
 #[cfg(not(epics_embedded_target))]
 use crate::codec::PvaCodec;
+use crate::config::Endpoint;
 use crate::proto::PvaHeader;
 #[cfg(not(epics_embedded_target))]
 use crate::proto::{ByteOrder, ip_to_bytes};
@@ -238,15 +239,12 @@ pub(crate) fn origin_tag_forward(
 /// V4-only branch.
 ///
 /// Returns `true` if the packet should be processed.
-pub(crate) fn filter_inbound(peer: SocketAddr, ignore_addrs: &[(IpAddr, u16)]) -> bool {
+pub(crate) fn filter_inbound(peer: SocketAddr, ignore_addrs: &[Endpoint]) -> bool {
     if peer.ip().is_multicast() {
         debug!("ignoring UDP with mcast source {peer}");
         return false;
     }
-    let ignored = ignore_addrs
-        .iter()
-        .any(|(ip, port)| peer.ip() == *ip && (*port == 0 || peer.port() == *port));
-    !ignored
+    !ignore_addrs.iter().any(|entry| entry.is_peer(peer))
 }
 
 /// A SEARCH_RESPONSE the decoder decided to send. The decoder does not own
@@ -431,12 +429,12 @@ pub(crate) struct SearchReplier {
 pub(crate) fn answer_search(
     listener: &crate::udp_collector::SearchListener,
     search: &crate::udp_collector::Search,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignored: &mut crate::config::env::IgnoreList,
     replier: Option<&SearchReplier>,
 ) {
     let replies = process_search_datagram(
         replier,
-        ignore_addrs,
+        ignored.current(),
         &search.frame,
         search.src,
         search.reply_from,
@@ -480,7 +478,7 @@ pub(crate) fn answer_search(
 /// `replier` is `None` until the server starts, and nothing is answered.
 pub(crate) fn process_search_datagram(
     replier: Option<&SearchReplier>,
-    ignore_addrs: &[(IpAddr, u16)],
+    ignore_addrs: &[Endpoint],
     frame: &[u8],
     udp_src: SocketAddr,
     reply_iface_ip: Ipv4Addr,

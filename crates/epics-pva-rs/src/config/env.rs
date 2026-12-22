@@ -12,7 +12,7 @@ use std::ffi::{OsStr, OsString};
 use std::net::Ipv4Addr;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use epics_base_rs::runtime::env;
 use epics_base_rs::runtime::env::get_lossy as getenv;
@@ -294,6 +294,29 @@ impl Endpoint {
         addr
     }
 
+    /// Whether the interface of this address is its scope: the index an
+    /// interface has changes when it is made anew.
+    fn is_scoped_by_iface(&self) -> bool {
+        let ip = self.addr.ip();
+        self.iface.is_some() && matches!(ip, IpAddr::V6(v6) if v6.is_unicast_link_local())
+    }
+
+    /// Whether `peer` is this host, at this port or any for a port of 0. A
+    /// link-local address with a scope is the host on that interface alone; a
+    /// peer without a scope could be on any.
+    pub(crate) fn is_peer(&self, peer: SocketAddr) -> bool {
+        if self.addr.ip() != peer.ip() || ![0, peer.port()].contains(&self.addr.port()) {
+            return false;
+        }
+        let (SocketAddr::V6(addr), SocketAddr::V6(peer)) = (self.addr, peer) else {
+            return true;
+        };
+        let anywhere = self.iface.is_none() && addr.scope_id() == 0;
+        !addr.ip().is_unicast_link_local()
+            || anywhere
+            || [0, addr.scope_id()].contains(&peer.scope_id())
+    }
+
     /// The TTL / hop limit pvxs `mcast_prep_sendto` sets for this endpoint
     /// (`evhelper.cpp:588`, `:601`): its `ttl` default `-1` is the kernel's 1.
     /// Any other value goes as the same `int` bits.
@@ -342,6 +365,61 @@ impl Endpoint {
     /// `evhelper.cpp:597-606`), 0 when it names none.
     pub fn mcast_iface_v6(&self, ifmap: &super::IfaceMap) -> u32 {
         self.iface.as_deref().map_or(0, |n| ifmap.index_of(n))
+    }
+}
+
+/// A server's ignore list as the loop that answers SEARCHes holds it.
+pub(crate) struct IgnoreList {
+    listed: Vec<Endpoint>,
+    /// `listed` for [`Endpoint::is_peer`]: a link-local entry has the index its
+    /// interface had last, or no interface until they were read once.
+    entries: Vec<Endpoint>,
+    /// When the interfaces were last asked for.
+    read: Option<Instant>,
+}
+
+impl IgnoreList {
+    pub(crate) fn new(listed: Vec<Endpoint>) -> Self {
+        let mut entries = listed.clone();
+        for entry in entries.iter_mut().filter(|e| e.is_scoped_by_iface()) {
+            entry.iface = None;
+        }
+        Self {
+            listed,
+            entries,
+            read: None,
+        }
+    }
+
+    /// The entries, a link-local one with the index its interface has now. The
+    /// interfaces are read once per [`IfaceMap::RECHECK`] and not per peer, so
+    /// that a flood costs no more.
+    ///
+    /// [`IfaceMap::RECHECK`]: super::IfaceMap::RECHECK
+    pub(crate) fn current(&mut self) -> &[Endpoint] {
+        self.current_at(Instant::now(), super::IfaceMap::read)
+    }
+
+    /// The index of the last read stays when this one fails or has no such
+    /// interface.
+    fn current_at(
+        &mut self,
+        now: Instant,
+        read: impl FnOnce() -> std::io::Result<super::IfaceMap>,
+    ) -> &[Endpoint] {
+        let due = |read| now.saturating_duration_since(read) >= super::IfaceMap::RECHECK;
+        if self.read.is_none_or(due) && self.listed.iter().any(Endpoint::is_scoped_by_iface) {
+            self.read = Some(now);
+            if let Ok(ifmap) = read() {
+                for (listed, entry) in self.listed.iter().zip(&mut self.entries) {
+                    if listed.is_scoped_by_iface() {
+                        entry.iface.clone_from(&listed.iface);
+                        entry.addr = listed.scoped_addr(&ifmap).unwrap_or(entry.addr);
+                    }
+                }
+            }
+        }
+        &self.entries
     }
 }
 
@@ -1182,16 +1260,18 @@ pub fn resolve_intf_addr_list(value: &str, default_port: u16) -> Vec<Endpoint> {
 /// pvxs `SockEndpoint`'s text (`config.cpp:125-135`): the modifiers print
 /// for a multicast address only, and an unset TTL is pvxs's `-1`
 /// (`osiSockExt.h:142`), so `pvxsr` shows a bare `224.0.2.3` as
-/// `224.0.2.3,-1`; a TTL of 0 prints nothing.
+/// `224.0.2.3,-1`; a TTL of 0 prints nothing. Beyond pvxs, a link-local
+/// address prints the interface that is not up to be its scope.
 pub(crate) fn sock_endpoint_text(ep: &Endpoint) -> String {
     let mut text = sock_addr_text(ep.addr);
-    if ep.addr.ip().is_multicast() {
-        if ep.ttl != 0 {
-            text.push_str(&format!(",{}", ep.ttl));
-        }
-        if let Some(iface) = &ep.iface {
-            text.push_str(&format!("@{iface}"));
-        }
+    let group = ep.addr.ip().is_multicast();
+    if group && ep.ttl != 0 {
+        text.push_str(&format!(",{}", ep.ttl));
+    }
+    let unscoped = matches!(ep.addr, SocketAddr::V6(a)
+        if a.ip().is_unicast_link_local() && a.scope_id() == 0);
+    if let Some(iface) = ep.iface.as_ref().filter(|_| group || unscoped) {
+        text.push_str(&format!("@{iface}"));
     }
     text
 }
@@ -1220,8 +1300,8 @@ pub fn client_intf_endpoints() -> Vec<Endpoint> {
 
 /// Parse `EPICS_PVA_INTF_ADDR_LIST` — client-side interface bind list.
 /// Empty = bind to 0.0.0.0 (default behaviour). DNS hostnames resolve
-/// (IPv4-preferred) and `$(VAR)` / `${VAR}` refs expand; see
-/// `resolve_intf_addr_list`.
+/// (IPv4-preferred) and `$(VAR)` / `${VAR}` refs expand. An `IpAddr` has no
+/// interface: [`client_intf_endpoints`] has the one of a link-local entry.
 pub fn list_intf_addresses() -> Vec<IpAddr> {
     let mut out: Vec<IpAddr> = Vec::new();
     for ip in client_intf_endpoints().iter().map(|ep| ep.addr.ip()) {
@@ -1268,23 +1348,17 @@ pub fn resolve_server_intf_addr_list(
 
 /// `EPICS_PVAS_IGNORE_ADDR_LIST`, the peers whose connections (TCP) and
 /// searches (UDP) the server drops, pvxs `Config::ignoreAddrs`: each entry an
-/// IP and a port, 0 matching any port from that IP. `None` when unset; an
-/// invalid entry fails it as pvxs's `required=true` does
-/// (`config.cpp:422-423`).
-pub fn server_ignore_addr_list_opt() -> Result<Option<Vec<(IpAddr, u16)>>, String> {
-    let Some(raw) = getenv("EPICS_PVAS_IGNORE_ADDR_LIST") else {
-        return Ok(None);
-    };
-    let eps = split_addr_list_required(&raw, 0)?;
-    Ok(Some(
-        eps.into_iter()
-            .map(|e| (e.addr.ip(), e.addr.port()))
-            .collect(),
-    ))
+/// IP and a port, 0 matching any port from that IP, and for a link-local IP
+/// the interface it is on. `None` when unset; an invalid entry fails it as
+/// pvxs's `required=true` does (`config.cpp:422-423`).
+pub fn server_ignore_addr_list_opt() -> Result<Option<Vec<Endpoint>>, String> {
+    getenv("EPICS_PVAS_IGNORE_ADDR_LIST")
+        .map(|raw| split_addr_list_required(&raw, 0))
+        .transpose()
 }
 
 /// [`server_ignore_addr_list_opt`], empty when unset.
-pub fn server_ignore_addr_list() -> Result<Vec<(IpAddr, u16)>, String> {
+pub fn server_ignore_addr_list() -> Result<Vec<Endpoint>, String> {
     Ok(server_ignore_addr_list_opt()?.unwrap_or_default())
 }
 
@@ -1476,13 +1550,6 @@ fn set_default_port(eps: &mut [Endpoint], port: u16) {
     }
 }
 
-/// Drop duplicate `(ip, port)` ignore entries, preserving first-seen
-/// order (pvxs `removeDups(ignoreAddrs)`, `config.cpp:525`).
-fn dedup_ignore_addrs(addrs: &mut Vec<(IpAddr, u16)>) {
-    let mut seen = std::collections::HashSet::new();
-    addrs.retain(|x| seen.insert(*x));
-}
-
 /// pvxs `expandAddrList` then `addGroups` (`config.cpp:284-336`): each v4
 /// interface's broadcasts join `dest` with port 0 (`[::]` counts as
 /// `0.0.0.0` on Linux), then every multicast entry of `dest` joins `ifaces`,
@@ -1561,7 +1628,7 @@ pub struct Config {
     pub beacon_destinations: Vec<Endpoint>,
     /// `EPICS_PVAS_IGNORE_ADDR_LIST` — peers to drop (`port == 0` matches
     /// any port from that IP).
-    pub ignore_addrs: Vec<(IpAddr, u16)>,
+    pub ignore_addrs: Vec<Endpoint>,
     /// Effective (`4/3`-scaled) TCP idle timeout, seconds. `expand()`
     /// clamps it to the pvxs bounds via `enforce_timeout`.
     pub tcp_timeout: f64,
@@ -1718,7 +1785,7 @@ impl Config {
             text.insert(at, "<>".to_string());
         }
         self.beacon_destinations = dedup_endpoints(std::mem::take(&mut self.beacon_destinations));
-        dedup_ignore_addrs(&mut self.ignore_addrs);
+        self.ignore_addrs = dedup_endpoints(std::mem::take(&mut self.ignore_addrs));
         enforce_timeout(&mut self.tcp_timeout);
         text
     }
@@ -2118,6 +2185,129 @@ mod tests {
         assert_eq!((other.iface.as_deref(), scope(&other)), (Some("nosuch"), 0));
     }
 
+    /// One case per way a peer is or is not the entry's host: the port, a
+    /// v4 or routed address whose interface does not matter, and a
+    /// link-local one by scope and without a scope to tell.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn is_peer_takes_a_link_local_address_on_its_own_interface_alone() {
+        let lo = super::super::IfaceMap::current().index_of("lo");
+        let peer = |ip: &str, scope, port| {
+            let ip = ip.parse().unwrap();
+            SocketAddr::from(std::net::SocketAddrV6::new(ip, port, 0, scope))
+        };
+        let on = |addr, iface: Option<&str>| Endpoint {
+            addr,
+            ttl: -1,
+            iface: iface.map(str::to_string),
+        };
+        let v4: Endpoint = SocketAddr::from(([10, 0, 0, 9], 0)).into();
+        assert!(v4.is_peer(([10, 0, 0, 9], 7).into()));
+        assert!(!v4.is_peer(([10, 0, 0, 8], 7).into()));
+        let ported: Endpoint = SocketAddr::from(([10, 0, 0, 9], 7)).into();
+        assert!(ported.is_peer(([10, 0, 0, 9], 7).into()));
+        assert!(!ported.is_peer(([10, 0, 0, 9], 8).into()));
+        let routed = on(peer("fd00::1", 0, 0), Some("lo"));
+        assert!(routed.is_peer(peer("fd00::1", lo + 1, 7)));
+
+        let of = |scope| peer("fe80::1", scope, 7);
+        let entry = on(peer("fe80::1", lo, 0), Some("lo"));
+        assert!(entry.is_peer(of(lo)) && entry.is_peer(of(0)));
+        assert!(!entry.is_peer(of(lo + 1)));
+        assert!(!entry.is_peer(peer("fe80::2", lo, 7)));
+        let down = on(peer("fe80::1", 0, 0), Some("nosuch"));
+        assert!(!down.is_peer(of(lo)));
+        let anywhere = on(peer("fe80::1", 0, 0), None);
+        assert!(anywhere.is_peer(of(lo)) && anywhere.is_peer(of(lo + 1)));
+    }
+
+    /// A flood reads the interfaces once a period, whether the peer is
+    /// ignored, on another interface than the entry's or the read fails; an
+    /// interface made anew is followed by the next read, and one that is down
+    /// keeps its index.
+    #[test]
+    fn an_ignore_list_follows_an_interface_at_one_read_a_period() {
+        let peer = |scope| std::net::SocketAddrV6::new("fe80::1".parse().unwrap(), 7, 0, scope);
+        let entry = |ip: &str| Endpoint {
+            addr: SocketAddr::new(ip.parse().unwrap(), 0),
+            ttl: -1,
+            iface: Some("eth1".into()),
+        };
+        let iface = |name: &str, index| {
+            Ok(super::super::IfaceMap::from_ifaces(vec![
+                super::super::iface::Iface {
+                    name: name.into(),
+                    index,
+                    v4: Vec::new(),
+                    bcast: Vec::new(),
+                    v6: Vec::new(),
+                },
+            ]))
+        };
+        let eth1 = |index| iface("eth1", index);
+        let failed = || Err(std::io::ErrorKind::Other.into());
+        let reads = std::cell::Cell::new(0);
+        let start = Instant::now();
+        // 100 datagrams of `scope` at `at`: whether each was ignored.
+        let flood = |list: &mut IgnoreList, at, scope, host: &dyn Fn() -> std::io::Result<_>| {
+            let ignored: Vec<bool> = (0..100)
+                .map(|_| {
+                    let read = || {
+                        reads.set(reads.get() + 1);
+                        host()
+                    };
+                    let entries = list.current_at(start + at, read);
+                    entries.iter().any(|e| e.is_peer(peer(scope).into()))
+                })
+                .collect();
+            assert!(ignored.iter().all(|i| *i == ignored[0]), "{ignored:?}");
+            (ignored[0], reads.get())
+        };
+        let period = super::super::IfaceMap::RECHECK;
+        let within = period - Duration::from_nanos(1);
+        let list = &mut IgnoreList::new(vec![entry("fe80::1")]);
+        assert_eq!(flood(list, Duration::ZERO, 2, &|| eth1(2)), (true, 1));
+        assert_eq!(flood(list, within, 3, &|| eth1(3)), (false, 1));
+        assert_eq!(flood(list, period, 3, &|| eth1(3)), (true, 2));
+        assert_eq!(flood(list, period, 2, &|| eth1(3)), (false, 2));
+        assert_eq!(flood(list, period * 2, 3, &failed), (true, 3));
+        let down = || iface("eth0", 1);
+        assert_eq!(flood(list, period * 3, 3, &down), (true, 4));
+
+        let routed = &mut IgnoreList::new(vec![entry("fd00::1"), entry("10.0.0.9")]);
+        assert_eq!(flood(routed, period * 4, 2, &|| eth1(2)), (false, 4));
+
+        // Until the interfaces were read once the entry is on any of them; one
+        // read without its own leaves it on none.
+        let unread = &mut IgnoreList::new(vec![entry("fe80::1")]);
+        assert_eq!(flood(unread, Duration::ZERO, 2, &failed), (true, 5));
+        assert_eq!(flood(unread, period, 2, &down), (false, 6));
+        assert_eq!(flood(unread, period * 2, 2, &failed), (false, 7));
+        assert_eq!(flood(unread, period * 3, 2, &|| eth1(2)), (true, 8));
+    }
+
+    /// Two link-local entries are one only on one interface, also while
+    /// neither interface is up; the `@iface` of a v4 unicast one, which
+    /// nothing applies, does not tell two apart.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn split_order_keeps_link_local_entries_on_different_interfaces() {
+        let read = |raw: &str| {
+            let list = split_addr_list_required(raw, 0).unwrap();
+            list.iter().map(sock_endpoint_text).collect::<Vec<_>>()
+        };
+        let lo = super::super::IfaceMap::current().index_of("lo");
+        assert_eq!(
+            read("[fe80::1]@down1 [fe80::1]@down0 [fe80::1%lo] [fe80::1]@lo"),
+            [
+                format!("[fe80::1]%{lo}").as_str(),
+                "[fe80::1]@down0",
+                "[fe80::1]@down1",
+            ]
+        );
+        assert_eq!(read("10.0.0.1@down0 10.0.0.1@lo 10.0.0.1"), ["10.0.0.1"]);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn parse_addr_list_keeps_a_v6_interface_as_its_scope() {
@@ -2420,7 +2610,10 @@ mod tests {
         );
         assert_eq!(
             ignore,
-            vec![(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 5076)],
+            vec![Endpoint::from(SocketAddr::new(
+                Ipv4Addr::LOCALHOST.into(),
+                5076
+            ))],
             "EPICS_PVAS_IGNORE_ADDR_LIST $(VAR) must expand"
         );
     }
@@ -2624,14 +2817,12 @@ mod tests {
         }
         let list = server_ignore_addr_list().unwrap();
         // In `split_order`: "10.0.0.1:5075" < "127.0.0.1" < "127.0.0.1:5076".
-        let ports: Vec<u16> = list.iter().map(|(_, port)| *port).collect();
+        let ports: Vec<u16> = list.iter().map(|e| e.addr.port()).collect();
         assert_eq!(ports, [5075, 0, 5076, 0], "{list:?}");
-        assert_eq!(list[0].0, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
-        assert!(
-            list[1].0.is_loopback() && list[2].0.is_loopback(),
-            "{list:?}"
-        );
-        assert_eq!(list[3].0, IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
+        let ip = |i: usize| list[i].addr.ip();
+        assert_eq!(ip(0), IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        assert!(ip(1).is_loopback() && ip(2).is_loopback(), "{list:?}");
+        assert_eq!(ip(3), IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)));
     }
 
     /// Env-driven server caps fall back to safe defaults when

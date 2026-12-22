@@ -2545,7 +2545,7 @@ async fn ignore_addr_list_does_not_block_direct_tcp_connect() {
         max_connections: 16,
         monitor_queue_depth: 8,
         // Loopback is on the UDP-search ignore list…
-        ignore_addrs: vec![(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0)],
+        ignore_addrs: vec![std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into()],
         ..PvaServerConfig::isolated()
     };
     let server = PvaServer::start(source, cfg).expect("test server must start");

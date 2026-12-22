@@ -3021,14 +3021,18 @@ impl UpstreamManager {
     }
 
     /// Forward a put to the upstream PV `upstream_name`, over the channel
-    /// it is subscribed on if there is one, else a transient one.
+    /// it is subscribed on if there is one, else a transient one, under
+    /// `value`'s own DBR type: the IOC converts it to the field.
     ///
     /// The completion has no deadline, as C `gatePvData::put` issues
     /// `ca_array_put_callback` with none (`gatePv.cc:1120`).
     pub async fn put(&self, upstream_name: &str, value: &EpicsValue) -> BridgeResult<()> {
         async {
             let channel = self.channel_to(upstream_name, self.connect_timeout).await?;
-            channel.put_with_completion(value).await?.await
+            channel
+                .put_as_dbr_with_completion(value.dbr_type() as u16, value)
+                .await?
+                .await
         }
         .await
         .map_err(|e: CaError| BridgeError::PutRejected(format!("upstream put: {e}")))
@@ -3454,43 +3458,37 @@ fn build_write_hook(
             // Forward upstream as the client asked: a plain write with
             // `ca_array_put`, a put callback with `ca_array_put_callback`,
             // answered when upstream answers (gatePv.cc:1100-1135,
-            // gateVc.cc:1497-1514). An alarm acknowledgement goes as the
-            // request type it came in (gatePv.cc:1033-1039). Both wait out
-            // the upstream circuit's send backlog, as libca's do, in the
-            // forward's future: the dispatch awaiting it is held, not its
-            // thread.
+            // gateVc.cc:1497-1514), under the request type it came in
+            // (gatePv.cc:1031-1042): the IOC, not the gateway, converts it to
+            // the field. Both wait out the upstream circuit's send backlog, as
+            // libca's do, in the forward's future: the dispatch awaiting it is
+            // held, not its thread.
             let forward: WriteForward = Box::new(move |done| {
                 Box::pin(async move {
-                    let ack_type = |ack| match ack {
-                        AlarmAck::Transient => DBR_PUT_ACKT,
-                        AlarmAck::Severity => DBR_PUT_ACKS,
+                    let (dbr_type, value) = match &write {
+                        PvWrite::Value(value) => (value.dbr_type() as u16, value),
+                        PvWrite::AlarmAck(AlarmAck::Transient, levels) => (DBR_PUT_ACKT, levels),
+                        PvWrite::AlarmAck(AlarmAck::Severity, levels) => (DBR_PUT_ACKS, levels),
                     };
                     let Some(done) = done else {
-                        let sent = match &write {
-                            PvWrite::Value(value) => channel.put_nowait(value).await,
-                            PvWrite::AlarmAck(ack, levels) => {
-                                channel.put_as_dbr_nowait(ack_type(*ack), levels).await
-                            }
-                        };
+                        let sent = channel.put_as_dbr_nowait(dbr_type, value).await;
                         reactor.spawn(client_write.record(sent.is_ok()));
                         return sent;
                     };
-                    match &write {
-                        PvWrite::Value(value) => answer_when_upstream_does(
-                            channel.put_with_completion(value).await,
-                            client_write,
-                            done,
-                            &reactor,
-                        ),
-                        PvWrite::AlarmAck(ack, levels) => answer_when_upstream_does(
-                            channel
-                                .put_as_dbr_with_completion(ack_type(*ack), levels)
-                                .await,
-                            client_write,
-                            done,
-                            &reactor,
-                        ),
-                    }
+                    let completion = match channel.put_as_dbr_with_completion(dbr_type, value).await
+                    {
+                        Ok(completion) => completion,
+                        Err(e) => {
+                            reactor.spawn(client_write.record(false));
+                            return Err(e);
+                        }
+                    };
+                    reactor.spawn(async move {
+                        let result = completion.await;
+                        client_write.record(result.is_ok()).await;
+                        put_callback_ended(done, result);
+                    });
+                    Ok(())
                 })
             });
             Ok(forward)
@@ -5428,6 +5426,188 @@ ASG(NewGroup) {
             .expect("upstream got the write")
             .expect("hook alive");
         assert!(done.is_none(), "upstream saw a put callback");
+        mgr.shutdown().await;
+    }
+
+    /// A put through the gateway does what the same put sent straight to the
+    /// IOC does, plain or as a put callback: it goes upstream under the
+    /// request type and count it came in (gatePv.cc:1031-1042), and the IOC
+    /// converts it to the field or refuses it.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_put_does_through_the_gateway_what_it_does_direct() {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let bound = fact_budget::FACT_BUDGET;
+        let text = |s: &str| EpicsValue::String(s.into());
+        let records = [
+            ("ai", EpicsValue::Double(1.0)),
+            ("longin", EpicsValue::Long(1)),
+            ("int64in", EpicsValue::Double(1.0)),
+            ("mbbo", EpicsValue::Enum(1)),
+            ("stringin", text("base")),
+            ("charwf", EpicsValue::CharArray(b"base".to_vec().into())),
+            ("doublewf", EpicsValue::DoubleArray(vec![1.0, 2.0].into())),
+            ("sync", EpicsValue::Double(0.0)),
+        ];
+        let upstream = CaServer::builder()
+            .port(up)
+            .tcp_port(0)
+            .db_string(
+                r#"
+                record(ai, "UP:ai") {}
+                record(longin, "UP:longin") {}
+                record(int64in, "UP:int64in") {}
+                record(mbbo, "UP:mbbo") { field(ZRST, "zero") field(ONST, "one") field(TWST, "two") }
+                record(stringin, "UP:stringin") {}
+                record(waveform, "UP:charwf") { field(FTVL, "CHAR") field(NELM, "32") }
+                record(waveform, "UP:doublewf") { field(FTVL, "DOUBLE") field(NELM, "8") }
+                record(ai, "UP:sync") {}
+                "#,
+                &HashMap::new(),
+            )
+            .expect("db")
+            .build()
+            .await
+            .expect("upstream CA server");
+        let upstream_db = upstream.database().clone();
+        tokio::spawn(async move { upstream.run().await });
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager(db.clone()).await;
+        for (name, _) in &records {
+            mgr.ensure_subscribed(name.as_bytes(), format!("UP:{name}").as_bytes(), None, 0)
+                .await
+                .expect("upstream connects");
+            let pv = db.find_pv(name).expect("registered");
+            until("the first upstream event readies the shadow", || {
+                !pv.is_pending()
+            })
+            .await;
+        }
+        let downstream = CaServer::from_parts(db, down, Some(0), None, None)
+            .await
+            .expect("downstream CA server");
+        tokio::spawn(async move { downstream.run().await });
+        let client = CaClient::new().await.expect("client");
+        let mut channels = HashMap::new();
+        for (name, _) in &records {
+            let direct = client.create_channel(format!("UP:{name}"));
+            let through = client.create_channel(name);
+            for channel in [&direct, &through] {
+                channel.wait_connected(bound).await.expect("connects");
+            }
+            channels.insert(*name, [direct, through]);
+        }
+
+        let texts = |s: &[&str]| {
+            EpicsValue::StringArray(s.iter().map(|s| (*s).into()).collect::<Vec<_>>().into())
+        };
+        // What each put leaves in the record, `None` for one the IOC refuses.
+        let puts = [
+            ("ai", text("12.5"), Some(EpicsValue::Double(12.5))),
+            ("ai", text("abc"), None),
+            ("ai", EpicsValue::Char(200), Some(EpicsValue::Double(200.0))),
+            ("longin", text("abc"), None),
+            ("longin", text("9007199254740993"), None),
+            (
+                "longin",
+                EpicsValue::Double(2.75),
+                Some(EpicsValue::Long(2)),
+            ),
+            ("int64in", text("abc"), None),
+            (
+                "int64in",
+                text("9007199254740993"),
+                Some(EpicsValue::Int64(9007199254740993)),
+            ),
+            ("mbbo", text("two"), Some(EpicsValue::Enum(2))),
+            ("mbbo", text("junk"), None),
+            ("mbbo", text("99"), None),
+            ("mbbo", EpicsValue::Short(2), Some(EpicsValue::Enum(2))),
+            ("stringin", text("abc"), Some(text("abc"))),
+            ("stringin", EpicsValue::Long(70000), Some(text("70000"))),
+            ("charwf", text("abc"), None),
+            (
+                "charwf",
+                text("12.5"),
+                Some(EpicsValue::CharArray(vec![12].into())),
+            ),
+            (
+                "charwf",
+                EpicsValue::CharArray(b"hello".to_vec().into()),
+                Some(EpicsValue::CharArray(b"hello".to_vec().into())),
+            ),
+            (
+                "charwf",
+                EpicsValue::ShortArray(vec![65, 300].into()),
+                Some(EpicsValue::CharArray(vec![65, 44].into())),
+            ),
+            ("doublewf", text("abc"), None),
+            ("doublewf", texts(&["1.5", "x"]), None),
+            (
+                "doublewf",
+                texts(&["1.5", "2.5"]),
+                Some(EpicsValue::DoubleArray(vec![1.5, 2.5].into())),
+            ),
+        ];
+        for (name, put, leaves) in &puts {
+            let base = &records.iter().find(|(n, _)| n == name).expect("listed").1;
+            let upstream_name = format!("UP:{name}");
+            let reset = async || {
+                channels[name][0]
+                    .put_with_timeout(base, bound)
+                    .await
+                    .expect("the baseline");
+                upstream_db.get_pv(&upstream_name).expect("hosted")
+            };
+            let dbr_type = put.dbr_type() as u16;
+            for (channel, sync, way) in [
+                (&channels[name][0], &channels["sync"][0], "direct"),
+                (
+                    &channels[name][1],
+                    &channels["sync"][1],
+                    "through the gateway",
+                ),
+            ] {
+                let was = reset().await;
+                channel.put_as_dbr_no_callback(dbr_type, put).expect("sent");
+                // Behind the plain put on every circuit it takes.
+                sync.put_with_timeout(&EpicsValue::Double(0.0), bound)
+                    .await
+                    .expect("sync");
+                assert_eq!(
+                    upstream_db.get_pv(&upstream_name).expect("hosted"),
+                    *leaves.as_ref().unwrap_or(&was),
+                    "{name}, a plain put of {put:?}, {way}"
+                );
+
+                let was = reset().await;
+                let answer = channel.put_as_dbr_callback(dbr_type, put).expect("sent");
+                let answer = tokio::time::timeout(bound, answer).await.expect("answered");
+                assert_eq!(
+                    (
+                        answer.is_ok(),
+                        upstream_db.get_pv(&upstream_name).expect("hosted")
+                    ),
+                    (leaves.is_some(), leaves.clone().unwrap_or(was)),
+                    "{name}, a put callback of {put:?}, {way}: {answer:?}"
+                );
+            }
+            let was = reset().await;
+            let answer = mgr.put(&upstream_name, put).await;
+            assert_eq!(
+                (
+                    answer.is_ok(),
+                    upstream_db.get_pv(&upstream_name).expect("hosted")
+                ),
+                (leaves.is_some(), leaves.clone().unwrap_or(was)),
+                "{name}, UpstreamManager::put of {put:?}: {answer:?}"
+            );
+        }
         mgr.shutdown().await;
     }
 

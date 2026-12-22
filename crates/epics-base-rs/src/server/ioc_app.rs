@@ -1094,6 +1094,7 @@ fn run_startup_phase(
     // (`osdThread.c:406`), and outside any `iocshBody`: their errlog lines
     // come out after the loader's own stderr. The script's scope raises it.
     for line in lines {
+        shell.hold_once_told_to_stop();
         shell
             .execute_line_reported(line)
             .map_err(|reason| IocRunFailure::StartupCommand {
@@ -1142,8 +1143,10 @@ fn soft_main_to_ioc_init(
     // must be visible to the script exactly as it is to a later script line.
     let has_script = startup_script.is_some();
     if has_script || !startup_lines.is_empty() {
-        let shell = iocsh::IocShell::new(db, bridge.clone());
-        if let Err(e) = run_startup_phase(&shell, startup_lines, startup_script) {
+        let shell = iocsh::IocShell::of_the_application(db, bridge.clone());
+        let ended = run_startup_phase(&shell, startup_lines, startup_script);
+        shell.hold_once_told_to_stop();
+        if let Err(e) = ended {
             return SoftMainEnd::Failed(e);
         }
     }
@@ -1368,25 +1371,48 @@ struct RunnerStop {
 
 /// Resolves once a SIGTERM or SIGINT that arrived after [`BuiltIoc::run`]
 /// began to start the runner has stopped it, also while a script or prompt is
-/// in its `iocInit` or goes on after it. One that arrives earlier ends the
-/// process as it ends a C IOC.
-async fn told_to_stop(starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>) {
+/// in its `iocInit` or goes on after it. With no runner it resolves on one that
+/// arrives once `prompt` is sent, for the prompt [`run_uninitialized_tail`]
+/// opens: only the exit callbacks give the terminal back. One that arrives
+/// earlier ends the process as it ends a C IOC.
+async fn told_to_stop(
+    starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>,
+    prompt: crate::runtime::sync::oneshot::Receiver<()>,
+) -> RunOutcome {
     use super::shutdown_signal::{ShutdownSignal, recv};
-    let Ok(RunnerStop { stop, gone }) = starting.await else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        biased;
-        () = recv(ShutdownSignal::Interrupt) => {}
-        () = recv(ShutdownSignal::Terminate) => {}
+    async fn told() {
+        tokio::select! {
+            biased;
+            () = recv(ShutdownSignal::Interrupt) => {}
+            () = recv(ShutdownSignal::Terminate) => {}
+        }
+        tracing::debug!(
+            target: "epics_base_rs::ioc_app",
+            signal = ?super::shutdown_signal::received(),
+            "shutting down IOC"
+        );
     }
-    tracing::debug!(
-        target: "epics_base_rs::ioc_app",
-        signal = ?super::shutdown_signal::received(),
-        "shutting down IOC"
-    );
+    let runner = async {
+        match starting.await {
+            Ok(runner) => runner,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let told_at_prompt = async {
+        match prompt.await {
+            Ok(()) => told().await,
+            Err(_) => std::future::pending().await,
+        }
+    };
+    let RunnerStop { stop, gone } = tokio::select! {
+        biased;
+        runner = runner => runner,
+        () = told_at_prompt => return RunOutcome::NeverInitialised,
+    };
+    told().await;
     let _ = stop.send(());
     let _ = gone.await;
+    RunOutcome::Served
 }
 
 /// The started protocol runner, and the one owner of its outcome.
@@ -2248,7 +2274,11 @@ fn run_after_ioc_running(
     };
     let mut shell = None;
     db.drain_after_ioc_running(|line| {
-        let shell = shell.get_or_insert_with(|| iocsh::IocShell::new(db.clone(), bridge.clone()));
+        let shell = shell.get_or_insert_with(|| match caller {
+            Some(ctx) => iocsh::IocShell::nested_in(ctx),
+            None => iocsh::IocShell::of_the_application(db.clone(), bridge.clone()),
+        });
+        shell.hold_once_told_to_stop();
         out(&[
             format!("{ANSI_ESC_GREEN}afterIocRunning:{ANSI_ESC_RESET} ").as_bytes(),
             &line,
@@ -3090,7 +3120,8 @@ impl IocApplication {
         // `IocInitDecision::run` — or having no script at all — builds.
         let (cannot_proceed_tx, mut cannot_proceed_rx) = crate::runtime::sync::oneshot::channel();
         let (starting, started) = crate::runtime::sync::oneshot::channel();
-        let told = told_to_stop(started);
+        let (prompt, at_prompt) = crate::runtime::sync::oneshot::channel();
+        let told = told_to_stop(started, at_prompt);
         tokio::pin!(told);
         arm_build(
             IocBuild {
@@ -3161,7 +3192,7 @@ impl IocApplication {
             },
             // The script is in its `iocInit` or past it, and goes on; the
             // process does not.
-            () = &mut told => return Ok(RunOutcome::Served),
+            outcome = &mut told => return Ok(outcome),
         };
         // Held as a live local across everything below: the runner is already
         // serving, and a `?` from here on must stop it. `ProtocolServer`'s
@@ -3170,9 +3201,15 @@ impl IocApplication {
         let mut server = match end {
             SoftMainEnd::Running(running) => running.server,
             SoftMainEnd::NotRunning { interactive } => {
+                if interactive {
+                    use super::shutdown_signal::{ShutdownSignal, catch};
+                    catch(ShutdownSignal::Terminate);
+                    catch(ShutdownSignal::Interrupt);
+                    let _ = prompt.send(());
+                }
                 let ended = tokio::select! {
                     ended = run_uninitialized_tail(db, bridge, interactive, cannot_proceed_rx) => ended,
-                    () = &mut told => return Ok(RunOutcome::Served),
+                    outcome = &mut told => return Ok(outcome),
                 };
                 // An `iocInit` typed at the prompt started a runner, which
                 // queues a prompt of its own; stopped and joined here, it can
@@ -3205,7 +3242,7 @@ impl IocApplication {
             // one arm that is past C's `try` block, so it is the one arm
             // whose failure is not the catch block's.
             res = server.wait() => res.map(|()| RunOutcome::Served),
-            () = &mut told => Ok(RunOutcome::Served),
+            outcome = &mut told => Ok(outcome),
         }
     }
 }

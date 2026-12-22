@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 const DRAIN: &str = "EPICS_CAS_DRAIN_GRACE_SECS";
 const AT_EXIT: &str = "ca-signal-exit: at exit";
+const SERVING: &str = "ca-signal-exit: serving";
 
 /// The child IOC, killed when dropped so a failed assertion does not leave
 /// it running.
@@ -246,7 +247,10 @@ async fn standalone_keeps_an_inherited_sig_ign() {
 async fn ioc() {
     at_exit();
     epics_ca_rs::server::run_ca_ioc_app(
-        epics_base_rs::server::ioc_app::IocApplication::new().port(0),
+        epics_base_rs::server::ioc_app::IocApplication::new()
+            .port(0)
+            .startup_line("iocInit")
+            .startup_line(&format!("echo \"{SERVING}\"")),
     )
     .await
     .unwrap();
@@ -364,6 +368,9 @@ async fn ioc_sigterm_with_drain_waits_the_grace() {
         Some("1"),
         None,
     );
+    // The IOC catches SIGTERM before its server claims it for the drain.
+    let line = || rx.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    while !line().contains(SERVING) {}
     drains_then_ends(child, rx);
 }
 

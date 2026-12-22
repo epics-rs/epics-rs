@@ -7,13 +7,14 @@ use fact_budget::FACT_BUDGET;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, ExitStatus, Stdio};
 use std::time::Duration;
 
-struct Ioc {
-    process: Child,
-    port: u16,
+pub(crate) struct Ioc {
+    pub(crate) process: Child,
+    pub(crate) port: u16,
     /// The port its beacons go to.
     _repeater: named_port::HeldPort,
 }
@@ -26,8 +27,16 @@ impl Drop for Ioc {
 }
 
 impl Ioc {
+    pub(crate) fn new(process: Child, repeater: named_port::HeldPort) -> Self {
+        Self {
+            process,
+            port: 0,
+            _repeater: repeater,
+        }
+    }
+
     /// How the process ended, or `None` when it still runs after `within`.
-    fn ended(&mut self, within: Duration) -> Option<ExitStatus> {
+    pub(crate) fn ended(&mut self, within: Duration) -> Option<ExitStatus> {
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(within);
         loop {
             if let Some(status) = self.process.try_wait().unwrap() {
@@ -41,32 +50,45 @@ impl Ioc {
     }
 }
 
-/// A terminal: `(master, slave)`.
-fn terminal() -> (File, File) {
-    let (mut master, mut slave) = (0, 0);
-    // SAFETY: openpty fills both descriptors, which are ours from then on;
-    // the child must not hold the master, or it never sees it close.
-    unsafe {
-        let null = std::ptr::null_mut();
-        let opened = libc::openpty(&mut master, &mut slave, null, null.cast(), null.cast());
-        assert_eq!(opened, 0);
-        assert_eq!(libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC), 0);
-        (File::from_raw_fd(master), File::from_raw_fd(slave))
-    }
+/// A terminal: `(master, slave)`. Both are close-on-exec from the start: a
+/// child another thread starts meanwhile would keep the terminal open.
+pub(crate) fn terminal() -> (File, File) {
+    let master = File::options()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open("/dev/ptmx")
+        .unwrap();
+    // Wide enough that the line editor breaks no line.
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 1000,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let fd = master.as_raw_fd();
+    // SAFETY: `fd` is open and `size` lives; the slave TIOCGPTPEER returns is
+    // ours from then on.
+    let slave = unsafe {
+        assert_eq!(libc::unlockpt(fd), 0);
+        assert_eq!(libc::ioctl(fd, libc::TIOCSWINSZ, &size), 0);
+        let flags = libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC;
+        let slave = libc::ioctl(fd, libc::TIOCGPTPEER, flags);
+        assert!(slave >= 0, "{}", std::io::Error::last_os_error());
+        File::from_raw_fd(slave)
+    };
+    (master, slave)
 }
 
-/// softioc-rs with `args` on a terminal of its own, running, and the
-/// terminal's other end.
-fn on_a_terminal(args: &[&str]) -> (Ioc, File) {
-    let (mut master, slave) = terminal();
+/// softioc-rs with `args` on a terminal of its own, and the terminal's other
+/// end.
+pub(crate) fn start_on_a_terminal(args: &[&str]) -> (Ioc, File) {
+    let (master, slave) = terminal();
     let stream = || Stdio::from(slave.try_clone().unwrap());
-    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
-    std::fs::write(db.path(), "record(ai, \"X\") {}\n").unwrap();
     let mut command = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
     command.args(["--port", "0"]).args(args);
     let repeater = named_port::HeldPort::udp();
     command.env("EPICS_CA_REPEATER_PORT", repeater.port.to_string());
-    command.arg("-d").arg(db.path());
     command.stdin(stream()).stdout(stream()).stderr(stream());
     let tty = slave.as_raw_fd();
     // SAFETY: setsid and ioctl are async-signal-safe; `tty` is open until
@@ -79,11 +101,15 @@ fn on_a_terminal(args: &[&str]) -> (Ioc, File) {
             Ok(())
         });
     }
-    let mut ioc = Ioc {
-        process: command.spawn().unwrap(),
-        port: 0,
-        _repeater: repeater,
-    };
+    (Ioc::new(command.spawn().unwrap(), repeater), master)
+}
+
+/// [`start_on_a_terminal`] with a database, once it runs.
+pub(crate) fn on_a_terminal(args: &[&str]) -> (Ioc, File) {
+    let db = tempfile::NamedTempFile::with_suffix(".db").unwrap();
+    std::fs::write(db.path(), "record(ai, \"X\") {}\n").unwrap();
+    let args = [args, &["-d", db.path().to_str().unwrap()]].concat();
+    let (mut ioc, mut master) = start_on_a_terminal(&args);
     let mut console = Vec::new();
     let mut read = [0; 4096];
     loop {

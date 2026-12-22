@@ -341,6 +341,9 @@ pub struct CommandContext {
     /// me" — and a handler that reaches it sees an empty command list rather
     /// than a stale or resurrected one.
     commands: std::cell::RefCell<std::sync::Weak<std::sync::RwLock<CommandRegistry>>>,
+    /// Whether the shell is one of `IocApplication`'s own, which run no
+    /// further line once the IOC is told to stop.
+    of_the_application: std::cell::Cell<bool>,
 }
 
 impl CommandContext {
@@ -351,7 +354,16 @@ impl CommandContext {
             console_out: std::cell::RefCell::new(Box::new(std::io::stdout())),
             console_err: std::cell::RefCell::new(Box::new(crate::runtime::log::StagedStderr)),
             commands: std::cell::RefCell::new(std::sync::Weak::new()),
+            of_the_application: std::cell::Cell::new(false),
         }
+    }
+
+    pub(super) fn of_the_application(&self) -> bool {
+        self.of_the_application.get()
+    }
+
+    pub(super) fn set_of_the_application(&self, own: bool) {
+        self.of_the_application.set(own);
     }
 
     /// Attach the shell's live command table, so `registryDump` can print

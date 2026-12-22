@@ -110,6 +110,12 @@ Once a thread has called `runtime::exit::exit(status)`, neither `run()` nor
 or before the exit callbacks are done. A SIGTERM or SIGINT that comes while
 they run does not cut them short either.
 
+Once a SIGTERM or SIGINT has told an `IocApplication` to stop, its startup
+script, the lines queued by `afterIocRunning` and its prompt run no further
+line, also while a drain goes on. A line that is running goes on until the
+process ends. A shell that a program or an exit callback opens by itself is not
+held.
+
 Record scanning is not the server's: the IOC core runs it
 (`epics_base_rs::server::scan::ScanOwner`).
 

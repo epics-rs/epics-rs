@@ -20,6 +20,8 @@ mod queue_commands;
 pub mod registry;
 mod registry_commands;
 mod rtems_commands;
+#[cfg(all(unix, not(epics_embedded_target)))]
+mod terminal;
 mod time_commands;
 /// The iocsh *variable* table — C `iocshRegisterVariable`
 /// (`iocsh.cpp:715-765`). Public because a knob registered this way can
@@ -461,6 +463,43 @@ impl IocShell {
             ctx,
             scopes: std::cell::RefCell::new(Vec::new()),
         }
+    }
+
+    /// A shell of `IocApplication`'s own.
+    pub(crate) fn of_the_application(
+        db: Arc<PvDatabase>,
+        bridge: crate::runtime::task::BlockingBridge,
+    ) -> Self {
+        let shell = Self::new(db, bridge);
+        shell.ctx.set_of_the_application(true);
+        shell
+    }
+
+    /// A shell for lines that belong to a command `caller`'s shell is running.
+    pub(crate) fn nested_in(caller: &CommandContext) -> Self {
+        let shell = Self::new(caller.db().clone(), caller.bridge().clone());
+        shell
+            .ctx
+            .set_of_the_application(caller.of_the_application());
+        shell
+    }
+
+    /// Park this thread for good if the IOC has been told to stop. C's signal
+    /// has killed the process by then, so nothing after it runs. The process
+    /// ends without waiting for the thread.
+    pub(crate) fn hold_once_told_to_stop(&self) {
+        if self.ctx.of_the_application() && crate::server::shutdown_signal::received().is_some() {
+            crate::runtime::task::ForeverPark::begin().park()
+        }
+    }
+
+    /// The one step in which a loop of this shell takes its next line. The
+    /// second look is for a signal that came while the read waited.
+    fn next_line<T>(&self, read: impl FnOnce() -> T) -> T {
+        self.hold_once_told_to_stop();
+        let line = read();
+        self.hold_once_told_to_stop();
+        line
     }
 
     /// Enter one `iocshBody`-equivalent scope.
@@ -1122,15 +1161,19 @@ impl IocShell {
         // C's `ret` (`iocsh.cpp:1037`): 0 until the error reaction runs a
         // Break or Halt arm, never merely because a line failed.
         let mut failed: Option<String> = None;
-        for (line_num, raw) in join_backslash_continuations(&content) {
+        let mut lines = join_backslash_continuations(&content).into_iter();
+        loop {
             // C runs the reaction at the TOP of the pass, BEFORE the line is
             // read (`iocsh.cpp:1122-1143`), against a `scope.errored` nothing
             // has reset. So it fires again for every line that dispatches
-            // nothing, and it fires for the last line too — see after the
-            // loop.
+            // nothing, and on the pass that reads the end of the file it fires
+            // for the last line too.
             if let Some(msg) = self.react_in_script().map_err(ScriptFailure::Reported)? {
                 failed = Some(msg);
             }
+            let Some((line_num, raw)) = self.next_line(|| lines.next()) else {
+                break;
+            };
 
             // C `iocsh.cpp:1157`: the counter moves before the comment
             // check, so every diagnostic this line raises — including one
@@ -1188,12 +1231,6 @@ impl IocShell {
             });
             self.record_line_result(failure, dispatch);
         }
-        // C reaches the top of one more pass before `epicsReadline` returns
-        // NULL and ends the loop, so a failure left by the LAST line gets its
-        // reaction as well.
-        if let Some(msg) = self.react_in_script().map_err(ScriptFailure::Reported)? {
-            failed = Some(msg);
-        }
         failed
             .map(|m| Err(ScriptFailure::Reported(m)))
             .unwrap_or(Ok(()))
@@ -1206,7 +1243,10 @@ impl IocShell {
             let mut prompt = MAIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner());
             match *prompt {
                 MainPrompt::Opened => return Ok(()),
-                MainPrompt::Unopened => *prompt = MainPrompt::Opened,
+                MainPrompt::Unopened => {
+                    *prompt = MainPrompt::Opened;
+                    self.ctx.set_of_the_application(true);
+                }
                 MainPrompt::NoRun => {}
             }
         }
@@ -1312,7 +1352,17 @@ impl IocShell {
         let prompt = (raw_prompt.as_str(), styled_prompt.as_str());
 
         loop {
-            match rl.readline(&prompt) {
+            let read = self.next_line(|| {
+                #[cfg(unix)]
+                let _lent = terminal::Lent::begin()?;
+                #[cfg(unix)]
+                let prompt = terminal::Prompt::new(prompt, self.ctx.of_the_application());
+                Some(rl.readline(&prompt))
+            });
+            let Some(read) = read else {
+                return self.run_repl_piped();
+            };
+            match read {
                 Ok(line) => {
                     let line = line.trim().to_string();
                     if line.is_empty() {
@@ -1360,13 +1410,15 @@ impl IocShell {
         let stdin = std::io::stdin();
         let mut line = Vec::new();
         loop {
-            print!("{prompt}");
-            let _ = std::io::stdout().flush();
             line.clear();
-            // Locked for the read only — a match scrutinee would keep the
-            // lock through the arms — so a command that reads stdin takes the
-            // next script line from the same buffer, as from C's one `FILE`.
-            let read = stdin.lock().read_until(b'\n', &mut line);
+            let read = self.next_line(|| {
+                print!("{prompt}");
+                let _ = std::io::stdout().flush();
+                // Locked for the read only, so a command that reads stdin takes
+                // the next script line from the same buffer, as from C's one
+                // `FILE`.
+                stdin.lock().read_until(b'\n', &mut line)
+            });
             match read {
                 Ok(0) => break, // EOF
                 Ok(_) => {

@@ -2822,7 +2822,7 @@ mod tests {
                 cid: 100,
                 pv_name: "TEST:PV".into(),
                 priority: 0,
-                link: Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                link: Link::connected(DbFieldType::Double, CircuitIo::new()),
                 sid: 7,
                 last_native: Some(DbFieldType::Double),
                 element_count: 1,

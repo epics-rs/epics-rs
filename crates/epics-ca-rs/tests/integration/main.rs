@@ -108,6 +108,7 @@ mod cli_undefined_time;
 mod cli_usage_errors;
 mod cli_value_format;
 mod client_drop_outside_runtime;
+mod connection_counts_follow_the_channels;
 mod cp_process_runs_on_dbcalink;
 mod dbput_ca_link_target;
 mod differential_libca;

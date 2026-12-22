@@ -63,7 +63,6 @@ impl fmt::Display for ChannelState {
 /// channel installed in its server carries the native type the server
 /// announced and the circuit it was installed on, so no installed channel
 /// is without either.
-#[derive(Clone)]
 pub(crate) enum Link {
     /// A name `ca_create_channel` refuses, for which libca creates no
     /// channel (`cac.cpp:523-525`): no search, rescan or reply moves it.
@@ -76,19 +75,44 @@ pub(crate) enum Link {
     /// puts it on that iiu's create-pending list. The circuit's close sends
     /// the channel back to search, so the circuit is open.
     Connecting(Arc<CircuitIo>),
-    Connected(DbFieldType, Arc<CircuitIo>),
-    Unresponsive(DbFieldType, Arc<CircuitIo>),
+    Connected(Installed),
+    Unresponsive(Installed),
     Disconnected,
 }
 
+/// A channel's installation in its server, counted in the
+/// `ca_client_channels_connected` gauge for as long as it lasts, whichever
+/// way it ends.
+pub(crate) struct Installed {
+    native: DbFieldType,
+    circuit: Arc<CircuitIo>,
+}
+
+impl Installed {
+    pub fn new(native: DbFieldType, circuit: Arc<CircuitIo>) -> Self {
+        metrics::gauge!("ca_client_channels_connected").increment(1.0);
+        Self { native, circuit }
+    }
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        metrics::gauge!("ca_client_channels_connected").decrement(1.0);
+    }
+}
+
 impl Link {
+    pub fn connected(native: DbFieldType, circuit: Arc<CircuitIo>) -> Self {
+        Self::Connected(Installed::new(native, circuit))
+    }
+
     pub fn state(&self) -> ChannelState {
         match self {
             Self::Refused => ChannelState::Shutdown,
             Self::Searching => ChannelState::Searching,
             Self::Creating | Self::Connecting(_) => ChannelState::Connecting,
-            Self::Connected(..) => ChannelState::Connected,
-            Self::Unresponsive(..) => ChannelState::Unresponsive,
+            Self::Connected(_) => ChannelState::Connected,
+            Self::Unresponsive(_) => ChannelState::Unresponsive,
             Self::Disconnected => ChannelState::Disconnected,
         }
     }
@@ -101,9 +125,7 @@ impl Link {
     /// The native type and circuit of a channel installed in its server.
     pub fn circuit_and_type(&self) -> Option<(DbFieldType, &Arc<CircuitIo>)> {
         match self {
-            Self::Connected(native, circuit) | Self::Unresponsive(native, circuit) => {
-                Some((*native, circuit))
-            }
+            Self::Connected(on) | Self::Unresponsive(on) => Some((on.native, &on.circuit)),
             Self::Refused
             | Self::Searching
             | Self::Creating
@@ -125,6 +147,21 @@ impl Link {
     /// Whether this channel is installed on `io`.
     pub fn installed_on(&self, io: &Arc<CircuitIo>) -> bool {
         self.circuit().is_some_and(|on| Arc::ptr_eq(on, io))
+    }
+
+    /// Take an unresponsive channel on `io` back to connected. Returns
+    /// whether it was one.
+    pub fn respond_on(&mut self, io: &Arc<CircuitIo>) -> bool {
+        match std::mem::replace(self, Self::Disconnected) {
+            Self::Unresponsive(on) if Arc::ptr_eq(&on.circuit, io) => {
+                *self = Self::Connected(on);
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
     }
 
     /// Whether a create reply read on `io` answers this channel, as C's
@@ -804,7 +841,7 @@ mod announce_tests {
         };
         let seen = announce_under_a_held_snapshot(
             channel(
-                Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                Link::connected(DbFieldType::Double, CircuitIo::new()),
                 revoked,
             ),
             ChannelState::Connected,
@@ -831,7 +868,7 @@ mod announce_tests {
     fn an_unresponsive_edge_is_published_before_it_is_announced() {
         let seen = announce_under_a_held_snapshot(
             channel(
-                Link::Unresponsive(DbFieldType::Double, CircuitIo::new()),
+                Link::Unresponsive(Installed::new(DbFieldType::Double, CircuitIo::new())),
                 GRANTED,
             ),
             ChannelState::Connected,
@@ -878,7 +915,7 @@ mod announce_tests {
     #[test]
     fn recovery_is_published_before_a_waiter_wakes() {
         let mut ch = channel(
-            Link::Connected(DbFieldType::Double, CircuitIo::new()),
+            Link::connected(DbFieldType::Double, CircuitIo::new()),
             GRANTED,
         );
         // Its receivers were sent the unresponsive edge.
@@ -908,7 +945,7 @@ mod announce_tests {
     #[test]
     fn rights_announced_while_unresponsive_are_the_rights_reported() {
         let mut ch = channel(
-            Link::Unresponsive(DbFieldType::Double, CircuitIo::new()),
+            Link::Unresponsive(Installed::new(DbFieldType::Double, CircuitIo::new())),
             GRANTED,
         );
         let snapshots: ChannelSnapshots = Arc::new(dashmap::DashMap::new());

@@ -4117,7 +4117,7 @@ async fn run_coordinator(
                             let circuit = writer.io.clone();
                             let server_minor = circuit.server_minor();
                             let sid = sid.unwrap_or(ch.sid);
-                            ch.link = Link::Connected(native_type, circuit.clone());
+                            ch.link = Link::connected(native_type, circuit.clone());
                             ch.sid = sid;
                             ch.last_native = Some(native_type);
                             ch.element_count = element_count;
@@ -4144,7 +4144,6 @@ async fn run_coordinator(
                                 tracing::info!(pv = %ch.pv_name, cid, sid, server = %server_addr, "channel connected");
                             }
                             metrics::counter!("ca_client_connections_total", "server" => server_addr.to_string()).increment(1);
-                            metrics::gauge!("ca_client_channels_connected").increment(1.0);
 
                             // Clear the diagnostic counter SYNCHRONOUSLY here,
                             // before any waiter wakes or Connected fires. The
@@ -4336,7 +4335,7 @@ async fn run_coordinator(
                         // `connectedList.count()`) — and then walks each of
                         // them through `nciu::unresponsiveCircuitNotify`.
                         let connected_on =
-                            |ch: &ChannelInner| matches!(&ch.link, Link::Connected(_, on) if Arc::ptr_eq(on, &circuit));
+                            |ch: &ChannelInner| matches!(ch.link, Link::Connected(_)) && ch.link.installed_on(&circuit);
                         if channels.values().any(connected_on) {
                             types::dispatch_circuit_exception(
                                 &exception_slot,
@@ -4376,10 +4375,7 @@ async fn run_coordinator(
                         // changed during the gap remained invisible.
                         let mut recovered_cids: Vec<u32> = Vec::new();
                         for ch in channels.values_mut() {
-                            if let Link::Unresponsive(native, circuit) = &ch.link
-                                && Arc::ptr_eq(circuit, &io)
-                            {
-                                ch.link = Link::Connected(*native, circuit.clone());
+                            if ch.link.respond_on(&io) {
                                 // The down edge told the receiver no-rights;
                                 // C's connect handlers re-read the held
                                 // permits (`dbCa.c:875-876`,
@@ -4505,9 +4501,7 @@ enum DisconnectKind {
 impl DisconnectKind {
     fn leave(self, link: Link) -> Link {
         match (self, link) {
-            (Self::Unresponsive, Link::Connected(native, circuit)) => {
-                Link::Unresponsive(native, circuit)
-            }
+            (Self::Unresponsive, Link::Connected(on)) => Link::Unresponsive(on),
             (Self::Unresponsive, other) => other,
             (Self::CircuitGone, _) => Link::Disconnected,
         }
@@ -4859,7 +4853,6 @@ fn handle_disconnect(
         );
         metrics::counter!("ca_client_disconnections_total", "server" => server_addr.to_string())
             .increment(1);
-        metrics::gauge!("ca_client_channels_connected").decrement(affected_cids.len() as f64);
     }
 }
 
@@ -6632,7 +6625,7 @@ mod disconnect_transition_tests {
             cid,
             pv_name: format!("TEST:PV{cid}").into(),
             priority,
-            link: Link::Connected(DbFieldType::Double, types::CircuitIo::new()),
+            link: Link::connected(DbFieldType::Double, types::CircuitIo::new()),
             sid: 7,
             last_native: Some(DbFieldType::Double),
             element_count: 1,
@@ -6843,7 +6836,7 @@ mod disconnect_transition_tests {
         let b = types::CircuitIo::new();
         let mut channels = HashMap::new();
         let (mut on_b, _rx_b) = connected_channel(42, 1);
-        on_b.link = Link::Connected(DbFieldType::Double, b.clone());
+        on_b.link = Link::connected(DbFieldType::Double, b.clone());
         channels.insert(42u32, on_b);
         let (mut creating, _rx_c) = connected_channel(43, 1);
         creating.link = Link::Connecting(b.clone());
@@ -7025,7 +7018,7 @@ mod disconnect_transition_tests {
         let (ch, mut conn_rx) = connected_channel(42, 0);
         let (mut other, mut other_rx) = connected_channel(43, 0);
         let io = ch.link.circuit().unwrap().clone();
-        other.link = Link::Connected(DbFieldType::Double, io.clone());
+        other.link = Link::connected(DbFieldType::Double, io.clone());
         channels.insert(42u32, ch);
         channels.insert(43u32, other);
         let mut subscriptions = SubscriptionRegistry::new();

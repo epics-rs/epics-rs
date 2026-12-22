@@ -691,21 +691,9 @@ impl Blocked {
 /// and an access change during the wait does not refuse it.
 pub(crate) struct AdmittedPut {
     grant: crate::server::access_token::WriteGranted,
-    kind: AdmittedKind,
-}
-
-enum AdmittedKind {
-    /// DBR_PUT_ACKT / DBR_PUT_ACKS on a record channel; `count` is clamped.
-    AlarmAck {
-        ack: epics_base_rs::server::record::AlarmAck,
-        value: u16,
-        count: u32,
-    },
-    /// Any other buffer type; `count` is clamped.
-    Value {
-        wire_type: AcceptedWriteType,
-        count: u32,
-    },
+    wire_type: AcceptedWriteType,
+    /// Clamped to the channel's element count.
+    count: u32,
 }
 
 /// Single owner of a channel's in-flight put-callback registration, and of the
@@ -4394,8 +4382,9 @@ enum AcceptedWriteType {
     /// types and returns -1 for these, which `db_put_process` turns into
     /// `notifyError` → `ECA_PUTFAIL`.
     Compound,
-    /// 35/36 (`DBR_PUT_ACKT`, `DBR_PUT_ACKS`) to a simple PV; a record's
-    /// never reach the classifier — the alarm-acknowledge branch takes them.
+    /// 35/36 (`DBR_PUT_ACKT`, `DBR_PUT_ACKS`): an acknowledgement of the
+    /// record's alarm, whichever field the channel names, as C `dbPut`
+    /// dispatches on the request type (`dbAccess.c:1333-1336`).
     AlarmAck(epics_base_rs::server::record::AlarmAck),
     /// 37/38 (`DBR_STSACK_STRING`, `DBR_CLASS_NAME`) — inside C's protocol
     /// bound but outside `dbChannel_put`'s switch, so its `default:` arm
@@ -4557,171 +4546,6 @@ pub(crate) async fn serve_write_head(
     // anything else (`writeAction`, `writeNotifyAction`).
     if let Err(refusal) = pcas_verify_request(state, hdr, false) {
         return answer_pcas_refusal(writer, hdr, state, refusal).map(|()| WriteHeadOutcome::Done);
-    }
-
-    // DBR_PUT_ACKT (35) and DBR_PUT_ACKS (36) are alarm-acknowledge
-    // writes — payload is a single u16 routed to the record's
-    // ACKT/ACKS field. Handle before the regular DbFieldType
-    // dispatch so we don't reject the type as unsupported. A simple PV's
-    // is pcas's: an ordinary `write()` of an ackt/acks gdd
-    // (casStrmClient.cc:2499-2520), which the general path makes.
-    let simple_pv = matches!(
-        state.channels.get(&sid).map(|e| &e.target),
-        Some(ChannelTarget::SimplePv(_))
-    );
-    if (hdr.data_type == epics_base_rs::types::DBR_PUT_ACKT
-        || hdr.data_type == epics_base_rs::types::DBR_PUT_ACKS)
-        && !simple_pv
-    {
-        let entry = match state.channels.get(&sid) {
-            Some(e) => e,
-            None => {
-                // C `write_action` (camessage.c:735-739) +
-                // `write_notify_action` (camessage.c:1641-1645):
-                // `if (!pciu) { logBadId; return RSRV_ERROR; }`.
-                // `logBadId` emits an ECA_INTERNAL "Bad Resource
-                // ID" frame (cid=0xFFFFFFFF), flushed before the
-                // disconnect — same family as the EVENT_ADD bad-SID
-                // and the matching READ branch below.
-                send_bad_resource_id(
-                    writer,
-                    hdr,
-                    if is_notify {
-                        LogBadId::WriteNotify
-                    } else {
-                        LogBadId::Write
-                    },
-                    state,
-                )?;
-                return Err(epics_base_rs::error::CaError::Protocol(format!(
-                    "WRITE (ACKT/ACKS) on unknown SID {} \
-                             (matches C write_action logBadId + RSRV_ERROR)",
-                    sid
-                )));
-            }
-        };
-        // epics-base #934 (4128a7c07): both write actions clamp `m_count`
-        // to `dbChannelFinalElements`, then cross-check
-        // `dbr_size_n(m_dataType, m_count)` against `m_postsize` — a short
-        // frame is a silent RSRV_ERROR. The size check runs BEFORE the
-        // access gate on the deprecated WRITE (`write_action`) and AFTER
-        // it on WRITE_NOTIFY (`write_notify_action`).
-        // `dbr_size_n(PUT_ACKT/ACKS, n)` is the bare u16 array. The count
-        // reaches the sizer unclamped: `dbr_size_n`'s special arm is
-        // `(COUNT) < 0` (`db_access.h:533-534`), and `mp->m_count` is
-        // unsigned, so the arm is unreachable on the wire and a count of
-        // zero sizes `dbr_size[t] + (0-1)*dbr_value_size[t]` — zero bytes
-        // for `PUT_ACKT`/`PUT_ACKS`, not one element.
-        let mut ack_count = hdr.actual_count();
-        if ack_count > entry.final_element_count {
-            ack_count = entry.final_element_count;
-        }
-        let ack_size = epics_base_rs::types::dbr_buffer_size(
-            hdr.data_type,
-            epics_base_rs::types::DbFieldType::Short,
-            ack_count as usize,
-        );
-        let ack_size_check = || -> CaResult<()> {
-            if ack_size > payload.len() {
-                return Err(epics_base_rs::error::CaError::Protocol(format!(
-                    "WRITE (ACKT/ACKS) payload {} bytes < dbr_size_n {} \
-                     (matches C size > m_postsize silent RSRV_ERROR)",
-                    payload.len(),
-                    ack_size
-                )));
-            }
-            Ok(())
-        };
-        if !is_notify {
-            ack_size_check()?;
-        }
-        // Alarm-acknowledge PUTs travel
-        // the same WRITE wire opcodes but pre-fix bypassed
-        // the access_rights check that the regular WRITE
-        // path performs below. ACKT/ACKS mutate alarm-handler
-        // state — a `NoAccess` peer could silence alarms on
-        // any record they could open. Mirror the regular
-        // WRITE gate.
-        // Type-state: alarm-ack PUTs go
-        // through the same gate as regular WRITE. Token's
-        // `require_write` returns the matching ECA code on
-        // denial.
-        let entry_cid = entry.cid;
-        let write_grant = match state.current_access(sid).require_write() {
-            Ok(g) => g,
-            Err(denied) => {
-                if is_notify {
-                    send_put_notify_response(
-                        writer,
-                        NotifyReplyKind::Error,
-                        hdr.data_type,
-                        ack_count,
-                        denied.eca_code(),
-                        ioid,
-                        ReplyContext {
-                            req_hdr: *hdr,
-                            client_minor: state.client_minor_version(),
-                        },
-                    )?;
-                } else {
-                    // C `write_action` (`rsrv/camessage.c:741-748`)
-                    // sends `send_err(mp, ECA_NOWTACCESS, client,
-                    // RECORD_NAME(pciu->dbch))` even for the no-
-                    // notify WRITE. DBR_PUT_ACKT/DBR_PUT_ACKS
-                    // travel the same WRITE opcodes, so this
-                    // branch covers alarm-acknowledge PUTs too.
-                    // outer cid is `pciu->cid`.
-                    send_ca_error(
-                        writer,
-                        hdr,
-                        denied.eca_code(),
-                        entry_cid,
-                        write_denied_text(&entry.target),
-                        state.client_minor_version(),
-                    )?;
-                }
-                return Ok(WriteHeadOutcome::Done);
-            }
-        };
-        // WRITE_NOTIFY runs the size cross-check here — after the access
-        // gate — matching C `write_notify_action`'s order (a denied peer
-        // gets ECA_NOWTACCESS; the size check never runs for it).
-        if is_notify {
-            ack_size_check()?;
-        }
-        // C's gate sizes `dbr_size_n(PUT_ACKT, 0)` as zero bytes, so a
-        // zero-count frame passes it with an empty payload — and then
-        // `dbPut` hands `putAckt(paddr, pbuffer, 1, 1, 0)`
-        // (`dbAccess.c:1334`) a buffer with nothing in it, reading two
-        // bytes of whatever follows in RSRV's receive buffer. That read is
-        // out of bounds in C and this port does not reproduce it: a frame
-        // that declares no elements acknowledges with 0, the same value the
-        // port supplied before the #934 size gate landed.
-        let value_u16 = match payload {
-            [hi, lo, ..] => u16::from_be_bytes([*hi, *lo]),
-            _ => 0,
-        };
-        // C dispatches alarm acknowledgement on the DBR *request type*
-        // inside `dbPut` (`dbAccess.c:1333-1336`), ABOVE the SPC_NOMOD
-        // gate that refuses an ordinary put to ACKT/ACKS — the client
-        // acknowledges through its normal (VAL) channel, and the field
-        // the channel names only feeds the DISP gate. Routing this as a
-        // field put to "ACKT"/"ACKS" would now be refused with
-        // S_db_noMod, exactly as `caput REC.ACKS 2` is.
-        let ack = if hdr.data_type == epics_base_rs::types::DBR_PUT_ACKT {
-            epics_base_rs::server::record::AlarmAck::Transient
-        } else {
-            epics_base_rs::server::record::AlarmAck::Severity
-        };
-        let put = AdmittedPut {
-            grant: write_grant,
-            kind: AdmittedKind::AlarmAck {
-                ack,
-                value: value_u16,
-                count: ack_count,
-            },
-        };
-        return write_admitted(hdr, payload, put, entry, state, db, writer).await;
     }
 
     // C `write_action` (`rsrv/camessage.c:735-739`) and
@@ -4928,10 +4752,8 @@ pub(crate) async fn serve_write_head(
 
     let put = AdmittedPut {
         grant: write_grant,
-        kind: AdmittedKind::Value {
-            wire_type,
-            count: write_count,
-        },
+        wire_type,
+        count: write_count,
     };
     write_admitted(hdr, payload, put, entry, state, db, writer).await
 }
@@ -5004,66 +4826,7 @@ async fn write_admitted(
     }
 
     let entry_cid = entry.cid;
-    let (wire_type, write_count) = match put.kind {
-        AdmittedKind::Value { wire_type, count } => (wire_type, count),
-        AdmittedKind::AlarmAck { ack, value, count } => {
-            let result = match &entry.target {
-                // The acknowledgement itself is immediate: no record
-                // processes, so there is no completion to await.
-                ChannelTarget::RecordField { record, field } => {
-                    epics_base_rs::server::database::channel_io::put_alarm_ack(
-                        db, record, field, ack, value,
-                    )
-                }
-                ChannelTarget::SimplePv(_) => Err(epics_base_rs::error::CaError::Protocol(
-                    "PUT_ACKT/PUT_ACKS only valid on record-backed channels".to_string(),
-                )),
-            };
-            if is_notify {
-                let eca = match &result {
-                    Ok(()) => PutStatus::OK,
-                    Err(e) => PutStatus::of_failure(e),
-                };
-                // C runs an ACKT/ACKS put callback through `dbProcessNotify`
-                // like any other (`camessage.c:1752`), so it is busy and
-                // answered from extra labor too.
-                let reply = WriteNotifyReply {
-                    write_type: hdr.data_type,
-                    write_count: count,
-                    ioid,
-                    req_hdr: *hdr,
-                };
-                let owned = register_answered_put_notify(entry, &reply);
-                finish_write_notify(
-                    owned,
-                    eca.eca(),
-                    &reply,
-                    CompletionRoute::of(&entry.target).to(writer, &state.event_user),
-                    state.client_minor_version(),
-                    None,
-                );
-            } else if let Err(e) = &result {
-                // deprecated CA_PROTO_WRITE for DBR_PUT_ACKT/
-                // DBR_PUT_ACKS must surface put failure via
-                // CA_PROTO_ERROR per C `write_action`
-                // (`rsrv/camessage.c:781-789`). Pre-fix the
-                // non-notify alarm-ack path silently swallowed
-                // record-side write errors so the libca peer never
-                // saw the failure.
-                let record_name = entry.target.rsrv_record_name();
-                let eca = PutStatus::of_failure(e);
-                send_ca_error(
-                    writer,
-                    hdr,
-                    eca.eca(),
-                    entry_cid,
-                    record_name,
-                    state.client_minor_version(),
-                )?;
-            }
-            return Ok(WriteHeadOutcome::Done);
-        }
-    };
+    let (wire_type, write_count) = (put.wire_type, put.count);
 
     // The text a refused request carries in its `CA_PROTO_ERROR`: C sends
     // `RECORD_NAME(pciu->dbch)`, the record without its field.

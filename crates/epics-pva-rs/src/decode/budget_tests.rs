@@ -1,7 +1,9 @@
-//! The memory a server's reply can make the client take, over a socket.
+//! The memory a message can make its receiver take, over a socket.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(tokio_backend)]
+use std::sync::Arc;
 
 use epics_base_rs::runtime::task::timeout;
 use fact_budget::FACT_BUDGET;
@@ -12,11 +14,16 @@ use crate::proto::{
     ByteOrder, Command, ControlCommand, PvaHeader, Status, WriteExt, encode_size_into,
     encode_string_into,
 };
-use crate::test_alloc::ProcessPeak;
+use crate::test_alloc::{ProcessPeak, peak_bytes};
+#[cfg(tokio_backend)]
+use crate::{
+    pvdata::{FieldDesc, encode::default_value_for},
+    server_native::{PvaServer, PvaServerConfig, SharedPV, SharedSource},
+};
 
 const ORDER: ByteOrder = ByteOrder::Little;
 
-/// How the client answered the scripted reply.
+/// How the peer answered a message.
 #[derive(Debug, PartialEq)]
 enum Outcome {
     Took,
@@ -32,8 +39,12 @@ enum Op {
 }
 
 fn frame(cmd: Command, payload: &[u8]) -> Vec<u8> {
+    frame_from(true, cmd, payload)
+}
+
+fn frame_from(server: bool, cmd: Command, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    PvaHeader::application(true, ORDER, cmd.code(), payload.len() as u32).write_into(&mut out);
+    PvaHeader::application(server, ORDER, cmd.code(), payload.len() as u32).write_into(&mut out);
     out.extend_from_slice(payload);
     out
 }
@@ -82,6 +93,11 @@ fn elements(n: usize, padding: usize) -> Vec<u8> {
         f.extend_from_slice(&[0x01, 0xFE, 5, 0, 0]);
     }
     f
+}
+
+/// Elements that spell out to more memory than a server takes for a message.
+fn over_the_ceiling() -> Vec<u8> {
+    elements(400, 2 << 20)
 }
 
 /// The reply to the operation request `payload`, `None` when it wants none.
@@ -265,4 +281,181 @@ async fn a_monitor_update_takes_what_its_length_allows() {
 #[epics_macros_rs::epics_test]
 async fn an_rpc_reply_takes_what_its_length_allows() {
     a_reply_takes_what_its_length_allows(Op::Rpc).await;
+}
+
+/// A client takes what a server refuses for its size alone.
+async fn a_reply_may_pass_the_servers_ceiling(op: Op) {
+    let (outcome, peak) = reply(op, over_the_ceiling()).await;
+    println!("{op:?}: {outcome:?}, peak {peak}");
+    assert_eq!(outcome, Outcome::Took, "{op:?}");
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_get_reply_may_pass_the_servers_ceiling() {
+    a_reply_may_pass_the_servers_ceiling(Op::Get).await;
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_put_readback_may_pass_the_servers_ceiling() {
+    a_reply_may_pass_the_servers_ceiling(Op::Put).await;
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_monitor_update_may_pass_the_servers_ceiling() {
+    a_reply_may_pass_the_servers_ceiling(Op::Monitor).await;
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_rpc_reply_may_pass_the_servers_ceiling() {
+    a_reply_may_pass_the_servers_ceiling(Op::Rpc).await;
+}
+
+/// A message a client sends with a value in it.
+#[cfg(tokio_backend)]
+#[derive(Debug, Clone, Copy)]
+enum Sent {
+    Login,
+    Put,
+    RpcArgument,
+}
+
+/// The next `cmd` message, `None` once the server has closed the circuit.
+#[cfg(tokio_backend)]
+fn next_of(sock: &mut TcpStream, cmd: Command) -> Option<Vec<u8>> {
+    let mut header = [0u8; 8];
+    loop {
+        sock.read_exact(&mut header).ok()?;
+        if header[2] & 1 != 0 {
+            continue;
+        }
+        let mut payload = vec![0; u32_at(&header, 4) as usize];
+        sock.read_exact(&mut payload).ok()?;
+        if header[3] == cmd.code() {
+            return Some(payload);
+        }
+    }
+}
+
+/// `value` as `value` of a [`pv_type`], sent with its type.
+#[cfg(tokio_backend)]
+fn typed(value: &[u8]) -> Vec<u8> {
+    [&pv_type()[..], &[0], value].concat()
+}
+
+/// What a server does with `message` when it carries `value`.
+#[cfg(tokio_backend)]
+fn send(addr: SocketAddr, message: Sent, value: &[u8]) -> Outcome {
+    const INIT: u8 = 0x08;
+    let mut sock = TcpStream::connect(addr).unwrap();
+    sock.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+    next_of(&mut sock, Command::ConnectionValidation).unwrap();
+    let mut ask = |cmd: Command, p: &[u8], reply: Command| {
+        // The server may close before it has read all of a message.
+        let _ = sock.write_all(&frame_from(false, cmd, p));
+        next_of(&mut sock, reply)
+    };
+    let outcome = |reply: Option<Vec<u8>>| match reply {
+        Some(_) => Outcome::Took,
+        None => Outcome::ResetTheCircuit,
+    };
+
+    let mut p = Vec::new();
+    p.put_u32(0x10000, ORDER);
+    p.put_u16(32_767, ORDER);
+    p.put_u16(0, ORDER);
+    let login = matches!(message, Sent::Login);
+    encode_string_into(if login { "ca" } else { "anonymous" }, ORDER, &mut p);
+    if login {
+        p.extend_from_slice(&typed(value));
+    }
+    let validated = ask(
+        Command::ConnectionValidation,
+        &p,
+        Command::ConnectionValidated,
+    );
+    if login {
+        return outcome(validated);
+    }
+
+    let mut p = Vec::new();
+    p.put_u16(1, ORDER);
+    p.put_u32(1, ORDER);
+    encode_string_into("PV", ORDER, &mut p);
+    let created = ask(Command::CreateChannel, &p, Command::CreateChannel).unwrap();
+    let op = |subcmd: u8, body: &[u8]| {
+        let mut p = created[4..8].to_vec();
+        p.put_u32(7, ORDER);
+        p.push(subcmd);
+        p.extend_from_slice(body);
+        p
+    };
+    let (cmd, value) = match message {
+        // The elements' type is one the PUT's pvRequest has defined.
+        Sent::Put => (Command::Put, [&[1, 1 << 1], value].concat()),
+        Sent::RpcArgument => (Command::Rpc, typed(value)),
+        Sent::Login => unreachable!(),
+    };
+    ask(cmd, &op(INIT, &typed(&[0])), cmd).expect("INIT");
+    outcome(ask(cmd, &op(0, &value), cmd))
+}
+
+/// What a server does with `message` for each of `values`.
+#[cfg(tokio_backend)]
+async fn sent(message: Sent, values: Vec<Vec<u8>>) -> Vec<Outcome> {
+    let pv = SharedPV::new();
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![("value".into(), FieldDesc::VariantArray)].into(),
+    };
+    pv.open(desc.clone(), default_value_for(&desc)).unwrap();
+    pv.on_put(|_, _| Ok(()));
+    pv.on_rpc(|_, desc, value| Ok((desc, value)));
+    let source = Arc::new(SharedSource::new());
+    source.add("PV", pv);
+    let server = PvaServer::start(source, PvaServerConfig::isolated()).unwrap();
+    let addr = SocketAddr::from(([127, 0, 0, 1], server.tcp_addr().port()));
+    let send_all = move || values.iter().map(|v| send(addr, message, v)).collect();
+    tokio::task::spawn_blocking(send_all).await.unwrap()
+}
+
+/// A server holds a message to its ceiling, whichever of its readers the value
+/// comes through.
+#[cfg(tokio_backend)]
+async fn a_message_may_not_pass_the_servers_ceiling(message: Sent) {
+    assert_eq!(
+        sent(message, vec![elements(100, 2 << 20), over_the_ceiling()]).await,
+        [Outcome::Took, Outcome::ResetTheCircuit],
+        "{message:?}"
+    );
+}
+
+#[cfg(tokio_backend)]
+#[epics_macros_rs::epics_test]
+async fn a_login_may_not_pass_the_servers_ceiling() {
+    a_message_may_not_pass_the_servers_ceiling(Sent::Login).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_macros_rs::epics_test]
+async fn a_put_may_not_pass_the_servers_ceiling() {
+    a_message_may_not_pass_the_servers_ceiling(Sent::Put).await;
+}
+
+#[cfg(tokio_backend)]
+#[epics_macros_rs::epics_test]
+async fn an_rpc_argument_may_not_pass_the_servers_ceiling() {
+    a_message_may_not_pass_the_servers_ceiling(Sent::RpcArgument).await;
+}
+
+/// A server announcing more authentication methods than its message holds.
+#[test]
+fn auth_methods_take_room_as_they_arrive() {
+    let mut p = vec![0; 6];
+    encode_size_into(i32::MAX as u32, ORDER, &mut p);
+    encode_string_into(&"m".repeat(1 << 20), ORDER, &mut p);
+    let wire = frame(Command::ConnectionValidation, &p);
+    let (frame, _) = try_parse_frame(&wire).unwrap().unwrap();
+    let (decoded, peak) = peak_bytes(|| decode_connection_validation_request(&frame).is_ok());
+    assert!(!decoded);
+    assert!(peak < 8 << 20, "refused after taking {peak} bytes");
 }

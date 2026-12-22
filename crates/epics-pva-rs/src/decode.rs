@@ -484,7 +484,7 @@ pub fn decode_op_response(
     frame: &Frame,
     introspection: Option<&FieldDesc>,
 ) -> PvaResult<OpResponse> {
-    let mut empty = crate::pvdata::encode::TypeCache::new();
+    let mut empty = crate::pvdata::encode::TypeCache::without_ceiling();
     decode_op_response_cached(frame, introspection, &mut empty)
 }
 
@@ -808,7 +808,7 @@ pub(crate) fn decode_monitor_frame_into(
         }
     }
     let changed = BitSet::decode(&mut cur, order).map_err(de)?;
-    let mut no_markers = crate::pvdata::encode::TypeCache::new();
+    let mut no_markers = crate::pvdata::encode::TypeCache::without_ceiling();
     crate::pvdata::encode::decode_pv_field_with_bitset_into(
         value,
         intro,
@@ -1147,7 +1147,7 @@ pub fn decode_get_field_response(frame: &Frame) -> PvaResult<GetFieldResponse> {
     let introspection = crate::pvdata::encode::decode_type_desc_cached_opt(
         &mut cur,
         order,
-        &mut crate::pvdata::encode::TypeCache::new(),
+        &mut crate::pvdata::encode::TypeCache::without_ceiling(),
     )
     .map_err(|e| PvaError::Decode(e.to_string()))?;
     Ok(GetFieldResponse {

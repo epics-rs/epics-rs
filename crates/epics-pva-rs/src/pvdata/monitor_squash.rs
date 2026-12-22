@@ -31,13 +31,14 @@ use std::io::Cursor;
 use crate::proto::{BitSet, ByteOrder};
 use crate::pvdata::FieldDesc;
 use crate::pvdata::encode::{
-    TypeCache, decode_pv_field_with_bitset, decode_pv_field_with_bitset_into,
+    TypeCache, decode_pv_field_with_bitset_cached, decode_pv_field_with_bitset_into,
     encode_pv_field_with_bitset, flatten_value_markers,
 };
 
 /// One MONITOR DATA body — `changed | value | overrun` — plus the byte
 /// order it was encoded in. This is the payload of a MONITOR data frame
-/// *after* its `ioid`/`subcmd` prefix, which is what both queues store.
+/// *after* its `ioid`/`subcmd` prefix, which is what both queues store. A
+/// client received it, whichever queue it waits in.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MonitorBody<'a> {
     pub bytes: &'a [u8],
@@ -110,7 +111,7 @@ fn framed(intro: &FieldDesc, body: MonitorBody<'_>) -> Result<Framed, String> {
         intro,
         &changed,
         body.order,
-        &mut TypeCache::new(),
+        &mut TypeCache::without_ceiling(),
     )
     .map_err(|e| format!("value: {e}"))?;
     cur.set_position(value_end as u64);
@@ -188,8 +189,15 @@ pub(crate) fn squash_monitor_bodies(
 
     let mut cur_a = Cursor::new(older.bytes);
     cur_a.set_position(a.value_start as u64);
-    let mut value = decode_pv_field_with_bitset(intro, &a.changed, 0, &mut cur_a, older.order)
-        .map_err(|e| format!("older value: {e}"))?;
+    let mut value = decode_pv_field_with_bitset_cached(
+        intro,
+        &a.changed,
+        0,
+        &mut cur_a,
+        older.order,
+        &mut TypeCache::without_ceiling(),
+    )
+    .map_err(|e| format!("older value: {e}"))?;
     let mut cur_b = Cursor::new(newer.bytes);
     cur_b.set_position(b.value_start as u64);
     decode_pv_field_with_bitset_into(
@@ -199,7 +207,7 @@ pub(crate) fn squash_monitor_bodies(
         0,
         &mut cur_b,
         newer.order,
-        &mut TypeCache::new(),
+        &mut TypeCache::without_ceiling(),
     )
     .map_err(|e| format!("newer value: {e}"))?;
 
@@ -219,7 +227,7 @@ pub(crate) fn squash_monitor_bodies(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pvdata::encode::marked_changed_bitset;
+    use crate::pvdata::encode::{decode_pv_field_with_bitset, marked_changed_bitset};
     use crate::pvdata::{PvField, PvStructure, ScalarType, ScalarValue};
 
     fn intro() -> FieldDesc {

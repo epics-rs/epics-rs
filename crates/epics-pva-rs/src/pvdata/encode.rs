@@ -447,25 +447,48 @@ fn encode_structure_body_cached(
 /// peer pays in message bytes for the memory a decode takes, except where a
 /// descriptor makes it: a `0xFE` reference, or a structure whose value is no
 /// bytes on the wire. That memory is charged here before it is allocated,
-/// against [`MESSAGE_FLOOR`] and [`MESSAGE_FACTOR`] for one message and
-/// against [`MAX_HELD_BYTES`] for the slots, which live as long as the
-/// connection. A decode function opens the message's allowance itself, so its
-/// callers have nothing to remember.
+/// against `MESSAGE_FLOOR`, `MESSAGE_FACTOR` and `MESSAGE_CEILING` for
+/// one message and against `MAX_HELD_BYTES` for the slots, which live as
+/// long as the connection. A decode function opens the message's allowance
+/// itself, so its callers have nothing to remember; a client's reader is
+/// built [`without_ceiling`](Self::without_ceiling).
 ///
 /// An `any` pays for its type spelled out, however many of them share a slot:
 /// the client's reader writes the type out in the frame it hands on
-/// ([`flatten_value_markers`]), as does whoever sends the value again, and a
+/// (`flatten_value_markers`), as does whoever sends the value again, and a
 /// decode of those longer bytes is allowed for more than these.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TypeCache {
     slots: std::collections::HashMap<u16, CachedType>,
     held: usize,
+    /// Most memory one message may take.
+    ceiling: usize,
     message: Allowance,
+}
+
+impl Default for TypeCache {
+    fn default() -> Self {
+        Self {
+            slots: Default::default(),
+            held: 0,
+            ceiling: MESSAGE_CEILING,
+            message: Allowance::default(),
+        }
+    }
 }
 
 impl TypeCache {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A cache for what a client receives. Its user chose the server and asked
+    /// for the value, so a long message may take what its length allows.
+    pub fn without_ceiling() -> Self {
+        Self {
+            ceiling: usize::MAX,
+            ..Self::default()
+        }
     }
 
     /// Bind `key` to a type of the caller's own. It is not charged to the
@@ -491,15 +514,20 @@ impl TypeCache {
     }
 
     pub fn clear(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            ceiling: self.ceiling,
+            ..Self::default()
+        };
     }
 
     /// Start decoding from a message of `len` bytes.
     fn open(&mut self, len: usize) {
-        self.message = Allowance(
-            len.saturating_mul(MESSAGE_FACTOR)
+        self.message = Allowance {
+            for_length: len
+                .saturating_mul(MESSAGE_FACTOR)
                 .saturating_add(MESSAGE_FLOOR),
-        );
+            under_ceiling: self.ceiling,
+        };
     }
 
     /// Bind the peer's `0xFD` definition of `key`, returning the metrics of
@@ -553,6 +581,13 @@ const MESSAGE_FLOOR: usize = 1 << 20;
 /// in earnest, a one-byte leaf alone in a named structure, takes about 200.
 const MESSAGE_FACTOR: usize = 256;
 
+/// Most memory a message may take on a server, whatever its length: one for
+/// each connection there is.
+#[cfg(not(target_os = "rtems"))]
+const MESSAGE_CEILING: usize = 256 << 20;
+#[cfg(target_os = "rtems")]
+const MESSAGE_CEILING: usize = 32 << 20;
+
 /// Most descriptor memory a connection's type-cache slots may hold: 1 KiB for
 /// each of the 65536 keys there are.
 #[cfg(not(target_os = "rtems"))]
@@ -562,15 +597,25 @@ const MAX_HELD_BYTES: usize = 8 << 20;
 
 /// The memory the message being decoded may still take.
 #[derive(Debug, Clone, Default)]
-struct Allowance(usize);
+struct Allowance {
+    /// Of what its length allows.
+    for_length: usize,
+    /// Of the cache's ceiling.
+    under_ceiling: usize,
+}
 
 impl Allowance {
     #[inline]
     fn charge(&mut self, bytes: usize) -> Result<(), DecodeError> {
-        self.0 = self
-            .0
-            .checked_sub(bytes)
-            .ok_or_else(|| decode_err!("message expands to too much memory for its length"))?;
+        self.for_length = self.for_length.checked_sub(bytes).ok_or_else(|| {
+            decode_err!(
+                "message expands to too much memory: \
+                 more than {MESSAGE_FACTOR} bytes for each received"
+            )
+        })?;
+        self.under_ceiling = self.under_ceiling.checked_sub(bytes).ok_or_else(|| {
+            decode_err!("message takes too much memory: at most {MESSAGE_CEILING} bytes")
+        })?;
         Ok(())
     }
 }
@@ -1857,6 +1902,10 @@ fn unconverted(desc: &FieldDesc, value: &PvField) -> String {
 ///
 /// `bit_offset` is the bit position assigned to `desc` in the parent's
 /// bitset numbering scheme — pvData spec §5.4 depth-first.
+///
+/// Holds the value to a server's memory ceiling: what a client received goes
+/// through [`decode_pv_field_with_bitset_cached`] and a
+/// [`TypeCache::without_ceiling`].
 pub fn decode_pv_field_with_bitset(
     desc: &FieldDesc,
     bitset: &crate::proto::BitSet,
@@ -2555,6 +2604,9 @@ pub fn prune_to_marked(
 /// Decode a `PvField` matching `desc` — assumes every field is present
 /// on the wire (i.e. bitset is "all bits set"). Used for cases like
 /// CONNECTION_VALIDATION authnz where there's no bitset.
+///
+/// Holds the value to a server's memory ceiling: what a client received goes
+/// through [`decode_pv_field_cached`] and a [`TypeCache::without_ceiling`].
 pub fn decode_pv_field(
     desc: &FieldDesc,
     cur: &mut Cursor<&[u8]>,

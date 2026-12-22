@@ -101,34 +101,106 @@ fn any_elements_of_a_referenced_type_are_paid_for() {
     refused(&FieldDesc::VariantArray, &array(50, &element), &mut cache);
 }
 
+/// Slot 5 an array of [`wide_type`], and the memory that type takes spelled
+/// out.
+fn wide_array_type(cache: &mut TypeCache) -> usize {
+    wide_type(cache);
+    let array = [&[TAG_STRUCTURE_ARRAY][..], &reference(4)].concat();
+    define(cache, 5, &array).unwrap();
+    let m = cache.get(&5).unwrap().metrics;
+    (m.nodes as usize - 1) * MEMBER_BYTES + m.text
+}
+
+/// An `any[]` of a string of `padding` bytes and `n` empty arrays of slot 5's
+/// type.
+fn padded_wide_arrays(padding: usize, n: usize) -> Vec<u8> {
+    let long = [&[0x01, 0x60][..], &string(&"p".repeat(padding))].concat();
+    let element = [&[0x01][..], &reference(5), &[0]].concat();
+    [&size(n + 1)[..], &long, &element.repeat(n)].concat()
+}
+
 /// An empty array of a slot's type is no memory in the message it came in, but
 /// the reader's rewrite spells the type out for each one.
 #[test]
 fn any_elements_of_a_shared_type_are_paid_for_spelled_out() {
     let mut cache = TypeCache::new();
-    wide_type(&mut cache);
-    define(
-        &mut cache,
-        5,
-        &[&[TAG_STRUCTURE_ARRAY][..], &reference(4)].concat(),
-    )
-    .unwrap();
-    let element = [&[0x01][..], &reference(5), &[0]].concat();
-    refused(&FieldDesc::VariantArray, &array(50, &element), &mut cache);
+    let spelled_out = wide_array_type(&mut cache);
+    let any = FieldDesc::VariantArray;
+    refused(&any, &padded_wide_arrays(0, 50), &mut cache);
 
-    let m = cache.get(&5).unwrap().metrics;
-    let spelled_out = (m.nodes as usize - 1) * MEMBER_BYTES + m.text;
-    let wire = |n: usize| {
-        let long = [&[0x01, 0x60][..], &string(&"p".repeat(1 << 16))].concat();
-        [&size(n + 1)[..], &long, &element.repeat(n)].concat()
-    };
+    let wire = |n| padded_wide_arrays(1 << 16, n);
     let fits = |n: usize| spelled_out * n <= MESSAGE_FLOOR + MESSAGE_FACTOR * wire(n).len();
     let most = (1..).take_while(|&n| fits(n)).last().unwrap();
-    accepted(&FieldDesc::VariantArray, &wire(most), &mut cache);
-    let (outside, any) = (wire(most + 1), FieldDesc::VariantArray);
+    accepted(&any, &wire(most), &mut cache);
+    let outside = wire(most + 1);
     decode_pv_field_cached(&any, &mut Cursor::new(&outside[..]), BE, &mut cache)
         .expect_err("outside");
     walk(&any, &outside, &mut cache).expect_err("outside");
+}
+
+/// A server refuses a long message just past its ceiling, which a client does
+/// not have.
+#[test]
+fn a_long_message_is_refused_just_past_the_ceiling() {
+    let any = FieldDesc::VariantArray;
+    let takes = |cache: &mut TypeCache, n: usize| {
+        let wire = padded_wide_arrays(2 << 20, n);
+        let decoded = decode_pv_field_cached(&any, &mut Cursor::new(&wire[..]), BE, cache).is_ok();
+        (decoded, walk(&any, &wire, cache).is_ok())
+    };
+    let mut server = TypeCache::new();
+    let most = MESSAGE_CEILING / wide_array_type(&mut server);
+    assert_eq!(takes(&mut server, most), (true, true), "inside");
+    assert_eq!(takes(&mut server, most + 1), (false, false), "outside");
+    let wire = padded_wide_arrays(2 << 20, most + 1);
+    let err = decode_pv_field_cached(&any, &mut Cursor::new(&wire[..]), BE, &mut server)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(&format!("at most {MESSAGE_CEILING}")), "{err}");
+
+    let mut client = TypeCache::without_ceiling();
+    for _ in 0..2 {
+        wide_array_type(&mut client);
+        assert_eq!(takes(&mut client, most + 1), (true, true), "a client");
+        client.clear();
+    }
+}
+
+/// Two updates waiting in a client's queue merge, however long they are.
+#[test]
+fn updates_past_the_servers_ceiling_are_squashed() {
+    use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
+    // Every element of `value` holds the type's id.
+    const ID: usize = 1 << 20;
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: vec![
+            (
+                "value".into(),
+                FieldDesc::StructureArray {
+                    struct_id: "i".repeat(ID),
+                    fields: vec![("s".into(), FieldDesc::Scalar(ScalarType::String))].into(),
+                },
+            ),
+            ("other".into(), FieldDesc::Scalar(ScalarType::Byte)),
+        ]
+        .into(),
+    };
+    let n = MESSAGE_CEILING / ID;
+    let padding = [&[0x01][..], &string(&"p".repeat(2 << 20))].concat();
+    let value = [size(n + 1), padding, [0x01, 0].repeat(n)].concat();
+    // A body is the changed bits, the values and the overrun bits.
+    let long = [&[1, 1 << 1][..], &value, &[0]].concat();
+    let short = [1, 1 << 2, 5, 0];
+    let merged = [&[1, 0b110][..], &value, &[5, 0]].concat();
+    for (older, newer) in [(&long[..], &short[..]), (&short, &long)] {
+        let [older, newer] = [older, newer].map(|bytes| MonitorBody { bytes, order: BE });
+        match squash_monitor_bodies(&desc, older, newer, BE) {
+            Ok(Squashed::Body(body)) => assert!(body == merged),
+            Ok(Squashed::Newer) => panic!("the older update is lost"),
+            Err(e) => panic!("{e}"),
+        }
+    }
 }
 
 #[test]

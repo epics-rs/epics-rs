@@ -25,24 +25,17 @@
 //!   Producers should consult it before `try_post` to avoid spinning on
 //!   a full outbox.
 //!
-//! `pending` accounting is symmetric and automatic on the `channel()`
-//! path: a successful `try_post` / `force_post` increments it, and the
-//! paired [`MonitorReceiver`]'s `recv` / `try_recv` decrements it when
-//! the consumer pulls a value off the queue. So `pending` tracks queue
-//! occupancy (sent-but-not-yet-consumed) and the high-watermark gate
-//! reopens by itself as the consumer drains — no manual bookkeeping. The
-//! watermark is advisory: under concurrent producer clones the load-then-
-//! send is not atomic, so `pending` can momentarily overshoot the
-//! watermark, but never the hard channel cap (`ChannelFull` is the real
+//! `pending` is the queue's own occupancy (posted but not yet received), so
+//! the high-watermark gate reopens by itself as the consumer drains. The
+//! watermark is advisory: concurrent producer clones can momentarily
+//! overshoot it, but never the hard channel cap (`ChannelFull` is the real
 //! ceiling).
 //!
 //! Construct one per subscriber on the source side, hand the returned
 //! [`MonitorReceiver`] to the server via the `subscribe()` return path,
 //! and keep the `MonitorControlOp` for the producer side. The
 //! [`MonitorControlOp::from_sender`] path is for when the source already
-//! owns an mpsc `Sender` (a pre-existing fan-out registry); there the
-//! receiver is not owned by this type, so the external consumer must
-//! call [`MonitorControlOp::note_consumed`] to decrement `pending`.
+//! owns an mpsc `Sender` (a pre-existing fan-out registry).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -73,11 +66,6 @@ pub enum PostError<T> {
 /// pvxs `MonitorControlOp` parity for source authors.
 pub struct MonitorControlOp<T> {
     tx: mpsc::Sender<T>,
-    /// Outstanding-event count (sent but not yet consumed). Bumped on
-    /// every successful `try_post` / `force_post`; decremented by the
-    /// paired [`MonitorReceiver`] on `recv` (channel path) or by hand
-    /// via `note_consumed` (from_sender path).
-    pending: Arc<AtomicUsize>,
     /// Producer-side advisory ceiling. `try_post` bails when
     /// `pending >= high_watermark`. Must be ≤ the bounded channel
     /// capacity for the gate to fire before backpressure does.
@@ -91,31 +79,19 @@ pub struct MonitorControlOp<T> {
 impl<T> MonitorControlOp<T> {
     /// Build a control op with a bounded mpsc channel of the given
     /// capacity. Returns the control op (give to the producer) and the
-    /// [`MonitorReceiver`] (give to the server) whose `recv` decrements
-    /// `pending`, keeping the watermark accounting symmetric.
+    /// [`MonitorReceiver`] (give to the server).
     pub fn channel(capacity: usize) -> (Self, MonitorReceiver<T>) {
         let (tx, rx) = mpsc::channel(capacity);
-        let pending = Arc::new(AtomicUsize::new(0));
-        let op = Self {
-            tx,
-            pending: pending.clone(),
-            high_watermark: Arc::new(AtomicUsize::new(capacity / 2)),
-            low_watermark: Arc::new(AtomicUsize::new(0)),
-            paused: Arc::new(AtomicBool::new(false)),
-        };
-        (op, MonitorReceiver { rx, pending })
+        (Self::from_sender(tx, capacity / 2), MonitorReceiver { rx })
     }
 
     /// Build a control op around an externally-created channel. Use
     /// when the source already owns the mpsc Sender (e.g. a
-    /// pre-existing fan-out registry). The receiver is not owned by this
-    /// type, so the external consumer must call [`Self::note_consumed`]
-    /// to keep `pending` accurate — there is no [`MonitorReceiver`] to
-    /// decrement it automatically.
+    /// pre-existing fan-out registry). [`Self::pending`] counts the whole
+    /// queue, whichever sender filled it.
     pub fn from_sender(tx: mpsc::Sender<T>, watermark: usize) -> Self {
         Self {
             tx,
-            pending: Arc::new(AtomicUsize::new(0)),
             high_watermark: Arc::new(AtomicUsize::new(watermark)),
             low_watermark: Arc::new(AtomicUsize::new(0)),
             paused: Arc::new(AtomicBool::new(false)),
@@ -127,19 +103,11 @@ impl<T> MonitorControlOp<T> {
     /// back off and retry once `is_paused()` clears or the consumer
     /// drains below the watermark.
     pub fn try_post(&self, value: T) -> Result<(), PostError<T>> {
-        let p = self.pending.load(Ordering::Relaxed);
         let hw = self.high_watermark.load(Ordering::Relaxed);
-        if hw > 0 && p >= hw {
+        if hw > 0 && self.pending() >= hw {
             return Err(PostError::OverHighWatermark(value));
         }
-        match self.tx.try_send(value) {
-            Ok(()) => {
-                self.pending.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(v)) => Err(PostError::ChannelFull(v)),
-            Err(mpsc::error::TrySendError::Closed(v)) => Err(PostError::ReceiverGone(v)),
-        }
+        self.force_post(value)
     }
 
     /// Send ignoring the high watermark. Unlike pvxs `forcePost` it
@@ -147,14 +115,10 @@ impl<T> MonitorControlOp<T> {
     /// channel cap, since the underlying tokio mpsc has no over-fill /
     /// force-overwrite semantics.
     pub fn force_post(&self, value: T) -> Result<(), PostError<T>> {
-        match self.tx.try_send(value) {
-            Ok(()) => {
-                self.pending.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(v)) => Err(PostError::ChannelFull(v)),
-            Err(mpsc::error::TrySendError::Closed(v)) => Err(PostError::ReceiverGone(v)),
-        }
+        self.tx.try_send(value).map_err(|e| match e {
+            mpsc::error::TrySendError::Full(v) => PostError::ChannelFull(v),
+            mpsc::error::TrySendError::Closed(v) => PostError::ReceiverGone(v),
+        })
     }
 
     /// Adjust the producer-side high watermark. 0 disables the gate
@@ -180,34 +144,13 @@ impl<T> MonitorControlOp<T> {
         self.low_watermark.load(Ordering::Relaxed)
     }
 
-    /// Current pending count — values sent but not yet consumed. On the
-    /// [`Self::channel`] path the paired [`MonitorReceiver`] keeps this
-    /// current automatically; see [`Self::note_consumed`] for the
-    /// [`Self::from_sender`] path.
+    /// Values posted but not yet received; 0 once the receiver is gone.
     pub fn pending(&self) -> usize {
-        self.pending.load(Ordering::Relaxed)
+        self.tx.max_capacity() - self.tx.capacity()
     }
 
-    /// Manually tell the control op N events were consumed downstream.
-    /// Needed **only** on the [`Self::from_sender`] path, where the
-    /// receiver is owned externally and cannot decrement `pending`
-    /// itself. On the [`Self::channel`] path the [`MonitorReceiver`]
-    /// already decrements on `recv`/`try_recv`, so calling this there
-    /// would double-count.
-    pub fn note_consumed(&self, n: usize) {
-        // Saturating subtract — never go negative.
-        let mut cur = self.pending.load(Ordering::Relaxed);
-        loop {
-            let new = cur.saturating_sub(n);
-            match self
-                .pending
-                .compare_exchange_weak(cur, new, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(observed) => cur = observed,
-            }
-        }
-    }
+    #[deprecated(note = "does nothing: `pending` follows the queue by itself")]
+    pub fn note_consumed(&self, _n: usize) {}
 
     /// Tell producers, through [`Self::is_paused`], whether the client is
     /// falling behind. A source sets it from its
@@ -226,12 +169,11 @@ impl<T> MonitorControlOp<T> {
 
 impl<T> Clone for MonitorControlOp<T> {
     /// Cloning shares the same producer state (Arc-internal), so
-    /// every clone observes a single `pending` / `paused` history.
+    /// every clone observes a single queue and `paused` history.
     /// This matches pvxs's `shared_ptr<MonitorControlOp>` semantics.
     fn clone(&self) -> Self {
         Self {
             tx: self.tx.clone(),
-            pending: self.pending.clone(),
             high_watermark: self.high_watermark.clone(),
             low_watermark: self.low_watermark.clone(),
             paused: self.paused.clone(),
@@ -239,51 +181,21 @@ impl<T> Clone for MonitorControlOp<T> {
     }
 }
 
-/// Consumer end of a [`MonitorControlOp::channel`]. Wraps the mpsc
-/// `Receiver` and owns the *decrement* half of the `pending` accounting:
-/// every value pulled off the queue drops `pending` by one, so the
-/// producer's high-watermark gate reopens as the consumer drains without
-/// any manual `note_consumed`. This is the symmetric counterpart to the
-/// `try_post` / `force_post` increment — the same actor that performs the
-/// real reverse operation (consume) owns the reverse accounting.
+/// Consumer end of a [`MonitorControlOp::channel`].
 pub struct MonitorReceiver<T> {
     rx: mpsc::Receiver<T>,
-    pending: Arc<AtomicUsize>,
 }
 
 impl<T> MonitorReceiver<T> {
-    /// Decrement `pending` (saturating at 0) for one consumed value.
-    fn note_one(&self) {
-        let mut cur = self.pending.load(Ordering::Relaxed);
-        loop {
-            let new = cur.saturating_sub(1);
-            match self
-                .pending
-                .compare_exchange_weak(cur, new, Ordering::Relaxed, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(observed) => cur = observed,
-            }
-        }
-    }
-
-    /// Await the next value. Decrements `pending` when one is returned;
-    /// `None` (channel closed and drained) leaves the counter untouched.
+    /// Await the next value; `None` once every producer is gone and the
+    /// queue is drained.
     pub async fn recv(&mut self) -> Option<T> {
-        let v = self.rx.recv().await;
-        if v.is_some() {
-            self.note_one();
-        }
-        v
+        self.rx.recv().await
     }
 
-    /// Non-blocking pull. Decrements `pending` only on a delivered value.
+    /// Non-blocking pull.
     pub fn try_recv(&mut self) -> Result<T, mpsc::error::TryRecvError> {
-        let r = self.rx.try_recv();
-        if r.is_ok() {
-            self.note_one();
-        }
-        r
+        self.rx.try_recv()
     }
 }
 
@@ -299,8 +211,6 @@ mod tests {
             op.try_post(i).expect("try_post");
         }
         assert_eq!(op.pending(), 3);
-        // Drain so the channel doesn't fill up — pending only tracks
-        // producer-side accounting.
         let _ = rx.recv().await;
     }
 
@@ -326,10 +236,8 @@ mod tests {
     }
 
     #[epics_macros_rs::epics_test]
-    async fn note_consumed_drops_pending_on_from_sender_path() {
-        // from_sender owns no MonitorReceiver, so the external consumer
-        // decrements via note_consumed.
-        let (tx, _rx) = mpsc::channel::<i32>(8);
+    async fn a_receive_reopens_the_gate_on_the_from_sender_path() {
+        let (tx, mut rx) = mpsc::channel::<i32>(8);
         let op = MonitorControlOp::from_sender(tx, 2);
         op.try_post(1).expect("first");
         op.try_post(2).expect("second");
@@ -337,18 +245,49 @@ mod tests {
             op.try_post(3),
             Err(PostError::OverHighWatermark(_))
         ));
-        op.note_consumed(2);
-        assert_eq!(op.pending(), 0);
-        op.try_post(3).expect("after consumed");
+        assert_eq!(rx.recv().await, Some(1));
+        assert_eq!(op.pending(), 1);
+        op.try_post(3).expect("gate reopened after recv");
+    }
+
+    /// The receiver takes each value on another thread, as close to the post
+    /// as it can.
+    #[test]
+    fn a_receiver_racing_the_post_leaves_nothing_pending() {
+        const POSTS: usize = 100_000;
+        let (op, mut rx) = MonitorControlOp::<usize>::channel(2);
+        let consumer = std::thread::spawn(move || {
+            let mut taken = 0;
+            while taken < POSTS {
+                match rx.try_recv() {
+                    Ok(_) => taken += 1,
+                    Err(mpsc::error::TryRecvError::Empty) => std::hint::spin_loop(),
+                    Err(mpsc::error::TryRecvError::Disconnected) => break,
+                }
+            }
+            rx
+        });
+        for i in 0..POSTS {
+            while op.force_post(i).is_err() {
+                std::hint::spin_loop();
+            }
+        }
+        let _rx = consumer.join().expect("consumer");
+        assert_eq!(op.pending(), 0, "every value was received");
+        op.try_post(0).expect("an empty queue takes a post");
     }
 
     #[epics_macros_rs::epics_test]
-    async fn recv_decrements_pending_and_reopens_gate_without_manual_note() {
-        // Boundary: the high-watermark gate must reopen as the consumer
-        // drains, with no note_consumed call. (Regression: the receiver
-        // used to be a bare mpsc::Receiver, so pending only fell via a
-        // manual note_consumed that nothing called — the gate latched
-        // closed permanently once pending first reached the watermark.)
+    async fn a_receiver_dropped_at_the_watermark_is_gone_not_over_it() {
+        let (op, rx) = MonitorControlOp::<i32>::channel(8);
+        op.set_high_watermark(1);
+        op.try_post(1).expect("first");
+        drop(rx);
+        assert!(matches!(op.try_post(2), Err(PostError::ReceiverGone(2))));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn recv_decrements_pending_and_reopens_gate() {
         let (op, mut rx) = MonitorControlOp::<i32>::channel(8);
         op.set_high_watermark(2);
         op.try_post(1).expect("first");
@@ -359,12 +298,9 @@ mod tests {
             Err(PostError::OverHighWatermark(_))
         ));
 
-        // Consumer pulls one value off the queue — pending drops by one
-        // on recv alone.
         assert_eq!(rx.recv().await, Some(1));
         assert_eq!(op.pending(), 1, "recv must decrement pending");
 
-        // Gate reopened without any note_consumed.
         op.try_post(3).expect("gate reopened after recv");
         assert_eq!(op.pending(), 2);
     }

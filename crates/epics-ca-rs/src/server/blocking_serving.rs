@@ -575,6 +575,94 @@ pub(super) mod tests {
         serving.join().expect("the unrefused start serves");
     }
 
+    /// A name-search thread that dies stops the server and is said, so an
+    /// interface does not go unanswered unnoticed until the shutdown.
+    #[test]
+    fn a_search_thread_that_dies_stops_the_server() {
+        use super::*;
+        use epics_base_rs::runtime::log::ErrlogCapture;
+        use std::net::UdpSocket;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
+        }
+        let mut errlog = ErrlogCapture::start();
+        let db = Arc::new(PvDatabase::new());
+        epics_base_rs::runtime::task::block_on_sync(db.set_search_resolver(Arc::new(
+            |_name, _peer, _lookup| panic!("a broken resolver"),
+        )))
+        .expect("no runtime on the test thread");
+        let mut sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
+        let bcast = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = bcast.local_addr().unwrap();
+        sockets.responders[0].bcast = Some(Arc::new(bcast));
+        let serving =
+            BlockingCaServing::serve(sockets, db, Arc::new(ServerStats::default())).expect("serve");
+
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .send_to(&udp::responder_bind_tests::search_datagram("NONE"), target)
+            .unwrap();
+        let failed = serving.join().expect_err("the search thread's failure");
+        assert!(failed.to_string().contains("name-search"), "{failed}");
+        let said = errlog.take();
+        assert!(
+            said.iter().any(|l| l.contains("CAS-UDP2 ended")),
+            "{said:?}"
+        );
+    }
+
+    /// A search read off the broadcast socket is answered from the listed
+    /// interface's address, where the advertised TCP port listens, and from no
+    /// other address of the host.
+    #[test]
+    fn a_broadcast_search_is_answered_from_the_listed_interface() {
+        use super::*;
+        use std::net::{SocketAddr, TcpStream, UdpSocket};
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.4"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
+        }
+        let db = Arc::new(PvDatabase::new());
+        epics_base_rs::runtime::task::block_on_sync(
+            db.add_pv("LISTED", epics_base_rs::types::EpicsValue::Long(0)),
+        )
+        .expect("no runtime on the test thread")
+        .expect("add_pv");
+        let mut sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
+        // 127.0.0.2 stands in for the broadcast address, which loopback has
+        // none of.
+        let bcast = UdpSocket::bind("127.0.0.2:0").unwrap();
+        let target = bcast.local_addr().unwrap();
+        sockets.responders[0].bcast = Some(Arc::new(bcast));
+        let serving =
+            BlockingCaServing::serve(sockets, db, Arc::new(ServerStats::default())).expect("serve");
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        client
+            .send_to(
+                &udp::responder_bind_tests::search_datagram("LISTED"),
+                target,
+            )
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let (_, from) = client.recv_from(&mut buf).expect("a reply");
+        assert_eq!(from, SocketAddr::from(([127, 0, 0, 4], serving.udp_port())));
+        TcpStream::connect((from.ip(), serving.tcp_port())).expect("the server listens there");
+
+        serving.shutdown();
+        serving.join().expect("a clean stop");
+    }
+
     /// A client that connects or searches while the serving starts is served
     /// once every thread runs, and never by a start that fails.
     #[test]

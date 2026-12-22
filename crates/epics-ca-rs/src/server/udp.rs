@@ -537,28 +537,19 @@ async fn run_single_responder(
     } = responder;
     let socket = reactor_socket(&socket, bind_ip)?;
     let bcast = bcast.map(|b| reactor_socket(&b, bind_ip)).transpose()?;
-    let udp_rl = Arc::new(UdpRateLimiter::from_env());
-    let primary = recv_loop(
-        socket,
-        db.clone(),
+    let responder = SearchResponder {
+        reply: socket.clone(),
+        db,
         bind_ip,
         tcp_port,
-        ignore_addrs.clone(),
-        udp_rl.clone(),
-        "CAS-UDP",
-    );
+        ignore_addrs,
+        udp_rl: UdpRateLimiter::from_env(),
+    };
+    let primary = responder.recv_loop(&socket, "CAS-UDP");
 
     match bcast {
         Some(bsock) => {
-            let secondary = recv_loop(
-                bsock,
-                db,
-                bind_ip,
-                tcp_port,
-                ignore_addrs,
-                udp_rl,
-                "CAS-UDP2",
-            );
+            let secondary = responder.recv_loop(&bsock, "CAS-UDP2");
             // First task to error wins; the other is dropped when this
             // future returns. tokio::try_join is `Drop` on cancel, so the
             // surviving loop's recv() future cancels cleanly.
@@ -566,6 +557,19 @@ async fn run_single_responder(
         }
         None => primary.await,
     }
+}
+
+/// What the two receive loops of one interface share.
+#[cfg(tokio_backend)]
+struct SearchResponder {
+    /// The interface's own socket, which answers whichever of the two was
+    /// read (C `reply_sock = conf->udp`, `cast_server.c:127`).
+    reply: Arc<UdpSocket>,
+    db: Arc<PvDatabase>,
+    bind_ip: Ipv4Addr,
+    tcp_port: u16,
+    ignore_addrs: Vec<Ipv4Addr>,
+    udp_rl: UdpRateLimiter,
 }
 
 /// A bound responder socket on the reactor: a descriptor of its own, since
@@ -1124,211 +1128,213 @@ pub(crate) fn parse_search_datagram(
 }
 
 #[cfg(tokio_backend)]
-async fn recv_loop(
-    socket: Arc<UdpSocket>,
-    db: Arc<PvDatabase>,
-    bind_ip: Ipv4Addr,
-    tcp_port: u16,
-    ignore_addrs: Vec<Ipv4Addr>,
-    udp_rl: Arc<UdpRateLimiter>,
-    // C's own name for the thread this loop replaces: `CAS-UDP` for an
-    // interface's primary socket, `CAS-UDP2` for its broadcast secondary
-    // (`caservertask.c:723`, `:733`). It is the watchdog row's name, so the
-    // two sockets of one interface are told apart in the report.
-    role: &'static str,
-) -> CaResult<()> {
-    // C's UDP name-search thread registers with the watchdog through the same
-    // `casAttachThreadToClient` its TCP siblings use — `cast_server.c:151`
-    // builds a `client` for the datagram socket and attaches this thread to
-    // it. Unbounded: the loop parks in `recv_from`, and an IOC nobody is
-    // searching for is quiet rather than wedged.
-    let _watched = epics_base_rs::runtime::taskwd::taskwd_insert(
-        format!("{role} {bind_ip}"),
-        epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
-        None,
-    );
-    // 64 KB receive buffer — IPv4 maximum datagram size. The previous
-    // 4 KB cap silently truncated bursts of multi-PV searches in
-    // active facilities (each search message is ~24 bytes inc. PV
-    // name; 4 KB held ~150 PVs while a typical site burst is many
-    // hundreds, especially during gateway restart storms). 64 KB
-    // matches the kernel ceiling without risking truncation.
-    // Heap-allocated because 64 KB on the per-task stack is large
-    // and the `Box<[u8]>` cost is amortized over the listener's
-    // lifetime — one allocation, reused on every recv.
-    let mut buf = vec![0u8; 64 * 1024];
+impl SearchResponder {
+    /// `role` is C's own name for the thread this loop replaces: `CAS-UDP`
+    /// for an interface's primary socket, `CAS-UDP2` for its broadcast
+    /// secondary (`caservertask.c:723`, `:733`). It is the watchdog row's
+    /// name, so the two sockets of one interface are told apart in the report.
+    async fn recv_loop(&self, socket: &UdpSocket, role: &'static str) -> CaResult<()> {
+        let Self {
+            reply,
+            db,
+            bind_ip,
+            tcp_port,
+            ignore_addrs,
+            udp_rl,
+        } = self;
+        // C's UDP name-search thread registers with the watchdog through the same
+        // `casAttachThreadToClient` its TCP siblings use — `cast_server.c:151`
+        // builds a `client` for the datagram socket and attaches this thread to
+        // it. Unbounded: the loop parks in `recv_from`, and an IOC nobody is
+        // searching for is quiet rather than wedged.
+        let _watched = epics_base_rs::runtime::taskwd::taskwd_insert(
+            format!("{role} {bind_ip}"),
+            epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
+            None,
+        );
+        // 64 KB receive buffer — IPv4 maximum datagram size. The previous
+        // 4 KB cap silently truncated bursts of multi-PV searches in
+        // active facilities (each search message is ~24 bytes inc. PV
+        // name; 4 KB held ~150 PVs while a typical site burst is many
+        // hundreds, especially during gateway restart storms). 64 KB
+        // matches the kernel ceiling without risking truncation.
+        // Heap-allocated because 64 KB on the per-task stack is large
+        // and the `Box<[u8]>` cost is amortized over the listener's
+        // lifetime — one allocation, reused on every recv.
+        let mut buf = vec![0u8; 64 * 1024];
 
-    // Tracks the previously-observed SO_RXQ_OVFL counter for this
-    // socket. Logged on transitions only — pvxs `udp_collector.cpp:55-67`.
-    let mut prev_drops: u32 = 0;
+        // Tracks the previously-observed SO_RXQ_OVFL counter for this
+        // socket. Logged on transitions only — pvxs `udp_collector.cpp:55-67`.
+        let mut prev_drops: u32 = 0;
 
-    // secondary buffer for peek-and-drain across queued
-    // inbounds. Heap-allocated once and reused on every iteration.
-    let mut peek_buf = vec![0u8; 64 * 1024];
+        // secondary buffer for peek-and-drain across queued
+        // inbounds. Heap-allocated once and reused on every iteration.
+        let mut peek_buf = vec![0u8; 64 * 1024];
 
-    // The searches resolving on their own ([`DeferredSearch`]), ended with
-    // this loop so none replies from a responder that stopped.
-    let mut resolving = tokio::task::JoinSet::new();
+        // The searches resolving on their own ([`DeferredSearch`]), ended with
+        // this loop so none replies from a responder that stopped.
+        let mut resolving = tokio::task::JoinSet::new();
 
-    loop {
-        while resolving.try_join_next().is_some() {}
-        // C `cast_server.c:171-179`: a UDP recv error never exits the cast
-        // server thread — it logs and sleeps 1 s, then keeps receiving. On
-        // Windows, `WSAECONNRESET` (os error 10054) surfaces here whenever an
-        // earlier send from this socket drew an ICMP port-unreachable
-        // (KB263823); on Linux a connected-socket ICMP shows as
-        // `ECONNREFUSED`. Propagating the error instead killed the SEARCH
-        // responder for the rest of the server's life.
-        let (len, src, drops) = match recv_from_with_drop_count_socket(&socket, &mut buf).await {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(
-                    target: "epics_ca_rs::server::udp",
-                    %bind_ip,
-                    "CAS: UDP recv error: {e}"
-                );
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                continue;
-            }
-        };
-        if drops != 0 && drops != prev_drops {
-            tracing::debug!(
-                target: "epics_ca_rs::server::udp",
-                %bind_ip,
-                prev = prev_drops,
-                drops,
-                "CA server UDP search responder buffer overflow"
-            );
-        }
-        prev_drops = drops;
-
-        // Apply ignore list (EPICS_CAS_IGNORE_ADDR_LIST). Any datagram
-        // whose source IP appears in the list is silently dropped.
-        if let SocketAddr::V4(v4) = src {
-            if ignore_addrs.contains(v4.ip()) {
-                continue;
-            }
-        }
-
-        // Per-source-IP rate limit gate.
-        if !udp_rl.allow(&src) {
-            metrics::counter!("ca_server_udp_search_drops_total").increment(1);
-            continue;
-        }
-
-        // per-(src, batch) state that survives across queued
-        // same-src inbounds. Pre-fix Rust created a fresh send_buf
-        // per inbound and flushed immediately, so a search storm of
-        // N small datagrams from the same client yielded N reply
-        // datagrams. C `cast_server.c:266-281` only flushes when
-        // FIONREAD reports the recv queue is drained OR the peer
-        // changes. Mirror that: accumulate same-src replies across
-        // peeked inbounds; flush on peer change or queue drain.
-        let mut current_src = src;
-        // Owned copy of the current inbound so subsequent
-        // `try_recv_from(&mut peek_buf)` peeks don't conflict with
-        // the parse borrow. Reused via `clear()` + `extend_from_slice`.
-        let mut current_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-        current_buf.extend_from_slice(&buf[..len]);
-        // Reply batch + per-datagram VERSION-echo state, persisted across
-        // this inbound and any same-source datagrams drained below, so a
-        // search storm of N same-peer datagrams yields ONE outbound — C
-        // `cast_server.c:266-281` accumulates into one `cas_send_dg_msg`.
-        let mut batch = SearchReplyBatch::default();
-        'parse: loop {
-            let mut ready: Vec<Vec<u8>> = Vec::new();
-            let mut deferred = Vec::new();
-            parse_search_datagram(
-                &current_buf,
-                &db,
-                tcp_port,
-                current_src,
-                &mut batch,
-                &mut ready,
-                &mut deferred,
-            );
-            // Send this datagram's over-threshold batches to its peer. C
-            // `cas_send_dg_msg` flushes each full batch as it is built
-            // (`caserverio.c:280-294`); the trailing partial batch is flushed
-            // by the peer-change / queue-drain logic below.
-            for dg in ready.drain(..) {
-                send_reply_dg(&socket, current_src, &dg, &bind_ip).await;
-            }
-            for search in deferred {
-                let socket = socket.clone();
-                resolving.spawn(async move {
-                    if let Some((peer, dg)) = search.resolve().await {
-                        send_reply_dg(&socket, peer, &dg, &bind_ip).await;
-                    }
-                });
-            }
-            // peek for queued inbounds. C `cast_server.c:266-281`
-            // calls `socket_ioctl(FIONREAD, &nchars)` after each
-            // `camessage()` and ONLY flushes `cas_send_dg_msg` when
-            // `nchars == 0` or the peer changes. Mirror that — drain
-            // queued same-src inbounds into the same `send_buf` so a
-            // search storm of N small same-peer datagrams yields ONE
-            // outbound, not N. Different-src peeks flush the current
-            // batch and start a fresh one for the new src.
-            //
-            // a queued datagram that is rejected (ignore-list,
-            // rate limit) must NOT restart the parser
-            // over the *previous* datagram's bytes still sitting in
-            // `current_buf`, and must NOT leave `current_src` pointing
-            // at the rejected peer. C `cast_server.c` always overwrites
-            // `client->recv.buf` with `recvfrom` before `camessage()`
-            // runs, and an ignored datagram sets `status = -1` so the
-            // whole parse + `client->addr` update is skipped. Mirror
-            // that: drain-and-discard rejected datagrams in this inner
-            // loop without touching `current_src` / `current_buf`;
-            // only an accepted datagram performs the peer-change flush,
-            // replaces `current_buf`, and re-enters `'parse`.
-            let next_datagram = loop {
-                match socket.try_recv_from(&mut peek_buf) {
-                    Ok((peek_len, peek_src)) => {
-                        // Ignore-list / rate-limit rejections discard
-                        // the datagram without changing peer state —
-                        // C skips `camessage()` for `casIgnoreAddrs`
-                        // hits via `status = -1`.
-                        if let SocketAddr::V4(v4) = peek_src {
-                            if ignore_addrs.contains(v4.ip()) {
-                                continue;
-                            }
-                        }
-                        if !udp_rl.allow(&peek_src) {
-                            metrics::counter!("ca_server_udp_search_drops_total").increment(1);
-                            continue;
-                        }
-                        break Some((peek_len, peek_src));
-                    }
-                    Err(_) => break None, // recv queue drained
+        loop {
+            while resolving.try_join_next().is_some() {}
+            // C `cast_server.c:171-179`: a UDP recv error never exits the cast
+            // server thread — it logs and sleeps 1 s, then keeps receiving. On
+            // Windows, `WSAECONNRESET` (os error 10054) surfaces here whenever an
+            // earlier send from this socket drew an ICMP port-unreachable
+            // (KB263823); on Linux a connected-socket ICMP shows as
+            // `ECONNREFUSED`. Propagating the error instead killed the SEARCH
+            // responder for the rest of the server's life.
+            let (len, src, drops) = match recv_from_with_drop_count_socket(socket, &mut buf).await {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::warn!(
+                        target: "epics_ca_rs::server::udp",
+                        %bind_ip,
+                        "CAS: UDP recv error: {e}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    continue;
                 }
             };
-            match next_datagram {
-                Some((peek_len, peek_src)) => {
-                    if peek_src != current_src {
-                        // Peer change: flush current batch to the old
-                        // src, then reset batch state for the new src.
-                        flush_send_buf(&socket, current_src, &mut batch, &bind_ip).await;
-                        current_src = peek_src;
-                        batch.last_version = None;
-                    }
-                    // Replace `current_buf` with the accepted
-                    // datagram's bytes BEFORE re-entering `'parse` so
-                    // the parser never reprocesses the previous
-                    // datagram under a new `current_src`.
-                    current_buf.clear();
-                    current_buf.extend_from_slice(&peek_buf[..peek_len]);
-                    continue 'parse;
-                }
-                None => break 'parse, // recv queue drained
+            if drops != 0 && drops != prev_drops {
+                tracing::debug!(
+                    target: "epics_ca_rs::server::udp",
+                    %bind_ip,
+                    prev = prev_drops,
+                    drops,
+                    "CA server UDP search responder buffer overflow"
+                );
             }
-        } // 'parse
-        // flush the accumulated SEARCH replies as a single outbound
-        // datagram. `cas_send_dg_msg` does the same after each batch is
-        // fully parsed.
-        if !batch.send_buf.is_empty() {
-            flush_send_buf(&socket, current_src, &mut batch, &bind_ip).await;
+            prev_drops = drops;
+
+            // Apply ignore list (EPICS_CAS_IGNORE_ADDR_LIST). Any datagram
+            // whose source IP appears in the list is silently dropped.
+            if let SocketAddr::V4(v4) = src {
+                if ignore_addrs.contains(v4.ip()) {
+                    continue;
+                }
+            }
+
+            // Per-source-IP rate limit gate.
+            if !udp_rl.allow(&src) {
+                metrics::counter!("ca_server_udp_search_drops_total").increment(1);
+                continue;
+            }
+
+            // per-(src, batch) state that survives across queued
+            // same-src inbounds. Pre-fix Rust created a fresh send_buf
+            // per inbound and flushed immediately, so a search storm of
+            // N small datagrams from the same client yielded N reply
+            // datagrams. C `cast_server.c:266-281` only flushes when
+            // FIONREAD reports the recv queue is drained OR the peer
+            // changes. Mirror that: accumulate same-src replies across
+            // peeked inbounds; flush on peer change or queue drain.
+            let mut current_src = src;
+            // Owned copy of the current inbound so subsequent
+            // `try_recv_from(&mut peek_buf)` peeks don't conflict with
+            // the parse borrow. Reused via `clear()` + `extend_from_slice`.
+            let mut current_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+            current_buf.extend_from_slice(&buf[..len]);
+            // Reply batch + per-datagram VERSION-echo state, persisted across
+            // this inbound and any same-source datagrams drained below, so a
+            // search storm of N same-peer datagrams yields ONE outbound — C
+            // `cast_server.c:266-281` accumulates into one `cas_send_dg_msg`.
+            let mut batch = SearchReplyBatch::default();
+            'parse: loop {
+                let mut ready: Vec<Vec<u8>> = Vec::new();
+                let mut deferred = Vec::new();
+                parse_search_datagram(
+                    &current_buf,
+                    db,
+                    *tcp_port,
+                    current_src,
+                    &mut batch,
+                    &mut ready,
+                    &mut deferred,
+                );
+                // Send this datagram's over-threshold batches to its peer. C
+                // `cas_send_dg_msg` flushes each full batch as it is built
+                // (`caserverio.c:280-294`); the trailing partial batch is flushed
+                // by the peer-change / queue-drain logic below.
+                for dg in ready.drain(..) {
+                    send_reply_dg(reply, current_src, &dg, bind_ip).await;
+                }
+                for search in deferred {
+                    let (reply, bind_ip) = (reply.clone(), *bind_ip);
+                    resolving.spawn(async move {
+                        if let Some((peer, dg)) = search.resolve().await {
+                            send_reply_dg(&reply, peer, &dg, &bind_ip).await;
+                        }
+                    });
+                }
+                // peek for queued inbounds. C `cast_server.c:266-281`
+                // calls `socket_ioctl(FIONREAD, &nchars)` after each
+                // `camessage()` and ONLY flushes `cas_send_dg_msg` when
+                // `nchars == 0` or the peer changes. Mirror that — drain
+                // queued same-src inbounds into the same `send_buf` so a
+                // search storm of N small same-peer datagrams yields ONE
+                // outbound, not N. Different-src peeks flush the current
+                // batch and start a fresh one for the new src.
+                //
+                // a queued datagram that is rejected (ignore-list,
+                // rate limit) must NOT restart the parser
+                // over the *previous* datagram's bytes still sitting in
+                // `current_buf`, and must NOT leave `current_src` pointing
+                // at the rejected peer. C `cast_server.c` always overwrites
+                // `client->recv.buf` with `recvfrom` before `camessage()`
+                // runs, and an ignored datagram sets `status = -1` so the
+                // whole parse + `client->addr` update is skipped. Mirror
+                // that: drain-and-discard rejected datagrams in this inner
+                // loop without touching `current_src` / `current_buf`;
+                // only an accepted datagram performs the peer-change flush,
+                // replaces `current_buf`, and re-enters `'parse`.
+                let next_datagram = loop {
+                    match socket.try_recv_from(&mut peek_buf) {
+                        Ok((peek_len, peek_src)) => {
+                            // Ignore-list / rate-limit rejections discard
+                            // the datagram without changing peer state —
+                            // C skips `camessage()` for `casIgnoreAddrs`
+                            // hits via `status = -1`.
+                            if let SocketAddr::V4(v4) = peek_src {
+                                if ignore_addrs.contains(v4.ip()) {
+                                    continue;
+                                }
+                            }
+                            if !udp_rl.allow(&peek_src) {
+                                metrics::counter!("ca_server_udp_search_drops_total").increment(1);
+                                continue;
+                            }
+                            break Some((peek_len, peek_src));
+                        }
+                        Err(_) => break None, // recv queue drained
+                    }
+                };
+                match next_datagram {
+                    Some((peek_len, peek_src)) => {
+                        if peek_src != current_src {
+                            // Peer change: flush current batch to the old
+                            // src, then reset batch state for the new src.
+                            flush_send_buf(reply, current_src, &mut batch, bind_ip).await;
+                            current_src = peek_src;
+                            batch.last_version = None;
+                        }
+                        // Replace `current_buf` with the accepted
+                        // datagram's bytes BEFORE re-entering `'parse` so
+                        // the parser never reprocesses the previous
+                        // datagram under a new `current_src`.
+                        current_buf.clear();
+                        current_buf.extend_from_slice(&peek_buf[..peek_len]);
+                        continue 'parse;
+                    }
+                    None => break 'parse, // recv queue drained
+                }
+            } // 'parse
+            // flush the accumulated SEARCH replies as a single outbound
+            // datagram. `cas_send_dg_msg` does the same after each batch is
+            // fully parsed.
+            if !batch.send_buf.is_empty() {
+                flush_send_buf(reply, current_src, &mut batch, bind_ip).await;
+            }
         }
     }
 }
@@ -1942,6 +1948,65 @@ mod responder_bind_tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+    }
+
+    /// A SEARCH read off the broadcast socket is answered from the
+    /// interface's own socket, as `cast_server` does (`cast_server.c:127`),
+    /// whatever address the kernel would pick for the other: libca takes the
+    /// server's address from the reply's source, both servers sending `~0U` in
+    /// its address field (`udpiiu.cpp:714`). A lookup that answers late
+    /// replies the same way.
+    #[cfg(all(tokio_backend, ca_udp_bcast))]
+    #[tokio::test]
+    async fn a_broadcast_search_is_answered_from_the_interface_socket() {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("LO", epics_base_rs::types::EpicsValue::Long(0))
+            .await
+            .expect("add_pv");
+        let gateway = Arc::downgrade(&db);
+        db.set_search_resolver(Arc::new(move |_name, _peer, _lookup| {
+            let db = gateway.upgrade().expect("the server's database");
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                db.add_pv("LATE", epics_base_rs::types::EpicsValue::Long(0))
+                    .await
+                    .is_ok()
+            })
+        }))
+        .await;
+        let (ip, bcast) = (Ipv4Addr::new(127, 0, 0, 4), Ipv4Addr::new(127, 0, 0, 2));
+        let bound = bind_udp_responders_with(0, vec![ip], &[], 0, &|_| Some(bcast)).expect("bind");
+        let (own, bcast_addr) = (
+            SocketAddr::from((ip, bound.port())),
+            SocketAddr::from((bcast, bound.port())),
+        );
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("a tokio test always has a reactor");
+        let serving = reactor.spawn({
+            let reactor = reactor.clone();
+            async move { run_udp_search_responder(&reactor, db, bound, 5064, Vec::new()).await }
+        });
+
+        let client = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        for name in ["LO", "LATE"] {
+            let mut version = CaHeader::new(CA_PROTO_VERSION);
+            version.count = CA_MINOR_VERSION;
+            let mut search = CaHeader::new(CA_PROTO_SEARCH);
+            search.postsize = 8;
+            search.count = CA_MINOR_VERSION;
+            let mut dg = [version.to_bytes(), search.to_bytes()].concat();
+            dg.extend_from_slice(name.as_bytes());
+            dg.resize(2 * CaHeader::SIZE + 8, 0);
+            client.send_to(&dg, bcast_addr).await.unwrap();
+            let mut buf = [0u8; 1024];
+            let (_, from) =
+                tokio::time::timeout(fact_budget::FACT_BUDGET, client.recv_from(&mut buf))
+                    .await
+                    .expect("a reply")
+                    .unwrap();
+            assert_eq!(from, own, "{name}");
+        }
+        serving.abort();
     }
 
     /// Boundary — a fixed port keeps the datagram-fanout reuse flags, so

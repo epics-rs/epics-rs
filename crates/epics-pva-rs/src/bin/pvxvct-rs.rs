@@ -67,7 +67,8 @@ struct Args {
 
     /// Listen on the given interface(s). Repeatable; one listener per
     /// bind. Form `host[:port]` for a unicast/wildcard interface, or
-    /// `mcast[,ttl][@iface][:port]` to join a multicast group. pvxs
+    /// `mcast[:port][,ttl][@iface]` to join a multicast group; the port may
+    /// also come last, `mcast[,ttl][@iface][:port]`. pvxs
     /// `tools/pvxvct.cpp:152-153,171-173,235-241` accepts repeated `-B`
     /// and binds `0.0.0.0:5076` only when none is given. The socket is
     /// always the shared wildcard collector for the port (pvxs `UDPManager`,
@@ -213,37 +214,27 @@ fn parse_peer(spec: &str) -> Result<PeerFilter, String> {
 }
 
 /// Parse a `-B` value into a [`BindEndpoint`]. Grammar mirrors pvxs
-/// `SockEndpoint` (`tools/pvxvct.cpp:152-153`): `addr[,ttl][@iface][:port]`.
-/// The `ttl` is accepted for grammar compatibility but does not affect a
-/// pure listener, so it is validated and discarded. The body resolves via
-/// DNS (IPv4-preferred), and `@iface` is normalised as the `SockEndpoint`
-/// ctor does it (`config.cpp:64-85`).
+/// `SockEndpoint` (`tools/pvxvct.cpp:152-153`): `addr[:port][,ttl][@iface]`,
+/// and also takes the port last. The `ttl` is accepted for grammar
+/// compatibility but does not affect a pure listener, so it is validated and
+/// discarded.
 fn parse_bind(spec: &str, default_port: u16) -> Result<BindEndpoint, String> {
-    let mut rest = spec;
-    let mut port = default_port;
-    // `:port` — only consume the trailing colon segment if it parses as
-    // a port, so a bare address is left intact.
-    if let Some((head, tail)) = rest.rsplit_once(':')
-        && let Ok(p) = tail.parse::<u16>()
-    {
-        port = p;
-        rest = head;
-    }
-    let mut iface = None;
-    if let Some((head, tail)) = rest.rsplit_once('@') {
-        iface = Some(tail.to_string());
-        rest = head;
-    }
-    if let Some((head, tail)) = rest.rsplit_once(',') {
-        // Validate the TTL even though a listener does not use it.
-        tail.parse::<u32>()
-            .map_err(|_| format!("invalid ttl {tail:?} in -B {spec:?}"))?;
-        rest = head;
-    }
-    let addr = epics_pva_rs::cli::resolve_host_ipv4(rest)?;
-    let iface = epics_pva_rs::config::IfaceMap::current()
-        .normalize(SocketAddr::new(IpAddr::V4(addr), port), iface);
-    Ok(BindEndpoint { addr, port, iface })
+    let (spec, default_port) = match spec.rsplit_once(':') {
+        Some((head, tail)) if head.contains([',', '@']) => match tail.parse() {
+            Ok(port) => (head, port),
+            Err(_) => (spec, default_port),
+        },
+        _ => (spec, default_port),
+    };
+    let ep = Endpoint::parse(spec, default_port)?;
+    let IpAddr::V4(addr) = ep.addr.ip() else {
+        return Err(format!("no IPv4 address for {spec:?}"));
+    };
+    Ok(BindEndpoint {
+        addr,
+        port: ep.addr.port(),
+        iface: ep.iface,
+    })
 }
 
 impl BindEndpoint {
@@ -668,9 +659,25 @@ mod tests {
         assert_eq!(ep.iface, None);
     }
 
+    /// The order pvxvct takes the parts in, with and without each modifier.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn parse_bind_multicast_port_before_its_modifiers() {
+        for (spec, iface) in [
+            ("224.0.0.128:45999,1@127.0.0.1", Some("127.0.0.1")),
+            ("224.0.0.128:45999@lo", Some("lo")),
+            ("224.0.0.128:45999,1", None),
+        ] {
+            let ep = parse_bind(spec, 5076).unwrap();
+            assert_eq!(ep.addr, Ipv4Addr::new(224, 0, 0, 128), "{spec}");
+            assert_eq!((ep.port, ep.iface.as_deref()), (45999, iface), "{spec}");
+        }
+    }
+
     #[test]
     fn parse_bind_rejects_bad_ttl() {
         assert!(parse_bind("224.0.1.1,abc", 5076).is_err());
+        assert!(parse_bind("224.0.1.1:5078,abc", 5076).is_err());
     }
 
     /// The multicast `@iface` suffix takes an interface name as given.

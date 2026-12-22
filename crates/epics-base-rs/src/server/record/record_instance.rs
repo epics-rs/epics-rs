@@ -426,6 +426,16 @@ impl NotifyWaitSet {
         }
     }
 
+    /// Whether the put behind this set was issued against `name`: C
+    /// `dbChannelRecord(ppn->chan)`. A set with no entry is a link put's, and
+    /// the link's target is the first to join it.
+    fn started_at(&self, name: &crate::types::RecordName) -> bool {
+        match &self.entry {
+            Some(entry) => entry == name,
+            None => self.joined.lock().unwrap().first() == Some(name),
+        }
+    }
+
     /// Every record that has held this set — C's wait list as
     /// `dbNotifyCancel` enumerates it (`dbNotify.c:428`).
     ///
@@ -9209,11 +9219,15 @@ impl RecordInstance {
     /// A record already carrying a wait-set keeps it (C's `if (!pto->ppn …)`
     /// at `:492`), so this never displaces a live one, and the `enter` is
     /// paired with the `leave` the target's own cycle tail performs.
+    ///
+    /// The record the put was issued against does not join again (`:494`): a
+    /// loop of asynchronous records comes back to it for ever, and the put
+    /// would never be answered.
     pub fn join_put_notify(&mut self, src: Option<&Arc<NotifyWaitSet>>) {
         if self.live_notify().is_some() {
             return;
         }
-        if let Some(ws) = src.filter(|ws| ws.is_live()) {
+        if let Some(ws) = src.filter(|ws| ws.is_live() && !ws.started_at(&self.name)) {
             ws.enter();
             self.take_notify_slot(ws.clone());
         }
@@ -15072,6 +15086,29 @@ mod notify_slot_tests {
         drop(client);
         target.join_put_notify(Some(&dead));
         assert!(target.notify.is_none());
+    }
+
+    /// Where the put started does not come back into its set; the records
+    /// past it do. A link put has no entry, its target is the first in.
+    #[test]
+    fn a_loop_does_not_bring_the_first_record_back_into_the_set() {
+        let mut first = rec("A");
+        let mut next = rec("B");
+        let (put, _client) = notify(&first);
+        first.join_put_notify(Some(&put));
+        assert!(first.notify.is_none());
+
+        let (tx, _rx) = oneshot::channel();
+        let link_put = NotifyWaitSet::new(tx);
+        first.join_put_notify(Some(&link_put));
+        assert!(holds(&first, &link_put));
+        next.join_put_notify(Some(&link_put));
+        first.notify.take().unwrap().leave();
+        next.notify.take().unwrap().leave();
+        first.join_put_notify(Some(&link_put));
+        assert!(first.notify.is_none());
+        next.join_put_notify(Some(&link_put));
+        assert!(holds(&next, &link_put));
     }
 
     /// What a dead put gives up is its own set only.

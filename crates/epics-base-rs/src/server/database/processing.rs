@@ -5430,7 +5430,10 @@ impl PvDatabase {
             }
             if tg.common.scan == crate::server::record::ScanType::Passive {
                 tg.common.putf = true;
-                tg.join_put_notify(Some(&notify));
+                notify.enter();
+                let _ = tg
+                    .install_or_queue_notify(notify.clone())
+                    .expect("not owned, tested above");
             } else {
                 drop(tg);
                 notify.leave();

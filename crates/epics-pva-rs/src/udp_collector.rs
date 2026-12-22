@@ -96,6 +96,18 @@ impl Dest {
         }
     }
 
+    /// `addr` on the interface its scope names.
+    pub(crate) fn of(addr: SocketAddr) -> Self {
+        let ifindex = match addr {
+            SocketAddr::V4(_) => 0,
+            SocketAddr::V6(addr) => addr.scope_id(),
+        };
+        Self {
+            ip: addr.ip(),
+            ifindex,
+        }
+    }
+
     fn socket_addr(self, port: u16) -> SocketAddr {
         match self.ip {
             IpAddr::V4(ip) => (ip, port).into(),
@@ -130,11 +142,7 @@ impl Asked {
         match self {
             Self::Addr(asked) => asked.matches(dest),
             Self::Nic(ip) => {
-                dest.ip == *ip
-                    || host
-                        .iter()
-                        .flat_map(|host| &host.v4)
-                        .any(|i| i.ip == *ip && i.broadcast.is_some_and(|b| dest.ip == b))
+                dest.ip == *ip || host.is_some_and(|host| host.broadcast(*ip) == Some(dest.ip))
             }
             Self::Group(group) => {
                 dest.ip == group.group
@@ -253,6 +261,54 @@ impl Takes {
     }
 }
 
+/// The addresses a server accepts circuits on: every one, or these. A
+/// SEARCH_RESPONSE names none, so a client connects to the one it came from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Listened {
+    Any,
+    Only(Vec<Dest>),
+}
+
+impl Listened {
+    /// Where the answer to `search`, sent to `dest`, leaves from: one of
+    /// these, on the interface it came in on if there is one. Else one the
+    /// server has elsewhere, which a client with a route to it can use;
+    /// without any of the family `search.reply_from` stands, and the answer
+    /// tells no more than that the server is there.
+    fn answer(&self, search: &Search, dest: Option<Dest>, host: Option<&Host>) -> ReplyFrom {
+        let from = search.reply_from;
+        let (Self::Only(addrs), Some(host)) = (self, host) else {
+            return from;
+        };
+        if addrs.iter().any(|addr| addr.ip == from.ip) {
+            return from;
+        }
+        let held = |addr: &Dest| host.holds(dest.map_or(0, |dest| dest.ifindex), *addr);
+        let fits = |addr: &Dest| match addr.ip {
+            IpAddr::V4(ip) => dest.is_some_and(|dest| host.broadcast(ip) == Some(dest.ip)),
+            ip => of_one_link(ip) == of_one_link(search.src.ip()),
+        };
+        let best = addrs
+            .iter()
+            .filter(|addr| addr.ip.is_ipv4() == from.ip.is_ipv4())
+            .filter(|addr| held(addr) || !of_one_link(addr.ip))
+            .min_by_key(|addr| (!held(addr), !fits(addr)));
+        ReplyFrom {
+            ip: best.map_or(from.ip, |addr| addr.ip),
+            ..from
+        }
+    }
+}
+
+/// Whether only the interface that holds `ip` leads to it.
+fn of_one_link(ip: IpAddr) -> bool {
+    ip.is_loopback()
+        || match ip {
+            IpAddr::V4(ip) => ip.is_link_local(),
+            IpAddr::V6(ip) => ip.is_unicast_link_local(),
+        }
+}
+
 /// A multicast membership a listener needs on its collector's socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -360,6 +416,22 @@ impl Host {
                 .map(|(name, index)| (*index, name.as_str()))
                 .or_else(|| v4.find(|i| i.2 == iface).map(|i| (i.1, i.2))),
         }
+    }
+
+    /// The broadcast address `ip` has, where it is this host's.
+    fn broadcast(&self, ip: Ipv4Addr) -> Option<IpAddr> {
+        let held = self.v4.iter().find(|i| i.ip == ip)?;
+        held.broadcast.map(IpAddr::V4)
+    }
+
+    /// Whether `addr` is on interface `index`.
+    fn holds(&self, index: u32, addr: Dest) -> bool {
+        let on = |ip: IpAddr, ifindex| ifindex == index && addr.matches(Dest { ip, ifindex });
+        #[cfg(not(epics_embedded_target))]
+        if self.v6.iter().any(|a| on(a.ip, a.index)) {
+            return true;
+        }
+        self.v4.iter().any(|i| on(i.ip.into(), i.index))
     }
 
     /// Where the caller of the public API asked for: an address stands for
@@ -670,12 +742,18 @@ impl Members {
         }
     }
 
-    /// The listeners of what was sent to `dest`.
-    fn taking(&mut self, dest: Option<Dest>) -> impl Iterator<Item = &mut Entry> {
+    /// The listeners of what was sent to `dest`, and the interfaces they
+    /// were found by.
+    fn taking(
+        &mut self,
+        dest: Option<Dest>,
+    ) -> (Option<&Host>, impl Iterator<Item = &mut Deliver>) {
         let host = self.host.as_ref();
-        self.entries
+        let taking = self
+            .entries
             .iter_mut()
-            .filter(move |e| e.takes.take(dest, host))
+            .filter(move |e| e.takes.take(dest, host));
+        (host, taking.map(|e| &mut e.deliver))
     }
 
     fn remove(&mut self, id: u64) {
@@ -763,18 +841,20 @@ impl UdpManager {
         dests: Dests,
         joins: &[Group],
     ) -> io::Result<SearchListener> {
-        self.search(family, port, dests.into(), at(joins))
+        self.search(family, port, dests.into(), at(joins), Listened::Any)
     }
 
-    /// [`Self::on_search`], of an address list.
+    /// [`Self::on_search`], of an address list, by a server that accepts
+    /// circuits on `listened`.
     pub(crate) fn on_search_of(
         &self,
         family: Family,
         port: u16,
         takes: Takes,
         joins: &[McastGroup],
+        listened: Listened,
     ) -> io::Result<SearchListener> {
-        self.search(family, port, takes, listed(joins))
+        self.search(family, port, takes, listed(joins), listened)
     }
 
     fn search(
@@ -783,10 +863,12 @@ impl UdpManager {
         port: u16,
         takes: Takes,
         joins: Vec<Join>,
+        listened: Listened,
     ) -> io::Result<SearchListener> {
         let (tx, rx) = mpsc::unbounded_channel();
         let held = Arc::<AtomicUsize>::default();
         let queue = SearchQueue {
+            listened,
             tx,
             held: Arc::clone(&held),
             dropped: 0,
@@ -1020,6 +1102,7 @@ enum Deliver {
 /// stops reading holds up none of the others on its port, and the drops are
 /// counted and logged as the buffer's overflow is (`:244-247`).
 struct SearchQueue {
+    listened: Listened,
     tx: mpsc::UnboundedSender<Search>,
     held: Arc<AtomicUsize>,
     dropped: u32,
@@ -1027,7 +1110,7 @@ struct SearchQueue {
 }
 
 impl SearchQueue {
-    fn offer(&mut self, search: &Search, bytes: usize, port: u16) {
+    fn offer(&mut self, search: Search, bytes: usize, port: u16) {
         let cost = search.held();
         if self.held.load(Ordering::Relaxed) + cost > bytes {
             self.dropped = self.dropped.wrapping_add(1);
@@ -1041,7 +1124,7 @@ impl SearchQueue {
             self.logged = self.dropped;
         }
         self.held.fetch_add(cost, Ordering::Relaxed);
-        let _ = self.tx.send(search.clone());
+        let _ = self.tx.send(search);
     }
 }
 
@@ -1225,15 +1308,21 @@ fn receive(
             #[cfg(not(epics_embedded_target))]
             Routed::Forward(bytes) => routes.forward(&on.socket, &bytes, datagram.src),
             Routed::Search(search, dest) => {
-                for entry in members.lock().taking(dest) {
-                    if let Deliver::Search(queue) = &mut entry.deliver {
-                        queue.offer(&search, search_bytes, routes.port);
+                let mut members = members.lock();
+                let (host, taking) = members.taking(dest);
+                for to in taking {
+                    if let Deliver::Search(queue) = to {
+                        let search = Search {
+                            reply_from: queue.listened.answer(&search, dest, host),
+                            ..search.clone()
+                        };
+                        queue.offer(search, search_bytes, routes.port);
                     }
                 }
             }
             Routed::Beacon(beacon, dest) => {
-                for entry in members.lock().taking(dest) {
-                    if let Deliver::Beacon(tx) = &entry.deliver {
+                for to in members.lock().taking(dest).1 {
+                    if let Deliver::Beacon(tx) = to {
                         let _ = tx.try_send(beacon.clone());
                     }
                 }
@@ -2207,6 +2296,96 @@ pub(crate) mod tests {
             }
         }
 
+        /// A client connects to the address an answer came from, so a group
+        /// is answered from one the server listens on.
+        #[epics_macros_rs::epics_test]
+        async fn a_group_is_answered_from_an_address_the_server_listens_on() {
+            const GROUP_V4: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 42);
+            const GROUP_V6: &str = "ff02::4242";
+            if !test_netns::enter() {
+                return;
+            }
+            test_netns::twin_links();
+            test_netns::ip(
+                "addr add fd00:1::2/64 dev s0 nodad\n\
+                 addr add fd00:1::1/64 dev c0 nodad\n\
+                 addr add fd00:2::2/64 dev s1 nodad\n\
+                 addr add 10.1.0.2/24 dev s0\n\
+                 addr add 10.1.0.3/24 dev s0\n\
+                 addr add 10.1.0.1/24 dev c0\n\
+                 addr add 10.2.0.2/24 dev s1\n",
+            );
+            // Both ends are this host's, whose own addresses it takes from no
+            // link.
+            std::fs::write("/proc/sys/net/ipv4/conf/s0/accept_local", "1").expect("accept_local");
+            let manager = UdpManager::instance(false);
+            let listen = |listed: &[SocketAddr], asked: &str| {
+                let interfaces = ServerInterfaces {
+                    addrs: listed.to_vec(),
+                    groups: vec![group(asked, None)],
+                };
+                interfaces.listen(&manager, 0).expect("listeners")
+            };
+            let global = |ip: &str| SocketAddr::new(ip.parse().expect("an address"), 0);
+            let link = |name| SocketAddr::from(on(SERVER, name, 0));
+            let by_link = |name| UdpSocket::bind(on(CLIENT, name, 0)).expect("a client");
+            let clients = [
+                ("c0", by_link("c0")),
+                ("c1", by_link("c1")),
+                (
+                    "c0",
+                    UdpSocket::bind("[fd00:1::1]:0").expect("a global client"),
+                ),
+            ];
+            // The listener has joined the clients' ends as well.
+            for (_, client) in &clients {
+                client
+                    .set_multicast_loop_v6(false)
+                    .expect("IPV6_MULTICAST_LOOP");
+            }
+            let first = global("fd00:1::2");
+            let cases = [
+                (vec![first], 0, first),
+                (vec![first], 1, first),
+                (vec![first, link("s0")], 0, link("c0")),
+                (vec![link("s0"), first], 2, first),
+                (vec![global("fd00:2::2"), first], 0, first),
+                (vec![global("fd00:2::2")], 0, global("fd00:2::2")),
+                (vec![link("s0")], 1, link("c1")),
+                (vec![global("::1")], 0, link("c0")),
+                (vec![global("10.1.0.2")], 0, link("c0")),
+                (vec![first, global("0.0.0.0")], 0, link("c0")),
+            ];
+            for (seq, (listed, client, from)) in (0..).zip(cases) {
+                let mut listener = listen(&listed, GROUP_V6).v6.expect("on v6");
+                let (name, client) = &clients[client];
+                let to = on(GROUP_V6, name, listener.port()).into();
+                let mut got = answer_to(&mut listener, client, to, seq);
+                got.set_port(0);
+                assert_eq!(got, from, "{listed:?} searched on {name}");
+            }
+            let client = UdpSocket::bind("10.1.0.1:0").expect("a client");
+            socket2::SockRef::from(&client)
+                .set_multicast_if_v4(&Ipv4Addr::new(10, 1, 0, 1))
+                .expect("IP_MULTICAST_IF");
+            client
+                .set_multicast_loop_v4(false)
+                .expect("IP_MULTICAST_LOOP");
+            for (seq, (listed, from)) in (0..).zip([
+                (vec!["10.1.0.2"], "10.1.0.2"),
+                (vec!["10.1.0.3"], "10.1.0.3"),
+                (vec!["10.2.0.2"], "10.2.0.2"),
+                (vec!["10.2.0.2", "10.1.0.3"], "10.1.0.3"),
+                (vec!["127.0.0.1"], "10.1.0.2"),
+            ]) {
+                let addrs: Vec<_> = listed.iter().map(|ip| global(ip)).collect();
+                let mut listener = listen(&addrs, &GROUP_V4.to_string()).v4.expect("on v4");
+                let to = (GROUP_V4, listener.port()).into();
+                let got = answer_to(&mut listener, &client, to, seq);
+                assert_eq!(got.ip(), global(from).ip(), "{listed:?}");
+            }
+        }
+
         /// A socket's IPv4 memberships are counted, and an interface that is
         /// gone gives back the ones it took.
         #[epics_macros_rs::epics_test]
@@ -2225,7 +2404,7 @@ pub(crate) mod tests {
                 group("239.255.42.42", Some("d24")),
             ];
             let listener = UdpManager::instance(false)
-                .on_search_of(Family::V4, 0, Takes::Any, &groups)
+                .on_search_of(Family::V4, 0, Takes::Any, &groups, Listened::Any)
                 .expect("a collector binds");
             let collector = &listener.listener.collector;
             let joined = |name: &str| {

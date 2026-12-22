@@ -34,7 +34,9 @@ use crate::proto::PvaHeader;
 use crate::proto::{ByteOrder, ip_to_bytes};
 
 use super::search::{Claims, SearchRequest, build_search_response_proto, parse_search_request};
-use crate::udp_collector::{Asked, Dest, Family, McastGroup, SearchListener, Takes, UdpManager};
+use crate::udp_collector::{
+    Asked, Dest, Family, Listened, McastGroup, SearchListener, Takes, UdpManager,
+};
 use epics_base_rs::runtime::task::Reactor;
 /// Generate a 12-byte server GUID from the platform's entropy source.
 ///
@@ -823,7 +825,8 @@ pub(crate) struct IfaceRoutes {
 pub(crate) enum DestClass {
     /// An address of the arrival interface, pvxs `Forwarding`.
     Unicast(Ipv4Addr),
-    /// A broadcast or group, pvxs `Broadcast`: answered from this address.
+    /// A broadcast or group, pvxs `Broadcast`: answered from this address by
+    /// a server that listens on it.
     Broadcast(Ipv4Addr),
 }
 
@@ -989,6 +992,15 @@ impl ServerInterfaces {
         self.addrs.is_empty() || self.v4().contains(&Ipv4Addr::UNSPECIFIED)
     }
 
+    /// Where its TCP listeners are: a wildcard entry of either family makes
+    /// one of both ([`super::serv_iface::tcp_bind_addresses`]).
+    fn listened(&self) -> Listened {
+        if self.addrs.is_empty() || self.addrs.iter().any(|a| a.ip().is_unspecified()) {
+            return Listened::Any;
+        }
+        Listened::Only(self.addrs.iter().map(|a| Dest::of(*a)).collect())
+    }
+
     /// What pvxs's listeners on the v4 collector take (`server.cpp:411-437`):
     /// everything under [`Self::any`], else each listed address, the
     /// broadcasts of its network, and each joined group.
@@ -1007,17 +1019,8 @@ impl ServerInterfaces {
     /// no v4 sender, its reply going from a v6 address (`:299-313`); this one
     /// is v6-only (see [`epics_base_rs::net::search_udp::CollectorUdpSocket`]).
     pub(crate) fn v6(&self) -> Option<Takes> {
-        let listed: Vec<Dest> = self
-            .addrs
-            .iter()
-            .filter_map(|a| match a {
-                SocketAddr::V6(a) => Some(Dest {
-                    ip: (*a.ip()).into(),
-                    ifindex: a.scope_id(),
-                }),
-                SocketAddr::V4(_) => None,
-            })
-            .collect();
+        let v6 = self.addrs.iter().filter(|a| a.is_ipv6());
+        let listed: Vec<Dest> = v6.map(|a| Dest::of(*a)).collect();
         if listed.iter().any(|d| d.ip.is_unspecified()) {
             return Some(Takes::Any);
         }
@@ -1056,7 +1059,8 @@ impl ServerInterfaces {
         let v6 = self.v6();
         if !self.has_v4() {
             let dests = v6.ok_or_else(|| io::Error::other("no search interface to bind"))?;
-            let v6 = manager.on_search_of(Family::V6, port, dests, &self.groups)?;
+            let v6 =
+                manager.on_search_of(Family::V6, port, dests, &self.groups, self.listened())?;
             return Ok(SearchListeners {
                 port: v6.port(),
                 v4: None,
@@ -1076,7 +1080,7 @@ impl ServerInterfaces {
             };
             #[cfg(test)]
             BEFORE_V6_BIND.with_borrow_mut(|hook| hook.as_mut().map(|h| h(bound)));
-            match manager.on_search_of(Family::V6, bound, dests, &self.groups) {
+            match manager.on_search_of(Family::V6, bound, dests, &self.groups, self.listened()) {
                 Ok(v6) => {
                     return Ok(SearchListeners {
                         v4: Some(v4),

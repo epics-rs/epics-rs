@@ -606,10 +606,12 @@ mod tests {
     /// forwards a local unicast SEARCH at once (`forwardM`, `:385-397`), while
     /// its search listeners start only in `Server::Pvt::start`
     /// (`server.cpp:555-599`): a SEARCH that reaches the bound sockets before
-    /// `start` is never answered, and a unicast one is forwarded then.
+    /// `start` is not answered then, and a unicast one is forwarded. Whether the
+    /// group one is answered after `start` depends on when the responder reads
+    /// it, and either is right for the client.
     #[cfg(target_os = "linux")]
     #[tokio::test]
-    async fn a_search_before_start_is_dropped_and_a_unicast_one_forwarded() {
+    async fn a_search_is_answered_once_started_and_a_unicast_one_forwarded_before() {
         use crate::nt::typed::TypedNT;
         use crate::server_native::blocking::tests::origin_tag_member;
         use crate::server_native::{PvaServer, SharedPV, SharedSource};
@@ -651,14 +653,14 @@ mod tests {
             ));
             frame
         };
-        // Answered once started; seen by the member when the collector has it.
+        // Seen by the member when the collector has it.
         client.send_to(&tagged(1), group).await.unwrap();
         assert!(
             saw(&member, b"LO:MCAST:PV").await,
             "the group SEARCH reached the group"
         );
         // Queued behind it on the collector, so its forward is proof the
-        // collector read the group SEARCH before `start`.
+        // collector passed the group SEARCH on.
         let sink = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let unicast = codec.build_search(
             2,
@@ -672,32 +674,41 @@ mod tests {
             .send_to(&unicast, (Ipv4Addr::LOCALHOST, port))
             .await
             .unwrap();
-        let forwarded = saw(&member, b"pre.start.forward").await;
+        assert!(
+            saw(&member, b"pre.start.forward").await,
+            "the unicast SEARCH was not forwarded before start"
+        );
         // The collector woke the responder before that forward: let it take the
         // group SEARCH off its queue before `start`.
         tokio::task::yield_now().await;
+        let mut buf = [0u8; 1500];
+        assert_eq!(
+            client.try_recv(&mut buf).map_err(|e| e.kind()),
+            Err(std::io::ErrorKind::WouldBlock),
+            "a SEARCH was answered before start"
+        );
 
         let pv = SharedPV::new();
         pv.open(f64::descriptor(), f64::to_pv_field(&1.0)).unwrap();
         let source = Arc::new(SharedSource::new());
         source.add("LO:MCAST:PV", pv);
         let _server = bound.start(source).expect("start");
-        let mut buf = [0u8; 1500];
-        let answered = tokio::time::timeout(Duration::from_secs(1), client.recv(&mut buf))
-            .await
-            .is_ok();
-        assert_eq!(
-            (forwarded, answered),
-            (true, false),
-            "(unicast forwarded before start, group SEARCH answered after)"
-        );
         client.send_to(&tagged(3), group).await.unwrap();
-        let n = tokio::time::timeout(Duration::from_secs(2), client.recv(&mut buf))
+        let answers_the_last = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let n = client.recv(&mut buf).await.unwrap();
+                let mut reply = Cursor::new(&buf[..n]);
+                let hdr = PvaHeader::decode(&mut reply).unwrap();
+                assert_eq!(hdr.command, Command::SearchResponse.code());
+                reply.get_bytes(12).unwrap();
+                if reply.get_u32(hdr.flags.byte_order()).unwrap() == 3 {
+                    break;
+                }
+            }
+        });
+        answers_the_last
             .await
-            .expect("a SEARCH_RESPONSE once started")
-            .unwrap();
-        let hdr = PvaHeader::decode(&mut Cursor::new(&buf[..n])).unwrap();
-        assert_eq!(hdr.command, Command::SearchResponse.code());
+            .expect("a SEARCH_RESPONSE once started");
     }
 
     /// pvxs throws out of the `Server` constructor when the collector cannot

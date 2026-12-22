@@ -189,36 +189,58 @@ fn listen(manager: &UdpManager, ep: &Endpoint, out: &Arc<Forwarder>) -> std::io:
     Ok(())
 }
 
-/// A resolved forward destination plus its per-destination multicast
-/// settings (TTL, outbound interface).
-#[derive(Clone)]
+/// A resolved forward destination, and the socket only it is sent from: the
+/// multicast TTL and interface are the socket's, and the listeners forward at
+/// the same time.
 #[cfg(tokio_backend)]
 struct ForwardTarget {
     addr: SocketAddr,
     ttl: Option<u32>,
     iface_v4: Option<Ipv4Addr>,
+    socket: UdpSocket,
 }
 
-/// The `IP_MULTICAST_TTL` / `IP_MULTICAST_IF` values to assert on the
-/// shared send socket before forwarding to `tgt`.
-///
-/// `None` for a unicast destination — no multicast setsockopt is
-/// needed. For a multicast destination it is always `Some`: the
-/// override when present, otherwise the platform defaults (TTL 1,
-/// interface `INADDR_ANY`). Returning the defaults rather than `None`
-/// is the fix — a multicast target WITHOUT overrides must still
-/// reset the shared socket so a prior destination's state cannot
-/// bleed through. Mirrors pvxs `mcast_prep_sendto`, which runs for
-/// every multicast destination.
 #[cfg(tokio_backend)]
-fn multicast_opts_for(tgt: &ForwardTarget) -> Option<(u32, Ipv4Addr)> {
-    if !tgt.addr.ip().is_multicast() {
-        return None;
+impl ForwardTarget {
+    fn new(ep: &Endpoint) -> std::io::Result<Self> {
+        let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        socket.set_broadcast(true)?;
+        Ok(Self {
+            addr: (ep.ip, ep.port).into(),
+            ttl: ep.ttl,
+            // The wildcard when it names none that resolves (warned about
+            // at parse, as pvxs does).
+            iface_v4: ep
+                .iface
+                .as_deref()
+                .map(|n| epics_pva_rs::config::IfaceMap::current().address_of_v4(n)),
+            socket,
+        })
     }
-    Some((
-        tgt.ttl.unwrap_or(1),
-        tgt.iface_v4.unwrap_or(Ipv4Addr::UNSPECIFIED),
-    ))
+
+    /// Sets the multicast options every time, as pvxs `mcast_prep_sendto`
+    /// does: the interface may have gone and come back since.
+    fn send(&self, frame: &[u8]) {
+        if self.addr.ip().is_multicast() {
+            let socket = SockRef::from(&self.socket);
+            if let Err(e) = socket.set_multicast_ttl_v4(self.ttl.unwrap_or(1)) {
+                epics_libcom_rs::stderr_println!(
+                    "mshim-rs: set multicast ttl for {}: {e}",
+                    self.addr
+                );
+            }
+            let iface = self.iface_v4.unwrap_or(Ipv4Addr::UNSPECIFIED);
+            if let Err(e) = socket.set_multicast_if_v4(&iface) {
+                epics_libcom_rs::stderr_println!(
+                    "mshim-rs: set multicast iface for {}: {e}",
+                    self.addr
+                );
+            }
+        }
+        if let Err(e) = self.socket.send_to(frame, self.addr) {
+            epics_libcom_rs::stderr_println!("mshim-rs: forward to {}: {e}", self.addr);
+        }
+    }
 }
 
 /// SEARCH `Unicast` flag classification for a forward destination,
@@ -256,10 +278,9 @@ fn host_broadcast_addrs() -> std::io::Result<HashSet<Ipv4Addr>> {
         .collect())
 }
 
-/// The `-F` destinations and the one socket everything leaves from.
+/// The `-F` destinations.
 #[cfg(tokio_backend)]
 struct Forwarder {
-    socket: UdpSocket,
     targets: Vec<ForwardTarget>,
     host_broadcasts: HashSet<Ipv4Addr>,
 }
@@ -277,10 +298,7 @@ impl Forwarder {
         };
         for tgt in &self.targets {
             let unicast = dest_is_unicast(tgt.addr, &self.host_broadcasts);
-            let frame = message.rebuild_for(unicast, source);
-            if let Err(e) = self.socket.send_to(&frame, tgt.addr) {
-                epics_libcom_rs::stderr_println!("mshim-rs: forward to {}: {e}", tgt.addr);
-            }
+            tgt.send(&message.rebuild_for(unicast, source));
         }
     }
 }
@@ -345,28 +363,13 @@ async fn main() {
         }
     };
 
-    // Each forward destination's `@iface` resolved once, the wildcard when
-    // it names none that resolves (warned about at parse, as pvxs does).
-    let ifmap = epics_pva_rs::config::IfaceMap::current();
-    let forward_targets: Vec<ForwardTarget> = forward
-        .iter()
-        .map(|e| ForwardTarget {
-            addr: (e.ip, e.port).into(),
-            ttl: e.ttl,
-            iface_v4: e.iface.as_deref().map(|n| ifmap.address_of_v4(n)),
-        })
-        .collect();
-
-    let socket = match UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
-        Ok(s) => s,
+    let targets: Vec<ForwardTarget> = match forward.iter().map(ForwardTarget::new).collect() {
+        Ok(t) => t,
         Err(e) => {
-            epics_libcom_rs::stderr_println!("mshim-rs: bind send socket: {e}");
+            epics_libcom_rs::stderr_println!("mshim-rs: open send socket: {e}");
             std::process::exit(1);
         }
     };
-    if let Err(e) = socket.set_broadcast(true) {
-        epics_libcom_rs::stderr_println!("mshim-rs: set_broadcast: {e}");
-    }
 
     // Snapshot the host's interface subnet-broadcast addresses once so a
     // SEARCH forwarded to e.g. `192.168.1.255` is classified broadcast,
@@ -383,8 +386,7 @@ async fn main() {
     };
 
     let forwarder = Arc::new(Forwarder {
-        socket,
-        targets: forward_targets.clone(),
+        targets,
         host_broadcasts,
     });
     let manager = UdpManager::instance(true);
@@ -416,7 +418,7 @@ async fn main() {
             );
         }
     }
-    for (ep, tgt) in forward.iter().zip(forward_targets.iter()) {
+    for tgt in &forwarder.targets {
         let mut extras = Vec::new();
         if let Some(t) = tgt.ttl {
             extras.push(format!("ttl={t}"));
@@ -425,14 +427,9 @@ async fn main() {
             extras.push(format!("iface={i}"));
         }
         if extras.is_empty() {
-            epics_libcom_rs::stderr_println!("  forward → {}:{}", ep.ip, ep.port);
+            epics_libcom_rs::stderr_println!("  forward → {}", tgt.addr);
         } else {
-            epics_libcom_rs::stderr_println!(
-                "  forward → {}:{} [{}]",
-                ep.ip,
-                ep.port,
-                extras.join(" ")
-            );
+            epics_libcom_rs::stderr_println!("  forward → {} [{}]", tgt.addr, extras.join(" "));
         }
     }
 
@@ -576,69 +573,6 @@ mod tests {
     #[test]
     fn parse_endpoint_rejects_empty_iface() {
         assert!(parse_endpoint("224.1.1.1@", 5076).is_err());
-    }
-
-    fn fwd(ip: &str, ttl: Option<u32>, iface: Option<Ipv4Addr>) -> ForwardTarget {
-        ForwardTarget {
-            addr: SocketAddr::new(ip.parse().unwrap(), 5076),
-            ttl,
-            iface_v4: iface,
-        }
-    }
-
-    /// a unicast destination needs no multicast setsockopt.
-    #[test]
-    fn multicast_opts_none_for_unicast() {
-        assert_eq!(multicast_opts_for(&fwd("192.168.1.10", None, None)), None);
-        // An override on a unicast target is still irrelevant.
-        assert_eq!(
-            multicast_opts_for(&fwd("192.168.1.10", Some(64), None)),
-            None
-        );
-    }
-
-    /// a multicast destination WITH overrides reports them verbatim.
-    #[test]
-    fn multicast_opts_uses_override() {
-        let iface = Ipv4Addr::new(192, 168, 1, 5);
-        assert_eq!(
-            multicast_opts_for(&fwd("224.1.1.1", Some(32), Some(iface))),
-            Some((32, iface))
-        );
-    }
-
-    /// Regression: a multicast destination WITHOUT overrides must
-    /// still report the platform defaults (TTL 1, INADDR_ANY) so the
-    /// shared send socket is reset — it must NOT report `None`, which
-    /// would let a prior destination's TTL/IF bleed through.
-    #[test]
-    fn multicast_opts_resets_to_defaults_without_override() {
-        assert_eq!(
-            multicast_opts_for(&fwd("224.1.1.1", None, None)),
-            Some((1, Ipv4Addr::UNSPECIFIED))
-        );
-    }
-
-    /// mixed targets — an override target followed by a bare
-    /// multicast target — each resolve to independent option sets, so
-    /// forwarding to the bare target after the override target resets
-    /// the socket instead of inheriting TTL 32 / the override iface.
-    #[test]
-    fn multicast_opts_mixed_targets_do_not_bleed() {
-        let iface = Ipv4Addr::new(10, 0, 0, 1);
-        let with_override = fwd("239.0.0.1", Some(32), Some(iface));
-        let bare = fwd("239.0.0.2", None, None);
-
-        assert_eq!(
-            multicast_opts_for(&with_override),
-            Some((32, iface)),
-            "override target keeps its settings"
-        );
-        assert_eq!(
-            multicast_opts_for(&bare),
-            Some((1, Ipv4Addr::UNSPECIFIED)),
-            "bare target resets to defaults, not the prior target's 32/{iface}"
-        );
     }
 
     /// pvxs `mshim` clears the SEARCH `Unicast` flag for any destination

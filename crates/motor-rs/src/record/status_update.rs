@@ -137,7 +137,7 @@ impl MotorRecord {
         // C posts the change without MARKing M_UEIP, so no re-anchor.
         if self.conv.ueip == 1 && !msta.contains(MstaFlags::ENCODER_PRESENT) {
             self.conv.ueip = 0;
-            self.internal.ueip_posted = true;
+            self.internal.put_posted |= m::UEIP_POSTED;
         }
         let (old_rrbv, old_drbv, old_rbv) = (self.pos.rrbv, self.pos.drbv, self.pos.rbv);
         let (old_tdir, old_movn) = (self.stat.tdir, self.stat.movn);

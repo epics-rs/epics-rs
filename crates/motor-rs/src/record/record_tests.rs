@@ -8849,7 +8849,7 @@ const VELOCITY_FIELDS: [&str; 14] = [
     "JAR", "SBAK",
 ];
 
-fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u64) {
+fn velocity_state(r: &MotorRecord) -> ([f64; 14], AccsUsed, u128) {
     let v = r.vel();
     (
         [

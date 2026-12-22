@@ -83,13 +83,13 @@ enum ProcReason {
 
 /// One row per [`m`] bit: C `monitor()`'s `monitor_mask | DBE_VAL_LOG`
 /// posts, then the literal `DBE_VAL_LOG` ones.
-static MONITOR_POSTS: [(FieldIx, CyclePostMask); 64] =
+static MONITOR_POSTS: [(FieldIx, CyclePostMask); 77] =
     epics_base_rs::server::record::declared_post_table(
         dbd_generated::MOTOR_FIELDS,
         MONITOR_POSTS_NAMED,
     );
 
-const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
+const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 77] = {
     use CyclePostMask::{MonitorValueLog as M, ValueLog as L};
     [
         ("VAL", M),
@@ -156,6 +156,19 @@ const MONITOR_POSTS_NAMED: [(&str, CyclePostMask); 64] = {
         ("TWR", L),
         ("SYNC", L),
         ("RDBD", L),
+        ("VMAX", L),
+        ("S", L),
+        ("SMAX", L),
+        ("ACCL", L),
+        ("ACCS", L),
+        ("BVEL", L),
+        ("BACC", L),
+        ("HVEL", L),
+        ("JVEL", L),
+        ("SBAK", L),
+        ("SET", L),
+        ("FOFF", L),
+        ("URIP", L),
     ]
 };
 
@@ -714,6 +727,7 @@ impl MotorRecord {
         // The closing monitor() (747) moves MLST/ALST to the init readback.
         let _ = self.rbv_deadband();
         let _ = self.take_monitor_marks();
+        self.internal.put_posted = 0;
     }
 
     /// C `monitor()`'s RBV block (motorRecord.cc:3468-3507): the value and
@@ -753,9 +767,6 @@ impl MotorRecord {
         // UNMARKs (3510-3550).
         let lower = mmap & !(m::UPPER as u32) != 0 || nmap != 0;
         let mut bits = (u64::from(mmap) & m::MMAP | u64::from(nmap) << 32 & m::NMAP) & !m::RBV;
-        if std::mem::take(&mut self.internal.ueip_posted) {
-            bits |= m::UEIP_POSTED;
-        }
         let same = (self.conv.dir == MotorDir::POS) == (self.conv.mres >= 0.0);
         if bits & m::HLS != 0 {
             bits |= if same { m::RHLS } else { m::RLLS };
@@ -782,8 +793,8 @@ impl MotorRecord {
         let rbv_marked = self.internal.mmap & m::RBV as u32 != 0;
         let (value, archive) = self.rbv_deadband();
         let (marks, lower) = self.take_monitor_marks();
-        let literal = std::mem::take(&mut self.internal.put_posted) | marks & m::UEIP_POSTED;
-        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, u128::from(literal)) {
+        let literal = std::mem::take(&mut self.internal.put_posted);
+        for (ix, mask) in CycleMarks::of(&MONITOR_POSTS, literal) {
             debug_assert!(mask == CyclePostMask::ValueLog, "a literal post");
             post(ix, value_log);
         }
@@ -1135,7 +1146,7 @@ impl Record for MotorRecord {
     /// for `monitor()`.
     fn take_cycle_posted_fields(&mut self) -> CycleMarks {
         let bits = std::mem::take(&mut self.internal.put_posted);
-        CycleMarks::of(&MONITOR_POSTS, u128::from(bits))
+        CycleMarks::of(&MONITOR_POSTS, bits)
     }
 
     fn take_cycle_posted_value(&mut self) -> Option<(FieldIx, EventMask, EpicsValue)> {

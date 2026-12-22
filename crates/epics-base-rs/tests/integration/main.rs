@@ -1090,6 +1090,7 @@ mod transform_input_read_failure_zeroes;
 mod transform_ivla_do_nothing;
 mod transform_json_const_input_is_a_link;
 mod transform_la_lp_readback;
+mod transform_monitor_follows_its_outputs;
 mod transform_monitor_mask;
 mod transform_monitor_posts_from_its_own_copies;
 mod transform_non_finite_result_is_kept;

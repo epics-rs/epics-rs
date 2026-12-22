@@ -33,6 +33,7 @@ use std::sync::OnceLock;
 
 use tracing::level_filters::LevelFilter;
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::{Directive, ParseError};
 use tracing_subscriber::reload;
 
 /// Type alias for the reload handle. The first generic is the layer
@@ -61,10 +62,7 @@ static GLOBAL_HANDLE: OnceLock<FilterReloadHandle> = OnceLock::new();
 /// exported-but-empty `PVXS_LOG` does not shadow a real `EPICS_PVA_LOG`.
 /// Returns `None` when no source is set (callers default to `"info"`).
 ///
-/// Single owner for the env-source precedence: both [`init_filter`] and
-/// [`set_log_level`] read through here, so they cannot diverge on which
-/// variable wins.
-pub(crate) fn log_env_base() -> Option<String> {
+fn log_env_base() -> Option<String> {
     for key in ["PVXS_LOG", "EPICS_PVA_LOG", "RUST_LOG"] {
         if let Some(spec) = epics_base_rs::runtime::env::get_lossy(key) {
             if !spec.is_empty() {
@@ -163,27 +161,21 @@ pub fn set_log_filter(spec: &str) -> Result<(), LogFilterError> {
         .map_err(|e| LogFilterError::Reload(e.to_string()))
 }
 
-/// Set a single target's level. Mirrors pvxs `logger_level_set(name,
-/// Level)`. Internally builds an `EnvFilter` of the form
-/// `"<base>,<target>=<level>"` where `<base>` is the same env-derived
-/// spec [`init_filter`] seeds from (`log_env_base`: `PVXS_LOG`, then
-/// `EPICS_PVA_LOG`, then `RUST_LOG`), or `"info"` when none is set.
+/// Set a single target's level, as pvxs `logger_level_set(name, Level)`
+/// does: `target`'s level is added to the active filter, or replaced in it,
+/// and the rest of that filter stays.
 pub fn set_log_level(target: &str, level: LevelFilter) -> Result<(), LogFilterError> {
-    let base = log_env_base().unwrap_or_else(|| "info".to_string());
-    let level_str = match level {
-        LevelFilter::OFF => "off",
-        LevelFilter::ERROR => "error",
-        LevelFilter::WARN => "warn",
-        LevelFilter::INFO => "info",
-        LevelFilter::DEBUG => "debug",
-        LevelFilter::TRACE => "trace",
-    };
-    let spec = if base.is_empty() {
-        format!("{target}={level_str}")
-    } else {
-        format!("{base},{target}={level_str}")
-    };
-    set_log_filter(&spec)
+    let handle = GLOBAL_HANDLE.get().ok_or(LogFilterError::NoHandle)?;
+    let directive = level_directive(target, level)?;
+    handle
+        .modify(|filter| *filter = std::mem::take(filter).add_directive(directive))
+        .map_err(|e| LogFilterError::Reload(e.to_string()))
+}
+
+fn level_directive(target: &str, level: LevelFilter) -> Result<Directive, LogFilterError> {
+    format!("{target}={level}")
+        .parse()
+        .map_err(|e: ParseError| LogFilterError::Parse(e.to_string()))
 }
 
 /// Errors from [`set_log_filter`] / [`set_log_level`].
@@ -200,6 +192,40 @@ pub enum LogFilterError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tracing::Level;
+
+    /// Each level set stays until the same target is set again or the whole
+    /// filter is replaced.
+    #[test]
+    fn set_log_level_adds_to_the_active_filter() {
+        use tracing_subscriber::prelude::*;
+
+        if own_process::rerun_with_env(&[("PVXS_LOG", None), ("RUST_LOG", Some("warn"))]) {
+            return;
+        }
+        let (filter, handle) = init_filter();
+        tracing_subscriber::registry().with(filter).init();
+        set_global_handle(handle);
+        let debugs = || {
+            (
+                tracing::enabled!(target: "first", Level::DEBUG),
+                tracing::enabled!(target: "second", Level::DEBUG),
+                tracing::enabled!(target: "other", Level::INFO),
+            )
+        };
+        assert_eq!(debugs(), (false, false, false));
+
+        set_log_level("first", LevelFilter::DEBUG).unwrap();
+        set_log_level("second", LevelFilter::DEBUG).unwrap();
+        assert_eq!(debugs(), (true, true, false));
+
+        set_log_level("first", LevelFilter::WARN).unwrap();
+        assert_eq!(debugs(), (false, true, false));
+
+        set_log_filter("info").unwrap();
+        set_log_level("first", LevelFilter::DEBUG).unwrap();
+        assert_eq!(debugs(), (true, false, true));
+    }
 
     /// The log env base must read
     /// `PVXS_LOG` for pvxs `logger_config_env()` parity, with the documented

@@ -17,12 +17,14 @@ fn main() {
 
 #[cfg(procserv_host_platform)]
 mod app {
+    use std::ffi::OsString;
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::time::Duration;
 
-    use clap::Parser;
+    use clap::{CommandFactory, FromArgMatches, Parser};
 
+    use epics_base_rs::runtime::getopt::{Getopt, HasArg, OptName};
     use epics_tools_rs::procserv::{
         ProcServ, ProcServConfig,
         config::{ChildConfig, KeyBindings, ListenConfig, LoggingConfig},
@@ -251,9 +253,51 @@ mod app {
         #[arg(short = 'i', long = "ignore", value_name = "CHARS")]
         ignore: Option<String>,
 
-        /// Program to launch + its arguments. Everything after `--`.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
+        /// Program to launch and its arguments: the first argument that is
+        /// not an option, and everything after it. A `--` may stand in front.
+        #[arg(trailing_var_arg = true, required = true)]
         cmd: Vec<String>,
+    }
+
+    impl Args {
+        /// Reads `argv` as C's `getopt_long` does (procServ.cc:264): the
+        /// first argument that is not an option is the command, and what
+        /// follows an option that needs a value is that value, a leading `-`
+        /// or `=` included.
+        fn from_argv<I, T>(argv: I) -> Result<Self, clap::Error>
+        where
+            I: IntoIterator<Item = T>,
+            T: Into<OsString>,
+        {
+            let spec = Self::command().mut_args(|a| {
+                let hyphens_are_text = !a.is_positional() && has_arg(&a) == HasArg::Required;
+                a.allow_hyphen_values(hyphens_are_text)
+            });
+            let argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
+            let argv = Getopt {
+                has_arg: |name: OptName<'_>| {
+                    spec.get_arguments()
+                        .find(|a| match name {
+                            OptName::Short(letter) => a.get_short() == Some(letter),
+                            OptName::Long(name) => a.get_long() == Some(name),
+                        })
+                        .map(has_arg)
+                },
+                posixly_correct: true,
+            }
+            .respell(&argv);
+            Self::from_arg_matches(&spec.try_get_matches_from(argv)?)
+        }
+    }
+
+    fn has_arg(option: &clap::Arg) -> HasArg {
+        if !option.get_action().takes_values() {
+            HasArg::No
+        } else if option.get_num_args().is_some_and(|n| n.min_values() == 0) {
+            HasArg::Optional
+        } else {
+            HasArg::Required
+        }
     }
 
     /// Parse a `--ignore` value into the bytes to strip, applying C's
@@ -489,7 +533,7 @@ mod app {
     }
 
     pub fn entry() -> ExitCode {
-        let args = Args::parse();
+        let args = Args::from_argv(std::env::args_os()).unwrap_or_else(|e| e.exit());
 
         // C `inDebugMode`: `-d`/`--debug` OR a present `PROCSERV_DEBUG`
         // env var (procServ.cc:225,291-292). It raises the diagnostic
@@ -698,8 +742,7 @@ mod app {
         #[test]
         fn port_flag_is_repeatable_into_control_endpoints() {
             let args =
-                Args::try_parse_from(["procserv-rs", "-P", "4051", "-P", "4052", "/bin/echo"])
-                    .unwrap();
+                Args::from_argv(["procserv-rs", "-P", "4051", "-P", "4052", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.listen.control.len(), 2);
             assert_eq!(
@@ -717,13 +760,13 @@ mod app {
         /// (acceptFactory.cc:116,129).
         #[test]
         fn allow_binds_any_interface_and_honors_explicit_interface() {
-            let bare = Args::try_parse_from(["procserv-rs", "--allow", "-P", "4051", "/bin/echo"])
-                .unwrap();
+            let bare =
+                Args::from_argv(["procserv-rs", "--allow", "-P", "4051", "/bin/echo"]).unwrap();
             assert_eq!(
                 only_control_tcp(&build_config(bare).unwrap()),
                 "0.0.0.0:4051".parse().unwrap()
             );
-            let iface = Args::try_parse_from([
+            let iface = Args::from_argv([
                 "procserv-rs",
                 "--allow",
                 "-P",
@@ -741,8 +784,8 @@ mod app {
         /// binds loopback — C's `local ? INADDR_LOOPBACK : A.B.C.D`.
         #[test]
         fn interface_bind_forced_to_loopback_without_allow() {
-            let args = Args::try_parse_from(["procserv-rs", "-P", "192.168.1.5:4051", "/bin/echo"])
-                .unwrap();
+            let args =
+                Args::from_argv(["procserv-rs", "-P", "192.168.1.5:4051", "/bin/echo"]).unwrap();
             assert_eq!(
                 only_control_tcp(&build_config(args).unwrap()),
                 "127.0.0.1:4051".parse().unwrap()
@@ -754,7 +797,7 @@ mod app {
         /// surface.
         #[test]
         fn unix_endpoints_via_port_spec_and_unixpath() {
-            let spec = Args::try_parse_from([
+            let spec = Args::from_argv([
                 "procserv-rs",
                 "-P",
                 "unix:::0660:/run/ioc.sock",
@@ -771,9 +814,8 @@ mod app {
                 other => panic!("expected UNIX endpoint, got {other:?}"),
             }
 
-            let path =
-                Args::try_parse_from(["procserv-rs", "--unixpath", "/run/ioc.sock", "/bin/echo"])
-                    .unwrap();
+            let path = Args::from_argv(["procserv-rs", "--unixpath", "/run/ioc.sock", "/bin/echo"])
+                .unwrap();
             let cfg = build_config(path).unwrap();
             match &cfg.listen.control[0] {
                 Endpoint::Unix(u) => {
@@ -788,7 +830,7 @@ mod app {
         /// `-P` first then the unix path (the build order).
         #[test]
         fn port_and_unixpath_combine_into_two_control_endpoints() {
-            let args = Args::try_parse_from([
+            let args = Args::from_argv([
                 "procserv-rs",
                 "-P",
                 "4051",
@@ -810,8 +852,7 @@ mod app {
         /// `exit(1)` on a bad spec (acceptFactory.cc:147-148).
         #[test]
         fn bad_endpoint_spec_is_a_build_error() {
-            let args =
-                Args::try_parse_from(["procserv-rs", "-P", "not-a-port", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "-P", "not-a-port", "/bin/echo"]).unwrap();
             let err = build_config(args).unwrap_err();
             assert!(err.contains("Invalid socket spec"), "{err}");
         }
@@ -821,7 +862,7 @@ mod app {
         /// matching C procServ (processFactory.cc:48-56, procServ.cc:599).
         #[test]
         fn max_restarts_defaults_to_unlimited() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.restart.max_restarts, u32::MAX);
         }
@@ -831,7 +872,7 @@ mod app {
         /// port must default it enabled, not `None`.
         #[test]
         fn quit_key_defaults_to_ctrl_q() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.keys.quit, Some(0x11));
         }
@@ -840,13 +881,13 @@ mod app {
         /// rejected wrappers passing them under clap previously).
         #[test]
         fn debug_and_quiet_flags_parse() {
-            let d = Args::try_parse_from(["procserv-rs", "-d", "/bin/echo"]).unwrap();
+            let d = Args::from_argv(["procserv-rs", "-d", "/bin/echo"]).unwrap();
             assert!(d.debug && !d.quiet);
-            let d_long = Args::try_parse_from(["procserv-rs", "--debug", "/bin/echo"]).unwrap();
+            let d_long = Args::from_argv(["procserv-rs", "--debug", "/bin/echo"]).unwrap();
             assert!(d_long.debug);
-            let q = Args::try_parse_from(["procserv-rs", "-q", "/bin/echo"]).unwrap();
+            let q = Args::from_argv(["procserv-rs", "-q", "/bin/echo"]).unwrap();
             assert!(q.quiet && !q.debug);
-            let q_long = Args::try_parse_from(["procserv-rs", "--quiet", "/bin/echo"]).unwrap();
+            let q_long = Args::from_argv(["procserv-rs", "--quiet", "/bin/echo"]).unwrap();
             assert!(q_long.quiet);
         }
 
@@ -855,9 +896,9 @@ mod app {
         /// exactly like `-f`.
         #[test]
         fn debug_forces_foreground() {
-            let plain = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let plain = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             assert!(!build_config(plain).unwrap().foreground);
-            let dbg = Args::try_parse_from(["procserv-rs", "-d", "/bin/echo"]).unwrap();
+            let dbg = Args::from_argv(["procserv-rs", "-d", "/bin/echo"]).unwrap();
             assert!(build_config(dbg).unwrap().foreground);
         }
 
@@ -887,13 +928,88 @@ mod app {
             assert_eq!(resolve_pidfile(Some(PathBuf::from("")), None), None);
         }
 
+        #[test]
+        fn the_command_starts_at_the_first_argument_that_is_not_an_option() {
+            for (argv, cmd) in [
+                (&["-f", "ioc", "a"][..], &["ioc", "a"][..]),
+                (
+                    &["ioc", "-f", "-P", "5", "--bogus", "-k=", "-h"],
+                    &["ioc", "-f", "-P", "5", "--bogus", "-k=", "-h"],
+                ),
+                (&["ioc", "--", "a"], &["ioc", "--", "a"]),
+                (&["-f", "--", "ioc", "--", "a"], &["ioc", "--", "a"]),
+                (&["--", "-ioc", "-f"], &["-ioc", "-f"]),
+                (&["-S", "ioc", "-f"], &["ioc", "-f"]),
+            ] {
+                let args = Args::from_argv(["procserv-rs"].iter().chain(argv)).unwrap();
+                assert_eq!(args.cmd, cmd, "{argv:?}");
+            }
+        }
+
+        #[test]
+        fn an_option_procserv_does_not_have_is_refused_not_run_as_the_command() {
+            for option in ["-Z", "--bogus", "-fZ", "--bogus=1"] {
+                let refused = Args::from_argv(["procserv-rs", "-P", "0", option, "ioc"]);
+                assert_eq!(
+                    refused.unwrap_err().kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{option}"
+                );
+            }
+        }
+
+        #[test]
+        fn an_option_s_value_is_what_stands_there_attached_or_not() {
+            let args = Args::from_argv([
+                "procserv-rs",
+                "-fP4051",
+                "-S=%c",
+                "-n=x",
+                "-k=",
+                "-L-",
+                "-C",
+                "-1",
+                "-i",
+                "--",
+                "ioc",
+                "a",
+            ])
+            .unwrap();
+            assert!(args.foreground);
+            assert_eq!(args.port, ["4051"]);
+            assert_eq!(args.logstamp, Some(Some("%c".into())));
+            assert_eq!(args.name.as_deref(), Some("=x"));
+            assert_eq!(args.killcmd.as_deref(), Some("="));
+            assert_eq!(args.logfile, Some(PathBuf::from("-")));
+            assert_eq!(args.coresize, Some(-1));
+            assert_eq!(args.ignore.as_deref(), Some("--"));
+            assert_eq!(args.cmd, ["ioc", "a"]);
+        }
+
+        #[test]
+        fn letters_after_the_log_stamp_s_are_options_unless_an_equals_sign_follows_it() {
+            for (argv, port, name, stamp) in [
+                (&["-SP", "4051"][..], "4051", None, None),
+                (&["-Sn", "nm", "-P", "4051"], "4051", Some("nm"), None),
+                (&["-fSP4051"], "4051", None, None),
+                (&["-fS=Pn", "-P", "4051"], "4051", None, Some("Pn")),
+            ] {
+                let argv = ["procserv-rs"].iter().chain(argv).chain(&["ioc", "-S"]);
+                let args = Args::from_argv(argv.clone()).unwrap();
+                assert_eq!(args.port, [port], "{argv:?}");
+                assert_eq!(args.name.as_deref(), name, "{argv:?}");
+                assert_eq!(args.logstamp, Some(stamp.map(String::from)), "{argv:?}");
+                assert_eq!(args.cmd, ["ioc", "-S"], "{argv:?}");
+            }
+        }
+
         /// With no `-n`, C sets `childName == command` (the whole argv
         /// string), so the display name must default to the full program
         /// path — not its basename — and stay equal to the command
         /// (procServ.cc:455-457).
         #[test]
         fn child_name_defaults_to_whole_command_not_basename() {
-            let args = Args::try_parse_from(["procserv-rs", "/opt/ioc/st.cmd"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/opt/ioc/st.cmd"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.name, "/opt/ioc/st.cmd");
             assert_eq!(cfg.child.name, cfg.child.program.display().to_string());
@@ -926,8 +1042,7 @@ mod app {
         /// holds only the operator's bytes here.
         #[test]
         fn ignore_flag_populates_explicit_child_ignore_chars() {
-            let args =
-                Args::try_parse_from(["procserv-rs", "--ignore", "^X", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "--ignore", "^X", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.ignore_chars, vec![0x18]);
         }
@@ -940,7 +1055,7 @@ mod app {
         /// that dies post-fork after the parent already wrote the pidfile.
         #[test]
         fn no_control_endpoint_is_rejected_by_validate() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert!(
                 cfg.listen.control.is_empty(),
@@ -955,7 +1070,7 @@ mod app {
         /// No `--killsig` → C default SIGKILL (procServ.cc:71).
         #[test]
         fn killsig_defaults_to_sigkill() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.kill_signal, libc::SIGKILL);
         }
@@ -964,8 +1079,7 @@ mod app {
         /// a graceful IOC shutdown), the use case config.rs documents.
         #[test]
         fn killsig_sets_signal_number() {
-            let args =
-                Args::try_parse_from(["procserv-rs", "--killsig", "2", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "--killsig", "2", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.kill_signal, 2);
         }
@@ -973,7 +1087,7 @@ mod app {
         /// `-K` is the convenience short for `--killsig`.
         #[test]
         fn killsig_short_flag_is_accepted() {
-            let args = Args::try_parse_from(["procserv-rs", "-K", "15", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "-K", "15", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.kill_signal, 15);
         }
@@ -982,8 +1096,7 @@ mod app {
         /// (C `i < 32` gate, procServ.cc:348-354).
         #[test]
         fn killsig_above_31_falls_back_to_default() {
-            let args =
-                Args::try_parse_from(["procserv-rs", "--killsig", "99", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "--killsig", "99", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.kill_signal, libc::SIGKILL);
         }
@@ -992,7 +1105,7 @@ mod app {
         /// procServ.cc:347): `--killsig=-2` → 2.
         #[test]
         fn killsig_negative_is_abs() {
-            let args = Args::try_parse_from(["procserv-rs", "--killsig=-2", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "--killsig=-2", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.kill_signal, 2);
         }
@@ -1020,7 +1133,7 @@ mod app {
         /// is given.
         #[test]
         fn command_keys_default_to_c_values() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.keys.kill, Some(0x18));
             assert_eq!(cfg.keys.toggle_restart, Some(0x14));
@@ -1031,12 +1144,11 @@ mod app {
         /// disables the key (C getOptionChar → 0 → nz → None).
         #[test]
         fn killcmd_parses_caret_and_disable() {
-            let caret =
-                Args::try_parse_from(["procserv-rs", "--killcmd", "^X", "/bin/echo"]).unwrap();
+            let caret = Args::from_argv(["procserv-rs", "--killcmd", "^X", "/bin/echo"]).unwrap();
             assert_eq!(build_config(caret).unwrap().keys.kill, Some(0x18));
-            let bare = Args::try_parse_from(["procserv-rs", "-k", "q", "/bin/echo"]).unwrap();
+            let bare = Args::from_argv(["procserv-rs", "-k", "q", "/bin/echo"]).unwrap();
             assert_eq!(build_config(bare).unwrap().keys.kill, Some(b'q'));
-            let off = Args::try_parse_from(["procserv-rs", "--killcmd=", "/bin/echo"]).unwrap();
+            let off = Args::from_argv(["procserv-rs", "--killcmd=", "/bin/echo"]).unwrap();
             assert_eq!(build_config(off).unwrap().keys.kill, None);
         }
 
@@ -1044,10 +1156,10 @@ mod app {
         /// sets the toggle-restart key.
         #[test]
         fn autorestartcmd_sets_toggle_key() {
-            let long = Args::try_parse_from(["procserv-rs", "--autorestartcmd", "^G", "/bin/echo"])
-                .unwrap();
+            let long =
+                Args::from_argv(["procserv-rs", "--autorestartcmd", "^G", "/bin/echo"]).unwrap();
             assert_eq!(build_config(long).unwrap().keys.toggle_restart, Some(0x07));
-            let short = Args::try_parse_from(["procserv-rs", "-T", "x", "/bin/echo"]).unwrap();
+            let short = Args::from_argv(["procserv-rs", "-T", "x", "/bin/echo"]).unwrap();
             assert_eq!(build_config(short).unwrap().keys.toggle_restart, Some(b'x'));
         }
 
@@ -1055,10 +1167,9 @@ mod app {
         /// notation; `^G` → 0x07 (a real control char in the A–Z range).
         #[test]
         fn logoutcmd_enables_logout_key() {
-            let args =
-                Args::try_parse_from(["procserv-rs", "--logoutcmd", "^G", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "--logoutcmd", "^G", "/bin/echo"]).unwrap();
             assert_eq!(build_config(args).unwrap().keys.logout, Some(0x07));
-            let short = Args::try_parse_from(["procserv-rs", "-x", "z", "/bin/echo"]).unwrap();
+            let short = Args::from_argv(["procserv-rs", "-x", "z", "/bin/echo"]).unwrap();
             assert_eq!(build_config(short).unwrap().keys.logout, Some(b'z'));
         }
 
@@ -1068,7 +1179,7 @@ mod app {
         /// must now parse to the same config as the long forms.
         #[test]
         fn c_faithful_short_aliases_parse() {
-            let short = Args::try_parse_from([
+            let short = Args::from_argv([
                 "procserv-rs",
                 "-c",
                 "/work",
@@ -1085,7 +1196,7 @@ mod app {
             assert_eq!(cfg.child.name, "myioc");
 
             // The long forms still produce the identical config.
-            let long = Args::try_parse_from([
+            let long = Args::from_argv([
                 "procserv-rs",
                 "--chdir",
                 "/work",
@@ -1111,7 +1222,7 @@ mod app {
         /// pidfile — the inverse of the old port-on-`-p` assignment.
         #[test]
         fn short_p_is_pidfile_and_short_uppercase_p_is_port() {
-            let args = Args::try_parse_from([
+            let args = Args::from_argv([
                 "procserv-rs",
                 "-P",
                 "4051",
@@ -1130,8 +1241,7 @@ mod app {
         /// the pidfile path and leave the control endpoints empty.
         #[test]
         fn short_p_does_not_set_the_port() {
-            let args =
-                Args::try_parse_from(["procserv-rs", "-p", "/run/ioc.pid", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "-p", "/run/ioc.pid", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert!(cfg.listen.control.is_empty());
             assert_eq!(cfg.logging.pid_path, Some(PathBuf::from("/run/ioc.pid")));
@@ -1141,7 +1251,7 @@ mod app {
         /// (C default `childExec = command`, procServ.cc:461).
         #[test]
         fn exec_absent_runs_the_command_itself() {
-            let args = Args::try_parse_from(["procserv-rs", "/opt/ioc/st.cmd"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/opt/ioc/st.cmd"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.child_exec, None);
             assert_eq!(cfg.child.program, PathBuf::from("/opt/ioc/st.cmd"));
@@ -1152,7 +1262,7 @@ mod app {
         /// (C `childExec`, procServ.cc:295-296,459-462).
         #[test]
         fn exec_overrides_exec_target_only() {
-            let args = Args::try_parse_from([
+            let args = Args::from_argv([
                 "procserv-rs",
                 "--exec",
                 "/usr/bin/softIoc",
@@ -1173,7 +1283,7 @@ mod app {
         /// procServ.cc:58).
         #[test]
         fn restart_mode_defaults_to_on_exit() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.restart_mode, RestartMode::OnExit);
         }
@@ -1182,13 +1292,12 @@ mod app {
         /// procServ.cc:369-371): server stays up, child not relaunched.
         #[test]
         fn noautorestart_starts_in_disabled_mode() {
-            let long =
-                Args::try_parse_from(["procserv-rs", "--noautorestart", "/bin/echo"]).unwrap();
+            let long = Args::from_argv(["procserv-rs", "--noautorestart", "/bin/echo"]).unwrap();
             assert_eq!(
                 build_config(long).unwrap().restart_mode,
                 RestartMode::Disabled
             );
-            let short = Args::try_parse_from(["procserv-rs", "-N", "/bin/echo"]).unwrap();
+            let short = Args::from_argv(["procserv-rs", "-N", "/bin/echo"]).unwrap();
             assert_eq!(
                 build_config(short).unwrap().restart_mode,
                 RestartMode::Disabled
@@ -1199,12 +1308,12 @@ mod app {
         /// procServ.cc:373-375): server exits when the child exits.
         #[test]
         fn oneshot_starts_in_oneshot_mode() {
-            let long = Args::try_parse_from(["procserv-rs", "--oneshot", "/bin/echo"]).unwrap();
+            let long = Args::from_argv(["procserv-rs", "--oneshot", "/bin/echo"]).unwrap();
             assert_eq!(
                 build_config(long).unwrap().restart_mode,
                 RestartMode::OneShot
             );
-            let short = Args::try_parse_from(["procserv-rs", "-o", "/bin/echo"]).unwrap();
+            let short = Args::from_argv(["procserv-rs", "-o", "/bin/echo"]).unwrap();
             assert_eq!(
                 build_config(short).unwrap().restart_mode,
                 RestartMode::OneShot
@@ -1215,7 +1324,7 @@ mod app {
         /// the two modes set the same C `restartMode` field.
         #[test]
         fn noautorestart_and_oneshot_conflict() {
-            let res = Args::try_parse_from(["procserv-rs", "-N", "-o", "/bin/echo"]);
+            let res = Args::from_argv(["procserv-rs", "-N", "-o", "/bin/echo"]);
             assert!(res.is_err(), "-N and -o must conflict");
         }
 
@@ -1223,7 +1332,7 @@ mod app {
         /// stays false, procServ.cc:72).
         #[test]
         fn coresize_absent_leaves_core_limit_untouched() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.core_size, None);
         }
@@ -1232,12 +1341,12 @@ mod app {
         /// convenience short. Zero is a valid limit (disable core dumps).
         #[test]
         fn coresize_nonnegative_sets_limit() {
-            let args = Args::try_parse_from(["procserv-rs", "--coresize", "1048576", "/bin/echo"])
-                .unwrap();
+            let args =
+                Args::from_argv(["procserv-rs", "--coresize", "1048576", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.core_size, Some(1_048_576));
 
-            let zero = Args::try_parse_from(["procserv-rs", "-C", "0", "/bin/echo"]).unwrap();
+            let zero = Args::from_argv(["procserv-rs", "-C", "0", "/bin/echo"]).unwrap();
             assert_eq!(build_config(zero).unwrap().child.core_size, Some(0));
         }
 
@@ -1245,7 +1354,7 @@ mod app {
         /// procServ.cc:281-284), leaving the inherited limit untouched.
         #[test]
         fn coresize_negative_is_inert() {
-            let args = Args::try_parse_from(["procserv-rs", "--coresize=-1", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "--coresize=-1", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.core_size, None);
         }
@@ -1254,7 +1363,7 @@ mod app {
         #[test]
         fn child_name_honors_explicit_name() {
             let args =
-                Args::try_parse_from(["procserv-rs", "--name", "ioc", "/opt/ioc/st.cmd"]).unwrap();
+                Args::from_argv(["procserv-rs", "--name", "ioc", "/opt/ioc/st.cmd"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.child.name, "ioc");
         }
@@ -1264,7 +1373,7 @@ mod app {
         /// disconnect a client on `0x1d`, a byte many telnet clients send.
         #[test]
         fn logout_key_disabled_by_default() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.keys.logout, None);
         }
@@ -1273,7 +1382,7 @@ mod app {
         #[test]
         fn max_restarts_opt_in_is_honored() {
             let args =
-                Args::try_parse_from(["procserv-rs", "--max-restarts", "5", "/bin/echo"]).unwrap();
+                Args::from_argv(["procserv-rs", "--max-restarts", "5", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.restart.max_restarts, 5);
         }
@@ -1283,8 +1392,7 @@ mod app {
         /// port's localhost default.
         #[test]
         fn log_port_binds_all_interfaces_by_default() {
-            let args =
-                Args::try_parse_from(["procserv-rs", "--logport", "7000", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "--logport", "7000", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(
                 as_tcp(cfg.listen.log.as_ref().unwrap()),
@@ -1295,7 +1403,7 @@ mod app {
         /// `--restrict` flips the log port to localhost-only (C 'R').
         #[test]
         fn restrict_binds_log_port_to_localhost() {
-            let args = Args::try_parse_from([
+            let args = Args::from_argv([
                 "procserv-rs",
                 "--logport",
                 "7000",
@@ -1313,7 +1421,7 @@ mod app {
         /// No `--logstamp` → unstamped log (C `stampLog` defaults false).
         #[test]
         fn logstamp_absent_is_unstamped_by_default() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert!(!cfg.logging.stamp_log);
         }
@@ -1323,7 +1431,7 @@ mod app {
         /// (C 'S' with no optarg, procServ.cc:307-311,464-468).
         #[test]
         fn logstamp_flag_enables_stamping_with_default_format() {
-            let args = Args::try_parse_from(["procserv-rs", "--logstamp", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "--logstamp", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert!(cfg.logging.stamp_log);
             assert_eq!(cfg.logging.stamp_format, "[%c] ");
@@ -1334,7 +1442,7 @@ mod app {
         #[test]
         fn logstamp_with_value_sets_raw_format() {
             let args =
-                Args::try_parse_from(["procserv-rs", "--logstamp=%H:%M:%S ", "/bin/echo"]).unwrap();
+                Args::from_argv(["procserv-rs", "--logstamp=%H:%M:%S ", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert!(cfg.logging.stamp_log);
             assert_eq!(cfg.logging.stamp_format, "%H:%M:%S ");
@@ -1343,7 +1451,7 @@ mod app {
         /// No `--timefmt` → C's default timeFormat "%c" (procServ.cc:80).
         #[test]
         fn timefmt_absent_uses_c_default() {
-            let args = Args::try_parse_from(["procserv-rs", "/bin/echo"]).unwrap();
+            let args = Args::from_argv(["procserv-rs", "/bin/echo"]).unwrap();
             let cfg = build_config(args).unwrap();
             assert_eq!(cfg.logging.time_format, "%c");
         }
@@ -1353,7 +1461,7 @@ mod app {
         /// "[" + timeFormat + "] ".
         #[test]
         fn timefmt_sets_banner_and_rebases_default_stamp() {
-            let args = Args::try_parse_from([
+            let args = Args::from_argv([
                 "procserv-rs",
                 "--timefmt",
                 "%H:%M",
@@ -1370,7 +1478,7 @@ mod app {
         /// timefmt-derived default stamp (C uses the optarg verbatim).
         #[test]
         fn logstamp_value_overrides_timefmt_derived_stamp() {
-            let args = Args::try_parse_from([
+            let args = Args::from_argv([
                 "procserv-rs",
                 "--timefmt",
                 "%H:%M",

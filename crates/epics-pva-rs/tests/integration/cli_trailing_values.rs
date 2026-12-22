@@ -17,7 +17,7 @@ fn string_value(text: &str) -> PvField {
     PvField::Structure(s)
 }
 
-async fn pvput(server: SocketAddr, args: Vec<String>) -> (String, String, i32) {
+pub(super) async fn pvput(server: SocketAddr, args: Vec<String>) -> (String, String, i32) {
     let out = tokio::task::spawn_blocking(move || {
         own_process::command(env!("CARGO_BIN_EXE_pvput-rs"))
             .args(&args)

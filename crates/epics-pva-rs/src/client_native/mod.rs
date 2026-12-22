@@ -24,6 +24,7 @@ pub mod context;
 pub(crate) mod monitor_queue;
 pub mod operation;
 pub mod ops_v2;
+mod pvput_text;
 // `search` is the legacy standalone search path. It waits on a reactor, and
 // `exec_backend` has none, also on a host build with
 // `EPICS_RS_BUILD_EXEC_BACKEND=thread`.
@@ -65,6 +66,7 @@ mod seam_guard {
         ("monitor_queue.rs", "impl MonitorBacklog"),
         ("operation.rs", "impl<T: Send + 'static> PvaOperation<T>"),
         ("ops_v2.rs", "impl SubscriptionHandle"),
+        ("pvput_text.rs", "fn parse_to_pod"),
         ("search.rs", "pub async fn search"),
         ("search_engine.rs", "async fn run_engine"),
         ("server_conn.rs", "impl ServerConn"),

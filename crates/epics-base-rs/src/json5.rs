@@ -246,6 +246,64 @@ impl fmt::Display for Value {
     }
 }
 
+/// A [`Value`] whose numbers are `N`: their text, from [`parse_as_written`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum Tree<N> {
+    Null,
+    Bool(bool),
+    Number(N),
+    String(String),
+    Array(Vec<Tree<N>>),
+    Object(Vec<(String, Tree<N>)>),
+}
+
+impl<N> Tree<N> {
+    pub fn as_array(&self) -> Option<&[Tree<N>]> {
+        match self {
+            Self::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    pub fn as_object(&self) -> Option<&[(String, Tree<N>)]> {
+        match self {
+            Self::Object(members) => Some(members),
+            _ => None,
+        }
+    }
+}
+
+impl<N: fmt::Display> fmt::Display for Tree<N> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Null => f.write_str("null"),
+            Self::Bool(b) => write!(f, "{b}"),
+            Self::Number(n) => write!(f, "{n}"),
+            Self::String(s) => write!(f, "{}", serde_json::Value::from(s.as_str())),
+            Self::Array(items) => {
+                f.write_str("[")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("]")
+            }
+            Self::Object(members) => {
+                f.write_str("{")?;
+                for (i, (key, value)) in members.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(",")?;
+                    }
+                    write!(f, "{}:{value}", serde_json::Value::from(key.as_str()))?;
+                }
+                f.write_str("}")
+            }
+        }
+    }
+}
+
 /// Why [`parse`] refused a text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseError(String);
@@ -268,8 +326,78 @@ impl From<Json5Error> for ParseError {
 /// [`relaxed_to_strict`] accepts it, but losslessly: a non-finite number is
 /// kept, where the strict text can only say `null`.
 pub fn parse(src: &str) -> Result<Value, ParseError> {
+    let tree = parse_with(src, |reader, token| {
+        Ok(match token {
+            "NaN" => Number::Float(f64::NAN),
+            "Infinity" => Number::Float(f64::INFINITY),
+            "-Infinity" => Number::Float(f64::NEG_INFINITY),
+            // yajl types a number by its token, and refuses an integer past
+            // `long long` (`yajl_lex.c:497-523`, `yajl_parser.c:318-328`).
+            _ => {
+                let n: serde_json::Number = serde_json::from_str(token)
+                    .map_err(|e| ParseError(format!("invalid number: {e}")))?;
+                if token.contains(['.', 'e', 'E']) {
+                    Number::Float(n.as_f64().unwrap_or(f64::NAN))
+                } else {
+                    Number::Int(
+                        token
+                            .parse()
+                            .map_err(|_| reader.error("integer overflow"))?,
+                    )
+                }
+            }
+        })
+    })?;
+    Ok(value(tree))
+}
+
+fn value(tree: Tree<Number>) -> Value {
+    match tree {
+        Tree::Null => Value::Null,
+        Tree::Bool(b) => Value::Bool(b),
+        Tree::Number(n) => Value::Number(n),
+        Tree::String(s) => Value::String(s),
+        Tree::Array(items) => Value::Array(items.into_iter().map(value).collect()),
+        Tree::Object(members) => {
+            Value::Object(members.into_iter().map(|(k, v)| (k, value(v))).collect())
+        }
+    }
+}
+
+/// [`parse`], with every number left as text for its reader to convert: its
+/// strict-JSON spelling (a hexadecimal one in decimal), `NaN`, `Infinity` or
+/// `-Infinity`. None is refused for its size.
+pub fn parse_as_written(src: &str) -> Result<Tree<String>, ParseError> {
+    parse_with(src, |reader, token| {
+        if token.ends_with(['N', 'y']) || is_strict_number(token) {
+            Ok(token.to_string())
+        } else {
+            Err(reader.error("invalid number"))
+        }
+    })
+}
+
+/// JSON's number grammar (RFC 8259, section 6).
+fn is_strict_number(token: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let token = token.strip_prefix('-').unwrap_or(token);
+    let (mantissa, exponent) = token.split_once(['e', 'E']).unwrap_or((token, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, "0"));
+    digits(whole)
+        && (whole == "0" || !whole.starts_with('0'))
+        && digits(fraction)
+        && digits(exponent.strip_prefix(['+', '-']).unwrap_or(exponent))
+}
+
+type ReadNumber<N> = fn(&Reader<'_, N>, &str) -> Result<N, ParseError>;
+
+fn parse_with<N>(src: &str, number: ReadNumber<N>) -> Result<Tree<N>, ParseError> {
     let text = rewrite_tokens(&strip_comments(src)?, NonFinite::Spelled);
-    let mut reader = Reader { text: &text, at: 0 };
+    let mut reader = Reader {
+        text: &text,
+        at: 0,
+        number,
+    };
     let value = reader.value(0)?;
     reader.skip_ws();
     if reader.at < text.len() {
@@ -285,13 +413,14 @@ const MAX_DEPTH: usize = 128;
 /// Reads the rewriter's strict text, in which a non-finite number is
 /// spelled. Strings and finite numbers are each one token `serde_json`
 /// reads; this walks only the structure between them.
-struct Reader<'a> {
+struct Reader<'a, N> {
     text: &'a str,
     at: usize,
+    number: ReadNumber<N>,
 }
 
-impl Reader<'_> {
-    fn value(&mut self, depth: usize) -> Result<Value, ParseError> {
+impl<N> Reader<'_, N> {
+    fn value(&mut self, depth: usize) -> Result<Tree<N>, ParseError> {
         if depth > MAX_DEPTH {
             return Err(self.error("recursion limit exceeded"));
         }
@@ -299,19 +428,19 @@ impl Reader<'_> {
         match self.peek() {
             Some(b'{') => self.object(depth),
             Some(b'[') => self.array(depth),
-            Some(b'"') => self.string().map(Value::String),
+            Some(b'"') => self.string().map(Tree::String),
             Some(b'-' | b'0'..=b'9') => self.number(),
             Some(c) if is_ident_start_byte(c) => self.word(),
             _ => Err(self.error("expected value")),
         }
     }
 
-    fn object(&mut self, depth: usize) -> Result<Value, ParseError> {
+    fn object(&mut self, depth: usize) -> Result<Tree<N>, ParseError> {
         self.at += 1;
-        let mut members: Vec<(String, Value)> = Vec::new();
+        let mut members: Vec<(String, Tree<N>)> = Vec::new();
         self.skip_ws();
         if self.eat(b'}') {
-            return Ok(Value::Object(members));
+            return Ok(Tree::Object(members));
         }
         loop {
             self.skip_ws();
@@ -326,7 +455,7 @@ impl Reader<'_> {
             members.push((key, self.value(depth + 1)?));
             self.skip_ws();
             if self.eat(b'}') {
-                return Ok(Value::Object(members));
+                return Ok(Tree::Object(members));
             }
             if !self.eat(b',') {
                 return Err(self.error("expected ',' or '}'"));
@@ -334,18 +463,18 @@ impl Reader<'_> {
         }
     }
 
-    fn array(&mut self, depth: usize) -> Result<Value, ParseError> {
+    fn array(&mut self, depth: usize) -> Result<Tree<N>, ParseError> {
         self.at += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.eat(b']') {
-            return Ok(Value::Array(items));
+            return Ok(Tree::Array(items));
         }
         loop {
             items.push(self.value(depth + 1)?);
             self.skip_ws();
             if self.eat(b']') {
-                return Ok(Value::Array(items));
+                return Ok(Tree::Array(items));
             }
             if !self.eat(b',') {
                 return Err(self.error("expected ',' or ']'"));
@@ -367,42 +496,32 @@ impl Reader<'_> {
         serde_json::from_str(&self.text[start..self.at]).map_err(|e| ParseError(e.to_string()))
     }
 
-    fn number(&mut self) -> Result<Value, ParseError> {
-        if self.text[self.at..].starts_with("-Infinity") {
-            self.at += "-Infinity".len();
-            return Ok(Value::Number(Number::Float(f64::NEG_INFINITY)));
-        }
+    fn number(&mut self) -> Result<Tree<N>, ParseError> {
         let b = self.text.as_bytes();
         let start = self.at;
-        while self.at < b.len()
-            && matches!(b[self.at], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
-        {
-            self.at += 1;
-        }
-        let token = &self.text[start..self.at];
-        let n: serde_json::Number =
-            serde_json::from_str(token).map_err(|e| ParseError(format!("invalid number: {e}")))?;
-        // yajl types a number by its token, and refuses an integer past
-        // `long long` (`yajl_lex.c:497-523`, `yajl_parser.c:318-328`).
-        Ok(Value::Number(if token.contains(['.', 'e', 'E']) {
-            Number::Float(n.as_f64().unwrap_or(f64::NAN))
+        if self.text[start..].starts_with("-Infinity") {
+            self.at += "-Infinity".len();
         } else {
-            Number::Int(token.parse().map_err(|_| self.error("integer overflow"))?)
-        }))
+            while self.at < b.len()
+                && matches!(b[self.at], b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E')
+            {
+                self.at += 1;
+            }
+        }
+        (self.number)(self, &self.text[start..self.at]).map(Tree::Number)
     }
 
-    fn word(&mut self) -> Result<Value, ParseError> {
+    fn word(&mut self) -> Result<Tree<N>, ParseError> {
         let b = self.text.as_bytes();
         let start = self.at;
         while self.at < b.len() && is_ident_continue_byte(b[self.at]) {
             self.at += 1;
         }
         Ok(match &self.text[start..self.at] {
-            "null" => Value::Null,
-            "true" => Value::Bool(true),
-            "false" => Value::Bool(false),
-            "NaN" => Value::Number(Number::Float(f64::NAN)),
-            "Infinity" => Value::Number(Number::Float(f64::INFINITY)),
+            "null" => Tree::Null,
+            "true" => Tree::Bool(true),
+            "false" => Tree::Bool(false),
+            token @ ("NaN" | "Infinity") => Tree::Number((self.number)(self, token)?),
             _ => {
                 self.at = start;
                 return Err(self.error("expected value"));
@@ -1149,6 +1268,45 @@ mod tests {
         assert_eq!(items[5], Value::Number(Number::Int(1)));
         assert_eq!(items[6], Value::Number(Number::Int(16)));
         assert_eq!(items[7], Value::Number(Number::Float(2.5)));
+    }
+
+    /// A number neither `i64` nor `f64` holds keeps its digits; one no
+    /// grammar takes is still refused.
+    #[test]
+    fn parse_as_written_keeps_a_number_s_text() {
+        use super::{Tree, parse_as_written};
+        let v = parse_as_written(
+            "[18446744073709551615, 1e999, 1e-400, 9007199254740993.0, +.5, 5., -0x10, NaN, \
+             -Infinity, 1E+3]",
+        )
+        .unwrap();
+        let texts: Vec<&str> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| match n {
+                Tree::Number(text) => text.as_str(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "18446744073709551615",
+                "1e999",
+                "1e-400",
+                "9007199254740993.0",
+                "0.5",
+                "5.0",
+                "-16",
+                "NaN",
+                "-Infinity",
+                "1E+3",
+            ]
+        );
+        for refused in ["010", "1e", "1.5.2", "1-2", "-", "1e5e5"] {
+            assert!(parse_as_written(refused).is_err(), "{refused}");
+        }
     }
 
     /// `parse` reads the dialect `relaxed_to_strict` rewrites, and refuses

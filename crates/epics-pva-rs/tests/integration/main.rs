@@ -52,6 +52,7 @@ mod cli_delta_marks;
 mod cli_missing_pv_name_exit;
 mod cli_output_mode;
 mod cli_pvlist_bad_server;
+mod cli_pvput_out_of_range;
 mod cli_timeout_text;
 mod cli_tls_keychain;
 mod cli_trailing_values;

@@ -516,6 +516,7 @@ async fn run_ca_gateway(args: &Args, stop: Stop) -> Result<(), String> {
         () = stop.clone().requested() => return Ok(()),
     };
     let shutdown = server.shutdown_handle();
+    stop.may_wait(server.shutdown_bound());
     let run = server.run();
     tokio::pin!(run);
     let ended_first = tokio::select! {
@@ -954,16 +955,41 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// The coordinator's request that the halves stop. Once raised it stays
-/// raised, so a half that first looks after the request still sees it.
+/// The coordinator's request that a half stop, and how long that may take
+/// it. Once raised it stays raised, so a half that first looks after the
+/// request still sees it.
 #[cfg(tokio_backend)]
 #[derive(Clone)]
-struct Stop(tokio::sync::watch::Receiver<bool>);
+struct Stop {
+    raised: tokio::sync::watch::Receiver<bool>,
+    waits: Arc<std::sync::OnceLock<Duration>>,
+}
 
 #[cfg(tokio_backend)]
 impl Stop {
+    fn new(raised: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self {
+            raised,
+            waits: Arc::default(),
+        }
+    }
+
     async fn requested(mut self) {
-        let _ = self.0.wait_for(|stop| *stop).await;
+        let _ = self.raised.wait_for(|stop| *stop).await;
+    }
+
+    /// Said by a half whose gateway, asked to stop, may wait `longest` for
+    /// its peers.
+    fn may_wait(&self, longest: Duration) {
+        self.waits
+            .set(longest)
+            .expect("a half states its gateway's wait once");
+    }
+
+    /// How long after the request the half is given up as stuck.
+    fn bound(&self) -> Duration {
+        let waits = self.waits.get().copied().unwrap_or_default();
+        TEARDOWN_BOUND.saturating_add(waits)
     }
 }
 
@@ -992,11 +1018,10 @@ fn half_runtime(workers: NonZeroUsize) -> std::io::Result<tokio::runtime::Runtim
         .build()
 }
 
-/// Neither standalone bin bounds its shutdown. The longest wait inside a
-/// clean one is `CaClient::shutdown`'s 2 s drain, so this only cuts off a
-/// half that is stuck.
+/// How long a half may take to end besides what it states with
+/// [`Stop::may_wait`].
 #[cfg(tokio_backend)]
-const SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
+const TEARDOWN_BOUND: Duration = Duration::from_secs(10);
 
 /// How a half's thread ended: its result, or the panic it raised.
 #[cfg(tokio_backend)]
@@ -1059,7 +1084,7 @@ impl Verdict {
 
 /// Runs each enabled half on its own thread and runtime until `signal` or
 /// the first half ends, then asks every half to stop and waits for each, up
-/// to [`SHUTDOWN_BOUND`]. The result is every half's: any failure fails it,
+/// to its [`Stop::bound`]. The result is every half's: any failure fails it,
 /// and a half's panic is resumed here.
 ///
 /// The CA server answers SIGTERM and SIGINT too, and ends the process from
@@ -1090,7 +1115,7 @@ fn serve(
     let (coordinator, ca, pva) =
         runtimes().map_err(|e| setup_failed(format!("failed to build tokio runtime: {e}")))?;
 
-    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let (stop_tx, raised) = tokio::sync::watch::channel(false);
     let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
     let mut verdict = Verdict::default();
     let mut running = Vec::new();
@@ -1101,16 +1126,17 @@ fn serve(
         if verdict.failed.is_some() {
             break;
         }
-        match spawn_half(name, runtime, body, Stop(stop.clone()), ended_tx.clone()) {
+        let stop = Stop::new(raised.clone());
+        match spawn_half(name, runtime, body, stop.clone(), ended_tx.clone()) {
             Ok(gone) => {
-                running.push(name);
                 if name == "PVA" {
-                    let stop_tx = stop_tx.clone();
+                    let (stop_tx, stop) = (stop_tx.clone(), stop.clone());
                     epics_base_rs::runtime::exit::at_exit("dual-gateway PVA half", move || {
                         stop_tx.send_replace(true);
-                        let _ = gone.recv_timeout(SHUTDOWN_BOUND);
+                        let _ = gone.recv_timeout(stop.bound());
                     });
                 }
+                running.push((name, stop));
             }
             Err(e) => {
                 let e = setup_failed(format!("failed to start the {name} thread: {e}"));
@@ -1125,10 +1151,10 @@ fn serve(
             tokio::select! {
                 biased;
                 () = signal => {}
-                () = Stop(stop.clone()).requested() => {}
+                () = Stop::new(raised).requested() => {}
                 first = ended.recv() => {
                     if let Some((name, end)) = first {
-                        running.retain(|n| *n != name);
+                        running.retain(|(n, _)| *n != name);
                         if matches!(end, Ok(Ok(()))) {
                             let other = if name == "CA" { "PVA" } else { "CA" };
                             tracing::warn!(
@@ -1141,17 +1167,21 @@ fn serve(
             }
         }
         stop_tx.send_replace(true);
-        let deadline = epics_base_rs::runtime::task::deadline_from_now(SHUTDOWN_BOUND);
-        while !running.is_empty() {
-            let Ok(Some((name, end))) = tokio::time::timeout_at(deadline, ended.recv()).await
-            else {
-                break;
-            };
-            running.retain(|n| *n != name);
-            verdict.record(name, end);
+        let asked = std::time::Instant::now();
+        // Read anew each time: a half may state its wait after the request.
+        while let Some(bound) = running.iter().map(|(_, stop)| stop.bound()).max() {
+            let left = bound.saturating_sub(asked.elapsed());
+            match tokio::time::timeout(left, ended.recv()).await {
+                Ok(Some((name, end))) => {
+                    running.retain(|(n, _)| *n != name);
+                    verdict.record(name, end);
+                }
+                Err(_) if !left.is_zero() => {}
+                Ok(None) | Err(_) => break,
+            }
         }
-        for name in running {
-            let e = format!("{name} gateway did not stop within {SHUTDOWN_BOUND:?}");
+        for (name, stop) in running {
+            let e = format!("{name} gateway did not stop within {:?}", stop.bound());
             tracing::error!("dual-gateway-rs: {e}");
             verdict.failed.get_or_insert(e);
         }
@@ -1691,17 +1721,101 @@ mod tests {
         pva_torn.try_recv().expect("the PVA runtime is dropped");
     }
 
+    /// A half that never stops fails the exit once its bound has passed,
+    /// also when it states its gateway's wait only during the stop.
     #[cfg(tokio_backend)]
     #[test]
-    fn a_half_that_never_stops_fails_the_exit_after_the_bound() {
-        let ca = half(|_stop| std::future::pending());
-        let served = serve_on_thread(Some(ca), None, std::future::ready(()));
+    fn a_half_that_never_stops_fails_the_exit_after_its_bound() {
+        const WAIT: Duration = Duration::from_secs(1);
+        let fails_after = |stated_at: Option<Duration>, bound: Duration| {
+            let ca = half(move |stop| async move {
+                if let Some(at) = stated_at {
+                    // not-a-wait: the half's own delay before it states its wait.
+                    tokio::time::sleep(at).await;
+                    stop.may_wait(WAIT);
+                }
+                std::future::pending().await
+            });
+            let asked = std::time::Instant::now();
+            let result = serve_on_thread(Some(ca), None, std::future::ready(()))
+                .recv_timeout(FACT_BUDGET)
+                .expect("serve returns at the bound");
+            assert!(asked.elapsed() >= bound, "{:?}", asked.elapsed());
+            assert_eq!(
+                result.unwrap(),
+                Err(format!("CA gateway did not stop within {bound:?}"))
+            );
+        };
+        std::thread::scope(|cases| {
+            cases.spawn(|| fails_after(None, TEARDOWN_BOUND));
+            cases.spawn(|| fails_after(Some(Duration::ZERO), TEARDOWN_BOUND + WAIT));
+            cases.spawn(|| fails_after(Some(WAIT), TEARDOWN_BOUND + WAIT));
+        });
+    }
+
+    /// How long the CA half may take is what its own gateway says, which
+    /// follows `EPICS_CA_CONN_TMO`.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_ca_half_has_as_long_to_stop_as_its_gateway_says() {
+        use epics_ca_rs::protocol::CA_PROTO_ECHO;
+        use std::io::{Read, Write};
+        if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+            return;
+        }
+        let waits = half_runtime(NonZeroUsize::MIN).unwrap().block_on(async {
+            GatewayServer::build(GatewayConfig {
+                server_port: Some(0),
+                report_path: None,
+                ..Default::default()
+            })
+            .await
+            .expect("gateway")
+            .shutdown_bound()
+        });
+
+        let port = named_port::HeldPort::tcp();
+        let (args, _) = args_and_matches(&[
+            "dual-gateway-rs",
+            "--ca-port",
+            &port.port.to_string(),
+            "--ca-no-report",
+            "--ca-stats-prefix",
+            "",
+        ]);
+        let ca = half(move |stop| async move {
+            run_ca_gateway(&args, stop).await?;
+            std::future::pending().await
+        });
+        let (ctrl_c, pressed) = oneshot::channel::<()>();
+        let served = serve_on_thread(Some(ca), None, async move {
+            let _ = pressed.await;
+        });
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port.port));
+        let started = std::time::Instant::now();
+        let mut circuit = loop {
+            match std::net::TcpStream::connect(addr) {
+                Ok(circuit) => break circuit,
+                Err(e) => assert!(started.elapsed() < FACT_BUDGET, "the CA half listens: {e}"),
+            }
+            std::thread::yield_now();
+        };
+        circuit.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        let mut echo = [0; 16];
+        echo[..2].copy_from_slice(&CA_PROTO_ECHO.to_be_bytes());
+        circuit.write_all(&echo).unwrap();
+        circuit.read_exact(&mut echo).expect("the CA half serves");
+
+        ctrl_c.send(()).expect("serve waits on Ctrl-C");
         let result = served
-            .recv_timeout(FACT_BUDGET)
+            .recv_timeout(TEARDOWN_BOUND + waits + FACT_BUDGET)
             .expect("serve returns at the bound");
         assert_eq!(
             result.unwrap(),
-            Err(format!("CA gateway did not stop within {SHUTDOWN_BOUND:?}"))
+            Err(format!(
+                "CA gateway did not stop within {:?}",
+                TEARDOWN_BOUND + waits
+            ))
         );
     }
 

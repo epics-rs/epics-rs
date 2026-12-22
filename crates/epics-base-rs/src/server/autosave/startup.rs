@@ -12,10 +12,9 @@ use crate::server::iocsh::registry::{
 
 use super::backup::BackupConfig;
 use super::macros::MacroContext;
-use super::manager::{
-    AutosaveBuilder, AutosaveManager, OpQueue, SaveTaskHandle, TaskOp, default_callback,
-};
+use super::manager::{AutosaveBuilder, AutosaveManager, OpQueue, TaskOp, default_callback};
 use super::request::concatenate_paths;
+use super::run::SaveTask;
 use super::save_set::{ListStatus, ManualSource, SaveSetConfig, SaveStrategy, SrStatus};
 use super::settings::SrSettings;
 
@@ -238,7 +237,7 @@ pub struct AutosaveStartupConfig {
     /// every `create_*_set` adds its set to it.
     pub manager: Option<Arc<AutosaveManager>>,
     /// The manager's task, which the IOC stops and waits for when it ends.
-    task: Option<SaveTaskHandle>,
+    task: Option<Arc<SaveTask>>,
     /// C `save_restore.c`'s globals: the `save_restoreSet_*` commands write
     /// them, the save task and the restores read them.
     pub settings: Arc<SrSettings>,
@@ -498,8 +497,8 @@ impl AutosaveStartupConfig {
     }
 
     /// The save task, for the IOC to stop and wait for when it ends.
-    pub(crate) fn take_task(&mut self) -> Option<SaveTaskHandle> {
-        self.task.take()
+    pub(crate) fn task(&self) -> Option<Arc<SaveTask>> {
+        self.task.clone()
     }
 
     /// C `create_data_set` for a `create_*_set` command: `method` joins the
@@ -547,10 +546,9 @@ impl AutosaveStartupConfig {
         if new {
             // C leaves `save_restore_init` clear when the task could not
             // be made, so the next call tries again; the line is printed.
-            if let Some(task) = mgr.clone().start(ctx.db().clone()) {
-                let mut cfg = holder.lock().unwrap();
-                cfg.manager = Some(mgr);
-                cfg.task = Some(task);
+            let owner = |task| holder.lock().unwrap().task = Some(task);
+            if SaveTask::start(mgr.clone(), ctx.db().clone(), owner) {
+                holder.lock().unwrap().manager = Some(mgr);
             }
         }
         Ok(CommandOutcome::Continue)

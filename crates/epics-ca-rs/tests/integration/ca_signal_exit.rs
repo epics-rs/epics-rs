@@ -462,15 +462,47 @@ mod with_a_write_open {
 
     /// The child: runs `serve` as an IOC's `main` does, on a runtime with
     /// more than one thread.
-    fn child<F: Future<Output = ()>>(serve: F) -> ! {
+    pub(super) fn child<F: Future<Output = ()>>(serve: F) -> ! {
+        child_on(2, serve)
+    }
+
+    pub(super) fn child_on<F: Future<Output = ()>>(workers: usize, serve: F) -> ! {
         at_exit();
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .enable_all()
             .build()
             .unwrap()
             .block_on(serve);
         std::process::exit(0)
+    }
+
+    /// [`child`] on a runtime of the one thread that runs `serve`.
+    pub(super) fn child_on_its_only_thread<F: Future<Output = ()>>(serve: F) -> ! {
+        at_exit();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(serve);
+        std::process::exit(0)
+    }
+
+    /// Run `server` until a line comes in, and end the process from the task
+    /// that runs it.
+    pub(super) async fn exit_from_the_task_of(server: CaServer) {
+        let line = epics_base_rs::runtime::task::spawn_blocking(|| {
+            std::io::stdin().read_line(&mut String::new())
+        });
+        tokio::select! {
+            ended = server.run() => panic!("{ended:?}"),
+            _ = line => exit::exit(3),
+        }
+    }
+
+    pub(super) async fn a_line_comes_in() {
+        let line = || std::io::stdin().read_line(&mut String::new());
+        let _ = tokio::task::spawn_blocking(line).await;
     }
 
     /// `server` with a PV that never gets ready, so it holds every write.
@@ -535,16 +567,16 @@ mod with_a_write_open {
         assert!(rest.iter().any(|line| line.contains(AT_EXIT)), "{rest:?}");
     }
 
-    fn ended_within_the_budget(child: &mut Ioc) -> ExitStatus {
+    pub(super) fn ended_within_the_budget(child: &mut Ioc) -> ExitStatus {
         ended(child, FACT_BUDGET).expect("the IOC outlived its end")
     }
 
-    fn sigterm(child: &mut Ioc) {
+    pub(super) fn sigterm(child: &mut Ioc) {
         wait_caught(child, libc::SIGTERM);
         kill(child, libc::SIGTERM);
     }
 
-    fn by_sigterm(status: ExitStatus) -> bool {
+    pub(super) fn by_sigterm(status: ExitStatus) -> bool {
         status.signal() == Some(libc::SIGTERM)
     }
 
@@ -619,6 +651,466 @@ mod with_a_write_open {
             "ca_signal_exit::with_a_write_open::a_thread_exits_the_process",
             |child| writeln!(child.0.process().stdin.as_mut().unwrap()).unwrap(),
             |status| status.code() == Some(3),
+        );
+    }
+}
+
+/// Whatever ends the process, the save under way is finished first.
+mod with_a_save_under_way {
+    use super::with_a_write_open::{
+        a_line, a_line_comes_in, by_exit, by_sigterm, child, child_on, child_on_its_only_thread,
+        ended_within_the_budget, exit_from_the_task_of, exit_on_a_line, sigterm,
+    };
+    use super::*;
+
+    use std::collections::HashMap;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::path::{Path, PathBuf};
+    use std::sync::{Arc, Mutex};
+
+    use epics_base_rs::runtime::exit;
+    use epics_base_rs::server::autosave::backup::BackupConfig;
+    use epics_base_rs::server::autosave::{AutosaveStartupConfig, SaveSetConfig, SaveStrategy};
+    use epics_base_rs::server::database::PvDatabase;
+    use epics_base_rs::server::ioc_app::IocApplication;
+    use epics_base_rs::server::records::ao::AoRecord;
+    use epics_ca_rs::server::{CaServer, CaServerBuilder};
+    use fact_budget::FACT_BUDGET;
+
+    const DIR: &str = "CA_SIGNAL_EXIT_SAVE_DIR";
+
+    /// A file server that does not answer: the save reads its backup from a
+    /// FIFO, which nobody has written yet.
+    struct DeadDisk(PathBuf);
+
+    impl DeadDisk {
+        fn new(dir: &Path) -> Self {
+            let backup = dir.join("x.savB");
+            let path = std::ffi::CString::new(backup.as_os_str().as_bytes()).unwrap();
+            // SAFETY: a NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+            Self(backup)
+        }
+
+        /// Wait until the save reads its backup.
+        fn holds_the_save(&self) -> std::fs::File {
+            let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+            loop {
+                // A FIFO opens for a writer that does not block once it has
+                // a reader.
+                match OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&self.0)
+                {
+                    Ok(writer) => return writer,
+                    Err(e) => assert_eq!(e.raw_os_error(), Some(libc::ENXIO), "{e}"),
+                }
+                assert!(Instant::now() < deadline, "no save read its backup");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        /// Give the reader a byte, then the end of the file. `held` stays
+        /// open until it has read the byte, for the save opens the file twice.
+        fn answers(&self, held: std::fs::File) {
+            let mut both = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.0)
+                .unwrap();
+            both.write_all(b"x").unwrap();
+            let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
+            let mut unread: libc::c_int = 1;
+            while unread > 0 {
+                assert!(Instant::now() < deadline, "the save stopped reading");
+                std::thread::sleep(Duration::from_millis(5));
+                // SAFETY: FIONREAD writes one int.
+                let rc = unsafe { libc::ioctl(both.as_raw_fd(), libc::FIONREAD, &mut unread) };
+                assert_eq!(rc, 0);
+            }
+            drop((both, held));
+        }
+    }
+
+    /// `end` the child with its one set's first save under way.
+    fn check(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DeadDisk::new(dir.path());
+        let vars = [(DIR, dir.path().to_str().unwrap().to_owned())];
+        let (mut child, _rx) = spawn_child_with(test, None, None, &vars);
+        let held = disk.holds_the_save();
+
+        end(&mut child);
+        // absence-window: an IOC that does not wait for the save ends at once
+        assert_eq!(ended(&mut child, Duration::from_millis(500)), None);
+        disk.answers(held);
+        let status = ended_within_the_budget(&mut child);
+        assert!(ended_by(status), "{status:?}");
+        let saved = std::fs::read_to_string(dir.path().join("x.sav")).unwrap();
+        assert!(saved.lines().any(|line| line == "X 1"), "{saved:?}");
+        assert!(saved.ends_with("<END>\n"), "{saved:?}");
+    }
+
+    fn eof(child: &mut Ioc) {
+        drop(child.0.process().stdin.take());
+    }
+
+    fn dir() -> PathBuf {
+        std::env::var_os(DIR).unwrap().into()
+    }
+
+    /// A set that is saved once when it is made.
+    fn set_in(dir: &Path) -> (SaveSetConfig, SaveStrategy) {
+        let set = SaveSetConfig {
+            name: "x".into(),
+            save_path: dir.join("x.sav"),
+            request_file: None,
+            request_pvs: vec!["X".into()],
+            backup: BackupConfig::default(),
+            macros: HashMap::new(),
+            macro_string: None,
+            search_paths: Vec::new(),
+        };
+        let trigger_pv = "X".into();
+        (set, SaveStrategy::Triggered { trigger_pv })
+    }
+
+    async fn saving() -> CaServer {
+        let db = Arc::new(PvDatabase::new());
+        db.add_record("X", Box::new(AoRecord::new(1.0)))
+            .await
+            .unwrap();
+        serving(CaServerBuilder::serving(db, Some(set_in(&dir())), None)).await
+    }
+
+    async fn serving(server: CaServerBuilder) -> CaServer {
+        server.port(0).tcp_port(0).build().await.unwrap()
+    }
+
+    /// An IOC whose startup script makes the set.
+    async fn scripted() {
+        let dir = dir();
+        let d = dir.display();
+        std::fs::write(dir.join("x.req"), "X\n").unwrap();
+        let script = format!(
+            "set_requestfile_path(\"{d}\")\n\
+             set_savefile_path(\"{d}\")\n\
+             iocInit\n\
+             create_triggered_set(\"x.req\", \"X\")\n"
+        );
+        std::fs::write(dir.join("st.cmd"), script).unwrap();
+        IocApplication::new()
+            .port(0)
+            .record("X", AoRecord::new(1.0))
+            .autosave_startup(Arc::new(Mutex::new(AutosaveStartupConfig::new())))
+            .startup_script(dir.join("st.cmd").to_str().unwrap())
+            .run(|config| async move {
+                let server = CaServerBuilder::serving(
+                    config.db,
+                    config.autosave_config,
+                    config.autosave_manager,
+                );
+                serving(server).await.run().await
+            })
+            .await
+            .unwrap();
+    }
+
+    fn exit_on_a_line() {
+        std::thread::spawn(|| {
+            let _ = std::io::stdin().read_line(&mut String::new());
+            exit::exit(3)
+        });
+    }
+
+    fn a_line(child: &mut Ioc) {
+        writeln!(child.0.process().stdin.as_mut().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn sigterm_ends_a_server_run_alone() {
+        if own_process::is_child() {
+            child(async { saving().await.run().await.unwrap() });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::sigterm_ends_a_server_run_alone",
+            sigterm,
+            by_sigterm,
+        );
+    }
+
+    #[test]
+    fn sigterm_ends_an_ioc() {
+        if own_process::is_child() {
+            child(async {
+                let (set, method) = set_in(&dir());
+                IocApplication::new()
+                    .port(0)
+                    .record("X", AoRecord::new(1.0))
+                    .autosave(set, method)
+                    .run(|config| async move {
+                        let server = CaServerBuilder::serving(
+                            config.db,
+                            config.autosave_config,
+                            config.autosave_manager,
+                        );
+                        serving(server).await.run().await
+                    })
+                    .await
+                    .unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::sigterm_ends_an_ioc",
+            sigterm,
+            by_sigterm,
+        );
+    }
+
+    #[test]
+    fn sigterm_ends_a_scripted_ioc() {
+        if own_process::is_child() {
+            child(scripted());
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::sigterm_ends_a_scripted_ioc",
+            sigterm,
+            by_sigterm,
+        );
+    }
+
+    #[test]
+    fn the_shell_ends() {
+        if own_process::is_child() {
+            child(async { saving().await.run_with_shell(|_| {}).await.unwrap() });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::the_shell_ends",
+            eof,
+            |status| status.code() == Some(0),
+        );
+    }
+
+    #[test]
+    fn a_thread_exits_the_process() {
+        if own_process::is_child() {
+            child(async {
+                exit_on_a_line();
+                saving().await.run().await.unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::a_thread_exits_the_process",
+            a_line,
+            |status| status.code() == Some(3),
+        );
+    }
+
+    /// The wait for the save needs no thread, for there may be none to be had.
+    #[test]
+    fn a_process_out_of_threads_exits() {
+        if own_process::is_child() {
+            child(async {
+                std::thread::spawn(|| {
+                    let _ = std::io::stdin().read_line(&mut String::new());
+                    let none = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    // SAFETY: `none` outlives the call.
+                    let rc = unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &none) };
+                    assert_eq!(rc, 0);
+                    exit::exit(3)
+                });
+                saving().await.run().await.unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::a_process_out_of_threads_exits",
+            a_line,
+            by_exit,
+        );
+    }
+
+    /// The tail an IOC's own runner may end with, `IocRunConfig::run_shell`.
+    #[test]
+    fn the_prompt_of_an_ioc_ends() {
+        if own_process::is_child() {
+            child(async {
+                let (set, method) = set_in(&dir());
+                IocApplication::new()
+                    .port(0)
+                    .record("X", AoRecord::new(1.0))
+                    .autosave(set, method)
+                    .run(|config| async move {
+                        epics_base_rs::server::db_server::announce_serving("probe");
+                        config.run_shell(Vec::new()).await
+                    })
+                    .await
+                    .unwrap();
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::the_prompt_of_an_ioc_ends",
+            eof,
+            |status| status.code() == Some(0),
+        );
+    }
+
+    #[test]
+    fn a_thread_exits_a_scripted_ioc() {
+        if own_process::is_child() {
+            child(async {
+                exit_on_a_line();
+                scripted().await;
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::a_thread_exits_a_scripted_ioc",
+            a_line,
+            |status| status.code() == Some(3),
+        );
+    }
+
+    /// Run `server` until a line comes in.
+    async fn dropped_on_a_line(server: CaServer) {
+        tokio::select! {
+            ended = server.run() => panic!("{ended:?}"),
+            () = a_line_comes_in() => {}
+        }
+    }
+
+    fn by_main(status: ExitStatus) -> bool {
+        status.code() == Some(0)
+    }
+
+    /// `main` gives up on its server and returns: no exit callback runs.
+    #[test]
+    fn main_drops_its_run() {
+        if own_process::is_child() {
+            child(async { dropped_on_a_line(saving().await).await });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::main_drops_its_run",
+            a_line,
+            by_main,
+        );
+    }
+
+    #[test]
+    fn a_local_set_drops_its_run() {
+        if own_process::is_child() {
+            child(async {
+                tokio::task::LocalSet::new()
+                    .run_until(dropped_on_a_line(saving().await))
+                    .await;
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::a_local_set_drops_its_run",
+            a_line,
+            by_main,
+        );
+    }
+
+    #[test]
+    fn an_only_thread_drops_its_run() {
+        if own_process::is_child() {
+            child_on_its_only_thread(async { dropped_on_a_line(saving().await).await });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::an_only_thread_drops_its_run",
+            a_line,
+            by_main,
+        );
+    }
+
+    /// `main` returns, and its runtime drops the IOC with its other tasks.
+    #[test]
+    fn a_runtime_drops_a_scripted_ioc() {
+        if own_process::is_child() {
+            child(async {
+                tokio::spawn(scripted());
+                a_line_comes_in().await;
+            });
+        }
+        check(
+            "ca_signal_exit::with_a_save_under_way::a_runtime_drops_a_scripted_ioc",
+            a_line,
+            by_main,
+        );
+    }
+
+    /// Unlike C's, the wait has a bound: a dead file server does not keep the
+    /// process for ever. `end` the child with one, and check it waited for it
+    /// once.
+    fn check_left(test: &str, end: fn(&mut Ioc), ended_by: fn(ExitStatus) -> bool) {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = DeadDisk::new(dir.path());
+        let vars = [(DIR, dir.path().to_str().unwrap().to_owned())];
+        let (mut child, rx) = spawn_child_with(test, None, None, &vars);
+        let _held = disk.holds_the_save();
+
+        let ending = Instant::now();
+        end(&mut child);
+        let status = ended_within_the_budget(&mut child);
+        assert!(ended_by(status), "{status:?}");
+        let waited = ending.elapsed().as_secs();
+        assert!((10..20).contains(&waited), "waited {waited} s");
+        let rest: Vec<String> = rx.iter().collect();
+        let left = rest.iter().filter(|l| l.contains("not waiting for it"));
+        assert_eq!(left.count(), 1, "{rest:?}");
+    }
+
+    #[test]
+    fn that_never_ends_is_left_after_ten_seconds() {
+        if own_process::is_child() {
+            child(async {
+                saving().await.run_with_shell(|_| {}).await.unwrap();
+                exit::exit(0);
+            });
+        }
+        check_left(
+            "ca_signal_exit::with_a_save_under_way::that_never_ends_is_left_after_ten_seconds",
+            eof,
+            |status| status.code() == Some(0),
+        );
+    }
+
+    /// The bound needs nothing of the runtime, whose one worker waits.
+    #[test]
+    fn that_never_ends_is_left_by_an_only_worker() {
+        if own_process::is_child() {
+            child_on(1, async {
+                let ioc = tokio::spawn(async { exit_from_the_task_of(saving().await).await });
+                ioc.await.unwrap();
+            });
+        }
+        check_left(
+            "ca_signal_exit::with_a_save_under_way::that_never_ends_is_left_by_an_only_worker",
+            a_line,
+            |status| status.code() == Some(3),
+        );
+    }
+
+    /// The drop and the exit callbacks wait for it together.
+    #[test]
+    fn that_never_ends_is_left_by_a_dropped_run() {
+        if own_process::is_child() {
+            child(async {
+                dropped_on_a_line(saving().await).await;
+                exit::call_at_exits();
+            });
+        }
+        check_left(
+            "ca_signal_exit::with_a_save_under_way::that_never_ends_is_left_by_a_dropped_run",
+            a_line,
+            by_main,
         );
     }
 }

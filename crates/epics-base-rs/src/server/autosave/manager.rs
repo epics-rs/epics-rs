@@ -496,36 +496,45 @@ impl AutosaveManager {
     /// manager to both servers, and a second task would save each list
     /// again a moment after the first.
     pub fn start(self: Arc<Self>, db: Arc<PvDatabase>) -> Option<SaveTaskHandle> {
+        let mgr = Arc::downgrade(&self);
+        let (done_tx, done) = tokio::sync::oneshot::channel::<()>();
+        self.start_holding(db, || done_tx)
+            .then_some(SaveTaskHandle { mgr, done })
+    }
+
+    /// [`Self::start`]: whether the task runs. `held` makes what the task drops
+    /// once it has ended; it is called before the task begins, unless one was
+    /// started before.
+    pub(super) fn start_holding<H: Send + 'static>(
+        self: Arc<Self>,
+        db: Arc<PvDatabase>,
+        held: impl FnOnce() -> H,
+    ) -> bool {
         use crate::runtime::task::{
             StackSizeClass, ThreadPriority, block_on_sync, spawn_dedicated_thread,
         };
         if self.started.swap(true, Ordering::AcqRel) {
-            return None;
+            return false;
         }
         // C's task makes its context as it starts (save_restore.c:802).
         self.ca_context(&db);
+        let held = held();
         // C's own epicsThread (save_restore.c:2345).
-        let (done_tx, done) = tokio::sync::oneshot::channel::<()>();
-        let mgr = self.clone();
-        let spawned = spawn_dedicated_thread(
+        let spawned = spawn_thread_without_runtime(
             "save_restore".into(),
             ThreadPriority::Custom(self.settings.task_priority()),
             StackSizeClass::Big,
             move || {
-                let _ = block_on_sync(mgr.run_task(&db));
-                drop(done_tx);
+                let _ = block_on_sync(self.run_task(&db));
+                drop(held);
             },
         );
         if spawned.is_err() {
             crate::runtime::log::errlog_vprintf(format_args!(
                 "../save_restore.c:create_data_set could not create save_restore task\n"
             ));
-            return None;
         }
-        Some(SaveTaskHandle {
-            mgr: Arc::downgrade(&self),
-            done,
-        })
+        spawned.is_ok()
     }
 
     async fn run_task(&self, db: &PvDatabase) {

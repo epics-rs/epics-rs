@@ -870,53 +870,42 @@ pub struct IocRunConfig {
 }
 
 impl IocRunConfig {
-    /// A protocol runner's tail once its servers serve: autosave on the
-    /// current reactor, then the interactive iocsh on the `_main_` thread
-    /// with `server_commands`, this config's `shell_commands` and the
-    /// autosave commands, until the shell ends. The exec runners' one copy
-    /// of what `CaServer::run_with_shell` and `PvaServer::run_with_shell` do.
+    /// A protocol runner's tail once its servers serve: the interactive
+    /// iocsh on the `_main_` thread with `server_commands`, this config's
+    /// `shell_commands` and the autosave commands, until the shell ends, with
+    /// autosave running as long ([`autosave::with_autosave`]). The exec
+    /// runners' one copy of what `CaServer::run_with_shell` and
+    /// `PvaServer::run_with_shell` do.
     pub async fn run_shell(self, server_commands: Vec<CommandDef>) -> CaResult<()> {
-        let autosave = if let Some(mgr) = self.autosave_manager {
-            mgr.start(self.db.clone())
-        } else if let Some((cfg, method)) = self.autosave_config {
-            let mgr = autosave::AutosaveBuilder::new()
-                .add_set(cfg, method)
-                .build()
-                .await;
-            Arc::new(mgr).start(self.db.clone())
-        } else {
-            None
-        };
-
         let bridge = crate::runtime::task::BlockingBridge::capture();
         let (db, shell_commands) = (self.db, self.shell_commands);
-        let started = crate::runtime::task::run_on_main_thread(move || {
-            let shell = iocsh::IocShell::new(db, bridge);
-            for cmd in server_commands.into_iter().chain(shell_commands) {
-                shell.register(cmd);
+        let shell_db = db.clone();
+        let shell = async move {
+            let started = crate::runtime::task::run_on_main_thread(move || {
+                let shell = iocsh::IocShell::new(shell_db, bridge);
+                for cmd in server_commands.into_iter().chain(shell_commands) {
+                    shell.register(cmd);
+                }
+                shell.run_main_prompt()
+            });
+            match started {
+                Err(e) => Err(CaError::InvalidValue(format!(
+                    "could not start the _main_ thread: {e}"
+                ))),
+                Ok(rx) => match rx.await {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(e)) => {
+                        crate::stderr_println!("shell error: {e}");
+                        Err(CaError::InvalidValue(e))
+                    }
+                    Err(_) => {
+                        crate::stderr_println!("shell thread dropped unexpectedly");
+                        Err(CaError::InvalidValue("shell thread dropped".to_string()))
+                    }
+                },
             }
-            shell.run_main_prompt()
-        });
-        let result = match started {
-            Err(e) => Err(CaError::InvalidValue(format!(
-                "could not start the _main_ thread: {e}"
-            ))),
-            Ok(rx) => match rx.await {
-                Ok(Ok(())) => Ok(()),
-                Ok(Err(e)) => {
-                    crate::stderr_println!("shell error: {e}");
-                    Err(CaError::InvalidValue(e))
-                }
-                Err(_) => {
-                    crate::stderr_println!("shell thread dropped unexpectedly");
-                    Err(CaError::InvalidValue("shell thread dropped".to_string()))
-                }
-            },
         };
-        if let Some(h) = autosave {
-            h.abort();
-        }
-        result
+        autosave::with_autosave(&db, self.autosave_manager, self.autosave_config, shell).await
     }
 }
 
@@ -2475,16 +2464,10 @@ impl BuiltIoc {
         let serve = runner(config);
         let mut server = ProtocolServer {
             handle: bridge.spawn(async move {
-                let result = serve.await;
                 // The task the first `create_*_set` started (save_restore.c:
-                // 2335-2351), stopped and waited for as C's at-exit
-                // save_restoreShutdown does (:771-775).
-                let task = autosave_startup.and_then(|c| c.lock().unwrap().take_task());
-                if let Some(task) = task {
-                    task.abort();
-                    task.await;
-                }
-                result
+                // 2335-2351).
+                let task = || autosave_startup.as_ref()?.lock().unwrap().task();
+                autosave::run::saving_while(task, serve).await
             }),
             finished: None,
             live: true,

@@ -866,10 +866,18 @@ impl CaServer {
     where
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
+        let server = Arc::new(self);
+        server
+            .with_autosave(server.clone().serve_and_prompt(register_fn))
+            .await
+    }
+
+    async fn serve_and_prompt<F>(self: Arc<Self>, register_fn: F) -> CaResult<()>
+    where
+        F: FnOnce(&iocsh::IocShell) + Send + 'static,
+    {
         let db = self.db.clone();
         let bridge = BlockingBridge::capture();
-
-        let server = Arc::new(self);
 
         // C `rsrv_register_server` joins the `dbServer` list (`dbServer.c:30`)
         // and `iocRun` then flips the set to `running` (`:157-169`), which is
@@ -909,7 +917,6 @@ impl CaServer {
         // called at the application's head the way C's registrar is.
         let ca_cmds = crate::server::iocsh::ca_server_commands();
 
-        let server_clone = server.clone();
         let mark = epics_base_rs::server::db_server::serving_mark([crate::server::RSRV_SERVER]);
         // `run` drives `tokio::net` listeners, so it belongs on the tokio
         // runtime and nowhere else. `bridge.reactor()` used to place it, and
@@ -927,7 +934,7 @@ impl CaServer {
         let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
         let mut server_handle = runtime.spawn(async move {
             let stopped = async { drop(stopped.await) };
-            server_clone.run_until(stopped).await
+            self.run_until(stopped).await
         });
         if let Some(ended) =
             epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await
@@ -1098,9 +1105,9 @@ impl CaServer {
         drain: Arc<std::sync::atomic::AtomicBool>,
     ) -> CaResult<()> {
         let reactor = started.runtime.clone();
-        // Autosave and the UDP responder take the backend-agnostic capability
-        // by signature. Neither is this file's to re-shape, and the tasks they
-        // start are the exec model's to place.
+        // The UDP responder takes the backend-agnostic capability by
+        // signature. It is not this file's to re-shape, and the tasks it
+        // starts are the exec model's to place.
         let seam_reactor = epics_base_rs::runtime::task::Reactor::current()
             .expect("CaServer::run is awaited on an executor");
 
@@ -1126,23 +1133,6 @@ impl CaServer {
         // used to provide lives in `IocApplication::run` (Phase 2b.6 runs
         // PINI, H3 drains the hooks after it, both before this server can
         // accept a client).
-
-        // Spawn autosave: prefer existing manager, otherwise build one from SaveSetConfig
-        started.autosave = if let Some(ref mgr) = self.autosave_manager {
-            let mgr = mgr.clone();
-            let db_save = self.db.clone();
-            mgr.start(db_save)
-        } else if let Some((cfg, method)) = self.autosave_config.clone() {
-            let builder = autosave::AutosaveBuilder::new().add_set(cfg, method);
-            // `build` cannot fail: a set it could not construct is reported
-            // on the error log and carried as that set's error status, so
-            // there is nothing left here to abandon the autosave task for.
-            let mgr = Arc::new(builder.build().await);
-            let db_save = self.db.clone();
-            mgr.start(db_save)
-        } else {
-            None
-        };
 
         // Use the externally-pulse-able handle held on the struct.
         // Bridge ca_gateway captures `beacon_anomaly_handle()` BEFORE
@@ -1447,7 +1437,6 @@ async fn exit_signal(
 struct Started {
     runtime: tokio::runtime::Handle,
     tasks: Vec<tokio::task::AbortHandle>,
-    autosave: Option<autosave::manager::SaveTaskHandle>,
     /// Taken when the run ends.
     leaving: Option<Leaving>,
 }
@@ -1462,7 +1451,6 @@ impl Started {
         let started = Self {
             runtime,
             tasks: Vec::new(),
-            autosave: None,
             leaving: Some(Leaving {
                 all_logged,
                 audit,
@@ -1486,9 +1474,6 @@ impl Started {
     fn end(&mut self) -> Option<tokio::task::JoinHandle<()>> {
         for task in self.tasks.drain(..) {
             task.abort();
-        }
-        if let Some(autosave) = self.autosave.take() {
-            autosave.abort();
         }
         let leaving = self.leaving.take()?;
         Some(self.runtime.spawn(leaving.finish()))

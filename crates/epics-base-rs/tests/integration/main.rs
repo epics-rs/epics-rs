@@ -230,6 +230,7 @@ mod autosave_dbd_variables;
 mod autosave_dbrestore_debug;
 mod autosave_do_seq;
 mod autosave_empty_set;
+mod autosave_ends_with_its_runner;
 mod autosave_entries_line_gates;
 mod autosave_fetched_values;
 mod autosave_file_permissions;

@@ -50,38 +50,53 @@ delegate to the IOC builder. CA-specific knobs:
 
 ### Running
 
-`CaServer::run()` (`server/ca_server.rs`) is the top-level lifecycle
-loop:
+`CaServer::run()` (`server/ca_server.rs`) is the top-level lifecycle:
 
-1. Build a `ScanScheduler` (epics-base-rs) for record processing
-2. Optionally start an `AutosaveManager`
-3. Parse `addr_list::from_env()` to get UDP/beacon configuration
-4. Spawn:
-   - TCP listener task (returns the actual bound port via oneshot)
-   - UDP responder task (one per interface)
-   - Beacon emitter task
-5. Run a `tokio::select!` over (UDP, TCP, beacon, scan scheduler).
-   First exit propagates as the `run()` return value; the others are
-   aborted.
+1. Resolve the TLS setup. One that cannot serve is an error here, never a
+   plaintext server.
+2. Run autosave for as long as the rest runs (`autosave::with_autosave`),
+   and finish the save under way at the end, for 10 s at most. Dropping the
+   future waits for that save too.
+3. Start the parts, each a task owned by `Started`: the TCP listeners, the
+   optional HAG name refresh, the optional HTTP introspection endpoint, and
+   the UDP responders. mDNS and dynamic DNS are announced here too.
+4. Announce that the server is serving, which lets `iocInit` return, and run
+   the beacon emitter.
 
-`run_with_shell` is the same plus an iocsh REPL on a separate thread
-for interactive control.
+`run()` ends when the TCP or the UDP part ends, with that part's error, on
+SIGTERM or SIGINT when no `IocApplication` owns those signals, or when the
+process runs its exit callbacks. Each of these ways out, and dropping the
+future, goes through `Going::end`: it stops every part, closes the clients,
+starts to withdraw the announcements and writes the last audit lines, which the
+exit callbacks wait for. An exit called on the only thread of the
+current-thread runtime that runs the server cannot wait for work of that
+runtime: the last audit lines and the DNS withdrawal are lost. So they may be
+when a `main` drops the future and returns without running the exit callbacks.
 
-## TCP listener (`tcp.rs::run_tcp_listener`)
+Record scanning is not the server's: the IOC core runs it
+(`epics_base_rs::server::scan::ScanOwner`).
 
-Binds `0.0.0.0:port` (falls back to ephemeral port if in use). On each
-`accept()`:
+`run_with_shell` is the same plus an iocsh REPL on a separate thread for
+interactive control. It ends with the shell, or with the server's error if
+the server ends before it is serving.
 
-1. Notify the beacon emitter to reset its interval (so client churn is
-   visible to CA clients quickly via beacon anomaly)
-2. Broadcast `ServerConnectionEvent::Connected(peer)` to subscribers
-   (used by ca-gateway)
-3. Enable OS-level TCP keepalive (15 s idle / 5 s probe)
-4. Spawn a per-client task running `handle_client(stream, peer, ...)`
+## TCP listener (`tcp.rs::serve_tcp`)
 
-When `handle_client` returns, broadcast
-`ServerConnectionEvent::Disconnected(peer)` and re-notify the beacon
-emitter (for fast-restart visibility).
+`bind_tcp_listeners` binds one listener per `EPICS_CAS_INTF_ADDR_LIST`
+interface (default `0.0.0.0`), all on one port. If any interface finds the
+configured port in use, all of them take one ephemeral port instead.
+`accept_loop` serves one listener. On each accepted connection:
+
+1. Hold it while the IOC is paused; the ones behind it wait in the backlog
+2. Close it if the server is draining
+3. Create its `ServedClient`, which takes the client's slot in the counts and
+   broadcasts `ServerConnectionEvent::Connected(peer)` (used by ca-gateway)
+4. Enable OS-level TCP keepalive (15 s idle / 5 s probe) and `TCP_NODELAY`
+5. Spawn the client's task, which owns the `ServedClient`, does the TLS
+   handshake if the server has TLS, and runs `handle_client`
+
+When that task ends, however it ends, the `ServedClient`'s drop releases the
+slot and broadcasts `ServerConnectionEvent::Disconnected(peer)`.
 
 ## Per-client dispatch (`tcp.rs::handle_client`)
 

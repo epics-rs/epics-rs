@@ -13,6 +13,7 @@ mod a_compress_pva_inp_of_an_empty_array_keeps_its_ring;
 mod a_gateway_peer_sees_one_order_at_any_worker_count;
 mod a_group_put_refuses_a_link_member;
 mod a_group_put_to_an_active_record_prints_the_pvxs_line;
+mod a_put_its_client_gave_up_leaves_the_record;
 mod a_pvalink_write_ends_a_waited_put;
 mod a_qsrv_put_refuses_an_index_no_enum_holds;
 mod a_qsrv_put_reply_follows_its_update;

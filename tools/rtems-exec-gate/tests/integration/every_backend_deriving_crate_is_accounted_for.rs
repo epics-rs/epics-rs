@@ -174,6 +174,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_put_its_client_gave_up_leaves_the_record.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/a_qsrv_put_refuses_an_index_no_enum_holds.rs",
     ),
     (

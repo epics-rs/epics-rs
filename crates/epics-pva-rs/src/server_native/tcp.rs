@@ -6547,7 +6547,8 @@ enum LoopWake<'a> {
     Closed(Option<ChannelControl>),
     Heartbeat,
     Deadline,
-    Frame(PvaResult<Frame>),
+    /// And when it was complete.
+    Frame(PvaResult<(Frame, u64)>),
 }
 
 pub(super) async fn handle_connection_io(
@@ -7055,7 +7056,7 @@ pub(super) async fn handle_connection_io(
                 .await
             };
             arms.release();
-            let frame = match wake {
+            let (frame, frame_at) = match wake {
                 // The writer task is gone: it hit a write error, its
                 // `send_timeout`, or its inactivity deadline. Nothing produced
                 // after this point can reach the peer, so this outranks every
@@ -7304,8 +7305,7 @@ pub(super) async fn handle_connection_io(
                     if pending_creates.is_empty() {
                         // Reads resume. The pause was this loop's choice, not
                         // peer silence, so the watchdog clocks restart here.
-                        last_rx.stamp();
-                        last_frame = liveness_clock.now_nanos();
+                        last_frame = last_rx.stamp();
                     }
                     continue;
                 }
@@ -7413,7 +7413,7 @@ pub(super) async fn handle_connection_io(
             // bytes_in counter (header + payload). Drives
             // PvaServer::report() throughput diagnostics.
             peer_entry.touch_rx(PvaHeader::SIZE + frame.payload.len());
-            last_frame = liveness_clock.now_nanos();
+            last_frame = frame_at;
             if frame.header.flags.is_control() {
                 // A peer may re-negotiate the connection byte order mid-stream
                 // with another SET_BYTE_ORDER control frame. pvxs latches
@@ -7944,16 +7944,21 @@ impl LastRx {
         Self { clock, at }
     }
 
-    fn stamp(&self) {
-        self.at.store(self.clock.now_nanos(), Ordering::Relaxed);
+    /// The time stamped.
+    fn stamp(&self) -> u64 {
+        let now = self.clock.now_nanos();
+        self.at.store(now, Ordering::Relaxed);
+        now
     }
 }
 
+/// The next frame, and when it was complete here.
 async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     rx: &mut FrameRx,
     last_rx: &LastRx,
-) -> PvaResult<Frame> {
+) -> PvaResult<(Frame, u64)> {
+    let mut read_at = None;
     loop {
         // Role-aware parse (`rx` was built for `PeerRole::Server`): a
         // server's inbound frames must have the Server direction bit CLEAR
@@ -7961,7 +7966,8 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         // A header announcing more than `max_message_size` is refused before
         // any of its body is buffered.
         if let Some(frame) = rx.next_frame()? {
-            return Ok(frame);
+            let at = read_at.unwrap_or_else(|| last_rx.clock.now_nanos());
+            return Ok((frame, at));
         }
         // No per-read timer: wrapping every read in `timeout()` minted
         // and cancelled a timer-wheel entry per pending read — pure
@@ -7971,7 +7977,7 @@ async fn read_frame<R: tokio::io::AsyncRead + Unpin>(
         if rx.read_from(reader).await?.is_none() {
             return Err(PvaError::Protocol("client closed".into()));
         }
-        last_rx.stamp();
+        read_at = Some(last_rx.stamp());
     }
 }
 
@@ -26468,7 +26474,7 @@ mod inbound_message_cap_tests {
         wire.extend_from_slice(&[0u8; 16]);
         let mut reader = std::io::Cursor::new(wire);
         let mut rx = FrameRx::new(PeerRole::Server, Some(cap));
-        let frame = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
+        let (frame, _) = read_frame(&mut reader, &mut rx, &LastRx::new(Default::default()))
             .await
             .expect("a message exactly at the cap must be admitted");
         assert_eq!(frame.payload.len(), cap);

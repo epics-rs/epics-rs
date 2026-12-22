@@ -579,8 +579,8 @@ impl CollectorUdpSocket {
     }
 
     /// Take `membership`. One the socket has already is `AddrInUse`, as long
-    /// as its interface takes the group. On Linux one more than a socket may
-    /// have is `QuotaExceeded`.
+    /// as its interface takes the group. One more than a socket may have is
+    /// `QuotaExceeded`, but not on Windows.
     pub fn join(&self, membership: Membership) -> io::Result<()> {
         match self.add(membership) {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -594,10 +594,13 @@ impl CollectorUdpSocket {
 
     fn add(&self, membership: Membership) -> io::Result<()> {
         let done = membership.set(&self.socket, true);
-        // `igmp_max_memberships` for IPv4, `optmem_max` for IPv6.
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        // Linux: ENOBUFS over `igmp_max_memberships`, ENOMEM over `optmem_max`
+        // (IPv6). OpenBSD has the first, FreeBSD the second, the others the third.
+        #[cfg(unix)]
         let done = done.map_err(|e| match e.raw_os_error() {
-            Some(libc::ENOBUFS | libc::ENOMEM) => io::Error::new(io::ErrorKind::QuotaExceeded, e),
+            Some(libc::ENOBUFS | libc::ENOMEM | libc::ETOOMANYREFS) => {
+                io::Error::new(io::ErrorKind::QuotaExceeded, e)
+            }
             _ => e,
         });
         done

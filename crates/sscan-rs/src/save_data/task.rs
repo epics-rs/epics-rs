@@ -2702,6 +2702,8 @@ mod tests {
         assert_eq!(extra_dbr_type(DbFieldType::Int64), DBR_CTRL_DOUBLE);
     }
 
+    // RTEMS-EXEC-MODEL-ALLOW(2): checked, not waived — ran and passed under
+    // `EPICS_RS_BUILD_EXEC_BACKEND=thread cargo nextest run -p sscan-rs`.
     /// `saveData_Info` and `saveData_Priority` wait for the task on any
     /// thread that calls them, also with the queue full, but the one that
     /// drives a current-thread runtime: the task may need that runtime.

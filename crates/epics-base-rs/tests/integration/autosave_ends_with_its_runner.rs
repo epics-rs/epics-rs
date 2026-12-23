@@ -2,6 +2,7 @@
 //! under way is finished first is tested on processes that end, in
 //! epics-ca-rs's `ca_signal_exit::with_a_save_under_way`.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::pending;
 use std::path::Path;
@@ -148,19 +149,41 @@ async fn the_exit_callbacks_join_the_wait_of_an_ended_runner() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (db, manager) = (database().await, manager(dir.path()).await);
-    let (_, set) = manager.sets()[0].clone();
-    let saving = set.lock_owned().await;
-    let mut run = std::pin::pin!(with_autosave(&db, Some(manager), None, async {}));
+    let db = database().await;
+    let (set, _) = set_in(dir.path());
+    // Owes a save from its first pass on, which `saving` holds up.
+    let trigger_pv = PV.into();
+    let builder = AutosaveBuilder::new().add_set(set, SaveStrategy::Triggered { trigger_pv });
+    let manager = Arc::new(builder.build().await);
+    let (set, lock) = manager.sets()[0].clone();
+    let saving = lock.lock_owned().await;
+
+    let runner_ended = Cell::new(false);
+    let runner = async {
+        until("begun", || set.list_status().text == "Enabling list...").await;
+        runner_ended.set(true);
+    };
+    let mut run = std::pin::pin!(with_autosave(&db, Some(manager), None, runner));
     tokio::select! {
         biased;
         () = &mut run => unreachable!("the save has not ended"),
-        () = std::future::ready(()) => {}
+        () = until("ended", || runner_ended.get()) => {}
     }
+
+    let held = Duration::from_millis(100);
     let exiting = Instant::now();
-    drop(saving);
+    std::thread::spawn(move || {
+        // not-a-wait: how long the save takes to end.
+        std::thread::sleep(held);
+        drop(saving);
+    });
     exit::call_at_exits();
-    assert!(exiting.elapsed() < Duration::from_secs(10));
+    let waited = exiting.elapsed();
+    assert!(
+        held <= waited && waited < Duration::from_secs(10),
+        "{waited:?}"
+    );
+    run.await;
 }
 
 /// `IocRunConfig::run_shell`, the exec runners' tail.

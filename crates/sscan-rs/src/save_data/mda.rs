@@ -161,18 +161,25 @@ pub struct Scan {
     pub scan_dim: i16,
     pub fname: String,
     pub ffname: String,
-    /// This run is the outermost of its file.
-    pub first_scan: bool,
-    /// This run has its place in `ffname`.
-    pub in_file: bool,
-    /// The running scan whose file the next run joins.
+    pub header: Header,
+    /// The scan this run is an inner one of; none for the outermost of a file.
     pub outer: Option<usize>,
+    /// Which of its outer scan's inner runs this one is.
+    pub slot: i64,
+    /// How many inner runs this one has had.
+    pub inner_runs: i64,
+    /// The running scan whose inner one the next run is.
+    pub next_outer: Option<usize>,
     /// The inner scan, an index into the scan list.
     pub nxt: Option<usize>,
     pub saved_seek_pos: i64,
     pub offset: i64,
     pub offset_extra_pv: i64,
+    /// Where the offsets of its inner scans go.
+    pub inner_offsets: i64,
     pub counter: i64,
+    /// The start as `epicsTimeToStrftime` gave it.
+    pub stamp: String,
     pub dims_offset: i64,
     pub regular_offset: i64,
     pub old_npts: i64,
@@ -199,14 +206,18 @@ impl Scan {
             scan_dim: 1,
             fname: String::new(),
             ffname: String::new(),
-            first_scan: true,
-            in_file: false,
+            header: Header::Unsaved,
             outer: None,
+            slot: 0,
+            inner_runs: 0,
+            next_outer: None,
             nxt: None,
             saved_seek_pos: 0,
             offset: 0,
             offset_extra_pv: 0,
+            inner_offsets: 0,
             counter: 0,
+            stamp: String::new(),
             dims_offset: 0,
             regular_offset: 0,
             old_npts: 0,
@@ -227,44 +238,61 @@ impl Scan {
     }
 }
 
-/// Scan `i` starts: a run in the file of the scan around it, or the outermost
-/// of a file of its own, which the caller then names.
-pub fn begin(scans: &mut [Scan], i: usize) {
-    leave_file(scans, i);
-    scans[i].first_scan = scans[i].outer.is_none();
-    if let Some(o) = scans[i].outer {
+/// The header of a scan's run, which its data and its inner scans' headers
+/// find their places by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Header {
+    /// The run started while nothing was saved.
+    Unsaved,
+    Owed,
+    Written,
+}
+
+/// Scan `i` starts, `saved` or not: as the next inner run of the scan around
+/// it, while that one has a point for it, or as the outermost of a file, which
+/// the caller then names.
+pub fn begin(scans: &mut [Scan], i: usize, saved: bool) {
+    end(scans, i);
+    for s in scans.iter_mut().filter(|s| s.outer == Some(i)) {
+        if s.header == Header::Owed {
+            s.header = Header::Unsaved;
+        }
+    }
+    let outer = scans[i]
+        .next_outer
+        .filter(|&o| scans[o].inner_runs < scans[o].npts);
+    scans[i].outer = outer;
+    scans[i].inner_runs = 0;
+    if let Some(o) = outer {
+        scans[i].slot = scans[o].inner_runs;
+        scans[o].inner_runs += 1;
         scans[i].scan_dim = scans[o].scan_dim - 1;
         scans[i].fname = scans[o].fname.clone();
         scans[i].ffname = scans[o].ffname.clone();
-        return;
+    } else {
+        // scan_getDim and reset_old_npts
+        let mut dim = 0;
+        let mut cur = Some(i);
+        while let Some(c) = cur {
+            dim += 1;
+            scans[c].old_npts = -1;
+            cur = scans[c].nxt;
+        }
+        scans[i].scan_dim = dim;
     }
-    // scan_getDim and reset_old_npts
-    let mut dim = 0;
-    let mut cur = Some(i);
-    while let Some(c) = cur {
-        dim += 1;
-        scans[c].old_npts = -1;
-        cur = scans[c].nxt;
-    }
-    scans[i].scan_dim = dim;
-}
-
-/// Scan `i` has its place in its file, where the runs of its inner scan join it.
-pub fn enter_file(scans: &mut [Scan], i: usize) {
-    scans[i].in_file = true;
-    if scans[i].scan_dim > 1
-        && let Some(n) = scans[i].nxt
-    {
-        scans[n].outer = Some(i);
+    scans[i].header = Header::Unsaved;
+    if saved {
+        scans[i].header = Header::Owed;
+        if let Some(n) = scans[i].nxt.filter(|_| scans[i].scan_dim > 1) {
+            scans[n].next_outer = Some(i);
+        }
     }
 }
 
-/// Scan `i` is over, or starts anew: nothing more of it, nor of its inner
-/// scan's next runs, goes to its file.
-pub fn leave_file(scans: &mut [Scan], i: usize) {
-    scans[i].in_file = false;
-    for s in scans.iter_mut().filter(|s| s.outer == Some(i)) {
-        s.outer = None;
+/// Scan `i` is over: no later run is an inner one of it.
+pub fn end(scans: &mut [Scan], i: usize) {
+    for s in scans.iter_mut().filter(|s| s.next_outer == Some(i)) {
+        s.next_outer = None;
     }
 }
 
@@ -444,13 +472,24 @@ fn getpos(fd: &mut MdaFile) -> Option<i64> {
     }
 }
 
+/// Write what is owed of the headers scan `i` needs, the outermost first.
+pub fn write_headers(scans: &mut [Scan], i: usize, is_retry: bool, env: &mut impl Env) -> bool {
+    if scans[i].header != Header::Owed {
+        return scans[i].header == Header::Written;
+    }
+    if let Some(o) = scans[i].outer
+        && !write_headers(scans, o, is_retry, env)
+    {
+        return false;
+    }
+    write_scan_rec_in_progress(scans, i, is_retry, env)
+}
+
 /// `writeScanRecInProgress`: open the file, write the header when this is
 /// the outermost scan, the scan's header and info, and reserve its data.
-/// `stamp` is the scan's start time as `epicsTimeToStrftime` gave it.
-pub fn write_scan_rec_in_progress(
+fn write_scan_rec_in_progress(
     scans: &mut [Scan],
     i: usize,
-    stamp: &str,
     is_retry: bool,
     env: &mut impl Env,
 ) -> bool {
@@ -459,8 +498,8 @@ pub fn write_scan_rec_in_progress(
         3,
         "saveData:writeScanRecInProgress: Opening file '{}'\n", scans[i].ffname
     );
-    let first_scan = scans[i].first_scan;
-    let opened = match open(&scans[i].ffname, first_scan) {
+    let outer = scans[i].outer;
+    let opened = match open(&scans[i].ffname, outer.is_none()) {
         Ok(fd) => match file_status(&scans[i].ffname) {
             Ok(()) => Some(fd),
             Err(e) => {
@@ -489,7 +528,10 @@ pub fn write_scan_rec_in_progress(
         }
     };
 
-    if !first_scan {
+    if let Some(o) = outer {
+        scans[i].dims_offset = scans[o].dims_offset + 4;
+        scans[i].regular_offset = scans[o].regular_offset;
+        scans[i].offset = scans[o].inner_offsets + scans[i].slot * 4;
         let pscan = &mut scans[i];
         if is_retry && pscan.saved_seek_pos != 0 {
             // A failed earlier attempt moved the end of the file: go back
@@ -513,14 +555,11 @@ pub fn write_scan_rec_in_progress(
         }
     }
 
-    let next_offset = write_in_progress_body(scans, i, stamp, &mut fd);
-    let closed = close(fd, WHO, &scans[i].ffname);
-    let Some(next_offset) = next_offset.filter(|_| closed) else {
+    let written = write_in_progress_body(&mut scans[i], &mut fd).is_some();
+    if !close(fd, WHO, &scans[i].ffname) || !written {
         return false;
-    };
-    // What the next scan of the file starts from, and a retry of this one
-    // must not.
-    scans[i].offset = next_offset;
+    }
+    scans[i].header = Header::Written;
     scans[i].old_npts = scans[i].npts;
     if env.save_status() == STATUS_ERROR {
         env.set_save_status(STATUS_ACTIVE_OK);
@@ -540,69 +579,46 @@ pub fn write_scan_rec_in_progress(
 }
 
 /// The writes of `writeScanRecInProgress` up to its `cleanup:` label:
-/// the place of the next inner scan's offset, or `None` when one failed.
-fn write_in_progress_body(
-    scans: &mut [Scan],
-    i: usize,
-    stamp: &str,
-    fd: &mut MdaFile,
-) -> Option<i64> {
-    let nxt = scans[i].nxt;
-    {
-        let pscan = &mut scans[i];
-        if pscan.first_scan {
-            debug!(3, "saveData:writeScanRecInProgress: Writing file header\n");
-            let mut ok = fd.float(FILE_FORMAT_VERSION);
-            ok &= fd.long(pscan.counter);
-            debug!(
-                2,
-                "saveData:writeScanRecInProgress: scan_dim={}\n", pscan.scan_dim
-            );
-            ok &= fd.short(pscan.scan_dim);
-            let dims_offset = getpos(fd)?;
-            pscan.dims_offset = dims_offset;
-            debug!(
-                2,
-                "saveData:writeScanRecInProgress:({}) scan_dim={}, dims_offset={}\n",
-                pscan.name,
-                pscan.scan_dim,
-                pscan.dims_offset
-            );
-            for _ in 0..pscan.scan_dim {
-                ok &= fd.int(-1);
-            }
-            let regular_offset = getpos(fd)?;
-            pscan.regular_offset = regular_offset;
-            // regular (rectangular array) = true
-            ok &= fd.int(1);
-            let offset_extra_pv = getpos(fd)?;
-            pscan.offset_extra_pv = offset_extra_pv;
-            ok &= fd.long(0);
-            if !ok {
-                return None;
-            }
-            debug!(3, "saveData:writeScanRecInProgress: File Header written\n");
-        }
-    }
-
-    // The inner scan's offsets.
-    if let Some(n) = nxt {
-        let (dims_offset, regular_offset) = (scans[i].dims_offset, scans[i].regular_offset);
-        scans[n].dims_offset = dims_offset + 4;
+/// `None` when one failed.
+fn write_in_progress_body(pscan: &mut Scan, fd: &mut MdaFile) -> Option<()> {
+    if pscan.outer.is_none() {
+        debug!(3, "saveData:writeScanRecInProgress: Writing file header\n");
+        let mut ok = fd.float(FILE_FORMAT_VERSION);
+        ok &= fd.long(pscan.counter);
         debug!(
             2,
-            "saveData:proc_scan_data:({}) scan_dim={}, dims_offset={}\n",
-            scans[i].name,
-            scans[i].scan_dim,
-            dims_offset
+            "saveData:writeScanRecInProgress: scan_dim={}\n", pscan.scan_dim
         );
-        scans[n].regular_offset = regular_offset;
+        ok &= fd.short(pscan.scan_dim);
+        let dims_offset = getpos(fd)?;
+        pscan.dims_offset = dims_offset;
+        debug!(
+            2,
+            "saveData:writeScanRecInProgress:({}) scan_dim={}, dims_offset={}\n",
+            pscan.name,
+            pscan.scan_dim,
+            pscan.dims_offset
+        );
+        for _ in 0..pscan.scan_dim {
+            ok &= fd.int(-1);
+        }
+        let regular_offset = getpos(fd)?;
+        pscan.regular_offset = regular_offset;
+        // regular (rectangular array) = true
+        ok &= fd.int(1);
+        let offset_extra_pv = getpos(fd)?;
+        pscan.offset_extra_pv = offset_extra_pv;
+        ok &= fd.long(0);
+        if !ok {
+            return None;
+        }
+        debug!(3, "saveData:writeScanRecInProgress: File Header written\n");
     }
 
     let scan_offset = getpos(fd)?;
     debug!(
         2,
-        "saveData:writeScanRecInProgress:({}) scan_offset={}\n", scans[i].name, scan_offset
+        "saveData:writeScanRecInProgress:({}) scan_offset={}\n", pscan.name, scan_offset
     );
 
     // Scan header.
@@ -610,37 +626,27 @@ fn write_in_progress_body(
         3,
         "saveData:writeScanRecInProgress: Writing per-scan header\n"
     );
-    let mut ok = fd.short(scans[i].scan_dim);
-    ok &= fd.long(scans[i].npts);
+    let mut ok = fd.short(pscan.scan_dim);
+    ok &= fd.long(pscan.npts);
     let cpt_fpos = getpos(fd)?;
-    scans[i].cpt_fpos = cpt_fpos;
-    ok &= fd.long(scans[i].cpt);
-    if scans[i].scan_dim > 1 {
+    pscan.cpt_fpos = cpt_fpos;
+    ok &= fd.long(pscan.cpt);
+    if pscan.scan_dim > 1 {
         // The inner scans' offsets go here.
         let table = getpos(fd)?;
-        if let Some(n) = nxt {
-            scans[n].offset = table;
-            debug!(
-                15,
-                "saveData:writeScanRecInProgress({}) telling {} to write its next offset at loc {}\n",
-                scans[i].name,
-                scans[n].name,
-                table
-            );
-        }
-        ok &= fd.setpos(table + scans[i].npts * 4);
+        pscan.inner_offsets = table;
+        ok &= fd.setpos(table + pscan.npts * 4);
     }
     if !ok {
         return None;
     }
 
     // Scan info.
-    let pscan = &mut scans[i];
     debug!(3, "saveData:writeScanRecInProgress: Save scan info\n");
     ok &= fd.counted_string(pscan.name.as_bytes());
     let time_fpos = getpos(fd)?;
     pscan.time_fpos = time_fpos;
-    ok &= fd.counted_string(stamp.as_bytes());
+    ok &= fd.counted_string(pscan.stamp.as_bytes());
     ok &= fd.int(pscan.nb_pos);
     ok &= fd.int(pscan.nb_det);
     ok &= fd.int(pscan.nb_trg);
@@ -750,8 +756,7 @@ fn write_in_progress_body(
         ok &= fd.int(0);
     }
 
-    let mut next_offset = pscan.offset;
-    if !pscan.first_scan {
+    if pscan.outer.is_some() {
         debug!(
             15,
             "saveData:writeScanRecInProgress({}): writing offset {} at loc {}\n",
@@ -764,9 +769,8 @@ fn write_in_progress_body(
             return None;
         }
         ok &= fd.long(scan_offset);
-        next_offset = getpos(fd)?;
     }
-    ok.then_some(next_offset)
+    ok.then_some(())
 }
 
 /// `writeScanRecCompleted`: write the arrays `fetch` fills (C's
@@ -853,7 +857,7 @@ pub fn write_scan_rec_completed(
     if !close(fd, WHO, &scan.ffname) || !ok {
         return false;
     }
-    if scan.first_scan {
+    if scan.outer.is_none() {
         env.user_message(&format!("Done writing {}", scan.fname));
     }
     if env.save_status() == STATUS_ERROR {
@@ -915,7 +919,7 @@ fn write_completed_body(
     }
     ok &= fd.long(scan.bcpt);
 
-    if scan.first_scan {
+    if scan.outer.is_none() {
         // The extra PVs go at the end of the file; a retry goes back to
         // where the end was on the first attempt.
         if is_retry && scan.saved_seek_pos != 0 {
@@ -1189,21 +1193,16 @@ mod tests {
     }
 
     fn start(scans: &mut [Scan], i: usize, retry: Retry, env: &mut TestEnv) {
-        begin(scans, i);
+        begin(scans, i, true);
         count(&mut scans[i]);
         scans[i].cpt = 0;
-        enter_file(scans, i);
+        scans[i].stamp = STAMP.into();
         scans[i].saved_seek_pos = 0;
-        if retry == Retry::AfterFailedClose {
-            fail_the_close(env, |env| {
-                write_scan_rec_in_progress(scans, i, STAMP, false, env)
-            });
-        } else {
-            assert!(write_scan_rec_in_progress(scans, i, STAMP, false, env));
+        let retry = retry == Retry::AfterFailedClose;
+        if retry {
+            fail_the_close(env, |env| write_headers(scans, i, false, env));
         }
-        if retry != Retry::No {
-            assert!(write_scan_rec_in_progress(scans, i, STAMP, true, env));
-        }
+        assert!(write_headers(scans, i, retry, env));
     }
 
     fn end(scans: &mut [Scan], i: usize, bcpt: i64, retry: Retry, env: &mut TestEnv) {
@@ -1221,7 +1220,7 @@ mod tests {
         if retry != Retry::No {
             assert!(write_scan_rec_completed(&mut scans[i], true, env, |_| true));
         }
-        leave_file(scans, i);
+        super::end(scans, i);
     }
 
     /// The 1D scan of `mda.c`: a readback-only positioner, a trigger, a
@@ -1265,9 +1264,9 @@ mod tests {
     }
 
     /// The 2D scan of `mda.c`, whose inner npts drops on the last outer
-    /// point: `inner_start` and `outer_end` are the retries of the second inner start
-    /// and the outer end, `rest` of every other start and end.
-    fn scan_2d(inner_start: Retry, outer_end: Retry, rest: Retry) -> (TestEnv, Vec<u8>) {
+    /// point: `outer_end` is the retry of the outer end, `rest` of every
+    /// other start and end.
+    fn scan_2d(outer_end: Retry, rest: Retry) -> (TestEnv, Vec<u8>) {
         let dir = tempfile::tempdir().unwrap();
         let mut env = env();
         let mut o = new_scan("ioc:scan2", 3);
@@ -1289,12 +1288,7 @@ mod tests {
             if k == 3 {
                 scans[1].npts = 3;
             }
-            start(
-                &mut scans,
-                1,
-                if k == 2 { inner_start } else { rest },
-                &mut env,
-            );
+            start(&mut scans, 1, rest, &mut env);
             for p in 1..=scans[1].npts {
                 point(&mut scans[1], p, &mut env);
             }
@@ -1308,7 +1302,7 @@ mod tests {
 
     #[test]
     fn scan_2d_matches_c() {
-        let (env, file) = scan_2d(Retry::AfterSuccess, Retry::AfterSuccess, Retry::No);
+        let (env, file) = scan_2d(Retry::AfterSuccess, Retry::No);
         assert_eq!(
             file,
             include_bytes!("../../tests/fixtures/save_data/mda2d.mda")
@@ -1323,9 +1317,9 @@ mod tests {
     /// attempt would have.
     #[test]
     fn a_failed_close_is_a_failed_write() {
-        let (_, untroubled) = scan_2d(Retry::No, Retry::No, Retry::No);
+        let (_, untroubled) = scan_2d(Retry::No, Retry::No);
         let retry = Retry::AfterFailedClose;
-        let (_, retried) = scan_2d(retry, retry, retry);
+        let (_, retried) = scan_2d(retry, retry);
         assert!(retried == untroubled);
     }
 
@@ -1333,28 +1327,29 @@ mod tests {
     /// linked later has a file of its own, one no longer linked keeps its place.
     #[test]
     fn a_link_made_in_mid_run_joins_no_file() {
-        let mut scans: Vec<Scan> = ["a", "b", "c"].map(|n| new_scan(n, 2)).into();
+        let scan = |name| Scan {
+            npts: 9,
+            ..new_scan(name, 9)
+        };
+        let mut scans = ["a", "b", "c"].map(scan);
         scans[0].nxt = Some(1);
-        begin(&mut scans, 0);
-        enter_file(&mut scans, 0);
-
+        begin(&mut scans, 0, true);
         scans[1].nxt = Some(2);
-        begin(&mut scans, 1);
-        enter_file(&mut scans, 1);
-        begin(&mut scans, 2);
-        leave_file(&mut scans, 1);
-        assert_eq!(scans[2].outer, None);
-        assert!(scans[2].first_scan && !scans[1].first_scan);
+        begin(&mut scans, 1, true);
+        begin(&mut scans, 2, true);
+        assert_eq!((scans[1].outer, scans[2].outer), (Some(0), None));
 
         (scans[0].nxt, scans[1].nxt) = (Some(2), None);
-        begin(&mut scans, 2);
-        begin(&mut scans, 1);
-        assert!(scans[2].first_scan && !scans[1].first_scan);
+        begin(&mut scans, 2, true);
+        begin(&mut scans, 1, true);
+        assert_eq!((scans[1].outer, scans[2].outer), (Some(0), None));
 
-        // Its outer scan starts anew, with no end seen.
-        begin(&mut scans, 0);
-        begin(&mut scans, 1);
-        assert!(scans[1].first_scan);
+        // The outer scan starts anew, its end not seen.
+        begin(&mut scans, 0, true);
+        assert_eq!(scans[1].header, Header::Unsaved);
+        begin(&mut scans, 1, true);
+        begin(&mut scans, 2, true);
+        assert_eq!((scans[1].outer, scans[2].outer), (None, Some(0)));
     }
 
     /// The point's write has no retry; its end says no more than it did.
@@ -1383,13 +1378,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut env = env();
         let mut s = new_scan("ioc:scan1", 4);
-        s.first_scan = false;
+        s.outer = Some(1);
+        s.header = Header::Owed;
         s.fname = "gone.mda".into();
         s.ffname = dir.path().join("gone.mda").to_str().unwrap().into();
-        let mut scans = vec![s];
-        assert!(!write_scan_rec_in_progress(
-            &mut scans, 0, STAMP, false, &mut env
-        ));
+        let mut outer = new_scan("ioc:scan2", 4);
+        outer.header = Header::Written;
+        assert!(!write_headers(&mut [s, outer], 0, false, &mut env));
         assert_eq!(env.status, STATUS_ERROR);
         assert_eq!(env.messages, ["!! Can't open file gone.mda"]);
     }

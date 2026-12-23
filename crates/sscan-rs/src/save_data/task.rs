@@ -43,9 +43,9 @@ use futures_util::future::join_all;
 use parking_lot::Mutex;
 
 use super::mda::{
-    self, DEBUG_SAVE_DATA_MSG, Env, ExtraPv, ExtraPvState, ExtraValue, MAX_STRING_SIZE, SCAN_NBD,
-    SCAN_NBP, SCAN_NBT, STATUS_ACTIVE_FS_ERROR, STATUS_ACTIVE_OK, STATUS_INACTIVE, Scan, XXNV_OK,
-    debug, file_status, truncate_message,
+    self, DEBUG_SAVE_DATA_MSG, Env, ExtraPv, ExtraPvState, ExtraValue, Header, MAX_STRING_SIZE,
+    SCAN_NBD, SCAN_NBP, SCAN_NBT, STATUS_ACTIVE_FS_ERROR, STATUS_ACTIVE_OK, STATUS_INACTIVE, Scan,
+    XXNV_OK, debug, file_status, truncate_message,
 };
 use super::req_file::ReqFile;
 
@@ -1682,7 +1682,9 @@ impl Task {
 
     /// The retry loop around one file write.
     fn with_retries(&mut self, scan: usize, mut write: impl FnMut(&mut Self, bool) -> bool) {
-        self.scans[scan].saved_seek_pos = 0;
+        for s in &mut self.scans {
+            s.saved_seek_pos = 0;
+        }
         self.curr_retries = 0;
         self.put_long(self.curr_retries_ch.as_ref(), self.curr_retries);
         loop {
@@ -1726,10 +1728,12 @@ impl Task {
             self.scans[scan].data = val;
             return;
         }
+        let saved =
+            self.save_status != STATUS_INACTIVE && self.save_status != STATUS_ACTIVE_FS_ERROR;
         if val == 0 {
-            mda::begin(&mut self.scans, scan);
+            mda::begin(&mut self.scans, scan, saved);
         }
-        if self.save_status == STATUS_INACTIVE || self.save_status == STATUS_ACTIVE_FS_ERROR {
+        if !saved {
             if val == 0 {
                 self.send_user_message("Scan not being saved !!!!!");
             } else {
@@ -1746,7 +1750,7 @@ impl Task {
                     );
                     self.nb_scan_running = 0;
                 }
-                mda::leave_file(&mut self.scans, scan);
+                mda::end(&mut self.scans, scan);
             }
             self.scans[scan].data = val;
             return;
@@ -1814,7 +1818,7 @@ impl Task {
             }
         }
 
-        if self.scans[scan].first_scan {
+        if self.scans[scan].outer.is_none() {
             debug!(3, "Outermost scan\n");
             match self.counter_ch.as_ref() {
                 None => epics_base_rs::stdout_println!("saveData: unable to get scan number !!!"),
@@ -1854,11 +1858,10 @@ impl Task {
             self.get_extra_pvs();
         }
 
-        mda::enter_file(&mut self.scans, scan);
-        let stamp = epics_time_to_strftime(STAMP_FORMAT, stamp);
+        self.scans[scan].stamp = epics_time_to_strftime(STAMP_FORMAT, stamp);
         self.with_retries(scan, |t, retry| {
             let (scans, _, mut io) = t.io();
-            mda::write_scan_rec_in_progress(scans, scan, &stamp, retry, &mut io)
+            mda::write_headers(scans, scan, retry, &mut io)
         });
     }
 
@@ -1870,17 +1873,18 @@ impl Task {
         {
             self.scans[scan].bcpt = v.value.to_f64().unwrap_or(0.0) as i64;
         }
-        if self.scans[scan].in_file {
+        if self.scans[scan].header != Header::Unsaved {
             self.with_retries(scan, |t, retry| {
                 let (scans, chans, mut io) = t.io();
                 let ca = io.ca;
                 let c = &chans[scan];
-                mda::write_scan_rec_completed(&mut scans[scan], retry, &mut io, |s| {
-                    fetch_arrays(ca, c, s)
-                })
+                mda::write_headers(scans, scan, retry, &mut io)
+                    && mda::write_scan_rec_completed(&mut scans[scan], retry, &mut io, |s| {
+                        fetch_arrays(ca, c, s)
+                    })
             });
         }
-        mda::leave_file(&mut self.scans, scan);
+        mda::end(&mut self.scans, scan);
         // hand shaking notify
         if self.chans[scan].hand_shake.is_some() {
             debug!(
@@ -1908,7 +1912,7 @@ impl Task {
         }
         self.scans[scan].cpt = val;
         let s = &self.scans[scan];
-        if !s.in_file || s.cpt == 0 {
+        if s.data != 0 || s.header != Header::Written || s.cpt == 0 {
             return;
         }
         debug!(
@@ -3128,6 +3132,11 @@ mod tests {
             t.run(1, 1, 5.0);
             let before = files(dir.path());
 
+            // A point that comes after the end.
+            t.scans[1].det[0].dxcv = 6.0;
+            t.dispatch(Msg::Cpt { scan: 1, val: 1 });
+            assert!(files(dir.path()) == before, "a finished file changed");
+
             t.directory(&dir.path().join("gone"));
             t.data(1, 0);
             t.directory(dir.path());
@@ -3166,6 +3175,93 @@ mod tests {
             t.run(1, 1, 5.0);
             t.run(1, 2, 6.0);
             assert_eq!(files(&dir.path().join(long)).len(), 2);
+        })
+        .await;
+    }
+
+    /// A 2-D scan of three inner scans, whose directory is away from step
+    /// `away` until step `back`: the outer start (0), the start and the end of
+    /// each inner scan (1, 2; 3, 4; 5, 6), the outer end (7).
+    fn scan_2d_with_an_outage(t: &mut Task, away: usize, back: usize) -> Vec<u8> {
+        let dir = tempfile::tempdir().unwrap();
+        let (here, there) = (dir.path().join("here"), dir.path().join("there"));
+        std::fs::create_dir(&here).unwrap();
+        t.directory(&here);
+        t.scans[0].counter = 1;
+        t.scans[0].npts = 3;
+        for step in 0..=7 {
+            if step == away {
+                std::fs::rename(&here, &there).unwrap();
+            }
+            if step == back {
+                std::fs::rename(&there, &here).unwrap();
+            }
+            match step {
+                0 => t.data(0, 0),
+                7 => t.finish(0, 9.0),
+                _ if step % 2 == 1 => t.data(1, 0),
+                _ => t.finish(1, step as f32),
+            }
+        }
+        let mut files = files(&here);
+        assert_eq!(files.len(), 1, "{away}..{back}: {:?}", files.keys());
+        files.remove("t_0001.mda").unwrap()
+    }
+
+    /// The three inner scans of a file of [`scan_2d_with_an_outage`].
+    fn inner_scans(file: &[u8]) -> [Option<&[u8]>; 3] {
+        const TABLE: usize = 40;
+        let at = |pos: usize| u32::from_be_bytes(file[pos..pos + 4].try_into().unwrap()) as usize;
+        let size = at(TABLE + 8) - at(TABLE);
+        let size = if at(TABLE + 4) == 0 { size } else { size / 2 };
+        [0, 4, 8].map(|slot| {
+            let pos = at(TABLE + slot);
+            (pos != 0).then(|| &file[pos..pos + size])
+        })
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_header_given_up_is_written_with_the_next_data() {
+        on_task_thread(|t| {
+            RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
+            let whole = scan_2d_with_an_outage(t, 9, 9);
+            for (away, back) in [(0, 1), (0, 2), (1, 2), (3, 4), (5, 6)] {
+                let got = scan_2d_with_an_outage(t, away, back);
+                assert!(got == whole, "{away}..{back}");
+            }
+            // The second inner scan is lost, the others are where they were.
+            let [first, _, third] = inner_scans(&whole);
+            for (away, back) in [(3, 5), (4, 5)] {
+                let got = scan_2d_with_an_outage(t, away, back);
+                let got = inner_scans(&got);
+                assert!((got[0], got[2]) == (first, third), "{away}..{back}");
+                assert_eq!(got[1].is_none(), away == 3);
+            }
+        })
+        .await;
+    }
+
+    /// An inner scan that starts when each point of the outer one has had its
+    /// own finds no place in that file.
+    #[epics_base_rs::epics_test]
+    async fn an_inner_scan_past_the_last_point_has_a_file_of_its_own() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            t.run_2d(1);
+            t.scans[0].counter = 2;
+            t.data(0, 0);
+            t.run(1, 3, 1.0);
+            t.run(1, 3, 2.0);
+            t.run(1, 3, 5.0);
+            t.finish(0, 3.0);
+            let files = files(dir.path());
+            assert_eq!(
+                files.keys().collect::<Vec<_>>(),
+                ["t_0001.mda", "t_0002.mda", "t_0003.mda"]
+            );
+            // The scan number is all they differ by.
+            assert!(files["t_0001.mda"][8..] == files["t_0002.mda"][8..]);
         })
         .await;
     }

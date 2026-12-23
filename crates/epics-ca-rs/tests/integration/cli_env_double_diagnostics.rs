@@ -26,22 +26,39 @@
 // reactor-free backend does not build.
 #[cfg(tokio_backend)]
 use c_ca_tools::{LineCollector, Reaped};
-#[cfg(tokio_backend)]
+
+use std::net::UdpSocket;
 use std::process::Stdio;
 
-/// stderr of `caget-rs` for a PV that does not exist — the tool still
-/// builds its client, which is where both variables are resolved. `-w 0.1`
-/// keeps the failed search short.
+/// stderr of `caget-rs` for a PV that does not exist, up to its first SEARCH:
+/// the client resolves both variables before it sends one, the search period
+/// in a task of its own.
 fn caget_stderr(var: &str, value: &str) -> String {
-    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
-        .args(["-w", "0.1", "R15-17:NO-SUCH-PV"])
+    let searched = UdpSocket::bind("127.0.0.1:0").unwrap();
+    searched
+        .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+        .unwrap();
+    let wait = fact_budget::FACT_BUDGET.as_secs().to_string();
+    let mut caget = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
+        .args(["-w", &wait, "R15-17:NO-SUCH-PV"])
         .env(var, value)
         // Keep the run off any real network: no broadcast, no name server.
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
-        .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
-        .output()
+        .env(
+            "EPICS_CA_ADDR_LIST",
+            searched.local_addr().unwrap().to_string(),
+        )
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("spawn caget-rs");
-    String::from_utf8_lossy(&out.stderr).into_owned()
+    let search = searched.recv(&mut [0; 2048]);
+    caget.kill().unwrap();
+    let out = caget.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    if let Err(e) = search {
+        panic!("{var}={value}: no SEARCH: {e}; stderr:\n{stderr}");
+    }
+    stderr
 }
 
 #[test]
@@ -263,8 +280,7 @@ fn beacon_period_reject_is_diagnosed_once_per_process() {
 
 /// R16-19: a non-positive `EPICS_CA_CONN_TMO` is refused, and SAID so, by the
 /// same two lines as a failed fetch (`cac.cpp:189-195`). The test stays
-/// bounded: `caget` with `-w 0.1` never reaches a circuit, so nothing can
-/// flood.
+/// bounded: `caget` never reaches a circuit, so nothing can flood.
 #[test]
 fn conn_tmo_non_positive_is_refused_out_loud() {
     for value in ["-5", "0"] {

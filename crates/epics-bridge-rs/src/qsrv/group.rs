@@ -1797,7 +1797,7 @@ impl GroupChannel {
                     instance.qtime_nsec_mask(),
                 )))
             }
-            FieldMapping::Plain => {
+            FieldMapping::Plain | FieldMapping::Any => {
                 let value = log
                     .and_then(|log| member.log_value(log, view))
                     .or_else(|| member.read_with(instance, &addr, view))
@@ -1807,7 +1807,7 @@ impl GroupChannel {
                 // advertised descriptor does not describe (R18-26: a
                 // long-string member shipped `ScalarArray(bytes)` under a
                 // `Scalar(Byte)` descriptor).
-                Ok(pvif::BareLeaf::of_channel(
+                let leaf = pvif::BareLeaf::of_channel(
                     &addr,
                     &member.field,
                     Some(&value),
@@ -1815,7 +1815,18 @@ impl GroupChannel {
                     view,
                     &member.value_filters,
                 )
-                .value(&value))
+                .value(&value);
+                if member.def.mapping == FieldMapping::Plain {
+                    return Ok(leaf);
+                }
+                // `anyType` (`ioc/field.cpp:38-45`) never asks for the
+                // format, so pvxs serves a text channel's `any` as
+                // `int8_t[]`; here it stays the string a plain member is.
+                let desc = leaf.wire_descriptor();
+                Ok(PvField::Variant(Box::new(VariantValue {
+                    desc,
+                    value: leaf,
+                })))
             }
             FieldMapping::Meta => {
                 let mut snapshot = member
@@ -1840,34 +1851,6 @@ impl GroupChannel {
                     )),
                 ));
                 Ok(PvField::Structure(meta))
-            }
-            FieldMapping::Any => {
-                let value = log
-                    .and_then(|log| member.log_value(log, view))
-                    .or_else(|| member.read_with(instance, &addr, view))
-                    .ok_or_else(not_found)?;
-                // pvxs serves `+type:"any"` as a PVA `any` slot whose
-                // payload carries the concrete DB field type: `IOCSource::
-                // get` allocates `anyType.cloneEmpty()` and writes the
-                // scalar/array value into it (iocsource.cpp:335-349). Wrap
-                // the converted value in a Variant tagged with its own
-                // wire-faithful descriptor so the slot decodes as `any`,
-                // not a fixed scalar.
-                //
-                // `anyType` is settled by the SAME element-count predicate
-                // every other leaf takes (`ioc/field.cpp:38-45`), so it is
-                // asked of the classifier rather than read off the stored
-                // variant — a one-element array field's `any` payload is a
-                // scalar, exactly as its plain and scalar members are.
-                let pv = pvif::BareLeaf::any_payload_of_channel(
-                    &addr,
-                    &value,
-                    view,
-                    &member.value_filters,
-                )
-                .value(&value);
-                let desc = pv.wire_descriptor();
-                Ok(PvField::Variant(Box::new(VariantValue { desc, value: pv })))
             }
             // Proc, Structure, Const handled by early return above
             FieldMapping::Proc | FieldMapping::Structure | FieldMapping::Const => unreachable!(),

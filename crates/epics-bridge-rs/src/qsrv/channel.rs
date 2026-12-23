@@ -1929,10 +1929,9 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
                         if !serves(&desc, &PvField::Structure(served.clone())) {
                             differ.push(format!("group {name}: {desc:?} serves {served:?}"));
                         }
-                        // A `$` member is one value, bare or in an `any`.
-                        if dollar == "$"
-                            && !matches!(served.get_field("a"), Some(PvField::Variant(a))
-                                if Some(&a.value) == served.get_field("p"))
+                        // A member is one value, bare or in an `any`.
+                        if !matches!(served.get_field("a"), Some(PvField::Variant(a))
+                            if Some(&a.value) == served.get_field("p"))
                         {
                             differ.push(format!("group {name}: any serves {served:?}"));
                         }
@@ -1943,6 +1942,51 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
         }
         assert!(checked > 1000, "{checked}");
         assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+
+    /// A long string of no more than `MAX_STRING_SIZE + 1` stays the
+    /// `DBF_STRING` `cvt_dbaddr` made it (`ioc/channel.cpp:58-60`), so pvxs's
+    /// `any` carries a string; past it pvxs sends chars and this port the text.
+    #[epics_base_rs::epics_test]
+    async fn an_any_member_of_a_long_string_serves_a_string_and_takes_one() {
+        use super::super::group::GroupChannel;
+        let mut text = String::new();
+        for (rtyp, more) in [
+            ("lsi", ""),
+            ("lso", ""),
+            ("printf", r#"field(FMT, "hello")"#),
+        ] {
+            for sizv in [41, 42] {
+                text += &format!(
+                    "record({rtyp}, \"{rtyp}{sizv}\") {{ field(SIZV, \"{sizv}\") {more} }}\n"
+                );
+            }
+        }
+        let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+            .db_string(&text, &std::collections::HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.ioc_init().await;
+        for name in ["lsi41", "lsi42", "lso41", "lso42", "printf41", "printf42"] {
+            let json = format!(
+                r#"{{"G:x": {{"a": {{"+channel": "{name}.VAL", "+type": "any", "+putorder": 0}}}}}}"#
+            );
+            let def = super::super::group_config::parse_group_config(&json)
+                .unwrap()
+                .remove(0);
+            let group = GroupChannel::new(db.clone(), def);
+            let value = PvField::Scalar(ScalarValue::String("hello".into()));
+            let desc = value.wire_descriptor();
+            let any =
+                PvField::Variant(Box::new(epics_pva_rs::pvdata::VariantValue { desc, value }));
+            let mut put = PvStructure::new("");
+            put.fields.push(("a".into(), any.clone()));
+            group.put(&put).await.unwrap();
+            let served = group.get(&PvStructure::new("")).await.unwrap();
+            assert_eq!(served.get_field("a"), Some(&any), "{name}");
+        }
     }
 
     /// pvxs makes an `any` member's payload `int8_t[]` for a `$` channel of

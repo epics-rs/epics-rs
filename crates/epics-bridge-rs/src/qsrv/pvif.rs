@@ -6,7 +6,7 @@ use epics_base_rs::server::database::char_view::{ChannelAddr, CharServed, Dollar
 use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::snapshot::{ControlInfo, DisplayInfo, PropertySupport, Snapshot};
 use epics_base_rs::types::{EpicsValue, PvString, WallTime};
-use epics_pva_rs::channel_shape::{ChannelShape, ChannelValue};
+use epics_pva_rs::channel_shape::ChannelValue;
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 
 use crate::convert::{epics_to_pv_field, epics_to_scalar};
@@ -519,7 +519,7 @@ impl View {
 /// surface and a byte array on the other.
 ///
 /// The SHAPE is `bool isArray = dbChannelFinalElements(chan) != 1`
-/// ([`ChannelShape`]) and the ELEMENT TYPE is
+/// ([`ChannelShape`](epics_pva_rs::channel_shape::ChannelShape)) and the ELEMENT TYPE is
 /// `fromDbrType(final_field_type)`, exactly as pvxs separates them: the
 /// count alone decides `valueType.arrayOf()`, and the same count routes the
 /// PUT through `putScalar` (`iocsource.cpp:599-601`) and an `+type:"any"`
@@ -586,8 +586,9 @@ fn nt_type_for_field(
     }
 }
 
-/// The bare leaf a `+type:"plain"` group member serves — **descriptor and
-/// value from one decision**, so they cannot disagree on the wire (R18-26).
+/// The bare leaf a `+type:"plain"` group member serves, and the payload of a
+/// `+type:"any"` one — **descriptor and value from one decision**, so they
+/// cannot disagree on the wire (R18-26).
 ///
 /// pvxs builds a plain member's leaf `Member` straight from the channel's
 /// value type — `addMembersForPlainType` (`ioc/groupconfigprocessor.cpp:886-895`)
@@ -616,7 +617,7 @@ pub(crate) enum BareLeaf {
     /// [`NtType::Dollar`].
     Dollar(PvaDollar),
     /// The channel's `dbChannelFinalElements()` is not 1
-    /// ([`ChannelShape`]) — pvxs `valueType.arrayOf()`.
+    /// ([`ChannelShape`](epics_pva_rs::channel_shape::ChannelShape)) — pvxs `valueType.arrayOf()`.
     Array(ScalarType),
     /// A one-element channel — pvxs `fromDbrType(final_field_type)` with no
     /// `arrayOf()`. The BACKING may still be an array variant (an `aai` with
@@ -644,37 +645,6 @@ impl BareLeaf {
             nt_type_for_channel(addr, field_upper, view, filters),
             scalar,
         )
-    }
-
-    /// The leaf a `+type:"any"` member's payload carries — pvxs
-    /// `Field::Field`'s `anyType` (`ioc/field.cpp:38-45`).
-    ///
-    /// The SHAPE is the same `dbChannelFinalElements() != 1` every other
-    /// leaf takes, of the char address where `view` reads through one, which
-    /// is why it is asked here and not re-derived at the read site. The
-    /// ELEMENT TYPE is `fromDbrType(dbChannelFinalFieldType)`. A channel
-    /// whose format is `"String"` keeps its text, where pvxs, which never
-    /// asks `getChannelValueType` for `anyType`, serves `int8_t[]`.
-    pub(crate) fn any_payload_of_channel(
-        addr: &ChannelAddr,
-        resolved: &EpicsValue,
-        view: View,
-        filters: &epics_base_rs::server::database::filters::FilterChain,
-    ) -> Self {
-        if let Some(dollar) = view.dollar() {
-            let scalar = crate::convert::dbf_to_scalar_type;
-            return match dollar.served() {
-                CharServed::Text => BareLeaf::LongString,
-                CharServed::Scalar(t) => BareLeaf::Scalar(scalar(t)),
-                CharServed::Array(t) => BareLeaf::Array(scalar(t)),
-            };
-        }
-        let scalar =
-            crate::convert::dbf_to_scalar_type(filters.final_field_type(resolved.db_field_type()));
-        match ChannelShape::of_addr(addr, filters) {
-            ChannelShape::Array => BareLeaf::Array(scalar),
-            ChannelShape::Scalar => BareLeaf::Scalar(scalar),
-        }
     }
 
     /// The same classification, from an NT already resolved through

@@ -113,12 +113,12 @@ fn bounded(s: &str, max: usize) -> String {
 fn value_string(v: &EpicsValue) -> String {
     match v {
         EpicsValue::String(s) => s.as_str_lossy().into_owned(),
-        EpicsValue::CharArray(a) => {
+        EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => {
             let b = a.as_slice();
             let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
             String::from_utf8_lossy(&b[..end]).into_owned()
         }
-        EpicsValue::Char(c) if *c == 0 => String::new(),
+        EpicsValue::Char(0) | EpicsValue::UChar(0) => String::new(),
         // Every read here asks for DBR_STRING; a number is that conversion.
         other => match other.convert_to(epics_base_rs::types::DbFieldType::String) {
             EpicsValue::String(s) => s.as_str_lossy().into_owned(),
@@ -138,7 +138,7 @@ fn elements(v: &EpicsValue) -> Vec<f64> {
         EpicsValue::LongArray(a) => all(a.as_slice()),
         EpicsValue::ShortArray(a) => all(a.as_slice()),
         EpicsValue::EnumArray(a) => all(a.as_slice()),
-        EpicsValue::CharArray(a) => all(a.as_slice()),
+        EpicsValue::CharArray(a) | EpicsValue::UCharArray(a) => all(a.as_slice()),
         EpicsValue::Int64Array(a) => a.as_slice().iter().map(|&x| x as f64).collect(),
         other => other.to_f64().into_iter().collect(),
     }
@@ -2700,6 +2700,22 @@ mod tests {
         assert_eq!(extra_dbr_type(DbFieldType::Enum), DBR_STRING);
         assert_eq!(extra_dbr_type(DbFieldType::UShort), DBR_CTRL_LONG);
         assert_eq!(extra_dbr_type(DbFieldType::Int64), DBR_CTRL_DOUBLE);
+    }
+
+    /// A channel's `DBR_CHAR` is unsigned, a field's own value may be signed.
+    #[test]
+    fn characters_of_either_sign_are_text_and_elements() {
+        let chars = b"/data\0old".to_vec();
+        for v in [
+            EpicsValue::CharArray(chars.clone().into()),
+            EpicsValue::UCharArray(chars.clone().into()),
+        ] {
+            assert_eq!(value_string(&v), "/data");
+            assert_eq!(elements(&v).len(), chars.len());
+        }
+        for v in [EpicsValue::Char(0), EpicsValue::UChar(0)] {
+            assert_eq!(value_string(&v), "");
+        }
     }
 
     // RTEMS-EXEC-MODEL-ALLOW(2): checked, not waived — ran and passed under

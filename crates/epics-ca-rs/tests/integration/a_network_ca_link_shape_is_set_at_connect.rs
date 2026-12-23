@@ -292,7 +292,11 @@ async fn a_cp_compress_latches_the_count_before_the_ctrl_reply() {
         .find_map(|(field, _, link)| (field == "INP").then_some(link))
         .unwrap();
     let link = link.external().expect("a CA link");
-    assert!(held.load(Ordering::SeqCst) > 0, "the CTRL get went out");
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    while held.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline, "the CTRL get never went out");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     assert!(
         resolver
             .link_metadata(LinkRef::new(link.name, link.open))

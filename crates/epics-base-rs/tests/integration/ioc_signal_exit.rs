@@ -69,8 +69,8 @@ fn spawn_child(test: &str, ignore: Option<i32>) -> Ioc {
     Ioc::of(child)
 }
 
-/// The child's stdout and stderr lines, once iocInit is done.
-fn wait_ready(child: &mut Ioc) -> std::sync::mpsc::Receiver<String> {
+/// The child's stdout and stderr lines after the first that has `wanted`.
+fn wait_line(child: &mut Ioc, wanted: &str) -> std::sync::mpsc::Receiver<String> {
     let (tx, rx) = std::sync::mpsc::channel();
     fn forward(out: impl std::io::Read + Send + 'static, tx: std::sync::mpsc::Sender<String>) {
         std::thread::spawn(move || {
@@ -85,11 +85,16 @@ fn wait_ready(child: &mut Ioc) -> std::sync::mpsc::Receiver<String> {
     loop {
         let line = rx
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .expect("the child IOC never reported ready");
-        if line.contains(READY) {
+            .unwrap_or_else(|e| panic!("the child IOC never said {wanted:?}: {e}"));
+        if line.contains(wanted) {
             return rx;
         }
     }
+}
+
+/// Its lines once iocInit is done.
+fn wait_ready(child: &mut Ioc) -> std::sync::mpsc::Receiver<String> {
+    wait_line(child, READY)
 }
 
 /// `sig`'s bit in the child's `field` line (`SigCgt`, `SigIgn`).
@@ -548,9 +553,8 @@ mod with_another_run {
         }
         let name = "an_ioc_beside_a_running_one_is_refused_and_ends_nothing";
         let mut ioc = spawn_child(&format!("ioc_signal_exit::with_another_run::{name}"), None);
-        let rx = wait_ready(&mut ioc);
-        let mut lines = rx.iter();
-        assert!(lines.any(|line| line.contains(REFUSED)), "never refused");
+        // iocInit's last line, on the other stream, comes before or after it.
+        let rx = wait_line(&mut ioc, REFUSED);
         if cfg!(tokio_backend) {
             wait_caught(&ioc, libc::SIGTERM);
         }
@@ -558,7 +562,7 @@ mod with_another_run {
         let ended = ended(&mut ioc, fact_budget::FACT_BUDGET).expect("the first outlived it");
         assert_eq!(ended.signal(), Some(libc::SIGTERM), "{ended:?}");
         assert_eq!(
-            lines.any(|line| line.contains(AT_EXIT)),
+            rx.iter().any(|line| line.contains(AT_EXIT)),
             cfg!(tokio_backend)
         );
     }

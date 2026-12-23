@@ -1855,11 +1855,20 @@ mod tests {
     #[tokio::test]
     async fn an_ephemeral_bundle_owns_its_port_on_every_nic() {
         let map = IfaceMap::new().expect("iface map");
+        let every: Vec<Ipv4Addr> = map.all().iter().map(|i| i.ip).collect();
+        // A BSD kernel lets a socket with the reuse flags bind one address
+        // beside anybody's wildcard, and has no option against it.
+        let of_wildcard = if cfg!(any(target_os = "linux", windows)) {
+            every.clone()
+        } else {
+            vec![Ipv4Addr::UNSPECIFIED]
+        };
         let wildcard = AsyncUdpV4::bind_ephemeral_same_port(PortUse::Exclusive, false);
-        for sock in [wildcard, same_port_bundle(PortUse::Exclusive, false)] {
+        let bundle = same_port_bundle(PortUse::Exclusive, false);
+        for (sock, ips) in [(wildcard, of_wildcard), (bundle, every)] {
             let sock = sock.expect("bind");
             let port = sock.local_addrs()[0].port();
-            for ip in map.all().iter().map(|i| i.ip) {
+            for ip in ips {
                 let intruder =
                     Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).expect("socket");
                 intruder.set_reuse_address(true).expect("reuse addr");

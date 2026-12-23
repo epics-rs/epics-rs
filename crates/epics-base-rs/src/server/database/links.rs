@@ -4161,6 +4161,25 @@ impl PvDatabase {
         held: Option<&super::SetGuard>,
         visited: &mut ProcStack,
     ) -> DbResult {
+        // C's `claim_src`: a source with no frame on the chain, as in
+        // `notifyCallback`'s `recGblFwdLink`, is active to its targets too.
+        let claimed = src.rec.filter(|src| visited.claim(src));
+        let status = self.process_admitted_target(src, target_rec, gate, held, visited);
+        if let Some(src) = claimed {
+            visited.release(src);
+        }
+        status
+    }
+
+    #[inline(always)]
+    fn process_admitted_target(
+        &self,
+        src: TargetSrc<'_>,
+        target_rec: &Arc<crate::server::record::RecordCell>,
+        gate: ProcessTargetGate,
+        held: Option<&super::SetGuard>,
+        visited: &mut ProcStack,
+    ) -> DbResult {
         if !self.admit_target(src, target_rec, gate, held, visited) {
             return Ok(());
         }

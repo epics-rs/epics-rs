@@ -13,7 +13,7 @@
 
 use std::future::Future;
 use std::pin::pin;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -24,7 +24,8 @@ use epics_base_rs::runtime::task::{
 };
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, QueuedSubscription, SubscriptionQueue,
+    CaClientContext, ClientChannel, ClientSubscription, Connection, QueuedSubscription,
+    SubscriptionQueue,
 };
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::{
@@ -216,6 +217,8 @@ enum Msg {
         scan: usize,
         stamp: WallTime,
         val: i16,
+        /// The first value after a reconnect.
+        resumed: bool,
     },
     Npts {
         scan: usize,
@@ -433,6 +436,9 @@ struct ScanChans {
     cpt_sub: Option<Monitor>,
     /// `cpt_time`, read by the `.CPT` forwarder.
     cpt_time: Arc<Mutex<Instant>>,
+    data_conn: Option<ClientSubscription>,
+    /// The stamp that came with the last `.DATA`.
+    run: WallTime,
     subs: Vec<Monitor>,
 }
 
@@ -468,6 +474,8 @@ impl ScanChans {
             txcd: Default::default(),
             cpt_sub: None,
             cpt_time: Arc::new(Mutex::new(Instant::now())),
+            data_conn: None,
+            run: WallTime::UNIX_EPOCH,
             subs: Vec::new(),
         }
     }
@@ -1385,6 +1393,16 @@ impl Task {
         };
         let short = |s: &Snapshot| s.value.to_f64().unwrap_or(0.0) as i16;
         if pass == 0 {
+            let lost = Arc::new(AtomicBool::new(false));
+            if let Some(ch) = &c.data {
+                let lost = lost.clone();
+                let sub = ch.subscribe_connection(Box::new(move |state| {
+                    if state == Connection::Disconnected {
+                        lost.store(true, Ordering::Relaxed);
+                    }
+                }));
+                c.data_conn = sub.ok();
+            }
             sub(
                 &c.data.clone(),
                 DBR_TIME_SHORT,
@@ -1394,6 +1412,7 @@ impl Task {
                             scan,
                             stamp: s.timestamp,
                             val: short(&s),
+                            resumed: lost.swap(false, Ordering::Relaxed),
                         },
                         true,
                     ))
@@ -1598,10 +1617,20 @@ impl Task {
 
     fn dispatch(&mut self, msg: Msg) {
         match msg {
-            Msg::Data { scan, stamp, val } => {
+            Msg::Data {
+                scan,
+                stamp,
+                val,
+                resumed,
+            } => {
                 debug!(2, "saveDataTask: MSG_SCAN_DATA, val={val}\n");
-                self.data_monitor(scan, val);
-                self.proc_scan_data(scan, stamp, val);
+                for &step in self.data_steps(scan, stamp, val, resumed) {
+                    self.data_monitor(scan, step);
+                    self.proc_scan_data(scan, stamp, step);
+                    if step == 1 {
+                        self.hand_shake_done(scan);
+                    }
+                }
                 if val == 1 {
                     self.hand_shake_done(scan);
                 }
@@ -1668,6 +1697,43 @@ impl Task {
                 apply_to_current_thread(ThreadPriority::Custom(p));
             }
         }
+    }
+
+    /// The starts (0) and ends (1) of `scan` that `.DATA` at `val` tells of.
+    /// The record posts them in turn. After a reconnect, or for events the
+    /// server dropped, `val` is only the state it is in now: of the last run
+    /// told, which the stamp shows, as the record takes one at each start, or
+    /// of a later one.
+    fn data_steps(
+        &mut self,
+        scan: usize,
+        stamp: WallTime,
+        val: i16,
+        resumed: bool,
+    ) -> &'static [i16] {
+        let last = self.scans[scan].data;
+        let run = std::mem::replace(&mut self.chans[scan].run, stamp);
+        match (last, val) {
+            _ if last == val && run == stamp => &[],
+            (1, 1) => &[0, 1],
+            (0, 1) if resumed && run != stamp => &[0, 1],
+            (_, 1) => &[1],
+            (1, _) if resumed && self.holds_a_run_before(scan, stamp) => &[0, 1, 0],
+            (1, _) => &[0],
+            _ if self.holds_a_run_before(scan, stamp) => &[1, 0],
+            _ => &[0],
+        }
+    }
+
+    /// Whether `scan`'s record, in the run it began at `stamp`, still has the
+    /// arrays of an earlier one: `.AWAIT` is set, and not by the end of this.
+    fn holds_a_run_before(&self, scan: usize, stamp: WallTime) -> bool {
+        let get = |ch: &Option<Chan>, dbr| self.ca.get(ch.as_ref()?, dbr, 1, 1.0);
+        let val = |s: &Snapshot| s.value.to_f64();
+        let c = &self.chans[scan];
+        get(&c.hand_shake, DBR_SHORT).is_some_and(|s| val(&s) != Some(0.0))
+            && get(&c.data, DBR_TIME_SHORT)
+                .is_some_and(|s| val(&s) == Some(0.0) && s.timestamp == stamp)
     }
 
     /// `dataMonitor`'s bookkeeping, done as the task takes the event.
@@ -2986,8 +3052,6 @@ mod tests {
         );
     }
 
-    const STAMP: WallTime = WallTime::UNIX_EPOCH;
-
     /// Run `drive` as the task thread, over an outer scan (0) that starts an
     /// inner one (1), neither with a channel but what `drive` gives it.
     async fn on_task_thread(drive: impl FnOnce(&mut Task) + Send + 'static) {
@@ -2996,7 +3060,7 @@ mod tests {
 
         let (db, _) = IocBuilder::new()
             .db_string(
-                "record(ao, \"X\") {}\nrecord(stringin, \"N\") {}\n",
+                "record(ao, \"X\") {}\nrecord(ao, \"D\") {}\nrecord(stringin, \"N\") {}\n",
                 &std::collections::HashMap::new(),
             )
             .unwrap()
@@ -3047,8 +3111,13 @@ mod tests {
         }
 
         fn data(&mut self, scan: usize, val: i16) {
-            let stamp = STAMP;
-            self.dispatch(Msg::Data { scan, stamp, val });
+            let (stamp, resumed) = (self.chans[scan].run, false);
+            self.dispatch(Msg::Data {
+                scan,
+                stamp,
+                val,
+                resumed,
+            });
         }
 
         /// The points and the end of `scan`, each of its values `v`.
@@ -3162,6 +3231,131 @@ mod tests {
             t.directory(dir.path());
             t.finish(1, 6.0);
             assert!(files(dir.path()) == before, "a finished file changed");
+        })
+        .await;
+    }
+
+    /// A 2-D scan whose `.DATA` is told again, wherever its connection broke,
+    /// has the file of one that was not.
+    #[epics_base_rs::epics_test]
+    async fn a_run_told_again_stays_in_its_place() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            let served = |t: &Task, name| t.ca.search(name).expect("served here");
+            let (await_, data) = (served(t, "X"), served(t, "D"));
+            t.chans[1].hand_shake = Some(await_.clone());
+            t.chans[1].data = Some(data.clone());
+            let get = |t: &Task, ch| t.ca.get(ch, DBR_TIME_SHORT, 1, 1.0).unwrap();
+            let awaits = |t: &Task| get(t, &await_).value.to_f64() != Some(0.0);
+            // a run of the inner record begins, or ends with its arrays at `v`
+            let begins = |t: &mut Task| {
+                t.ca.put(Some(&data), EpicsValue::Short(0));
+                get(t, &data).timestamp
+            };
+            let ends = |t: &mut Task, v: f32| {
+                t.scans[1].det[0].dxda = Some(vec![v; 2]);
+                t.ca.put(Some(&data), EpicsValue::Short(1));
+                t.ca.put(Some(&await_), EpicsValue::Short(1));
+            };
+            let tell = |t: &mut Task, stamp, val, resumed| {
+                t.dispatch(Msg::Data {
+                    scan: 1,
+                    stamp,
+                    val,
+                    resumed,
+                })
+            };
+            let mut plain = None;
+            for case in 0..=10 {
+                let sub = dir.path().join(case.to_string());
+                std::fs::create_dir(&sub).unwrap();
+                t.directory(&sub);
+                t.scans[0].counter = 1;
+                t.data(0, 0);
+                if case == 1 {
+                    // its record never ran before
+                    t.scans[1].data = -1;
+                    tell(t, WallTime::UNIX_EPOCH, 0, false);
+                }
+                t.scans[1].det[0].dxcv = 1.0;
+                let first = begins(t);
+                if !(4..=7).contains(&case) {
+                    tell(t, first, 0, false);
+                }
+                let second = match case {
+                    // told again as it runs, and as it is over
+                    1 => {
+                        tell(t, first, 0, true);
+                        ends(t, 1.0);
+                        tell(t, first, 1, true);
+                        tell(t, first, 1, true);
+                        begins(t)
+                    }
+                    // told again, with its end on the way
+                    2 => {
+                        ends(t, 1.0);
+                        tell(t, first, 0, true);
+                        assert!(awaits(t), "answered before its end came");
+                        tell(t, first, 1, false);
+                        begins(t)
+                    }
+                    // its end was missed
+                    3 | 8 => {
+                        ends(t, 1.0);
+                        begins(t)
+                    }
+                    // all of it was missed
+                    4 | 5 => {
+                        ends(t, 1.0);
+                        tell(t, first, 1, case == 4);
+                        begins(t)
+                    }
+                    6 => {
+                        ends(t, 1.0);
+                        begins(t)
+                    }
+                    // its start came late, with its end on the way
+                    7 => {
+                        ends(t, 1.0);
+                        tell(t, first, 0, true);
+                        assert!(awaits(t), "answered before its end came");
+                        tell(t, first, 1, false);
+                        begins(t)
+                    }
+                    // it was given up
+                    9 | 10 => begins(t),
+                    _ => {
+                        ends(t, 1.0);
+                        tell(t, first, 1, false);
+                        begins(t)
+                    }
+                };
+                if case == 10 {
+                    ends(t, 2.0);
+                    tell(t, second, 1, true);
+                } else {
+                    tell(t, second, 0, case != 8);
+                    assert!(!awaits(t), "case {case}: the first run's end is answered");
+                    t.finish(1, 2.0);
+                }
+                t.finish(0, 3.0);
+                let mut saved = std::fs::read(sub.join("t_0001.mda")).unwrap();
+                for run in [first, second] {
+                    let time = epics_time_to_strftime(STAMP_FORMAT, run);
+                    for at in 0..saved.len() - time.len() {
+                        if saved[at..].starts_with(time.as_bytes()) {
+                            saved[at..at + time.len()].fill(0);
+                        }
+                    }
+                }
+                assert_eq!(files(&sub).len(), 1, "case {case}");
+                assert_eq!(t.scans[1].slot, 1, "case {case}: the second run's place");
+                if case >= 9 {
+                    continue;
+                }
+                assert_eq!(t.nb_scan_running, 0, "case {case}");
+                assert_eq!(*plain.get_or_insert(saved.clone()), saved, "case {case}");
+            }
         })
         .await;
     }

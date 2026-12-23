@@ -2,9 +2,8 @@
 //! `fprintf` whose buffer flush fails gives up, naming the set's own file;
 //! a failed `fflush` or `fsync` is only printed, and the file-check after
 //! the close fails the write. The expected lines are the C oracle IOC's for
-//! a monitor set whose `s.sav` is a symlink to `/dev/full`; rs writes
-//! through `s.sav.new`, so that is the symlink here. Where a good file is to
-//! be replaced, its size has a limit instead.
+//! a monitor set whose `s.sav` is a symlink to `/dev/full`, as here. Where
+//! the file to be replaced is a plain one, its size has a limit instead.
 
 // `/dev/full` is Linux's.
 #![cfg(target_os = "linux")]
@@ -142,11 +141,11 @@ fn stamp(line: &str) -> String {
     out
 }
 
-/// A directory with a good `s.savB`, whose `s.sav.new` is `/dev/full`.
+/// A directory with a good `s.savB`, whose `s.sav` is `/dev/full`.
 fn full_disk() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.savB"), "# x\n<END>\n").unwrap();
-    std::os::unix::fs::symlink("/dev/full", dir.path().join("s.sav.new")).unwrap();
+    std::os::unix::fs::symlink("/dev/full", dir.path().join("s.sav")).unwrap();
     dir
 }
 
@@ -173,7 +172,6 @@ fn a_failed_fflush_is_printed_and_the_file_check_fails() {
             "../save_restore.c:write_it file-check failure [DATE], check_file=1",
         ]
     );
-    assert!(!dir.path().join("s.sav").exists());
 }
 
 #[test]
@@ -199,7 +197,16 @@ fn a_failed_fprintf_gives_up() {
 #[test]
 fn giving_up_on_the_backup_names_the_save_file() {
     let dir = tempfile::tempdir().unwrap();
-    let (_, errlog) = run_child_with(dir.path(), 295, |cmd| limit_files(cmd, 4096));
+    let (stdout, errlog) = run_child_with(dir.path(), 295, |cmd| limit_files(cmd, 4096));
+    let stars = "*** ".repeat(18) + "***";
+    assert_eq!(
+        stdout[2..],
+        [
+            &stars,
+            "save_restore:write_save_file: Can't write new backup file. [DATE]",
+            &stars
+        ]
+    );
     assert_eq!(
         errlog,
         [

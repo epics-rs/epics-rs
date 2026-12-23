@@ -1,20 +1,33 @@
-//! C writes each file autosave replaces in place (dbrestore.c:192, :1484,
-//! verify.c:73), so the file stays its owner's and its group's, and keeps its
-//! mode and its access list.
+//! C writes each file autosave replaces in place (save_restore.c:1771,
+//! dbrestore.c:192, :1484, verify.c:73), so the file stays its owner's and
+//! its group's, and keeps its mode and its access list.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
 use std::ffi::{CStr, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, symlink};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use epics_base_rs::server::autosave::backup::BackupConfig;
+use epics_base_rs::server::autosave::save_set::{SaveSet, SaveSetConfig};
+use epics_base_rs::server::autosave::settings::SrSettings;
+use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::records::ao::AoRecord;
+
+const CHILD: &str = "AUTOSAVE_REPLACE_REFUSED_DIR";
+const ROOM: &str = "AUTOSAVE_REPLACE_REFUSED_ROOM";
 const OLD: &str = "# old\nA 1.5\nB 3\n<END>\n";
 
 /// Files, whether they are the IOC's own output, and what replaces them.
 type Files = (&'static [&'static str], bool, fn(&Path));
 
-/// The files autosave replaces but the `.sav` and its `.savB`.
-const FILES: [Files; 3] = [
+/// Every file autosave replaces.
+const FILES: [Files; 4] = [
+    (&["s.sav", "s.savB", "s.sav0"], true, |dir| {
+        let out = saves(dir, libc::RLIM_INFINITY);
+        assert!(out.status.success(), "{out:?}");
+    }),
     (&["sav/s.sav.bu"], true, |dir| {
         let script = "set_pass1_restoreFile(\"s.sav\")\niocInit\n";
         super::autosave_untrusted_sav_fallback::run(dir, 0, script);
@@ -28,6 +41,50 @@ const FILES: [Files; 3] = [
         super::autosave_as_verify::output_of(dir, line);
     }),
 ];
+
+/// [`child_saves`] on a disk that takes `room` bytes a file.
+fn saves(dir: &Path, room: libc::rlim_t) -> std::process::Output {
+    let mut child = own_process::Child::new("autosave_replace_refused::child_saves");
+    child.command().env(CHILD, dir).env(ROOM, room.to_string());
+    child.output()
+}
+
+/// One save of a set, and its sequence file.
+#[epics_macros_rs::epics_test]
+async fn child_saves() {
+    if !own_process::is_child() {
+        return;
+    }
+    let dir = PathBuf::from(std::env::var_os(CHILD).unwrap());
+    let db = PvDatabase::new();
+    db.add_record("A", Box::new(AoRecord::new(1.0)))
+        .await
+        .unwrap();
+    let config = SaveSetConfig {
+        name: "s".into(),
+        save_path: dir.join("s.sav"),
+        request_file: None,
+        request_pvs: vec!["A".into()],
+        backup: BackupConfig { enable_savb: true },
+        macros: Default::default(),
+        macro_string: None,
+        search_paths: Vec::new(),
+    };
+    let settings = Arc::new(SrSettings::default());
+    settings.set_num_seq_files(1);
+    let set = SaveSet::new_with_settings(config, settings).await.unwrap();
+    let limit = libc::rlimit {
+        rlim_cur: std::env::var(ROOM).unwrap().parse().unwrap(),
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: a valid rlimit, and a signal ignored in this child.
+    unsafe {
+        libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+        assert_eq!(libc::setrlimit(libc::RLIMIT_FSIZE, &limit), 0);
+    }
+    set.save_once(&db).await.unwrap();
+    set.do_seq(&db).await;
+}
 
 /// One of [`FILES`] before it was replaced and after.
 struct Replaced {
@@ -210,6 +267,32 @@ fn a_replaced_file_keeps_its_access_list() {
         refuse(&[libc::SYS_fsetxattr, libc::SYS_fremovexattr], errno);
         replaced(&listed, Some(errno));
         replaced(&bare, Some(errno));
+    }
+}
+
+/// The room for it is proved beside the old one before that is written, and
+/// is none where the old one's owner has no more.
+#[test]
+fn a_full_disk_leaves_a_file_of_another_group() {
+    let Some(group) = another_group() else {
+        return;
+    };
+    for (errno, room) in [
+        (libc::EPERM, OLD.len() as u64),
+        (libc::EDQUOT, libc::RLIM_INFINITY),
+    ] {
+        refuse(&[libc::SYS_fchown], errno);
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["s.sav", "s.savB"] {
+            std::fs::write(dir.path().join(file), OLD).unwrap();
+            chown(dir.path().join(file), None, Some(group)).unwrap();
+        }
+        let out = saves(dir.path(), room);
+        assert!(!out.status.success(), "{out:?}");
+        for file in ["s.sav", "s.savB"] {
+            let text = std::fs::read_to_string(dir.path().join(file)).unwrap();
+            assert_eq!(text, OLD, "{file}: {out:?}");
+        }
     }
 }
 

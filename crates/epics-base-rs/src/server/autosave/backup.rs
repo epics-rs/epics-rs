@@ -84,11 +84,11 @@ pub(super) enum PublishStep {
 /// Replace `dst` by the file `write` fills, all or nothing where its folder
 /// allows it, and return the path written: the end of `dst`'s links.
 ///
-/// **The single owner of every file autosave replaces but those in the
-/// `.sav` format.** C opens each of them truncated in place
-/// (dbrestore.c:192), so a full disk leaves the previous good file cut.
-/// Writing a sibling temp path and renaming keeps the previous content until
-/// the new one is whole; C defects not copied.
+/// **The single owner of every file autosave replaces.** C opens each of
+/// them truncated in place (save_restore.c:1771, dbrestore.c:192), so a full
+/// disk leaves the previous good file cut. Writing a sibling temp path and
+/// renaming keeps the previous content until the new one is whole; C defects
+/// not copied.
 ///
 /// A folder or a mount that has no room for a second name beside `dst`, or
 /// that refuses the new file the old one's owner, group, mode or access list

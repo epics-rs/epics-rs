@@ -151,11 +151,9 @@ pub(super) fn closed_savb(dir: &Path, text: &str) -> bool {
 fn an_unwritable_backup_is_cs_banner() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("set.sav"), GOOD).unwrap();
-    // No `.savB`, and the temp file it is written through is a non-empty
-    // directory.
-    let tmp = dir.path().join("set.savB.new");
-    std::fs::create_dir(&tmp).unwrap();
-    std::fs::write(tmp.join("x"), "").unwrap();
+    if !closed_savb(dir.path(), "TEMP 1.0\n") {
+        return;
+    }
     let stars = "*** ".repeat(18) + "***";
     assert_eq!(
         console_of("autosave_save_console::child_save", dir.path(), "savb"),
@@ -294,6 +292,76 @@ fn a_failed_dated_backup_is_cs_banner() {
     assert_eq!(lines[3], stars);
 }
 
+/// The console and what is left of `files` after a save where no file can be
+/// made beside them. `None` for a user no permission binds (root).
+#[cfg(unix)]
+fn saved_in_a_closed_folder(files: &[(&str, u32)]) -> Option<(Vec<String>, Vec<String>)> {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |path: &Path, m| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    for (file, m) in files {
+        std::fs::write(dir.path().join(file), GOOD).unwrap();
+        mode(&dir.path().join(file), *m);
+    }
+    mode(dir.path(), 0o555);
+    if std::fs::write(dir.path().join("probe"), "").is_ok() {
+        return None;
+    }
+    let lines = console_of("autosave_save_console::child_save", dir.path(), "savb");
+    mode(dir.path(), 0o755);
+    let left = files
+        .iter()
+        .map(|(file, _)| std::fs::read_to_string(dir.path().join(file)).unwrap())
+        .collect();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), files.len());
+    Some((lines, left))
+}
+
+/// Neither a file beside it nor the `.sav` itself can be opened.
+#[cfg(unix)]
+#[test]
+fn a_read_only_sav_in_a_closed_folder_stays() {
+    let Some((lines, left)) = saved_in_a_closed_folder(&[("set.sav", 0o444), ("set.savB", 0o644)])
+    else {
+        return;
+    };
+    let stars = "*** ".repeat(16) + "***";
+    assert_eq!(
+        lines,
+        [
+            "save_restore:write_it - unable to open file 'DIR/set.sav' [DATE]",
+            &stars,
+            "save_restore:write_save_file: Can't write save file. [DATE]",
+            &stars,
+        ]
+    );
+    assert_eq!(left, [GOOD, GOOD]);
+}
+
+/// C returns before it opens the `.sav` when the `.savB` cannot be made
+/// (save_restore.c:2062-2070), so the one whole file is not cut.
+#[cfg(unix)]
+#[test]
+fn a_closed_folder_without_a_backup_keeps_its_sav() {
+    let Some((lines, left)) = saved_in_a_closed_folder(&[("set.sav", 0o644)]) else {
+        return;
+    };
+    let stars = "*** ".repeat(18) + "***";
+    assert_eq!(
+        lines,
+        [
+            BAD_BACKUP,
+            "save_restore:write_it - unable to open file 'DIR/set.savB' [DATE]",
+            &stars,
+            "save_restore:write_save_file: Can't write new backup file. [DATE]",
+            &stars,
+        ]
+    );
+    assert_eq!(left, [GOOD]);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_failed_bad_backup_copy_is_cs_line() {
@@ -308,7 +376,8 @@ fn a_failed_bad_backup_copy_is_cs_line() {
     }
     let lines = console_of("autosave_save_console::child_save", dir.path(), "savb");
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert_eq!(lines.len(), 6, "{lines:?}");
+    // The two files themselves are written in place, as by C.
+    assert_eq!(lines.len(), 2, "{lines:?}");
     assert_eq!(lines[0], BAD_BACKUP);
     let copy = lines[1]
         .strip_prefix(
@@ -317,14 +386,13 @@ fn a_failed_bad_backup_copy_is_cs_line() {
         )
         .and_then(|rest| rest.strip_suffix('\''));
     assert!(copy.is_some(), "{lines:?}");
-    assert_eq!(
-        lines[2],
-        "save_restore:write_it - unable to open file 'DIR/set.savB' [DATE]"
-    );
-    assert_eq!(
-        lines[4],
-        "save_restore:write_save_file: Can't write new backup file. [DATE]"
-    );
+    for file in ["set.sav", "set.savB"] {
+        let text = std::fs::read_to_string(dir.path().join(file)).unwrap();
+        assert!(
+            text.contains("TEMP 25.5") && text.ends_with("<END>\n"),
+            "{text}"
+        );
+    }
 }
 
 /// C `check_file` (save_restore.c:1642-1690) cannot seek 7 bytes back in a

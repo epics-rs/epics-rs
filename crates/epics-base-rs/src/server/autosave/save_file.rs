@@ -1,13 +1,12 @@
 use std::path::Path;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 use crate::runtime::log::errlog_vprintf;
 use crate::runtime::stdlib::c_isspace;
 use crate::types::{EpicsValue, PvString};
 use chrono::Local;
 
-use super::backup::{Trust, check_file_bytes, read_sav};
+use super::backup::{PublishStep, Trust, check_file_bytes, read_sav};
 use super::error::{AutosaveError, AutosaveResult};
 use super::format::{ARRAY_MARKER, END_MARKER};
 use super::settings::SrSettings;
@@ -165,11 +164,11 @@ pub async fn write_save_file_with_settings(
     content.push(b'\n');
     pieces.push((content.len(), Fprintf::End));
 
-    // Atomic write: open RDWR → write → fsync the SAME fd → rename
-    // → fsync parent dir. The previous sequence reopened RDONLY
-    // before fsync; POSIX is silent on whether sync_all on a RDONLY
-    // fd flushes data, and on some FS (older NFS, FUSE) it's a
-    // no-op — silently dropping the write across a power loss.
+    // Atomic write: open → write → fsync the SAME fd → rename → fsync parent
+    // dir, of which `publish` does the open and the rename. POSIX is silent
+    // on whether sync_all on a RDONLY fd opened anew flushes data, and on
+    // some FS (older NFS, FUSE) it's a no-op — silently dropping the write
+    // across a power loss.
     //
     // The whole sequence runs in ONE `runtime::fs::blocking` closure rather
     // than four awaits: the ordering above is the durability guarantee, and
@@ -180,57 +179,28 @@ pub async fn write_save_file_with_settings(
     // every callback thread under `exec_backend`.
     //
     // Each failure prints what C `write_it` prints for the step it stands
-    // for (save_restore.c:1773-1981). C writes the file in place, so an
-    // unopenable temp file and a refused rename are both its failed `open`.
-    // A file that fails C's post-write checks is not renamed over the
-    // previous one, where C has already truncated it: C opens the `.sav` in
-    // place with O_TRUNC (save_restore.c:1771, `fopen "w"` at :1794), so a
-    // failed write loses the previous file, a C defect not copied. Nor is a
-    // file any write of which failed, which those checks cannot tell: they
-    // read only its end.
-    let tmp_path = super::backup::derived_name(path, ".new");
+    // for (save_restore.c:1773-1981). A file that fails C's post-write checks
+    // does not take the place of the previous one, nor does a file any write
+    // of which failed, which those checks cannot tell: they read only its end.
     let final_path = path.to_path_buf();
-    let parent = path.parent().map(|p| p.to_path_buf());
     let permissions = settings.file_permissions.load(Ordering::Relaxed);
     let must_set = settings.must_set_permissions.load(Ordering::Relaxed) != 0;
     let debug = settings.debug();
     let save_file = save_file.to_string();
-    let open_failed = Arc::new(AtomicBool::new(false));
-    let flag = open_failed.clone();
     let written = crate::runtime::fs::blocking(move || {
-        let unopened = |e: &std::io::Error| {
-            flag.store(true, Ordering::Relaxed);
-            crate::epics_println!(
-                "save_restore:write_it - unable to open file '{}' [{datetime}]",
-                final_path.display()
-            );
-            my_print_errno("write_it", "../save_restore.c", 1774, e);
-        };
-        let failed = |e: std::io::Error| {
-            let _ = std::fs::remove_file(&tmp_path);
-            e
-        };
         let give_up = |e: std::io::Error| {
             errlog_vprintf(format_args!(
                 "../save_restore.c:write_it Giving up on this attempt to write '{save_file}'. [{}]\n",
                 super::backup::date_str()
             ));
-            failed(e)
+            e
         };
-        // A write that failed where C only prints and goes on.
-        let mut lost = None;
-        {
-            let mut options = std::fs::OpenOptions::new();
-            options.create(true).truncate(true).write(true);
-            #[cfg(unix)]
-            std::os::unix::fs::OpenOptionsExt::mode(&mut options, permissions);
-            let mut file = options.open(&tmp_path).inspect_err(unopened)?;
+        let write = |mut file: std::fs::File, path: &Path| {
+            // A write that failed where C only prints and goes on.
+            let mut lost = None;
             let block = stdio_block(&file);
             if must_set {
                 set_permissions(&file, permissions, &final_path);
-            } else {
-                let _ = std::fs::metadata(&final_path)
-                    .and_then(|old| keep_mode(&file, &old, 0o7777));
             }
             if let Err((site, e)) = write_as_stdio(&mut file, block, &content, &pieces) {
                 site.print_failure(&datetime, &e);
@@ -258,51 +228,64 @@ pub async fn write_save_file_with_settings(
                 my_print_errno("write_it", "../save_restore.c", 1935, &e);
                 return Err(give_up(e));
             }
+            // C's post-write checks (save_restore.c:1940-1955).
+            let state = super::backup::check_file_blocking(path, debug);
+            if state != super::backup::FileState::Ok {
+                errlog_vprintf(format_args!(
+                    "../save_restore.c:write_it file-check failure [{datetime}], check_file={}\n",
+                    state.code()
+                ));
+                return Err(std::io::Error::other("file-check failure"));
+            }
+            if std::fs::metadata(path)?.len() == 0 {
+                errlog_vprintf(format_args!(
+                    "../save_restore.c:write_it unphysical file size [{datetime}], size=0\n"
+                ));
+                return Err(std::io::Error::other("unphysical file size"));
+            }
+            lost.map_or(Ok(()), |e| Err(give_up(e)))
+        };
+        let published = super::backup::publish(&final_path, permissions, write);
+        match &published {
+            Ok(at) => {
+                if let Ok(modified) = std::fs::metadata(at).and_then(|meta| meta.modified())
+                    && let Some(delta) =
+                        file_time_difference(std::time::SystemTime::now(), modified)
+                    && delta > 10.0
+                {
+                    crate::epics_println!(
+                        "Warning: save_restore:write_it: file time is different from IOC time [{datetime}], difference={:.6}s",
+                        CFloat(delta)
+                    );
+                }
+                // Sync parent directory to make the rename durable across power loss
+                if let Some(parent) = at.parent()
+                    && let Ok(dir) = std::fs::File::open(parent)
+                {
+                    let _ = dir.sync_all();
+                }
+            }
+            Err((PublishStep::Open, e)) => {
+                crate::epics_println!(
+                    "save_restore:write_it - unable to open file '{}' [{datetime}]",
+                    final_path.display()
+                );
+                my_print_errno("write_it", "../save_restore.c", 1774, e);
+            }
+            Err((PublishStep::Write, _)) => {}
         }
-        // C's post-write checks (save_restore.c:1940-1955).
-        let state = super::backup::check_file_blocking(&tmp_path, debug);
-        if state != super::backup::FileState::Ok {
-            errlog_vprintf(format_args!(
-                "../save_restore.c:write_it file-check failure [{datetime}], check_file={}\n",
-                state.code()
-            ));
-            return Err(failed(std::io::Error::other("file-check failure")));
-        }
-        let meta = std::fs::metadata(&tmp_path).map_err(failed)?;
-        if meta.len() == 0 {
-            errlog_vprintf(format_args!(
-                "../save_restore.c:write_it unphysical file size [{datetime}], size=0\n"
-            ));
-            return Err(failed(std::io::Error::other("unphysical file size")));
-        }
-        if let Ok(modified) = meta.modified()
-            && let Some(delta) = file_time_difference(std::time::SystemTime::now(), modified)
-            && delta > 10.0
-        {
-            crate::epics_println!(
-                "Warning: save_restore:write_it: file time is different from IOC time [{datetime}], difference={:.6}s",
-                CFloat(delta)
-            );
-        }
-        if let Some(e) = lost {
-            return Err(give_up(e));
-        }
-        std::fs::rename(&tmp_path, &final_path).inspect_err(unopened)?;
-        // Sync parent directory to make the rename durable across power loss
-        if let Some(parent) = parent
-            && let Ok(dir) = std::fs::File::open(parent)
-        {
-            let _ = dir.sync_all();
-        }
-        Ok(())
+        Ok(published)
     })
-    .await;
-    match &written {
-        Ok(()) => settings.note_write_ok(),
-        Err(_) if open_failed.load(Ordering::Relaxed) => settings.note_io_error(true),
-        Err(_) => {}
+    .await?;
+    match written {
+        Ok(_) => settings.note_write_ok(),
+        Err((step, e)) => {
+            if step == PublishStep::Open {
+                settings.note_io_error(true);
+            }
+            return Err(e.into());
+        }
     }
-    written?;
     Ok(())
 }
 

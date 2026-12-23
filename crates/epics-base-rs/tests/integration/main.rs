@@ -305,6 +305,7 @@ mod autosave_sav_is_c_format;
 mod autosave_sav_non_utf8_name;
 mod autosave_savb_depth;
 mod autosave_save_console;
+mod autosave_save_in_place;
 mod autosave_save_path_pv;
 mod autosave_save_restore;
 mod autosave_save_restore_debug;

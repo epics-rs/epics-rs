@@ -1612,6 +1612,8 @@ mod with_a_save_under_way {
 
         /// Give the reader a byte, then the end of the file. `held` stays
         /// open until it has read the byte, for the save opens the file twice.
+        /// The pipe goes before that: the backup is written next, and to a pipe
+        /// that waits for a reader, as in C.
         fn answers(&self, held: std::fs::File) {
             let mut both = OpenOptions::new()
                 .read(true)
@@ -1628,6 +1630,7 @@ mod with_a_save_under_way {
                 let rc = unsafe { libc::ioctl(both.as_raw_fd(), libc::FIONREAD, &mut unread) };
                 assert_eq!(rc, 0);
             }
+            std::fs::remove_file(&self.0).unwrap();
             drop((both, held));
         }
     }

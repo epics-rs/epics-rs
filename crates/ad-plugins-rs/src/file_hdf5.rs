@@ -9,6 +9,7 @@ use ad_core_rs::codec::{Codec, CodecName};
 use ad_core_rs::color::NDColorMode;
 use ad_core_rs::error::{ADError, ADResult};
 use ad_core_rs::finalize::Finalize;
+use ad_core_rs::memory::{checked_product, try_reserve, try_with_capacity, try_zeroed};
 use ad_core_rs::ndarray::{NDArray, NDDataBuffer, NDDataType, NDDataView};
 use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::held_files::{self, HeldFile};
@@ -297,8 +298,8 @@ enum AttrSink {
     /// as C creates it (NDFileHDF5.cpp:297-326) and appended frame by frame.
     Swmr(usize),
     /// SWMR path of an [`AttrShape::Grid`]: the writer's grid dataset, the
-    /// whole grid (fill where nothing landed), and the chunks changed since
-    /// [`flush_swmr_writer`] last wrote them.
+    /// grid up to its last cell written (fill where nothing landed), and the
+    /// chunks changed since [`flush_swmr_writer`] last wrote them.
     SwmrGrid {
         index: usize,
         cells: Vec<u8>,
@@ -309,33 +310,45 @@ enum AttrSink {
     SwmrScalar(usize),
 }
 
-/// The positioned `cells` of a row-major grid of `dims`, `fill` to its end.
-fn grid_cells(cells: &[u8], dims: &[u64], fill: &[u8]) -> Vec<u8> {
-    let total = dims.iter().product::<u64>() as usize;
-    let mut all = cells.to_vec();
-    all.extend(fill.repeat(total.saturating_sub(cells.len() / fill.len())));
-    all
+/// The index in a row-major grid of `dims` of the cell at `coords`; `None`
+/// past the grid's edge, and past any index there is.
+fn grid_index(coords: impl IntoIterator<Item = u64>, dims: &[u64]) -> Option<usize> {
+    let mut at = coords.into_iter().zip(dims);
+    let lin = at.try_fold(0u64, |lin, (x, &d)| {
+        (x < d).then(|| lin.checked_mul(d)?.checked_add(x))?
+    })?;
+    usize::try_from(lin).ok()
 }
 
-/// The chunk at `coords` of the grid `cells`, `fill` past the grid's edge.
-fn grid_tile(cells: &[u8], dims: &[u64], chunk: &[u64], coords: &[u64], fill: &[u8]) -> Vec<u8> {
-    let es = fill.len();
-    let n: u64 = chunk.iter().product();
-    let mut tile = Vec::with_capacity(n as usize * es);
-    for i in 0..n {
-        let at = Hdf5Writer::unravel(i, chunk)
-            .iter()
-            .zip(coords.iter().zip(chunk).zip(dims))
-            .try_fold(0, |lin, (&p, ((&c, &ch), &d))| {
-                let x = c * ch + p;
-                (x < d).then_some(lin * d + x)
-            });
-        match at.map(|lin| lin as usize) {
-            Some(lin) => tile.extend_from_slice(&cells[lin * es..(lin + 1) * es]),
-            None => tile.extend_from_slice(fill),
-        }
+/// The element `cell` of `cells`, which grows by `fill` to hold it.
+fn cell_mut<'a>(cells: &'a mut Vec<u8>, cell: usize, fill: &[u8]) -> ADResult<&'a mut [u8]> {
+    let end = checked_product([cell.saturating_add(1), fill.len()])?;
+    try_reserve(cells, end.saturating_sub(cells.len()))?;
+    while cells.len() < end {
+        cells.extend_from_slice(fill);
     }
-    tile
+    Ok(&mut cells[end - fill.len()..end])
+}
+
+/// The chunk at `coords` of the grid `cells`, `fill` past its last cell and
+/// past the grid's edge.
+fn grid_tile(
+    cells: &[u8],
+    dims: &[u64],
+    chunk: &[u64],
+    coords: &[u64],
+    fill: &[u8],
+) -> ADResult<Vec<u8>> {
+    let n = checked_product(chunk.iter().map(|&c| c as usize))?;
+    let mut tile = try_with_capacity(checked_product([n, fill.len()])?)?;
+    for i in 0..n as u64 {
+        let within = Hdf5Writer::unravel(i, chunk);
+        let at = within.iter().zip(coords.iter().zip(chunk));
+        let cell = grid_index(at.map(|(&p, (&c, &ch))| c * ch + p), dims);
+        let held = cell.and_then(|cell| cells.chunks_exact(fill.len()).nth(cell));
+        tile.extend_from_slice(held.unwrap_or(fill));
+    }
+    Ok(tile)
 }
 
 /// The one way the SWMR writer flushes: the grid chunks changed since the
@@ -374,7 +387,7 @@ fn write_swmr_attribute_grids(
             continue;
         };
         for coords in std::mem::take(dirty) {
-            let tile = grid_tile(cells, dims, chunk, &coords, &fill);
+            let tile = grid_tile(cells, dims, chunk, &coords, &fill)?;
             writer.write_chunk_at(*index, &coords, &tile).map_err(err)?;
         }
         writer.set_extent(*index, &ad.extent).map_err(err)?;
@@ -501,13 +514,11 @@ impl AttributeDataset {
         let count = self.count as u64;
         let coords = at.unwrap_or_else(|| match &self.shape {
             AttrShape::Series { .. } => vec![count],
-            AttrShape::Grid { dims, .. } => {
-                Hdf5Writer::unravel(count % dims.iter().product::<u64>(), dims)
-            }
+            AttrShape::Grid { dims, .. } => Hdf5Writer::unravel(count, dims),
             AttrShape::Scalar => Vec::new(),
         });
         let cell = match &self.shape {
-            AttrShape::Series { .. } => coords[0],
+            AttrShape::Series { .. } => coords[0] as usize,
             AttrShape::Grid { dims, .. } => {
                 if coords.iter().zip(dims).any(|(c, d)| c >= d) {
                     return Err(ADError::UnsupportedConversion(format!(
@@ -515,21 +526,14 @@ impl AttributeDataset {
                         self.name
                     )));
                 }
-                coords.iter().zip(dims).fold(0, |l, (c, d)| l * d + c)
+                grid_index(coords.iter().copied(), dims).unwrap_or(usize::MAX)
             }
             AttrShape::Scalar => 0,
-        } as usize;
-        for (e, c) in self.extent.iter_mut().zip(&coords) {
-            *e = (*e).max(c + 1);
-        }
+        };
         let fill = self.fill();
-        let es = element.len();
         match (&mut self.sink, swmr) {
             (AttrSink::Buffer(cells), _) => {
-                while cells.len() <= cell * es {
-                    cells.extend_from_slice(&fill);
-                }
-                cells[cell * es..(cell + 1) * es].copy_from_slice(element);
+                cell_mut(cells, cell, &fill)?.copy_from_slice(element);
             }
             // A stream only appends; SWMR fixes PositionMode at open, so a
             // positioned series is a grid.
@@ -543,7 +547,7 @@ impl AttributeDataset {
                 let AttrShape::Grid { chunk, .. } = &self.shape else {
                     unreachable!("a SwmrGrid sink holds a Grid shape");
                 };
-                cells[cell * es..(cell + 1) * es].copy_from_slice(element);
+                cell_mut(cells, cell, &fill)?.copy_from_slice(element);
                 dirty.insert(coords.iter().zip(chunk).map(|(p, c)| p / c).collect());
             }
             (AttrSink::SwmrScalar(index), Some(writer)) => {
@@ -556,6 +560,9 @@ impl AttributeDataset {
                     "SWMR attribute dataset written without its writer".into(),
                 ));
             }
+        }
+        for (e, c) in self.extent.iter_mut().zip(&coords) {
+            *e = (*e).max(c + 1);
         }
         self.count += 1;
         Ok(())
@@ -812,6 +819,7 @@ impl FrameBand {
         if self.frames == 0 {
             self.bytes.clear();
         }
+        try_reserve(&mut self.bytes, self.elements * self.stored)?;
         extend_le(data, self.elements, self.stored, &mut self.bytes);
         self.frames += 1;
         if self.frames < depth {
@@ -2527,7 +2535,7 @@ impl Hdf5Writer {
         chunk: &[u64],
         elem_size: usize,
     ) -> ADResult<()> {
-        let writes = Self::band_chunk_writes(leading_coords, frames, frame_dims, chunk, elem_size);
+        let writes = Self::band_chunk_writes(leading_coords, frames, frame_dims, chunk, elem_size)?;
         let chunks: Vec<(&[u64], &[u8])> = writes.iter().map(|(c, b)| (&c[..], &b[..])).collect();
         ds.write_chunks_at(&chunks).map_err(|e| {
             ADError::UnsupportedConversion(format!("HDF5 write_chunks_at error: {}", e))
@@ -2637,7 +2645,7 @@ impl Hdf5Writer {
         frame_dims: &[u64],
         chunk: &[u64],
         elem_size: usize,
-    ) -> Vec<(Vec<u64>, std::borrow::Cow<'a, [u8]>)> {
+    ) -> ADResult<Vec<(Vec<u64>, std::borrow::Cow<'a, [u8]>)>> {
         let lead = leading_coords.len();
         let fc = Self::frames_per_chunk(chunk, lead);
         let tile = &chunk[lead..];
@@ -2645,7 +2653,7 @@ impl Hdf5Writer {
         if tile == frame_dims && frames.len() == fc * frame_len {
             let mut coords = leading_coords.to_vec();
             coords.resize(chunk.len(), 0);
-            return vec![(coords, std::borrow::Cow::Borrowed(frames))];
+            return Ok(vec![(coords, std::borrow::Cow::Borrowed(frames))]);
         }
         let grid: Vec<u64> = frame_dims
             .iter()
@@ -2662,12 +2670,13 @@ impl Hdf5Writer {
         let tile_rows: u64 = row_chunk.iter().product();
         let bytes = |elements: u64| elements as usize * elem_size;
         let tile_len = bytes(tile_rows * run);
+        let chunk_len = checked_product([fc, tile_len])?;
         (0..grid.iter().product::<u64>())
             .map(|t| {
                 let at = Self::unravel(t, &grid);
                 let col = at.last().map_or(0, |&c| c * run);
                 let width = bytes(run.min(inner - col));
-                let mut buf = vec![0u8; fc * tile_len];
+                let mut buf = try_zeroed(chunk_len)?;
                 for r in 0..tile_rows {
                     let within = Self::unravel(r, row_chunk);
                     let mut src_row = 0;
@@ -2689,7 +2698,7 @@ impl Hdf5Writer {
                 }
                 let mut coords = leading_coords.to_vec();
                 coords.extend(at);
-                (coords, std::borrow::Cow::Owned(buf))
+                Ok((coords, std::borrow::Cow::Owned(buf)))
             })
             .collect()
     }
@@ -4024,7 +4033,7 @@ impl Hdf5Writer {
                     )
                     .map(|index| AttrSink::SwmrGrid {
                         index,
-                        cells: grid_cells(&[], dims, &fill),
+                        cells: Vec::new(),
                         dirty: Default::default(),
                     }),
                 AttrShape::Series { chunk } => swmr
@@ -4205,8 +4214,11 @@ impl Hdf5Writer {
             return;
         };
         let n = self.perf_rows.len();
+        let Ok(chunks) = self.performance_chunks(attr_chunk) else {
+            return;
+        };
         let _: rust_hdf5::Result<()> = (|| {
-            for (c, chunk) in (0..).zip(self.performance_chunks(attr_chunk)) {
+            for (c, chunk) in (0..).zip(chunks) {
                 ds.write_chunk_at(&[c, 0], &chunk)?;
             }
             // The written chunks extend the extent to whole chunks, so trim it
@@ -4218,8 +4230,8 @@ impl Hdf5Writer {
     /// The `timestamp` rows as the `[chunking, 5]` little-endian chunks of
     /// C's two-unlimited-axis dataset (NDFileHDF5.cpp:2600, :2645-2647), a
     /// v2 B-tree written by grid coordinate; the last is zero-padded.
-    fn performance_chunks(&self, attr_chunk: u64) -> Vec<Vec<u8>> {
-        let band = attr_chunk as usize * 5 * 8;
+    fn performance_chunks(&self, attr_chunk: u64) -> ADResult<Vec<Vec<u8>>> {
+        let band = checked_product([attr_chunk as usize, 5, 8])?;
         let raw: Vec<u8> = self
             .perf_rows
             .iter()
@@ -4228,9 +4240,10 @@ impl Hdf5Writer {
             .collect();
         raw.chunks(band)
             .map(|rows| {
-                let mut chunk = rows.to_vec();
+                let mut chunk = try_with_capacity(band)?;
+                chunk.extend_from_slice(rows);
                 chunk.resize(band, 0);
-                chunk
+                Ok(chunk)
             })
             .collect()
     }
@@ -4430,7 +4443,8 @@ impl Hdf5Writer {
                         &g.frame_dims,
                         &g.chunk,
                         g.elem_size,
-                    );
+                    )
+                    .map_err(FrameError::Dataset)?;
                     let chunks: Vec<(&[u64], &[u8])> =
                         writes.iter().map(|(c, b)| (&c[..], &b[..])).collect();
                     writer.write_chunks_at(ds_index, &chunks).map_err(|e| {
@@ -4677,11 +4691,11 @@ impl Hdf5Writer {
                         // C `writePerformanceDataset` (NDFileHDF5.cpp:1666,
                         // :2689-2696): every row, then the extent to the rows,
                         // failing silently.
-                        if let Some(index) = perf.filter(|_| closed && w.cfg.store_performance) {
+                        if let Some(index) = perf.filter(|_| closed && w.cfg.store_performance)
+                            && let Ok(chunks) = w.performance_chunks(shape.attr_chunk)
+                        {
                             let _: rust_hdf5::Result<()> = (|| {
-                                for (c, chunk) in
-                                    w.performance_chunks(shape.attr_chunk).iter().enumerate()
-                                {
+                                for (c, chunk) in chunks.iter().enumerate() {
                                     writer.write_chunk_at(index, &[c as u64, 0], chunk)?;
                                 }
                                 writer.set_extent(index, &[w.perf_rows.len() as u64, 5])
@@ -4982,7 +4996,7 @@ fn write_chunked_buffer(
         if slice.len() == chunk_bytes {
             ds.write_chunk(c, slice)
         } else {
-            let mut padded = vec![0u8; chunk_bytes];
+            let mut padded = try_zeroed(chunk_bytes)?;
             padded[..slice.len()].copy_from_slice(slice);
             ds.write_chunk(c, &padded)
         }
@@ -5014,7 +5028,7 @@ fn write_standard_attribute_dataset<T: rust_hdf5::types::H5Type>(
                 .max_shape(&[None])
                 .create(&ad.dset_name)
                 .map_err(err)?;
-            write_chunked_buffer(&ds, buffer, *chunk as usize * es)?;
+            write_chunked_buffer(&ds, buffer, checked_product([*chunk as usize, es])?)?;
             Ok(ds)
         }
         AttrShape::Grid { dims, chunk } => {
@@ -5026,7 +5040,6 @@ fn write_standard_attribute_dataset<T: rust_hdf5::types::H5Type>(
                 .create(&ad.dset_name)
                 .map_err(err)?;
             let fill = ad.fill();
-            let cells = grid_cells(buffer, dims, &fill);
             let tiles: Vec<u64> = extent
                 .iter()
                 .zip(chunk)
@@ -5034,8 +5047,8 @@ fn write_standard_attribute_dataset<T: rust_hdf5::types::H5Type>(
                 .collect();
             for t in 0..tiles.iter().product() {
                 let coords = Hdf5Writer::unravel(t, &tiles);
-                ds.write_chunk_at(&coords, &grid_tile(&cells, dims, chunk, &coords, &fill))
-                    .map_err(err)?;
+                let tile = grid_tile(buffer, dims, chunk, &coords, &fill)?;
+                ds.write_chunk_at(&coords, &tile).map_err(err)?;
             }
             // write_chunk_at rounds the extent up to whole chunks.
             ds.set_extent(extent).map_err(err)?;
@@ -13224,6 +13237,54 @@ mod tests {
             "swmr={swmr}"
         );
         std::fs::remove_file(&path).ok();
+    }
+
+    /// The grid's sizes are PVs, so a position in it can lie past all memory:
+    /// that element fails, and the dataset takes the next one as before.
+    #[test]
+    fn a_position_with_no_memory_before_it_leaves_the_grid_as_it_was() {
+        const MOST: u64 = i32::MAX as u64;
+        let attr = NDAttribute::new_static("PosX", "", NDAttrSource::Driver, NDAttrValue::Int32(0));
+        for swmr in [false, true] {
+            // 2^62 bytes, and more than a `usize` counts.
+            for dims in [vec![1 << 30, 1 << 30], vec![MOST, MOST, MOST]] {
+                let last: Vec<u64> = dims.iter().map(|d| d - 1).collect();
+                let zero = vec![0; dims.len()];
+                let chunk = vec![1; dims.len()];
+                let shape = AttrShape::Grid { dims, chunk };
+                let name = ("entry".to_string(), "PosX".to_string());
+                let mut ds = AttributeDataset::new(
+                    &attr,
+                    name.0,
+                    name.1,
+                    LayoutWhen::OnFrame,
+                    shape,
+                    (0..zero.len()).collect(),
+                );
+                if swmr {
+                    ds.sink = AttrSink::SwmrGrid {
+                        index: 0,
+                        cells: Vec::new(),
+                        dirty: Default::default(),
+                    };
+                }
+                for (at, taken) in [(&zero, true), (&last, false), (&zero, true)] {
+                    let put = ds.put(&7i32.to_le_bytes(), Some(at.clone()), None);
+                    if !taken {
+                        assert!(matches!(put, Err(ADError::OutOfMemory(_))), "{put:?}");
+                    } else {
+                        put.unwrap();
+                    }
+                }
+                let (cells, dirty) = match &ds.sink {
+                    AttrSink::Buffer(cells) => (cells, 1),
+                    AttrSink::SwmrGrid { cells, dirty, .. } => (cells, dirty.len()),
+                    _ => unreachable!(),
+                };
+                assert_eq!((&cells[..], dirty), (&7i32.to_le_bytes()[..], 1));
+                assert_eq!((ds.count, ds.extent), (2, vec![1; zero.len()]));
+            }
+        }
     }
 
     #[test]

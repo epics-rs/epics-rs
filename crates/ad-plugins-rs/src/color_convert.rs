@@ -1338,7 +1338,7 @@ impl NDPluginProcess for ColorConvertProcessor {
         // one failure that drops the frame instead.
         let converted = |r: ADResult<NDArray>| match r {
             Ok(out) => Ok(Some(out)),
-            Err(e @ ADError::PoolExhausted(..)) => Err(e),
+            Err(e @ (ADError::PoolExhausted(..) | ADError::OutOfMemory(..))) => Err(e),
             Err(_) => Ok(None),
         };
 

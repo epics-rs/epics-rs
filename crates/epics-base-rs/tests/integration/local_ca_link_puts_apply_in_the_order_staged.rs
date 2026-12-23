@@ -5,6 +5,7 @@
 //! `dbAccess.c:1245-1279`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -13,6 +14,7 @@ use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::sseq::SseqRecord;
+use epics_base_rs::types::EpicsValue;
 use fact_budget::FACT_BUDGET;
 
 /// An IOC of `records`; `seen` runs as a sub record with this SNAM processes,
@@ -236,28 +238,72 @@ fn a_put_whose_target_or_link_is_deleted_lets_the_next_go() {
     });
 }
 
-/// The unwinding drops the put's future while it has the turn.
+/// `T0` panics as it processes for the first time.
 #[test]
-fn a_target_that_panics_lets_the_next_put_go() {
+fn a_link_whose_target_panicked_puts_again() {
     on_the_runtime_of_an_ioc(async {
         let targets = [
             r#"record(sub, "T0") { field(SNAM, "seen") }"#,
             r#"record(sub, "T1") { field(SNAM, "seen") }"#,
         ];
-        let seen = Arc::new(Mutex::new(0));
+        let seen = Arc::new(Mutex::new(Vec::new()));
         let db = ioc_of(&pairs(&targets), {
             let seen = seen.clone();
             move |_, name| {
-                assert_eq!(name, "T1", "the panic this test asks for");
-                *seen.lock().unwrap() += 1;
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(name.to_string());
+                    seen.len() == 1
+                };
+                assert!(!first, "the panic this test asks for");
             }
         })
         .await;
         process(&db, ["P0", "P1"]).await;
-        let deadline = deadline_from_now(FACT_BUDGET);
-        while *seen.lock().unwrap() == 0 {
-            assert!(Instant::now() < deadline, "T1 is not put");
-            sleep(Duration::from_millis(5)).await;
+        puts_done(&db).await;
+        process(&db, ["P0"]).await;
+        puts_done(&db).await;
+        assert_eq!(*seen.lock().unwrap(), ["T0", "T1", "T0"]);
+    });
+}
+
+/// `H` panics once as a change of `S` processes it.
+#[test]
+fn a_cp_holder_that_panics_stops_no_link() {
+    on_the_runtime_of_an_ioc(async {
+        let records = r#"
+record(ao, "S") {}
+record(sub, "H") { field(INPA, "S CP") field(SNAM, "seen") }
+record(ao, "P") { field(OUT, "T.PROC CA") }
+record(sub, "T") { field(SNAM, "seen") }
+"#;
+        let passes = Arc::new([0, 0].map(AtomicUsize::new));
+        let panics = Arc::new(AtomicBool::new(false));
+        let db = ioc_of(records, {
+            let (passes, panics) = (passes.clone(), panics.clone());
+            move |_, name| {
+                passes[usize::from(name == "T")].fetch_add(1, SeqCst);
+                assert!(!panics.swap(false, SeqCst), "the panic this test asks for");
+            }
+        })
+        .await;
+        let passes_of = |name: &str| passes[usize::from(name == "T")].load(SeqCst);
+        let passes_again = async |name: &str, before: usize| {
+            let deadline = deadline_from_now(FACT_BUDGET);
+            while passes_of(name) == before {
+                assert!(Instant::now() < deadline, "{name} is not processed");
+                sleep(Duration::from_millis(5)).await;
+            }
+        };
+        for (value, panicking) in [(1.0, false), (2.0, true), (3.0, false)] {
+            let before = passes_of("H");
+            panics.store(panicking, SeqCst);
+            db.put_pv("S", EpicsValue::Double(value)).await.unwrap();
+            process(&db, ["S"]).await;
+            passes_again("H", before).await;
+            let before = passes_of("T");
+            process(&db, ["P"]).await;
+            passes_again("T", before).await;
         }
     });
 }

@@ -354,6 +354,72 @@ impl Drop for PutTurn {
     }
 }
 
+/// A put off the line. It finishes on every way out: one dropped short of
+/// [`Self::finish`], by a panic in its target's processing or with its task,
+/// finishes as failed, and then its turn passes.
+struct TakenPut {
+    queue: Arc<LinkPutQueue>,
+    key: LinkKey,
+    turn: PutTurn,
+    stage: PutStage,
+}
+
+enum PutStage {
+    /// Its value is on the link, which is off the line.
+    Waiting,
+    /// In [`QueueInner::in_flight`].
+    InFlight,
+    Over,
+}
+
+impl TakenPut {
+    /// [`LinkPutQueue::start`].
+    fn start(&mut self) -> Option<LinkPutOp> {
+        let op = self.queue.start(&self.key, &self.turn);
+        self.stage = match op {
+            Some(_) => PutStage::InFlight,
+            None => PutStage::Over,
+        };
+        op
+    }
+
+    /// [`LinkPutQueue::finish`].
+    fn finish(mut self, written: Written) {
+        self.stage = PutStage::Over;
+        self.queue.finish(&self.turn, written);
+    }
+}
+
+impl Drop for TakenPut {
+    fn drop(&mut self) {
+        if matches!(self.stage, PutStage::Waiting) {
+            self.start();
+        }
+        if matches!(self.stage, PutStage::InFlight) {
+            self.queue.finish(
+                &self.turn,
+                Written {
+                    done: LinkPutDone::Callback,
+                    result: Err("external link put dropped before it finished".to_string()),
+                },
+            );
+        }
+    }
+}
+
+/// A link off [`QueueInner::ready_opens`], its open over as this drops: it
+/// returned, or a panic or its task's end cut it short.
+struct TakenOpen {
+    queue: Arc<LinkPutQueue>,
+    key: Channel,
+}
+
+impl Drop for TakenOpen {
+    fn drop(&mut self) {
+        self.queue.finish_open(&self.key);
+    }
+}
+
 /// A `caLink`'s counters outlive its staged values: one per link field and
 /// channel.
 type Site = (Option<super::RecordIdx>, &'static str, Channel);
@@ -857,16 +923,16 @@ impl LinkPutQueue {
         }
     }
 
-    /// Owner-only: the open for `key` returned. `InFlight` → `Done`, or
-    /// forgotten for a link removed meanwhile.
-    fn finish_open(&self, key: Channel) {
+    /// The open for `key` is over. `InFlight` → `Done`, or forgotten for a
+    /// link removed meanwhile.
+    fn finish_open(&self, key: &Channel) {
         let wake_idle = {
             let mut inner = self.inner.lock();
             inner.opened += 1;
             if key.link.is_removed() {
-                inner.opens.remove(&key);
-            } else {
-                inner.opens.insert(key, OpenState::Done);
+                inner.opens.remove(key);
+            } else if let Some(state) = inner.opens.get_mut(key) {
+                *state = OpenState::Done;
             }
             inner.is_idle()
         };
@@ -1016,18 +1082,32 @@ impl LinkPutQueue {
     }
 
     /// Owner-only: the links to open now, as [`Self::ready_puts`].
-    fn ready_opens(&self) -> impl Iterator<Item = (Channel, Option<super::CaLinkInit>)> + '_ {
+    fn ready_opens(
+        self: &Arc<Self>,
+    ) -> impl Iterator<Item = (TakenOpen, Option<super::CaLinkInit>)> + '_ {
         let ready = self.inner.lock().ready_opens.len();
-        std::iter::from_fn(|| self.take_ready_open()).take(ready)
+        std::iter::from_fn(|| self.take_ready_open())
+            .take(ready)
+            .map(|(key, init)| {
+                let queue = self.clone();
+                (TakenOpen { queue, key }, init)
+            })
     }
 
     /// Owner-only: the puts to issue now. One that becomes ready while these
     /// are served waits for the owner's next pass, as C's `addAction` appends
     /// it behind what is on `workList`: nothing queued waits for a list that
     /// refills.
-    fn ready_puts(&self) -> impl Iterator<Item = (LinkKey, PutTurn)> + '_ {
+    fn ready_puts(self: &Arc<Self>) -> impl Iterator<Item = TakenPut> + '_ {
         let ready = self.inner.lock().ready.len();
-        std::iter::from_fn(|| self.take_ready()).take(ready)
+        std::iter::from_fn(|| self.take_ready())
+            .take(ready)
+            .map(|(key, turn)| TakenPut {
+                queue: self.clone(),
+                key,
+                turn,
+                stage: PutStage::Waiting,
+            })
     }
 
     /// Owner-only: the CP workers to poll now, as [`Self::ready_puts`].
@@ -1123,7 +1203,8 @@ async fn owner_loop(
                     // is waiting on, and C services `CA_CONNECT` on the same
                     // task ahead of that link's other actions
                     // (`dbCa.c:1133-1160`).
-                    for (key, init) in q.ready_opens() {
+                    for (open, init) in q.ready_opens() {
+                        let key = &open.key;
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.scheme);
                         let ca_links = inner.ca_links.clone();
@@ -1133,28 +1214,25 @@ async fn owner_loop(
                         // and are monitored, in the order they were added.
                         let init = if key.scheme == "ca" && !key.link.is_removed() {
                             match ca_links.connect_served(key.link_ref(), init).await {
-                                Ok(()) => {
-                                    q.finish_open(key);
-                                    continue;
-                                }
+                                Ok(()) => continue,
                                 Err(init) => init,
                             }
                         } else {
                             init
                         };
-                        let q2 = q.clone();
                         let net = on_link_reactor(reactor, lset.as_deref(), key.link_ref());
                         net.spawn(async move {
                             match lset {
-                                Some(lset) if !key.link.is_removed() => {
-                                    lset.connect_link(key.link_ref(), init).await
+                                Some(lset) if !open.key.link.is_removed() => {
+                                    lset.connect_link(open.key.link_ref(), init).await
                                 }
                                 _ => drop(init),
                             }
-                            q2.finish_open(key);
+                            drop(open);
                         });
                     }
-                    for (key, turn) in q.ready_puts() {
+                    for mut put in q.ready_puts() {
+                        let key = &put.key;
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.channel.scheme);
                         let holder = key
@@ -1163,36 +1241,39 @@ async fn owner_loop(
                             .and_then(|rec| inner.record_table.get(rec))
                             .map(|cell| cell.name().clone());
                         drop(inner);
-                        let q2 = q.clone();
                         let net = on_link_reactor(reactor, lset.as_deref(), key.channel.link_ref());
                         net.spawn(async move {
-                            turn.reached().await;
-                            let held = || StagedValue::held(q2.clone(), turn.number);
-                            let value = match q2.start(&key, &turn) {
+                            put.turn.reached().await;
+                            let op = put.start();
+                            let queue = &put.queue;
+                            let held = || StagedValue::held(queue.clone(), put.turn.number);
+                            let value = match op {
                                 None => return,
                                 Some(LinkPutOp::Plain) => held(),
                                 // Each put callback goes out: its writer
                                 // waits for its own completion.
-                                Some(LinkPutOp::Async) => match q2.take(turn.number, true) {
+                                Some(LinkPutOp::Async) => match queue.take(put.turn.number, true) {
                                     Some((value, op)) => StagedValue::new(value, op),
                                     None => held(),
                                 },
                             };
-                            let holder = holder.as_ref().map(|name| name.as_bytes());
-                            let put = run_put(lset.as_ref(), &key, holder, value);
-                            tokio::pin!(put);
-                            // An lset issues on the first poll.
-                            let issued = std::future::poll_fn(|cx| {
-                                std::task::Poll::Ready(put.as_mut().poll(cx))
-                            });
-                            let written = match issued.await {
-                                std::task::Poll::Ready(written) => written,
-                                std::task::Poll::Pending => {
-                                    turn.pass();
-                                    put.await
+                            let written = {
+                                let holder = holder.as_ref().map(|name| name.as_bytes());
+                                let write = run_put(lset.as_ref(), &put.key, holder, value);
+                                tokio::pin!(write);
+                                // An lset issues on the first poll.
+                                let issued = std::future::poll_fn(|cx| {
+                                    std::task::Poll::Ready(write.as_mut().poll(cx))
+                                });
+                                match issued.await {
+                                    std::task::Poll::Ready(written) => written,
+                                    std::task::Poll::Pending => {
+                                        put.turn.pass();
+                                        write.await
+                                    }
                                 }
                             };
-                            q2.finish(&turn, written);
+                            put.finish(written);
                         });
                     }
                 }
@@ -1204,12 +1285,11 @@ async fn owner_loop(
                 // bypassed the gate still gets its completion resolved rather
                 // than left pending until teardown.
                 None => {
-                    for (key, _init) in q.ready_opens() {
-                        q.finish_open(key);
-                    }
-                    for (key, turn) in q.ready_puts() {
-                        if q.start(&key, &turn).is_some() {
-                            q.finish(&turn, refuse_for_want_of_a_reactor(&key));
+                    q.ready_opens().for_each(drop);
+                    for mut put in q.ready_puts() {
+                        if put.start().is_some() {
+                            let refused = refuse_for_want_of_a_reactor(&put.key);
+                            put.finish(refused);
                         }
                     }
                 }
@@ -1877,6 +1957,64 @@ mod tests {
         }
     }
 
+    /// Boundary: a put whose task ends short of its finish, cancelled or by a
+    /// panic, before its turn, before its value is taken or after: the value
+    /// fails once, the next put's turn comes, and the link puts again, a value
+    /// staged meanwhile included.
+    #[test]
+    fn a_put_dropped_short_of_its_finish_fails_and_frees_its_link() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum At {
+            Waiting,
+            Started,
+            Taken,
+        }
+        for at in [At::Waiting, At::Started, At::Taken] {
+            for (callback, behind) in [(false, false), (false, true), (true, false), (true, true)] {
+                let q = Arc::new(LinkPutQueue::default());
+                let waiter = match callback {
+                    true => PutWaiter::Notify,
+                    false => PutWaiter::None,
+                };
+                let done = q.stage_put(key("A"), EpicsValue::Long(1), waiter);
+                put(&q, "B", 1);
+                let [mut a, mut b] = {
+                    let mut ready = q.ready_puts();
+                    std::array::from_fn(|_| ready.next().expect("ready"))
+                };
+                if at != At::Waiting {
+                    a.start().expect("A's turn");
+                }
+                if at == At::Taken {
+                    q.take(a.turn.number, true).expect("a value");
+                }
+                // One staged before the turn is the put's own value.
+                let behind = behind && at != At::Waiting;
+                if behind {
+                    put(&q, "A", 2);
+                }
+                assert!(!reached(&b.turn));
+                drop(a);
+                if let Some(done) = done {
+                    let answer = resolved(done).unwrap_err();
+                    let superseded = behind && at == At::Started;
+                    assert!(answer.contains(if superseded { "superseded" } else { "dropped" }));
+                }
+                assert!(reached(&b.turn));
+                b.start().expect("B's turn");
+                b.finish(written(false));
+                if !behind {
+                    assert!(q.is_idle());
+                    put(&q, "A", 2);
+                }
+                let (_, a, value) = issue(&q).expect("A puts again");
+                assert_eq!(value, EpicsValue::Long(2));
+                q.finish(&a, written(false));
+                assert!(q.is_idle());
+            }
+        }
+    }
+
     /// Boundary: a link removed while its put is not issued yet: the value is
     /// never sent, whether the removal is told to the queue before the put
     /// would be issued or after.
@@ -2170,6 +2308,70 @@ mod tests {
             .await
             .unwrap();
         assert!(before.lock().unwrap().take().unwrap().is_removed());
+    }
+
+    /// Boundary: an lset that panics as it opens a link, and as it puts
+    /// through one, ends that open and that put, and the link's next put goes.
+    #[epics_macros_rs::epics_test]
+    async fn an_lset_s_panic_ends_its_open_and_its_put() {
+        #[derive(Default)]
+        struct Panics(std::sync::Mutex<Vec<EpicsValue>>);
+        #[async_trait::async_trait]
+        impl super::super::LinkSet for Panics {
+            fn is_connected(&self, _: LinkRef<'_>) -> bool {
+                true
+            }
+            async fn connect_link(&self, _: LinkRef<'_>, _: Option<super::super::CaLinkInit>) {
+                panic!("the open's panic this test asks for");
+            }
+            async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+                None
+            }
+            async fn put_value(
+                &self,
+                _: LinkRef<'_>,
+                value: EpicsValue,
+                _: LinkPutOp,
+            ) -> Result<(), String> {
+                let puts = {
+                    let mut seen = self.0.lock().unwrap();
+                    seen.push(value);
+                    seen.len()
+                };
+                assert_ne!(puts, 1, "the put's panic this test asks for");
+                Ok(())
+            }
+        }
+        let lset = Arc::new(Panics::default());
+        let opens = lset.clone();
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", opens).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(ao, "O") {field(OUT, {pva:"X"})}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(db.setup_external_link_opens().await, 1);
+        db.sync_external_link_puts().await;
+        assert_eq!(db.inner.link_puts.opened_count(), 1);
+        for v in [1.0, 2.0] {
+            db.put_pv_no_process("O.VAL", EpicsValue::Double(v))
+                .await
+                .unwrap();
+            db.process_record("O").await.unwrap();
+            db.sync_external_link_puts().await;
+        }
+        assert_eq!(
+            *lset.0.lock().unwrap(),
+            [EpicsValue::Double(1.0), EpicsValue::Double(2.0)]
+        );
     }
 
     /// What a CP link processes runs on the `dbCaLink` thread, and may exit

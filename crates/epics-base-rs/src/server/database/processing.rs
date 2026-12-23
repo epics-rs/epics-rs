@@ -127,6 +127,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{CaError, CaResult, DbResult, DbStatus};
+use crate::runtime::background::facility::run_isolated;
 use crate::server::record::record_instance::{
     ForwardTarget, FwdLink, FwdLinkRest, LinkScanMove, PactHold, PactWait, ScanAdd, ScanMove,
 };
@@ -13784,7 +13785,9 @@ impl ExternalCpProcess {
     ) {
         let Some((db, word)) = db else { return };
         if pending {
-            db.dispatch_external_cp_link(self, word);
+            // A holder that panics costs its pass, not the thread that runs
+            // every link's.
+            run_isolated("dbCaLink", || db.dispatch_external_cp_link(self, word));
         }
         if init_ready {
             let held = std::mem::replace(&mut *self.init.lock(), InitWait::Passed);

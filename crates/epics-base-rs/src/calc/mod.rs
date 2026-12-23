@@ -30,10 +30,17 @@ pub use engine::opcodes::ArrayOp;
 /// parts company with sCalc and aCalc — they accept it. Whitespace-only is not
 /// empty: it lexes to nothing and comes out `Incomplete`, as in C.
 pub fn compile(expr: &str) -> CalcResult<CompiledExpr> {
-    if expr.is_empty() {
-        return Err(CalcError::NullArg);
+    compile_bytes(expr.as_bytes(), ExprKind::Numeric)
+}
+
+/// [`compile`], [`scalc_compile`] or [`acalc_compile`], by `kind`, for the text
+/// of a record field, which need not be UTF-8.
+pub fn compile_bytes(expr: &[u8], kind: ExprKind) -> CalcResult<CompiledExpr> {
+    match kind {
+        ExprKind::Numeric if expr.is_empty() => Err(CalcError::NullArg),
+        ExprKind::String | ExprKind::Array if expr.is_empty() => Ok(CompiledExpr::empty(kind)),
+        _ => engine::postfix::compile_bytes(expr, kind),
     }
-    engine::postfix::compile(expr, ExprKind::Numeric)
 }
 
 /// Evaluate a compiled expression with the given inputs. `expr` is a
@@ -68,10 +75,7 @@ pub fn calc(expr: &str, inputs: &mut NumericInputs) -> CalcResult<f64> {
 /// (`sCalcPostfix.c:432-434`) — so `CLCV` reads 0 — and `sCalcPerform` then
 /// fails on it every cycle ([`CompiledExpr::empty`]).
 pub fn scalc_compile(expr: &str) -> CalcResult<CompiledExpr> {
-    if expr.is_empty() {
-        return Ok(CompiledExpr::empty(ExprKind::String));
-    }
-    engine::postfix::compile(expr, ExprKind::String)
+    compile_bytes(expr.as_bytes(), ExprKind::String)
 }
 
 pub fn scalc_eval(
@@ -115,10 +119,7 @@ pub fn scalc_perform(
 /// As in sCalc, the empty expression succeeds with the empty program
 /// (`aCalcPostfix.c:439-441`), which `aCalcPerform` then refuses to run.
 pub fn acalc_compile(expr: &str) -> CalcResult<CompiledExpr> {
-    if expr.is_empty() {
-        return Ok(CompiledExpr::empty(ExprKind::Array));
-    }
-    engine::postfix::compile(expr, ExprKind::Array)
+    compile_bytes(expr.as_bytes(), ExprKind::Array)
 }
 
 pub fn acalc_eval(

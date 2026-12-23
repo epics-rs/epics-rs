@@ -13,7 +13,7 @@ use crate::types::{EpicsValue, PvString};
 #[record(type = "calc", get_else = Self::get_other_field, put_else = Self::put_other_field)]
 pub struct CalcRecord {
     pub val: f64,
-    pub calc: String,
+    pub calc: PvString,
     // Display/engineering
     pub egu: PvString,
     pub prec: i16,
@@ -132,7 +132,7 @@ impl Default for CalcRecord {
     fn default() -> Self {
         Self {
             val: 0.0,
-            calc: String::new(),
+            calc: PvString::new(),
             egu: PvString::new(),
             prec: 0,
             hopr: 0.0,
@@ -187,10 +187,10 @@ impl CalcRecord {
     /// processed.)
     pub fn new(calc: &str) -> Self {
         let mut rec = Self {
-            calc: calc.to_string(),
+            calc: calc.into(),
             ..Default::default()
         };
-        calc_compile::postfix_into(&rec.calc, &mut rec.rpcl);
+        calc_compile::postfix_into(rec.calc.as_bytes(), &mut rec.rpcl);
         rec
     }
 
@@ -417,7 +417,7 @@ impl Record for CalcRecord {
             // there, and the empty program it leaves in RPCL is what makes the
             // record alarm on every process. Skipping the compile for an empty
             // CALC left the port with no program and no alarm.
-            let compiled = calc_compile::postfix_into(&self.calc, &mut self.rpcl);
+            let compiled = calc_compile::postfix_into(self.calc.as_bytes(), &mut self.rpcl);
             self.report_bad_calc(&compiled, "calc: init_record: Illegal CALC field");
         }
         Ok(())
@@ -438,7 +438,7 @@ impl Record for CalcRecord {
         if !after || !field.eq_ignore_ascii_case("CALC") {
             return Ok(());
         }
-        let compiled = calc_compile::postfix_into(&self.calc, &mut self.rpcl);
+        let compiled = calc_compile::postfix_into(self.calc.as_bytes(), &mut self.rpcl);
         self.put_report =
             compiled.put_report_in_expression("calc: Illegal CALC field", "CALC", &self.calc);
         let failed = compiled.error_str().is_some();
@@ -764,11 +764,11 @@ mod tests {
     fn a_program_past_the_rpcl_size_fails_to_compile() {
         let long = vec!["1.5"; 60].join("+");
         let mut rpcl = crate::calc::Rpcl::<CALC_RPCL_SIZE>::empty();
-        let compiled = calc_compile::postfix_into(&long, &mut rpcl);
+        let compiled = calc_compile::postfix_into(long.as_bytes(), &mut rpcl);
         assert_eq!(compiled.status, calc_compile::POSTFIX_ERR);
         assert!(rpcl.is_empty());
         let fits = vec!["1.5"; 56].join("+");
-        let compiled = calc_compile::postfix_into(&fits, &mut rpcl);
+        let compiled = calc_compile::postfix_into(fits.as_bytes(), &mut rpcl);
         assert_eq!(compiled.status, calc_compile::POSTFIX_OK);
         assert!(!rpcl.is_empty());
     }

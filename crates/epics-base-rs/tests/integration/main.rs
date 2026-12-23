@@ -435,6 +435,7 @@ mod calc_string_coercion;
 mod calc_string_core_tests;
 mod calc_subrange_after_function_call;
 mod calc_subrange_index_cast;
+mod calc_text_fields_keep_their_bytes;
 mod calc_udf_put;
 mod calc_until_ceiling_is_static;
 mod calc_until_value_takes_the_operator;

@@ -51,7 +51,7 @@ pub struct ScalcoutRecord {
     #[field(put = Self::put_val)]
     pub val: f64,
     pub sval: PvString,
-    pub calc: String,
+    pub calc: PvString,
     /// C `RPCL`. Always a program: an empty or uncompilable CALC carries C's
     /// empty `END_EXPRESSION` postfix, which `sCalcPerform` refuses to run
     /// (`sCalcPerform.c:396`), so the record alarms on every process.
@@ -67,7 +67,7 @@ pub struct ScalcoutRecord {
     pub oclv: i32,
     pub oopt: i16, // 0=Every, 1=OnChange, 2=WhenZero, 3=WhenNonzero, 4=TransZero, 5=TransNonzero
     pub dopt: i16, // 0=Use CALC, 1=Use OCAL
-    pub ocal: String,
+    pub ocal: PvString,
     /// C `ORPC`. Same contract as [`Self::rpcl`].
     #[state]
     orpc: Rpcl<SCALCOUT_RPCL_SIZE>,
@@ -261,13 +261,13 @@ impl Default for ScalcoutRecord {
             vers: VERSION,
             val: 0.0,
             sval: PvString::new(),
-            calc: String::new(),
+            calc: PvString::new(),
             rpcl: Rpcl::empty(),
             clcv: 0,
             oclv: 0,
             oopt: 0,
             dopt: 0,
-            ocal: String::new(),
+            ocal: PvString::new(),
             orpc: Rpcl::empty(),
             oval: 0.0,
             osv: PvString::new(),
@@ -470,7 +470,7 @@ impl ScalcoutRecord {
     /// (sCalcPostfix.c:432-434) — unlike base `postfix()`, which calls it
     /// CALC_ERR_NULL_ARG.
     fn recompile_calc(&mut self, pmessage: &'static str) -> Option<PutReport> {
-        let compiled = calc_compile::scalc_postfix_into(&self.calc, &mut self.rpcl);
+        let compiled = calc_compile::scalc_postfix_into(self.calc.as_bytes(), &mut self.rpcl);
         let report = Self::bad_expr_report(compiled.error_number(), pmessage);
         self.clcv = compiled.status;
         report
@@ -478,7 +478,7 @@ impl ScalcoutRecord {
 
     /// C `sCalcoutRecord.c::special:474-481` — same, into ORPC/OCLV.
     fn recompile_ocal(&mut self, pmessage: &'static str) -> Option<PutReport> {
-        let compiled = calc_compile::scalc_postfix_into(&self.ocal, &mut self.orpc);
+        let compiled = calc_compile::scalc_postfix_into(self.ocal.as_bytes(), &mut self.orpc);
         let report = Self::bad_expr_report(compiled.error_number(), pmessage);
         self.oclv = compiled.status;
         report

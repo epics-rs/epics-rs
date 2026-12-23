@@ -714,6 +714,10 @@ fn flush_stack_entry(entry: &StackEntry, output: &mut Emitter, kind: ExprKind) {
 /// SOURCE is handled by each engine's entry point in `calc::mod`, where C puts
 /// it.
 pub fn compile(expr: &str, kind: ExprKind) -> Result<CompiledExpr, CalcError> {
+    compile_bytes(expr.as_bytes(), kind)
+}
+
+pub(crate) fn compile_bytes(expr: &[u8], kind: ExprKind) -> Result<CompiledExpr, CalcError> {
     let mut lexer = Lexer::new(expr, kind);
     let mut output = Emitter::new(kind);
     let mut stack: Vec<StackEntry> = Vec::new();

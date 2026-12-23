@@ -1691,7 +1691,7 @@ async fn test_calcout_ivoa_set_to_ivov_writes_oval_only() {
     //   CALC="99.9" HIHI=1 HHSV=INVALID IVOA="Set output to IVOV" IVOV=17.5
     //     -> SEVR INVALID, OUT target 17.5
     //   CALC="A"    (same fields)      -> SEVR NO_ALARM, OUT target 0
-    co.calc = "99.9".to_string();
+    co.calc = "99.9".into();
     db.add_record("CO_SRC", Box::new(co)).await.unwrap();
     db.put_pv_no_process("CO_SRC.OUT", EpicsValue::String("OUT_TGT".into()))
         .await

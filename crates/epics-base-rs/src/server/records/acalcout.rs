@@ -469,7 +469,7 @@ pub struct AcalcoutRecord {
     nuse_post_pending: Option<CyclePostMask>,
 
     // --- CALC ---
-    pub calc: String,
+    pub calc: PvString,
     /// C `RPCL`. Always a program: an empty or uncompilable CALC carries C's
     /// empty `END_EXPRESSION` postfix, which `aCalcPerform` refuses to run
     /// (`aCalcPerform.c:312-314`), so the record alarms on every process.
@@ -479,7 +479,7 @@ pub struct AcalcoutRecord {
     clcv: i32,
 
     // --- OCAL / output-data option ---
-    pub ocal: String,
+    pub ocal: PvString,
     /// C `ORPC`. Same contract as [`Self::rpcl`].
     #[state]
     orpc: Rpcl<ACALCOUT_RPCL_SIZE>,
@@ -639,10 +639,10 @@ impl Default for AcalcoutRecord {
             nelm: 1, // dbd initial("1")
             nuse: 0, // dbd initial("0")
             nuse_post_pending: None,
-            calc: String::new(),
+            calc: PvString::new(),
             rpcl: Rpcl::empty(),
             clcv: 0,
-            ocal: String::new(),
+            ocal: PvString::new(),
             orpc: Rpcl::empty(),
             oclv: 0,
             dopt: 0,
@@ -1088,14 +1088,14 @@ impl AcalcoutRecord {
     /// `aCalcoutRecordDebug >= 10`. The report is returned, not printed:
     /// `special()` runs under the put's hold.
     fn recompile_calc(&mut self, pmessage: &'static str) -> Option<PutReport> {
-        let compiled = calc_compile::acalc_postfix_into(&self.calc, &mut self.rpcl);
+        let compiled = calc_compile::acalc_postfix_into(self.calc.as_bytes(), &mut self.rpcl);
         self.clcv = compiled.status;
         Self::bad_expr_report(self.clcv, pmessage)
     }
 
     /// C `aCalcoutRecord.c::special:483-490` — same, into ORPC/OCLV.
     fn recompile_ocal(&mut self, pmessage: &'static str) -> Option<PutReport> {
-        let compiled = calc_compile::acalc_postfix_into(&self.ocal, &mut self.orpc);
+        let compiled = calc_compile::acalc_postfix_into(self.ocal.as_bytes(), &mut self.orpc);
         self.oclv = compiled.status;
         Self::bad_expr_report(self.oclv, pmessage)
     }

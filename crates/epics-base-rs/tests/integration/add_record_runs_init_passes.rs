@@ -63,7 +63,7 @@ async fn add_record_runs_init_record_pass_zero() {
         .unwrap();
 
     let mut co = CalcoutRecord::default();
-    co.calc = "1".to_string();
+    co.calc = "1".into();
     db.add_record("CO_OK", Box::new(co)).await.unwrap();
 
     let rec = db.get_record("CO_EMPTY").unwrap();

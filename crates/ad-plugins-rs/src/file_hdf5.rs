@@ -14,7 +14,7 @@ use ad_core_rs::ndarray_pool::NDArrayPool;
 use ad_core_rs::plugin::file_base::held_files::{self, HeldFile};
 use ad_core_rs::plugin::file_base::{FileAttributes, NDFileOpenMode, NDFileWriter};
 use ad_core_rs::plugin::file_controller::{
-    FileControl, FilePluginController, SettingsStore, WriterSettings,
+    FileControl, FileEnd, FilePluginController, SettingsStore, WriterSettings,
 };
 use ad_core_rs::plugin::runtime::{
     NDPluginProcess, ParamChangeResult, ParamChangeValue, ParamPost, ParamUpdate, PluginAttributes,
@@ -6575,6 +6575,15 @@ const POS_INDEX_PARAMS: [&str; MAX_EXTRA_DIMS] = [
     "HDF5_posIndexDim9",
 ];
 
+impl FileEnd for Hdf5FileProcessor {
+    fn end_file(&self, post: &mut dyn ParamPost) -> ProcessResult {
+        let mut result = self.ctrl.end_file(post);
+        result.param_updates.extend(self.open_updates());
+        result.trace.splice(0..0, self.writer_trace());
+        result
+    }
+}
+
 impl NDPluginProcess for Hdf5FileProcessor {
     const ASYN_FLAGS: asyn_rs::port::PortFlags = ad_core_rs::plugin::runtime::ASYN_CANBLOCK;
     // NDFileHDF5.cpp:2269, the same mask for both.
@@ -6629,6 +6638,10 @@ impl NDPluginProcess for Hdf5FileProcessor {
         }
 
         result
+    }
+
+    fn file_end(&self) -> Option<&dyn FileEnd> {
+        Some(self)
     }
 
     fn bind_attributes(&mut self, attributes: PluginAttributes) {
@@ -19081,5 +19094,36 @@ mod c_parity_asserts {
             .unwrap();
         assert_eq!(got, vec![1.0, 2.0, 3.0]);
         std::fs::remove_file(&path).ok();
+    }
+
+    fn a_stream_ended_by_the_exit_holds_every_frame(port: &str, swmr: i32) {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("t.h5");
+        let _plugin = crate::test_util::exit_while_streaming(
+            port,
+            Hdf5FileProcessor::new(),
+            &file,
+            &[("HDF5_SWMRMode", swmr)],
+        );
+        let data = H5File::open(&file)
+            .unwrap()
+            .dataset("entry/instrument/detector/data")
+            .unwrap();
+        assert_eq!(data.shape().unwrap(), [3, 4, 4]);
+        // The superblock's consistency flags: no writer has the file open.
+        assert_eq!(std::fs::read(&file).unwrap()[11], 0);
+    }
+
+    #[test]
+    fn an_exit_closes_a_stream_file() {
+        a_stream_ended_by_the_exit_holds_every_frame("HDF5_EXIT", 0);
+    }
+
+    #[test]
+    fn an_exit_closes_a_swmr_stream_file() {
+        a_stream_ended_by_the_exit_holds_every_frame("HDF5_EXIT_SWMR", 1);
     }
 }

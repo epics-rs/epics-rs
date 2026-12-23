@@ -14977,7 +14977,9 @@ ASG(NewGroup) {
         beside.channel(name);
         beside.monitor(name, 1);
         answered.send(Some(true)).expect("the IOC's PV");
-        assert_eq!(beside.event(name), expected);
+        for server in [0, 1] {
+            beside.comes_to(server, name, "1.500000");
+        }
         assert_eq!(beside.get(name, 1), expected);
         let gone = beside.ioc.remove_simple_pv(name).await;
         gone.expect("the IOC's PV");
@@ -15030,8 +15032,19 @@ ASG(NewGroup) {
         assert_eq!(beside.get(name, 1), shown(["1.500000", "2"]));
 
         let snapshot = beside.ioc.find_pv(name).expect("the PV").snapshot();
-        let posted = beside.ioc.post_pv_property(name, snapshot).await;
-        posted.expect("the IOC's PV");
+        let asked = || asks.load(std::sync::atomic::Ordering::SeqCst);
+        // The gets above were counted too. A post the gateway takes before
+        // its second refusal asks nothing.
+        let before = asked();
+        let again = async {
+            while asked() == before {
+                let posted = beside.ioc.post_pv_property(name, snapshot.clone()).await;
+                posted.expect("the IOC's PV");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let again = tokio::time::timeout(fact_budget::FACT_BUDGET, again).await;
+        again.expect("a property event asks again");
         beside.comes_to(1, name, "1.500000");
         assert_eq!(beside.get(name, 1), shown(["1.500000", "1.500000"]));
         beside.mgr.shutdown().await;

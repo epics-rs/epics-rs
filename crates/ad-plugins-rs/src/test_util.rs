@@ -264,6 +264,50 @@ fn start<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
     (handle, rx, jh)
 }
 
+/// Stream three 4x4 frames through `processor` to `file` with `int32`, params
+/// by drvInfo name, set, and run the exit callbacks with the capture still on.
+/// For a test in a process of its own, which reads the file with the plugin
+/// returned still there: a dropped one closes its file too.
+pub(crate) fn exit_while_streaming<P: ad_core_rs::plugin::runtime::NDPluginProcess>(
+    port: &str,
+    processor: P,
+    file: &std::path::Path,
+    int32: &[(&str, i32)],
+) -> impl Sized + use<P> {
+    use ad_core_rs::ndarray::{NDArray, NDDataType, NDDimension};
+    const STREAM: i32 = 2;
+    let (handle, rx, jh) = running(port, processor);
+    let mut frame = NDArray::new(
+        vec![NDDimension::new(4), NDDimension::new(4)],
+        NDDataType::UInt8,
+    );
+    // A capture takes its dimensions from an earlier array.
+    publish(&handle, &frame);
+    auto_save_to(&handle, file);
+    let port = handle.port_runtime().port_handle();
+    for &(name, value) in int32 {
+        let param = port
+            .drv_user_create_blocking(&asyn_rs::port::DrvUserRequest::new(name, 0))
+            .unwrap();
+        port.write_int32_blocking(param.reason, 0, value).unwrap();
+    }
+    let params = &handle.ndarray_params;
+    for (reason, value) in [
+        (params.file_write_mode, STREAM),
+        (params.num_capture, 0),
+        (params.capture, 1),
+    ] {
+        port.write_int32_blocking(reason, 0, value).unwrap();
+    }
+    assert!(handle.wait_params_applied(fact_budget::FACT_BUDGET));
+    for id in 1..=3 {
+        frame.unique_id = id;
+        publish(&handle, &frame);
+    }
+    epics_libcom_rs::runtime::exit::call_at_exits();
+    (handle, rx, jh)
+}
+
 /// The `beginProcessCallbacks` params a plugin posted for one frame.
 #[derive(Debug)]
 pub(crate) struct BeginParams {

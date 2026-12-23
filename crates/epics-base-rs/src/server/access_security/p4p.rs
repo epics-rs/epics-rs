@@ -1,7 +1,7 @@
 //! The rules p4p's words make, decided as p4p's `Engine.create` does
 //! (`asLib/__init__.py:253-273`): each on its own, whatever C's rules grant.
 
-use super::{AccessSecurityConfig, Rights, push_all};
+use super::{AccessSecurityConfig, CredentialClause, Rights, push_all, shown_rule};
 use crate::calc::CALC_NARGS;
 use crate::types::PvString;
 
@@ -88,8 +88,8 @@ pub(super) enum Condition {
     Uag(Vec<Vec<u8>>),
     Hag(Vec<Vec<u8>>),
     /// METHOD and AUTHORITY are this port's; p4p takes no file that has them.
-    Method(Vec<Vec<u8>>),
-    Authority(Vec<Vec<u8>>),
+    Method(CredentialClause),
+    Authority(CredentialClause),
     Calc(Calc),
     /// A clause that cannot be asked, which holds for nobody.
     Never,
@@ -137,17 +137,12 @@ impl Rule {
         inputs: &Inputs,
         asker: &Asker,
     ) -> bool {
-        let named = |names: &[Vec<u8>], name: &str| {
-            names
-                .iter()
-                .any(|n| n.eq_ignore_ascii_case(name.as_bytes()))
-        };
         i32::from(asker.asl) <= self.level
             && self.conditions.iter().all(|condition| match condition {
                 Condition::Uag(groups) => config.any_has_user(groups, asker.user, asker.roles),
                 Condition::Hag(groups) => config.any_has_host(groups, asker.host),
-                Condition::Method(methods) => named(methods, asker.method),
-                Condition::Authority(authorities) => named(authorities, asker.authority),
+                Condition::Method(methods) => methods.holds(asker.method),
+                Condition::Authority(authorities) => authorities.holds(asker.authority),
                 Condition::Calc(calc) => calc.expr.holds(inputs),
                 Condition::Never => false,
             })
@@ -168,11 +163,11 @@ impl Rule {
         }
         out.extend_from_slice(b" {\n");
         for condition in &self.conditions {
-            let (keyword, names): (&[u8], _) = match condition {
+            let (keyword, names): (&[u8], &[Vec<u8>]) = match condition {
                 Condition::Uag(names) => (b"UAG", names),
                 Condition::Hag(names) => (b"HAG", names),
-                Condition::Method(names) => (b"METHOD", names),
-                Condition::Authority(names) => (b"AUTHORITY", names),
+                Condition::Method(clause) => (b"METHOD", clause.names()),
+                Condition::Authority(clause) => (b"AUTHORITY", clause.names()),
                 Condition::Calc(calc) => {
                     let result: &[u8] = if calc.expr.holds(inputs) {
                         b"TRUE"
@@ -194,11 +189,6 @@ impl Rule {
 
     /// `ASG(…) RULE(…)`, for a line about this rule of `asg`.
     pub(super) fn shown(&self, asg: &[u8]) -> String {
-        format!(
-            "ASG({}) RULE({},{})",
-            String::from_utf8_lossy(asg),
-            self.level,
-            self.word.text()
-        )
+        shown_rule(asg, self.level, self.word.text())
     }
 }

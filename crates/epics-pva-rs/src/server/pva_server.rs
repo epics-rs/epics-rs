@@ -185,9 +185,8 @@ impl PvaServer {
         // spawned on the default `PvDatabaseSource` (which captured
         // this counter at spawn time) detect the change on their
         // next event and re-check ACL — peers that the new policy
-        // denies see their subscriptions torn down with a MONITOR
-        // FINISH frame, matching CA `reeval_access_rights`
-        // semantics.
+        // denies see their subscriptions end with an error, matching
+        // CA `reeval_access_rights` semantics.
         self.acl_version
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())

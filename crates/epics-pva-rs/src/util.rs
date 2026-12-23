@@ -20,7 +20,7 @@
 //! directly.
 
 #[cfg(tokio_backend)]
-use epics_base_rs::server::shutdown_signal::{RunAlone, ShutdownSignal};
+use epics_base_rs::server::shutdown_signal::{self, RunAlone, ShutdownSignal};
 use std::fmt;
 
 /// Server identity emitted in BEACON / SEARCH_RESPONSE frames.
@@ -116,7 +116,9 @@ pub struct Detailed(pub bool);
 ///
 /// Unlike pvxs's, dropping it does not restore the previous disposition:
 /// tokio's handler stays, so that neither a later SIGTERM nor a later SIGINT
-/// does anything unless the program answers it.
+/// does anything unless the program answers it. The run of a CA server or a
+/// gateway that the program still holds ends the process by either signal, so
+/// drop it before work that takes longer than a few seconds.
 ///
 /// `tokio_backend`, and structurally rather than by doc comment:
 /// [`SigInt::new`] spawns a task, so calling it with no reactor panics
@@ -143,10 +145,10 @@ impl SigInt {
         // Before the trap: one the process started with ignored is known by it.
         alone.catch();
         let mut trap = Box::pin(
-            async move {
-                trapped_signal().await;
+            trap_signals(move || {
+                shutdown_signal::taken_by_the_program();
                 trigger.cancel();
-            }
+            })
             .fuse(),
         );
         // The first poll sets the handlers.
@@ -173,27 +175,31 @@ impl Drop for SigInt {
     }
 }
 
-/// SIGINT or SIGTERM, one the process inherited ignored too: pvxs traps both
-/// whatever their disposition was, so a tool that a script put in the
-/// background still ends on SIGINT.
+/// Calls `told` for each SIGINT and SIGTERM, one the process inherited ignored
+/// too: pvxs traps both whatever their disposition was, so a tool that a script
+/// put in the background still ends on SIGINT.
 #[cfg(all(unix, tokio_backend))]
-async fn trapped_signal() {
+async fn trap_signals(told: impl Fn()) {
     use tokio::signal::unix::{SignalKind, signal};
     let interrupt = signal(SignalKind::interrupt());
     let terminate = signal(SignalKind::terminate());
     let (Ok(mut interrupt), Ok(mut terminate)) = (interrupt, terminate) else {
-        return std::future::pending().await;
+        return;
     };
-    tokio::select! {
-        _ = interrupt.recv() => {}
-        _ = terminate.recv() => {}
+    loop {
+        tokio::select! {
+            Some(()) = interrupt.recv() => {}
+            Some(()) = terminate.recv() => {}
+            else => return,
+        }
+        told();
     }
 }
 
 #[cfg(all(not(unix), tokio_backend))]
-async fn trapped_signal() {
-    if tokio::signal::ctrl_c().await.is_err() {
-        std::future::pending().await
+async fn trap_signals(told: impl Fn()) {
+    while tokio::signal::ctrl_c().await.is_ok() {
+        told();
     }
 }
 
@@ -325,5 +331,24 @@ mod tests {
             let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, trap.wait()).await;
             ended.expect("still waiting");
         }
+    }
+
+    #[cfg(all(unix, tokio_backend))]
+    #[tokio::test]
+    async fn the_signals_after_a_server_run_alone_are_its_callers() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        drop(RunAlone::begin(ShutdownSignal::BOTH, ShutdownSignal::BOTH));
+        let trap = SigInt::new();
+        for signal in [libc::SIGTERM, libc::SIGINT] {
+            // SAFETY: `raise` has no preconditions, and this process runs this
+            // test alone.
+            assert_eq!(unsafe { libc::raise(signal) }, 0);
+            let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, trap.wait()).await;
+            ended.expect("still waiting");
+        }
+        // absence-window: a save, longer than a run may take over a signal.
+        tokio::time::sleep(shutdown_signal::TAKES_UP + std::time::Duration::from_secs(1)).await;
     }
 }

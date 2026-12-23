@@ -271,13 +271,19 @@ fn cmd_system() -> CommandDef {
 
 /// The one place the shell escapes to the system command interpreter.
 /// C's `system()` hands the string to `/bin/sh -c` on POSIX and to
-/// `cmd.exe /C` on Windows, so the argument keeps its shell grammar —
+/// `cmd.exe /c` on Windows, so the argument keeps its shell grammar —
 /// `system "ls | wc -l"` is a pipeline, not an argv.
 fn run_system(cmd: impl AsRef<std::ffi::OsStr>) -> CommandOutcome {
     #[cfg(windows)]
     let mut c = {
-        let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(cmd);
+        use std::os::windows::process::CommandExt;
+        // As the Microsoft `system()`: `COMSPEC`, else the `cmd.exe` on the path.
+        let interpreter = crate::runtime::env::get("COMSPEC")
+            .filter(|p| std::path::Path::new(p).is_file())
+            .unwrap_or_else(|| "cmd.exe".into());
+        let mut c = std::process::Command::new(interpreter);
+        // `arg` writes an inner `"` as `\"`, which cmd.exe does not know.
+        c.raw_arg("/c").raw_arg(cmd);
         c
     };
     #[cfg(not(windows))]
@@ -286,7 +292,11 @@ fn run_system(cmd: impl AsRef<std::ffi::OsStr>) -> CommandOutcome {
         c.arg("-c").arg(cmd);
         c
     };
-    match c.status() {
+    #[cfg(all(unix, not(epics_embedded_target)))]
+    let status = crate::server::key_signals::status(&mut c);
+    #[cfg(not(all(unix, not(epics_embedded_target))))]
+    let status = c.status();
+    match status {
         Ok(st) if st.success() => CommandOutcome::Continue,
         _ => CommandOutcome::Failed,
     }
@@ -461,6 +471,47 @@ mod tests {
         assert!(out.is_empty(), "C prints no diagnostic of its own: {out:?}");
     }
 
+    /// A quote in the line is cmd.exe's to read, wherever it stands.
+    #[test]
+    #[cfg(windows)]
+    fn system_hands_cmd_exe_the_line_unchanged() {
+        let ctx = make_ctx();
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().join("a b");
+        std::fs::create_dir(&dir).unwrap();
+        let at = |name: &str| dir.join(name).display().to_string();
+        let system = |line: String| {
+            let (_, failed) = run(&ctx, "system", &[&line]);
+            assert!(!failed, "{line}");
+        };
+
+        system(format!(r#"mkdir "{}""#, at("one part")));
+        assert!(dir.join("one part").is_dir());
+
+        std::fs::write(at("x"), "first ").unwrap();
+        std::fs::write(at("y"), "second").unwrap();
+        system(format!(
+            r#"copy /b "{}"+"{}" "{}""#,
+            at("x"),
+            at("y"),
+            at("xy")
+        ));
+        assert_eq!(std::fs::read_to_string(at("xy")).unwrap(), "first second");
+
+        std::fs::write(at("run.bat"), "@mkdir \"%~dp0quote first\"\r\n").unwrap();
+        system(format!(r#""{}""#, at("run.bat")));
+        assert!(dir.join("quote first").is_dir());
+
+        system(format!(
+            r#"echo told> "{}" && mkdir "{}""#,
+            at("a file"),
+            at("and then")
+        ));
+        let told = std::fs::read_to_string(at("a file")).unwrap();
+        assert_eq!(told.trim_end(), "told");
+        assert!(dir.join("and then").is_dir());
+    }
+
     /// dlload.c does not include `epicsStdio.h`, so its failure line stays on
     /// the console under `dlload x > f` (`dlload.c:16`; no oracle IOC
     /// registers the command).
@@ -473,5 +524,77 @@ mod tests {
             console.starts_with("epicsLoadLibrary failed: myLibrary.so: "),
             "{console}"
         );
+    }
+
+    #[cfg(unix)]
+    static INTERRUPTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(unix)]
+    extern "C" fn interrupted(_: libc::c_int) {
+        INTERRUPTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `system(3)`'s: ^C and ^\ go to the command and to this process, and
+    /// end the command alone. What this process does with them is its own
+    /// again however the command came to its end.
+    #[cfg(unix)]
+    #[test]
+    fn a_key_under_system_is_the_commands_alone() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let child = own_process::Child::of_this_test();
+        if own_process::is_child() {
+            let failed = |cmd: &str| matches!(run_system(cmd), CommandOutcome::Failed);
+            let signal = |signo, handler| {
+                // SAFETY: both handlers used here are async-signal-safe.
+                unsafe { libc::signal(signo, handler) };
+            };
+            let caught = || {
+                // SAFETY: sends to this thread, which `interrupted` allows.
+                assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
+                INTERRUPTED.swap(0, std::sync::atomic::Ordering::Relaxed)
+            };
+            for key in ["INT", "QUIT"] {
+                assert!(failed(&format!(
+                    "ulimit -c 0; kill -{key} $PPID; kill -{key} $$; exit 0"
+                )));
+            }
+            println!("alive");
+
+            signal(libc::SIGINT, interrupted as *const () as libc::sighandler_t);
+            assert!(!failed("kill -INT $PPID"));
+            assert_eq!(caught(), 1, "the command's was not counted");
+            assert!(failed("\0"), "no such command can be started");
+            assert_eq!(caught(), 1);
+            signal(libc::SIGCHLD, libc::SIG_IGN);
+            assert!(failed("exit 0"), "there is nobody to wait for");
+            signal(libc::SIGCHLD, libc::SIG_DFL);
+            assert_eq!(caught(), 1);
+            let panics = std::panic::catch_unwind(|| {
+                let _keys = crate::server::key_signals::Command::begin();
+                panic!("while it runs");
+            });
+            assert!(panics.is_err());
+            assert_eq!(caught(), 1);
+
+            signal(libc::SIGINT, libc::SIG_DFL);
+            let another = crate::server::key_signals::Command::begin();
+            assert!(!failed("exit 0"));
+            for signo in ["INT", "QUIT", "PIPE", "TERM"] {
+                let ends = format!("ulimit -c 0; kill -{signo} $$; exit 0");
+                assert!(failed(&ends), "the command ignores SIG{signo}");
+            }
+            drop(another);
+            signal(libc::SIGINT, libc::SIG_IGN);
+            assert!(!failed("kill -INT $$; exit 0"), "ignored before it ran");
+
+            signal(libc::SIGINT, libc::SIG_DFL);
+            assert!(!failed("exit 0"));
+            caught();
+            unreachable!("SIGINT ends it again");
+        }
+        let ended = child.output();
+        assert_eq!(ended.stdout, b"alive\n", "{ended:?}");
+        assert_eq!(ended.status.signal(), Some(libc::SIGINT), "{ended:?}");
     }
 }

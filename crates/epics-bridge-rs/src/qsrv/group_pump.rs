@@ -58,9 +58,10 @@
 //! marked leaf sets unioned (pvxs's monitor FIFO squash). A post never
 //! blocks, so one slow subscriber cannot stall the drain for other groups.
 
-// RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the exec-backend
+// RTEMS-EXEC-MODEL-ALLOW(10): checked - these run and pass in the exec-backend
 // suite.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use epics_base_rs::runtime::task::{StackSizeClass, ThreadPriority};
@@ -106,21 +107,36 @@ pub(crate) struct GroupDelivery {
     member_props: Vec<PropertySupport>,
     group_channel: GroupChannel,
     updates: MonitorOutbox<MonitorUpdate>,
-    /// Until the first post; touched by the drain alone.
-    prime: parking_lot::Mutex<Option<GroupPrime>>,
+    /// Touched by the drain alone once the members are enabled.
+    unposted: parking_lot::Mutex<Unposted>,
 }
 
-/// pvxs `subscriptionPost`'s `eventsPrimed` (`groupsource.cpp:256-264`):
-/// nothing is posted until every member subscription has delivered once,
-/// and the first post carries every leaf those events marked.
-struct GroupPrime {
-    /// C `hadValueEvent` / `hadPropertyEvent` per member; a member with no
-    /// such subscription starts seen (`fieldsubscriptionctx.h:51-54`).
-    seen: Vec<[bool; 2]>,
-    /// What `onSubscribe` assigns before any event: the two
+/// What pvxs keeps in the subscription's `currentValue` between two posts
+/// (`groupsource.cpp:243-280`): only a post takes the marks, so an event
+/// whose group could not be read is told by the next one that can.
+struct Unposted {
+    /// C `hadValueEvent` / `hadPropertyEvent` per member, a member with no
+    /// such subscription starting seen (`fieldsubscriptionctx.h:51-54`);
+    /// `None` once all are, C `eventsPrimed`: nothing is posted before.
+    unprimed: Option<Vec<[bool; 2]>>,
+    /// At first what `onSubscribe` assigns before any event: the two
     /// `record._options` leaves and each member's assigned leaves
     /// (`:401-424`).
-    marked: Vec<String>,
+    marked: BTreeSet<String>,
+}
+
+impl Unposted {
+    fn saw(&mut self, member_index: usize, kind: MemberEventKind) {
+        let Some(seen) = &mut self.unprimed else {
+            return;
+        };
+        if let Some(seen) = seen.get_mut(member_index) {
+            seen[kind as usize] = true;
+        }
+        if seen.iter().all(|s| s[0] && s[1]) {
+            self.unprimed = None;
+        }
+    }
 }
 
 impl GroupDelivery {
@@ -130,11 +146,11 @@ impl GroupDelivery {
         group_channel: GroupChannel,
         updates: MonitorOutbox<MonitorUpdate>,
     ) -> Self {
-        let mut marked = vec![
+        let mut marked = BTreeSet::from([
             "record._options.queueSize".to_string(),
             "record._options.atomic".to_string(),
-        ];
-        let seen = def
+        ]);
+        let seen: Vec<_> = def
             .channels
             .iter()
             .map(|m| {
@@ -156,44 +172,48 @@ impl GroupDelivery {
             member_props,
             group_channel,
             updates,
-            prime: parking_lot::Mutex::new(Some(GroupPrime { seen, marked })),
+            unposted: parking_lot::Mutex::new(Unposted {
+                unprimed: Some(seen),
+                marked,
+            }),
         }
     }
 
     /// A member subscription that was not made, so the first post does not
     /// wait for it.
     pub(crate) fn not_subscribed(&self, member_index: usize, kind: MemberEventKind) {
-        let _ = self.primed(member_index, kind, EventMark::Skip);
+        self.unposted.lock().saw(member_index, kind);
     }
 
-    /// The leaves to post for one member event, `None` for no post: before
-    /// the first post this event's marks are held back and merged.
-    fn primed(
+    /// The leaves to post now that this member event came, `None` for no
+    /// post. A caller that cannot post them gives them back to
+    /// [`Self::keep`].
+    fn take_marked(
         &self,
         member_index: usize,
         kind: MemberEventKind,
         mark: EventMark,
     ) -> Option<Vec<String>> {
-        let mut prime = self.prime.lock();
-        let Some(p) = prime.as_mut() else {
-            return match mark {
-                EventMark::Marked(marked) => Some(marked),
-                EventMark::Skip => None,
-            };
+        let mut unposted = self.unposted.lock();
+        unposted.saw(member_index, kind);
+        let new = match mark {
+            EventMark::Marked(new) => new,
+            EventMark::Skip => Vec::new(),
         };
-        if let Some(seen) = p.seen.get_mut(member_index) {
-            seen[kind as usize] = true;
-        }
-        if let EventMark::Marked(marked) = mark {
-            p.marked.extend(marked);
-        }
-        if !p.seen.iter().all(|s| s[0] && s[1]) {
-            return None;
-        }
-        let mut marked = prime.take()?.marked;
-        marked.sort_unstable();
-        marked.dedup();
-        Some(marked)
+        let marked = if unposted.unprimed.is_none() && unposted.marked.is_empty() {
+            new
+        } else {
+            unposted.marked.extend(new);
+            if unposted.unprimed.is_some() {
+                return None;
+            }
+            std::mem::take(&mut unposted.marked).into_iter().collect()
+        };
+        (!marked.is_empty()).then_some(marked)
+    }
+
+    fn keep(&self, marked: Vec<String>) {
+        self.unposted.lock().marked.extend(marked);
     }
 }
 
@@ -224,23 +244,24 @@ impl EventDelivery for MemberDelivery {
                 self.member_index,
             ),
         };
-        let Some(marked) = group.primed(self.member_index, self.kind, mark) else {
+        let Some(marked) = group.take_marked(self.member_index, self.kind, mark) else {
             return;
         };
         // A value event serves its own member from the log; a property
         // event reads only metadata (`groupsource.cpp:338-340`, `:375-377`).
         let log =
             matches!(self.kind, MemberEventKind::Value).then_some((self.member_index, &event));
-        let value = match group.group_channel.read_group_logged(log).await {
+        let value = match group.group_channel.read_group_unjudged(log).await {
             Ok(v) => v,
             Err(e) => {
+                group.keep(marked);
                 // pvxs wraps each group refresh in a try/catch that logs and
                 // returns from the callback WITHOUT posting, leaving the
                 // subscription alive (`groupsource.cpp:350-352`).
                 tracing::warn!(
                     group = %group.def.name,
                     error = %e,
-                    "qsrv group drain: member read failed; skipping event, subscription kept open"
+                    "qsrv group drain: member read failed; its leaves wait for the next event"
                 );
                 return;
             }
@@ -635,6 +656,201 @@ mod tests {
         mon.stop().await;
         wait_drain_stopped(&pump).await;
     }
+
+    /// What the policy says of a read just now.
+    enum Door {
+        Open,
+        Shut,
+        Asks,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::qsrv::provider::AccessControl for parking_lot::Mutex<Door> {
+        async fn can_read(&self, _channel: &[u8], _user: &[u8], _host: &str) -> bool {
+            let may = match *self.lock() {
+                Door::Open => Some(true),
+                Door::Shut => Some(false),
+                Door::Asks => None,
+            };
+            match may {
+                Some(may) => may,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    /// The right at the hand-over decides, not the one at the post.
+    #[tokio::test]
+    async fn poll_hands_on_what_may_be_read_when_it_is_taken() {
+        use crate::qsrv::provider::AccessContext;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::pvdata::ScalarValue;
+        use std::task::{Context, Waker};
+
+        let (db, def) = one_member_group("TR:G", "TR:a").await;
+        let door = Arc::new(parking_lot::Mutex::new(Door::Open));
+        let pump = GroupPump::new();
+        let mut mon = GroupMonitor::new(db.clone(), def)
+            .with_access(AccessContext::anonymous(door.clone()))
+            .with_pump(pump.clone());
+        let post = async |v| {
+            db.put_record_field_from_ca("TR:a", "VAL", EpicsValue::Double(v))
+                .await
+                .unwrap();
+            db.events_delivered().await;
+        };
+        let next = async |mon: &mut GroupMonitor| {
+            let polled = tokio::time::timeout(fact_budget::FACT_BUDGET, mon.poll())
+                .await
+                .expect("an update or the end")?;
+            match polled.value.get_field("v") {
+                Some(PvField::Scalar(ScalarValue::Double(v))) => Some(*v),
+                other => panic!("{other:?}"),
+            }
+        };
+        mon.start().await.expect("start");
+
+        *door.lock() = Door::Shut;
+        post(2.0).await;
+        *door.lock() = Door::Open;
+        assert_eq!(next(&mut mon).await, Some(2.0));
+
+        post(3.0).await;
+        *door.lock() = Door::Asks;
+        assert!(
+            std::pin::pin!(mon.poll())
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        *door.lock() = Door::Open;
+        assert_eq!(next(&mut mon).await, Some(3.0));
+
+        post(4.0).await;
+        *door.lock() = Door::Shut;
+        assert_eq!(next(&mut mon).await, None);
+        wait_drain_stopped(&pump).await;
+        assert!(mon.start().await.is_err());
+        *door.lock() = Door::Open;
+        assert_eq!(next(&mut mon).await, None);
+        mon.start().await.expect("start again");
+        post(5.0).await;
+        assert_eq!(next(&mut mon).await, Some(5.0));
+
+        mon.stop().await;
+        wait_drain_stopped(&pump).await;
+    }
+
+    async fn deliver_value(group: &Arc<GroupDelivery>, member_index: usize) {
+        use epics_base_rs::server::snapshot::Snapshot;
+        use epics_base_rs::types::EpicsValue;
+
+        let one = Snapshot::new(EpicsValue::Double(1.0), 0, 0, std::time::SystemTime::now());
+        let post = MonitorEvent::post_log(&one, 0, EventMask::VALUE | EventMask::ALARM);
+        let member = MemberDelivery {
+            group: group.clone(),
+            member_index,
+            kind: MemberEventKind::Value,
+        };
+        member.deliver(post).await
+    }
+
+    /// The leaves of an event whose group read failed go out with the next
+    /// post, before the first one and after it, as pvxs keeps them marked in
+    /// `currentValue` until it posts (`groupsource.cpp:243-280`).
+    #[epics_base_rs::epics_test]
+    async fn a_failed_group_read_leaves_its_marks_to_the_next_post() {
+        let db = Arc::new(PvDatabase::new());
+        let add = async |rec| {
+            db.add_record(rec, Box::new(AiRecord::new(1.0)))
+                .await
+                .unwrap()
+        };
+        add("TK:a").await;
+        let cfg = r#"{ "TK:G": {
+            "a": {"+channel": "TK:a.VAL", "+type": "plain"},
+            "b": {"+channel": "TK:b.VAL", "+type": "plain"}
+        } }"#;
+        let def = parse_group_config(cfg).unwrap().pop().unwrap();
+        let (updates, mut ring) = epics_pva_rs::server_native::MonitorRing::bounded(4);
+        let group = Arc::new(GroupDelivery::new(
+            def.clone(),
+            vec![PropertySupport::default(); 2],
+            GroupChannel::new(db.clone(), def),
+            updates,
+        ));
+        let marks = |update: Option<MonitorUpdate>| {
+            let mut marks = update?.marked.expect("a marked update").into_vec();
+            marks.retain(|m| m == "a" || m == "b");
+            Some(marks.join(" "))
+        };
+
+        deliver_value(&group, 0).await;
+        deliver_value(&group, 1).await;
+        assert_eq!(marks(ring.try_recv().ok()), None);
+        add("TK:b").await;
+        deliver_value(&group, 0).await;
+        assert_eq!(marks(ring.try_recv().ok()).as_deref(), Some("a b"));
+
+        assert!(db.remove_record("TK:b").await);
+        deliver_value(&group, 0).await;
+        assert_eq!(marks(ring.try_recv().ok()), None);
+        add("TK:b").await;
+        deliver_value(&group, 1).await;
+        assert_eq!(marks(ring.try_recv().ok()).as_deref(), Some("a b"));
+        deliver_value(&group, 1).await;
+        assert_eq!(marks(ring.try_recv().ok()).as_deref(), Some("b"));
+    }
+
+    /// Until every member has delivered, the marks of the others' posts wait
+    /// as pvxs keeps them, a bit per field of the one `currentValue`
+    /// (`groupsource.cpp:243-280`), so what waits is bounded by the group.
+    #[tokio::test]
+    async fn a_member_that_never_delivers_lets_no_marks_pile_up() {
+        use epics_pva_rs::server_native::MonitorRing;
+
+        let db = Arc::new(PvDatabase::new());
+        for rec in ["TW:a", "TW:b", "TW:late"] {
+            db.add_record(rec, Box::new(AiRecord::new(1.0)))
+                .await
+                .unwrap();
+        }
+        let cfg = r#"{ "TW:G": {
+            "a": {"+channel": "TW:a.VAL", "+type": "plain", "+trigger": "a,b"},
+            "b": {"+channel": "TW:b.VAL", "+type": "plain", "+trigger": "*"},
+            "late": {"+channel": "TW:late.VAL", "+type": "plain"}
+        } }"#;
+        let def = parse_group_config(cfg).unwrap().pop().unwrap();
+        let (updates, mut ring) = MonitorRing::bounded(4);
+        let group = Arc::new(GroupDelivery::new(
+            def.clone(),
+            vec![PropertySupport::default(); 3],
+            GroupChannel::new(db.clone(), def),
+            updates,
+        ));
+        deliver_value(&group, 0).await;
+        deliver_value(&group, 1).await;
+        let waiting = group.unposted.lock().marked.len();
+        for post in 0..10_000 {
+            deliver_value(&group, post % 2).await;
+        }
+        assert_eq!(group.unposted.lock().marked.len(), waiting);
+
+        deliver_value(&group, 2).await;
+        let mut marks = ring.recv().await.unwrap().marked.unwrap().into_vec();
+        marks.sort_unstable();
+        assert_eq!(
+            marks,
+            [
+                "a",
+                "b",
+                "late",
+                "record._options.atomic",
+                "record._options.queueSize"
+            ]
+        );
+        assert!(group.unposted.lock().marked.is_empty());
+    }
+
     /// softIocPVX 1.5.3's first update of `G` (`pvxmonitor -F delta G`, the
     /// same with any `record[DBE=..]`) on `A` (ai, VAL 1.5, EGU mm, PREC 2)
     /// and `B` (longin, VAL 3), the group below: `m` and `p` trigger nothing,

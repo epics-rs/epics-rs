@@ -655,10 +655,6 @@ pub fn resolve_event_mask(spec: Option<&str>) -> u16 {
 #[cfg(tokio_backend)]
 struct Stopping;
 
-/// A run that is polled takes up a request to stop well within this.
-#[cfg(tokio_backend)]
-const TAKES_UP_A_STOP: Duration = Duration::from_secs(10);
-
 /// Signals this close together are one request: `timeout` signals its child
 /// and then the child's group.
 #[cfg(tokio_backend)]
@@ -1272,14 +1268,25 @@ impl GatewayServer {
         self.upstream.shutdown_bound()
     }
 
-    /// Run the gateway daemon. Blocks until shutdown.
+    /// Run the gateway daemon. Blocks until shutdown. SIGTERM and SIGINT end
+    /// the process, once the gateway has stopped.
     pub async fn run(self) -> BridgeResult<()> {
-        self.run_to_end().await.map(|_| ())
+        let ended = self.run_until_told(cfg!(unix)).await;
+        // What `main` does next would replace the status it is ending with.
+        if epics_base_rs::runtime::exit::exiting() {
+            std::future::pending::<()>().await;
+        }
+        ended.map(|_| ())
     }
 
     /// [`Self::run`] for a supervisor, which starts the next gateway unless
-    /// the end was meant for it too.
+    /// the end was meant for it too: a signal returns [`RunEnd::QuitServer`],
+    /// and ends the process when this is not polled for it.
     pub async fn run_to_end(self) -> BridgeResult<RunEnd> {
+        self.run_until_told(false).await
+    }
+
+    async fn run_until_told(self, a_signal_ends_the_process: bool) -> BridgeResult<RunEnd> {
         // The gateway's run loop owns every long-lived task, so it is where
         // the capability is taken; the signal handler gets it by parameter
         // rather than re-deriving it from its own thread.
@@ -1289,43 +1296,47 @@ impl GatewayServer {
         let running = self.hold_exit();
         let alone = RunAlone::begin(ShutdownSignal::BOTH, ShutdownSignal::BOTH);
         // The default action of either signal ends the process, so they are
-        // caught before a start that waits on an upstream.
+        // caught before a start that waits on an upstream, and left alone by
+        // one that fails at once.
         let signals = self.spawn_signal_handler(&reactor).map(AbortOnDrop);
-        let ended = tokio::select! {
+        let (ended, by) = tokio::select! {
+            biased;
             ended = self.serve(&reactor) => {
-                match ended {
-                    Ok(_) => alone.over(),
-                    Err(_) => alone.failed(),
-                }
-                ended
+                alone.over();
+                (ended, None)
             }
-            by = self.stop_asked(&alone) => {
-                tracing::info!("ca-gateway-rs: {by} — shutting down");
-                Ok(RunEnd::QuitServer)
+            by = alone.signal() => {
+                let name = match by {
+                    ShutdownSignal::Terminate => "SIGTERM",
+                    ShutdownSignal::Interrupt => "SIGINT",
+                };
+                tracing::info!("ca-gateway-rs: {name} received — shutting down");
+                (Ok(RunEnd::QuitServer), Some(by))
+            }
+            () = self.shutdown.notified() => {
+                tracing::info!("ca-gateway-rs: shutdown requested — shutting down");
+                (Ok(RunEnd::QuitServer), None)
             }
         };
-        // A further signal does not wait for the rest.
-        drop(alone);
         let _ = running.send(Stopping);
         drop(signals);
-        self.upstream.shutdown().await;
-        self.downstream.stop_connection_events().await;
-        ended
-    }
-
-    /// Wait for a [`ShutdownHandle`] to ask for the end, or a signal that is
-    /// not the application's.
-    async fn stop_asked(
-        &self,
-        alone: &epics_base_rs::server::shutdown_signal::RunAlone,
-    ) -> &'static str {
-        use epics_base_rs::server::shutdown_signal::ShutdownSignal;
-        tokio::select! {
-            by = alone.signal() => match by {
-                ShutdownSignal::Terminate => "SIGTERM received",
-                ShutdownSignal::Interrupt => "SIGINT received",
-            },
-            () = self.shutdown.notified() => "shutdown requested",
+        let rest = async {
+            self.upstream.shutdown().await;
+            self.downstream.stop_connection_events().await;
+            drop(running);
+        };
+        match by {
+            // The exit callbacks wait for the rest.
+            Some(by) if a_signal_ends_the_process => {
+                let (failed, ()) = tokio::join!(alone.exit_by(by), rest);
+                Err(failed.into())
+            }
+            _ => {
+                // A further signal does not wait for the rest.
+                drop(alone);
+                rest.await;
+                ended
+            }
         }
     }
 
@@ -1335,6 +1346,7 @@ impl GatewayServer {
     /// bound, as [`Self::shutdown_bound`] is not one while an upstream goes on
     /// taking puts; a further signal ends it, and the process.
     fn hold_exit(&self) -> std::sync::mpsc::Sender<Stopping> {
+        use epics_base_rs::server::shutdown_signal;
         use std::sync::mpsc::RecvTimeoutError;
         let (running, run) = std::sync::mpsc::channel();
         let stop = self.shutdown_handle();
@@ -1349,11 +1361,11 @@ impl GatewayServer {
             }
             epics_base_rs::runtime::task::run_blocking(|| {
                 // The caller may be the one task that polls the run.
-                if run.recv_timeout(TAKES_UP_A_STOP).is_err() {
+                if run.recv_timeout(shutdown_signal::TAKES_UP).is_err() {
                     return;
                 }
                 if let Err(RecvTimeoutError::Timeout) = run.recv_timeout(ONE_REQUEST) {
-                    epics_base_rs::server::shutdown_signal::restore_default_action();
+                    shutdown_signal::restore_default_action();
                     let _ = run.recv();
                 }
             });

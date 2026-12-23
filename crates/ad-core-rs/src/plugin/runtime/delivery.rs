@@ -8,6 +8,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 
 use asyn_rs::interrupt::InterruptValue;
@@ -24,7 +25,7 @@ use crate::attributes::NDAttributeList;
 use crate::ndarray::NDArray;
 use crate::ndarray_pool::{DriverPool, NDArrayPool, PublishedArray};
 
-use super::super::channel::{NDArrayOutput, NDArraySender, publish_each};
+use super::super::channel::{NDArrayOutput, NDArraySender, PublishOutcome, publish_each};
 use super::super::throttler::Throttler;
 use super::{
     ArrayCallbacks, CopyArray, Frame, PluginPool, SortBuffer, StdArrayPost, StdArrayPosts,
@@ -43,6 +44,8 @@ pub(super) struct Delivery {
     /// The processor allocates from this same pool ([`super::NDPluginProcess::bind_pool`]).
     pool: PluginPool,
     state: Mutex<State>,
+    /// The arrays refused by a plugin that had closed its input.
+    refused: AtomicUsize,
 }
 
 struct State {
@@ -129,6 +132,7 @@ impl Delivery {
                 sort_buffer: SortBuffer::new(),
                 last_output_array: None,
             }),
+            refused: AtomicUsize::new(0),
         }
     }
 
@@ -343,9 +347,72 @@ impl Delivery {
         let scope = SectionScope::current();
         park_on(async {
             for array in &ready {
-                publish_each(&senders, array.clone(), scope).await;
+                self.publish(&senders, array.clone(), scope).await;
             }
         });
+    }
+
+    /// Hand `array` to each of `senders`.
+    pub(super) async fn publish(
+        &self,
+        senders: &[NDArraySender],
+        array: PublishedArray,
+        scope: SectionScope,
+    ) {
+        self.count_refused(publish_each(senders, array, scope).await);
+    }
+
+    /// Hand `arrays` to every plugin fed, each at the pace its queue has room,
+    /// so that one that hangs keeps nothing from the others. Returns which
+    /// ones had not taken how many of them at the `limit`.
+    pub(super) async fn hand_over(
+        &self,
+        arrays: &[PublishedArray],
+        limit: impl Future<Output = ()>,
+    ) -> Vec<(String, usize)> {
+        let senders = self.senders(0).unwrap_or_default();
+        let mut left: Vec<_> = (senders.iter().filter(|sender| sender.is_enabled()))
+            .map(|sender| (sender, arrays.len()))
+            .collect();
+        let mut open: Vec<_> = (left.iter_mut())
+            .map(|(sender, left)| {
+                Box::pin(async move {
+                    for array in arrays {
+                        let outcome = sender.publish_waiting(array.clone()).await;
+                        self.count_refused(usize::from(outcome == PublishOutcome::ChannelClosed));
+                        *left -= 1;
+                    }
+                })
+            })
+            .collect();
+        let all = std::future::poll_fn(|cx| {
+            open.retain_mut(|to_one| to_one.as_mut().poll(cx).is_pending());
+            if open.is_empty() {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        tokio::select! {
+            biased;
+            () = limit => {}
+            () = all => {}
+        }
+        drop(open);
+        left.retain(|&(_, left)| left > 0);
+        left.into_iter()
+            .map(|(sender, left)| (sender.port_name().to_owned(), left))
+            .collect()
+    }
+
+    pub(super) fn count_refused(&self, refused: usize) {
+        if refused > 0 {
+            self.refused.fetch_add(refused, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn refused(&self) -> usize {
+        self.refused.load(Ordering::Relaxed)
     }
 
     /// C `endProcessCallbacks` copies an output into the pool when it must;

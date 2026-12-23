@@ -14,12 +14,13 @@ use tokio::sync::mpsc;
 use super::read_race::{Client, driven_by, nt_scalar};
 use crate::codec::PvaCodec;
 use crate::proto::Command;
-use crate::pv_request::build_pv_request_pipeline;
+use crate::pv_request::{build_pv_request_pipeline, build_pv_request_value_only};
 use crate::pvdata::{FieldDesc, PvField, ScalarType};
 use crate::server_native::driver::DriverKind;
 use crate::server_native::source::{
-    ChannelContext, ChannelControl, ChannelSource, DynSource, MonitorOpen, MonitorOptions,
-    MonitorStream, MonitorUpdate, OpError, RightsChanges, SubscriptionSeed,
+    AccessGate, ChannelContext, ChannelControl, ChannelSource, DynSource, MonitorOpen,
+    MonitorOptions, MonitorStream, MonitorUpdate, OpError, RawMonitorEvent, ReadJudge,
+    RightsChanges, SubscriptionSeed,
 };
 use crate::server_native::{SharedPV, SharedSource};
 use fact_budget::FACT_BUDGET;
@@ -85,6 +86,7 @@ impl ChannelSource for Ends {
             updates: rx.into(),
             on_start: None,
             rights: RightsChanges::InStream { stale_check: false },
+            judge: None,
         }))
     }
     fn notify_channel_open(&self, _: &[u8], _: &ChannelContext, channel: &ChannelControl) {
@@ -318,4 +320,147 @@ fn the_reactor_driver_finishes_every_ended_stream() {
 #[test]
 fn the_tokio_driver_finishes_every_ended_stream() {
     every_ended_stream_finishes(super::read_race::driven_by_tokio);
+}
+
+/// Serves `<path>.<judge>.<name>`: monitors of `<path>` whose own judge says
+/// `<judge>`, `none` without one, on a name whose right is `<name>`.
+struct Judged {
+    gate: AccessGate,
+    posts: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+}
+
+impl Judged {
+    fn seed<T: Send + 'static>(&self, name: &[u8], update: T) -> SubscriptionSeed<T>
+    where
+        MonitorStream<T>: From<mpsc::Receiver<T>>,
+    {
+        let (updates, rx) = mpsc::channel(1);
+        *self.posts.lock() = Some(Box::new(move || {
+            assert!(updates.try_send(update).is_ok(), "post");
+        }));
+        let name = std::str::from_utf8(name).unwrap();
+        let judge = |says: bool| Some(ReadJudge::new(move || std::future::ready(says)));
+        SubscriptionSeed {
+            initial: Some(nt_scalar(1.0).into()),
+            updates: rx.into(),
+            on_start: None,
+            rights: RightsChanges::Polled,
+            judge: match name.split('.').nth(1).unwrap() {
+                "none" => None,
+                says => judge(says == "yes"),
+            },
+        }
+    }
+}
+
+impl ChannelSource for Judged {
+    fn access(&self) -> &AccessGate {
+        &self.gate
+    }
+    fn list_pvs(&self) -> Vec<RecordName> {
+        Vec::new()
+    }
+    async fn has_pv(&self, _: &[u8]) -> bool {
+        true
+    }
+    async fn get_introspection(&self, _: &[u8]) -> Option<FieldDesc> {
+        Some(nt_scalar(0.0).descriptor())
+    }
+    async fn get_value(&self, _: &[u8]) -> Option<PvField> {
+        Some(nt_scalar(1.0))
+    }
+    async fn put_value(&self, _: &[u8], _: PvField) -> Result<(), OpError> {
+        Err("read-only".into())
+    }
+    async fn is_writable(&self, _: &[u8]) -> bool {
+        false
+    }
+    async fn subscribe(&self, _: &[u8]) -> Option<MonitorStream<PvField>> {
+        None
+    }
+    async fn revalidate_read(&self, name: &[u8], _: ChannelContext) -> Option<AccessChecked> {
+        if !name.ends_with(b".yes") {
+            return None;
+        }
+        Some(self.gate.check(name, "", "", "", "").await)
+    }
+    async fn subscribe_seeded(
+        &self,
+        checked: AccessChecked,
+        _: ChannelContext,
+        _: MonitorOptions,
+    ) -> MonitorOpen<MonitorUpdate> {
+        Ok(Some(
+            self.seed(checked.pv_name().as_ref(), nt_scalar(2.0).into()),
+        ))
+    }
+    async fn subscribe_raw_seeded(
+        &self,
+        checked: AccessChecked,
+        _: ChannelContext,
+        _: MonitorOptions,
+    ) -> MonitorOpen<RawMonitorEvent> {
+        let name: &[u8] = checked.pv_name().as_ref();
+        if !name.starts_with(b"raw") {
+            return Ok(None);
+        }
+        let body = [&[1u8, 0b10][..], &2.0f64.to_le_bytes(), &[0]].concat();
+        let update = RawMonitorEvent {
+            body_bytes: body.into(),
+            byte_order: crate::proto::ByteOrder::Little,
+            type_changed: false,
+            rights_changed: false,
+            intro: Some(Arc::new(nt_scalar(0.0).descriptor())),
+        };
+        Ok(Some(self.seed(name, update)))
+    }
+}
+
+fn a_subscription_is_judged_by_its_own_judge<S>(serve: impl FnOnce(DynSource) -> (S, SocketAddr)) {
+    let source = Arc::new(Judged {
+        gate: AccessGate::open(),
+        posts: Mutex::default(),
+    });
+    let (_server, addr) = serve(source.clone());
+    let mut client = Client::connect(addr);
+    let codec = PvaCodec::new();
+    let mut ioid = 0;
+    for path in ["raw", "decoded"] {
+        for (judge, name, goes_on) in [
+            ("yes", "no", true),
+            ("no", "yes", false),
+            ("none", "yes", true),
+            ("none", "no", false),
+        ] {
+            ioid += 1;
+            let pv = format!("{path}.{judge}.{name}");
+            let sid = client.create(ioid, &pv);
+            let request = build_pv_request_value_only(false);
+            client.send(&codec.build_monitor_init(sid, ioid, &request, None));
+            assert_eq!(monitor_reply(&mut client, ioid)[4], 0x08, "{pv}");
+            client.send(&codec.build_monitor_start(sid, ioid));
+            assert_eq!(monitor_reply(&mut client, ioid)[4], 0x00, "{pv}: the seed");
+            source.gate.bump_acl_version();
+            source.posts.lock().take().expect("a subscription")();
+            let told = monitor_reply(&mut client, ioid)[4];
+            assert_eq!(told, if goes_on { 0x00 } else { 0x10 }, "{pv}");
+        }
+    }
+}
+
+#[test]
+fn the_blocking_driver_asks_a_subscriptions_own_judge() {
+    a_subscription_is_judged_by_its_own_judge(driven_by(DriverKind::Blocking));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reactor_driver_asks_a_subscriptions_own_judge() {
+    a_subscription_is_judged_by_its_own_judge(driven_by(DriverKind::Reactor));
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn the_tokio_driver_asks_a_subscriptions_own_judge() {
+    a_subscription_is_judged_by_its_own_judge(super::read_race::driven_by_tokio);
 }

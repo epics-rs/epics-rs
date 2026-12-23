@@ -3986,11 +3986,12 @@ mod tests {
                 while !DONE.load(Ordering::Relaxed) {
                     let mut visited = super::super::ProcStack::new();
                     let _ = db.process_record_with_links_sync(name.as_bytes(), &mut visited);
+                    std::thread::yield_now();
                 }
             });
         }
         // Unscoped, so that a wedge fails the test instead of its join.
-        let (finished, wedged) = std::sync::mpsc::channel();
+        let (re_added, re_adds) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut random = 88_172_645_463_325_252_u64;
             for _ in 0..RE_ADDS {
@@ -4007,12 +4008,18 @@ mod tests {
                     ready(db.put_record_field_from_ca_no_notify(&*from, "FLNK", link))
                         .expect("a link put");
                 }
+                re_added.send(()).unwrap();
             }
-            finished.send(()).unwrap();
         });
-        let outcome = wedged.recv_timeout(fact_budget::FACT_BUDGET);
+        let wedged_at = (0..RE_ADDS).find_map(|n| {
+            let ended = re_adds.recv_timeout(fact_budget::FACT_BUDGET);
+            ended.err().map(|why| (n, why))
+        });
         DONE.store(true, Ordering::Relaxed);
-        outcome.expect("re-adding a record wedged against the processing threads");
+        assert_eq!(
+            wedged_at, None,
+            "re-adding a record wedged against the processing threads"
+        );
         assert!(!EARLY.load(Ordering::Relaxed), "processed before pass 1");
     }
 

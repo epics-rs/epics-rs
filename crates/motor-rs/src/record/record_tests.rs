@@ -13992,3 +13992,30 @@ fn a_restore_after_init_stores_and_sends_nothing() {
     assert!(!moves_or_loads, "{sent:?}");
     assert_eq!(rec.stat.dmov, 1);
 }
+
+#[test]
+fn a_drive_put_to_a_disabled_record_keeps_dmov() {
+    let enabled = epics_base_rs::server::record::CommonFields::default();
+    let common = |disa, disv, disp| {
+        let mut common = enabled.clone();
+        (common.disa, common.disv, common.disp) = (disa, disv, disp);
+        common
+    };
+    for field in ["VAL", "DVAL", "RVAL", "RLV", "TWF", "TWR"] {
+        for (common, blinks) in [
+            (common(0, 1, 0), true),
+            (common(1, 0, 0), true),
+            (common(1, 1, 0), false),
+            (common(0, 0, 0), false),
+            (common(0, 1, 1), false),
+        ] {
+            let mut rec = MotorRecord::new();
+            rec.init_record(1).unwrap();
+            assert_eq!(rec.stat.dmov, 1);
+            let _ = rec.take_cycle_posted_fields();
+            rec.special(field, false, &common).unwrap();
+            assert_eq!(rec.stat.dmov == 0, blinks, "{field} {common:?}");
+            assert_eq!(!rec.take_cycle_posted_fields().is_empty(), blinks);
+        }
+    }
+}

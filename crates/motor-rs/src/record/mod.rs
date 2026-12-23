@@ -1059,24 +1059,21 @@ impl Record for MotorRecord {
     /// link reads landing via `put_field_internal`, which never runs
     /// this hook.
     ///
-    /// C's disabled-record gate (2601-2602): the DISP half is enforced
-    /// upstream — the framework rejects the put before this hook runs
-    /// (`check_put_disabled`, C dbPutField's put-disable test), so no
-    /// blink can land on a DISP'd record. The DISA==DISV half is not
-    /// reachable from the record trait (DISA/DISV are framework common
-    /// fields); a drive put to a processing-disabled motor blinks DMOV
-    /// low and it stays low until the record next processes, where C
-    /// keeps DMOV=1. Known divergence.
+    /// A put to a disabled record (2601-2602) runs no pass that could give
+    /// DMOV back.
     fn special(
         &mut self,
         field: &str,
         after: bool,
-        _common: &epics_base_rs::server::record::CommonFields,
+        common: &epics_base_rs::server::record::CommonFields,
     ) -> CaResult<()> {
         if after {
             return Ok(());
         }
         field_access::check_loadpos(self, field)?;
+        if common.disa == common.disv || common.disp != 0 {
+            return Ok(());
+        }
         if ["VAL", "DVAL", "RVAL", "RLV", "TWF", "TWR"]
             .iter()
             .any(|f| field.eq_ignore_ascii_case(f))

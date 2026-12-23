@@ -2333,10 +2333,6 @@ mod tests {
     mod answered_on_the_spot {
         use super::*;
         use crate::server_native::search::held::HeldSource;
-        use std::collections::HashSet;
-
-        /// The quiet that ends a burst's replies.
-        const QUIET: Duration = Duration::from_millis(300);
 
         /// A loopback server of a [`HeldSource`], the lease of its search
         /// port, and a requester.
@@ -2384,22 +2380,15 @@ mod tests {
             send(client, port, &search_frame(client, entries)).await;
         }
 
-        /// The CIDs of the next SEARCH_RESPONSE within `within`.
-        async fn reply_within(
-            client: &tokio::net::UdpSocket,
-            within: Duration,
-        ) -> Option<Vec<u32>> {
+        /// The CIDs of the next SEARCH_RESPONSE.
+        async fn next_reply(client: &tokio::net::UdpSocket) -> Vec<u32> {
             let mut buf = vec![0u8; 64 * 1024];
-            let (n, _) = tokio::time::timeout(within, client.recv_from(&mut buf))
+            let (n, _) = tokio::time::timeout(fact_budget::FACT_BUDGET, client.recv_from(&mut buf))
                 .await
-                .ok()?
+                .expect("no SEARCH_RESPONSE came")
                 .unwrap();
             let (frame, _) = crate::decode::try_parse_frame(&buf[..n]).unwrap().unwrap();
-            Some(crate::decode::decode_search_response(&frame).unwrap().cids)
-        }
-
-        async fn next_reply(client: &tokio::net::UdpSocket) -> Option<Vec<u32>> {
-            reply_within(client, Duration::from_secs(2)).await
+            crate::decode::decode_search_response(&frame).unwrap().cids
         }
 
         /// The names of a SEARCH found at once are answered in one reply, in
@@ -2409,11 +2398,11 @@ mod tests {
         async fn a_name_found_later_is_answered_by_its_next_search() {
             let (source, _server, lease, client) = held_server().await;
             search(&client, lease.port, &[(1, "A"), (2, "HOLD:X"), (3, "B")]).await;
-            assert_eq!(next_reply(&client).await, Some(vec![1, 3]));
+            assert_eq!(next_reply(&client).await, [1, 3]);
             assert_eq!(source.waiting(), 0);
             source.release.send_replace(true);
             search(&client, lease.port, &[(2, "HOLD:X")]).await;
-            assert_eq!(next_reply(&client).await, Some(vec![2]));
+            assert_eq!(next_reply(&client).await, [2]);
             assert_eq!(source.asks(b"HOLD:X"), 2);
         }
 
@@ -2421,30 +2410,25 @@ mod tests {
         /// full, one reply per SEARCH: the responder does not wait for it.
         #[tokio::test]
         async fn a_burst_behind_a_name_not_found_yet_is_answered_in_full() {
-            const BURST: u32 = 1000;
+            // What the sockets' receive buffers hold with room to spare.
+            const AT_ONCE: u32 = 25;
             let (_source, _server, lease, client) = held_server().await;
-            let answered = tokio::spawn({
-                let client = client.clone();
-                async move {
-                    let mut replies = Vec::new();
-                    while let Some(cids) = reply_within(&client, QUIET).await {
-                        replies.push(cids);
-                    }
-                    replies
-                }
-            });
             search(&client, lease.port, &[(0, "HOLD:X")]).await;
-            for cid in 1..=BURST {
-                search(&client, lease.port, &[(cid, &format!("N:{cid}"))]).await;
-                if cid % 25 == 0 {
-                    // not-a-wait: pacing the burst within the socket's receive buffer.
-                    tokio::time::sleep(Duration::from_millis(1)).await;
+            for first in (1..=1000).step_by(AT_ONCE as usize) {
+                let cids = first..first + AT_ONCE;
+                for cid in cids.clone() {
+                    search(&client, lease.port, &[(cid, &format!("N:{cid}"))]).await;
                 }
+                let mut replies = Vec::new();
+                for _ in cids.clone() {
+                    replies.push(next_reply(&client).await);
+                }
+                replies.sort();
+                assert_eq!(replies, cids.map(|cid| vec![cid]).collect::<Vec<_>>());
             }
-            let replies = answered.await.unwrap();
-            assert_eq!(replies.len(), BURST as usize);
-            let cids: HashSet<u32> = replies.into_iter().flatten().collect();
-            assert_eq!(cids, (1..=BURST).collect());
+            // A second reply to any of them would come before this one's.
+            search(&client, lease.port, &[(1001, "N:LAST")]).await;
+            assert_eq!(next_reply(&client).await, [1001]);
         }
 
         /// SEARCHes that wait in the queue are answered with a turn for the
@@ -2509,10 +2493,10 @@ mod tests {
             let mut frame = search_frame(&client, &[(1, "HOLD:X")]);
             frame[PvaHeader::SIZE + 4] |= 0x01;
             send(&client, lease.port, &frame).await;
-            assert_eq!(next_reply(&client).await, Some(vec![]));
+            assert!(next_reply(&client).await.is_empty());
             source.release.send_replace(true);
             send(&client, lease.port, &frame).await;
-            assert_eq!(next_reply(&client).await, Some(vec![1]));
+            assert_eq!(next_reply(&client).await, [1]);
         }
 
         /// Each SEARCH of a name not found yet asks the source again and
@@ -2524,7 +2508,7 @@ mod tests {
                 search(&client, lease.port, &[(1, "HOLD:X")]).await;
             }
             search(&client, lease.port, &[(2, "A")]).await;
-            assert_eq!(next_reply(&client).await, Some(vec![2]));
+            assert_eq!(next_reply(&client).await, [2]);
             assert_eq!(source.asks(b"HOLD:X"), 3);
             assert_eq!(source.waiting(), 0);
         }

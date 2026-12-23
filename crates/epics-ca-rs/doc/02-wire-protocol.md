@@ -65,6 +65,8 @@ The most important reinterpretations:
 - `~0u32` (0xFFFFFFFF) — same meaning, libca's "address unknown"
   sentinel. Both must be handled. See
   `client/search.rs::handle_search_response`.
+- Over a name server's TCP circuit both mean the name server itself: its
+  circuit's address and port, whatever `data_type` says.
 
 ## Opcode table
 

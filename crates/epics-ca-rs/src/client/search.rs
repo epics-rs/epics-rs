@@ -2451,13 +2451,9 @@ fn handle_udp_response(
     handle_search_response(state, data, src, ReplyMinor::Payload, response_tx);
 }
 
-/// C `libca/tcpiiu.cpp::searchRespNotify` accepts TCP search replies
-/// directly — TCP search replies from
-/// `rsrv/camessage.c::search_reply_tcp` carry no per-reply VERSION
-/// header. Since `handle_search_response` now resolves every reply
-/// unconditionally (matching C `searchRespAction`), the TCP and UDP
-/// paths are identical; this wrapper remains as the named TCP entry
-/// point for the nameserver read loop.
+/// A reply over a name server's circuit carries no minor of its own
+/// (`rsrv/camessage.c::search_reply_tcp`), and says where the server is by
+/// [`ReplyLayout::NameServer`].
 fn handle_tcp_response(
     state: &mut SearchEngineState,
     data: &[u8],
@@ -2488,9 +2484,7 @@ enum ReplyMinor {
 }
 
 impl ReplyMinor {
-    /// The reply's minor and the layout its fields follow. A name server's
-    /// reply is read as CA 4.8 lays it out at every minor
-    /// (`tcpiiu::searchRespNotify`).
+    /// The reply's minor and the layout its fields follow.
     fn read(self, hdr: &CaHeader, body: &[u8]) -> (u16, ReplyLayout) {
         match self {
             Self::Payload => {
@@ -2500,7 +2494,7 @@ impl ReplyMinor {
                 };
                 (minor, ReplyLayout::for_minor(minor))
             }
-            Self::Circuit(minor) => (minor, ReplyLayout::V48),
+            Self::Circuit(minor) => (minor, ReplyLayout::NameServer),
         }
     }
 }
@@ -2513,6 +2507,11 @@ impl ReplyMinor {
 /// count (`udpiiu.cpp:730-740`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ReplyLayout {
+    /// A name server's reply, the same at every minor: without a server
+    /// address it means the name server itself, at the address and port of its
+    /// circuit, whatever `m_dataType` says. libca does so for ~0 alone
+    /// (`tcpiiu.cpp:2201-2220`) and would dial 0.0.0.0 for a 0.
+    NameServer,
     V48,
     V45,
     Pre45,
@@ -2532,7 +2531,7 @@ impl ReplyLayout {
     fn set_up(self, minor: u16, hdr: &CaHeader) -> ReplySetUp {
         let (type_code, count) = match self {
             Self::Pre42 => (hdr.data_type, u32::from(hdr.count)),
-            Self::V48 | Self::V45 | Self::Pre45 => (u16::MAX, 0),
+            Self::NameServer | Self::V48 | Self::V45 | Self::Pre45 => (u16::MAX, 0),
         };
         ReplySetUp {
             minor,
@@ -2546,10 +2545,11 @@ impl ReplyLayout {
         match self {
             // 0 (INADDR_ANY) and ~0 (libca's "address unknown") both mean
             // the reply's source.
-            Self::V48 if hdr.cid != 0 && hdr.cid != u32::MAX => SocketAddr::new(
+            Self::NameServer | Self::V48 if hdr.cid != 0 && hdr.cid != u32::MAX => SocketAddr::new(
                 std::net::IpAddr::V4(Ipv4Addr::from(hdr.cid.to_be_bytes())),
                 hdr.data_type,
             ),
+            Self::NameServer => src,
             Self::V48 | Self::V45 => SocketAddr::new(src.ip(), hdr.data_type),
             Self::Pre45 | Self::Pre42 => SocketAddr::new(src.ip(), server_port),
         }
@@ -6364,6 +6364,65 @@ mod tests {
             Err(e) => panic!(
                 "VERSION-prefixed UDP SEARCH reply must resolve as Found, got recv error {e:?}"
             ),
+        }
+    }
+
+    /// Where each reply layout sends the client, for a reply that names a
+    /// server and for one that names none (0 or ~0): a datagram's sender at
+    /// the reply's port, or EPICS_CA_SERVER_PORT below CA 4.5, but a name
+    /// server's own circuit address with its port at every minor.
+    #[test]
+    fn a_reply_without_an_address_means_its_sender_or_its_circuit() {
+        const NAMED: u32 = u32::from_be_bytes([10, 0, 0, 9]);
+        let src: SocketAddr = "10.0.0.1:5104".parse().unwrap();
+        let found = |circuit: Option<u16>, minor: u16, address: u32, port: u16| {
+            let mut state = SearchEngineState::new();
+            state.server_port = 6064;
+            let (resp_tx, mut resp_rx) = mpsc::unbounded_channel::<SearchResponse>();
+            schedule_initial(&mut state, 1, "LAYOUT:PV");
+            let mut hdr = CaHeader::new(CA_PROTO_SEARCH);
+            hdr.data_type = port;
+            hdr.cid = address;
+            hdr.available = 1;
+            let Some(circuit) = circuit else {
+                hdr.postsize = 8;
+                let mut reply = hdr.to_bytes().to_vec();
+                reply.extend_from_slice(&minor.to_be_bytes());
+                reply.extend_from_slice(&[0; 6]);
+                handle_udp_response(&mut state, &reply, src, &resp_tx);
+                return resp_rx.try_recv();
+            };
+            handle_tcp_response(&mut state, &hdr.to_bytes(), src, circuit, &resp_tx);
+            resp_rx.try_recv()
+        };
+        let server = |circuit, minor, address, port| match found(circuit, minor, address, port) {
+            Ok(SearchResponse::Found { server_addr, .. }) => server_addr.to_string(),
+            _ => panic!("{circuit:?} {minor} {address:#x} {port}: not found"),
+        };
+        for minor in [0, 1, 2, 4, 5, 7, 8, CA_MINOR_VERSION] {
+            for address in [0, u32::MAX, NAMED] {
+                for port in [0, 5064] {
+                    let sender = match minor {
+                        8.. if address == NAMED => format!("10.0.0.9:{port}"),
+                        5.. => format!("10.0.0.1:{port}"),
+                        _ => "10.0.0.1:6064".to_string(),
+                    };
+                    assert_eq!(
+                        server(None, minor, address, port),
+                        sender,
+                        "datagram, CA 4.{minor}, {address:#x}, port {port}"
+                    );
+                    let circuit = match address {
+                        NAMED => format!("10.0.0.9:{port}"),
+                        _ => src.to_string(),
+                    };
+                    assert_eq!(
+                        server(Some(minor), minor, address, port),
+                        circuit,
+                        "circuit, CA 4.{minor}, {address:#x}, port {port}"
+                    );
+                }
+            }
         }
     }
 }

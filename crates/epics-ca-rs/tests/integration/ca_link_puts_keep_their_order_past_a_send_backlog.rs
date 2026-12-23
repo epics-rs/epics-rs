@@ -17,8 +17,8 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::calink::calink_link_set_install;
 use epics_ca_rs::protocol::{
-    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH,
-    CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
+    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_READ_NOTIFY,
+    CA_PROTO_SEARCH, CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
 use epics_libcom_rs::runtime::sync::oneshot::{self, error::TryRecvError};
 use epics_libcom_rs::runtime::task::{Instant, deadline_from_now, sleep, timeout};
@@ -65,7 +65,8 @@ impl Server {
     }
 }
 
-/// The server's end of a circuit, not read while `held`.
+/// The server's end of a circuit, not read while `held`: an echo a second
+/// then keeps the client from taking the server for dead.
 struct Circuit<'a> {
     socket: TcpStream,
     held: &'a AtomicBool,
@@ -73,7 +74,13 @@ struct Circuit<'a> {
 
 impl Read for Circuit<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut waits = 0u32;
         while self.held.load(Ordering::SeqCst) {
+            if waits.is_multiple_of(200) {
+                let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+                self.socket.write_all(&echo)?;
+            }
+            waits += 1;
             std::thread::sleep(Duration::from_millis(5));
         }
         self.socket.read(buf)
@@ -114,6 +121,7 @@ fn serve(
                 version.count = MINOR;
                 reply.extend_from_slice(&version.to_bytes());
             }
+            CA_PROTO_ECHO => reply.extend_from_slice(&CaHeader::new(CA_PROTO_ECHO).to_bytes()),
             CA_PROTO_SEARCH if text().starts_with(OTHER) == other => {
                 let mut found = CaHeader::new(CA_PROTO_SEARCH);
                 found.postsize = 8;

@@ -91,7 +91,11 @@ fn run_child() {
 fn console_lines_survive_a_concurrent_stdout_writer() {
     if own_process::is_child() {
         assert!(epics_libcom_rs::runtime::log::install_console_subscriber());
-        return writers(submit);
+        writers(submit);
+        // errlog's worker writes the lines. One still queued when the test
+        // returns would land inside the result, which libtest prints in pieces.
+        epics_libcom_rs::runtime::log::errlog_flush();
+        return;
     }
     run_child();
 }

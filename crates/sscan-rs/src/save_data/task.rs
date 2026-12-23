@@ -1550,7 +1550,17 @@ impl Task {
                 }
             }
         }
-        self.scans[scan].nxt = nxt;
+        let was = std::mem::replace(&mut self.scans[scan].nxt, nxt);
+        if nxt != was
+            && mda::chain(&self.scans, scan)
+                .iter()
+                .any(|&c| self.scans[c].nxt == Some(scan))
+        {
+            epics_base_rs::stdout_println!(
+                "saveData: the links of scan '{}' lead back to it",
+                self.scans[scan].name
+            );
+        }
         if nxt.is_none() && self.real_time_1d == 0 {
             if self.chans[scan].cpt_sub.take().is_some() {
                 debug!(
@@ -2212,12 +2222,10 @@ impl Task {
     fn info(&self) -> String {
         let mut out = String::from("saveData: scan info:\n");
         for (i, s) in self.scans.iter().enumerate() {
-            let mut chain = Vec::new();
-            let mut cur = Some(i);
-            while let Some(c) = cur {
-                chain.push(self.scans[c].name.as_str_lossy());
-                cur = self.scans[c].nxt;
-            }
+            let chain: Vec<_> = mda::chain(&self.scans, i)
+                .into_iter()
+                .map(|c| self.scans[c].name.as_str_lossy())
+                .collect();
             out += &format!("scan   : {}\n", s.name);
             out += &format!("  rank : {}\n", chain.len());
             out += &format!("  links:{}\n", chain.join("->"));
@@ -3306,6 +3314,33 @@ mod tests {
             assert_eq!(files.len(), 3);
             for (name, file) in &files {
                 assert!(&file[8..] == whole, "{name}");
+            }
+        })
+        .await;
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn scans_linked_in_a_ring_have_a_rank_each() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            t.run_2d(1);
+            for (back_to, counter) in [("outer", 2), ("inner", 3)] {
+                t.scans[1].trg[0].txsc = 0;
+                t.scans[1].trg[0].txpv_rec = back_to.into();
+                t.dispatch(Msg::Txcd {
+                    scan: 1,
+                    i: 0,
+                    val: 1.0,
+                });
+                t.run_2d(counter);
+                assert!(t.info().contains("  rank : 2\n  links:outer->inner\n"));
+            }
+            assert!(t.info().contains("  rank : 1\n  links:inner\n"));
+            let files = files(dir.path());
+            assert_eq!(files.len(), 3);
+            for (name, file) in &files {
+                assert!(file[8..] == files["t_0001.mda"][8..], "{name}");
             }
         })
         .await;

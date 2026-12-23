@@ -255,6 +255,18 @@ pub enum Header {
     Written,
 }
 
+/// Scan `i` and those inside it, each once: a link may lead back to a scan
+/// already passed.
+pub(super) fn chain(scans: &[Scan], i: usize) -> Vec<usize> {
+    let mut chain = vec![i];
+    let mut last = i;
+    while let Some(n) = scans[last].nxt.filter(|n| !chain.contains(n)) {
+        chain.push(n);
+        last = n;
+    }
+    chain
+}
+
 /// Scan `i` starts, `saved` or not: as the next inner run of the scan around
 /// it, while that one has a point for it, or as the outermost of a file, which
 /// the caller then names.
@@ -279,14 +291,11 @@ pub fn begin(scans: &mut [Scan], i: usize, saved: bool) {
         scans[i].ffname = scans[o].ffname.clone();
     } else {
         // scan_getDim and reset_old_npts
-        let mut dim = 0;
-        let mut cur = Some(i);
-        while let Some(c) = cur {
-            dim += 1;
+        let ranks = chain(scans, i);
+        for &c in &ranks {
             scans[c].old_npts = -1;
-            cur = scans[c].nxt;
         }
-        scans[i].scan_dim = dim;
+        scans[i].scan_dim = ranks.len() as i16;
     }
     scans[i].header = Header::Unsaved;
     if saved {

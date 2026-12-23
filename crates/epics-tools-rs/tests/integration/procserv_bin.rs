@@ -62,7 +62,9 @@ fn a_start_that_fails_leaves_no_socket_behind() {
     let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = held.local_addr().unwrap().port().to_string();
     let dir = tempfile::tempdir().unwrap();
-    let args = ["-p", "pid", "-P", "unix:s", "-l", &port, "/bin/true"];
+    // Restricted, as only on Linux is the port of one address taken on all.
+    let args = ["-p", "pid", "-P", "unix:s", "-l", &port, "--restrict"];
+    let args = [&args[..], &["/bin/true"]].concat();
     let ended = procserv(&args).current_dir(dir.path()).output().unwrap();
     assert_eq!(ended.status.code(), Some(libc::EADDRINUSE));
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);

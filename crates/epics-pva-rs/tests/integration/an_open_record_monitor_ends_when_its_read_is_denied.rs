@@ -1,6 +1,6 @@
 //! An open monitor of a database record ends with an error at its next update
 //! once the policy denies its read, also when no `PvaServer` call changed it.
-#![cfg(tokio_backend)]
+#![cfg(all(feature = "client", tokio_backend))]
 
 use std::sync::Arc;
 

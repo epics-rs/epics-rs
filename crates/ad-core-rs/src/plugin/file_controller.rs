@@ -11,7 +11,7 @@ use crate::ndarray_pool::DriverPool;
 
 use super::file_base::{
     FileIo, FlushStep, FrameFrom, FrameStatus, NDFileMode, NDFileWriter, NDPluginFileBase,
-    WriteEnd, attr_file_number, read_file_base,
+    StreamClose, WriteEnd, attr_file_number, read_file_base,
 };
 use super::runtime::{
     AttributeView, ParamPost, ParamUpdate, PluginPool, ProcessResult, WriteOutcome, WriteVerdict,
@@ -645,6 +645,15 @@ impl<W: NDFileWriter> FilePluginController<W> {
             .settled()
     }
 
+    /// The lock section of `stop_capture`: the capture ended, and the close
+    /// of its stream file claimed under the name it has now.
+    fn claim_stop(&mut self) -> (CaptureEnd, Option<StreamClose>) {
+        let stream = self.file_base.mode() == NDFileMode::Stream;
+        let end = self.end_capture_state(stream);
+        let close = stream.then(|| self.file_base.claim_close()).flatten();
+        (end, close)
+    }
+
     /// Whether a capture has started since `capture`, the one a frame came
     /// in under.
     fn superseded(&self, capture: u64) -> bool {
@@ -1136,11 +1145,21 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
 /// B9: for a non-lazy Stream plugin whose writer supports multiple arrays
 /// the file is opened eagerly here (C++ `doCapture`) so a bad path is
 /// reported at capture-start; a lazy plugin defers to the first frame.
+///
+/// A capture still running ends first, as C sets NDFileCapture 0 before
+/// `doCapture` (NDPluginFile.cpp:837) and NDFileHDF5's `openFile` closes the
+/// file that is open, whatever that returns (NDFileHDF5.cpp:222,
+/// :3613-3626). A failed close is reported and the new capture starts.
 fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     port: &mut P,
     updates: &mut Vec<ParamUpdate>,
+    trace: &mut Vec<(TraceMask, String)>,
 ) -> ADResult<()> {
     let c = port.controller();
+    // One lock section with `begin_capture`: a frame still in its write posts
+    // after this put, so it must come back to the new capture's count.
+    let (ended, close) = c.claim_stop();
+    updates.extend(ended.posts);
     // C's freeCaptureBuffer, NumCaptured 0 with it, whatever the start
     // goes on to do (NDPluginFile.cpp:404, :462, :480).
     c.file_base.begin_capture();
@@ -1151,7 +1170,12 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     }
     // C clears NDFullFileName as a capture starts (NDPluginFile.cpp:847).
     c.file_base.clear_full_file_name();
+    if let Err(e) = NDPluginFileBase::run_close_io(&mut PortIo::new(port), close) {
+        port.controller()
+            .push_error_updates(updates, trace, false, false, &e);
+    }
 
+    let c = port.controller();
     if c.file_base.mode() == NDFileMode::Stream
         && !c.file_base.lazy_open
         && !c.file_base.one_frame_per_file()
@@ -1168,10 +1192,6 @@ fn start_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
             let c = port.controller();
             c.push_create_file_name_updates(updates);
             c.push_full_file_name_update(updates);
-            if opened.is_err() {
-                // A failed restart leaves the running capture's state.
-                c.push_capture_update(updates);
-            }
             opened?;
         }
     }
@@ -1210,16 +1230,9 @@ struct CaptureEnd {
 fn stop_capture<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
     port: &mut P,
 ) -> (CaptureEnd, ADResult<()>) {
-    let c = port.controller();
-    let stream = c.file_base.mode() == NDFileMode::Stream;
-    let end = c.end_capture_state(stream);
-    if !stream {
-        return (end, Ok(()));
-    }
-    (
-        end,
-        NDPluginFileBase::close_stream_io(&mut PortIo::new(port)),
-    )
+    let (end, close) = port.controller().claim_stop();
+    let closed = NDPluginFileBase::run_close_io(&mut PortIo::new(port), close);
+    (end, closed)
 }
 
 /// C writeFileBase's Stream arm (NDPluginFile.cpp:333-361), which the
@@ -1432,12 +1445,11 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
         c.file_base.lazy_open = c.lazy_open;
     }
     let mut out = c.check_capture(value, verdict);
-    if out.settled {
-        return out;
-    }
-    // B8: capture start/stop routes through the single owner.
-    let started = if value != 0 {
-        start_capture(port, &mut updates)
+    // B8: capture start/stop routes through the single owner. A refused
+    // start ends the running capture as well: C has set NDFileCapture 0
+    // before it checks (:837).
+    let started = if value != 0 && !out.settled {
+        start_capture(port, &mut updates, &mut out.trace)
     } else {
         let (ended, stopped) = stop_capture(port);
         updates.extend(ended.posts);
@@ -1800,7 +1812,7 @@ mod tests {
         c.file_base.lazy_open = true;
         let mut updates = Vec::new();
         c.process_array(&Arc::new(array(1)), &mut ()); // cache an array
-        start_capture(&mut c, &mut updates).unwrap();
+        start_capture(&mut c, &mut updates, &mut Vec::new()).unwrap();
         let _ = &updates;
         c.process_array(&Arc::new(array(2)), &mut ()); // opens + writes
         assert!(c.file_base.is_open());
@@ -1824,7 +1836,7 @@ mod tests {
         c.file_base.set_mode(NDFileMode::Capture);
         c.params.capture = Some(7);
         let mut updates = Vec::new();
-        start_capture(&mut c, &mut updates).unwrap();
+        start_capture(&mut c, &mut updates, &mut Vec::new()).unwrap();
         assert!(c.capture_active);
         let (ended, stopped) = stop_capture(&mut c);
         stopped.unwrap();
@@ -1843,7 +1855,7 @@ mod tests {
         c.lazy_open = false;
         c.process_array(&Arc::new(array(1)), &mut ()); // cache a frame for the layout
         let mut updates = Vec::new();
-        start_capture(&mut c, &mut updates).unwrap();
+        start_capture(&mut c, &mut updates, &mut Vec::new()).unwrap();
         assert!(
             c.file_base.is_open(),
             "non-lazy stream opens at capture start"
@@ -1860,7 +1872,7 @@ mod tests {
         c.file_base.lazy_open = true;
         c.process_array(&Arc::new(array(1)), &mut ());
         let mut updates = Vec::new();
-        start_capture(&mut c, &mut updates).unwrap();
+        start_capture(&mut c, &mut updates, &mut Vec::new()).unwrap();
         assert!(
             !c.file_base.is_open(),
             "lazy stream does NOT open at capture start"
@@ -1878,7 +1890,7 @@ mod tests {
         c.file_base.set_num_capture(10);
         c.latest_array = Some(Arc::new(array(0)));
         let mut updates = Vec::new();
-        start_capture(&mut c, &mut updates).unwrap();
+        start_capture(&mut c, &mut updates, &mut Vec::new()).unwrap();
 
         c.process_array(&Arc::new(array(1)), &mut ()); // as the array before the capture
         assert_eq!(c.file_base.num_captured(), 1);
@@ -1927,7 +1939,7 @@ mod tests {
         c.process_array(&Arc::new(array(1)), &mut ());
 
         let mut updates = Vec::new();
-        start_capture(&mut c, &mut updates).unwrap();
+        start_capture(&mut c, &mut updates, &mut Vec::new()).unwrap();
         assert!(c.capture_active);
         assert!(c.file_base.is_open());
 
@@ -1986,7 +1998,7 @@ mod tests {
         c.lazy_open = false;
         c.process_array(&Arc::new(array(1)), &mut ());
         let mut updates = Vec::new();
-        start_capture(&mut c, &mut updates).unwrap();
+        start_capture(&mut c, &mut updates, &mut Vec::new()).unwrap();
         assert!(c.file_base.is_open());
 
         // Switch to Capture mode while a stream is open.
@@ -2109,7 +2121,7 @@ mod tests {
         c.file_base.set_num_capture(0);
         let mut updates = Vec::new();
         c.process_array(&Arc::new(array(1)), &mut ()); // latest_array for the eager open
-        start_capture(&mut c, &mut updates).unwrap();
+        start_capture(&mut c, &mut updates, &mut Vec::new()).unwrap();
         for (id, expected) in [(2, 1), (3, 2)] {
             let r = c.process_array(&Arc::new(array(id)), &mut ());
             let published = r.param_updates.iter().find_map(|u| match u {
@@ -3144,7 +3156,7 @@ mod tests {
         c.capture_active = false;
         c.file_base.lazy_open = true;
         c.process_array(&Arc::new(array(1)), &mut ());
-        start_capture(&mut c, &mut Vec::new()).unwrap();
+        start_capture(&mut c, &mut Vec::new(), &mut Vec::new()).unwrap();
         c.process_array(&Arc::new(array(2)), &mut ());
         assert!(c.file_base.is_open());
 
@@ -5011,29 +5023,218 @@ mod tests {
         assert!(c.capture_active);
     }
 
-    /// A frame back from its write after a stop and restart neither counts
-    /// itself into the new capture nor ends it on NumCapture.
+    /// A frame back from its write after a stop and restart, or after a
+    /// Capture=1 alone, neither counts itself into the new capture nor ends
+    /// it on NumCapture.
     #[test]
     fn a_frame_back_from_its_write_leaves_a_restarted_capture_alone() {
-        let (port, log) = streaming(false);
-        port.lock().file_base.set_num_capture(1);
-        let gate = Gate::new();
-        port.lock().writer.lock().hold_write = Some(gate.clone());
-        let frame = spawn_frame(&port, 1);
-        gate.meet();
-        let mut held = port.lock();
-        gate.meet();
-        restart(&mut held);
-        drop(held);
-        let r = frame.join().unwrap();
+        for stop_first in [false, true] {
+            let (port, log) = streaming(false);
+            port.lock().file_base.set_num_capture(1);
+            let gate = Gate::new();
+            port.lock().writer.lock().hold_write = Some(gate.clone());
+            let frame = spawn_frame(&port, 1);
+            gate.meet();
+            let mut held = port.lock();
+            gate.meet();
+            if stop_first {
+                restart(&mut held);
+            } else {
+                held.write_int32(CAPTURE, 1, WriteVerdict::Accept(1), &mut ());
+            }
+            drop(held);
+            let r = frame.join().unwrap();
 
-        assert_eq!(*log.lock(), ["open", "write", "close", "open"]);
-        let c = port.lock();
-        assert!(c.capture_active);
-        assert!(c.file_base.is_open());
-        assert_eq!(c.file_base.num_captured(), 0);
+            let what = format!("stop first {stop_first}");
+            assert_eq!(*log.lock(), ["open", "write", "close", "open"], "{what}");
+            let c = port.lock();
+            assert!(c.capture_active, "{what}");
+            assert!(c.file_base.is_open(), "{what}");
+            assert_eq!(c.file_base.num_captured(), 0, "{what}");
+            assert_eq!(
+                int_update(&r.param_updates, NUM_CAPTURED),
+                Some(0),
+                "{what}"
+            );
+            assert_eq!(int_update(&r.param_updates, CAPTURE), None, "{what}");
+        }
+    }
+
+    /// A frame that comes back from its write while a Capture=1 closes the
+    /// file posts the new capture's count: its posts run after the put's.
+    #[test]
+    fn a_frame_back_during_a_restarts_close_posts_the_new_count() {
+        let (port, log) = streaming(false);
+        let (write, close) = (Gate::new(), Gate::new());
+        {
+            let c = port.lock();
+            let mut w = c.writer.lock();
+            w.hold_write = Some(write.clone());
+            w.hold_close = Some(close.clone());
+        }
+        let frame = spawn_frame(&port, 1);
+        write.meet();
+        let put = {
+            let port = Arc::clone(&port);
+            std::thread::spawn(move || capture_write(&port, 1))
+        };
+        drop(until_its_section(
+            &port,
+            "the running capture never ended",
+            |c| !c.capture_active,
+        ));
+        write.meet();
+        close.meet();
+        let r = frame.join().unwrap();
+        close.meet();
+        let out = put.join().unwrap();
+
         assert_eq!(int_update(&r.param_updates, NUM_CAPTURED), Some(0));
         assert_eq!(int_update(&r.param_updates, CAPTURE), None);
+        assert_eq!(side_int(&out, CAPTURE), Some(1));
+        assert_eq!(*log.lock(), ["open", "write", "close", "open"]);
+        assert_eq!(port.lock().file_base.num_captured(), 0);
+    }
+
+    /// Capture=1 during a Stream capture closes that one's file under its
+    /// own name, as Capture=0 does, and begins the next whatever the close
+    /// returned.
+    #[test]
+    fn a_capture_put_during_a_stream_closes_its_file_and_begins_the_next() {
+        let dir = std::env::temp_dir().join(format!("fc-again-{}", std::process::id()));
+        for lazy in [false, true] {
+            for frames in [0, 2] {
+                for suffix in ["", ".tmp"] {
+                    for fail_close in [false, true] {
+                        let what = format!("{lazy} {frames} {suffix:?} {fail_close}");
+                        std::fs::create_dir_all(&dir).unwrap();
+                        let writer = HeldWriter {
+                            makes_files: true,
+                            ..HeldWriter::default()
+                        };
+                        let log = Arc::clone(&writer.log);
+                        let mut c = FilePluginController::new(writer);
+                        c.set_port_name("F");
+                        c.params.capture = Some(CAPTURE);
+                        c.params.write_file = Some(WRITE_FILE);
+                        c.params.write_status = Some(WRITE_STATUS);
+                        c.params.num_captured = Some(NUM_CAPTURED);
+                        c.file_base.file_path = format!("{}/", dir.display()).into();
+                        c.file_base.file_name = b"old".to_vec();
+                        c.file_base.file_template = b"%s%s_%d".to_vec();
+                        c.file_base.auto_increment = true;
+                        c.file_base.temp_suffix = suffix.into();
+                        c.file_base.set_mode(NDFileMode::Stream);
+                        c.file_base.set_num_capture(0);
+                        c.lazy_open = lazy;
+                        c.latest_array = Some(Arc::new(array(0)));
+                        let put = |c: &mut FilePluginController<HeldWriter>,
+                                   value|
+                         -> WriteOutcome<i32> {
+                            c.write_int32(CAPTURE, value, WriteVerdict::Accept(value), &mut ())
+                        };
+                        put(&mut c, 1);
+                        for id in 1..=frames {
+                            c.process_array(&Arc::new(array(id)), &mut ());
+                        }
+                        let opened = !lazy || frames > 0;
+                        assert_eq!(c.file_base.is_open(), opened, "{what}");
+
+                        c.file_base.file_name = b"new".to_vec();
+                        c.writer.lock().fail_next_close = fail_close;
+                        let out = put(&mut c, 1);
+                        c.writer.lock().fail_next_close = false;
+                        assert_eq!(out.verdict.kept(), 1, "{what}");
+                        assert_eq!(side_int(&out, CAPTURE), Some(1), "{what}");
+                        assert_eq!(side_int(&out, WRITE_FILE), Some(1), "{what}");
+                        assert_eq!(side_int(&out, NUM_CAPTURED), Some(0), "{what}");
+                        let failed = opened && fail_close;
+                        assert_eq!(side_int(&out, WRITE_STATUS), Some(failed as i32), "{what}");
+                        assert_eq!(out.trace.is_empty(), !failed, "{what}");
+                        assert!(c.capture_active, "{what}");
+                        assert_eq!(c.file_base.is_open(), !lazy, "{what}");
+
+                        c.process_array(&Arc::new(array(9)), &mut ());
+                        let stop = put(&mut c, 0);
+                        assert!(stop.trace.is_empty(), "{what}: {:?}", stop.trace);
+                        assert!(!c.capture_active && !c.file_base.is_open(), "{what}");
+
+                        let mut calls = Vec::new();
+                        if opened {
+                            calls.push("open");
+                            calls.extend((0..frames).map(|_| "write"));
+                            calls.push("close");
+                        }
+                        calls.extend(["open", "write", "close"]);
+                        assert_eq!(*log.lock(), calls, "{what}");
+                        let mut files: Vec<_> = std::fs::read_dir(&dir)
+                            .unwrap()
+                            .map(|e| e.unwrap().file_name().into_string().unwrap())
+                            .collect();
+                        files.sort();
+                        let want: &[&str] = if opened {
+                            &["new_1", "old_0"]
+                        } else {
+                            &["new_0"]
+                        };
+                        assert_eq!(files, want, "{what}");
+                        std::fs::remove_dir_all(&dir).unwrap();
+                    }
+                }
+            }
+        }
+    }
+
+    /// A Capture=1 that is refused has ended the running capture all the
+    /// same, as C sets NDFileCapture 0 before `doCapture` checks anything
+    /// (NDPluginFile.cpp:837): no frame after it is written.
+    #[test]
+    fn a_refused_capture_put_leaves_no_capture_running() {
+        // The new file cannot be opened.
+        let (port, log) = streaming(false);
+        port.lock().writer.lock().fail_next_open = true;
+        let out = capture_write(&port, 1);
+        assert_eq!(out.verdict.kept(), 0);
+        assert_eq!(side_int(&out, CAPTURE), Some(0));
+        assert_eq!(side_int(&out, WRITE_STATUS), Some(1));
+        spawn_frame(&port, 1).join().unwrap();
+        assert_eq!(*log.lock(), ["open", "close", "open failed"]);
+        assert!(!port.lock().capture_active && !port.lock().file_base.is_open());
+
+        // A lazy capture that has no array yet, started again without
+        // LazyOpen.
+        let mut c = write_port(1, NDFileMode::Stream as i32);
+        let p = c.params;
+        capture_on(&mut c);
+        assert!(c.capture_active);
+        c.lazy_open = false;
+        let out = capture_on(&mut c);
+        assert_eq!(out.verdict.kept(), 0);
+        assert_eq!(side_int(&out, p.write_file.unwrap()), Some(0));
+        c.process_array(&Arc::new(array(1)), &mut ());
+        assert!(!c.capture_active);
+        assert_eq!(c.writer.lock().opens, 0);
+    }
+
+    /// Capture=1 during a Capture mode capture frees its frames and buffers
+    /// anew, and opens no file.
+    #[test]
+    fn a_capture_put_during_a_buffered_capture_buffers_anew() {
+        let mut c = write_port(0, NDFileMode::Capture as i32);
+        let p = c.params;
+        c.file_base.set_num_capture(10);
+        c.latest_array = Some(Arc::new(array(0)));
+        capture_on(&mut c);
+        for id in 1..=3 {
+            c.process_array(&Arc::new(array(id)), &mut ());
+        }
+        assert_eq!(c.file_base.num_captured(), 3);
+        let out = capture_on(&mut c);
+        assert_eq!(side_int(&out, p.capture.unwrap()), Some(1));
+        assert_eq!(side_int(&out, p.num_captured.unwrap()), Some(0));
+        c.process_array(&Arc::new(array(4)), &mut ());
+        assert_eq!(c.file_base.num_captured(), 1);
+        assert_eq!(c.writer.lock().opens, 0);
     }
 
     /// A frame whose FilePluginFileName reopens the stream closes the old
@@ -5386,7 +5587,7 @@ mod tests {
         c.file_base.set_mode(NDFileMode::Stream);
         c.latest_array = Some(Arc::new(array(0)));
 
-        let err = start_capture(&mut c, &mut Vec::new()).unwrap_err();
+        let err = start_capture(&mut c, &mut Vec::new(), &mut Vec::new()).unwrap_err();
         assert!(err.to_string().contains("cannot stream"), "{err}");
         assert!(!c.capture_active);
         assert!(log.lock().is_empty());

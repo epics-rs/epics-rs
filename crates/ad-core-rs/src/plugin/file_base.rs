@@ -647,7 +647,8 @@ pub struct NDPluginFileBase {
 
 /// A claimed close of the open stream file, and the TempSuffix rename after
 /// it.
-struct StreamClose {
+#[must_use]
+pub(crate) struct StreamClose {
     rename: Option<(PathBuf, PathBuf)>,
 }
 
@@ -1076,7 +1077,7 @@ impl NDPluginFileBase {
                     // C has closed the old file before it makes the name
                     // (:570-572).
                     Err(e) => {
-                        let closed = reclose.map_or(Ok(()), |close| lock.io(|w| close.run(w)));
+                        let closed = Self::run_close_io(lock, reclose);
                         return Err(after_lines(close_lines(closed), e));
                     }
                 };
@@ -1456,15 +1457,18 @@ impl NDPluginFileBase {
     /// error instead of latching the plugin open against a file it can no
     /// longer write.
     pub fn close_stream_io(lock: &mut impl FileIo) -> ADResult<()> {
-        match lock.base().claim_close() {
-            Some(close) => lock.io(|w| close.run(w)),
-            None => Ok(()),
-        }
+        let close = lock.base().claim_close();
+        Self::run_close_io(lock, close)
+    }
+
+    /// The I/O half of [`Self::close_stream_io`].
+    pub(crate) fn run_close_io(lock: &mut impl FileIo, close: Option<StreamClose>) -> ADResult<()> {
+        close.map_or(Ok(()), |close| lock.io(|w| close.run(w)))
     }
 
     /// The decision half of [`Self::close_stream_io`], under the port lock:
     /// the open stream file's close, with `is_open` cleared for it.
-    fn claim_close(&mut self) -> Option<StreamClose> {
+    pub(crate) fn claim_close(&mut self) -> Option<StreamClose> {
         if !std::mem::take(&mut self.is_open) {
             return None;
         }

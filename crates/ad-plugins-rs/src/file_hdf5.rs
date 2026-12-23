@@ -8342,6 +8342,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_capture_put_during_a_stream_starts_the_next_file() {
+        crate::test_util::capture_again_while_streaming(
+            "HDF5_AGAIN",
+            Hdf5FileProcessor::new,
+            |f| {
+                let h5 = H5File::open(f).unwrap();
+                h5.dataset("entry/instrument/detector/data")
+                    .unwrap()
+                    .shape()
+                    .unwrap()[0] as usize
+            },
+        );
+    }
+
     /// C's openFile sets SWMRRunning once SWMR mode starts (NDFileHDF5.cpp:
     /// 333) and closeFile clears it (:1733): a Stream capture shows it from
     /// the Capture that opens it, before any frame.

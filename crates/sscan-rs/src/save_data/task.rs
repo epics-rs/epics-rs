@@ -1592,6 +1592,9 @@ impl Task {
                 debug!(2, "saveDataTask: MSG_SCAN_DATA, val={val}\n");
                 self.data_monitor(scan, val);
                 self.proc_scan_data(scan, stamp, val);
+                if val == 1 {
+                    self.hand_shake_done(scan);
+                }
             }
             Msg::Npts { scan, val } => {
                 debug!(2, "saveDataTask: MSG_SCAN_NPTS, val={val}\n");
@@ -1714,6 +1717,22 @@ impl Task {
                 self.put_long(self.abandoned_writes_ch.as_ref(), self.abandoned_writes);
                 return;
             }
+        }
+    }
+
+    /// The record may use its arrays again.
+    fn hand_shake_done(&mut self, scan: usize) {
+        if self.chans[scan].hand_shake.is_some() {
+            debug!(
+                5,
+                "proc_scan_data({}): done writing file {}; putting {HANDSHAKE_DONE} to .AWAIT\n",
+                self.scans[scan].name,
+                self.scans[scan].fname
+            );
+            self.ca.put(
+                self.chans[scan].hand_shake.as_ref(),
+                EpicsValue::Short(HANDSHAKE_DONE),
+            );
         }
     }
 
@@ -1886,19 +1905,6 @@ impl Task {
             });
         }
         mda::end(&mut self.scans, scan);
-        // hand shaking notify
-        if self.chans[scan].hand_shake.is_some() {
-            debug!(
-                5,
-                "proc_scan_data({}): done writing file {}; putting {HANDSHAKE_DONE} to .AWAIT\n",
-                self.scans[scan].name,
-                self.scans[scan].fname
-            );
-            self.ca.put(
-                self.chans[scan].hand_shake.as_ref(),
-                EpicsValue::Short(HANDSHAKE_DONE),
-            );
-        }
         self.nb_scan_running -= 1;
         debug!(
             2,
@@ -3296,6 +3302,34 @@ mod tests {
             for (name, file) in &files {
                 assert!(&file[8..] == whole, "{name}");
             }
+        })
+        .await;
+    }
+
+    /// The record packs no later scan's data before AWAIT is 0 again, which
+    /// is asked for at each end, saved or not.
+    #[epics_base_rs::epics_test]
+    async fn each_end_is_answered() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            let (here, gone) = (dir.path().to_path_buf(), dir.path().join("gone"));
+            let x = t.ca.search("X");
+            t.ca.pend(&[x.as_ref()], 5.0);
+            t.chans[1].hand_shake = x.clone();
+            let mut check = |case, directory, data, vals: &[i16]| {
+                t.directory(directory);
+                t.scans[1].data = data;
+                t.ca.put(x.as_ref(), EpicsValue::Short(HANDSHAKE_BUSY));
+                for &val in vals {
+                    t.data(1, val);
+                }
+                let v = t.ca.get(x.as_ref().unwrap(), DBR_LONG, 1, 5.0).unwrap();
+                assert_eq!(v.value.to_f64(), Some(f64::from(HANDSHAKE_DONE)), "{case}");
+            };
+            check("saved", &here, 1, &[0, 1]);
+            check("not saved", &gone, 1, &[0, 1]);
+            check("said twice", &here, 1, &[1]);
+            check("over before the first event", &here, -1, &[1]);
         })
         .await;
     }

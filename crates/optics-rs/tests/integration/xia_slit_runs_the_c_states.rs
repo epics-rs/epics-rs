@@ -95,6 +95,18 @@ async fn sent(rig: &Rig, prefix: &str) {
     quiet().await;
 }
 
+/// The program sent the move `mv`, then `!ALL P` until it read the axis
+/// done, and nothing more. One `!ALL P` is enough, but the program reads no
+/// reply to one that finds SEVR still set from the read before, as in C.
+async fn moved(rig: &Rig, mv: &str) {
+    settled(rig, &[("hBusy", 0.0), ("h_Busy", 0.0)]).await;
+    let cmds = after_boot(rig);
+    assert_eq!(cmds[..2], [mv, "!ALL P"]);
+    assert!(cmds[2..].iter().all(|c| c == "!ALL P"), "{cmds:?}");
+    quiet().await;
+    assert_eq!(after_boot(rig), cmds);
+}
+
 #[epics_base_rs::epics_test]
 async fn init_reads_the_registers_and_sets_the_limits() {
     if rig::rerun() {
@@ -216,13 +228,12 @@ async fn a_bare_serial_number_id_is_taken() {
 }
 
 #[epics_base_rs::epics_test]
-async fn a_left_blade_move_sends_both_blades_and_polls_once() {
+async fn a_left_blade_move_sends_both_blades_and_polls_until_done() {
     if rig::rerun() {
         return;
     }
     let rig = boot(|_| {}).await;
     put_hsc(&rig, "l", "1.5").await;
-    sent(&rig, "!H-1 M ").await;
     settled(
         &rig,
         &[
@@ -230,13 +241,11 @@ async fn a_left_blade_move_sends_both_blades_and_polls_once() {
             ("rRB", 2.0),
             ("width", 3.5),
             ("h0", 0.25),
-            ("hBusy", 0.0),
-            ("h_Busy", 0.0),
             ("error", 0.0),
         ],
     )
     .await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 1400 1600", "!ALL P"]);
+    moved(&rig, "!H-1 M 1400 1600").await;
     assert_eq!(s(&rig, "errMsg"), "no error");
 }
 
@@ -592,9 +601,8 @@ async fn an_origin_reply_scans_up_to_its_semicolon() {
         assert_eq!(v(&rig, pv), c, "{pv}");
     }
     put_hsc(&rig, "l", "-1.1").await;
-    sent(&rig, "!H-1 M ").await;
     settled(&rig, &[("l", -1.0), ("lRB", -1.0)]).await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 200 1600", "!ALL P"]);
+    moved(&rig, "!H-1 M 200 1600").await;
     assert_eq!(v(&rig, "error"), 0.0);
     assert_eq!(s(&rig, "errMsg"), "no error");
 }
@@ -630,9 +638,8 @@ async fn an_origin_reply_that_does_not_scan_keeps_the_template_limits() {
     }
     assert_eq!(s(&rig, "errMsg"), "no error");
     put_hsc(&rig, "r", "15").await;
-    sent(&rig, "!H-1 M ").await;
     settled(&rig, &[("r", 10.0), ("rRB", 10.0)]).await;
-    assert_eq!(after_boot(&rig), ["!H-1 M 1200 4400", "!ALL P"]);
+    moved(&rig, "!H-1 M 1200 4400").await;
     assert_eq!(v(&rig, "error"), 0.0);
 }
 

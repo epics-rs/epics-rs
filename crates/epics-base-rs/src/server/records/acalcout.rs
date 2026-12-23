@@ -1195,19 +1195,16 @@ impl AcalcoutRecord {
     /// scalar source delivers a single element (the rest are zero-padded at
     /// use).
     fn coerce_array(value: EpicsValue) -> Option<Vec<f64>> {
+        if !value.is_array() {
+            return value.to_f64().map(|v| vec![v]);
+        }
+        let value = match value {
+            EpicsValue::DoubleArray(_) => value,
+            other => other.get_convert(crate::types::DbFieldType::Double).ok()?,
+        };
         match value {
             EpicsValue::DoubleArray(v) => Some(v.to_vec()),
-            EpicsValue::FloatArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::LongArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::ShortArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::UShortArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::ULongArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::Int64Array(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::UInt64Array(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            EpicsValue::EnumArray(v) => Some(v.into_iter().map(|x| x as f64).collect()),
-            // DBF_CHAR is signed epicsInt8 (see `EpicsValue::to_f64`).
-            EpicsValue::CharArray(v) => Some(v.into_iter().map(|x| (x as i8) as f64).collect()),
-            other => other.to_f64().map(|v| vec![v]),
+            _ => None,
         }
     }
 }
@@ -2741,6 +2738,44 @@ mod tests {
             rec.get_field("AVAL"),
             Some(EpicsValue::DoubleArray(vec![7.0].into()))
         );
+    }
+
+    #[test]
+    fn an_array_of_every_type_lands_in_aa() {
+        for (value, want) in [
+            (EpicsValue::CharArray(vec![1, 0xff].into()), [1.0, -1.0]),
+            (EpicsValue::UCharArray(vec![1, 0xff].into()), [1.0, 255.0]),
+            (EpicsValue::ShortArray(vec![1, -1].into()), [1.0, -1.0]),
+            (
+                EpicsValue::UShortArray(vec![1, 65535].into()),
+                [1.0, 65535.0],
+            ),
+            (EpicsValue::EnumArray(vec![1, 65535].into()), [1.0, 65535.0]),
+            (EpicsValue::LongArray(vec![1, -1].into()), [1.0, -1.0]),
+            (
+                EpicsValue::ULongArray(vec![1, u32::MAX].into()),
+                [1.0, u32::MAX as f64],
+            ),
+            (EpicsValue::Int64Array(vec![1, -1].into()), [1.0, -1.0]),
+            (
+                EpicsValue::UInt64Array(vec![1, 1 << 40].into()),
+                [1.0, (1u64 << 40) as f64],
+            ),
+            (EpicsValue::FloatArray(vec![1.0, 0.5].into()), [1.0, 0.5]),
+            (EpicsValue::DoubleArray(vec![1.0, 0.1].into()), [1.0, 0.1]),
+            (
+                EpicsValue::StringArray(vec!["1".into(), "0.1".into()].into()),
+                [1.0, 0.1],
+            ),
+        ] {
+            let mut rec = AcalcoutRecord {
+                nelm: 2,
+                ..Default::default()
+            };
+            let from = format!("{value:?}");
+            rec.put_field("AA", value).expect(&from);
+            assert_eq!(rec.arr_vals[0], want, "{from}");
+        }
     }
 
     #[test]

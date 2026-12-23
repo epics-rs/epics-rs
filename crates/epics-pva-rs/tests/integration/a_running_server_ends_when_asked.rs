@@ -1,6 +1,6 @@
 //! `PvaServer::run` ends on `interrupt`, whichever of the two came first, and
-//! on SIGINT and SIGTERM, as pvxs `Server::run` does (`server.cpp:205-235`,
-//! `util.cpp:289-345`).
+//! on SIGINT, as pvxs `Server::run` does (`server.cpp:205-235`,
+//! `util.cpp:289-345`). Unlike pvxs's, it leaves SIGTERM to end the process.
 
 #![cfg(test)]
 #![cfg(tokio_backend)]
@@ -36,101 +36,155 @@ async fn an_interrupter_ends_a_running_server() {
 }
 
 #[cfg(unix)]
-async fn run_ends_on(signal: libc::c_int) {
-    // SAFETY: this process runs this test alone. It may have inherited the
-    // signal ignored, which `run` leaves ignored.
-    unsafe { libc::signal(signal, libc::SIG_DFL) };
-    let run = server().run();
-    tokio::pin!(run);
-    assert!(run.as_mut().now_or_never().is_none(), "run ended by itself");
-    // SAFETY: `raise` has no preconditions.
-    assert_eq!(unsafe { libc::raise(signal) }, 0);
-    let ended = tokio::time::timeout(FACT_BUDGET, run).await;
-    ended.expect("still running").expect("run");
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn sigint_ends_a_running_server() {
     if own_process::rerun_on_loopback() {
         return;
     }
-    run_ends_on(libc::SIGINT).await;
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn sigterm_ends_a_running_server() {
-    if own_process::rerun_on_loopback() {
-        return;
-    }
-    run_ends_on(libc::SIGTERM).await;
-}
-
-/// A CA server's drain keeps SIGTERM to itself while it holds the claim, and
-/// a PVA server beside it keeps running for its clients.
-#[cfg(unix)]
-#[tokio::test]
-async fn a_sigterm_that_a_drain_claimed_ends_no_server() {
-    use epics_base_rs::server::shutdown_signal::{TerminateClaim, recv_claimed};
-
-    if own_process::rerun_on_loopback() {
-        return;
-    }
-    // SAFETY: as in `run_ends_on`.
-    unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
-    let claim = TerminateClaim::new();
+    // SAFETY: this process runs this test alone. It may have inherited the
+    // signal ignored, which `run` leaves ignored.
+    unsafe { libc::signal(libc::SIGINT, libc::SIG_DFL) };
     let run = server().run();
     tokio::pin!(run);
     assert!(run.as_mut().now_or_never().is_none(), "run ended by itself");
-    {
-        let drain = recv_claimed(&claim);
-        tokio::pin!(drain);
-        assert!(drain.as_mut().now_or_never().is_none(), "no signal yet");
-        // SAFETY: `raise` has no preconditions.
-        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-        let drained = tokio::time::timeout(FACT_BUDGET, drain).await;
-        drained.expect("the drain saw no SIGTERM");
-    }
-    assert!(run.as_mut().now_or_never().is_none(), "the drain's SIGTERM");
-    drop(claim);
-    // SAFETY: as above.
-    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+    // SAFETY: `raise` has no preconditions.
+    assert_eq!(unsafe { libc::raise(libc::SIGINT) }, 0);
     let ended = tokio::time::timeout(FACT_BUDGET, run).await;
     ended.expect("still running").expect("run");
 }
 
-/// Under an application the signals are that one's, and once it has ended
-/// they are the server's again.
+/// SIGTERM is no signal of the server's, and ends the process also where
+/// something else has caught it and nobody answers it: a drain or an
+/// application that has gone.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_sigterm_ends_a_server_once_the_application_has_ended() {
-    use epics_base_rs::server::shutdown_signal::{Application, ShutdownSignal, recv};
+mod a_sigterm {
+    use super::*;
 
-    if own_process::rerun_on_loopback() {
-        return;
-    }
-    // SAFETY: as in `run_ends_on`.
-    unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
-    let application = Application::begin().expect("the only one");
-    let run = server().run();
-    tokio::pin!(run);
-    assert!(run.as_mut().now_or_never().is_none(), "run ended by itself");
-    {
-        let answers = recv(ShutdownSignal::Terminate);
-        tokio::pin!(answers);
-        assert!(answers.as_mut().now_or_never().is_none(), "no signal yet");
+    use epics_base_rs::server::shutdown_signal::{
+        Application, ShutdownSignal, TerminateClaim, recv, recv_claimed,
+    };
+    use std::os::unix::process::ExitStatusExt as _;
+    use tokio::signal::unix::{SignalKind, signal};
+
+    const ANSWERED: &str = "a-running-server: answered";
+    const STOPPED: &str = "a-running-server: its port is free";
+
+    fn raise(sig: libc::c_int) {
         // SAFETY: `raise` has no preconditions.
-        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-        let answered = tokio::time::timeout(FACT_BUDGET, answers).await;
-        answered.expect("the application saw no SIGTERM");
+        assert_eq!(unsafe { libc::raise(sig) }, 0);
     }
-    drop(application);
-    assert!(run.as_mut().now_or_never().is_none(), "the application's");
-    // SAFETY: as above.
-    assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
-    let ended = tokio::time::timeout(FACT_BUDGET, run).await;
-    ended.expect("still running").expect("run");
+
+    fn child(test: &str) -> std::process::Output {
+        let name = format!("a_running_server_ends_when_asked::a_sigterm::{test}");
+        own_process::Child::new(&name).output()
+    }
+
+    /// `test` in a child, killed by SIGTERM after it said `lines`.
+    fn ends(test: &str, lines: &[&str]) {
+        let ended = child(test);
+        assert_eq!(ended.status.signal(), Some(libc::SIGTERM), "{ended:?}");
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert_eq!(said.lines().collect::<Vec<_>>(), lines);
+    }
+
+    /// A server whose run is under way on its own task, and whose port the exit
+    /// callbacks look at.
+    async fn spawned() -> tokio::task::JoinHandle<epics_pva_rs::error::PvaResult<()>> {
+        let server = server();
+        let at = server.tcp_addr();
+        epics_base_rs::runtime::exit::at_exit("a running server", move || {
+            std::net::TcpListener::bind(at).expect("a port that is free");
+            println!("{STOPPED}");
+        });
+        let run = tokio::spawn(server.run());
+        tokio::task::yield_now().await;
+        assert!(!run.is_finished(), "run ended by itself");
+        run
+    }
+
+    #[tokio::test]
+    async fn ends_the_process_beside_a_program_that_waits_for_ctrl_c() {
+        if own_process::is_child() {
+            let _run = spawned().await;
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => unreachable!("no SIGINT"),
+                () = async { raise(libc::SIGTERM) } => {}
+            }
+            return std::future::pending().await;
+        }
+        let test = "ends_the_process_beside_a_program_that_waits_for_ctrl_c";
+        ends(test, &[]);
+    }
+
+    /// A CA server's drain keeps SIGTERM to itself while it holds the claim,
+    /// and a PVA server beside it keeps running for its clients.
+    #[tokio::test]
+    async fn that_a_drain_claimed_ends_nothing() {
+        if own_process::is_child() {
+            let claim = TerminateClaim::new();
+            let run = spawned().await;
+            {
+                let drain = recv_claimed(&claim);
+                tokio::pin!(drain);
+                assert!(drain.as_mut().now_or_never().is_none(), "no signal yet");
+                raise(libc::SIGTERM);
+                let drained = tokio::time::timeout(FACT_BUDGET, drain).await;
+                drained.expect("the drain saw no SIGTERM");
+            }
+            tokio::task::yield_now().await;
+            assert!(!run.is_finished(), "the drain's SIGTERM");
+            println!("{ANSWERED}");
+            drop(claim);
+            return std::future::pending().await;
+        }
+        ends("that_a_drain_claimed_ends_nothing", &[ANSWERED, STOPPED]);
+    }
+
+    #[tokio::test]
+    async fn ends_the_process_once_the_application_has_ended() {
+        if own_process::is_child() {
+            let application = Application::begin().expect("the only one");
+            let run = spawned().await;
+            {
+                let answers = recv(ShutdownSignal::Terminate);
+                tokio::pin!(answers);
+                assert!(answers.as_mut().now_or_never().is_none(), "no signal yet");
+                raise(libc::SIGTERM);
+                let answered = tokio::time::timeout(FACT_BUDGET, answers).await;
+                answered.expect("the application saw no SIGTERM");
+            }
+            drop(application);
+            tokio::task::yield_now().await;
+            assert!(!run.is_finished(), "the application's");
+            println!("{ANSWERED}");
+            raise(libc::SIGTERM);
+            return std::future::pending().await;
+        }
+        let test = "ends_the_process_once_the_application_has_ended";
+        ends(test, &[ANSWERED, STOPPED]);
+    }
+
+    /// One that waits for the signal itself, beside the server, ends as it
+    /// likes.
+    #[tokio::test]
+    async fn is_the_programs_that_takes_it() {
+        if own_process::is_child() {
+            drop(TerminateClaim::new());
+            let mut terminate = signal(SignalKind::terminate()).unwrap();
+            raise(libc::SIGTERM);
+            tokio::select! {
+                biased;
+                ended = server().run() => unreachable!("the server took it: {ended:?}"),
+                _ = terminate.recv() => {}
+            }
+            // An exit the server began is under way after this, and the
+            // runtime's end waits for it.
+            return tokio::task::spawn_blocking(|| ()).await.unwrap();
+        }
+        let ended = child("is_the_programs_that_takes_it");
+        assert!(ended.status.success(), "{ended:?}");
+    }
 }
 
 /// The database server leaves both signals to their default action, which an
@@ -335,26 +389,5 @@ mod once_the_run_has_gone {
             let ended = child.process().wait().unwrap();
             assert!(ended.success(), "{signal}: {ended:?}");
         }
-    }
-
-    /// A handler of ours stays when its owner has gone, and the run alone would
-    /// leave the SIGTERM to nobody.
-    #[tokio::test]
-    async fn a_sigterm_that_was_caught_before_ends_the_process_too() {
-        use epics_base_rs::server::shutdown_signal::{Application, ShutdownSignal, recv};
-
-        const TEST: &str = "a_sigterm_that_was_caught_before_ends_the_process_too";
-        if own_process::is_child() {
-            let application = Application::begin().expect("the only one");
-            begun(&mut Box::pin(recv(ShutdownSignal::Terminate))).await;
-            drop(application);
-            begun(&mut Box::pin(server().run())).await;
-            println!("{GONE}");
-            return std::future::pending().await;
-        }
-        let (mut child, _lines) = gone(TEST, "");
-        kill(&mut child, libc::SIGTERM);
-        let ended = child.process().wait().unwrap();
-        assert_eq!(ended.signal(), Some(libc::SIGTERM), "{ended:?}");
     }
 }

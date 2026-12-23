@@ -495,8 +495,8 @@ impl PvaGateway {
         self.server.client_config()
     }
 
-    /// Block until SIGINT / SIGTERM, [`Self::interrupt`], or a
-    /// subsystem task fails. Mirrors `PvaServer::run`.
+    /// Block until SIGINT, [`Self::interrupt`], or a subsystem task
+    /// fails. Mirrors `PvaServer::run`, which leaves SIGTERM alone.
     pub async fn run(self) -> GwResult<()> {
         self.server.run().await.map_err(GwError::Downstream)
     }

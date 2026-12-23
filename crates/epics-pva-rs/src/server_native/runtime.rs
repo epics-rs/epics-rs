@@ -392,17 +392,29 @@ impl PvaServer {
         Some(addr)
     }
 
-    /// Block on this server until it stops, SIGINT/SIGTERM is received,
-    /// or an [`Self::interrupt`] ends it. pvxs `Server::run` for CLI
-    /// daemons. Returns Ok on graceful shutdown, Err if a subsystem
-    /// task panicked or exited abnormally, with the server's ports free.
-    /// Under an `IocApplication` the signals are the application's.
+    /// Block on this server until it stops, SIGINT is received, or an
+    /// [`Self::interrupt`] ends it. pvxs `Server::run` for CLI daemons.
+    /// Returns Ok on graceful shutdown, Err if a subsystem task panicked or
+    /// exited abnormally, with the server's ports free. Under an
+    /// `IocApplication` SIGINT is the application's.
+    ///
+    /// Unlike pvxs's, it does not catch SIGTERM, which ends the process at
+    /// once: a program with something to save waits for it itself, beside this.
+    /// A SIGTERM that something else in the process has caught, and that nobody
+    /// answers, ends the process once the server has stopped.
     pub async fn run(mut self) -> PvaResult<()> {
         use epics_base_rs::server::shutdown_signal::{RunAlone, ShutdownSignal};
         let interrupter = self.interrupter();
-        let alone = RunAlone::begin(ShutdownSignal::BOTH, &[ShutdownSignal::Terminate]);
+        let alone = RunAlone::begin(&[ShutdownSignal::Interrupt], &[ShutdownSignal::Terminate]);
         let ended = tokio::select! {
-            _ = alone.signal() => return Ok(()),
+            by = alone.signal() => {
+                if by == ShutdownSignal::Interrupt {
+                    return Ok(());
+                }
+                self.stop();
+                let _ = self.ended().await;
+                return Err(alone.exit_by(by).await.into());
+            }
             _ = interrupter.0.notified() => Ok(()),
             res = self.ended() => res,
         };

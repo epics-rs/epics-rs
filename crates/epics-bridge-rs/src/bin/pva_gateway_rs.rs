@@ -1274,7 +1274,6 @@ fn main() -> ExitCode {
             code = async_main(args) => code,
         }
     });
-    // The server answers SIGTERM as well, so either arm may have ended the wait.
     let terminated = shutdown_signal::received() == Some(ShutdownSignal::Terminate);
     if terminated {
         tracing::info!("pva-gateway-rs: SIGTERM received");

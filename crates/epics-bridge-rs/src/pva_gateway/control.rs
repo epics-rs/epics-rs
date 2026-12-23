@@ -363,34 +363,26 @@ impl ControlSource {
         self.is_diag(name) || self.is_control(name)
     }
 
-    /// B6: pull a string argument out of an NTURI-style RPC request
-    /// value. The request is a structure whose `query` sub-structure
-    /// holds the named args; a bare top-level field is also accepted
-    /// so `pvcall <pv> pv=X` and hand-built requests both work.
-    fn rpc_string_arg(request_value: &PvField, arg: &str) -> Option<String> {
-        fn scalar_string(f: &PvField) -> Option<String> {
-            match f {
-                PvField::Scalar(ScalarValue::String(s)) => Some(s.to_string()),
-                _ => None,
-            }
-        }
-        let PvField::Structure(root) = request_value else {
+    /// The arguments of an RPC request: an NTURI's `query`, as its own `path`
+    /// names the PV called, or the members of a plain structure.
+    fn rpc_args(request: &PvField) -> Option<&PvStructure> {
+        let PvField::Structure(root) = request else {
             return None;
         };
-        // NTURI: look inside `query` first.
-        if let Some((_, PvField::Structure(query))) = root.fields.iter().find(|(n, _)| n == "query")
-        {
-            if let Some((_, f)) = query.fields.iter().find(|(n, _)| n == arg) {
-                if let Some(s) = scalar_string(f) {
-                    return Some(s);
-                }
-            }
+        match root.get_field("query") {
+            Some(PvField::Structure(query)) => Some(query),
+            _ if root.struct_id.starts_with("epics:nt/NTURI:") => None,
+            _ => Some(root),
         }
-        // Fallback: bare top-level field.
-        root.fields
-            .iter()
-            .find(|(n, _)| n == arg)
-            .and_then(|(_, f)| scalar_string(f))
+    }
+
+    /// The string argument `arg` of an RPC request, `None` when it has none.
+    fn rpc_string_arg(request: &PvField, arg: &str) -> Result<Option<String>, String> {
+        match Self::rpc_args(request).and_then(|args| args.get_field(arg)) {
+            None => Ok(None),
+            Some(PvField::Scalar(ScalarValue::String(s))) => Ok(Some(s.to_string())),
+            Some(_) => Err(format!("argument '{arg}' must be a string")),
+        }
     }
 
     /// B6: execute one writable control RPC. `name` is the control PV
@@ -419,7 +411,7 @@ impl ControlSource {
             ))
         } else if *name == names[1] {
             // <prefix>:drop — drop one entry by name.
-            let target = Self::rpc_string_arg(request_value, "pv").ok_or_else(|| {
+            let target = Self::rpc_string_arg(request_value, "pv")?.ok_or_else(|| {
                 "drop RPC requires a string 'pv' argument naming the cache entry".to_string()
             })?;
             if target.is_empty() {
@@ -450,7 +442,7 @@ impl ControlSource {
             // <prefix>:reload — re-read the ACF and pvlist, then swap both.
             let mut files = self.policy_files.clone();
             if let Some(path) =
-                Self::rpc_string_arg(request_value, "path").filter(|p| !p.is_empty())
+                Self::rpc_string_arg(request_value, "path")?.filter(|p| !p.is_empty())
             {
                 files.access = Some(PathBuf::from(path));
             }
@@ -1349,6 +1341,126 @@ mod tests {
             .await
             .expect("reload of a valid ACF and pvlist must succeed");
         assert_eq!(proxied_level(&gw, "X").await, AccessLevel::ReadWrite);
+    }
+
+    /// The request pvxcall, p4p and `pvcall-rs` send for a call without
+    /// arguments names the PV in the NTURI's `path`.
+    #[epics_base_rs::epics_test]
+    async fn reload_rpc_without_arguments_rereads_the_configured_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let pvlist = write("gw.pvlist", "OLD ALLOW\n");
+        let acf = write("gw.acf", "ASG(DEFAULT) { RULE(1,READ) }");
+        for access in [None, Some(acf)] {
+            let files = PolicyFiles {
+                access,
+                pvlist: Some(pvlist.clone()),
+            };
+            let gw = make_source();
+            let ctrl = ControlSource::new("gw", gw.clone())
+                .with_control_acf(allow_all_acf())
+                .with_policy_files(&files, None);
+            for name in ["OLD", "NEW"] {
+                write("gw.pvlist", &format!("{name} ALLOW\n"));
+                let (desc, request) = epics_pva_rs::nt::NTURI::request("pva", "gw:reload", &[]);
+                ctrl.rpc_checked(checked("gw:reload").await, desc, request, ctx("ops", "ca"))
+                    .await
+                    .unwrap_or_else(|e| panic!("{:?}: {e}", files.access));
+                for asked in ["OLD", "NEW"] {
+                    assert_eq!(
+                        gw.upstream_name(asked.as_bytes(), None).is_some(),
+                        asked == name,
+                        "{:?}: {asked} under a list of {name}",
+                        files.access
+                    );
+                }
+            }
+        }
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn reload_rpc_refuses_a_path_that_is_no_string() {
+        let dir = tempfile::tempdir().unwrap();
+        let pvlist = dir.path().join("gw.pvlist");
+        std::fs::write(&pvlist, "NEW ALLOW\n").unwrap();
+        let gw = make_source();
+        let ctrl = ControlSource::new("gw", gw.clone())
+            .with_control_acf(allow_all_acf())
+            .with_policy_files(
+                &PolicyFiles {
+                    access: None,
+                    pvlist: Some(pvlist),
+                },
+                None,
+            );
+        let (desc, _) = empty_request();
+        let path = [("path".to_string(), ScalarValue::Int(5))];
+        let request = epics_pva_rs::nt::NTURI::request("pva", "gw:reload", &path).1;
+        ctrl.rpc_checked(checked("gw:reload").await, desc, request, ctx("ops", "ca"))
+            .await
+            .expect_err("a number is no path");
+        assert!(gw.upstream_name(b"OLD", None).is_some(), "nothing reloaded");
+    }
+
+    #[test]
+    fn an_nturi_gives_the_arguments_of_its_query_and_a_plain_structure_its_own() {
+        let text = |s: &str| PvField::Scalar(ScalarValue::String(s.into()));
+        let number = || PvField::Scalar(ScalarValue::Int(5));
+        let of = |id: &str, fields: Vec<(&str, PvField)>| {
+            let mut s = PvStructure::new(id);
+            s.fields
+                .extend(fields.into_iter().map(|(n, v)| (n.into(), v)));
+            PvField::Structure(s)
+        };
+        let nturi = "epics:nt/NTURI:1.0";
+        for (request, want) in [
+            (of("", vec![("path", text("f"))]), Ok(Some("f"))),
+            (
+                of("", vec![("path", text("f")), ("query", text("q"))]),
+                Ok(Some("f")),
+            ),
+            (of("", vec![]), Ok(None)),
+            (of(nturi, vec![("path", text("gw:reload"))]), Ok(None)),
+            (
+                of(
+                    nturi,
+                    vec![("path", text("gw:reload")), ("query", of("", vec![]))],
+                ),
+                Ok(None),
+            ),
+            (
+                of(
+                    nturi,
+                    vec![
+                        ("path", text("gw:reload")),
+                        ("query", of("", vec![("path", text("f"))])),
+                    ],
+                ),
+                Ok(Some("f")),
+            ),
+            (text("f"), Ok(None)),
+            (of("", vec![("path", number())]), Err(())),
+            (
+                of(
+                    nturi,
+                    vec![
+                        ("path", text("gw:reload")),
+                        ("query", of("", vec![("path", number())])),
+                    ],
+                ),
+                Err(()),
+            ),
+        ] {
+            assert_eq!(
+                ControlSource::rpc_string_arg(&request, "path").map_err(drop),
+                want.map(|path| path.map(str::to_string)),
+                "{request:?}"
+            );
+        }
     }
 
     /// Both files load before either is swapped in: a pvlist that cannot be

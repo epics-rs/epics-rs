@@ -239,12 +239,12 @@ struct Circuit {
 
 impl Circuit {
     fn serve(self, socket: TcpStream) {
-        let stream = socket.try_clone().expect("a second handle");
-        self.serve_over(socket, stream);
+        self.serve_over(&socket, &socket);
     }
 
-    /// The circuit read and written through `stream`, which runs on `socket`.
-    fn serve_over(self, socket: TcpStream, mut stream: impl Read + Write) {
+    /// The circuit read and written through `stream`, which runs on `socket`
+    /// itself: on Windows a second handle has a read timeout of its own.
+    fn serve_over(self, socket: &TcpStream, mut stream: impl Read + Write) {
         socket
             // not-a-wait: how often the mock re-reads `halt`; expiry only loops.
             .set_read_timeout(Some(Duration::from_millis(50)))
@@ -732,8 +732,7 @@ async fn a_shutdown_leaves_its_puts_to_a_tls_server_busy_for_seconds() {
         |_| (),
         move |circuit, socket| {
             let tls = ServerConnection::new(config.clone()).expect("a TLS server");
-            let stream = StreamOwned::new(tls, socket.try_clone().expect("a second handle"));
-            circuit.serve_over(socket, stream);
+            circuit.serve_over(&socket, StreamOwned::new(tls, &socket));
         },
     );
     let client = CaClient::new_with_config(CaClientConfig {

@@ -160,6 +160,7 @@ Command lines
 - QSRV: a group monitor no longer grows the IOC without limit while one of its members has not delivered a value, as behind a closed `sync` filter.
 - QSRV: a field that changes while its group cannot be read reaches the group's monitors with the next update; it stayed old until it changed again.
 - QSRV: a group monitor whose client loses the right to read a member and gets it back at once has the last value; it could stay on the old one until a member changed again.
+- QSRV: a get of an atomic group no longer stops for good, and every client of the group's records with it, when the program leads a member's name to another record meanwhile, with `PvDatabase::remove_record` and `add_alias`.
 - QSRV: `dbLoadGroup` with a relative name finds its file although a `cd` follows before `iocInit`.
 - QSRV: a group file with a character that is not UTF-8 in a comment, such as a Latin-1 `µ`, is loaded; it was skipped. Anywhere else such a character still skips the file, and the message now names the line.
 - pvalink: a put to one field no longer writes its neighbours; a put made before the channel is up, or with `retry` over a disconnect, is sent when it is; a value the server has confirmed is not sent again over a later one; a forward link fires once.

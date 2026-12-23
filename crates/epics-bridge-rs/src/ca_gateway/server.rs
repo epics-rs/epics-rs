@@ -126,7 +126,9 @@ where
         let (mut outcome, start) = match self.running.lock().entry(key.clone()) {
             Entry::Occupied(running) => (running.get().clone(), None),
             Entry::Vacant(free) => {
-                let work = work()?;
+                // Held in place it takes its size several times over, for each
+                // name being looked up.
+                let work = Box::pin(work()?);
                 let (tx, rx) = watch::channel(None);
                 (free.insert(rx).clone(), Some((tx, work)))
             }
@@ -990,13 +992,15 @@ impl GatewayServer {
                     let connected = move |m| async move {
                         let connect = {
                             let Listed { name, pvlist } = listed.clone();
-                            async move {
-                                let upstream = upstream.upgrade()?;
-                                let subscribed = upstream.subscribe_admitted(&pvlist, &name, m);
-                                let served = subscribed.await.ok().flatten();
-                                #[cfg(test)]
-                                super::upstream::pause(&gates.served).await;
-                                served
+                            move || {
+                                Some(async move {
+                                    let upstream = upstream.upgrade()?;
+                                    let subscribed = upstream.subscribe_admitted(&pvlist, &name, m);
+                                    let served = subscribed.await.ok().flatten();
+                                    #[cfg(test)]
+                                    super::upstream::pause(&gates.served).await;
+                                    served
+                                })
                             }
                         };
                         // Joined by the name's requesters admitted on the same
@@ -1004,7 +1008,7 @@ impl GatewayServer {
                         // than a joiner's own; on it each matches its own
                         // host, which it may deny.
                         let name = listed.name.clone();
-                        let served = connecting.join(&reactor, listed, || Some(connect)).await;
+                        let served = connecting.join(&reactor, listed, connect).await;
                         let Some(served) = served.flatten() else {
                             return false;
                         };

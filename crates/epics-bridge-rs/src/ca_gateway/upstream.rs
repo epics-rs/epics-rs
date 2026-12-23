@@ -2202,8 +2202,8 @@ struct Limits {
 
 #[cfg(tokio_backend)]
 impl Limits {
-    /// A name being connected holds about 25 KB for up to `connect_timeout`,
-    /// a missed one about 3.5 KB for `dead_timeout`.
+    /// A name being connected holds about 9 KB for up to `connect_timeout`,
+    /// a missed one about 5 KB for `dead_timeout`.
     const GATEWAY: Self = Self {
         creating: 32_768,
         missed: 32_768,

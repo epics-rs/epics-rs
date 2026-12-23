@@ -15,7 +15,8 @@ use epics_base_rs::runtime::time::deadline_from_now;
 use epics_base_rs::server::pv::{PvWrite, forward_at_once};
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::protocol::{
-    CA_MINOR_VERSION, CA_PROTO_ECHO, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
+    CA_DONT_REPLY, CA_MINOR_VERSION, CA_PROTO_ECHO, CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH,
+    CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
 use epics_ca_rs::server::CaServer;
 use epics_ca_rs::server::tcp::ServerConnectionEvent;
@@ -275,6 +276,57 @@ fn a_gateway_still_preloading_runs_the_commands_of_its_signals() {
         "the preload ended:\n{}",
         gateway.seen.join("\n")
     );
+}
+
+/// A name whose searcher has left is looked up to its end, so what each holds
+/// times how many there may be is what one client that asks for absent names,
+/// closes its circuit and connects again can make a gateway take.
+#[cfg(target_os = "linux")]
+#[test]
+fn absent_names_of_a_client_that_left_hold_little_memory() {
+    const ROUNDS: u32 = 4;
+    const NAMES: u32 = 1000;
+    let mut gateway =
+        Gateway::started(&["--connect-timeout", "3600", "--stats-interval", "1"], &[]);
+    let status = format!("/proc/{}/status", gateway.child.id());
+    let resident_kb = || -> u32 {
+        let status = std::fs::read_to_string(&status).unwrap();
+        let line = status.lines().find_map(|l| l.strip_prefix("VmRSS:"));
+        let kb = line.unwrap().trim().trim_end_matches(" kB");
+        kb.parse().unwrap()
+    };
+    let addr = gateway.connected().peer_addr().unwrap();
+    let mut watch = raw_ca::connect_and_handshake(addr);
+    let connecting = raw_ca::create_channel(&mut watch, 1, "gw:connecting");
+    let before = resident_kb();
+    for round in 0..ROUNDS {
+        let mut circuit = raw_ca::connect_and_handshake(addr);
+        let searches = (0..NAMES).flat_map(|cid| search(cid, &format!("gw:absent{round}.{cid}")));
+        circuit.send(&searches.collect::<Vec<u8>>());
+        let deadline = deadline_from_now(FACT_BUDGET);
+        let mut looked_up = 0.0;
+        while looked_up < f64::from((round + 1) * NAMES) {
+            assert!(Instant::now() < deadline, "{looked_up} names looked up");
+            std::thread::sleep(Duration::from_millis(100));
+            watch.send(&raw_ca::read_notify_frame(connecting, 1));
+            looked_up = raw_ca::payload_double(&watch.expect(CA_PROTO_READ_NOTIFY, "their number"));
+        }
+    }
+    let each = (resident_kb() - before) as f64 / f64::from(ROUNDS * NAMES);
+    assert!(each <= 14.0, "{each:.1} kB a name");
+}
+
+#[cfg(target_os = "linux")]
+fn search(cid: u32, pv: &str) -> Vec<u8> {
+    let mut name = pv.as_bytes().to_vec();
+    name.resize((name.len() + 8) & !7, 0);
+    let mut header = CaHeader::new(CA_PROTO_SEARCH);
+    header.postsize = name.len() as u16;
+    header.data_type = CA_DONT_REPLY;
+    header.count = CA_MINOR_VERSION;
+    header.cid = cid;
+    header.available = cid;
+    [&header.to_bytes()[..], &name].concat()
 }
 
 /// The options naming files a gateway is started with: none, some and all.

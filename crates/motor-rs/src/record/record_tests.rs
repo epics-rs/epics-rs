@@ -477,6 +477,7 @@ fn test_stop_during_move() {
     rec.pos.drbv = 25.0;
     rec.pos.rrbv = 2500;
 
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(rec.stat.mip.contains(MipFlags::STOP));
     assert_eq!(effects.commands.len(), 1);
@@ -1693,6 +1694,8 @@ fn test_tweak_blocked_when_loadpos_blocked_in_set_mode() {
     rec.pos.val = 10.0;
     rec.pos.dval = 10.0;
     rec.pos.off = 0.0;
+    rec.internal.lval = 10.0;
+    rec.internal.ldvl = 10.0;
 
     rec.ctrl.twf = 1;
     let effects = rec.plan_motion(CommandSource::Twf);
@@ -2426,6 +2429,7 @@ fn test_stop_during_ntm_stop_ends_with_no_move() {
     // back toward DVAL after the user's STOP — a C defect rs does not
     // copy: the STOP takes over as a commanded stop.
     let mut rec = ntm_stopping(10, 0.0);
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(effects.commands[..], [MotorCommand::Stop { .. }]));
     let effects = stop_done_at_26(&mut rec);
@@ -2456,6 +2460,7 @@ fn test_stop_during_retry_with_a_parked_val_ends_with_no_move() {
     rec.pos.val = 30.0;
     rec.pos.dval = 30.0;
     assert_eq!(rec.plan_motion(CommandSource::Val).commands, []);
+    rec.ctrl.stop = 1;
     let e = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(e.commands[..], [MotorCommand::Stop { .. }]));
     let mut sent = Vec::new();
@@ -2488,6 +2493,7 @@ fn test_stop_during_a_pause_deceleration_ends_with_no_move_at_go() {
             let e = rec.check_completion();
             assert!(e.schedule_delay.is_some(), "{:?}", rec.stat.mip);
         }
+        rec.ctrl.stop = 1;
         let e = rec.plan_motion(CommandSource::Stop);
         assert!(matches!(e.commands[..], [MotorCommand::Stop { .. }]));
         if dly > 0.0 {
@@ -3557,6 +3563,7 @@ fn test_stop_before_the_axis_moves_syncs_targets_at_once() {
     rec.pos.rrbv = 2500;
     rec.pos.rmp = 2500;
 
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
     assert_eq!(rec.stat.mip, MipFlags::STOP);
@@ -3582,6 +3589,7 @@ fn test_stop_during_the_settle_after_a_stop_syncs_targets() {
             .with_position(20.0)
             .with_encoder_position(20.0)
     });
+    rec.ctrl.stop = 1;
     rec.plan_motion(CommandSource::Stop);
     assert_eq!(rec.stat.mip, MipFlags::STOP);
 
@@ -3600,6 +3608,7 @@ fn test_stop_during_the_settle_after_a_stop_syncs_targets() {
     rec.pos.rbv = 26.0;
     rec.pos.rrbv = 2600;
     rec.pos.rmp = 2600;
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(effects.commands[..], [MotorCommand::Stop { .. }]));
     assert_eq!(rec.pos.dval, 26.0);
@@ -3625,6 +3634,7 @@ fn test_stop_on_a_parked_jog_request_syncs_targets() {
     rec.pos.rrbv = 1200;
     rec.pos.rmp = 1200;
 
+    rec.ctrl.stop = 1;
     let effects = rec.plan_motion(CommandSource::Stop);
     assert!(matches!(effects.commands[0], MotorCommand::Stop { .. }));
     assert_eq!(rec.stat.mip, MipFlags::STOP);
@@ -3800,6 +3810,8 @@ fn test_val_during_home_clears_latched_jog_button() {
 
     rec.put_field("VAL", EpicsValue::Double(5.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
+    let e = rec.check_completion();
+    assert!(starts_a_move(&e), "{:?}", e.commands);
     assert!(
         rec.ctrl.homf == 0,
         "VAL during home releases the home button"
@@ -5495,11 +5507,15 @@ fn test_val_write_clears_homf_during_homing() {
     rec.ctrl.homf = 1;
     rec.stat.mip.insert(MipFlags::HOMF);
 
+    rec.internal.pp = 1;
     rec.put_field("VAL", EpicsValue::Double(10.0)).unwrap();
     rec.plan_motion(CommandSource::Val);
+    assert!(rec.ctrl.homf != 0, "the home is still running");
+    let e = rec.check_completion();
 
     assert!(rec.ctrl.homf == 0);
     assert!(rec.ctrl.homr == 0);
+    assert!(starts_a_move(&e), "{:?}", e.commands);
 }
 
 #[test]
@@ -5508,10 +5524,14 @@ fn test_dval_write_clears_homr_during_reverse_homing() {
     rec.ctrl.homr = 1;
     rec.stat.mip.insert(MipFlags::HOMR);
 
+    rec.internal.pp = 1;
     rec.put_field("DVAL", EpicsValue::Double(5.0)).unwrap();
     rec.plan_motion(CommandSource::Dval);
+    assert!(rec.ctrl.homr != 0, "the home is still running");
+    let e = rec.check_completion();
 
     assert!(rec.ctrl.homr == 0);
+    assert!(starts_a_move(&e), "{:?}", e.commands);
 }
 
 #[test]
@@ -5797,6 +5817,15 @@ fn sends_stop(actions: &crate::device_state::DeviceActions) -> bool {
         .any(|c| matches!(c, MotorCommand::Stop { .. }))
 }
 
+fn starts_a_move(effects: &ProcessEffects) -> bool {
+    effects.commands.iter().any(|c| {
+        matches!(
+            c,
+            MotorCommand::MoveAbsolute { .. } | MotorCommand::MoveRelative { .. }
+        )
+    })
+}
+
 fn sends_move(actions: &crate::device_state::DeviceActions) -> bool {
     actions.commands.iter().any(|c| {
         matches!(
@@ -5872,8 +5901,8 @@ fn test_urip_rdbl_error_first_seen_at_the_stopped_callback_completes() {
 #[test]
 fn test_urip_rdbl_error_at_the_stopped_callback_keeps_a_parked_target() {
     // The pp replay (1384-1398) jumps to do_work with MIP_DONE, whose stop
-    // block only sends STOP_AXIS (1874-1888): the target stays parked with
-    // pp TRUE, and the next callback replays it.
+    // block only sends STOP_AXIS (1874-1888): the target stays parked, and
+    // the next callback's do_work takes it.
     let mut rec = MotorRecord::new();
     rec.conv.urip = 1;
     rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
@@ -5889,7 +5918,6 @@ fn test_urip_rdbl_error_at_the_stopped_callback_keeps_a_parked_target() {
     assert!(!sends_move(&done), "{:?}", done.commands);
     assert!(rec.stat.dmov != 0);
     assert!(rec.stat.mip.is_empty(), "{:?}", rec.stat.mip);
-    assert_eq!(rec.get_field("PP"), Some(EpicsValue::Short(1)));
     assert_eq!(rec.pos.val, 50.0);
 
     rec.set_rdbl_error(false);
@@ -12467,11 +12495,6 @@ fn test_sync_waits_for_a_home_held_across_completion() {
     rec.ctrl.homf = 1;
     rec.process_motor_info(&status_at(5000.0, false));
     let e = rec.check_completion();
-    assert!(e.request_poll, "the held home needs the forced poll");
-    assert_eq!(rec.get_field("SYNC"), Some(EpicsValue::Short(1)));
-
-    rec.process_motor_info(&status_at(5000.0, false));
-    let e = rec.check_completion();
     assert!(
         e.commands
             .iter()
@@ -12505,17 +12528,13 @@ fn test_pp_completion_applies_a_latched_sync() {
     assert_eq!(rec.pos.val, 20.0);
 }
 
-/// A retry leg LVIO refuses quiesces the axis with nothing dispatched; a
-/// home held across it needs the forced poll that starts it.
+/// A held home starts in place of a retry leg LVIO would refuse: the home
+/// section (2013-2076) precedes the move block (2241).
 #[test]
-fn test_refused_retry_leg_polls_for_a_held_home() {
+fn test_a_held_home_takes_the_pass_of_a_refused_retry_leg() {
     let mut rec = moving_to_a_refused_retry();
     stop_at(&mut rec, -10.5);
     rec.ctrl.homf = 1;
-    let e = stop_at(&mut rec, -9.7);
-    assert!(rec.limits.lvio != 0, "the retry leg was refused");
-    assert!(e.request_poll, "the held home needs the forced poll");
-
     let e = stop_at(&mut rec, -9.7);
     assert!(
         e.commands

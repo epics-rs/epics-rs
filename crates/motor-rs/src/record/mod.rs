@@ -9,6 +9,8 @@ mod velocity;
 #[cfg(test)]
 mod console_line_tests;
 #[cfg(test)]
+mod do_work_tests;
+#[cfg(test)]
 mod record_tests;
 #[cfg(test)]
 mod scenario_tests;
@@ -256,13 +258,6 @@ impl Default for MotorRecord {
             dol_type: LinkType::Constant,
         }
     }
-}
-
-/// Motion direction for hardware limit checks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MotionDirection {
-    Positive,
-    Negative,
 }
 
 impl MotorRecord {

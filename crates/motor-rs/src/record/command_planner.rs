@@ -1,395 +1,50 @@
 use super::*;
 
 impl MotorRecord {
-    /// Plan and start a motion from a user write.
+    /// The pass a put to `src` starts.
     pub fn plan_motion(&mut self, src: CommandSource) -> ProcessEffects {
+        self.last_write = Some(src);
         self.recompute_lvio_during_motion();
-        self.put_do_work(src, ProcReason::NothingDone)
+        let mut effects = ProcessEffects::default();
+        self.do_work(&mut effects, ProcReason::NothingDone);
+        effects
     }
 
-    /// C do_work (1804-2563) for the put that wrote `src`.
-    fn put_do_work(&mut self, src: CommandSource, reason: ProcReason) -> ProcessEffects {
-        let mut effects = ProcessEffects::default();
-
-        // C mmap marks live exactly one process pass (monitor() clears
-        // them at the end): take the resolution re-anchor mark now, so
-        // a pass that returns from the stop/SPMG top block below drops
-        // it exactly like C's early return(OK) before line 1938.
+    /// C do_work (1804-2563), the only starter of a move, home or jog. Every
+    /// section goes by the state of its own fields, whatever put or callback
+    /// brought the pass; `last_write` only says which of two held jog
+    /// buttons came last.
+    pub(super) fn do_work(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
+        let written = self.last_write.take();
+        // C's mmap marks live one pass: a stop return drops the re-anchor.
         let res_reanchor = std::mem::take(&mut self.internal.res_reanchor);
-
-        // C do_work evaluates `pmr->stop` and `spmg != lspg` at the TOP
-        // of every put-processing pass, before any other work
-        // (motorRecord.cc:1854-1934). A latent stop or SPMG change — a
-        // bare dbPut that never processed the record, later overtaken in
-        // `last_write` by another field's write — therefore wins over
-        // whatever src triggered this pass. The overtaken position write
-        // is not replayed: C discards it at stop completion via the
-        // `(val != lval) && !(mip & MIP_STOP)` gate (motorRecord.cc:1385)
-        // followed by the postProcess VAL<-RBV sync, which the Rust
-        // stop-completion path mirrors.
-        //
-        // When a stop pulse rides the same pass as an SPMG change, C
-        // consumes both at once (1858: lspg <- spmg right before the stop
-        // branch) — sync LSPG whenever this pass takes a stop path, so an
-        // overtaken Pause→Go is not replayed as a resume on a later pass.
-        // (This includes src == Spmg with a latent stop: the stop gate
-        // below wins the pass and the Spmg arm never runs, like C's
-        // stop_or_pause return skipping the Go branch.)
-        if src == CommandSource::Stop {
-            self.internal.lspg = self.ctrl.spmg;
-        } else if self.take_latent_stop(&mut effects) {
-            return effects;
+        if self.stop_or_mode_change(effects) {
+            return;
         }
-
-        // Latent SPMG change with no stop pulse: run the C top block's
-        // SPMG handling now. Stop/Pause halt the axis and return like C;
-        // a Go/Move transition falls through to normal dispatch (C falls
-        // through to the rest of do_work) unless the transition itself
-        // resumed motion — that resume already targets the freshest DVAL,
-        // so dispatching src as well would double-plan. For the
-        // housekeeping srcs (Sync/Set/Cnen) the gate defers to
-        // the next pass instead: their arms map to C special()-time
-        // actions that precede do_work, and a Go-resume must not swallow
-        // or reorder them. A same-value SPMG put is no transition: C's
-        // top block does nothing and the pass falls into the sections.
-        if self.ctrl.spmg != self.internal.lspg {
-            match src {
-                CommandSource::Sync | CommandSource::Set | CommandSource::Cnen => {}
-                _ => {
-                    self.handle_spmg_change(&mut effects, reason);
-                    match self.ctrl.spmg {
-                        SpmgMode::STOP | SpmgMode::PAUSE => return effects,
-                        _ => {
-                            if !effects.commands.is_empty() {
-                                return effects;
-                            }
-                        }
-                    }
-                }
-            }
+        if res_reanchor {
+            self.dispatch_res_reanchor(effects);
+            return;
         }
-
-        // C do_work resolution block (1936-1991): fires after the
-        // stop/SPMG top block and before every other section — ungated
-        // by stop_or_pause (a steady Stop/Pause does not suppress it) —
-        // and ends the pass; a coalesced position write parks as
-        // dval != ldvl like in C. The stop srcs instead run their C
-        // top-block branch (which returns before 1938), dropping the
-        // taken mark with the pass; a coalesced SPMG transition is
-        // parked unsynced, so the latent-SPMG gate replays it.
-        if res_reanchor && src != CommandSource::Stop {
-            self.dispatch_res_reanchor(&mut effects);
-            return effects;
-        }
-
-        // SPMG, STOP, and SYNC always processed regardless of command gate
-        match src {
-            CommandSource::Spmg
-            | CommandSource::Stop
-            | CommandSource::Sync
-            | CommandSource::Cnen => {}
-            CommandSource::Set => {
-                // C 2237: stop_or_pause returns before the move block —
-                // a pending SET redefinition keeps its dval != ldvl
-                // signal and load_pos dispatches on the Go/Move pass.
-                // No tweak collection or RDBL-error rollback here: C's
-                // set branch (2257) precedes the readback-validity
-                // check, and an RDBL error must not roll back a
-                // redefinition. The collection still runs ahead of the
-                // return (2204-2235).
-                if !self.can_accept_command() {
-                    self.collect_drive_fields();
-                    return effects;
-                }
-            }
-            _ => {
-                // C do_work collection gate (1994-2008): under closed-loop
-                // OMSL with a DB-link DOL the whole button/tweak/relative/
-                // raw collection block (2008-2198) is bypassed — VAL
-                // arrives only through the DOL link. The fields keep the
-                // written value (C writes them raw; the collection just
-                // never reads them), so a later OMSL flip back to
-                // supervisory can act on a held button. The VAL collection
-                // (2204) sits outside the C else: Val/Dval stay live for
-                // the DOL cascade.
-                if self.closed_loop_dol_collection()
-                    && matches!(
-                        src,
-                        CommandSource::Homf
-                            | CommandSource::Homr
-                            | CommandSource::Jogf
-                            | CommandSource::Jogr
-                            | CommandSource::Twf
-                            | CommandSource::Twr
-                            | CommandSource::Rlv
-                            | CommandSource::Rval
-                    )
-                {
-                    // C 1994-2007: the closed-loop else bypasses only the
-                    // collection sections — the pass still falls through
-                    // to the move block / chain end, so a put that
-                    // dispatched nothing fires the implicit GET_INFO
-                    // (2546). The collection skips its sections under
-                    // closed loop on its own.
-                    self.dispatch_latent_collection(&mut effects, reason);
-                    return effects;
-                }
-                if !self.can_accept_command() {
-                    // C home section under stop_or_pause (2016-2021): a
-                    // latched home button only drops DMOV and returns —
-                    // no MIP change, no dispatch, button stays latched.
-                    // The Go pass falls through the top block into the
-                    // home section and dispatches it (handle_spmg_change
-                    // mirrors that fall-through). The DMOV drop sits
-                    // INSIDE the entry gate — a button that fails it
-                    // (blocked by its limit switch) changes nothing.
-                    if matches!(src, CommandSource::Homf | CommandSource::Homr)
-                        && self.latent_home_request().is_some()
-                    {
-                        self.set_dmov(false);
-                    }
-                    // C 2167-2181: the tweak fold is NOT gated by
-                    // stop_or_pause — only the move dispatch is (the
-                    // return at 2237 comes after collection). Collect it
-                    // before refusing this pass so the fold lands in
-                    // VAL/DVAL and SPMG=Go fires it like any position
-                    // write collected while stopped. The fold sits inside
-                    // the closed-loop-bypassed collection else, so it
-                    // never runs under closed loop with a DB-link DOL.
-                    if !self.closed_loop_dol_collection()
-                        && matches!(
-                            src,
-                            CommandSource::Val
-                                | CommandSource::Dval
-                                | CommandSource::Rval
-                                | CommandSource::Rlv
-                                | CommandSource::Twf
-                                | CommandSource::Twr
-                        )
-                    {
-                        self.collect_tweak();
-                    }
-                    self.collect_drive_fields();
-                    return effects;
-                }
-            }
-        }
-
-        // C: 0aaf02d7 (2025-02 PR #224) — if a VAL/DVAL/RVAL/RLV write
-        // arrives while a home is in progress, release the latched
-        // buttons. Without this, the next do_work pass re-issues HOME
-        // and loops. C's guard (1388-1393) calls clear_buttons() — ALL
-        // FOUR buttons (4386-4408) — so a jog latched behind the home
-        // dies with it.
-        if matches!(
-            src,
-            CommandSource::Val | CommandSource::Dval | CommandSource::Rval | CommandSource::Rlv
-        ) && self.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR)
-        {
-            self.clear_buttons();
-        }
-
-        if src == CommandSource::Stop {
-            self.handle_stop(&mut effects);
-            return effects;
-        }
-
-        // C's home (2010) and jog-start (2081) sections run before the
-        // jog-stop section and act on latched button STATE every pass —
-        // the move-block srcs evaluate latent buttons so a bare button
-        // put overtaken in last_write still fires here; the button srcs
-        // run their own section. All live inside the closed-loop-bypassed
-        // collection else (2008): a latched button never fires under
-        // closed loop with a DB-link DOL.
+        // C 1994-2198: a closed loop with a DOL link reads neither the
+        // buttons nor the relative and raw fields; they keep what was put.
         if !self.closed_loop_dol_collection() {
-            match src {
-                CommandSource::Val
-                | CommandSource::Dval
-                | CommandSource::Rval
-                | CommandSource::Rlv
-                | CommandSource::Twf
-                | CommandSource::Twr => {
-                    if self.dispatch_latent_buttons(&mut effects) {
-                        return effects;
-                    }
-                }
-                CommandSource::Homf | CommandSource::Homr => {
-                    // C home-section entry gate (2013-2014) acts on the
-                    // latched button STATE the put left behind, not on
-                    // src; a direction already homing or blocked by its
-                    // limit switch fails the gate and the button stays
-                    // latched (C falls through the section).
-                    if let Some(forward) = self.latent_home_request() {
-                        self.start_home(forward, &mut effects);
-                        return effects;
-                    }
-                }
-                CommandSource::Jogf | CommandSource::Jogr => {
-                    let forward = src == CommandSource::Jogf;
-                    let held = if forward {
-                        self.ctrl.jogf
-                    } else {
-                        self.ctrl.jogr
-                    } != 0;
-                    // C jog start (2081-2082) fires only on the request
-                    // special() armed (3042-3054, idle record only); a
-                    // press during a jog falls to jog_stop_section.
-                    let starting = self.stat.mip.contains(MipFlags::JOG_REQ)
-                        && !self.stat.mip.intersects(Self::MIP_JOG);
-                    if held && starting {
-                        // C defect: with both buttons latched, 2106 jogs
-                        // forward whichever was written. The written
-                        // button wins and the other is released
-                        // (epics-modules/motor #170).
-                        if forward {
-                            self.ctrl.jogr = 0;
-                        } else {
-                            self.ctrl.jogf = 0;
-                        }
-                        // A hardware-blocked direction: start_jog refuses
-                        // and the pass falls on, the button latched.
-                        if self.start_jog(forward, &mut effects) {
-                            return effects;
-                        }
-                    }
-                }
-                _ => {}
+            if self.button_sections(written, effects) {
+                return;
             }
+            self.collect_tweak();
         }
-
-        if self.jog_stop_section(&mut effects) {
-            // C returns at 2158/2161 before the collection (2187-2235):
-            // the written drive field stays raw.
-            return effects;
+        // C 2237: Stop and Pause end the pass after the collection, so what
+        // it folded waits in VAL and DVAL for Go or Move.
+        if self.collect_drive_fields() || !self.can_accept_command() {
+            return;
         }
-
-        // C tweak section (2167-2181): runs after the home/jog sections
-        // (which return early when they dispatch) and folds latched
-        // buttons into VAL on every pass — a bare TWF/TWR put overtaken
-        // in last_write rides this pass's val processing as one combined
-        // move toward `written value + TWV`. Inside the closed-loop-
-        // bypassed collection else: no fold under closed loop with a
-        // DB-link DOL.
-        let tweak_pending = !self.closed_loop_dol_collection()
-            && matches!(
-                src,
-                CommandSource::Val
-                    | CommandSource::Dval
-                    | CommandSource::Rval
-                    | CommandSource::Rlv
-                    | CommandSource::Twf
-                    | CommandSource::Twr
-            )
-            && self.collect_tweak();
-        if self.collect_drive_fields() {
-            return effects;
+        // C 2241. A put to a drive field has dropped DMOV (2591-2620), so a
+        // put of the same value moves again.
+        if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl {
+            self.plan_absolute_move(effects);
+            return;
         }
-
-        // C: 7493d50b — when URIP=Yes and the external RDBL link
-        // is in error, "do not start a new target position move
-        // (sans Home search or Jog)". The refusal is the
-        // move-block gate (`lvio || rtnstat == FALSE`,
-        // 2418-2453): it sits AFTER the home (2010) and jog
-        // (2078) sections — those dispatch normally with the
-        // readback link down — and the SET branches (2207,
-        // 2257-2262) return before reaching it, so a SET-mode
-        // write is never rolled back. Stopping an in-flight
-        // motion is owned by the poll-time read failure
-        // (3687-3697, db5da2f0), ported in process_motor_info;
-        // a refused write while moving only rolls back to the
-        // in-flight target like C.
-        if self.conv.urip == 1
-            && self.conv.rdbl_error
-            && (self.conv.set == 0 || self.conv.igset != 0)
-            && matches!(
-                src,
-                CommandSource::Val
-                    | CommandSource::Dval
-                    | CommandSource::Rval
-                    | CommandSource::Rlv
-                    | CommandSource::Twf
-                    | CommandSource::Twr
-            )
-        {
-            self.refuse_move_restore_lasts();
-            return effects;
-        }
-
-        match src {
-            CommandSource::Val | CommandSource::Dval | CommandSource::Rval | CommandSource::Rlv => {
-                // C move-block entry (2241): `dval != ldvl || !dmov`.
-                // A database put never fails this gate — the special()
-                // pass-0 blink (2591-2620) dropped DMOV before the pass
-                // — so a same-value dbPut re-put re-enters and the
-                // dispatch gate (2455, `mip == MIP_DONE || MIP_RETRY`)
-                // re-sends the move: C retries a missed target on an
-                // operator re-put. What the entry gate refuses is the
-                // UNBLINKED same-value pass — the closed-loop DOL
-                // collection (a bare dbGetLink, 1994, no special) and
-                // housekeeping passes — which falls to the chain end
-                // instead (latched SYNC, implicit GET_INFO, 2540-2560).
-                if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl {
-                    self.plan_absolute_move(&mut effects);
-                } else {
-                    self.dispatch_latent_collection(&mut effects, reason);
-                }
-            }
-            // Returned from the top block before the sections.
-            CommandSource::Stop => {}
-            CommandSource::Jogf
-            | CommandSource::Jogr
-            | CommandSource::Homf
-            | CommandSource::Homr
-            | CommandSource::Spmg
-            | CommandSource::Cnen => {
-                // The sections did not consume the pass (failed home or
-                // jog-start gate, a release, a same-value SPMG, CNEN's
-                // pp pass): C falls through to the chain end (implicit
-                // GET_INFO, 2546). A pass during motion enters the
-                // collection's move block instead (!dmov).
-                self.dispatch_latent_collection(&mut effects, reason);
-            }
-            CommandSource::Twf | CommandSource::Twr => {
-                // The fold already ran in the collection above (SET-mode
-                // redefinition included); dispatch the pending move (C
-                // move block firing on the folded val change). A dbPut
-                // to TWF/TWR is blinked (special pass-0, 2591-2620), so
-                // even a zero fold (TWV = 0) enters via `!dmov` and
-                // too_small restores DMOV like C; only an unblinked zero
-                // fold refuses at the entry gate (2241) — chain end.
-                if tweak_pending {
-                    if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl {
-                        self.plan_absolute_move(&mut effects);
-                    } else {
-                        self.dispatch_latent_collection(&mut effects, reason);
-                    }
-                } else if self.stat.dmov == 0 {
-                    self.dispatch_latent_collection(&mut effects, reason);
-                }
-            }
-            CommandSource::Sync => {
-                // SYNC is no drive field (no special() blink): its pass is
-                // a latent one, whose chain end applies the latch.
-                self.dispatch_latent_collection(&mut effects, reason);
-            }
-            CommandSource::Set => {
-                // C: the SET-mode redefinition dispatches through the
-                // move block (2241-2263) — plan_absolute_move recomputes
-                // DIFF/RDIF and its set test routes to load_pos. The
-                // entry gate (2241) applies first, but a dbPut to a
-                // drive field is blinked (special pass-0, 2591-2620) and
-                // always re-enters — C re-sends LOAD_POS on a same-value
-                // redefinition re-put. Only an unblinked same-value pass
-                // (no fresh drive write) falls to the chain end.
-                if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl {
-                    self.plan_absolute_move(&mut effects);
-                } else {
-                    self.dispatch_latent_collection(&mut effects, reason);
-                }
-            }
-        }
-
-        effects
+        self.chain_end(effects, reason);
     }
 
     /// Plan an absolute move to current DVAL: C do_work's move block,
@@ -569,7 +224,8 @@ impl MotorRecord {
         if self.limits.lvio != old_lvio {
             self.mark(m::LVIO);
         }
-        if self.limits.lvio != 0 {
+        // C 2418: nor does a move start on a readback link in error.
+        if self.limits.lvio != 0 || (self.conv.urip == 1 && self.conv.rdbl_error) {
             self.refuse_move_restore_lasts();
             return;
         }
@@ -707,23 +363,69 @@ impl MotorRecord {
         );
     }
 
-    /// C do_work's top block (1854-1907) for a pass that reaches do_work:
-    /// a pending stop, with any SPMG change it rides (1858), is consumed
-    /// and ends the pass. Returns whether one was pending.
-    pub(super) fn take_latent_stop(&mut self, effects: &mut ProcessEffects) -> bool {
-        if self.ctrl.stop == 0 {
-            return false;
-        }
-        self.internal.lspg = self.ctrl.spmg;
-        self.handle_stop(effects);
-        true
+    /// C do_work's top block (1854-1934): STOP, and SPMG against LSPG.
+    /// Returns whether it ended the pass.
+    #[inline(always)]
+    fn stop_or_mode_change(&mut self, effects: &mut ProcessEffects) -> bool {
+        (self.ctrl.stop != 0 || self.ctrl.spmg != self.internal.lspg)
+            && self.take_stop_or_mode(effects)
     }
 
-    /// Handle STOP command.
-    fn handle_stop(&mut self, effects: &mut ProcessEffects) {
-        self.ctrl.stop = 0; // pulse field
-        self.mark(m::STOP);
-        self.stop_axis(effects);
+    #[inline(never)]
+    fn take_stop_or_mode(&mut self, effects: &mut ProcessEffects) -> bool {
+        // A C defect not copied: with an SPMG change beside it C leaves STOP
+        // at 1 (1858-1865), and the next pass stops the axis again.
+        self.internal.lspg = self.ctrl.spmg;
+        let stop = std::mem::take(&mut self.ctrl.stop) != 0;
+        if stop {
+            self.mark(m::STOP);
+        }
+        match self.ctrl.spmg {
+            mode if stop || mode == SpmgMode::STOP => {
+                self.stop_axis(effects);
+                true
+            }
+            SpmgMode::PAUSE => {
+                // C 1899-1911. pp stays as it is: the drive fields keep the
+                // target Go resumes. A home is given up with every button,
+                // a plain jog keeps its own and resumes on Go.
+                if self.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR) {
+                    self.clear_buttons();
+                }
+                self.internal.queued_motion = None;
+                if !self.stat.mip.contains(MipFlags::DELAY_REQ) {
+                    self.stat.mip = MipFlags::STOP;
+                    self.mark(m::MIP);
+                }
+                effects.commands.push(MotorCommand::stop_axis());
+                true
+            }
+            SpmgMode::GO => {
+                // C 1913-1926. C arms the held jog in a closed loop too,
+                // where nothing starts it and its MIP_JOG_REQ refuses every
+                // DOL move; that defect is not copied.
+                if !self.closed_loop_dol_collection()
+                    && ((self.ctrl.jogf != 0 && self.limits.hls == 0)
+                        || (self.ctrl.jogr != 0 && self.limits.lls == 0))
+                {
+                    self.stat.mip = MipFlags::JOG_REQ;
+                    self.internal.queued_motion = None;
+                    self.mark(m::MIP);
+                } else if self.stat.mip == MipFlags::STOP {
+                    self.stat.mip = MipFlags::empty();
+                    self.mark(m::MIP);
+                }
+                false
+            }
+            // Move and any ordinal past it (C 1927-1933).
+            _ => {
+                self.stat.mip = MipFlags::empty();
+                self.retry.rcnt = 0;
+                self.internal.queued_motion = None;
+                self.mark(m::MIP | m::RCNT);
+                false
+            }
+        }
     }
 
     /// The C do_work top-block stop path, shared by the STOP field pulse,
@@ -796,13 +498,9 @@ impl MotorRecord {
         effects.commands.push(MotorCommand::stop_axis());
     }
 
-    /// Start jogging.
-    /// Returns true when the pass was consumed in-section like C's jog
-    /// section returns (dispatch, queue-behind-stop, or the soft-limit
-    /// refusal at 2091-2104); false only for the hardware-blocked
-    /// direction, which C never arms (special 3042-3053) — that put
-    /// pass falls through to the do_work chain end.
-    fn start_jog(&mut self, forward: bool, effects: &mut ProcessEffects) -> bool {
+    /// Start the jog latent_jog_request found, or refuse it at a soft limit
+    /// (C 2084-2145).
+    fn start_jog(&mut self, forward: bool, effects: &mut ProcessEffects) {
         // C 2106-2115: the dispatch consumes MIP_JOG_REQ wholesale (mip =
         // MIP_JOGF/JOGR) and, while the axis still moves, ORs in MIP_STOP
         // and only stops it. Nothing re-fires the jog at the stop
@@ -820,16 +518,7 @@ impl MotorRecord {
             self.internal.pp = 1;
             self.internal.backlash_pending = false;
             effects.commands.push(MotorCommand::stop_axis());
-            return true;
-        }
-
-        let dir = if forward {
-            MotionDirection::Positive
-        } else {
-            MotionDirection::Negative
-        };
-        if self.is_blocked_by_hw_limit(dir) {
-            return false;
+            return;
         }
 
         // C: 9e5b5432 PR #99 — refuse a jog command that would push past a
@@ -856,8 +545,7 @@ impl MotorRecord {
             self.stat.mip.remove(MipFlags::JOG_REQ);
             self.limits.lvio = 1;
             self.mark(m::LVIO);
-            // C 2104: the refusal returns in-section — pass consumed.
-            return true;
+            return;
         }
 
         self.set_dmov(false);
@@ -873,8 +561,6 @@ impl MotorRecord {
             self.mark(m::MIP);
         }
         self.emit_jog(forward, effects);
-        // C 2145: the jog dispatch returns in-section — pass consumed.
-        true
     }
 
     /// Dispatch the jog velocity command — the single owner of the
@@ -935,16 +621,6 @@ impl MotorRecord {
         }
     }
 
-    /// C do_work evaluates the latched HOMF/HOMR/JOGF/JOGR buttons by
-    /// STATE on every put-processing pass — home section
-    /// (motorRecord.cc:2010), jog start (2081) — before
-    /// the tweak/val move blocks, not by which field write triggered the
-    /// pass. The Rust dispatcher acts on `last_write`, so a bare button
-    /// put (dbPut, no process) overtaken in `last_write` by a later
-    /// write would otherwise stay latched and never fire. Called for the
-    /// move-block srcs before their own handling; returns true when a
-    /// button action consumed the pass (the C sections return OK, so the
-    /// position write that triggered the pass is overtaken).
     /// C home-section entry gate (motorRecord.cc:2013-2014): a latched
     /// button for a direction not already homing and not blocked by its
     /// limit switch. Returns the home direction, forward winning when
@@ -963,40 +639,44 @@ impl MotorRecord {
         }
     }
 
-    /// C jog-start gate (2081-2082): an armed MIP_JOG_REQ with no jog in
-    /// flight, JOGF winning (2106). On a hardware-blocked direction the
-    /// button stays latched and the pass falls through, like C's home/jog
-    /// gates failing into the move block. Returns the jog direction.
-    #[inline(always)]
-    fn latent_jog_request(&self) -> Option<bool> {
-        if self.stat.mip.intersects(Self::MIP_JOG)
-            || !self.stat.mip.contains(MipFlags::JOG_REQ)
-            || (self.ctrl.jogf == 0 && self.ctrl.jogr == 0)
-        {
+    /// C jog-start gate (2081-2082): an armed MIP_JOG_REQ, no jog in flight,
+    /// and a held button whose limit switch is clear. C defect: with both
+    /// buttons held, 2106 jogs forward whichever was written. The written
+    /// one comes first here (epics-modules/motor #170).
+    fn latent_jog_request(&self, written: Option<CommandSource>) -> Option<bool> {
+        if self.stat.mip.intersects(Self::MIP_JOG) || !self.stat.mip.contains(MipFlags::JOG_REQ) {
             return None;
         }
-        let forward = self.ctrl.jogf != 0;
-        let dir = if forward {
-            MotionDirection::Positive
-        } else {
-            MotionDirection::Negative
-        };
-        (!self.is_blocked_by_hw_limit(dir)).then_some(forward)
+        let first = written != Some(CommandSource::Jogr);
+        [first, !first].into_iter().find(|&forward| {
+            if forward {
+                self.ctrl.jogf != 0 && self.limits.hls == 0
+            } else {
+                self.ctrl.jogr != 0 && self.limits.lls == 0
+            }
+        })
     }
 
+    /// C do_work's home, jog-start and jog-stop sections (2010-2161).
+    /// Returns whether one of them took the pass.
     #[inline(always)]
-    fn dispatch_latent_buttons(&mut self, effects: &mut ProcessEffects) -> bool {
-        // Home (C 2013-2014): pure button-state gate per direction,
-        // skipping a direction already homing or blocked by its limit.
+    fn button_sections(
+        &mut self,
+        written: Option<CommandSource>,
+        effects: &mut ProcessEffects,
+    ) -> bool {
         if let Some(forward) = self.latent_home_request() {
-            self.start_home(forward, effects);
+            if self.can_accept_command() {
+                self.start_home(forward, effects);
+            } else {
+                // C 2016-2021: under Stop and Pause the button waits for Go.
+                self.set_dmov(false);
+            }
             return true;
         }
-        // Soft-limit refusal happens inside start_jog like the C section
-        // body.
-        if let Some(forward) = self.latent_jog_request() {
-            // The other button is released as in the Jogf/Jogr dispatch
-            // arm (#170).
+        if self.can_accept_command()
+            && let Some(forward) = self.latent_jog_request(written)
+        {
             if forward {
                 self.ctrl.jogr = 0;
             } else {
@@ -1005,23 +685,7 @@ impl MotorRecord {
             self.start_jog(forward, effects);
             return true;
         }
-        false
-    }
-
-    /// Whether the do_work sections (C 2010-2181) would act on a held
-    /// button: [`Self::dispatch_latent_collection`]'s gates, without
-    /// acting. The cheap "any button" test leads, as a done pass reads it.
-    pub(super) fn held_button_acts(&self) -> bool {
-        let tweak = self.ctrl.twf != 0 || self.ctrl.twr != 0;
-        (tweak
-            || self.ctrl.homf != 0
-            || self.ctrl.homr != 0
-            || self.stat.mip.contains(MipFlags::JOG_REQ))
-            && self.can_accept_command()
-            && !self.closed_loop_dol_collection()
-            && (tweak
-                || self.latent_home_request().is_some()
-                || self.latent_jog_request().is_some())
+        self.jog_stop_section(effects)
     }
 
     /// C `MIP_JOG` (motorRecord.cc:293): a jog or its backlash in flight.
@@ -1030,85 +694,17 @@ impl MotorRecord {
         .union(MipFlags::JOG_BL1)
         .union(MipFlags::JOG_BL2);
 
-    /// C do_work jog-stop section (2148-2161), the one owner for every
-    /// put-owned pass past the home and jog-start sections: a jog in MIP
-    /// (active, or queued behind a stop) with no MIP_JOG_REQ stops, and a
-    /// pass during the jog stop or its backlash returns. Returns true
-    /// when the pass is consumed. Inside the closed-loop-bypassed
-    /// collection else (2008).
+    /// C do_work jog-stop section (2148-2161): a jog in MIP (active, or
+    /// queued behind a stop) with no MIP_JOG_REQ stops, and a pass during
+    /// the jog stop or its backlash returns. Returns true when the pass is
+    /// consumed.
     fn jog_stop_section(&mut self, effects: &mut ProcessEffects) -> bool {
-        if self.closed_loop_dol_collection() {
-            return false;
-        }
         let mip = self.stat.mip;
         if !mip.contains(MipFlags::JOG_REQ) && mip.intersects(MipFlags::JOGF | MipFlags::JOGR) {
             self.stop_jog(effects);
             return true;
         }
         mip.intersects(MipFlags::JOG_STOP | MipFlags::JOG_BL1 | MipFlags::JOG_BL2)
-    }
-
-    /// C do_work gate (motorRecord.cc:1487-1492): do_work runs on every
-    /// put pass (`process_reason != CALLBACK_DATA`) and on done-record
-    /// callbacks (the `dmov` arm), and its home (2013), jog (2081), and
-    /// tweak (2167-2181) sections act on latched button STATE — not on
-    /// which write triggered the pass. plan_motion covers the move-block
-    /// srcs and the SPMG=Go resume; this runs the same collection on the
-    /// level-triggered passes with no command source (the None event,
-    /// the idle poll, the STUP ack), so a button latched while its gate
-    /// failed — limit switch active, or the closed-loop DOL collection
-    /// bypass (1994-2008) — fires once the gate clears.
-    ///
-    /// Gates, all C's: SPMG Go/Move (stop_or_pause returns at 2237
-    /// before the sections) and the closed-loop bypass else (2008). The
-    /// CALLBACK_DATA gate (1487-1490) is callback_do_work's: a put pass
-    /// during motion runs here in full, and its move block (`!dmov`, 2241)
-    /// recomputes DIFF/RDIF before the dispatch gate (2455) refuses.
-    ///
-    /// After the sections, the C else-if chain end runs: the move block
-    /// (2241) whose set test replays a parked SET redefinition, the
-    /// latent SYNC arm (2540-2544), and the implicit GET_INFO arm
-    /// (2546-2560), which only a NOTHING_DONE pass fires — a
-    /// CALLBACK_DATA pass firing it would request a fresh status from
-    /// every status, an unbounded poll feedback loop C prevents with the
-    /// same test.
-    pub(super) fn dispatch_latent_collection(
-        &mut self,
-        effects: &mut ProcessEffects,
-        reason: ProcReason,
-    ) {
-        if !self.can_accept_command() {
-            return;
-        }
-        // C closed-loop bypass (1994-2008): its else covers only the
-        // home/jog/tweak sections (2013-2197) — the chain end below
-        // still runs on a closed-loop pass.
-        if !self.closed_loop_dol_collection() {
-            if self.dispatch_latent_buttons(effects) {
-                return;
-            }
-            // C tweak section (2167-2181): the fold lands in VAL and the
-            // collection and move block below take it, like the Twf/Twr
-            // arm. A #231-refused fold consumes the buttons and the pass.
-            let had_tweak = self.ctrl.twf != 0 || self.ctrl.twr != 0;
-            if !self.collect_tweak() && had_tweak {
-                return;
-            }
-        }
-        if self.collect_drive_fields() {
-            return;
-        }
-        // C move block entry (2241): `dval != ldvl || !dmov` — `!dmov` is
-        // the armed retry or a put pass during motion, otherwise only a
-        // diverged DVAL enters: a drive field the collection just
-        // propagated, or a SET redefinition parked while a LOAD_POS was in
-        // flight (the set test, 2257-2263, routes it to load_pos, which
-        // skips while MIP_LOAD_P is set).
-        if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl {
-            self.plan_absolute_move(effects);
-            return;
-        }
-        self.chain_end(effects, reason);
     }
 
     /// C do_work's chain end, on a pass its move block (2241) did not
@@ -1201,17 +797,15 @@ impl MotorRecord {
     /// when both are latched — and release BOTH buttons. The fold acts on
     /// latched button STATE, not on the src that triggered the pass, so a
     /// bare TWF/TWR put overtaken in `last_write` still lands. The VAL
-    /// change it makes is collect_drive_fields' (2204-2235). Returns true
-    /// when the fold landed in VAL.
+    /// change it makes is collect_drive_fields' (2204-2235).
     #[inline(always)]
-    fn collect_tweak(&mut self) -> bool {
-        if self.ctrl.twf == 0 && self.ctrl.twr == 0 {
-            return false;
+    fn collect_tweak(&mut self) {
+        if self.ctrl.twf != 0 || self.ctrl.twr != 0 {
+            self.fold_tweak();
         }
-        self.fold_tweak()
     }
 
-    fn fold_tweak(&mut self) -> bool {
+    fn fold_tweak(&mut self) {
         let forward = self.ctrl.twf != 0;
         if std::mem::take(&mut self.ctrl.twf) != 0 {
             self.internal.put_posted |= m::POST_TWF;
@@ -1241,141 +835,9 @@ impl MotorRecord {
             && self.conv.foff.is_frozen()
             && self.conv.loadpos_blocked
         {
-            return false;
+            return;
         }
         self.pos.val += delta;
-        true
-    }
-
-    /// Handle SPMG mode change.
-    fn handle_spmg_change(&mut self, effects: &mut ProcessEffects, reason: ProcReason) {
-        let new = self.ctrl.spmg;
-        self.internal.lspg = new;
-
-        match new {
-            SpmgMode::STOP => {
-                // C shares one top-block stop path between SPMG=Stop and
-                // the STOP field pulse (motorRecord.cc:1872); stop_axis is
-                // that shared owner. The drive-field sync and DMOV are
-                // deferred to actual stop completion, not applied here.
-                self.stop_axis(effects);
-            }
-            SpmgMode::PAUSE => {
-                // C (1899-1911): the Pause pass runs unconditionally —
-                // even on an idle axis it sets mip = MIP_STOP and sends
-                // STOP_AXIS ("just in case" the driver is still settling);
-                // the next completion pass collapses the bare MIP_STOP via
-                // maybeRetry's close-enough path, and Go round-trips it to
-                // DONE (1921-1925). Pause does NOT set pp — the drive
-                // fields keep the target so Go can resume. `mip =
-                // MIP_STOP` erases a queued jog (MIP_JOG_REQ) and a
-                // queued/active home (MIP_HOMF|HOMR).
-                // C 1899-1900: `if (mip & MIP_HOME) clear_buttons()` —
-                // ALL FOUR buttons (4386-4408), so a jog latched behind
-                // the home is canceled with it; a paused plain jog (no
-                // HOME bit in MIP) keeps its button and resumes on Go.
-                // The MIP test covers both an active home (HOMF/HOMR)
-                // and one queued behind a stop (HOMF|STOP).
-                if self.stat.mip.intersects(MipFlags::HOMF | MipFlags::HOMR) {
-                    self.clear_buttons();
-                }
-                self.internal.queued_motion = None;
-                // C 1902-1907: `mip = MIP_STOP` — wholesale, erasing a
-                // parked MIP_JOG_REQ and the JOGF/HOMF bits of a queued
-                // request — except while waiting on DLY ("keep it,
-                // otherwise the record may lock up").
-                if !self.stat.mip.contains(MipFlags::DELAY_REQ) {
-                    self.stat.mip = MipFlags::STOP;
-                    self.mark(m::MIP);
-                }
-                effects.commands.push(MotorCommand::stop_axis());
-            }
-            SpmgMode::GO => {
-                // C top-block Go branch (1913-1926) runs UNGATED — there
-                // is no idle/phase test, so a Go written while the pause
-                // stop is still decelerating acts on this very pass: a
-                // still-latched jog button re-arms the jog (MIP_JOG_REQ;
-                // start_jog queues it when the axis is still moving,
-                // C 2106); else a bare mip == MIP_STOP collapses to DONE
-                // and the pass falls through to the move block (2241),
-                // whose dispatch re-fires on `dval != ldvl || !dmov` —
-                // the new MOVE supersedes the decelerating stop in the
-                // controller. Gating this on an idle phase consumed the
-                // Go edge with no replay: the paused move never resumed
-                // (stuck at DMOV=0, MIP=RETRY, SPMG reading Go).
-                //
-                // C 1916: `(jogf && !hls) || (jogr && !lls)` — a latched
-                // button at its limit switch does not re-arm; the pass
-                // falls to the STOP collapse instead of leaving the
-                // record stuck in MIP_STOP.
-                //
-                // The Go pass FALLS THROUGH the top block into do_work's
-                // home section (2013-2076), which precedes the jog
-                // dispatch and overwrites MIP wholesale (2023) — a home
-                // button latched while paused (its 2016-2021 return kept
-                // it) fires here and wins over a latched jog.
-                if let Some(forward) = self.latent_home_request() {
-                    self.start_home(forward, effects);
-                } else if (self.ctrl.jogf != 0 && self.limits.hls == 0)
-                    || (self.ctrl.jogr != 0 && self.limits.lls == 0)
-                {
-                    let forward = self.ctrl.jogf != 0;
-                    self.start_jog(forward, effects);
-                } else {
-                    if self.stat.mip == MipFlags::STOP {
-                        self.stat.mip = MipFlags::empty();
-                        self.mark(m::MIP);
-                    }
-                    // C move-block entry (2241): `dval != ldvl || !dmov`
-                    // consumes the pass whether or not the move block's
-                    // 2455 gate dispatches — a queued home (HOMF|STOP) or a
-                    // jog started while moving (JOGF|STOP) keeps its
-                    // direction bits and is NOT re-dispatched here; only
-                    // the home re-fires, at stop completion.
-                    if self.collect_drive_fields() {
-                        return;
-                    }
-                    let entry = self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl;
-                    if entry {
-                        self.plan_absolute_move(effects);
-                    }
-                    if !entry {
-                        // C chain end (2540/2546): a Go pass the move
-                        // block did not consume applies a latched SYNC
-                        // or fires the implicit GET_INFO.
-                        self.dispatch_latent_collection(effects, reason);
-                    }
-                }
-            }
-            _ => {
-                // Move, and any out-of-range ordinal: C's top-block
-                // else-branch (1927-1933). Only Move restores Pause after
-                // completion (1097). The else-branch runs
-                // ungated and assigns mip = MIP_DONE WHOLESALE with
-                // rcnt = 0 — a Move resume abandons the retry accounting
-                // AND any queued jog/home (their MIP direction bits are
-                // overwritten), then the move block re-fires exactly as
-                // for Go.
-                self.stat.mip = MipFlags::empty();
-                self.mark(m::MIP);
-                self.retry.rcnt = 0;
-                self.mark(m::RCNT);
-                self.internal.queued_motion = None;
-                // Like Go, the Move pass falls through to the home
-                // section (2013-2076) before the move block — a latched
-                // home button fires instead of the move replan.
-                if let Some(forward) = self.latent_home_request() {
-                    self.start_home(forward, effects);
-                } else if self.collect_drive_fields() {
-                    // C 2227: the SET redefinition ends the pass.
-                } else if self.stat.dmov == 0 || self.pos.dval != self.internal.ldvl {
-                    self.plan_absolute_move(effects);
-                } else {
-                    // C chain end (2540/2546), as in the Go branch.
-                    self.dispatch_latent_collection(effects, reason);
-                }
-            }
-        }
     }
 
     /// Helper to emit either MoveRelative or MoveAbsolute.
@@ -1562,7 +1024,7 @@ impl MotorRecord {
     /// user value (Variable: offset recomputed + limits retranslated)
     /// or the offset (Frozen: VAL retranslated), MIP becomes LOAD_P
     /// wholesale and DMOV pulses low (3802-3808). LOAD_POS is followed
-    /// by GET_INFO — `request_poll` — and the status callback completes
+    /// by GET_INFO, and the status callback completes
     /// the cycle (process 1405-1409: MIP_LOAD_P -> MIP_DONE, DMOV ->
     /// TRUE, no DLY and no retry evaluation).
     pub(crate) fn load_pos(&mut self, effects: &mut ProcessEffects) {
@@ -1856,14 +1318,6 @@ impl MotorRecord {
         true
     }
 
-    /// Check if a hardware limit blocks motion in the given direction.
-    fn is_blocked_by_hw_limit(&self, dir: MotionDirection) -> bool {
-        match dir {
-            MotionDirection::Positive => self.limits.hls != 0,
-            MotionDirection::Negative => self.limits.lls != 0,
-        }
-    }
-
     /// Whether a velocity jog in the requested direction would push past a
     /// soft limit in user coordinates. C: `9e5b5432` PR #99.
     fn jog_violates_soft_limit(&self, forward: bool) -> bool {
@@ -1954,16 +1408,9 @@ impl MotorRecord {
                 // C also runs: the gate only covers the stopped case),
                 // and the next poll evaluates completion.
                 if stup_ack && self.stat.movn == 0 {
-                    // C do_work gate (1487-1492): the GET_INFO ack pass
-                    // still reaches do_work through the dmov arm, so a
-                    // button/tweak latched while the STUP was in flight
-                    // dispatches here even though completion is skipped.
-                    // CALLBACK_DATA pass — no implicit GET_INFO (C 2546).
                     let mut effects = ProcessEffects::default();
                     self.recompute_lvio_during_motion();
-                    if self.put_rides() || !self.take_latent_stop(&mut effects) {
-                        self.callback_do_work(&mut effects);
-                    }
+                    self.callback_do_work(&mut effects);
                     return effects;
                 }
                 self.check_completion()
@@ -1990,7 +1437,7 @@ impl MotorRecord {
                 } else if self.put_rides() {
                     // The orphan's pass is the put's.
                     self.recompute_lvio_during_motion();
-                    return self.do_work(ProcReason::NothingDone);
+                    self.do_work(&mut effects, ProcReason::NothingDone);
                 }
                 effects
             }
@@ -2001,8 +1448,10 @@ impl MotorRecord {
                 self.check_completion()
             }
             None => {
+                let mut effects = ProcessEffects::default();
                 self.recompute_lvio_during_motion();
-                self.do_work(ProcReason::NothingDone)
+                self.do_work(&mut effects, ProcReason::NothingDone);
+                effects
             }
         }
     }
@@ -2010,65 +1459,21 @@ impl MotorRecord {
     /// Whether a put left do_work to this pass: the src a field put
     /// wrote, or the resolution re-anchor a pp(TRUE) MRES-family put
     /// marked.
-    pub(super) fn put_rides(&self) -> bool {
+    fn put_rides(&self) -> bool {
         self.last_write.is_some() || self.internal.res_reanchor
     }
 
-    /// do_work at a callback-block exit, behind C's gate (1487-1492): a put
-    /// that rode the pass owns it, otherwise the latent field state does.
-    /// A put the gate holds back runs on the callback's own NOTHING_DONE
-    /// pass.
+    /// do_work at a callback-block exit, behind C's gate (1487-1492). A put
+    /// the gate holds back runs on the callback's own NOTHING_DONE pass.
     pub(super) fn callback_do_work(&mut self, effects: &mut ProcessEffects) {
         // C's terms reordered: they are pure, and dmov alone settles an
         // idle callback.
-        if !(self.stat.dmov != 0
+        if self.stat.dmov != 0
             || self.ctrl.stop != 0
             || matches!(self.ctrl.spmg, SpmgMode::STOP | SpmgMode::PAUSE)
-            || self.stat.mip.contains(MipFlags::RETRY))
+            || self.stat.mip.contains(MipFlags::RETRY)
         {
-            return;
+            self.do_work(effects, ProcReason::CallbackData);
         }
-        if self.put_rides() {
-            effects.absorb(self.do_work(ProcReason::CallbackData));
-        } else {
-            self.dispatch_latent_collection(effects, ProcReason::CallbackData);
-        }
-    }
-
-    /// C do_work (1804-2563) on a pass that reaches it.
-    fn do_work(&mut self, reason: ProcReason) -> ProcessEffects {
-        if let Some(src) = self.last_write.take() {
-            return self.put_do_work(src, reason);
-        }
-
-        // C do_work resolution block (1936-1991) on the pass a
-        // pp(TRUE) MRES/SREV/UREV/ERES/UEIP put triggers — in this
-        // dispatcher that pass carries no command source. The mark
-        // lives exactly one pass: when the pass would take a C
-        // top-block stop return (LVIO rising, latent stop pulse, SPMG
-        // transition to Stop/Pause), it is dropped unconsumed and the
-        // existing latent handling owns the pass.
-        if std::mem::take(&mut self.internal.res_reanchor) {
-            let top_block_returns = self.ctrl.stop != 0
-                || (self.ctrl.spmg != self.internal.lspg
-                    && matches!(self.ctrl.spmg, SpmgMode::STOP | SpmgMode::PAUSE));
-            if !top_block_returns {
-                let mut effects = ProcessEffects::default();
-                self.dispatch_res_reanchor(&mut effects);
-                return effects;
-            }
-        }
-
-        // A pass with no command source — in the live IOC the process
-        // cycle a put to a field that sets no last_write triggers
-        // (HLM/LLM/DHLM/DLLM are pp(TRUE) in C), whose entry LVIO stops a
-        // jog the lowered limit now violates. do_work's home/jog/tweak
-        // sections then act on latched button state and its chain end may
-        // fire the implicit GET_INFO (2546-2560, NOTHING_DONE passes only).
-        let mut effects = ProcessEffects::default();
-        if !self.take_latent_stop(&mut effects) && !self.jog_stop_section(&mut effects) {
-            self.dispatch_latent_collection(&mut effects, reason);
-        }
-        effects
     }
 }

@@ -699,8 +699,8 @@ pub struct ProcessEffects {
     pub commands: Vec<MotorCommand>,
     pub schedule_delay: Option<std::time::Duration>,
     /// A forced poll no C GET_INFO asks for: it prints nothing and posts
-    /// even an unchanged status. A C GET_INFO is a [`MotorCommand::Poll`].
-    /// Only a callback pass that deferred do_work's sections sets it.
+    /// even an unchanged status. The record core sets it nowhere: a C GET_INFO
+    /// is a [`MotorCommand::Poll`].
     pub request_poll: bool,
     /// The pass leaves through C `goto process_exit` (motorRecord.cc:1379,
     /// 1425, 1454), past do_work and the RLNK put at 1495.
@@ -710,16 +710,6 @@ pub struct ProcessEffects {
     /// the record core neither sets nor reads this. Retained only so
     /// the public struct shape is unchanged.
     pub suppress_forward_link: bool,
-}
-
-impl ProcessEffects {
-    /// Append the effects of a later step of the same pass.
-    pub(crate) fn absorb(&mut self, later: ProcessEffects) {
-        self.commands.extend(later.commands);
-        self.schedule_delay = later.schedule_delay.or(self.schedule_delay);
-        self.request_poll |= later.request_poll;
-        self.process_exit |= later.process_exit;
-    }
 }
 
 /// Motor record errors.

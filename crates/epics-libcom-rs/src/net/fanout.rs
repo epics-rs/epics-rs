@@ -25,7 +25,10 @@ pub enum PortUse {
     /// The PVA client search socket, the CA client sockets, and on unix a CA
     /// server responder on a number it chose: no reuse options, so a number
     /// somebody already holds is `EADDRINUSE` — a failure the caller can
-    /// retry — instead of a silent join.
+    /// retry — instead of a silent join. Windows needs `SO_EXCLUSIVEADDRUSE`
+    /// for that, which pvxs and libca leave off (deliberate deviation): beside
+    /// a wildcard socket with no option it grants anybody the number on one
+    /// address, and with it every unicast to that address.
     Exclusive,
 }
 
@@ -60,9 +63,34 @@ impl PortUse {
                 },
                 bind,
             ),
-            Self::Exclusive => bind(),
+            Self::Exclusive => {
+                #[cfg(windows)]
+                set_exclusive_address_use(sock)?;
+                bind()
+            }
         }
     }
+}
+
+#[cfg(windows)]
+fn set_exclusive_address_use(sock: &socket2::Socket) -> io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{SO_EXCLUSIVEADDRUSE, SOL_SOCKET, setsockopt};
+    let on: i32 = 1;
+    // SAFETY: a live socket handle, and `on` outlives the call.
+    let rc = unsafe {
+        setsockopt(
+            sock.as_raw_socket() as _,
+            SOL_SOCKET,
+            SO_EXCLUSIVEADDRUSE,
+            (&on as *const i32).cast(),
+            size_of::<i32>() as i32,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Whether a refused TCP listener bind falls back to a dynamic port, as pvxs

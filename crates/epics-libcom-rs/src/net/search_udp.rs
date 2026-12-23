@@ -1132,6 +1132,7 @@ impl SearchUdpSocketV6 {
 #[cfg(tokio_backend)]
 mod sys {
     use super::{SearchDatagram, SocketAddr, io};
+    use crate::net::PortOrigin;
     use crate::net::async_udp_v4::{AsyncUdpV4, PortUse};
 
     pub(super) struct Sock(AsyncUdpV4);
@@ -1251,7 +1252,7 @@ mod sys {
             // (`udp_collector.cpp`). Best-effort: a stack that refuses it still
             // reaches the link.
             let _ = sock.set_multicast_hops_v6(1);
-            sock.bind(&v6_bind_addr(0).into())?;
+            PortUse::Exclusive.bind(&sock, v6_bind_addr(0), PortOrigin::Chosen)?;
             Self::adopt(sock)
         }
 
@@ -2592,6 +2593,33 @@ mod tests {
             assert!(a.is_ipv6(), "an AF_INET6 bind reports a v6 address: {a}");
             assert_ne!(a.port(), 0, "ephemeral bind assigns a real port: {a}");
         }
+    }
+
+    /// The v6 half of [`a_fanout_socket_cannot_join_the_search_port`], on one
+    /// address, where Windows lets a socket bind beside a plain `[::]` one. So
+    /// does a BSD kernel, which has no option against it.
+    #[epics_macros_rs::epics_test]
+    async fn v6_a_fanout_socket_cannot_join_the_search_port() {
+        let sock = bind_v6();
+        let ip = if cfg!(any(target_os = "linux", windows)) {
+            Ipv6Addr::LOCALHOST
+        } else {
+            Ipv6Addr::UNSPECIFIED
+        };
+        let addr = SocketAddr::from((ip, sock.local_addrs()[0].port()));
+        let s = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::DGRAM,
+            Some(socket2::Protocol::UDP),
+        )
+        .unwrap();
+        s.set_reuse_address(true).unwrap();
+        #[cfg(unix)]
+        s.set_reuse_port(true).unwrap();
+        assert!(
+            s.bind(&addr.into()).is_err(),
+            "a fanout socket joined {addr}"
+        );
     }
 
     /// The v6 half of [`a_group_whose_interface_is_refused_is_not_sent`], sent

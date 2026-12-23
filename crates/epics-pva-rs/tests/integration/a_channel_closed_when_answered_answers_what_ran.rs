@@ -153,6 +153,7 @@ impl ChannelSource for Held {
             updates,
             on_start: None,
             rights: RightsChanges::InStream { stale_check: false },
+            judge: None,
         }))
     }
     fn notify_channel_open(&self, name: &[u8], _: &ChannelContext, channel: &ChannelControl) {

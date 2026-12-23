@@ -1413,7 +1413,8 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// Re-check READ access for
     /// `(pv_name, ctx)` through the SOURCE-SPECIFIC ACL gate that
     /// served the original subscription. Returns `Some(token)` on
-    /// allow, `None` on deny.
+    /// allow, `None` on deny. A subscription that brings its own
+    /// [`SubscriptionSeed::judge`] is asked there instead.
     ///
     /// Invariant (closed by this method): every monitor event
     /// after an ACL version mismatch MUST re-check READ through
@@ -3295,6 +3296,13 @@ pub struct SubscriptionSeed<T> {
     /// How the subscription learns of a change to the source's access
     /// rights.
     pub rights: RightsChanges,
+    /// Who answers whether the client may still read this subscription. A
+    /// monitor is judged by what it was opened on, carried by the
+    /// subscription itself, not looked up by name: a source that can put
+    /// something else under a name while monitors of it are open returns a
+    /// [`ReadJudge`] here. `None`: the name says it, and the server asks
+    /// [`ChannelSource::revalidate_read`].
+    pub judge: Option<ReadJudge>,
 }
 
 impl<T> SubscriptionSeed<T> {
@@ -3327,6 +3335,7 @@ impl<T> SubscriptionSeed<T> {
             updates,
             on_start: None,
             rights: RightsChanges::Polled,
+            judge: None,
         }
     }
 }
@@ -3388,6 +3397,41 @@ impl MonitorGate {
 impl std::fmt::Debug for MonitorGate {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MonitorGate").finish_non_exhaustive()
+    }
+}
+
+/// A subscription's own answer to whether its client may read it now, asked
+/// instead of [`ChannelSource::revalidate_read`]. See
+/// [`SubscriptionSeed::judge`].
+///
+/// A source that wraps another and refuses reads by a rule of its own that
+/// can change asks both in the judge it passes on.
+#[derive(Clone)]
+pub struct ReadJudge {
+    allows: Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync,
+    >,
+}
+
+impl ReadJudge {
+    pub fn new<F, Fut>(allows: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = bool> + Send + 'static,
+    {
+        Self {
+            allows: Arc::new(move || Box::pin(allows())),
+        }
+    }
+
+    pub async fn allows(&self) -> bool {
+        (self.allows)().await
+    }
+}
+
+impl std::fmt::Debug for ReadJudge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadJudge").finish_non_exhaustive()
     }
 }
 

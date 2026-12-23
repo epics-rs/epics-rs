@@ -1,7 +1,8 @@
 //! An open monitor of a QSRV channel, record or group, ends with an error at
 //! its next update once the policy denies its read, whatever moved the policy.
 //! A group's right is that of the group the monitor was opened on, which it
-//! serves on after a reload.
+//! serves on after a reload. A right given back before that update was taken
+//! costs the client no value.
 #![cfg(feature = "qsrv")]
 #![cfg(tokio_backend)]
 
@@ -17,6 +18,7 @@ use epics_bridge_rs::qsrv::{
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::client_native::ops_v2::{MonitorEvent, MonitorEventMask};
 use epics_pva_rs::error::PvaError;
+use epics_pva_rs::pvdata::{PvField, ScalarValue};
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
 
@@ -112,11 +114,15 @@ async fn post(ioc: &Ioc, value: f64) {
         .expect("post");
 }
 
-async fn shut(ioc: &Ioc, record: &str) {
+async fn put_asg(ioc: &Ioc, record: &str, asg: &str) {
     ioc.db
-        .put_record_field_from_ca(record, "ASG", EpicsValue::String("SHUT".into()))
+        .put_record_field_from_ca(record, "ASG", EpicsValue::String(asg.into()))
         .await
         .expect("ASG put");
+}
+
+async fn shut(ioc: &Ioc, record: &str) {
+    put_asg(ioc, record, "SHUT").await;
 }
 
 /// Opens a monitor of `pv`, lets `deny` change the policy after its first
@@ -188,19 +194,55 @@ async fn a_group_at_a_new_access_control() {
     .await;
 }
 
+/// END:G again, without END:other.
+fn reload(ioc: &Ioc) {
+    ioc.provider
+        .load_group_file_tracked(
+            "end.json",
+            "",
+            r#"{"END:G": {"v": {"+channel": "END:ao.VAL"}}}"#,
+        )
+        .expect("reload");
+}
+
 #[tokio::test]
 async fn a_group_reloaded_without_the_member_that_is_shut() {
     ends_denied("END:G", async |ioc| {
-        ioc.provider
-            .load_group_file_tracked(
-                "end.json",
-                "",
-                r#"{"END:G": {"v": {"+channel": "END:ao.VAL"}}}"#,
-            )
-            .expect("reload");
+        reload(ioc);
         shut(ioc, "END:other").await;
     })
     .await;
+}
+
+/// The get goes over the monitor's own connection, whose operations are on the
+/// group served now.
+#[tokio::test]
+async fn a_group_read_again_after_its_reload() {
+    ends_denied("END:G", async |ioc| {
+        reload(ioc);
+        ioc.client.pvget("END:G").await.expect("get");
+        shut(ioc, "END:other").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_monitor_of_the_reloaded_group_goes_on_as_the_older_one_ends() {
+    let ioc = ioc().await;
+    let (_, older) = open(&ioc, "END:G").await;
+    reload(&ioc);
+    let (mut updates, newer) = open(&ioc, "END:G").await;
+    shut(&ioc, "END:other").await;
+    post(&ioc, 3.0).await;
+    tokio::time::timeout(FACT_BUDGET, updates.recv())
+        .await
+        .expect("an update")
+        .unwrap_or_else(|| panic!("the monitor ended"));
+    let end = tokio::time::timeout(FACT_BUDGET, older)
+        .await
+        .expect("the older monitor ends");
+    assert!(matches!(end, Ok(Err(PvaError::RemoteError(_)))), "{end:?}");
+    newer.abort();
 }
 
 #[tokio::test]
@@ -215,4 +257,60 @@ async fn a_removed_groups_monitor_goes_on_while_its_members_may_be_read() {
         .expect("an update")
         .unwrap_or_else(|| panic!("the monitor ended"));
     monitor.abort();
+}
+
+/// Posts the last value while `member` is shut and the client takes nothing,
+/// and opens `member` again before the client goes on.
+async fn ends_on_the_last_value(pv: &'static str, at: &'static str, member: &str) {
+    let ioc = ioc().await;
+    let client = PvaClient::builder()
+        .server_addr(ioc._server.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .pipeline_size(2)
+        .build();
+    let (seen, mut values) = tokio::sync::mpsc::unbounded_channel();
+    let (go_on, held) = std::sync::mpsc::channel::<()>();
+    let monitor = tokio::spawn(async move {
+        client
+            .pvmonitor_events(pv, None, MonitorEventMask::default(), move |event| {
+                if let MonitorEvent::Data { value, .. } = event {
+                    let leaf = at.split('.').try_fold(&value, |v, name| match v {
+                        PvField::Structure(s) => s.get_field(name),
+                        _ => None,
+                    });
+                    let _ = seen.send(leaf.cloned());
+                    let _ = held.recv();
+                }
+            })
+            .await
+    });
+    let mut next = async || {
+        tokio::time::timeout(FACT_BUDGET, values.recv())
+            .await
+            .expect("an update")
+            .expect("the monitor is open")
+    };
+    next().await;
+    // More than the window of 2 lets through, so the rest waits.
+    for v in 1..=6 {
+        post(&ioc, f64::from(v)).await;
+        ioc.db.events_delivered().await;
+    }
+    shut(&ioc, member).await;
+    post(&ioc, 99.0).await;
+    ioc.db.events_delivered().await;
+    put_asg(&ioc, member, "DEFAULT").await;
+    drop(go_on);
+    while next().await != Some(PvField::Scalar(ScalarValue::Double(99.0))) {}
+    monitor.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_whose_right_is_back_before_the_client_goes_on() {
+    ends_on_the_last_value("END:ao", "value", "END:ao").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_group_whose_right_is_back_before_the_client_goes_on() {
+    ends_on_the_last_value("END:G", "v.value", "END:other").await;
 }

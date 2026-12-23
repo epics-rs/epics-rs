@@ -2797,6 +2797,7 @@ impl ChannelSource for GatewayChannelSource {
                 rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
                     stale_check: !checked.is_current(&self.policy.gate),
                 },
+                judge: None,
             },
         ))
     }
@@ -2840,6 +2841,7 @@ impl ChannelSource for GatewayChannelSource {
                 rights: epics_pva_rs::server_native::source::RightsChanges::InStream {
                     stale_check: !checked.is_current(&self.policy.gate),
                 },
+                judge: None,
             },
         ))
     }

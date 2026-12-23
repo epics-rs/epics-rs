@@ -1343,11 +1343,10 @@ impl GroupChannel {
 
     /// Read all member values and compose into a single PvStructure.
     ///
-    /// The MONITOR snapshot entry point. `GroupMonitor::seed()` (the INIT
-    /// frame) and `GroupMonitor::poll()` (each value event) call this via the
-    /// cached monitor `group_channel`; `Channel::get()` bypasses it and calls
-    /// `read_group_atomic` directly with the operation atomicity. The access
-    /// read check is performed by `read_group_atomic` on entry.
+    /// The MONITOR snapshot entry point: `GroupMonitor::seed()` calls this
+    /// via the cached monitor `group_channel`, and the drain
+    /// [`Self::read_group_unjudged`] for each member event; `Channel::get()`
+    /// calls `read_group_atomic` with the operation atomicity.
     ///
     /// A monitor ALWAYS composes its snapshot atomically, independent of the
     /// group's `+atomic` setting. pvxs locks the fired field's entire
@@ -1363,12 +1362,14 @@ impl GroupChannel {
     /// truthful by construction. A `+atomic:false` group's non-atomic reads
     /// remain reachable only through GET's `read_group_atomic(false)`.
     pub(crate) async fn read_group(&self) -> BridgeResult<PvStructure> {
-        self.read_group_logged(None).await
+        self.check_read().await?;
+        self.read_group_unjudged(None).await
     }
 
     /// [`Self::read_group`] for a value event of member `log.0`, whose leaf
-    /// is served from the event's log.
-    pub(crate) async fn read_group_logged(
+    /// is served from the event's log, without asking whether the client may
+    /// read it: that is asked of an update as it is handed to the client.
+    pub(crate) async fn read_group_unjudged(
         &self,
         log: Option<(usize, &MonitorEvent)>,
     ) -> BridgeResult<PvStructure> {
@@ -1395,6 +1396,7 @@ impl GroupChannel {
     /// the group default. Used by `Channel::get` when the operation
     /// pvRequest carries `record._options.atomic`.
     pub(crate) async fn read_group_atomic(&self, atomic: bool) -> BridgeResult<PvStructure> {
+        self.check_read().await?;
         self.read_group_with(atomic, None).await
     }
 
@@ -1484,6 +1486,7 @@ impl GroupChannel {
             value: layout.template.clone(),
             fits: true,
         };
+        self.check_read().await?;
         self.compose_group(atomic, None, &mut sink).await?;
         if !sink.fits {
             return Err(BridgeError::TypeMismatch {
@@ -1503,7 +1506,6 @@ impl GroupChannel {
         #[cfg(test)]
         COMPOSED.set(COMPOSED.get() + 1);
         let log_of = |idx: usize| log.filter(|(at, _)| *at == idx).map(|(_, ev)| ev);
-        self.check_read().await?;
 
         // For atomic groups, hold all record locks simultaneously to
         // prevent intermediate states from being observed (pvxs `onGet`'s
@@ -3013,6 +3015,9 @@ pub struct GroupMonitor {
     /// The ring the drain posts assembled updates into, until
     /// [`Self::take_updates`] hands it to the PVA server.
     updates: Option<MonitorRing<MonitorUpdate>>,
+    /// The update `poll` asks the read right for, kept here so that a caller
+    /// who gives up on the answer loses none.
+    judging: Option<MonitorUpdate>,
     /// Access control context propagated from the parent GroupChannel.
     access: super::provider::AccessContext,
     read_right: Arc<ReadRight>,
@@ -3050,6 +3055,7 @@ impl GroupMonitor {
             members: Vec::new(),
             delivery: None,
             updates: None,
+            judging: None,
             access: super::provider::AccessContext::allow_all(),
             read_right: Arc::default(),
             queue_limit: epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
@@ -3291,8 +3297,7 @@ impl super::provider::PvaMonitor for GroupMonitor {
         }
 
         // Create a reusable GroupChannel once (instead of per-event in the
-        // drain). Propagate the same access context so any subsequent reads
-        // triggered by trigger evaluation also honor read enforcement.
+        // drain), under the client's access context.
         //
         // The monitor stamp carries the per-operation negotiated queue limit,
         // so every monitor value stamps `record._options.queueSize` with the
@@ -3489,15 +3494,17 @@ impl super::provider::PvaMonitor for GroupMonitor {
         // so `recv()` cannot read end-of-stream early — pvxs keeps an
         // all-const subscription open until the client cancels
         // (groupsource.cpp:241-298). `None` therefore means teardown
-        // (`stop()` / `take_updates()`) — never "no member events left".
+        // (`stop()` / `take_updates()` / a lost read right) — never "no
+        // member events left".
         let updates = self.updates.as_mut()?;
-        let update = loop {
-            let update = updates.recv().await?;
-            // For the server's read check, which `take_updates` feeds.
-            if !update.rights_changed {
-                break update;
-            }
-        };
+        if self.judging.is_none() {
+            self.judging = Some(updates.recv().await?);
+        }
+        if !self.group_channel.as_ref()?.may_read().await {
+            self.stop().await;
+            return None;
+        }
+        let update = self.judging.take()?;
         let PvField::Structure(value) = update.value.into_owned() else {
             unreachable!("the group drain posts the group structure");
         };
@@ -3516,6 +3523,7 @@ impl super::provider::PvaMonitor for GroupMonitor {
         // holds it. A later poll() sees `updates == None` and reports
         // teardown.
         self.updates = None;
+        self.judging = None;
         self.members.clear();
         self.delivery = None;
 
@@ -5980,10 +5988,17 @@ mod tests {
 
     #[epics_base_rs::epics_test]
     async fn a_group_is_read_by_the_right_of_every_shown_member() {
+        use super::super::provider::PvaMonitor;
         use epics_pva_rs::pvdata::ScalarValue;
 
         let provider = rights_group().await;
         let request = PvStructure::new("");
+        let mut open = rights_channel(&provider)
+            .await
+            .create_monitor()
+            .await
+            .unwrap();
+        open.start().await.unwrap();
         for (unreadable, refused) in [
             ("RR:G", false),
             ("RR:p.VAL", false),
@@ -5994,7 +6009,9 @@ mod tests {
             let group = rights_channel(&provider).await;
             let read = group.get(&request).await;
             assert_eq!(read.is_err(), refused, "{unreadable}: {read:?}");
+            assert_eq!(group.read_flat(None).await.is_err(), refused);
             assert_eq!(group.create_monitor().await.is_err(), refused);
+            assert_eq!(open.seed().await.is_none(), refused);
             if let Err(e) = read {
                 assert!(!e.to_string().contains(unreadable), "{e}");
             }

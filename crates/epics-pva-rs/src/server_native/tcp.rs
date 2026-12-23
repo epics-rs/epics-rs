@@ -58,8 +58,8 @@ use super::search::Claims;
 use super::search_engine::Transports;
 use super::shared_pv::{SealQueue, SquashTail};
 use super::source::{
-    ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorGate, OpError, RightsChanges,
-    SourceRead, SubscriptionSeed,
+    ChannelControl, ChannelInvalidator, DynSource, FlatRead, MonitorGate, OpError, ReadJudge,
+    RightsChanges, SourceRead, SubscriptionSeed,
 };
 use super::update_queue::{QueueBudget, UpdateQueue};
 use crate::liveness_clock::LivenessClock;
@@ -797,6 +797,7 @@ struct Opening<T> {
     updates: OpStream<T>,
     on_start: Option<MonitorGate>,
     rights: RightsChanges,
+    judge: Option<ReadJudge>,
     taken: Vec<T>,
 }
 
@@ -808,6 +809,7 @@ impl<T: Send + 'static> Opening<T> {
             updates,
             on_start: seed.on_start,
             rights: seed.rights,
+            judge: seed.judge,
             taken: Vec::new(),
         };
         (opening, sealer)
@@ -3727,13 +3729,26 @@ impl RawMonitorQueue {
 }
 
 /// A MONITOR subscriber's read right: the gate version it was last checked
-/// at, and how its source tells it of a later change.
+/// at, how its source tells it of a later change, and who judges it.
 struct ReadRight {
     checked_at: u64,
     changes: crate::server_native::source::RightsChanges,
+    judge: Option<crate::server_native::source::ReadJudge>,
 }
 
 impl ReadRight {
+    async fn allowed(
+        &self,
+        src: &DynSource,
+        pv_name: &RecordName,
+        ctx: &crate::server_native::source::ChannelContext,
+    ) -> bool {
+        match &self.judge {
+            Some(judge) => judge.allows().await,
+            None => src.revalidate_read(pv_name, ctx.clone()).await.is_some(),
+        }
+    }
+
     /// Whether read access holds with the gate at `at`, checked again only
     /// when the gate moved since the last check.
     async fn holds_at(
@@ -3746,7 +3761,7 @@ impl ReadRight {
         if at == self.checked_at {
             return true;
         }
-        if src.revalidate_read(pv_name, ctx.clone()).await.is_none() {
+        if !self.allowed(src, pv_name, ctx).await {
             return false;
         }
         self.checked_at = at;
@@ -3764,7 +3779,7 @@ impl ReadRight {
         use crate::server_native::source::RightsChanges;
         match self.changes {
             RightsChanges::InStream { stale_check } => {
-                !stale_check || src.revalidate_read(pv_name, ctx.clone()).await.is_some()
+                !stale_check || self.allowed(src, pv_name, ctx).await
             }
             RightsChanges::Polled => {
                 let at = src.access_gate().acl_version();
@@ -3784,7 +3799,7 @@ impl ReadRight {
     ) -> bool {
         use crate::server_native::source::RightsChanges;
         if rights_changed {
-            return src.revalidate_read(pv_name, ctx.clone()).await.is_some();
+            return self.allowed(src, pv_name, ctx).await;
         }
         match self.changes {
             RightsChanges::InStream { .. } => true,
@@ -4111,12 +4126,14 @@ async fn raw_monitor(
         initial,
         updates: rx_raw,
         rights,
+        judge,
         taken,
         ..
     } = opening;
     let mut right = ReadRight {
         checked_at,
         changes: *rights,
+        judge: judge.take(),
     };
     // Revalidate ACL before seeding (a reload between subscribe and here
     // could flip to NoAccess). Unlike the source-close FINISH in the loop
@@ -4269,6 +4286,7 @@ async fn decoded_monitor(
         updates: rx,
         on_start,
         rights,
+        judge,
         taken,
     } = opening;
     let &MonitorEnv {
@@ -4292,6 +4310,7 @@ async fn decoded_monitor(
     let mut right = ReadRight {
         checked_at,
         changes: *rights,
+        judge: judge.take(),
     };
     rx.report_into(mon_stat);
     // The first application runs here, before the loop, so a STOP that
@@ -23085,6 +23104,7 @@ mod tests {
                     },
                 )),
                 rights: crate::server_native::source::RightsChanges::Polled,
+                judge: None,
             }))
         }
     }
@@ -23206,6 +23226,7 @@ mod tests {
                 updates: updates.into(),
                 on_start: None,
                 rights: crate::server_native::source::RightsChanges::Polled,
+                judge: None,
             }))
         }
     }

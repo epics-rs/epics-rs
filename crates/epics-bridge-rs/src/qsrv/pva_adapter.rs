@@ -104,21 +104,6 @@ struct CachedChannel {
     channel: Arc<super::group::GroupChannel>,
 }
 
-/// The channel [`cached_channel`] kept for `ctx`'s peer, and the generation of
-/// the groups it was made from.
-fn kept_channel(
-    cache: &ChannelCache,
-    name: &[u8],
-    ctx: &epics_pva_rs::server_native::source::ChannelContext,
-) -> Option<(u64, Arc<super::group::GroupChannel>)> {
-    cache
-        .lock()
-        .get(&ctx.peer)
-        .and_then(|m| m.get(name))
-        .filter(|e| Arc::ptr_eq(&e.creds, &ctx.creds))
-        .map(|e| (e.generation, e.channel.clone()))
-}
-
 /// Resolve `name` through the per-peer cache (see
 /// [`QsrvPvStore::channel_cache`] for the freshness guards). A free fn
 /// over the captured `Arc`s so the `impl Future + Send` trait methods
@@ -130,9 +115,13 @@ async fn cached_channel(
     ctx: &epics_pva_rs::server_native::source::ChannelContext,
 ) -> crate::BridgeResult<Arc<super::group::GroupChannel>> {
     let generation = provider.group_generation();
-    if let Some((made_at, hit)) = kept_channel(cache, name, ctx)
-        && made_at == generation
-    {
+    let hit = cache
+        .lock()
+        .get(&ctx.peer)
+        .and_then(|m| m.get(name))
+        .filter(|e| e.generation == generation && Arc::ptr_eq(&e.creds, &ctx.creds))
+        .map(|e| e.channel.clone());
+    if let Some(hit) = hit {
         return Ok(hit);
     }
     let channel = Arc::new(
@@ -240,7 +229,7 @@ async fn read_marks(
     Some(super::pvif::narrow_enum_value_leaves(paths, root))
 }
 
-/// resolve a started monitor for a read-authorized PV.
+/// resolve a started monitor for a read-authorized PV, and the group it serves.
 /// Factored out of `subscribe_checked` so `subscribe_checked_opts_marked`
 /// (which carries the `+trigger` marked set to the wire) reuses the
 /// exact same channel / DBE / queue-depth resolution.
@@ -250,7 +239,7 @@ async fn open_monitor(
     checked: epics_pva_rs::server_native::source::AccessChecked,
     ctx: epics_pva_rs::server_native::source::ChannelContext,
     opts: epics_pva_rs::server_native::MonitorOptions,
-) -> Option<super::group::GroupMonitor> {
+) -> Option<(Arc<super::group::GroupChannel>, super::group::GroupMonitor)> {
     if !checked.allows_read() {
         return None;
     }
@@ -283,7 +272,7 @@ async fn open_monitor(
         }
         return None;
     }
-    Some(monitor)
+    Some((group, monitor))
 }
 
 /// Spawn the forward task that drains a started DB/group monitor's
@@ -353,18 +342,13 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         ctx: epics_pva_rs::server_native::source::ChannelContext,
     ) -> Option<epics_pva_rs::server_native::source::AccessChecked> {
         let creds = ctx_to_creds(&ctx);
-        // Of whatever generation: an open monitor serves the group it was
-        // opened on. Not cached on a miss: the channel may have closed meanwhile.
-        let channel = match kept_channel(&self.channel_cache, pv_name, &ctx) {
-            Some((_, kept)) => kept,
-            None => Arc::new(
-                self.provider
-                    .create_group_channel_with_creds(pv_name, creds.clone())
-                    .await
-                    .ok()?,
-            ),
-        };
-        if !channel.may_read().await {
+        // Not cached: the channel may have closed meanwhile.
+        let group = self
+            .provider
+            .create_group_channel_with_creds(pv_name, creds.clone())
+            .await
+            .ok()?;
+        if !group.may_read().await {
             return None;
         }
         let checked = self
@@ -657,7 +641,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             // No `MonitorOptions` on this legacy entry — nothing was
             // negotiated, so the source sees the per-op defaults (pvxs
             // `MonitorOp::limit = 4u`).
-            let mut monitor = open_monitor(
+            let (_, mut monitor) = open_monitor(
                 provider,
                 cache,
                 checked,
@@ -713,7 +697,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         let reactor = self.reactor.clone();
         let cache = self.channel_cache.clone();
         async move {
-            let monitor = open_monitor(provider, cache, checked, ctx, opts).await?;
+            let (_, monitor) = open_monitor(provider, cache, checked, ctx, opts).await?;
             Some(spawn_db_monitor_updates(&reactor, monitor).into())
         }
     }
@@ -740,7 +724,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         let provider_seed = self.provider.clone();
         let cache = self.channel_cache.clone();
         async move {
-            let Some(mut monitor) =
+            let Some((group, mut monitor)) =
                 open_monitor(provider, cache, checked.clone(), ctx.clone(), opts).await
             else {
                 return Ok(None);
@@ -796,12 +780,17 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                     }
                 }
             });
+            let judge = epics_pva_rs::server_native::source::ReadJudge::new(move || {
+                let group = group.clone();
+                async move { group.may_read().await }
+            });
             Ok(Some(
                 epics_pva_rs::server_native::source::SubscriptionSeed {
                     initial,
                     updates: epics_pva_rs::server_native::source::MonitorStream::Ring(updates),
                     on_start: Some(gate),
                     rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
+                    judge: Some(judge),
                 },
             ))
         }

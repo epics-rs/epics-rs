@@ -637,7 +637,8 @@ impl MonitorPoll {
 ///
 /// Corresponds to C++ `pva::Monitor` / `BaseMonitor`.
 pub trait PvaMonitor: Send + Sync {
-    /// Wait for the next update. Returns `None` when the monitor is closed.
+    /// Wait for the next update. Returns `None` when the monitor is closed:
+    /// stopped, or stopped here because the client may no longer read it.
     fn poll(&mut self) -> impl std::future::Future<Output = Option<MonitorPoll>> + Send;
 
     /// Start the monitor (begin receiving events).

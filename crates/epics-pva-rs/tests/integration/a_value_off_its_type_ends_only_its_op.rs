@@ -70,6 +70,7 @@ impl Off {
             updates,
             on_start: None,
             rights: RightsChanges::Polled,
+            judge: None,
         }
     }
 }

@@ -251,15 +251,10 @@ impl EventDelivery for MemberDelivery {
         // event reads only metadata (`groupsource.cpp:338-340`, `:375-377`).
         let log =
             matches!(self.kind, MemberEventKind::Value).then_some((self.member_index, &event));
-        let value = match group.group_channel.read_group_logged(log).await {
+        let value = match group.group_channel.read_group_unjudged(log).await {
             Ok(v) => v,
             Err(e) => {
                 group.keep(marked);
-                if !group.group_channel.may_read().await {
-                    // The server asks for the right again and ends the monitor.
-                    group.updates.post(MonitorUpdate::rights_change(), false);
-                    return;
-                }
                 // pvxs wraps each group refresh in a try/catch that logs and
                 // returns from the callback WITHOUT posting, leaving the
                 // subscription alive (`groupsource.cpp:350-352`).
@@ -662,68 +657,148 @@ mod tests {
         wait_drain_stopped(&pump).await;
     }
 
-    /// Allows a read exactly while the flag is set.
-    struct Door(std::sync::atomic::AtomicBool);
+    /// What the policy says of a read just now.
+    enum Door {
+        Open,
+        Shut,
+        Asks,
+    }
 
     #[async_trait::async_trait]
-    impl crate::qsrv::provider::AccessControl for Door {
+    impl crate::qsrv::provider::AccessControl for parking_lot::Mutex<Door> {
         async fn can_read(&self, _channel: &[u8], _user: &[u8], _host: &str) -> bool {
-            self.0.load(std::sync::atomic::Ordering::SeqCst)
+            let may = match *self.lock() {
+                Door::Open => Some(true),
+                Door::Shut => Some(false),
+                Door::Asks => None,
+            };
+            match may {
+                Some(may) => may,
+                None => std::future::pending().await,
+            }
         }
+    }
+
+    /// The right at the hand-over decides, not the one at the post.
+    #[tokio::test]
+    async fn poll_hands_on_what_may_be_read_when_it_is_taken() {
+        use crate::qsrv::provider::AccessContext;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::pvdata::ScalarValue;
+        use std::task::{Context, Waker};
+
+        let (db, def) = one_member_group("TR:G", "TR:a").await;
+        let door = Arc::new(parking_lot::Mutex::new(Door::Open));
+        let pump = GroupPump::new();
+        let mut mon = GroupMonitor::new(db.clone(), def)
+            .with_access(AccessContext::anonymous(door.clone()))
+            .with_pump(pump.clone());
+        let post = async |v| {
+            db.put_record_field_from_ca("TR:a", "VAL", EpicsValue::Double(v))
+                .await
+                .unwrap();
+            db.events_delivered().await;
+        };
+        let next = async |mon: &mut GroupMonitor| {
+            let polled = tokio::time::timeout(fact_budget::FACT_BUDGET, mon.poll())
+                .await
+                .expect("an update or the end")?;
+            match polled.value.get_field("v") {
+                Some(PvField::Scalar(ScalarValue::Double(v))) => Some(*v),
+                other => panic!("{other:?}"),
+            }
+        };
+        mon.start().await.expect("start");
+
+        *door.lock() = Door::Shut;
+        post(2.0).await;
+        *door.lock() = Door::Open;
+        assert_eq!(next(&mut mon).await, Some(2.0));
+
+        post(3.0).await;
+        *door.lock() = Door::Asks;
+        assert!(
+            std::pin::pin!(mon.poll())
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        *door.lock() = Door::Open;
+        assert_eq!(next(&mut mon).await, Some(3.0));
+
+        post(4.0).await;
+        *door.lock() = Door::Shut;
+        assert_eq!(next(&mut mon).await, None);
+        wait_drain_stopped(&pump).await;
+        assert!(mon.start().await.is_err());
+        *door.lock() = Door::Open;
+        assert_eq!(next(&mut mon).await, None);
+        mon.start().await.expect("start again");
+        post(5.0).await;
+        assert_eq!(next(&mut mon).await, Some(5.0));
+
+        mon.stop().await;
+        wait_drain_stopped(&pump).await;
+    }
+
+    async fn deliver_value(group: &Arc<GroupDelivery>, member_index: usize) {
+        use epics_base_rs::server::snapshot::Snapshot;
+        use epics_base_rs::types::EpicsValue;
+
+        let one = Snapshot::new(EpicsValue::Double(1.0), 0, 0, std::time::SystemTime::now());
+        let post = MonitorEvent::post_log(&one, 0, EventMask::VALUE | EventMask::ALARM);
+        let member = MemberDelivery {
+            group: group.clone(),
+            member_index,
+            kind: MemberEventKind::Value,
+        };
+        member.deliver(post).await
     }
 
     /// The leaves of an event whose group read failed go out with the next
     /// post, before the first one and after it, as pvxs keeps them marked in
     /// `currentValue` until it posts (`groupsource.cpp:243-280`).
-    #[tokio::test]
+    #[epics_base_rs::epics_test]
     async fn a_failed_group_read_leaves_its_marks_to_the_next_post() {
-        use crate::qsrv::provider::AccessContext;
-
         let db = Arc::new(PvDatabase::new());
-        for rec in ["TK:a", "TK:b"] {
+        let add = async |rec| {
             db.add_record(rec, Box::new(AiRecord::new(1.0)))
                 .await
-                .unwrap();
-        }
+                .unwrap()
+        };
+        add("TK:a").await;
         let cfg = r#"{ "TK:G": {
             "a": {"+channel": "TK:a.VAL", "+type": "plain"},
             "b": {"+channel": "TK:b.VAL", "+type": "plain"}
         } }"#;
         let def = parse_group_config(cfg).unwrap().pop().unwrap();
-        let door = Arc::new(Door(true.into()));
-        let open = |on| door.0.store(on, std::sync::atomic::Ordering::SeqCst);
-        let pump = GroupPump::new();
-        let mut mon = GroupMonitor::new(db.clone(), def)
-            .with_access(AccessContext::anonymous(door.clone()))
-            .with_pump(pump.clone());
-        mon.start().await.expect("start");
-        let mut ring = mon.take_updates().expect("the ring");
-        let marks = |update: MonitorUpdate| {
-            let mut marks = update.marked.expect("a marked update").into_vec();
+        let (updates, mut ring) = epics_pva_rs::server_native::MonitorRing::bounded(4);
+        let group = Arc::new(GroupDelivery::new(
+            def.clone(),
+            vec![PropertySupport::default(); 2],
+            GroupChannel::new(db.clone(), def),
+            updates,
+        ));
+        let marks = |update: Option<MonitorUpdate>| {
+            let mut marks = update?.marked.expect("a marked update").into_vec();
             marks.retain(|m| m == "a" || m == "b");
-            marks
+            Some(marks.join(" "))
         };
 
-        open(false);
-        for h in mon.activation_handles() {
-            h.enable(&db).await;
-        }
-        assert!(ring.recv().await.expect("ring open").rights_changed);
-        open(true);
-        post_value(&db, "TK:a");
-        assert_eq!(marks(ring.recv().await.expect("ring open")), ["a", "b"]);
+        deliver_value(&group, 0).await;
+        deliver_value(&group, 1).await;
+        assert_eq!(marks(ring.try_recv().ok()), None);
+        add("TK:b").await;
+        deliver_value(&group, 0).await;
+        assert_eq!(marks(ring.try_recv().ok()).as_deref(), Some("a b"));
 
-        open(false);
-        post_value(&db, "TK:a");
-        assert!(ring.recv().await.expect("ring open").rights_changed);
-        open(true);
-        post_value(&db, "TK:b");
-        assert_eq!(marks(ring.recv().await.expect("ring open")), ["a", "b"]);
-        post_value(&db, "TK:b");
-        assert_eq!(marks(ring.recv().await.expect("ring open")), ["b"]);
-
-        drop(mon);
-        wait_drain_stopped(&pump).await;
+        assert!(db.remove_record("TK:b").await);
+        deliver_value(&group, 0).await;
+        assert_eq!(marks(ring.try_recv().ok()), None);
+        add("TK:b").await;
+        deliver_value(&group, 1).await;
+        assert_eq!(marks(ring.try_recv().ok()).as_deref(), Some("a b"));
+        deliver_value(&group, 1).await;
+        assert_eq!(marks(ring.try_recv().ok()).as_deref(), Some("b"));
     }
 
     /// Until every member has delivered, the marks of the others' posts wait
@@ -731,8 +806,6 @@ mod tests {
     /// (`groupsource.cpp:243-280`), so what waits is bounded by the group.
     #[tokio::test]
     async fn a_member_that_never_delivers_lets_no_marks_pile_up() {
-        use epics_base_rs::server::snapshot::Snapshot;
-        use epics_base_rs::types::EpicsValue;
         use epics_pva_rs::server_native::MonitorRing;
 
         let db = Arc::new(PvDatabase::new());
@@ -754,25 +827,15 @@ mod tests {
             GroupChannel::new(db.clone(), def),
             updates,
         ));
-        let deliver = async |member_index| {
-            let one = Snapshot::new(EpicsValue::Double(1.0), 0, 0, std::time::SystemTime::now());
-            let post = MonitorEvent::post_log(&one, 0, EventMask::VALUE | EventMask::ALARM);
-            let member = MemberDelivery {
-                group: group.clone(),
-                member_index,
-                kind: MemberEventKind::Value,
-            };
-            member.deliver(post).await
-        };
-        deliver(0).await;
-        deliver(1).await;
+        deliver_value(&group, 0).await;
+        deliver_value(&group, 1).await;
         let waiting = group.unposted.lock().marked.len();
         for post in 0..10_000 {
-            deliver(post % 2).await;
+            deliver_value(&group, post % 2).await;
         }
         assert_eq!(group.unposted.lock().marked.len(), waiting);
 
-        deliver(2).await;
+        deliver_value(&group, 2).await;
         let mut marks = ring.recv().await.unwrap().marked.unwrap().into_vec();
         marks.sort_unstable();
         assert_eq!(

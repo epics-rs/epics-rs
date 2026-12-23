@@ -558,8 +558,9 @@ mod tests {
             );
             let plugin = Self { handle };
             let params = plugin.handle.ndarray_params;
+            let dir = std::env::temp_dir();
             for (reason, value) in [
-                (params.file_path, "/tmp/"),
+                (params.file_path, dir.to_str().unwrap()),
                 (params.file_name, "f"),
                 (params.file_template, "%s%s"),
             ] {

@@ -28,6 +28,14 @@ struct Ioc {
 }
 
 impl Ioc {
+    fn of(child: own_process::Child) -> Self {
+        let mut running = child.spawn();
+        Ioc {
+            pid: running.process().id(),
+            running: Some(running),
+        }
+    }
+
     fn process(&mut self) -> &mut std::process::Child {
         self.running.as_mut().expect("the child IOC runs").process()
     }
@@ -58,11 +66,7 @@ fn spawn_child(test: &str, ignore: Option<i32>) -> Ioc {
             });
         }
     }
-    let mut running = child.spawn();
-    Ioc {
-        pid: running.process().id(),
-        running: Some(running),
-    }
+    Ioc::of(child)
 }
 
 /// The child's stdout and stderr lines, once iocInit is done.
@@ -229,4 +233,190 @@ async fn an_inherited_sig_ign_sigterm_is_kept() {
         libc::SIGTERM,
         libc::SIGINT,
     );
+}
+
+/// The signals an application goes by are those that come once it has begun:
+/// one that a server run before it in the process has answered is over, and
+/// the next one ends the IOC wherever its script is, before or after `iocInit`.
+/// A server leaves its handler behind, so only the application can end it then.
+mod after_one_a_server_answered {
+    use super::*;
+
+    use epics_base_rs::server::ioc_app::IocInitDecision;
+    use epics_base_rs::server::iocsh::registry::{
+        ArgDesc, ArgType, ArgValue, CommandDef, CommandOutcome,
+    };
+    use std::future::Future as _;
+    use std::path::{Path, PathBuf};
+
+    const DIR: &str = "IOC_SIGNAL_EXIT_DIR";
+    /// The signal answered before the IOC; none if absent.
+    const ANSWERED: &str = "IOC_SIGNAL_EXIT_ANSWERED";
+    /// What softMain does after a script that has no `iocInit`.
+    const TAIL: &str = "IOC_SIGNAL_EXIT_TAIL";
+
+    /// `name FILE`: makes FILE, then does `then` with the directory.
+    fn command(dir: &Path, name: &str, then: impl Fn(&Path) + Send + Sync + 'static) -> CommandDef {
+        let dir = dir.to_path_buf();
+        let file = ArgDesc {
+            name: "file",
+            arg_type: ArgType::String,
+        };
+        CommandDef::new(name, vec![file], "", move |args: &[ArgValue], _ctx: &_| {
+            let ArgValue::String(file) = &args[0] else {
+                panic!("one string argument");
+            };
+            let file = dir.join(String::from_utf8_lossy(file.as_ref()).as_ref());
+            std::fs::write(file, "").unwrap();
+            then(&dir);
+            Ok(CommandOutcome::Continue)
+        })
+    }
+
+    fn until(what: &str, mut holds: impl FnMut() -> bool) {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while !holds() {
+            assert!(Instant::now() < deadline, "never: {what}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// A server's `run`, as far as a signal goes: it ends by `sig` and the
+    /// process goes on.
+    async fn a_server_ends_by(sig: i32) {
+        use epics_base_rs::server::shutdown_signal::{ShutdownSignal, recv};
+        let sig = [ShutdownSignal::Terminate, ShutdownSignal::Interrupt]
+            .into_iter()
+            .find(|known| known.number() == sig)
+            .unwrap();
+        let mut run = std::pin::pin!(recv(sig));
+        std::future::poll_fn(|cx| {
+            assert!(run.as_mut().poll(cx).is_pending(), "no signal yet");
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // SAFETY: `raise` has no preconditions.
+        assert_eq!(unsafe { libc::raise(sig.number()) }, 0);
+        run.await;
+    }
+
+    fn ioc(dir: &Path) -> IocApplication {
+        let script = dir.join("st.cmd");
+        IocApplication::new()
+            .port(0)
+            .startup_script(script.to_str().unwrap())
+            .register_startup_command(command(dir, "make", |_| {}))
+            .register_startup_command(command(dir, "makeAndHold", |dir| {
+                until("the exit callbacks let the line go", || {
+                    dir.join("go").exists()
+                })
+            }))
+    }
+
+    async fn answer_the_first() {
+        if let Ok(sig) = std::env::var(ANSWERED) {
+            a_server_ends_by(sig.parse().unwrap()).await;
+        }
+    }
+
+    fn child(test: &str, dir: &Path, script: &[&str], answered: Option<i32>) -> own_process::Child {
+        std::fs::write(dir.join("st.cmd"), script.join("\n") + "\n").unwrap();
+        let name = format!("ioc_signal_exit::after_one_a_server_answered::{test}");
+        let mut child = own_process::Child::new(&name);
+        let command = child.command().env(DIR, dir).stdin(Stdio::piped());
+        if let Some(sig) = answered {
+            command.env(ANSWERED, sig.to_string());
+        }
+        child
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn an_ioc_runs_its_script_and_ends_by_the_next() {
+        const TEST: &str = "an_ioc_runs_its_script_and_ends_by_the_next";
+        if own_process::is_child() {
+            let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+            answer_the_first().await;
+            let last = dir.clone();
+            epics_base_rs::runtime::exit::at_exit("the line under way ends", move || {
+                std::fs::write(last.join("go"), "").unwrap();
+                // absence-window: a shell that is held shows nothing to wait for.
+                std::thread::sleep(Duration::from_millis(300));
+            });
+            let ioc = ioc(&dir);
+            let ioc = match std::env::var(TAIL) {
+                Ok(tail) => ioc.before_ioc_init(move || IocInitDecision::skip(tail == "prompt")),
+                Err(_) => ioc,
+            };
+            ioc.run(|_config| async {
+                epics_base_rs::server::db_server::announce_serving("probe");
+                std::future::pending().await
+            })
+            .await
+            .unwrap();
+            unreachable!("nothing ends the runner or the prompt");
+        }
+        let after_ioc_init = &["iocInit", "make ran", "makeAndHold begun", "make further"][..];
+        let before_ioc_init = &["make ran", "makeAndHold begun", "make further", "iocInit"];
+        let no_ioc_init = &["make ran", "make begun"];
+        std::thread::scope(|all| {
+            for sig in [libc::SIGTERM, libc::SIGINT] {
+                for answered in [None, Some(sig)] {
+                    if answered.is_some() && !cfg!(tokio_backend) {
+                        continue;
+                    }
+                    for (script, tail) in [
+                        (after_ioc_init, None),
+                        (before_ioc_init, None),
+                        (no_ioc_init, Some("prompt")),
+                        (no_ioc_init, Some("spin")),
+                    ] {
+                        all.spawn(move || {
+                            let case = format!("{sig} after {answered:?}, {script:?}, {tail:?}");
+                            let dir = tempfile::tempdir().unwrap();
+                            let made = |file: &str| dir.path().join(file).exists();
+                            let mut child = child(TEST, dir.path(), script, answered);
+                            if let Some(tail) = tail {
+                                child.command().env(TAIL, tail);
+                            }
+                            let mut ioc = Ioc::of(child);
+                            until(&format!("{case}: the script runs"), || made("begun"));
+                            assert!(made("ran"), "{case}");
+                            kill(&ioc, sig);
+                            let ended = ended(&mut ioc, fact_budget::FACT_BUDGET)
+                                .unwrap_or_else(|| panic!("{case}: the IOC outlived it"));
+                            assert_eq!(ended.signal(), Some(sig), "{case}: {ended:?}");
+                            assert!(!made("further"), "{case}: a line ran after it");
+                        });
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(tokio_backend)]
+    #[epics_base_rs::epics_test]
+    async fn an_ioc_that_ends_by_itself_returns() {
+        const TEST: &str = "an_ioc_that_ends_by_itself_returns";
+        if own_process::is_child() {
+            let dir = PathBuf::from(std::env::var_os(DIR).unwrap());
+            answer_the_first().await;
+            ioc(&dir)
+                .run(|_config| async {
+                    epics_base_rs::server::db_server::announce_serving("probe");
+                    Ok(())
+                })
+                .await
+                .unwrap();
+            return std::fs::write(dir.join("returned"), "").unwrap();
+        }
+        for sig in [libc::SIGTERM, libc::SIGINT] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut ioc = Ioc::of(child(TEST, dir.path(), &["iocInit", "make ran"], Some(sig)));
+            let ended = ended(&mut ioc, fact_budget::FACT_BUDGET).expect("the IOC never ended");
+            assert_eq!(ended.code(), Some(0), "after {sig}: {ended:?}");
+            for file in ["ran", "returned"] {
+                assert!(dir.path().join(file).exists(), "after {sig}: {file}");
+            }
+        }
+    }
 }

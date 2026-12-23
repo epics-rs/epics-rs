@@ -33,6 +33,7 @@ use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 use crate::server::database::PvDatabase;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
+use crate::server::shutdown_signal::ApplicationSignals;
 use crate::server::{DeviceSupportFactory, access_security, autosave};
 use autosave::startup::AutosaveStartupConfig;
 
@@ -1141,6 +1142,7 @@ fn soft_main_to_ioc_init(
     startup_lines: &[String],
     startup_script: Option<&str>,
     ioc_init_gate: Option<Box<dyn FnOnce() -> IocInitDecision + Send>>,
+    signals: Arc<ApplicationSignals>,
 ) -> SoftMainEnd {
     // One shell for the queued lines and the script because C uses one iocsh
     // context too: a `dbLoadRecords` from `-d` and one from the script are
@@ -1148,7 +1150,7 @@ fn soft_main_to_ioc_init(
     // must be visible to the script exactly as it is to a later script line.
     let has_script = startup_script.is_some();
     if has_script || !startup_lines.is_empty() {
-        let shell = iocsh::IocShell::of_the_application(db, bridge.clone());
+        let shell = iocsh::IocShell::of_the_application(db, bridge.clone(), signals.clone());
         let ended = run_startup_phase(&shell, startup_lines, startup_script);
         shell.hold_once_told_to_stop();
         if let Err(e) = ended {
@@ -1192,7 +1194,7 @@ fn soft_main_to_ioc_init(
             )) {
                 Err(e) => return SoftMainEnd::Failed(e.into()),
                 Ok(BuildOutcome::Built(built)) => {
-                    run_and_drain(built, &bridge, None);
+                    run_and_drain(built, &bridge, IocInitBy::SoftMain(signals));
                     match take_lifecycle() {
                         Some(IocLifecycle::Running(running)) => Ok(running),
                         _ => unreachable!(
@@ -1379,47 +1381,24 @@ struct RunnerStop {
     gone: crate::runtime::sync::oneshot::Receiver<crate::runtime::sync::oneshot::Receiver<()>>,
 }
 
-/// Resolves once a SIGTERM or SIGINT that arrived after [`BuiltIoc::run`]
-/// began to start the runner has stopped it, also while a script or prompt is
-/// in its `iocInit` or goes on after it. With no runner it resolves on one that
-/// arrives once `prompt` is sent, for the prompt [`run_uninitialized_tail`]
-/// opens: a death by a signal gives the terminal back only from the exit
-/// callbacks. One that arrives earlier ends the process as it ends a C IOC.
+/// Resolves once a signal of the application's has stopped the runner, also
+/// while a script or prompt is in its `iocInit` or goes on after it, or has
+/// kept it from starting. It waits from the application's beginning, for a
+/// signal that another server in this process catches; without one, a signal
+/// ends the process as it ends a C IOC until the runner or the prompt of
+/// [`run_uninitialized_tail`] is about to start. There it is caught, because a
+/// death by a signal gives the terminal back only from the exit callbacks.
 async fn told_to_stop(
-    starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>,
-    prompt: crate::runtime::sync::oneshot::Receiver<()>,
+    signals: &ApplicationSignals,
+    mut starting: crate::runtime::sync::oneshot::Receiver<RunnerStop>,
 ) -> RunOutcome {
-    use super::shutdown_signal::{ShutdownSignal, recv};
-    async fn told() {
-        tokio::select! {
-            biased;
-            () = recv(ShutdownSignal::Interrupt) => {}
-            () = recv(ShutdownSignal::Terminate) => {}
-        }
-        tracing::debug!(
-            target: "epics_base_rs::ioc_app",
-            signal = ?super::shutdown_signal::received(),
-            "shutting down IOC"
-        );
-    }
-    let runner = async {
-        match starting.await {
-            Ok(runner) => runner,
-            Err(_) => std::future::pending().await,
-        }
+    let signal = signals.told().await;
+    tracing::debug!(target: "epics_base_rs::ioc_app", ?signal, "shutting down IOC");
+    // From here on the runner has either started or never will.
+    starting.close();
+    let Ok(RunnerStop { stop, mut gone }) = starting.try_recv() else {
+        return RunOutcome::NeverInitialised;
     };
-    let told_at_prompt = async {
-        match prompt.await {
-            Ok(()) => told().await,
-            Err(_) => std::future::pending().await,
-        }
-    };
-    let RunnerStop { stop, mut gone } = tokio::select! {
-        biased;
-        runner = runner => runner,
-        () = told_at_prompt => return RunOutcome::NeverInitialised,
-    };
-    told().await;
     let _ = stop.send(());
     if let Ok(gone) = gone.try_recv() {
         let _ = gone.await;
@@ -2236,7 +2215,7 @@ pub(crate) async fn build_without_application(db: &Arc<PvDatabase>, out: impl Fn
 pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContext) -> bool {
     match take_lifecycle() {
         Some(IocLifecycle::Built(built)) => {
-            run_and_drain(built, ctx.bridge(), Some(ctx));
+            run_and_drain(built, ctx.bridge(), IocInitBy::Line(ctx));
             return true;
         }
         Some(other) => put_lifecycle(other),
@@ -2245,8 +2224,16 @@ pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContex
     if ioc_run() != 0 {
         return false;
     }
-    run_after_ioc_running(ctx.db(), ctx.bridge(), Some(ctx));
+    run_after_ioc_running(ctx.db(), ctx.bridge(), IocInitBy::Line(ctx));
     true
+}
+
+/// What ran the `iocInit` that a run's queued lines follow.
+enum IocInitBy<'a> {
+    /// A shell's `iocInit` line.
+    Line(&'a crate::server::iocsh::registry::CommandContext),
+    /// softMain's own `iocInit()`, in the application of these signals.
+    SoftMain(Arc<ApplicationSignals>),
 }
 
 /// C `iocRun` from `iocBuilt`, through to the end of the
@@ -2254,12 +2241,10 @@ pub(crate) fn run_from_shell(ctx: &crate::server::iocsh::registry::CommandContex
 /// queued lines (`afterIocRunning.c:38-56`). The lines run after the run's
 /// `block_on` has returned, because each blocks on the runtime itself, and
 /// with the lifecycle already `Running`, as C's `iocState` is by then.
-/// `caller` is the shell whose `iocInit` line this is, `None` for softMain's
-/// own `iocInit()`.
 fn run_and_drain(
     built: Box<BuiltIoc>,
     bridge: &crate::runtime::task::BlockingBridge,
-    caller: Option<&crate::server::iocsh::registry::CommandContext>,
+    caller: IocInitBy<'_>,
 ) {
     let db = built.db.clone();
     put_lifecycle(IocLifecycle::Running(bridge.block_on(built.run())));
@@ -2271,24 +2256,26 @@ fn run_and_drain(
 /// same command table every other shell does, so a site-specific name like
 /// `motorReport` is addressable from the queue with no re-registration.
 ///
-/// The lines write where `caller`'s `iocInit` line writes, redirect and all,
+/// The lines write where the `iocInit` line writes, redirect and all,
 /// since C runs them on that thread. The hook's echoes are plain `printf`s,
 /// and no epicsStdio.h reaches `afterIocRunning.c`, so no redirect takes them.
 fn run_after_ioc_running(
     db: &Arc<PvDatabase>,
     bridge: &crate::runtime::task::BlockingBridge,
-    caller: Option<&crate::server::iocsh::registry::CommandContext>,
+    caller: IocInitBy<'_>,
 ) {
     use crate::runtime::log::{ANSI_ESC_GREEN, ANSI_ESC_RESET, ERL_ERROR};
-    let out = |line: &[u8]| match caller {
-        Some(ctx) => ctx.console_println_bytes(line),
-        None => stdout_line(line),
+    let out = |line: &[u8]| match &caller {
+        IocInitBy::Line(ctx) => ctx.console_println_bytes(line),
+        IocInitBy::SoftMain(_) => stdout_line(line),
     };
     let mut shell = None;
     db.drain_after_ioc_running(|line| {
-        let shell = shell.get_or_insert_with(|| match caller {
-            Some(ctx) => iocsh::IocShell::nested_in(ctx),
-            None => iocsh::IocShell::of_the_application(db.clone(), bridge.clone()),
+        let shell = shell.get_or_insert_with(|| match &caller {
+            IocInitBy::Line(ctx) => iocsh::IocShell::nested_in(ctx),
+            IocInitBy::SoftMain(signals) => {
+                iocsh::IocShell::of_the_application(db.clone(), bridge.clone(), signals.clone())
+            }
         });
         shell.hold_once_told_to_stop();
         out(&[
@@ -2296,9 +2283,9 @@ fn run_after_ioc_running(
             &line,
         ]
         .concat());
-        let outcome = match caller {
-            Some(ctx) => shell.nested_iocsh_cmd(ctx, &line),
-            None => shell.iocsh_cmd(&line),
+        let outcome = match &caller {
+            IocInitBy::Line(ctx) => shell.nested_iocsh_cmd(ctx, &line),
+            IocInitBy::SoftMain(_) => shell.iocsh_cmd(&line),
         };
         // C's non-zero `iocshCmd`: the line's own diagnostic is already out.
         if !matches!(
@@ -3018,13 +3005,16 @@ impl IocApplication {
         F: FnOnce(IocRunConfig) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = CaResult<()>> + Send + 'static,
     {
-        super::shutdown_signal::set_application_owns();
-        let result = self.run_to_completion(protocol_runner).await;
+        let signals = Arc::new(ApplicationSignals::begin());
+        let result = self.run_to_completion(protocol_runner, &signals).await;
         crate::runtime::exit::call_at_exits();
         if crate::runtime::exit::exiting() {
             std::future::pending::<()>().await;
         }
-        super::shutdown_signal::exit_if_received();
+        #[cfg(unix)]
+        if let Some(sig) = signals.ends_by() {
+            super::shutdown_signal::exit_by(sig);
+        }
         result
     }
 
@@ -3034,6 +3024,7 @@ impl IocApplication {
     async fn run_to_completion<F, Fut>(
         self,
         protocol_runner: F,
+        signals: &Arc<ApplicationSignals>,
     ) -> Result<RunOutcome, IocRunFailure>
     where
         F: FnOnce(IocRunConfig) -> Fut + Send + 'static,
@@ -3142,8 +3133,7 @@ impl IocApplication {
         // `IocInitDecision::run` — or having no script at all — builds.
         let (cannot_proceed_tx, mut cannot_proceed_rx) = crate::runtime::sync::oneshot::channel();
         let (starting, started) = crate::runtime::sync::oneshot::channel();
-        let (prompt, at_prompt) = crate::runtime::sync::oneshot::channel();
-        let told = told_to_stop(started, at_prompt);
+        let told = told_to_stop(signals, started);
         tokio::pin!(told);
         arm_build(
             IocBuild {
@@ -3174,7 +3164,7 @@ impl IocApplication {
             cannot_proceed_tx,
         );
         // Ahead of `_armed`, so it closes after the runner is gone.
-        let _prompt = iocsh::SoftMainPromptSpan::open().map_err(|e| {
+        let _prompt = iocsh::SoftMainPromptSpan::open(signals.clone()).map_err(|e| {
             CaError::InvalidValue(format!("could not start the _main_ thread: {e}"))
         })?;
         // From here the static can hold a running IOC, and a running IOC owns
@@ -3191,7 +3181,7 @@ impl IocApplication {
         // `iocInit` runs have all returned. On a thread, not this task,
         // because iocsh commands `block_on`, which panics inside the runtime.
         let soft_main = {
-            let (db, bridge) = (db.clone(), bridge.clone());
+            let (db, bridge, signals) = (db.clone(), bridge.clone(), signals.clone());
             crate::runtime::task::run_on_main_thread(move || {
                 soft_main_to_ioc_init(
                     db,
@@ -3199,6 +3189,7 @@ impl IocApplication {
                     &startup_lines,
                     startup_script.as_deref(),
                     ioc_init_gate,
+                    signals,
                 )
             })
             .map_err(|e| CaError::InvalidValue(format!("could not start the _main_ thread: {e}")))?
@@ -3212,8 +3203,7 @@ impl IocApplication {
                 Some(IocLifecycle::Failed(e)) => return Err(e.into()),
                 _ => unreachable!("a shell signals only after putting its build error"),
             },
-            // The script is in its `iocInit` or past it, and goes on; the
-            // process does not.
+            // The script goes on; the process does not.
             outcome = &mut told => return Ok(outcome),
         };
         // Held as a live local across everything below: the runner is already
@@ -3227,7 +3217,6 @@ impl IocApplication {
                     use super::shutdown_signal::{ShutdownSignal, catch};
                     catch(ShutdownSignal::Terminate);
                     catch(ShutdownSignal::Interrupt);
-                    let _ = prompt.send(());
                 }
                 let ended = tokio::select! {
                     ended = run_uninitialized_tail(db, bridge, interactive, cannot_proceed_rx) => ended,

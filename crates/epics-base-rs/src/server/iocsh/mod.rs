@@ -65,6 +65,7 @@ use crate::runtime::log::{
     ANSI_ESC_BLUE, ANSI_ESC_BOLD, ANSI_ESC_RED, ANSI_ESC_RESET, ANSI_ESC_UNDERLINE,
 };
 use crate::server::database::PvDatabase;
+use crate::server::shutdown_signal::ApplicationSignals;
 use epics_libcom_rs::cfmt::CFloat;
 use registry::*;
 
@@ -348,10 +349,9 @@ impl Drop for MacroScopeGuard {
 /// every prompt the run queued inside it, however late that prompt runs.
 static MAIN_PROMPT: std::sync::Mutex<MainPrompt> = std::sync::Mutex::new(MainPrompt::NoRun);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum MainPrompt {
     NoRun,
-    Unopened,
+    Unopened(Arc<ApplicationSignals>),
     Opened,
 }
 
@@ -364,8 +364,10 @@ fn set_main_prompt(state: MainPrompt) {
 pub(crate) struct SoftMainPromptSpan(());
 
 impl SoftMainPromptSpan {
-    pub(crate) fn open() -> std::io::Result<Self> {
-        crate::runtime::task::run_on_main_thread(|| set_main_prompt(MainPrompt::Unopened))?;
+    pub(crate) fn open(application: Arc<ApplicationSignals>) -> std::io::Result<Self> {
+        crate::runtime::task::run_on_main_thread(|| {
+            set_main_prompt(MainPrompt::Unopened(application))
+        })?;
         Ok(Self(()))
     }
 }
@@ -469,18 +471,17 @@ impl IocShell {
     pub(crate) fn of_the_application(
         db: Arc<PvDatabase>,
         bridge: crate::runtime::task::BlockingBridge,
+        application: Arc<ApplicationSignals>,
     ) -> Self {
         let shell = Self::new(db, bridge);
-        shell.ctx.set_of_the_application(true);
+        shell.ctx.set_application(Some(application));
         shell
     }
 
     /// A shell for lines that belong to a command `caller`'s shell is running.
     pub(crate) fn nested_in(caller: &CommandContext) -> Self {
         let shell = Self::new(caller.db().clone(), caller.bridge().clone());
-        shell
-            .ctx
-            .set_of_the_application(caller.of_the_application());
+        shell.ctx.set_application(caller.application());
         shell
     }
 
@@ -488,7 +489,8 @@ impl IocShell {
     /// has killed the process by then, so nothing after it runs. The process
     /// ends without waiting for the thread.
     pub(crate) fn hold_once_told_to_stop(&self) {
-        if self.ctx.of_the_application() && crate::server::shutdown_signal::received().is_some() {
+        let application = self.ctx.application();
+        if application.is_some_and(|signals| signals.ends_by().is_some()) {
             crate::runtime::task::ForeverPark::begin().park()
         }
     }
@@ -1241,11 +1243,11 @@ impl IocShell {
     pub fn run_main_prompt(&self) -> Result<(), String> {
         {
             let mut prompt = MAIN_PROMPT.lock().unwrap_or_else(|e| e.into_inner());
-            match *prompt {
+            match &*prompt {
                 MainPrompt::Opened => return Ok(()),
-                MainPrompt::Unopened => {
+                MainPrompt::Unopened(application) => {
+                    self.ctx.set_application(Some(application.clone()));
                     *prompt = MainPrompt::Opened;
-                    self.ctx.set_of_the_application(true);
                 }
                 MainPrompt::NoRun => {}
             }
@@ -1370,7 +1372,7 @@ impl IocShell {
                 #[cfg(unix)]
                 let _lent = terminal::Lent::begin()?;
                 #[cfg(unix)]
-                let prompt = terminal::Prompt::new(prompt, self.ctx.of_the_application());
+                let prompt = terminal::Prompt::new(prompt, self.ctx.application().is_some());
                 Some(rl.readline(&prompt))
             });
             let Some(read) = read else {

@@ -34,6 +34,7 @@
 
 use std::sync::Arc;
 
+use epics_base_rs::server::ioc_app::{GroupFile, GroupLoadRequest};
 use epics_base_rs::server::iocsh::registry::{
     ArgDesc, ArgType, ArgValue, CommandContext, CommandDef, CommandOutcome,
 };
@@ -94,46 +95,35 @@ pub fn db_load_group_command(provider: Arc<BridgeProvider>) -> CommandDef {
                 return Ok(CommandOutcome::Continue);
             }
 
-            match apply_group_file(&provider, &filename, &macros_str) {
-                Ok(_) => Ok(CommandOutcome::Continue),
+            let request = GroupLoadRequest {
+                filename,
+                macros: macros_str,
+            };
+            match request.open().and_then(GroupFile::read) {
+                Ok(text) => {
+                    apply_group_file(&provider, &request, &text).map(|_| CommandOutcome::Continue)
+                }
                 // pvxs's bare `fprintf` plus `iocshSetError`
                 // (groupsourcehooks.cpp:47, :149-151).
-                Err(GroupFileError::Open(line)) => {
+                Err(line) => {
                     ctx.eprintln(&line);
                     Ok(CommandOutcome::Failed)
                 }
-                Err(e) => Err(e.to_string()),
             }
         },
     )
 }
 
-/// Why [`apply_group_file`] loaded nothing; pvxs treats the two apart.
-#[derive(Debug)]
-pub(crate) enum GroupFileError {
-    /// The file could not be read: `dbLoadGroup` prints and the IOC goes on
-    /// (groupsourcehooks.cpp:149-151).
-    Open(String),
-    /// The file did not parse: `loadConfigFiles` throws out of the noexcept
-    /// init hook (groupconfigprocessor.cpp:121-123, iochooks.cpp:328), so the
-    /// IOC terminates. Carries pvxs's `what()` text.
-    Parse(String),
-}
-
-impl std::fmt::Display for GroupFileError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Open(m) | Self::Parse(m) => f.write_str(m),
-        }
-    }
-}
-
-/// Apply one `dbLoadGroup(filename, macros)` to `provider`: read the file,
-/// run it through macLib **only when `macros` is non-empty** (matching
+/// Apply one `dbLoadGroup(filename, macros)` to `provider`: run the file's
+/// text through macLib **only when `macros` is non-empty** (matching
 /// pvxs's `macros[0]!='\0'` guard, groupsourcehooks.cpp:154), and merge the
 /// parsed groups into the provider under the `(filename, macros)` source
 /// identity so a later `dbLoadGroup("-file", macros)` can remove them.
 /// Returns the running group count.
+///
+/// An error is a file that did not parse: `loadConfigFiles` throws out of the
+/// noexcept init hook (groupconfigprocessor.cpp:121-123, iochooks.cpp:328), so
+/// the IOC terminates. It is pvxs's `what()` text.
 ///
 /// This is the single load path shared by the standalone
 /// [`db_load_group_command`] and the QSRV protocol runner, which calls it
@@ -142,13 +132,11 @@ impl std::fmt::Display for GroupFileError {
 /// groupsourcehooks.cpp:201).
 pub(crate) fn apply_group_file(
     provider: &BridgeProvider,
-    filename: &str,
-    macros: &str,
-) -> Result<usize, GroupFileError> {
-    let raw = std::fs::read_to_string(filename)
-        .map_err(|_| GroupFileError::Open(format!("Error opening \"{filename}\"")))?;
+    GroupLoadRequest { filename, macros }: &GroupLoadRequest,
+    text: &str,
+) -> Result<usize, String> {
     let expanded = if macros.is_empty() {
-        raw
+        text.to_string()
     } else {
         // pvxs expands each group-config line independently through
         // `macDefExpand` and, when expansion fails (any of macLib's three
@@ -161,8 +149,8 @@ pub(crate) fn apply_group_file(
         // inside a quoted string (`"+channel": "$(MISSING)"`) or a group name
         // from surviving as a literal `$(MISSING,undefined)` placeholder.
         let parsed = parse_macros(macros);
-        let mut buffer = String::with_capacity(raw.len());
-        for (idx, line) in raw.lines().enumerate() {
+        let mut buffer = String::with_capacity(text.len());
+        for (idx, line) in text.lines().enumerate() {
             match expand_macros(line, &parsed) {
                 Some(exp) => {
                     buffer.push_str(&exp);
@@ -197,9 +185,7 @@ pub(crate) fn apply_group_file(
                 crate::error::BridgeError::GroupConfigError(m) => m,
                 e => e.to_string(),
             };
-            GroupFileError::Parse(format!(
-                "Error reading group definition file \"{filename}\"\n{cause}"
-            ))
+            format!("Error reading group definition file \"{filename}\"\n{cause}")
         })?;
     Ok(provider.group_count())
 }
@@ -1146,12 +1132,12 @@ mod tests {
         // line dropped the buffer is empty, so parsing fails and — crucially —
         // no group named after the placeholder is ever created.
         let json = r#"{ "G:grp": { "value": { "+channel": "$(R0604_MISSING_CHANNEL)", "+type": "plain" } } }"#;
-        let tmpdir = tempfile::tempdir().expect("fixture root");
-        let path = tmpdir.path().join("qsrv_iocsh_undef_macro_line.json");
-        std::fs::write(&path, json).unwrap();
         // Non-empty macros enables expansion (pvxs `macros[0] != '\0'` gate).
-        let res = apply_group_file(&provider, path.to_str().unwrap(), "DUMMY=1");
-        let _ = std::fs::remove_file(&path);
+        let request = GroupLoadRequest {
+            filename: "undef.json".into(),
+            macros: "DUMMY=1".into(),
+        };
+        let res = apply_group_file(&provider, &request, json);
         assert!(
             res.is_err(),
             "an all-dropped file must not parse into a group, got {res:?}"
@@ -1214,17 +1200,14 @@ mod tests {
     /// stayed well-formed, and a group literally named `$(P:grp` was created.
     #[test]
     fn a_group_name_with_an_unterminated_reference_is_not_created() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("unterm-groups.json");
-        std::fs::write(
-            &path,
-            "{\n  \"$(P:grp\": {\n    \"+id\": \"epics:nt/NTGroup:1.0\"\n  }\n}\n",
-        )
-        .expect("write the group file");
-
+        let json = "{\n  \"$(P:grp\": {\n    \"+id\": \"epics:nt/NTGroup:1.0\"\n  }\n}\n";
         let db = std::sync::Arc::new(epics_base_rs::server::database::PvDatabase::new());
         let provider = BridgeProvider::new(db);
-        let loaded = apply_group_file(&provider, path.to_str().expect("utf-8 path"), "P=IOC:");
+        let request = GroupLoadRequest {
+            filename: "unterm.json".into(),
+            macros: "P=IOC:".into(),
+        };
+        let loaded = apply_group_file(&provider, &request, json);
 
         assert!(
             loaded.is_err(),

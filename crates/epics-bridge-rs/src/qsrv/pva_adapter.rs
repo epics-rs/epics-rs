@@ -1271,15 +1271,15 @@ async fn serve_ca_pva_qsrv(
 ///
 /// Cross-source duplicate fields collapse first-wins inside the provider's
 /// field-keyed merge, matching pvxs `fieldConfigMap` accumulation. A bad
-/// info tag warns and is skipped, an unreadable file prints pvxs's
-/// `Error opening` line and is skipped; a group file that
-/// does not parse aborts, as pvxs's throw out of its noexcept hook does.
+/// info tag warns and is skipped, a file that cannot be read, or one of
+/// `extra` that cannot be opened, prints pvxs's line and is skipped; a group
+/// file that does not parse aborts, as pvxs's throw out of its noexcept hook does.
 async fn load_qsrv_groups(
     provider: &Arc<BridgeProvider>,
     db: &Arc<epics_base_rs::server::database::PvDatabase>,
     extra: &[epics_base_rs::server::ioc_app::GroupLoadRequest],
 ) {
-    use epics_base_rs::server::ioc_app::take_group_load_requests;
+    use epics_base_rs::server::ioc_app::{GroupLoadRequest, take_group_load_requests};
 
     // 1. DB info(Q:group) records (pvxs loadConfigFromDb).
     let tags: Vec<(RecordName, String)> = db
@@ -1306,16 +1306,23 @@ async fn load_qsrv_groups(
     //    then the caller's own requests. Exactly one of the two lists is
     //    non-empty in practice — the queue on a host with an iocsh, `extra`
     //    on the target without one — so the concatenation order is not a
-    //    behaviour choice, it just keeps one loop over one request type.
-    for req in take_group_load_requests().iter().chain(extra) {
-        match super::iocsh::apply_group_file(provider, &req.filename, &req.macros) {
+    //    behaviour choice, it just keeps one loop. The command opened the
+    //    queued files; the caller's are opened here.
+    let queued = take_group_load_requests().into_iter().map(Ok);
+    for file in queued.chain(extra.iter().map(GroupLoadRequest::open)) {
+        let read = file.and_then(|file| Ok((file.request.clone(), file.read()?)));
+        let (request, text) = match read {
+            Ok(read) => read,
+            Err(line) => {
+                epics_base_rs::stderr_println!("{line}");
+                continue;
+            }
+        };
+        match super::iocsh::apply_group_file(provider, &request, &text) {
             Ok(total) => {
-                tracing::debug!(file = %req.filename, "qsrv: dbLoadGroup loaded ({total} groups total)");
+                tracing::debug!(file = %request.filename, "qsrv: dbLoadGroup loaded ({total} groups total)");
             }
-            Err(super::iocsh::GroupFileError::Open(line)) => {
-                epics_base_rs::stderr_println!("{line}")
-            }
-            Err(super::iocsh::GroupFileError::Parse(what)) => {
+            Err(what) => {
                 // libstdc++'s verbose terminate handler framing pvxs's throw.
                 epics_base_rs::stderr_println!(
                     "terminate called after throwing an instance of 'std::runtime_error'\n  what():  {what}"
@@ -2836,6 +2843,64 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// What `iocInit` serves is what the file each `dbLoadGroup` opened holds
+    /// by then, whatever became of its name. A relative name after a `cd` is
+    /// the case of the name that is gone.
+    #[epics_base_rs::epics_test]
+    async fn a_queued_group_file_is_the_one_its_command_opened() {
+        // The dbLoadGroup queue is the process's one.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::ioc_app::db_load_group_startup_command;
+        use epics_base_rs::server::iocsh::IocShell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, group: &str| {
+            let json = format!(r#"{{ "{group}": {{ "a": {{ "+channel": "X.VAL" }} }} }}"#);
+            std::fs::write(dir.path().join(file), json).unwrap();
+        };
+        write("gone.json", "Q:GONE");
+        write("rewritten.json", "Q:FIRST");
+        write("again.json", "Q:STALE");
+        write("replaced.json", "Q:OLD");
+        std::fs::create_dir(dir.path().join("directory.json")).unwrap();
+
+        let db = Arc::new(PvDatabase::new());
+        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
+        let shell_db = db.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let shell = IocShell::new(shell_db, bridge);
+                shell.register(db_load_group_startup_command());
+                let load = |file: &str| {
+                    let path = dir.path().join(file);
+                    shell
+                        .execute_line(format!("dbLoadGroup(\"{}\")", path.display()))
+                        .unwrap();
+                };
+                load("gone.json");
+                load("rewritten.json");
+                load("again.json");
+                load("replaced.json");
+                load("directory.json");
+                std::fs::remove_file(dir.path().join("gone.json")).unwrap();
+                std::fs::remove_file(dir.path().join("replaced.json")).unwrap();
+                write("replaced.json", "Q:NEW");
+                write("rewritten.json", "Q:SECOND");
+                write("again.json", "Q:AGAIN");
+                load("again.json");
+            });
+        });
+
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        load_qsrv_groups(&provider, &db, &[]).await;
+        let mut names: Vec<String> = provider.groups().into_keys().collect();
+        names.sort();
+        assert_eq!(names, ["Q:AGAIN", "Q:GONE", "Q:OLD", "Q:SECOND"]);
     }
 
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - passes under EPICS_RS_BUILD_EXEC_BACKEND=thread.

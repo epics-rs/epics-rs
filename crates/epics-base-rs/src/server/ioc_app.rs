@@ -526,27 +526,59 @@ pub fn ioc_shutdown() -> i32 {
 // the startup script has already executed. So the iocsh `dbLoadGroup`
 // command itself must live in this base layer — the owner of the startup
 // shell — while the group *semantics* (JSON parse, macLib expansion,
-// serving) stay entirely in the QSRV bridge: this command only records the
-// request, and the QSRV runner drains [`take_group_load_requests`] and
+// serving) stay entirely in the QSRV bridge: this command only opens the
+// file, and the QSRV runner drains [`take_group_load_requests`] and
 // applies each entry to the provider it serves. A non-QSRV runner simply
 // never drains the queue, so the command is a harmless no-op there.
 
-/// One queued `dbLoadGroup(filename, macros)` invocation, recorded during
-/// st.cmd for the QSRV protocol runner to apply to the served provider.
+/// One `dbLoadGroup(filename, macros)` invocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GroupLoadRequest {
     pub filename: String,
     pub macros: String,
 }
 
-static GROUP_LOAD_REQUESTS: std::sync::LazyLock<Mutex<Vec<GroupLoadRequest>>> =
+impl GroupLoadRequest {
+    /// Open the file, or say what pvxs's `dbLoadGroup` prints when it cannot
+    /// (groupsourcehooks.cpp:149-151).
+    pub fn open(&self) -> Result<GroupFile, String> {
+        let file = std::fs::File::open(&self.filename)
+            .map_err(|_| format!("Error opening \"{}\"", self.filename))?;
+        Ok(GroupFile {
+            request: self.clone(),
+            file,
+        })
+    }
+}
+
+/// The file [`GroupLoadRequest::open`] opened. The QSRV runner reads it at
+/// `iocInit`, when the name may no longer lead to it: `cd` moves the working
+/// directory.
+#[derive(Debug)]
+pub struct GroupFile {
+    pub request: GroupLoadRequest,
+    file: std::fs::File,
+}
+
+impl GroupFile {
+    /// The file's text, or what pvxs prints before it goes on without the
+    /// file (groupconfigprocessor.cpp:108-111).
+    pub fn read(mut self) -> Result<String, String> {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut self.file, &mut text)
+            .map_err(|_| format!("Error reading \"{}\"", self.request.filename))?;
+        Ok(text)
+    }
+}
+
+static GROUP_LOAD_REQUESTS: std::sync::LazyLock<Mutex<Vec<GroupFile>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
-/// Drain every queued `dbLoadGroup` request, in invocation order. The
+/// Drain the file of every queued `dbLoadGroup`, in invocation order. The
 /// QSRV protocol runner calls this once before the PVA server accepts
 /// connections — the epics-rs iocRun-handoff equivalent of pvxs running
 /// `processGroups()` at `initHookAfterInitDatabase`.
-pub fn take_group_load_requests() -> Vec<GroupLoadRequest> {
+pub fn take_group_load_requests() -> Vec<GroupFile> {
     std::mem::take(&mut *GROUP_LOAD_REQUESTS.lock().unwrap())
 }
 
@@ -557,10 +589,8 @@ pub fn take_group_load_requests() -> Vec<GroupLoadRequest> {
 /// removes the matching `(filename, macros)` entry); otherwise the pair is
 /// appended after first erasing any prior entry of the same identity (pvxs
 /// erases the matching entry before re-appending, :174-179 erase and
-/// :181-183 re-append). The file is
-/// opened here only to surface pvxs's early "Error opening" diagnostic at
-/// the st.cmd line; the JSON parse and macLib expansion happen later in the
-/// QSRV runner when the queue is drained.
+/// :181-183 re-append). The file is opened here; it is read, expanded by
+/// macLib and parsed later in the QSRV runner when the queue is drained.
 ///
 /// The QSRV runner registers it as pvxs's `group_enable()` does, only when
 /// QSRV2 is enabled; its queue is consumed via [`take_group_load_requests`].
@@ -598,22 +628,24 @@ pub fn db_load_group_startup_command() -> CommandDef {
                 if rest == "*" {
                     queue.clear();
                 } else {
-                    queue.retain(|r| !(r.filename == rest && r.macros == macros));
+                    queue.retain(|f| f.request.filename != rest || f.request.macros != macros);
                 }
                 return Ok(CommandOutcome::Continue);
             }
             // pvxs opens the file at command time and answers a failure with
             // a bare `fprintf` plus `iocshSetError` (groupsourcehooks.cpp:47,
-            // :149-151), not showError's framing. The QSRV runner re-reads
-            // and parses.
-            if std::fs::File::open(&filename).is_err() {
-                ctx.eprintln(&format!("Error opening \"{filename}\""));
-                return Ok(CommandOutcome::Failed);
-            }
+            // :149-151), not showError's framing.
+            let file = match (GroupLoadRequest { filename, macros }).open() {
+                Ok(file) => file,
+                Err(line) => {
+                    ctx.eprintln(&line);
+                    return Ok(CommandOutcome::Failed);
+                }
+            };
             // Re-load of the same identity first drops the prior queue entry
             // (pvxs erases the matching `(fname, macros)` before appending).
-            queue.retain(|r| !(r.filename == filename && r.macros == macros));
-            queue.push(GroupLoadRequest { filename, macros });
+            queue.retain(|f| f.request != file.request);
+            queue.push(file);
             Ok(CommandOutcome::Continue)
         },
     )
@@ -4686,8 +4718,8 @@ mod tests {
 
         let reqs = take_group_load_requests();
         assert_eq!(reqs.len(), 1, "only the (b, M=1) entry must remain");
-        assert_eq!(reqs[0].filename, b.to_string_lossy());
-        assert_eq!(reqs[0].macros, "M=1");
+        assert_eq!(reqs[0].request.filename, b.to_string_lossy());
+        assert_eq!(reqs[0].request.macros, "M=1");
 
         // `-*` clears the whole queue.
         shell

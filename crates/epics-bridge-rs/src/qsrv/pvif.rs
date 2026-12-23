@@ -650,17 +650,25 @@ impl BareLeaf {
     /// `Field::Field`'s `anyType` (`ioc/field.cpp:38-45`).
     ///
     /// The SHAPE is the same `dbChannelFinalElements() != 1` every other
-    /// leaf takes, which is why it is asked here and not re-derived at the
-    /// read site. The ELEMENT TYPE is `fromDbrType(dbChannelFinalFieldType)`
-    /// with no long-string collapse: `anyType` is built from `fromDbrType`
-    /// alone, never `getChannelValueType`, so `getArrayValue`'s
-    /// `value.type() == TypeCode::String` test cannot fire and pvxs serves a
-    /// long-string field's `any` member as `int8_t[]`.
+    /// leaf takes, of the char address where `view` reads through one, which
+    /// is why it is asked here and not re-derived at the read site. The
+    /// ELEMENT TYPE is `fromDbrType(dbChannelFinalFieldType)`. A channel
+    /// whose format is `"String"` keeps its text, where pvxs, which never
+    /// asks `getChannelValueType` for `anyType`, serves `int8_t[]`.
     pub(crate) fn any_payload_of_channel(
         addr: &ChannelAddr,
         resolved: &EpicsValue,
+        view: View,
         filters: &epics_base_rs::server::database::filters::FilterChain,
     ) -> Self {
+        if let Some(dollar) = view.dollar() {
+            let scalar = crate::convert::dbf_to_scalar_type;
+            return match dollar.served() {
+                CharServed::Text => BareLeaf::LongString,
+                CharServed::Scalar(t) => BareLeaf::Scalar(scalar(t)),
+                CharServed::Array(t) => BareLeaf::Array(scalar(t)),
+            };
+        }
         let scalar =
             crate::convert::dbf_to_scalar_type(filters.final_field_type(resolved.db_field_type()));
         match ChannelShape::of_addr(addr, filters) {

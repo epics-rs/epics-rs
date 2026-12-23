@@ -1929,6 +1929,13 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
                         if !serves(&desc, &PvField::Structure(served.clone())) {
                             differ.push(format!("group {name}: {desc:?} serves {served:?}"));
                         }
+                        // A `$` member is one value, bare or in an `any`.
+                        if dollar == "$"
+                            && !matches!(served.get_field("a"), Some(PvField::Variant(a))
+                                if Some(&a.value) == served.get_field("p"))
+                        {
+                            differ.push(format!("group {name}: any serves {served:?}"));
+                        }
                         checked += 1;
                     }
                 }
@@ -1936,6 +1943,35 @@ record(ai, "linked") { field(INP, "ai.VAL CP") info(Q:form, "String") }
         }
         assert!(checked > 1000, "{checked}");
         assert!(differ.is_empty(), "{}", differ.join("\n"));
+    }
+
+    /// pvxs makes an `any` member's payload `int8_t[]` for a `$` channel of
+    /// more than one element, and `int8_t` for one (`ioc/field.cpp:38-45`).
+    #[epics_base_rs::epics_test]
+    async fn an_any_member_of_a_dollar_channel_serves_its_chars() {
+        use super::super::group::GroupChannel;
+        let db = every_type().await;
+        db.put_record_field_from_ca_no_notify("ai", "DESC", EpicsValue::String("hello".into()))
+            .await
+            .unwrap();
+        for (name, want) in [
+            (
+                "ai.DESC$",
+                EpicsValue::CharArray(b"hello\0".to_vec().into()),
+            ),
+            (
+                r#"ai.DESC${"arr":{"s":1,"e":2}}"#,
+                EpicsValue::CharArray(b"e\0".to_vec().into()),
+            ),
+            (r#"ai.DESC${"arr":{"s":1,"e":1}}"#, EpicsValue::Char(b'e')),
+        ] {
+            let group = GroupChannel::new(db.clone(), group_on(name));
+            let served = group.get(&PvStructure::new("")).await.unwrap();
+            let Some(PvField::Variant(a)) = served.get_field("a") else {
+                panic!("{name}: {served:?}");
+            };
+            assert_eq!(a.value, crate::convert::epics_to_pv_field(&want), "{name}");
+        }
     }
 
     /// A one-element enum buffer is pvxs's NTEnum (`singlesource.cpp:200`),

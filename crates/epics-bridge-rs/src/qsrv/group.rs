@@ -1783,9 +1783,13 @@ impl GroupChannel {
                 // asked of the classifier rather than read off the stored
                 // variant — a one-element array field's `any` payload is a
                 // scalar, exactly as its plain and scalar members are.
-                let pv =
-                    pvif::BareLeaf::any_payload_of_channel(&addr, &value, &member.value_filters)
-                        .value(&value);
+                let pv = pvif::BareLeaf::any_payload_of_channel(
+                    &addr,
+                    &value,
+                    view,
+                    &member.value_filters,
+                )
+                .value(&value);
                 let desc = pv.wire_descriptor();
                 Ok(PvField::Variant(Box::new(VariantValue { desc, value: pv })))
             }

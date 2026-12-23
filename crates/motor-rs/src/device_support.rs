@@ -297,7 +297,8 @@ impl MotorAxis {
 
     /// This axis at `slot`, reached at `user`, as well: the handle there and
     /// the place its poller takes there; `None` while another controller's
-    /// axis holds the slot.
+    /// axis holds the slot. What is posted through it takes its place among
+    /// the posts of this one.
     pub(crate) fn placed_too(
         &self,
         user: TraceUser,
@@ -307,7 +308,6 @@ impl MotorAxis {
         let (senders, place) = slot.place(capacity, &self.controller_poll)?;
         let axis = Self {
             poll_cmd_tx: senders.poll_cmd_tx,
-            motor_cmd_tx: senders.motor_cmd_tx,
             slot,
             ..self.at(user)
         };
@@ -383,6 +383,12 @@ impl MotorAxis {
     /// The records bound at the axis's address, and its status there.
     pub(crate) fn records(&self) -> &AxisSubscribers {
         &self.slot.subscribers
+    }
+
+    /// The axis's status under its controller's lock, every set made so far
+    /// on it, for a poll to write into.
+    pub(crate) fn status(&self, held: &crate::poll_loop::ControllerHeld<'_>) -> MotorStatus {
+        (self.motor_cmd_tx.status(held)).unwrap_or_else(|| self.records().status())
     }
 
     /// The driver's [`AxisReport`], C's `asynMotorAxis::report` override.

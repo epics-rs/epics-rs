@@ -5,11 +5,12 @@
 //! lock between two of them.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
 
 use asyn_rs::error::AsynResult;
-use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PollFailure};
+use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus, PollFailure, PortSets, StatusWrite};
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::server::database::PvDatabase;
@@ -17,8 +18,10 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::types::EpicsValue;
 use epics_libcom_rs::runtime::time::deadline_from_now;
 use motor_rs::builder::{ControllerAxis, ControllerBuilder};
+use motor_rs::controller_port::index;
 use motor_rs::device_support::StatusReporter;
 use motor_rs::devices::{device_support_factory, devices, register_axis, register_controller_port};
+use motor_rs::flags::MstaFlags;
 use motor_rs::poll_loop::PollCommand;
 use motor_rs::trace::TraceUser;
 
@@ -118,6 +121,11 @@ struct Axis {
     /// How long each driver call takes once let go.
     cost: Duration,
     panics_on: Option<Call>,
+    /// Its poll sets the position alone, to the number of polls so far; what
+    /// else the status holds is set elsewhere and stays.
+    counts_polls: bool,
+    polls: u32,
+    writes: Vec<StatusWrite>,
 }
 
 impl Axis {
@@ -150,15 +158,24 @@ impl AsynMotor for Axis {
     fn set_position(&mut self, _: &AsynUser, _: f64) -> AsynResult<()> {
         Ok(())
     }
-    fn set_closed_loop(&mut self, _: &AsynUser, _: bool) -> AsynResult<()> {
+    fn set_closed_loop(&mut self, _: &AsynUser, on: bool) -> AsynResult<()> {
+        self.writes.push(StatusWrite::PowerOn(on));
         self.call(Call::Power)
+    }
+    fn take_status_writes(&mut self) -> Vec<StatusWrite> {
+        std::mem::take(&mut self.writes)
     }
     fn poll_failure(&self) -> PollFailure {
         PollFailure::PROBLEM_AND_COMMS_ERROR
     }
     fn poll(&mut self, _: &AsynUser, status: &mut MotorStatus) -> AsynResult<()> {
+        self.polls += 1;
         self.call(Call::Poll)?;
-        *status = self.status.clone();
+        *status = if self.counts_polls {
+            status.clone().with_position(self.polls.into())
+        } else {
+            self.status.clone()
+        };
         Ok(())
     }
 }
@@ -171,6 +188,8 @@ struct Ioc {
     reporters: Vec<StatusReporter<Axis>>,
     poller: mpsc::Receiver<()>,
     poll: Vec<tokio::sync::mpsc::Sender<PollCommand>>,
+    /// The high limit the controller's poll sets on every axis.
+    limit: Arc<AtomicBool>,
 }
 
 impl Ioc {
@@ -184,7 +203,18 @@ impl Ioc {
     ) -> Self {
         register_controller_port(&open_owner(), port, axes as i32, ()).unwrap();
         let gate = Arc::<Gate>::default();
-        let mut controller = ControllerBuilder::new().port(port);
+        let limit = Arc::<AtomicBool>::default();
+        let read = limit.clone();
+        let mut controller = ControllerBuilder::new()
+            .port(port)
+            .controller_poll(move || {
+                let mut sets = PortSets::default();
+                for axis in 0..axes {
+                    let on = read.load(Ordering::SeqCst);
+                    sets.status(axis as i32, StatusWrite::HighHardLimit(on));
+                }
+                sets
+            });
         let (mut motors, mut reporters, mut poll) = (Vec::new(), Vec::new(), Vec::new());
         let mut text = String::new();
         for index in 0..axes {
@@ -198,6 +228,9 @@ impl Ioc {
                 },
                 cost: Duration::ZERO,
                 panics_on: None,
+                counts_polls: false,
+                polls: 0,
+                writes: Vec::new(),
             };
             edit(&mut motor);
             let motor = Arc::new(Mutex::new(motor));
@@ -245,7 +278,23 @@ impl Ioc {
             reporters,
             poller: ended,
             poll,
+            limit,
         }
+    }
+
+    /// Axis 0 alone, which [counts its polls](Axis::counts_polls) and has
+    /// shown its closed loop once.
+    async fn counting(port: &'static str) -> Self {
+        let ioc = Self::new(port, 1, IDLE, |_| {}).await;
+        ioc.axes[0].lock().unwrap().counts_polls = true;
+        ioc
+    }
+
+    /// The MSTA the record shows once it has the last poll of axis 0.
+    fn msta_of_the_poll(&self) -> MstaFlags {
+        let last = EpicsValue::Double(self.axes[0].lock().unwrap().polls.into());
+        assert!(wait_until_blocking(|| self.get(0, "RBV") == last));
+        MstaFlags::from_bits_retain(self.get(0, "MSTA").to_f64().unwrap() as u32)
     }
 
     async fn put(&self, axis: usize, field: &str, value: EpicsValue) {
@@ -269,7 +318,7 @@ impl Ioc {
 
 fn msta_has_gain(db: &PvDatabase, msta: &str) -> bool {
     let bits = db.get_pv(msta).unwrap().to_f64().unwrap() as u32;
-    bits & motor_rs::flags::MstaFlags::GAIN_SUPPORT.bits() != 0
+    bits & MstaFlags::GAIN_SUPPORT.bits() != 0
 }
 
 /// `busy` axes always have a command waiting; the axis after them is told
@@ -446,4 +495,74 @@ async fn a_driver_s_panic_leaves_nobody_waiting() {
     assert!(wait_until_blocking(|| own.is_poisoned()));
     assert!(!ioc.reporters[0].report(|_| None));
     nobody_waits_for_an_ended_poller(ioc).await;
+}
+
+/// GET_INFO polls the controller and then the axis, into what the first set
+/// (asynMotorController.cpp:217-221), whichever thread runs it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_shows_what_its_controller_s_poll_set() {
+    let ioc = Ioc::counting("CQLIMIT").await;
+    let port = asyn_rs::asyn_record::get_port("CQLIMIT").unwrap().handle;
+    for on_port in [false, true] {
+        for on in [true, false, true] {
+            ioc.limit.store(on, Ordering::SeqCst);
+            ioc.gate.hold();
+            let written = on_port.then(|| {
+                let port = port.clone();
+                std::thread::spawn(move || port.write_int32_blocking(index::UPDATE_STATUS, 0, 1))
+            });
+            if !on_port {
+                ioc.put(0, "STUP", EpicsValue::Short(1)).await;
+            }
+            assert_eq!(ioc.gate.nth(0), (0, Call::Poll));
+            ioc.gate.open();
+            if let Some(written) = written {
+                written.join().unwrap().unwrap();
+            }
+            let msta = ioc.msta_of_the_poll();
+            assert_eq!(msta.contains(MstaFlags::PLUS_LS), on, "{on_port} {msta:?}");
+        }
+    }
+}
+
+/// The servo is switched through the controller's port.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_shows_the_write_it_waited_for() {
+    let ioc = Ioc::counting("CQSERVO").await;
+    let port = asyn_rs::asyn_record::get_port("CQSERVO").unwrap().handle;
+    ioc.gate.hold();
+    let write = std::thread::spawn(move || port.write_int32_blocking(index::CLOSED_LOOP, 0, 1));
+    assert_eq!(ioc.gate.nth(0), (0, Call::Power));
+    ioc.put(0, "STUP", EpicsValue::Short(1)).await;
+    assert_eq!(ioc.gate.next(), (0, Call::Poll));
+    ioc.gate.open();
+    write.join().unwrap().unwrap();
+    let msta = ioc.msta_of_the_poll();
+    assert!(msta.contains(MstaFlags::POSITION), "{msta:?}");
+}
+
+/// The driver's own thread reads the servo on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_shows_the_report_it_waited_for() {
+    let mut ioc = Ioc::counting("CQREAD").await;
+    let reporter = ioc.reporters.remove(0);
+    let (read, in_read) = mpsc::channel();
+    let (go, wait) = mpsc::channel::<()>();
+    let driver = std::thread::spawn(move || {
+        reporter.report(|axis| {
+            read.send(()).unwrap();
+            wait.recv().unwrap();
+            axis.status.powered = true;
+            Some(axis.status.clone())
+        })
+    });
+    in_read.recv_timeout(fact_budget::FACT_BUDGET).unwrap();
+    ioc.gate.hold();
+    ioc.put(0, "STUP", EpicsValue::Short(1)).await;
+    go.send(()).unwrap();
+    assert!(driver.join().unwrap());
+    assert_eq!(ioc.gate.nth(0), (0, Call::Poll));
+    ioc.gate.open();
+    let msta = ioc.msta_of_the_poll();
+    assert!(msta.contains(MstaFlags::POSITION), "{msta:?}");
 }

@@ -1418,7 +1418,9 @@ fn run_on_axis(
             let _ = motor.set_closed_loop(&AsynUser::new(0), true);
             std::thread::sleep(delay);
         }
-        crate::poll_loop::drive(&mut *motor, &trace, command, c, quiet, axis.records())
+        crate::poll_loop::drive(&mut *motor, &trace, command, c, quiet, || {
+            axis.status(&held)
+        })
     };
     if matches!(command, MotorCommand::MoveToHome) {
         axis.controller_poll().signal_move_to_home(addr);

@@ -14,18 +14,19 @@
 use std::future::Future;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use epics_base_rs::error::CaError;
 use epics_base_rs::runtime::sync::mpsc;
 use epics_base_rs::runtime::task::{
     BlockingBridge, ThreadDrive, ThreadPriority, apply_to_current_thread, run_blocking, timeout,
 };
 use epics_base_rs::server::builtin_devices::timestamp::epics_time_to_strftime;
 use epics_base_rs::server::database::{
-    CaClientContext, ClientChannel, ClientSubscription, Connection, QueuedSubscription,
-    SubscriptionQueue,
+    CaClientContext, ClientChannel, ClientSubscription, Connection, GetSlot, IssuedGet,
+    QueuedSubscription, SubscriptionQueue,
 };
 use epics_base_rs::server::iocsh::register_command;
 use epics_base_rs::server::iocsh::registry::{
@@ -268,6 +269,30 @@ enum Msg {
     Priority(u32),
 }
 
+impl Msg {
+    /// The scan whose record a monitor of its own sent this from.
+    fn scan(&self) -> Option<usize> {
+        match *self {
+            Msg::Data { scan, .. }
+            | Msg::Npts { scan, .. }
+            | Msg::Cpt { scan, .. }
+            | Msg::Pxnv { scan, .. }
+            | Msg::Rxnv { scan, .. }
+            | Msg::Dxnv { scan, .. }
+            | Msg::Txnv { scan, .. }
+            | Msg::Txcd { scan, .. } => Some(scan),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a get was refused for its lost connection. The client refuses
+/// before it reports the channel down, so only the error's text tells.
+fn gone(refusal: &str) -> bool {
+    static GONE: LazyLock<String> = LazyLock::new(|| CaError::Disconnected.to_string());
+    refusal == *GONE
+}
+
 /// The CA half: `ca_search`, `ca_pend_io`, gets, puts and subscriptions,
 /// run from the task thread.
 struct Ca {
@@ -308,23 +333,27 @@ impl Ca {
     }
 
     /// `ca_array_get`s completed by one `ca_pend_io(secs)`. `None` in the
-    /// outer slot is the pend timing out; an inner `None` is a get that
-    /// failed at once (a disconnected channel), which leaves C's buffer as
-    /// it was without failing the pend.
-    fn gets(&self, reqs: &[(&Chan, u16, u32)], secs: f64) -> Option<Vec<Option<Snapshot>>> {
+    /// outer slot is the pend timing out, as one with a get whose answer its
+    /// circuit or server lost does; an inner `Err` is a get refused at once
+    /// (a disconnected channel, no read access), which leaves C's buffer as it
+    /// was without failing the pend.
+    fn gets(&self, reqs: &[(&Chan, u16, u32)], secs: f64) -> Option<Vec<Result<Snapshot, String>>> {
         let d = epics_base_rs::runtime::time::duration_from_secs(secs);
         let out = self.run(join_all(reqs.iter().map(|&(ch, t, n)| async move {
-            match timeout(d, ch.get(t, n)).await {
-                Ok(Ok(s)) => Ok(Some(s)),
-                Ok(Err(_)) => Ok(None),
-                Err(_) => Err(()),
-            }
+            let get = async {
+                let mut slot = GetSlot::default();
+                match ch.issue_get(t, n, &mut slot).await {
+                    IssuedGet::Ready(got) => Ok(got.take()),
+                    IssuedGet::Pending(reply) => reply.await.map(Ok).map_err(drop),
+                }
+            };
+            timeout(d, get).await.unwrap_or(Err(()))
         })));
         out.into_iter().collect::<Result<_, _>>().ok()
     }
 
     fn get(&self, ch: &Chan, dbr_type: u16, count: u32, secs: f64) -> Option<Snapshot> {
-        self.gets(&[(ch, dbr_type, count)], secs)?.pop().flatten()
+        self.gets(&[(ch, dbr_type, count)], secs)?.pop()?.ok()
     }
 
     /// `ca_array_put`, issued and not waited on.
@@ -437,6 +466,8 @@ struct ScanChans {
     /// `cpt_time`, read by the `.CPT` forwarder.
     cpt_time: Arc<Mutex<Instant>>,
     data_conn: Option<ClientSubscription>,
+    /// The record's connection came or went since [`Task::settled`].
+    unsettled: Arc<AtomicBool>,
     /// The stamp that came with the last `.DATA`.
     run: WallTime,
     subs: Vec<Monitor>,
@@ -475,9 +506,39 @@ impl ScanChans {
             cpt_sub: None,
             cpt_time: Arc::new(Mutex::new(Instant::now())),
             data_conn: None,
+            unsettled: Arc::default(),
             run: WallTime::UNIX_EPOCH,
             subs: Vec::new(),
         }
+    }
+
+    /// The record's channels for its positioners (7 each), detectors (4)
+    /// and triggers (3).
+    fn devices(&self) -> Vec<Option<&Chan>> {
+        let mut all: Vec<Option<&Chan>> = Vec::new();
+        for i in 0..SCAN_NBP {
+            all.extend(
+                [
+                    &self.pxnv[i],
+                    &self.pxpv[i],
+                    &self.pxsm[i],
+                    &self.rxnv[i],
+                    &self.rxpv[i],
+                    &self.pxra[i],
+                    &self.rxcv[i],
+                ]
+                .map(Option::as_ref),
+            );
+        }
+        for i in 0..SCAN_NBD {
+            all.extend(
+                [&self.dxnv[i], &self.dxpv[i], &self.dxda[i], &self.dxcv[i]].map(Option::as_ref),
+            );
+        }
+        for i in 0..SCAN_NBT {
+            all.extend([&self.txnv[i], &self.txpv[i], &self.txcd[i]].map(Option::as_ref));
+        }
+        all
     }
 }
 
@@ -1245,23 +1306,7 @@ impl Task {
             c.txpv[i] = field(&format!("T{n}PV"));
             c.txcd[i] = field(&format!("T{n}CD"));
         }
-        let mut all: Vec<Option<&Chan>> = Vec::new();
-        for i in 0..SCAN_NBP {
-            all.extend(
-                [
-                    &c.pxnv[i], &c.pxpv[i], &c.pxsm[i], &c.rxnv[i], &c.rxpv[i], &c.pxra[i],
-                    &c.rxcv[i],
-                ]
-                .map(Option::as_ref),
-            );
-        }
-        for i in 0..SCAN_NBD {
-            all.extend([&c.dxnv[i], &c.dxpv[i], &c.dxda[i], &c.dxcv[i]].map(Option::as_ref));
-        }
-        for i in 0..SCAN_NBT {
-            all.extend([&c.txnv[i], &c.txpv[i], &c.txcd[i]].map(Option::as_ref));
-        }
-        let up = ca.pend(&all, 5.0);
+        let up = ca.pend(&c.devices(), 5.0);
         let mut up = up.into_iter();
         let mut take = |n: usize| (&mut up).take(n).all(|u| u);
         let pos_up: Vec<bool> = (0..SCAN_NBP).map(|_| take(7)).collect();
@@ -1395,8 +1440,9 @@ impl Task {
         if pass == 0 {
             let lost = Arc::new(AtomicBool::new(false));
             if let Some(ch) = &c.data {
-                let lost = lost.clone();
+                let (lost, unsettled) = (lost.clone(), c.unsettled.clone());
                 let sub = ch.subscribe_connection(Box::new(move |state| {
+                    unsettled.store(true, Ordering::Relaxed);
                     if state == Connection::Disconnected {
                         lost.store(true, Ordering::Relaxed);
                     }
@@ -1616,6 +1662,9 @@ impl Task {
     }
 
     fn dispatch(&mut self, msg: Msg) {
+        if msg.scan().is_some_and(|scan| !self.settled(scan)) {
+            return;
+        }
         match msg {
             Msg::Data {
                 scan,
@@ -1699,11 +1748,29 @@ impl Task {
         }
     }
 
+    /// Wait for the channels of `scan`'s record, which return one by one
+    /// after a break. `false` while none is back: what came from the record
+    /// is then from before the break, and its monitors tell it again.
+    fn settled(&self, scan: usize) -> bool {
+        let c = &self.chans[scan];
+        while c.unsettled.swap(false, Ordering::Relaxed) {
+            let mut all = c.devices();
+            all.extend([&c.data, &c.npts, &c.cpt, &c.bcpt].map(Option::as_ref));
+            if all.iter().flatten().all(|ch| ch.native_type().is_none()) {
+                c.unsettled.store(true, Ordering::Relaxed);
+                return false;
+            }
+            all.push(c.hand_shake.as_ref());
+            self.ca.pend(&all, 5.0);
+        }
+        true
+    }
+
     /// The starts (0) and ends (1) of `scan` that `.DATA` at `val` tells of.
     /// The record posts them in turn. After a reconnect, or for events the
     /// server dropped, `val` is only the state it is in now: of the last run
     /// told, which the stamp shows, as the record takes one at each start, or
-    /// of a later one.
+    /// of a later one. None when the record is lost again: `val` is told anew.
     fn data_steps(
         &mut self,
         scan: usize,
@@ -1712,28 +1779,44 @@ impl Task {
         resumed: bool,
     ) -> &'static [i16] {
         let last = self.scans[scan].data;
-        let run = std::mem::replace(&mut self.chans[scan].run, stamp);
-        match (last, val) {
+        let run = self.chans[scan].run;
+        let steps: &[i16] = match (last, val) {
             _ if last == val && run == stamp => &[],
             (1, 1) => &[0, 1],
             (0, 1) if resumed && run != stamp => &[0, 1],
             (_, 1) => &[1],
-            (1, _) if resumed && self.holds_a_run_before(scan, stamp) => &[0, 1, 0],
-            (1, _) => &[0],
-            _ if self.holds_a_run_before(scan, stamp) => &[1, 0],
-            _ => &[0],
-        }
+            (1, _) if !resumed => &[0],
+            _ => match self.holds_a_run_before(scan, stamp) {
+                None => return &[],
+                Some(false) => &[0],
+                Some(true) if last == 1 => &[0, 1, 0],
+                Some(true) => &[1, 0],
+            },
+        };
+        self.chans[scan].run = stamp;
+        steps
     }
 
     /// Whether `scan`'s record, in the run it began at `stamp`, still has the
     /// arrays of an earlier one: `.AWAIT` is set, and not by the end of this.
-    fn holds_a_run_before(&self, scan: usize, stamp: WallTime) -> bool {
-        let get = |ch: &Option<Chan>, dbr| self.ca.get(ch.as_ref()?, dbr, 1, 1.0);
-        let val = |s: &Snapshot| s.value.to_f64();
+    /// `None` when the record is lost before it tells.
+    fn holds_a_run_before(&self, scan: usize, stamp: WallTime) -> Option<bool> {
         let c = &self.chans[scan];
-        get(&c.hand_shake, DBR_SHORT).is_some_and(|s| val(&s) != Some(0.0))
-            && get(&c.data, DBR_TIME_SHORT)
-                .is_some_and(|s| val(&s) == Some(0.0) && s.timestamp == stamp)
+        let get = |ch: &Option<Chan>, dbr| {
+            let Some(ch) = ch else { return Some(None) };
+            // nothing tells `val` anew if the server is only slow
+            let got = (0..8).find_map(|_| self.ca.gets(&[(ch, dbr, 1)], 5.0)?.pop());
+            match got {
+                Some(Err(e)) if gone(&e) => None,
+                got => Some(got.and_then(Result::ok)),
+            }
+        };
+        let is = |s: &Snapshot, v| s.value.to_f64() == Some(v);
+        if get(&c.hand_shake, DBR_SHORT)?.is_none_or(|s| is(&s, 0.0)) {
+            return Some(false);
+        }
+        let data = get(&c.data, DBR_TIME_SHORT)?;
+        Some(data.is_some_and(|s| is(&s, 0.0) && s.timestamp == stamp))
     }
 
     /// `dataMonitor`'s bookkeeping, done as the task takes the event.
@@ -1902,7 +1985,7 @@ impl Task {
             None => epics_base_rs::stdout_println!("saveData: Unable to get all pos/rdb/det units"),
             Some(got) => {
                 for ((kind, i), snap) in slots.into_iter().zip(got) {
-                    let Some(snap) = snap else { continue };
+                    let Ok(snap) = snap else { continue };
                     let u = units(&snap);
                     match kind {
                         0 => s.pos[i].pxeu = u,
@@ -1958,15 +2041,11 @@ impl Task {
 
     fn scan_ended(&mut self, scan: usize) {
         self.scans[scan].data = 1;
-        // the buffered cpt that goes with the arrays
-        if let Some(ch) = self.chans[scan].bcpt.clone()
-            && let Some(v) = self.ca.get(&ch, DBR_LONG, 1, 1.0)
-        {
-            self.scans[scan].bcpt = v.value.to_f64().unwrap_or(0.0) as i64;
-        }
-        self.scans[scan].bcpt = self.scans[scan].bcpt.min(self.scans[scan].npts);
         if self.scans[scan].header != Header::Unsaved {
             self.with_retries(scan, |t, retry| {
+                if !t.settled(scan) || !t.fetch_bcpt(scan) {
+                    return false;
+                }
                 let (scans, chans, mut io) = t.io();
                 let ca = io.ca;
                 let c = &chans[scan];
@@ -1982,6 +2061,20 @@ impl Task {
             2,
             "(save_status active) nb_scan_running={}\n", self.nb_scan_running
         );
+    }
+
+    /// The buffered cpt that goes with the arrays; `false` to ask again.
+    fn fetch_bcpt(&mut self, scan: usize) -> bool {
+        let (c, s) = (&self.chans[scan], &mut self.scans[scan]);
+        if let Some(ch) = &c.bcpt {
+            match self.ca.gets(&[(ch, DBR_LONG, 1)], 1.0).as_deref() {
+                Some([Ok(v)]) => s.bcpt = v.value.to_f64().unwrap_or(0.0) as i64,
+                Some([Err(e)]) if !gone(e) => {}
+                _ => return false,
+            }
+        }
+        s.bcpt = s.bcpt.min(s.npts);
+        true
     }
 
     /// `proc_scan_cpt`.
@@ -2024,7 +2117,7 @@ impl Task {
         };
         let s = &mut self.scans[scan];
         for ((pos, i), snap) in slots.into_iter().zip(got) {
-            let Some(v) = snap.and_then(|snap| snap.value.to_f64()) else {
+            let Some(v) = snap.ok().and_then(|snap| snap.value.to_f64()) else {
                 continue;
             };
             if pos {
@@ -2525,14 +2618,18 @@ fn fetch_arrays(ca: &Ca, c: &ScanChans, s: &mut Scan) -> bool {
         return false;
     };
     for ((pos, i), snap) in slots.into_iter().zip(got) {
-        let Some(snap) = snap else {
-            epics_base_rs::stdout_println!(
-                "saveData:writeScanRecCompleted: ca_array_get() ({} pts) failed for scan {}, {}{i}",
-                s.bcpt,
-                s.name,
-                if pos { 'p' } else { 'd' }
-            );
-            continue;
+        let snap = match snap {
+            Ok(snap) => snap,
+            Err(e) if gone(&e) => return false,
+            Err(_) => {
+                epics_base_rs::stdout_println!(
+                    "saveData:writeScanRecCompleted: ca_array_get() ({} pts) failed for scan {}, {}{i}",
+                    s.bcpt,
+                    s.name,
+                    if pos { 'p' } else { 'd' }
+                );
+                continue;
+            }
         };
         let v = elements(&snap.value);
         if pos {
@@ -3060,7 +3157,8 @@ mod tests {
 
         let (db, _) = IocBuilder::new()
             .db_string(
-                "record(ao, \"X\") {}\nrecord(ao, \"D\") {}\nrecord(stringin, \"N\") {}\n",
+                "record(ao, \"X\") {}\nrecord(ao, \"D\") {}\nrecord(stringin, \"N\") {}\n\
+                 record(waveform, \"A\") { field(FTVL, \"FLOAT\") field(NELM, \"2\") }\n",
                 &std::collections::HashMap::new(),
             )
             .unwrap()
@@ -3420,6 +3518,235 @@ mod tests {
         let mut files = files(&here);
         assert_eq!(files.len(), 1, "{away}..{back}: {:?}", files.keys());
         files.remove("t_0001.mda").unwrap()
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Line {
+        Up,
+        /// Lost under the next get, whose failure is told first.
+        Breaks,
+        /// Lost ahead of the next get, which is refused.
+        Drops,
+        /// Up without read access.
+        Denied,
+        Down,
+        /// Down till someone waits for it.
+        Returns,
+    }
+
+    /// A channel served here, on a line the test sets.
+    struct Lined {
+        chan: Chan,
+        line: Arc<Mutex<Line>>,
+        unsettled: Arc<AtomicBool>,
+    }
+
+    impl Lined {
+        fn chan(&self) -> Result<&Chan, String> {
+            match *self.line.lock() {
+                Line::Up | Line::Breaks | Line::Drops => Ok(&self.chan),
+                Line::Down | Line::Returns => Err(CaError::Disconnected.to_string()),
+                Line::Denied => Err("no read access".into()),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ClientChannel for Lined {
+        fn native_type(&self) -> Option<DbFieldType> {
+            self.chan().ok()?.native_type()
+        }
+
+        fn element_count(&self) -> Option<u32> {
+            self.chan().ok()?.element_count()
+        }
+
+        fn access(&self) -> (bool, bool) {
+            self.chan().map_or((false, false), |ch| ch.access())
+        }
+
+        fn subscribe_connection(
+            &self,
+            handler: Box<dyn Fn(Connection) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            let mut line = self.line.lock();
+            if *line == Line::Returns {
+                *line = Line::Up;
+            }
+            match *line {
+                Line::Down => Ok(ClientSubscription::new(handler)),
+                _ => self.chan.subscribe_connection(handler),
+            }
+        }
+
+        async fn issue_get<'s>(
+            &self,
+            dbr_type: u16,
+            count: u32,
+            slot: &'s mut GetSlot,
+        ) -> IssuedGet<'s> {
+            let line = *self.line.lock();
+            if line == Line::Breaks {
+                *self.line.lock() = Line::Up;
+                return IssuedGet::Pending(Box::pin(async { Err("lost".into()) }));
+            }
+            if line == Line::Drops {
+                *self.line.lock() = Line::Returns;
+                self.unsettled.store(true, Ordering::Relaxed);
+            }
+            match self.chan() {
+                Ok(ch) => ch.issue_get(dbr_type, count, slot).await,
+                Err(e) => slot.ready(Err(e)),
+            }
+        }
+
+        async fn subscribe(
+            &self,
+            _: u16,
+            _: u32,
+            _: u16,
+            _: Box<dyn Fn(epics_base_rs::error::CaResult<Snapshot>) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            unreachable!()
+        }
+
+        async fn put(
+            &self,
+            value: EpicsValue,
+            callback: bool,
+        ) -> Result<Option<epics_base_rs::server::database::PutCompletion>, String> {
+            self.chan()?.put(value, callback).await
+        }
+    }
+
+    /// The channels of a record that was lost return one by one, `.DATA` not
+    /// last.
+    #[epics_base_rs::epics_test]
+    async fn a_scan_waits_for_the_channels_of_its_record() {
+        on_task_thread(|t| {
+            RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
+            let dir = tempfile::tempdir().unwrap();
+            let served = |name| t.ca.search(name).expect("served here");
+            let [points, array, await_, name] = ["X", "A", "D", "N"].map(served);
+            t.ca.put(Some(&name), EpicsValue::String("X".into()));
+            let line = |t: &Task, chan: &Chan| {
+                let line = Arc::new(Mutex::new(Line::Up));
+                let unsettled = t.chans[1].unsettled.clone();
+                let chan = chan.clone();
+                let lined: Chan = Arc::new(Lined {
+                    chan,
+                    line: line.clone(),
+                    unsettled,
+                });
+                (Some(lined), line)
+            };
+            let c = line(t, &points);
+            let lines: [_; 4];
+            (t.chans[1].bcpt, lines) = {
+                let (dxda, a) = line(t, &array);
+                let (hand_shake, h) = line(t, &await_);
+                let (dxpv, n) = line(t, &name);
+                t.chans[1].dxda[0] = dxda;
+                t.chans[1].hand_shake = hand_shake;
+                t.chans[1].dxpv[0] = dxpv;
+                (c.0, [c.1, a, h, n])
+            };
+            let set = |t: &Task, to: [Line; 4]| {
+                for (line, to) in lines.iter().zip(to) {
+                    *line.lock() = to;
+                }
+                let lost = to.iter().any(|l| matches!(l, Line::Down | Line::Returns));
+                t.chans[1].unsettled.store(lost, Ordering::Relaxed);
+            };
+
+            let (up, down, returns) = (Line::Up, Line::Down, Line::Returns);
+            let (breaks, drops, denied) = (Line::Breaks, Line::Drops, Line::Denied);
+            let mut whole = None;
+            for (case, at_the_end) in [
+                [up; 4],
+                [returns, up, up, up],
+                [up, returns, up, up],
+                [up, up, returns, up],
+                [returns, returns, returns, up],
+                [breaks, up, up, up],
+                [up, breaks, up, up],
+                [drops, up, up, up],
+                [up, drops, up, up],
+                [down; 4],
+                [up, denied, up, up],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let sub = dir.path().join(case.to_string());
+                std::fs::create_dir(&sub).unwrap();
+                t.directory(&sub);
+                // the arrays of the run before
+                t.scans[1].bcpt = 0;
+                t.scans[1].det[0].dxda = Some(vec![9.0; 2]);
+                t.scans[1].counter = 1;
+                set(t, [up, up, up, returns]);
+                let named = Msg::Dxnv {
+                    scan: 1,
+                    i: 0,
+                    val: XXNV_OK,
+                };
+                t.dispatch(named);
+                t.data(1, 0);
+                t.ca.put(Some(&points), EpicsValue::Double(2.0));
+                t.ca.put(Some(&array), EpicsValue::FloatArray(vec![5.0; 2].into()));
+                t.ca.put(Some(&await_), EpicsValue::Double(1.0));
+                set(t, at_the_end);
+                t.data(1, 1);
+                let awaits = |t: &Task| {
+                    let got = t.ca.get(&await_, DBR_DOUBLE, 1, 1.0).unwrap();
+                    got.value.to_f64() != Some(0.0)
+                };
+                if at_the_end == [down; 4] {
+                    assert!(awaits(t), "a lost record's value was taken");
+                    for (line, to) in lines.iter().zip([returns, returns, returns, up]) {
+                        *line.lock() = to;
+                    }
+                    t.data(1, 1);
+                }
+                assert!(!awaits(t), "case {case}: the record still waits");
+                let saved = files(&sub).remove("t_0001.mda").unwrap();
+                let kept = at_the_end[1] == denied;
+                let value: f32 = if kept { 9.0 } else { 5.0 };
+                assert!(saved.windows(4).any(|w| w == value.to_be_bytes()));
+                if !kept {
+                    assert_eq!(*whole.get_or_insert(saved.clone()), saved, "case {case}");
+                }
+                assert_eq!(t.scans[1].det[0].dxpv, "X");
+            }
+
+            // The first of two runs is over unseen; the record is lost again
+            // as it is asked whether it still has it.
+            t.chans[1].data = Some(points.clone());
+            let told = |t: &mut Task, val, stamp, resumed| {
+                t.dispatch(Msg::Data {
+                    scan: 1,
+                    stamp,
+                    val,
+                    resumed,
+                })
+            };
+            let second = {
+                t.ca.put(Some(&points), EpicsValue::Double(0.0));
+                let got = t.ca.get(&points, DBR_TIME_SHORT, 1, 1.0).unwrap();
+                got.timestamp
+            };
+            for lost in [breaks, drops] {
+                told(t, 0, WallTime::UNIX_EPOCH, false);
+                t.ca.put(Some(&await_), EpicsValue::Double(1.0));
+                set(t, [up, up, lost, up]);
+                told(t, 0, second, true);
+                told(t, 0, second, true);
+                let got = t.ca.get(&await_, DBR_DOUBLE, 1, 1.0).unwrap();
+                assert_eq!(got.value.to_f64(), Some(0.0), "the first run is not saved");
+            }
+        })
+        .await;
     }
 
     /// The three inner scans of a file of [`scan_2d_with_an_outage`].

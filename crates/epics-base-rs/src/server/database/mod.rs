@@ -303,6 +303,18 @@ mod tsel_stamp {
     }
 
     impl TselStamp {
+        /// The `prec->time` a `recGblGetTimeStamp` of the record would
+        /// leave, for one a device makes ahead of the record's own.
+        pub(crate) fn time(self, common: &CommonFields) -> crate::types::WallTime {
+            let tse = match self {
+                TselStamp::Time(time, _) => return time,
+                TselStamp::TimeFailed | TselStamp::Withheld => return common.time,
+                TselStamp::Tse(tse) => tse,
+                TselStamp::None | TselStamp::Failed => common.tse(),
+            };
+            crate::server::recgbl::get_time_stamp(tse, common.time).unwrap_or(common.time)
+        }
+
         /// C `recGblGetTimeStampSimm`'s body: store what `TSEL` yielded, then
         /// resolve `TSE`→`TIME`. `simm_set` answers C's `simm != menuSimmNO`
         /// and is called only on the `TSE == -2` arm, so a record that never

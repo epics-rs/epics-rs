@@ -11,9 +11,8 @@
 //!
 //! C `read_ai` (`devTimestamp.c:38-41`) calls `recGblGetTimeStamp(prec)`
 //! then derives VAL; `read_stringin` (`:57-66`) formats the resolved stamp
-//! with the INP format string. Both resolve the stamp from `dbCommon.tse`,
-//! so this port routes through [`get_time_stamp`] exactly as the sibling
-//! std-module `Time of Day` / `Sec Past Epoch` device support does.
+//! with the INP format string. That call is [`HeldInstance::time_stamp`],
+//! as in the std module's `Time of Day` / `Sec Past Epoch`.
 //!
 //! ## INP access
 //!
@@ -30,11 +29,11 @@
 use crate::types::WallTime;
 
 use crate::error::{CaError, CaResult};
+use crate::server::database::{DeviceDoneSource, HeldInstance};
 use crate::server::device_support::{
-    DeviceInitOutcome, DeviceReadOutcome, DeviceSupport, DeviceUdf,
+    DeviceInitOutcome, DeviceReadOutcome, DeviceSupport, DeviceUdf, ReadStart,
 };
-use crate::server::recgbl::get_time_stamp;
-use crate::server::record::{ProcessContext, Record};
+use crate::server::record::Record;
 use crate::types::EpicsValue;
 use epics_libcom_rs::walltime::nearest_fraction;
 
@@ -700,11 +699,7 @@ pub struct SoftTimestampDeviceSupport {
     /// construction with the libCom `@` prefix stripped. Unused by the `ai`
     /// variant — `devTimestampAI` ignores the instio string.
     format: String,
-    /// `dbCommon.tse` / `dbCommon.time`, captured from [`ProcessContext`]
-    /// before `read()`. C `read_ai` / `read_stringin` resolve `prec->time`
-    /// from `prec->tse` via `recGblGetTimeStamp`; `read()` resolves the same
-    /// way through [`get_time_stamp`]`(tse, time)`.
-    tse: i16,
+    /// This read's `recGblGetTimeStamp(prec)`.
     time: WallTime,
 }
 
@@ -717,7 +712,6 @@ impl SoftTimestampDeviceSupport {
         let format = trimmed.strip_prefix('@').unwrap_or(trimmed).to_string();
         Self {
             format,
-            tse: 0,
             time: WallTime::UNIX_EPOCH,
         }
     }
@@ -728,9 +722,17 @@ impl DeviceSupport for SoftTimestampDeviceSupport {
         "Soft Timestamp"
     }
 
-    fn set_process_context(&mut self, ctx: &ProcessContext) {
-        self.tse = ctx.tse;
-        self.time = ctx.time;
+    fn lends_held(&self) -> bool {
+        true
+    }
+
+    fn read_begin_held(
+        &mut self,
+        held: &HeldInstance<'_>,
+        _done: &DeviceDoneSource<'_>,
+    ) -> CaResult<ReadStart> {
+        self.time = held.time_stamp();
+        Ok(ReadStart::Synchronous)
     }
 
     fn init(&mut self, record: &mut dyn Record) -> CaResult<DeviceInitOutcome> {
@@ -749,10 +751,7 @@ impl DeviceSupport for SoftTimestampDeviceSupport {
     }
 
     fn read(&mut self, record: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
-        // C `recGblGetTimeStamp` leaves `prec->time` alone when
-        // `epicsTimeGetEvent` fails, and the record-level owner
-        // (`apply_timestamp`) emits the errlog this cycle.
-        let ts = get_time_stamp(self.tse, self.time).unwrap_or(self.time);
+        let ts = self.time;
         match record.record_type() {
             "ai" => {
                 // C `devTimestamp.c:38-41` `read_ai`: `prec->val =
@@ -796,28 +795,9 @@ impl DeviceSupport for SoftTimestampDeviceSupport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server::record::{AlarmSeverity, ProcessContext};
     use crate::server::records::ai::AiRecord;
     use crate::server::records::stringin::StringinRecord;
     use std::time::Duration;
-
-    /// A `ProcessContext` carrying an explicit device-time stamp with
-    /// `tse = -2` (`epicsTimeEventDeviceTime`), so `read()` resolves the
-    /// stamp to exactly `time` via `get_time_stamp(-2, time)`.
-    fn ctx_device_time(time: WallTime) -> ProcessContext {
-        ProcessContext {
-            udf: 0,
-            udfs: AlarmSeverity::Invalid,
-            nsev: AlarmSeverity::NoAlarm,
-            phas: 0,
-            tse: -2,
-            time,
-            soft: None,
-            scan: crate::server::record::ScanType::Passive,
-            proc_field: 0,
-            tpro: 0,
-        }
-    }
 
     /// C reaches `secPastEpoch` through `epicsTimeFromTime_t`
     /// (`epicsTime.cpp:305-310`), which wraps into `epicsUInt32`. Saturating
@@ -998,7 +978,7 @@ mod tests {
     fn ai_writes_seconds_past_epoch_with_fraction() {
         let mut dev = SoftTimestampDeviceSupport::new("@n");
         let mut rec = AiRecord::new(0.0);
-        dev.set_process_context(&ctx_device_time(fixed_device_time()));
+        dev.time = fixed_device_time();
         dev.read(&mut rec).unwrap();
         let expected = (1_000_000_000u64 - EPICS_EPOCH_OFFSET_SECS) as f64 + 0.25;
         match rec.get_field("VAL") {
@@ -1018,7 +998,7 @@ mod tests {
     fn stringin_formats_device_time() {
         let mut dev = SoftTimestampDeviceSupport::new("@%Y-%m-%d");
         let mut rec = StringinRecord::new("");
-        dev.set_process_context(&ctx_device_time(fixed_device_time()));
+        dev.time = fixed_device_time();
         dev.read(&mut rec).unwrap();
         match rec.get_field("VAL") {
             Some(EpicsValue::String(s)) => {
@@ -1035,7 +1015,7 @@ mod tests {
     fn stringin_epoch_is_undefined() {
         let mut dev = SoftTimestampDeviceSupport::new("@%Y-%m-%d %H:%M:%S");
         let mut rec = StringinRecord::new("");
-        dev.set_process_context(&ctx_device_time(WallTime::UNIX_EPOCH));
+        dev.time = WallTime::UNIX_EPOCH;
         dev.read(&mut rec).unwrap();
         match rec.get_field("VAL") {
             Some(EpicsValue::String(s)) => {
@@ -1136,7 +1116,7 @@ mod tests {
         let fmt = "@%Y-%m-%d %H:%M:%S.%3f trailing zzzzzzzzzzzzzzzzzzzzzzzzz";
         let mut dev = SoftTimestampDeviceSupport::new(fmt);
         let mut rec = StringinRecord::new("");
-        dev.set_process_context(&ctx_device_time(fixed_device_time()));
+        dev.time = fixed_device_time();
         let outcome = dev.read(&mut rec).expect("no alarm on a too-long format");
         assert!(
             !outcome.did_compute(),

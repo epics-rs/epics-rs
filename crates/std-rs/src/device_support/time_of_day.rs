@@ -1,8 +1,10 @@
 use epics_base_rs::types::WallTime;
 
 use epics_base_rs::error::CaResult;
-use epics_base_rs::server::device_support::{DeviceReadOutcome, DeviceSupport, DeviceUdf};
-use epics_base_rs::server::recgbl::get_time_stamp;
+use epics_base_rs::server::database::{DeviceDoneSource, HeldInstance};
+use epics_base_rs::server::device_support::{
+    DeviceReadOutcome, DeviceSupport, DeviceUdf, ReadStart,
+};
 use epics_base_rs::server::record::{ProcessContext, Record};
 use epics_base_rs::types::EpicsValue;
 
@@ -54,13 +56,7 @@ pub struct TimeOfDayStringDeviceSupport {
     /// `CommonFields` field, not a `stringin` record field, so the
     /// framework pushes it through `set_process_context`.
     phas: i16,
-    /// `dbCommon.tse` and the record's current `dbCommon.time`, captured
-    /// from [`ProcessContext`]. C `createString` calls
-    /// `recGblGetTimeStamp(psi)` to resolve `psi->time` from `psi->tse`
-    /// *before* formatting, then formats that resolved stamp — not the
-    /// wall clock. `read()` resolves the same way via
-    /// [`get_time_stamp`]`(tse, time)`.
-    tse: i16,
+    /// This read's `recGblGetTimeStamp`.
     time: WallTime,
 }
 
@@ -68,7 +64,6 @@ impl Default for TimeOfDayStringDeviceSupport {
     fn default() -> Self {
         Self {
             phas: 0,
-            tse: 0,
             time: WallTime::UNIX_EPOCH,
         }
     }
@@ -87,17 +82,23 @@ impl DeviceSupport for TimeOfDayStringDeviceSupport {
 
     fn set_process_context(&mut self, ctx: &ProcessContext) {
         self.phas = ctx.phas;
-        self.tse = ctx.tse;
-        self.time = ctx.time;
+    }
+
+    fn lends_held(&self) -> bool {
+        true
+    }
+
+    fn read_begin_held(
+        &mut self,
+        held: &HeldInstance<'_>,
+        _done: &DeviceDoneSource<'_>,
+    ) -> CaResult<ReadStart> {
+        self.time = held.time_stamp();
+        Ok(ReadStart::Synchronous)
     }
 
     fn read(&mut self, record: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
-        // C `devTimeOfDay.c:121` `createString`: `recGblGetTimeStamp(psi)`
-        // resolves `psi->time` from TSE *now*, then formats that stamp.
-        // C `recGblGetTimeStamp` leaves `prec->time` alone when
-        // `epicsTimeGetEvent` fails, and the record-level owner
-        // (`apply_timestamp`) emits the errlog this cycle.
-        let ts = get_time_stamp(self.tse, self.time).unwrap_or(self.time);
+        let ts = self.time;
         let (sec_past_epoch, nsec) = epics_time_parts(ts);
 
         // C `devTimeOfDay.c:122` `createString`: `if (psi->phas)` selects
@@ -144,12 +145,7 @@ pub struct SecPastEpochDeviceSupport {
     /// [`ProcessContext`] before `read()`. C `devTimeOfDay.c:148`
     /// (`aiReadTs`) adds fractional seconds when `pai->phas` is set.
     phas: i16,
-    /// `dbCommon.tse` and the record's current `dbCommon.time`. C
-    /// `aiReadTs` calls `recGblGetTimeStamp(pai)` to resolve `pai->time`
-    /// from `pai->tse`, then reads `pai->time.secPastEpoch` — not the
-    /// wall clock. `read()` resolves the same way via
-    /// [`get_time_stamp`]`(tse, time)`.
-    tse: i16,
+    /// This read's `recGblGetTimeStamp`.
     time: WallTime,
 }
 
@@ -157,7 +153,6 @@ impl Default for SecPastEpochDeviceSupport {
     fn default() -> Self {
         Self {
             phas: 0,
-            tse: 0,
             time: WallTime::UNIX_EPOCH,
         }
     }
@@ -176,8 +171,19 @@ impl DeviceSupport for SecPastEpochDeviceSupport {
 
     fn set_process_context(&mut self, ctx: &ProcessContext) {
         self.phas = ctx.phas;
-        self.tse = ctx.tse;
-        self.time = ctx.time;
+    }
+
+    fn lends_held(&self) -> bool {
+        true
+    }
+
+    fn read_begin_held(
+        &mut self,
+        held: &HeldInstance<'_>,
+        _done: &DeviceDoneSource<'_>,
+    ) -> CaResult<ReadStart> {
+        self.time = held.time_stamp();
+        Ok(ReadStart::Synchronous)
     }
 
     // C `devTimeOfDay.c:93` fills `special_linconv` with `no_op`; having the
@@ -187,15 +193,9 @@ impl DeviceSupport for SecPastEpochDeviceSupport {
     }
 
     fn read(&mut self, record: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
-        // C `devTimeOfDay.c:145` `aiReadTs`: `recGblGetTimeStamp(pai)`
-        // resolves `pai->time` from TSE, then `pai->val =
-        // pai->time.secPastEpoch`. An epoch (uninitialized) stamp yields
-        // `secPastEpoch == 0`, so `val == 0.0` — no separate sentinel is
-        // needed for the ai path.
-        // C `recGblGetTimeStamp` leaves `prec->time` alone when
-        // `epicsTimeGetEvent` fails, and the record-level owner
-        // (`apply_timestamp`) emits the errlog this cycle.
-        let ts = get_time_stamp(self.tse, self.time).unwrap_or(self.time);
+        // An epoch (uninitialized) stamp yields `secPastEpoch == 0`, so
+        // `val == 0.0` — no separate sentinel is needed for the ai path.
+        let ts = self.time;
         let (sec_past_epoch, nsec) = epics_time_parts(ts);
 
         // C `devTimeOfDay.c:148` `aiReadTs`: `if (pai->phas)` adds the
@@ -242,24 +242,6 @@ mod tests {
         }
     }
 
-    /// A `ProcessContext` carrying an explicit device-time stamp with
-    /// `tse = -2` (`epicsTimeEventDeviceTime`), so `read()` resolves the
-    /// stamp to exactly `time` via `get_time_stamp(-2, time)`.
-    fn ctx_device_time(phas: i16, time: WallTime) -> ProcessContext {
-        ProcessContext {
-            udf: 0,
-            udfs: epics_base_rs::server::record::AlarmSeverity::Invalid,
-            nsev: epics_base_rs::server::record::AlarmSeverity::NoAlarm,
-            phas,
-            tse: -2,
-            time,
-            soft: None,
-            scan: epics_base_rs::server::record::ScanType::Passive,
-            proc_field: 0,
-            tpro: 0,
-        }
-    }
-
     /// C `devTimeOfDay.c:122-127` `createString`: `if (psi->phas)`
     /// picks the `MM/DD/YY HH:MM:SS` slash format, else
     /// `Mon DD, YYYY HH:MM:SS`. PHAS is a `dbCommon` field, not a
@@ -270,6 +252,7 @@ mod tests {
         let mut dev = TimeOfDayStringDeviceSupport::new();
         let mut rec = StringinRecord::new("");
         dev.set_process_context(&ctx_with_phas(0));
+        dev.time = WallTime::now();
         dev.read(&mut rec).unwrap();
         let val = match rec.get_field("VAL") {
             Some(EpicsValue::String(s)) => s.as_str_lossy().into_owned(),
@@ -291,6 +274,7 @@ mod tests {
         let mut dev = TimeOfDayStringDeviceSupport::new();
         let mut rec = StringinRecord::new("");
         dev.set_process_context(&ctx_with_phas(1));
+        dev.time = WallTime::now();
         dev.read(&mut rec).unwrap();
         let val = match rec.get_field("VAL") {
             Some(EpicsValue::String(s)) => s.as_str_lossy().into_owned(),
@@ -316,6 +300,7 @@ mod tests {
         let mut dev = SecPastEpochDeviceSupport::new();
         let mut rec = epics_base_rs::server::records::ai::AiRecord::new(0.0);
         dev.set_process_context(&ctx_with_phas(0));
+        dev.time = WallTime::now();
         dev.read(&mut rec).unwrap();
         let val = match rec.get_field("VAL") {
             Some(EpicsValue::Double(v)) => v,
@@ -330,14 +315,13 @@ mod tests {
 
     /// C `epicsTimeToStrftime` (epicsTime.cpp:176-180): a stamp at the
     /// Unix epoch (`secPastEpoch == 0`) is "uninitialized" and formats to
-    /// the literal "<undefined>". `read()` resolves `tse = -2` to the
-    /// supplied device time verbatim, so an epoch device time must reach
-    /// that branch instead of the wall clock.
+    /// the literal "<undefined>".
     #[test]
     fn time_of_day_epoch_zero_is_undefined() {
         let mut dev = TimeOfDayStringDeviceSupport::new();
         let mut rec = StringinRecord::new("");
-        dev.set_process_context(&ctx_device_time(0, WallTime::UNIX_EPOCH));
+        dev.set_process_context(&ctx_with_phas(0));
+        dev.time = WallTime::UNIX_EPOCH;
         dev.read(&mut rec).unwrap();
         let val = match rec.get_field("VAL") {
             Some(EpicsValue::String(s)) => s.as_str_lossy().into_owned(),
@@ -354,7 +338,8 @@ mod tests {
         let mut dev = TimeOfDayStringDeviceSupport::new();
         let mut rec = StringinRecord::new("");
         let epics_epoch = WallTime::UNIX_EPOCH + Duration::from_secs(EPICS_EPOCH_OFFSET);
-        dev.set_process_context(&ctx_device_time(0, epics_epoch));
+        dev.set_process_context(&ctx_with_phas(0));
+        dev.time = epics_epoch;
         dev.read(&mut rec).unwrap();
         let val = match rec.get_field("VAL") {
             Some(EpicsValue::String(s)) => s.as_str_lossy().into_owned(),
@@ -373,7 +358,8 @@ mod tests {
         let mut dev = TimeOfDayStringDeviceSupport::new();
         let mut rec = StringinRecord::new("");
         let before = WallTime::UNIX_EPOCH + Duration::from_secs(EPICS_EPOCH_OFFSET - 1);
-        dev.set_process_context(&ctx_device_time(0, before));
+        dev.set_process_context(&ctx_with_phas(0));
+        dev.time = before;
         dev.read(&mut rec).unwrap();
         let val = match rec.get_field("VAL") {
             Some(EpicsValue::String(s)) => s.as_str_lossy().into_owned(),
@@ -397,16 +383,15 @@ mod tests {
         assert_eq!(epics_time_parts(past).0, 0);
     }
 
-    /// C `createString` formats `psi->time` (resolved from TSE), NOT the
-    /// wall clock. A `tse = -2` device time of Unix 1_000_000_000
-    /// (2001-09-09 UTC) must format to its own year, never the current
-    /// year, and is not the undefined sentinel.
+    /// C `createString` formats `psi->time`, not the wall clock: Unix
+    /// 1_000_000_000 (2001-09-09 UTC) formats to its own year.
     #[test]
     fn time_of_day_resolves_device_time_not_wall_clock() {
         let mut dev = TimeOfDayStringDeviceSupport::new();
         let mut rec = StringinRecord::new("");
         let device_time = WallTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
-        dev.set_process_context(&ctx_device_time(0, device_time));
+        dev.set_process_context(&ctx_with_phas(0));
+        dev.time = device_time;
         dev.read(&mut rec).unwrap();
         let val = match rec.get_field("VAL") {
             Some(EpicsValue::String(s)) => s.as_str_lossy().into_owned(),
@@ -426,7 +411,8 @@ mod tests {
     fn sec_past_epoch_epoch_zero_is_zero() {
         let mut dev = SecPastEpochDeviceSupport::new();
         let mut rec = epics_base_rs::server::records::ai::AiRecord::new(0.0);
-        dev.set_process_context(&ctx_device_time(0, WallTime::UNIX_EPOCH));
+        dev.set_process_context(&ctx_with_phas(0));
+        dev.time = WallTime::UNIX_EPOCH;
         dev.read(&mut rec).unwrap();
         let val = match rec.get_field("VAL") {
             Some(EpicsValue::Double(v)) => v,
@@ -449,7 +435,8 @@ mod tests {
         // PHAS=0: whole seconds, fraction dropped.
         let mut dev = SecPastEpochDeviceSupport::new();
         let mut rec = epics_base_rs::server::records::ai::AiRecord::new(0.0);
-        dev.set_process_context(&ctx_device_time(0, device_time));
+        dev.set_process_context(&ctx_with_phas(0));
+        dev.time = device_time;
         dev.read(&mut rec).unwrap();
         match rec.get_field("VAL") {
             Some(EpicsValue::Double(v)) => assert_eq!(v, expected_secs),
@@ -459,7 +446,8 @@ mod tests {
         // PHAS!=0: adds the 0.5 s fraction.
         let mut dev = SecPastEpochDeviceSupport::new();
         let mut rec = epics_base_rs::server::records::ai::AiRecord::new(0.0);
-        dev.set_process_context(&ctx_device_time(1, device_time));
+        dev.set_process_context(&ctx_with_phas(1));
+        dev.time = device_time;
         dev.read(&mut rec).unwrap();
         match rec.get_field("VAL") {
             Some(EpicsValue::Double(v)) => assert_eq!(v, expected_secs + 0.5),

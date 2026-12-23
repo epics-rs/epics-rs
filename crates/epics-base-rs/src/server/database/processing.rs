@@ -1222,6 +1222,15 @@ impl<'a> HeldInstance<'a> {
         Some(f(&mut *instance.record, &mut instance.common, &mut **dev))
     }
 
+    /// C `recGblGetTimeStamp` from a dset call: the time of the record's TSEL,
+    /// read here, or of its TSE. Returned rather than stored: the record's
+    /// own stamp, later in the pass, reads both again as C's does, and takes
+    /// `timeLast` from the TIME it finds.
+    pub fn time_stamp(&self) -> crate::types::WallTime {
+        let tsel = self.db.read_tsel(self.rec, &mut self.visited.borrow_mut());
+        tsel.time(&self.rec.read().common)
+    }
+
     /// [`PvDatabase::post_property`] on this record, inside the hold: C's
     /// `setEnums` and its `db_post_events(DBE_PROPERTY)` from an enum
     /// callback (devAsynInt32.c:712-766).

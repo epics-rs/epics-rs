@@ -21,6 +21,7 @@ put_bad { out "Q4"; in "%(t.VAL)d"; }
 put_init { @init { out "Q5"; in "%(t2.VAL)d"; } out "N"; }
 put_time { out "Q6"; in "%(t3.TIME)f"; }
 get_time { out "%(t3.TIME).1f"; }
+own_time { out "%(TIME).1f"; }
 
 # matchValue through the record's hold: each put answers before the
 # protocol goes on

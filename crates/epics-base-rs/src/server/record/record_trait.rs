@@ -3215,13 +3215,10 @@ pub struct ProcessContext {
     pub tse: i16,
     /// `dbCommon.time` — the record's current resolved time stamp at the
     /// start of this cycle (the previous cycle's stamp, or `UNIX_EPOCH`
-    /// before the first process). Device support that has to format the
-    /// record's time during `read()` — the std module's `devTimeOfDay.c`
-    /// `recGblGetTimeStamp(psi)` call, which runs *before* the framework's
-    /// per-cycle timestamp application — resolves the stamp with
-    /// [`crate::server::recgbl::get_time_stamp`]`(tse, time)`. The `time`
-    /// member is the device-provided value that helper returns verbatim on
-    /// the `TSE == epicsTimeEventDeviceTime (-2)` branch.
+    /// before the first process). Device support that needs this cycle's
+    /// stamp during its read takes it from
+    /// [`HeldInstance::time_stamp`](crate::server::database::HeldInstance::time_stamp):
+    /// TSEL, which this and `tse` leave out, comes first.
     pub time: crate::types::WallTime,
     /// The soft-channel dset the record was bound to at iocInit
     /// ([`crate::server::device_support::Dtyp::soft`]), not the current DTYP

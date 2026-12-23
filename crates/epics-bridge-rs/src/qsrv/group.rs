@@ -14,7 +14,7 @@ use std::sync::Arc;
 use epics_base_rs::server::access_security::AccessGate;
 use epics_base_rs::server::database::char_view::ChannelAddr;
 use epics_base_rs::server::database::db_access::{DbAttachment, SubscriptionActivation};
-use epics_base_rs::server::database::{PutSplit, PvDatabase};
+use epics_base_rs::server::database::{ManyLock, ManyRecordWriteGuard, PutSplit, PvDatabase};
 use epics_base_rs::server::pv::{MonitorEvent, SubscribeRefused};
 use epics_base_rs::server::recgbl::EventMask as DbeMask;
 use epics_base_rs::server::snapshot::PropertySupport;
@@ -961,33 +961,27 @@ type GuardMap<'a> = HashMap<
     ),
 >;
 
-/// Collect the records backing a group's members, in sorted order to prevent
-/// deadlocks. Corresponds to C++ QSRV `DBManyLocker` (dbmanylocker.h). The
-/// caller acquires the per-record read guards synchronously from these handles:
-/// a `parking_lot` read guard is `!Send`, so it cannot be returned across this
-/// `async fn`'s `.await` boundary. The advisory gate the caller holds over the
-/// same record set keeps that synchronous acquisition uncontended and
-/// deadlock-free (no writer can hold any member's write guard meanwhile).
-async fn lock_group_records_read(
+/// A group's record locks (pvxs `DBManyLocker`) and the records behind them.
+/// A record is looked up under the locks, which keep every name leading where
+/// it led when they were taken: one looked up before them may by then be
+/// behind a set not held here, and reading it waits for that set out of order.
+fn lock_group_records<'a>(
     db: &PvDatabase,
-    members: &[MemberChannel],
-) -> Vec<(RecordName, Arc<epics_base_rs::server::record::RecordCell>)> {
-    // Collect unique record names and sort for deterministic lock order.
-    let mut record_names: Vec<RecordName> = members
+    lock: &'a ManyLock,
+) -> (
+    ManyRecordWriteGuard,
+    Vec<(
+        &'a RecordName,
+        Arc<epics_base_rs::server::record::RecordCell>,
+    )>,
+) {
+    let held = db.lock_many(lock);
+    let records = lock
+        .records()
         .iter()
-        .filter(|m| m.has_channel())
-        .map(|m| m.record.clone())
+        .filter_map(|name| Some((name, db.get_record(name)?)))
         .collect();
-    record_names.sort();
-    record_names.dedup();
-
-    let mut records = Vec::new();
-    for name in &record_names {
-        if let Some(rec) = db.get_record(name) {
-            records.push((name.clone(), rec));
-        }
-    }
-    records
+    (held, records)
 }
 
 // ---------------------------------------------------------------------------
@@ -1510,56 +1504,11 @@ impl GroupChannel {
         // For atomic groups, hold all record locks simultaneously to
         // prevent intermediate states from being observed (pvxs `onGet`'s
         // `DBManyLocker G(group.value.lock)`, groupsource.cpp:490-503).
-        //
-        // CRITICAL: an atomic group MUST NOT re-lock a member record
-        // inside `read_member` — `lock_group_records_read` (this file,
-        // `:637-660`) only resolves each member to a bare
-        // `Arc<RecordCell>`; no guard is held
-        // yet at that point. The real `parking_lot::RwLockReadGuard`s
-        // are taken synchronously, all at once, in the loop below (this
-        // file, `:946-956`) into `guard_map`, with the advisory
-        // `_many_guard` gate already held to keep writers out for that
-        // window.
-        // parking_lot's `RwLock` is task-fair: a reader blocks if a
-        // writer is already waiting, even though the lock is logically
-        // free for reads, so recursively acquiring a read lock on a
-        // record already in `guard_map` can deadlock — a writer
-        // queued after that guard was taken would make a second
-        // `.read()` on the same record block behind the writer, which
-        // itself blocks behind the still-held first guard. So the
-        // atomic path resolves every member through
-        // `read_member_locked` against `guard_map` and never calls
-        // `.read()`/`.write()` on a member record a second time.
         if atomic {
-            // Resolve every member's backing record handle BEFORE the gate is
-            // taken. `lock_group_records_read` takes no per-record lock and
-            // reads nothing the gate protects: it looks the names up in the
-            // database's own `records`/`aliases` maps and clones the `Arc`s
-            // (`database/mod.rs:1801-1807`), which are mutated only under
-            // `registration_mutex` (`mod.rs:1411`, `:1547`), never under the
-            // per-record advisory gate. Hoisting it above the gate therefore
-            // leaves the gate-held region below with zero `.await`s, which is
-            // what lets that gate become a blocking priority-inheritance lock.
-            let member_guards = lock_group_records_read(&self.db, &self.def.channels).await;
-
-            // C-parity: pvxs's `onGet` takes `DBManyLocker G(group.value.lock)`
-            // — the SAME `DBManyLock` the atomic PUT holds
-            // (`groupsource.cpp:492` onGet vs `:621` onPutGroup). Take the
-            // `lock_records` advisory gate over every member record BEFORE the
-            // per-record read guards below, so this atomic GET is mutually
-            // exclusive with a concurrent atomic group PUT (which also takes
-            // `lock_records`, `group.rs:1460`) and with a plain single-record
-            // write (which takes the same per-record gate via `lock_record`,
-            // `field_io.rs:630`). Every writer takes the advisory gate before
-            // its `RwLock` write guard, so while this GET owns the gate set no
-            // writer can hold any member's write guard — the incremental
-            // read-guard acquisition below becomes uncontended and consistent.
-            // Without this gate that incremental acquisition left a window: a
-            // write-preferring writer could update
-            // a later-sorted member between this GET's read of an earlier one,
-            // yielding a torn snapshot (B updated, A stale) that defeats the
-            // `atomic` flag — the GET-side twin of the PUT-side BR-R15 gap.
-            let _many_guard = self.db.lock_many(self.def.record_locks.all());
+            // The same locks the atomic PUT holds (`groupsource.cpp:492` onGet,
+            // `:621` onPutGroup), and every other write to a member's record.
+            let (_many_guard, member_records) =
+                lock_group_records(&self.db, self.def.record_locks.all());
 
             // Every member's link-backed metadata, resolved while the gate is
             // held (so it is as consistent with the values as the atomic read
@@ -1569,7 +1518,7 @@ impl GroupChannel {
             let member_backings: HashMap<
                 &[u8],
                 std::collections::HashMap<String, epics_base_rs::server::database::LinkMetadata>,
-            > = member_guards
+            > = member_records
                 .iter()
                 .filter(|(name, rec)| {
                     self.def
@@ -1580,17 +1529,12 @@ impl GroupChannel {
                 .map(|(name, rec)| (&name[..], self.db.resolve_link_backed_metadata(rec)))
                 .collect();
 
-            // Acquire every backing record's read guard synchronously, in the
-            // sorted order `member_guards` already carries. The advisory
-            // `_many_guard` gate (held above over the same set) keeps every writer
-            // out of its write guard for this window, so this acquisition is
-            // uncontended and deadlock-free; the guards are consumed synchronously
-            // by `read_member_locked` below and never held across an await.
+            // Each of these re-enters a set `_many_guard` holds.
             let guards: Vec<(
                 &[u8],
                 &epics_base_rs::server::record::RecordCell,
                 epics_base_rs::server::record::RecordRef<'_>,
-            )> = member_guards
+            )> = member_records
                 .iter()
                 .map(|(name, rec)| (&name[..], &**rec, rec.read()))
                 .collect();
@@ -1669,9 +1613,8 @@ impl GroupChannel {
 
     /// Read a single member's value from the database. Used by the
     /// non-atomic `read_group` path: it locks the backing record
-    /// itself (no pre-held guard exists). The atomic path MUST use
-    /// [`Self::read_member_locked`] instead — see the deadlock note
-    /// in `read_group`.
+    /// itself (no pre-held guard exists). The atomic path uses
+    /// [`Self::read_member_locked`] instead.
     async fn read_member(
         &self,
         member: &MemberChannel,
@@ -1712,8 +1655,7 @@ impl GroupChannel {
 
     /// Read a single member's value against a record instance that the
     /// caller already holds a read guard on. The atomic `read_group`
-    /// path uses this so it never re-locks a record whose guard is
-    /// held by `lock_group_records_read` (recursive-read deadlock).
+    /// path uses this, on the records [`lock_group_records`] looked up.
     fn read_member_locked(
         &self,
         member: &MemberChannel,
@@ -7077,7 +7019,7 @@ mod tests {
     /// (`:621`). Holding one member's gate externally must block the atomic
     /// GET from entering its read loop, and the GET must complete once the
     /// gate is released. Pre-fix the atomic GET took only per-record `RwLock`
-    /// read guards incrementally via `lock_group_records_read` and never
+    /// read guards incrementally and never
     /// `lock_records`, so a concurrent writer could slip a later-sorted
     /// member write between this GET's read of an earlier one — the torn
     /// snapshot the `atomic` flag exists to prevent (GET-side twin of
@@ -7121,6 +7063,65 @@ mod tests {
                 assert_eq!(*v, 0.0)
             }
             other => panic!("member b: expected Double(0.0), got {other:?}"),
+        }
+    }
+
+    /// An atomic GET reads the record a member's name leads to once it has
+    /// the group's locks. The one it led to before is behind a set the GET
+    /// does not hold.
+    #[test]
+    fn an_atomic_get_reads_a_member_led_elsewhere_while_it_waited() {
+        use epics_base_rs::runtime::task::test_block_on;
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_pva_rs::pvdata::ScalarValue::Double;
+
+        let ai = |val| Box::new(AiRecord::new(val));
+        let db = Arc::new(PvDatabase::new());
+        test_block_on(async {
+            for (name, val) in [("A", 0.0), ("R0", 0.0), ("R1", 1.0)] {
+                db.add_record(name, ai(val)).await.unwrap();
+            }
+            db.add_alias("M", "R0").await.unwrap();
+        });
+        let cfg = r#"{"MOVED:GRP": {"+atomic": true,
+            "a": {"+type": "plain", "+channel": "A.VAL"},
+            "m": {"+type": "plain", "+channel": "M.VAL"}}}"#;
+        let mut defs = super::super::group_config::parse_group_config(cfg).unwrap();
+        let def = defs.pop().unwrap();
+
+        // A GET that begins late looks M up after the move and passes either
+        // way, so the move is made more than once.
+        for round in 0..100 {
+            let (from, to) = (round % 2, (round + 1) % 2);
+            let from_name = format!("R{from}");
+            let a = db.lock_record("A");
+            let channel = GroupChannel::new(db.clone(), def.clone());
+            let (tell, told) = std::sync::mpsc::channel();
+            let get = std::thread::spawn(move || {
+                tell.send(None).unwrap();
+                tell.send(Some(test_block_on(channel.read_group())))
+                    .unwrap();
+            });
+            assert!(told.recv().unwrap().is_none());
+            test_block_on(async {
+                assert!(db.remove_record(&from_name).await);
+                db.add_record(&from_name, ai(f64::from(from)))
+                    .await
+                    .unwrap();
+                db.add_alias("M", format!("R{to}")).await.unwrap();
+            });
+            drop(a);
+            let read = told
+                .recv_timeout(fact_budget::FACT_BUDGET)
+                .expect("the GET never answered")
+                .unwrap()
+                .unwrap();
+            get.join().unwrap();
+            assert_eq!(
+                get_nested_field(&read, "m").as_deref(),
+                Some(&PvField::Scalar(Double(f64::from(to)))),
+                "round {round}"
+            );
         }
     }
 

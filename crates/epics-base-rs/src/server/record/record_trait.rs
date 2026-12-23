@@ -4358,7 +4358,8 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// on `INP` itself), which is why C leaves a `field(INP,"5")` compress with
     /// an EMPTY circular buffer — the constant is loaded nowhere and delivers
     /// nothing at process (`dbConstGetValue`). Seeding it anyway put a phantom
-    /// sample in the buffer before the first scan.
+    /// sample in the buffer before the first scan. `epid` answers `false` as
+    /// well: its dsets read INP, but load nothing from it at init.
     fn input_read_by_device_support(&self) -> bool {
         true
     }

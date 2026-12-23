@@ -962,14 +962,17 @@ impl Record for EpidRecord {
     /// `dbGetLink(&prec->stpl, ...)` delivers nothing (it returns success, so
     /// the closed-loop UDF clear at `:191` still fires), which is why an
     /// operator `caput REC.VAL` on a constant-STPL epid holds.
-    ///
-    /// INP is NOT seeded: a constant INP means "nothing to control" in C —
-    /// `devEpidSoft.c` raises SOFT/INVALID rather than reading a value.
     fn constant_init_links(&self) -> Vec<epics_base_rs::server::record::ConstantInitLink> {
         vec![
             epics_base_rs::server::record::ConstantInitLink::dol_to_val("STPL", "VAL")
                 .type_constant(),
         ]
+    }
+
+    /// INP is the controlled value, read by `do_pid` alone: both soft dsets'
+    /// `init_record` load nothing from it.
+    fn input_read_by_device_support(&self) -> bool {
+        false
     }
 
     /// C reads INP inside `do_pid` (`devEpidSoft.c:113`,

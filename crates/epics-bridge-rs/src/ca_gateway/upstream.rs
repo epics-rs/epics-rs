@@ -14939,6 +14939,203 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
+    /// An IOC of `BULK`, whose one put is more than the sockets and the send
+    /// backlog hold, and of any other name a double with `digits` behind the
+    /// point. It answers a control get once `go` gives it leave, and reads its
+    /// next request once `go` does so again or is gone.
+    #[cfg(tokio_backend)]
+    struct StallingIoc {
+        go: std::sync::mpsc::Sender<()>,
+        /// Command and type of each request read.
+        read: Arc<parking_lot::Mutex<Vec<(u16, u16)>>>,
+    }
+
+    #[cfg(tokio_backend)]
+    impl StallingIoc {
+        const BULK: &str = "BULK";
+        const ELEMENTS: u32 = 2_000_000;
+
+        fn start(port: u16, digits: i16) -> Self {
+            let tcp = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port))
+                .expect("the IOC's port");
+            let (go, leave) = std::sync::mpsc::channel();
+            let leave = Arc::new(parking_lot::Mutex::new(leave));
+            let read = Arc::<parking_lot::Mutex<Vec<_>>>::default();
+            let seen = read.clone();
+            std::thread::spawn(move || {
+                for circuit in tcp.incoming() {
+                    let circuit = circuit.expect("a circuit");
+                    let (leave, seen) = (leave.clone(), seen.clone());
+                    std::thread::spawn(move || {
+                        let _ = Self::serve(circuit, port, digits, &leave, &seen);
+                    });
+                }
+            });
+            Self { go, read }
+        }
+
+        fn serve(
+            mut circuit: std::net::TcpStream,
+            port: u16,
+            digits: i16,
+            leave: &parking_lot::Mutex<std::sync::mpsc::Receiver<()>>,
+            seen: &parking_lot::Mutex<Vec<(u16, u16)>>,
+        ) -> std::io::Result<()> {
+            use epics_ca_rs::protocol::*;
+            use std::io::{Read, Write};
+            let mut shown = no_alarm(1.0);
+            shown.display = Some(epics_base_rs::server::snapshot::DisplayInfo {
+                precision: digits,
+                ..Default::default()
+            });
+            shown.control = Some(Default::default());
+            shown.properties.precision = true;
+            loop {
+                let mut head = [0; CaHeader::SIZE];
+                circuit.read_exact(&mut head)?;
+                let asked = CaHeader::from_bytes(&head).expect("a header");
+                let mut size = usize::from(asked.postsize);
+                if asked.postsize == 0xffff {
+                    let mut long = [0; 8];
+                    circuit.read_exact(&mut long)?;
+                    size = u32::from_be_bytes(long[..4].try_into().unwrap()) as usize;
+                }
+                let mut body = vec![0; size];
+                circuit.read_exact(&mut body)?;
+                seen.lock().push((asked.cmmd, asked.data_type));
+                let mut answer = CaHeader::new(asked.cmmd);
+                let mut payload = Vec::new();
+                match asked.cmmd {
+                    CA_PROTO_VERSION => answer.count = 13,
+                    CA_PROTO_SEARCH => {
+                        answer.data_type = port;
+                        answer.cid = u32::MAX;
+                        answer.available = asked.available;
+                        payload = 13u16.to_be_bytes().to_vec();
+                    }
+                    CA_PROTO_CREATE_CHAN => {
+                        let mut rights = CaHeader::new(CA_PROTO_ACCESS_RIGHTS);
+                        rights.cid = asked.cid;
+                        rights.available = 3;
+                        circuit.write_all(&rights.to_bytes())?;
+                        let bulk = body.starts_with(Self::BULK.as_bytes());
+                        let elements = if bulk { Self::ELEMENTS } else { 1 };
+                        answer.set_payload_size(0, elements, 13).expect("V4.13");
+                        answer.data_type = DbFieldType::Double as u16;
+                        answer.cid = asked.cid;
+                        answer.available = asked.cid;
+                    }
+                    CA_PROTO_READ_NOTIFY | CA_PROTO_EVENT_ADD => {
+                        answer.data_type = asked.data_type;
+                        answer.count = 1;
+                        answer.cid = ECA_NORMAL;
+                        answer.available = asked.available;
+                        payload = epics_base_rs::types::encode_dbr(asked.data_type, &shown)
+                            .expect("a double's type");
+                    }
+                    _ => continue,
+                }
+                let control = (asked.cmmd, asked.data_type) == Self::CONTROL_GET;
+                if control {
+                    let _ = leave.lock().recv();
+                }
+                payload.resize(payload.len().next_multiple_of(8), 0);
+                if !payload.is_empty() {
+                    answer.postsize = payload.len() as u16;
+                }
+                circuit.write_all(&answer.to_bytes_extended())?;
+                circuit.write_all(&payload)?;
+                if control {
+                    let _ = leave.lock().recv();
+                }
+            }
+        }
+
+        const CONTROL_GET: (u16, u16) = (
+            epics_ca_rs::protocol::CA_PROTO_READ_NOTIFY,
+            epics_base_rs::types::DBR_CTRL_DOUBLE,
+        );
+
+        async fn reads(&self, request: (u16, u16)) {
+            until(&format!("the IOC reads {request:?}"), || {
+                self.read.lock().contains(&request)
+            })
+            .await;
+        }
+    }
+
+    /// A PV's task that keeps a read it started, and then subscribes, on a
+    /// circuit the IOC does not read: both go out once it reads on, as from
+    /// libca, whose requests wait for the circuit and not for each other.
+    /// Cached the read is the question for the digits, which outlasts its
+    /// deadline; no-cache it is the connect read.
+    #[cfg(tokio_backend)]
+    async fn a_kept_read_and_a_monitor_reach_an_ioc_that_reads_on(cache_mode: CacheMode) {
+        use epics_ca_rs::protocol::{CA_PROTO_EVENT_ADD, CA_PROTO_READ_NOTIFY, DBE_VALUE};
+        let Some([port]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::tcp],
+            own_process::ca_name_servers,
+        ) else {
+            return;
+        };
+        let cached = !cache_mode.is_no_cache();
+        let digits = if cached { 0 } else { 3 };
+        let ioc = StallingIoc::start(port, digits);
+        let db = Arc::new(PvDatabase::new());
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let mut mgr = pinned_manager_full(db.clone(), cache, cache_mode, NO_CONNECT_DEADLINE).await;
+        let deadline = Duration::from_secs(1);
+        mgr.metadata_seed_timeout = if cached {
+            deadline
+        } else {
+            fact_budget::FACT_BUDGET
+        };
+        let bulk = mgr.channel_to(StallingIoc::BULK, NO_CONNECT_DEADLINE);
+        let bulk = bulk.await.expect("the IOC has it");
+        let fill = EpicsValue::DoubleArray(vec![0.0; StallingIoc::ELEMENTS as usize].into());
+
+        let name = "S:pv";
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("the IOC has it");
+        ioc.reads(StallingIoc::CONTROL_GET).await;
+        bulk.put_nowait(&fill).await.expect("the circuit takes it");
+        ioc.go.send(()).expect("the IOC runs");
+        let mut open = None;
+        if !cached {
+            let pv = db.find_pv(name).expect("a shadow PV");
+            until("the control get is answered", || {
+                (pv.metadata().display).is_some_and(|shown| shown.precision == digits)
+            })
+            .await;
+            open = Some(open_monitor(&db, name, DBE_VALUE));
+        }
+        tokio::time::sleep(deadline * 2).await; // not-a-wait: how long the IOC does not read
+        ioc.go.send(()).expect("the IOC runs");
+        let (kept, monitor) = if cached {
+            (DBR_STRING, DBR_TIME_DOUBLE)
+        } else {
+            (DBR_TIME_DOUBLE, DBR_TIME_DOUBLE)
+        };
+        for request in [(CA_PROTO_READ_NOTIFY, kept), (CA_PROTO_EVENT_ADD, monitor)] {
+            ioc.reads(request).await;
+        }
+        drop(open);
+        mgr.shutdown().await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_cached_pv_is_monitored_behind_the_question_for_its_digits() {
+        a_kept_read_and_a_monitor_reach_an_ioc_that_reads_on(CacheMode::Cached).await;
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_no_cache_pv_is_monitored_behind_its_connect_read() {
+        a_kept_read_and_a_monitor_reach_an_ioc_that_reads_on(CacheMode::NoCache).await;
+    }
+
     /// Losing the IOC while it is asked for the digits ends that life at once.
     /// The next one is shown what it answers, and one it does not answer what
     /// was shown before.

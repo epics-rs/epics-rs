@@ -72,18 +72,20 @@ impl DirectServerWriter {
     /// Queue `frame` on the circuit, refused only once its writer is gone.
     /// Every byte the circuit sends is queued here, so the circuit's backlog
     /// counts each of them once.
+    #[inline]
     pub(crate) fn send_frame(&self, frame: Vec<u8>) -> CaResult<()> {
         self.io.send.queued(frame.len());
         self.send_counted(frame)
     }
 
-    /// [`Self::send_frame`] for a frame the backlog counts already.
-    #[inline(always)]
+    /// [`Self::send_frame`] for a frame the backlog counts already. Out of
+    /// line, or the channel's `send` is a call for every put.
+    #[inline(never)]
     fn send_counted(&self, frame: Vec<u8>) -> CaResult<()> {
         let len = frame.len();
         if self.write_tx.send(frame).is_err() {
             // Nothing will drain it: the writer that would has ended.
-            self.io.send.unqueued(&[len]);
+            self.io.send.uncount(&[len]);
             return Err(CaError::Disconnected);
         }
         Ok(())
@@ -116,13 +118,12 @@ pub(crate) struct SendBacklog {
     /// The client is done with the circuit. Set under `admission`, so every
     /// request admitted is queued by the time it reads `true`.
     finished: AtomicBool,
-    changed: epics_base_rs::runtime::sync::Notify,
     /// Held from a request's admission through its queuing, so no two
     /// requests are admitted on one reading of `bytes`: C decides and queues
     /// under the client mutex, each waiter re-checking as it leaves the wait
-    /// (`tcpiiu.cpp:1725-1741`). It guards what the channels hold back too, so
-    /// a request joins the queue or its channel's holds in the order admitted.
-    admission: parking_lot::Mutex<RefCell<Holds>>,
+    /// (`tcpiiu.cpp:1725-1741`). It guards the line and what the channels hold
+    /// back too, so requests reach the queue in the order made.
+    admission: parking_lot::Mutex<Gate>,
 }
 
 impl SendBacklog {
@@ -133,7 +134,6 @@ impl SendBacklog {
             long: Default::default(),
             unresponsive: AtomicBool::new(false),
             finished: AtomicBool::new(false),
-            changed: Default::default(),
             admission: Default::default(),
         }
     }
@@ -142,7 +142,31 @@ impl SendBacklog {
         let admission = self.admission.lock();
         self.finished.store(true, Ordering::SeqCst);
         drop(admission);
-        self.changed.notify_waiters();
+        self.refuse_waiting();
+    }
+
+    /// The circuit is lost, for good or until it answers, and the requests
+    /// that wait fail with it.
+    fn refuse_waiting(&self) {
+        let _refused = std::mem::take(&mut self.admission.lock().line.waiting);
+    }
+
+    /// Queue the requests that wait, in turn, as far as the drained queue
+    /// takes them. The queue's drain is all that moves them: none is left to a
+    /// caller, who may not be polled until one behind it is sent.
+    fn advance(&self) {
+        let mut told = Vec::new();
+        {
+            let gate = &mut *self.admission.lock();
+            while self.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_RESUME_AT
+                && let Some((_, waiting)) = gate.line.waiting.pop_first()
+            {
+                waiting.queue(&gate.holds, &mut told);
+            }
+        }
+        for sent in told {
+            let _ = sent.send(());
+        }
     }
 
     /// Queued bytes past which a request that cannot wait is refused with
@@ -177,7 +201,15 @@ impl SendBacklog {
     /// The frames of these lengths, each joined by [`Self::queued`], have
     /// left the queue.
     fn unqueued(&self, frames: &[usize]) {
-        self.drained(frames.iter().sum());
+        if self.uncount(frames) {
+            self.advance();
+        }
+    }
+
+    /// [`Self::unqueued`] under the admission, whose holder advances the line:
+    /// whether the queue is drained for it.
+    fn uncount(&self, frames: &[usize]) -> bool {
+        let drained = self.drained(frames.iter().sum());
         for &len in frames.iter().filter(|&&len| len > self.floor) {
             if let std::collections::btree_map::Entry::Occupied(mut n) = self.long.lock().entry(len)
             {
@@ -187,30 +219,174 @@ impl SendBacklog {
                 }
             }
         }
+        drained
     }
 
     /// These channels' requests go with them, unsent.
     fn drop_held(&self, channels: impl Iterator<Item = (u32, VecDeque<Held>)>) {
         for held in channels.flat_map(|(_, held)| held) {
             if let Held::Frame(frame) = held {
-                self.unqueued(&[frame.len()]);
+                self.uncount(&[frame.len()]);
             }
         }
     }
 
-    fn drained(&self, bytes: usize) {
+    fn drained(&self, bytes: usize) -> bool {
         let before = self.bytes.fetch_sub(bytes, Ordering::SeqCst);
-        if before > SEND_BACKLOG_RESUME_AT && before - bytes <= SEND_BACKLOG_RESUME_AT {
-            self.changed.notify_waiters();
+        before > SEND_BACKLOG_RESUME_AT && before - bytes <= SEND_BACKLOG_RESUME_AT
+    }
+}
+
+/// What a circuit's admission guards.
+#[derive(Default)]
+struct Gate {
+    holds: RefCell<Holds>,
+    line: Line,
+}
+
+/// The requests that wait for the queue to drain, by the number of their
+/// place. A request that may wait goes behind them, so those of one caller
+/// reach the queue in the order made, as they do in C, whose caller blocks.
+#[derive(Default)]
+struct Line {
+    next: u64,
+    waiting: std::collections::BTreeMap<u64, Waiting>,
+}
+
+impl Line {
+    fn join(&mut self, circuit: &Arc<CircuitIo>, request: Request) -> LinePlace {
+        let number = self.next;
+        self.next += 1;
+        let (queued, reached) = oneshot::channel();
+        self.waiting.insert(number, Waiting { request, queued });
+        LinePlace {
+            circuit: circuit.clone(),
+            number,
+            reached,
+        }
+    }
+
+    /// The requests of these channels alone, and each other's part of theirs.
+    fn leave(&mut self, cids: &HashSet<u32>) -> (Vec<Waiting>, Vec<Act>) {
+        let mut parts = Vec::new();
+        let alone = self.waiting.extract_if(.., |_, waiting| {
+            let Request::Made(acts) = &mut waiting.request else {
+                return false;
+            };
+            let before = parts.len();
+            parts.extend(acts.extract_if(.., |act| cids.contains(&act.cid)));
+            parts.len() > before && acts.is_empty()
+        });
+        (alone.map(|(_, waiting)| waiting).collect(), parts)
+    }
+
+    /// The [`HeldPlace`] of `token` is given up before its turn.
+    fn give_up(&mut self, token: u64) {
+        for waiting in self.waiting.values_mut() {
+            if let Request::Made(acts) = &mut waiting.request {
+                acts.retain(|act| !matches!(&act.place, Some((this, _)) if *this == token));
+            }
         }
     }
 }
 
-/// Proof that a circuit's send queue admitted the request being queued:
-/// only [`CircuitIo::admit_and_queue`] and its blocking form make one, for as
-/// long as their `enqueue` runs.
+struct Waiting {
+    request: Request,
+    /// Told once the request is queued, dropped when it is not.
+    queued: oneshot::Sender<()>,
+}
+
+enum Request {
+    /// Made as its caller did: what it queues, together.
+    Made(Vec<Act>),
+    /// Made as its turn comes, of what is known then.
+    Late(Box<dyn FnOnce(&Admission<'_>) + Send>),
+}
+
+/// One frame a request in the line queues in its turn.
+struct Act {
+    writer: DirectServerWriter,
+    cid: u32,
+    frame: Vec<u8>,
+    /// The [`HeldPlace`] its channel holds behind `frame`, and whom to tell.
+    place: Option<(u64, oneshot::Sender<()>)>,
+}
+
+impl Waiting {
+    /// `told` is told once the admission is released.
+    fn queue(self, holds: &RefCell<Holds>, told: &mut Vec<oneshot::Sender<()>>) {
+        let admission = Admission { holds, line: None };
+        let queued = match self.request {
+            Request::Made(acts) => {
+                let some = !acts.is_empty();
+                let sent = acts.into_iter().map(|act| act.queue(&admission, told));
+                some & sent.fold(true, |all, sent| all & sent)
+            }
+            Request::Late(enqueue) => {
+                enqueue(&admission);
+                true
+            }
+        };
+        if queued {
+            told.push(self.queued);
+        }
+    }
+}
+
+impl Act {
+    fn queue(self, admission: &Admission<'_>, told: &mut Vec<oneshot::Sender<()>>) -> bool {
+        match self.place {
+            None => admission.send(&self.writer, self.cid, self.frame).is_ok(),
+            Some((token, placed)) => {
+                let sent = self.writer.send_frame(self.frame).is_ok();
+                if sent {
+                    admission.holds.borrow_mut().place(self.cid, token);
+                    told.push(placed);
+                }
+                sent
+            }
+        }
+    }
+}
+
+/// A request's place in its circuit's [`Line`]. Dropped before its turn, it
+/// takes the request out, unsent. It locks the admission as it goes, so it
+/// must not drop under it.
+pub(crate) struct LinePlace {
+    circuit: Arc<CircuitIo>,
+    number: u64,
+    reached: oneshot::Receiver<()>,
+}
+
+impl LinePlace {
+    /// The request is queued, or the circuit lost before it was.
+    async fn reached(mut self) -> Result<(), Refused> {
+        (&mut self.reached).await.map_err(|_| Refused::Gone)
+    }
+
+    /// The wait for a request [`CircuitIo::take`] took, none for one it queued.
+    pub(crate) async fn queued(line: Option<Self>) -> Result<(), Refused> {
+        match line {
+            Some(place) => Box::pin(place.reached()).await,
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for LinePlace {
+    fn drop(&mut self) {
+        let send = &self.circuit.send;
+        let _unsent = send.admission.lock().line.waiting.remove(&self.number);
+    }
+}
+
+/// Proof that a circuit's send queue admitted the request being queued, or
+/// that its line did: only [`CircuitIo`] makes one, for as long as the
+/// request's `enqueue` runs.
 pub(crate) struct Admission<'a> {
     holds: &'a RefCell<Holds>,
+    /// What the request queues, when it goes in the line.
+    line: Option<&'a RefCell<Vec<Act>>>,
 }
 
 impl Admission<'_> {
@@ -224,7 +400,7 @@ impl Admission<'_> {
         cid: u32,
         frame: Vec<u8>,
     ) -> CaResult<()> {
-        if self.holds.borrow().channels.is_empty() {
+        if self.line.is_none() && self.holds.borrow().channels.is_empty() {
             return writer.send_frame(frame);
         }
         self.send_behind(writer, cid, frame)
@@ -232,6 +408,15 @@ impl Admission<'_> {
 
     #[cold]
     fn send_behind(&self, writer: &DirectServerWriter, cid: u32, frame: Vec<u8>) -> CaResult<()> {
+        if let Some(line) = self.line {
+            line.borrow_mut().push(Act {
+                writer: writer.clone(),
+                cid,
+                frame,
+                place: None,
+            });
+            return Ok(());
+        }
         match self.holds.borrow_mut().channels.get_mut(&cid) {
             Some(held) => {
                 writer.io.send.queued(frame.len());
@@ -242,24 +427,44 @@ impl Admission<'_> {
         }
     }
 
-    /// Whether channel `cid` holds requests back.
-    pub(crate) fn holds(&self, cid: u32) -> bool {
-        self.holds.borrow().channels.contains_key(&cid)
+    /// Whether channel `cid`'s frames go through [`Self::send`] one by one:
+    /// it holds requests back, or this one goes in the line.
+    pub(crate) fn sends_apart(&self, cid: u32) -> bool {
+        self.line.is_some() || self.holds.borrow().channels.contains_key(&cid)
     }
 
-    /// Take channel `cid`'s next place for a request whose frame is not known
-    /// yet. The place locks the admission as it goes, so it must outlive this.
-    pub(crate) fn hold(&self, writer: &DirectServerWriter, cid: u32) -> HeldPlace {
+    /// Queue `read` and take channel `cid`'s next place for a request whose
+    /// frame waits for its answer. The place locks the admission as it goes,
+    /// so it must outlive this.
+    pub(crate) fn hold(
+        &self,
+        writer: &DirectServerWriter,
+        cid: u32,
+        read: Vec<u8>,
+    ) -> CaResult<HeldPlace> {
         let mut holds = self.holds.borrow_mut();
         let token = holds.next;
         holds.next += 1;
-        let held = holds.channels.entry(cid).or_default();
-        held.push_back(Held::Place(token));
-        HeldPlace {
+        let mut in_line = None;
+        if let Some(line) = self.line {
+            let (placed, reached) = oneshot::channel();
+            line.borrow_mut().push(Act {
+                writer: writer.clone(),
+                cid,
+                frame: read,
+                place: Some((token, placed)),
+            });
+            in_line = Some(reached);
+        } else {
+            writer.send_frame(read)?;
+            holds.place(cid, token);
+        }
+        Ok(HeldPlace {
             writer: writer.clone(),
             cid,
             token,
-        }
+            in_line,
+        })
     }
 }
 
@@ -269,6 +474,13 @@ impl Admission<'_> {
 struct Holds {
     next: u64,
     channels: HashMap<u32, VecDeque<Held>>,
+}
+
+impl Holds {
+    fn place(&mut self, cid: u32, token: u64) {
+        let held = self.channels.entry(cid).or_default();
+        held.push_back(Held::Place(token));
+    }
 }
 
 enum Held {
@@ -285,9 +497,19 @@ pub(crate) struct HeldPlace {
     writer: DirectServerWriter,
     cid: u32,
     token: u64,
+    /// Told once it leaves the circuit's line, when it was taken there.
+    in_line: Option<oneshot::Receiver<()>>,
 }
 
 impl HeldPlace {
+    /// The read it was taken with is queued, `Disconnected` when it was not.
+    pub(crate) async fn read_queued(&mut self) -> CaResult<()> {
+        match self.in_line.take() {
+            Some(reached) => reached.await.map_err(|_| CaError::Disconnected),
+            None => Ok(()),
+        }
+    }
+
     /// Send the request in its place, `Disconnected` when that is gone.
     pub(crate) fn fill(self, frame: Vec<u8>) -> CaResult<()> {
         self.end(Some(frame))
@@ -297,13 +519,14 @@ impl HeldPlace {
 
     fn end(&self, frame: Option<Vec<u8>>) -> bool {
         let send = &self.writer.io.send;
-        let admission = send.admission.lock();
-        let channels = &mut admission.borrow_mut().channels;
-        let Some(held) = channels.get_mut(&self.cid) else {
-            return false;
-        };
+        let Gate { holds, line } = &mut *send.admission.lock();
+        let channels = &mut holds.get_mut().channels;
         let is_this = |h: &Held| matches!(h, Held::Place(token) if *token == self.token);
-        let Some(at) = held.iter().position(is_this) else {
+        let Some((held, at)) = channels
+            .get_mut(&self.cid)
+            .and_then(|held| held.iter().position(is_this).map(|at| (held, at)))
+        else {
+            line.give_up(self.token);
             return false;
         };
         match frame {
@@ -1566,6 +1789,11 @@ impl CircuitIo {
     }
 
     #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.send.admission.lock().line.waiting.len()
+    }
+
+    #[cfg(test)]
     pub(crate) fn queued_bytes(&self) -> usize {
         self.send.bytes.load(Ordering::SeqCst)
     }
@@ -1584,14 +1812,18 @@ impl CircuitIo {
     /// `bytes` of the queue are on the wire, a frame's part or several.
     #[cfg(test)]
     pub(crate) fn sent(&self, bytes: usize) {
-        self.send.drained(bytes);
+        if self.send.drained(bytes) {
+            self.send.advance();
+        }
     }
 
     /// C `tcpiiu::unresponsiveCircuit`, as the circuit's liveness owner sets
     /// and clears it.
     pub(crate) fn set_unresponsive(&self, unresponsive: bool) {
         self.send.unresponsive.store(unresponsive, Ordering::SeqCst);
-        self.send.changed.notify_waiters();
+        if unresponsive {
+            self.send.refuse_waiting();
+        }
     }
 
     pub(crate) fn is_unresponsive(&self) -> bool {
@@ -1606,119 +1838,182 @@ impl CircuitIo {
     /// The client is done with the circuit, and every request admitted on it
     /// is in its queue: none is held back.
     pub(crate) fn all_queued(&self) -> bool {
-        self.is_finished() && self.send.admission.lock().borrow().channels.is_empty()
+        self.is_finished()
+            && self
+                .send
+                .admission
+                .lock()
+                .holds
+                .borrow()
+                .channels
+                .is_empty()
     }
 
     /// C `ca_client_context::eliminateExcessiveSendBacklog`
     /// (`ca_client_context.cpp:798-820`) with `tcpiiu::flush`
     /// (`tcpiiu.cpp:1710-1744`), and the request's queuing: past
-    /// [`SEND_BACKLOG_WAIT_ABOVE`] queued, the request waits until the
-    /// circuit has drained to [`SEND_BACKLOG_RESUME_AT`], failing only once
-    /// the circuit is unresponsive or gone; `enqueue` then queues it under
-    /// the same admission, so the reading that admitted it is the one it is
-    /// queued on. User code running as a client callback never waits, as on
-    /// libca's callback thread (`tcpiiu.cpp:1719`): it would hold up every
-    /// other callback of its client. A request that does not wait is refused
-    /// once the queue is past its cap.
+    /// [`SEND_BACKLOG_WAIT_ABOVE`] queued, or behind a request that waits, the
+    /// request goes in the circuit's line, whose requests the circuit queues
+    /// itself, in turn, as it drains to [`SEND_BACKLOG_RESUME_AT`], and which
+    /// fail only once it is unresponsive or gone. `enqueue` makes the request
+    /// now, whichever it is, so no other is behind its caller; `line` is given
+    /// the place of one in the line, and dropping that takes it out. User code running
+    /// as a client callback never waits, as on libca's callback thread
+    /// (`tcpiiu.cpp:1719`): it would hold up every other callback of its
+    /// client. A request that does not wait is refused once the queue is past
+    /// its cap.
+    #[inline]
+    pub(crate) fn take<R>(
+        self: &Arc<Self>,
+        line: &mut Option<LinePlace>,
+        enqueue: impl FnOnce(&Admission<'_>) -> R,
+    ) -> Result<R, Refused> {
+        if super::callbacks::in_callback() {
+            return self.admit_at_once(enqueue);
+        }
+        let mut gate = self.send.admission.lock();
+        if self.takes_new(&gate) {
+            let holds = &gate.holds;
+            return Ok(enqueue(&Admission { holds, line: None }));
+        }
+        self.take_in_line(&mut gate, line, enqueue)
+    }
+
+    #[cold]
+    fn take_in_line<R>(
+        self: &Arc<Self>,
+        gate: &mut Gate,
+        line: &mut Option<LinePlace>,
+        enqueue: impl FnOnce(&Admission<'_>) -> R,
+    ) -> Result<R, Refused> {
+        if self.lost() {
+            return Err(Refused::Gone);
+        }
+        let acts = RefCell::default();
+        let request = enqueue(&Admission {
+            holds: &gate.holds,
+            line: Some(&acts),
+        });
+        let acts = acts.into_inner();
+        // One that queues nothing has its answer already.
+        *line = (!acts.is_empty()).then(|| gate.line.join(self, Request::Made(acts)));
+        Ok(request)
+    }
+
+    /// [`Self::take`], and the wait until the request is queued.
     pub(crate) async fn admit_and_queue<R>(
-        &self,
+        self: &Arc<Self>,
         enqueue: impl FnOnce(&Admission<'_>) -> R,
     ) -> Result<R, Refused> {
-        let mut enqueue = Some(enqueue);
-        if super::callbacks::in_callback() {
-            return self.admit_at_once(&mut enqueue);
-        }
-        self.admit_waiting(&mut enqueue).await
+        let mut line = None;
+        let request = self.take(&mut line, enqueue)?;
+        LinePlace::queued(line).await?;
+        Ok(request)
     }
 
-    /// [`Self::admit_and_queue`] for a request its caller cannot await: the
-    /// calling thread blocks, as libca's does, unless blocking it could hold
-    /// up the drain it waits for — user code running as a client callback,
-    /// or a thread whose executor cannot hand its tasks over — which is
-    /// admitted at once, as on libca's callback thread.
-    pub(crate) fn admit_and_queue_blocking<R>(
-        &self,
-        enqueue: impl FnOnce(&Admission<'_>) -> R,
+    /// [`Self::take`] for a request made only as it is queued, of what is
+    /// known then.
+    pub(crate) async fn take_late<R: Send + 'static>(
+        self: &Arc<Self>,
+        enqueue: impl FnOnce(&Admission<'_>) -> R + Send + 'static,
     ) -> Result<R, Refused> {
-        let mut enqueue = Some(enqueue);
-        if !super::callbacks::in_callback() {
-            if let Some(queued) = self.try_admit(SEND_BACKLOG_WAIT_ABOVE, &mut enqueue) {
-                return Ok(queued);
-            }
-            if let Ok(queued) =
-                epics_base_rs::runtime::task::block_on_sync(self.admit_waiting(&mut enqueue))
-            {
-                return queued;
-            }
-        }
-        self.admit_at_once(&mut enqueue)
-    }
-
-    /// The wait [`Self::admit_and_queue`] makes, for a request queued by
-    /// other means: a subscription, which the coordinator sends, and which
-    /// no cap refuses.
-    pub(crate) async fn send_backlog_drained(&self) -> Result<(), Refused> {
         if super::callbacks::in_callback() {
-            return Ok(());
+            return self.admit_at_once(enqueue);
         }
-        self.admit_waiting(&mut Some(|_: &Admission<'_>| ())).await
-    }
-
-    async fn admit_waiting<R>(
-        &self,
-        enqueue: &mut Option<impl FnOnce(&Admission<'_>) -> R>,
-    ) -> Result<R, Refused> {
-        let mut limit = SEND_BACKLOG_WAIT_ABOVE;
-        loop {
-            let changed = self.send.changed.notified();
-            let mut changed = std::pin::pin!(changed);
-            changed.as_mut().enable();
-            if let Some(queued) = self.try_admit(limit, enqueue) {
-                return Ok(queued);
+        let (made, request) = oneshot::channel();
+        let place = {
+            let mut gate = self.send.admission.lock();
+            if self.takes_new(&gate) {
+                let holds = &gate.holds;
+                return Ok(enqueue(&Admission { holds, line: None }));
             }
             if self.lost() {
                 return Err(Refused::Gone);
             }
-            limit = SEND_BACKLOG_RESUME_AT;
-            changed.await;
-        }
+            let late = Request::Late(Box::new(move |admission| {
+                let _ = made.send(enqueue(admission));
+            }));
+            gate.line.join(self, late)
+        };
+        place.reached().await?;
+        request.await.map_err(|_| Refused::Gone)
     }
 
-    /// A request that does not wait, refused only when the queue is past
-    /// the cap before it, so a frame of any size is taken below it.
-    fn admit_at_once<R>(
-        &self,
-        enqueue: &mut Option<impl FnOnce(&Admission<'_>) -> R>,
+    /// [`Self::take`] for a request its caller cannot await: the calling
+    /// thread blocks until it is queued, as libca's does, unless blocking it
+    /// could hold up the drain it waits for — user code running as a client
+    /// callback, or a thread whose executor cannot hand its tasks over — which
+    /// is admitted at once, as on libca's callback thread.
+    pub(crate) fn admit_and_queue_blocking<R>(
+        self: &Arc<Self>,
+        enqueue: impl FnOnce(&Admission<'_>) -> R,
     ) -> Result<R, Refused> {
-        let queued = self.try_admit(self.send.cap(), enqueue);
-        queued.ok_or_else(|| {
-            if self.lost() {
+        if super::callbacks::in_callback() {
+            return self.admit_at_once(enqueue);
+        }
+        let mut left = match self.admit_new(enqueue) {
+            Ok(queued) => return Ok(queued),
+            Err(enqueue) => Some(enqueue),
+        };
+        let waited = epics_base_rs::runtime::task::block_on_sync(async {
+            let enqueue = left.take().expect("a future starts once");
+            self.admit_and_queue(enqueue).await
+        });
+        waited.unwrap_or_else(|_| {
+            self.admit_at_once(left.expect("what cannot block never starts the wait"))
+        })
+    }
+
+    /// The wait of [`Self::take`], for a request queued by other means: a
+    /// subscription, which the coordinator sends, and which no cap refuses.
+    pub(crate) async fn send_backlog_drained(self: &Arc<Self>) -> Result<(), Refused> {
+        if super::callbacks::in_callback() {
+            return Ok(());
+        }
+        self.take_late(|_| ()).await
+    }
+
+    /// Whether a request that has not waited is queued at once: never ahead of
+    /// one that waits.
+    #[inline]
+    fn takes_new(&self, gate: &Gate) -> bool {
+        !self.is_finished()
+            && self.send.bytes.load(Ordering::SeqCst) <= SEND_BACKLOG_WAIT_ABOVE
+            && gate.line.waiting.is_empty()
+    }
+
+    /// `enqueue` run at once when a new request is, given back otherwise.
+    pub(crate) fn admit_new<R, F: FnOnce(&Admission<'_>) -> R>(&self, enqueue: F) -> Result<R, F> {
+        let gate = self.send.admission.lock();
+        if !self.takes_new(&gate) {
+            return Err(enqueue);
+        }
+        let holds = &gate.holds;
+        Ok(enqueue(&Admission { holds, line: None }))
+    }
+
+    /// A request that does not wait and passes those that do, refused only
+    /// when the queue is past the cap before it, so a frame of any size is
+    /// taken below it.
+    fn admit_at_once<R>(&self, enqueue: impl FnOnce(&Admission<'_>) -> R) -> Result<R, Refused> {
+        let cap = self.send.cap();
+        let gate = self.send.admission.lock();
+        if self.is_finished() || self.send.bytes.load(Ordering::SeqCst) > cap {
+            drop(gate);
+            return Err(if self.lost() {
                 Refused::Gone
             } else {
                 Refused::Full
-            }
-        })
+            });
+        }
+        let holds = &gate.holds;
+        Ok(enqueue(&Admission { holds, line: None }))
     }
 
     /// The circuit can take no request until it recovers, if ever:
     /// `tcpiiu::flush`'s `notConnected` (`tcpiiu.cpp:1727-1736`).
     fn lost(&self) -> bool {
         !self.is_open() || self.is_finished() || self.is_unresponsive()
-    }
-
-    /// `enqueue` run under the admission when at most `limit` bytes are
-    /// queued; `None`, and `enqueue` kept, otherwise.
-    fn try_admit<R>(
-        &self,
-        limit: usize,
-        enqueue: &mut Option<impl FnOnce(&Admission<'_>) -> R>,
-    ) -> Option<R> {
-        let admission = self.send.admission.lock();
-        if self.is_finished() || self.send.bytes.load(Ordering::SeqCst) > limit {
-            return None;
-        }
-        let enqueue = enqueue.take().expect("a request is queued once");
-        Some(enqueue(&Admission { holds: &admission }))
     }
 
     /// A circuit whose server's minor is `CA_UKN_MINOR_VERSION`.
@@ -1902,21 +2197,26 @@ impl CircuitIo {
     }
 
     /// `cids` leave the circuit, which stays up: their IO fails as in
-    /// [`Self::fail_io_of`], and what they hold back goes with them.
+    /// [`Self::fail_io_of`], and what they hold back or have in the line goes
+    /// with them.
     pub(crate) fn end_io_of(&self, cids: &std::collections::HashSet<u32>, after: FencePoint) {
-        let admission = self.send.admission.lock();
-        self.send.drop_held(
-            admission
-                .borrow_mut()
-                .channels
-                .extract_if(|cid, _| cids.contains(cid)),
-        );
-        let (reads, writes) = match &mut *self.table.lock() {
-            IoTable::Open(open) => open.extract_of(cids, false),
-            IoTable::Closed => return,
+        let (_unsent, io) = {
+            let Gate { holds, line } = &mut *self.send.admission.lock();
+            let unsent = line.leave(cids);
+            let held = &mut holds.get_mut().channels;
+            self.send
+                .drop_held(held.extract_if(|cid, _| cids.contains(cid)));
+            let io = match &mut *self.table.lock() {
+                IoTable::Open(open) => Some(open.extract_of(cids, false)),
+                IoTable::Closed => None,
+            };
+            (unsent, io)
         };
-        drop(admission);
-        OpenIo::fail(reads, writes, after);
+        // What they held back was in the queue's bytes.
+        self.send.advance();
+        if let Some((reads, writes)) = io {
+            OpenIo::fail(reads, writes, after);
+        }
     }
 
     /// Whether [`close`](Self::close) has not run yet.
@@ -1931,9 +2231,16 @@ impl CircuitIo {
         else {
             return;
         };
-        self.send
-            .drop_held(self.send.admission.lock().borrow_mut().channels.drain());
-        self.send.changed.notify_waiters();
+        self.send.drop_held(
+            self.send
+                .admission
+                .lock()
+                .holds
+                .borrow_mut()
+                .channels
+                .drain(),
+        );
+        self.send.refuse_waiting();
         OpenIo::fail(
             open.reads.into_values().filter_map(ReadIo::into_get),
             open.writes.into_values().map(|(_, tx)| tx),
@@ -2533,8 +2840,8 @@ mod send_backlog_tests {
         let (tx, _rx) = mpsc::unbounded_channel();
         let writer = DirectServerWriter::new(tx, io.clone());
         // Each frame takes the queue one byte past where a waiter resumes.
-        let request =
-            || io.admit_and_queue(|_| writer.send_frame(vec![0; SEND_BACKLOG_RESUME_AT + 1]));
+        let frame = vec![0; SEND_BACKLOG_RESUME_AT + 1];
+        let request = || io.admit_and_queue(|line| line.send(&writer, 1, frame.clone()));
         let (mut first, mut second) = (pin!(request()), pin!(request()));
         assert!(poll(first.as_mut()).is_pending());
         assert!(poll(second.as_mut()).is_pending());
@@ -2546,6 +2853,324 @@ mod send_backlog_tests {
         );
         io.sent(SEND_BACKLOG_RESUME_AT);
         assert!(matches!(poll(second.as_mut()), Poll::Ready(Ok(Ok(())))));
+    }
+
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    type Request<'a> = Pin<Box<dyn Future<Output = Result<(), Refused>> + 'a>>;
+
+    /// Requests, by the order made, each polled once as it is made and then
+    /// only when woken, the latest first; and how each was answered.
+    #[derive(Default)]
+    struct Requests<'a> {
+        made: Vec<Option<(Request<'a>, Arc<Woken>)>>,
+        answers: Vec<(usize, Result<(), Refused>)>,
+    }
+
+    impl<'a> Requests<'a> {
+        fn make(&mut self, request: impl Future<Output = Result<(), Refused>> + 'a) {
+            let woken = Arc::new(Woken(AtomicBool::new(true)));
+            self.made.push(Some((Box::pin(request), woken)));
+            self.poll_if_woken(self.made.len() - 1);
+        }
+
+        fn poll_if_woken(&mut self, n: usize) -> bool {
+            let Some((request, woken)) = &mut self.made[n] else {
+                return false;
+            };
+            if !woken.0.swap(false, Ordering::SeqCst) {
+                return false;
+            }
+            let waker = woken.clone().into();
+            if let Poll::Ready(got) = request.as_mut().poll(&mut Context::from_waker(&waker)) {
+                self.answers.push((n, got));
+                self.made[n] = None;
+            }
+            true
+        }
+
+        /// The requests admitted so far, once none is woken any more.
+        fn admitted(&mut self) -> Vec<usize> {
+            while (0..self.made.len()).rev().any(|n| self.poll_if_woken(n)) {}
+            self.answers.sort_by_key(|(n, _)| *n);
+            let admitted = self.answers.iter().filter(|(_, got)| got.is_ok());
+            admitted.map(|(n, _)| *n).collect()
+        }
+    }
+
+    /// Past the bound by one byte, so `io.sent(1)` takes it to the bound.
+    const PAST: usize = SEND_BACKLOG_WAIT_ABOVE + 1;
+
+    /// A circuit with `PAST` queued, whose requests each queue a frame of
+    /// their number.
+    struct Congested {
+        io: Arc<CircuitIo>,
+        writer: DirectServerWriter,
+        frames: parking_lot::Mutex<mpsc::UnboundedReceiver<Vec<u8>>>,
+    }
+
+    impl Congested {
+        fn new() -> Self {
+            let io = CircuitIo::new();
+            let (tx, frames) = mpsc::unbounded_channel();
+            let writer = DirectServerWriter::new(tx, io.clone());
+            writer.send_frame(vec![0; PAST]).unwrap();
+            let frames = parking_lot::Mutex::new(frames);
+            Self { io, writer, frames }
+        }
+
+        fn request(&self, n: u8) -> impl Future<Output = Result<(), Refused>> + use<> {
+            self.request_of(1, n)
+        }
+
+        fn request_of(&self, cid: u32, n: u8) -> impl Future<Output = Result<(), Refused>> + use<> {
+            let (io, writer) = (self.io.clone(), self.writer.clone());
+            async move {
+                let queued = io.admit_and_queue(|line| line.send(&writer, cid, vec![n]));
+                queued.await.map(|sent| sent.expect("queued"))
+            }
+        }
+
+        /// The requests queued since the last call, by their numbers.
+        fn sent(&self) -> Vec<u8> {
+            let mut queue = self.frames.lock();
+            let frames = std::iter::from_fn(|| queue.try_recv().ok());
+            frames.filter(|f| f.len() == 1).map(|f| f[0]).collect()
+        }
+    }
+
+    /// One request waits; the queue is under the bound again when the next
+    /// is made, not yet drained or drained.
+    #[test]
+    fn a_new_request_goes_behind_one_that_waits() {
+        for sent in [1, PAST] {
+            let circuit = Congested::new();
+            let mut requests = Requests::default();
+            requests.make(circuit.request(0));
+            circuit.io.sent(sent);
+            requests.make(circuit.request(1));
+            if sent == 1 {
+                assert!(circuit.sent().is_empty(), "overtook");
+            }
+            circuit.io.sent(PAST - sent);
+            assert_eq!(circuit.sent(), [0, 1], "{sent}");
+            assert_eq!(requests.admitted().len(), 2, "{sent}");
+        }
+    }
+
+    /// A waiting request that is dropped is not sent, and holds up none
+    /// behind it.
+    #[test]
+    fn a_dropped_request_leaves_the_line() {
+        for (dropped, left) in [(0, [1, 2]), (1, [0, 2]), (2, [0, 1])] {
+            let circuit = Congested::new();
+            let mut requests = Requests::default();
+            for n in 0..3 {
+                requests.make(circuit.request(n));
+            }
+            requests.made[dropped] = None;
+            circuit.io.sent(PAST);
+            assert_eq!(circuit.sent(), left, "{dropped}");
+            assert_eq!(requests.admitted().len(), 2, "{dropped}");
+            assert_eq!((circuit.io.waiting(), circuit.io.queued_bytes()), (0, 2));
+        }
+    }
+
+    /// The drain sends a request whose caller does not poll it again, and
+    /// those behind it: the caller may be waiting for one of them itself.
+    #[test]
+    fn a_request_not_polled_again_holds_up_none_behind_it() {
+        let circuit = Congested::new();
+        let mut kept = pin!(circuit.request(0));
+        assert!(poll(kept.as_mut()).is_pending());
+        let mut requests = Requests::default();
+        requests.make(circuit.io.send_backlog_drained());
+        requests.make(circuit.request(1));
+        let drain = std::thread::spawn({
+            let io = circuit.io.clone();
+            move || {
+                while io.waiting() < 4 {
+                    std::thread::yield_now();
+                }
+                io.sent(PAST);
+            }
+        });
+        let blocks = |line: &Admission<'_>| line.send(&circuit.writer, 1, vec![2]);
+        let got = circuit.io.admit_and_queue_blocking(blocks);
+        assert!(matches!(got, Ok(Ok(()))), "{got:?}");
+        drain.join().unwrap();
+        assert_eq!(circuit.sent(), [0, 1, 2]);
+        assert_eq!(requests.admitted().len(), 2);
+        assert!(matches!(poll(kept), Poll::Ready(Ok(()))));
+    }
+
+    /// Each request finds the circuit lost, also behind one not polled again,
+    /// and none is sent.
+    #[test]
+    fn a_lost_circuit_refuses_all_that_wait() {
+        let losses: [fn(&CircuitIo); 3] = [
+            |io| io.set_unresponsive(true),
+            |io| io.close(FencePoint::none()),
+            |io| io.send.finish(),
+        ];
+        for lose in losses {
+            let circuit = Congested::new();
+            let mut kept = pin!(circuit.request(0));
+            assert!(poll(kept.as_mut()).is_pending());
+            let mut requests = Requests::default();
+            requests.make(circuit.request(1));
+            requests.make(circuit.io.send_backlog_drained());
+            lose(&circuit.io);
+            assert!(requests.admitted().is_empty());
+            let refused = |(_, got): &_| matches!(got, Err(Refused::Gone));
+            assert_eq!(requests.answers.len(), 2);
+            assert!(requests.answers.iter().all(refused));
+            assert!(matches!(poll(kept), Poll::Ready(Err(Refused::Gone))));
+            circuit.io.sent(PAST);
+            assert_eq!((circuit.sent(), circuit.io.waiting()), (vec![], 0));
+        }
+    }
+
+    /// The requests of a channel that leaves the circuit go with it, its part
+    /// of a request of several channels too; the queued bytes it held back may
+    /// have been all that kept the others waiting.
+    #[test]
+    fn a_channel_that_leaves_takes_its_requests_out_of_the_line() {
+        let gone = HashSet::from([1]);
+        let circuit = Congested::new();
+        let mut requests = Requests::default();
+        requests.make(circuit.request_of(1, 0));
+        requests.make(circuit.request_of(2, 1));
+        requests.make(async {
+            let writer = &circuit.writer;
+            let both = |line: &Admission<'_>| {
+                (
+                    line.send(writer, 1, vec![2]).unwrap(),
+                    line.send(writer, 2, vec![3]).unwrap(),
+                )
+            };
+            circuit.io.admit_and_queue(both).await.map(drop)
+        });
+        circuit.io.end_io_of(&gone, FencePoint::none());
+        circuit.io.sent(PAST);
+        assert_eq!(requests.admitted(), [1, 2]);
+        assert!(matches!(
+            requests.answers[..],
+            [(0, Err(Refused::Gone)), ..]
+        ));
+        drop(requests);
+        assert_eq!(circuit.sent(), [1, 3]);
+
+        let hold = |line: &Admission<'_>| {
+            let place = line.hold(&circuit.writer, 1, vec![4]).unwrap();
+            line.send(&circuit.writer, 1, vec![0; PAST]).unwrap();
+            place
+        };
+        let Poll::Ready(Ok(_place)) = poll(pin!(circuit.io.admit_and_queue(hold))) else {
+            panic!("the queue is empty");
+        };
+        let mut behind = pin!(circuit.request_of(2, 5));
+        assert!(poll(behind.as_mut()).is_pending());
+        circuit.io.end_io_of(&gone, FencePoint::none());
+        assert!(matches!(poll(behind), Poll::Ready(Ok(()))));
+        assert_eq!(circuit.sent(), [4, 5]);
+    }
+
+    /// A place taken in the line holds back its channel's requests from its
+    /// turn on, and one given up before is not sent.
+    #[test]
+    fn a_place_taken_in_the_line_holds_back_its_channel_from_its_turn_on() {
+        for given_up in [false, true] {
+            let circuit = Congested::new();
+            let hold = |line: &Admission<'_>| line.hold(&circuit.writer, 1, vec![0]).unwrap();
+            let mut line = None;
+            let Ok(mut held) = circuit.io.take(&mut line, hold) else {
+                panic!("the circuit is up");
+            };
+            let mut queued = pin!(LinePlace::queued(line));
+            assert!(poll(queued.as_mut()).is_pending());
+            let mut requests = Requests::default();
+            requests.make(circuit.request_of(1, 1));
+            requests.make(circuit.request_of(2, 2));
+            assert!(poll(pin!(held.read_queued())).is_pending());
+            if given_up {
+                drop(held);
+                circuit.io.sent(PAST);
+                assert!(matches!(poll(queued), Poll::Ready(Err(Refused::Gone))));
+                assert_eq!(circuit.sent(), [1, 2]);
+                continue;
+            }
+            circuit.io.sent(PAST);
+            assert!(matches!(poll(queued), Poll::Ready(Ok(()))));
+            assert_eq!(circuit.sent(), [0, 2]);
+            held.fill(vec![3]).unwrap();
+            assert_eq!(circuit.sent(), [3, 1]);
+        }
+    }
+
+    /// One drain, and nothing sent after it, admits all that wait.
+    #[test]
+    fn one_drain_sends_every_request_in_turn() {
+        let circuit = Congested::new();
+        let mut requests = Requests::default();
+        for n in 0..5 {
+            requests.make(circuit.request(n));
+        }
+        circuit.io.sent(PAST);
+        assert_eq!(circuit.sent(), [0, 1, 2, 3, 4]);
+        assert_eq!(requests.admitted(), [0, 1, 2, 3, 4]);
+        assert_eq!(circuit.io.queued_bytes(), 5);
+    }
+
+    /// A request from a client callback waits for none, as on libca's
+    /// callback thread, and those that wait keep their places.
+    #[test]
+    fn a_request_from_a_callback_passes_those_that_wait() {
+        let circuit = Congested::new();
+        let mut requests = Requests::default();
+        requests.make(circuit.request(0));
+        requests.make(circuit.request(1));
+        let (request, subscription, _) = from_a_callback(circuit.io.clone());
+        assert!(matches!(request, Poll::Ready(Ok(Ok(())))), "{request:?}");
+        assert!(matches!(subscription, Poll::Ready(Ok(()))));
+        assert!(circuit.sent().is_empty());
+        circuit.io.sent(circuit.io.queued_bytes());
+        assert_eq!(circuit.sent(), [0, 1]);
+        assert_eq!(requests.admitted(), [0, 1]);
+    }
+
+    /// Threads that block and threads that drive a future, in one line.
+    #[test]
+    fn requests_that_block_and_that_await_go_in_the_order_made() {
+        let circuit = Congested::new();
+        std::thread::scope(|s| {
+            for n in 0..6 {
+                let circuit = &circuit;
+                let (io, writer, request) = (&circuit.io, &circuit.writer, circuit.request(n));
+                s.spawn(move || {
+                    let got = if n % 2 == 0 {
+                        let enqueue = |line: &Admission<'_>| line.send(writer, 1, vec![n]);
+                        io.admit_and_queue_blocking(enqueue).map(Result::unwrap)
+                    } else {
+                        epics_base_rs::runtime::task::block_on_sync(request)
+                            .expect("a plain thread")
+                    };
+                    assert!(matches!(got, Ok(())), "{got:?}");
+                });
+                while io.waiting() <= n.into() {
+                    std::thread::yield_now();
+                }
+            }
+            circuit.io.sent(PAST);
+        });
+        assert_eq!(circuit.sent(), [0, 1, 2, 3, 4, 5]);
     }
 
     /// A request decides on the queue only after the one admitted before it
@@ -2570,10 +3195,11 @@ mod send_backlog_tests {
         inside_rx.recv().unwrap();
         let decided = Arc::new(AtomicBool::new(false));
         let second = std::thread::spawn({
-            let (io, decided) = (io.clone(), decided.clone());
+            let (io, writer, decided) = (io.clone(), writer.clone(), decided.clone());
             move || {
-                let mut wait = pin!(io.admit_and_queue(|_| {
+                let mut wait = pin!(io.admit_and_queue(|line| {
                     decided.store(true, Ordering::SeqCst);
+                    line.send(&writer, 1, vec![0; 8])
                 }));
                 poll(wait.as_mut())
             }
@@ -2593,7 +3219,6 @@ mod send_backlog_tests {
             second.join().unwrap().is_pending(),
             "the second waits on the first's frame"
         );
-        assert!(!decided.load(Ordering::SeqCst));
     }
 
     #[test]

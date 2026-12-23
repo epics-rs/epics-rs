@@ -182,7 +182,7 @@ async fn a_served_name_is_an_in_process_channel() {
             let refused = ao.get_callback(PvType::TimeDouble, 2, move |_| {
                 let _ = tx.send(());
             });
-            assert_eq!(refused, PvStat::Ok, "statFromCA(ECA_BADCOUNT)");
+            assert_eq!(refused, PvStat::Error);
             assert_eq!(
                 ao.message().as_deref(),
                 Some("Invalid element count requested")
@@ -632,7 +632,7 @@ async fn a_disconnect_fails_what_is_in_flight_then_tells_the_handler() {
             ai.get_callback(PvType::TimeDouble, 1, move |_| {
                 let _ = tx.send(());
             }),
-            PvStat::Ok
+            PvStat::Error
         );
         assert_eq!(ai.message().as_deref(), Some(DISCONN));
         assert!(matches!(

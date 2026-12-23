@@ -16,10 +16,15 @@ use asyn_rs::port::{InterfaceMask, PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::port_handle::PortHandle;
 use asyn_rs::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
-use epics_base_rs::runtime::task::{CallbackPriority, sleep, spawn_blocking_background, timeout};
+use epics_base_rs::runtime::task::{
+    BlockingBridge, CallbackPriority, sleep, spawn_blocking_background, timeout,
+};
 use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::iocsh::IocShell;
+use epics_base_rs::server::iocsh::registry::CommandOutcome;
+use epics_base_rs::server::record::ProcessCompletion;
 use epics_base_rs::types::{EpicsValue, WallTime};
 use fact_budget::FACT_BUDGET;
 
@@ -116,19 +121,43 @@ fn driver_update(port: &PortHandle, reason: usize, value: i32) {
     });
 }
 
-/// One pass of the record's own with `value`, to its end. A put of VAL
-/// processes a Passive record alone (dbAccess.c, `dbPutField`).
-async fn put(db: &PvDatabase, name: &str, value: i32) {
+/// Starts a pass of the record's own with `value`. A put of VAL processes a
+/// Passive record alone (dbAccess.c, `dbPutField`).
+async fn start(db: &PvDatabase, name: &str, value: i32) -> ProcessCompletion {
     let value = EpicsValue::LongArray(vec![value].into());
-    let mut done = db.put_record_field_notify(name, "VAL", value).await;
-    if name.ends_with("IOINTR") {
-        done = db
-            .put_record_field_notify(name, "PROC", EpicsValue::Char(1))
-            .await;
+    let started = db.put_record_field_notify(name, "VAL", value).await;
+    if !name.ends_with("IOINTR") {
+        return started.unwrap();
     }
-    if let Some(done) = done.unwrap().into_handle() {
+    let proc = EpicsValue::Char(1);
+    let started = db.put_record_field_notify(name, "PROC", proc).await;
+    started.unwrap()
+}
+
+/// [`start`], to the end of the pass.
+async fn put(db: &PvDatabase, name: &str, value: i32) {
+    ended(start(db, name, value).await).await;
+}
+
+async fn ended(pass: ProcessCompletion) {
+    if let Some(done) = pass.into_handle() {
         timeout(FACT_BUDGET, done).await.unwrap().unwrap();
     }
+}
+
+/// Gives the shell `line` until it is taken: `dbp` is, once the record stopped.
+async fn shell(db: &Arc<PvDatabase>, line: String) {
+    let taken = || {
+        let (db, bridge, line) = (db.clone(), BlockingBridge::capture(), line.clone());
+        let shell = std::thread::spawn(move || IocShell::new(db, bridge).execute_line(&line));
+        matches!(shell.join().unwrap(), Ok(CommandOutcome::Continue))
+    };
+    let run = async {
+        while !taken() {
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    timeout(FACT_BUDGET, run).await.expect(&line);
 }
 
 /// Every record comes to rest with `value`.
@@ -230,4 +259,55 @@ async fn the_end_of_a_queued_write_posts_the_callback_with_its_time() {
         assert_eq!(event.value, EpicsValue::LongArray(vec![8].into()), "{name}");
         assert!(event.timestamp >= before, "{name}: {:?}", event.timestamp);
     }
+}
+
+/// Every record follows its driver, by passes that write nothing.
+async fn all_follow(db: &PvDatabase, port: &PortHandle, names: &[String], writes: &Writes) {
+    let written = writes.lock().unwrap().clone();
+    for reason in 0..names.len() {
+        driver_update(port, reason, 5);
+    }
+    all_hold(db, names, 5).await;
+    drop(hold_band());
+    assert_eq!(*writes.lock().unwrap(), written);
+}
+
+/// The pass that ends a queued write finds SIMM set, so it ends the write
+/// without a second call of the device support.
+#[epics_base_rs::epics_test]
+async fn a_queued_write_that_ends_in_simulation_holds_no_later_callback() {
+    let (db, port, writes, names) = ioc("ARRSIMM", true).await;
+    let band = hold_band();
+    let mut passes = Vec::new();
+    for name in &names {
+        passes.push(start(&db, name, 9).await);
+        let simm = format!("{name}.SIMM");
+        db.put_pv(&simm, EpicsValue::Enum(1)).await.unwrap();
+    }
+    drop(band);
+    for pass in passes {
+        ended(pass).await;
+    }
+    drop(hold_band());
+    for name in &names {
+        let simm = format!("{name}.SIMM");
+        db.put_pv(&simm, EpicsValue::Enum(0)).await.unwrap();
+    }
+    all_follow(&db, &port, &names, &writes).await;
+}
+
+/// The write is queued by the breakpoint's own thread, and ends past it.
+#[epics_base_rs::epics_test]
+async fn a_queued_write_let_go_from_a_breakpoint_holds_no_later_callback() {
+    let (db, port, writes, names) = ioc("ARRBKPT", true).await;
+    for name in &names {
+        shell(&db, format!("dbb {name}")).await;
+        let pass = start(&db, name, 9).await;
+        shell(&db, format!("dbp {name}")).await;
+        shell(&db, format!("dbd {name}")).await;
+        ended(pass).await;
+    }
+    all_hold(&db, &names, 8).await;
+    all_follow(&db, &port, &names, &writes).await;
+    assert_eq!(writes.lock().unwrap().len(), names.len());
 }

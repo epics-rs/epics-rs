@@ -1212,11 +1212,15 @@ pub trait DeviceSupport: Send + Sync + 'static {
     /// C's second `write_xxx` call: the pass that completes a
     /// [`WriteStart::Pending`] write runs it where `writeValue` runs, so
     /// IVOA can skip it (`boRecord.c:221-245`), and before `monitor()`. It
-    /// takes the write's result for [`Self::last_alarm`], raised next, may
-    /// set the record's fields (`devMW100_bo.c:192-200` drops a trigger's VAL to 0), and
-    /// requests a driver callback devAsyn deferred while the write held the
-    /// record (`devAsynInt32.c:1013-1018`). Default no-op.
+    /// takes the write's result for [`Self::last_alarm`], raised next, and may
+    /// set the record's fields (`devMW100_bo.c:192-200` drops a trigger's VAL to 0).
+    /// Default no-op.
     fn async_write_completed(&mut self, _record: &mut dyn Record) {}
+
+    /// The record's PACT is released, whichever way its processing ended:
+    /// IVOA and simulation end a [`WriteStart::Pending`] write without
+    /// [`Self::async_write_completed`]. Default no-op.
+    fn pact_released(&mut self) {}
 
     /// Whether a driver-callback (`asyn:READBACK`) processing cycle replaces
     /// this device's output stage with a value readback.

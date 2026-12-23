@@ -9575,6 +9575,9 @@ impl RecordInstance {
     /// that did not.
     pub fn leave_pact(&mut self) -> PactExit {
         self.pact.release();
+        if let Some(dev) = self.device.as_mut() {
+            dev.pact_released();
+        }
         PactExit::new(self.notify_restart_pending())
     }
 

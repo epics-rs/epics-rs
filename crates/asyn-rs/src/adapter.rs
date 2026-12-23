@@ -741,7 +741,7 @@ struct InterruptFifo {
     /// which hands them over in its `Delivery`.
     overflows: u64,
     /// C `asyncProcessingActive`: a queued write holds the record PACT, and
-    /// the callbacks it collects are rung for when it ends.
+    /// the callbacks it collects are rung for when PACT is released.
     processing_async: bool,
     /// The record's process requests. A doorbell that carries no count:
     /// [`Self::waiting`] is what the record is owed, and [`Self::ring`] keeps
@@ -948,12 +948,12 @@ impl InterruptFifo {
         self.rung = self.queued();
     }
 
-    /// The bottom of C's `processXxx` (`devAsynInt32.c:1013-1018`): a queued
-    /// write's hold ends, and a callback it collected is requested. Any other
-    /// cycle rings nothing here: one that popped rang in `pop`, and one that
-    /// bailed on PACT (dbAccess.c:537) lost its request. Its entry is rung for
-    /// at the next callback or pop; C requested it once (devAsynInt32.c:574,
-    /// devAsynOctet.c:518) and stays one process behind for good, not copied.
+    /// A queued write's hold ends, and a callback it collected is requested,
+    /// as at the bottom of C's `processXxx` (`devAsynInt32.c:1013-1018`). A
+    /// cycle that bailed on PACT (dbAccess.c:537) lost its request. Its entry
+    /// is rung for at the next callback or pop; C requested it once
+    /// (devAsynInt32.c:574, devAsynOctet.c:518) and stays one process behind
+    /// for good, not copied.
     fn end_processing(&mut self) {
         if std::mem::take(&mut self.processing_async) {
             self.ring();
@@ -1148,10 +1148,18 @@ impl AsynDeviceSupport {
         self.asyn_readback || self.output && self.dset == Dset::Array
     }
 
-    /// The bottom of C's `processXxx`: the cycle is over, and a callback
-    /// it deferred is requested now (`devAsynInt32.c:1013-1018`).
-    fn end_processing(&self) {
-        self.interrupt_fifo.lock().unwrap().end_processing();
+    /// Queues a write whose hold on the record defers the callbacks that
+    /// process it, until [`DeviceSupport::pact_released`].
+    fn queue_write(&mut self, op: RequestOp, user: AsynUser, finish: Finish) -> AsynResult<()> {
+        if self.takes_output_callbacks() {
+            self.interrupt_fifo.lock().unwrap().processing_async = true;
+        }
+        let queued = self.queue(op, user, finish);
+        if queued.is_err() {
+            // Refused: the record never goes PACT.
+            self.pact_released();
+        }
+        queued
     }
 
     /// Create from a [`PortHandle`].
@@ -4091,7 +4099,6 @@ impl AsynDeviceSupport {
                         self.output_alarm(write_alarm(&ran));
                 }
             }
-            self.end_processing();
             return Ok(DeviceReadOutcome::ok());
         }
 
@@ -4847,15 +4854,13 @@ impl DeviceSupport for AsynDeviceSupport {
         if !self.reason_set {
             return Ok(());
         }
-        let written = match self.device_output_value(record) {
+        match self.device_output_value(record) {
             Some(val) => match self.write_op(&val) {
                 Some(op) => self.write_now(op),
                 None => Ok(()),
             },
             None => Ok(()),
-        };
-        self.end_processing();
-        written
+        }
     }
 
     /// devAsynInt32.c:157-161 and devAsynInt64.c:153-157: the ai, aiAverage
@@ -4953,19 +4958,13 @@ impl DeviceSupport for AsynDeviceSupport {
         // would see the value twice (a USB-CTR pulse generator restarted
         // twice per put).
         if !self.handle.can_block() {
-            let written = self.write_now(op);
-            self.end_processing();
-            written?;
+            self.write_now(op)?;
             return Ok(WriteStart::Completed);
         }
 
         self.arm_reentry(done);
         let user = self.process_user();
-        if self.takes_output_callbacks() {
-            self.interrupt_fifo.lock().unwrap().processing_async = true;
-        }
-        if let Err(e) = self.queue(op, user, Finish::Complete) {
-            self.end_processing();
+        if let Err(e) = self.queue_write(op, user, Finish::Complete) {
             if self.drop_refusal(&e) {
                 return Ok(WriteStart::Completed);
             }
@@ -5029,7 +5028,10 @@ impl DeviceSupport for AsynDeviceSupport {
         let wrote = self.device_job.write_alarm.lock().unwrap_or(Ok((0, 0)));
         self.define_on_write(common, wrote.is_ok());
         (self.last_alarm_status, self.last_alarm_severity) = self.output_alarm(wrote);
-        self.end_processing();
+    }
+
+    fn pact_released(&mut self) {
+        self.interrupt_fifo.lock().unwrap().end_processing();
     }
 
     fn write_common(&mut self, record: &mut dyn Record, common: &mut CommonFields) -> CaResult<()> {
@@ -5084,10 +5086,12 @@ impl DeviceSupport for AsynDeviceSupport {
         };
         self.arm_reentry(done);
         let user = self.process_user();
-        if self.write_only && self.takes_output_callbacks() {
-            self.interrupt_fifo.lock().unwrap().processing_async = true;
-        }
-        match self.queue(op, user, Finish::Reprocess) {
+        let queued = if self.write_only {
+            self.queue_write(op, user, Finish::Reprocess)
+        } else {
+            self.queue(op, user, Finish::Reprocess)
+        };
+        match queued {
             Ok(()) => Ok(ReadStart::Pending),
             // C `reportQueueRequestStatus`: this pass applies the refusal.
             Err(e) => {
@@ -5263,9 +5267,6 @@ impl DeviceSupport for AsynDeviceSupport {
                 self.popped(d);
             }
             self.output_callback_pending = false;
-        } else {
-            // The cycle processed, so it reached the bottom of `processXxx`.
-            self.end_processing();
         }
     }
 
@@ -11048,7 +11049,7 @@ mod tests {
             rx.try_recv().is_err(),
             "no process while the write holds it"
         );
-        ads.end_processing();
+        ads.pact_released();
         let owed: Vec<_> = (11..=20).map(EpicsValue::Long).collect();
         assert_eq!(pump(&mut ads, &mut rx, &mut lo), owed);
         assert!(!ads.callback_value_waiting());

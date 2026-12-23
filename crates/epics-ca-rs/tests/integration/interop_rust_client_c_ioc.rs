@@ -520,4 +520,5 @@ async fn a_put_stores_its_number_or_fails_on_softioc() {
         .await
         .expect("CaClient");
     crate::a_put_stores_its_number_or_fails::check(&client).await;
+    crate::a_put_stores_its_number_or_fails::check_many(&client, false).await;
 }

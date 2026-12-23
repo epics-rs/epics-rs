@@ -2,13 +2,18 @@
 //! an array, but for a number that the CA type carries and the field does not
 //! hold, which the server casts, and an integer that a double rounds, both as
 //! from any libca client ([`CAST`]). As text the one is refused and the other
-//! stored whole. The CA type does not name the field's, and `putDoubleInt64`
-//! has no more than a double's digits.
+//! stored whole, but in an array of more texts than a server of 16 KiB takes,
+//! which goes as numbers unless one of them rounds an integer ([`MANY`]). The
+//! CA type does not name the field's, and `putDoubleInt64` has no more than a
+//! double's digits.
 //!
-//! [`check`] runs against the C softIoc too, in `interop_rust_client_c_ioc`.
+//! [`check`] and [`check_many`] run against the C softIoc too, in
+//! `interop_rust_client_c_ioc`.
 
 #![cfg(feature = "client-core")]
 
+use epics_base_rs::error::CaOp;
+use epics_base_rs::error::eca::{ECA_PUTFAIL, ECA_TOLARGE};
 use epics_base_rs::types::DBR_TIME_STRING;
 use epics_ca_rs::EpicsValue;
 use epics_ca_rs::client::{CaChannel, CaClient};
@@ -162,8 +167,61 @@ const CAST: &[(&str, &str, &str)] = &[
     ("UINT64", "18446744073709551616", "0"),
 ];
 
-/// One record of each type and length, and one with room for more texts than
-/// 16 KiB, the least a server takes.
+/// So many texts, and what a field stores of them at a server of any length and
+/// at one of 16 KiB.
+type Many = (
+    &'static str,
+    usize,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+const MANY: &[Many] = &[
+    ("UCHAR", 410, "-255", Some("1"), Some("1")),
+    ("UCHAR", 410, "200", Some("200"), Some("200")),
+    ("USHORT", 409, "70000", None, None),
+    ("USHORT", 410, "70000", Some("4464"), Some("4464")),
+    ("LONG", 409, "70000", Some("70000"), Some("70000")),
+    ("LONG", 1000, "-70000", Some("-70000"), Some("-70000")),
+    (
+        "DOUBLE",
+        1000,
+        "123456789012.25",
+        Some("123456789012.25"),
+        Some("123456789012.25"),
+    ),
+    (
+        "INT64",
+        409,
+        "9007199254740993",
+        Some("9007199254740993"),
+        Some("9007199254740993"),
+    ),
+    (
+        "INT64",
+        1000,
+        "9007199254740992",
+        Some("9007199254740992"),
+        Some("9007199254740992"),
+    ),
+    (
+        "INT64",
+        1000,
+        "9007199254740993",
+        Some("9007199254740993"),
+        None,
+    ),
+    (
+        "INT64",
+        1000,
+        "-9007199254740993.5",
+        Some("-9007199254740993"),
+        None,
+    ),
+];
+
+/// One record of each type and length, and one with room for [`MANY`].
 pub fn db() -> String {
     let mut db: String = LIMITS
         .iter()
@@ -174,8 +232,11 @@ pub fn db() -> String {
             )
         })
         .collect();
-    db +=
-        "record(waveform, \"NUM:USHORT:MANY\") { field(FTVL, \"USHORT\") field(NELM, \"1000\") }\n";
+    for ftvl in ["UCHAR", "USHORT", "LONG", "INT64", "DOUBLE"] {
+        db += &format!(
+            "record(waveform, \"NUM:{ftvl}:MANY\") {{ field(FTVL, \"{ftvl}\") field(NELM, \"1000\") field(PREC, \"2\") }}\n"
+        );
+    }
     db
 }
 
@@ -296,21 +357,49 @@ pub async fn check(client: &CaClient) {
         let refused = ch.put_with_timeout(&empty, bound).await;
         assert!(refused.is_err(), "{ftvl} stored \"\"");
     }
-
-    let ushort = channel(client, "NUM:USHORT:MANY").await;
-    let texts = EpicsValue::StringArray(vec!["70000".into(); 1000].into());
-    let refused = ushort.put_with_timeout(&texts, bound).await;
-    assert!(refused.is_err(), "USHORT stored \"70000\"");
 }
 
+/// Puts every array of [`MANY`] to the records of [`db`] at a server of 16 KiB
+/// or, unless `limited`, of any length.
+pub async fn check_many(client: &CaClient, limited: bool) {
+    let bound = fact_budget::FACT_BUDGET;
+    let mut wrong = Vec::new();
+    for &(ftvl, count, text, stored, at_16_kib) in MANY {
+        let ch = channel(client, &format!("NUM:{ftvl}:MANY")).await;
+        let texts = EpicsValue::StringArray(vec![text.into(); count].into());
+        let answer = ch.put_with_timeout(&texts, bound).await;
+        let got = match &answer {
+            Ok(()) => {
+                let first = ch.get_with_dbr_type(DBR_TIME_STRING, 1, bound).await;
+                match first.expect("readback").value {
+                    EpicsValue::String(s) => Ok(s.to_string()),
+                    other => panic!("{other:?}"),
+                }
+            }
+            Err(e) => Err(e.to_eca_status(CaOp::Write)),
+        };
+        let want = match if limited { at_16_kib } else { stored } {
+            Some(stored) => Ok(stored.to_string()),
+            None if limited && stored.is_some() => Err(ECA_TOLARGE),
+            None => Err(ECA_PUTFAIL),
+        };
+        if got != want {
+            wrong.push(format!(
+                "{ftvl} {count} of {text}: {got:?} {answer:?}, want {want:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A server of [`db`] and a client of it, in a process of its own.
 #[cfg(tokio_backend)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn every_channel_type_at_its_limits() {
-    let Some([port]) =
-        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
-    else {
-        return;
-    };
+async fn client_of_a_server(vars: &[(&'static str, &str)]) -> Option<CaClient> {
+    let [port] = named_port::rerun_holding_ports([named_port::HeldPort::udp], |ports| {
+        let mut all = own_process::ca_search(ports);
+        all.extend(vars.iter().map(|&(key, value)| (key, value.to_string())));
+        all
+    })?;
     let server = epics_ca_rs::server::CaServer::builder()
         .port(port)
         .tcp_port(0)
@@ -320,5 +409,29 @@ async fn every_channel_type_at_its_limits() {
         .await
         .expect("build CA server");
     tokio::spawn(async move { server.run().await });
-    check(&CaClient::new().await.expect("client")).await;
+    Some(CaClient::new().await.expect("client"))
+}
+
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_channel_type_at_its_limits() {
+    if let Some(client) = client_of_a_server(&[]).await {
+        check(&client).await;
+    }
+}
+
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_texts_to_a_server_of_any_length() {
+    if let Some(client) = client_of_a_server(&[]).await {
+        check_many(&client, false).await;
+    }
+}
+
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_texts_to_a_server_of_16_kib() {
+    if let Some(client) = client_of_a_server(&[("EPICS_CA_AUTO_ARRAY_BYTES", "NO")]).await {
+        check_many(&client, true).await;
+    }
 }

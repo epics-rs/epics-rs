@@ -2057,6 +2057,22 @@ fn plain_decimal(text: &[u8]) -> Option<String> {
     Some(format!("{sign}{magnitude}"))
 }
 
+/// The most texts that fit in a message of 16 KiB, the smallest limit of a
+/// server. None tells its own, and the version does not either: R3.14.12, with
+/// 16 KiB by default, speaks CA 4.13 as R7.0 does, with none.
+const MAX_SURE_TEXTS: u32 =
+    ((crate::protocol::MAX_TCP - crate::protocol::CaHeader::SIZE) / MAX_STRING_SIZE) as u32;
+
+/// Whether `v`, the double nearest to the plain decimal `digits`, has another
+/// whole part, which a 64-bit integer field stores of the digits.
+fn rounds_whole_part(digits: &str, v: f64) -> bool {
+    let magnitude = digits.trim_start_matches('-');
+    let whole = magnitude.split('.').next().unwrap_or(magnitude);
+    whole
+        .parse::<u64>()
+        .is_ok_and(|n| v.abs() as u128 != n.into())
+}
+
 /// `number` in plain decimal digits, which `strtod` reads back as it.
 fn decimal_digits(number: f64) -> String {
     // Every digit of an integer, whose shortest ones are padded with zeros.
@@ -3578,6 +3594,8 @@ impl CaChannel {
     /// has room for it, but to a FLOAT field, which stores FLT_MAX from a number
     /// and refuses it as text; in an array, only when not every field behind
     /// the CA type stores its numbers, as the field refuses what it cannot hold.
+    /// One of more texts than every server takes ([`MAX_SURE_TEXTS`]) goes as
+    /// text only when that keeps digits that a number loses.
     ///
     /// An ENUM's text goes as it is, for the server to find the state, but one
     /// that the server would misread by its states ([`StateText`]). Only the
@@ -3640,6 +3658,7 @@ impl CaChannel {
         let mut worst = Fit::Every;
         // As text, a server refuses it for the underflow.
         let mut subnormal = false;
+        let mut rounded = false;
         for s in strings {
             if s.as_bytes().is_empty() && !array {
                 numbers.push(String::new());
@@ -3653,6 +3672,7 @@ impl CaChannel {
                 let number = n.parse().map_or(Number::Real(v), Number::Int);
                 worst = worst.max(number.fit(native)?);
                 subnormal |= v.is_subnormal();
+                rounded |= rounds_whole_part(&n, v);
                 (!underflow).then_some(n)
             });
             numbers.push(number.ok_or_else(|| refused(&s.as_str_lossy()))?);
@@ -3660,9 +3680,12 @@ impl CaChannel {
         let has_room = |n: &String| {
             n.is_empty() || (n.len() < MAX_STRING_SIZE && native != DbFieldType::Float)
         };
+        let texts = numbers.len() as u32;
+        let sure = texts <= MAX_SURE_TEXTS
+            && crate::protocol::check_write_request(texts, DBR_STRING, snap.server_minor).is_ok();
         let as_text = match worst {
             Fit::Every => !array && numbers.iter().all(has_room),
-            Fit::Some => !(subnormal && native == DbFieldType::Double),
+            Fit::Some => (sure || rounded) && !(subnormal && native == DbFieldType::Double),
         };
         if as_text {
             let texts = numbers.into_iter().map(|n| fit_dbr_string(n).into());
@@ -9356,6 +9379,70 @@ mod held_put_tests {
                 assert_eq!(end.to_string().contains(&hint), said, "{path}: {end}");
                 assert_eq!(matches!(end, CaError::InvalidValue(_)), said, "{path}");
             }
+        }
+    }
+
+    /// A server of 16 KiB takes 409 texts in one message, and libca sends one
+    /// before CA 4.9 at most 407.
+    #[tokio::test(start_paused = true)]
+    async fn more_texts_than_every_server_takes_go_as_the_numbers_they_hold() {
+        const DOUBLE: u16 = DbFieldType::Double as u16;
+        const TOO_MANY: CaResult<u16> = Err(CaError::BadCount);
+        for path in PATHS {
+            for (minor, count, text, sent) in [
+                (13, 409, "4294967296", Ok(DBR_STRING)),
+                (13, 410, "4294967296", Ok(DOUBLE)),
+                (13, 410, "9007199254740993", Ok(DBR_STRING)),
+                (8, 407, "4294967296", Ok(DBR_STRING)),
+                (8, 408, "4294967296", Ok(DOUBLE)),
+                (8, 407, "9007199254740993", Ok(DBR_STRING)),
+                (8, 408, "9007199254740993", TOO_MANY),
+            ] {
+                let (ch, mut frames) = connected();
+                {
+                    let mut snap = ch.snapshots.get_mut(&ch.cid).unwrap();
+                    snap.native_type = DbFieldType::Double;
+                    snap.element_count = 1000;
+                    snap.server_minor = minor;
+                }
+                let mut texts = vec!["1".into(); count];
+                texts[count / 2] = text.into();
+                let mut put = put_value_on(path, &ch, EpicsValue::StringArray(texts.into()));
+                let end = start(&mut put);
+                let case = format!("{path}: {count} of {text} to 4.{minor}: {end:?}");
+                let frame = frames.try_recv();
+                assert_eq!(
+                    frame.as_deref().ok().map(|f| word(f, 4)),
+                    sent.as_ref().ok().copied(),
+                    "{case}"
+                );
+                if sent.is_err() {
+                    assert!(
+                        matches!(end, std::task::Poll::Ready(Err(CaError::BadCount))),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_rounds_a_whole_part_of_more_than_53_bits() {
+        for (digits, rounds) in [
+            ("9007199254740992", false),
+            ("9007199254740993", true),
+            ("-9007199254740993", true),
+            ("9007199254740993.5", true),
+            ("9007199254740992.5", false),
+            ("0.1", false),
+            ("0.99999999999999999999", true),
+            ("18446744073709549568", false),
+            ("18446744073709551615", true),
+            // No integer field takes it, and a DOUBLE one rounds it itself.
+            ("18446744073709551617", false),
+        ] {
+            let v = strtod(digits.as_bytes()).value;
+            assert_eq!(rounds_whole_part(digits, v), rounds, "{digits}");
         }
     }
 

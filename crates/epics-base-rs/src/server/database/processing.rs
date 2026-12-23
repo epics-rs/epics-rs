@@ -5294,7 +5294,7 @@ impl PvDatabase {
             &*instance.record,
             instance.common.dtyp.soft(),
         );
-        if !instance.is_processing() {
+        if !instance.holds_pact() {
             instance.enter_pact();
             guard.release();
             let token = Self::mint_async_token_in(name, rec);
@@ -7033,7 +7033,7 @@ impl PvDatabase {
                 ));
             }
             let active = !is_continuation
-                && if instance.is_processing() {
+                && if rec.unframed().is_processing(instance) {
                     true
                 } else {
                     // Not pact: reset lcnt (C `else { precord->lcnt = 0; }`
@@ -7291,7 +7291,7 @@ impl PvDatabase {
         if !PLAIN && is_continuation {
             cycle_end.resume();
             let instance = guard.hold();
-            resumed = instance.is_processing();
+            resumed = instance.holds_pact();
             no_sim_pact_exit = instance.pact_exit_without_release();
         } else {
             // C `dbGetLink(&precord->sdis, DBR_SHORT, &precord->disa, 0, 0)`
@@ -7972,7 +7972,7 @@ impl PvDatabase {
                                 .device
                                 .take()
                                 .expect("the nested pass puts the device back");
-                            let pact = instance.is_processing();
+                            let pact = instance.holds_pact();
                             begun = if facts.device_held {
                                 let device_done = instance.device_done.clone();
                                 let done =
@@ -12423,7 +12423,7 @@ impl PvDatabase {
         // and the cached SIML parse, nothing else.
         {
             let instance = guard.hold();
-            let pact_held = instance.is_processing();
+            let pact_held = instance.holds_pact();
             if instance.common.sscn.is_unset()
                 && instance
                     .record
@@ -12474,11 +12474,11 @@ impl PvDatabase {
             // continuation reach this point with the flag set. A fresh cycle
             // reads `false`; so does a `pact=FALSE` delayed re-trigger that does
             // NOT own PACT (e.g. the bo HIGH one-shot, which re-enters via the
-            // same token mechanism but returned `Complete`). So `is_processing()`
+            // same token mechanism but returned `Complete`). So `holds_pact()`
             // is the faithful analog of `prec->pact` — finer than "re-entered via
             // a token" (`is_continuation`), which conflates the PACT-owning
             // continuation with the pact=FALSE re-trigger.
-            let pact_held = instance.is_processing();
+            let pact_held = instance.holds_pact();
             // The two links as C holds them: `prec->siml` / `prec->siol` are
             // `DBLINK`s that `dbInitLink` parsed once and a put re-parses, so
             // `recGblGetSimm` and `readValue`/`writeValue` read a parse, never

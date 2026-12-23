@@ -1106,7 +1106,7 @@ fn special_before_put(instance: &mut crate::server::record::RecordInstance, fiel
     }
     if pact_park_field(&*instance.record, field)
         && instance.record.parks_pact()
-        && instance.is_processing()
+        && instance.holds_pact()
     {
         instance.common.rpro = 0;
         let _ = instance.leave_pact();
@@ -4758,7 +4758,7 @@ impl PvDatabase {
             // A restart is already the record's owner, so only PACT can stop it
             // (C skips dbNotify.c:213 for it and falls straight to :225).
             let must_wait = if is_restart {
-                guard.is_processing()
+                rec.is_processing(&guard)
             } else {
                 guard.notify_put_is_owned()
             };
@@ -7547,7 +7547,7 @@ pub(crate) fn db_process_claim(
     driver: ProcessDriver,
 ) -> bool {
     let mut instance = rec.write_in(held);
-    if instance.is_processing() {
+    if rec.is_processing(&instance) {
         if let ProcessDriver::Put(split) = driver
             && db_access_debug_putf() != 0
             && instance.common.tpro != 0

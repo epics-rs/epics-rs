@@ -3672,6 +3672,13 @@ impl RecordCell {
         }
     }
 
+    /// [`RecordInstance::is_processing`] of this cell's own `instance`: with
+    /// the cell at hand, one more byte on the line of `name`.
+    #[inline]
+    pub(crate) fn is_processing(&self, instance: &RecordInstance) -> bool {
+        instance.holds_pact() || self.chain_pact.load(Ordering::Relaxed)
+    }
+
     /// [`Self::hold_chain_pact`] for a hold that outlives the frame taking
     /// it: the value [`Self::restore_chain_pact`] puts back.
     pub(crate) fn take_chain_pact(&self) -> bool {
@@ -9450,8 +9457,16 @@ impl RecordInstance {
         at.no_mod || self.record.field_no_mod(field)
     }
 
-    /// Check if the record is currently processing (PACT equivalent).
+    /// C `prec->pact`, the value of the PACT field: this record waits in its
+    /// own cycle, or a target it is the source of processes, which a breakpoint
+    /// can hold for as long as the chain is stopped.
     pub fn is_processing(&self) -> bool {
+        pact_field(&self.pact.held, &self.cold.cell)
+    }
+
+    /// The PACT of this record's own cycle alone ([`Self::enter_pact`]), for
+    /// that cycle's questions about itself.
+    pub(crate) fn holds_pact(&self) -> bool {
         self.pact.held.load(std::sync::atomic::Ordering::Acquire)
     }
 

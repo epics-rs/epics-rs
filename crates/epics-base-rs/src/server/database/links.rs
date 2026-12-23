@@ -4259,7 +4259,7 @@ impl PvDatabase {
             // C's `pdst->pact` is both halves: a cycle on this chain (C's
             // `processTarget` marker, `claim_dst` false) or an async wait.
             let on_chain = visited.holds(target_rec);
-            if !on_chain && !tg.is_processing() {
+            if !on_chain && !target_rec.is_processing(&tg) {
                 if let Some(src) = traced {
                     super::processing::trace_dbprocess(format_args!(
                         "'{}' -> '{}' with PUTF={}",

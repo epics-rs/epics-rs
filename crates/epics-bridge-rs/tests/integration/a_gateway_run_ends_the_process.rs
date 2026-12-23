@@ -1,7 +1,8 @@
 //! `GatewayServer::run` as a part of a program: SIGTERM and SIGINT end the
 //! process, once the gateway has stopped, beside whatever else it does and
-//! after the run has gone, on the runtime it was on. The one a caller dropped
-//! the run for is that caller's.
+//! after the run has gone, on the runtime it was on, or while its caller holds
+//! it and does not poll it. The one a caller dropped the run for is that
+//! caller's, and so is the one `run_to_end` returned for.
 //!
 //! Linux only: whether the child has a handler yet is read from
 //! `/proc/self/status`.
@@ -13,6 +14,8 @@ use std::os::unix::process::ExitStatusExt;
 use std::process::Stdio;
 use std::time::Duration;
 
+use epics_base_rs::server::shutdown_signal::TAKES_UP;
+use epics_bridge_rs::ca_gateway::control::RunEnd;
 use epics_bridge_rs::ca_gateway::server::{GatewayConfig, GatewayServer};
 use fact_budget::FACT_BUDGET;
 use tokio::signal::unix::{SignalKind, signal};
@@ -22,6 +25,7 @@ const READY: &str = "gateway-run: ready";
 const GONE: &str = "gateway-run: gone";
 const AT_EXIT: &str = "gateway-run: at exit";
 const CALLERS: &str = "the caller's";
+const SUPERVISORS: &str = "the supervisor's";
 const DRAINED: &str = "its main's, with a drain";
 
 async fn caught() {
@@ -37,6 +41,16 @@ async fn caught() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+/// Poll `run` until it catches both signals, and hold it from there on.
+async fn hold<T: std::fmt::Debug>(run: impl Future<Output = T>) {
+    let mut run = std::pin::pin!(run);
+    tokio::select! {
+        ended = &mut run => panic!("{ended:?}"),
+        () = caught() => println!("{READY}"),
+    }
+    pending().await
 }
 
 async fn run(gateway: GatewayServer) {
@@ -77,6 +91,20 @@ async fn program(how: &str) {
             gateway.run().await.unwrap();
         }
         "failed" => drop(gateway.run().await.unwrap_err()),
+        "held" => return hold(gateway.run()).await,
+        "held by a supervisor" => return hold(gateway.run_to_end()).await,
+        SUPERVISORS => {
+            let mut run = Box::pin(gateway.run_to_end());
+            tokio::select! {
+                ended = &mut run => panic!("{ended:?}"),
+                () = caught() => println!("{READY}"),
+            }
+            assert_eq!(run.await.unwrap(), RunEnd::QuitServer);
+            println!("{GONE}");
+            // absence-window: nothing of ours ends the process after that.
+            tokio::time::sleep(TAKES_UP + Duration::from_millis(400)).await;
+            return;
+        }
         CALLERS => {
             let mut run = Box::pin(gateway.run());
             tokio::select! {
@@ -117,8 +145,11 @@ fn a_signal_ends_the_process() {
             "aborted",
             "asked to stop",
             "failed",
+            "held",
+            "held by a supervisor",
             DRAINED,
             CALLERS,
+            SUPERVISORS,
         ] {
             for sig in [libc::SIGTERM, libc::SIGINT] {
                 all.spawn(move || ends(how, sig));
@@ -157,7 +188,7 @@ fn ends(how: &str, sig: i32) {
         }
     }
     let status = child.process().wait().unwrap();
-    if how == CALLERS {
+    if [CALLERS, SUPERVISORS].contains(&how) {
         assert_eq!(status.code(), Some(0), "{how} {sig}: {seen:?}");
     } else {
         assert_eq!(status.signal(), Some(sig), "{how} {sig}: {seen:?}");

@@ -411,7 +411,7 @@ impl PvaServer {
                 if by == ShutdownSignal::Interrupt {
                     return Ok(());
                 }
-                alone.ends_by(by, std::time::Duration::ZERO);
+                alone.ends_by(by);
                 self.stop();
                 let _ = self.ended().await;
                 return Err(alone.exit_by(by).await.into());

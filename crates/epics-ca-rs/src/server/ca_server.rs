@@ -961,7 +961,8 @@ impl CaServer {
     }
 
     /// Run the server (UDP + TCP + beacon) until a part of it fails or the
-    /// process is asked to end.
+    /// process is asked to end. Without an `IocApplication`, SIGTERM and SIGINT
+    /// end the process, a few seconds later when this is not polled for them.
     pub async fn run(&self) -> CaResult<()> {
         self.run_answering(ShutdownSignal::BOTH).await
     }
@@ -1050,17 +1051,27 @@ impl CaServer {
         // grace and then leaves the same way. The exit callbacks running are
         // the one difference from C left (user decision 2026-10-17).
         #[cfg(unix)]
-        use epics_base_rs::server::shutdown_signal::{RunAlone, TerminateClaim};
-        // Held until the process ends, so a second SIGTERM cannot cut the
-        // exit callbacks short.
+        use epics_base_rs::server::shutdown_signal::RunAlone;
+        // Held until the process ends, so with a drain a second SIGTERM cannot
+        // cut the exit callbacks short.
         #[cfg(unix)]
-        let claim = self
-            .drain_grace_secs
-            .map(|grace| (TerminateClaim::new(), grace));
+        let alone = match self.drain_grace_secs {
+            Some(grace) => {
+                let draining = drain.clone();
+                let grace = std::time::Duration::from_secs(grace);
+                RunAlone::begin_draining(signals, grace, move || {
+                    draining.store(true, std::sync::atomic::Ordering::Release);
+                    metrics::counter!("ca_server_drain_total").increment(1);
+                })
+            }
+            None => RunAlone::begin(signals, signals),
+        };
         #[cfg(unix)]
-        let alone = RunAlone::begin(signals, signals);
-        #[cfg(unix)]
-        let signal = exit_signal(&alone, claim.as_ref(), &drain);
+        let signal = async {
+            let by = alone.signal().await;
+            alone.ends_by(by);
+            by
+        };
         #[cfg(not(unix))]
         let (_, signal) = (signals, std::future::pending::<ExitSignal>());
         tokio::pin!(signal);
@@ -1348,37 +1359,6 @@ impl CaServer {
 type ExitSignal = ShutdownSignal;
 #[cfg(not(unix))]
 type ExitSignal = std::convert::Infallible;
-
-/// Wait for the signal that ends the process: SIGTERM or SIGINT for a server
-/// run alone, and SIGTERM after its drain when one is configured.
-#[cfg(unix)]
-async fn exit_signal(
-    alone: &epics_base_rs::server::shutdown_signal::RunAlone,
-    drain: Option<&(epics_base_rs::server::shutdown_signal::TerminateClaim, u64)>,
-    draining: &std::sync::atomic::AtomicBool,
-) -> ExitSignal {
-    use epics_base_rs::server::shutdown_signal as sig;
-    let drained = async {
-        let Some((claim, grace)) = drain else {
-            return std::future::pending().await;
-        };
-        sig::recv_claimed(claim).await;
-        tracing::info!(grace_secs = grace, "SIGTERM received; entering drain mode");
-        draining.store(true, std::sync::atomic::Ordering::Release);
-        metrics::counter!("ca_server_drain_total").increment(1);
-        let grace = std::time::Duration::from_secs(*grace);
-        alone.drained(ShutdownSignal::Terminate, grace).await;
-        tracing::info!("drain grace expired; exiting");
-        ShutdownSignal::Terminate
-    };
-    tokio::select! {
-        by = drained => by,
-        by = alone.signal() => {
-            alone.ends_by(by, std::time::Duration::ZERO);
-            by
-        }
-    }
-}
 
 /// Everything one [`CaServer::run`] starts in the background. Dropping it
 /// stops all of it, so a run that ends, fails part-way or is itself dropped

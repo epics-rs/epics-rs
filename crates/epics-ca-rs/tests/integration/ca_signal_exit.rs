@@ -2407,32 +2407,32 @@ mod once_the_run_has_gone {
     use std::pin::Pin;
     use tokio::signal::unix::{Signal, SignalKind, signal};
 
-    const BOTH: [i32; 2] = [libc::SIGTERM, libc::SIGINT];
-    const GONE: &str = "ca-signal-exit: the run has gone";
-    const HOW: &str = "CA_SIGNAL_EXIT_HOW";
+    pub(super) const BOTH: [i32; 2] = [libc::SIGTERM, libc::SIGINT];
+    pub(super) const GONE: &str = "ca-signal-exit: the run has gone";
+    pub(super) const HOW: &str = "CA_SIGNAL_EXIT_HOW";
 
-    fn how() -> String {
+    pub(super) fn how() -> String {
         std::env::var(HOW).unwrap()
     }
 
-    async fn server() -> CaServer {
+    pub(super) async fn server() -> CaServer {
         let server = CaServer::builder().port(0).tcp_port(0).build();
         server.await.unwrap()
     }
 
-    async fn once(there: impl Fn() -> bool) {
+    pub(super) async fn once(there: impl Fn() -> bool) {
         while !there() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
     /// Returns once this process catches both signals.
-    async fn caught() {
+    pub(super) async fn caught() {
         once(|| BOTH.iter().all(|&sig| catches("self", sig))).await;
     }
 
     /// Run a server until its run has gone in the way named.
-    async fn gone(how: &str) {
+    pub(super) async fn gone(how: &str) {
         let server = server().await;
         match how {
             "dropped" => tokio::select! {
@@ -2483,9 +2483,9 @@ mod once_the_run_has_gone {
         (child, rx)
     }
 
-    type Lines = Receiver<String>;
+    pub(super) type Lines = Receiver<String>;
 
-    fn has_gone(rx: &Lines) {
+    pub(super) fn has_gone(rx: &Lines) {
         assert!(rx.iter().any(|line| line.contains(GONE)), "it never went");
     }
 
@@ -2587,7 +2587,7 @@ mod once_the_run_has_gone {
     }
 
     /// `child` goes on until its stdin ends, and exits 0 then.
-    fn saves_then_exits(mut child: Ioc, what: &str) {
+    pub(super) fn saves_then_exits(mut child: Ioc, what: &str) {
         let saving = ended(&mut child, Duration::from_millis(400));
         assert_eq!(saving, None, "{what}");
         drop(child.0.process().stdin.take());
@@ -2750,5 +2750,181 @@ mod once_the_run_has_gone {
         assert_eq!(ended(&mut child, Duration::from_millis(500)), None);
         kill(&mut child, libc::SIGTERM);
         killed_by(child, &rx, libc::SIGTERM, fact_budget::FACT_BUDGET);
+    }
+}
+
+/// A run that its caller holds and does not poll: a signal ends the process all
+/// the same, unless the caller goes on with the run or drops it in time.
+mod while_the_run_is_held {
+    use super::once_the_run_has_gone::{
+        BOTH, GONE, HOW, Lines, caught, gone, has_gone, how, once, saves_then_exits, server,
+    };
+    use super::with_a_write_open::{a_line_comes_in, child};
+    use super::*;
+
+    use std::future::{pending, ready};
+    use std::pin::pin;
+
+    use epics_base_rs::server::ioc_app::IocApplication;
+    use epics_base_rs::server::shutdown_signal::{ShutdownSignal, TAKES_UP, received, recv};
+    use epics_ca_rs::server::CaServerBuilder;
+    use fact_budget::FACT_BUDGET;
+    use tokio::signal::unix::{SignalKind, signal};
+
+    const HELD: &str = "ca-signal-exit: the run is held";
+    const IN_ITS_DRAIN: &str = "in its drain";
+
+    /// Poll `run` until `then`, and hold it from there on, during what `begin`
+    /// begins.
+    async fn hold<T: std::fmt::Debug, W: Future<Output = ()>>(
+        run: impl Future<Output = T>,
+        then: impl Future<Output = ()>,
+        begin: impl FnOnce() -> W,
+    ) {
+        let mut run = pin!(run);
+        tokio::select! {
+            biased;
+            ended = &mut run => panic!("{ended:?}"),
+            () = then => {}
+        }
+        let what = begin();
+        println!("{HELD}");
+        what.await
+    }
+
+    /// The first of both signals from here on, of which the program is told
+    /// itself.
+    fn told() -> impl Future<Output = ()> {
+        let mut terminate = signal(SignalKind::terminate()).unwrap();
+        let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+        async move {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = interrupt.recv() => {}
+            }
+        }
+    }
+
+    async fn holds(how: &str) {
+        match how {
+            "" => hold(server().await.run(), caught(), pending).await,
+            "told itself" => {
+                let goes_on = || {
+                    let told = told();
+                    async {
+                        told.await;
+                        pending().await
+                    }
+                };
+                hold(server().await.run(), caught(), goes_on).await
+            }
+            IN_ITS_DRAIN => {
+                let draining = once(|| received().is_some());
+                hold(server().await.run(), draining, pending).await
+            }
+            "another after it" => {
+                gone("dropped").await;
+                let waits = async {
+                    tokio::join!(
+                        recv(ShutdownSignal::Terminate),
+                        recv(ShutdownSignal::Interrupt)
+                    )
+                };
+                hold(waits, ready(()), pending).await
+            }
+            "an IOC's" => {
+                let ioc = IocApplication::new().port(0);
+                let ended = ioc.run(|config| async move {
+                    let server = CaServerBuilder::serving(config.db, None, None);
+                    let server = server.port(0).tcp_port(0).build().await?;
+                    let caught = once(|| catches("self", libc::SIGTERM));
+                    hold(server.run_without_signals(), caught, pending).await;
+                    Ok(())
+                });
+                ended.await.unwrap()
+            }
+            how => unreachable!("{how}"),
+        }
+    }
+
+    fn spawn(test: &str, how: &str, drain: Option<&str>) -> (Ioc, Lines) {
+        let test = format!("ca_signal_exit::while_the_run_is_held::{test}");
+        spawn_child_with(&test, drain, None, &[(HOW, how.to_string())])
+    }
+
+    fn is_held(rx: &Lines) {
+        assert!(rx.iter().any(|line| line.contains(HELD)), "it is not held");
+    }
+
+    #[test]
+    fn a_signal_ends_the_process_once() {
+        if own_process::is_child() {
+            child(async { holds(&how()).await });
+        }
+        std::thread::scope(|all| {
+            for (how, drain, signals) in [
+                ("", None, &BOTH[..]),
+                ("", Some("1"), &BOTH),
+                ("told itself", None, &BOTH),
+                ("another after it", None, &BOTH),
+                (IN_ITS_DRAIN, Some("1"), &[libc::SIGTERM]),
+                ("an IOC's", Some("1"), &[libc::SIGTERM]),
+            ] {
+                for &sig in signals {
+                    all.spawn(move || ends_once(how, drain, sig));
+                }
+            }
+        });
+    }
+
+    fn ends_once(how: &str, drain: Option<&str>, sig: i32) {
+        let what = format!("{how} {drain:?} {sig}");
+        let (mut child, rx) = spawn("a_signal_ends_the_process_once", how, drain);
+        if how == IN_ITS_DRAIN {
+            serves(&rx);
+            kill(&mut child, sig);
+        }
+        is_held(&rx);
+        kill(&mut child, sig);
+        if ended(&mut child, Duration::from_millis(500)).is_none() {
+            kill(&mut child, sig);
+        }
+        let status = ended(&mut child, FACT_BUDGET);
+        let status = status.unwrap_or_else(|| panic!("{what}: it outlived the signal"));
+        assert_eq!(status.signal(), Some(sig), "{what}: {status:?}");
+        let at_exit = rx.iter().filter(|line| line.contains(AT_EXIT)).count();
+        assert_eq!(at_exit, 1, "{what}");
+    }
+
+    #[test]
+    fn one_dropped_in_time_leaves_the_signal_to_its_caller() {
+        if own_process::is_child() {
+            child(async {
+                let busy = || {
+                    let told = told();
+                    async {
+                        told.await;
+                        // not-a-wait: what the program is busy with
+                        tokio::time::sleep(TAKES_UP / 3).await;
+                    }
+                };
+                hold(server().await.run(), caught(), busy).await;
+                println!("{GONE}");
+                a_line_comes_in().await;
+            });
+        }
+        std::thread::scope(|all| {
+            for sig in BOTH {
+                all.spawn(move || {
+                    let test = "one_dropped_in_time_leaves_the_signal_to_its_caller";
+                    let (mut child, rx) = spawn(test, "", None);
+                    is_held(&rx);
+                    kill(&mut child, sig);
+                    has_gone(&rx);
+                    assert_eq!(ended(&mut child, TAKES_UP), None, "{sig}");
+                    saves_then_exits(child, &sig.to_string());
+                });
+            }
+        });
     }
 }

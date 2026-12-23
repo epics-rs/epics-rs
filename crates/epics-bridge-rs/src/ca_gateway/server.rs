@@ -655,10 +655,6 @@ pub fn resolve_event_mask(spec: Option<&str>) -> u16 {
 #[cfg(tokio_backend)]
 struct Stopping;
 
-/// A run that is polled takes up a request to stop well within this.
-#[cfg(tokio_backend)]
-const TAKES_UP_A_STOP: Duration = Duration::from_secs(10);
-
 /// Signals this close together are one request: `timeout` signals its child
 /// and then the child's group.
 #[cfg(tokio_backend)]
@@ -1284,7 +1280,8 @@ impl GatewayServer {
     }
 
     /// [`Self::run`] for a supervisor, which starts the next gateway unless
-    /// the end was meant for it too: a signal returns [`RunEnd::QuitServer`].
+    /// the end was meant for it too: a signal returns [`RunEnd::QuitServer`],
+    /// and ends the process when this is not polled for it.
     pub async fn run_to_end(self) -> BridgeResult<RunEnd> {
         self.run_until_told(false).await
     }
@@ -1349,6 +1346,7 @@ impl GatewayServer {
     /// bound, as [`Self::shutdown_bound`] is not one while an upstream goes on
     /// taking puts; a further signal ends it, and the process.
     fn hold_exit(&self) -> std::sync::mpsc::Sender<Stopping> {
+        use epics_base_rs::server::shutdown_signal;
         use std::sync::mpsc::RecvTimeoutError;
         let (running, run) = std::sync::mpsc::channel();
         let stop = self.shutdown_handle();
@@ -1363,11 +1361,11 @@ impl GatewayServer {
             }
             epics_base_rs::runtime::task::run_blocking(|| {
                 // The caller may be the one task that polls the run.
-                if run.recv_timeout(TAKES_UP_A_STOP).is_err() {
+                if run.recv_timeout(shutdown_signal::TAKES_UP).is_err() {
                     return;
                 }
                 if let Err(RecvTimeoutError::Timeout) = run.recv_timeout(ONE_REQUEST) {
-                    epics_base_rs::server::shutdown_signal::restore_default_action();
+                    shutdown_signal::restore_default_action();
                     let _ = run.recv();
                 }
             });

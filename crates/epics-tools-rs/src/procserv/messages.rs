@@ -11,8 +11,12 @@
 //! supervisor) makes it the lone place a divergence from C can be
 //! introduced — and the lone place a parity test has to check.
 
+use std::ffi::CString;
+use std::time::SystemTime;
+
 use crate::procserv::child::ChildExit;
 use crate::procserv::config::KeyBindings;
+use crate::procserv::error::ProcServError;
 use crate::procserv::restart::RestartMode;
 
 /// C `NL` macro (procServ.h:65) — telnet line ending.
@@ -45,6 +49,40 @@ pub fn ctl_sc(c: u8) -> Vec<u8> {
     }
 }
 
+/// The log file, for a connecting client (procServ.cc:589-595).
+#[derive(Debug, Clone, Copy)]
+pub enum LogLine<'a> {
+    Open(&'a str),
+    NotOpen(&'a str),
+}
+
+/// The name this program was run by, which starts C's messages on stderr
+/// (`procservName`, procServ.cc:236).
+pub fn program_name() -> String {
+    std::env::args_os()
+        .next()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// `at` in local time as `strftime` writes it by `format` (`--timefmt`,
+/// `--logstamp`); nothing if that takes 4 KiB, where C stops at 128 bytes.
+pub(crate) fn format_time(at: SystemTime, format: &str) -> String {
+    let Ok(format) = CString::new(format) else {
+        return String::new();
+    };
+    let since_epoch = at.duration_since(SystemTime::UNIX_EPOCH);
+    let seconds = since_epoch.unwrap_or_default().as_secs() as libc::time_t;
+    let mut text = [0u8; 4096];
+    // SAFETY: a zeroed `tm` is a valid one, and strftime writes at most
+    // `text.len()` bytes and returns how many of them are the text.
+    let len = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&seconds, &mut tm);
+        libc::strftime(text.as_mut_ptr().cast(), text.len(), format.as_ptr(), &tm)
+    };
+    String::from_utf8_lossy(&text[..len]).into_owned()
+}
+
 /// Identity lines for a connecting client — C `infoMessage1`
 /// (procServ.cc:572-595): server PID, the server + child startup
 /// directories, how the child was launched, and the log file if any.
@@ -54,7 +92,7 @@ pub fn info_message1(
     child_dir: &str,
     name: &str,
     command: &str,
-    log_path: Option<&str>,
+    log: Option<LogLine>,
 ) -> String {
     let mut s = format!(
         "@@@ procServ server PID: {pid}{NL}\
@@ -68,11 +106,12 @@ pub fn info_message1(
     } else {
         s.push_str(&format!("@@@ Child started as: {command}{NL}"));
     }
-    // C also has an "unable to open log file" variant, but the port aborts
-    // startup if the log can't open, so a running server only ever has a
-    // good path to report here.
-    if let Some(p) = log_path {
-        s.push_str(&format!("@@@ Child log file: {p}{NL}"));
+    match log {
+        Some(LogLine::Open(p)) => s.push_str(&format!("@@@ Child log file: {p}{NL}")),
+        Some(LogLine::NotOpen(p)) => s.push_str(&format!(
+            "@@@ Child log file: unable to open log file {p}{NL}"
+        )),
+        None => {}
     }
     s
 }
@@ -144,14 +183,24 @@ pub fn child_shutting_down(now: &str, mode: RestartMode, info3: &[u8]) -> Vec<u8
 
 /// The restart announcement — C `processFactory` (processFactory.cc:66-72):
 /// printed just before a (re)launch, naming the child and, when the
-/// display name differs from the executable, the executable too. C prints
+/// display name differs from the child's `argv[0]`, that too. C prints
 /// this even on the first launch, where it reaches only the log.
-pub fn restarting_child(name: &str, command: &str) -> String {
+pub fn restarting_child(name: &str, argv0: &str) -> String {
     let mut s = format!("@@@ Restarting child \"{name}\"{NL}");
-    if name != command {
-        s.push_str(&format!("@@@    (as {command}){NL}"));
+    if name != argv0 {
+        s.push_str(&format!("@@@    (as {argv0}){NL}"));
     }
     s
+}
+
+/// There is no child, and why. C tells it on stderr alone
+/// (processFactory.cc:163).
+pub(crate) fn not_started(name: &str, reason: &ProcServError) -> String {
+    format!("@@@ Child \"{name}\" could not be started: {reason}{NL}")
+}
+
+pub(crate) fn log_without_thread(reason: &std::io::Error) -> String {
+    format!("@@@ Writing the log without a thread: {reason}{NL}")
 }
 
 /// Post-fork birth announcement — C `processClass` constructor
@@ -179,7 +228,7 @@ pub struct WelcomeCtx<'a> {
     pub child_dir: &'a str,
     pub name: &'a str,
     pub command: &'a str,
-    pub log_path: Option<&'a str>,
+    pub log: Option<LogLine<'a>>,
     pub proc_started: &'a str,
     pub child: Option<ChildLine<'a>>,
     pub users: usize,
@@ -209,7 +258,7 @@ pub fn welcome(ctx: &WelcomeCtx) -> Vec<u8> {
             ctx.child_dir,
             ctx.name,
             ctx.command,
-            ctx.log_path,
+            ctx.log,
         )
         .as_bytes(),
     );
@@ -454,7 +503,7 @@ mod tests {
             "/srv",
             "ioc",
             "/bin/st.cmd",
-            Some("/var/log/ioc"),
+            Some(LogLine::Open("/var/log/ioc")),
         );
         assert_eq!(
             named,
@@ -487,7 +536,7 @@ mod tests {
             child_dir: "/srv",
             name: "/bin/st.cmd",
             command: "/bin/st.cmd",
-            log_path: None,
+            log: None,
             proc_started: "Mon Jun 28 10:00:00 2026",
             child: Some(ChildLine {
                 pid: 200,
@@ -526,7 +575,7 @@ mod tests {
             child_dir: "/srv",
             name: "ioc",
             command: "/bin/st.cmd",
-            log_path: None,
+            log: None,
             proc_started: "Mon Jun 28 10:00:00 2026",
             child: None,
             users: 2,

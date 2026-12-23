@@ -16,10 +16,21 @@ pub enum OptName<'a> {
     Long(&'a str),
 }
 
+/// An option's `has_arg`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HasArg {
+    No,
+    Required,
+    /// A value only after an `=`, for a letter as for a long name (clap's
+    /// `require_equals`): any other character after the letter is the next
+    /// letter, where `getopt` takes it for the value.
+    Optional,
+}
+
 /// The options one tool has.
 pub struct Getopt<F> {
-    /// Whether the option takes a value, `None` for one the tool does not have.
-    pub takes_value: F,
+    /// `None` for an option the tool does not have.
+    pub has_arg: F,
     /// `POSIXLY_CORRECT`: the first argument that is not an option ends the
     /// options. Without it GNU `getopt` reads the options after it as well.
     pub posixly_correct: bool,
@@ -33,7 +44,7 @@ pub enum Token {
     NonOption,
     /// One option or a cluster of them. The next element to read is
     /// `argv[next]`. `value` is where the value attached to a short option
-    /// begins.
+    /// that requires one begins.
     Options {
         next: usize,
         value: Option<usize>,
@@ -318,9 +329,10 @@ mod tests {
 
     fn respell(posixly_correct: bool, argv: &[&str]) -> Vec<String> {
         let tool = Getopt {
-            takes_value: |name: OptName<'_>| match name {
-                OptName::Short('a') | OptName::Long("all") => Some(false),
-                OptName::Short('w') | OptName::Long("wait") => Some(true),
+            has_arg: |name: OptName<'_>| match name {
+                OptName::Short('a') | OptName::Long("all") => Some(HasArg::No),
+                OptName::Short('w') | OptName::Long("wait") => Some(HasArg::Required),
+                OptName::Short('s') | OptName::Long("stamp") => Some(HasArg::Optional),
                 _ => None,
             },
             posixly_correct,
@@ -375,13 +387,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn an_optional_value_is_the_one_after_an_equals_sign_and_stays_as_spelled() {
+        for (argv, want) in [
+            (
+                &["t", "-s=%c", "-w=1", "PV"][..],
+                &["t", "-s=%c", "-w==1", "--", "PV"][..],
+            ),
+            (&["t", "-as=w", "PV"], &["t", "-as=w", "--", "PV"]),
+            (&["t", "-asw", "5", "PV"], &["t", "-asw", "5", "--", "PV"]),
+            (&["t", "-sw=1", "PV"], &["t", "-sw==1", "--", "PV"]),
+            (&["t", "-s", "PV", "-a"], &["t", "-s", "--", "PV", "-a"]),
+            (&["t", "--stamp", "PV"], &["t", "--stamp", "--", "PV"]),
+            (&["t", "--stamp=%c", "PV"], &["t", "--stamp=%c", "--", "PV"]),
+        ] {
+            assert_eq!(respell(true, argv), want);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_value_that_is_not_utf8_keeps_its_equals_sign_and_bytes() {
         use std::os::unix::ffi::OsStringExt;
         let os = |bytes: &[u8]| OsString::from_vec(bytes.to_vec());
         let tool = Getopt {
-            takes_value: |_: OptName<'_>| Some(true),
+            has_arg: |_: OptName<'_>| Some(HasArg::Required),
             posixly_correct: false,
         };
         assert_eq!(

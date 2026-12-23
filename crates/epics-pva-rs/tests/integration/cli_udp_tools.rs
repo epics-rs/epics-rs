@@ -8,6 +8,7 @@ use std::process::{Child, Stdio};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use epics_libcom_rs::runtime::time::deadline_from_now;
 use epics_pva_rs::codec::PvaCodec;
 
 /// A tool that runs until dropped, with the lines of both its streams.
@@ -102,7 +103,7 @@ fn pvxvct_goes_on_after_a_search_shorter_than_its_counts() {
     let client = client();
     let to = SocketAddr::from((group, port.port));
     client.send_to(&endless_search(), to).expect("send");
-    let until = Instant::now() + fact_budget::FACT_BUDGET;
+    let until = deadline_from_now(fact_budget::FACT_BUDGET);
     loop {
         client.send_to(&search("VCT:AFTER"), to).expect("send");
         match tool.lines.recv_timeout(Duration::from_millis(200)) {

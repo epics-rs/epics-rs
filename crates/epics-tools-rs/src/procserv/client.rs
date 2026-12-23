@@ -14,6 +14,7 @@
 //! Read-only clients (`readonly: true`) silently drop their input
 //! after IAC stripping, matching `clientItem::readFromFd:192`.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -137,7 +138,7 @@ pub struct ClientMeta {
 /// itself pend forever, which is the whole of PS-25: the supervisor drops
 /// the roster entry while the write task is still parked in `write_all`,
 /// so the fd and both tasks outlive the client.
-const CLIENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+pub(crate) const CLIENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The supervisor's sole handle on one client: the outbound queue plus
 /// both of the client's tasks.
@@ -151,7 +152,8 @@ const CLIENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 /// construction rather than by each removal site remembering to.
 ///
 /// Dropping it closes the outbound channel and aborts the read task. The
-/// write task then writes what is already queued and shuts the socket, at
+/// write task then writes what is already queued and shuts the socket
+/// ([`Self::close`] waits for that), at
 /// which point both halves of the split stream are gone and the fd is
 /// closed. It cannot outlive that by more than the queue depth times
 /// `CLIENT_SEND_TIMEOUT`, because every write it makes carries that
@@ -167,6 +169,7 @@ const CLIENT_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(
 pub struct ClientHandle {
     out_tx: mpsc::Sender<OutboundFrame>,
     read_task: tokio::task::JoinHandle<()>,
+    write_task: tokio::task::JoinHandle<()>,
 }
 
 impl ClientHandle {
@@ -176,6 +179,40 @@ impl ClientHandle {
     /// `writeToFd`.
     pub async fn send(&self, frame: OutboundFrame) -> bool {
         self.out_tx.send(frame).await.is_ok()
+    }
+
+    /// Queue of `owed` what there is room for.
+    pub(crate) fn queue(&self, owed: &mut VecDeque<OutboundFrame>) {
+        while !owed.is_empty() {
+            let Ok(room) = self.out_tx.try_reserve() else {
+                return;
+            };
+            if let Some(frame) = owed.pop_front() {
+                room.send(frame);
+            }
+        }
+    }
+
+    /// [`Self::send`] all of `owed`. Dropped, it leaves there what is not
+    /// queued yet.
+    pub(crate) async fn deliver(&self, owed: &mut VecDeque<OutboundFrame>) -> bool {
+        while !owed.is_empty() {
+            let Ok(room) = self.out_tx.reserve().await else {
+                return false;
+            };
+            if let Some(frame) = owed.pop_front() {
+                room.send(frame);
+            }
+        }
+        true
+    }
+
+    /// Let go of the client and wait until it has all that was queued. For
+    /// the end of the server: the end of the runtime would cut it short.
+    pub async fn close(mut self) {
+        self.read_task.abort();
+        self.out_tx = mpsc::channel(1).0;
+        let _ = (&mut self.write_task).await;
     }
 }
 
@@ -241,12 +278,14 @@ fn spawn_client_with_deadline(
             spawn_split(s, id, incoming.readonly, inbound_tx, out_rx, send_timeout)
         }
     };
-    // The write task is deliberately detached: it must outlive the handle
-    // just long enough to drain the queue, and it terminates on its own
-    // when the channel closes or a write misses `send_timeout`.
-    drop(write_task);
-
-    (meta, ClientHandle { out_tx, read_task })
+    (
+        meta,
+        ClientHandle {
+            out_tx,
+            read_task,
+            write_task,
+        },
+    )
 }
 
 /// Enable `SO_KEEPALIVE` on a TCP client socket (C `clientFactory.cc:146`).

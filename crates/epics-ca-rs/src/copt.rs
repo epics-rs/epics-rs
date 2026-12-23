@@ -101,7 +101,7 @@ use epics_base_rs::types::c_parse;
 
 use crate::cli::IntStyle;
 use epics_libcom_rs::cfmt::CFloat;
-use epics_libcom_rs::runtime::getopt::{Getopt, OptName, Token};
+use epics_libcom_rs::runtime::getopt::{Getopt, HasArg, OptName, Token};
 
 /// C's "last occurrence wins" for a value-taking option: the getopt loop
 /// overwrites its variable on each pass, so the final assignment is the one
@@ -193,9 +193,9 @@ pub fn respell(spec: &clap::Command, argv: &[std::ffi::OsString]) -> Vec<std::ff
 fn getopt(
     spec: &clap::Command,
     terminals: &[char],
-) -> Getopt<impl Fn(OptName<'_>) -> Option<bool>> {
+) -> Getopt<impl Fn(OptName<'_>) -> Option<HasArg>> {
     Getopt {
-        takes_value: |name: OptName<'_>| {
+        has_arg: |name: OptName<'_>| {
             let mut options = spec.get_arguments();
             match name {
                 OptName::Short(letter) if terminals.contains(&letter) => None,
@@ -205,7 +205,13 @@ fn getopt(
                     .find(|a| a.get_long() == Some(name))
                     .filter(|a| !matches!(a.get_action(), clap::ArgAction::Help)),
             }
-            .map(takes_a_value)
+            .map(|a| {
+                if takes_a_value(a) {
+                    HasArg::Required
+                } else {
+                    HasArg::No
+                }
+            })
         },
         posixly_correct: spec
             .get_positionals()

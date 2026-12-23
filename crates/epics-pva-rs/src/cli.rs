@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use epics_libcom_rs::runtime::getopt::{Getopt, OptName};
+use epics_libcom_rs::runtime::getopt::{Getopt, HasArg, OptName};
 
 /// Parse the command line, exiting the way the C tools exit.
 ///
@@ -77,15 +77,21 @@ fn exit_as_c(refused: bool) -> ! {
 /// A command whose values trail the PV name is C's
 /// `putenv("POSIXLY_CORRECT=")` (`pvput.cpp:274`): the values may begin
 /// with `-`.
-fn getopt(cmd: &clap::Command) -> Getopt<impl Fn(OptName<'_>) -> Option<bool>> {
+fn getopt(cmd: &clap::Command) -> Getopt<impl Fn(OptName<'_>) -> Option<HasArg>> {
     Getopt {
-        takes_value: |name: OptName<'_>| {
+        has_arg: |name: OptName<'_>| {
             cmd.get_arguments()
                 .find(|a| match name {
                     OptName::Short(letter) => a.get_short() == Some(letter),
                     OptName::Long(name) => a.get_long() == Some(name),
                 })
-                .map(|a| a.get_action().takes_values())
+                .map(|a| {
+                    if a.get_action().takes_values() {
+                        HasArg::Required
+                    } else {
+                        HasArg::No
+                    }
+                })
         },
         posixly_correct: cmd
             .get_positionals()

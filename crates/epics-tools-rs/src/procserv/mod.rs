@@ -15,6 +15,7 @@ pub mod error;
 pub mod listener;
 pub mod menu;
 pub mod messages;
+pub mod outlet;
 pub mod restart;
 pub mod sidecar;
 pub mod supervisor;

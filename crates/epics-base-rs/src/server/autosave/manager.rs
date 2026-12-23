@@ -1681,13 +1681,13 @@ impl ListState {
                 return false;
             }
             self.save_attempt_time = now;
+            // Events from here on wait for the next pass: C clears the ones
+            // its callbacks set while the file is written, and with them a
+            // change the file does not hold.
             let entries = self.set.get_channel_values(db);
             if self.set.not_connected() == 0 || settings.incomplete_sets_ok() {
                 let _ = self.set.write_entries(db, entries).await;
             }
-            // Monitor events delivered while the values were fetched are
-            // cleared with the rest, as C's preemptive callbacks are.
-            self.take_events(now);
         }
 
         // save_restore.c:1008-1012.

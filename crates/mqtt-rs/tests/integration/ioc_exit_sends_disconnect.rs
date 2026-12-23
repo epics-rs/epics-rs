@@ -6,10 +6,10 @@
 //! runs
 //! (`crates/epics-base-rs/tests/integration/ioc_run_is_the_shutdown_owner.rs`,
 //! `crates/asyn-rs/tests/integration/ioc_exit_stops_every_port_actor.rs`). None
-//! of that says a byte left the process. `MqttDriver::drop` only calls
-//! `Notify::notify_one`; the DISCONNECT is written much later, by a *different*
-//! task on the tokio runtime, out of rumqttc's command channel. Between the two
-//! sits process exit.
+//! of that says a byte left the process. The DISCONNECT is written by a
+//! *different* task on the tokio runtime, out of rumqttc's command channel, and
+//! only `MqttDriver::drop` waiting for that task keeps process exit from
+//! overtaking it.
 //!
 //! C has no such gap: `~MqttClient` calls `disconnect()` and that call *waits*
 //! for the packet (mqttClient.cpp:37-41,51-55), on the thread that is exiting.
@@ -19,9 +19,10 @@
 //! IOC the way `examples/mqtt-ioc` does (`#[epics_main]`'s multi-threaded
 //! runtime, `register_mqtt_commands`, an `st.cmd` with `mqttDriverConfigure`,
 //! `IocApplication::run`) and then simply ends. The parent is the broker: it
-//! CONNACKs, releases the child, and records every control packet until the
-//! socket dies. An in-process `call_at_exits()` could not test this — the race
-//! being tested *is* the process ending.
+//! answers the CONNECT or stays silent ([`Broker`]), releases the child, and
+//! records every control packet until the socket dies. An in-process
+//! `call_at_exits()` could not test this — the race being tested *is* the
+//! process ending.
 
 #![allow(clippy::disallowed_macros, reason = "tests may keep eprintln!")]
 #![cfg(feature = "ioc")]
@@ -38,31 +39,52 @@ const SCRIPT: &str = "MQ4_SCRIPT";
 const CONNECT: u8 = 1;
 const DISCONNECT: u8 = 14;
 
+/// What the broker does with the CONNECT.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Broker {
+    /// CONNACKs before the child is released to exit. The child's event loop
+    /// may not have read it by then.
+    Answers,
+    /// Takes it and never says a word.
+    Silent,
+}
+
 #[test]
 fn an_ioc_exit_puts_a_disconnect_on_the_wire() {
+    exits_against(Broker::Answers);
+}
+
+/// With the CONNECT out and unanswered the session is not down, only not yet
+/// known to be up: the exit owes the same DISCONNECT, answered or not.
+#[test]
+fn an_ioc_exit_disconnects_from_a_silent_broker() {
+    exits_against(Broker::Silent);
+}
+
+fn exits_against(kind: Broker) {
     if own_process::is_child() {
         be_the_ioc();
     }
-    be_the_broker();
+    be_the_broker(kind);
 }
 
 // ---------------------------------------------------------------------------
 // The broker half (parent)
 // ---------------------------------------------------------------------------
 
-fn be_the_broker() {
+fn be_the_broker(kind: Broker) {
     let broker = TcpListener::bind("127.0.0.1:0").expect("bind a broker socket");
-    // The child's protocol runner blocks reading one byte from here, so the
-    // shutdown can never overtake the session it is supposed to close: the byte
-    // is written only after the CONNACK is out. Without it a fast child could
-    // reach exit while rumqttc is still connecting, and the event loop
-    // deliberately sends nothing when the session is already down — a pass that
-    // proved nothing.
+    // The child's protocol runner blocks reading one byte from here, written
+    // only once the CONNECT is in: a fast child could otherwise reach exit
+    // while rumqttc is still connecting, where the event loop deliberately
+    // sends nothing.
     let ready = TcpListener::bind("127.0.0.1:0").expect("bind the release socket");
     let broker_port = broker.local_addr().unwrap().port();
     let ready_port = ready.local_addr().unwrap().port();
 
-    let script = std::env::temp_dir().join(format!("mq4-st-{}.cmd", std::process::id()));
+    // The port too: under `cargo test` the tests here share a process.
+    let script =
+        std::env::temp_dir().join(format!("mq4-st-{}-{broker_port}.cmd", std::process::id()));
     std::fs::write(
         &script,
         format!(
@@ -83,7 +105,7 @@ fn be_the_broker() {
     let mut child = child.spawn();
 
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-    let outcome = broker_session(&broker, &ready, deadline);
+    let outcome = broker_session(&broker, &ready, kind, deadline);
 
     // Let the child end by itself. The question is what an *exiting* process
     // put on the wire, so killing it the moment its socket closed would answer
@@ -98,26 +120,28 @@ fn be_the_broker() {
     // The whole subject of this test is which packets arrived, so say so even
     // on the pass: a green line with an empty list would be the tell that the
     // session ended before the assertion could mean anything.
-    println!("MQ4: packet types after CONNACK: {session:?}; child exited {status}");
+    println!("MQ4: packet types after CONNECT: {session:?}; child exited {status}");
 
     assert!(
         status.contains("exit status: 0"),
         "the IOC child must run to a clean exit, not die in its protocol runner; \
-         child exited {status}, packets after CONNACK: {session:?}"
+         child exited {status}, packets after CONNECT: {session:?}"
     );
-    assert!(
-        session.contains(&DISCONNECT),
+    assert_eq!(
+        session,
+        [DISCONNECT],
         "an IOC exit must put a DISCONNECT on the wire — C's `~MqttClient` \
          disconnects and waits for the packet (mqttClient.cpp:37-41,51-55). \
-         Packets seen after CONNACK: {session:?}; child exited {status}"
+         Packets seen after CONNECT: {session:?}; child exited {status}"
     );
 }
 
-/// CONNACK the child, release it, then record every packet type until the
-/// session ends. The CONNECT itself is asserted, not recorded.
+/// Take the CONNECT as `kind` says, release the child, then record every packet
+/// type until the session ends. The CONNECT itself is asserted, not recorded.
 fn broker_session(
     broker: &TcpListener,
     ready: &TcpListener,
+    kind: Broker,
     deadline: Instant,
 ) -> Result<Vec<u8>, String> {
     // Both listeners' ephemeral ports are open to every process on the box: a
@@ -134,10 +158,12 @@ fn broker_session(
         }
     };
 
-    // v5 CONNACK: session_present=0, reason=Success, no properties.
-    sock.write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
-        .and_then(|()| sock.flush())
-        .map_err(|e| format!("send CONNACK: {e}"))?;
+    if kind == Broker::Answers {
+        // v5 CONNACK: session_present=0, reason=Success, no properties.
+        sock.write_all(&[0x20, 0x03, 0x00, 0x00, 0x00])
+            .and_then(|()| sock.flush())
+            .map_err(|e| format!("send CONNACK: {e}"))?;
+    }
 
     let mut go = loop {
         let mut go = accept_before(ready, deadline)?;
@@ -278,7 +304,7 @@ fn be_the_ioc() -> ! {
         let app = mqtt_rs::ioc::register_mqtt_commands(app, handle);
         app.startup_script(&script)
             .run(move |_config| async move {
-                // The broker has CONNACKed by the time this byte arrives.
+                // The broker has the CONNECT by the time this byte arrives.
                 //
                 // The runner is polled on a callback thread under the thread
                 // backend, which has no tokio reactor: a `tokio::net` socket

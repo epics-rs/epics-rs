@@ -37,6 +37,7 @@ mod a_calc_child_with_no_lset_is_left_out;
 mod a_calc_childs_class_is_its_own;
 mod a_calc_link_answers_through_its_children;
 mod a_cancelled_queued_notify_does_nothing;
+mod a_char_array_into_a_string_array_is_one_number_per_element;
 mod a_common_field_put_is_seen_as_a_change;
 mod a_compress_resets_on_an_inp_count_change;
 mod a_contributed_record_type_carries_its_attributes;

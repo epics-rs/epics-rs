@@ -289,8 +289,14 @@ async fn an_empty_put_empties_a_channel_of_any_capacity() {
                     .unwrap();
                 assert_eq!(get(&db, &channel).count(), 1, "{channel}");
                 assert_eq!(get(&db, &count), EpicsValue::ULong(1), "{count}");
-                for _ in 0..2 {
-                    db.put_record_field_from_ca(rec, field, doubles(&[]))
+                for empty in [
+                    doubles(&[]),
+                    EpicsValue::CharArray(vec![].into()),
+                    EpicsValue::UCharArray(vec![].into()),
+                    EpicsValue::LongArray(vec![].into()),
+                    EpicsValue::StringArray(vec![].into()),
+                ] {
+                    db.put_record_field_from_ca(rec, field, empty)
                         .await
                         .unwrap();
                     assert_eq!(get(&db, &channel).count(), 0, "{channel}");

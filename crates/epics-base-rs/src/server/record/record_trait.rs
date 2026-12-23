@@ -7704,7 +7704,18 @@ fn coerce_put_value_in_row<R: Record + ?Sized>(
             return Ok(Converted::Stored(rendered));
         }
     }
-    Ok(Converted::Stored(value.into_type(target)))
+    put_convert(value, target).map(Converted::Stored)
+}
+
+/// The `dbPutConvertRoutine` rows no field has a say in. `putCharString` writes
+/// one number per element, where [`EpicsValue::into_type`] reads a CHAR array as
+/// one text.
+#[inline]
+fn put_convert(value: EpicsValue, target: DbFieldType) -> CaResult<EpicsValue> {
+    if target == DbFieldType::String && matches!(value, EpicsValue::CharArray(_)) {
+        return value.get_convert(target);
+    }
+    Ok(value.into_type(target))
 }
 
 /// C's `prset->get_precision` answer for a **`DBF_STRING`** destination — the

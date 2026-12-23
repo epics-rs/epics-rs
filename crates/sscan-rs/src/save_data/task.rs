@@ -1673,14 +1673,15 @@ impl Task {
                 resumed,
             } => {
                 debug!(2, "saveDataTask: MSG_SCAN_DATA, val={val}\n");
-                for &step in self.data_steps(scan, stamp, val, resumed) {
+                let steps = self.data_steps(scan, stamp, val, resumed);
+                for &step in steps {
                     self.data_monitor(scan, step);
                     self.proc_scan_data(scan, stamp, step);
                     if step == 1 {
                         self.hand_shake_done(scan);
                     }
                 }
-                if val == 1 {
+                if val == 1 && steps.is_empty() {
                     self.hand_shake_done(scan);
                 }
             }
@@ -3539,6 +3540,7 @@ mod tests {
         chan: Chan,
         line: Arc<Mutex<Line>>,
         unsettled: Arc<AtomicBool>,
+        puts: Arc<Mutex<Vec<EpicsValue>>>,
     }
 
     impl Lined {
@@ -3615,6 +3617,7 @@ mod tests {
             value: EpicsValue,
             callback: bool,
         ) -> Result<Option<epics_base_rs::server::database::PutCompletion>, String> {
+            self.puts.lock().push(value.clone());
             self.chan()?.put(value, callback).await
         }
     }
@@ -3637,6 +3640,7 @@ mod tests {
                     chan,
                     line: line.clone(),
                     unsettled,
+                    puts: Default::default(),
                 });
                 (Some(lined), line)
             };
@@ -3870,13 +3874,19 @@ mod tests {
     /// The record packs no later scan's data before AWAIT is 0 again, which
     /// is asked for at each end, saved or not.
     #[epics_base_rs::epics_test]
-    async fn each_end_is_answered() {
+    async fn each_end_is_answered_once() {
         on_task_thread(|t| {
             let dir = tempfile::tempdir().unwrap();
             let (here, gone) = (dir.path().to_path_buf(), dir.path().join("gone"));
             let x = t.ca.search("X");
             t.ca.pend(&[x.as_ref()], 5.0);
-            t.chans[1].hand_shake = x.clone();
+            let puts = Arc::new(Mutex::new(Vec::new()));
+            t.chans[1].hand_shake = Some(Arc::new(Lined {
+                chan: x.clone().unwrap(),
+                line: Arc::new(Mutex::new(Line::Up)),
+                unsettled: Default::default(),
+                puts: puts.clone(),
+            }));
             let mut check = |case, directory, data, vals: &[i16]| {
                 t.directory(directory);
                 t.scans[1].data = data;
@@ -3886,6 +3896,10 @@ mod tests {
                 }
                 let v = t.ca.get(x.as_ref().unwrap(), DBR_LONG, 1, 5.0).unwrap();
                 assert_eq!(v.value.to_f64(), Some(f64::from(HANDSHAKE_DONE)), "{case}");
+                // A second answer would be one to the next run's end.
+                let mut puts = std::mem::take(&mut *puts.lock());
+                puts.retain(|v| *v == EpicsValue::Short(HANDSHAKE_DONE));
+                assert_eq!(puts.len(), 1, "{case}");
             };
             check("saved", &here, 1, &[0, 1]);
             check("not saved", &gone, 1, &[0, 1]);

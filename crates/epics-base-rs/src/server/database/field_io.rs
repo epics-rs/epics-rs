@@ -2635,12 +2635,23 @@ impl PvDatabase {
     /// This is the whole `dbPut` body — the gate-held region, and it is a
     /// `fn`. See `acquire_put_gate`.
     pub fn put_pv_already_locked(&self, held: HeldRecord<'_>, value: EpicsValue) -> CaResult<()> {
+        self.put_pv_under(held, value, |_| Ok(()))
+    }
+
+    /// [`Self::put_pv_already_locked`] with `then` run after a write that was
+    /// not refused, before the gate drops.
+    fn put_pv_under(
+        &self,
+        held: HeldRecord<'_>,
+        value: EpicsValue,
+        then: impl FnOnce(&GatedRecord) -> CaResult<()>,
+    ) -> CaResult<()> {
         let mut visited = super::ProcStack::new();
         let mut chain = PutChain::root(&mut visited);
         let put = match &held.target {
-            Some(target) => {
-                self.put_resolved_pv_body(&target.name, &target.rec, held.field, value, &mut chain)
-            }
+            Some(target) => self
+                .put_resolved_pv_body(&target.name, &target.rec, held.field, value, &mut chain)
+                .and_then(|()| then(target)),
             None => Err(held.not_found()),
         };
         self.settle_held(held, put, chain.tail)
@@ -3137,7 +3148,7 @@ impl PvDatabase {
     /// PVA source) to a `DISP=1` record's non-DISP field
     /// (`S_db_putDisabled`), the one thing pvxs refuses before any write. No
     /// value is written — this is a precondition check only. The
-    /// `Force`/`Inhibit` routes go through [`Self::put_pv`], the internal
+    /// `Force`/`Inhibit` routes write as [`Self::put_pv`] does, the internal
     /// `dbPut` analogue, which deliberately does not gate DISP (internal
     /// link/processing puts must bypass it), so the gate lives at the
     /// external put boundary, exactly as C places `doPreProcessing` in the
@@ -4021,8 +4032,8 @@ impl PvDatabase {
     ///
     /// `doPreProcessing`'s one gate (`DISP` → `S_db_putDisabled`) runs here
     /// for every mode. The Passive route re-checks it inside
-    /// `put_record_field_from_ca`, but the Force / Inhibit routes go through
-    /// `put_pv` — the internal `dbPut` analogue, which by design does not
+    /// `put_record_field_from_ca`, but the Force / Inhibit routes write as
+    /// `put_pv` does — the internal `dbPut` analogue, which by design does not
     /// gate `DISP` — so the gate has to be at this boundary for the
     /// invariant to hold by construction. A `SPC_NOMOD` field is refused by
     /// every route's `dbPut`, which reports it once. A caller that needs the
@@ -4095,20 +4106,17 @@ impl PvDatabase {
                 let held = self.lock_for_put(record_name, field, &value);
                 self.put_no_notify_under(held, (), value, PutSplit::PvxsPostProcessing)
             }
-            ProcessMode::Force => 'force: {
-                if let Err(e) = self
-                    .put_pv([record_name, b".", field.as_bytes()].concat(), value)
-                    .await
-                {
-                    break 'force Err(e);
-                }
-                // `doPostProcessing(forceProcessing == True)`
-                // (`iocsource.cpp:404-419`) splits on PACT: an
-                // async-active record takes `rpro = TRUE` and does not
-                // process, an idle one takes `putf = TRUE` and does.
-                // `put_driven_process` is that transition's owner.
-                self.put_driven_process(record_name, PutSplit::PvxsPostProcessing)
-                    .await
+            ProcessMode::Force => {
+                // One `DBLocker` spans the write and `doPostProcessing`
+                // (`singlesource.cpp:371-383`).
+                let held = self.lock_for_put(record_name, field, &value);
+                self.put_pv_under(held, value, |target| {
+                    self.put_driven_process_by(
+                        &target.name,
+                        &target.rec,
+                        ProcessDriver::Put(PutSplit::PvxsPostProcessing),
+                    )
+                })
             }
         })
     }
@@ -7385,6 +7393,79 @@ record(ai, "OTHER") {
         for putter in putters {
             putter.join().unwrap();
         }
+    }
+
+    /// `ACC` adds up the value `O` has at each of its cycles.
+    async fn summing_records() -> std::sync::Arc<PvDatabase> {
+        crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ao, "O") { field(FLNK, "ACC") }
+                   record(calc, "ACC") {
+                       field(INPA, "O") field(INPB, "ACC.VAL") field(CALC, "A+B")
+                   }"#,
+                &std::collections::HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0
+    }
+
+    fn put_processed(db: &PvDatabase, value: EpicsValue) -> crate::error::CaResult<()> {
+        let put = db.put_field_from_client("O", "VAL", value, super::ProcessMode::Force, false);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::pin::pin!(put).poll(&mut cx) {
+            std::task::Poll::Ready(put) => put,
+            std::task::Poll::Pending => panic!("a put that does not block has nothing to await"),
+        }
+    }
+
+    /// pvxs holds one `DBLocker` over a put and its `doPostProcessing`
+    /// (`ioc/singlesource.cpp:371-383`): each `process=true` put processes
+    /// the value it wrote, never the one of another client.
+    #[epics_macros_rs::epics_test]
+    async fn concurrent_process_true_puts_each_process_their_own_value() {
+        const PUTS: usize = 5_000;
+        const VALUES: [f64; 2] = [1.0, 1e6];
+        let db = &summing_records().await;
+        let start = &std::sync::Barrier::new(VALUES.len());
+        std::thread::scope(|s| {
+            for value in VALUES {
+                s.spawn(move || {
+                    start.wait();
+                    for _ in 0..PUTS {
+                        put_processed(db, EpicsValue::Double(value)).unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(
+            db.get_pv("ACC").unwrap(),
+            EpicsValue::Double(PUTS as f64 * VALUES.iter().sum::<f64>())
+        );
+    }
+
+    /// `doPostProcessing` (`ioc/iocsource.cpp:404-419`) processes an idle
+    /// record and leaves RPRO on an active one; a refused put never gets
+    /// there.
+    #[epics_macros_rs::epics_test]
+    async fn a_process_true_put_processes_only_an_idle_record_it_wrote() {
+        let db = summing_records().await;
+        let rec = db.get_record("O").unwrap();
+        let after = |put: EpicsValue| {
+            let ok = put_processed(&db, put).is_ok();
+            assert!(!rec.lock_record().held_by_this_thread());
+            let rpro = rec.read().common.rpro;
+            (ok, db.get_pv("O").unwrap(), rpro, db.get_pv("ACC").unwrap())
+        };
+        let double = EpicsValue::Double;
+
+        assert_eq!(after(double(2.0)), (true, double(2.0), 0, double(2.0)));
+        let refused = EpicsValue::String("no number".into());
+        assert_eq!(after(refused), (false, double(2.0), 0, double(2.0)));
+        rec.write().enter_pact();
+        assert_eq!(after(double(3.0)), (true, double(3.0), 1, double(2.0)));
     }
 
     /// C `dbPutFieldLink` parses the text (`dbAccess.c:1101`) before

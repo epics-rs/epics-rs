@@ -190,6 +190,10 @@ const SCOPE_GATED: &[(&str, &str)] = &[
     ),
     (
         "epics-bridge-rs",
+        "tests/integration/a_gateway_run_ends_the_process.rs",
+    ),
+    (
+        "epics-bridge-rs",
         "tests/integration/a_gateway_waits_for_a_late_upstream_type.rs",
     ),
     (

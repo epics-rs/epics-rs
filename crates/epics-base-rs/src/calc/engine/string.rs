@@ -473,7 +473,7 @@ pub fn eval(code: &[u8], inputs: &mut StringInputs) -> Result<StackValue, CalcEr
                     stack.push(StackValue::Double(a.floor()));
                 }
                 CoreOp::Nint => {
-                    let a = pop1_f64(&mut stack)?;
+                    let a = hunt_double(&pop1(&mut stack)?);
                     // sCalc `sCalcPerform.c:716-719` narrows with a plain
                     // `(long)` (64-bit); `cast::nint` is given `c_long`, so
                     // `NINT(3e9) = 3e9` (no 32-bit loss). CBUG-A2.
@@ -632,13 +632,8 @@ pub fn eval(code: &[u8], inputs: &mut StringInputs) -> Result<StackValue, CalcEr
                     stack.push(StackValue::Str(v.into_string_value()));
                 }
                 StringOp::ToDouble => {
-                    // C TO_DOUBLE runs its hunt only `if (isString(ps))`; a
-                    // double operand is left exactly as it is.
                     let v = pop1(&mut stack)?;
-                    stack.push(StackValue::Double(match &v {
-                        StackValue::Double(d) => *d,
-                        StackValue::Str(s) => hunt_double(s.as_bytes()),
-                    }));
+                    stack.push(StackValue::Double(hunt_double(&v)));
                 }
                 StringOp::Len => {
                     // C `LEN` (sCalcPerform.c:1520-1526) opens with `toString(ps)`,
@@ -1105,8 +1100,9 @@ fn xor8_escaped(operand: &[u8]) -> Option<String> {
     Some(format!("\\x{:02x}", super::checksum::xor8(&raw)))
 }
 
-/// C `TO_DOUBLE` — the `DBL` OPERATOR (`sCalcPerform.c:1505-1514), which is not
-/// the `toDouble` coercion ([`StackValue::to_double`]) and does not parse:
+/// The operand of C `TO_DOUBLE` (the `DBL` operator, `sCalcPerform.c:1505-1514`)
+/// and of `NINT` (`:1422-1434`). A double is itself; a string is not parsed and
+/// does not go through the `toDouble` coercion ([`StackValue::to_double`]):
 ///
 /// ```c
 /// s = strpbrk(ps->s, "0123456789");        /* the first DIGIT, anywhere */
@@ -1120,7 +1116,11 @@ fn xor8_escaped(operand: &[u8]) -> Option<String> {
 /// compiled sCalc confirms each: a `+` sign is never taken (`"x+3"` is 3), only
 /// ONE `-` is (`"--5"` is -5), and a string with no digit at all is 0 even when
 /// `atof` would have read it (`DBL("inf")` is 0, `atof("inf")` is inf).
-fn hunt_double(s: &[u8]) -> f64 {
+fn hunt_double(v: &StackValue) -> f64 {
+    let s = match v {
+        StackValue::Double(d) => return *d,
+        StackValue::Str(s) => s.as_bytes(),
+    };
     let Some(mut i) = s.iter().position(|c| c.is_ascii_digit()) else {
         return 0.0;
     };

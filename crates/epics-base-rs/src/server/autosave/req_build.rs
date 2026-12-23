@@ -1,7 +1,7 @@
 //! dbrestore.c's request-file builders (`dbrestore.c:1455-1745`).
 
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::runtime::log::errlog_vprintf;
@@ -12,8 +12,10 @@ use crate::server::iocsh::{db_load_records_hook, set_db_load_records_hook};
 use crate::types::DbfCode;
 
 use super::AutosaveStartupConfig;
+use super::backup::{PublishStep, publish_over};
 use super::macros::MacroContext;
 use super::request::req_file_exists;
+use super::save_file::close;
 
 /// C `MAX_FIELD_SIZE` (dbrestore.c:1453).
 const MAX_FIELD_SIZE: usize = 30;
@@ -31,12 +33,6 @@ pub fn make_autosave_file_from_db_info(
         file_base_name.to_string()
     } else {
         format!("{file_base_name}.req")
-    };
-    let Ok(mut out) = std::fs::File::create(&fname) else {
-        errlog_vprintf(format_args!(
-            "../dbrestore.c:makeAutosaveFileFromDbInfo unable to open file '{fname}'\n"
-        ));
-        return;
     };
     let mut text = Vec::new();
     for name in record_names_type_major(ctx) {
@@ -78,7 +74,15 @@ pub fn make_autosave_file_from_db_info(
             }
         }
     }
-    let _ = out.write_all(&text);
+    match publish_over(&text, Path::new(&fname)) {
+        Ok(()) => {}
+        Err((PublishStep::Open, _)) => errlog_vprintf(format_args!(
+            "../dbrestore.c:makeAutosaveFileFromDbInfo unable to open file '{fname}'\n"
+        )),
+        Err((PublishStep::Write, e)) => errlog_vprintf(format_args!(
+            "../dbrestore.c:makeAutosaveFileFromDbInfo unable to write file '{fname}': {e}\n"
+        )),
+    }
 }
 
 /// C `makeAutosaveFiles()` (dbrestore.c:1739-1743).
@@ -112,16 +116,22 @@ pub fn append_to_file(filename: &str, line: &str) -> i32 {
     let Some(fname) = env_expand("appendToFile", filename) else {
         return -1;
     };
-    let appended = std::fs::OpenOptions::new()
+    let Ok(mut fd) = std::fs::OpenOptions::new()
         .append(true)
         .create(true)
         .open(&fname)
-        .map(|mut fd| {
-            let _ = writeln!(fd, "{line}");
-        });
-    if appended.is_err() {
+    else {
         errlog_vprintf(format_args!(
             "../dbrestore.c:appendToFile Can't open file '{fname}'\n"
+        ));
+        return -1;
+    };
+    let appended = fd
+        .write_all(format!("{line}\n").as_bytes())
+        .and_then(|()| close(fd));
+    if let Err(e) = appended {
+        errlog_vprintf(format_args!(
+            "../dbrestore.c:appendToFile Can't write file '{fname}': {e}\n"
         ));
         return -1;
     }

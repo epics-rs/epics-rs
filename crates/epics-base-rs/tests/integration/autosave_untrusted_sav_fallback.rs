@@ -35,7 +35,7 @@ async fn child_boot() {
 /// The child's `dbrestore.c` errlog lines with the save directory written
 /// `DIR`, `A` as the script's closing `dbpr` shows it, and the files left
 /// in the save directory, in byte order.
-fn run(d: &Path, seq_files: usize, tail: &str) -> (Vec<String>, f64, Vec<String>) {
+pub(super) fn run(d: &Path, seq_files: usize, tail: &str) -> (Vec<String>, f64, Vec<String>) {
     std::fs::write(d.join("a.db"), "record(ao, \"A\") { }\n").unwrap();
     let script = format!(
         "dbLoadRecords(\"{d}/a.db\")\n\

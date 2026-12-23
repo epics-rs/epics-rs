@@ -25,11 +25,9 @@ async fn an_unopenable_destination_is_named_as_c() {
     let dir = tempfile::tempdir().unwrap();
     let good = "# autosave-rs V1.0\nTEMP 1.0\n<END>\n";
     std::fs::write(dir.path().join("set.sav"), good).unwrap();
-    std::fs::write(dir.path().join("set.savB"), good).unwrap();
-    // The copy is published through `set.savB.tmp`.
-    let tmp = dir.path().join("set.savB.tmp");
-    std::fs::create_dir(&tmp).unwrap();
-    std::fs::write(tmp.join("x"), "").unwrap();
+    if !super::autosave_save_console::closed_savb(dir.path(), good) {
+        return;
+    }
 
     let db = Arc::new(PvDatabase::new());
     db.add_record("TEMP", Box::new(AoRecord::new(25.5)))

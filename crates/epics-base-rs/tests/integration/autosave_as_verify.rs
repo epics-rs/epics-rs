@@ -30,20 +30,22 @@ const SAV: &str =
 
 /// The child's stdout for the shell line `line` run on `dir`, with `dir`
 /// written `DIR`.
-fn output_of(dir: &Path, line: &str) -> Vec<String> {
-    run_child(dir, line, None)
+pub(super) fn output_of(dir: &Path, line: &str) -> Vec<String> {
+    run_child(dir, line, |_| ())
 }
 
-/// [`output_of`] with the child's `flag` set.
-fn run_child(dir: &Path, line: &str, flag: Option<&str>) -> Vec<String> {
+/// [`output_of`] with the child as `prepare` leaves it.
+fn run_child(
+    dir: &Path,
+    line: &str,
+    prepare: impl FnOnce(&mut std::process::Command),
+) -> Vec<String> {
     let name = "autosave_as_verify::child_as_verify";
     let mut child = own_process::Child::new(name);
     let cmd = child.command();
     cmd.env(CHILD, dir)
         .env(LINE, line.replace("DIR", &dir.display().to_string()));
-    if let Some(flag) = flag {
-        cmd.env(flag, "1");
-    }
+    prepare(cmd);
     let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let dir = dir.display().to_string();
@@ -137,7 +139,9 @@ fn the_save_task_lists_what_differed_at_verbose_0() {
 fn without_a_save_task_nothing_is_verified() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("s.sav"), SAV).unwrap();
-    let lines = run_child(dir.path(), "asVerify(\"s.sav\", 0, \"\")", Some(NO_TASK));
+    let lines = run_child(dir.path(), "asVerify(\"s.sav\", 0, \"\")", |cmd| {
+        cmd.env(NO_TASK, "1");
+    });
     assert!(lines.is_empty(), "{lines:?}");
 }
 
@@ -151,7 +155,9 @@ fn a_verify_sent_before_a_restore_is_served_first() {
         let lines = run_child(
             dir.path(),
             "asVerify(\"v.sav\", 0, \"\");fdbrestore(\"v.sav\")",
-            Some(TASK),
+            |cmd| {
+                cmd.env(TASK, "1");
+            },
         );
         assert_eq!(
             lines.iter().rev().find(|l| l.contains("differed")).unwrap(),
@@ -226,6 +232,83 @@ fn a_restore_file_is_copied_when_most_pvs_connected() {
         std::fs::read_to_string(dir.path().join("r.sav")).unwrap(),
         std::fs::read_to_string(dir.path().join("r.savB")).unwrap()
     );
+}
+
+/// On a full disk the last restore files stay, where C empties both
+/// (verify.c:73, :431-441), and the one that was not written is named.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_restore_file_that_cannot_be_written_stays_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("s.sav"), "A 1.5\nB 3\n<END>\n").unwrap();
+    for file in ["r.sav", "r.savB"] {
+        std::fs::write(dir.path().join(file), "old\n").unwrap();
+    }
+    let line = "asVerify(\"s.sav\", -1, \"DIR/r.sav\")";
+    let read = |f: &str| std::fs::read_to_string(dir.path().join(f)).unwrap();
+    let out = run_child(dir.path(), line, |cmd| {
+        super::autosave_write_it_failure::limit_files(cmd, 8)
+    });
+    assert_eq!(
+        out.last().unwrap(),
+        "asVerify: Can't write restore_file 'DIR/r.savB': File too large (os error 27)"
+    );
+    assert_eq!([read("r.sav"), read("r.savB")], ["old\n", "old\n"]);
+
+    std::fs::remove_file(dir.path().join("r.sav")).unwrap();
+    std::os::unix::fs::symlink("/dev/full", dir.path().join("r.sav")).unwrap();
+    let out = output_of(dir.path(), line);
+    assert_eq!(
+        out.last().unwrap(),
+        "asVerify: Can't write restore_file 'DIR/r.sav': No space left on device (os error 28)"
+    );
+    assert!(read("r.savB").ends_with("<END>\n"));
+}
+
+/// Restore files that may be written, in a folder where no other may be
+/// made, are written in place as C does (verify.c:73, :437).
+#[cfg(unix)]
+#[test]
+fn restore_files_in_a_folder_closed_to_new_files_are_written_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let mode = |m| std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(m)).unwrap();
+    std::fs::write(dir.path().join("s.sav"), "A 1.5\nB 3\n<END>\n").unwrap();
+    for file in ["r.sav", "r.savB"] {
+        std::fs::write(dir.path().join(file), "old\n".repeat(100)).unwrap();
+    }
+    mode(0o555);
+    let out = output_of(dir.path(), "asVerify(\"s.sav\", -1, \"DIR/r.sav\")");
+    mode(0o755);
+    assert!(!out.iter().any(|l| l.contains("Can't")), "{out:?}");
+    for file in ["r.sav", "r.savB"] {
+        let text = std::fs::read_to_string(dir.path().join(file)).unwrap();
+        assert!(text.ends_with("<END>\n") && !text.contains("old"), "{text}");
+        assert!(!dir.path().join(format!("{file}.tmp")).exists());
+    }
+}
+
+/// A restore file without write permission stays, though its folder would
+/// let another take its place; its `B` has what was compared.
+#[cfg(unix)]
+#[test]
+fn a_write_protected_restore_file_stays_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("s.sav"), "A 1.5\nB 3\n<END>\n").unwrap();
+    let file = dir.path().join("r.sav");
+    std::fs::write(&file, "mine\n").unwrap();
+    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o444)).unwrap();
+    if std::fs::File::options().write(true).open(&file).is_ok() {
+        return; // root
+    }
+    let out = output_of(dir.path(), "asVerify(\"s.sav\", -1, \"DIR/r.sav\")");
+    assert_eq!(
+        out.last().unwrap(),
+        "asVerify: Can't write restore_file 'DIR/r.sav': Permission denied (os error 13)"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+    assert!(dir.path().join("r.savB").exists());
 }
 
 /// :85-94, and the file still compared.

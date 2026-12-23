@@ -135,6 +135,18 @@ fn a_bad_backup_is_cs_line() {
     assert_eq!(kept, 1, "the corrupt backup must be kept for diagnosis");
 }
 
+/// A `set.savB` of `text` that can be neither replaced nor opened; `false` as
+/// root, who can open it.
+pub(super) fn closed_savb(dir: &Path, text: &str) -> bool {
+    let savb = dir.join("set.savB");
+    std::fs::write(&savb, text).unwrap();
+    let mut permissions = std::fs::metadata(&savb).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&savb, permissions).unwrap();
+    std::fs::create_dir(dir.join("set.savB.tmp")).unwrap();
+    std::fs::File::options().write(true).open(&savb).is_err()
+}
+
 #[test]
 fn an_unwritable_backup_is_cs_banner() {
     let dir = tempfile::tempdir().unwrap();
@@ -187,12 +199,9 @@ fn an_unwritable_save_file_is_cs_banner() {
 fn a_failed_backup_copy_is_cs_line() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("set.sav"), GOOD).unwrap();
-    std::fs::write(dir.path().join("set.savB"), GOOD).unwrap();
-    // `.savB` is published through `set.savB.tmp`; a non-empty directory
-    // there makes the copy fail.
-    let tmp = dir.path().join("set.savB.tmp");
-    std::fs::create_dir(&tmp).unwrap();
-    std::fs::write(tmp.join("x"), "").unwrap();
+    if !closed_savb(dir.path(), GOOD) {
+        return;
+    }
     let lines = console_of("autosave_save_console::child_save", dir.path(), "savb");
     assert!(
         lines.contains(
@@ -204,15 +213,21 @@ fn a_failed_backup_copy_is_cs_line() {
 
 const SEQ_COPY: &str = "save_restore:do_seq - Can't copy save file to 'DIR/set.sav0' [DATE]";
 
-/// The copy fails and the slot is written from the PVs (save_restore.c:2193-2203).
+/// The copy fails and the slot is written from the PVs
+/// (save_restore.c:2193-2203): a directory opens as a file does, and does not
+/// read as one. Where it has no end to seek to, as on a tmpfs, `check_file`
+/// says so first.
+#[cfg(unix)]
 #[test]
 fn a_failed_sequence_copy_is_cs_line() {
     let dir = tempfile::tempdir().unwrap();
-    let tmp = dir.path().join("set.sav0.tmp");
-    std::fs::create_dir(&tmp).unwrap();
-    std::fs::write(tmp.join("x"), "").unwrap();
+    std::fs::create_dir(dir.path().join("set.sav")).unwrap();
+    let mut lines = console_of("autosave_save_console::child_save", dir.path(), "seq-only");
+    if lines[0] == "save_restore:check_file: seek failed" {
+        lines.remove(0);
+    }
     assert_eq!(
-        console_of("autosave_save_console::child_save", dir.path(), "seq"),
+        lines,
         [
             SEQ_COPY,
             "save_restore:do_seq: Wrote seq. file from PV list. [DATE]"

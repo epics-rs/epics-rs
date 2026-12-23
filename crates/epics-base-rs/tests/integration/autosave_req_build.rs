@@ -42,14 +42,22 @@ record(bo, "B") {
 
 /// The child's stdout lines naming the command, and its errlog lines naming
 /// dbrestore.c, for `line` run in `dir`.
-fn outputs_of(dir: &Path, line: &str) -> (Vec<String>, Vec<String>) {
+pub(super) fn outputs_of(dir: &Path, line: &str) -> (Vec<String>, Vec<String>) {
+    run_child(dir, line, |_| ())
+}
+
+/// [`outputs_of`] with the child as `prepare` leaves it.
+fn run_child(
+    dir: &Path,
+    line: &str,
+    prepare: impl FnOnce(&mut std::process::Command),
+) -> (Vec<String>, Vec<String>) {
+    std::fs::write(dir.join("t.db"), DB).unwrap();
     let name = "autosave_req_build::child_req_build";
     let mut child = own_process::Child::new(name);
-    child
-        .command()
-        .current_dir(dir)
-        .env(CHILD, dir)
-        .env(LINE, line);
+    let cmd = child.command();
+    cmd.current_dir(dir).env(CHILD, dir).env(LINE, line);
+    prepare(cmd);
     let out = child.output();
     assert!(out.status.success(), "{out:?}");
     let pick = |bytes: &[u8], needle: &str| -> Vec<String> {
@@ -77,7 +85,6 @@ fn child_req_build() {
     }
     let dir = std::env::var_os(CHILD).map(PathBuf::from).unwrap();
     let db_file = dir.join("t.db");
-    std::fs::write(&db_file, DB).unwrap();
     let rt = tokio::runtime::Runtime::new().unwrap();
     let db = Arc::new(PvDatabase::new());
     let line = std::env::var(LINE).unwrap();
@@ -154,6 +161,91 @@ fn an_unopenable_file_is_refused() {
     assert_eq!(
         errlog,
         ["../dbrestore.c:makeAutosaveFileFromDbInfo unable to open file 'no/x.req'"]
+    );
+}
+
+/// On a full disk the request file of the last boot stays, where C leaves
+/// it empty (dbrestore.c:1480), and what was not written is named.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_cannot_be_written_stays_as_it_was() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("x.req"), "old\n").unwrap();
+    std::os::unix::fs::symlink("/dev/full", dir.path().join("a.txt")).unwrap();
+    let (_, errlog) = run_child(
+        dir.path(),
+        "makeAutosaveFileFromDbInfo(\"x\", \"autosaveFields\");appendToFile(\"a.txt\", \"x\")",
+        |cmd| super::autosave_write_it_failure::limit_files(cmd, 8),
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("x.req")).unwrap(),
+        "old\n"
+    );
+    assert!(std::fs::symlink_metadata(dir.path().join("x.req.tmp")).is_err());
+    assert_eq!(
+        errlog,
+        [
+            "../dbrestore.c:makeAutosaveFileFromDbInfo unable to write file 'x.req': \
+             File too large (os error 27)",
+            "../dbrestore.c:appendToFile Can't write file 'a.txt': \
+             No space left on device (os error 28)",
+        ]
+    );
+}
+
+/// A request file that may be written, in a folder where no other may be
+/// made, is written in place as C does (dbrestore.c:1484).
+#[cfg(unix)]
+#[test]
+fn a_file_in_a_folder_closed_to_new_files_is_written_in_place() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let closed = dir.path().join("closed");
+    let mode = |m| std::fs::set_permissions(&closed, PermissionsExt::from_mode(m)).unwrap();
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::write(closed.join("x.req"), "old\n".repeat(100)).unwrap();
+    mode(0o555);
+    let (_, errlog) = outputs_of(
+        dir.path(),
+        "makeAutosaveFileFromDbInfo(\"closed/x\", \"autosaveFields\");\
+         makeAutosaveFileFromDbInfo(\"closed/none\", \"autosaveFields\")",
+    );
+    mode(0o755);
+    assert_eq!(
+        std::fs::read_to_string(closed.join("x.req")).unwrap(),
+        SETTINGS
+    );
+    assert!(!closed.join("x.req.tmp").exists());
+    // Root may make files everywhere.
+    if !closed.join("none.req").exists() {
+        assert_eq!(
+            errlog,
+            ["../dbrestore.c:makeAutosaveFileFromDbInfo unable to open file 'closed/none.req'"]
+        );
+    }
+}
+
+/// A request file without write permission stays, as with C's `fopen`,
+/// though its folder would let another take its place.
+#[cfg(unix)]
+#[test]
+fn a_write_protected_file_stays_as_it_was() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("x.req");
+    std::fs::write(&file, "mine\n").unwrap();
+    std::fs::set_permissions(&file, PermissionsExt::from_mode(0o444)).unwrap();
+    if std::fs::File::options().write(true).open(&file).is_ok() {
+        return; // root
+    }
+    let (_, errlog) = outputs_of(
+        dir.path(),
+        "makeAutosaveFileFromDbInfo(\"x\", \"autosaveFields\")",
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine\n");
+    assert_eq!(
+        errlog,
+        ["../dbrestore.c:makeAutosaveFileFromDbInfo unable to open file 'x.req'"]
     );
 }
 

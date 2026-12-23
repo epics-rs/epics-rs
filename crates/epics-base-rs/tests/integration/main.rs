@@ -286,6 +286,7 @@ mod autosave_prints_follow_the_redirect;
 mod autosave_reboot_restore_files;
 mod autosave_reboot_status;
 mod autosave_remove_data_set;
+mod autosave_replace_refused;
 mod autosave_req_build;
 mod autosave_req_file_macros;
 mod autosave_req_file_search;

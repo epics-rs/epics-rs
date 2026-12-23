@@ -2071,8 +2071,14 @@ mod tests {
             cmd.handler.call(&args, &ctx).unwrap();
         });
         let out = std::fs::read_to_string(&path).unwrap();
-        // The platform's strftime decides whether the per cent stays.
-        assert!(matches!(out.as_str(), "%Q\n" | "Q\n"), "{out:?}");
+        // The platform's strftime decides whether the per cent stays; on
+        // Windows, where C's ends the IOC, the conversion writes nothing.
+        let printed: &[&str] = if cfg!(windows) {
+            &["\n"]
+        } else {
+            &["%Q\n", "Q\n"]
+        };
+        assert!(printed.contains(&out.as_str()), "{out:?}");
     }
 
     #[test]

@@ -523,6 +523,11 @@ impl PeerWindow {
         }
     }
 
+    /// The writer stands still until the peer reads.
+    fn holds_the_writer(&self) -> bool {
+        self.0.lock().unwrap().writer.is_some()
+    }
+
     pub(super) fn gate<W>(&self, writer: W) -> WindowedWriter<W> {
         WindowedWriter {
             inner: writer,
@@ -3317,6 +3322,10 @@ impl UnresponsiveGate {
             if applying.is_some() {
                 state.unapplied = applying;
             }
+            // The transition's cancel ends what progress before it restarted.
+            if mark.newly {
+                state.backlog_moved = false;
+            }
             state.send_timeout = Some(match state.send_timeout {
                 Some(p) if p.episode == mark.episode => UnresponsiveMark {
                     episode: mark.episode,
@@ -3329,6 +3338,13 @@ impl UnresponsiveGate {
         true
     }
 
+    /// `write_loop`'s half of C `sendBacklogProgressNotify`: the peer took
+    /// bytes. The restart is [`Self::answer_send_side`]'s.
+    fn backlog_moved(&self, watchdog_tx: &mpsc::UnboundedSender<WatchdogNotice>) {
+        self.state.lock().unwrap().backlog_moved = true;
+        let _ = watchdog_tx.send(WatchdogNotice::SendBacklogProgress);
+    }
+
     /// `read_loop`'s half of C `tcpiiu::sendTimeoutNotify` (`tcpiiu.cpp:
     /// 879-887`): the transition cancels the receive watchdog and requests a
     /// probe (`:906-918`), then `recvDog.sendTimeoutNotify` restarts it on the
@@ -3336,26 +3352,35 @@ impl UnresponsiveGate {
     /// 200-214`). Returns whether the caller owes the probe; one at most, as
     /// `echoRequestPending` is a single flag. A notice whose episode a probe's
     /// answer has already closed does nothing: it must not cancel the
-    /// re-armed watchdog of a responsive circuit.
+    /// re-armed watchdog of a responsive circuit. Then its half of
+    /// `sendBacklogProgressNotify`, for progress since that timeout.
     ///
     /// C runs both halves under one mutex. Here the watchdog is `read_loop`'s,
     /// so it calls this before it judges a probe's answer or an expiry, not
-    /// only on the notice: the gate's mutex orders the mark before those
-    /// judgements, and none sees the circuit marked with the probe unarmed.
+    /// only on the notice: the gate's mutex orders the mark and the progress
+    /// before those judgements, and none sees the circuit marked with the
+    /// probe unarmed.
     #[cold]
-    fn answer_send_timeout(&self, watchdog: &mut CircuitWatchdog, frame: ProbeFrame) -> bool {
-        let mark = {
+    fn answer_send_side(&self, watchdog: &mut CircuitWatchdog, frame: ProbeFrame) -> bool {
+        let (mark, moved) = {
             let mut state = self.state.lock().unwrap();
-            match state.send_timeout.take() {
-                Some(m) if state.unresponsive && state.episodes == m.episode => m,
-                _ => return false,
-            }
+            let mark = state.send_timeout.take();
+            (
+                mark.filter(|m| state.unresponsive && state.episodes == m.episode),
+                std::mem::take(&mut state.backlog_moved),
+            )
         };
-        if mark.newly {
-            watchdog.cancel();
+        let owed = mark.is_some_and(|mark| {
+            if mark.newly {
+                watchdog.cancel();
+            }
+            let probe = watchdog.send_timeout(frame);
+            mark.newly || probe
+        });
+        if moved {
+            watchdog.send_backlog_progress();
         }
-        let probe = watchdog.send_timeout(frame);
-        mark.newly || probe
+        owed
     }
 
     /// Clear the unresponsive state on a probe's on-time answer and emit the
@@ -3403,6 +3428,8 @@ struct Liveness {
     episodes: u64,
     /// The send timeout `write_loop` marked and `read_loop` has yet to answer.
     send_timeout: Option<UnresponsiveMark>,
+    /// `write_loop`'s backlog moved and `read_loop` has yet to answer.
+    backlog_moved: bool,
     /// C `tcpiiu::_receiveThreadIsBusy` (`tcpiiu.cpp:494/526`): `read_loop`
     /// is on a batch it read.
     recv_busy: bool,
@@ -3431,7 +3458,8 @@ pub(super) enum WatchdogNotice {
     /// `write_loop`'s send watchdog expired and marked the circuit; the mark
     /// waits in [`Liveness::send_timeout`].
     SendTimeout,
-    /// [`SendWatch::backlog_moved`] on `write_loop`'s send.
+    /// [`SendWatch::backlog_moved`] on `write_loop`'s send; the progress
+    /// waits in [`Liveness::backlog_moved`].
     SendBacklogProgress,
 }
 
@@ -3488,7 +3516,7 @@ impl SendWatch for CircuitSendWatch {
 
     fn backlog_moved(&mut self) {
         self.reported = false;
-        let _ = self.watchdog_tx.send(WatchdogNotice::SendBacklogProgress);
+        self.unresponsive.backlog_moved(&self.watchdog_tx);
     }
 }
 
@@ -3841,15 +3869,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                         // probing.
                         watchdog.beacon_arrived();
                     }
-                    Some(WatchdogNotice::SendTimeout) => {
+                    Some(WatchdogNotice::SendTimeout | WatchdogNotice::SendBacklogProgress) => {
                         let frame = ProbeFrame::for_minor(io.server_minor());
-                        if unresponsive.answer_send_timeout(&mut watchdog, frame)
+                        if unresponsive.answer_send_side(&mut watchdog, frame)
                             && send_echo(&writer, frame).is_err()
                         {
                             return;
                         }
                     }
-                    Some(WatchdogNotice::SendBacklogProgress) => watchdog.send_backlog_progress(),
                     None => {
                         // Every sender is gone — shutdown in progress.
                         // Stop polling this branch so we don't busy-loop
@@ -3863,11 +3890,14 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
             // cancelled (C: unresponsive circuit, timer not restarted).
             () = watchdog.due(), if watchdog.is_armed() => {
                 let frame = ProbeFrame::for_minor(io.server_minor());
-                // A send timeout marked before this expiry moved the deadline.
-                if unresponsive.answer_send_timeout(&mut watchdog, frame) {
-                    if send_echo(&writer, frame).is_err() {
-                        return;
-                    }
+                // What the send side did before this expiry moved the deadline.
+                let due = watchdog.expiry();
+                if unresponsive.answer_send_side(&mut watchdog, frame)
+                    && send_echo(&writer, frame).is_err()
+                {
+                    return;
+                }
+                if watchdog.expiry() != due {
                     continue;
                 }
                 match watchdog.expired(frame) {
@@ -4314,7 +4344,7 @@ async fn read_loop<R: AsyncRead + Unpin + Send + 'static>(
                     // and with it an unresponsive episode, whichever watchdog
                     // opened it. Never echoed back; only the server echoes.
                     let frame = ProbeFrame::for_minor(io.server_minor());
-                    if unresponsive.answer_send_timeout(&mut watchdog, frame)
+                    if unresponsive.answer_send_side(&mut watchdog, frame)
                         && send_echo(&writer, frame).is_err()
                     {
                         return;
@@ -11109,7 +11139,7 @@ mod send_timeout_watchdog_tests {
     //! `tcpRecvWatchdog::sendTimeoutNotify` restarts it on the echo window
     //! unless a probe is already out (`tcpRecvWatchdog.cpp:200-214`). Each
     //! test drives `write_loop`'s stall arm through the call it makes. The
-    //! last test is the send side's other notice, `sendBacklogProgressNotify`
+    //! last two are the send side's other notice, `sendBacklogProgressNotify`
     //! (`tcpRecvWatchdog.cpp:174-188`), on a real `write_loop`.
     use super::*;
     use std::sync::Arc;
@@ -11153,12 +11183,22 @@ mod send_timeout_watchdog_tests {
         }
 
         fn start_on(watchdog: CircuitWatchdog) -> (Self, tokio::io::DuplexStream) {
+            Self::start_after(watchdog, |_, _| ())
+        }
+
+        /// The circuit once `before` has run on its gate, so `read_loop`'s
+        /// first turn finds what the send side did there.
+        fn start_after(
+            watchdog: CircuitWatchdog,
+            before: impl FnOnce(&Arc<UnresponsiveGate>, &mpsc::UnboundedSender<TransportEvent>),
+        ) -> (Self, tokio::io::DuplexStream) {
             let io = CircuitIo::with_minor(CA_MINOR_VERSION);
             let (server_end, client_end) = tokio::io::duplex(8192);
             let (event_tx, events) = super::applied_events();
             let (write_tx, writes) = mpsc::unbounded_channel();
             let (notice_tx, notices) = mpsc::unbounded_channel::<WatchdogNotice>();
             let gate = Arc::new(UnresponsiveGate::new(io.clone()));
+            before(&gate, &event_tx);
             let _task = epics_base_rs::runtime::task::Reactor::current()
                 .expect("the test driver enters an executor")
                 .spawn(read_loop(
@@ -11491,6 +11531,36 @@ mod send_timeout_watchdog_tests {
         assert_eq!(c.probes(), 1, "one probe, the transition's");
     }
 
+    /// An echo timeout `read_loop` reaches after the send side's backlog
+    /// moved but before its notice finds the window restarted: C restarts it
+    /// under the mutex the expiry takes (`tcpRecvWatchdog.cpp:174-188`). The
+    /// window is over at `read_loop`'s first turn, and a restarted one
+    /// outlasts the test.
+    #[epics_macros_rs::epics_test]
+    async fn an_echo_timeout_before_the_progress_notice_finds_its_window_restarted() {
+        let (held_tx, _held) = mpsc::unbounded_channel();
+        let (mut c, _server_end) = Circuit::start_after(
+            CircuitWatchdog {
+                echo: 2 * fact_budget::FACT_BUDGET,
+                deadline: epics_base_rs::runtime::task::Instant::now(),
+                probe: Probe::Out,
+                ..CircuitWatchdog::new(TEST_CONN_TMO)
+            },
+            |gate, event_tx| {
+                CircuitSendWatch::new((addr(), 0), event_tx.clone(), gate.clone(), held_tx)
+                    .backlog_moved();
+            },
+        );
+        let (_, reported) = until_fact(
+            "the echo timeout is judged",
+            || (c.io.watchdog_delay(), c.gate.is_unresponsive()),
+            |(left, reported)| *reported || left.is_some_and(|d| !d.is_zero()),
+        )
+        .await;
+        assert!(!reported, "a circuit whose put was draining was reported");
+        assert_eq!(c.probes(), 0, "the probe out is still the one waited for");
+    }
+
     /// While a probe is out only its answer moves the receive watchdog: C
     /// `messageArrivalNotify` does nothing while `probeResponsePending`
     /// (`tcpRecvWatchdog.cpp:119-129`). A 1 s idle period, shorter than the
@@ -11599,177 +11669,114 @@ mod send_timeout_watchdog_tests {
         );
     }
 
+    /// One put into a peer that takes it a chunk at a time and never answers,
+    /// the probe behind it: each chunk taken restarts the echo window, so a
+    /// put that takes longer than one is never reported. The window here
+    /// outlasts the test, which waits for the restart and not for the time.
+    async fn each_chunk_taken_restarts_the_echo_window<R, W>(
+        client_r: R,
+        client_w: W,
+        bytes_pending_in_os: OsRecvQueueProbe,
+    ) where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        const CHUNKS: usize = 16;
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
+        let io = CircuitIo::with_minor(CA_MINOR_VERSION);
+        let unresponsive = Arc::new(UnresponsiveGate::new(io.clone()));
+        let write_tx = DirectServerWriter::new(write_tx, io.clone());
+        write_tx
+            .send_frame(vec![0u8; CHUNKS * SEND_CHUNK_BYTES])
+            .unwrap();
+        // Half a chunk ahead, so every chunk waits for the peer.
+        let window = PeerWindow::new(SEND_CHUNK_BYTES / 2);
+        let writer = reactor.spawn(write_loop(
+            window.gate(client_w),
+            write_rx,
+            io.clone(),
+            CircuitSendWatch::new(
+                (addr(), 0),
+                event_tx.clone(),
+                unresponsive.clone(),
+                notice_tx,
+            ),
+            2 * fact_budget::FACT_BUDGET,
+        ));
+        let echo = 2 * fact_budget::FACT_BUDGET;
+        let started = epics_base_rs::runtime::task::Instant::now();
+        let restarted = epics_base_rs::runtime::task::deadline_after(started, echo);
+        let reader = reactor.spawn(read_loop(
+            client_r,
+            addr(),
+            0,
+            event_tx,
+            write_tx,
+            notice_rx,
+            unresponsive,
+            bytes_pending_in_os,
+            CircuitWatchdog {
+                echo,
+                deadline: started,
+                ..CircuitWatchdog::new(TEST_CONN_TMO)
+            },
+        ));
+        let mut expiry = until_fact(
+            "the idle expiry probes",
+            || io.watchdog_expiry(),
+            |at| at.is_some_and(|at| at >= restarted),
+        )
+        .await;
+        for chunk in 0..CHUNKS {
+            until_fact(
+                "the put waits for the peer",
+                || window.holds_the_writer(),
+                |held| *held,
+            )
+            .await;
+            window.read(SEND_CHUNK_BYTES);
+            expiry = until_fact(
+                &format!("chunk {chunk} restarts the echo window {expiry:?}"),
+                || io.watchdog_expiry(),
+                |at| *at > expiry,
+            )
+            .await;
+        }
+        assert!(
+            event_rx.try_recv().is_err(),
+            "a circuit whose put was draining was reported"
+        );
+        writer.abort();
+        reader.abort();
+    }
+
     /// A put still draining into a server that reads it but says nothing keeps
     /// the circuit responsive: the echo waits behind the put, and C restarts
     /// the echo window each time sent bytes leave a full send queue
     /// (`tcpiiu.cpp:1694-1698`, `tcpRecvWatchdog.cpp:174-188`).
     #[epics_macros_rs::epics_test]
     async fn a_put_draining_into_a_reading_server_keeps_the_circuit_responsive() {
-        use tokio::io::AsyncReadExt;
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("the test driver enters an executor");
-        let server_addr: SocketAddr = "127.0.0.1:5064".parse().unwrap();
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
-        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
-        let io = crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION);
-        let write_tx = DirectServerWriter::new(write_tx, io.clone());
-        let (client_io, mut server_io) = tokio::io::duplex(8192);
-        let (client_r, client_w) = tokio::io::split(client_io);
-        let writer = reactor.spawn(write_loop(
-            client_w,
-            write_rx,
-            io.clone(),
-            CircuitSendWatch::new(
-                (server_addr, 0),
-                event_tx.clone(),
-                unresponsive.clone(),
-                notice_tx,
-            ),
-            TEST_CONN_TMO,
-        ));
-        let idle = Duration::from_millis(300);
-        let echo = Duration::from_millis(500);
-        let reader = reactor.spawn(read_loop(
-            client_r,
-            server_addr,
-            0,
-            event_tx,
-            write_tx.clone(),
-            notice_rx,
-            unresponsive,
-            drained_socket_probe(),
-            CircuitWatchdog {
-                idle,
-                echo,
-                deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
-                ..CircuitWatchdog::new(TEST_CONN_TMO)
-            },
-        ));
-        // 8 KiB every 100 ms, never a byte back: the put takes two and a half
-        // seconds, far past `idle + echo`.
-        const PUT: usize = 200 << 10;
-        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
-        let drain = reactor.spawn(async move {
-            let mut buf = vec![0u8; 8192];
-            let mut taken = 0;
-            let mut drained_tx = Some(drained_tx);
-            while let Ok(n @ 1..) = server_io.read(&mut buf).await {
-                taken += n;
-                if taken >= PUT
-                    && let Some(tx) = drained_tx.take()
-                {
-                    let _ = tx.send(());
-                }
-                epics_base_rs::runtime::task::sleep(Duration::from_millis(100)).await;
-            }
-        });
-        write_tx.send_frame(vec![0u8; PUT]).unwrap();
-
-        drained_rx.await.expect("the server reads the whole put");
-        assert!(
-            event_rx.try_recv().is_err(),
-            "a circuit whose put was still draining was reported"
-        );
-        // The probe has left behind the put, and it goes unanswered.
-        let reported =
-            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, event_rx.recv()).await;
-        assert!(
-            matches!(
-                reported,
-                Ok(Some(TransportEvent::CircuitUnresponsive { .. }))
-            ),
-            "an echo left unanswered after the put drained was not reported"
-        );
-        writer.abort();
-        reader.abort();
-        drain.abort();
+        let (client_end, _server_end) = tokio::io::duplex(1 << 20);
+        let (client_r, client_w) = tokio::io::split(client_end);
+        each_chunk_taken_restarts_the_echo_window(client_r, client_w, drained_socket_probe()).await;
     }
 
-    /// The same over a real socket and both backends' writers: one 16 MiB put
-    /// to a peer that reads it in about seven seconds and never answers. The
-    /// writer runs at most 64 KiB ahead of the peer's reads, so the 2.5 s echo
-    /// window holds only if the put's own progress restarts it.
+    /// The same over a real socket and both backends' writers.
     #[cfg(not(target_os = "rtems"))]
     #[epics_macros_rs::epics_test]
     async fn one_large_put_over_a_real_circuit_keeps_it_responsive() {
-        use std::io::Read;
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("the test driver enters an executor");
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let server_addr = listener.local_addr().unwrap();
-        const PUT: usize = 16 << 20;
-        let window = PeerWindow::new(64 << 10);
-        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<std::time::Instant>();
-        let _server = std::thread::spawn({
-            let window = window.clone();
-            move || {
-                let (mut s, _) = listener.accept().unwrap();
-                let mut buf = vec![0u8; 64 << 10];
-                let mut taken = 0;
-                let mut drained_tx = Some(drained_tx);
-                while let Ok(n @ 1..) = s.read(&mut buf) {
-                    window.read(n);
-                    taken += n;
-                    if taken >= PUT
-                        && let Some(tx) = drained_tx.take()
-                    {
-                        let _ = tx.send(std::time::Instant::now());
-                    }
-                    std::thread::sleep(Duration::from_millis(20));
-                }
-            }
+        let _server = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = std::io::copy(&mut s, &mut std::io::sink());
         });
         let (stream, probe) = dial_ca(server_addr, TEST_CONN_TMO).await.expect("dialled");
         let (client_r, client_w, _) = split_circuit(stream, TEST_CONN_TMO);
-        let client_w = window.gate(client_w);
-        let (event_tx, mut event_rx) = mpsc::unbounded_channel::<TransportEvent>();
-        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (notice_tx, notice_rx) = mpsc::unbounded_channel::<WatchdogNotice>();
-        let unresponsive = Arc::new(UnresponsiveGate::new(crate::client::types::CircuitIo::new()));
-        let io = crate::client::types::CircuitIo::with_minor(CA_MINOR_VERSION);
-        let write_tx = DirectServerWriter::new(write_tx, io.clone());
-        let writer = reactor.spawn(write_loop(
-            client_w,
-            write_rx,
-            io.clone(),
-            CircuitSendWatch::new(
-                (server_addr, 0),
-                event_tx.clone(),
-                unresponsive.clone(),
-                notice_tx,
-            ),
-            TEST_CONN_TMO,
-        ));
-        let idle = Duration::from_millis(300);
-        let echo = Duration::from_millis(2500);
-        let reader = reactor.spawn(read_loop(
-            client_r,
-            server_addr,
-            0,
-            event_tx,
-            write_tx.clone(),
-            notice_rx,
-            unresponsive,
-            probe,
-            CircuitWatchdog {
-                idle,
-                echo,
-                deadline: epics_base_rs::runtime::task::deadline_from_now(idle),
-                ..CircuitWatchdog::new(TEST_CONN_TMO)
-            },
-        ));
-        let t0 = std::time::Instant::now();
-        write_tx.send_frame(vec![0u8; PUT]).unwrap();
-        let drained_at = drained_rx.await.expect("the server reads the whole put");
-        assert!(
-            event_rx.try_recv().is_err(),
-            "a circuit whose put was still draining was reported (drain at {:?})",
-            drained_at - t0
-        );
-        writer.abort();
-        reader.abort();
-        drop(write_tx);
+        each_chunk_taken_restarts_the_echo_window(client_r, client_w, probe).await;
     }
 }

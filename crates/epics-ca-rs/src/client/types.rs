@@ -1748,6 +1748,11 @@ impl CircuitIo {
         *self.watchdog_expiry.lock() = expiry;
     }
 
+    #[cfg(test)]
+    pub(crate) fn watchdog_expiry(&self) -> Option<epics_base_rs::runtime::task::Instant> {
+        *self.watchdog_expiry.lock()
+    }
+
     /// Time left before the receive watchdog acts, zero once it is due,
     /// `None` while it is cancelled — C `epicsTimer::getExpireDelay`
     /// (`epicsTimer.h:117-128`), which returns `-DBL_MAX` for that.

@@ -3600,6 +3600,14 @@ mod tests {
             .await
             .expect("CA server");
         let upstream_pv = upstream.database().find_pv(name).expect("upstream PV");
+        // A PV without a time is served with that of each read, which would
+        // make the log monitor's first event a new one.
+        upstream_pv.set_snapshot(epics_base_rs::server::snapshot::Snapshot::new(
+            epics_base_rs::types::EpicsValue::Double(0.0),
+            0,
+            0,
+            std::time::SystemTime::now(),
+        ));
         tokio::spawn(async move { upstream.run().await });
         let gw = GatewayServer::build(GatewayConfig {
             pvlist_content: Some("GW:.* ALLOW\n".to_string()),

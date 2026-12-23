@@ -1913,7 +1913,8 @@ pub enum InpEvent {
     Disconnected,
     /// A PVA update, which C and p4p do not always read alike.
     Pva {
-        /// As C's rules have it; none leaves their input as it was.
+        /// As C's rules have it; none where the value is no number, and their
+        /// input is then bad until one comes.
         reading: Option<InpReading>,
         /// p4p's number, for the rules in its words ([`parse_p4p_acf`]): 0
         /// where the value is none. `None` where p4p's cannot be told, and
@@ -1933,13 +1934,11 @@ impl AsgState {
         let (reading, number) = match event {
             InpEvent::Reading(reading) => (Some(reading), Some(reading.value)),
             InpEvent::Pva { reading, number } => (reading, number),
-            InpEvent::Disconnected => {
-                self.good &= !bit;
-                (None, Some(0.0))
-            }
+            InpEvent::Disconnected => (None, Some(0.0)),
         };
         self.numbers[idx] = number;
         let Some(reading) = reading else {
+            self.good &= !bit;
             return;
         };
         self.changed |= bit;
@@ -4948,6 +4947,33 @@ mod tests {
             }
             assert_eq!(with(events, "A!=99"), seen.is_some(), "{events:?}");
             assert!(with(events, "B==0"), "{events:?}");
+        }
+    }
+
+    /// A value that is no number ends what the number before it granted, by a
+    /// rule in C's words and by one in p4p's, until the next number.
+    #[test]
+    fn a_calc_grants_nothing_while_its_input_is_no_number() {
+        let acf = "ASG(DEFAULT) { INPA(a) RULE(1, READ)
+                   RULE(1, WRITE) { CALC(\"A\") } RULE(1, UNCACHED) { CALC(\"A\") } }";
+        let cfg = parse_p4p_acf(acf).unwrap();
+        let number = InpEvent::Pva {
+            reading: Some(ok(1.0)),
+            number: Some(1.0),
+        };
+        let text = InpEvent::Pva {
+            reading: None,
+            number: Some(0.0),
+        };
+        for (event, rights) in [
+            (text, "r---"),
+            (number, "rpcu"),
+            (text, "r---"),
+            (InpEvent::Disconnected, "r---"),
+            (number, "rpcu"),
+        ] {
+            cfg.deliver_input(b"DEFAULT", 0, event);
+            assert_eq!(given(&cfg, b"u"), rights, "{event:?}");
         }
     }
 

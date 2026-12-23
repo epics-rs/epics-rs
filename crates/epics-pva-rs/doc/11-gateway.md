@@ -261,7 +261,8 @@ one for which Python would raise or whose whole numbers pass 64 bits,
 unlogged. An input counts with its
 last value whatever its alarm, and as 0 while it is not connected or its
 value is no number. In a rule with one of C's words `CALC` is C's: a result
-of 1 holds, and an input that is `INVALID` or not connected makes it false.
+of 1 holds, and an input that is `INVALID`, not connected or no number makes
+it false.
 
 A `UAG` or `HAG` must be defined above a rule with one of C's words that
 names it, as in C. A rule with `PUT`, `RPC` or `UNCACHED` takes groups from

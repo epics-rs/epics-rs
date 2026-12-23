@@ -622,7 +622,7 @@ mod tests {
     use super::recording::Recording;
     use super::*;
 
-    // RTEMS-EXEC-MODEL-ALLOW(8): checked - these run and pass in the
+    // RTEMS-EXEC-MODEL-ALLOW(9): checked - these run and pass in the
     // exec-backend suite (`EPICS_RS_BUILD_EXEC_BACKEND=thread`).
 
     fn watcher(feed: PolicyFeed, client: Arc<Recording>) {
@@ -951,6 +951,30 @@ mod tests {
             }
         })
         .await;
+    }
+
+    /// A string input that turns from a number to a text ends what the number
+    /// granted, by C's words and by p4p's.
+    #[cfg(feature = "pva-gateway")]
+    #[tokio::test]
+    async fn a_text_ends_what_the_number_before_it_granted() {
+        use epics_base_rs::server::access_security::{AccessGate, new_acf_cell, parse_p4p_acf};
+        use epics_pva_rs::pvdata::{PvField, ScalarValue};
+        for word in ["WRITE", "PUT"] {
+            let acf = format!(r#"ASG(G) {{ INPA(x) RULE(1,{word}) {{ CALC("A") }} }}"#);
+            let cfg = parse_p4p_acf(acf, |_| Default::default()).unwrap();
+            let gate = AccessGate::required(
+                new_acf_cell(Some(cfg.clone())),
+                Arc::new(|name| Box::pin(async move { (name.to_string(), 0) })),
+            );
+            for (text, puts) in [("1", true), ("abc", false), ("1", true), ("", false)] {
+                let update = nt(PvField::Scalar(ScalarValue::String(text.into())), Some(0));
+                cfg.deliver_input(b"G", 0, nt_event(&update).unwrap());
+                gate.bump_acl_version();
+                let checked = gate.check("G", "h", "u", "ca", "").await;
+                assert_eq!(checked.allows_put(), puts, "{word} at '{text}'");
+            }
+        }
     }
 
     /// A value that is no number is still an update: the channel is connected

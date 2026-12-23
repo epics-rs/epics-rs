@@ -131,8 +131,9 @@ Command lines
 - PVA gateway: every condition of a p4p rule must hold: `UAG(A) UAG(B)` asks for both.
 - PVA gateway: a string `INP` that goes from a number to a word no longer keeps for a rule's CALC what the number was.
 - PVA gateway: `<prefix>:reload` called without an argument by pvxcall, p4p or pvcall-rs reads the configured files again, with only a pvlist too; it took the PV's name for the ACF's path and failed.
-- PVA server: updates queued before a close reach the client, a monitor's first value comes once, filters apply to whole updates, and a large PUT on a slow line is not cut off. The ports of a server are free when its stop returns.
+- PVA server: updates queued before a close reach the client, and it is told Finished only if the source ended the stream before the close. A monitor's first value comes once, filters apply to whole updates, and a large PUT on a slow line is not cut off. The ports of a server are free when its stop returns.
 - PVA server: a client that reads nothing, or a source slow to answer, no longer costs memory without limit or holds other clients. A burst of more than 128 connections is accepted; of 5,000 at once, 619 were never served.
+- PVA server on RTEMS: it holds at most one send budget for a slow client, at more instructions for GETs above 256 KiB.
 - PVA server: when an address of the host moves, replies leave from the new one within 15 s, where they failed until a restart; group and link-local addresses use the interface they name, and a search is answered only from an address the server listens on.
 - PVA client: a repeated `pvget` of a server that answers with changes only, as pvDatabase does, no longer reads 0 or empty for the rest. The typed readers read arrays and enums, which failed against every server, and report a member of another type instead of reading 0 (an alarm severity became NO_ALARM). An untyped array of mixed numbers is sent as a type that holds them all: `[1, 2.5]` went out as `1, 2`. A server that refused the first connection is asked again after 2 s.
 - PVA client with TLS required: pvxs servers are found by UDP search.

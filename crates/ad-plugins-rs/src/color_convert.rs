@@ -64,14 +64,10 @@ pub fn convert_bayer(
         r_col_even,
     };
 
-    let dims = match target {
-        // C's Mono output is a copy of the input, its dims included (:195).
-        NDColorMode::Mono => src.dims.clone(),
-        _ => match color::rgb_dims(target, w, h) {
-            Some(dims) => dims,
-            None => return Ok(None),
-        },
-    };
+    if target != NDColorMode::Mono && color::rgb_strides(target, w, h).is_none() {
+        return Ok(None);
+    }
+    let dims = color::moved_dims(&src.dims, NDColorMode::Bayer, target);
     let mut arr = pool.alloc(dims, src.data().data_type())?;
     macro_rules! each_type {
         ($($v:ident),*) => {
@@ -1157,12 +1153,10 @@ fn false_color_mono_to_rgb(
     if !matches!(src.data().view(), NDDataView::U8(_) | NDDataView::I8(_)) {
         return Ok(None);
     }
-    let (Some(dims), Some((sx, sc, sy))) = (
-        color::rgb_dims(target, w, h),
-        color::rgb_strides(target, w, h),
-    ) else {
+    let Some((sx, sc, sy)) = color::rgb_strides(target, w, h) else {
         return Ok(None);
     };
+    let dims = color::moved_dims(&src.dims, NDColorMode::Mono, target);
     let mut arr = pool.alloc(dims, src.data().data_type())?;
     let at = |i: usize| (i % w) * sx + (i / w) * sy;
     // Map each sample through the LUT by its low byte, keeping the input type.
@@ -1950,12 +1944,14 @@ mod tests {
         }
     }
 
-    /// C carries the input's dimension records, permuted, on an RGB layout
-    /// change and keeps them on Bayer -> Mono (NDPluginColorConvert.cpp:195,
-    /// 372-374, 389-391, 439-441, 460-462, 506-508, 527-529).
+    /// C takes the input's dimension records along on every conversion, each
+    /// axis to its place in the output, and leaves a colour axis the input has
+    /// none of as allocated (NDPluginColorConvert.cpp:94-101, 195-258,
+    /// 382-389, 449-456, 522-527).
     #[test]
-    fn layout_changes_carry_the_input_dims() {
+    fn every_conversion_carries_the_input_dims() {
         use NDColorMode::{Bayer, Mono, RGB1, RGB2, RGB3};
+        type Record = (usize, usize, usize, bool);
         let pool = NDArrayPool::new(0);
         let marked = |mode| {
             let mut arr = frame_in(mode, 4, 2, 0);
@@ -1966,7 +1962,7 @@ mod tests {
             }
             arr
         };
-        let records = |arr: &NDArray| -> Vec<(usize, usize, usize, bool)> {
+        let records = |arr: &NDArray| -> Vec<Record> {
             arr.dims
                 .iter()
                 .map(|d| (d.size, d.offset, d.binning, d.reverse))
@@ -1978,27 +1974,40 @@ mod tests {
             RGB2 => [0, 2, 1],
             _ => [0, 1, 2],
         };
-        for input in [RGB1, RGB2, RGB3] {
-            for target in [RGB1, RGB2, RGB3] {
+        let want = |src: &NDArray, input, target| {
+            let from = records(src);
+            let mut want = vec![(3, 0, 1, false); if target == Mono { 2 } else { 3 }];
+            for (to, axis) in axes(target).into_iter().zip(axes(input)) {
+                if let (Some(to), Some(&from)) = (want.get_mut(to), from.get(axis)) {
+                    *to = from;
+                }
+            }
+            want
+        };
+        for input in [Mono, Bayer, RGB1, RGB2, RGB3] {
+            for target in [Mono, RGB1, RGB2, RGB3] {
                 if input == target {
                     continue;
                 }
                 let src = marked(input);
                 let r = convert_with(&pool, &src, target);
-                let mut want = records(&src);
-                for (to, from) in axes(target).into_iter().zip(axes(input)) {
-                    want[to] = records(&src)[from];
-                }
                 assert_eq!(
                     records(&r.output_arrays[0]),
-                    want,
+                    want(&src, input, target),
                     "{input:?} -> {target:?}"
                 );
             }
         }
-        let src = marked(Bayer);
-        let r = convert_with(&pool, &src, Mono);
-        assert_eq!(records(&r.output_arrays[0]), records(&src));
+        let src = NDArray::with_data(
+            marked(Mono).dims.clone(),
+            NDDataBuffer::from_vec(vec![0u8; 8]),
+        );
+        for target in [RGB1, RGB2, RGB3] {
+            let out = false_color_mono_to_rgb(&pool, &src, 1, target)
+                .unwrap()
+                .unwrap();
+            assert_eq!(records(&out), want(&src, Mono, target), "false {target:?}");
+        }
     }
 
     /// C demosaics every data type (NDPluginColorConvert.cpp:580-610); for

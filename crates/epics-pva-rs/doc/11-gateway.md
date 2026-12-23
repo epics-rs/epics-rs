@@ -251,10 +251,22 @@ p4p: `UAG(ops) UAG(beamline)` asks for a user in both groups,
 the names of all its `UAG`s as one list, and so of its `HAG`s, and only
 its last `CALC`, as C does.
 
+A `CALC` in a rule with `PUT`, `RPC` or `UNCACHED` is a Python expression,
+as in p4p, and holds from 0.5 up; `CALC("0<A<10")` is true between the two.
+It may have numbers, `A` to `U`, `+ - * / // % **`, `& | ^ ~ << >>`,
+comparisons, `and`, `or`, `not`, parentheses, `True`, `False`, `abs`, `min`,
+`max` and `round` of one number. One with anything else, C's `&&` and `=`
+among them, or longer than 4096 bytes grants nothing and is logged; so does
+one for which Python would raise or whose whole numbers pass 64 bits,
+unlogged. An input counts with its
+last value whatever its alarm, and as 0 while it is not connected or its
+value is no number. In a rule with one of C's words `CALC` is C's: a result
+of 1 holds, and an input that is `INVALID` or not connected makes it false.
+
 A `UAG` or `HAG` must be defined above a rule with one of C's words that
 names it, as in C. A rule with `PUT`, `RPC` or `UNCACHED` takes groups from
 anywhere in the file, as p4p does; one that is defined nowhere has no
-members, and a `CALC` that does not compile grants nothing. Each is logged.
+members, which is logged.
 
 A `HAG` lists hosts by address or by name, and a client matches by the
 address it connects from, never by a name it claims. The gateway resolves
@@ -291,7 +303,8 @@ operation. A new load reaches the access check only once every input has
 its first reading or 4 s have passed, as C `gateAsCa` waits. Until then
 searches and channel creations wait and existing channels keep the
 previous policy, so no client is refused by a `CALC` rule over an input
-not yet read.
+not yet read. A `control_acf` has no client: no `CALC` that reads an input
+holds there.
 
 `<prefix>:reload`, writable when `control_acf` is set, re-reads the ACF
 and the pvlist together; a `path` argument replaces the ACF path. Both

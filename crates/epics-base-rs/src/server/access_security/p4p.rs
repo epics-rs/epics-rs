@@ -1,9 +1,32 @@
 //! The rules p4p's words make, decided as p4p's `Engine.create` does
 //! (`asLib/__init__.py:253-273`): each on its own, whatever C's rules grant.
 
-use super::{AccessSecurityConfig, AsgState, Rights, calc_result_is_true, push_all};
-use crate::calc::CompiledExpr;
+use super::{AccessSecurityConfig, Rights, push_all};
+use crate::calc::CALC_NARGS;
 use crate::types::PvString;
+
+mod calc;
+
+/// What p4p's CALCs have for `INPA` to `INPU`, as its `_var_update` keeps
+/// them (`asLib/__init__.py:182-196`): the last value whatever its alarm, and
+/// 0 while the input is not connected, for a value that is no number, and for
+/// a letter without an INP. None where p4p's number cannot be told.
+pub(super) struct Inputs<'a> {
+    /// The letters with an INP.
+    pub(super) declared: u32,
+    /// What was delivered for them; none is an input nobody reads.
+    pub(super) numbers: &'a [Option<f64>; CALC_NARGS],
+}
+
+impl Inputs<'_> {
+    fn number(&self, index: u8) -> Option<f64> {
+        if self.declared & 1 << index == 0 {
+            return Some(0.0);
+        }
+        // `val or 0.0`: a negative zero goes too.
+        self.numbers[usize::from(index)].map(|x| if x == 0.0 { 0.0 } else { x })
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Word {
@@ -74,17 +97,20 @@ pub(super) enum Condition {
 
 #[derive(Clone, Debug)]
 pub(super) struct Calc {
-    pub(super) text: Vec<u8>,
-    pub(super) compiled: CompiledExpr,
-    pub(super) used: u32,
+    text: Vec<u8>,
+    expr: calc::Expr,
 }
 
 impl Calc {
-    /// `bad`: the inputs without a good value.
-    fn holds(&self, state: &AsgState, bad: u32) -> bool {
-        bad & self.used == 0
-            && crate::calc::eval(&self.compiled, &mut state.values.clone())
-                .is_ok_and(calc_result_is_true)
+    /// `Err` says why the rule grants nothing.
+    pub(super) fn parse(text: Vec<u8>) -> Result<Self, String> {
+        match calc::Expr::parse(&text) {
+            Ok(expr) => Ok(Self { text, expr }),
+            Err(why) => {
+                let text = String::from_utf8_lossy(&text);
+                Err(format!("{why} in CALC expression '{text}'"))
+            }
+        }
     }
 }
 
@@ -108,8 +134,7 @@ impl Rule {
     pub(super) fn holds(
         &self,
         config: &AccessSecurityConfig,
-        state: &AsgState,
-        bad: u32,
+        inputs: &Inputs,
         asker: &Asker,
     ) -> bool {
         let named = |names: &[Vec<u8>], name: &str| {
@@ -123,13 +148,13 @@ impl Rule {
                 Condition::Hag(groups) => config.any_has_host(groups, asker.host),
                 Condition::Method(methods) => named(methods, asker.method),
                 Condition::Authority(authorities) => named(authorities, asker.authority),
-                Condition::Calc(calc) => calc.holds(state, bad),
+                Condition::Calc(calc) => calc.expr.holds(inputs),
                 Condition::Never => false,
             })
     }
 
     /// `RULE(…)` in the form `asDumpRulesFP` gives C's.
-    pub(super) fn dump(&self, state: &AsgState, bad: u32, out: &mut Vec<u8>) {
+    pub(super) fn dump(&self, inputs: &Inputs, out: &mut Vec<u8>) {
         let trap = if self.trap {
             "TRAPWRITE"
         } else {
@@ -149,7 +174,7 @@ impl Rule {
                 Condition::Method(names) => (b"METHOD", names),
                 Condition::Authority(names) => (b"AUTHORITY", names),
                 Condition::Calc(calc) => {
-                    let result: &[u8] = if calc.holds(state, bad) {
+                    let result: &[u8] = if calc.expr.holds(inputs) {
                         b"TRUE"
                     } else {
                         b"FALSE"

@@ -3745,6 +3745,38 @@ ASG(LOCKED) {
         }
     }
 
+    /// The same for a rule in p4p's words, whose `CALC` is Python's.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_inp_update_opens_and_closes_a_calc_put_rule() {
+        use epics_base_rs::server::access_security::{InpEvent, parse_p4p_acf};
+        let (src, client) = source_reading_inputs(ENABLE_GATED_WRITE);
+        let acf = "ASG(DEFAULT) { INPA(gw:level) RULE(1, PUT) { CALC(\"0<A<10\") } }";
+        let acf = parse_p4p_acf(acf, |_| Default::default()).unwrap();
+        let ctx = make_ctx("h", "alice", "ca");
+        let puts = async || check(&src, "GW:PV", &ctx).await.allows_put();
+        let first_reading = async {
+            client.live_until(&["gw:level"]).await;
+            client.sink("gw:level").post(InpEvent::Disconnected);
+        };
+        tokio::join!(src.set_acf(Some(acf)), first_reading);
+        assert!(!puts().await, "a level not connected is 0");
+
+        for (level, writable) in [(5.0, true), (50.0, false), (0.5, true)] {
+            client.sink("gw:level").post(InpEvent::Pva {
+                reading: None,
+                number: Some(level),
+            });
+            tokio::time::timeout(fact_budget::FACT_BUDGET, async {
+                while puts().await != writable {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("a level of {level} never gave {writable}"));
+        }
+    }
+
     /// Nothing is found and no channel admitted before the ACF's first
     /// readings, as C serves no client before `gateAsCa` ends: a search is
     /// answered "not found" at once, and a creation waits for them. The

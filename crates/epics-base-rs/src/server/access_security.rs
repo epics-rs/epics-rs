@@ -1898,9 +1898,11 @@ pub struct AsgState {
     changed: u32,
     /// C `pasgrule->result`, by rule index; a rule never computed is FALSE.
     results: Vec<bool>,
+    /// p4p's numbers for the inputs; see [`p4p::Inputs`].
+    numbers: [Option<f64>; crate::calc::CALC_NARGS],
 }
 
-/// One `asCa.c` callback for an input, as [`AccessSecurityConfig::deliver_input`]
+/// One callback for an input, `asCa.c`'s or p4p's, as [`AccessSecurityConfig::deliver_input`]
 /// takes it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InpEvent {
@@ -1909,6 +1911,15 @@ pub enum InpEvent {
     /// `connectCallback` on a disconnect, or `eventCallback` without read
     /// access: the input is bad and keeps its last value.
     Disconnected,
+    /// A PVA update, which C and p4p do not always read alike.
+    Pva {
+        /// As C's rules have it; none leaves their input as it was.
+        reading: Option<InpReading>,
+        /// p4p's number, for the rules in its words ([`parse_p4p_acf`]): 0
+        /// where the value is none. `None` where p4p's cannot be told, and
+        /// then no CALC over the input holds.
+        number: Option<f64>,
+    },
 }
 
 impl AsgState {
@@ -1919,17 +1930,24 @@ impl AsgState {
             return;
         }
         let bit = 1u32 << idx;
-        match event {
-            InpEvent::Reading(r) if r.severity == crate::server::record::AlarmSeverity::Invalid => {
+        let (reading, number) = match event {
+            InpEvent::Reading(reading) => (Some(reading), Some(reading.value)),
+            InpEvent::Pva { reading, number } => (reading, number),
+            InpEvent::Disconnected => {
                 self.good &= !bit;
-                self.changed |= bit;
+                (None, Some(0.0))
             }
-            InpEvent::Reading(r) => {
-                self.good |= bit;
-                self.values.vars[idx] = r.value;
-                self.changed |= bit;
-            }
-            InpEvent::Disconnected => self.good &= !bit,
+        };
+        self.numbers[idx] = number;
+        let Some(reading) = reading else {
+            return;
+        };
+        self.changed |= bit;
+        if reading.severity == crate::server::record::AlarmSeverity::Invalid {
+            self.good &= !bit;
+        } else {
+            self.good |= bit;
+            self.values.vars[idx] = reading.value;
         }
     }
 
@@ -1974,6 +1992,13 @@ impl AccessSecurityGroup {
             .iter()
             .filter(|inp| (inp.index as usize) < crate::calc::CALC_NARGS)
             .fold(0, |bits, inp| bits | 1u32 << inp.index)
+    }
+
+    fn p4p_inputs<'a>(&self, state: &'a AsgState) -> p4p::Inputs<'a> {
+        p4p::Inputs {
+            declared: self.declared(),
+            numbers: &state.numbers,
+        }
     }
 
     /// Whether a rule lets every client read without a condition.
@@ -2289,7 +2314,7 @@ impl AccessSecurityConfig {
                 }
             }
             for rule in asg.p4p_rules.iter().filter(|rule| !rule.is_dead()) {
-                rule.dump(&state, inp_bad, out);
+                rule.dump(&asg.p4p_inputs(&state), out);
             }
             if braced {
                 out.extend_from_slice(b"}\n");
@@ -2391,9 +2416,9 @@ impl AccessSecurityConfig {
         let mut rights = Rights::of(level);
         if !asg.p4p_rules.is_empty() {
             let state = asg.state.load();
-            let bad = state.bad(asg.declared());
+            let inputs = asg.p4p_inputs(&state);
             for rule in &asg.p4p_rules {
-                if rule.holds(self, &state, bad, asker) {
+                if rule.holds(self, &inputs, asker) {
                     rights = rights.and(rule.word.rights());
                     trap |= rule.trap;
                 }
@@ -4459,12 +4484,8 @@ fn parse_rule(
                         Err(why) => sc.refuse(why),
                     },
                     Some(RuleMade::P4ps(rule)) => {
-                        rule.conditions.push(match compile_rule_calc(&expr) {
-                            Ok((compiled, used)) => p4p::Condition::Calc(p4p::Calc {
-                                text: expr,
-                                compiled,
-                                used,
-                            }),
+                        rule.conditions.push(match p4p::Calc::parse(expr) {
+                            Ok(calc) => p4p::Condition::Calc(calc),
                             Err(why) => {
                                 let asg = asg.expect("the rule was made in it");
                                 sc.warn_of_rule(asg, rule, format!("{why}: it grants nothing"));
@@ -4783,12 +4804,12 @@ mod tests {
     /// The report shows each condition as the file has it.
     #[test]
     fn a_rule_in_p4ps_words_is_reported_condition_by_condition() {
-        let rule = "RULE(1, PUT) { UAG(OPS, BL) CALC(\"A\") HAG(H) UAG(BL) CALC(\"!A\") }";
+        let rule = "RULE(1, PUT) { UAG(OPS, BL) CALC(\"A\") HAG(H) UAG(BL) CALC(\"not A\") }";
         let cfg = parse_p4p_acf(format!("ASG(G) {{ INPA(a) {rule} }}")).unwrap();
         cfg.deliver_input(b"G", 0, InpEvent::Reading(ok(1.0)));
         let dumped = String::from_utf8(cfg.dump_rules(Some(b"G"))).unwrap();
         let expected = "\tRULE(1,PUT,NOTRAPWRITE) {\n\t\tUAG(OPS,BL)\n\t\tCALC(\"A\") result=TRUE\n\
-                        \t\tHAG(H)\n\t\tUAG(BL)\n\t\tCALC(\"!A\") result=FALSE\n\t}\n}\n";
+                        \t\tHAG(H)\n\t\tUAG(BL)\n\t\tCALC(\"not A\") result=FALSE\n\t}\n}\n";
         assert!(dumped.ends_with(expected), "{dumped}");
     }
 
@@ -4854,10 +4875,87 @@ mod tests {
         }
     }
 
-    /// p4p reads a CALC it cannot compile as false. C's words keep C's check.
+    /// To a rule in p4p's words a CALC is Python's: a chain of comparisons is
+    /// all of them, and one half is enough. The same text in a rule in C's
+    /// words stays C's.
+    #[test]
+    fn a_calc_in_a_rule_in_p4ps_words_is_pythons() {
+        for (calc, a, p4ps, cs) in [
+            ("0<A<10", 0.0, false, true),
+            ("0<A<10", 5.0, true, true),
+            ("0<A<10", 50.0, false, true),
+            ("A", 0.4, false, false),
+            ("A", 0.5, true, false),
+            ("A", 1.0, true, true),
+            ("A", 2.0, true, false),
+            ("A=1", 1.0, false, true),
+            ("A==1", 1.0, true, true),
+            ("7//2==3", 1.0, true, false),
+        ] {
+            let of = |word: &str| {
+                let acf =
+                    format!("ASG(DEFAULT) {{ INPA(a) RULE(1, {word}) {{ CALC(\"{calc}\") }} }}");
+                parse_p4p_acf(acf).map(|cfg| {
+                    cfg.deliver_input(b"DEFAULT", 0, InpEvent::Reading(ok(a)));
+                    given(&cfg, b"u")
+                })
+            };
+            for (word, right) in [("PUT", "rp--"), ("RPC", "r-c-"), ("UNCACHED", "---u")] {
+                let expected = if p4ps { right } else { "----" };
+                assert_eq!(of(word).unwrap(), expected, "{word} {calc}, A={a}");
+            }
+            // C has no `//`: its file does not load.
+            let by_c = of("WRITE").is_ok_and(|given| given == "rpc-");
+            assert_eq!(by_c, cs, "WRITE {calc}, A={a}");
+        }
+    }
+
+    /// p4p has a number for every input: the last value whatever its alarm, 0
+    /// for one that is gone or is no number, and for a letter no INP names. An
+    /// input nobody reads has none, and no CALC over it holds.
+    #[test]
+    fn a_calc_in_a_rule_in_p4ps_words_has_p4ps_number_for_an_input() {
+        let with = |events: &[InpEvent], calc: &str| {
+            let acf = format!("ASG(DEFAULT) {{ INPA(a) RULE(1, PUT) {{ CALC(\"{calc}\") }} }}");
+            let cfg = parse_p4p_acf(acf).unwrap();
+            for event in events {
+                cfg.deliver_input(b"DEFAULT", 0, *event);
+            }
+            given(&cfg, b"u") == "rp--"
+        };
+        let seven = InpEvent::Reading(ok(7.0));
+        let invalid = InpEvent::Reading(InpReading {
+            value: 7.0,
+            severity: crate::server::record::AlarmSeverity::Invalid,
+        });
+        let pva = |number| InpEvent::Pva {
+            reading: Some(ok(3.0)),
+            number,
+        };
+        for (events, seen) in [
+            (&[seven][..], Some("7")),
+            (&[invalid], Some("7")),
+            (&[seven, InpEvent::Disconnected], Some("0")),
+            (&[InpEvent::Disconnected, seven], Some("7")),
+            (&[pva(Some(7.0))], Some("7")),
+            (&[seven, pva(Some(0.0))], Some("0")),
+            (&[seven, pva(None)], None),
+            (&[], None),
+        ] {
+            for number in ["0", "3", "7"] {
+                let holds = with(events, &format!("A=={number}"));
+                assert_eq!(holds, seen == Some(number), "{events:?} A=={number}");
+            }
+            assert_eq!(with(events, "A!=99"), seen.is_some(), "{events:?}");
+            assert!(with(events, "B==0"), "{events:?}");
+        }
+    }
+
+    /// p4p reads a CALC it cannot compile as false, and one it can but that is
+    /// not worked out here grants no more. C's words keep C's check.
     #[test]
     fn a_rule_in_p4ps_words_whose_calc_does_not_compile_grants_nothing() {
-        for calc in ["A=", "A:=1;1", "é"] {
+        for calc in ["A=", "A:=1;1", "é", "A&&B", "int(A)", "A if A else 1"] {
             let rules = format!("RULE(1, READ) RULE(1, RPC) {{ UAG(NO) CALC(\"{calc}\") }}");
             assert_eq!(rights(&rules, parse_p4p_acf), "r---", "{calc}");
             let said = p4p_said(&format!("ASG(G) {{ {rules} }}"));
@@ -4869,7 +4967,7 @@ mod tests {
                 "{said:?}"
             );
             let cs = format!("ASG(G) {{ RULE(1, WRITE) {{ CALC(\"{calc}\") }} }}");
-            assert!(parse_p4p_acf(&cs).is_err(), "{cs}");
+            assert_eq!(parse_p4p_acf(&cs).is_ok(), calc == "A&&B", "{cs}");
         }
     }
 

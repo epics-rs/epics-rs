@@ -516,7 +516,7 @@ impl Connector {
         }
     }
 
-    fn run(&self) {
+    fn run(&self, returned: impl Fn()) {
         let e = self.edges.load(Ordering::Acquire);
         // The delivery of the edge that trails it runs it.
         if self.trailing().is_some() {
@@ -535,6 +535,7 @@ impl Connector {
             };
             if let Some(cb) = cb {
                 cb();
+                returned();
             }
         }
     }
@@ -744,16 +745,70 @@ enum ClientThreadSlot {
     #[default]
     Unstarted,
     Running(Arc<ClientThread>),
-    Released,
+    /// With what a started one runs on with.
+    Released(Option<Arc<ThreadWork>>),
 }
 
-/// One of a client's threads, with the id of its one worker once the first
-/// task it runs has recorded it. It ends when its client and every task on it
+impl ClientThreadSlot {
+    fn work(&self) -> Option<Arc<ThreadWork>> {
+        match self {
+            Self::Unstarted => None,
+            Self::Running(thread) => Some(Arc::clone(&thread.work)),
+            Self::Released(work) => work.clone(),
+        }
+    }
+}
+
+/// What a client's close waits out on one of its threads.
+#[derive(Default)]
+pub(crate) struct ThreadWork {
+    /// The thread's one worker, once the first task it runs has recorded it.
+    worker: std::sync::OnceLock<std::thread::ThreadId>,
+    /// The [`ClientThread::spawn`] tasks that have not ended.
+    unended: parking_lot::Mutex<usize>,
+    /// Told of each end, and of each callback that returned.
+    moved: parking_lot::Condvar,
+}
+
+impl ThreadWork {
+    fn begin(self: &Arc<Self>) -> UnendedTask {
+        *self.unended.lock() += 1;
+        UnendedTask(Arc::clone(self))
+    }
+
+    /// The thread has come back from a callback, so none blocks it.
+    pub(crate) fn callback_returned(&self) {
+        self.moved.notify_all();
+    }
+
+    /// Blocks until every task has ended: false once no callback has returned
+    /// for `stalled`.
+    fn wait(&self, stalled: std::time::Duration) -> bool {
+        let mut unended = self.unended.lock();
+        while *unended > 0 {
+            if self.moved.wait_for(&mut unended, stalled).timed_out() {
+                return *unended == 0;
+            }
+        }
+        true
+    }
+}
+
+struct UnendedTask(Arc<ThreadWork>);
+
+impl Drop for UnendedTask {
+    fn drop(&mut self) {
+        *self.0.unended.lock() -= 1;
+        self.0.moved.notify_all();
+    }
+}
+
+/// One of a client's threads. It ends when its client and every task on it
 /// let go, so a close does not cut short the work it hands that thread.
 pub(crate) struct ClientThread {
     /// Taken only by its drop.
     exec: Option<epics_base_rs::runtime::background::DedicatedExecutor>,
-    worker: Arc<std::sync::OnceLock<std::thread::ThreadId>>,
+    work: Arc<ThreadWork>,
 }
 
 impl ClientThread {
@@ -762,8 +817,35 @@ impl ClientThread {
     }
 
     /// Runs `future` on this thread, with `reactor` entered, holding the
-    /// thread until it ends.
+    /// thread until it ends. The client's close waits for its end, so it must
+    /// end once the client's channels are closed.
     pub(crate) fn spawn<F>(
+        self: &Arc<Self>,
+        reactor: &Reactor,
+        future: F,
+    ) -> epics_base_rs::runtime::background::JoinFuture<F::Output>
+    where
+        F: std::future::Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let unended = self.work.begin();
+        self.spawn_unawaited(reactor, async move {
+            let mut future = std::pin::pin!(future);
+            std::future::poll_fn(|cx| {
+                let polled = future.as_mut().poll(cx);
+                unended.0.callback_returned();
+                polled
+            })
+            .await
+        })
+    }
+
+    pub(crate) fn work(&self) -> Arc<ThreadWork> {
+        Arc::clone(&self.work)
+    }
+
+    /// [`Self::spawn`] for a task the client's close does not wait for.
+    pub(crate) fn spawn_unawaited<F>(
         self: &Arc<Self>,
         reactor: &Reactor,
         future: F,
@@ -859,7 +941,7 @@ fn start_once(
     let mut slot = slot.lock();
     match &*slot {
         ClientThreadSlot::Running(thread) => return Ok(Arc::clone(thread)),
-        ClientThreadSlot::Released => return Err(context_closed()),
+        ClientThreadSlot::Released(_) => return Err(context_closed()),
         ClientThreadSlot::Unstarted => {}
     }
     let exec = epics_base_rs::runtime::background::DedicatedExecutor::new(
@@ -868,24 +950,31 @@ fn start_once(
         1,
     )
     .map_err(|e| PvaError::ResourceExhausted(format!("cannot start thread {name}: {e}")))?;
-    let worker = Arc::new(std::sync::OnceLock::new());
+    let work = Arc::<ThreadWork>::default();
     // Queued before the thread is published, so nothing runs on it first.
     drop(epics_base_rs::runtime::background::spawn_future(
         &exec.handle(),
         epics_base_rs::runtime::background::CallbackPriority::Medium,
         {
-            let worker = Arc::clone(&worker);
+            let work = Arc::clone(&work);
             async move {
-                let _ = worker.set(std::thread::current().id());
+                let _ = work.worker.set(std::thread::current().id());
             }
         },
     ));
     let thread = Arc::new(ClientThread {
         exec: Some(exec),
-        worker,
+        work,
     });
     *slot = ClientThreadSlot::Running(Arc::clone(&thread));
     Ok(thread)
+}
+
+/// Leaves the thread in `slot` released, returning what it held.
+fn release(slot: &parking_lot::Mutex<ClientThreadSlot>) -> ClientThreadSlot {
+    let mut slot = slot.lock();
+    let work = slot.work();
+    std::mem::replace(&mut *slot, ClientThreadSlot::Released(work))
 }
 
 impl ConnectionPool {
@@ -900,26 +989,16 @@ impl ConnectionPool {
         start_once(&self.callbacks, "PVAC-cb")
     }
 
-    /// Blocks until the callback thread has run what is queued on it, as pvxs
-    /// `ContextImpl::close` syncs its worker (`client.cpp:730-733`). On that
-    /// thread it returns at once: what is queued runs after the caller.
-    pub(crate) fn sync_callbacks(&self) {
-        let thread = match &*self.callbacks.lock() {
-            ClientThreadSlot::Running(thread) => Arc::clone(thread),
-            ClientThreadSlot::Unstarted | ClientThreadSlot::Released => return,
+    /// Blocks until the monitors and connects on the callback thread have
+    /// ended, each behind its last callback, as pvxs `ContextImpl::close`
+    /// syncs its worker (`client.cpp:730-733`): false once a callback has
+    /// blocked them for `stalled`. On that thread it returns at once: they end
+    /// after the caller.
+    pub(crate) fn sync_callbacks(&self, stalled: std::time::Duration) -> bool {
+        let Some(work) = self.callbacks.lock().work() else {
+            return true;
         };
-        if thread.worker.get() == Some(&std::thread::current().id()) {
-            return;
-        }
-        let (ran, done) = std::sync::mpsc::channel::<()>();
-        drop(epics_base_rs::runtime::background::spawn_future(
-            &thread.exec().handle(),
-            epics_base_rs::runtime::background::CallbackPriority::Medium,
-            async move {
-                let _ = ran.send(());
-            },
-        ));
-        let _ = done.recv();
+        work.worker.get() == Some(&std::thread::current().id()) || work.wait(stalled)
     }
 
     /// Drops the client's hold on its threads as its close ends, as pvxs's
@@ -929,9 +1008,9 @@ impl ConnectionPool {
     pub(crate) fn release_threads(&self) {
         // Out of the locks: the last hold's drop cancels the tasks parked on
         // its thread, whose destructors may take them.
-        let _callbacks = std::mem::replace(&mut *self.callbacks.lock(), ClientThreadSlot::Released);
+        let _callbacks = release(&self.callbacks);
         #[cfg(exec_backend)]
-        let _tasks = std::mem::replace(&mut *self.tasks.lock(), ClientThreadSlot::Released);
+        let _tasks = release(&self.tasks);
     }
 
     /// Removes and returns the channels with `connect()` registrations.
@@ -2228,9 +2307,10 @@ impl Channel {
             return;
         };
         let connector = Arc::clone(connector);
+        let work = callbacks.work();
         drop(callbacks.spawn(&self.reactor, async move {
             connector.trailed().await;
-            connector.run();
+            connector.run(|| work.callback_returned());
         }));
     }
 
@@ -2309,6 +2389,56 @@ pub(crate) mod thread_limit {
     impl Drop for NoThreads {
         fn drop(&mut self) {
             unsafe { libc::setrlimit(libc::RLIMIT_NPROC, &self.0) };
+        }
+    }
+}
+
+/// Callbacks that take [`Self::STALLED`] together, but not one of them alone.
+#[cfg(test)]
+pub(crate) struct PacedCallbacks {
+    /// When the last one returned, and the longest wait for one so far.
+    returned: parking_lot::Mutex<(std::time::Instant, std::time::Duration)>,
+}
+
+#[cfg(test)]
+impl PacedCallbacks {
+    pub(crate) const COUNT: usize = 25;
+    const STALLED: std::time::Duration = std::time::Duration::from_secs(2);
+
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            returned: parking_lot::Mutex::new((std::time::Instant::now(), Default::default())),
+        })
+    }
+
+    pub(crate) fn callback(&self) {
+        // absence-window: the sync giving up on COUNT of these.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let mut returned = self.returned.lock();
+        let now = std::time::Instant::now();
+        *returned = (now, returned.1.max(now - returned.0));
+    }
+
+    fn longest_wait(&self) -> std::time::Duration {
+        let (last, longest) = *self.returned.lock();
+        longest.max(last.elapsed())
+    }
+
+    /// Syncs `pool` until its callbacks have ended. A starved thread can hold
+    /// one up for `STALLED`, and the sync is then right to give up. Half of it
+    /// is asked for: the thread may stop between noting a return here and
+    /// telling the sync, which splits the wait in two.
+    pub(crate) fn sync(&self, pool: &ConnectionPool, whose: &str) {
+        if !pool.sync_callbacks(Self::STALLED) {
+            let longest = self.longest_wait();
+            assert!(
+                longest >= Self::STALLED / 2,
+                "gave up on {whose}, whose callbacks returned within {longest:?}"
+            );
+            assert!(
+                pool.sync_callbacks(fact_budget::FACT_BUDGET),
+                "{whose} never ended"
+            );
         }
     }
 }
@@ -2498,6 +2628,97 @@ mod tests {
     fn connection_pool_fresh_is_not_shutdown() {
         let pool = ConnectionPool::new();
         assert!(!pool.is_shutdown());
+    }
+
+    /// The sync waits for a task that takes several turns of the thread, one
+    /// released with its client included; gives up on one that blocks, also
+    /// once the client has let go of the thread; and on the thread itself does
+    /// not wait.
+    #[epics_macros_rs::epics_test]
+    async fn sync_callbacks_waits_for_the_tasks_to_end_unless_one_blocks() {
+        use fact_budget::FACT_BUDGET;
+        use std::time::Duration;
+
+        let pool = ConnectionPool::new();
+        assert!(pool.sync_callbacks(Duration::ZERO), "no thread was started");
+        let thread = pool.callbacks().unwrap();
+        let reactor = crate::test_reactor();
+
+        let ended = Arc::new(AtomicBool::new(false));
+        drop(thread.spawn(&reactor, {
+            let (pool, ended) = (Arc::clone(&pool), Arc::clone(&ended));
+            async move {
+                for _ in 0..100 {
+                    epics_base_rs::runtime::task::yield_now().await;
+                }
+                assert!(pool.sync_callbacks(Duration::ZERO), "on the thread itself");
+                ended.store(true, Ordering::SeqCst);
+            }
+        }));
+        assert!(pool.sync_callbacks(FACT_BUDGET));
+        assert!(ended.load(Ordering::SeqCst), "the task had not ended");
+
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        drop(thread.spawn(&reactor, async move {
+            let _ = held.recv();
+        }));
+        assert!(!pool.sync_callbacks(Duration::from_millis(10)));
+        drop(thread);
+        pool.release_threads();
+        assert!(!pool.sync_callbacks(Duration::from_millis(10)));
+        drop(release);
+        assert!(pool.sync_callbacks(FACT_BUDGET));
+    }
+
+    /// The sync does not give up while callbacks return, however long they
+    /// take in all: those of a task, and those of one run of a connector.
+    #[epics_macros_rs::epics_test]
+    async fn sync_callbacks_waits_while_callbacks_return() {
+        use std::time::Duration;
+
+        let of_a_task = ConnectionPool::new();
+        let task_paced = PacedCallbacks::new();
+        drop(
+            of_a_task
+                .callbacks()
+                .unwrap()
+                .spawn(&crate::test_reactor(), {
+                    let paced = Arc::clone(&task_paced);
+                    async move {
+                        for _ in 0..PacedCallbacks::COUNT {
+                            paced.callback();
+                            epics_base_rs::runtime::task::yield_now().await;
+                        }
+                    }
+                }),
+        );
+        let of_a_connector = ConnectionPool::new();
+        let ch = Channel::new_direct(
+            crate::test_reactor(),
+            "SLOW:CALLBACKS:PV".into(),
+            "u".into(),
+            "h".into(),
+            Duration::from_secs(40),
+            of_a_connector.clone(),
+            "127.0.0.1:1".parse().unwrap(),
+        );
+        ch.pool.callbacks().unwrap();
+        let connector_paced = PacedCallbacks::new();
+        let callback = || -> Box<dyn Fn() + Send + Sync> {
+            let paced = Arc::clone(&connector_paced);
+            Box::new(move || paced.callback())
+        };
+        let connector = Connector::new(Some(callback()), Some(callback()));
+        connector.first(false);
+        for edge in 1..PacedCallbacks::COUNT {
+            assert!(connector.edge(edge % 2 == 1, FencePoint::default()));
+        }
+        ch.deliver(&Arc::new(connector));
+
+        std::thread::scope(|s| {
+            s.spawn(|| task_paced.sync(&of_a_task, "a task"));
+            s.spawn(|| connector_paced.sync(&of_a_connector, "a connector"));
+        });
     }
 
     /// A forced-server channel that loses its bound circuit waits out the
@@ -4498,17 +4719,17 @@ mod tests {
             Some(Box::new(move || down.lock().push(false))),
         );
         k.first(false);
-        k.run();
+        k.run(|| ());
         let now = FencePoint::default;
         assert!(k.edge(true, now()));
         assert!(!k.edge(true, now()), "an edge to the state it is in");
         assert!(k.edge(false, now()));
         assert!(k.edge(true, now()));
-        k.run();
+        k.run(|| ());
         assert_eq!(*seen.lock(), [false, true, false, true]);
         assert!(k.edge(false, now()));
         k.stop();
-        k.run();
+        k.run(|| ());
         assert_eq!(seen.lock().len(), 4, "a stopped connector delivered");
     }
 
@@ -4547,13 +4768,13 @@ mod tests {
         let k = Connector::new(None, Some(Box::new(move || down.lock().push("down"))));
         k.first(true);
         assert!(k.edge(false, fence.point()));
-        k.run();
+        k.run(|| ());
         assert!(
             seen.lock().is_empty(),
             "the edge ran ahead of the update routed before it"
         );
         fence.hand_on_ready();
-        k.run();
+        k.run(|| ());
         assert_eq!(*seen.lock(), ["update", "down"]);
         assert!(k.trailing().is_none(), "a reached point is let go");
     }

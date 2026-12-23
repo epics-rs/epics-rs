@@ -565,6 +565,10 @@ impl Drop for ClientInner {
 /// retain every idle channel until the context is closed.
 const CHANNEL_CACHE_CLEAN_INTERVAL: Period = Period::from_secs(NonZeroU64::new(10).unwrap());
 
+/// How long [`PvaClient::close`] waits with none of the client's callbacks
+/// returning.
+const STALLED_CALLBACK: Duration = Duration::from_secs(10);
+
 /// One channel-cache entry: the cached channel plus the GC's mark bit.
 ///
 /// INVARIANT: `garbage` means "a `Clean` sweep has already seen this entry
@@ -1414,13 +1418,15 @@ impl PvaClient {
     /// from it stops the search engine they share, as pvxs `ContextImpl::close`
     /// cancels its search timer (src/client.cpp:693-725).
     ///
-    /// It returns once every `connect()`'s `on_disconnect` for the close has
-    /// run, as pvxs runs them during close and then syncs its callback worker
-    /// (src/client.cpp:718-733). Called from one of this client's callbacks it
-    /// does not wait: those run after the caller's. Then it lets go of the
-    /// client's threads, which an operation outliving the client does not
-    /// keep, though the search engine does while a client derived from this one
-    /// uses it; the callback thread ends once the monitors and connects on it
+    /// It returns once every `connect()`'s `on_disconnect` for the close, and
+    /// every monitor's last callback, have run, as pvxs runs them during close
+    /// and then syncs its callback worker (src/client.cpp:718-733). A callback
+    /// that blocks holds it only until none has returned for 10 s, which pvxs
+    /// does not bound; that is logged. Called from one of this client's
+    /// callbacks it does not wait: those run after the caller's. Then it lets
+    /// go of the client's threads, which an operation outliving the client does
+    /// not keep, though the search engine does while a client derived from this
+    /// one uses it; the callback thread ends once the monitors and connects on it
     /// have.
     ///
     /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent. Dropping
@@ -1428,7 +1434,12 @@ impl PvaClient {
     /// (src/client.cpp:1390-1393), but without the wait.
     pub fn close(&self) {
         self.inner.close();
-        self.inner.pool.sync_callbacks();
+        if !self.inner.pool.sync_callbacks(STALLED_CALLBACK) {
+            tracing::warn!(
+                "PVA client closed with a callback still running: none returned for {} s",
+                STALLED_CALLBACK.as_secs()
+            );
+        }
         self.inner.release_threads();
     }
 
@@ -3836,6 +3847,68 @@ mod tests {
             );
         }
         releaser.join().unwrap();
+    }
+
+    /// `close()` returns behind a monitor's last callback, also when it starts
+    /// while an earlier one runs, before the monitor waits for its updates, and
+    /// when that one has itself closed the client.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn close_returns_behind_a_monitors_last_callback() {
+        use crate::client_native::ops_v2::MonitorConnEvent as Event;
+        use crate::pvdata::{FieldDesc, ScalarType, Value};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open_value(Value::create_from(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        }))
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("CLOSE:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        for (initialized, closes_itself) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let client = server.client_config();
+            let ended = Arc::new(AtomicBool::new(false));
+            let (up, connected) = tokio::sync::oneshot::channel();
+            let mut up = Some(up);
+            let _handle = client
+                .pvmonitor_handle("CLOSE:PV", |_, _| {}, {
+                    let (client, ended) = (client.clone(), ended.clone());
+                    move |e: Event| {
+                        let last = matches!(e, Event::Disconnected);
+                        if !last {
+                            if initialized != matches!(e, Event::Initialized { .. }) {
+                                return;
+                            }
+                            if closes_itself {
+                                client.close();
+                            }
+                            let _ = up.take().unwrap().send(());
+                        }
+                        // absence-window: the outer close returning while
+                        // this callback runs.
+                        std::thread::sleep(Duration::from_millis(200));
+                        ended.fetch_or(last, Ordering::SeqCst);
+                    }
+                })
+                .await
+                .expect("the monitor starts");
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connected)
+                .await
+                .expect("the monitor never connected")
+                .unwrap();
+            client.close();
+            assert!(
+                ended.load(Ordering::SeqCst),
+                "initialized({initialized}), closes_itself({closes_itself}): \
+                 close() returned before the Disconnected callback"
+            );
+        }
     }
 
     /// `pvget_many` bounds the whole batch by one timeout: GETs against a

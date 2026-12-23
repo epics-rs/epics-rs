@@ -52,7 +52,7 @@ use crate::proto::PvaHeader;
 use crate::pvdata::FieldDesc;
 use crate::pvdata::monitor_squash::{MonitorBody, Squashed, squash_monitor_bodies};
 
-use super::channel::{Channel, ClientThread};
+use super::channel::{Channel, ClientThread, ThreadWork};
 
 /// Offset of the MONITOR body (`changed | value | overrun`) inside an
 /// application frame payload: `ioid` (4) + `subcmd` (1).
@@ -601,10 +601,8 @@ impl DeliveryTask {
         if std::mem::replace(&mut fence.ready.lock().started, true) {
             return;
         }
-        drop(
-            self.thread
-                .spawn(&self.reactor, deliver_ready(Arc::downgrade(fence))),
-        );
+        let task = deliver_ready(Arc::downgrade(fence), self.thread.work());
+        drop(self.thread.spawn_unawaited(&self.reactor, task));
     }
 }
 
@@ -697,11 +695,16 @@ impl DeliveryFence {
     /// One poll of the task: the entries appended so far handed on, then the
     /// task parked, or queued again behind the thread's other tasks when the
     /// reader appended more meanwhile.
-    fn hand_on_once(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>, cx: &mut Context<'_>) {
+    fn hand_on_once(
+        &self,
+        batch: &mut VecDeque<Arc<MonitorBacklog>>,
+        work: &ThreadWork,
+        cx: &mut Context<'_>,
+    ) {
         if self.take(batch, cx).is_pending() {
             return;
         }
-        self.hand_on(batch);
+        self.hand_on(batch, work);
         let mut r = self.ready.lock();
         if r.entries.is_empty() {
             r.parked = Some(cx.waker().clone());
@@ -711,9 +714,10 @@ impl DeliveryFence {
         }
     }
 
-    fn hand_on(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>) {
+    fn hand_on(&self, batch: &mut VecDeque<Arc<MonitorBacklog>>, work: &ThreadWork) {
         for backlog in batch.drain(..) {
             backlog.hand_on();
+            work.callback_returned();
             let handed = self.handed.fetch_add(1, Ordering::SeqCst) + 1;
             if handed >= self.awaited.load(Ordering::SeqCst) {
                 self.awaited.store(u64::MAX, Ordering::SeqCst);
@@ -726,7 +730,7 @@ impl DeliveryFence {
     #[cfg(test)]
     pub(crate) fn hand_on_ready(&self) {
         let mut batch = std::mem::take(&mut self.ready.lock().entries);
-        self.hand_on(&mut batch);
+        self.hand_on(&mut batch, &ThreadWork::default());
     }
 }
 
@@ -739,11 +743,11 @@ impl Drop for DeliveryFence {
     }
 }
 
-async fn deliver_ready(fence: Weak<DeliveryFence>) {
+async fn deliver_ready(fence: Weak<DeliveryFence>, work: Arc<ThreadWork>) {
     let mut batch = VecDeque::new();
     std::future::poll_fn(|cx| match fence.upgrade() {
         Some(f) => {
-            f.hand_on_once(&mut batch, cx);
+            f.hand_on_once(&mut batch, &work, cx);
             Poll::Pending
         }
         None => Poll::Ready(()),
@@ -1307,7 +1311,7 @@ mod tests {
         }
         fence.flush();
         assert!(fence.take(&mut batch, &mut cx).is_ready());
-        fence.hand_on(&mut batch);
+        fence.hand_on(&mut batch, &ThreadWork::default());
         assert_eq!(log.taken(), ["q 100", "q 200", "q 300", "q 400", "q 500"]);
         assert_eq!(q.counters().0, 0);
     }
@@ -1330,7 +1334,7 @@ mod tests {
             sink.push(data(&["a"], (i, 0, 0)));
         }
         assert_eq!(q.counters(), (3, 2, 2));
-        fence.hand_on(&mut batch);
+        fence.hand_on(&mut batch, &ThreadWork::default());
         fence.hand_on_ready();
         assert_eq!(log.taken(), ["q 100", "q 500"]);
     }
@@ -1377,17 +1381,44 @@ mod tests {
             .expect("the other circuit's update is handed on");
         assert_eq!(log.taken(), ["q 200"]);
 
-        let (synced_tx, synced) = tokio::sync::oneshot::channel();
-        let closing = Arc::clone(&pool);
-        std::thread::spawn(move || {
-            closing.sync_callbacks();
-            let _ = synced_tx.send(());
-        });
-        epics_base_rs::runtime::task::timeout(FACT_BUDGET, synced)
-            .await
-            .expect("the close's sync returns")
-            .expect("synced");
+        drop(on.thread.spawn(&on.reactor, async {}));
+        assert!(
+            pool.sync_callbacks(FACT_BUDGET),
+            "the task queued behind the saturated circuit's never ended"
+        );
         drop(refeed.lock().take());
+    }
+
+    /// The close's sync does not give up between two callbacks of one batch,
+    /// however long the batch takes.
+    #[epics_macros_rs::epics_test]
+    async fn the_sync_waits_while_a_batch_is_handed_on() {
+        use super::super::channel::PacedCallbacks;
+
+        struct Slow(Arc<PacedCallbacks>);
+        impl Deliver for Slow {
+            fn deliver(&mut self, _: &Frame) -> bool {
+                self.0.callback();
+                true
+            }
+            fn closed(&mut self) {}
+            fn cancelled(&mut self) {}
+        }
+        let pool = super::super::channel::ConnectionPool::new();
+        let on = DeliveryTask {
+            thread: pool.callbacks().expect("callback thread"),
+            reactor: crate::test_reactor(),
+        };
+        let fence = DeliveryFence::new();
+        let (sink, q) = armed_on(&fence, PacedCallbacks::COUNT, false);
+        for v in 0..PacedCallbacks::COUNT as i32 {
+            sink.push(data(&["a"], (v, 0, 0)));
+        }
+        let paced = PacedCallbacks::new();
+        q.attach(Box::new(Slow(paced.clone())), &on);
+        drop(on.thread.spawn(&on.reactor, fence.point().reached()));
+        paced.sync(&pool, "a batch of updates");
+        assert!(fence.point().is_reached());
     }
 
     /// A fence nothing holds any more ends the task waiting on it.

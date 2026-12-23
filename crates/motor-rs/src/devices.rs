@@ -172,6 +172,15 @@ impl Port {
         Ok(())
     }
 
+    /// The axis a record's user at `addr` reaches: a controller resolves it
+    /// in `getAddress`, `drvMotorAsyn.c` takes `getAddr`'s answer as it is.
+    fn address(&self, addr: i32) -> i32 {
+        match self.driver {
+            PortDriver::Controller => asyn_rs::port::param_list(true, addr),
+            PortDriver::DrvMotorAsyn => addr,
+        }
+    }
+
     /// The slot at `addr`; `None` off a model-3 port's addresses.
     fn slot(&self, addr: i32) -> Option<Arc<AxisSlot>> {
         self.axes.get(usize::try_from(addr).ok()?).cloned()
@@ -545,10 +554,11 @@ enum Taken {
 /// serves the record, with the driver refusing every request.
 fn bind_asyn(out: &str) -> Result<MotorDeviceSupport, Failure> {
     let (port, addr, user_param) = parse_link(out).map_err(Failure::BadLink)?;
-    let entry = lock(ports())
-        .get(&port)
-        .map(|p| (p.driver, p.num_axes, p.slot(addr)));
-    let Some((driver, num_axes, slot)) = entry else {
+    let entry = lock(ports()).get(&port).map(|p| {
+        let axis = p.address(addr);
+        (p.driver, p.num_axes, axis, p.slot(axis))
+    });
+    let Some((driver, num_axes, axis, slot)) = entry else {
         if asyn_rs::registry::get_port(&port).is_some() {
             return Err(Failure::NotMotor {
                 port,
@@ -558,12 +568,12 @@ fn bind_asyn(out: &str) -> Result<MotorDeviceSupport, Failure> {
         }
         return Err(Failure::NoPort(port));
     };
-    let in_range = (0..num_axes).contains(&addr);
+    let in_range = (0..num_axes).contains(&axis);
     match (driver, slot) {
         // An address past numAxes has no slot.
         (PortDriver::Controller, None) => Err(Failure::BadAddress {
             port,
-            addr,
+            addr: axis,
             num_axes,
         }),
         // The record reaches whatever axis holds the address when it sends,
@@ -571,18 +581,18 @@ fn bind_asyn(out: &str) -> Result<MotorDeviceSupport, Failure> {
         (PortDriver::Controller, Some(slot)) => {
             let user = TraceUser::Asyn {
                 port: port.clone(),
-                addr,
+                addr: axis,
             };
-            take(Controller::Port(port), addr)
+            take(Controller::Port(port), axis)
                 .or_else(|_| Ok(slot.attach(user, std::time::Duration::ZERO, None)))
         }
         (PortDriver::DrvMotorAsyn, _) => {
             let user = TraceUser::Model2 {
                 port: port.clone(),
-                addr,
+                addr: axis,
             };
             let missing = MissingAxis::DrvMotorAsyn { invalid: !in_range };
-            take(Controller::Port(port), addr).or_else(|_| {
+            take(Controller::Port(port), axis).or_else(|_| {
                 Ok(MotorDeviceSupport::missing(
                     Arc::new(MotorTrace::with_user(user)),
                     missing,

@@ -4,12 +4,14 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use epics_libcom_rs::cfmt::CFloat;
 
-use crate::error::{CaError, CaResult};
+use crate::error::{CaError, CaResult, eca};
 use crate::server::database::channel_io::{self, ChannelTarget, CreateRefusal, DbAccessChannel};
 use crate::server::database::dbr_delivery::{DeliveryStage, with_live_options};
 use crate::server::database::filters::ChannelCreateError;
+use crate::server::database::{CaClientContext, ClientChannel, ClientFuture, ClientSubscription};
 use crate::server::pv::SubscribeRefused;
 use crate::server::recgbl::EventMask;
+use crate::server::snapshot::Snapshot;
 use crate::types::{DBR_STS_DOUBLE, DbFieldType, dbr_buffer_size, decode_dbr};
 
 mod p4p;
@@ -882,9 +884,10 @@ const ASG_INP_RETRY: std::time::Duration = std::time::Duration::from_secs(10);
 /// was open, and a client that connected while it was shut stayed read-only
 /// after it opened.
 ///
-/// This is that monitor, in-process: one `VALUE | ALARM` subscription per
-/// distinct channel name, each post delivered into the [`AsgState`] of every
-/// input naming it, then [`notify_asg_field_changed`]. That is the signal
+/// This is that monitor: one `VALUE | ALARM` subscription per distinct channel
+/// name, in this database or through the IOC's CA client, each post delivered
+/// into the [`AsgState`] of every input naming it, then
+/// [`notify_asg_field_changed`]. That is the signal
 /// [`AcfCell::store`] already raises, so the CA server's `reeval_access_rights`
 /// and the QSRV grant cache need no new plumbing. Like C's `asComputeAsg` this
 /// re-evaluates every client rather than only the ASGs reading the changed
@@ -979,6 +982,7 @@ fn spawn_asg_inp_watcher(db: &std::sync::Arc<crate::server::database::PvDatabase
                         _ => Wake::Rebuild,
                     },
                     posted = drain_any_asg_inp(&watch.user) => Wake::Values(posted),
+                    never = run_searches(&mut watch.targets) => match never {},
                     () = crate::runtime::task::sleep_background(ASG_INP_RETRY) => Wake::Rebuild,
                 };
                 match wake {
@@ -1017,15 +1021,38 @@ struct InpTarget {
     /// Whether a full subscriber cap has been reported: C's exception arrives
     /// once per `ca_add_event`.
     reported: bool,
+    /// When a missing CA client is reported, `None` once it was. Not at
+    /// once: a program can install the client only after the build that
+    /// starts the watcher.
+    no_client_due: Option<std::time::Instant>,
 }
 
 enum InpChannel {
-    /// Not in the database, or no longer: looked up again at every retry.
+    /// Nowhere yet, or no longer: looked up again at every retry.
     Missing,
     /// `dbChannelCreate` stopped on the filter text and printed so. Nothing
     /// that loads later makes the text parse, so it is not read again.
     Refused,
     Open(InpSubscription),
+    /// To be [`Self::Remote`], or [`Self::Missing`] again without one:
+    /// [`run_searches`] polls it.
+    Searching(ClientFuture<Option<RemoteInp>>),
+    /// Another IOC's, or nobody's: the search goes on until the database
+    /// serves the name itself.
+    Remote {
+        _held: RemoteInp,
+    },
+}
+
+impl InpChannel {
+    fn is_remote(&self) -> bool {
+        matches!(self, Self::Searching(_) | Self::Remote { .. })
+    }
+}
+
+struct RemoteInp {
+    _events: ClientSubscription,
+    _channel: std::sync::Arc<dyn ClientChannel>,
 }
 
 /// `ca_add_event(DBR_STS_DOUBLE, ...)` (`asCa.c:193`) on a channel of this
@@ -1037,17 +1064,18 @@ struct InpSubscription {
 }
 
 impl InpTarget {
-    /// Open the channel and subscribe with `ca_add_event`'s default mask; its
-    /// first event is queued on `user` in the same hold, so no post falls
-    /// between them. False leaves nothing attached: the name is not in the
-    /// database yet, or its subscriber cap is full (which frees again as
-    /// clients disconnect).
+    /// Open the channel and subscribe with `ca_add_event`'s default mask, on
+    /// the CA client where this database does not serve the name
+    /// (`dbContext::createChannel`). True when a record's or PV's first event
+    /// is queued on `user`, in the same hold, so no post falls between them. A
+    /// full subscriber cap frees again as clients disconnect.
     async fn open(
         &mut self,
         db: &crate::server::database::PvDatabase,
         user: &crate::server::event_queue::EventUser,
+        network: &mut Option<CaClientContext>,
         sid: usize,
-        config: &AccessSecurityConfig,
+        config: &std::sync::Arc<AccessSecurityConfig>,
     ) -> bool {
         let channel = match channel_io::channel_create(db, self.name.as_bytes(), None).await {
             Ok(channel) => channel,
@@ -1055,8 +1083,15 @@ impl InpTarget {
                 self.channel = InpChannel::Refused;
                 return false;
             }
-            Err(_) => return false,
+            Err(_) => {
+                if let InpChannel::Missing = self.channel {
+                    let network = network.get_or_insert_with(|| db.ca_client());
+                    self.search(db, network, config);
+                }
+                return false;
+            }
         };
+        self.channel = InpChannel::Missing;
         let (pre, post) = channel.filter_chain().split();
         let added = channel_io::add_event(
             db,
@@ -1093,11 +1128,86 @@ impl InpTarget {
         }
     }
 
-    fn deliver(&self, config: &AccessSecurityConfig, event: InpEvent) {
+    /// Begin the name's search on the IOC's CA client, whose callback delivers
+    /// for itself. Nothing here waits for that client: the policy is served
+    /// first, and the program's one thread may be what waits for it. Without a
+    /// client the name stays [`InpChannel::Missing`].
+    fn search(
+        &mut self,
+        db: &crate::server::database::PvDatabase,
+        network: &CaClientContext,
+        config: &std::sync::Arc<AccessSecurityConfig>,
+    ) {
+        if db.lacks_ca_client() {
+            let due = |at: &mut _| *at <= std::time::Instant::now();
+            if self.no_client_due.take_if(due).is_some() {
+                self.report_no_client();
+            }
+            return;
+        }
+        let (network, config) = (network.clone(), config.clone());
+        let (name, inputs) = (self.name.clone(), self.inputs.clone());
+        self.channel = InpChannel::Searching(Box::pin(async move {
+            let channel = network.create_network(&name).await?;
+            let events = channel
+                .subscribe(
+                    DBR_STS_DOUBLE,
+                    1,
+                    (EventMask::VALUE | EventMask::ALARM).bits(),
+                    Box::new(move |update| {
+                        if let Some(event) = remote_inp_event(&name, update) {
+                            deliver_inp_event(&config, &inputs, event);
+                            notify_asg_field_changed();
+                        }
+                    }),
+                )
+                .await
+                .ok()?;
+            Some(RemoteInp {
+                _events: events,
+                _channel: channel,
+            })
+        }));
+    }
+
+    fn report_no_client(&self) {
         for (asg, index) in &self.inputs {
-            config.deliver_input(asg, *index, event);
+            crate::runtime::log::errlog_vprintf(format_args!(
+                "asCa: ASG({}) INP{}({}) is not in this server, which has no CA client: \
+                 its program must call epics_ca_rs::calink::install_calink_resolver\n",
+                String::from_utf8_lossy(asg),
+                char::from(b'A' + index),
+                self.name,
+            ));
         }
     }
+}
+
+fn deliver_inp_event(config: &AccessSecurityConfig, inputs: &[(Vec<u8>, u8)], event: InpEvent) {
+    for (asg, index) in inputs {
+        config.deliver_input(asg, *index, event);
+    }
+}
+
+/// `asCa.c` `eventCallback` for one callback of the CA client. A lost read
+/// access makes the input bad, as its `ca_read_access` test means to: C returns
+/// at the `ECA_NORDACCESS` rsrv sends for it and keeps the last value.
+fn remote_inp_event(name: &str, update: CaResult<Snapshot>) -> Option<InpEvent> {
+    let status = match update {
+        Ok(snapshot) => {
+            return Some(InpEvent::Reading(InpReading {
+                value: snapshot.value.to_f64()?,
+                severity: crate::server::record::AlarmSeverity::from_u16(snapshot.alarm.severity),
+            }));
+        }
+        Err(CaError::Disconnected) => return Some(InpEvent::Disconnected),
+        Err(e) => e.to_eca_status(crate::error::CaOp::Read),
+    };
+    crate::runtime::log::errlog_vprintf(format_args!(
+        "asCa: eventCallback error {} channel {name}\n",
+        eca::eca_message(status),
+    ));
+    (status == eca::ECA_NORDACCESS).then_some(InpEvent::Disconnected)
 }
 
 impl InpSubscription {
@@ -1139,6 +1249,8 @@ struct InpWatch {
     /// `(ASG, INP index, target)` in `asCaTask`'s add order (`asCa.c:178-200`):
     /// ASGs by name, as `asAsgAdd` keeps them, inputs as the file lists them.
     order: Vec<(Vec<u8>, u8, usize)>,
+    /// The CA client's context, for the names other IOCs serve.
+    network: Option<CaClientContext>,
 }
 
 impl InpWatch {
@@ -1152,6 +1264,7 @@ impl InpWatch {
                     inputs: Vec::new(),
                     channel: InpChannel::Missing,
                     reported: false,
+                    no_client_due: Some(crate::runtime::time::deadline_from_now(ASG_INP_RETRY)),
                 });
                 watch.targets.len() - 1
             });
@@ -1163,29 +1276,36 @@ impl InpWatch {
         watch
     }
 
-    /// Open every channel still missing, then hand each input of those the
-    /// reading its `ca_add_event` delivers first, in `asCaTask` order. True
-    /// when any attached.
+    /// Look up every name this database did not serve, then hand each input of
+    /// those it serves now the reading its `ca_add_event` delivers first, in
+    /// `asCaTask` order. True when any input took one, or lost its remote
+    /// channel.
     async fn attach(
         &mut self,
         db: &crate::server::database::PvDatabase,
-        config: &AccessSecurityConfig,
+        config: &std::sync::Arc<AccessSecurityConfig>,
     ) -> bool {
         let mut fresh = vec![false; self.targets.len()];
+        let mut first = vec![None; self.targets.len()];
         for (ix, target) in self.targets.iter_mut().enumerate() {
-            if matches!(target.channel, InpChannel::Missing) {
-                fresh[ix] = target.open(db, &self.user, ix, config).await;
+            let remote = target.channel.is_remote();
+            if remote || matches!(target.channel, InpChannel::Missing) {
+                fresh[ix] = target
+                    .open(db, &self.user, &mut self.network, ix, config)
+                    .await;
+                if remote && !target.channel.is_remote() {
+                    first[ix] = Some(InpEvent::Disconnected);
+                }
             }
         }
-        if !fresh.contains(&true) {
+        if !fresh.contains(&true) && first.iter().all(Option::is_none) {
             return false;
         }
-        let mut first = vec![None; self.targets.len()];
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         for post in queued_asg_inp(&self.user, &mut cx) {
             match take_inp_event(&mut self.targets, db, post) {
                 Some((ix, event)) if fresh[ix] => first[ix] = Some(event),
-                Some((ix, event)) => self.targets[ix].deliver(config, event),
+                Some((ix, event)) => deliver_inp_event(config, &self.targets[ix].inputs, event),
                 None => {}
             }
         }
@@ -1207,7 +1327,7 @@ impl InpWatch {
     ) {
         for post in posted {
             if let Some((ix, event)) = take_inp_event(&mut self.targets, db, post) {
-                self.targets[ix].deliver(config, event);
+                deliver_inp_event(config, &self.targets[ix].inputs, event);
             }
         }
     }
@@ -1284,6 +1404,23 @@ async fn drain_any_asg_inp(
         } else {
             std::task::Poll::Ready(posted)
         }
+    })
+    .await
+}
+
+/// Run the searches [`InpTarget::search`] began. Never resolves: what a remote
+/// channel delivers is signalled by its callback.
+async fn run_searches(targets: &mut [InpTarget]) -> std::convert::Infallible {
+    std::future::poll_fn(|cx| {
+        for target in &mut *targets {
+            if let InpChannel::Searching(search) = &mut target.channel
+                && let std::task::Poll::Ready(found) = search.as_mut().poll(cx)
+            {
+                let remote = |held| InpChannel::Remote { _held: held };
+                target.channel = found.map_or(InpChannel::Missing, remote);
+            }
+        }
+        std::task::Poll::Pending
     })
     .await
 }
@@ -7090,10 +7227,10 @@ ASG(LOCKED)
             .unwrap();
             db.get_record(name).unwrap().write().common.sevr = sevr;
         }
-        let cfg = parse_acf(acf).unwrap();
+        let cfg = Arc::new(parse_acf(acf).unwrap());
         InpWatch::of(&cfg).attach(&db, &cfg).await;
         let dump = String::from_utf8(cfg.dump_rules(None)).unwrap();
-        let cell = crate::server::access_security::new_acf_cell(Some(cfg));
+        let cell = AcfCell::holding(Some(cfg), None);
         let asg_resolver: AsgAslResolver =
             Arc::new(|_name| Box::pin(async { ("DEFAULT".to_string(), 0u8) }));
         let gate = AccessGate::required(cell, asg_resolver);
@@ -7516,9 +7653,14 @@ ASG(G) {
 #[cfg(test)]
 mod as_ca_task_tests {
     use super::*;
-    use crate::server::database::PvDatabase;
+    use crate::error::eca;
+    use crate::server::database::{
+        CaClientService, ClientChannel, ClientSubscription, Connection, GetSlot, InProcessEvents,
+        IssuedGet, LinkRef, LinkSet, PutCompletion, PvDatabase,
+    };
     use crate::server::record::Record as _;
     use crate::server::records::ai::AiRecord;
+    use crate::server::snapshot::Snapshot;
     use crate::types::EpicsValue;
     use std::sync::Arc;
 
@@ -7546,10 +7688,14 @@ mod as_ca_task_tests {
     }
 
     async fn add_rv(db: &PvDatabase, value: f64) {
-        db.add_record("rv", Box::new(AiRecord::new(value)))
+        add_processed(db, "rv", value).await;
+    }
+
+    async fn add_processed(db: &PvDatabase, name: &str, value: f64) {
+        db.add_record(name, Box::new(AiRecord::new(value)))
             .await
             .unwrap();
-        db.put_record_field_from_ca("rv", "VAL", EpicsValue::Double(value))
+        db.put_record_field_from_ca(name, "VAL", EpicsValue::Double(value))
             .await
             .unwrap();
     }
@@ -7975,6 +8121,7 @@ mod as_ca_task_tests {
             let cfg =
                 parse_acf(r#"ASG(DEFAULT) { INPA(a1) INPA(a2) RULE(1,READ) { CALC("A>1") } }"#)
                     .unwrap();
+            let cfg = Arc::new(cfg);
             let mut watch = InpWatch::of(&cfg);
             assert!(watch.attach(&db, &cfg).await);
             for name in [first, second] {
@@ -7997,6 +8144,7 @@ mod as_ca_task_tests {
     async fn a_rebuild_that_opens_nothing_leaves_the_posts_queued() {
         let db = rv_db(1.0).await;
         let cfg = parse_acf(r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#).unwrap();
+        let cfg = Arc::new(cfg);
         let mut watch = InpWatch::of(&cfg);
         assert!(watch.attach(&db, &cfg).await);
         db.put_record_field_from_ca("rv", "VAL", EpicsValue::Double(7.0))
@@ -8005,6 +8153,406 @@ mod as_ca_task_tests {
         assert!(!watch.attach(&db, &cfg).await);
         let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
         assert_ne!(queued_asg_inp(&watch.user, &mut cx).len(), 0);
+    }
+
+    type Monitor = Box<dyn Fn(CaResult<Snapshot>) + Send + Sync>;
+
+    /// The PVs of other IOCs: `ca_create_channel`'s names, and the monitor on
+    /// each channel that is still open.
+    #[derive(Clone, Default)]
+    struct OtherIocs(Arc<parking_lot::Mutex<(Vec<String>, HashMap<String, Monitor>)>>);
+
+    impl OtherIocs {
+        fn opened(&self) -> Vec<String> {
+            self.0.lock().0.clone()
+        }
+
+        fn monitored(&self, name: &str) -> bool {
+            self.0.lock().1.contains_key(name)
+        }
+
+        async fn wait_monitored(&self, name: &str) {
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !self.monitored(name) {
+                assert!(std::time::Instant::now() < deadline, "no search for {name}");
+                crate::runtime::task::sleep_background(std::time::Duration::from_millis(10)).await;
+            }
+        }
+
+        fn post(&self, name: &str, update: CaResult<Snapshot>) {
+            self.0.lock().1[name](update);
+        }
+    }
+
+    fn far(value: f64, severity: u16) -> CaResult<Snapshot> {
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        Ok(Snapshot::new(EpicsValue::Double(value), 0, severity, at))
+    }
+
+    struct FarChannel {
+        name: String,
+        iocs: OtherIocs,
+    }
+
+    struct FarMonitor(String, OtherIocs);
+
+    impl Drop for FarMonitor {
+        fn drop(&mut self) {
+            self.1.0.lock().1.remove(&self.0);
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ClientChannel for FarChannel {
+        fn native_type(&self) -> Option<DbFieldType> {
+            None
+        }
+
+        fn element_count(&self) -> Option<u32> {
+            None
+        }
+
+        fn access(&self) -> (bool, bool) {
+            (false, false)
+        }
+
+        fn subscribe_connection(
+            &self,
+            _: Box<dyn Fn(Connection) + Send + Sync>,
+        ) -> Result<ClientSubscription, String> {
+            unreachable!()
+        }
+
+        async fn issue_get<'s>(&self, _: u16, _: u32, _: &'s mut GetSlot) -> IssuedGet<'s> {
+            unreachable!()
+        }
+
+        async fn subscribe(
+            &self,
+            dbr_type: u16,
+            count: u32,
+            mask: u16,
+            monitor: Monitor,
+        ) -> Result<ClientSubscription, String> {
+            assert_eq!((dbr_type, count, mask), (DBR_STS_DOUBLE, 1, 5));
+            self.iocs.0.lock().1.insert(self.name.clone(), monitor);
+            let held = FarMonitor(self.name.clone(), self.iocs.clone());
+            Ok(ClientSubscription::new(held))
+        }
+
+        async fn put(&self, _: EpicsValue, _: bool) -> Result<Option<PutCompletion>, String> {
+            unreachable!()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl CaClientService for OtherIocs {
+        async fn create_channel(
+            &self,
+            name: &[u8],
+            _: &InProcessEvents,
+        ) -> Option<Arc<dyn ClientChannel>> {
+            let name = String::from_utf8(name.to_vec()).unwrap();
+            self.0.lock().0.push(name.clone());
+            let iocs = self.clone();
+            Some(Arc::new(FarChannel { name, iocs }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for OtherIocs {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+
+        fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    fn poll_searches(watch: &mut InpWatch) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let run = std::pin::pin!(run_searches(&mut watch.targets));
+        assert!(run.poll(&mut cx).is_pending());
+    }
+
+    /// The CA client of `iocs`, which has started once `started` has permits.
+    #[derive(Clone)]
+    struct StartingClient {
+        iocs: OtherIocs,
+        started: Arc<tokio::sync::Semaphore>,
+    }
+
+    #[async_trait::async_trait]
+    impl CaClientService for StartingClient {
+        async fn create_channel(
+            &self,
+            name: &[u8],
+            events: &InProcessEvents,
+        ) -> Option<Arc<dyn ClientChannel>> {
+            let _started = self.started.acquire().await.unwrap();
+            self.iocs.create_channel(name, events).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LinkSet for StartingClient {
+        fn is_connected(&self, _: LinkRef<'_>) -> bool {
+            false
+        }
+
+        async fn get_value(&self, _: LinkRef<'_>) -> Option<EpicsValue> {
+            None
+        }
+
+        fn ca_client_service(&self) -> Option<Arc<dyn CaClientService>> {
+            Some(Arc::new(self.clone()))
+        }
+    }
+
+    /// `asCaStart` waits for the `ca_create_channel` calls, not for a channel:
+    /// the policy is in force with its remote inputs bad, and local ones run,
+    /// while the CA client still starts.
+    #[epics_macros_rs::epics_test]
+    async fn a_policy_is_served_while_the_ca_client_starts() {
+        let db = rv_db(5.0).await;
+        let iocs = OtherIocs::default();
+        let started = Arc::new(tokio::sync::Semaphore::new(0));
+        let client = StartingClient {
+            iocs: iocs.clone(),
+            started: started.clone(),
+        };
+        db.register_link_set("ca", Arc::new(client)).await;
+        let cell = serve_acf(&db, None);
+        let acf = r#"ASG(DEFAULT) { INPA(rv) INPB(late) INPC(far)
+            RULE(1,READ) { CALC("A>1") } RULE(1,WRITE) { CALC("C>1") } }"#;
+        let install = cell.install_async(parse_acf(acf).unwrap());
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, install)
+            .await
+            .expect("the ACF waited for the CA client");
+        let level = || {
+            let cfg = cell.load_full().unwrap();
+            cfg.check_access("DEFAULT", "host", "user")
+        };
+        wait_state(&cell, |s| s.bad(0b111) == 0b110 && s.value(0) == 5.0).await;
+        assert_eq!(level(), AccessLevel::Read);
+
+        add_processed(&db, "late", 9.0).await;
+        notify_asg_field_changed();
+        wait_state(&cell, |s| s.bad(0b111) == 0b100 && s.value(1) == 9.0).await;
+
+        started.add_permits(1);
+        iocs.wait_monitored("far").await;
+        assert_eq!(iocs.opened(), ["far"], "a search for a name found here");
+        iocs.post("far", far(5.0, 0));
+        assert_eq!(level(), AccessLevel::ReadWrite);
+    }
+
+    /// `acf` in force on `db`, whose CA client reaches the returned IOCs.
+    async fn served_beside_others(db: &Arc<PvDatabase>, acf: &str) -> (AcfCell, OtherIocs) {
+        let iocs = OtherIocs::default();
+        db.register_link_set("ca", Arc::new(iocs.clone())).await;
+        let cell = serve_acf(db, None);
+        let served = cell.install_async(parse_acf(acf).unwrap());
+        crate::runtime::task::timeout(fact_budget::FACT_BUDGET, served)
+            .await
+            .expect("the ACF waited for another IOC");
+        (cell, iocs)
+    }
+
+    /// `asCa.c:149-151` and `connectCallback`, for a name another IOC serves:
+    /// the input is bad until its first good reading, bad again by an INVALID
+    /// one, a disconnect or a lost read access, and as it was on any other
+    /// failed update.
+    #[epics_macros_rs::epics_test]
+    async fn an_input_of_another_ioc_is_read_through_the_ca_client() {
+        let db = Arc::new(PvDatabase::new());
+        let acf = r#"ASG(DEFAULT) { INPA("far:permit") RULE(1,READ) { CALC("A>1") } }"#;
+        let (cell, iocs) = served_beside_others(&db, acf).await;
+        iocs.wait_monitored("far:permit").await;
+        assert_eq!(iocs.opened(), ["far:permit"]);
+        let read = || {
+            let state = cell.load_full().unwrap().asg[b"DEFAULT".as_slice()].state();
+            (state.bad(1) == 0, state.value(0), state.result(0))
+        };
+        assert_eq!(read(), (false, 0.0, false));
+
+        let failed = |status| Err(CaError::ServerError(status));
+        for (what, update, want) in [
+            ("connected", far(5.0, 0), (true, 5.0, true)),
+            ("MAJOR", far(6.0, 2), (true, 6.0, true)),
+            ("INVALID", far(7.0, 3), (false, 6.0, true)),
+            ("good again", far(0.0, 0), (true, 0.0, false)),
+            (
+                "disconnected",
+                Err(CaError::Disconnected),
+                (false, 0.0, false),
+            ),
+            ("reconnected", far(8.0, 0), (true, 8.0, true)),
+            ("a failed get", failed(eca::ECA_GETFAIL), (true, 8.0, true)),
+            (
+                "no read access",
+                failed(eca::ECA_NORDACCESS),
+                (false, 8.0, true),
+            ),
+        ] {
+            iocs.post("far:permit", update);
+            assert_eq!(read(), want, "{what}");
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_post_of_another_ioc_signals_the_change() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let db = Arc::new(PvDatabase::new());
+        let acf = r#"ASG(DEFAULT) { INPA("far:permit") RULE(1,READ) { CALC("A>1") } }"#;
+        let (_cell, iocs) = served_beside_others(&db, acf).await;
+        iocs.wait_monitored("far:permit").await;
+        for (update, signals) in [
+            (far(5.0, 0), 1),
+            (Err(CaError::ServerError(eca::ECA_GETFAIL)), 0),
+            (Err(CaError::Disconnected), 1),
+        ] {
+            let before = asg_change_generation();
+            iocs.post("far:permit", update);
+            assert_eq!(asg_change_generation() - before, signals);
+        }
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_name_of_another_ioc_has_one_channel_for_all_its_inputs() {
+        let db = Arc::new(PvDatabase::new());
+        let acf = r#"ASG(DEFAULT) { INPA(far) } ASG(B) { INPC(far) INPD(other) }"#;
+        let (cell, iocs) = served_beside_others(&db, acf).await;
+        iocs.wait_monitored("other").await;
+        assert_eq!(iocs.opened(), ["far", "other"]);
+        iocs.post("far", far(5.0, 0));
+        let cfg = cell.load_full().unwrap();
+        assert_eq!(cfg.asg[b"DEFAULT".as_slice()].inp_bad(), 0);
+        assert_eq!(cfg.asg[b"B".as_slice()].inp_bad(), 1 << 3);
+    }
+
+    /// What the database serves is its own, readable or not: a filter that
+    /// does not parse, or a record out of subscribers, is no search.
+    #[epics_macros_rs::epics_test]
+    async fn an_input_of_this_ioc_opens_no_channel() {
+        let db = rv_db(5.0).await;
+        db.add_record("full", Box::new(AiRecord::new(5.0)))
+            .await
+            .unwrap();
+        let full = db.get_record("full").unwrap();
+        let _held: Vec<_> = (1..)
+            .map_while(|sid| {
+                let mut full = full.write();
+                full.add_subscriber("VAL", sid, DbFieldType::Double, 1).ok()
+            })
+            .collect();
+        let acf = r#"ASG(DEFAULT) { INPA(rv) INPB("rv.{dbnd:") INPC(full) INPD(far) }"#;
+        let (cell, iocs) = served_beside_others(&db, acf).await;
+        let bad = cell.load_full().unwrap().asg[b"DEFAULT".as_slice()].inp_bad();
+        assert_eq!(bad, 0b1110);
+        iocs.wait_monitored("far").await;
+        assert_eq!(iocs.opened(), ["far"]);
+    }
+
+    /// `dbContext::createChannel` tries the database first.
+    #[epics_macros_rs::epics_test]
+    async fn a_record_loaded_later_takes_its_input_from_the_network() {
+        let db = Arc::new(PvDatabase::new());
+        let acf = r#"ASG(DEFAULT) { INPA(rv) RULE(1,READ) { CALC("A>1") } }"#;
+        let (cell, iocs) = served_beside_others(&db, acf).await;
+        iocs.wait_monitored("rv").await;
+        iocs.post("rv", far(5.0, 0));
+
+        add_rv(&db, 9.0).await;
+        notify_asg_field_changed();
+        wait_state(&cell, |s| s.bad(1) == 0 && s.value(0) == 9.0).await;
+        assert!(!iocs.monitored("rv"));
+
+        assert!(db.remove_record("rv").await);
+        wait_state(&cell, |s| s.bad(1) == 1).await;
+        notify_asg_field_changed();
+        iocs.wait_monitored("rv").await;
+        iocs.post("rv", far(6.0, 0));
+        wait_state(&cell, |s| s.bad(1) == 0 && s.value(0) == 6.0).await;
+    }
+
+    /// The network's last value is not left standing for a record that cannot
+    /// be read.
+    #[epics_macros_rs::epics_test]
+    async fn a_record_loaded_later_and_unreadable_leaves_its_input_bad() {
+        let db = Arc::new(PvDatabase::new());
+        let iocs = OtherIocs::default();
+        db.register_link_set("ca", Arc::new(iocs.clone())).await;
+        let link = "rv.{dbnd:";
+        let cfg = Arc::new(parse_acf(r#"ASG(DEFAULT) { INPA("rv.{dbnd:") }"#).unwrap());
+        let mut watch = InpWatch::of(&cfg);
+        assert!(!watch.attach(&db, &cfg).await);
+        poll_searches(&mut watch);
+        iocs.post(link, far(5.0, 0));
+        assert_eq!(cfg.asg[b"DEFAULT".as_slice()].inp_bad(), 0);
+
+        add_rv(&db, 9.0).await;
+        assert!(watch.attach(&db, &cfg).await);
+        assert_eq!(cfg.asg[b"DEFAULT".as_slice()].inp_bad(), 1);
+        assert!(!iocs.monitored(link));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_server_without_a_ca_client_is_told_once_per_remote_input() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use crate::runtime::log::{errlog_add_listener, errlog_flush, errlog_remove_listener};
+        let heard = Arc::new(parking_lot::Mutex::new(String::new()));
+        let sink = heard.clone();
+        let listener = errlog_add_listener(move |m| sink.lock().push_str(m));
+        let acf = r#"ASG(DEFAULT) { INPA(far) INPB(rv) } ASG(G) { INPC(far) INPD(other) }"#;
+        let cfg = Arc::new(parse_acf(acf).unwrap());
+        let look = async |watch: &mut InpWatch, db: &Arc<PvDatabase>, due: bool| {
+            for target in watch.targets.iter_mut().filter(|_| due) {
+                if let Some(at) = &mut target.no_client_due {
+                    *at = std::time::Instant::now();
+                }
+            }
+            watch.attach(db, &cfg).await;
+            poll_searches(watch);
+            errlog_flush();
+            let said = std::mem::take(&mut *heard.lock());
+            let inputs = said.lines().map(|line| {
+                assert!(line.contains("calink::install_calink_resolver"), "{line}");
+                line.split(" is not").next().unwrap().to_owned()
+            });
+            inputs.collect::<Vec<_>>()
+        };
+
+        let db = rv_db(1.0).await;
+        let mut watch = InpWatch::of(&cfg);
+        assert_eq!(look(&mut watch, &db, false).await, [""; 0]);
+        let want = [
+            "asCa: ASG(DEFAULT) INPA(far)",
+            "asCa: ASG(G) INPC(far)",
+            "asCa: ASG(G) INPD(other)",
+        ];
+        assert_eq!(look(&mut watch, &db, true).await, want);
+        assert_eq!(look(&mut watch, &db, true).await, [""; 0]);
+
+        let iocs = OtherIocs::default();
+        db.register_link_set("ca", Arc::new(iocs.clone())).await;
+        assert_eq!(look(&mut watch, &db, true).await, [""; 0]);
+        assert_eq!(iocs.opened(), ["far", "other"]);
+
+        let isolated = rv_db(1.0).await;
+        isolated.ca_link_isolate();
+        let mut watch = InpWatch::of(&cfg);
+        assert_eq!(look(&mut watch, &isolated, true).await, [""; 0]);
+        errlog_remove_listener(listener);
     }
 
     /// `asComputeAsgPvt` passes the rule's previous result as `VAL`

@@ -2658,6 +2658,10 @@ impl PvDatabase {
         self.inner.ca_links.isolate();
     }
 
+    pub(crate) fn lacks_ca_client(&self) -> bool {
+        self.inner.ca_links.lacks_client()
+    }
+
     /// C `dbCaShutdown` (`dbCa.c:311-320`), from `iocShutdown` before
     /// `initHookAfterStopLinks`: the `dbCaLink` worker drains and is joined.
     pub(crate) fn ca_link_shutdown(&self) {

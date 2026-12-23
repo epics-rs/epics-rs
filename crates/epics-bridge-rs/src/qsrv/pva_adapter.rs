@@ -90,6 +90,9 @@ pub struct QsrvPvStore {
     /// evicted on `notify_channel_close`, which the wire layer fires
     /// for explicit DESTROY_CHANNEL and on connection teardown alike.
     channel_cache: ChannelCache,
+    openings: Arc<epics_pva_rs::server::Openings>,
+    /// [`BridgeProvider::read_gate`].
+    gate: epics_base_rs::server::access_security::AccessGate,
 }
 
 /// See [`QsrvPvStore::channel_cache`].
@@ -113,13 +116,13 @@ async fn cached_channel(
     ctx: &epics_pva_rs::server_native::source::ChannelContext,
 ) -> crate::BridgeResult<Arc<super::group::GroupChannel>> {
     let generation = provider.group_generation();
-    if let Some(hit) = cache
+    let hit = cache
         .lock()
         .get(&ctx.peer)
         .and_then(|m| m.get(name))
-        .filter(|e| Arc::ptr_eq(&e.creds, &ctx.creds) && e.generation == generation)
-        .map(|e| e.channel.clone())
-    {
+        .filter(|e| e.generation == generation && Arc::ptr_eq(&e.creds, &ctx.creds))
+        .map(|e| e.channel.clone());
+    if let Some(hit) = hit {
         return Ok(hit);
     }
     let channel = Arc::new(
@@ -145,6 +148,8 @@ impl QsrvPvStore {
     ) -> Self {
         Self {
             reactor,
+            openings: epics_pva_rs::server::Openings::watching(provider.database()),
+            gate: provider.read_gate(),
             provider,
             channel_cache: Arc::new(parking_lot::Mutex::new(HashMap::new())),
         }
@@ -226,24 +231,22 @@ async fn read_marks(
     Some(super::pvif::narrow_enum_value_leaves(paths, root))
 }
 
-/// resolve a started monitor for a read-authorized PV.
+/// resolve a started monitor for a read-authorized PV, and the group it serves.
 /// Factored out of `subscribe_checked` so `subscribe_checked_opts_marked`
 /// (which carries the `+trigger` marked set to the wire) reuses the
 /// exact same channel / DBE / queue-depth resolution.
 async fn open_monitor(
     provider: Arc<BridgeProvider>,
+    cache: ChannelCache,
     checked: epics_pva_rs::server_native::source::AccessChecked,
     ctx: epics_pva_rs::server_native::source::ChannelContext,
     opts: epics_pva_rs::server_native::MonitorOptions,
-) -> Option<super::group::GroupMonitor> {
+) -> Option<(Arc<super::group::GroupChannel>, super::group::GroupMonitor)> {
     if !checked.allows_read() {
         return None;
     }
     let name = checked.pv_name().clone();
-    let group = provider
-        .create_group_channel_with_creds(name.as_bytes(), ctx_to_creds(&ctx))
-        .await
-        .ok()?;
+    let group = cached_channel(&provider, &cache, &name, &ctx).await.ok()?;
     // R10-33: the negotiated monitor queue limit is the SERVER's, not a
     // second reading of the pvRequest. pvxs `GroupSource::onSubscribe` asks
     // the subscription control what depth it actually got
@@ -271,7 +274,7 @@ async fn open_monitor(
         }
         return None;
     }
-    Some(monitor)
+    Some((group, monitor))
 }
 
 /// Spawn the forward task that drains a started DB/group monitor's
@@ -331,6 +334,53 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
     // `_checked` overrides so every wire op runs against the
     // ACF policy with the correct user/host.
 
+    /// The channel ends with the name of any of the group's members: a monitor
+    /// holds the members' records, a GET and a PUT find them by name.
+    fn notify_channel_open(
+        &self,
+        name: &[u8],
+        _ctx: &epics_pva_rs::server_native::source::ChannelContext,
+        channel: &epics_pva_rs::server_native::ChannelControl,
+    ) {
+        if let Some(def) = self.provider.servable_group(name) {
+            let db = self.provider.database();
+            self.openings.open(db, def.channel_names(), channel);
+        }
+    }
+
+    fn access(&self) -> &epics_base_rs::server::access_security::AccessGate {
+        &self.gate
+    }
+
+    async fn revalidate_read(
+        &self,
+        pv_name: &[u8],
+        ctx: epics_pva_rs::server_native::source::ChannelContext,
+    ) -> Option<epics_pva_rs::server_native::source::AccessChecked> {
+        let creds = ctx_to_creds(&ctx);
+        // Not cached: the channel may have closed meanwhile.
+        let group = self
+            .provider
+            .create_group_channel_with_creds(pv_name, creds.clone())
+            .await
+            .ok()?;
+        if !group.may_read().await {
+            return None;
+        }
+        let checked = self
+            .gate
+            .check_with_roles(
+                RecordName::from(pv_name),
+                &creds.host,
+                &creds.user,
+                &creds.roles,
+                &creds.method,
+                &creds.authority,
+            )
+            .await;
+        Some(checked)
+    }
+
     /// Evict this peer's cached resolution of `name` (see the private
     /// `QsrvPvStore::channel_cache` field docs). The wire layer fires
     /// this once per opened channel, for explicit DESTROY_CHANNEL and
@@ -340,8 +390,9 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
         &self,
         name: &[u8],
         ctx: &epics_pva_rs::server_native::source::ChannelContext,
-        _channel: &epics_pva_rs::server_native::ChannelControl,
+        channel: &epics_pva_rs::server_native::ChannelControl,
     ) {
+        self.openings.close(channel);
         let mut cache = self.channel_cache.lock();
         if let Some(by_name) = cache.get_mut(&ctx.peer) {
             by_name.remove(name);
@@ -599,6 +650,7 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
     ) -> impl std::future::Future<Output = Option<MonitorStream<PvField>>> + Send {
         let provider = self.provider.clone();
         let reactor = self.reactor.clone();
+        let cache = self.channel_cache.clone();
         async move {
             // Legacy cooked path: plain `PvField`s, no marked set. The
             // PVA layer's `subscribe_checked_opts_marked` (below) is what
@@ -606,8 +658,9 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
             // No `MonitorOptions` on this legacy entry — nothing was
             // negotiated, so the source sees the per-op defaults (pvxs
             // `MonitorOp::limit = 4u`).
-            let mut monitor = open_monitor(
+            let (_, mut monitor) = open_monitor(
                 provider,
+                cache,
                 checked,
                 ctx,
                 epics_pva_rs::server_native::MonitorOptions::default(),
@@ -659,8 +712,9 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
     > + Send {
         let provider = self.provider.clone();
         let reactor = self.reactor.clone();
+        let cache = self.channel_cache.clone();
         async move {
-            let monitor = open_monitor(provider, checked, ctx, opts).await?;
+            let (_, monitor) = open_monitor(provider, cache, checked, ctx, opts).await?;
             Some(spawn_db_monitor_updates(&reactor, monitor).into())
         }
     }
@@ -685,9 +739,10 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
     > + Send {
         let provider = self.provider.clone();
         let provider_seed = self.provider.clone();
+        let cache = self.channel_cache.clone();
         async move {
-            let Some(mut monitor) =
-                open_monitor(provider, checked.clone(), ctx.clone(), opts).await
+            let Some((group, mut monitor)) =
+                open_monitor(provider, cache, checked.clone(), ctx.clone(), opts).await
             else {
                 return Ok(None);
             };
@@ -742,12 +797,17 @@ impl epics_pva_rs::server_native::ChannelSource for QsrvPvStore {
                     }
                 }
             });
+            let judge = epics_pva_rs::server_native::source::ReadJudge::new(move || {
+                let group = group.clone();
+                async move { group.may_read().await }
+            });
             Ok(Some(
                 epics_pva_rs::server_native::source::SubscriptionSeed {
                     initial,
                     updates: epics_pva_rs::server_native::source::MonitorStream::Ring(updates),
                     on_start: Some(gate),
                     rights: epics_pva_rs::server_native::source::RightsChanges::Polled,
+                    judge: Some(judge),
                 },
             ))
         }
@@ -1227,7 +1287,8 @@ async fn serve_ca_pva_qsrv(
 /// Source order matches pvxs `GroupConfigProcessor`:
 ///
 ///  1. DB `info(Q:group, ...)` records (`loadConfigFromDb`) — every record
-///     carrying the tag contributes its group definition.
+///     carrying the tag contributes its group definition, record type by
+///     record type.
 ///  2. Queued `dbLoadGroup` files (`loadConfigFiles`) — drained from the
 ///     base startup queue ([`epics_base_rs::server::ioc_app::take_group_load_requests`]) in st.cmd order,
 ///     followed by `extra` (the caller-supplied requests described on
@@ -1239,21 +1300,21 @@ async fn serve_ca_pva_qsrv(
 ///  3. `process_groups()` — validate/resolve trigger references
 ///     (`resolveTriggerReferences` / `createGroups`).
 ///
-/// Cross-source duplicate fields collapse first-wins inside the provider's
-/// field-keyed merge, matching pvxs `fieldConfigMap` accumulation. A bad
-/// info tag warns and is skipped, an unreadable file prints pvxs's
-/// `Error opening` line and is skipped; a group file that
-/// does not parse aborts, as pvxs's throw out of its noexcept hook does.
+/// A key two sources give keeps the later value, as pvxs `fieldConfigMap`. A bad
+/// info tag warns and is skipped, a file that cannot be read, or one of
+/// `extra` that cannot be opened, prints pvxs's line and is skipped; a group
+/// file that does not parse aborts, as pvxs's throw out of its noexcept hook does.
 async fn load_qsrv_groups(
     provider: &Arc<BridgeProvider>,
     db: &Arc<epics_base_rs::server::database::PvDatabase>,
     extra: &[epics_base_rs::server::ioc_app::GroupLoadRequest],
 ) {
-    use epics_base_rs::server::ioc_app::take_group_load_requests;
+    use epics_base_rs::server::ioc_app::{GroupLoadRequest, take_group_load_requests};
 
     // 1. DB info(Q:group) records (pvxs loadConfigFromDb).
     let tags: Vec<(RecordName, String)> = db
-        .all_record_names()
+        .iterate_record_names()
+        .await
         .into_iter()
         .filter_map(|name| {
             let json = db
@@ -1276,16 +1337,23 @@ async fn load_qsrv_groups(
     //    then the caller's own requests. Exactly one of the two lists is
     //    non-empty in practice — the queue on a host with an iocsh, `extra`
     //    on the target without one — so the concatenation order is not a
-    //    behaviour choice, it just keeps one loop over one request type.
-    for req in take_group_load_requests().iter().chain(extra) {
-        match super::iocsh::apply_group_file(provider, &req.filename, &req.macros) {
+    //    behaviour choice, it just keeps one loop. The command opened the
+    //    queued files; the caller's are opened here.
+    let queued = take_group_load_requests().into_iter().map(Ok);
+    for file in queued.chain(extra.iter().map(GroupLoadRequest::open)) {
+        let read = file.and_then(|file| Ok((file.request.clone(), file.read()?)));
+        let (request, text) = match read {
+            Ok(read) => read,
+            Err(line) => {
+                epics_base_rs::stderr_println!("{line}");
+                continue;
+            }
+        };
+        match super::iocsh::apply_group_file(provider, &request, &text) {
             Ok(total) => {
-                tracing::debug!(file = %req.filename, "qsrv: dbLoadGroup loaded ({total} groups total)");
+                tracing::debug!(file = %request.filename, "qsrv: dbLoadGroup loaded ({total} groups total)");
             }
-            Err(super::iocsh::GroupFileError::Open(line)) => {
-                epics_base_rs::stderr_println!("{line}")
-            }
-            Err(super::iocsh::GroupFileError::Parse(what)) => {
+            Err(what) => {
                 // libstdc++'s verbose terminate handler framing pvxs's throw.
                 epics_base_rs::stderr_println!(
                     "terminate called after throwing an instance of 'std::runtime_error'\n  what():  {what}"
@@ -2806,6 +2874,151 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// Of two sources of a key the later wins: tags go by the name of the
+    /// record type, then in load order, and a group file comes after them.
+    #[epics_base_rs::epics_test]
+    async fn group_sources_are_read_type_by_type_then_the_files() {
+        // The dbLoadGroup queue is the process's one.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::ioc_app::GroupLoadRequest;
+        use epics_base_rs::server::records::{ai::AiRecord, bo::BoRecord};
+
+        let db = Arc::new(PvDatabase::new());
+        let tag = |name: &str, field: &str| {
+            let json = format!(r#"{{"G": {{"{field}": {{"+channel": "VAL"}}}}}}"#);
+            let rec = db.get_record(name).unwrap();
+            rec.write().set_info("Q:group", json);
+        };
+        db.add_record("OT:bo", Box::new(BoRecord::new(0)))
+            .await
+            .unwrap();
+        for name in ["OT:z", "OT:a", "OT:f"] {
+            db.add_record(name, Box::new(AiRecord::new(0.0)))
+                .await
+                .unwrap();
+        }
+        tag("OT:bo", "types");
+        tag("OT:z", "types");
+        tag("OT:a", "loaded");
+        tag("OT:f", "loaded");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("over.json");
+        std::fs::write(&path, r#"{"G": {"loaded": {"+putorder": 7}}}"#).unwrap();
+        let file = GroupLoadRequest {
+            filename: path.to_str().unwrap().into(),
+            macros: String::new(),
+        };
+
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        load_qsrv_groups(&provider, &db, &[file]).await;
+        let members: Vec<_> = provider.groups()["G"]
+            .members
+            .iter()
+            .map(|m| (m.field_name.clone(), m.channel.clone(), m.put_order))
+            .collect();
+        assert_eq!(
+            members,
+            [
+                ("types".into(), b"OT:bo.VAL".to_vec(), None),
+                ("loaded".into(), b"OT:f.VAL".to_vec(), Some(7)),
+            ]
+        );
+    }
+
+    /// What `iocInit` serves is what the file each `dbLoadGroup` opened holds
+    /// by then, whatever became of its name. A relative name after a `cd` is
+    /// the case of the name that is gone.
+    #[epics_base_rs::epics_test]
+    async fn a_queued_group_file_is_the_one_its_command_opened() {
+        // The dbLoadGroup queue is the process's one.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::ioc_app::db_load_group_startup_command;
+        use epics_base_rs::server::iocsh::IocShell;
+
+        let dir = tempfile::tempdir().unwrap();
+        let write = |file: &str, group: &str| {
+            let json = format!(r#"C */ "{group}": {{ "a": {{ "+channel": "X.VAL" }} }} }}"#);
+            let bytes = [b"{ /* 5 \xb0", json.as_bytes()].concat();
+            std::fs::write(dir.path().join(file), bytes).unwrap();
+        };
+        write("gone.json", "Q:GONE");
+        write("rewritten.json", "Q:FIRST");
+        write("again.json", "Q:STALE");
+        write("replaced.json", "Q:OLD");
+        std::fs::create_dir(dir.path().join("directory.json")).unwrap();
+
+        let db = Arc::new(PvDatabase::new());
+        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
+        let shell_db = db.clone();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let shell = IocShell::new(shell_db, bridge);
+                shell.register(db_load_group_startup_command());
+                let load = |file: &str| {
+                    let path = dir.path().join(file);
+                    shell
+                        .execute_line(format!("dbLoadGroup(\"{}\")", path.display()))
+                        .unwrap();
+                };
+                load("gone.json");
+                load("rewritten.json");
+                load("again.json");
+                load("replaced.json");
+                load("directory.json");
+                std::fs::remove_file(dir.path().join("gone.json")).unwrap();
+                std::fs::remove_file(dir.path().join("replaced.json")).unwrap();
+                write("replaced.json", "Q:NEW");
+                write("rewritten.json", "Q:SECOND");
+                write("again.json", "Q:AGAIN");
+                load("again.json");
+            });
+        });
+
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        load_qsrv_groups(&provider, &db, &[]).await;
+        let mut names: Vec<String> = provider.groups().into_keys().collect();
+        names.sort();
+        assert_eq!(names, ["Q:AGAIN", "Q:GONE", "Q:OLD", "Q:SECOND"]);
+    }
+
+    /// A file that is no text is skipped, as one that cannot be opened is, and
+    /// the files after it load.
+    #[epics_base_rs::epics_test]
+    async fn a_group_file_that_is_not_text_does_not_end_the_ioc() {
+        // The dbLoadGroup queue is the process's one.
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        use epics_base_rs::server::database::PvDatabase;
+        use epics_base_rs::server::ioc_app::GroupLoadRequest;
+
+        let dir = tempfile::tempdir().unwrap();
+        let files = [&b"Q:BYTE\xb0"[..], b"Q:SURROGATE\xed\xa0\x80", b"Q:TEXT"];
+        let requests: Vec<_> = (0..files.len())
+            .map(|n| {
+                let path = dir.path().join(format!("{n}.json"));
+                let member = br#"": { "a": { "+channel": "X.VAL" } } }"#;
+                std::fs::write(&path, [&b"{ \""[..], files[n], member].concat()).unwrap();
+                GroupLoadRequest {
+                    filename: path.to_str().unwrap().into(),
+                    macros: String::new(),
+                }
+            })
+            .collect();
+
+        let db = Arc::new(PvDatabase::new());
+        let provider = Arc::new(BridgeProvider::new(db.clone()));
+        load_qsrv_groups(&provider, &db, &requests).await;
+        let names: Vec<String> = provider.groups().into_keys().collect();
+        assert_eq!(names, ["Q:TEXT"]);
     }
 
     // RTEMS-EXEC-MODEL-ALLOW(1): checked - passes under EPICS_RS_BUILD_EXEC_BACKEND=thread.

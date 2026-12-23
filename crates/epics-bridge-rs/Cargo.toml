@@ -36,7 +36,7 @@ default = ["qsrv", "qsrv-bin", "ca-gateway", "ca-gateway-bin"]
 # so the target's configuration is a testable thing rather than a gap: a build
 # with no features at all compiles `error`/`convert`/`lib.rs` and nothing else,
 # which is a green that proves nothing.
-qsrv-core = ["dep:epics-pva-rs", "dep:serde", "dep:serde_json"]
+qsrv-core = ["dep:epics-pva-rs"]
 # The RTEMS bring-up measurement rig for `realtime-pva-ioc` (the family twin of
 # `epics-ca-rs/bringup-probes`): the stage-5 pvalink probe records, the QSRV
 # load-probe group (victim `RTEMS:PVA:V0` plus the 20-member `RTEMS:PVA:BIG`),

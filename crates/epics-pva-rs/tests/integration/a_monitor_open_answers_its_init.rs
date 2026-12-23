@@ -142,6 +142,7 @@ impl ChannelSource for Source {
             updates: rx.into(),
             on_start: None,
             rights: RightsChanges::Polled,
+            judge: None,
         }))
     }
     fn notify_channel_open(&self, _: &[u8], _: &ChannelContext, channel: &ChannelControl) {

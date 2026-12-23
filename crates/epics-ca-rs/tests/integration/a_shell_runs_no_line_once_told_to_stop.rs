@@ -271,6 +271,21 @@ fn of_a_script() {
     ]);
 }
 
+/// SIGINT is the command's: `system_leaves_the_keys_to_its_command`.
+#[test]
+fn of_a_script_that_waits_for_a_command() {
+    if own_process::is_child() {
+        ioc_that_ends_when_let();
+    }
+    let script = |files: &Files| {
+        let [begun, go] = ["begun", "go"].map(|fifo| files.name(fifo));
+        let command = format!("system \"echo DBF_DOUBLE: > {begun}; : > {go}\"");
+        files.write("st.cmd", &["iocInit", &command, &files.further()])
+    };
+    let test = &this_test();
+    check(test, "system", libc::SIGTERM, Some(&script), &["further"]);
+}
+
 #[test]
 fn of_what_was_queued_for_after_ioc_running() {
     fn queued(files: &Files) -> [String; 2] {
@@ -353,7 +368,7 @@ fn mode(terminal: &File) -> [libc::tcflag_t; 4] {
 }
 
 /// Read on until what was read holds `parts`, one after the other.
-fn read_until(from: &mut impl Read, parts: &[&str]) {
+pub(crate) fn read_until(from: &mut impl Read, parts: &[&str]) {
     let mut read = Vec::new();
     let holds = |read: &[u8]| {
         let text = String::from_utf8_lossy(read);

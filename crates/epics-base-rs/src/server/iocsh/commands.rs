@@ -5262,13 +5262,6 @@ fn db_read_database(
 }
 
 /// [`db_read_database`] with C's `substitutions` string already parsed.
-///
-/// C only ever has the string — `dbLoadTemplate` builds `sub_collect` by
-/// `strcat` and hands the text to `dbLoadRecords` (`dbLoadTemplate.y:51`),
-/// which parses it again in `macParseDefns`. This port keeps a template
-/// row's substitutions in the structure the `.substitutions` parser already
-/// produced, so the round trip through a comma-joined string — and the
-/// quoting rules that make it lossless — never has to happen for real.
 fn db_read_database_macros(
     ctx: &CommandContext,
     file: &str,
@@ -5462,18 +5455,6 @@ fn open_substitutions_file(path: &str, search_path: &str) -> std::io::Result<std
     db_loader::db_open_file(path, &search).map(|opened| opened.file)
 }
 
-/// C's `sub_collect+1` — the substitution string `dbLoadTemplate` hands to
-/// `dbLoadRecords`, and the one `msiLoadRecords` echoes when a row fails
-/// (`dbLoadTemplate.y:53`). The command's own macro argument goes in first
-/// (`:387-389`), then every accumulated `global {}` definition and the row's
-/// own values in file order (`:301-323`), comma separated.
-///
-/// Built for the echo alone: the load itself takes the parsed macro set, so
-/// nothing depends on this string round-tripping. Which values wear quotes
-/// is not a property of the text — C has one grammar rule per token kind
-/// (`dbLoadTemplate.y:220-255`, `:301-323`) and always writes them back as
-/// `"` — so it is the token's own quotedness that decides, carried here on
-/// `RowMacro`.
 /// C `yyerror` (`dbLoadTemplate.y:330-338`) — every substitutions-file
 /// fault, lexer or grammar, is these two lines:
 ///
@@ -5491,24 +5472,33 @@ fn eprint_substitution_fault(ctx: &CommandContext, fault: &db_loader::Substituti
     ctx.console_eprintln(&format!("line {}: '{}'", fault.line, fault.yytext));
 }
 
-fn c_sub_collect(cmd_collect: &str, row: &[db_loader::RowMacro]) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(row.len() + 1);
-    if !cmd_collect.is_empty() {
-        parts.push(cmd_collect.to_owned());
-    }
-    for macro_ in row {
-        let db_loader::RowMacro { name, value, .. } = macro_;
-        let (name, value) = (
-            String::from_utf8_lossy(name),
-            String::from_utf8_lossy(value),
-        );
-        if macro_.quoted {
-            parts.push(format!("{name}=\"{value}\""));
-        } else {
-            parts.push(format!("{name}={value}"));
+/// C's `sub_collect+1` — the substitution string `dbLoadTemplate` hands to
+/// `dbLoadRecords`, and the one `msiLoadRecords` echoes when a row fails
+/// (`dbLoadTemplate.y:53`). The command's own macro argument goes in first
+/// (`:387-389`), then every accumulated `global {}` definition and the row's
+/// own values in file order (`:301-323`), comma separated.
+///
+/// Which values wear quotes is not a property of the text: C has one grammar
+/// rule per token kind (`dbLoadTemplate.y:220-255`, `:301-323`) and always
+/// writes them back as `"`, so a `'` inside a `QUOTE` is a character of the
+/// value to macLib.
+fn c_sub_collect(cmd_collect: &[u8], row: &[db_loader::RowMacro]) -> Vec<u8> {
+    let mut sub_collect = cmd_collect.to_vec();
+    for db_loader::RowMacro {
+        name,
+        value,
+        quoted,
+    } in row
+    {
+        if !sub_collect.is_empty() {
+            sub_collect.push(b',');
+        }
+        let quote: &[u8] = if *quoted { b"\"" } else { b"" };
+        for part in [name, b"=".as_slice(), quote, value, quote] {
+            sub_collect.extend_from_slice(part);
         }
     }
-    parts.join(",")
+    sub_collect
 }
 
 /// The iocsh load routes' side of [`db_loader::install_records`].
@@ -5671,24 +5661,18 @@ fn cmd_db_load_template() -> CommandDef {
                     }
                     db_loader::SubstitutionEvent::Load(load) => load,
                 };
-                // macLib is last-definition-wins and C builds `sub_collect`
-                // as `cmd_collect` then globals then the row's own values
-                // (`:301-323`, `:387-389`), so the row overrides a global
+                // macLib is last-definition-wins, so the row overrides a global
                 // and a global overrides the command's argument.
-                let mut merged = parse_macro_string(macros_str);
-                merged.extend(
-                    load.macros
-                        .iter()
-                        .map(|m| (m.name.clone(), m.value.clone())),
-                );
+                let sub_collect = c_sub_collect(macros_str, &load.macros);
+                let macros = parse_macro_string(&sub_collect);
+                let sub_collect = String::from_utf8_lossy(&sub_collect);
                 // Every row IS a `dbLoadRecords`, down to the `Can't open
                 // file` / `Failed to load` pair and the after-`iocInit`
                 // refusal, so it goes through the same owner rather than a
                 // second install path of its own — the `.dbd` side effects
                 // (`registrar`, `link`) included.
                 let mut faults = db_loader::DbFaults::default();
-                let sub_collect = c_sub_collect(&String::from_utf8_lossy(macros_str), &load.macros);
-                if db_load_records(ctx, &load.file, &sub_collect, merged, &mut faults).is_err() {
+                if db_load_records(ctx, &load.file, &sub_collect, macros, &mut faults).is_err() {
                     // C `msiLoadRecords` (`dbLoadTemplate.y:49-57`) names the
                     // row that failed, then `yyerror` + `YYABORT`: the rows
                     // after this one are never read, and `yyparse` fails the
@@ -13161,6 +13145,29 @@ record(ai, "A:BPT") {{ field(LINR, "zebra") }}
         assert!(!exists(&db, &ctx, "X:T"), "'#' deletes the record");
     }
 
+    /// softIoc on the same file: `dbgf A.DESC` is `one`, `dbgf AL.DESC` is
+    /// `two`.
+    #[test]
+    fn record_hash_deletes_an_alias_and_frees_its_name() {
+        let (db, ctx) = make_ctx();
+        load_records(
+            &ctx,
+            r##"
+record(ai, "A") { field(DESC, "one") alias("AL") }
+record("#", "AL") { }
+record(ai, "AL") { field(DESC, "two") }
+"##,
+        )
+        .expect("load");
+        for (name, desc) in [("A", "one"), ("AL", "two")] {
+            assert_eq!(
+                db.get_pv(format!("{name}.DESC")).unwrap(),
+                crate::types::EpicsValue::String(desc.into()),
+                "{name}"
+            );
+        }
+    }
+
     /// The two not-found halves are reported differently: C `yyerror`s the
     /// `*` miss and only warns on the `#` miss, so the second leaves the
     /// load's status clean. Either way the block's body is skipped and the
@@ -15454,6 +15461,69 @@ file "b.db" {
             9.0,
             "row 2 has no V, so the global V=9 applies"
         );
+    }
+
+    /// A row's values reach the template through the one string C hands to
+    /// `dbLoadRecords`, so macLib takes off the quotes C put around a `QUOTE`
+    /// and leaves the ones inside it. Each value measured on softIoc.
+    #[test]
+    fn db_load_template_reads_a_row_as_the_string_c_passes_on() {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
+            return;
+        };
+        write_file(
+            &dir,
+            "s.db",
+            r#"record(stringin, "R") { field(VAL, "$(D)") }"#,
+        );
+        let cases = [
+            (r#""it's""#, None, "it's"),
+            (r#""a,b""#, None, "a,b"),
+            (r#""a=b,c='x'""#, None, "a=b,c='x'"),
+            (r#""'x'""#, None, "'x'"),
+            (r#""back\\slash""#, None, "backslash"),
+            (r#"'x'"#, None, "x"),
+            ("x", Some("D='y'"), "x"),
+        ];
+        for (value, global, expected) in cases {
+            let (db, ctx) = make_ctx();
+            let subs = write_file(
+                &dir,
+                "s.substitutions",
+                &format!("file \"s.db\" {{ pattern {{ D }} {{ {value} }} }}\n"),
+            );
+            load_template(&ctx, &subs, global).unwrap_or_else(|e| panic!("{value}: {e}"));
+            assert_eq!(
+                db.get_record("R").unwrap().read().record.get_field("VAL"),
+                Some(EpicsValue::String(expected.into())),
+                "{value}"
+            );
+        }
+    }
+
+    /// A quoted JSON link of a row, its own strings in single quotes, loads,
+    /// and so does the row after it.
+    #[test]
+    fn db_load_template_takes_a_json_link_with_strings_in_it() {
+        let Some(dir) = own_process::rerun_in_temp_dir("EPICS_DB_INCLUDE_PATH") else {
+            return;
+        };
+        let (db, ctx) = make_ctx();
+        write_file(&dir, "l.db", r#"record(ai, "$(P)") { field(INP, $(L)) }"#);
+        let subs = write_file(
+            &dir,
+            "l.substitutions",
+            r#"
+file "l.db" {
+    pattern { P, L }
+        { "ONE", "{calc:{expr:'A ? 7 : 8',args:[3]}}" }
+        { "TWO", "{const:5}" }
+}
+"#,
+        );
+
+        load_template(&ctx, &subs, None).expect("template load");
+        assert!(exists(&db, &ctx, "ONE") && exists(&db, &ctx, "TWO"));
     }
 
     /// Parity: records loaded by `dbLoadTemplate` are identical to the ones

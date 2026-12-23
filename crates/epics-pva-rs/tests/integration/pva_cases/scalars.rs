@@ -23,7 +23,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn encode(value: PvField, desc: FieldDesc, order: ByteOrder) -> String {
     let mut out = Vec::new();
-    encode_pv_field(&value, &desc, order, &mut out);
+    encode_pv_field(&value, &desc, order, &mut out).unwrap();
     hex(&out)
 }
 

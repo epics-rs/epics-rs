@@ -283,6 +283,29 @@ mod tests {
         }
     }
 
+    /// An event held back comes out with what its poster sent along with it,
+    /// not with what came along with the event that let it out.
+    #[test]
+    fn a_held_event_keeps_what_it_carries() {
+        for (mode, name) in [
+            (SyncMode::Before, "UNIT:T:CARRY:BEFORE"),
+            (SyncMode::Last, "UNIT:T:CARRY:LAST"),
+        ] {
+            let holding = mode == SyncMode::Last;
+            db_state_registry().set(name, holding);
+            let f = SyncFilter::new(mode, db_state_registry().get_or_create(name));
+            let carrying =
+                |v: f64| FilteredMonitorEvent::carrying(ev(v, EventMask::VALUE).event, Arc::new(v));
+            f.apply(carrying(1.0));
+            f.apply(carrying(2.0));
+            db_state_registry().set(name, !holding);
+            let out = f.apply(carrying(3.0)).unwrap();
+            assert_eq!(val(&out), 2.0);
+            let carried = out.carried.unwrap().downcast::<f64>().unwrap();
+            assert_eq!(*carried, 2.0);
+        }
+    }
+
     // ── While / Unless: stateful pass / drop ───────────────────────
 
     #[test]

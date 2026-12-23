@@ -52,7 +52,7 @@ async fn watch(
 }
 
 async fn caput(db: &PvDatabase, field: &str, value: EpicsValue) {
-    db.put_record_field_from_ca("SCAL", field, value)
+    db.put_record_field_from_ca_no_notify("SCAL", field, value)
         .await
         .unwrap();
 }

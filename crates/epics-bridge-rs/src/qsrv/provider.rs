@@ -9,6 +9,7 @@
 // suite.
 
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 use epics_base_rs::server::database::PvDatabase;
@@ -269,9 +270,7 @@ impl AcfAccessControl {
     /// Resolve (ASG name, field ASL) for a channel from the backing database.
     ///
     /// Mirrors pvxs `ioc/securityclient.cpp:25` — `asAddClient` is passed
-    /// `dbChannelFldDes(ch)->as_level` as the ASL. Our Rust model stores a
-    /// per-record `common.asl` (same approach as
-    /// `epics-ca-rs/src/server/tcp.rs:459`).
+    /// `dbChannelFldDes(ch)->as_level` as the ASL.
     /// The `DEFAULT` ASG is the fallback for a channel that genuinely has no
     /// record-level ASG — a simple PV, or a name the database does not know. It
     /// must never stand in for an ASG the code failed to look up: doing so
@@ -285,12 +284,8 @@ impl AcfAccessControl {
     async fn resolve_asg_and_asl(&self, channel: &[u8]) -> (String, u8, bool) {
         let cn = epics_base_rs::server::database::filters::parse_channel_name(channel);
         if let Some(rec) = self.db.get_record(&cn.record) {
-            let inst = rec.read();
-            return (
-                inst.common.access_group().to_string(),
-                inst.common.asl,
-                true,
-            );
+            let (asg, asl) = rec.access_security(&cn.field);
+            return (asg, asl, true);
         }
         ("DEFAULT".to_string(), 0u8, false)
     }
@@ -945,7 +940,8 @@ impl BridgeProvider {
 
     /// Load group PV definitions from a JSON file.
     pub fn load_group_file(&self, path: &str) -> BridgeResult<()> {
-        let content = std::fs::read_to_string(path)?;
+        let content = std::fs::read_to_string(path)
+            .map_err(|e| crate::error::file_error(path.as_ref(), e))?;
         self.load_group_config(&content)
     }
 
@@ -1416,28 +1412,7 @@ impl ChannelProvider for BridgeProvider {
     }
 
     async fn channel_find(&self, name: &[u8]) -> bool {
-        // A group name shadowed by a record falls through to the database,
-        // so the record is what answers. See `group_serve`.
-        if self.claims_group(name) {
-            return true;
-        }
-        // Peel the EPICS `$` long-string modifier (C `dbChannel.c:486-505`)
-        // before the existence check so `REC.VAL$` answers the search on the
-        // record's `VAL`; `split_channel_name` leaves the `$` on the record
-        // path (the CA server detects it there too) and its `string_view`
-        // flag is what says the `$` is a modifier rather than the last
-        // character of the record's own name. `has_name` strips any
-        // remaining `{json}` / `[range]` suffix itself.
-        let parsed = epics_base_rs::server::database::filters::split_channel_name(name);
-        let core = if parsed.string_view {
-            parsed
-                .record_path
-                .strip_suffix(b"$")
-                .unwrap_or(&parsed.record_path)
-        } else {
-            parsed.record_path.as_slice()
-        };
-        self.db.has_name(core).await
+        self.channel_find_from(name, None).await
     }
 
     async fn channel_list(&self) -> Vec<RecordName> {
@@ -1461,6 +1436,33 @@ impl ChannelProvider for BridgeProvider {
 }
 
 impl BridgeProvider {
+    /// [`ChannelProvider::channel_find`] for the client at `peer`: the
+    /// database's existence gate and search resolver answer per client.
+    pub async fn channel_find_from(&self, name: &[u8], peer: Option<SocketAddr>) -> bool {
+        // A group name shadowed by a record falls through to the database,
+        // so the record is what answers. See `group_serve`.
+        if self.claims_group(name) {
+            return true;
+        }
+        // Peel the EPICS `$` long-string modifier (C `dbChannel.c:486-505`)
+        // before the existence check so `REC.VAL$` answers the search on the
+        // record's `VAL`; `split_channel_name` leaves the `$` on the record
+        // path (the CA server detects it there too) and its `string_view`
+        // flag is what says the `$` is a modifier rather than the last
+        // character of the record's own name. `has_name` strips any
+        // remaining `{json}` / `[range]` suffix itself.
+        let parsed = epics_base_rs::server::database::filters::split_channel_name(name);
+        let core = if parsed.string_view {
+            parsed
+                .record_path
+                .strip_suffix(b"$")
+                .unwrap_or(&parsed.record_path)
+        } else {
+            parsed.record_path.as_slice()
+        };
+        self.db.has_name_from(core, peer).await
+    }
+
     /// pvxs `GroupSource::onSearch`: `name` is a group this provider claims,
     /// built or not. A record of the same name shadows it.
     pub fn group_claimed(&self, name: &[u8]) -> bool {
@@ -1504,12 +1506,25 @@ impl BridgeProvider {
     /// Whether [`Self::create_channel_with_creds`] would build `name`, asked
     /// of the same constructor without serving a client.
     pub async fn channel_creatable(&self, name: &[u8]) -> bool {
+        self.channel_creatable_from(name, None).await
+    }
+
+    /// Whether [`Self::create_channel_from`] would build `name` for the
+    /// client at `peer`.
+    pub async fn channel_creatable_from(&self, name: &[u8], peer: Option<SocketAddr>) -> bool {
         if self.claims_group(name) {
             return true;
         }
         let parsed = epics_base_rs::server::database::filters::parse_channel_name(name);
-        self.db.has_name(&parsed.record_path).await
+        self.name_admitted(&parsed.record_path, peer).await
             && BridgeChannel::new(self.db.clone(), name).await.is_ok()
+    }
+
+    /// The create's name lookup: the database's hooks answer it for `peer` as
+    /// a create, not a search.
+    async fn name_admitted(&self, record_path: &[u8], peer: Option<SocketAddr>) -> bool {
+        self.db.find_entry_from(record_path, peer).await.is_some()
+            && self.db.has_name_no_resolve(record_path)
     }
 
     /// Create a channel with explicit user/host (method defaults to empty).
@@ -1545,6 +1560,17 @@ impl BridgeProvider {
         &self,
         name: &[u8],
         creds: ClientCreds,
+    ) -> BridgeResult<AnyChannel> {
+        self.create_channel_from(name, creds, None).await
+    }
+
+    /// [`Self::create_channel_with_creds`] for the client at `peer`: the
+    /// database's existence gate and search resolver answer per client.
+    pub async fn create_channel_from(
+        &self,
+        name: &[u8],
+        creds: ClientCreds,
+        peer: Option<SocketAddr>,
     ) -> BridgeResult<AnyChannel> {
         // Check group PVs first — but a group name that collides with
         // a real record is ignored (the record wins), matching pvxs
@@ -1590,7 +1616,7 @@ impl BridgeProvider {
         // per-channel filter chain is parsed.
         if parsed.json_suffix.is_none() {
             // Sync guard, scoped to this block: nothing inside it awaits, and
-            // it is dropped before the `has_name` await below.
+            // it is dropped before the lookup's await below.
             let cache = self.record_cache.read();
             if let Some(&(nt_type, value_dbf)) = cache.get(name) {
                 return Ok(AnyChannel::Single(
@@ -1611,7 +1637,7 @@ impl BridgeProvider {
         // record-path-only form so `has_name` resolves the
         // unfiltered record/field; the filter suffix is consumed
         // by `BridgeChannel::new` itself.
-        if self.db.has_name(resolution_name).await {
+        if self.name_admitted(resolution_name, peer).await {
             let channel = BridgeChannel::new(self.db.clone(), name).await?;
 
             // Populate cache keyed by the full PV identity so a
@@ -2219,6 +2245,53 @@ ASG(SECURE) {
         assert!(!acl.can_write(b"AI:SEC", b"guest", "anywhere").await);
     }
 
+    /// The database's hooks are told who searches and who creates, so a host
+    /// they refuse gets no channel that another host does.
+    #[epics_base_rs::epics_test]
+    async fn a_name_lookup_asks_the_hooks_for_its_client() {
+        use epics_base_rs::server::database::{Lookup, PvDatabase};
+        use epics_base_rs::server::records::ai::AiRecord;
+        use epics_base_rs::types::EpicsValue;
+
+        let admitted: SocketAddr = "192.0.2.1:5000".parse().unwrap();
+        let refused: SocketAddr = "192.0.2.2:5000".parse().unwrap();
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("GATED", EpicsValue::Double(0.0)).await.unwrap();
+        db.set_existence_gate(Arc::new(move |_, peer, _| {
+            Box::pin(async move { peer == Some(admitted) })
+        }))
+        .await;
+        let grown = db.clone();
+        db.set_search_resolver(Arc::new(move |name, peer, lookup| {
+            let db = grown.clone();
+            Box::pin(async move {
+                let ours = peer == Some(admitted) && lookup == Lookup::Create;
+                ours && db
+                    .add_record(&name[..], Box::new(AiRecord::new(1.0)))
+                    .await
+                    .is_ok()
+            })
+        }))
+        .await;
+
+        let provider = BridgeProvider::new(db);
+        assert!(provider.channel_find_from(b"GATED", Some(admitted)).await);
+        for peer in [Some(refused), None] {
+            assert!(!provider.channel_find_from(b"GATED", peer).await);
+            assert!(!provider.channel_creatable_from(b"NEW:A", peer).await);
+            let made = provider.create_channel_from(b"NEW:B", ClientCreds::default(), peer);
+            assert!(matches!(made.await, Err(BridgeError::ChannelNotFound(_))));
+        }
+        assert!(!provider.channel_find(b"GATED").await);
+        assert!(
+            provider
+                .channel_creatable_from(b"NEW:A", Some(admitted))
+                .await
+        );
+        let made = provider.create_channel_from(b"NEW:B", ClientCreds::default(), Some(admitted));
+        assert_eq!(made.await.unwrap().channel_name(), b"NEW:B");
+    }
+
     /// A Latin-1 record name is found, created, listed and ACF-checked by
     /// its bytes, as `dbChannelCreate` and `asAddClient` take them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2385,27 +2458,18 @@ ASG(ROLE_GATED) {
         let cfg = parse_acf(acf_text).unwrap();
         let db = Arc::new(PvDatabase::new());
 
-        for name in &["AI:ASL0", "AI:ASL1", "AI:METH", "AI:AUTH", "AI:ROLE"] {
+        for name in &["AI:ASL", "AI:METH", "AI:AUTH", "AI:ROLE"] {
             db.add_record(name, Box::new(AiRecord::new(0.0)))
                 .await
                 .unwrap();
         }
 
         // Axis 4 — field ASL:
-        //   AI:ASL0 has asl=0; RULE(0, WRITE) applies → alice can write.
-        //   AI:ASL1 has asl=1; RULE(0, WRITE) is skipped (1 > 0) → alice CANNOT write.
-        //   Pre-fix: hardcoded asl=0 caused AI:ASL1 write to return true (WRONG).
+        //   VAL is asl(ASL0); RULE(0, WRITE) applies → alice can write.
+        //   HOPR is ASL1; RULE(0, WRITE) is skipped (1 > 0) → alice CANNOT write.
         {
-            let rec = db.get_record("AI:ASL0").unwrap();
-            let mut w = rec.write();
-            w.common.text.asg = "ASL_GATED".to_string();
-            w.common.asl = 0;
-        }
-        {
-            let rec = db.get_record("AI:ASL1").unwrap();
-            let mut w = rec.write();
-            w.common.text.asg = "ASL_GATED".to_string();
-            w.common.asl = 1;
+            let rec = db.get_record("AI:ASL").unwrap();
+            rec.write().common.text.asg = "ASL_GATED".to_string();
         }
         {
             let rec = db.get_record("AI:METH").unwrap();
@@ -2424,17 +2488,20 @@ ASG(ROLE_GATED) {
         let acl = AcfAccessControl::new(db.clone());
 
         // ── Axis 4: field ASL ────────────────────────────────────────────
-        // ASL=0 record: RULE(0, WRITE) applies.
-        assert!(
-            acl.can_write(b"AI:ASL0", b"alice", "h").await,
-            "ASL=0: alice should be allowed to write"
-        );
-        // ASL=1 record: RULE(0, WRITE) is skipped (epics-base asLibRoutines.c:1006:
+        for name in ["AI:ASL", "AI:ASL.VAL"] {
+            assert!(
+                acl.can_write(name.as_bytes(), b"alice", "h").await,
+                "{name} is ASL0: alice should be allowed to write"
+            );
+        }
+        // RULE(0, WRITE) is skipped for ASL1 (epics-base asLibRoutines.c:1006:
         // `if(pasgclient->level > pasgrule->level) goto next_rule`).
-        assert!(
-            !acl.can_write(b"AI:ASL1", b"alice", "h").await,
-            "ASL=1: RULE(0,WRITE) must be skipped → write denied"
-        );
+        for name in ["AI:ASL.HOPR", "AI:ASL.DESC", "AI:ASL.DESC$"] {
+            assert!(
+                !acl.can_write(name.as_bytes(), b"alice", "h").await,
+                "{name} is ASL1: RULE(0,WRITE) must be skipped → write denied"
+            );
+        }
 
         // ── Axis 1: method ───────────────────────────────────────────────
         // x509 client: METHOD("x509") rule matches → write allowed.

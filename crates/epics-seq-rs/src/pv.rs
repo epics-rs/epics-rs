@@ -28,9 +28,10 @@
 //! `pvVarMonitorOn`.
 //!
 //! What libca refuses at once (disconnected, no access, too many elements)
-//! is refused here at once, before anything is queued, and returns
-//! [`PvStat::Ok`] as `statFromCA` makes of those warning-class codes; the
-//! callback is then never called. A request libca accepted is completed
+//! is refused here at once, before anything is queued. A get or put callback
+//! refused so returns [`PvStat::Error`] and is never called; `statFromCA`
+//! makes those warning-class codes OK, and C's seq then keeps the request
+//! pending for good. A request libca accepted is completed
 //! exactly once: by the server, or with `ECA_DISCONN` when the channel
 //! disconnects first, ahead of the connection handler's `false`.
 
@@ -413,6 +414,13 @@ impl Shared {
         self.state.lock().message = Some(eca.message());
         errlog_sev_printf(eca.errlog_severity(), &format!("{expr}: {}", eca.text()));
         eca.stat()
+    }
+
+    /// [`Self::refuse`] a request whose callback then never comes, which
+    /// [`PvStat::Ok`] would promise.
+    fn refuse_callback(&self, eca: Eca, expr: &str) -> PvStat {
+        self.refuse(eca, expr);
+        PvStat::Error
     }
 
     /// Run `call` as a libca callback, unless the channel was destroyed or
@@ -806,7 +814,7 @@ impl PvVar {
         {
             Ok(id) => id,
             Err(eca) => {
-                return self.shared.refuse(
+                return self.shared.refuse_callback(
                     eca,
                     "ca_array_get_callback( typeToCA(type), count, var->chid, pvCaGetHandler, arg)",
                 );
@@ -855,7 +863,7 @@ impl PvVar {
             .and_then(|()| self.accept(PvEventType::Put, ty, count, Box::new(done)))
         {
             Ok(id) => id,
-            Err(eca) => return self.shared.refuse(eca, PUT_CALLBACK_EXPR),
+            Err(eca) => return self.shared.refuse_callback(eca, PUT_CALLBACK_EXPR),
         };
         let value = put_value(value, ty, count);
         match &self.link {
@@ -872,7 +880,7 @@ impl PvVar {
                         CaError::Timeout => Eca::Timeout,
                         _ => Eca::PutFail,
                     };
-                    return self.shared.refuse(eca, PUT_CALLBACK_EXPR);
+                    return self.shared.refuse_callback(eca, PUT_CALLBACK_EXPR);
                 }
             },
             Link::Network(net) => net.send(Cmd::Chan(ChanCmd::Put {
@@ -970,7 +978,7 @@ fn subscribe_refused(shared: &Shared, monid: u64, e: &str) {
 /// The `count` elements `ca_array_put(typeToCA(type), ...)` sends of
 /// `value`: the variable's bits as `type`, so an unsigned short 0xffff goes
 /// as DBR_SHORT -1, and a char as the unsigned byte `dbChannel_put` stores.
-fn put_value(mut value: EpicsValue, ty: PvType, count: u32) -> EpicsValue {
+pub(crate) fn put_value(mut value: EpicsValue, ty: PvType, count: u32) -> EpicsValue {
     value.truncate(count as usize);
     let dbr = DbFieldType::from_u16(type_to_ca(ty)).expect("a simple pv type");
     value.into_type(dbr.wire_carrier())
@@ -2134,13 +2142,13 @@ mod tests {
         let get = var.get_callback(PvType::TimeDouble, 1, move |_| {
             c.store(true, Ordering::SeqCst)
         });
-        assert_eq!(get, PvStat::Ok, "statFromCA(ECA_DISCONN)");
+        assert_eq!(get, PvStat::Error);
         assert_eq!(var.message().as_deref(), Some("Virtual circuit disconnect"));
         let c = called.clone();
         let put = var.put_callback(PvType::Double, 1, EpicsValue::Double(1.0), move |_| {
             c.store(true, Ordering::SeqCst)
         });
-        assert_eq!(put, PvStat::Ok);
+        assert_eq!(put, PvStat::Error);
         assert_eq!(
             var.put_no_block(PvType::Double, 1, EpicsValue::Double(1.0)),
             PvStat::Ok

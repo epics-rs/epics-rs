@@ -22,12 +22,14 @@
 //! | 0x8A   | variant array                            |
 //! | scalar + 0x08 | scalar array of the tag above            |
 
+use std::borrow::Cow;
 use std::io::Cursor;
 use std::sync::Arc;
 
 use epics_base_rs::types::PvString;
 
 use super::TypedScalarArray;
+use super::value_check::Pairing;
 use super::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, UnionItem, VariantValue};
 use crate::decode_err;
 
@@ -89,9 +91,7 @@ pub(crate) fn encode_typed_scalar_array(
 /// caller seeing `Ok(None)` would fall back to the generic
 /// `Vec<ScalarValue>` loop in [`decode_pv_field`]. No element type
 /// currently exercises that branch — pvData has exactly 12 scalar codes
-/// and all are covered here, so the typed fast path is total. The
-/// matching *encode*-side generic fallback ([`encode_pv_field_generic`])
-/// is the one that handles obscure value/descriptor combinations.
+/// and all are covered here, so the typed fast path is total.
 #[inline]
 pub(crate) fn decode_typed_scalar_array(
     st: ScalarType,
@@ -131,11 +131,19 @@ pub(crate) fn decode_typed_scalar_array(
             TypedScalarArray::Double(read_pod_array::<f64, 8>(n, cur, same_endian)?)
         }
         ScalarType::String => {
-            let mut v: Vec<PvString> = Vec::with_capacity(safe_capacity(n, cur));
-            for _ in 0..n {
-                v.push(decode_string_value(cur, order)?.unwrap_or_default());
+            // A string is a byte or more, so the slots are paid for before they
+            // are taken, and taken once.
+            if n > cur.remaining() {
+                return Err(decode_err!(
+                    "string array of {n} in {} bytes",
+                    cur.remaining()
+                ));
             }
-            TypedScalarArray::String(std::sync::Arc::<[PvString]>::from(v).into())
+            let mut a: Arc<[PvString]> = (0..n).map(|_| PvString::default()).collect();
+            for slot in Arc::get_mut(&mut a).expect("not shared yet") {
+                *slot = decode_string_value(cur, order)?.unwrap_or_default();
+            }
+            TypedScalarArray::String(a.into())
         }
     }))
 }
@@ -198,23 +206,12 @@ use crate::proto::buffer::take_slice;
 use crate::proto::{
     ByteOrder, DecodeError, ReadExt, WriteExt, decode_size, decode_size_nonnull, decode_string,
     decode_string_value, encode_size_into, encode_string_bytes_into, encode_string_into,
+    room_for_next,
 };
 use epics_base_rs::{Pod, copy_byte_reversed, copy_native, pod_bytes};
 
-const TAG_STRUCTURE: u8 = 0x80;
+pub(crate) const TAG_STRUCTURE: u8 = 0x80;
 const TAG_UNION: u8 = 0x81;
-
-/// bound a `Vec::with_capacity` against an attacker-controlled
-/// element count read from the wire. Every PVA decoded element must
-/// consume at least 1 byte, so capping at the cursor's remaining-byte
-/// count means a hostile peer announcing `n=0xFFFF_FFFF` allocates
-/// `data_remaining` rather than 4 billion. Real producers stay below
-/// the cap because their messages are sized accordingly.
-#[inline]
-fn safe_capacity(n: usize, cur: &Cursor<&[u8]>) -> usize {
-    let remaining = cur.get_ref().len().saturating_sub(cur.position() as usize);
-    n.min(remaining)
-}
 const TAG_VARIANT: u8 = 0x82;
 const TAG_BOUNDED_STRING: u8 = 0x83;
 const TAG_STRUCTURE_ARRAY: u8 = 0x88;
@@ -442,41 +439,247 @@ fn encode_structure_body_cached(
 ///
 /// Per-connection state. The wire emit-side encoder in this module
 /// never produces 0xFD/0xFE; we accept them for interop only.
-pub type TypeCache = std::collections::HashMap<u16, CachedType>;
+///
+/// The cache also owns the memory budget of what is decoded through it. A
+/// peer pays in message bytes for the memory a decode takes, except where a
+/// descriptor makes it: a `0xFE` reference, or a structure whose value is no
+/// bytes on the wire. That memory is charged here before it is allocated,
+/// against `MESSAGE_FLOOR`, `MESSAGE_FACTOR` and `MESSAGE_CEILING` for
+/// one message and against `MAX_HELD_BYTES` for the slots, which live as
+/// long as the connection. A decode function opens the message's allowance
+/// itself, so its callers have nothing to remember; a client's reader is
+/// built [`without_ceiling`](Self::without_ceiling).
+///
+/// An `any` pays for its type spelled out, however many of them share a slot:
+/// the client's reader writes the type out in the frame it hands on
+/// (`flatten_value_markers`), as does whoever sends the value again, and a
+/// decode of those longer bytes is allowed for more than these.
+#[derive(Debug, Clone)]
+pub struct TypeCache {
+    slots: std::collections::HashMap<u16, CachedType>,
+    held: usize,
+    /// Most memory one message may take.
+    ceiling: usize,
+    message: Allowance,
+}
 
-/// A resolved type-cache slot. Beyond the descriptor itself the slot
-/// carries the accounting a later `0xFE` reference is admitted on:
-/// `height` is the descriptor's resolved nesting depth in edges (a scalar
-/// leaf is 0) and `nodes` its `FieldDesc` count. Both are computed once,
-/// when the slot is bound, and re-checked against `MAX_FIELD_DEPTH` /
-/// `MAX_FIELD_NODES` as the referencing descriptor is assembled — so a
-/// reference is refused on the stored numbers, before its (possibly
-/// exponentially large) subtree is cloned into place, rather than after.
+impl Default for TypeCache {
+    fn default() -> Self {
+        Self {
+            slots: Default::default(),
+            held: 0,
+            ceiling: MESSAGE_CEILING,
+            message: Allowance::default(),
+        }
+    }
+}
+
+impl TypeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A cache for what a client receives. Its user chose the server and asked
+    /// for the value, so a long message may take what its length allows.
+    pub fn without_ceiling() -> Self {
+        Self {
+            ceiling: usize::MAX,
+            ..Self::default()
+        }
+    }
+
+    /// Bind `key` to a type of the caller's own. It is not charged to the
+    /// connection, whose budget is for what the peer defines.
+    pub fn insert(&mut self, key: u16, slot: CachedType) -> Option<CachedType> {
+        self.slots.insert(key, slot)
+    }
+
+    pub fn get(&self, key: &u16) -> Option<&CachedType> {
+        self.slots.get(key)
+    }
+
+    pub fn contains_key(&self, key: &u16) -> bool {
+        self.slots.contains_key(key)
+    }
+
+    pub fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        *self = Self {
+            ceiling: self.ceiling,
+            ..Self::default()
+        };
+    }
+
+    /// Start decoding from a message of `len` bytes.
+    fn open(&mut self, len: usize) {
+        self.message = Allowance {
+            for_length: len
+                .saturating_mul(MESSAGE_FACTOR)
+                .saturating_add(MESSAGE_FLOOR),
+            under_ceiling: self.ceiling,
+        };
+    }
+
+    /// Bind the peer's `0xFD` definition of `key`; `own` is the total of `desc`
+    /// alone, which shares what the slot holds from then on.
+    ///
+    /// pvxs uses `std::map::emplace` (dataencode.cpp:91-95), which is a no-op
+    /// when the slot is already bound: a duplicate `0xFD` is consumed and
+    /// validated but later `0xFE` references resolve to the FIRST definition.
+    fn define(
+        &mut self,
+        key: u16,
+        desc: &FieldDesc,
+        own: &mut TreeTotal,
+    ) -> Result<(), DecodeError> {
+        if self.slots.contains_key(&key) {
+            return Ok(());
+        }
+        let metrics = TreeMetrics {
+            height: own.height,
+            nodes: own.below + 1,
+            text: own.text,
+            copy: clone_bytes(desc),
+        };
+        let held = self
+            .held
+            .saturating_add(size_of::<CachedType>())
+            .saturating_add(metrics.memory() - own.shared);
+        if held > MAX_HELD_BYTES {
+            return Err(decode_err!(
+                "type cache would hold more than {MAX_HELD_BYTES} bytes of descriptors"
+            ));
+        }
+        self.message.charge(metrics.copy)?;
+        self.held = held;
+        self.slots
+            .insert(key, CachedType::new_with_metrics(desc.clone(), metrics));
+        own.shared = metrics.memory() - metrics.copy;
+        Ok(())
+    }
+
+    /// The type a `0xFE` reference to `key` stands for, added to `tree`.
+    fn resolve(&mut self, key: u16, tree: &mut TreeTotal) -> Result<FieldDesc, DecodeError> {
+        let slot = self
+            .slots
+            .get(&key)
+            .ok_or_else(|| decode_err!("typecache miss for slot {key}"))?;
+        self.message.charge(slot.metrics.copy)?;
+        tree.add(&slot.metrics.shared_total())?;
+        Ok(slot.desc.clone())
+    }
+}
+
+/// What a decode of any message may allocate beyond [`MESSAGE_FACTOR`] times
+/// its length: room for a short message that names a large type by reference,
+/// such as the pvRequest of an op opened a second time.
+const MESSAGE_FLOOR: usize = 1 << 20;
+
+/// Bytes of memory a message byte pays for. The costliest thing a peer sends
+/// in earnest, a one-byte leaf alone in a named structure, takes about 200.
+const MESSAGE_FACTOR: usize = 256;
+
+/// Most memory a message may take on a server, whatever its length: one for
+/// each connection there is.
+#[cfg(not(target_os = "rtems"))]
+const MESSAGE_CEILING: usize = 256 << 20;
+#[cfg(target_os = "rtems")]
+const MESSAGE_CEILING: usize = 32 << 20;
+
+/// Most descriptor memory a connection's type-cache slots may hold: 1 KiB for
+/// each of the 65536 keys there are.
+#[cfg(not(target_os = "rtems"))]
+const MAX_HELD_BYTES: usize = 64 << 20;
+#[cfg(target_os = "rtems")]
+const MAX_HELD_BYTES: usize = 8 << 20;
+
+/// The memory the message being decoded may still take.
+#[derive(Debug, Clone, Default)]
+struct Allowance {
+    /// Of what its length allows.
+    for_length: usize,
+    /// Of the cache's ceiling.
+    under_ceiling: usize,
+}
+
+impl Allowance {
+    #[inline]
+    fn charge(&mut self, bytes: usize) -> Result<(), DecodeError> {
+        self.for_length = self.for_length.checked_sub(bytes).ok_or_else(|| {
+            decode_err!(
+                "message expands to too much memory: \
+                 more than {MESSAGE_FACTOR} bytes for each received"
+            )
+        })?;
+        self.charge_ceiling(bytes)
+    }
+
+    /// Charge for what the message's own bytes always pay for.
+    fn charge_ceiling(&mut self, bytes: usize) -> Result<(), DecodeError> {
+        self.under_ceiling = self.under_ceiling.checked_sub(bytes).ok_or_else(|| {
+            decode_err!("message takes too much memory: at most {MESSAGE_CEILING} bytes")
+        })?;
+        Ok(())
+    }
+}
+
+/// The length of an array of `T`s, charging the message for their slots: a null
+/// element is one byte and takes as much room as any other.
+fn decode_slots<T>(
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+    what: &str,
+) -> Result<usize, DecodeError> {
+    const { assert!(size_of::<T>() <= MESSAGE_FACTOR) }
+    let n = decode_size_nonnull(cur, order, what)? as usize;
+    cache
+        .message
+        .charge_ceiling(n.saturating_mul(size_of::<T>()))?;
+    Ok(n)
+}
+
+/// The length of a scalar array. Only strings outgrow their own bytes.
+fn decode_scalar_count(
+    st: ScalarType,
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+) -> Result<usize, DecodeError> {
+    const WHAT: &str = "scalar array length";
+    if st == ScalarType::String {
+        return decode_slots::<PvString>(cur, order, cache, WHAT);
+    }
+    Ok(decode_size_nonnull(cur, order, WHAT)? as usize)
+}
+
+/// A resolved type-cache slot: a descriptor and the measurements a later
+/// `0xFE` reference to it is admitted on, taken once when the slot is bound.
 #[derive(Debug, Clone)]
 pub struct CachedType {
     pub desc: FieldDesc,
-    pub height: u32,
-    pub nodes: u32,
+    metrics: TreeMetrics,
 }
 
 impl CachedType {
-    /// Build a slot from an already-resolved descriptor, measuring its
-    /// height and node count by one traversal. For callers that seed the
-    /// cache with a ready `FieldDesc`; the decoder stores the metrics it
-    /// already threaded up from the parse via `new_with_metrics`.
+    /// Build a slot from an already-resolved descriptor, measuring it by one
+    /// traversal. For callers that seed the cache with a ready `FieldDesc`;
+    /// the decoder stores the metrics it already threaded up from the parse
+    /// via `new_with_metrics`.
     pub fn new(desc: FieldDesc) -> Self {
         let m = TreeMetrics::measure(&desc);
         Self::new_with_metrics(desc, m)
     }
 
-    /// Build a slot from a descriptor whose metrics are already in hand (the
-    /// decode path), avoiding a re-traversal to measure what it just built.
-    fn new_with_metrics(desc: FieldDesc, m: TreeMetrics) -> Self {
-        Self {
-            desc,
-            height: m.height,
-            nodes: m.nodes,
-        }
+    fn new_with_metrics(desc: FieldDesc, metrics: TreeMetrics) -> Self {
+        Self { desc, metrics }
     }
 }
 
@@ -513,72 +716,179 @@ const MAX_FIELD_DEPTH: u32 = 20;
 /// past 65535 nodes already breaks there; we reject it outright instead.
 const MAX_FIELD_NODES: u32 = u16::MAX as u32;
 
-/// Resolved-tree accounting threaded up through the cached descriptor
-/// decode. `height` is the subtree's nesting depth in edges (a scalar leaf
-/// is 0, a struct is `1 + max child height`) and bounds consumer recursion
-/// — clone, drop, re-encode — against the per-task stack; `nodes` is the
-/// subtree's `FieldDesc` count and bounds the memory a `0xFE` splice can
-/// materialize. The decode enforces `height <= MAX_FIELD_DEPTH` and
-/// `nodes <= MAX_FIELD_NODES` as each composite is assembled, so both hold
-/// by construction on every descriptor the decoder returns — including one
-/// spliced in from the cache, which the recursion-`depth` guard never saw.
-#[derive(Clone, Copy)]
+/// Hard ceiling on the field-name and structure-id bytes in one resolved type
+/// descriptor, a name counted at every place it appears: 64 for each of
+/// [`MAX_FIELD_NODES`]. The two together bound what one value of the type,
+/// or its inline encoding, can take.
+const MAX_FIELD_TEXT: usize = 64 * MAX_FIELD_NODES as usize;
+
+/// What one member adds to its parent's list.
+const MEMBER_BYTES: usize = size_of::<(String, FieldDesc)>();
+
+/// What a slot's type measures. `height` is its nesting depth in edges (a
+/// scalar leaf is 0, a struct is `1 + max child height`) and bounds consumer
+/// recursion — clone, drop, re-encode — against the per-task stack; `nodes` is
+/// its `FieldDesc` count and `text` its name and id bytes, which bound a value
+/// of the type and its inline encoding.
+#[derive(Debug, Clone, Copy)]
 struct TreeMetrics {
     height: u32,
     nodes: u32,
+    text: usize,
+    /// Heap memory a clone allocates ([`clone_bytes`]).
+    copy: usize,
 }
 
 impl TreeMetrics {
-    /// A scalar / variant / fixed leaf: no edges below it, one node.
-    const LEAF: Self = Self {
-        height: 0,
-        nodes: 1,
-    };
+    /// Heap memory a decode of the type's inline encoding takes. It is more
+    /// than that encoding is long.
+    fn memory(&self) -> usize {
+        (self.nodes as usize - 1) * MEMBER_BYTES + self.text
+    }
+
+    /// The total of a clone of the slot's descriptor.
+    fn shared_total(&self) -> TreeTotal {
+        TreeTotal {
+            level: 0,
+            height: self.height,
+            below: self.nodes - 1,
+            text: self.text,
+            shared: self.memory() - self.copy,
+        }
+    }
 
     /// Measure an already-built descriptor iteratively, so measuring a
     /// hostile tree cannot itself overflow the stack.
     fn measure(desc: &FieldDesc) -> Self {
-        let mut nodes = 0u32;
-        let mut height = 0u32;
+        let mut m = Self {
+            height: 0,
+            nodes: 0,
+            text: 0,
+            copy: clone_bytes(desc),
+        };
         // (node, edge-depth-from-root); the root sits at depth 0.
         let mut stack = vec![(desc, 0u32)];
         while let Some((d, lvl)) = stack.pop() {
-            nodes = nodes.saturating_add(1);
-            height = height.max(lvl);
-            match d {
-                FieldDesc::Structure { fields, .. } | FieldDesc::StructureArray { fields, .. } => {
-                    for (_, c) in fields.iter() {
-                        stack.push((c, lvl + 1));
-                    }
+            m.nodes = m.nodes.saturating_add(1);
+            m.height = m.height.max(lvl);
+            let (id, members): (&str, &[(String, FieldDesc)]) = match d {
+                FieldDesc::Structure { struct_id, fields }
+                | FieldDesc::StructureArray { struct_id, fields } => (struct_id, fields),
+                FieldDesc::Union {
+                    struct_id,
+                    variants,
                 }
-                FieldDesc::Union { variants, .. } | FieldDesc::UnionArray { variants, .. } => {
-                    for (_, c) in variants.iter() {
-                        stack.push((c, lvl + 1));
-                    }
-                }
-                _ => {}
+                | FieldDesc::UnionArray {
+                    struct_id,
+                    variants,
+                } => (struct_id, variants),
+                _ => continue,
+            };
+            m.text += id.len();
+            for (name, c) in members {
+                m.text += name.len();
+                stack.push((c, lvl + 1));
             }
         }
-        Self { height, nodes }
+        m
     }
 }
 
-/// Enforce the resolved-descriptor limits on a composite as each child is
-/// folded in, so an exponential `0xFE` expansion is refused at the first
-/// child that breaches a limit — before the next clone — rather than after
-/// the whole tree is built.
-fn check_field_metrics(m: &TreeMetrics) -> Result<(), DecodeError> {
-    if m.nodes > MAX_FIELD_NODES {
-        return Err(decode_err!(
-            "FieldDesc node count exceeds MAX_FIELD_NODES ({MAX_FIELD_NODES}) — type-cache expansion too large"
-        ));
+/// Heap memory a clone of `desc` allocates: a structure shares its members, a
+/// union copies them.
+fn clone_bytes(desc: &FieldDesc) -> usize {
+    match desc {
+        FieldDesc::Structure { struct_id, .. } | FieldDesc::StructureArray { struct_id, .. } => {
+            struct_id.len()
+        }
+        FieldDesc::Union {
+            struct_id,
+            variants,
+        }
+        | FieldDesc::UnionArray {
+            struct_id,
+            variants,
+        } => variants.iter().fold(struct_id.len(), |sum, (name, c)| {
+            sum + MEMBER_BYTES + name.len() + clone_bytes(c)
+        }),
+        _ => 0,
     }
-    if m.height > MAX_FIELD_DEPTH {
-        return Err(decode_err!(
-            "FieldDesc nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH}) after type-cache expansion"
-        ));
+}
+
+/// The measurements of a descriptor being decoded, summed over the whole of
+/// it as each node arrives. The decode enforces the `MAX_FIELD_*` limits on
+/// the sum, so they hold by construction on every descriptor the decoder
+/// returns — including one spliced in from the cache, which the
+/// recursion-`depth` guard never saw.
+#[derive(Default)]
+struct TreeTotal {
+    /// Edges from the root down to the node being decoded.
+    level: u32,
+    height: u32,
+    /// Nodes other than the root.
+    below: u32,
+    text: usize,
+    /// Of [`TreeMetrics::memory`], what a type-cache slot already holds.
+    shared: usize,
+}
+
+impl TreeTotal {
+    /// Go down to the `n` members of a composite.
+    fn enter(&mut self, struct_id: &str, n: usize) -> Result<(), DecodeError> {
+        self.text += struct_id.len();
+        self.level += 1;
+        if n > 0 {
+            self.height = self.height.max(self.level);
+        }
+        self.check()
     }
-    Ok(())
+
+    fn leave(&mut self) {
+        self.level -= 1;
+    }
+
+    fn member(&mut self, name: &str) -> Result<(), DecodeError> {
+        self.below += 1;
+        self.text += name.len();
+        self.check()
+    }
+
+    /// Splice in a descriptor that has a total of its own, as the node being
+    /// decoded. An exponential `0xFE` expansion is refused here, at the first
+    /// reference that breaches a limit.
+    fn add(&mut self, own: &Self) -> Result<(), DecodeError> {
+        self.height = self.height.max(self.level + own.height);
+        self.below += own.below;
+        self.text += own.text;
+        self.shared += own.shared;
+        self.check()
+    }
+
+    #[inline]
+    fn check(&self) -> Result<(), DecodeError> {
+        if self.below < MAX_FIELD_NODES
+            && self.text <= MAX_FIELD_TEXT
+            && self.height <= MAX_FIELD_DEPTH
+        {
+            return Ok(());
+        }
+        Err(self.refusal())
+    }
+
+    #[cold]
+    fn refusal(&self) -> DecodeError {
+        if self.below >= MAX_FIELD_NODES {
+            decode_err!(
+                "FieldDesc node count exceeds MAX_FIELD_NODES ({MAX_FIELD_NODES}) — type-cache expansion too large"
+            )
+        } else if self.text > MAX_FIELD_TEXT {
+            decode_err!("FieldDesc names and ids exceed MAX_FIELD_TEXT ({MAX_FIELD_TEXT}) bytes")
+        } else {
+            decode_err!(
+                "FieldDesc nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH}) after type-cache expansion"
+            )
+        }
+    }
 }
 
 /// Policy for the EPICS base pvData / pvAccessCPP bounded-string descriptor
@@ -610,18 +920,7 @@ pub fn decode_field_desc(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
 ) -> Result<(String, FieldDesc), DecodeError> {
-    decode_field_desc_at_depth(cur, order, BoundedStringPolicy::Interop, 0)
-}
-
-fn decode_field_desc_at_depth(
-    cur: &mut Cursor<&[u8]>,
-    order: ByteOrder,
-    policy: BoundedStringPolicy,
-    depth: u32,
-) -> Result<(String, FieldDesc), DecodeError> {
-    let name = decode_string(cur, order)?.unwrap_or_default();
-    let desc = decode_type_desc_at_depth(cur, order, policy, depth)?;
-    Ok((name, desc))
+    decode_field_desc_cached(cur, order, &mut TypeCache::new())
 }
 
 /// Variant of [`decode_field_desc`] threading a stream-scoped
@@ -631,21 +930,26 @@ pub fn decode_field_desc_cached(
     order: ByteOrder,
     cache: &mut TypeCache,
 ) -> Result<(String, FieldDesc), DecodeError> {
-    let (name, desc, _) =
-        decode_field_desc_cached_at_depth(cur, order, cache, BoundedStringPolicy::Interop, 0)?;
+    cache.open(cur.get_ref().len());
+    let name = decode_string(cur, order)?.unwrap_or_default();
+    let policy = BoundedStringPolicy::Interop;
+    let desc =
+        decode_type_desc_cached_at_depth(cur, order, cache, policy, 0, &mut Default::default())?;
     Ok((name, desc))
 }
 
-fn decode_field_desc_cached_at_depth(
+fn decode_member(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
     depth: u32,
-) -> Result<(String, FieldDesc, TreeMetrics), DecodeError> {
+    tree: &mut TreeTotal,
+) -> Result<(String, FieldDesc), DecodeError> {
     let name = decode_string(cur, order)?.unwrap_or_default();
-    let (desc, metrics) = decode_type_desc_cached_at_depth(cur, order, cache, policy, depth)?;
-    Ok((name, desc, metrics))
+    tree.member(&name)?;
+    let desc = decode_type_desc_cached_at_depth(cur, order, cache, policy, depth, tree)?;
+    Ok((name, desc))
 }
 
 /// Decode just the type-tag portion of a descriptor (no cache).
@@ -653,17 +957,7 @@ pub fn decode_type_desc(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
 ) -> Result<FieldDesc, DecodeError> {
-    decode_type_desc_at_depth(cur, order, BoundedStringPolicy::Interop, 0)
-}
-
-fn decode_type_desc_at_depth(
-    cur: &mut Cursor<&[u8]>,
-    order: ByteOrder,
-    policy: BoundedStringPolicy,
-    depth: u32,
-) -> Result<FieldDesc, DecodeError> {
-    let mut empty = TypeCache::new();
-    decode_type_desc_cached_at_depth(cur, order, &mut empty, policy, depth).map(|(d, _)| d)
+    decode_type_desc_cached(cur, order, &mut TypeCache::new())
 }
 
 /// Decode a type descriptor honouring 0xFD (define) / 0xFE (lookup)
@@ -674,8 +968,8 @@ fn decode_type_desc_at_depth(
 /// in cache, return it. Anywhere a fresh inline descriptor would
 /// appear, a peer may insert this prefix to populate the cache.
 ///
-/// 0xFE: read a u16 key, return the cached descriptor by clone. If the
-/// slot is empty an error is returned.
+/// 0xFE: read a u16 key, return the cached descriptor, sharing the slot's
+/// structure members. If the slot is empty an error is returned.
 ///
 /// 0xFF: NULL — rejected here, because a bare descriptor decode has no
 /// value to be absent. Callers that decode a pvxs `Value` (a descriptor
@@ -685,8 +979,7 @@ pub fn decode_type_desc_cached(
     order: ByteOrder,
     cache: &mut TypeCache,
 ) -> Result<FieldDesc, DecodeError> {
-    decode_type_desc_cached_at_depth(cur, order, cache, BoundedStringPolicy::Interop, 0)
-        .map(|(d, _)| d)
+    decode_type_desc_cached_with_policy(cur, order, cache, BoundedStringPolicy::Interop)
 }
 
 /// Decode a type descriptor that may be the NULL (`0xFF`) type code, the
@@ -733,7 +1026,8 @@ pub fn decode_type_desc_cached_with_policy(
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
 ) -> Result<FieldDesc, DecodeError> {
-    decode_type_desc_cached_at_depth(cur, order, cache, policy, 0).map(|(d, _)| d)
+    cache.open(cur.get_ref().len());
+    decode_type_desc_cached_at_depth(cur, order, cache, policy, 0, &mut Default::default())
 }
 
 fn decode_type_desc_cached_at_depth(
@@ -742,7 +1036,8 @@ fn decode_type_desc_cached_at_depth(
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
     depth: u32,
-) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
+    tree: &mut TreeTotal,
+) -> Result<FieldDesc, DecodeError> {
     if depth > MAX_FIELD_DEPTH {
         return Err(decode_err!(
             "FieldDesc nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})"
@@ -753,50 +1048,21 @@ fn decode_type_desc_cached_at_depth(
         0xFD => {
             // define new cache slot, then full inline descriptor.
             let key = cur.get_u16(order)?;
-            let (desc, metrics) =
-                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1)?;
-            // pvxs uses `std::map::emplace` (dataencode.cpp:91-95), which is
-            // a no-op when the slot is already bound: a duplicate `0xFD`
-            // for an existing slot is consumed and validated (the inline
-            // descriptor was decoded above) but does NOT replace the slot,
-            // so later `0xFE` references resolve to the FIRST definition.
-            // `HashMap::insert` would instead overwrite, diverging from
-            // pvxs on the same byte stream. The current field still uses
-            // the just-decoded inline `desc` (pvxs binds `descs[index]` to
-            // the inline value regardless of the slot's prior contents).
-            //
-            // The slot carries the resolved metrics, so a later `0xFE` is
-            // admitted on the stored numbers — including across frames,
-            // where the referencing descriptor's recursion `depth` never
-            // saw this define.
-            cache
-                .entry(key)
-                .or_insert_with(|| CachedType::new_with_metrics(desc.clone(), metrics));
-            Ok((desc, metrics))
+            let mut own = TreeTotal::default();
+            let desc =
+                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1, &mut own)?;
+            cache.define(key, &desc, &mut own)?;
+            tree.add(&own)?;
+            Ok(desc)
         }
         0xFE => {
-            // lookup existing cache slot. The slot was bounded when defined
-            // (its 0xFD store ran the assembly checks), so its stored metrics
-            // are returned as-is and the referencing composite re-checks the
-            // running total before the next clone.
             let key = cur.get_u16(order)?;
-            cache
-                .get(&key)
-                .map(|slot| {
-                    (
-                        slot.desc.clone(),
-                        TreeMetrics {
-                            height: slot.height,
-                            nodes: slot.nodes,
-                        },
-                    )
-                })
-                .ok_or_else(|| decode_err!("typecache miss for slot {key}"))
+            cache.resolve(key, tree)
         }
         TAG_STRUCTURE => {
-            decode_structure_body_cached_at_depth(cur, order, cache, policy, depth + 1)
+            decode_structure_body_cached_at_depth(cur, order, cache, policy, depth + 1, tree)
         }
-        TAG_UNION => decode_union_body_cached_at_depth(cur, order, cache, policy, depth + 1),
+        TAG_UNION => decode_union_body_cached_at_depth(cur, order, cache, policy, depth + 1, tree),
         TAG_STRUCTURE_ARRAY => {
             // pvxs decodes the StructA element through a full recursive
             // `from_wire`, which accepts `0xFD` (FULL_WITH_ID) / `0xFE`
@@ -808,13 +1074,13 @@ fn decode_type_desc_cached_at_depth(
             // Recurse so a marker resolves, then lift the resolved
             // Structure to its array form. The literal-`0x80` element is
             // the same byte stream (tag + body) decoded by the same arm.
-            // Lifting Structure→StructureArray is the same node shape, so the
-            // element's metrics carry through unchanged.
-            let (elem, metrics) =
-                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1)?;
+            // Lifting Structure→StructureArray is the same node shape, so
+            // `tree` counts the element as this node.
+            let elem =
+                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1, tree)?;
             match elem {
                 FieldDesc::Structure { struct_id, fields } => {
-                    Ok((FieldDesc::StructureArray { struct_id, fields }, metrics))
+                    Ok(FieldDesc::StructureArray { struct_id, fields })
                 }
                 other => Err(decode_err!(
                     "structure-array element resolved to a non-structure descriptor ({other:?})"
@@ -825,26 +1091,23 @@ fn decode_type_desc_cached_at_depth(
             // Same as StructA — recurse (accepting `0xFD`/`0xFE` cache
             // markers), then require the resolved element to be a plain
             // Union.
-            let (elem, metrics) =
-                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1)?;
+            let elem =
+                decode_type_desc_cached_at_depth(cur, order, cache, policy, depth + 1, tree)?;
             match elem {
                 FieldDesc::Union {
                     struct_id,
                     variants,
-                } => Ok((
-                    FieldDesc::UnionArray {
-                        struct_id,
-                        variants,
-                    },
-                    metrics,
-                )),
+                } => Ok(FieldDesc::UnionArray {
+                    struct_id,
+                    variants,
+                }),
                 other => Err(decode_err!(
                     "union-array element resolved to a non-union descriptor ({other:?})"
                 )),
             }
         }
-        TAG_VARIANT => Ok((FieldDesc::Variant, TreeMetrics::LEAF)),
-        TAG_VARIANT_ARRAY => Ok((FieldDesc::VariantArray, TreeMetrics::LEAF)),
+        TAG_VARIANT => Ok(FieldDesc::Variant),
+        TAG_VARIANT_ARRAY => Ok(FieldDesc::VariantArray),
         // EPICS base pvData/pvAccessCPP serializes a `BoundedString` as the
         // `0x83` tag followed by `writeSize(maxLength)` and deserializes it
         // back into a `BoundedString` whose value is a normal string with a
@@ -860,7 +1123,7 @@ fn decode_type_desc_cached_at_depth(
             // tag (normalized toward pvxs by construction).
             BoundedStringPolicy::Interop => {
                 decode_size_nonnull(cur, order, "bounded string size")?;
-                Ok((FieldDesc::Scalar(ScalarType::String), TreeMetrics::LEAF))
+                Ok(FieldDesc::Scalar(ScalarType::String))
             }
             // Strict pvxs: reject the tag (also rejects the legacy Rust-only
             // `0x83` that pre-interop builds emitted).
@@ -871,12 +1134,12 @@ fn decode_type_desc_cached_at_depth(
         b if b & 0x08 != 0 => {
             let scalar = ScalarType::from_array_type_code(b)
                 .ok_or_else(|| decode_err!("unknown scalar array tag 0x{b:02X}"))?;
-            Ok((FieldDesc::ScalarArray(scalar), TreeMetrics::LEAF))
+            Ok(FieldDesc::ScalarArray(scalar))
         }
         b => {
             let scalar = ScalarType::from_type_code(b)
                 .ok_or_else(|| decode_err!("unknown type tag 0x{b:02X}"))?;
-            Ok((FieldDesc::Scalar(scalar), TreeMetrics::LEAF))
+            Ok(FieldDesc::Scalar(scalar))
         }
     }
 }
@@ -893,35 +1156,48 @@ fn decode_structure_body_cached_at_depth(
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
     depth: u32,
-) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
+    tree: &mut TreeTotal,
+) -> Result<FieldDesc, DecodeError> {
     let struct_id = decode_string(cur, order)?.unwrap_or_default();
     let n = decode_size_nonnull(cur, order, "structure field count")? as usize;
-    let mut fields = Vec::with_capacity(safe_capacity(n, cur));
-    // Fold each field's resolved metrics into the running total and re-check
-    // before decoding the next one: a width-doubling `0xFE` chain is refused
-    // at the child that first breaches a limit, so at most one over-budget
-    // subtree is ever materialized (peak ≤ 2× budget) instead of the whole
-    // tree. `nodes` starts at 1 for the struct node itself; `height` is the
-    // deepest child's height + 1 (a childless struct stays height 0).
-    let mut metrics = TreeMetrics {
-        height: 0,
-        nodes: 1,
-    };
-    for _ in 0..n {
-        let (name, desc, child) =
-            decode_field_desc_cached_at_depth(cur, order, cache, policy, depth)?;
-        metrics.nodes = metrics.nodes.saturating_add(child.nodes);
-        metrics.height = metrics.height.max(child.height.saturating_add(1));
-        check_field_metrics(&metrics)?;
-        fields.push((name, desc));
+    tree.enter(&struct_id, n)?;
+    let fields = decode_members(n, || decode_member(cur, order, cache, policy, depth, tree))?;
+    tree.leave();
+    Ok(FieldDesc::Structure { struct_id, fields })
+}
+
+/// Most members a composite is given room for before they are read.
+const MEMBERS_AT_ONCE: usize = 64;
+
+/// The `n` members of a composite, each from `read`. A list of the usual
+/// length is allocated once, at that length.
+fn decode_members<L: FromIterator<(String, FieldDesc)>>(
+    n: usize,
+    mut read: impl FnMut() -> Result<(String, FieldDesc), DecodeError>,
+) -> Result<L, DecodeError> {
+    if n > MEMBERS_AT_ONCE {
+        let mut members = Vec::new();
+        for _ in 0..n {
+            room_for_next(&mut members, n);
+            members.push(read()?);
+        }
+        return Ok(members.into_iter().collect());
     }
-    Ok((
-        FieldDesc::Structure {
-            struct_id,
-            fields: fields.into(),
-        },
-        metrics,
-    ))
+    // A map of a range has a length `collect` relies on, a `Result` has not:
+    // after an error the rest of the list, which is dropped, is filled up.
+    let mut outcome = Ok(());
+    let list = (0..n)
+        .map(|_| {
+            if outcome.is_ok() {
+                match read() {
+                    Ok(member) => return member,
+                    Err(e) => outcome = Err(e),
+                }
+            }
+            (String::new(), FieldDesc::Variant)
+        })
+        .collect();
+    outcome.map(|()| list)
 }
 
 // Union twin of [`decode_structure_body_cached_at_depth`] — decodes into
@@ -932,30 +1208,17 @@ fn decode_union_body_cached_at_depth(
     cache: &mut TypeCache,
     policy: BoundedStringPolicy,
     depth: u32,
-) -> Result<(FieldDesc, TreeMetrics), DecodeError> {
+    tree: &mut TreeTotal,
+) -> Result<FieldDesc, DecodeError> {
     let struct_id = decode_string(cur, order)?.unwrap_or_default();
     let n = decode_size_nonnull(cur, order, "union variant count")? as usize;
-    let mut variants = Vec::with_capacity(safe_capacity(n, cur));
-    // Same incremental accounting as the struct body (see there).
-    let mut metrics = TreeMetrics {
-        height: 0,
-        nodes: 1,
-    };
-    for _ in 0..n {
-        let (name, desc, child) =
-            decode_field_desc_cached_at_depth(cur, order, cache, policy, depth)?;
-        metrics.nodes = metrics.nodes.saturating_add(child.nodes);
-        metrics.height = metrics.height.max(child.height.saturating_add(1));
-        check_field_metrics(&metrics)?;
-        variants.push((name, desc));
-    }
-    Ok((
-        FieldDesc::Union {
-            struct_id,
-            variants,
-        },
-        metrics,
-    ))
+    tree.enter(&struct_id, n)?;
+    let variants = decode_members(n, || decode_member(cur, order, cache, policy, depth, tree))?;
+    tree.leave();
+    Ok(FieldDesc::Union {
+        struct_id,
+        variants,
+    })
 }
 
 // ── ScalarValue encode/decode ────────────────────────────────────────────
@@ -1002,64 +1265,138 @@ pub fn decode_scalar_value(
 
 // ── PvField encode/decode (full value; descriptor-driven) ────────────────
 
-/// Encode the value bytes for a `PvField` given its descriptor.
-pub fn encode_pv_field(value: &PvField, desc: &FieldDesc, order: ByteOrder, out: &mut Vec<u8>) {
-    match (desc, value) {
-        (FieldDesc::Scalar(st), PvField::Scalar(sv)) => {
-            // The descriptor's scalar type owns the wire width: when the
-            // value variant matches, encode directly; otherwise coerce
-            // so a stray Int-against-Double never desyncs the stream.
-            if sv.scalar_type() == *st {
-                encode_scalar_value(sv, order, out);
-            } else {
-                encode_scalar_value(&coerce_scalar(sv, *st), order, out);
+/// A value that neither is of the type it was to be encoded as nor converts
+/// to it. The text names the declared type, what was found and the field.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EncodeError(Box<Refusal>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct Refusal {
+    path: String,
+    reason: String,
+}
+
+impl EncodeError {
+    #[cold]
+    fn unconverted(desc: &FieldDesc, value: &PvField) -> Self {
+        // A structure's text goes on with its members.
+        let line = |d: &FieldDesc| d.to_string().lines().next().unwrap_or_default().to_owned();
+        let to = line(desc);
+        let held = match value {
+            PvField::Variant(any) if any.value != PvField::Null => any.value_type().ok(),
+            _ => None,
+        };
+        let reason = match (super::value_goes_as(value, &FieldDesc::Variant), held) {
+            (Ok(()), Some(d)) => format!("Unable to assign {to} with {}", line(&d)),
+            (Err(e), _) if matches!(value, PvField::Variant(_)) => {
+                format!("Unable to assign {to} with any: {e}")
             }
+            _ => format!("Unable to assign {to} with {}", line(&value.descriptor())),
+        };
+        Self::at_root(reason)
+    }
+
+    #[cold]
+    fn unknown_member(desc_fields: &[(String, FieldDesc)], s: &PvStructure) -> Self {
+        let mut pairing = Pairing::default();
+        let name = (0..s.fields.len())
+            .find(|&i| pairing.find(&s.fields, i, desc_fields).is_none())
+            .map_or("", |i| &s.fields[i].0);
+        Self::at_root(format!("Unable to assign: the type has no field '{name}'"))
+    }
+
+    fn at_root(reason: String) -> Self {
+        let path = String::new();
+        Self(Box::new(Refusal { path, reason }))
+    }
+
+    /// The same refusal, seen from the value that holds this one at `step`.
+    #[cold]
+    pub(crate) fn within(mut self, step: &str) -> Self {
+        let path = &mut self.0.path;
+        if !path.is_empty() && !path.starts_with(['[', '-']) {
+            path.insert(0, '.');
+        }
+        path.insert_str(0, step);
+        self
+    }
+}
+
+impl std::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.reason)?;
+        match &*self.0.path {
+            "" => Ok(()),
+            path => write!(f, " in field '{path}'"),
+        }
+    }
+}
+
+impl std::fmt::Debug for EncodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EncodeError({:?})", self.to_string())
+    }
+}
+
+impl std::error::Error for EncodeError {}
+
+/// Append the value bytes of `value` as a value of type `desc`.
+///
+/// A field of another type goes out as what a put of it into a `desc` field
+/// stores (pvxs `Value::copyIn`), a member `value` lacks at its type's
+/// default, and a union that selects nothing or an `any` that holds nothing
+/// as null. An `any` goes out as a value of the type it declares or, without
+/// one, of its value's own ([`PvField::wire_descriptor`]). A field that does
+/// not convert or has no type, and a member `desc` does not have, is an
+/// `Err`, and `out` is as it was.
+pub fn encode_pv_field(
+    value: &PvField,
+    desc: &FieldDesc,
+    order: ByteOrder,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
+    let start = out.len();
+    write_value(value, desc, order, out).inspect_err(|_| out.truncate(start))
+}
+
+fn write_value(
+    value: &PvField,
+    desc: &FieldDesc,
+    order: ByteOrder,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
+    match (desc, value) {
+        (FieldDesc::Scalar(st), PvField::Scalar(sv)) if sv.scalar_type() == *st => {
+            encode_scalar_value(sv, order, out);
         }
         (FieldDesc::ScalarArray(st), PvField::ScalarArrayTyped(arr))
             if arr.scalar_type() == *st =>
         {
-            // Fast path: typed array → bulk memcpy when host
-            // endian == wire endian, per-element byte-swap loop
-            // otherwise (still O(n) but no enum match per element).
-            // pvxs `to_wire(shared_array)` parity (pvaproto.h:477).
-            // Element type must equal the descriptor's; a mismatch
-            // routes through the generic fallback for coercion.
             encode_size_into(arr.len() as u32, order, out);
             encode_typed_scalar_array(arr, order, out);
         }
         (FieldDesc::ScalarArray(st), PvField::ScalarArray(items))
             if items.iter().all(|v| v.scalar_type() == *st) =>
         {
-            // Slow path: legacy Vec<ScalarValue>. The per-element
-            // enum match + write makes this allocator- and CPU-bound
-            // for large arrays; new code should use the typed
-            // constructors (PvField::scalar_array_double etc).
             encode_size_into(items.len() as u32, order, out);
             for sv in items {
                 encode_scalar_value(sv, order, out);
             }
         }
         (FieldDesc::Structure { fields, .. }, PvField::Structure(s)) => {
-            encode_structure_fields(s, fields, order, out);
+            write_members(s, fields, order, out)?;
         }
         (FieldDesc::StructureArray { fields, .. }, PvField::StructureArray(items)) => {
             encode_size_into(items.len() as u32, order, out);
-            // each element is preceded by a presence byte —
-            // 0x00 for a null (absent) element, 0x01 followed by the
-            // body for a present one (pvxs dataencode.cpp:354-365).
-            // The element descriptor is the ARRAY's element descriptor:
-            // its `struct_id` comes from the descriptor, not the value.
-            // pvxs encodes each present element under the array element
-            // descriptor it asserted the value against, and the element
-            // body carries no id of its own — synthesizing the descriptor
-            // from the value's `struct_id` only masked a mismatch that
-            // `value_matches_descriptor` now rejects on checked paths.
-            for s in items {
+            // A presence byte before each element (pvxs
+            // dataencode.cpp:354-365).
+            for (i, s) in items.iter().enumerate() {
                 match s {
                     None => out.put_u8(0x00),
                     Some(s) => {
                         out.put_u8(0x01);
-                        encode_structure_fields(s, fields, order, out);
+                        write_members(s, fields, order, out)
+                            .map_err(|e| e.within(&format!("[{i}]")))?;
                     }
                 }
             }
@@ -1067,247 +1404,171 @@ pub fn encode_pv_field(value: &PvField, desc: &FieldDesc, order: ByteOrder, out:
         (
             FieldDesc::Union { variants, .. },
             PvField::Union {
-                selector, value, ..
+                selector,
+                variant_name,
+                value: held,
             },
+        ) => match selected(variants, *selector, variant_name, held) {
+            Selected::Null => out.put_u8(0xFF),
+            Selected::Member(i, name, member) => {
+                encode_size_into(i, order, out);
+                write_value(held, member, order, out)
+                    .map_err(|e| e.within(&format!("->{name}")))?;
+            }
+            Selected::Unclear => write_converted(value, desc, order, out)?,
+        },
+        (
+            FieldDesc::UnionArray {
+                struct_id,
+                variants,
+            },
+            PvField::UnionArray(items),
         ) => {
-            // Union: selector (Size) followed by the chosen variant's value.
-            // -1 → null marker (0xFF). An out-of-range selector would emit
-            // a size with no value bytes and desync the frame — clamp it
-            // to the null marker instead.
-            match usize::try_from(*selector)
-                .ok()
-                .and_then(|idx| variants.get(idx).map(|v| (idx, v)))
-            {
-                Some((idx, (_, vdesc))) => {
-                    encode_size_into(idx as u32, order, out);
-                    encode_pv_field(value, vdesc, order, out);
-                }
-                None => out.put_u8(0xFF),
-            }
-        }
-        (FieldDesc::UnionArray { variants, .. }, PvField::UnionArray(items)) => {
             encode_size_into(items.len() as u32, order, out);
-            // pvxs `dataencode.cpp:368-379` derives the per-element
-            // presence byte from `if(!elem)`: a UnionA element Value is
-            // truthy only once `Value::Helper::build` runs for a *valid*
-            // selector, so pvxs emits `0x01` only for an element that
-            // selects a real variant and `0x00` otherwise. A union element
-            // that selects no valid variant (absent, negative, or
-            // out-of-range selector) is therefore the absent (`0x00`)
-            // case — pvxs's own UnionA decoder collapses a present null
-            // selector to absent (`dataencode.cpp:635-637`), so emitting it
-            // as `0x01`-present would not survive a round trip. Collapse it
-            // here so the wire form has a single meaning per element.
-            for it in items {
-                match it.as_ref().and_then(|it| {
-                    usize::try_from(it.selector)
-                        .ok()
-                        .and_then(|idx| variants.get(idx).map(|(_, vdesc)| (idx, &it.value, vdesc)))
-                }) {
-                    Some((idx, value, vdesc)) => {
+            for (i, it) in items.iter().enumerate() {
+                let Some(it) = it else {
+                    out.put_u8(0x00);
+                    continue;
+                };
+                match selected(variants, it.selector, &it.variant_name, &it.value) {
+                    // An absent element: pvxs's decoder has no present null
+                    // (`dataencode.cpp:368-379`, `:635-637`).
+                    Selected::Null => out.put_u8(0x00),
+                    Selected::Member(at, name, member) => {
                         out.put_u8(0x01);
-                        encode_size_into(idx as u32, order, out);
-                        encode_pv_field(value, vdesc, order, out);
+                        encode_size_into(at, order, out);
+                        write_value(&it.value, member, order, out)
+                            .map_err(|e| e.within(&format!("[{i}]->{name}")))?;
                     }
-                    None => out.put_u8(0x00),
+                    Selected::Unclear => {
+                        let one = FieldDesc::Union {
+                            struct_id: struct_id.clone(),
+                            variants: variants.clone(),
+                        };
+                        let it = PvField::Union {
+                            selector: it.selector,
+                            variant_name: it.variant_name.clone(),
+                            value: Box::new(it.value.clone()),
+                        };
+                        out.put_u8(0x01);
+                        write_converted(&it, &one, order, out)
+                            .map_err(|e| e.within(&format!("[{i}]")))?;
+                    }
                 }
             }
         }
-        (FieldDesc::Variant, PvField::Variant(v)) => match &v.desc {
+        (FieldDesc::Variant, PvField::Variant(any)) => match type_sent(any)? {
             None => out.put_u8(0xFF),
             Some(d) => {
-                encode_type_desc(d, order, out);
-                encode_pv_field(&v.value, d, order, out);
+                encode_type_desc(&d, order, out);
+                write_value(&any.value, &d, order, out)?;
             }
         },
         (FieldDesc::VariantArray, PvField::VariantArray(items)) => {
             encode_size_into(items.len() as u32, order, out);
-            // pvxs `dataencode.cpp:382-394` writes `0x01` only for a truthy
-            // AnyA element (one with a stored descriptor) and `0x00`
-            // otherwise. A present element with no descriptor is the absent
-            // (`0x00`) case — pvxs's AnyA decoder collapses a present null
-            // descriptor to absent (`dataencode.cpp:669-675`), so a
-            // present-but-empty "any" would not survive a round trip.
-            // Collapse it here so the wire form has a single meaning per
-            // element.
-            for it in items {
-                match it
-                    .as_ref()
-                    .and_then(|it| it.desc.as_ref().map(|d| (d, &it.value)))
-                {
-                    Some((d, value)) => {
-                        out.put_u8(0x01);
-                        encode_type_desc(d, order, out);
-                        encode_pv_field(value, d, order, out);
-                    }
-                    None => out.put_u8(0x00),
-                }
+            for (i, it) in items.iter().enumerate() {
+                // As in a union array, one that holds nothing is absent
+                // (`dataencode.cpp:382-394`, `:669-675`).
+                let at = |e: EncodeError| e.within(&format!("[{i}]"));
+                let d = it.as_ref().map_or(Ok(None), type_sent).map_err(at)?;
+                let (Some(any), Some(d)) = (it, d) else {
+                    out.put_u8(0x00);
+                    continue;
+                };
+                out.put_u8(0x01);
+                encode_type_desc(&d, order, out);
+                write_value(&any.value, &d, order, out).map_err(at)?;
             }
         }
-        // ── Generic fallback ────────────────────────────────────
-        //
-        // The typed arms above cover the case where the value variant
-        // structurally matches its descriptor. pvData itself is purely
-        // descriptor-driven (pvxs `to_wire_field` keys solely on the
-        // FieldDesc TypeCode), so the *descriptor* must always determine
-        // the wire shape — never the runtime value variant. The cases
-        // below reach the same descriptor-driven shape for value/desc
-        // pairs the typed arms miss, instead of emitting zero bytes and
-        // desyncing the stream.
-        (desc, value) => encode_pv_field_generic(value, desc, order, out),
+        _ => write_converted(value, desc, order, out)?,
+    }
+    Ok(())
+}
+
+/// Write what a put of `value` into a field of type `desc` stores.
+#[cold]
+fn write_converted(
+    value: &PvField,
+    desc: &FieldDesc,
+    order: ByteOrder,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
+    match super::copied_in(desc, None, None, value) {
+        Some(Cow::Owned(v)) => write_value(&v, desc, order, out),
+        _ => Err(EncodeError::unconverted(desc, value)),
     }
 }
 
-/// Descriptor-driven encode for value/descriptor pairs the typed arms of
-/// [`encode_pv_field`] do not match. Every shape pvxs `to_wire_field`
-/// can emit is reachable here; the function never emits zero bytes for a
-/// non-empty descriptor, so the wire stream cannot desync.
-///
-/// Handled "obscure" combinations:
-///
-/// - `PvField::Null` against any descriptor — encodes the descriptor's
-///   canonical null/empty form (`0xFF` selector for Union/Variant, a
-///   zero Size for the array kinds, a default scalar for Scalar).
-/// - A `Variant` / `VariantArray` descriptor carrying a value *not*
-///   wrapped in `PvField::Variant` — the value's own runtime descriptor
-///   is inferred via [`PvField::descriptor`] and emitted inline, exactly
-///   as pvxs does from the value's stored FieldDesc.
-/// - A `Union` descriptor carrying a value that is not `PvField::Union`
-///   — the value is matched against the first variant whose descriptor
-///   it fits; if none fits the union is encoded as null.
-/// - Mismatched scalar / scalar-array variants — re-encoded under the
-///   descriptor's scalar type so the wire width is always correct.
-fn encode_pv_field_generic(value: &PvField, desc: &FieldDesc, order: ByteOrder, out: &mut Vec<u8>) {
-    match desc {
-        FieldDesc::Scalar(st) => {
-            // Coerce whatever scalar the value carries into the
-            // descriptor's type so the wire width matches the tag.
-            let sv = match value {
-                PvField::Scalar(v) => coerce_scalar(v, *st),
-                _ => zero_scalar(*st),
-            };
-            encode_scalar_value(&sv, order, out);
+enum Selected<'a> {
+    /// Holds nothing.
+    Null,
+    Member(u32, &'a str, &'a FieldDesc),
+    /// Past the last member, or named after another than it selects and not
+    /// of the selected one's type.
+    Unclear,
+}
+
+fn selected<'a>(
+    variants: &'a [(String, FieldDesc)],
+    selector: i32,
+    name: &str,
+    held: &PvField,
+) -> Selected<'a> {
+    let Ok(i) = u32::try_from(selector) else {
+        return Selected::Null;
+    };
+    match (variants.get(i as usize), held) {
+        (Some((n, d @ FieldDesc::Variant)), PvField::Null) => Selected::Member(i, n, d),
+        (_, PvField::Null) => Selected::Null,
+        (Some((n, d)), _)
+            if name == n || name.is_empty() || super::value_goes_as(held, d).is_ok() =>
+        {
+            Selected::Member(i, n, d)
         }
-        FieldDesc::ScalarArray(st) => {
-            // Re-encode the elements coerced to the descriptor's type.
-            match value {
-                PvField::ScalarArray(items) => {
-                    encode_size_into(items.len() as u32, order, out);
-                    for v in items {
-                        encode_scalar_value(&coerce_scalar(v, *st), order, out);
-                    }
-                }
-                PvField::ScalarArrayTyped(arr) => {
-                    // Element type differs from the descriptor: expand to
-                    // ScalarValues and coerce each to the descriptor type.
-                    let items = arr.to_scalar_values();
-                    encode_size_into(items.len() as u32, order, out);
-                    for v in &items {
-                        encode_scalar_value(&coerce_scalar(v, *st), order, out);
-                    }
-                }
-                _ => encode_size_into(0, order, out),
-            }
-        }
-        FieldDesc::Structure { fields, .. } => {
-            // Value is not a PvField::Structure — emit defaults so the
-            // field count on the wire stays correct.
-            for (_, child_desc) in fields {
-                encode_pv_field(&default_value_for(child_desc), child_desc, order, out);
-            }
-        }
-        FieldDesc::StructureArray { .. } => {
-            // Non-StructureArray value (e.g. Null) → empty array.
-            encode_size_into(0, order, out);
-        }
-        FieldDesc::Union { variants, .. } => {
-            // pvData Union selector wire form: 0xFF == null, otherwise a
-            // Size index followed by the chosen variant's value.
-            match value {
-                PvField::Null => out.put_u8(0xFF),
-                // A raw value handed against a Union descriptor: pick the
-                // first variant whose descriptor the value satisfies.
-                other => {
-                    let chosen = variants
-                        .iter()
-                        .position(|(_, vd)| value_fits_desc(other, vd));
-                    match chosen {
-                        Some(idx) => {
-                            encode_size_into(idx as u32, order, out);
-                            encode_pv_field(other, &variants[idx].1, order, out);
-                        }
-                        None => out.put_u8(0xFF),
-                    }
-                }
-            }
-        }
-        FieldDesc::UnionArray { .. } => {
-            // Non-UnionArray value → empty array.
-            encode_size_into(0, order, out);
-        }
-        FieldDesc::Variant => {
-            // "any": embed the value's own descriptor then the value.
-            // pvxs `to_wire_field` emits `to_wire(desc(fld))` then
-            // `to_wire_full(fld)`; a bare value carries no stored
-            // descriptor so we recover one from the value.
-            //
-            // only emit a descriptor that is *wire-faithful*.
-            // A bare descriptor-sensitive value (empty/untyped array,
-            // union, union array, null) cannot be faithfully described
-            // from the value alone, and emitting a degraded descriptor
-            // would advertise a wrong schema the peer can't decode. For
-            // those, emit a null `any` instead. To carry such a value
-            // through `any`, wrap it in
-            // `PvField::Variant(VariantValue { desc: Some(canonical), .. })`
-            // (handled faithfully by the typed Variant arm), so the
-            // canonical descriptor is used.
-            match value {
-                PvField::Null => out.put_u8(0xFF),
-                other => match other.wire_descriptor() {
-                    Some(desc) => {
-                        encode_type_desc(&desc, order, out);
-                        encode_pv_field(other, &desc, order, out);
-                    }
-                    None => out.put_u8(0xFF),
-                },
-            }
-        }
-        FieldDesc::VariantArray => {
-            // Non-VariantArray value → empty array.
-            encode_size_into(0, order, out);
-        }
+        _ => Selected::Unclear,
     }
 }
 
-/// Coerce a [`ScalarValue`] to the wire scalar type `st`, so the wire width
-/// always matches the descriptor's tag: read out as that type, as pvxs
-/// `Value::copyOut` does ([`super::coerce_scalar`]), and zero for a string
-/// that does not parse.
-fn coerce_scalar(v: &ScalarValue, st: ScalarType) -> ScalarValue {
-    if v.scalar_type() == st {
-        return v.clone();
+/// The type what an `any` holds goes out as, `None` when it holds nothing.
+fn type_sent(any: &VariantValue) -> Result<Option<Cow<'_, FieldDesc>>, EncodeError> {
+    if matches!(any.value, PvField::Null) {
+        return Ok(None);
     }
-    super::coerce_scalar(v, st, super::ScalarCopy::Out).unwrap_or_else(|| zero_scalar(st))
+    any.value_type().map(Some).map_err(|_| {
+        let given = PvField::Variant(Box::new(any.clone()));
+        EncodeError::unconverted(&FieldDesc::Variant, &given)
+    })
 }
 
-/// Whether a runtime [`PvField`] value can be encoded under descriptor
-/// `desc` without coercion-induced data loss. Used by the generic Union
-/// fallback to pick a variant slot for a bare value.
-fn value_fits_desc(value: &PvField, desc: &FieldDesc) -> bool {
-    match (desc, value) {
-        (FieldDesc::Scalar(st), PvField::Scalar(v)) => v.scalar_type() == *st,
-        (FieldDesc::ScalarArray(st), PvField::ScalarArray(items)) => {
-            items.iter().all(|v| v.scalar_type() == *st)
+/// The members of `s` as `fields` declares them.
+fn write_members(
+    s: &PvStructure,
+    fields: &[(String, FieldDesc)],
+    order: ByteOrder,
+    out: &mut Vec<u8>,
+) -> Result<(), EncodeError> {
+    let mut paired = 0;
+    for ((name, child_desc), (held, value)) in fields.iter().zip(&s.fields) {
+        if name != held {
+            break;
         }
-        (FieldDesc::ScalarArray(st), PvField::ScalarArrayTyped(arr)) => arr.scalar_type() == *st,
-        (FieldDesc::Structure { .. }, PvField::Structure(_)) => true,
-        (FieldDesc::StructureArray { .. }, PvField::StructureArray(_)) => true,
-        (FieldDesc::Union { .. }, PvField::Union { .. }) => true,
-        (FieldDesc::UnionArray { .. }, PvField::UnionArray(_)) => true,
-        (FieldDesc::Variant, PvField::Variant(_)) => true,
-        (FieldDesc::VariantArray, PvField::VariantArray(_)) => true,
-        _ => false,
+        write_value(value, child_desc, order, out).map_err(|e| e.within(name))?;
+        paired += 1;
     }
+    let mut pairing = Pairing::default();
+    for (i, (name, child_desc)) in fields.iter().enumerate().skip(paired) {
+        match pairing.find(fields, i, &s.fields) {
+            Some(at) => {
+                paired += 1;
+                write_value(&s.fields[at].1, child_desc, order, out).map_err(|e| e.within(name))?;
+            }
+            None => write_value(&default_value_for(child_desc), child_desc, order, out)?,
+        }
+    }
+    if paired < s.fields.len() {
+        return Err(EncodeError::unknown_member(fields, s));
+    }
+    Ok(())
 }
 
 /// Canonicalize a *selection* bitset (e.g. the output of
@@ -1554,34 +1815,9 @@ pub fn changed_bitset_paths(desc: &FieldDesc, changed: &crate::proto::BitSet) ->
     out
 }
 
-/// `s`'s fields in `fields`' order, by reference; a field `s` lacks encodes
-/// as its descriptor default.
-fn encode_structure_fields(
-    s: &PvStructure,
-    fields: &[(String, FieldDesc)],
-    order: ByteOrder,
-    out: &mut Vec<u8>,
-) {
-    for (i, (name, child_desc)) in fields.iter().enumerate() {
-        match member_at(s, i, name) {
-            Some(v) => encode_pv_field(v, child_desc, order, out),
-            None => encode_pv_field(&default_value_for(child_desc), child_desc, order, out),
-        }
-    }
-}
-
-/// The member of `s` the descriptor names `name` at index `i`. A value
-/// built from its descriptor holds it at `i`; one assembled by hand in
-/// another order is still found by name.
-fn member_at<'a>(s: &'a PvStructure, i: usize, name: &str) -> Option<&'a PvField> {
-    match s.fields.get(i) {
-        Some((n, v)) if n == name => Some(v),
-        _ => s.get_field(name),
-    }
-}
-
-/// Encode the value bytes for `value` consulting `bitset` to know which
-/// fields to emit. Mirrors pvxs `to_wire_valid(buf, value)`.
+/// Append the value bytes of the fields of `value` that `bitset` marks, as
+/// pvxs `to_wire_valid(buf, value)`; each goes out, or is refused, as
+/// [`encode_pv_field`] has it.
 ///
 /// pvData spec §5.4 bit numbering: the root structure is bit 0, then
 /// nested fields are numbered depth-first in declaration order.
@@ -1599,113 +1835,58 @@ pub fn encode_pv_field_with_bitset(
     bit_offset: usize,
     order: ByteOrder,
     out: &mut Vec<u8>,
-) {
-    if bitset.any_in(bit_offset..bit_offset + desc.total_bits()) {
-        encode_marked(value, desc, bitset, bit_offset, order, out);
+) -> Result<(), EncodeError> {
+    if !bitset.any_in(bit_offset..bit_offset + desc.total_bits()) {
+        return Ok(());
     }
+    let start = out.len();
+    write_marked(value, desc, bitset, bit_offset, order, out).inspect_err(|_| out.truncate(start))
 }
 
 /// [`encode_pv_field_with_bitset`] for a subtree with some bit set. A member
 /// is looked up only once its own span tests set, as pvxs `to_wire_valid`
 /// touches storage only at valid bits.
-fn encode_marked(
+fn write_marked(
     value: &PvField,
     desc: &FieldDesc,
     bitset: &crate::proto::BitSet,
     bit_offset: usize,
     order: ByteOrder,
     out: &mut Vec<u8>,
-) {
-    let FieldDesc::Structure { fields, .. } = desc else {
-        encode_pv_field(value, desc, order, out);
-        return;
+) -> Result<(), EncodeError> {
+    let fields = match desc {
+        FieldDesc::Structure { fields, .. } if !bitset.get(bit_offset) => fields,
+        _ => return write_value(value, desc, order, out),
     };
-    // Own bit set → the whole subtree changed; emit every
-    // descendant leaf unconditionally (pvxs BitSet compression).
-    if bitset.get(bit_offset) {
-        encode_pv_field(value, desc, order, out);
-        return;
-    }
+    let PvField::Structure(s) = value else {
+        return match super::copied_in(desc, None, None, value) {
+            Some(Cow::Owned(v)) => write_marked(&v, desc, bitset, bit_offset, order, out),
+            _ => Err(EncodeError::unconverted(desc, value)),
+        };
+    };
     let mut child_bit = bit_offset + 1;
+    let mut pairing = Pairing::default();
     for (i, (name, child_desc)) in fields.iter().enumerate() {
         let span = child_desc.total_bits();
         if bitset.any_in(child_bit..child_bit + span) {
-            let missing;
-            let child_value = match value {
-                PvField::Structure(s) => member_at(s, i, name),
-                _ => None,
-            };
-            let child_value = match child_value {
-                Some(v) => v,
-                None => {
-                    missing = default_value_for(child_desc);
-                    &missing
+            match pairing.find(fields, i, &s.fields) {
+                Some(at) => {
+                    write_marked(&s.fields[at].1, child_desc, bitset, child_bit, order, out)
+                        .map_err(|e| e.within(name))?;
                 }
-            };
-            encode_marked(child_value, child_desc, bitset, child_bit, order, out);
-        }
-        child_bit += span;
-    }
-}
-
-/// A PUT delta as [`encode_pv_field_with_bitset`] emits it, each field
-/// `bitset` marks holding what pvxs `copyIn` makes of `value`'s field in the
-/// op's type (`data.cpp:536-772`), so one that does not convert is refused
-/// where the encoder would send a zero, an empty array or a null. A marked
-/// member the value lacks goes out at its default, as the prototype holds
-/// it. `Err` is the field the value fails, as `copyIn` words it.
-#[cfg(feature = "client")]
-pub(crate) fn encode_put_delta(
-    value: &PvField,
-    desc: &FieldDesc,
-    bitset: &crate::proto::BitSet,
-    order: ByteOrder,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    if bitset.any_in(0..desc.total_bits()) {
-        put_marked(value, desc, Some(bitset), 0, order, out)?;
-    }
-    Ok(())
-}
-
-/// [`encode_put_delta`] of a subtree with some bit set; `None` marks all of it.
-#[cfg(feature = "client")]
-fn put_marked(
-    value: &PvField,
-    desc: &FieldDesc,
-    bitset: Option<&crate::proto::BitSet>,
-    bit_offset: usize,
-    order: ByteOrder,
-    out: &mut Vec<u8>,
-) -> Result<(), String> {
-    let FieldDesc::Structure { fields, .. } = desc else {
-        let copied =
-            super::copied_in(desc, None, None, value).ok_or_else(|| unconverted(desc, value))?;
-        encode_pv_field(&copied, desc, order, out);
-        return Ok(());
-    };
-    let PvField::Structure(s) = value else {
-        return Err(unconverted(desc, value));
-    };
-    let bitset = bitset.filter(|b| !b.get(bit_offset));
-    let mut child_bit = bit_offset + 1;
-    for (i, (name, child_desc)) in fields.iter().enumerate() {
-        let span = child_desc.total_bits();
-        if bitset.is_none_or(|b| b.any_in(child_bit..child_bit + span)) {
-            match member_at(s, i, name) {
-                Some(child) => put_marked(child, child_desc, bitset, child_bit, order, out)?,
-                None => encode_pv_field(&default_value_for(child_desc), child_desc, order, out),
+                None => write_marked(
+                    &default_value_for(child_desc),
+                    child_desc,
+                    bitset,
+                    child_bit,
+                    order,
+                    out,
+                )?,
             }
         }
         child_bit += span;
     }
     Ok(())
-}
-
-#[cfg(feature = "client")]
-#[cold]
-fn unconverted(desc: &FieldDesc, value: &PvField) -> String {
-    format!("Unable to assign {desc} with {}", value.descriptor())
 }
 
 /// Decode a `PvField` matching `desc`, consulting `bitset` to know which
@@ -1718,6 +1899,10 @@ fn unconverted(desc: &FieldDesc, value: &PvField) -> String {
 ///
 /// `bit_offset` is the bit position assigned to `desc` in the parent's
 /// bitset numbering scheme — pvData spec §5.4 depth-first.
+///
+/// Holds the value to a server's memory ceiling: what a client received goes
+/// through [`decode_pv_field_with_bitset_cached`] and a
+/// [`TypeCache::without_ceiling`].
 pub fn decode_pv_field_with_bitset(
     desc: &FieldDesc,
     bitset: &crate::proto::BitSet,
@@ -1725,53 +1910,27 @@ pub fn decode_pv_field_with_bitset(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
 ) -> Result<PvField, DecodeError> {
-    // The bit at `bit_offset` represents this descriptor itself.
-    // For Structure, recurse into children. For scalar/leaf, decode iff
-    // the bit is set.
-    match desc {
-        FieldDesc::Scalar(_)
-        | FieldDesc::ScalarArray(_)
-        | FieldDesc::Variant
-        | FieldDesc::VariantArray
-        | FieldDesc::Union { .. }
-        | FieldDesc::UnionArray { .. }
-        | FieldDesc::StructureArray { .. } => {
-            if bitset.get(bit_offset) {
-                decode_pv_field(desc, cur, order)
-            } else {
-                Ok(default_value_for(desc))
-            }
-        }
-        FieldDesc::Structure { struct_id, fields } => {
-            // Own bit set → the peer emitted the entire subtree (pvxs
-            // BitSet compresses "all descendants set" into the parent
-            // bit). Consume the whole subtree so the cursor stays in
-            // sync, regardless of descendant bits.
-            if bitset.get(bit_offset) {
-                return decode_pv_field(desc, cur, order);
-            }
-            // The struct is "present" only if some descendant bit is
-            // set. If none, return a default-filled structure.
-            if !bitset.any_in(bit_offset..bit_offset + desc.total_bits()) {
-                return Ok(default_value_for(desc));
-            }
-            let mut s = structure_with_room(struct_id, fields.len());
-            // First child bit = root bit + 1.
-            let mut child_bit = bit_offset + 1;
-            for (name, child) in fields {
-                let v = decode_pv_field_with_bitset(child, bitset, child_bit, cur, order)?;
-                s.fields.push((name.clone(), v));
-                child_bit += child.total_bits();
-            }
-            Ok(PvField::Structure(s))
-        }
-    }
+    decode_pv_field_with_bitset_cached(desc, bitset, bit_offset, cur, order, &mut TypeCache::new())
 }
 
 /// Like [`decode_pv_field_with_bitset`] but threads `cache` through leaf
 /// decodes so that 0xFD/0xFE markers inside Variant/VariantArray payloads
 /// resolve against the connection-scope cache.
 pub fn decode_pv_field_with_bitset_cached(
+    desc: &FieldDesc,
+    bitset: &crate::proto::BitSet,
+    bit_offset: usize,
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+) -> Result<PvField, DecodeError> {
+    cache.open(cur.get_ref().len());
+    decode_marked(desc, bitset, bit_offset, cur, order, cache)
+}
+
+/// `desc` is the type the op agreed on at INIT, so its one instance, bounded
+/// by the `MAX_FIELD_*` limits, is not charged to the message.
+fn decode_marked(
     desc: &FieldDesc,
     bitset: &crate::proto::BitSet,
     bit_offset: usize,
@@ -1788,14 +1947,14 @@ pub fn decode_pv_field_with_bitset_cached(
         | FieldDesc::UnionArray { .. }
         | FieldDesc::StructureArray { .. } => {
             if bitset.get(bit_offset) {
-                decode_pv_field_cached(desc, cur, order, cache)
+                decode_pv_field_at_depth(desc, cur, order, cache, 0)
             } else {
                 Ok(default_value_for(desc))
             }
         }
         FieldDesc::Structure { struct_id, fields } => {
             if bitset.get(bit_offset) {
-                return decode_pv_field_cached(desc, cur, order, cache);
+                return decode_pv_field_at_depth(desc, cur, order, cache, 0);
             }
             if !bitset.any_in(bit_offset..bit_offset + desc.total_bits()) {
                 return Ok(default_value_for(desc));
@@ -1803,9 +1962,7 @@ pub fn decode_pv_field_with_bitset_cached(
             let mut s = structure_with_room(struct_id, fields.len());
             let mut child_bit = bit_offset + 1;
             for (name, child) in fields {
-                let v = decode_pv_field_with_bitset_cached(
-                    child, bitset, child_bit, cur, order, cache,
-                )?;
+                let v = decode_marked(child, bitset, child_bit, cur, order, cache)?;
                 s.fields.push((name.clone(), v));
                 child_bit += child.total_bits();
             }
@@ -1839,6 +1996,19 @@ pub fn decode_pv_field_with_bitset_into(
     order: ByteOrder,
     cache: &mut TypeCache,
 ) -> Result<(), DecodeError> {
+    cache.open(cur.get_ref().len());
+    decode_marked_into(dst, desc, bitset, bit_offset, cur, order, cache)
+}
+
+fn decode_marked_into(
+    dst: &mut PvField,
+    desc: &FieldDesc,
+    bitset: &crate::proto::BitSet,
+    bit_offset: usize,
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+) -> Result<(), DecodeError> {
     match desc {
         FieldDesc::Scalar(_)
         | FieldDesc::ScalarArray(_)
@@ -1848,13 +2018,13 @@ pub fn decode_pv_field_with_bitset_into(
         | FieldDesc::UnionArray { .. }
         | FieldDesc::StructureArray { .. } => {
             if bitset.get(bit_offset) {
-                *dst = decode_pv_field_cached(desc, cur, order, cache)?;
+                *dst = decode_pv_field_at_depth(desc, cur, order, cache, 0)?;
             }
             Ok(())
         }
         FieldDesc::Structure { fields, .. } => {
             if bitset.get(bit_offset) {
-                *dst = decode_pv_field_cached(desc, cur, order, cache)?;
+                *dst = decode_pv_field_at_depth(desc, cur, order, cache, 0)?;
                 return Ok(());
             }
             if !bitset.any_in(bit_offset..bit_offset + desc.total_bits()) {
@@ -1864,17 +2034,13 @@ pub fn decode_pv_field_with_bitset_into(
                 PvField::Structure(s) if s.fields.len() == fields.len() => {
                     let mut child_bit = bit_offset + 1;
                     for ((_, slot), (_, child_desc)) in s.fields.iter_mut().zip(fields) {
-                        decode_pv_field_with_bitset_into(
-                            slot, child_desc, bitset, child_bit, cur, order, cache,
-                        )?;
+                        decode_marked_into(slot, child_desc, bitset, child_bit, cur, order, cache)?;
                         child_bit += child_desc.total_bits();
                     }
                     Ok(())
                 }
                 _ => {
-                    *dst = decode_pv_field_with_bitset_cached(
-                        desc, bitset, bit_offset, cur, order, cache,
-                    )?;
+                    *dst = decode_marked(desc, bitset, bit_offset, cur, order, cache)?;
                     Ok(())
                 }
             }
@@ -1919,6 +2085,27 @@ pub(crate) fn desc_contains_variant(desc: &FieldDesc) -> bool {
     }
 }
 
+/// Whether `hit` accepts a byte of `bytes`. It looks at them a block at a time,
+/// so that the test compiles to vector instructions.
+pub(crate) fn any_byte(bytes: &[u8], hit: impl Fn(u8) -> bool) -> bool {
+    let any = |block: &[u8]| block.iter().fold(false, |found, &b| found | hit(b));
+    let (blocks, tail) = bytes.as_chunks::<64>();
+    blocks.iter().any(|block| any(block)) || any(tail)
+}
+
+/// The type descriptor `wire`, which was read as `desc`, written out inline;
+/// `None` when it is that already. Only a cache marker, a null or long size
+/// and a bounded string are written another way than they were read, and each
+/// begins with a byte of its own.
+pub(crate) fn spelled_out(desc: &FieldDesc, wire: &[u8], order: ByteOrder) -> Option<Vec<u8>> {
+    if !any_byte(wire, |b| b >= 0xFD || b == TAG_BOUNDED_STRING) {
+        return None;
+    }
+    let mut inline = Vec::new();
+    encode_type_desc(desc, order, &mut inline);
+    (inline != wire).then_some(inline)
+}
+
 /// Copy-on-write accumulator for value-region marker flattening. Holds the
 /// frame payload and the source position up to which bytes are already
 /// accounted for; emits nothing until the first rewrite, then copies the
@@ -1950,6 +2137,13 @@ impl<'a> ValueCow<'a> {
         self.dirty = true;
     }
 
+    /// Replace the type descriptor `src[start..end]` with `desc` written out.
+    fn spell_out(&mut self, desc: &FieldDesc, start: usize, end: usize, order: ByteOrder) {
+        if let Some(inline) = spelled_out(desc, &self.src[start..end], order) {
+            self.replace(start, end, &inline);
+        }
+    }
+
     /// Finish the value region at `end`: `Some(rewritten)` if any
     /// replacement happened (trailing gap flushed), else `None` (the value
     /// is byte-identical and the caller routes it verbatim).
@@ -1979,6 +2173,7 @@ pub(crate) fn flatten_value_markers(
     order: ByteOrder,
     cache: &mut TypeCache,
 ) -> Result<(usize, Option<Vec<u8>>), DecodeError> {
+    cache.open(src.len());
     let mut cur = Cursor::new(src);
     cur.set_position(value_start as u64);
     let mut cow = ValueCow::new(src, value_start);
@@ -1987,19 +2182,24 @@ pub(crate) fn flatten_value_markers(
     Ok((end, cow.finish(end)))
 }
 
-/// Like [`flatten_value_markers`] but for a fully-present value (no bitset).
-/// Used for RPC DATA, whose value carries every field.
-pub(crate) fn flatten_value_markers_full(
+/// Like [`flatten_value_markers`] but for a value that comes with its own type,
+/// starting at `type_start`: an RPC reply. A value whose type holds no `any`
+/// and had no marker is not walked.
+pub(crate) fn flatten_typed_value_markers(
     src: &[u8],
-    value_start: usize,
-    desc: &FieldDesc,
+    type_start: usize,
     order: ByteOrder,
     cache: &mut TypeCache,
 ) -> Result<(usize, Option<Vec<u8>>), DecodeError> {
+    cache.open(src.len());
     let mut cur = Cursor::new(src);
-    cur.set_position(value_start as u64);
-    let mut cow = ValueCow::new(src, value_start);
-    walk_value_present(desc, &mut cur, order, cache, &mut cow, 0)?;
+    cur.set_position(type_start as u64);
+    let mut cow = ValueCow::new(src, type_start);
+    let (desc, _) = decode_value_type(&mut cur, order, cache)?;
+    cow.spell_out(&desc, type_start, cur.position() as usize, order);
+    if cow.dirty || desc_contains_variant(&desc) {
+        walk_value_present(&desc, &mut cur, order, cache, &mut cow, 0)?;
+    }
     let end = cur.position() as usize;
     Ok((end, cow.finish(end)))
 }
@@ -2019,11 +2219,7 @@ fn walk_value_bitset(
     cow: &mut ValueCow,
     depth: u32,
 ) -> Result<(), DecodeError> {
-    if depth > MAX_FIELD_DEPTH {
-        return Err(decode_err!(
-            "value flatten nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})"
-        ));
-    }
+    check_value_depth(depth)?;
     match desc {
         FieldDesc::Scalar(_)
         | FieldDesc::ScalarArray(_)
@@ -2066,7 +2262,9 @@ fn walk_value_bitset(
 
 /// Advance the cursor over a fully-present value, mirroring
 /// [`decode_pv_field_at_depth`] exactly. Rewrites embedded `any` descriptors
-/// via [`walk_any`]; everything else is advanced without materializing.
+/// via [`walk_any`]; everything else is advanced without materializing. It
+/// charges what the decoder charges, so a decode of the rewritten bytes takes
+/// what the received ones allowed.
 fn walk_value_present(
     desc: &FieldDesc,
     cur: &mut Cursor<&[u8]>,
@@ -2075,32 +2273,29 @@ fn walk_value_present(
     cow: &mut ValueCow,
     depth: u32,
 ) -> Result<(), DecodeError> {
-    if depth > MAX_FIELD_DEPTH {
-        return Err(decode_err!(
-            "value flatten nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})"
-        ));
-    }
+    check_value_depth(depth)?;
     match desc {
         FieldDesc::Scalar(st) => advance_scalar(*st, cur, order)?,
         FieldDesc::ScalarArray(st) => {
-            let n = decode_size_nonnull(cur, order, "scalar array length")? as usize;
+            let n = decode_scalar_count(*st, cur, order, cache)?;
             advance_scalar_array(*st, n, cur, order)?;
         }
         FieldDesc::Structure { fields, .. } => {
-            for (_, child) in fields {
-                walk_value_present(child, cur, order, cache, cow, depth + 1)?;
-            }
+            walk_members(fields, cur, order, cache, cow, depth)?;
         }
         FieldDesc::StructureArray { struct_id, fields } => {
-            let n = decode_size_nonnull(cur, order, "structure array length")? as usize;
-            let element = FieldDesc::Structure {
-                struct_id: struct_id.clone(),
-                fields: fields.clone(),
-            };
+            let n =
+                decode_slots::<Option<PvStructure>>(cur, order, cache, "structure array length")?;
+            let mut element_bytes = None;
             for _ in 0..n {
                 match cur.get_u8()? {
                     0x00 => {}
-                    0x01 => walk_value_present(&element, cur, order, cache, cow, depth + 1)?,
+                    0x01 => {
+                        cache.message.charge(
+                            *element_bytes.get_or_insert_with(|| fields.value_bytes(struct_id)),
+                        )?;
+                        walk_members(fields, cur, order, cache, cow, depth + 1)?;
+                    }
                     other => {
                         return Err(decode_err!(
                             "structure array element presence byte 0x{other:02X} (expected 0x00 or 0x01)"
@@ -2111,27 +2306,26 @@ fn walk_value_present(
         }
         FieldDesc::Union { variants, .. } => {
             if let Some(sel_u32) = decode_size(cur, order)? {
-                let (_, vdesc) = variants
+                let (name, vdesc) = variants
                     .get(sel_u32 as usize)
-                    .ok_or_else(|| decode_err!("union selector {sel_u32} out of range"))?
-                    .clone();
-                walk_value_present(&vdesc, cur, order, cache, cow, depth + 1)?;
+                    .ok_or_else(|| decode_err!("union selector {sel_u32} out of range"))?;
+                cache.message.charge(name.len() + vdesc.value_bytes())?;
+                walk_value_present(vdesc, cur, order, cache, cow, depth + 1)?;
             }
         }
         FieldDesc::UnionArray { variants, .. } => {
-            let n = decode_size_nonnull(cur, order, "union array length")? as usize;
+            let n = decode_slots::<Option<UnionItem>>(cur, order, cache, "union array length")?;
             for _ in 0..n {
                 match cur.get_u8()? {
                     0x00 => {}
                     0x01 => {
                         if let Some(sel_u32) = decode_size(cur, order)? {
-                            let (_, vdesc) = variants
-                                .get(sel_u32 as usize)
-                                .ok_or_else(|| {
+                            let (name, vdesc) =
+                                variants.get(sel_u32 as usize).ok_or_else(|| {
                                     decode_err!("union array selector {sel_u32} out of range")
-                                })?
-                                .clone();
-                            walk_value_present(&vdesc, cur, order, cache, cow, depth + 1)?;
+                                })?;
+                            cache.message.charge(name.len() + vdesc.value_bytes())?;
+                            walk_value_present(vdesc, cur, order, cache, cow, depth + 1)?;
                         }
                     }
                     other => {
@@ -2144,7 +2338,8 @@ fn walk_value_present(
         }
         FieldDesc::Variant => walk_any(cur, order, cache, cow, depth)?,
         FieldDesc::VariantArray => {
-            let n = decode_size_nonnull(cur, order, "variant array length")? as usize;
+            let n =
+                decode_slots::<Option<VariantValue>>(cur, order, cache, "variant array length")?;
             for _ in 0..n {
                 match cur.get_u8()? {
                     0x00 => {}
@@ -2161,12 +2356,26 @@ fn walk_value_present(
     Ok(())
 }
 
+/// [`walk_value_present`] over the members of a structure at `depth`.
+fn walk_members(
+    fields: &[(String, FieldDesc)],
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+    cow: &mut ValueCow,
+    depth: u32,
+) -> Result<(), DecodeError> {
+    check_value_depth(depth)?;
+    for (_, child) in fields {
+        walk_value_present(child, cur, order, cache, cow, depth + 1)?;
+    }
+    Ok(())
+}
+
 /// Flatten one `any` payload at the cursor. The payload begins with either
 /// `0xFF` (null — one byte, no descriptor, no value) or an embedded type
 /// descriptor (possibly a `0xFD` define / `0xFE` reference) followed by the
-/// carried value. The descriptor is decoded against `cache` and re-emitted
-/// inline, replacing the wire bytes only when they actually differ (a marker
-/// was present). The carried value is then walked (it may itself nest anys).
+/// carried value, which is walked too (it may itself nest anys).
 fn walk_any(
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
@@ -2180,16 +2389,9 @@ fn walk_any(
         // `peek == 0xFF` arms of `decode_pv_field_at_depth`).
         return Ok(());
     }
-    // Rewind and decode the full embedded descriptor against the connection
-    // cache (registers a 0xFD define / resolves a 0xFE reference).
     cur.set_position(desc_start as u64);
-    let inner = decode_type_desc_cached(cur, order, cache)?;
-    let desc_end = cur.position() as usize;
-    let mut inline = Vec::new();
-    encode_type_desc(&inner, order, &mut inline);
-    if inline.as_slice() != &cow.src[desc_start..desc_end] {
-        cow.replace(desc_start, desc_end, &inline);
-    }
+    let inner = decode_any_type(cur, order, cache)?;
+    cow.spell_out(&inner, desc_start, cur.position() as usize, order);
     // Walk the carried value (fully present); nested anys resolve too.
     walk_value_present(&inner, cur, order, cache, cow, depth + 1)
 }
@@ -2313,18 +2515,17 @@ pub fn fill_unmarked_from_prior(
             };
             let mut out = structure_with_room(struct_id, fields.len());
             let mut child_bit = bit_offset + 1;
-            for (name, child_desc) in fields {
+            let (mut fresh, mut carried) = (Pairing::default(), Pairing::default());
+            for (i, (name, child_desc)) in fields.iter().enumerate() {
                 // Take this child's decoded value out of the moved
                 // vec; default-fill if it's missing (defensive — the
                 // decoder always emits every field).
-                let decoded_child = decoded_children
-                    .iter()
-                    .position(|(n, _)| n == name)
-                    .map(|idx| decoded_children.swap_remove(idx).1)
+                let decoded_child = fresh
+                    .find(fields, i, &decoded_children)
+                    .map(|at| std::mem::replace(&mut decoded_children[at].1, PvField::Null))
                     .unwrap_or_else(|| default_value_for(child_desc));
                 let prior_child = prior_struct
-                    .and_then(|s| s.get_field(name))
-                    .cloned()
+                    .and_then(|s| Some(s.fields[carried.find(fields, i, &s.fields)?].1.clone()))
                     .unwrap_or_else(|| default_value_for(child_desc));
                 let merged = fill_unmarked_from_prior(
                     child_desc,
@@ -2357,6 +2558,9 @@ pub fn fill_unmarked_from_prior(
 /// `bit_offset` uses the same depth-first numbering as
 /// [`fill_unmarked_from_prior`] / `decode_pv_field_with_bitset`. Returns
 /// `None` when the whole subtree is unmarked (nothing to apply).
+///
+/// Members of one name are told apart by their order, so an unmarked one
+/// that stands before a marked one of its name is kept, as `PvField::Null`.
 pub fn prune_to_marked(
     desc: &FieldDesc,
     bitset: &crate::proto::BitSet,
@@ -2389,7 +2593,9 @@ pub fn prune_to_marked(
             };
             let mut out = PvStructure::new(struct_id);
             let mut child_bit = bit_offset + 1;
-            for (name, child_desc) in fields {
+            let mut pairing = Pairing::default();
+            let mut dropped = false;
+            for (i, (name, child_desc)) in fields.iter().enumerate() {
                 // Borrow this child's decoded value; only marked leaves
                 // below are cloned into the pruned output, so the cost is
                 // proportional to what the client actually sent. The
@@ -2397,15 +2603,26 @@ pub fn prune_to_marked(
                 // field — and cheap here because an unmarked default is
                 // pruned without cloning.
                 let default_child;
-                let decoded_child = match decoded_struct.and_then(|s| s.get_field(name)) {
+                let paired = decoded_struct
+                    .and_then(|s| Some(&s.fields[pairing.find(fields, i, &s.fields)?].1));
+                let decoded_child = match paired {
                     Some(c) => c,
                     None => {
                         default_child = default_value_for(child_desc);
                         &default_child
                     }
                 };
-                if let Some(kept) = prune_to_marked(child_desc, bitset, child_bit, decoded_child) {
-                    out.fields.push((name.clone(), kept));
+                match prune_to_marked(child_desc, bitset, child_bit, decoded_child) {
+                    Some(kept) => {
+                        if dropped {
+                            let before = fields[..i].iter().filter(|m| m.0 == *name).count();
+                            let there = out.fields.iter().filter(|m| m.0 == *name).count();
+                            let unsent = (there..before).map(|_| (name.clone(), PvField::Null));
+                            out.fields.extend(unsent);
+                        }
+                        out.fields.push((name.clone(), kept));
+                    }
+                    None => dropped = true,
                 }
                 child_bit += child_desc.total_bits();
             }
@@ -2421,13 +2638,15 @@ pub fn prune_to_marked(
 /// Decode a `PvField` matching `desc` — assumes every field is present
 /// on the wire (i.e. bitset is "all bits set"). Used for cases like
 /// CONNECTION_VALIDATION authnz where there's no bitset.
+///
+/// Holds the value to a server's memory ceiling: what a client received goes
+/// through [`decode_pv_field_cached`] and a [`TypeCache::without_ceiling`].
 pub fn decode_pv_field(
     desc: &FieldDesc,
     cur: &mut Cursor<&[u8]>,
     order: ByteOrder,
 ) -> Result<PvField, DecodeError> {
-    let mut empty = TypeCache::new();
-    decode_pv_field_at_depth(desc, cur, order, &mut empty, 0)
+    decode_pv_field_cached(desc, cur, order, &mut TypeCache::new())
 }
 
 /// Like [`decode_pv_field`] but threads `cache` through Variant and
@@ -2440,7 +2659,80 @@ pub fn decode_pv_field_cached(
     order: ByteOrder,
     cache: &mut TypeCache,
 ) -> Result<PvField, DecodeError> {
+    cache.open(cur.get_ref().len());
+    cache.message.charge(desc.value_bytes())?;
     decode_pv_field_at_depth(desc, cur, order, cache, 0)
+}
+
+fn check_value_depth(depth: u32) -> Result<(), DecodeError> {
+    if depth > MAX_FIELD_DEPTH {
+        return Err(decode_err!(
+            "PvField nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})"
+        ));
+    }
+    Ok(())
+}
+
+/// Decode a type that a value of it follows, charging the message for the
+/// memory that value takes. With it comes the memory it shares with a slot.
+fn decode_value_type(
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+) -> Result<(FieldDesc, usize), DecodeError> {
+    let mut tree = TreeTotal::default();
+    let policy = BoundedStringPolicy::Interop;
+    let desc = decode_type_desc_cached_at_depth(cur, order, cache, policy, 0, &mut tree)?;
+    cache.message.charge(desc.value_bytes())?;
+    Ok((desc, tree.shared))
+}
+
+/// Decode the type an `any` carries, which the message also pays for spelled
+/// out ([`TypeCache`]).
+fn decode_any_type(
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+) -> Result<FieldDesc, DecodeError> {
+    let (desc, shared) = decode_value_type(cur, order, cache)?;
+    cache.message.charge(shared)?;
+    Ok(desc)
+}
+
+/// Decode a value that comes with its own type, `None` for the NULL type of
+/// [`decode_type_desc_cached_opt`].
+pub(crate) fn decode_typed_value_cached(
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+) -> Result<Option<(FieldDesc, PvField)>, DecodeError> {
+    cache.open(cur.get_ref().len());
+    let start = cur.position();
+    if cur.get_u8()? == TAG_NULL {
+        return Ok(None);
+    }
+    cur.set_position(start);
+    let (desc, _) = decode_value_type(cur, order, cache)?;
+    let value = decode_pv_field_at_depth(&desc, cur, order, cache, 0)?;
+    Ok(Some((desc, value)))
+}
+
+/// The members of a structure at `depth`; the caller has charged for it.
+fn decode_structure_at_depth(
+    struct_id: &str,
+    fields: &[(String, FieldDesc)],
+    cur: &mut Cursor<&[u8]>,
+    order: ByteOrder,
+    cache: &mut TypeCache,
+    depth: u32,
+) -> Result<PvStructure, DecodeError> {
+    check_value_depth(depth)?;
+    let mut s = structure_with_room(struct_id, fields.len());
+    for (name, child_desc) in fields {
+        let v = decode_pv_field_at_depth(child_desc, cur, order, cache, depth + 1)?;
+        s.fields.push((name.clone(), v));
+    }
+    Ok(s)
 }
 
 fn decode_pv_field_at_depth(
@@ -2450,15 +2742,11 @@ fn decode_pv_field_at_depth(
     cache: &mut TypeCache,
     depth: u32,
 ) -> Result<PvField, DecodeError> {
-    if depth > MAX_FIELD_DEPTH {
-        return Err(decode_err!(
-            "PvField nesting exceeds MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})"
-        ));
-    }
+    check_value_depth(depth)?;
     Ok(match desc {
         FieldDesc::Scalar(st) => PvField::Scalar(decode_scalar_value(*st, cur, order)?),
         FieldDesc::ScalarArray(st) => {
-            let n = decode_size_nonnull(cur, order, "scalar array length")? as usize;
+            let n = decode_scalar_count(*st, cur, order, cache)?;
             // Fast path: decode straight into a typed Arc<[T]>
             // when the element is a fixed-size POD primitive. Single
             // memcpy when host endian matches wire; per-element
@@ -2467,24 +2755,23 @@ fn decode_pv_field_at_depth(
             if let Some(typed) = decode_typed_scalar_array(*st, n, cur, order)? {
                 return Ok(PvField::ScalarArrayTyped(typed));
             }
-            let mut items = Vec::with_capacity(safe_capacity(n, cur));
+            let mut items = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut items, n);
                 items.push(decode_scalar_value(*st, cur, order)?);
             }
             PvField::ScalarArray(items)
         }
-        FieldDesc::Structure { struct_id, fields } => {
-            let mut s = structure_with_room(struct_id, fields.len());
-            for (name, child_desc) in fields {
-                let v = decode_pv_field_at_depth(child_desc, cur, order, cache, depth + 1)?;
-                s.fields.push((name.clone(), v));
-            }
-            PvField::Structure(s)
-        }
+        FieldDesc::Structure { struct_id, fields } => PvField::Structure(
+            decode_structure_at_depth(struct_id, fields, cur, order, cache, depth)?,
+        ),
         FieldDesc::StructureArray { struct_id, fields } => {
-            let n = decode_size_nonnull(cur, order, "structure array length")? as usize;
-            let mut out = Vec::with_capacity(safe_capacity(n, cur));
+            let n =
+                decode_slots::<Option<PvStructure>>(cur, order, cache, "structure array length")?;
+            let mut element_bytes = None;
+            let mut out = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut out, n);
                 // pvxs dataencode.cpp:359-361 — `to_wire(buf, uint8_t(0u))`
                 // for null, `uint8_t(1u)` for present. Anything else is a
                 // protocol violation.
@@ -2497,15 +2784,17 @@ fn decode_pv_field_at_depth(
                         out.push(None);
                     }
                     0x01 => {
-                        let element_desc = FieldDesc::Structure {
-                            struct_id: struct_id.clone(),
-                            fields: fields.clone(),
-                        };
-                        if let PvField::Structure(s) =
-                            decode_pv_field_at_depth(&element_desc, cur, order, cache, depth + 1)?
-                        {
-                            out.push(Some(s));
-                        }
+                        cache.message.charge(
+                            *element_bytes.get_or_insert_with(|| fields.value_bytes(struct_id)),
+                        )?;
+                        out.push(Some(decode_structure_at_depth(
+                            struct_id,
+                            fields,
+                            cur,
+                            order,
+                            cache,
+                            depth + 1,
+                        )?));
                     }
                     other => {
                         return Err(decode_err!(
@@ -2531,21 +2820,24 @@ fn decode_pv_field_at_depth(
                     let sel = sel_u32 as i32;
                     let (variant_name, vdesc) = variants
                         .get(sel as usize)
-                        .ok_or_else(|| decode_err!("union selector {sel} out of range"))?
-                        .clone();
-                    let value = decode_pv_field_at_depth(&vdesc, cur, order, cache, depth + 1)?;
+                        .ok_or_else(|| decode_err!("union selector {sel} out of range"))?;
+                    cache
+                        .message
+                        .charge(variant_name.len() + vdesc.value_bytes())?;
+                    let value = decode_pv_field_at_depth(vdesc, cur, order, cache, depth + 1)?;
                     PvField::Union {
                         selector: sel,
-                        variant_name,
+                        variant_name: variant_name.clone(),
                         value: Box::new(value),
                     }
                 }
             }
         }
         FieldDesc::UnionArray { variants, .. } => {
-            let n = decode_size_nonnull(cur, order, "union array length")? as usize;
-            let mut items = Vec::with_capacity(safe_capacity(n, cur));
+            let n = decode_slots::<Option<UnionItem>>(cur, order, cache, "union array length")?;
+            let mut items = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut items, n);
                 // pvxs `dataencode.cpp:624-650` reads a per-
                 // element presence byte before the union body. 0x00
                 // = null element; 0x01 = present (then selector +
@@ -2564,17 +2856,18 @@ fn decode_pv_field_at_depth(
                         None => items.push(None),
                         Some(sel_u32) => {
                             let sel = sel_u32 as i32;
-                            let (variant_name, vdesc) = variants
-                                .get(sel as usize)
-                                .ok_or_else(|| {
+                            let (variant_name, vdesc) =
+                                variants.get(sel as usize).ok_or_else(|| {
                                     decode_err!("union array selector {sel} out of range")
-                                })?
-                                .clone();
+                                })?;
+                            cache
+                                .message
+                                .charge(variant_name.len() + vdesc.value_bytes())?;
                             let value =
-                                decode_pv_field_at_depth(&vdesc, cur, order, cache, depth + 1)?;
+                                decode_pv_field_at_depth(vdesc, cur, order, cache, depth + 1)?;
                             items.push(Some(UnionItem {
                                 selector: sel,
-                                variant_name,
+                                variant_name: variant_name.clone(),
                                 value,
                             }));
                         }
@@ -2605,7 +2898,7 @@ fn decode_pv_field_at_depth(
                 // Rust stack frame. Cap the recursion via the depth
                 // counter so an adversary can't blow the per-task
                 // stack with chained Variant tags.
-                let inner = decode_type_desc_cached(cur, order, cache)?;
+                let inner = decode_any_type(cur, order, cache)?;
                 let value = decode_pv_field_at_depth(&inner, cur, order, cache, depth + 1)?;
                 PvField::Variant(Box::new(VariantValue {
                     desc: Some(inner),
@@ -2614,9 +2907,11 @@ fn decode_pv_field_at_depth(
             }
         }
         FieldDesc::VariantArray => {
-            let n = decode_size_nonnull(cur, order, "variant array length")? as usize;
-            let mut items = Vec::with_capacity(safe_capacity(n, cur));
+            let n =
+                decode_slots::<Option<VariantValue>>(cur, order, cache, "variant array length")?;
+            let mut items = Vec::new();
             for _ in 0..n {
+                room_for_next(&mut items, n);
                 // pvxs `dataencode.cpp:656-674` reads a per-
                 // element presence byte before the inner descriptor.
                 // 0x00 = null element; 0x01 = present (then descriptor
@@ -2642,7 +2937,7 @@ fn decode_pv_field_at_depth(
                         }
                         let pos = cur.position();
                         cur.set_position(pos - 1);
-                        let inner = decode_type_desc_cached(cur, order, cache)?;
+                        let inner = decode_any_type(cur, order, cache)?;
                         let value = decode_pv_field_at_depth(&inner, cur, order, cache, depth + 1)?;
                         items.push(Some(VariantValue {
                             desc: Some(inner),
@@ -2716,6 +3011,9 @@ fn zero_scalar(st: ScalarType) -> ScalarValue {
 }
 
 #[cfg(test)]
+mod budget_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::pvdata::{UnionItem, VariantValue};
@@ -2736,17 +3034,57 @@ mod tests {
         let reversed = PvField::Structure(s);
         let order = ByteOrder::Little;
         let (mut a, mut b) = (Vec::new(), Vec::new());
-        encode_pv_field(&ordered, &desc, order, &mut a);
-        encode_pv_field(&reversed, &desc, order, &mut b);
+        encode_pv_field(&ordered, &desc, order, &mut a).unwrap();
+        encode_pv_field(&reversed, &desc, order, &mut b).unwrap();
         assert_eq!(a, b);
         let mut bits = crate::proto::BitSet::new();
         bits.set(1); // value
         bits.set(desc.bit_for_path("display.units").unwrap());
         let (mut a, mut b) = (Vec::new(), Vec::new());
-        encode_pv_field_with_bitset(&ordered, &desc, &bits, 0, order, &mut a);
-        encode_pv_field_with_bitset(&reversed, &desc, &bits, 0, order, &mut b);
+        encode_pv_field_with_bitset(&ordered, &desc, &bits, 0, order, &mut a).unwrap();
+        encode_pv_field_with_bitset(&reversed, &desc, &bits, 0, order, &mut b).unwrap();
         assert_eq!(a, b);
         assert_eq!(&a[..8], &4.5f64.to_le_bytes());
+    }
+
+    /// A PUT into `union { double celsius; double kelvin; }` holding kelvin
+    /// goes out under kelvin's selector.
+    #[test]
+    fn a_put_delta_sends_the_selected_union_member() {
+        let member = |n: &str| (n.to_string(), FieldDesc::Scalar(ScalarType::Double));
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![(
+                "value".to_string(),
+                FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: vec![member("celsius"), member("kelvin")],
+                },
+            )]
+            .into(),
+        };
+        let mut root = PvStructure::new("");
+        root.fields.push((
+            "value".into(),
+            PvField::Union {
+                selector: 1,
+                variant_name: "kelvin".into(),
+                value: Box::new(PvField::Scalar(ScalarValue::Double(3.0))),
+            },
+        ));
+        let mut marked = crate::proto::BitSet::new();
+        marked.set(1);
+        let mut out = Vec::new();
+        encode_pv_field_with_bitset(
+            &PvField::Structure(root),
+            &desc,
+            &marked,
+            0,
+            ByteOrder::Little,
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [&[1u8][..], &3.0f64.to_le_bytes()].concat());
     }
 
     /// `decode_type_desc_cached_opt` is pvxs `from_wire_type`
@@ -2787,31 +3125,6 @@ mod tests {
         assert_eq!(cur.position() as usize, buf.len());
     }
 
-    /// a bare descriptor-sensitive value encoded against an
-    /// `any` (FieldDesc::Variant) must NOT advertise a degraded schema;
-    /// the encoder emits a null `any` (0xFF) instead.
-    #[test]
-    fn any_bare_lossy_value_emits_null_not_degraded_schema() {
-        for lossy in [
-            PvField::StructureArray(Vec::new()),
-            PvField::UnionArray(Vec::new()),
-            PvField::UnionArray(vec![Some(UnionItem {
-                selector: 0,
-                variant_name: "i".into(),
-                value: PvField::Scalar(ScalarValue::Int(7)),
-            })]),
-            PvField::ScalarArray(Vec::new()),
-        ] {
-            let mut out = Vec::new();
-            encode_pv_field(&lossy, &FieldDesc::Variant, ByteOrder::Big, &mut out);
-            assert_eq!(
-                out,
-                vec![0xFF],
-                "bare lossy value through `any` must emit null, got {out:?}"
-            );
-        }
-    }
-
     /// A bare faithful value (scalar) through `any` still encodes its
     /// inferred descriptor + value.
     #[test]
@@ -2822,7 +3135,8 @@ mod tests {
             &FieldDesc::Variant,
             ByteOrder::Big,
             &mut out,
-        );
+        )
+        .unwrap();
         // type tag 0x22 (Int) + 4 BE value bytes — not a null `any`.
         assert_eq!(out, vec![0x22, 0x01, 0x02, 0x03, 0x04]);
     }
@@ -2849,7 +3163,7 @@ mod tests {
             })]),
         }));
         let mut out = Vec::new();
-        encode_pv_field(&value, &FieldDesc::Variant, ByteOrder::Big, &mut out);
+        encode_pv_field(&value, &FieldDesc::Variant, ByteOrder::Big, &mut out).unwrap();
         // Must NOT be a null `any`; the canonical union-array descriptor
         // (tag bytes) leads the output.
         assert_ne!(out, vec![0xFF], "explicit-desc `any` must be faithful");
@@ -2859,6 +3173,53 @@ mod tests {
             out.starts_with(&desc_bytes),
             "explicit `any` must lead with the canonical descriptor"
         );
+    }
+
+    #[test]
+    fn a_byte_is_found_at_every_place() {
+        for len in 0..200 {
+            let mut bytes = vec![0u8; len];
+            assert!(!any_byte(&bytes, |b| b == 7), "{len}");
+            for at in 0..len {
+                bytes[at] = 7;
+                assert!(any_byte(&bytes, |b| b == 7), "{at} of {len}");
+                bytes[at] = 0;
+            }
+        }
+    }
+
+    /// A type is written out again when the peer wrote it in any other way
+    /// than we do, and only then.
+    #[test]
+    fn a_type_is_spelled_out_unless_it_is_already() {
+        let plain = [&[TAG_STRUCTURE, 0, 1, 1, b'a'][..], &[0x60]].concat();
+        let read_as = |wire: &[u8]| {
+            let mut cache = TypeCache::new();
+            cache.insert(7, CachedType::new(FieldDesc::Scalar(ScalarType::String)));
+            let mut cur = Cursor::new(wire);
+            let desc = decode_type_desc_cached(&mut cur, ByteOrder::Little, &mut cache).unwrap();
+            assert_eq!(cur.position() as usize, wire.len());
+            spelled_out(&desc, wire, ByteOrder::Little)
+        };
+        assert_eq!(read_as(&plain), None);
+        for (what, wire) in [
+            ("reference", &[TAG_STRUCTURE, 0, 1, 1, b'a', 0xFE, 7, 0][..]),
+            (
+                "definition",
+                &[TAG_STRUCTURE, 0, 1, 1, b'a', 0xFD, 8, 0, 0x60],
+            ),
+            ("null id", &[TAG_STRUCTURE, 0xFF, 1, 1, b'a', 0x60]),
+            (
+                "long size",
+                &[TAG_STRUCTURE, 0, 0xFE, 1, 0, 0, 0, 1, b'a', 0x60],
+            ),
+            (
+                "bounded",
+                &[TAG_STRUCTURE, 0, 1, 1, b'a', TAG_BOUNDED_STRING, 9],
+            ),
+        ] {
+            assert_eq!(read_as(wire).as_ref(), Some(&plain), "{what}");
+        }
     }
 
     /// A present UnionArray/VariantArray element that selects no real
@@ -2885,8 +3246,8 @@ mod tests {
             let absent_union = PvField::UnionArray(vec![None]);
             let mut a = Vec::new();
             let mut b = Vec::new();
-            encode_pv_field(&present_null_union, &union_desc, order, &mut a);
-            encode_pv_field(&absent_union, &union_desc, order, &mut b);
+            encode_pv_field(&present_null_union, &union_desc, order, &mut a).unwrap();
+            encode_pv_field(&absent_union, &union_desc, order, &mut b).unwrap();
             assert_eq!(
                 a, b,
                 "present null-selector UnionA element must encode as absent ({order:?})"
@@ -2903,8 +3264,8 @@ mod tests {
             let absent_any = PvField::VariantArray(vec![None]);
             let mut c = Vec::new();
             let mut d = Vec::new();
-            encode_pv_field(&present_null_any, &any_desc, order, &mut c);
-            encode_pv_field(&absent_any, &any_desc, order, &mut d);
+            encode_pv_field(&present_null_any, &any_desc, order, &mut c).unwrap();
+            encode_pv_field(&absent_any, &any_desc, order, &mut d).unwrap();
             assert_eq!(
                 c, d,
                 "present null-descriptor AnyA element must encode as absent ({order:?})"
@@ -3141,7 +3502,7 @@ mod tests {
 
         let value = PvField::Structure(s);
         let mut buf = Vec::new();
-        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf);
+        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf).unwrap();
         let mut cur = Cursor::new(buf.as_slice());
         let dec = decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
         assert_eq!(format!("{dec}"), format!("{value}"));
@@ -3157,7 +3518,7 @@ mod tests {
             ScalarValue::Int(3),
         ]);
         let mut buf = Vec::new();
-        encode_pv_field(&v, &desc, ByteOrder::Little, &mut buf);
+        encode_pv_field(&v, &desc, ByteOrder::Little, &mut buf).unwrap();
         let mut cur = Cursor::new(buf.as_slice());
         let dec = decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
         // The decoder lands the typed fast path.
@@ -3189,7 +3550,7 @@ mod tests {
             value: Box::new(PvField::Scalar(ScalarValue::Double(1.5))),
         };
         let mut buf = Vec::new();
-        encode_pv_field(&v, &desc, ByteOrder::Little, &mut buf);
+        encode_pv_field(&v, &desc, ByteOrder::Little, &mut buf).unwrap();
         let mut cur = Cursor::new(buf.as_slice());
         let dec = decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
         match dec {
@@ -3214,7 +3575,7 @@ mod tests {
             value: PvField::Scalar(ScalarValue::Int(42)),
         }));
         let mut buf = Vec::new();
-        encode_pv_field(&v, &desc, ByteOrder::Little, &mut buf);
+        encode_pv_field(&v, &desc, ByteOrder::Little, &mut buf).unwrap();
         let mut cur = Cursor::new(buf.as_slice());
         let dec = decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
         match dec {
@@ -3645,7 +4006,7 @@ mod tests {
         };
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let mut buf = Vec::new();
-            encode_pv_field(&PvField::Null, &desc, order, &mut buf);
+            encode_pv_field(&PvField::Null, &desc, order, &mut buf).unwrap();
             assert_eq!(buf, vec![0xFF], "null union must encode as single 0xFF");
             let mut cur = Cursor::new(buf.as_slice());
             let dec = decode_pv_field(&desc, &mut cur, order).unwrap();
@@ -3663,7 +4024,7 @@ mod tests {
         let desc = FieldDesc::Variant;
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let mut buf = Vec::new();
-            encode_pv_field(&PvField::Null, &desc, order, &mut buf);
+            encode_pv_field(&PvField::Null, &desc, order, &mut buf).unwrap();
             assert_eq!(buf, vec![0xFF]);
             let mut cur = Cursor::new(buf.as_slice());
             let dec = decode_pv_field(&desc, &mut cur, order).unwrap();
@@ -3684,7 +4045,7 @@ mod tests {
         let value = PvField::Scalar(ScalarValue::Int(0x1234_5678));
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let mut buf = Vec::new();
-            encode_pv_field(&value, &desc, order, &mut buf);
+            encode_pv_field(&value, &desc, order, &mut buf).unwrap();
             assert!(!buf.is_empty(), "must not emit zero bytes");
             let mut cur = Cursor::new(buf.as_slice());
             let dec = decode_pv_field(&desc, &mut cur, order).unwrap();
@@ -3699,48 +4060,13 @@ mod tests {
         }
     }
 
-    /// `PvField::Null` against the array descriptors must emit a zero
-    /// Size, never zero bytes, so the length prefix stays present.
+    /// An Int under a Double goes out as the Double a put of it stores.
     #[test]
-    fn generic_null_against_array_descs() {
-        for desc in [
-            FieldDesc::StructureArray {
-                struct_id: "S".into(),
-                fields: vec![("x".into(), FieldDesc::Scalar(ScalarType::Int))].into(),
-            },
-            FieldDesc::UnionArray {
-                struct_id: String::new(),
-                variants: vec![("v".into(), FieldDesc::Scalar(ScalarType::Int))],
-            },
-            FieldDesc::VariantArray,
-        ] {
-            for order in [ByteOrder::Little, ByteOrder::Big] {
-                let mut buf = Vec::new();
-                encode_pv_field(&PvField::Null, &desc, order, &mut buf);
-                assert_eq!(buf, vec![0x00], "zero-length Size for {desc}");
-                let mut cur = Cursor::new(buf.as_slice());
-                let dec = decode_pv_field(&desc, &mut cur, order).unwrap();
-                let empty = match &dec {
-                    PvField::StructureArray(v) => v.is_empty(),
-                    PvField::UnionArray(v) => v.is_empty(),
-                    PvField::VariantArray(v) => v.is_empty(),
-                    other => panic!("unexpected decode {other:?}"),
-                };
-                assert!(empty, "decoded array must be empty");
-                assert_eq!(cur.remaining(), 0);
-            }
-        }
-    }
-
-    /// A mismatched scalar variant (Int value vs Double descriptor) is
-    /// re-encoded under the descriptor's width — `coerce_scalar` keeps
-    /// the wire layout correct so decode does not desync.
-    #[test]
-    fn generic_scalar_type_coercion() {
+    fn a_scalar_of_another_type_is_converted() {
         let desc = FieldDesc::Scalar(ScalarType::Double);
         let value = PvField::Scalar(ScalarValue::Int(42));
         let mut buf = Vec::new();
-        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf);
+        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf).unwrap();
         assert_eq!(buf.len(), 8, "must occupy a full f64 slot");
         let mut cur = Cursor::new(buf.as_slice());
         let dec = decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
@@ -3750,20 +4076,20 @@ mod tests {
 
     /// A string against an integer descriptor parses as pvxs `parseTo`.
     #[test]
-    fn generic_string_against_an_integer_descriptor_parses_at_base_zero() {
+    fn a_string_against_an_integer_descriptor_parses_at_base_zero() {
         let desc = FieldDesc::Scalar(ScalarType::Int);
         let value = PvField::Scalar(ScalarValue::String("010".into()));
         let mut buf = Vec::new();
-        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf);
+        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf).unwrap();
         let mut cur = Cursor::new(buf.as_slice());
         let dec = decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
         assert_eq!(dec, PvField::Scalar(ScalarValue::Int(8)));
     }
 
-    /// A bare structure value handed against a Union descriptor selects
-    /// the matching variant slot and round-trips.
+    /// As a put does, it goes to the first member it converts to, though a
+    /// later one is of its very type.
     #[test]
-    fn generic_bare_value_picks_union_variant() {
+    fn a_bare_value_goes_to_the_first_union_member_it_converts_to() {
         let desc = FieldDesc::Union {
             struct_id: String::new(),
             variants: vec![
@@ -3773,19 +4099,83 @@ mod tests {
         };
         let value = PvField::Scalar(ScalarValue::Double(3.5));
         let mut buf = Vec::new();
-        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf);
+        encode_pv_field(&value, &desc, ByteOrder::Little, &mut buf).unwrap();
         let mut cur = Cursor::new(buf.as_slice());
         let dec = decode_pv_field(&desc, &mut cur, ByteOrder::Little).unwrap();
         match dec {
             PvField::Union {
                 selector, value, ..
             } => {
-                assert_eq!(selector, 1, "must select the Double variant");
-                assert_eq!(*value, PvField::Scalar(ScalarValue::Double(3.5)));
+                assert_eq!(selector, 0);
+                assert_eq!(*value, PvField::Scalar(ScalarValue::String("3.5".into())));
             }
             other => panic!("expected union, got {other:?}"),
         }
         assert_eq!(cur.remaining(), 0);
+    }
+
+    /// An `any` goes out as if the type its value has had been given with
+    /// it: null only when it holds nothing, and refused when the value tells
+    /// no type.
+    #[test]
+    fn an_any_without_a_type_goes_out_with_its_values_own() {
+        let sent = |any: VariantValue| {
+            let one = PvField::Variant(Box::new(any.clone()));
+            let many = PvField::VariantArray(vec![Some(any)]);
+            [(one, FieldDesc::Variant), (many, FieldDesc::VariantArray)].map(|(value, desc)| {
+                let mut out = Vec::new();
+                encode_pv_field(&value, &desc, ByteOrder::Little, &mut out).map(|()| out)
+            })
+        };
+        let untyped = |value| VariantValue { desc: None, value };
+        let int = |n| PvField::Scalar(ScalarValue::Int(n));
+        let mut point = PvStructure::new("point_t");
+        point.set("x", int(3));
+        point.set("note", PvField::Variant(Box::new(VariantValue::null())));
+        let point_t = FieldDesc::Structure {
+            struct_id: "point_t".into(),
+            fields: vec![
+                ("x".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("note".into(), FieldDesc::Variant),
+            ]
+            .into(),
+        };
+        let doubles = [1.0, 2.0].map(ScalarValue::Double).to_vec();
+        for (value, own) in [
+            (int(72), FieldDesc::Scalar(ScalarType::Int)),
+            (
+                PvField::ScalarArray(doubles),
+                FieldDesc::ScalarArray(ScalarType::Double),
+            ),
+            (
+                PvField::scalar_array_double(Vec::new()),
+                FieldDesc::ScalarArray(ScalarType::Double),
+            ),
+            (PvField::Structure(point), point_t),
+            (
+                PvField::Variant(Box::new(untyped(int(5)))),
+                FieldDesc::Variant,
+            ),
+        ] {
+            let typed = VariantValue {
+                desc: Some(own),
+                value: value.clone(),
+            };
+            assert_eq!(sent(untyped(value)), sent(typed));
+        }
+
+        assert_eq!(sent(VariantValue::null()), [Ok(vec![0xff]), Ok(vec![1, 0])]);
+        for tells_none in [
+            PvField::ScalarArray(Vec::new()),
+            PvField::StructureArray(Vec::new()),
+            PvField::Union {
+                selector: 0,
+                variant_name: "i".into(),
+                value: Box::new(int(1)),
+            },
+        ] {
+            assert!(sent(untyped(tells_none)).iter().all(Result::is_err));
+        }
     }
 
     // ── CRITICAL 1: compressed-bitset structure delta semantics ──────────
@@ -3933,7 +4323,7 @@ mod tests {
             bs.set(2);
 
             let mut buf = Vec::new();
-            encode_pv_field_with_bitset(&value, &desc, &bs, 0, order, &mut buf);
+            encode_pv_field_with_bitset(&value, &desc, &bs, 0, order, &mut buf).unwrap();
 
             // The whole `alarm` subtree (2 Int = 8 bytes) must be emitted;
             // `value` (bit 1 clear) must NOT be.
@@ -4018,7 +4408,7 @@ mod tests {
             bs.set(3); // alarm.severity only
 
             let mut buf = Vec::new();
-            encode_pv_field_with_bitset(&value, &desc, &bs, 0, order, &mut buf);
+            encode_pv_field_with_bitset(&value, &desc, &bs, 0, order, &mut buf).unwrap();
             assert_eq!(buf.len(), 4, "one Int leaf only, order={order:?}");
 
             buf.put_i32(0x7EAD, order); // sentinel
@@ -4240,7 +4630,7 @@ mod tests {
         bs.set(0); // root only
 
         let mut buf = Vec::new();
-        encode_pv_field_with_bitset(&value, &desc, &bs, 0, order, &mut buf);
+        encode_pv_field_with_bitset(&value, &desc, &bs, 0, order, &mut buf).unwrap();
         // value(8) + severity(4) + status(4) = 16 bytes.
         assert_eq!(buf.len(), 16);
 
@@ -4313,7 +4703,7 @@ mod tests {
         let value = nested_alarm_value(42.0, 7, 5); // value, severity=7, status=5
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let mut buf = Vec::new();
-            encode_pv_field_with_bitset(&value, &desc, &changed, 0, order, &mut buf);
+            encode_pv_field_with_bitset(&value, &desc, &changed, 0, order, &mut buf).unwrap();
             // alarm.status only (one Int = 4 bytes).
             assert_eq!(
                 buf.len(),
@@ -4489,7 +4879,7 @@ mod tests {
         // Big-endian: pvxs's testToBytes(true, ...) serializes big-endian.
         let mut buf = Vec::new();
         changed.write_into(ByteOrder::Big, &mut buf);
-        encode_pv_field_with_bitset(&value, &desc, &changed, 0, ByteOrder::Big, &mut buf);
+        encode_pv_field_with_bitset(&value, &desc, &changed, 0, ByteOrder::Big, &mut buf).unwrap();
         assert_eq!(
             buf,
             b"\x02\x20\x01\x0bhello world\x00\x00\x00\xab".to_vec(),
@@ -4571,7 +4961,7 @@ mod tests {
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let value = PvField::ScalarArrayTyped(TypedScalarArray::Int(vec![1, 2, 3, -4].into()));
             let mut buf = Vec::new();
-            encode_pv_field(&value, &desc, order, &mut buf);
+            encode_pv_field(&value, &desc, order, &mut buf).unwrap();
             let mut cur = Cursor::new(buf.as_slice());
             let decoded = decode_pv_field(&desc, &mut cur, order).unwrap();
             assert_eq!(decoded, value);
@@ -4630,36 +5020,254 @@ mod tests {
         }
     }
 
-    // ── MINOR: union out-of-range selector clamps to null ────────────────
+    fn member(name: &str, d: FieldDesc) -> (String, FieldDesc) {
+        (name.into(), d)
+    }
 
-    /// An out-of-range union selector must be emitted as the null
-    /// marker (0xFF) — emitting a Size with no value bytes would
-    /// desync the frame.
+    fn holding(fields: Vec<(&str, PvField)>) -> PvStructure {
+        let mut s = PvStructure::new("");
+        s.fields = fields.into_iter().map(|(n, v)| (n.into(), v)).collect();
+        s
+    }
+
+    fn text(t: &str) -> PvField {
+        PvField::Scalar(ScalarValue::String(t.into()))
+    }
+
+    fn one_of(selector: i32, name: &str, value: PvField) -> UnionItem {
+        UnionItem {
+            selector,
+            variant_name: name.into(),
+            value,
+        }
+    }
+
+    fn any_of(desc: Option<FieldDesc>, value: PvField) -> VariantValue {
+        VariantValue { desc, value }
+    }
+
+    /// Every place a value can be, holding what its type does not take: the
+    /// error says where and what, and nothing of the value is left behind.
     #[test]
-    fn union_out_of_range_selector_clamps_to_null() {
-        let desc = FieldDesc::Union {
-            struct_id: String::new(),
-            variants: vec![("d".into(), FieldDesc::Scalar(ScalarType::Double))],
+    fn a_value_that_does_not_convert_is_refused_where_it_stands() {
+        let double = || FieldDesc::Scalar(ScalarType::Double);
+        let variants = || {
+            vec![
+                member("d", double()),
+                member("s", FieldDesc::Scalar(ScalarType::Int)),
+            ]
         };
-        // selector 7 is out of range (only variant index 0 exists).
-        let value = PvField::Union {
-            selector: 7,
-            variant_name: String::new(),
-            value: Box::new(PvField::Scalar(ScalarValue::Double(1.0))),
+        let (id, fields) = (String::new, || vec![member("x", double())].into());
+        let row = |v| Some(holding(vec![("x", v)]));
+        let union = |i: UnionItem| PvField::Union {
+            selector: i.selector,
+            variant_name: i.variant_name,
+            value: Box::new(i.value),
         };
-        for order in [ByteOrder::Little, ByteOrder::Big] {
-            let mut buf = Vec::new();
-            encode_pv_field(&value, &desc, order, &mut buf);
-            assert_eq!(buf, vec![0xFF], "out-of-range selector → null marker");
-
-            let mut cur = Cursor::new(buf.as_slice());
-            let decoded = decode_pv_field(&desc, &mut cur, order).unwrap();
-            if let PvField::Union { selector, .. } = decoded {
-                assert_eq!(selector, -1, "null union decodes to selector -1");
-            } else {
-                panic!("expected union");
+        let one = PvField::Scalar(ScalarValue::Double(1.0));
+        let rows = FieldDesc::StructureArray {
+            struct_id: id(),
+            fields: fields(),
+        };
+        let items = FieldDesc::UnionArray {
+            struct_id: id(),
+            variants: variants(),
+        };
+        let choice = FieldDesc::Union {
+            struct_id: id(),
+            variants: variants(),
+        };
+        let row_type = FieldDesc::Structure {
+            struct_id: id(),
+            fields: fields(),
+        };
+        let doubles = FieldDesc::ScalarArray(ScalarType::Double);
+        let cases = [
+            (double(), text("abc"), "double with string in field 'v'"),
+            (double(), PvField::Null, "double with any in field 'v'"),
+            (
+                double(),
+                PvField::Structure(PvStructure::new("")),
+                "double with structure in field 'v'",
+            ),
+            (
+                doubles.clone(),
+                text("abc"),
+                "double[] with string in field 'v'",
+            ),
+            (
+                doubles.clone(),
+                PvField::Null,
+                "double[] with any in field 'v'",
+            ),
+            (
+                doubles,
+                PvField::ScalarArray(vec![
+                    ScalarValue::Double(1.0),
+                    ScalarValue::String("abc".into()),
+                ]),
+                "double[] with double[] in field 'v'",
+            ),
+            (
+                row_type.clone(),
+                one.clone(),
+                "structure with double in field 'v'",
+            ),
+            (
+                row_type.clone(),
+                PvField::Structure(row(text("abc")).unwrap()),
+                "double with string in field 'v.x'",
+            ),
+            (
+                row_type,
+                PvField::Structure(holding(vec![("x", one.clone()), ("y", one.clone())])),
+                ": the type has no field 'y' in field 'v'",
+            ),
+            (
+                rows.clone(),
+                one.clone(),
+                "structure[] with double in field 'v'",
+            ),
+            (
+                rows.clone(),
+                PvField::Null,
+                "structure[] with any in field 'v'",
+            ),
+            (
+                rows,
+                PvField::StructureArray(vec![row(one.clone()), None, row(text("abc"))]),
+                "double with string in field 'v[2].x'",
+            ),
+            (
+                choice.clone(),
+                union(one_of(7, "", one.clone())),
+                "union with union in field 'v'",
+            ),
+            (
+                choice.clone(),
+                union(one_of(0, "d", text("abc"))),
+                "double with string in field 'v->d'",
+            ),
+            (
+                choice,
+                PvField::Structure(PvStructure::new("")),
+                "union with structure in field 'v'",
+            ),
+            (
+                items.clone(),
+                PvField::Null,
+                "union[] with any in field 'v'",
+            ),
+            (
+                items.clone(),
+                PvField::UnionArray(vec![None, Some(one_of(7, "", one.clone()))]),
+                "union with union in field 'v[1]'",
+            ),
+            (
+                items,
+                PvField::UnionArray(vec![Some(one_of(0, "d", text("abc")))]),
+                "double with string in field 'v[0]->d'",
+            ),
+            (
+                FieldDesc::Variant,
+                PvField::Variant(Box::new(any_of(Some(double()), text("abc")))),
+                "double with string in field 'v'",
+            ),
+            (
+                FieldDesc::Variant,
+                PvField::StructureArray(Vec::new()),
+                "any with structure[] in field 'v'",
+            ),
+            (
+                FieldDesc::Variant,
+                PvField::ScalarArray(Vec::new()),
+                "any with double[] in field 'v'",
+            ),
+            (
+                FieldDesc::VariantArray,
+                PvField::Null,
+                "any[] with any in field 'v'",
+            ),
+            (
+                FieldDesc::VariantArray,
+                PvField::VariantArray(vec![None, Some(any_of(Some(double()), text("abc")))]),
+                "double with string in field 'v[1]'",
+            ),
+        ];
+        for (d, v, want) in cases {
+            let desc = FieldDesc::Structure {
+                struct_id: String::new(),
+                fields: vec![member("before", double()), member("v", d)].into(),
+            };
+            let whole = PvField::Structure(holding(vec![("before", one.clone()), ("v", v)]));
+            let marked = |bit| {
+                let mut b = crate::proto::BitSet::new();
+                b.set(bit);
+                b
+            };
+            let want = format!("Unable to assign {want}").replace("assign :", "assign:");
+            for order in [ByteOrder::Little, ByteOrder::Big] {
+                let mut out = vec![7];
+                let e = encode_pv_field(&whole, &desc, order, &mut out).unwrap_err();
+                assert_eq!((e.to_string(), &out[..]), (want.clone(), &[7][..]));
+                for bit in [0, 2] {
+                    let sent = encode_pv_field_with_bitset(
+                        &whole,
+                        &desc,
+                        &marked(bit),
+                        0,
+                        order,
+                        &mut out,
+                    );
+                    assert_eq!(
+                        (sent.unwrap_err().to_string(), &out[..]),
+                        (want.clone(), &[7][..])
+                    );
+                }
+                encode_pv_field_with_bitset(&whole, &desc, &marked(1), 0, order, &mut out)
+                    .expect("what is not marked is not sent");
             }
-            assert_eq!(cur.remaining(), 0);
+        }
+    }
+
+    /// What a type allows a value to leave unset still goes out as that.
+    #[test]
+    fn what_a_type_leaves_unset_is_sent_as_its_default_or_null() {
+        let double = || FieldDesc::Scalar(ScalarType::Double);
+        let choice = FieldDesc::Union {
+            struct_id: String::new(),
+            variants: vec![member("d", double()), member("a", FieldDesc::Variant)],
+        };
+        let union = |selector, value| PvField::Union {
+            selector,
+            variant_name: String::new(),
+            value: Box::new(value),
+        };
+        let lacks = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![member("x", FieldDesc::Scalar(ScalarType::Byte))].into(),
+        };
+        for (d, v, want) in [
+            (lacks, PvField::Structure(PvStructure::new("")), &[0u8][..]),
+            (choice.clone(), PvField::Null, &[0xFF]),
+            (choice.clone(), union(-1, PvField::Null), &[0xFF]),
+            (choice.clone(), union(0, PvField::Null), &[0xFF]),
+            (choice, union(1, PvField::Null), &[1, 0xFF]),
+            (FieldDesc::Variant, PvField::Null, &[0xFF]),
+            (
+                FieldDesc::Variant,
+                PvField::Variant(Box::new(any_of(None, PvField::Null))),
+                &[0xFF],
+            ),
+            (
+                FieldDesc::VariantArray,
+                PvField::VariantArray(vec![None, Some(any_of(None, PvField::Null))]),
+                &[2, 0, 0],
+            ),
+        ] {
+            let mut out = Vec::new();
+            encode_pv_field(&v, &d, ByteOrder::Little, &mut out).unwrap();
+            assert_eq!(out, want, "{v:?} as {d}");
         }
     }
 
@@ -5138,7 +5746,7 @@ mod tests {
         };
         let encode = |v: &PvField, bs: &BitSet| {
             let mut out = Vec::new();
-            encode_pv_field_with_bitset(v, &desc, bs, 0, ByteOrder::Little, &mut out);
+            encode_pv_field_with_bitset(v, &desc, bs, 0, ByteOrder::Little, &mut out).unwrap();
             out
         };
         // value is bit 1, alarm 2-4, timeStamp 5, userTag 7.
@@ -5164,5 +5772,59 @@ mod tests {
             let bs = bits(&marks);
             assert_eq!(encode(&sparse, &bs), encode(&full, &bs), "marks {marks:?}");
         }
+    }
+
+    /// Marks, a prior value and a pruned one each go with the member in their
+    /// place when a type names it twice.
+    #[test]
+    fn a_marked_member_of_a_repeated_name_is_its_own() {
+        let mut first = crate::proto::BitSet::new();
+        first.set(1);
+        let int = |x| PvField::Scalar(ScalarValue::Int(x));
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("x".into(), FieldDesc::Scalar(ScalarType::Int)),
+                ("x".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let pair = |a, b| {
+            PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields: vec![("x".into(), int(a)), ("x".into(), int(b))],
+            })
+        };
+        let mut second = crate::proto::BitSet::new();
+        second.set(2);
+        let order = ByteOrder::Little;
+
+        let mut whole = Vec::new();
+        encode_pv_field(&pair(1, 2), &desc, order, &mut whole).unwrap();
+        assert_eq!(whole, [1, 0, 0, 0, 2, 0, 0, 0]);
+
+        let mut delta = Vec::new();
+        encode_pv_field_with_bitset(&pair(1, 2), &desc, &second, 0, order, &mut delta).unwrap();
+        assert_eq!(delta, [2, 0, 0, 0]);
+        let mut cur = Cursor::new(&delta[..]);
+        let read = decode_pv_field_with_bitset(&desc, &second, 0, &mut cur, order).unwrap();
+        assert_eq!(
+            fill_unmarked_from_prior(&desc, &second, 0, read, &pair(7, 8)),
+            pair(7, 2)
+        );
+        assert_eq!(
+            prune_to_marked(&desc, &second, 0, &pair(1, 2)),
+            Some(PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields: vec![("x".into(), PvField::Null), ("x".into(), int(2))],
+            }))
+        );
+        assert_eq!(
+            prune_to_marked(&desc, &first, 0, &pair(1, 2)),
+            Some(PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields: vec![("x".into(), int(1))],
+            }))
+        );
     }
 }

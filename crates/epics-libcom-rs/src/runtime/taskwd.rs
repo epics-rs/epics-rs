@@ -67,7 +67,7 @@ use std::time::{Duration, Instant};
 
 use crate::cfmt::CFloat;
 use crate::runtime::sync::{CMutex, PriorityInheritanceMutex};
-use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
+use crate::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority, join_unless_current};
 
 /// How often the watchdog looks at its list — C `TASKWD_DELAY` (`taskwd.c:80`).
 pub const TASKWD_DELAY: Duration = Duration::from_secs(6);
@@ -256,7 +256,7 @@ impl Taskwd {
         self.wake.notify_all();
         let handle = self.thread.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(handle) = handle {
-            let _ = handle.join();
+            let _ = join_unless_current(handle);
         }
     }
 
@@ -852,5 +852,26 @@ mod tests {
             line.contains("suspended"),
             "C's wording is what an operator greps for: {line}"
         );
+    }
+
+    /// A callback that exits the IOC runs the exit list, this shutdown with
+    /// it, on the watchdog's own thread.
+    #[test]
+    fn a_callback_shuts_its_watchdog_down() {
+        let twd = watchdog();
+        twd.set_period_for_test(Duration::from_millis(10));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let me = Arc::downgrade(&twd);
+        let _task = twd.insert(
+            "exits",
+            CheckIn::Every(Duration::from_millis(20)),
+            Some(Arc::new(move || {
+                me.upgrade().expect("the test holds it").shutdown();
+                let _ = tx.send(());
+            })),
+        );
+        twd.start();
+        rx.recv_timeout(fact_budget::FACT_BUDGET)
+            .expect("the shutdown returned to the callback");
     }
 }

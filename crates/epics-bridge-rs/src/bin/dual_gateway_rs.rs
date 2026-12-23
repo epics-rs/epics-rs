@@ -27,8 +27,17 @@
 //! `ca-gateway-rs` and `pva-gateway-rs` do: a half's tasks never wait for
 //! the other's workers, but nothing pins either half to a core, so a busy
 //! half's workers take whichever cores they find. Lifecycle: the first
-//! half to exit, or Ctrl-C, asks every half to stop; each runs its own
-//! clean shutdown, and the exit code reflects every half's result.
+//! half to exit, Ctrl-C or SIGTERM asks every half to stop; each runs its
+//! own clean shutdown, and the exit code reflects every half's result.
+//! After SIGTERM the process ends killed by it (status 143). With
+//! `EPICS_CAS_DRAIN_GRACE_SECS` set, both halves serve on until the CA
+//! half's drain is over.
+//!
+//! The PVA half takes its TLS settings from the environment, as
+//! `pva-gateway-rs` does: `EPICS_PVAS_TLS_KEYCHAIN`, `EPICS_PVAS_TLS_PORT`
+//! and `EPICS_PVAS_TLS_OPTIONS` for its server, each unset one taken from its
+//! `EPICS_PVA_TLS_*` form, and `EPICS_PVA_TLS_KEYCHAIN` for its client. An
+//! empty `EPICS_PVAS_TLS_KEYCHAIN` keeps the server's TLS off.
 
 // On `exec_backend` this program's `main` refuses instead of running, so
 // everything below it is unreachable in that configuration by construction.
@@ -36,6 +45,7 @@
 // lints this file in full.
 #![cfg_attr(exec_backend, allow(dead_code, unused_imports))]
 
+use std::convert::Infallible;
 use std::future::Future;
 use std::net::IpAddr;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -50,6 +60,8 @@ use clap::{ArgMatches, CommandFactory, FromArgMatches, Parser};
 
 #[cfg(tokio_backend)]
 use epics_base_rs::runtime::task::Period;
+#[cfg(tokio_backend)]
+use epics_base_rs::server::shutdown_signal::{self, ShutdownSignal};
 #[cfg(tokio_backend)]
 use epics_bridge_rs::ca_gateway::{GatewayConfig, GatewayServer, PutLogScope};
 #[cfg(tokio_backend)]
@@ -71,11 +83,13 @@ struct Args {
     #[arg(long, alias = "pva-only", conflicts_with = "no_pva")]
     no_ca: bool,
 
-    /// Path to .pvlist access list file (CA gateway).
+    /// Path to .pvlist access list file (CA gateway) (default:
+    /// gateway.pvlist in the working directory, if there is one).
     #[arg(long)]
     ca_pvlist: Option<PathBuf>,
 
-    /// Path to .access ACF file (CA gateway).
+    /// Path to .access ACF file (CA gateway) (default: gateway.access in
+    /// the working directory, if there is one).
     #[arg(long)]
     ca_access: Option<PathBuf>,
 
@@ -87,6 +101,10 @@ struct Args {
     /// Broaden the CA gateway put log to a fail-loud audit: record every
     /// client write attempt with its outcome, not only TRAPWRITE-matched
     /// granted writes. Not the C ca-gateway contract.
+    ///
+    /// A client told it may not write sends no put, so one that may read a
+    /// PV is told it may write it too; its put is refused with
+    /// `ECA_PUTFAIL` and logged `DENIED`.
     #[arg(long)]
     ca_putlog_all: bool,
 
@@ -94,7 +112,9 @@ struct Args {
     #[arg(long)]
     ca_preload: Option<PathBuf>,
 
-    /// Path to a SIGUSR1-triggered command file (CA gateway, Unix only).
+    /// Path to a SIGUSR1-triggered command file (CA gateway, Unix only)
+    /// (default: gateway.command in the working directory, if there is one
+    /// when the gateway starts).
     #[arg(long)]
     ca_command: Option<PathBuf>,
 
@@ -297,8 +317,13 @@ struct Args {
 /// TOML schema. All fields optional — anything missing falls back
 /// to the CLI default. CLI flags override TOML when both are
 /// supplied. Section names mirror the `--ca-*` / `--pva-*`
-/// flag prefixes so config files read like the CLI.
-#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
+/// flag prefixes so config files read like the CLI. An unknown key or a
+/// value of the wrong type fails the parse, which names it.
+///
+/// `Deserialize` only: a derived `Serialize` reads every field, and the
+/// compiler could no longer report one `merge_config` forgets.
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConfigFile {
     #[serde(default)]
     ca: CaSection,
@@ -306,8 +331,8 @@ struct ConfigFile {
     pva: PvaSection,
 }
 
-#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
-#[serde(default)]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct CaSection {
     enabled: Option<bool>,
     pvlist: Option<PathBuf>,
@@ -320,11 +345,14 @@ struct CaSection {
     no_report: Option<bool>,
     port: Option<u16>,
     sip: Option<String>,
+    workers: Option<NonZeroUsize>,
     signore: Option<String>,
     cip: Option<String>,
     cport: Option<u16>,
     read_only: Option<bool>,
     no_cache: Option<bool>,
+    mask: Option<String>,
+    archive: Option<bool>,
     stats_prefix: Option<String>,
     heartbeat_interval: Option<u64>,
     cleanup_interval: Option<NonZeroU64>,
@@ -336,11 +364,12 @@ struct CaSection {
     reconnect_inhibit: Option<u64>,
 }
 
-#[derive(Debug, Default, serde::Deserialize, serde::Serialize)]
-#[serde(default)]
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct PvaSection {
     enabled: Option<bool>,
-    bind: Option<String>,
+    bind: Option<IpAddr>,
+    workers: Option<NonZeroUsize>,
     tcp_port: Option<u16>,
     udp_port: Option<u16>,
     connect_timeout_secs: Option<u64>,
@@ -364,6 +393,9 @@ fn default_config_toml() -> &'static str {
 
 [ca]
 # enabled = true                        # set false to disable the CA gateway
+# Without pvlist, access or command the CA gateway takes gateway.pvlist,
+# gateway.access and gateway.command from the working directory when they
+# exist. A gateway.access found there can grant writes.
 # pvlist = "/etc/gw/gateway.pvlist"
 # access = "/etc/gw/access.acf"
 # putlog = "/var/log/gateway-puts.log"
@@ -373,12 +405,15 @@ fn default_config_toml() -> &'static str {
 # report = "/var/log/gateway.report"   # override default report file (gateway.report)
 # no_report = false                     # true = disable the report file entirely
 # port = 5064
+# workers = 2                            # tokio worker threads
 # sip = "192.168.1.10"                   # -sip: EPICS_CAS_INTF_ADDR_LIST
 # signore = "192.168.9.0"                # -signore: EPICS_CAS_IGNORE_ADDR_LIST
 # cip = "10.0.0.1 10.0.0.2"              # -cip: EPICS_CA_ADDR_LIST (+AUTO=NO)
 # cport = 5066                           # -cport: EPICS_CA_SERVER_PORT
 # read_only = false
 # no_cache = false                       # -no_cache: forward gets, lazy monitor
+# mask = "va"                            # -mask: upstream monitor events (v a l p)
+# archive = false                        # -archive: DBE_LOG monitors of their own
 # stats_prefix = "gateway"               # bare namespace; ':' added at publish
 # heartbeat_interval = 1
 # cleanup_interval = 10
@@ -392,6 +427,7 @@ fn default_config_toml() -> &'static str {
 [pva]
 # enabled = true                        # set false to disable the PVA gateway
 # bind = "0.0.0.0"
+# workers = 2                           # tokio worker threads
 # tcp_port = 5075
 # udp_port = 5076
 # connect_timeout_secs = 5
@@ -413,6 +449,7 @@ fn init_tracing(verbose: u8) {
     };
     let filter = std::env::var("RUST_LOG").unwrap_or_else(|_| level.to_string());
     let _ = tracing_subscriber::fmt()
+        .with_writer(epics_base_rs::runtime::log::queued_stdout)
         .with_env_filter(tracing_subscriber::EnvFilter::new(filter))
         .try_init();
 }
@@ -480,6 +517,7 @@ async fn run_ca_gateway(args: &Args, stop: Stop) -> Result<(), String> {
         () = stop.clone().requested() => return Ok(()),
     };
     let shutdown = server.shutdown_handle();
+    stop.may_wait(server.shutdown_bound());
     let run = server.run();
     tokio::pin!(run);
     let ended_first = tokio::select! {
@@ -513,7 +551,9 @@ async fn run_pva_gateway(args: &Args) -> Result<(), String> {
             .unwrap_or_else(epics_pva_rs::config::env::server_broadcast_port),
         bind_ip: args.pva_bind,
         ..PvaServerConfig::default()
-    };
+    }
+    .with_tls_env()
+    .map_err(|e| format!("PVA server: {e}"))?;
     let base = PvaGatewayConfig::default().with_env();
     let control_prefix = match args.pva_control_prefix.as_deref() {
         // An explicit empty string is the operator disabling the feature.
@@ -625,7 +665,8 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
             args.ca_report = Some(v.clone());
         }
     }
-    if !cli_set("ca_no_report") {
+    // `--ca-report` asks for the file `no_report` turns off.
+    if !cli_set("ca_no_report") && !cli_set("ca_report") {
         if let Some(v) = cfg.ca.no_report {
             args.ca_no_report = v;
         }
@@ -633,6 +674,11 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
     if !cli_set("ca_port") {
         if let Some(v) = cfg.ca.port {
             args.ca_port = Some(v);
+        }
+    }
+    if !cli_set("ca_workers") {
+        if let Some(v) = cfg.ca.workers {
+            args.ca_workers = Some(v);
         }
     }
     if !cli_set("ca_sip") {
@@ -663,6 +709,16 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
     if !cli_set("ca_no_cache") {
         if let Some(v) = cfg.ca.no_cache {
             args.ca_no_cache = v;
+        }
+    }
+    if !cli_set("ca_mask") {
+        if let Some(v) = &cfg.ca.mask {
+            args.ca_mask = Some(v.clone());
+        }
+    }
+    if !cli_set("ca_archive") {
+        if let Some(v) = cfg.ca.archive {
+            args.ca_archive = v;
         }
     }
     if !cli_set("ca_stats_prefix") {
@@ -716,10 +772,13 @@ fn merge_config(args: &mut Args, cfg: &ConfigFile, matches: &ArgMatches) {
         args.no_pva = true;
     }
     if !cli_set("pva_bind") {
-        if let Some(b) = &cfg.pva.bind {
-            if let Ok(ip) = b.parse() {
-                args.pva_bind = ip;
-            }
+        if let Some(v) = cfg.pva.bind {
+            args.pva_bind = v;
+        }
+    }
+    if !cli_set("pva_workers") {
+        if let Some(v) = cfg.pva.workers {
+            args.pva_workers = Some(v);
         }
     }
     if !cli_set("pva_tcp_port") {
@@ -879,26 +938,58 @@ fn main() -> ExitCode {
         });
         (pva_workers, body)
     });
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-        tracing::info!("dual-gateway-rs: SIGINT received");
+    let signal = async {
+        let name = tokio::select! {
+            _ = tokio::signal::ctrl_c() => "SIGINT",
+            () = shutdown_signal::recv(ShutdownSignal::Terminate) => "SIGTERM",
+        };
+        tracing::info!("dual-gateway-rs: {name} received");
     };
-    match serve(ca, pva, ctrl_c) {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(_) => ExitCode::FAILURE,
+    if serve(ca, pva, signal).is_err() {
+        return ExitCode::FAILURE;
     }
+    // SIGINT ends with 0, as p4p's gateway does.
+    if shutdown_signal::received() == Some(ShutdownSignal::Terminate) {
+        shutdown_signal::exit_if_received();
+    }
+    ExitCode::SUCCESS
 }
 
-/// The coordinator's request that the halves stop. Once raised it stays
-/// raised, so a half that first looks after the request still sees it.
+/// The coordinator's request that a half stop, and how long that may take
+/// it. Once raised it stays raised, so a half that first looks after the
+/// request still sees it.
 #[cfg(tokio_backend)]
 #[derive(Clone)]
-struct Stop(tokio::sync::watch::Receiver<bool>);
+struct Stop {
+    raised: tokio::sync::watch::Receiver<bool>,
+    waits: Arc<std::sync::OnceLock<Duration>>,
+}
 
 #[cfg(tokio_backend)]
 impl Stop {
+    fn new(raised: tokio::sync::watch::Receiver<bool>) -> Self {
+        Self {
+            raised,
+            waits: Arc::default(),
+        }
+    }
+
     async fn requested(mut self) {
-        let _ = self.0.wait_for(|stop| *stop).await;
+        let _ = self.raised.wait_for(|stop| *stop).await;
+    }
+
+    /// Said by a half whose gateway, asked to stop, may wait `longest` for
+    /// its peers.
+    fn may_wait(&self, longest: Duration) {
+        self.waits
+            .set(longest)
+            .expect("a half states its gateway's wait once");
+    }
+
+    /// How long after the request the half is given up as stuck.
+    fn bound(&self) -> Duration {
+        let waits = self.waits.get().copied().unwrap_or_default();
+        TEARDOWN_BOUND.saturating_add(waits)
     }
 }
 
@@ -927,18 +1018,18 @@ fn half_runtime(workers: NonZeroUsize) -> std::io::Result<tokio::runtime::Runtim
         .build()
 }
 
-/// Neither standalone bin bounds its shutdown. The longest wait inside a
-/// clean one is `CaClient::shutdown`'s 2 s drain, so this only cuts off a
-/// half that is stuck.
+/// How long a half may take to end besides what it states with
+/// [`Stop::may_wait`].
 #[cfg(tokio_backend)]
-const SHUTDOWN_BOUND: Duration = Duration::from_secs(10);
+const TEARDOWN_BOUND: Duration = Duration::from_secs(10);
 
 /// How a half's thread ended: its result, or the panic it raised.
 #[cfg(tokio_backend)]
 type HalfEnd = std::thread::Result<Result<(), String>>;
 
 /// Runs `body` to completion on its own thread and reports how it ended only
-/// after the runtime, and every task on it, has been dropped.
+/// after the runtime, and every task on it, has been dropped. The returned
+/// receiver disconnects once the thread is done.
 #[cfg(tokio_backend)]
 fn spawn_half(
     name: &'static str,
@@ -946,17 +1037,19 @@ fn spawn_half(
     body: HalfBody,
     stop: Stop,
     ended: tokio::sync::mpsc::UnboundedSender<(&'static str, HalfEnd)>,
-) -> std::io::Result<()> {
+) -> std::io::Result<std::sync::mpsc::Receiver<Infallible>> {
+    let (alive, gone) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name(format!("{}-gateway", name.to_ascii_lowercase()))
         .spawn(move || {
+            let _alive = alive;
             let end = epics_base_rs::runtime::background::facility::contain(
                 std::panic::AssertUnwindSafe(|| runtime.block_on(body(stop))),
             );
             drop(runtime);
             let _ = ended.send((name, end));
         })
-        .map(drop)
+        .map(|_| gone)
 }
 
 #[cfg(tokio_backend)]
@@ -989,15 +1082,19 @@ impl Verdict {
     }
 }
 
-/// Runs each enabled half on its own thread and runtime until `ctrl_c` or
+/// Runs each enabled half on its own thread and runtime until `signal` or
 /// the first half ends, then asks every half to stop and waits for each, up
-/// to [`SHUTDOWN_BOUND`]. The result is every half's: any failure fails it,
+/// to its [`Stop::bound`]. The result is every half's: any failure fails it,
 /// and a half's panic is resumed here.
+///
+/// The end of the CA server's drain, and a signal during the stop, end the
+/// process from elsewhere: the exit callback registered here stops the PVA
+/// half first.
 #[cfg(tokio_backend)]
 fn serve(
     ca: Option<(NonZeroUsize, HalfBody)>,
     pva: Option<(NonZeroUsize, HalfBody)>,
-    ctrl_c: impl Future<Output = ()>,
+    signal: impl Future<Output = ()>,
 ) -> Result<(), String> {
     let setup_failed = |e: String| {
         epics_base_rs::stderr_println!("dual-gateway-rs: {e}");
@@ -1018,7 +1115,7 @@ fn serve(
     let (coordinator, ca, pva) =
         runtimes().map_err(|e| setup_failed(format!("failed to build tokio runtime: {e}")))?;
 
-    let (stop_tx, stop) = tokio::sync::watch::channel(false);
+    let (stop_tx, raised) = tokio::sync::watch::channel(false);
     let (ended_tx, mut ended) = tokio::sync::mpsc::unbounded_channel();
     let mut verdict = Verdict::default();
     let mut running = Vec::new();
@@ -1029,8 +1126,18 @@ fn serve(
         if verdict.failed.is_some() {
             break;
         }
-        match spawn_half(name, runtime, body, Stop(stop.clone()), ended_tx.clone()) {
-            Ok(()) => running.push(name),
+        let stop = Stop::new(raised.clone());
+        match spawn_half(name, runtime, body, stop.clone(), ended_tx.clone()) {
+            Ok(gone) => {
+                if name == "PVA" {
+                    let (stop_tx, stop) = (stop_tx.clone(), stop.clone());
+                    epics_base_rs::runtime::exit::at_exit("dual-gateway PVA half", move || {
+                        stop_tx.send_replace(true);
+                        let _ = gone.recv_timeout(stop.bound());
+                    });
+                }
+                running.push((name, stop));
+            }
             Err(e) => {
                 let e = setup_failed(format!("failed to start the {name} thread: {e}"));
                 verdict.failed = Some(e);
@@ -1043,10 +1150,11 @@ fn serve(
         if verdict.failed.is_none() {
             tokio::select! {
                 biased;
-                () = ctrl_c => {}
+                () = signal => {}
+                () = Stop::new(raised).requested() => {}
                 first = ended.recv() => {
                     if let Some((name, end)) = first {
-                        running.retain(|n| *n != name);
+                        running.retain(|(n, _)| *n != name);
                         if matches!(end, Ok(Ok(()))) {
                             let other = if name == "CA" { "PVA" } else { "CA" };
                             tracing::warn!(
@@ -1059,17 +1167,21 @@ fn serve(
             }
         }
         stop_tx.send_replace(true);
-        let deadline = epics_base_rs::runtime::task::deadline_from_now(SHUTDOWN_BOUND);
-        while !running.is_empty() {
-            let Ok(Some((name, end))) = tokio::time::timeout_at(deadline, ended.recv()).await
-            else {
-                break;
-            };
-            running.retain(|n| *n != name);
-            verdict.record(name, end);
+        let asked = std::time::Instant::now();
+        // Read anew each time: a half may state its wait after the request.
+        while let Some(bound) = running.iter().map(|(_, stop)| stop.bound()).max() {
+            let left = bound.saturating_sub(asked.elapsed());
+            match tokio::time::timeout(left, ended.recv()).await {
+                Ok(Some((name, end))) => {
+                    running.retain(|(n, _)| *n != name);
+                    verdict.record(name, end);
+                }
+                Err(_) if !left.is_zero() => {}
+                Ok(None) | Err(_) => break,
+            }
         }
-        for name in running {
-            let e = format!("{name} gateway did not stop within {SHUTDOWN_BOUND:?}");
+        for (name, stop) in running {
+            let e = format!("{name} gateway did not stop within {:?}", stop.bound());
             tracing::error!("dual-gateway-rs: {e}");
             verdict.failed.get_or_insert(e);
         }
@@ -1117,6 +1229,111 @@ mod tests {
             Some(std::path::Path::new("/etc/gw.pvlist"))
         );
         assert_eq!(args.pva_tcp_port, Some(6000));
+    }
+
+    /// The command line decides whether there is a report file whenever it
+    /// names or refuses one; only then does the TOML.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_report_flag_wins_over_the_toml_report_keys() {
+        for (flags, toml_src, want) in [
+            (
+                &["--ca-report", "cli.txt"][..],
+                "no_report = true",
+                Some("cli.txt"),
+            ),
+            (
+                &["--ca-report", "cli.txt"],
+                "report = \"toml.txt\"",
+                Some("cli.txt"),
+            ),
+            (&["--ca-no-report"], "report = \"toml.txt\"", None),
+            (&[], "report = \"toml.txt\"", Some("toml.txt")),
+            (&[], "no_report = true", None),
+        ] {
+            let (mut args, matches) = args_and_matches(&[&["dual-gateway-rs"], flags].concat());
+            merge_config(&mut args, &cfg(&format!("[ca]\n{toml_src}\n")), &matches);
+            assert_eq!(
+                GatewayConfig::resolve_report_path(args.ca_report, args.ca_no_report),
+                want.map(PathBuf::from),
+                "{flags:?} with {toml_src}"
+            );
+        }
+    }
+
+    /// A key or value the gateway cannot take fails the load, and the error
+    /// names it.
+    #[test]
+    fn a_config_the_gateway_cannot_take_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gw.toml");
+        for (toml_src, named) in [
+            ("[pva]\nbind = \"127.0.0.l\"\n", "bind"),
+            ("[pva]\nbnid = \"127.0.0.1\"\n", "bnid"),
+            ("[ca]\nreadonly = true\n", "readonly"),
+            ("[pvs]\nbind = \"127.0.0.1\"\n", "pvs"),
+            ("[ca]\nworkers = 0\n", "workers"),
+        ] {
+            std::fs::write(&path, toml_src).unwrap();
+            let e = load_config(&path).expect_err(toml_src);
+            assert!(e.contains(named), "{toml_src}: {e}");
+        }
+    }
+
+    /// Every `--ca-*` and `--pva-*` flag has its TOML key, and the printed
+    /// template lists it: the template uncommented loads.
+    #[test]
+    fn the_template_names_every_gateway_flag() {
+        let template: String = default_config_toml()
+            .lines()
+            .map(|line| match line.strip_prefix("# ") {
+                Some(rest)
+                    if rest
+                        .split_once(" = ")
+                        .is_some_and(|(key, _)| !key.contains(' ')) =>
+                {
+                    format!("{rest}\n")
+                }
+                _ => format!("{line}\n"),
+            })
+            .collect();
+        toml::from_str::<ConfigFile>(&template).expect("the uncommented template loads");
+        let keys: toml::Table = toml::from_str(&template).unwrap();
+        for arg in Args::command().get_arguments() {
+            let id = arg.get_id().as_str();
+            let Some((section, key)) = id.split_once('_') else {
+                continue;
+            };
+            if section != "ca" && section != "pva" {
+                continue;
+            }
+            assert!(keys[section].get(key).is_some(), "[{section}] {key}");
+        }
+    }
+
+    #[test]
+    fn the_worker_mask_and_archive_keys_merge_under_the_flags() {
+        let toml_src = "[ca]\nworkers = 3\nmask = \"val\"\narchive = true\n[pva]\nworkers = 4\nbind = \"127.0.0.1\"\n";
+        let (mut args, matches) = args_and_matches(&["dual-gateway-rs"]);
+        merge_config(&mut args, &cfg(toml_src), &matches);
+        assert_eq!(args.ca_workers, NonZeroUsize::new(3));
+        assert_eq!(args.ca_mask.as_deref(), Some("val"));
+        assert!(args.ca_archive);
+        assert_eq!(args.pva_workers, NonZeroUsize::new(4));
+        assert_eq!(args.pva_bind, IpAddr::from([127, 0, 0, 1]));
+
+        let (mut args, matches) = args_and_matches(&[
+            "dual-gateway-rs",
+            "--ca-workers=1",
+            "--ca-mask=v",
+            "--pva-workers=1",
+            "--pva-bind=127.0.0.2",
+        ]);
+        merge_config(&mut args, &cfg(toml_src), &matches);
+        assert_eq!(args.ca_workers, NonZeroUsize::new(1));
+        assert_eq!(args.ca_mask.as_deref(), Some("v"));
+        assert_eq!(args.pva_workers, NonZeroUsize::new(1));
+        assert_eq!(args.pva_bind, IpAddr::from([127, 0, 0, 2]));
     }
 
     #[test]
@@ -1408,6 +1625,26 @@ mod tests {
         }
     }
 
+    /// The CA server runs the exit callbacks from its own runtime, so they
+    /// stop the PVA half and return while the CA half still runs.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_exit_callbacks_stop_the_pva_half() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        let (ca, go) = ending_half(Ok(()));
+        let (pva, started, torn) = running_half();
+        let served = serve_on_thread(Some(ca), Some(pva), std::future::pending());
+        started.recv_timeout(FACT_BUDGET).expect("PVA starts");
+        epics_base_rs::runtime::exit::call_at_exits();
+        torn.try_recv()
+            .expect("the PVA runtime is dropped before the callbacks return");
+        go.send(()).expect("the CA half still runs");
+        let result = served.recv_timeout(FACT_BUDGET).expect("serve returns");
+        assert_eq!(result.unwrap(), Ok(()));
+    }
+
     /// The real CA half, asked to stop the moment it starts: its `run` must
     /// reach its own teardown and return, which a half dropped on Ctrl-C
     /// never does.
@@ -1484,17 +1721,101 @@ mod tests {
         pva_torn.try_recv().expect("the PVA runtime is dropped");
     }
 
+    /// A half that never stops fails the exit once its bound has passed,
+    /// also when it states its gateway's wait only during the stop.
     #[cfg(tokio_backend)]
     #[test]
-    fn a_half_that_never_stops_fails_the_exit_after_the_bound() {
-        let ca = half(|_stop| std::future::pending());
-        let served = serve_on_thread(Some(ca), None, std::future::ready(()));
+    fn a_half_that_never_stops_fails_the_exit_after_its_bound() {
+        const WAIT: Duration = Duration::from_secs(1);
+        let fails_after = |stated_at: Option<Duration>, bound: Duration| {
+            let ca = half(move |stop| async move {
+                if let Some(at) = stated_at {
+                    // not-a-wait: the half's own delay before it states its wait.
+                    tokio::time::sleep(at).await;
+                    stop.may_wait(WAIT);
+                }
+                std::future::pending().await
+            });
+            let asked = std::time::Instant::now();
+            let result = serve_on_thread(Some(ca), None, std::future::ready(()))
+                .recv_timeout(FACT_BUDGET)
+                .expect("serve returns at the bound");
+            assert!(asked.elapsed() >= bound, "{:?}", asked.elapsed());
+            assert_eq!(
+                result.unwrap(),
+                Err(format!("CA gateway did not stop within {bound:?}"))
+            );
+        };
+        std::thread::scope(|cases| {
+            cases.spawn(|| fails_after(None, TEARDOWN_BOUND));
+            cases.spawn(|| fails_after(Some(Duration::ZERO), TEARDOWN_BOUND + WAIT));
+            cases.spawn(|| fails_after(Some(WAIT), TEARDOWN_BOUND + WAIT));
+        });
+    }
+
+    /// How long the CA half may take is what its own gateway says, which
+    /// follows `EPICS_CA_CONN_TMO`.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn the_ca_half_has_as_long_to_stop_as_its_gateway_says() {
+        use epics_ca_rs::protocol::CA_PROTO_ECHO;
+        use std::io::{Read, Write};
+        if own_process::rerun_with_env(&[("EPICS_CA_CONN_TMO", "1")]) {
+            return;
+        }
+        let waits = half_runtime(NonZeroUsize::MIN).unwrap().block_on(async {
+            GatewayServer::build(GatewayConfig {
+                server_port: Some(0),
+                report_path: None,
+                ..Default::default()
+            })
+            .await
+            .expect("gateway")
+            .shutdown_bound()
+        });
+
+        let port = named_port::HeldPort::tcp();
+        let (args, _) = args_and_matches(&[
+            "dual-gateway-rs",
+            "--ca-port",
+            &port.port.to_string(),
+            "--ca-no-report",
+            "--ca-stats-prefix",
+            "",
+        ]);
+        let ca = half(move |stop| async move {
+            run_ca_gateway(&args, stop).await?;
+            std::future::pending().await
+        });
+        let (ctrl_c, pressed) = oneshot::channel::<()>();
+        let served = serve_on_thread(Some(ca), None, async move {
+            let _ = pressed.await;
+        });
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port.port));
+        let started = std::time::Instant::now();
+        let mut circuit = loop {
+            match std::net::TcpStream::connect(addr) {
+                Ok(circuit) => break circuit,
+                Err(e) => assert!(started.elapsed() < FACT_BUDGET, "the CA half listens: {e}"),
+            }
+            std::thread::yield_now();
+        };
+        circuit.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        let mut echo = [0; 16];
+        echo[..2].copy_from_slice(&CA_PROTO_ECHO.to_be_bytes());
+        circuit.write_all(&echo).unwrap();
+        circuit.read_exact(&mut echo).expect("the CA half serves");
+
+        ctrl_c.send(()).expect("serve waits on Ctrl-C");
         let result = served
-            .recv_timeout(FACT_BUDGET)
+            .recv_timeout(TEARDOWN_BOUND + waits + FACT_BUDGET)
             .expect("serve returns at the bound");
         assert_eq!(
             result.unwrap(),
-            Err(format!("CA gateway did not stop within {SHUTDOWN_BOUND:?}"))
+            Err(format!(
+                "CA gateway did not stop within {:?}",
+                TEARDOWN_BOUND + waits
+            ))
         );
     }
 

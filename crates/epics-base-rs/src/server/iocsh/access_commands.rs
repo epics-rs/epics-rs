@@ -20,6 +20,7 @@ use crate::runtime::log::ERL_ERROR;
 use crate::server::access_security::{
     AccessLevel, AccessSecurityConfig, as_check_client_ip, set_as_check_client_ip,
 };
+use crate::server::database::DbNameParts;
 
 /// C `asShutdown` (`asDbLib.c:157-164`), from an isolated `iocShutdown`, on
 /// the IOC's cell: the policy freed and `firstTime` back to TRUE, so the next
@@ -550,8 +551,8 @@ fn cmd_aspmem() -> CommandDef {
     )
 }
 
-/// `astac <record> <user> <host>` — show the read/write permission
-/// `user:host` would have on `record`. Mirrors C `astac`.
+/// `astac <record[.field]> <user> <host>` — show the read/write permission
+/// `user:host` would have on that field. Mirrors C `astac`.
 fn cmd_astac() -> CommandDef {
     CommandDef::new(
         "astac",
@@ -583,13 +584,18 @@ fn cmd_astac() -> CommandDef {
                     return Ok(CommandOutcome::Continue);
                 }
             };
-            // Resolve the record's ASG and ASL.
-            let (asg, asl) = match ctx.db().get_record(&record) {
-                Some(rec) => {
-                    let inst = rec.read();
-                    (inst.common.access_group().to_string(), inst.common.asl)
+            let parts = DbNameParts::of(&record);
+            let field = parts.field_or_val();
+            let resolved = match ctx.db().get_record(parts.record) {
+                None => Err("Record Not Found"),
+                Some(rec) if rec.declares_name(field) || rec.read().attribute(field).is_some() => {
+                    Ok(rec.access_security(field))
                 }
-                None => {
+                Some(_) => Err("Field Not Found"),
+            };
+            let (asg, asl) = match resolved {
+                Ok(level) => level,
+                Err(status) => {
                     // C `asDbLib.c:249-252`: `errMessage(status,
                     // "dbNameToAddr error")`, which `errlog.h:86-87`
                     // expands to `errPrintf(status, __FILE__, __LINE__,
@@ -598,18 +604,17 @@ fn cmd_astac() -> CommandDef {
                     // on the errlog stream, not on stdout. Measured on
                     // `softIoc` R7.0.10-146: `Record Not Found
                     // filename="../as/asDbLib.c" line number=251
-                    // dbNameToAddr error`. `Record Not Found` is
-                    // `S_dbLib_recNotFound`'s errSym text
-                    // (`dbStaticLib.h:257`), which is what
-                    // `dbNameToAddr` returns for an unknown record
-                    // (`dbAccess.c:669` -> `dbStaticLib.c:1464`).
+                    // dbNameToAddr error`. The status is
+                    // `S_dbLib_recNotFound`'s or `S_dbLib_fieldNotFound`'s
+                    // errSym text (`dbStaticLib.h:257,259`), whichever
+                    // `dbNameToAddr` returned.
                     //
                     // The shape is C's; the location is OURS. Printing
                     // `asDbLib.c:251` would name a file this binary
                     // does not contain, which is the one part of C's
                     // line that must not be copied.
                     crate::runtime::log::errlog_vprintf(format_args!(
-                        "Record Not Found filename=\"{}\" line number={}  dbNameToAddr error\n",
+                        "{status} filename=\"{}\" line number={}  dbNameToAddr error\n",
                         file!(),
                         line!()
                     ));

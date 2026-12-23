@@ -46,10 +46,13 @@ fn fd_links(dir: &str) -> HashSet<String> {
 
 /// This process's and other processes' sockets on 127.0.0.1:`port`, from one
 /// snapshot of the port — `/proc/net/udp` repeats and skips rows while the
-/// rest of the suite opens and closes sockets.
+/// rest of the suite opens and closes sockets. Our descriptors are read
+/// before it: a server that ended closes its sockets on their own threads,
+/// and one closed after the snapshot would count as another process's.
 fn holders_on(port: u16) -> (usize, Vec<String>) {
+    let own_fds = fd_links("/proc/self/fd");
     let holders = udp_holders(port).expect("sock_diag dump of the port");
-    split_holders(&holders, port, &fd_links("/proc/self/fd"))
+    split_holders(&holders, port, &own_fds)
 }
 
 /// The pids holding socket `inode`, for the failure message.

@@ -45,12 +45,15 @@ async fn ioc() -> Db {
     // simple PVs hold a posted snapshot with the same stamp.
     db.get_record("TSR_SRC").unwrap().write().common.time = WallTime::UNIX_EPOCH + SRC_STAMP;
     for pv in ["TSR_HOST.B", "TSR_LONE"] {
-        db.find_pv(pv).unwrap().set_snapshot(Snapshot::new(
-            EpicsValue::Double(1.0),
-            0,
-            0,
-            WallTime::UNIX_EPOCH + SRC_STAMP,
-        ));
+        db.find_pv(pv)
+            .unwrap()
+            .set_snapshot(Snapshot::new(
+                EpicsValue::Double(1.0),
+                0,
+                0,
+                WallTime::UNIX_EPOCH + SRC_STAMP,
+            ))
+            .expect("a value of the PV's type");
     }
     db
 }

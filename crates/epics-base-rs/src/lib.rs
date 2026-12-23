@@ -61,6 +61,7 @@
 //! Citations into non-EPICS sources (libc, RTEMS, `rtems-libbsd`, vendored
 //! third-party) are outside this table and carry no pin.
 
+#![warn(clippy::print_stdout)]
 #![cfg_attr(
     test,
     allow(
@@ -124,7 +125,10 @@ pub mod reference;
 // are the paths every downstream crate and every module below already spells,
 // and the re-export keeps `crate::net::…` / `crate::runtime::…` valid inside
 // this crate too, so the split cost zero call-site edits.
-pub use epics_libcom_rs::{epics_print, epics_println, net, runtime, stderr_print, stderr_println};
+pub use epics_libcom_rs::{
+    epics_print, epics_println, net, runtime, stderr_print, stderr_println, stdout_print,
+    stdout_println,
+};
 pub mod server;
 mod simd;
 pub use simd::{Pod, copy_byte_reversed, copy_native, pod_bytes};

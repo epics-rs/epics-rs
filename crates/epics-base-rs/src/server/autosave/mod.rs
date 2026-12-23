@@ -7,6 +7,7 @@ pub mod manager;
 pub mod nfs;
 pub mod req_build;
 pub mod request;
+pub mod run;
 pub mod save_file;
 pub mod save_set;
 pub mod settings;
@@ -16,6 +17,7 @@ pub mod verify;
 pub use backup::BackupConfig;
 pub use error::{AutosaveError, AutosaveResult};
 pub use manager::{AutosaveBuilder, AutosaveManager};
+pub use run::with_autosave;
 pub use save_set::{
     CaContext, RestoreMode, RestorePass, RestoreResult, SaveMethods, SaveSet, SaveSetConfig,
     SaveSetStatus, SaveStrategy,

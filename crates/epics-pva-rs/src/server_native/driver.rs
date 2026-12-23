@@ -108,7 +108,8 @@ pub trait PvaServerDriver: Send + Sync {
     /// work runs and what its SEARCHes leave runs with it.
     fn bound_reactor(&self, reactor: &Reactor) -> Reactor;
 
-    /// Stop the accept loop and end every live connection.
+    /// Stop the accept loop and the search answers, and end every live
+    /// connection. The server's ports are free on return.
     fn shutdown(&self);
 
     /// The live connections `pvxsr` reports.
@@ -365,10 +366,12 @@ mod tests {
         #[cfg(not(unix))]
         let kinds = [DriverKind::Blocking];
         for kind in kinds {
-            let config = isolated_config();
-            let listeners =
-                ServListeners::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0), &config)
-                    .expect("bind the listeners");
+            let mut config = isolated_config();
+            let listeners = ServListeners::bind(
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                &mut config,
+            )
+            .expect("bind the listeners");
             let builtin = Arc::new(SharedSource::new());
             let (server, _) = from_listeners(kind, listeners, test_source(), builtin, config)
                 .unwrap_or_else(|e| panic!("{kind:?} binds: {e}"));

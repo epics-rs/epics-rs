@@ -811,7 +811,7 @@ impl HscHolder {
                     _ => return Err("pollMs must be an integer".into()),
                 };
                 holder.create_sim(&port, poll_ms, ctx.db(), ctx.bridge())?;
-                println!("simHscCreate: port={port} poll={poll_ms}ms");
+                epics_base_rs::stdout_println!("simHscCreate: port={port} poll={poll_ms}ms");
                 Ok(CommandOutcome::Continue)
             },
         )

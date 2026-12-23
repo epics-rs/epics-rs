@@ -5,6 +5,7 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::error::{CaError, CaResult};
+use crate::runtime::sync::oneshot;
 use crate::server::database::LinkBacking;
 use crate::server::event_queue::{EventReader, EventUser, PostBurst};
 use crate::server::pv::{SubscribeRefused, Subscriber};
@@ -285,34 +286,11 @@ pub(crate) fn ambient_write_origin() -> u64 {
 /// `pending` also carries contributions that own no record slot (the
 /// initiator's own hold, and a `dbCaPutLinkCallback` awaiting its network
 /// completion — `links.rs`), which C models as `state` rather than as list
-/// entries. So `pending` answers settlement and the `joined` list answers
+/// entries. So `pending` answers settlement and `Members::joined` answers
 /// cancellation, each with one meaning on every path.
 pub struct NotifyWaitSet {
     pending: AtomicUsize,
-    /// C `notifyPvt::waitList` (`dbNotify.c:73`) — every record that took
-    /// this set into its `notify` slot, so a cancel can sweep them the way
-    /// `dbNotifyCancel` walks the wait list (`:428-430`).
-    ///
-    /// Append-only, and deliberately so: C deletes a member on completion
-    /// only because `ellCount` is its settlement count, which `pending`
-    /// already is here. Keeping a completed member listed costs a slot
-    /// re-check and cannot lose one, whereas removing on completion would
-    /// make the list the second thing that has to be right for a cancel to
-    /// reach a record.
-    ///
-    /// Names, not handles: the sweep needs the record's write lock anyway,
-    /// and the authority on membership is the record's own slot — a stale
-    /// name simply fails the `Arc::ptr_eq` and is skipped. That makes
-    /// over-listing harmless and under-listing the only failure, which is
-    /// what the append-only rule then makes unrepresentable.
-    ///
-    /// Written in exactly one place, [`RecordInstance::take_notify_slot`],
-    /// which is also the only writer of the slot itself — so "every record
-    /// holding this set is named here or as [`Self::entry`]" holds by
-    /// construction. The entry record is never repeated here: it is named
-    /// already, and a WRITE_NOTIFY then pays no second copy of its name.
-    joined: StdMutex<Vec<crate::types::RecordName>>,
-    tx: StdMutex<Option<crate::runtime::sync::oneshot::Sender<()>>>,
+    members: StdMutex<Members>,
     /// C `ppn->status = notifyError` (`dbNotify.c:528-530`): the put failed
     /// but the record still processes, so the completion ends in the error a
     /// dropped sender gives its waiter instead of firing.
@@ -325,19 +303,51 @@ pub struct NotifyWaitSet {
     /// downstream link put has no `chan`, so C has no such record and
     /// `dbNotifyDump` has no block to print for it.
     ///
-    /// Set at construction and never afterwards. The only mint of an
-    /// entry-bearing set is [`RecordInstance::install_or_queue_notify`],
-    /// which passes its own record, and the other path into the slot
-    /// ([`RecordInstance::join_put_notify`]) clones a set it did not make —
-    /// so "the entry names the record whose slot minted it" holds by
-    /// construction rather than by a check.
+    /// Set at construction, when the request arrives, and never afterwards:
+    /// a request that waits on the record's restart list has its set already.
     ///
-    /// It is half the membership list: [`Self::joined`] names every other
+    /// It is half the membership list: [`Members::joined`] names every other
     /// member, and [`Self::joined_records`] yields this one first. It is also
     /// the member `dbNotifyDump` prints a block for (`dbNotify.c:659-660`).
     ///
     /// [`PvDatabase::new_put_notify`]: crate::server::database::PvDatabase::new_put_notify
     entry: Option<crate::types::RecordName>,
+    /// Where [`PutCallback`] sends the records of the put it cancels on.
+    db: Option<crate::server::database::AsyncDbHandle>,
+}
+
+/// Who still waits for the set and which records are on it, under one lock: a
+/// join sees both at once, so none lands behind the walk a cancel makes.
+struct Members {
+    tx: Option<oneshot::Sender<()>>,
+    /// C `notifyPvt::waitList` (`dbNotify.c:73`) — every record that took
+    /// this set into its `notify` slot, so a cancel can give each its
+    /// `restartCheck` the way `dbNotifyCancel` walks the wait list
+    /// (`:428-430`).
+    ///
+    /// Append-only, and deliberately so: C deletes a member on completion
+    /// only because `ellCount` is its settlement count, which `pending`
+    /// already is here. A completed member still listed costs one empty
+    /// restart check, whereas removing on completion would make the list the
+    /// second thing that has to be right for a cancel to reach a record.
+    ///
+    /// A slot takes only a [`Listed`] set, so every record holding this set is
+    /// named here or as [`NotifyWaitSet::entry`]. The entry is never repeated:
+    /// a WRITE_NOTIFY pays no second copy of its name.
+    joined: Vec<crate::types::RecordName>,
+}
+
+impl Members {
+    fn new(tx: oneshot::Sender<()>) -> StdMutex<Self> {
+        StdMutex::new(Self {
+            tx: Some(tx),
+            joined: Vec::new(),
+        })
+    }
+
+    fn is_live(&self) -> bool {
+        self.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+    }
 }
 
 impl NotifyWaitSet {
@@ -349,13 +359,13 @@ impl NotifyWaitSet {
     /// No entry record: this is the chain-internal set, C's `dbNotifyAdd`
     /// bookkeeping without a `processNotify` of its own.
     /// `Self::for_entry_record` is the `dbProcessNotify` arm.
-    pub fn new(tx: crate::runtime::sync::oneshot::Sender<()>) -> Arc<Self> {
+    pub fn new(tx: oneshot::Sender<()>) -> Arc<Self> {
         Arc::new(Self {
             pending: AtomicUsize::new(1),
-            joined: StdMutex::new(Vec::new()),
-            tx: StdMutex::new(Some(tx)),
+            members: Members::new(tx),
             failed: AtomicBool::new(false),
             entry: None,
+            db: None,
         })
     }
 
@@ -364,14 +374,30 @@ impl NotifyWaitSet {
     /// `dbNotifyDump` prints a block for.
     pub(crate) fn for_entry_record(
         record: &crate::types::RecordName,
-        tx: crate::runtime::sync::oneshot::Sender<()>,
+        tx: oneshot::Sender<()>,
     ) -> Arc<Self> {
         Arc::new(Self {
             pending: AtomicUsize::new(1),
-            joined: StdMutex::new(Vec::new()),
-            tx: StdMutex::new(Some(tx)),
+            members: Members::new(tx),
             failed: AtomicBool::new(false),
             entry: Some(record.clone()),
+            db: None,
+        })
+    }
+
+    /// [`Self::for_entry_record`] for a put whose client gets a
+    /// [`PutCallback`].
+    pub(crate) fn for_put(
+        record: &crate::types::RecordName,
+        tx: oneshot::Sender<()>,
+        db: crate::server::database::AsyncDbHandle,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            pending: AtomicUsize::new(1),
+            members: Members::new(tx),
+            failed: AtomicBool::new(false),
+            entry: Some(record.clone()),
+            db: Some(db),
         })
     }
 
@@ -393,7 +419,8 @@ impl NotifyWaitSet {
         let prev = self.pending.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev >= 1, "NotifyWaitSet::leave underflow");
         if prev == 1 {
-            if let Some(tx) = self.tx.lock().unwrap().take()
+            let tx = self.members.lock().unwrap().tx.take();
+            if let Some(tx) = tx
                 && !self.failed.load(Ordering::Acquire)
             {
                 let _ = tx.send(());
@@ -409,10 +436,11 @@ impl NotifyWaitSet {
     }
 
     /// A member was destroyed and will never leave: end the set with the
-    /// error a dropped completion gives its waiter. Takes the sender under
-    /// the lock [`Self::leave`] fires it under, so the set ends exactly once.
+    /// error a dropped completion gives its waiter. The sender is there to take
+    /// once, so the set ends once: here or in [`Self::leave`].
     pub(crate) fn abandon(&self) {
-        drop(self.tx.lock().unwrap().take());
+        let tx = self.members.lock().unwrap().tx.take();
+        drop(tx);
     }
 
     /// True once every chain member has left (the completion has fired).
@@ -422,44 +450,114 @@ impl NotifyWaitSet {
         self.pending.load(Ordering::Acquire) == 0
     }
 
-    /// Record `name` took this set into its `notify` slot — C
+    /// Put `name` on the list of a set it starts, or was queued with — C
     /// `ellSafeAdd(&pnotifyPvt->waitList, &precord->ppnr->waitNode)`
-    /// (`dbNotify.c:227`/`:258`/`:498`).
-    ///
-    /// Private to this module and called from the one slot writer
-    /// ([`RecordInstance::take_notify_slot`]), so joining the list and taking
-    /// the slot are one act and cannot be done separately.
-    fn record_joined(&self, name: &crate::types::RecordName) {
+    /// (`dbNotify.c:227`/`:258`).
+    fn started(self: Arc<Self>, name: &crate::types::RecordName) -> Listed {
         if self.entry.as_ref() != Some(name) {
-            self.joined.lock().unwrap().push(name.clone());
+            self.members.lock().unwrap().joined.push(name.clone());
         }
+        Listed(self)
+    }
+
+    /// [`Self::enter`] for `name` as a member (`dbNotify.c:498`), unless
+    /// nobody waits for this set any more or its put was issued against `name`,
+    /// C `dbChannelRecord(ppn->chan)`. A set with no entry is a link put's, and
+    /// the link's target is the first to join it.
+    fn joined_by(self: &Arc<Self>, name: &crate::types::RecordName) -> Option<Listed> {
+        let mut members = self.members.lock().unwrap();
+        let first = self.entry.as_ref().or_else(|| members.joined.first());
+        if !members.is_live() || first == Some(name) {
+            return None;
+        }
+        self.enter();
+        members.joined.push(name.clone());
+        Some(Listed(self.clone()))
     }
 
     /// Every record that has held this set — C's wait list as
     /// `dbNotifyCancel` enumerates it (`dbNotify.c:428`).
     ///
-    /// A snapshot, because the sweep must take record write locks and cannot
-    /// hold this mutex while it does. Growth after the snapshot is not a
-    /// missed member: a record can only join a set that is still answerable,
-    /// and this is read only of a set that is not.
+    /// A snapshot. Growth after it is not a missed member: this is read once
+    /// the set is dead, and a dead set holds no record it joins.
     pub(crate) fn joined_records(&self) -> Vec<crate::types::RecordName> {
-        let joined = self.joined.lock().unwrap();
-        self.entry.iter().chain(joined.iter()).cloned().collect()
+        let members = self.members.lock().unwrap();
+        self.entry.iter().chain(&members.joined).cloned().collect()
     }
 
-    /// Nobody is left to answer: the completion never fired (the sender is
-    /// still here) and the client that would have received it is gone.
-    ///
-    /// This is the condition C detects at client teardown —
-    /// `rsrvFreePutNotify` sees `pNotify->busy` and calls `dbNotifyCancel`
-    /// (`camessage.c:1630-1638`). A set that already fired holds no sender and
-    /// is NOT unanswerable: it completed.
-    pub(crate) fn is_unanswerable(&self) -> bool {
-        self.tx
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|tx| tx.is_closed())
+    /// Somebody still waits for this set. One that fired, was abandoned or was
+    /// cancelled owns no record, whatever slot it is still in: that is C
+    /// `dbNotifyCancel` taking it out of its whole wait list at once
+    /// (`dbNotify.c:411-434`).
+    pub(crate) fn is_live(&self) -> bool {
+        self.members.lock().unwrap().is_live()
+    }
+}
+
+/// A set that names the record whose `notify` slot is to take it.
+struct Listed(Arc<NotifyWaitSet>);
+
+/// A put-callback as its client holds it: ready once its chain settled, `Err`
+/// if that ended without an answer. Dropped before, it cancels the put (C
+/// `dbNotifyCancel`): every record the put was on starts its next queued one.
+pub struct PutCallback {
+    rx: oneshot::Receiver<()>,
+    /// Weak, since the set's last owner going is what wakes this client.
+    put: std::sync::Weak<NotifyWaitSet>,
+}
+
+impl PutCallback {
+    /// `set` is a [`NotifyWaitSet::for_put`].
+    pub(crate) fn new(rx: oneshot::Receiver<()>, set: &Arc<NotifyWaitSet>) -> Self {
+        debug_assert!(set.db.is_some(), "a put this could not cancel");
+        Self {
+            rx,
+            put: Arc::downgrade(set),
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Result<(), oneshot::error::TryRecvError> {
+        self.rx.try_recv()
+    }
+}
+
+/// A completion with no put behind it to cancel.
+impl From<oneshot::Receiver<()>> for PutCallback {
+    fn from(rx: oneshot::Receiver<()>) -> Self {
+        Self {
+            rx,
+            put: std::sync::Weak::new(),
+        }
+    }
+}
+
+impl std::future::Future for PutCallback {
+    type Output = Result<(), oneshot::error::RecvError>;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        std::pin::Pin::new(&mut self.rx).poll(cx)
+    }
+}
+
+impl std::fmt::Debug for PutCallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PutCallback").finish_non_exhaustive()
+    }
+}
+
+impl Drop for PutCallback {
+    fn drop(&mut self) {
+        // Closed first: the records are free before anybody is sent to them.
+        self.rx.close();
+        if let Some(set) = self.put.upgrade()
+            && !set.completed()
+            && let Some(db) = &set.db
+        {
+            db.cancel_notify(&set);
+        }
     }
 }
 
@@ -509,7 +607,8 @@ pub enum ProcessCompletion {
     Unprocessed,
     /// The cycle went async; `handle` fires exactly once when the tracked
     /// FLNK/OUT chain settles (C `dbNotifyCompletion`).
-    Async(crate::runtime::sync::oneshot::Receiver<()>),
+    /// Dropping the handle cancels the put.
+    Async(PutCallback),
 }
 
 /// A refused put, and the completion of the process it still drove. C's
@@ -561,7 +660,7 @@ impl ProcessCompletion {
     /// wait-set drained synchronously, or the completion receiver lives
     /// elsewhere (a deferred-restart replay carries only the sender) — is
     /// [`Self::Sync`]; `Some(rx)` is [`Self::Async`].
-    pub(crate) fn from_signal(rx: Option<crate::runtime::sync::oneshot::Receiver<()>>) -> Self {
+    pub(crate) fn from_signal(rx: Option<PutCallback>) -> Self {
         match rx {
             Some(rx) => Self::Async(rx),
             None => Self::Sync,
@@ -571,7 +670,7 @@ impl ProcessCompletion {
     /// The completion handle if this cycle went async, else `None`. The CA
     /// `WRITE_NOTIFY` dispatch uses this to choose inline reply (`None`) vs a
     /// spawned completion task (`Some(rx)`).
-    pub fn into_handle(self) -> Option<crate::runtime::sync::oneshot::Receiver<()>> {
+    pub fn into_handle(self) -> Option<PutCallback> {
         match self {
             Self::Sync | Self::Unprocessed => None,
             Self::Async(rx) => Some(rx),
@@ -614,10 +713,10 @@ pub struct DeferredNotifyPut {
     pub field: String,
     /// The value it wrote — held here, unwritten, until the restart.
     pub value: crate::types::EpicsValue,
-    /// The client's completion channel. The replayed put builds its wait-set
-    /// around this sender, so the callback fires on the restarted process, not
-    /// on the in-flight cycle.
-    pub completion: crate::runtime::sync::oneshot::Sender<()>,
+    /// The put's own wait-set, which the replay takes into the record's slot,
+    /// so the callback fires on the restarted process, not on the in-flight
+    /// cycle.
+    pub notify: Arc<NotifyWaitSet>,
 }
 
 /// One entry of C `precord->ppnr->restartList` — a whole `processNotify`
@@ -635,21 +734,29 @@ pub enum DeferredNotify {
     Put(DeferredNotifyPut),
     /// C `processRequest`: write nothing, process nothing; the callback
     /// fires once the record is free (`dbNotify.c:213-231`, `:263-270`).
-    Wait {
-        completion: crate::runtime::sync::oneshot::Sender<()>,
-    },
+    Wait { notify: Arc<NotifyWaitSet> },
     /// C `processGetRequest`: process the record, write nothing.
-    Process {
-        /// The client's completion channel, armed on the replayed process.
-        completion: crate::runtime::sync::oneshot::Sender<()>,
-    },
+    Process { notify: Arc<NotifyWaitSet> },
     /// C `processGetRequest` from a SoftCallback input dset, which restarts
     /// the record only if it is Passive (`dbNotify.c:247-249`) and is gone
     /// once the requester's `del_record` ran `dbNotifyCancel` (`:400-410`).
     ProcessGet {
-        completion: crate::runtime::sync::oneshot::Sender<()>,
+        notify: Arc<NotifyWaitSet>,
         requester: crate::server::database::TokenWatch,
     },
+}
+
+impl DeferredNotify {
+    /// C `notifyCanceled` (`dbNotify.c:393`): whoever asked is gone, so this
+    /// request must write and process nothing.
+    fn is_cancelled(&self) -> bool {
+        match self {
+            Self::Put(DeferredNotifyPut { notify, .. })
+            | Self::Wait { notify }
+            | Self::Process { notify } => !notify.is_live(),
+            Self::ProcessGet { notify, requester } => !notify.is_live() || !requester.is_current(),
+        }
+    }
 }
 
 /// The PACT→idle transition, as a value.
@@ -1472,6 +1579,8 @@ mod link_cache {
         pub(super) parsed: Arc<ParsedLink>,
         /// `dbParseLink`'s answer, which [`Self::relink`] leaves alone.
         as_parsed: Arc<ParsedLink>,
+        /// C `DBLINK_FLAG_TSELisTIME`: `parsed` is a TSEL cut at `.TIME`.
+        pub(super) tsel_is_time: bool,
         /// The new dset of a device-link put, prepared before the hold by
         /// [`Self::ask_add_record`].
         pub(super) device: Option<PreparedDevice>,
@@ -1534,12 +1643,17 @@ mod link_cache {
             .into_iter()
             .find(|(f, _)| f.eq_ignore_ascii_case(field))?;
             let text = text.clone();
-            let parsed = parse(text.as_bytes(), ftype);
+            let as_parsed = parse(text.as_bytes(), ftype);
+            let time_source = (field == "TSEL")
+                .then(|| as_parsed.tsel_time_source())
+                .flatten()
+                .map(Arc::new);
             Some(PreparedCommonLink {
                 field,
                 ftype,
-                as_parsed: Arc::clone(&parsed),
-                parsed,
+                tsel_is_time: time_source.is_some(),
+                parsed: time_source.unwrap_or_else(|| Arc::clone(&as_parsed)),
+                as_parsed,
                 text,
                 device: None,
                 add_record_refusal: None,
@@ -3635,6 +3749,16 @@ impl RecordCell {
         let Some(desc) = field_desc_in(self.rdes.fields, field) else {
             return self.names_bare_noaccess(field).then_some(DbfCode::NoAccess);
         };
+        self.declared_field_type(desc, field, own)
+    }
+
+    /// [`Self::addressed_field_type`] of `field`, declared as `desc`.
+    pub(crate) fn declared_field_type(
+        &self,
+        desc: &FieldDesc,
+        field: &str,
+        own: Option<&dyn Record>,
+    ) -> Option<DbfCode> {
         if !desc.runtime_typed {
             return Some(desc.addressed_dbf());
         }
@@ -3756,15 +3880,36 @@ impl RecordCell {
     /// The field name a by-name entry works with: the declared spelling of
     /// the type's own field or a `dbCommon` one, matched without case (the
     /// port takes the lower-case names C's `dbNameToAddr` refuses), found
-    /// with no allocation. Any other name goes to [`upper_field`].
+    /// with no allocation. No name is `VAL`, as in `dbFindFieldPart`. Any
+    /// other name goes to [`upper_field`].
     pub(crate) fn canonical_field<'f>(&self, field: &'f str) -> Cow<'f, str> {
+        let field = if field.is_empty() { "VAL" } else { field };
+        self.declaration(field)
+            .map_or_else(|| upper_field(field), |d| d.name.into())
+    }
+
+    /// The type's own declaration of `field` or the `dbCommon` one, matched
+    /// without case.
+    fn declaration(&self, field: &str) -> Option<&'static FieldDesc> {
         let named = |f: &&FieldDesc| f.name.eq_ignore_ascii_case(field);
         self.rdes
             .fields
             .iter()
             .find(named)
             .or_else(|| super::dbd_generated::DB_COMMON_FIELDS.iter().find(named))
-            .map_or_else(|| upper_field(field), |d| d.name.into())
+    }
+
+    /// The access-security group and level a channel on `field` is checked
+    /// at: C `asAddClient(.., precord->asp, pfldDes->as_level, ..)`
+    /// (`asDbLib.c:261-262`). The group is the record's, the level the
+    /// field's `.dbd` `asl(...)`; a name nothing declares has the `.dbd`
+    /// default, `ASL1`.
+    pub fn access_security(&self, field: &str) -> (String, u8) {
+        let (field, _) = self.put_name(field);
+        let asl = self
+            .declaration(&field)
+            .map_or(super::Asl::Asl1, |desc| desc.asl);
+        (self.read().common.access_group().to_string(), asl.level())
     }
 
     /// A put name's field part as C `dbNameToAddr` reads it: the declared
@@ -4885,7 +5030,6 @@ enum CommonField {
     Tsel,
     Utag,
     Asg,
-    Asl,
     Desc,
     Phas,
     Evnt,
@@ -4938,7 +5082,6 @@ impl CommonField {
             "TSEL" => Self::Tsel,
             "UTAG" => Self::Utag,
             "ASG" => Self::Asg,
-            "ASL" => Self::Asl,
             "DESC" => Self::Desc,
             "PHAS" => Self::Phas,
             "EVNT" => Self::Evnt,
@@ -5094,7 +5237,9 @@ pub struct RecordInstance {
     // Private to the crate: the two writers ([`RecordInstance::
     // install_or_queue_notify`] and [`RecordInstance::join_put_notify`]) are
     // the slot's only assignment sites, and a `pub` field made a third one
-    // constructible from outside. Read it with [`RecordInstance::has_notify`].
+    // constructible from outside. A set whose client left stays here until the
+    // record's cycle or its next owner takes the slot, and owns nothing: ask
+    // [`RecordInstance::live_notify`] whether the record is owned.
     pub(crate) notify: Option<Arc<NotifyWaitSet>>,
     /// C `precord->ppnr->restartList` — put-notifies waiting to take this
     /// record, oldest first.
@@ -6601,7 +6746,6 @@ fn common_field_of(
         // 64-bit value variant so values above i64::MAX round-trip.
         CommonField::Utag => Some(EpicsValue::UInt64(common.utag)),
         CommonField::Asg => Some(EpicsValue::String(common.text.asg.clone().into())),
-        CommonField::Asl => Some(EpicsValue::Char(common.asl)),
         CommonField::Desc => Some(EpicsValue::String(common.text.desc.clone())),
         CommonField::Phas => Some(EpicsValue::Short(common.phas)),
         CommonField::Evnt => Some(EpicsValue::String(common.text.evnt.clone())),
@@ -9074,7 +9218,7 @@ impl RecordInstance {
     /// dbNotify.c:213 exempts by name) and only PACT can stop it — see
     /// `Self::requeue_notify_put`.
     pub fn notify_put_is_owned(&self) -> bool {
-        self.notify.is_some() || self.is_processing() || !self.notify_restart_list.is_empty()
+        self.live_notify().is_some() || self.is_processing() || self.notify_restart_pending()
     }
 
     /// C `ellSafeAdd(&precord->ppnr->restartList, &ppn->restartNode)` — the
@@ -9103,31 +9247,28 @@ impl RecordInstance {
     /// while leaving the rest of `restartList` in place.
     pub fn install_or_queue_notify(
         &mut self,
-        completion: crate::runtime::sync::oneshot::Sender<()>,
+        notify: Arc<NotifyWaitSet>,
     ) -> Option<Arc<NotifyWaitSet>> {
-        if self.notify.is_some() {
-            self.queue_notify_put(DeferredNotify::Process { completion });
+        if self.live_notify().is_some() {
+            self.queue_notify_put(DeferredNotify::Process { notify });
             return None;
         }
-        let notify = NotifyWaitSet::for_entry_record(&self.name, completion);
-        self.take_notify_slot(notify.clone());
+        self.take_notify_slot(notify.clone().started(&self.name));
         Some(notify)
     }
 
     /// Take `ws` into this record's put-notify slot.
     ///
     /// **The only writer of [`Self::notify`] that installs a set**; every other
-    /// write only clears it. Everything that makes a record a member of a wait-set happens here,
-    /// so C's `precord->ppn = ppn` and its `ellSafeAdd(&waitList, ...)`
-    /// (`dbNotify.c:226-227`, `:257-258`, `:497-498`) stay the single act they
-    /// are in C. Split across two call sites, they were what let a member exist
-    /// that no cancel could name.
-    fn take_notify_slot(&mut self, ws: Arc<NotifyWaitSet>) {
+    /// write only clears it. It takes a [`Listed`] set, so C's
+    /// `precord->ppn = ppn` never comes without its `ellSafeAdd(&waitList, ...)`
+    /// (`dbNotify.c:226-227`, `:257-258`, `:497-498`): no record holds a set
+    /// that a cancel could not find it by.
+    fn take_notify_slot(&mut self, Listed(ws): Listed) {
         debug_assert!(
-            self.notify.is_none(),
+            self.live_notify().is_none(),
             "the slot must be tested free in the same critical section"
         );
-        ws.record_joined(&self.name);
         self.notify = Some(ws);
     }
 
@@ -9144,92 +9285,48 @@ impl RecordInstance {
     /// A record already carrying a wait-set keeps it (C's `if (!pto->ppn …)`
     /// at `:492`), so this never displaces a live one, and the `enter` is
     /// paired with the `leave` the target's own cycle tail performs.
+    ///
+    /// The record the put was issued against does not join again (`:494`): a
+    /// loop of asynchronous records comes back to it for ever, and the put
+    /// would never be answered.
+    #[inline]
     pub fn join_put_notify(&mut self, src: Option<&Arc<NotifyWaitSet>>) {
-        if self.notify.is_some() {
+        if let Some(ws) = src {
+            self.join_wait_set(ws);
+        }
+    }
+
+    fn join_wait_set(&mut self, ws: &Arc<NotifyWaitSet>) {
+        if self.live_notify().is_some() {
             return;
         }
-        if let Some(ws) = src {
-            ws.enter();
-            self.take_notify_slot(ws.clone());
+        if let Some(ws) = ws.joined_by(&self.name) {
+            self.take_notify_slot(ws);
         }
     }
 
-    /// Give up a claim on the slot without ever having processed under it.
+    /// The put-notify that owns this record, C `precord->ppn`. One whose client
+    /// has left owns nothing ([`NotifyWaitSet::is_live`]), so no record can be
+    /// wedged behind a completion nobody waits for: a `busy` left at VAL=1
+    /// withholds its callback for good (`busyRecord.c:271`), and its client
+    /// gives up.
+    pub(crate) fn live_notify(&self) -> Option<&Arc<NotifyWaitSet>> {
+        self.notify.as_ref().filter(|ws| ws.is_live())
+    }
+
+    /// Drop this record's claim on `dead`: C `restartCheck`'s
+    /// `precord->ppn = 0` (`dbNotify.c:157`) as a put that drives no process
+    /// reaches it (`:263-264`).
     ///
     /// NOT a completion. `finish_cycle` (C `dbNotifyCompletion`) `leave`s the
-    /// wait-set because the record
-    /// contributed a cycle to it; an abandoned claim contributed nothing, so
-    /// the set is dropped whole. Its `pending` never reaches zero, and the
-    /// client's receiver wakes on the dropped sender — the same release C
-    /// gives a `dbNotifyCancel`.
-    ///
-    /// The caller must be the claim's owner. Nothing else can have cleared or
-    /// replaced the slot in between: [`Self::install_or_queue_notify`] and
-    /// [`Self::join_put_notify`] both refuse an occupied slot, and
-    /// [`Self::take_next_notify_restart`] will not pop while it is occupied,
-    /// so the assertion below states an invariant rather than guarding a
-    /// race.
-    pub(crate) fn abandon_put_notify(&mut self, claimed: &Arc<NotifyWaitSet>) {
-        let taken = self.notify.take();
-        debug_assert!(
-            taken.as_ref().is_some_and(|ws| Arc::ptr_eq(ws, claimed)),
-            "only the claim owner may clear the put-notify slot"
-        );
-    }
-
-    /// The set in this record's slot if it can never be answered — the test
-    /// half of C `dbNotifyCancel` (`dbNotify.c:385-430`), reached from
-    /// `rsrvFreePutNotify` (`camessage.c:1630-1638`) when a client is torn down
-    /// with its put-callback still busy.
-    ///
-    /// # Invariant (CONTRACT)
-    ///
-    /// A record's put-notify slot MUST NOT stay occupied by a notify nobody
-    /// can be answered from. Without the release such a record is wedged for
-    /// good: every later put-notify queues on `notify_restart_list` behind a
-    /// completion that can never arrive and writes nothing — C
-    /// `processNotifyCommon` tests ownership ABOVE `putCallback` — so the next
-    /// client hangs too, and the one after it.
-    ///
-    /// This is what makes honouring a record type's forward-link gate safe at
-    /// all. `busy` left at VAL=1 withholds the `ca_put_callback` exactly as C
-    /// does (`busyRecord.c:271`); the client then gives up and exits, and that
-    /// exit is the teardown modelled here.
-    ///
-    /// Two triggers reach it, and both are needed. The CA server calls it at
-    /// client teardown, which is C's own moment
-    /// (`rsrvFreePutNotify`, `camessage.c:1630-1638`), and it also runs at
-    /// every ownership test, which catches a set whose client died on a
-    /// transport the teardown hook does not cover. Only the first closes the
-    /// case where a SECOND client is already queued on a record's restart list
-    /// when the first dies: nothing then arrives to test ownership, and C's
-    /// `restartCheck` would have handed that record to the queued client.
-    ///
-    /// The set names its own members ([`NotifyWaitSet::joined_records`]), so
-    /// the sweep reaches a chain target exactly as C's `notifyProcessInProgress`
-    /// arm does (`dbNotify.c:428-430`) rather than stopping at the entry.
-    /// That distinction is not cosmetic: a chain target is the likelier victim,
-    /// because the record whose cycle never ends is precisely the one this
-    /// exists for — a `busy` left at VAL=1 withholds `recGblFwdLink` by
-    /// contract, so its slot would otherwise be held by a dead set forever.
-    ///
-    /// See [`PvDatabase::cancel_unanswerable_notify`], the owner that runs it
-    /// across the whole set.
-    ///
-    /// [`PvDatabase::cancel_unanswerable_notify`]: crate::server::database::PvDatabase::cancel_unanswerable_notify
-    pub(crate) fn unanswerable_notify(&self) -> Option<Arc<NotifyWaitSet>> {
-        self.notify
-            .as_ref()
-            .filter(|ws| ws.is_unanswerable())
-            .cloned()
-    }
-
-    /// Drop this record's claim on `dead` — C `restartCheck`'s
-    /// `precord->ppn = 0` (`dbNotify.c:157`) as `dbNotifyCancel` reaches it.
+    /// wait-set because the record contributed a cycle to it; an abandoned
+    /// put contributed nothing, so the set is dropped whole. Its `pending`
+    /// never reaches zero, and the client's receiver wakes on the dropped
+    /// sender.
     ///
     /// The record's own slot is the authority on membership, so this is
-    /// `Arc::ptr_eq`-gated: a name the sweep carries for a record that has
-    /// since completed and taken a different notify releases nothing.
+    /// `Arc::ptr_eq`-gated: a record that has since completed, or was
+    /// cancelled, and has taken a different notify releases nothing.
     ///
     /// Returns whether the slot was freed, so the caller can promote the
     /// restart-list head (C `restartCheck`) exactly as a completion would.
@@ -9248,21 +9345,23 @@ impl RecordInstance {
     /// no caller outside this crate can `enter`/`leave` a set it does not own,
     /// which is the accounting [`NotifyWaitSet`] exists to keep.
     pub fn has_notify(&self) -> bool {
-        self.notify.is_some()
+        self.live_notify().is_some()
     }
 
     /// Whether a restarted put-notify waits behind this record — C
     /// `precord->ppnr != NULL`, what `dbpr` prints as `PPNR`.
     pub(crate) fn has_notify_restart(&self) -> bool {
-        !self.notify_restart_list.is_empty()
+        self.notify_restart_pending()
     }
 
+    /// Queue `put` behind the record's owner. It is dropped, nothing written
+    /// or processed, once nobody waits for its `notify`.
+    ///
+    /// The owner may be gone by now: a client leaves without this record's
+    /// lock. The restart check its cancel owes the record waits for that lock,
+    /// so it finds `put`.
     pub fn queue_notify_put(&mut self, put: DeferredNotify) {
-        debug_assert!(
-            self.notify_put_is_owned(),
-            "a put-notify is queued only when the record is owned; otherwise it \
-             takes the record directly"
-        );
+        self.drop_cancelled_restarts();
         self.notify_restart_list.push_back(put);
     }
 
@@ -9290,17 +9389,36 @@ impl RecordInstance {
     /// list of a removed one). The freedom test lives here rather than at the call
     /// site, so promoting onto a record that is still PACT or still carries a
     /// wait-set is not expressible.
+    ///
+    /// A cancelled request is dropped here and costs no callback, as C
+    /// `dbNotifyCancel` took it off the list (`dbNotify.c:400-410`).
     pub(crate) fn take_next_notify_restart(&mut self) -> Option<DeferredNotify> {
-        if self.notify.is_some() || self.is_processing() {
+        self.drop_cancelled_restarts();
+        if self.live_notify().is_some() || self.is_processing() {
             return None;
         }
         self.notify_restart_list.pop_front()
     }
 
+    /// C `dbNotifyCancel`'s `notifyWaitForRestart` arm: `ellSafeDelete` from
+    /// the restart list (`dbNotify.c:400-410`), the others keeping their order.
+    fn drop_cancelled_restarts(&mut self) {
+        self.notify_restart_list
+            .retain(|queued| !queued.is_cancelled());
+    }
+
     /// Does this record owe anyone a restart? The cheap read that keeps the
     /// per-cycle restart check off the spawn path when nothing is queued.
+    #[inline]
     pub(crate) fn notify_restart_pending(&self) -> bool {
-        !self.notify_restart_list.is_empty()
+        !self.notify_restart_list.is_empty() && self.live_restart_queued()
+    }
+
+    #[inline(never)]
+    fn live_restart_queued(&self) -> bool {
+        self.notify_restart_list
+            .iter()
+            .any(|queued| !queued.is_cancelled())
     }
 
     /// How many put-notifies are queued behind whoever owns this record — C
@@ -9311,7 +9429,10 @@ impl RecordInstance {
     /// answers the cheaper question the restart check asks. Read-only: the
     /// queue's only drain is still [`Self::take_next_notify_restart`].
     pub(crate) fn notify_restart_len(&self) -> usize {
-        self.notify_restart_list.len()
+        self.notify_restart_list
+            .iter()
+            .filter(|queued| !queued.is_cancelled())
+            .count()
     }
 
     /// Unified field resolution: record fields → common fields → virtual
@@ -11099,6 +11220,7 @@ impl RecordInstance {
                 if let Some(link) = link {
                     std::mem::swap(&mut self.common.text.tsel, &mut link.text);
                     self.set_link("TSEL", &mut link.parsed, ParsedFrom::default());
+                    self.common.set_tsel_is_time(link.tsel_is_time);
                 }
             }
             "UTAG" => {
@@ -12699,22 +12821,23 @@ impl RecordInstance {
     /// half of the rule [`crate::server::pv::ProcessVariable::destroy`]
     /// states for simple PVs, so one sweep in a server closes both kinds of
     /// channel; and the one place a record lets go of the records its links
-    /// resolved to, so a destroyed record keeps no other alive. Returns
-    /// `true` for the call that performed the transition.
-    pub(crate) fn destroy(&mut self) -> bool {
-        let first = !self.destroyed;
+    /// resolved to, so a destroyed record keeps no other alive. Returns the
+    /// put-notify it ended.
+    #[must_use = "the ended set's other records are owed a restart check"]
+    pub(crate) fn destroy(&mut self) -> Option<Arc<NotifyWaitSet>> {
         self.destroyed = true;
         self.subscribers.clear();
         self.set_subscribers_watched();
         self.notify_restart_list.clear();
-        if let Some(ws) = self.notify.take() {
+        let ended = self.notify.take();
+        if let Some(ws) = &ended {
             ws.abandon();
         }
         for entry in self.parsed_inputs.iter_mut().flatten() {
             entry.release_target();
         }
         self.release_link_addrs();
-        first
+        ended
     }
 
     /// Drop every link target handle that names `cell` — the other half of
@@ -12904,7 +13027,6 @@ mod record_cell_layout_tests {
             phas,
             prio,
             ackt,
-            asl,
             disp,
             proc_field,
             // Read every process cycle from here on.
@@ -14642,7 +14764,9 @@ mod pact_exit_tests {
         let mut inst = instance();
         inst.enter_pact();
         let (tx, _rx) = crate::runtime::sync::oneshot::channel();
-        inst.queue_notify_put(DeferredNotify::Process { completion: tx });
+        inst.queue_notify_put(DeferredNotify::Process {
+            notify: NotifyWaitSet::new(tx),
+        });
         assert!(inst.leave_pact().restart_pending());
     }
     /// A hold inside a hold puts back the outer's 1, as C's nested
@@ -14973,7 +15097,7 @@ mod link_field_rendering_tests {
 }
 
 #[cfg(test)]
-mod unanswerable_notify_tests {
+mod notify_slot_tests {
     use super::*;
     use crate::server::records::calc::CalcRecord;
 
@@ -14981,108 +15105,131 @@ mod unanswerable_notify_tests {
         RecordInstance::new(name, CalcRecord::default())
     }
 
-    /// The ordinary case: the client is still waiting, so the slot is its own.
-    /// C only reaches `dbNotifyCancel` from a teardown.
-    #[test]
-    fn a_waiting_client_keeps_the_slot() {
-        let mut r = rec("A");
-        let (tx, _rx) = crate::runtime::sync::oneshot::channel();
-        r.install_or_queue_notify(tx).expect("slot was free");
-        assert!(r.unanswerable_notify().is_none());
-        assert!(r.has_notify(), "a live put-callback must not be cancelled");
+    fn notify(entry: &RecordInstance) -> (Arc<NotifyWaitSet>, oneshot::Receiver<()>) {
+        let (tx, rx) = oneshot::channel();
+        (NotifyWaitSet::for_entry_record(&entry.name, tx), rx)
     }
 
-    /// C `rsrvFreePutNotify` (`camessage.c:1630-1638`): the client went away
-    /// with its put-callback still busy, so the notify leaves the record.
-    #[test]
-    fn a_departed_client_releases_the_slot() {
-        let mut r = rec("A");
-        let (tx, rx) = crate::runtime::sync::oneshot::channel();
-        r.install_or_queue_notify(tx).expect("slot was free");
-        drop(rx);
-        let dead = r.unanswerable_notify().expect("nobody can answer it");
-        assert!(r.release_notify(&dead));
-        assert!(
-            !r.has_notify(),
-            "the record must be free for the next put-notify"
-        );
+    fn holds(r: &RecordInstance, ws: &Arc<NotifyWaitSet>) -> bool {
+        r.live_notify().is_some_and(|held| Arc::ptr_eq(held, ws))
     }
 
-    /// A notify that COMPLETED is not unanswerable — it answered. The sender is
-    /// spent, so a receiver dropped afterwards says nothing about the slot.
-    #[test]
-    fn a_completed_notify_is_not_cancelled() {
-        let mut r = rec("A");
-        let (tx, rx) = crate::runtime::sync::oneshot::channel();
-        let set = r.install_or_queue_notify(tx).expect("slot was free");
-        set.leave();
-        drop(rx);
-        assert!(r.unanswerable_notify().is_none());
-    }
-
-    /// The set names every record that holds it, entry and `dbNotifyAdd`
-    /// target alike — C `pnotifyPvt->waitList` (`dbNotify.c:227`/`:498`), which
-    /// `dbNotifyCancel` walks at `:428`.
+    /// C `pnotifyPvt->waitList` (`dbNotify.c:227`/`:498`), which
+    /// `dbNotifyCancel` walks at `:428`: entry and `dbNotifyAdd` target alike.
     #[test]
     fn the_set_names_the_entry_and_every_chain_target() {
         let mut entry = rec("A");
         let mut target = rec("B");
-        let (tx, _rx) = crate::runtime::sync::oneshot::channel();
-        let set = entry.install_or_queue_notify(tx).expect("slot was free");
+        let (set, _rx) = notify(&entry);
+        entry.install_or_queue_notify(set.clone()).unwrap();
         target.join_put_notify(Some(&set));
         let members: Vec<String> = set
             .joined_records()
             .into_iter()
             .map(|n| n.to_string())
             .collect();
-        assert_eq!(members, vec!["A".to_string(), "B".to_string()]);
+        assert_eq!(members, ["A", "B"]);
     }
 
-    /// A chain target releases too. It holds the same wait-set through
-    /// `dbNotifyAdd`, and the record whose cycle never ends is exactly the one
-    /// that keeps it — a `busy` FLNK target left at VAL=1 declines its own
-    /// `recGblFwdLink` by contract, so nothing else would ever free it. C
-    /// empties the whole wait list (`dbNotify.c:428-430`) before it looks at
-    /// the entry at all.
+    /// The slot of a client still waiting is its own, on the entry and on a
+    /// chain target; once the client has left, both are free at once (C
+    /// `rsrvFreePutNotify`, `camessage.c:1599-1607`), and the next put takes
+    /// whichever it is for.
     #[test]
-    fn a_chain_target_holding_the_same_set_releases_too() {
+    fn a_set_owns_its_records_as_long_as_its_client_waits() {
         let mut entry = rec("A");
         let mut target = rec("B");
-        let (tx, rx) = crate::runtime::sync::oneshot::channel();
-        let set = entry.install_or_queue_notify(tx).expect("slot was free");
-        target.join_put_notify(Some(&set));
-        drop(rx);
-        let dead = target.unanswerable_notify().expect("nobody can answer it");
-        assert!(Arc::ptr_eq(&dead, &set));
-        assert!(target.release_notify(&dead));
-        assert!(!target.has_notify(), "B must be free for the next put");
-        assert!(entry.release_notify(&dead));
-        assert!(!entry.has_notify());
+        let (first, client) = notify(&entry);
+        entry.install_or_queue_notify(first.clone()).unwrap();
+        target.join_put_notify(Some(&first));
+        assert!(holds(&entry, &first) && holds(&target, &first));
+
+        let (second, _client) = notify(&entry);
+        entry.join_put_notify(Some(&second));
+        target.join_put_notify(Some(&second));
+        assert!(holds(&entry, &first) && holds(&target, &first));
+
+        drop(client);
+        assert!(!entry.has_notify() && !target.has_notify());
+        entry.install_or_queue_notify(second.clone()).unwrap();
+        target.join_put_notify(Some(&second));
+        assert!(holds(&entry, &second) && holds(&target, &second));
     }
 
-    /// The record's own slot is the authority, not the name the sweep carries:
-    /// a member that has since completed and taken a LIVE notify keeps it.
-    /// C re-tests `precord->ppn` for the same reason (`restartCheck`'s
-    /// `assert(precord->ppn)`, `dbNotify.c:154`).
+    /// A dead set joins nobody: its client left before the chain got here.
     #[test]
-    fn a_member_that_moved_on_to_a_live_notify_is_left_alone() {
-        let mut entry = rec("A");
+    fn a_dead_set_takes_no_chain_target() {
+        let entry = rec("A");
         let mut target = rec("B");
-        let (tx, rx) = crate::runtime::sync::oneshot::channel();
-        let dead = entry.install_or_queue_notify(tx).expect("slot was free");
+        let (dead, client) = notify(&entry);
+        drop(client);
         target.join_put_notify(Some(&dead));
-        drop(rx);
+        assert!(target.notify.is_none());
+    }
 
-        // B finished its contribution and a fresh client took it.
-        assert!(target.release_notify(&dead));
-        let (tx2, _rx2) = crate::runtime::sync::oneshot::channel();
-        target.install_or_queue_notify(tx2).expect("slot was free");
+    /// Where the put started does not come back into its set; the records
+    /// past it do. A link put has no entry, its target is the first in.
+    #[test]
+    fn a_loop_does_not_bring_the_first_record_back_into_the_set() {
+        let mut first = rec("A");
+        let mut next = rec("B");
+        let (put, _client) = notify(&first);
+        first.join_put_notify(Some(&put));
+        assert!(first.notify.is_none());
 
-        assert!(
-            !target.release_notify(&dead),
-            "the stale name must not evict the live notify"
-        );
-        assert!(target.has_notify());
+        let (tx, _rx) = oneshot::channel();
+        let link_put = NotifyWaitSet::new(tx);
+        first.join_put_notify(Some(&link_put));
+        assert!(holds(&first, &link_put));
+        next.join_put_notify(Some(&link_put));
+        first.notify.take().unwrap().leave();
+        next.notify.take().unwrap().leave();
+        first.join_put_notify(Some(&link_put));
+        assert!(first.notify.is_none());
+        next.join_put_notify(Some(&link_put));
+        assert!(holds(&next, &link_put));
+    }
+
+    /// What a dead put gives up is its own set only.
+    #[test]
+    fn a_release_leaves_the_set_of_another_put_alone() {
+        let mut entry = rec("A");
+        let (dead, client) = notify(&entry);
+        entry.install_or_queue_notify(dead.clone()).unwrap();
+        drop(client);
+        let (live, _client) = notify(&entry);
+        entry.install_or_queue_notify(live.clone()).unwrap();
+        assert!(!entry.release_notify(&dead));
+        assert!(holds(&entry, &live));
+        assert!(entry.release_notify(&live));
+        assert!(entry.notify.is_none());
+    }
+
+    /// The owner's client leaves after the arriving put saw the record owned.
+    #[test]
+    fn a_put_is_queued_behind_an_owner_that_has_just_left() {
+        let mut r = rec("A");
+        let (owner, client) = notify(&r);
+        r.install_or_queue_notify(owner).unwrap();
+        assert!(r.notify_put_is_owned());
+        drop(client);
+        let (set, _client) = notify(&r);
+        r.queue_notify_put(DeferredNotify::Process { notify: set });
+        assert!(r.take_next_notify_restart().is_some());
+    }
+
+    /// Clients that come and go while a record stays busy leave nothing
+    /// behind.
+    #[test]
+    fn a_queue_of_departed_clients_does_not_grow() {
+        let mut r = rec("A");
+        r.enter_pact();
+        for _ in 0..100 {
+            let (set, _client) = notify(&r);
+            r.queue_notify_put(DeferredNotify::Process { notify: set });
+        }
+        assert_eq!(r.notify_restart_list.len(), 1);
+        assert!(!r.has_notify_restart());
     }
 }
 
@@ -15341,7 +15488,7 @@ mod mlis_tests {
         assert!(inst.subscribers.spilled() && inst.unwatched());
         let _again = attach(&mut inst, "VAL", EventMask::VALUE);
         assert!(!inst.unwatched());
-        inst.destroy();
+        let _ = inst.destroy();
         assert!(inst.unwatched());
     }
 
@@ -15817,7 +15964,7 @@ mod link_cache_fact_tests {
         );
 
         lend(&mut inst);
-        inst.destroy();
+        let _ = inst.destroy();
         assert!(inst.parsed_out.out_target().is_none(), "destroy");
     }
 }

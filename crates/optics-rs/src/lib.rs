@@ -41,6 +41,8 @@
 //! Citations into non-EPICS sources (libc, RTEMS, `rtems-libbsd`, vendored
 //! third-party) are outside this table and carry no pin.
 
+#![warn(clippy::print_stdout)]
+
 pub mod data;
 pub mod db_access;
 pub mod drivers;

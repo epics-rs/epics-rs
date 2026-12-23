@@ -93,6 +93,8 @@
 //! `:1303`) were all stale within one commit of being written, because
 //! `8d583a91` moved the very code they named.
 
+#![warn(clippy::print_stdout)]
+
 use std::process::ExitCode;
 
 /// The built-in database, kept **outside** `mod ioc` deliberately, mirroring
@@ -442,7 +444,7 @@ mod ioc {
         match epics_base_rs::net::iface_v4::enumerate() {
             Ok(ifaces) => {
                 for i in &ifaces {
-                    println!(
+                    epics_base_rs::stdout_println!(
                         "IFPROBE name={} ip={} flags=0x{:x} up={} lo={} bc={} p2p={} dest={:?} search={:?}",
                         i.name,
                         i.ip,
@@ -455,7 +457,7 @@ mod ioc {
                         i.search_destination()
                     );
                 }
-                println!(
+                epics_base_rs::stdout_println!(
                     "IFPROBE count={} broadcast_addrs={:?} local_addr={}",
                     ifaces.len(),
                     epics_base_rs::net::iface_v4::broadcast_addrs(),
@@ -465,7 +467,7 @@ mod ioc {
             // Printed, not panicked: an image that cannot enumerate is still a
             // working IOC for every explicitly configured destination, and the
             // whole point of the probe is to report the difference.
-            Err(e) => println!("IFPROBE error={e}"),
+            Err(e) => epics_base_rs::stdout_println!("IFPROBE error={e}"),
         }
     }
 
@@ -504,11 +506,11 @@ mod ioc {
             {
                 Ok(s) => s,
                 Err(e) => {
-                    println!("UDPSEARCH bind error={e}");
+                    epics_base_rs::stdout_println!("UDPSEARCH bind error={e}");
                     return;
                 }
             };
-        println!("UDPSEARCH bound={:?}", sock.local_addrs());
+        epics_base_rs::stdout_println!("UDPSEARCH bound={:?}", sock.local_addrs());
 
         // VERSION then SEARCH, the two-message datagram every CA client opens
         // with (`udpiiu.cpp::searchMsg`). Built here from `CaHeader::to_bytes`
@@ -541,15 +543,21 @@ mod ioc {
 
         let dests = epics_base_rs::net::iface_v4::broadcast_addrs();
         if dests.is_empty() {
-            println!("UDPSEARCH no broadcast destination — nothing to send to");
+            epics_base_rs::stdout_println!(
+                "UDPSEARCH no broadcast destination — nothing to send to"
+            );
             return;
         }
         let outcome = block_on_sync(async {
             for ip in &dests {
                 let dest = SocketAddr::from((*ip, port));
                 match sock.send_to(&frame, dest).await {
-                    Ok(n) => println!("UDPSEARCH sent bytes={n} pv={pv} dest={dest}"),
-                    Err(e) => println!("UDPSEARCH send error={e} dest={dest}"),
+                    Ok(n) => epics_base_rs::stdout_println!(
+                        "UDPSEARCH sent bytes={n} pv={pv} dest={dest}"
+                    ),
+                    Err(e) => {
+                        epics_base_rs::stdout_println!("UDPSEARCH send error={e} dest={dest}")
+                    }
                 }
             }
             let mut buf = vec![0u8; 1024];
@@ -563,7 +571,7 @@ mod ioc {
             }
         })
         .expect("the RTEMS entry point runs on a plain thread with no runtime entered");
-        println!("{outcome}");
+        epics_base_rs::stdout_println!("{outcome}");
     }
 
     /// C6 PROBE: one console report — the link registry, the shared
@@ -591,11 +599,11 @@ mod ioc {
             Some(f) => (f.used as i64, f.max as i64),
             None => (-1, -1),
         };
-        println!(
+        epics_base_rs::stdout_println!(
             "FDPROBE seq={seq} FD_CNT={fd_cnt} FD_MAX={fd_max} CA_CONN_CNT={}",
             stats.active_clients()
         );
-        println!(
+        epics_base_rs::stdout_println!(
             "C6 seq={seq} links={} circuits={conns:?}",
             resolver.link_count(),
         );
@@ -608,7 +616,7 @@ mod ioc {
         let mem = epics_rtems_boot::stats::mem_usage();
         let mem_free = mem.free.map_or(-1, |v| v as i64);
         let mem_used = mem.used.map_or(-1, |v| v as i64);
-        println!(
+        epics_base_rs::stdout_println!(
             "C6 seq={seq} dial attempts={dial_attempts} \
              MEM_FREE={mem_free} MEM_USED={mem_used}",
         );
@@ -618,12 +626,12 @@ mod ioc {
         // second by-reference log, `dbEvent.c:794-800`) or is accumulating whole
         // owned array copies. A rising count with a flat MEM_USED is the bound
         // working; a flat count with a climbing MEM_USED is not.
-        println!(
+        epics_base_rs::stdout_println!(
             "MONPROBE seq={seq} COLLAPSED={}",
             epics_base_rs::server::pv::dropped_monitor_events()
         );
         for (pv, connected) in resolver.link_report() {
-            println!("C6 seq={seq} link pv={pv} connected={connected}");
+            epics_base_rs::stdout_println!("C6 seq={seq} link pv={pv} connected={connected}");
         }
         for rec in [
             "RTEMS:CA:DOWN",
@@ -637,7 +645,9 @@ mod ioc {
             let val = db.get_pv(rec).map(|v| v.text_g());
             let sevr = db.get_pv(format!("{rec}.SEVR")).map(|v| v.text_g());
             let stat = db.get_pv(format!("{rec}.STAT")).map(|v| v.text_g());
-            println!("C6 seq={seq} record {rec} VAL={val:?} SEVR={sevr:?} STAT={stat:?}");
+            epics_base_rs::stdout_println!(
+                "C6 seq={seq} record {rec} VAL={val:?} SEVR={sevr:?} STAT={stat:?}"
+            );
         }
     }
 
@@ -666,7 +676,7 @@ mod ioc {
 
         let peer = C6_WRITE_DEADLINE_PEER;
         let send_timeout = std::time::Duration::from_millis(C6_WRITE_DEADLINE_MS);
-        println!(
+        epics_base_rs::stdout_println!(
             "WDPROBE begin peer={peer} frame_bytes={C6_WRITE_DEADLINE_FRAME} \
              send_timeout_ms={C6_WRITE_DEADLINE_MS}"
         );
@@ -679,8 +689,8 @@ mod ioc {
                 // The option this whole item is about, read on the target
                 // rather than assumed from the header.
                 match sock.set_write_timeout(Some(send_timeout)) {
-                    Ok(()) => println!("WDPROBE ctl so_sndtimeo=ok"),
-                    Err(e) => println!(
+                    Ok(()) => epics_base_rs::stdout_println!("WDPROBE ctl so_sndtimeo=ok"),
+                    Err(e) => epics_base_rs::stdout_println!(
                         "WDPROBE ctl so_sndtimeo=error kind={:?} os={:?} msg={e}",
                         e.kind(),
                         e.raw_os_error()
@@ -703,16 +713,16 @@ mod ioc {
                             .write_all(&frame)
                             .map_err(|e| (e.kind(), e.raw_os_error()));
                         flag.store(true, Ordering::SeqCst);
-                        println!(
+                        epics_base_rs::stdout_println!(
                             "WDPROBE ctl returned elapsed_ms={} outcome={outcome:?}",
                             leg.elapsed().as_millis()
                         );
                     }) {
-                    Ok(_) => println!("WDPROBE ctl writing"),
-                    Err(e) => println!("WDPROBE ctl thread refused: {e}"),
+                    Ok(_) => epics_base_rs::stdout_println!("WDPROBE ctl writing"),
+                    Err(e) => epics_base_rs::stdout_println!("WDPROBE ctl thread refused: {e}"),
                 }
             }
-            Err(e) => println!(
+            Err(e) => epics_base_rs::stdout_println!(
                 "WDPROBE ctl connect failed kind={:?} os={:?} msg={e}",
                 e.kind(),
                 e.raw_os_error()
@@ -733,12 +743,12 @@ mod ioc {
                     send_timeout,
                 )
                 .map_err(|e| (e.kind(), e.raw_os_error()));
-                println!(
+                epics_base_rs::stdout_println!(
                     "WDPROBE fix returned elapsed_ms={} outcome={outcome:?}",
                     leg.elapsed().as_millis()
                 );
             }
-            Err(e) => println!(
+            Err(e) => epics_base_rs::stdout_println!(
                 "WDPROBE fix connect failed kind={:?} os={:?} msg={e}",
                 e.kind(),
                 e.raw_os_error()
@@ -748,13 +758,13 @@ mod ioc {
         // ---- the control leg, kept under measurement ----------------------
         for _ in 0..12 {
             thread::sleep(std::time::Duration::from_secs(10));
-            println!(
+            epics_base_rs::stdout_println!(
                 "WDPROBE mark t_ms={} ctl_returned={}",
                 started.elapsed().as_millis(),
                 ctl_returned.load(Ordering::SeqCst)
             );
         }
-        println!(
+        epics_base_rs::stdout_println!(
             "WDPROBE end t_ms={} ctl_returned={}",
             started.elapsed().as_millis(),
             ctl_returned.load(Ordering::SeqCst)
@@ -795,7 +805,7 @@ mod ioc {
             Vec::new()
         });
         if db_files.is_empty() {
-            println!(
+            epics_base_rs::stdout_println!(
                 "realtime-ca-ioc: no database named on the boot command line; \
                  loading the BUILT-IN DEMO database. A site database is named \
                  by putting its path on that line."
@@ -810,7 +820,7 @@ mod ioc {
                 builder = builder.db_string(crate::demo_db::E8_STACK_DB, &macros)?;
             }
         } else {
-            println!(
+            epics_base_rs::stdout_println!(
                 "realtime-ca-ioc: loading {} database file(s) from the boot \
                  command line: {}",
                 db_files.len(),
@@ -1040,7 +1050,9 @@ mod ioc {
 
         let Some(sockets) = sockets else {
             // The records scan on with no CA to reach them, as a C IOC's do.
-            println!("realtime-ca-ioc: rsrv is not on the server list; serving no CA");
+            epics_base_rs::stdout_println!(
+                "realtime-ca-ioc: rsrv is not on the server list; serving no CA"
+            );
             loop {
                 std::thread::park();
             }
@@ -1053,7 +1065,7 @@ mod ioc {
             }
         };
 
-        println!(
+        epics_base_rs::stdout_println!(
             "realtime-ca-ioc: serving {} records on CA port {} (TCP + UDP search), \
              RTEMS execution model, no tokio runtime",
             names.len(),
@@ -1103,7 +1115,7 @@ mod ioc {
             std::thread::sleep(LINK_SETTLE_POLL);
         }
         let link_count = resolver.link_count();
-        println!(
+        epics_base_rs::stdout_println!(
             "realtime-ca-ioc: calink resolver installed — {link_count}/{} CA record \
              link{} registered ({}); ` CA`-modified and non-local INP/OUT links resolve over \
              UDP search and any EPICS_CA_NAME_SERVERS TCP circuits)",
@@ -1120,7 +1132,7 @@ mod ioc {
             },
         );
         for name in &names {
-            println!("realtime-ca-ioc: {name}");
+            epics_base_rs::stdout_println!("realtime-ca-ioc: {name}");
         }
 
         // ---- C6 PROBE: the two measurement threads ----
@@ -1137,7 +1149,7 @@ mod ioc {
         #[cfg(feature = "bringup-probes")]
         {
             let tick_db = db_for_names.clone();
-            println!(
+            epics_base_rs::stdout_println!(
                 "C6 probe: tick task on the callback band writing {C6_TICK_RECORD} \
                  every {C6_TICK_PERIOD_MS} ms",
             );
@@ -1187,7 +1199,7 @@ mod ioc {
             let env = |var| {
                 epics_base_rs::runtime::env::get_lossy(var).unwrap_or_else(|| "(unset)".to_string())
             };
-            println!(
+            epics_base_rs::stdout_println!(
                 "C6 probe: EPICS_CA_NAME_SERVERS={}, EPICS_CA_ADDR_LIST={}, \
                  EPICS_CA_AUTO_ADDR_LIST={}; reporting every 10 s",
                 env("EPICS_CA_NAME_SERVERS"),

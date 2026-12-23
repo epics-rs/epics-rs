@@ -122,7 +122,7 @@ fn text(s: &str) -> EpicsValue {
 }
 
 async fn put(db: &PvDatabase, rec: &str, field: &str, value: EpicsValue) {
-    db.put_record_field_from_ca(rec, field, value)
+    db.put_record_field_from_ca_no_notify(rec, field, value)
         .await
         .unwrap_or_else(|e| panic!("{rec}.{field}: {e}"));
 }

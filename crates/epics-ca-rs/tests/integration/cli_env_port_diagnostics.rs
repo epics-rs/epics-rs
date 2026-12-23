@@ -30,19 +30,19 @@
 //!
 //! The effective port is observed by pointing `EPICS_CA_ADDR_LIST` at a
 //! bare `127.0.0.1` (so the resolved default port is what the SEARCH is
-//! addressed to) and watching a UDP probe socket on an ephemeral port.
-//! Never bind 5064 here: the rejected cases are proven by the SEARCH *not*
-//! arriving at the probe.
+//! addressed to) and watching a UDP probe socket on that port. Never bind
+//! 5064 here: a rejected port is proven by the SEARCH reaching a second,
+//! spelled-out destination and not the probe.
 
 use std::net::UdpSocket;
-use std::time::Duration;
+use std::process::Stdio;
 
-/// UDP probe on an ephemeral port, with a short read timeout.
+const PV: &str = "R17-16:NO-SUCH-PV";
+
+/// UDP probe on an ephemeral port.
 fn probe() -> (UdpSocket, u16) {
     let sock = UdpSocket::bind("127.0.0.1:0").expect("bind probe socket");
     let port = sock.local_addr().unwrap().port();
-    sock.set_read_timeout(Some(Duration::from_millis(1500)))
-        .unwrap();
     // The kernel's ephemeral range is well above IPPORT_USERRESERVED (5000),
     // so the probe port is always a legal EPICS port.
     assert!(port > 5000, "ephemeral probe port {port} must be > 5000");
@@ -53,7 +53,7 @@ fn probe() -> (UdpSocket, u16) {
 /// and return its stderr. The SEARCH goes to `127.0.0.1:<resolved port>`.
 fn caget_stderr(var: &str, value: &str) -> String {
     let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
-        .args(["-w", "0.5", "R17-16:NO-SUCH-PV"])
+        .args(["-w", "0.5", PV])
         .env(var, value)
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
         .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
@@ -62,29 +62,52 @@ fn caget_stderr(var: &str, value: &str) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Discard datagrams left over from an earlier case — `caget-rs` retries
-/// the SEARCH within its wait window, so the probe holds a backlog.
-fn drain(sock: &UdpSocket) {
-    sock.set_nonblocking(true).unwrap();
+/// The next datagram at `sock` that searches for `pv`. Others come too: a
+/// server of another test still sends its beacons to a port `sock` got after
+/// that test's sink.
+pub(crate) fn next_search(sock: &UdpSocket, pv: &str) -> std::io::Result<()> {
     let mut buf = [0u8; 1024];
-    while sock.recv_from(&mut buf).is_ok() {}
-    sock.set_nonblocking(false).unwrap();
+    loop {
+        let n = sock.recv(&mut buf)?;
+        if buf[..n].windows(pv.len()).any(|w| w == pv.as_bytes()) {
+            return Ok(());
+        }
+    }
 }
 
-/// Same, but the addr list is the bare probe host: the resolved default
-/// port decides where the SEARCH lands. Returns (stderr, search_seen).
-fn caget_search_lands_on(value: &str, probe: &UdpSocket) -> (String, bool) {
-    drain(probe);
-    let out = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
-        .args(["-w", "0.5", "R17-16:NO-SUCH-PV"])
+/// Run `caget-rs` until `probe` has had `searches` SEARCHes, and return its
+/// stderr. The test ends the wait, not `-w`: `caget-rs` opens its search
+/// socket inside that window, so a slow interface lookup can use up a short
+/// one before the first SEARCH.
+fn caget_until_searched(
+    value: &str,
+    addr_list: &str,
+    probe: &UdpSocket,
+    searches: usize,
+) -> String {
+    probe
+        .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+        .unwrap();
+    let mut caget = own_process::command(env!("CARGO_BIN_EXE_caget-rs"))
+        .args(["-w", &fact_budget::FACT_BUDGET.as_secs().to_string(), PV])
         .env("EPICS_CA_SERVER_PORT", value)
         .env("EPICS_CA_AUTO_ADDR_LIST", "NO")
-        .env("EPICS_CA_ADDR_LIST", "127.0.0.1")
-        .output()
+        .env("EPICS_CA_ADDR_LIST", addr_list)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
         .expect("spawn caget-rs");
-    let mut buf = [0u8; 1024];
-    let seen = probe.recv_from(&mut buf).is_ok();
-    (String::from_utf8_lossy(&out.stderr).into_owned(), seen)
+    let seen = (0..searches).try_for_each(|_| next_search(probe, PV));
+    caget.kill().expect("end caget-rs");
+    let out = caget.wait_with_output().expect("collect caget-rs");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    if let Err(e) = seen {
+        panic!(
+            "EPICS_CA_SERVER_PORT={value:?}: no SEARCH at {}: {e}, stderr:\n{err}",
+            probe.local_addr().unwrap()
+        );
+    }
+    err
 }
 
 #[test]
@@ -174,17 +197,17 @@ fn out_of_range_repeater_port_prints_cs_two_lines_once() {
 /// SEARCH is actually addressed to.
 #[test]
 fn lenient_values_are_silent_and_take_effect() {
-    let (sock, port) = probe();
-
-    for value in [format!("  {port}"), format!("{port}x")] {
-        let (err, seen) = caget_search_lands_on(&value, &sock);
+    for spell in [
+        |port: u16| port.to_string(),
+        |port: u16| format!("  {port}"),
+        |port: u16| format!("{port}x"),
+    ] {
+        let (sock, port) = probe();
+        let value = spell(port);
+        let err = caget_until_searched(&value, "127.0.0.1", &sock, 1);
         assert!(
             !err.contains("out of range") && !err.contains("integer fetch failed"),
             "EPICS_CA_SERVER_PORT={value:?} must resolve silently, stderr:\n{err}"
-        );
-        assert!(
-            seen,
-            "EPICS_CA_SERVER_PORT={value:?} must address the SEARCH to {port}"
         );
     }
 }
@@ -193,25 +216,27 @@ fn lenient_values_are_silent_and_take_effect() {
 /// the compiled default (5064), not to the rejected port.
 #[test]
 fn rejected_values_do_not_reach_the_probe_port() {
-    let (sock, port) = probe();
+    let (rejected, port) = (1024..=5000)
+        .rev()
+        .find_map(|port| Some((UdpSocket::bind(("127.0.0.1", port)).ok()?, port)))
+        .expect("a free UDP port at or below IPPORT_USERRESERVED");
+    let (witness, witness_port) = probe();
 
-    // Sanity: the probe port itself is honoured, so a miss below is a
-    // rejection and not a broken probe.
-    let (_, seen) = caget_search_lands_on(&port.to_string(), &sock);
-    assert!(seen, "probe port {port} must receive the SEARCH");
-
-    // A value that parses to `port` but is out of range cannot exist, so
-    // rejection is shown with values whose *lenient* parse would have been
-    // honoured pre-fix — the SEARCH must go to 5064 instead of {port}.
-    for bad in ["3000", "0"] {
-        let (err, seen) = caget_search_lands_on(bad, &sock);
-        assert!(
-            err.contains("out of range"),
-            "EPICS_CA_SERVER_PORT={bad} must be diagnosed, stderr:\n{err}"
-        );
-        assert!(
-            !seen,
-            "EPICS_CA_SERVER_PORT={bad} must not address the SEARCH to the probe port {port}"
-        );
-    }
+    // Each round goes to the whole list in order, so the second SEARCH at the
+    // witness comes after a complete round to the default port.
+    let err = caget_until_searched(
+        &port.to_string(),
+        &format!("127.0.0.1 127.0.0.1:{witness_port}"),
+        &witness,
+        2,
+    );
+    assert!(
+        err.contains("out of range"),
+        "EPICS_CA_SERVER_PORT={port} must be diagnosed, stderr:\n{err}"
+    );
+    rejected.set_nonblocking(true).unwrap();
+    assert!(
+        next_search(&rejected, PV).is_err(),
+        "EPICS_CA_SERVER_PORT={port} must not address the SEARCH to the rejected port"
+    );
 }

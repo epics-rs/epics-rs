@@ -75,7 +75,7 @@ async fn a_pp_put_into_a_pact_target_stores_and_sets_rpro_only_with_putf() {
 
     // A CA-put source: putf set, so the busy target owes a reprocess.
     let mut coa = watch(&db, "COA");
-    db.put_record_field_from_ca("COA", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("COA", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     assert_eq!(num(&db, "COA.PACT"), 1.0, "COA waits out its ODLY");
@@ -93,7 +93,7 @@ async fn a_pp_put_into_a_pact_target_stores_and_sets_rpro_only_with_putf() {
 
     // A scanned source: no putf, so no RPRO and no reprocess.
     let mut cob = watch(&db, "COB");
-    db.put_record_field_from_ca("COB", "PROC", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("COB", "PROC", EpicsValue::Short(1))
         .await
         .unwrap();
     assert_eq!(num(&db, "COB.PACT"), 1.0);

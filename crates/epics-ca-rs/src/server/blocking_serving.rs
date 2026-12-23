@@ -6,11 +6,13 @@
 
 use std::fmt;
 use std::io;
-use std::net::{SocketAddr, TcpListener};
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::thread;
 
 use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::runtime::log::{ErrlogSevEnum, errlog_printf, errlog_sev_printf};
+use epics_base_rs::runtime::socket::server_listener;
 use epics_base_rs::runtime::task::StackSizeClass;
 use epics_base_rs::runtime::worker_pool::ThreadCharge;
 use epics_base_rs::server::database::PvDatabase;
@@ -24,7 +26,8 @@ use crate::server::{addr_list, iocsh, tcp, udp};
 /// The TCP and UDP wording is `realtime-ca-ioc`'s measured console.
 #[derive(Debug)]
 pub enum ServeError {
-    /// The interface list (`EPICS_CAS_INTF_ADDR_LIST`).
+    /// The interface list (`EPICS_CAS_INTF_ADDR_LIST`), or a TLS setup,
+    /// which this driver cannot serve.
     Config(CaError),
     /// The TCP listener set (`rsrv_grab_tcp`) on the configured `port`.
     Tcp { port: u16, cause: io::Error },
@@ -73,7 +76,7 @@ pub struct BlockingCaServing {
     tcp: Vec<thread::JoinHandle<CaResult<()>>>,
     udp: Vec<thread::JoinHandle<CaResult<()>>>,
     /// `None` only inside [`Self::serve`], before the beacon has started.
-    beacon: Option<thread::JoinHandle<()>>,
+    beacon: Option<thread::JoinHandle<CaResult<()>>>,
     /// Held until every thread above has started.
     run: Arc<RunControl>,
     stats: Arc<ServerStats>,
@@ -100,18 +103,25 @@ impl BlockingRsrvSockets {
     /// unless `EPICS_CAS_SERVER_PORT` split them), with C's fallback to an
     /// OS-picked TCP port when it is taken.
     pub fn bind(udp_port: u16, tcp_port: u16) -> Result<Self, ServeError> {
+        crate::tls::none_for_server(
+            "the blocking CA server has no TLS, with or without the cargo feature \
+             experimental-rust-tls",
+        )
+        .map_err(ServeError::Config)?;
         epics_base_rs::server::event_queue::configure_events_per_que();
         let caps = tcp::ServerCaps::from_env();
         let requested_udp = udp_port;
         let intf = tcp::rsrv_intf_addrs().map_err(ServeError::Config)?;
-        let (mut listeners, bound_tcp) =
-            tcp::bind_tcp_set_with(intf, tcp_port, TcpListener::bind, |l| {
-                Ok(l.local_addr()?.port())
-            })
-            .map_err(|cause| ServeError::Tcp {
-                port: tcp_port,
-                cause,
-            })?;
+        let (mut listeners, bound_tcp) = tcp::bind_tcp_set_with(
+            intf,
+            tcp_port,
+            |addr| server_listener(addr.into()),
+            |l| Ok(l.local_addr()?.port()),
+        )
+        .map_err(|cause| ServeError::Tcp {
+            port: tcp_port,
+            cause,
+        })?;
         tcp::announce_tcp_port(tcp_port, bound_tcp);
 
         // The responders take the TCP set's interfaces, which have already
@@ -216,28 +226,7 @@ impl BlockingCaServing {
             sockets.push(responder);
         }
 
-        let casr = iocsh::CasrAddrs {
-            interfaces: sockets
-                .iter()
-                .map(|r| iocsh::CasrInterface {
-                    tcp: SocketAddr::from((r.bind_ip, bound_tcp)),
-                    udp: SocketAddr::from((r.bind_ip, udp_port)),
-                    udp_bcast: r.bcast.as_ref().and_then(|b| b.local_addr().ok()),
-                })
-                .collect(),
-            mcast: cfg
-                .mcast_addrs
-                .iter()
-                .map(|ip| SocketAddr::from((*ip, udp_port)))
-                .collect(),
-            beacon: cfg.beacon_addrs.clone(),
-            // C prints these with `sin_port = 0`.
-            ignore: cfg
-                .ignore_addrs
-                .iter()
-                .map(|ip| SocketAddr::from((*ip, 0)))
-                .collect(),
-        };
+        let casr = super::casr_addrs(&sockets, udp_port, bound_tcp, &cfg);
 
         let mut serving = Self {
             servers,
@@ -272,23 +261,28 @@ impl BlockingCaServing {
         for (server, responder) in self.servers.iter().zip(responders) {
             let srv = server.clone();
             self.tcp
-                .push(serving_thread(admit, "CAS-TCP", move || srv.serve())?);
+                .push(serving_thread(admit, &self.run, "CAS-TCP", move || {
+                    srv.serve()
+                })?);
             let (srv, reply) = (server.clone(), responder.socket.clone());
-            self.udp.push(serving_thread(admit, "CAS-UDP", move || {
-                srv.serve_udp_responder(&reply, &reply, "CAS-UDP")
-            })?);
+            self.udp
+                .push(serving_thread(admit, &self.run, "CAS-UDP", move || {
+                    srv.serve_udp_responder(&reply, &reply, "CAS-UDP")
+                })?);
             if let Some(bcast) = responder.bcast {
                 let (srv, reply) = (server.clone(), responder.socket);
-                self.udp.push(serving_thread(admit, "CAS-UDP2", move || {
-                    srv.serve_udp_responder(&bcast, &reply, "CAS-UDP2")
-                })?);
+                self.udp
+                    .push(serving_thread(admit, &self.run, "CAS-UDP2", move || {
+                        srv.serve_udp_responder(&bcast, &reply, "CAS-UDP2")
+                    })?);
             }
         }
         let run = self.run.clone();
         let tcp_port = self.tcp_port;
         let (beacon_addrs, period) = (cfg.beacon_addrs.clone(), cfg.beacon_period);
-        self.beacon = Some(serving_thread(admit, "CAS-beacon", move || {
-            crate::server::blocking::serve_beacons(beacon, tcp_port, &beacon_addrs, period, &run)
+        self.beacon = Some(serving_thread(admit, &self.run, "CAS-beacon", move || {
+            crate::server::blocking::serve_beacons(beacon, tcp_port, &beacon_addrs, period, &run);
+            Ok(())
         })?);
         Ok(())
     }
@@ -314,7 +308,8 @@ impl BlockingCaServing {
     }
 
     /// Wait for the serving threads; the first accept-loop or name-search
-    /// failure is the result. Returns once every accept loop has ended.
+    /// failure is the result. Returns once every accept loop has ended, which
+    /// a thread that fails brings about as [`shutdown`](Self::shutdown) does.
     pub fn join(self) -> CaResult<()> {
         let mut result = Ok(());
         for t in self.tcp {
@@ -323,8 +318,11 @@ impl BlockingCaServing {
             }
         }
         let beacon = self.beacon.map_or(Ok(()), |b| {
-            b.join()
-                .map_err(|_| CaError::InvalidValue("the CA beacon thread panicked".into()))
+            b.join().unwrap_or_else(|_| {
+                Err(CaError::InvalidValue(
+                    "the CA beacon thread panicked".into(),
+                ))
+            })
         });
         for u in self.udp {
             let r = u.join().unwrap_or_else(|_| {
@@ -342,19 +340,41 @@ impl BlockingCaServing {
 
 /// One RSRV serving thread, named as C names it and charged to the
 /// process's stack account.
-fn serving_thread<T: Send + 'static>(
+///
+/// It serves until `run` stops. One that ends before that stops the rest:
+/// what it served is gone, and [`BlockingCaServing::join`] would otherwise
+/// learn of it only at the shutdown.
+fn serving_thread(
     admit: &mut dyn FnMut(&'static str) -> io::Result<()>,
+    run: &Arc<RunControl>,
     name: &'static str,
-    body: impl FnOnce() -> T + Send + 'static,
-) -> Result<thread::JoinHandle<T>, ServeError> {
+    body: impl FnOnce() -> CaResult<()> + Send + 'static,
+) -> Result<thread::JoinHandle<CaResult<()>>, ServeError> {
+    struct StopsRun(Arc<RunControl>, &'static str);
+    impl Drop for StopsRun {
+        fn drop(&mut self) {
+            if self.0.stop() {
+                errlog_sev_printf(
+                    ErrlogSevEnum::Major,
+                    &format!("CAS: {} ended, the CA server stops\n", self.1),
+                );
+            }
+        }
+    }
     admit(name).map_err(|e| ServeError::Thread(name, e))?;
     let charge = ThreadCharge::fixed(StackSizeClass::Medium);
+    let run = run.clone();
     thread::Builder::new()
         .name(name.to_string())
         .stack_size(StackSizeClass::Medium.bytes())
         .spawn(move || {
             let _charge = charge;
-            body()
+            let _stops_run = StopsRun(run, name);
+            let result = body();
+            if let Err(e) = &result {
+                errlog_printf(&format!("CAS: {name}: {e}\n"));
+            }
+            result
         })
         .map_err(|e| ServeError::Thread(name, e))
 }
@@ -561,6 +581,94 @@ pub(super) mod tests {
         serving.join().expect("the unrefused start serves");
     }
 
+    /// A name-search thread that dies stops the server and is said, so an
+    /// interface does not go unanswered unnoticed until the shutdown.
+    #[test]
+    fn a_search_thread_that_dies_stops_the_server() {
+        use super::*;
+        use epics_base_rs::runtime::log::ErrlogCapture;
+        use std::net::UdpSocket;
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
+        }
+        let mut errlog = ErrlogCapture::start();
+        let db = Arc::new(PvDatabase::new());
+        epics_base_rs::runtime::task::block_on_sync(db.set_search_resolver(Arc::new(
+            |_name, _peer, _lookup| panic!("a broken resolver"),
+        )))
+        .expect("no runtime on the test thread");
+        let mut sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
+        let bcast = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let target = bcast.local_addr().unwrap();
+        sockets.responders[0].bcast = Some(Arc::new(bcast));
+        let serving =
+            BlockingCaServing::serve(sockets, db, Arc::new(ServerStats::default())).expect("serve");
+
+        UdpSocket::bind("127.0.0.1:0")
+            .unwrap()
+            .send_to(&udp::responder_bind_tests::search_datagram("NONE"), target)
+            .unwrap();
+        let failed = serving.join().expect_err("the search thread's failure");
+        assert!(failed.to_string().contains("name-search"), "{failed}");
+        let said = errlog.take();
+        assert!(
+            said.iter().any(|l| l.contains("CAS-UDP2 ended")),
+            "{said:?}"
+        );
+    }
+
+    /// A search read off the broadcast socket is answered from the listed
+    /// interface's address, where the advertised TCP port listens, and from no
+    /// other address of the host.
+    #[test]
+    fn a_broadcast_search_is_answered_from_the_listed_interface() {
+        use super::*;
+        use std::net::{SocketAddr, TcpStream, UdpSocket};
+
+        if own_process::rerun_with_env(&[
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.4"),
+            ("EPICS_CAS_AUTO_BEACON_ADDR_LIST", "NO"),
+        ]) {
+            return;
+        }
+        let db = Arc::new(PvDatabase::new());
+        epics_base_rs::runtime::task::block_on_sync(
+            db.add_pv("LISTED", epics_base_rs::types::EpicsValue::Long(0)),
+        )
+        .expect("no runtime on the test thread")
+        .expect("add_pv");
+        let mut sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
+        // 127.0.0.2 stands in for the broadcast address, which loopback has
+        // none of.
+        let bcast = UdpSocket::bind("127.0.0.2:0").unwrap();
+        let target = bcast.local_addr().unwrap();
+        sockets.responders[0].bcast = Some(Arc::new(bcast));
+        let serving =
+            BlockingCaServing::serve(sockets, db, Arc::new(ServerStats::default())).expect("serve");
+
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        client
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        client
+            .send_to(
+                &udp::responder_bind_tests::search_datagram("LISTED"),
+                target,
+            )
+            .unwrap();
+        let mut buf = [0u8; 1024];
+        let (_, from) = client.recv_from(&mut buf).expect("a reply");
+        assert_eq!(from, SocketAddr::from(([127, 0, 0, 4], serving.udp_port())));
+        TcpStream::connect((from.ip(), serving.tcp_port())).expect("the server listens there");
+
+        serving.shutdown();
+        serving.join().expect("a clean stop");
+    }
+
     /// A client that connects or searches while the serving starts is served
     /// once every thread runs, and never by a start that fails.
     #[test]
@@ -603,7 +711,7 @@ pub(super) mod tests {
 
         /// Whether a search for `PV` sent to `responder` draws a reply within
         /// `wait`.
-        fn answers(responder: SocketAddr, wait: Duration) -> bool {
+        fn answers(responder: std::net::SocketAddr, wait: Duration) -> bool {
             let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
             probe.set_read_timeout(Some(wait)).unwrap();
             let mut version = CaHeader::new(CA_PROTO_VERSION);
@@ -738,7 +846,7 @@ pub(super) mod tests {
             )
         };
         let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind both interfaces");
-        let tcp: Vec<SocketAddr> = sockets
+        let tcp: Vec<std::net::SocketAddr> = sockets
             .listeners
             .iter()
             .map(|l| l.local_addr().unwrap())
@@ -798,7 +906,9 @@ pub(super) mod tests {
                 beacon_sink.local_addr().unwrap().to_string(),
             )
         };
-        let sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
+        let mut sockets = BlockingRsrvSockets::bind(0, 0).expect("bind");
+        // std's backlog of 128, which these clients can fill.
+        sockets.listeners[0] = TcpListener::bind("127.0.0.1:0").unwrap();
         let tcp = sockets.listeners[0].local_addr().unwrap();
         // Up to the first connect the full backlog leaves unanswered.
         let waiting: Vec<TcpStream> = std::iter::from_fn(|| {

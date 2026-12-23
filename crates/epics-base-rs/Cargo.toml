@@ -67,7 +67,8 @@ fearless_simd_macros = { version = "0.1", optional = true }
 # routes to the background executor) but must still type-check for `--lib`.
 [target.'cfg(not(target_os = "rtems"))'.dependencies]
 tokio = { version = "1", features = ["full"] }
-rustyline = "18"
+# `buffer-redux`: without it each read drops what it has read past its line.
+rustyline = { version = "18", features = ["buffer-redux"] }
 
 [target.'cfg(target_os = "rtems")'.dependencies]
 tokio = { version = "1", default-features = false, features = [

@@ -1,3 +1,4 @@
+#![warn(clippy::print_stdout)]
 // A `pub` type that no downstream path can name is a public API hole: a
 // caller receives the value and cannot write its type, so they cannot store
 // it in a struct, name it in a signature, or implement a trait over it. Three
@@ -94,8 +95,8 @@
 // `discovery` and `repeater` take `tokio_backend` for the reason spelled out
 // at each: their backends and loops await, and the backend, not the triple,
 // is what decides whether there is a reactor under them. Each also has a
-// consumer outside the client — `discovery` backs the CA server's mDNS/DNS
-// announce, `repeater` backs `ca-repeater-rs` — so the `client` feature gates
+// consumer outside the client — `discovery` backs the CA server's DNS
+// UPDATE, `repeater` backs `ca-repeater-rs` — so the `client` feature gates
 // the client's references, not the modules.
 //
 // `repeater` takes `tokio_backend` rather than the target, because its
@@ -132,14 +133,13 @@ pub mod client;
 // `cli::IntStyle` and backs only the host client binaries.
 #[cfg(all(feature = "client-core", not(epics_embedded_target)))]
 pub mod copt;
-// Service discovery (mDNS browse, DNS-SD watch). Two predicates, because there
+// Service discovery (DNS-SD, DNS UPDATE). Two predicates, because there
 // are two different dependencies here and one gate cannot say both. The
-// reactor-dependent half is `mdns`, `dnssd` and `dns_update`: their
-// `discover()`/`subscribe()`/`register()` await on `mdns-sd`'s, `hickory`'s and
-// `tokio::net`'s own sockets, and `exec_backend` — selected on a *host* build
-// too, by `EPICS_RS_BUILD_EXEC_BACKEND=thread` — has no reactor to await on, so
-// those three carry
-// `tokio_backend` inside the module. The module's own surface —
+// reactor-dependent half is `dnssd` and `dns_update`: their
+// `discover()`/`register()` await on `hickory`'s and `tokio::net`'s own
+// sockets, and `exec_backend` — selected on a *host* build too, by
+// `EPICS_RS_BUILD_EXEC_BACKEND=thread` — has no reactor to await on, so those
+// two carry `tokio_backend` inside the module. The module's own surface —
 // `DiscoveryConfig` and its `EPICS_CA_DISCOVERY` parsing, `StaticBackend`,
 // `ZoneSnippet` — is plain `std` plus `tokio::sync`, which needs no reactor;
 // what it needs is the optional dependencies to be buildable, and that is the
@@ -156,6 +156,7 @@ pub mod estdlib;
 #[cfg(all(feature = "client", not(epics_embedded_target)))]
 pub mod hostname;
 pub(crate) mod iocinf;
+mod log_file;
 pub mod observability;
 pub mod protocol;
 #[cfg(tokio_backend)]

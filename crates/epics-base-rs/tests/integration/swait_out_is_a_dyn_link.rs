@@ -64,7 +64,7 @@ fn target(db: &PvDatabase, rec: &str) -> (f64, f64, f64) {
 async fn process_until(db: &PvDatabase, rec: &str, done: impl Fn(&PvDatabase) -> bool) {
     let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
     while std::time::Instant::now() < deadline {
-        db.put_record_field_from_ca(rec, "PROC", EpicsValue::String("1".into()))
+        db.put_record_field_from_ca_no_notify(rec, "PROC", EpicsValue::String("1".into()))
             .await
             .unwrap();
         epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
@@ -103,7 +103,7 @@ async fn the_output_is_a_ca_put_that_processes_its_target() {
     })
     .await;
     for w in ["SW:O", "SW:F", "SW:V", "SW:L", "PV:W"] {
-        db.put_record_field_from_ca(w, "PROC", EpicsValue::String("1".into()))
+        db.put_record_field_from_ca_no_notify(w, "PROC", EpicsValue::String("1".into()))
             .await
             .unwrap();
     }

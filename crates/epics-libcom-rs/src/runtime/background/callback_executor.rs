@@ -279,18 +279,19 @@ impl CallbackPriority {
     }
 }
 
-/// Why a [`CallbackHandle::request`] was rejected.
-///
-/// Note there is no `Shutdown` variant: a request arriving after
-/// `callbackStop` is a silent no-op returning `Ok(())`, matching C, whose
-/// ring outlives its workers until `callbackCleanup` (`callback.c:237-284`).
+/// Why a request was refused. A refused request never runs, and one answered
+/// `Ok` does: C also returns success between `callbackStop` and
+/// `callbackCleanup`, for a push onto a ring no worker drains any more
+/// (`callback.c:237-284`), which here is [`NotInit`](Self::NotInit).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallbackError {
     /// The band's ring was full — C `S_db_bufFull` (`callback.c:373`): the
     /// push found every slot of the ring taken.
     QueueFull,
-    /// Before `callbackInit` or after `callbackCleanup` — C `S_db_notInit`
-    /// (`callback.c:360-363`).
+    /// Nothing will run it. The band is not yet armed by `callbackInit` — C
+    /// `S_db_notInit` (`callback.c:360-363`) — or was drained by
+    /// `callbackStop` or a shutdown, or the cell's body declined the request
+    /// ([`CallbackBody::admits`]).
     NotInit,
 }
 
@@ -307,11 +308,11 @@ mod band_state {
     pub(super) const STOPPING: u64 = 1;
     /// C `cbInit`: requests are refused with `S_db_notInit`.
     pub(super) const INIT: u64 = 2;
-    /// C `cbStop`: a request is taken and never run.
+    /// C `cbStop`, the band drained: requests are refused.
     pub(super) const STOPPED: u64 = 3;
     /// The state's bits of the word.
     pub(super) const MASK: u64 = 3;
-    /// The band's workers are told to exit: a request is dropped un-run.
+    /// The band's workers are told to exit: requests are refused.
     pub(super) const SHUTDOWN: u64 = 4;
     /// Every bit that refuses a request: `INIT`, `STOPPED` and `SHUTDOWN`,
     /// so admitting one is a single test of the word.
@@ -431,8 +432,8 @@ pub trait CallbackBody: Send + Sync + 'static {
 
     /// Whether a request of the cell made now is taken, judged as it is made:
     /// for a delayed one, when its timer fires, which is when C's `notify`
-    /// calls `callbackRequest` (`callback.c:404-408`). A refused request is
-    /// dropped, as one made after `callbackStop` is.
+    /// calls `callbackRequest` (`callback.c:404-408`). One it declines is
+    /// refused with [`CallbackError::NotInit`].
     ///
     /// A fire asks it with the cell's timer state locked, so the fire's due
     /// mark lands with its request. It must not start, cancel or take the
@@ -494,11 +495,7 @@ impl<B: CallbackBody> CallbackCell<B> {
     ) {
         if delay.is_zero() {
             self.delayed.fire_now(timer, || {
-                timer
-                    .sink()
-                    .request_cell_taken(priority, self)
-                    .ok()
-                    .flatten()
+                timer.sink().request_cell_taken(priority, self).ok()
             });
             return;
         }
@@ -698,25 +695,24 @@ impl PriorityQueue {
         }
     }
 
-    /// The band's answer to a request: `Ok(true)` to push it, `Ok(false)`
-    /// to take it and never run it (`cbStop`, or a band shut down), or C's
-    /// "Callbacks not initialized" (`callback.c:360-363`). A pushed request
-    /// is counted here.
+    /// The band's answer to a request. An admitted one is counted here, and
+    /// neither [`Self::seal`] nor [`Self::may_exit`] lets the band go before
+    /// every count has run or been given back.
     #[inline]
-    fn admit(&self, name: &str) -> Result<bool, CallbackError> {
+    fn admit(&self, name: &str) -> Result<(), CallbackError> {
         // One RMW counts the request and reads the state it was counted in.
         // The count never carries into the low bits, and a count given back
         // only delays a seal, which needs every count run.
         let word = self.word.fetch_add(band_state::ONE, Ordering::AcqRel);
         if word & band_state::REFUSE == 0 {
-            return Ok(true);
+            return Ok(());
         }
-        self.refuse(name, word)
+        Err(self.refuse(name, word))
     }
 
     /// [`Self::admit`]'s refusal, its count given back.
     #[cold]
-    fn refuse(&self, name: &str, word: u64) -> Result<bool, CallbackError> {
+    fn refuse(&self, name: &str, word: u64) -> CallbackError {
         self.unadmit();
         if word & band_state::MASK == band_state::INIT {
             tracing::error!(
@@ -724,20 +720,16 @@ impl PriorityQueue {
                 band = name,
                 "callbackRequest: ERROR Callbacks not initialized"
             );
-            return Err(CallbackError::NotInit);
-        }
-        if word & band_state::SHUTDOWN != 0 {
-            // Pool stopped: C drops late callbackRequests after callbackStop
-            // without surfacing an error (`callback.c:237-284`). This also
-            // absorbs the teardown race where the delayed timer fires into a
-            // pool that has just been dropped.
+        } else {
+            // Expected of a teardown, where the delayed timer or another
+            // band's callback may still request: the answer is enough.
             tracing::trace!(
                 target: "epics_base_rs::runtime::callback",
                 band = name,
-                "callbackRequest after shutdown dropped"
+                "callbackRequest refused: the band has stopped"
             );
         }
-        Ok(false)
+        CallbackError::NotInit
     }
 
     /// The band's workers may exit: told to, with every count on the word run
@@ -860,10 +852,7 @@ impl PriorityQueue {
 
     /// Port of `callbackRequest` for a single band (`callback.c:341-377`).
     fn request(&self, name: &str, cb: Callback) -> Result<(), CallbackError> {
-        if !self.admit(name)? {
-            // Dropped here, deallocated and never invoked.
-            return Ok(());
-        }
+        self.admit(name)?;
         #[cfg(test)]
         admit_hook::fire();
         // callback.c:869-891 — the push's own CAS says whether it began the
@@ -893,20 +882,20 @@ impl PriorityQueue {
     /// supply ([`Queued::Cell`]). Never refused for a full band: C loses a
     /// full ring's request (`callback.c:367-373`), and with it a record's
     /// completion; a cell already queued is taken by the run pending for it
-    /// (`callback.c:865-868`, intrusive form). `Some` when a run will take
-    /// the request, `None` when it was dropped.
+    /// (`callback.c:865-868`, intrusive form).
     fn request_cell<C: CellRun + ?Sized>(
         &self,
         name: &str,
         cell: &C,
         entry: impl FnOnce() -> Arc<dyn CellRun>,
-    ) -> Result<Option<Taken<'_>>, CallbackError> {
-        if !cell.admits() || !self.admit(name)? {
-            return Ok(None);
+    ) -> Result<Taken<'_>, CallbackError> {
+        if !cell.admits() {
+            return Err(CallbackError::NotInit);
         }
+        self.admit(name)?;
         if cell.claim() {
             self.unadmit();
-            return Ok(Some(Taken(None)));
+            return Ok(Taken(None));
         }
         let entry = Queued::Cell(CellEntry(Some(entry())));
         let mut owed = None;
@@ -918,11 +907,11 @@ impl PriorityQueue {
             tracing::error!(
                 target: "epics_base_rs::runtime::callback",
                 band = name,
-                "callback band queue arena exhausted; cell request dropped"
+                "callback band queue arena exhausted; cell request refused"
             );
-            return Ok(None);
+            return Err(CallbackError::QueueFull);
         }
-        Ok(Some(Taken(owed.map(|push| (self, push)))))
+        Ok(Taken(owed.map(|push| (self, push))))
     }
 
     /// Queue a spawned future's run-queue entry. Never refused for capacity —
@@ -1151,16 +1140,17 @@ pub struct CallbackHandle {
 
 impl CallbackHandle {
     /// Enqueue `cb` on `priority` — port of `callbackRequest`
-    /// (`callback.c:341`). Returns immediately; a band worker runs the
-    /// callback later. `Err` on a full ring (see [`CallbackError`]).
+    /// (`callback.c:341`). Returns immediately: `Ok` when a band worker will
+    /// run the callback, or why none will.
     pub fn request(&self, priority: CallbackPriority, cb: Callback) -> Result<(), CallbackError> {
         let pq = &self.queues[priority.index()];
         pq.request(priority.name_prefix(), cb)
     }
 
     /// Queue `cell` on `priority` — `callbackRequest` of a requester-owned
-    /// `epicsCallback`. Allocates nothing, and is never refused for a full
-    /// band: `Err` is only [`CallbackError::NotInit`]. See [`CallbackCell`].
+    /// `epicsCallback`. Allocates nothing, and takes no ring slot, so a full
+    /// band never refuses it: `Err` is [`CallbackError::NotInit`]. See
+    /// [`CallbackCell`].
     pub fn request_cell<B: CallbackBody>(
         &self,
         priority: CallbackPriority,
@@ -1169,24 +1159,23 @@ impl CallbackHandle {
         self.request_cell_taken(priority, cell).map(drop)
     }
 
-    /// [`Self::request_cell`]: `Some` when a run will take it.
+    /// [`Self::request_cell`], with the wake it owes the band.
     fn request_cell_taken<B: CallbackBody>(
         &self,
         priority: CallbackPriority,
         cell: &Arc<CallbackCell<B>>,
-    ) -> Result<Option<Taken<'_>>, CallbackError> {
+    ) -> Result<Taken<'_>, CallbackError> {
         self.queues[priority.index()].request_cell(priority.name_prefix(), &**cell, || {
             Arc::clone(cell) as Arc<dyn CellRun>
         })
     }
 
-    /// [`Self::request_cell`] for the cell a delayed request fired: `Some`
-    /// when a run will take it.
+    /// [`Self::request_cell_taken`] for the cell a delayed request fired.
     pub(super) fn request_dyn_cell(
         &self,
         priority: CallbackPriority,
         cell: &Arc<dyn CellRun>,
-    ) -> Result<Option<Taken<'_>>, CallbackError> {
+    ) -> Result<Taken<'_>, CallbackError> {
         self.queues[priority.index()]
             .request_cell(priority.name_prefix(), &**cell, || Arc::clone(cell))
     }
@@ -1435,10 +1424,12 @@ impl CallbackPool {
 
     /// C `callbackStop` (`callback.c:237-260`): from running only, wait
     /// until every band has been found with all it was given run, a request
-    /// made before then included, and refuse to run anything more. The
-    /// workers stay up for the spawned tasks they also carry. A band this
-    /// thread works for is not waited for: C's `callbackStop` would be
-    /// joining itself.
+    /// made before then included, and refuse anything more. Each band does so
+    /// on its own, as each `callbackTask` leaves its loop (`:217-226`): a
+    /// callback still draining may request its own band, but another one may
+    /// already refuse it. The workers stay up for the spawned tasks they also
+    /// carry. A band this thread works for is not waited for: C's
+    /// `callbackStop` would be joining itself.
     pub fn stop(&self) {
         loop {
             let state = self.settled();
@@ -1808,12 +1799,10 @@ mod tests {
             .expect("executor starts");
         exec.shutdown();
         exec.shutdown();
-        // A request after shutdown is dropped, not an error — C's rule for a
-        // stopped pool (`callback.c:237-284`).
-        assert!(
+        assert_eq!(
             exec.handle()
-                .request(CallbackPriority::Medium, Box::new(|| {}))
-                .is_ok()
+                .request(CallbackPriority::Medium, Box::new(|| {})),
+            Err(CallbackError::NotInit)
         );
     }
 
@@ -2025,24 +2014,19 @@ mod tests {
     }
 
     #[test]
-    fn request_after_shutdown_is_silent_noop() {
-        // Boundary: a CallbackHandle that outlives the pool (the delayed-timer
-        // teardown race) must get Ok(()) and the callback must never run.
+    fn a_request_after_shutdown_is_refused() {
+        // A handle may outlive its pool, as the delayed timer's does in
+        // teardown.
         let pool = CallbackPool::new();
         let h = pool.handle();
-        drop(pool); // sets shutdown on every band, joins workers.
-
+        drop(pool);
         let ran = Arc::new(AtomicBool::new(false));
-        let r = Arc::clone(&ran);
-        let res = h.request(
-            CallbackPriority::High,
-            Box::new(move || r.store(true, Ordering::SeqCst)),
+        assert_eq!(
+            h.request(CallbackPriority::High, runs(&ran)),
+            Err(CallbackError::NotInit)
         );
-        assert_eq!(res, Ok(())); // silent no-op, not Err.
-        assert!(
-            !ran.load(Ordering::SeqCst),
-            "callback ran after shutdown; it must be dropped, not invoked"
-        );
+        assert_eq!(Arc::strong_count(&ran), 1, "the callback was kept");
+        assert!(!ran.load(Ordering::SeqCst));
     }
 
     /// `cpu_count()` must report the processors the calling thread may
@@ -3291,17 +3275,14 @@ mod tests {
         pool.shutdown();
     }
 
-    /// A cell left in a band that is torn down, or requested after shutdown,
-    /// is idle afterwards and never runs.
+    /// A cell left in a band that is torn down, or refused, is idle
+    /// afterwards and never runs.
     #[test]
     fn a_cell_dropped_with_its_band_is_idle_again() {
         let (cell, rx) = count_cell();
         let pq = PriorityQueue::new(1, 1, armed());
         let entry = || Arc::clone(&cell) as Arc<dyn CellRun>;
-        assert!(matches!(
-            pq.request_cell("test", &*cell, entry),
-            Ok(Some(_))
-        ));
+        assert!(pq.request_cell("test", &*cell, entry).is_ok());
         assert!(cell.is_queued());
         drop(pq);
         assert!(!cell.is_queued(), "the un-run entry left the cell claimed");
@@ -3309,9 +3290,34 @@ mod tests {
         let pool = CallbackPool::new();
         let h = pool.handle();
         drop(pool);
-        assert_eq!(h.request_cell(CallbackPriority::Low, &cell), Ok(()));
+        assert_eq!(
+            h.request_cell(CallbackPriority::Low, &cell),
+            Err(CallbackError::NotInit)
+        );
         assert!(!cell.is_queued());
-        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// A request its body declines is refused, not answered as one that a
+    /// run will take.
+    #[test]
+    fn a_declined_cell_request_is_refused() {
+        struct Declines;
+        impl CallbackBody for Declines {
+            fn admits(&self) -> bool {
+                false
+            }
+            fn run(&self) {
+                unreachable!("a declined request ran");
+            }
+        }
+        let pool = CallbackPool::with_config(1, 1);
+        let cell = CallbackCell::new(Declines);
+        assert_eq!(
+            pool.request_cell(CallbackPriority::Low, &cell),
+            Err(CallbackError::NotInit)
+        );
+        assert!(!cell.is_queued());
     }
 
     /// A body that panics leaves the band running and the cell requestable.
@@ -3629,29 +3635,75 @@ mod tests {
         assert!(ran.load(Ordering::SeqCst));
     }
 
-    /// A request a draining callback makes lands in the ring its worker is
-    /// still emptying, so it runs before `callbackStop` returns.
+    /// A band is not drained while a callback of its own runs, however many
+    /// co-workers find it empty, so what that callback requests of it runs
+    /// before `callbackStop` returns.
     #[test]
-    fn a_request_during_the_drain_runs_before_the_stop_returns() {
+    fn a_request_to_the_band_being_drained_runs_before_the_stop_returns() {
+        for workers in [1, 2] {
+            let pool = CallbackPool::with_config(8, workers);
+            let ran = Arc::new(AtomicBool::new(false));
+            let (band, handle, inner) = (
+                Arc::clone(&pool.queues[CallbackPriority::Medium.index()]),
+                pool.handle(),
+                runs(&ran),
+            );
+            pool.request(
+                CallbackPriority::Medium,
+                Box::new(move || {
+                    while band.state() != band_state::STOPPING {
+                        std::thread::yield_now();
+                    }
+                    handle.request(CallbackPriority::Medium, inner).unwrap();
+                }),
+            )
+            .unwrap();
+            pool.stop();
+            assert!(ran.load(Ordering::SeqCst), "{workers} workers");
+        }
+    }
+
+    /// A band drained before another refuses what that one's callbacks still
+    /// request of it: `Ok` is only for a request a run will take.
+    #[test]
+    fn a_request_to_a_band_already_drained_is_refused() {
         let pool = CallbackPool::with_config(8, 1);
+        let high = Arc::clone(&pool.queues[CallbackPriority::High.index()]);
+        let busy = Arc::clone(&high);
+        // A worker parked before the stop would leave its band unsealed.
+        pool.request(
+            CallbackPriority::High,
+            Box::new(move || {
+                while busy.state() != band_state::STOPPING {
+                    std::thread::yield_now();
+                }
+            }),
+        )
+        .unwrap();
         let ran = Arc::new(AtomicBool::new(false));
-        let (band, handle, inner) = (
-            Arc::clone(&pool.queues[CallbackPriority::Medium.index()]),
-            pool.handle(),
-            runs(&ran),
-        );
+        let (handle, late) = (pool.handle(), runs(&ran));
+        let (cell, _) = count_cell();
+        let late_cell = Arc::clone(&cell);
+        let (answer_tx, answer) = mpsc::channel();
         pool.request(
             CallbackPriority::Medium,
             Box::new(move || {
-                while band.state() != band_state::STOPPING {
+                while high.state() != band_state::STOPPED {
                     std::thread::yield_now();
                 }
-                handle.request(CallbackPriority::High, inner).unwrap();
+                let _ = answer_tx.send(handle.request(CallbackPriority::High, late));
+                let _ = answer_tx.send(handle.request_cell(CallbackPriority::High, &late_cell));
             }),
         )
         .unwrap();
         pool.stop();
-        assert!(ran.load(Ordering::SeqCst));
+        let answers: Vec<_> = answer.iter().collect();
+        assert_eq!(answers, [Err(CallbackError::NotInit); 2]);
+        assert!(!ran.load(Ordering::SeqCst));
+        assert!(
+            !cell.is_queued(),
+            "the refused request left the cell claimed"
+        );
     }
 
     /// C `callbackTask` leaves its drain the first time it finds its band
@@ -3730,15 +3782,20 @@ mod tests {
         assert_eq!(band.state(), band_state::STOPPED);
     }
 
-    /// After `callbackStop` a request is taken (`Ok`) and never run: C's
-    /// ring outlives its workers until `callbackCleanup`.
+    /// The workers stay up past `callbackStop`, and still a request is
+    /// refused rather than taken by one.
     #[test]
-    fn a_request_after_the_stop_is_taken_and_never_runs() {
+    fn a_request_after_the_stop_is_refused() {
         let pool = CallbackPool::with_config(8, 1);
         pool.stop();
         let ran = Arc::new(AtomicBool::new(false));
-        assert_eq!(pool.request(CallbackPriority::Low, runs(&ran)), Ok(()));
-        std::thread::sleep(Duration::from_millis(100));
+        for priority in CallbackPriority::ALL {
+            assert_eq!(
+                pool.request(priority, runs(&ran)),
+                Err(CallbackError::NotInit)
+            );
+        }
+        assert_eq!(Arc::strong_count(&ran), 1, "a refused callback was kept");
         assert!(!ran.load(Ordering::SeqCst));
     }
 

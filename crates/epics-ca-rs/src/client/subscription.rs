@@ -208,8 +208,7 @@ impl QueueInner {
     }
 
     /// A value or an error (I2). `Delivered` outside coalescing, `Slotted`
-    /// while coalescing. A disconnect, the client's or a server's, is never
-    /// merged.
+    /// while coalescing. A disconnect is never merged.
     fn push(
         &mut self,
         generation: u64,
@@ -599,7 +598,8 @@ pub(crate) enum MonitorDeliveryOutcome {
     /// its handle, a cancelled subscribe never built one, or its callback
     /// panicked. Not a lost update; the coordinator cancels the subscription.
     ConsumerGone,
-    /// Filtered by client-side deadband (no action).
+    /// Not for the application: a value inside the client-side deadband, or
+    /// a server's `ECA_DISCONN` (no action).
     Filtered,
     /// Subscription not found.
     NotFound,
@@ -675,8 +675,9 @@ struct Delivering {
     consumer: Consumer,
     /// Client-side deadband: suppress callback if |new - old| < deadband.
     deadband: f64,
-    /// Last delivered scalar value (for deadband filtering) on the current
-    /// connection.
+    /// The scalar of the last update the consumer was given, `None` when
+    /// that was an error, a disconnect or no scalar: the value the deadband
+    /// compares with is the one the consumer still holds.
     last_value: Option<f64>,
     /// Diagnostic counter — number of overflow-coalesce events for
     /// this subscription. Mirrors `dbEvent.c::pevent->nreplace`.
@@ -685,21 +686,25 @@ struct Delivering {
 
 impl Delivering {
     fn value(&mut self, snapshot: Snapshot) -> MonitorDeliveryOutcome {
-        if self.deadband > 0.0
-            && let Some(new_val) = snapshot.value.to_f64()
-        {
-            if let Some(old_val) = self.last_value
-                && (new_val - old_val).abs() < self.deadband
+        if self.deadband > 0.0 {
+            let new = snapshot.value.to_f64();
+            if let (Some(new), Some(old)) = (new, self.last_value)
+                && (new - old).abs() < self.deadband
             {
                 return MonitorDeliveryOutcome::Filtered;
             }
-            self.last_value = Some(new_val);
+            self.last_value = new;
         }
         let outcome = self.consumer.value(snapshot);
         if let MonitorDeliveryOutcome::Slotted = outcome {
             self.nreplace = self.nreplace.saturating_add(1);
         }
         outcome
+    }
+
+    fn error(&mut self, err: CaError) -> MonitorDeliveryOutcome {
+        self.last_value = None;
+        self.consumer.error(err)
     }
 }
 
@@ -748,26 +753,23 @@ impl SubscriptionSink {
         let update = decode_update(data_type, count, data);
         self.deliver(|delivering| match update {
             Ok(snapshot) => delivering.value(snapshot),
-            Err(e) => delivering.consumer.error(e),
+            Err(e) => delivering.error(e),
         })
     }
 
+    /// A server's status for this subscription, which stays installed. Its
+    /// `ECA_DISCONN` goes no further, as in C `oldSubscription::exception`
+    /// (`oldSubscription.cpp:80`): only the circuit's end or silence is a
+    /// disconnect ([`Self::disconnected`]).
     pub(crate) fn status(&self, eca_status: u32) -> MonitorDeliveryOutcome {
-        self.deliver(|delivering| {
-            delivering.consumer.error(super::types::server_failure(
-                eca_status,
-                CaError::ServerError,
-            ))
+        self.deliver(|delivering| match eca_status {
+            crate::protocol::ECA_DISCONN => MonitorDeliveryOutcome::Filtered,
+            _ => delivering.error(CaError::ServerError(eca_status)),
         })
     }
 
-    /// The channel left the connected set: the deadband starts over with
-    /// the next connection.
     fn disconnected(&self) {
-        self.deliver(|delivering| {
-            delivering.last_value = None;
-            delivering.consumer.error(CaError::Disconnected)
-        });
+        self.deliver(|delivering| delivering.error(CaError::Disconnected));
     }
 
     fn is_gone(&self) -> bool {
@@ -839,8 +841,7 @@ pub(crate) struct SubscriptionRecord {
     pub server_addr: SocketAddr,
     /// the CA priority of the channel this subscription rides.
     /// Fixed at channel creation and preserved across reconnects (only
-    /// `server_addr` can change). `(server_addr, priority)` is the
-    /// circuit this subscription's flow control accounts against.
+    /// `server_addr` can change).
     pub priority: u8,
     pub sink: OwnedSink,
     /// Where its updates are read: the circuit its EVENT_ADD went out on,
@@ -895,13 +896,45 @@ pub(crate) struct SubscriptionRegistry {
 /// A positive cap (`camonitor -#N`) is clamped to the native element count
 /// (C `camonitor.c:169` `reqElems = reqElems > nElems ? nElems : reqElems`)
 /// and sent as a concrete non-zero count, so an over-large `-#` requests the
-/// native count rather than triggering autosize. Re-run on every connect
-/// against the fresh native count, exactly as C runs the clamp inside its
-/// connect handler.
+/// native count rather than triggering autosize. Run on the first connect and
+/// on one that finds another native type, as C `camonitor`'s connect handler
+/// does (`camonitor.c:141-180`).
 pub(crate) fn resolve_subscription_count(req_count: Option<u32>, element_count: u32) -> u32 {
     match req_count {
         Some(n) if n > 0 => n.min(element_count),
         _ => 0,
+    }
+}
+
+/// The type and count `ca_create_subscription` is given (C `netSubscription`
+/// `type` and `count`). The count is the caller's cap, never a wire count:
+/// each request resolves its own through [`Self::wire`] or
+/// [`Self::wire_cancel`], as C's do through `netSubscription::getCount`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SubscribeRequest {
+    data_type: u16,
+    count: u32,
+}
+
+impl SubscribeRequest {
+    /// Type and count of a request for this subscription's value: its
+    /// EVENT_ADD and its post-recovery READ_NOTIFY alike
+    /// (`tcpiiu.cpp:1572,1622`).
+    pub(crate) fn wire(self, element_count: u32, peer_minor: u16) -> CaResult<(u16, u32)> {
+        let count = crate::protocol::subscription_wire_count(
+            self.count,
+            element_count,
+            self.data_type,
+            peer_minor,
+        )?;
+        Ok((self.data_type, count))
+    }
+
+    /// Type and count of its EVENT_CANCEL (`tcpiiu.cpp:1659`).
+    pub(crate) fn wire_cancel(self, element_count: u32, peer_minor: u16) -> (u16, u32) {
+        let count =
+            crate::protocol::subscription_cancel_wire_count(self.count, element_count, peer_minor);
+        (self.data_type, count)
     }
 }
 
@@ -917,7 +950,7 @@ pub(crate) enum SubscribeType {
         enum_readback: super::EnumReadback,
         float_as_string: bool,
         req_count: Option<u32>,
-        chosen: Option<(u16, u32)>,
+        chosen: Option<SubscribeRequest>,
     },
     /// The caller's `ca_create_subscription(type, count, ...)`, kept across
     /// reconnects as libca's `netSubscription` keeps it.
@@ -942,14 +975,14 @@ impl SubscribeType {
         }
     }
 
-    /// The type and count `ca_create_subscription` is given (C
-    /// `netSubscription` `type` and `count`), `None` while a derived pair
-    /// waits for a connect. The wire count is resolved from it per request
-    /// (`netIO.h:241-251`).
-    pub(crate) fn request(&self) -> Option<(u16, u32)> {
+    /// `None` while a derived pair waits for a connect.
+    pub(crate) fn request(&self) -> Option<SubscribeRequest> {
         match *self {
             Self::Derived { chosen, .. } => chosen,
-            Self::Fixed { dbr_type, count } => Some((dbr_type.code(), count)),
+            Self::Fixed { dbr_type, count } => Some(SubscribeRequest {
+                data_type: dbr_type.code(),
+                count,
+            }),
         }
     }
 
@@ -961,7 +994,7 @@ impl SubscribeType {
         native_type: DbFieldType,
         element_count: u32,
         native_changed: bool,
-    ) -> (u16, u32) {
+    ) -> SubscribeRequest {
         match self {
             Self::Derived {
                 enum_readback,
@@ -972,18 +1005,19 @@ impl SubscribeType {
                 if native_changed {
                     *chosen = None;
                 }
-                *chosen.get_or_insert_with(|| {
-                    (
-                        super::subscription_readback_dbr(
-                            native_type,
-                            *enum_readback,
-                            *float_as_string,
-                        ),
-                        resolve_subscription_count(*req_count, element_count),
-                    )
+                *chosen.get_or_insert_with(|| SubscribeRequest {
+                    data_type: super::subscription_readback_dbr(
+                        native_type,
+                        *enum_readback,
+                        *float_as_string,
+                    ),
+                    count: resolve_subscription_count(*req_count, element_count),
                 })
             }
-            Self::Fixed { dbr_type, count } => (dbr_type.code(), *count),
+            Self::Fixed { dbr_type, count } => SubscribeRequest {
+                data_type: dbr_type.code(),
+                count: *count,
+            },
         }
     }
 }
@@ -1150,20 +1184,9 @@ impl SubscriptionRegistry {
                 // A redefined record re-derives a derived pair, the `-#`
                 // cap re-clamped to the new native count; without a native
                 // type change it stays locked to its first-connect value.
-                let (data_type, count) =
-                    rec.kind.connect(native_type, element_count, native_changed);
-                // `count` is C's `netSubscription::count`; the wire count is
-                // derived from it per request
-                // via `getCount(allow_zero = CA_V413(minor))`
-                // (`netIO.h:241-251`) and then bounded against what the
-                // circuit can carry (`tcpiiu.cpp:1574-1585`).
-                let wire_count = match crate::protocol::subscription_wire_count(
-                    count,
-                    element_count,
-                    data_type,
-                    peer_minor,
-                ) {
-                    Ok(c) => c,
+                let request = rec.kind.connect(native_type, element_count, native_changed);
+                let (data_type, count) = match request.wire(element_count, peer_minor) {
+                    Ok(wire) => wire,
                     Err(e) => {
                         // C `nciu::resubscribe` (`nciu.cpp:535-541`) catches
                         // the throw, logs "CAC: failed to send subscription
@@ -1183,7 +1206,7 @@ impl SubscriptionRegistry {
                 let _ = transport_tx.send(TransportCommand::Subscribe {
                     sid: new_sid,
                     data_type,
-                    count: wire_count,
+                    count,
                     subid: rec.subid,
                     mask: rec.mask,
                     server_addr,
@@ -1545,7 +1568,13 @@ mod tests {
         assert_eq!(restored, 1);
         assert_eq!(drained_type(&mut rx).1, 4);
         // The cached cap itself is untouched — only the wire count changed.
-        assert_eq!(reg.get(1).unwrap().kind.request(), Some((15, 0)));
+        assert_eq!(
+            reg.get(1).unwrap().kind.request(),
+            Some(SubscribeRequest {
+                data_type: 15,
+                count: 0
+            })
+        );
 
         // Same registry, reconnect onto a V413 peer: the 0 travels verbatim.
         reg.subscriptions.get_mut(&1).unwrap().needs_restore = true;
@@ -1586,7 +1615,13 @@ mod tests {
         );
         assert_eq!(restored, 1);
         assert_eq!(drained_type(&mut rx), (19, 4));
-        assert_eq!(reg.get(1).unwrap().kind.request(), Some((19, 99)));
+        assert_eq!(
+            reg.get(1).unwrap().kind.request(),
+            Some(SubscribeRequest {
+                data_type: 19,
+                count: 99
+            })
+        );
     }
 
     /// A subscription created with an explicit user-chosen type keeps
@@ -1963,31 +1998,22 @@ mod tests {
         );
     }
 
-    /// A server's `ECA_DISCONN` is a disconnect like the client's own: while
-    /// coalescing it is not replaced by the values after it.
+    /// A server's `ECA_DISCONN` in an event is neither queued nor put in the
+    /// place of the value held while coalescing.
     #[test]
-    fn a_server_disconnect_while_coalescing_follows_the_values_before_it() {
+    fn a_servers_disconn_status_leaves_the_queue_as_it_is() {
         let mut reg = SubscriptionRegistry::new();
-        let (tx, rx) = MonitorQueue::pair(2);
+        let (tx, rx) = MonitorQueue::pair(1);
         reg.add(slotted_record(tx));
-        for v in [1, 2, 3] {
-            post_long(&mut reg, v);
-        }
-
         reg.on_monitor_error(1, ECA_DISCONN);
-        for v in [4, 5] {
-            post_long(&mut reg, v);
-        }
+        assert!(rx.take_raw().is_none());
 
+        post_long(&mut reg, 1);
+        post_long(&mut reg, 2);
+        reg.on_monitor_error(1, ECA_DISCONN);
         assert_eq!(
             drain(&rx),
-            [
-                Ok(EpicsValue::Long(1)),
-                Ok(EpicsValue::Long(2)),
-                Ok(EpicsValue::Long(3)),
-                Err(ECA_DISCONN),
-                Ok(EpicsValue::Long(5)),
-            ]
+            [Ok(EpicsValue::Long(1)), Ok(EpicsValue::Long(2))]
         );
     }
 
@@ -2093,6 +2119,41 @@ mod tests {
                 Ok(EpicsValue::Long(10)),
                 Err(ECA_DISCONN),
                 Ok(EpicsValue::Long(11)),
+            ]
+        );
+    }
+
+    /// Revoked and restored read access: rsrv sends ECA_NORDACCESS, then the
+    /// current value again (`camessage.c:1117-1124`), often the one the
+    /// subscriber last had.
+    #[test]
+    fn the_first_update_after_an_error_passes_the_deadband() {
+        use epics_base_rs::error::eca::ECA_NORDACCESS;
+        const UNDECODABLE: u16 = 99;
+        let mut reg = SubscriptionRegistry::new();
+        let (tx, rx) = MonitorQueue::pair(8);
+        reg.add(deadband_record(1, Consumer::Handle(tx), 5.0));
+        post_long(&mut reg, 10);
+        reg.on_monitor_error(1, ECA_NORDACCESS);
+        post_long(&mut reg, 10);
+        assert!(matches!(
+            post_long(&mut reg, 14),
+            MonitorDeliveryOutcome::Filtered
+        ));
+        reg.on_monitor_data(1, UNDECODABLE, 1, &[0; 8]);
+        post_long(&mut reg, 14);
+
+        let seen: Vec<_> = std::iter::from_fn(|| rx.take_raw())
+            .map(|update| update.map(|s| s.value).ok())
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                Some(EpicsValue::Long(10)),
+                None,
+                Some(EpicsValue::Long(10)),
+                None,
+                Some(EpicsValue::Long(14)),
             ]
         );
     }
@@ -2272,13 +2333,15 @@ mod tests {
     /// finds the queue full is appended behind it.
     #[test]
     fn an_error_within_capacity_stays_ahead_of_later_values() {
+        use epics_base_rs::error::eca::ECA_GETFAIL;
+
         let mut reg = SubscriptionRegistry::new();
         let (tx, rx) = MonitorQueue::pair(2);
         reg.add(slotted_record(tx));
 
         post_long(&mut reg, 1);
         assert!(matches!(
-            reg.on_monitor_error(1, 192),
+            reg.on_monitor_error(1, ECA_GETFAIL),
             MonitorDeliveryOutcome::Delivered
         ));
         for v in [2, 3] {
@@ -2290,7 +2353,11 @@ mod tests {
 
         assert_eq!(
             drain(&rx),
-            [Ok(EpicsValue::Long(1)), Err(192), Ok(EpicsValue::Long(3))]
+            [
+                Ok(EpicsValue::Long(1)),
+                Err(ECA_GETFAIL),
+                Ok(EpicsValue::Long(3))
+            ]
         );
     }
 
@@ -2753,7 +2820,7 @@ mod tests {
                 cid: 100,
                 pv_name: "TEST:PV".into(),
                 priority: 0,
-                link: Link::Connected(DbFieldType::Double, CircuitIo::new()),
+                link: Link::connected(DbFieldType::Double, CircuitIo::new()),
                 sid: 7,
                 last_native: Some(DbFieldType::Double),
                 element_count: 1,

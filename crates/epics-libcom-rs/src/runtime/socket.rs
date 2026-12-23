@@ -148,6 +148,17 @@ pub fn tcp_listener(
     sys::tcp_listener(local, opts, backlog)
 }
 
+/// How many clients a server's listener asks the kernel to queue before it
+/// accepts them: as many as the kernel allows, which caps it (`somaxconn`).
+/// Past the queue a client can believe itself connected and never be served.
+pub const LISTEN_BACKLOG: i32 = i32::MAX;
+
+/// A server's listener on `local`: [`TcpListener::bind`] with
+/// [`LISTEN_BACKLOG`] for the queue, where std asks for 128.
+pub fn server_listener(local: SocketAddr) -> io::Result<TcpListener> {
+    sys::server_listener(local)
+}
+
 /// The setup call that failed before any `connect()`. C `connectIt` words each
 /// one differently (`drvAsynIPPort.c:443-523`), so the caller needs to know which.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,7 +592,9 @@ impl AcceptWaker {
                 SocketAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
             });
         }
-        sys::AcceptWaker::new(target).map(Self)
+        let mut local = target;
+        local.set_port(0);
+        sys::AcceptWaker::new(local, target).map(Self)
     }
 
     /// Dial the listener once, without waiting for the handshake.
@@ -1018,6 +1031,16 @@ mod sys {
         Ok(TcpListener::from(socket))
     }
 
+    pub(super) fn server_listener(local: SocketAddr) -> io::Result<TcpListener> {
+        // On Windows the option lets another program take the port, so std
+        // leaves it off there too.
+        let opts = SocketOptions {
+            reuse_address: cfg!(unix),
+            ..Default::default()
+        };
+        Ok(tcp_listener(local, opts, super::LISTEN_BACKLOG)?)
+    }
+
     pub(super) fn tcp_connect(
         remote: SocketAddr,
         local: Option<SocketAddr>,
@@ -1127,7 +1150,7 @@ mod sys {
     }
 
     impl AcceptWaker {
-        pub(super) fn new(target: SocketAddr) -> io::Result<Self> {
+        pub(super) fn new(local: SocketAddr, target: SocketAddr) -> io::Result<Self> {
             let socket = new_socket(
                 target.is_ipv6(),
                 socket2::Type::STREAM,
@@ -1139,7 +1162,7 @@ mod sys {
             // the listener's port the TIME_WAIT a FIN would leave on it.
             socket.set_linger(Some(Duration::ZERO))?;
             // Bound now, so the dial needs no ephemeral port later.
-            bind(&socket, SocketAddr::new(target.ip(), 0))?;
+            bind(&socket, local)?;
             Ok(Self { socket, target })
         }
 
@@ -1166,7 +1189,7 @@ mod sys {
     use super::{ConnectError, SetupError, SetupStep, SocketOptions, TcpConnectError};
     use std::io;
     use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6, TcpListener, TcpStream, UdpSocket};
-    use std::os::fd::{FromRawFd, IntoRawFd, RawFd};
+    use std::os::fd::{AsRawFd as _, FromRawFd, IntoRawFd, RawFd};
     use std::time::Duration;
 
     /// RTEMS takes C's `USE_BY` `gethostbyname` (osdSock.c:44-48); it has not
@@ -1367,6 +1390,17 @@ mod sys {
         Ok(unsafe { TcpListener::from_raw_fd(owned.into_raw()) })
     }
 
+    /// Through std, which binds IPv6 as well; a second `listen` sets the
+    /// queue of a socket that listens already.
+    pub(super) fn server_listener(local: SocketAddr) -> io::Result<TcpListener> {
+        let listener = TcpListener::bind(local)?;
+        // SAFETY: a valid listening socket, held by `listener`.
+        if unsafe { libc::listen(listener.as_raw_fd(), super::LISTEN_BACKLOG) } != 0 {
+            return Err(last_error());
+        }
+        Ok(listener)
+    }
+
     // This module's target set is exactly {rtems} — that is what
     // `epics_embedded_target` means. `connect_fd` below is RTEMS's blocking
     // connect, so a second embedded triple fails to compile *here*, at the
@@ -1501,7 +1535,7 @@ mod sys {
     }
 
     impl AcceptWaker {
-        pub(super) fn new(target: SocketAddr) -> io::Result<Self> {
+        pub(super) fn new(local: SocketAddr, target: SocketAddr) -> io::Result<Self> {
             let family = match target {
                 SocketAddr::V4(_) => libc::AF_INET,
                 SocketAddr::V6(_) => libc::AF_INET6,
@@ -1536,9 +1570,7 @@ mod sys {
             }
             // SAFETY: `with_sockaddr` passes an initialised address of the
             // length it gives.
-            with_sockaddr(SocketAddr::new(target.ip(), 0), |sa, len| unsafe {
-                libc::bind(fd.0, sa, len)
-            })?;
+            with_sockaddr(local, |sa, len| unsafe { libc::bind(fd.0, sa, len) })?;
             Ok(Self { fd, target })
         }
 
@@ -1982,6 +2014,46 @@ mod tests {
         assert_eq!(client.peer_addr().unwrap().port(), addr.port());
     }
 
+    /// Every connect up to the kernel's own cap completes while nothing
+    /// accepts, on both families.
+    // Linux only: the others cap the queue at 128 themselves.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn server_listener_queues_what_the_kernel_allows() {
+        let cap = std::fs::read_to_string("/proc/sys/net/core/somaxconn").unwrap();
+        let burst = cap.trim().parse::<usize>().unwrap().min(400);
+        for local in ["127.0.0.1:0", "[::1]:0"] {
+            let listener = match server_listener(local.parse().unwrap()) {
+                Err(e) if local.starts_with('[') => {
+                    eprintln!("no {local} here: {e}");
+                    continue;
+                }
+                bound => bound.unwrap(),
+            };
+            let addr = listener.local_addr().unwrap();
+            let queued: Vec<_> = (0..burst)
+                .map_while(|_| TcpStream::connect_timeout(&addr, fact_budget::FACT_BUDGET).ok())
+                .collect();
+            assert_eq!(queued.len(), burst, "{local}");
+        }
+    }
+
+    /// The options are std's: a port whose connections are in TIME_WAIT binds
+    /// again, one that is listened on does not.
+    #[test]
+    fn server_listener_takes_a_port_as_std_does() {
+        let listener = server_listener(localhost(0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = server_listener(addr).expect_err("bound twice");
+        assert!(crate::net::bind_falls_back(&held), "{held}");
+        let client = TcpStream::connect(addr).unwrap();
+        // This end closes first, so it is the one in TIME_WAIT.
+        drop(listener.accept().unwrap());
+        std::io::copy(&mut &client, &mut std::io::sink()).unwrap();
+        drop((client, listener));
+        server_listener(addr).expect("bind over TIME_WAIT");
+    }
+
     /// A connect to a port nothing listens on must fail rather than hang.
     #[test]
     fn tcp_connect_to_a_closed_port_fails() {
@@ -2305,6 +2377,25 @@ mod tests {
             let peer = woken_accept(listener, || waker.wake().expect("wake"));
             assert!(peer.ip().is_loopback(), "{wildcard}: woken from {peer}");
         }
+    }
+
+    /// Without its scope a link-local address names no interface, and nothing
+    /// binds or dials it.
+    #[test]
+    fn an_accept_waker_wakes_a_link_local_listener() {
+        let nics = crate::net::all_external().unwrap_or_default();
+        let Some(listener) = nics.into_iter().find_map(|nic| {
+            let ip = nic.v6.filter(std::net::Ipv6Addr::is_unicast_link_local)?;
+            TcpListener::bind(std::net::SocketAddrV6::new(ip, 0, 0, nic.index)).ok()
+        }) else {
+            crate::stderr_println!("skipped: this host has no link-local IPv6 address");
+            return;
+        };
+        let addr = listener.local_addr().unwrap();
+        let waker = AcceptWaker::new(addr).unwrap();
+        let mut peer = woken_accept(listener, || waker.wake().expect("wake"));
+        peer.set_port(addr.port());
+        assert_eq!(peer, addr);
     }
 
     /// A process out of descriptors cannot open the socket a stop would

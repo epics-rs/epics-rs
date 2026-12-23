@@ -1099,10 +1099,20 @@ pub fn snapshot_to_pv_structure(
 // PvStructure → EpicsValue extraction (for put path)
 // ---------------------------------------------------------------------------
 
+/// The leaf a put to an NTScalar, NTScalarArray or NTEnum writes, `value` or
+/// its `index`: `None` when the client sent none, whatever else it marked.
+pub(crate) fn sent_leaf(nt: &PvStructure) -> Option<&PvField> {
+    match nt.get_field("value")? {
+        PvField::Structure(value) => value.get_field("index"),
+        leaf => Some(leaf),
+    }
+}
+
 /// Extract the primary value from a PvStructure (for put operations).
 ///
 /// For NTScalar: extracts "value" scalar field.
-/// For NTEnum: extracts "value.index" as Enum.
+/// For NTEnum: extracts "value.index" as Enum, or as the number it is when no
+/// enum field can hold it.
 /// For NTScalarArray: extracts "value" array.
 pub fn pv_structure_to_epics(pv: &PvStructure) -> Option<EpicsValue> {
     let field = pv.get_field("value")?;
@@ -1114,13 +1124,13 @@ pub fn pv_structure_to_epics(pv: &PvStructure) -> Option<EpicsValue> {
         PvField::Structure(s) => {
             // NTEnum: value is a sub-structure with "index" field
             if let Some(PvField::Scalar(sv)) = s.get_field("index") {
-                let idx = crate::convert::scalar_to_epics(sv);
-                match idx {
-                    EpicsValue::Enum(v) => Some(EpicsValue::Enum(v)),
-                    other => Some(EpicsValue::Enum(
-                        other.to_f64().map(|f| f as u16).unwrap_or(0),
-                    )),
-                }
+                Some(
+                    crate::convert::scalar_to_epics_typed(
+                        sv,
+                        epics_base_rs::types::DbFieldType::Enum,
+                    )
+                    .unwrap_or_else(|_| crate::convert::scalar_to_epics(sv)),
+                )
             } else {
                 None
             }
@@ -2184,6 +2194,21 @@ mod tests {
         let pv = snapshot_to_nt_enum(&snap, 0);
         let back = pv_structure_to_epics(&pv).unwrap();
         assert_eq!(back, EpicsValue::Enum(2));
+    }
+
+    #[test]
+    fn an_index_no_enum_holds_keeps_its_value() {
+        let extract = |index: i32| {
+            let mut value = PvStructure::new("enum_t");
+            value.set("index", PvField::Scalar(ScalarValue::Int(index)));
+            let mut nt = PvStructure::new("epics:nt/NTEnum:1.0");
+            nt.set("value", PvField::Structure(value));
+            pv_structure_to_epics(&nt)
+        };
+        assert_eq!(extract(0), Some(EpicsValue::Enum(0)));
+        assert_eq!(extract(65535), Some(EpicsValue::Enum(65535)));
+        assert_eq!(extract(-1), Some(EpicsValue::Long(-1)));
+        assert_eq!(extract(65536), Some(EpicsValue::Long(65536)));
     }
 
     #[test]

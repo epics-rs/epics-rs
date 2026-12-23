@@ -30,9 +30,10 @@
 //! Per-rule enforcement is live: every PUT goes through
 //! `super::upstream::build_write_hook`, which calls [`AccessConfig::can_write`]
 //! with the ASG from `.pvlist`, the rule's ASL, and the (user, host)
-//! pair the CA server attaches to the WriteContext. Rejected puts
-//! return `ECA_NORDACCESS` to the client and are recorded in the
-//! putlog with outcome=DENIED.
+//! pair the CA server attaches to the WriteContext. The CA server
+//! answers a put the access hook grants no write `ECA_NOWTACCESS`
+//! itself; under `--putlog-all` the write hook refuses it instead, and
+//! records it in the putlog with outcome=DENIED.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -41,6 +42,7 @@ use arc_swap::ArcSwap;
 use epics_base_rs::runtime::task::{Reactor, TaskHandle};
 use epics_base_rs::server::access_security::{AccessLevel, AccessSecurityConfig, parse_acf};
 
+use super::pvlist::PvList;
 use crate::acf_inp::{InpClient, PolicyPublisher, spawn_inp_watcher};
 use crate::error::{BridgeError, BridgeResult};
 
@@ -99,7 +101,7 @@ impl AccessConfig {
 
     /// Load an `.access` file from disk.
     pub fn from_file(path: &Path) -> BridgeResult<Self> {
-        let content = std::fs::read(path)?;
+        let content = crate::error::read_file(path)?;
         Self::from_string(&content)
     }
 
@@ -253,10 +255,25 @@ impl Default for AccessConfig {
     }
 }
 
+/// The pvlist and the policy that took effect together: whatever is judged by
+/// the one is judged by the other.
+#[derive(Clone)]
+pub(super) struct Configuration {
+    pub(super) pvlist: Arc<PvList>,
+    /// The policy, live: [`AccessSlot::store`] replaces it in here.
+    pub(super) policy: Arc<ArcSwap<AccessConfig>>,
+}
+
 /// The gateway's live access policy: what every hook and report reads, and
 /// what its `INP*` watcher serves.
 pub struct AccessSlot {
-    current: ArcSwap<AccessConfig>,
+    /// [`Configuration::policy`] of the configuration served.
+    current: ArcSwap<ArcSwap<AccessConfig>>,
+    /// Held while a pvlist and its policy are stored or read as one.
+    pairing: parking_lot::Mutex<()>,
+    /// Held across a publication, so a later one waits instead of superseding
+    /// it, and the pvlist that came with it is not lost.
+    storing: tokio::sync::Mutex<()>,
     publisher: PolicyPublisher,
     /// Set by [`Self::serve_inputs`].
     changed: OnceLock<Arc<dyn Fn() + Send + Sync>>,
@@ -266,17 +283,19 @@ impl AccessSlot {
     pub fn new(config: AccessConfig) -> Self {
         Self {
             publisher: PolicyPublisher::new(config.policy().cloned()),
-            current: ArcSwap::from_pointee(config),
+            current: ArcSwap::from_pointee(ArcSwap::from_pointee(config)),
+            pairing: parking_lot::Mutex::new(()),
+            storing: tokio::sync::Mutex::new(()),
             changed: OnceLock::new(),
         }
     }
 
     pub fn load(&self) -> arc_swap::Guard<Arc<AccessConfig>> {
-        self.current.load()
+        self.current.load().load()
     }
 
     pub fn load_full(&self) -> Arc<AccessConfig> {
-        self.current.load_full()
+        self.current.load().load_full()
     }
 
     /// Replace the policy. The hooks keep the one it replaces until the new
@@ -284,15 +303,47 @@ impl AccessSlot {
     /// between `gateAs::reInitialize`'s `gateAsCaClear` and the end of its
     /// `gateAsCa`; then `changed` runs.
     pub async fn store(&self, config: AccessConfig) {
+        let _order = self.storing.lock().await;
         let policy = config.policy().cloned();
         let config = Arc::new(config);
         if self
             .publisher
-            .publish(policy, || self.current.store(config))
+            .publish(policy, || self.current.load().store(config))
             .await
             && let Some(changed) = self.changed.get()
         {
             changed();
+        }
+    }
+
+    /// Replace the policy as [`Self::store`] does and, in the same step, the
+    /// pvlist in `served` by `pvlist`. A PV judged by the [`Configuration`]
+    /// this replaces stays so until it is given the new one, so `changed` is
+    /// not run.
+    pub(super) async fn store_with(
+        &self,
+        config: AccessConfig,
+        served: &ArcSwap<PvList>,
+        pvlist: Arc<PvList>,
+    ) {
+        let _order = self.storing.lock().await;
+        let policy = config.policy().cloned();
+        let config = Arc::new(ArcSwap::from_pointee(config));
+        self.publisher
+            .publish(policy, || {
+                let _pair = self.pairing.lock();
+                self.current.store(config);
+                served.store(pvlist);
+            })
+            .await;
+    }
+
+    /// The pvlist in `served` with the policy it took effect with.
+    pub(super) fn paired(&self, served: &ArcSwap<PvList>) -> Configuration {
+        let _pair = self.pairing.lock();
+        Configuration {
+            pvlist: served.load_full(),
+            policy: self.current.load_full(),
         }
     }
 
@@ -330,6 +381,60 @@ impl AccessSlot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The pvlist served, of no rules, and one that is to replace it.
+    fn two_lists() -> (ArcSwap<PvList>, Arc<PvList>) {
+        (
+            ArcSwap::from_pointee(PvList::new()),
+            Arc::new(PvList::new()),
+        )
+    }
+
+    fn may_write(configuration: &Configuration) -> bool {
+        configuration.policy.load().can_write("G", 1, "u", "h")
+    }
+
+    /// What was judged by a pvlist and policy stays so when both are
+    /// replaced, and a policy replaced alone reaches it.
+    #[epics_base_rs::epics_test]
+    async fn a_configuration_changes_policy_only_with_its_own_pvlist() {
+        let slot = AccessSlot::new(AccessConfig::read_only());
+        let (served, new) = two_lists();
+        let before = slot.paired(&served);
+
+        slot.store_with(AccessConfig::allow_all(), &served, new.clone())
+            .await;
+        let after = slot.paired(&served);
+        assert!(Arc::ptr_eq(&after.pvlist, &new) && !Arc::ptr_eq(&before.pvlist, &new));
+        assert_eq!((may_write(&before), may_write(&after)), (false, true));
+
+        slot.store(AccessConfig::read_only()).await;
+        assert!(!may_write(&after));
+        assert!(Arc::ptr_eq(&slot.paired(&served).pvlist, &new));
+    }
+
+    /// A policy and pvlist whose inputs are still to be read change nothing,
+    /// and a policy stored meanwhile waits for them instead of taking the
+    /// pvlist's place.
+    #[epics_base_rs::epics_test]
+    async fn a_policy_stored_meanwhile_loses_no_pvlist() {
+        let slot = AccessSlot::new(AccessConfig::read_only());
+        let (served, new) = two_lists();
+        // Whose inputs are read once it is dropped.
+        let reading = slot.publisher.subscribe();
+        tokio::join!(
+            slot.store_with(AccessConfig::allow_all(), &served, new.clone()),
+            slot.store(AccessConfig::read_only()),
+            async {
+                let now = slot.paired(&served);
+                assert!(!Arc::ptr_eq(&now.pvlist, &new) && !may_write(&now));
+                drop(reading);
+            }
+        );
+        let now = slot.paired(&served);
+        assert!(Arc::ptr_eq(&now.pvlist, &new), "the pvlist is lost");
+        assert!(!may_write(&now), "the later policy is lost");
+    }
 
     #[test]
     fn allow_all_default() {

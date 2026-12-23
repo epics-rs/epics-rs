@@ -218,6 +218,35 @@ enum MarkedField<'a> {
     },
 }
 
+impl<'a> MarkedField<'a> {
+    /// Whether the marks of a part alone show its [`pvif::sent_leaf`] sent.
+    fn marks_its_leaf(&self, changed: &epics_pva_rs::proto::BitSet) -> bool {
+        let Self::Part { desc, bit, value } = self else {
+            return false;
+        };
+        let marked = |leaf| {
+            let at = desc.bit_for_path(leaf);
+            at.is_some_and(|at| changed.get(bit + at))
+        };
+        match (marked("value"), value) {
+            (true, PvField::Structure(nt)) => pvif::sent_leaf(nt).is_some(),
+            (true, _) => false,
+            (false, _) => marked("value.index"),
+        }
+    }
+
+    /// The field holding only what `changed` marks of it.
+    fn pruned(self, changed: &epics_pva_rs::proto::BitSet) -> Option<Cow<'a, PvField>> {
+        match self {
+            Self::Whole(field) => Some(field),
+            Self::Part { desc, bit, value } => {
+                epics_pva_rs::pvdata::encode::prune_to_marked(desc, changed, bit, value)
+                    .map(Cow::Owned)
+            }
+        }
+    }
+}
+
 impl<'a> PutValue<'a> {
     fn any_marked(self) -> bool {
         match self {
@@ -237,6 +266,22 @@ impl<'a> PutValue<'a> {
         }
     }
 
+    /// Whether the NT at `path` is marked without its [`pvif::sent_leaf`].
+    fn leaf_unsent(self, path: &[FieldNameComponent]) -> bool {
+        let field = match self {
+            Self::Present(value) => nested_field_at(value, path),
+            Self::Marked {
+                desc,
+                changed,
+                value,
+            } => match marked_field_at(desc, changed, 0, value, path) {
+                Some(field) if field.marks_its_leaf(changed) => None,
+                field => field.and_then(|field| field.pruned(changed)),
+            },
+        };
+        matches!(field.as_deref(), Some(PvField::Structure(nt)) if pvif::sent_leaf(nt).is_none())
+    }
+
     /// The field at `path` holding only what the client marked under it.
     fn field(self, path: &[FieldNameComponent]) -> Option<Cow<'a, PvField>> {
         match self {
@@ -245,13 +290,7 @@ impl<'a> PutValue<'a> {
                 desc,
                 changed,
                 value,
-            } => match marked_field_at(desc, changed, 0, value, path)? {
-                MarkedField::Whole(field) => Some(field),
-                MarkedField::Part { desc, bit, value } => {
-                    epics_pva_rs::pvdata::encode::prune_to_marked(desc, changed, bit, value)
-                        .map(Cow::Owned)
-                }
-            },
+            } => marked_field_at(desc, changed, 0, value, path)?.pruned(changed),
         }
     }
 }
@@ -998,6 +1037,11 @@ fn client_marked(value: PutValue<'_>, member: &MemberChannel) -> bool {
     }
 }
 
+/// Whether a marked scalar member came without the `value` it writes.
+fn value_unsent(value: PutValue<'_>, member: &MemberChannel) -> bool {
+    member.def.mapping == FieldMapping::Scalar && value.leaf_unsent(member.path())
+}
+
 /// pvxs `leafNode.isMarked(true, true)` for one member, as `putGroupField`
 /// sees it after `Field::findIn` (groupsource.cpp:554-556).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1005,9 +1049,11 @@ enum LeafMark {
     Unmarked,
     /// The client sent the leaf, a field under it, or a field above it.
     Client,
-    /// Marked only by an earlier member's `findIn`, which stores into every
-    /// struct array it walks (field.cpp:63-77): the leaf holds no client data.
-    FindIn,
+    /// Marked with nothing sent for the member to write: a scalar member
+    /// without its `value`, or a leaf only an earlier member's `findIn`
+    /// marked, which stores into every struct array it walks
+    /// (field.cpp:63-77).
+    Unsent,
 }
 
 /// A field of a group PUT value as pvxs stores it: every struct-array element
@@ -1065,12 +1111,16 @@ fn put_marks(channels: &[MemberChannel], value: PutValue<'_>, atomic: bool) -> P
             let mark = if !m.has_channel() {
                 LeafMark::Unmarked
             } else if client_marked(value, m) {
-                LeafMark::Client
+                if value_unsent(value, m) {
+                    LeafMark::Unsent
+                } else {
+                    LeafMark::Client
+                }
             } else if !walked.is_empty() && {
                 let leaf = ValueSite::of(path);
                 walked.iter().any(|mark| leaf.sees(mark))
             } {
-                LeafMark::FindIn
+                LeafMark::Unsent
             } else {
                 LeafMark::Unmarked
             };
@@ -1098,13 +1148,13 @@ fn member_put_action(m: &GroupMember, mark: LeafMark) -> MemberPutAction {
     let putable = m.put_order.is_some();
     let changing = marked && putable;
 
-    // A `FindIn` leaf carries no client data; pvxs would write the leaf's
-    // unsent default there, so it only post-processes here.
+    // pvxs would write the unsent default into some `Unsent` leaves; they
+    // only post-process here.
     if changing && mark == LeafMark::Client && m.mapping.is_client_writable() {
         MemberPutAction::Write
     } else if changing {
         // Marked, putable, but `IOCSource::put` writes nothing for this mapping
-        // (Meta), or nothing was sent for it (`FindIn`). C still runs the
+        // (Meta), or nothing was sent for it (`Unsent`). C still runs the
         // write-ACF gate and still post-processes.
         MemberPutAction::ProcessOnly { acf_checked: true }
     } else if m.mapping == FieldMapping::Proc {
@@ -1861,11 +1911,7 @@ impl GroupChannel {
                     // a malformed PUT.
                     return None;
                 };
-                match st.get_field("value")? {
-                    // NTEnum: the writable leaf is the index.
-                    PvField::Structure(inner) => inner.get_field("index"),
-                    leaf => Some(leaf),
-                }
+                pvif::sent_leaf(st)
             }
             FieldMapping::Meta
             | FieldMapping::Proc
@@ -3723,6 +3769,87 @@ mod tests {
         }
     }
 
+    /// Under every mark and layout, a member's leaf is unsent exactly when
+    /// the field read for it is a structure without one.
+    #[test]
+    fn a_leaf_is_unsent_as_the_field_read_lacks_it() {
+        use epics_pva_rs::proto::BitSet;
+        use epics_pva_rs::pvdata::encode::default_value_for;
+        use epics_pva_rs::pvdata::{ScalarType, ScalarValue};
+        let structure = |fields: Vec<(&str, FieldDesc)>| FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: fields
+                .into_iter()
+                .map(|(name, desc)| (name.to_string(), desc))
+                .collect::<Vec<_>>()
+                .into(),
+        };
+        let int = || FieldDesc::Scalar(ScalarType::Int);
+        let alarm = || structure(vec![("severity", int()), ("status", int())]);
+        let paths = ["m", "m.value", "m.alarm", "none"].map(parse_field_path);
+        for leaf in [
+            int(),
+            structure(vec![("index", int()), ("choices", int())]),
+            structure(vec![("choices", int())]),
+        ] {
+            let nt = structure(vec![("value", leaf), ("alarm", alarm())]);
+            for desc in [
+                structure(vec![("m", nt.clone())]),
+                structure(vec![("before", alarm()), ("m", nt)]),
+                structure(vec![("m", int())]),
+            ] {
+                let PvField::Structure(whole) = default_value_for(&desc) else {
+                    unreachable!()
+                };
+                let mut shapes = vec![whole.clone(), PvStructure::new("")];
+                if let Some(PvField::Structure(_)) = whole.get_field("m") {
+                    let mut edit = |edit: &dyn Fn(&mut PvStructure)| {
+                        let mut value = whole.clone();
+                        if let Some(PvField::Structure(m)) = value.get_field_mut("m") {
+                            edit(m);
+                        }
+                        shapes.push(value);
+                    };
+                    edit(&|m| m.fields.retain(|(name, _)| name != "value"));
+                    edit(&|m| m.fields.reverse());
+                    edit(&|m| {
+                        *m.get_field_mut("value").unwrap() = PvField::Scalar(ScalarValue::Int(3));
+                    });
+                    edit(&|m| {
+                        *m.get_field_mut("value").unwrap() =
+                            PvField::Structure(PvStructure::new(""));
+                    });
+                }
+                let bits = desc.total_bits();
+                for value in &shapes {
+                    for marks in 0u32..1 << bits {
+                        let mut changed = BitSet::new();
+                        (0..bits)
+                            .filter(|b| marks >> b & 1 == 1)
+                            .for_each(|b| changed.set(b));
+                        let view = PutValue::Marked {
+                            desc: &desc,
+                            changed: &changed,
+                            value,
+                        };
+                        for path in &paths {
+                            let read = view.field(path);
+                            let lacks = matches!(
+                                read.as_deref(),
+                                Some(PvField::Structure(nt)) if pvif::sent_leaf(nt).is_none()
+                            );
+                            assert_eq!(
+                                view.leaf_unsent(path),
+                                lacks,
+                                "{path:?} of {value:?} under marks {marks:#b}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// A delta laid out other than its type, as an in-process caller may
     /// hand one, is read by field name: a field missing is not marked
     /// unless its bit is, and then reads as its default.
@@ -5494,7 +5621,7 @@ mod tests {
         }
     }
 
-    // RTEMS-EXEC-MODEL-ALLOW(29): checked - these run and pass in the exec-backend
+    // RTEMS-EXEC-MODEL-ALLOW(30): checked - these run and pass in the exec-backend
     // suite.
     /// A group member
     /// mapped under `record.*` (e.g. `record.status`) must survive
@@ -6847,6 +6974,94 @@ mod tests {
                 assert_eq!(*v, 0.0)
             }
             other => panic!("member a: expected Double(0.0), got {other:?}"),
+        }
+    }
+
+    /// A scalar member marked only beside its `value`, or an NTEnum's only in
+    /// its `choices`, writes nothing and still processes; with the `value` of
+    /// another it writes that one alone.
+    #[tokio::test]
+    async fn a_scalar_member_without_its_value_only_processes() {
+        use epics_pva_rs::proto::BitSet;
+        use epics_pva_rs::pvdata::encode::default_value_for;
+        let text = r#"record(ao, "UV:a") { field(VAL, "5") }
+            record(bo, "UV:e") { field(VAL, "1") field(ZNAM, "OFF") field(ONAM, "ON") }
+            record(waveform, "UV:w") { field(FTVL, "DOUBLE") field(NELM, "4") }"#;
+        let def = super::super::group_config::parse_group_config(
+            r#"{"UV:G": {
+                "a": {"+type": "scalar", "+channel": "UV:a", "+putorder": 0},
+                "e": {"+type": "scalar", "+channel": "UV:e", "+putorder": 1},
+                "w": {"+type": "scalar", "+channel": "UV:w", "+putorder": 2}
+            }}"#,
+        )
+        .unwrap()
+        .pop()
+        .unwrap();
+        // The fields marked, and the values and processed records after.
+        type Case = (&'static [&'static str], [f64; 3], [bool; 3]);
+        let cases: [Case; 5] = [
+            (&["a.alarm.severity"], [5.0, 1.0, 2.0], [true, false, false]),
+            (&["e.value.choices"], [5.0, 1.0, 2.0], [false, true, false]),
+            (&["w.alarm"], [5.0, 1.0, 2.0], [false, false, true]),
+            (
+                &["a.alarm", "e.value"],
+                [5.0, 0.0, 2.0],
+                [true, true, false],
+            ),
+            (
+                &["a.value", "e.timeStamp"],
+                [0.0, 1.0, 2.0],
+                [true, true, false],
+            ),
+        ];
+        for atomic in [true, false] {
+            for (paths, values, processed) in cases {
+                let (db, _) = epics_base_rs::server::ioc_builder::IocBuilder::new()
+                    .db_string(text, &HashMap::new())
+                    .unwrap()
+                    .build()
+                    .await
+                    .unwrap();
+                let elements = epics_base_rs::types::EpicsValue::DoubleArray(vec![1.0, 2.0].into());
+                db.put_pv("UV:w", elements).await.unwrap();
+                let channel = GroupChannel::new(db.clone(), def.clone());
+                let desc = super::super::provider::Channel::get_field(&channel)
+                    .await
+                    .unwrap();
+                let PvField::Structure(delta) = default_value_for(&desc) else {
+                    panic!("a group is a structure");
+                };
+                let mut changed = BitSet::new();
+                for path in paths {
+                    changed.set(desc.bit_for_path(path).unwrap());
+                }
+                let put = PutValue::Marked {
+                    desc: &desc,
+                    changed: &changed,
+                    value: &delta,
+                };
+                let opts = super::super::channel::PutOptions {
+                    process: super::super::channel::ProcessMode::Force,
+                    ..Default::default()
+                };
+                channel
+                    .put_value(put, opts, Some(atomic), &RemoteLog::default())
+                    .await
+                    .unwrap_or_else(|e| panic!("{paths:?}, atomic {atomic}: {e}"));
+                let read = |record: &str| {
+                    let rec = db.get_record(record).unwrap();
+                    let rec = rec.read();
+                    let value = rec.resolve_field("VAL").unwrap();
+                    let time = rec.common.time.unix_secs() > 700_000_000;
+                    match record {
+                        "UV:w" => (value.count() as f64, time),
+                        _ => (value.to_f64().unwrap(), time),
+                    }
+                };
+                let after = ["UV:a", "UV:e", "UV:w"].map(read);
+                assert_eq!(after.map(|r| r.0), values, "{paths:?}, atomic {atomic}");
+                assert_eq!(after.map(|r| r.1), processed, "{paths:?}, atomic {atomic}");
+            }
         }
     }
 

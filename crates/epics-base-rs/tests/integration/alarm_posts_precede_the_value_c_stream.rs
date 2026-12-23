@@ -168,7 +168,7 @@ async fn softioc_pin(case: &str) {
         // softIoc's caput reached an idle record: the refusal case's first
         // cycle had run out its 0.1 s ODLY.
         idle(&db, rec).await;
-        db.put_record_field_from_ca(rec, field, EpicsValue::String(value.into()))
+        db.put_record_field_from_ca_no_notify(rec, field, EpicsValue::String(value.into()))
             .await
             .unwrap();
     }

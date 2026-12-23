@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::io::{BufRead, Write};
 
-use crate::runtime::log::{StagedStderr, write_whole};
+use crate::runtime::log::{Dropped, StagedLine, StagedStderr, queued_lines_first, write_whole};
 
 thread_local! {
     static STDIN: RefCell<Option<Box<dyn BufRead>>> = const { RefCell::new(None) };
@@ -66,7 +66,27 @@ pub fn with_stdin<R>(f: impl FnOnce(&mut dyn BufRead) -> R) -> R {
 /// C `epicsGetStdout`: the thread's stdout, else the process's.
 pub fn with_stdout<R>(f: impl FnOnce(&mut dyn Write) -> R) -> R {
     on_thread(&STDOUT, |w: &mut (dyn Write + 'static)| f(w))
-        .unwrap_or_else(|f| f(&mut std::io::stdout()))
+        .unwrap_or_else(|f| f(&mut ProcessStdout))
+}
+
+/// The process's stdout, for a shell: what a thread that may block writes to
+/// it follows the log lines raised before, which errlog's worker writes.
+pub struct ProcessStdout;
+
+impl Write for ProcessStdout {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        queued_lines_first();
+        std::io::stdout().write(buf)
+    }
+
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        queued_lines_first();
+        std::io::stdout().write_all(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::stdout().flush()
+    }
 }
 
 /// C `epicsGetStderr`: the thread's stderr, else the process's.
@@ -103,6 +123,54 @@ pub fn stdout_whole(args: std::fmt::Arguments<'_>) {
 /// C `printf("%s", bytes)`: raw bytes to the thread's stdout.
 pub fn stdout_bytes(bytes: &[u8]) {
     let _ = with_stdout(|out| out.write_all(bytes));
+}
+
+/// [`stdout_bytes`] for a tool that prints until it is stopped: once nobody
+/// reads its stdout any more (`camonitor PV | head -1`) the process exits 0.
+pub fn stdout_bytes_or_exit(bytes: &[u8]) {
+    if let Err(e) = with_stdout(|out| out.write_all(bytes))
+        && e.kind() == std::io::ErrorKind::BrokenPipe
+    {
+        std::process::exit(0);
+    }
+}
+
+/// [`stdout_print!`](crate::stdout_print!)'s body. Through `print!`, so a
+/// test harness still captures it.
+#[doc(hidden)]
+pub fn process_stdout_whole(args: std::fmt::Arguments<'_>) {
+    let staged = StagedLine::of(args);
+    #[expect(
+        clippy::print_stdout,
+        reason = "the one `print!` an IOC keeps: its argument drops a failed write"
+    )]
+    {
+        std::print!("{}", Dropped(&String::from_utf8_lossy(staged.bytes())));
+    }
+}
+
+/// `print!` for an IOC, which outlives its terminal: text for a terminal or
+/// a pipe that is gone is dropped, where `print!` panics. It goes to the
+/// process's stdout, past an iocsh redirect, as a plain C `printf` does.
+#[macro_export]
+macro_rules! stdout_print {
+    ($($arg:tt)*) => {
+        $crate::runtime::stdio::process_stdout_whole(::core::format_args!($($arg)*))
+    };
+}
+
+/// [`stdout_print!`](crate::stdout_print!) with a newline.
+#[macro_export]
+macro_rules! stdout_println {
+    () => {
+        $crate::runtime::stdio::process_stdout_whole(::core::format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::runtime::stdio::process_stdout_whole(::core::format_args!(
+            "{}\n",
+            ::core::format_args!($($arg)*)
+        ))
+    };
 }
 
 /// C `printf` in a file that includes `epicsStdio.h`: to the thread's stdout.

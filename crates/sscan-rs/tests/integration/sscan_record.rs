@@ -86,7 +86,9 @@ async fn connected(db: &PvDatabase, scan: &str, fields: &[&str]) {
 
 /// `dbPutField(scan.field, v)`: the put, and the pass `pp(TRUE)` asks for.
 async fn put_field(db: &PvDatabase, scan: &str, field: &str, v: EpicsValue) {
-    db.put_record_field_from_ca(scan, field, v).await.unwrap();
+    db.put_record_field_from_ca_no_notify(scan, field, v)
+        .await
+        .unwrap();
 }
 
 async fn start(db: &PvDatabase, scan: &str) {

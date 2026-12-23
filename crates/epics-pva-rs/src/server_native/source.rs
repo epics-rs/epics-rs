@@ -4,14 +4,18 @@
 //! public surface.
 
 use epics_base_rs::types::RecordName;
+use futures_util::FutureExt;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
 
+use super::update_queue::{QueueBudget, held_bytes};
 use crate::proto::{MessageType, Status};
+use crate::pv_request::PvRequest;
 use crate::pvdata::flat::FlatValue;
 use crate::pvdata::{FieldDesc, NoConvert, PvField, PvStructure, RpcReply, ScalarValue, convert};
+use crate::server_native::shared_pv::SealQueue;
 pub use epics_base_rs::server::access_security::{AccessChecked, AccessGate};
 pub use epics_base_rs::server::database::ProcessMode;
 
@@ -35,7 +39,7 @@ pub struct RemoteLogMessage {
 /// A source records a diagnostic while it serves an operation; the wire
 /// layer drains this sink once the source call returns and emits one
 /// IOID-tagged `CMD_MESSAGE` Warning/Fatal frame per message *before*
-/// that operation's reply (see `tcp.rs` `flush_remote_log`). This is the
+/// that operation's reply (see `tcp.rs` `message_frames`). This is the
 /// only path by which a source can talk to the client outside the
 /// operation's own status/value — pvxs's IOC source layer uses it for
 /// "present but unusable option" diagnostics that do NOT change the
@@ -117,7 +121,7 @@ pub struct ChannelContext {
     /// where the request was consumed for masking) or when the wire
     /// decoder could not parse it. Sources that don't need per-op options
     /// can ignore the field.
-    pub pv_request: Option<Arc<PvField>>,
+    pub pv_request: Option<PvRequest>,
     /// pvxs `RemoteLogger` for this operation ([`RemoteLog`]). A source
     /// records "present but unusable option" diagnostics here; the wire
     /// layer drains them and emits IOID-tagged `CMD_MESSAGE` frames
@@ -158,6 +162,8 @@ pub fn put_denied(checked: &AccessChecked, ctx: &ChannelContext) -> OpError {
 pub struct PutOptions {
     pub process: ProcessMode,
     /// If true, block until record processing completes (uses put_notify).
+    /// A blocking put without a value waits for the record and does not
+    /// process it.
     pub block: bool,
 }
 
@@ -171,13 +177,10 @@ impl Default for PutOptions {
 }
 
 /// What a record channel's PUT does to the record, decided once for every
-/// IOC source as pvxs `SingleSource::onPut` decides it
-/// (`singlesource.cpp:347-383`): a blocking put whose `value` is unmarked is
-/// `processRequest`, which neither writes nor processes (`dbNotify.c:233-252`);
-/// a non-blocking one whose unmarked `value` is a numeric array writes
-/// nothing (`putArray` of a null array) and still post-processes; any other
-/// put writes `value`, its type default when unmarked
-/// (`iocsource.cpp:589-591`).
+/// IOC source: a value the client did not send is never written, and the
+/// record then processes as the options ask, as in pvxs 1.5.4
+/// (`iocsource.cpp:589`). A blocking put without a value is `processRequest`,
+/// which waits for the record and does not process it (`dbNotify.c:233-252`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordPutKind {
     Write,
@@ -186,23 +189,15 @@ pub enum RecordPutKind {
 }
 
 impl RecordPutKind {
-    /// `desc` is the channel's type; `value_marked` whether the client
-    /// marked its `value`.
-    pub fn decide(desc: &FieldDesc, value_marked: bool, opts: &PutOptions) -> Self {
-        let numeric_array = match desc {
-            FieldDesc::Structure { fields, .. } => fields.iter().any(|(n, d)| {
-                n == "value"
-                    && matches!(d, FieldDesc::ScalarArray(t) if *t != crate::pvdata::ScalarType::String)
-            }),
-            _ => false,
-        };
+    /// `value_sent` is whether the client marked the leaf that is written:
+    /// `value`, or an NTEnum's `value.index`.
+    pub fn decide(value_sent: bool, opts: &PutOptions) -> Self {
         // `forceProcessing == False` clears `doWait` (`singlesource.cpp:349-351`).
-        if opts.block && opts.process != ProcessMode::Inhibit && !value_marked {
-            Self::Nothing
-        } else if !opts.block && !value_marked && numeric_array {
-            Self::PostProcess
-        } else {
-            Self::Write
+        let waits = opts.block && opts.process != ProcessMode::Inhibit;
+        match (value_sent, waits) {
+            (true, _) => Self::Write,
+            (false, true) => Self::Nothing,
+            (false, false) => Self::PostProcess,
         }
     }
 }
@@ -722,6 +717,12 @@ pub enum OpErrorKind {
     Failed,
 }
 
+impl From<epics_base_rs::error::DbStatus> for OpError {
+    fn from(status: epics_base_rs::error::DbStatus) -> Self {
+        Self::failed(status.text())
+    }
+}
+
 impl OpError {
     /// An access-control / policy refusal (`Denied` bucket).
     pub fn denied(message: impl Into<String>) -> Self {
@@ -887,13 +888,41 @@ pub struct ChannelControl(Arc<ChannelControlInner>);
 struct ChannelControlInner {
     sid: u32,
     close: mpsc::UnboundedSender<ChannelControl>,
+    monitors: Mutex<ChannelMonitors>,
+}
+
+/// What [`ChannelControl::close`] ends at the source's call, ahead of the
+/// connection destroying the channel.
+enum ChannelMonitors {
+    /// The channel's monitors.
+    Open(Vec<Weak<dyn SealQueue>>),
+    /// Ended by [`ChannelControl::close_when_answered`].
+    Answering,
+    Closed,
 }
 
 impl ChannelControl {
     /// Channel `sid` of a connection that takes its [`Self::close`]
     /// requests from `close`.
     pub fn new(sid: u32, close: mpsc::UnboundedSender<ChannelControl>) -> Self {
-        Self(Arc::new(ChannelControlInner { sid, close }))
+        Self(Arc::new(ChannelControlInner {
+            sid,
+            close,
+            monitors: Mutex::new(ChannelMonitors::Open(Vec::new())),
+        }))
+    }
+
+    /// The source opened a monitor on the channel, which `queue` ends.
+    /// On a channel closed before that there is nothing to end: the server
+    /// drops the monitor with its INIT.
+    pub(crate) fn adopt_monitor(&self, queue: Arc<dyn SealQueue>) {
+        let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        if let ChannelMonitors::Open(queues) = &mut *monitors {
+            if queues.len() == queues.capacity() {
+                queues.retain(|q| q.strong_count() > 0);
+            }
+            queues.push(Arc::downgrade(&queue));
+        }
     }
 
     /// The channel's server id on its connection.
@@ -905,8 +934,62 @@ impl ChannelControl {
     /// `DESTROY_CHANNEL`, as pvxs `ServerChannelControl::close`
     /// (`serverchan.cpp:130-157`); a no-op once the channel or its
     /// connection has closed.
+    ///
+    /// The channel's monitors take nothing more from here on: a source that
+    /// drops them next has not ended their streams, so the client sees a
+    /// disconnect and searches for the name again. Close a name's channels
+    /// before serving it with another type: an operation the source opens
+    /// after its channel closed is dropped unanswered, and the client gets the
+    /// new type on the channel it connects next.
     pub fn close(&self) {
+        self.end(ChannelMonitors::Closed);
+    }
+
+    /// [`Self::close`], put off until each PUT and RPC running on the channel
+    /// has its answer queued to the client, which would send an unanswered one
+    /// again on its next channel. The channel's monitors end now and it takes
+    /// no new operation; its DESTROY_CHANNEL waits for as long as the source
+    /// takes to answer, unless [`Self::close`] is called meanwhile.
+    pub fn close_when_answered(&self) {
+        self.end(ChannelMonitors::Answering);
+    }
+
+    fn end(&self, to: ChannelMonitors) {
+        let mut monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        match (&*monitors, &to) {
+            (ChannelMonitors::Open(queues), _) => {
+                for queue in queues.iter().filter_map(Weak::upgrade) {
+                    queue.seal();
+                }
+            }
+            (ChannelMonitors::Answering, ChannelMonitors::Closed) => {}
+            _ => return,
+        }
+        *monitors = to;
         let _ = self.0.close.send(self.clone());
+    }
+
+    /// Whether the source ended the channel, by [`Self::close`] or
+    /// [`Self::close_when_answered`]: its DESTROY_CHANNEL is due or sent.
+    pub(crate) fn is_closed(&self) -> bool {
+        let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        !matches!(*monitors, ChannelMonitors::Open(_))
+    }
+
+    /// Whether the channel's DESTROY_CHANNEL waits for its answers.
+    pub(crate) fn is_answering(&self) -> bool {
+        let monitors = self.0.monitors.lock().unwrap_or_else(|e| e.into_inner());
+        matches!(*monitors, ChannelMonitors::Answering)
+    }
+
+    /// Whether the channel's DESTROY_CHANNEL is what ends its operations, so
+    /// that none of them is told of an error: a client takes an error as the
+    /// last word, and asks again after a destroyed channel.
+    pub(crate) fn ends_ops(&self) -> bool {
+        match *self.0.monitors.lock().unwrap_or_else(|e| e.into_inner()) {
+            ChannelMonitors::Open(_) | ChannelMonitors::Answering => false,
+            ChannelMonitors::Closed => true,
+        }
     }
 }
 
@@ -1154,9 +1237,9 @@ pub trait ChannelSource: Send + Sync + 'static {
         self.has_pv(name)
     }
 
-    /// Credential-aware [`Self::get_introspection`], called at
-    /// CREATE_CHANNEL and GET_FIELD time with the downstream connection's
-    /// [`ChannelContext`].
+    /// Credential-aware [`Self::get_introspection`], called with the
+    /// downstream connection's [`ChannelContext`] when the first operation or
+    /// GET_FIELD on a channel needs its type.
     ///
     /// descriptor discovery for a credentialed downstream
     /// peer must open/refresh upstream state under that peer's identity,
@@ -1185,12 +1268,14 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// regardless of open state (`sharedpv.cpp:478-488`) — which is why a
     /// pvxs client gets its channel and then simply waits.
     ///
-    /// The default resolves immediately, so a source whose descriptor is
-    /// decided at channel creation — the IOC database, a gateway —
-    /// refuses exactly as before: `None` here is "never", not "not yet".
-    /// Only a source that can publish later (a [`SharedPV`](crate::server_native::SharedPV))
-    /// overrides it, and the wait is cancelled by dropping the future,
-    /// which is all pvxs's `conn->onClose` erase amounts to.
+    /// `None` here is "never", not "not yet": the operation is refused, which
+    /// ends it for good at the client. A source that bounds
+    /// [`Self::get_introspection_checked`] in time, or that can publish later
+    /// (a [`SharedPV`](crate::server_native::SharedPV)), overrides this and
+    /// waits. The default resolves immediately, for a source whose
+    /// descriptor is decided at channel creation, as the IOC database's is.
+    /// The wait is cancelled by dropping the future, which is all pvxs's
+    /// `conn->onClose` erase amounts to.
     fn await_introspection(
         &self,
         name: &[u8],
@@ -1209,19 +1294,22 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// `onSubscribe` callbacks into the `ServerChan`
     /// (`serverchan.cpp:295-322`, `serverchan.cpp:70-112`); a later
     /// `Server::removeSource` does not rewrite callbacks already
-    /// installed on existing channels (`src/server.cpp:100-112`). A
-    /// terminal/leaf source IS its own owner, so the default returns
-    /// `None` and the caller binds the top-level source itself.
+    /// installed on existing channels (`src/server.cpp:100-112`).
+    ///
+    /// This is the only lookup CREATE_CHANNEL makes: `None` means that nothing
+    /// here serves `name`, and refuses the channel. The default is for a source
+    /// that serves its own names, and asks [`Self::has_pv_checked`].
     /// [`CompositeSource`](crate::server_native::CompositeSource)
     /// overrides this to return the matched inner source (descending
     /// through nested composites to the leaf), so a live channel never
     /// silently changes owner when the registry is mutated.
     fn resolve_owner(
         &self,
-        _name: &[u8],
-        _ctx: ChannelContext,
-    ) -> impl std::future::Future<Output = Option<DynSource>> + Send {
-        async { None }
+        name: &[u8],
+        ctx: ChannelContext,
+    ) -> impl std::future::Future<Output = Option<ChannelOwner>> + Send {
+        let served = self.has_pv_checked(name, ctx);
+        async move { served.await.then_some(ChannelOwner::Itself) }
     }
 
     /// Source-supplied contextual info to attach to a channel at
@@ -1390,7 +1478,8 @@ pub trait ChannelSource: Send + Sync + 'static {
         }
     }
 
-    /// Apply a PUT.
+    /// Apply a PUT. `value` lacks the fields the client did not send when
+    /// this PV's value cannot be read ([`Self::put_delta_checked`]).
     fn put_value(
         &self,
         name: &[u8],
@@ -1428,6 +1517,10 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// PV (two writers read the same prior; the second write drops
     /// the first's disjoint fields).
     ///
+    /// A PV whose value cannot be read has nothing to merge with: the value
+    /// handed on then holds the marked fields alone, so a field that is
+    /// missing from it was not sent.
+    ///
     /// The default impl forwards to [`Self::put_value_checked`] (not
     /// the ctx-less `put_value`) so credential-aware sources — the
     /// pva-gateway routes PUTs through a per-`(account, method)`
@@ -1454,6 +1547,7 @@ pub trait ChannelSource: Send + Sync + 'static {
         delta: &PvField,
         ctx: ChannelContext,
     ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
+        use crate::pvdata::encode::{fill_unmarked_from_prior, prune_to_marked};
         async move {
             // Default (non-atomic) merge for sources without a
             // contained merge primitive. Single-client correct.
@@ -1463,25 +1557,28 @@ pub trait ChannelSource: Send + Sync + 'static {
             // through the ctx-less `get_value` would let an
             // access-controlled or credential-routed source resolve
             // the prior under an anonymous/default context — a denied
-            // or differently-resolved read then collapses to
-            // `None => delta`, treating the sparse data-phase value as
-            // a full value and replacing unmarked leaves with type
-            // defaults. Route the prior read through
+            // or differently-resolved read then loses the unmarked leaves.
+            // Route the prior read through
             // `get_value_checked` with a clone of the same `checked`
             // token and `ctx`, so credential-aware sources merge under
             // their own identity. `put_value_checked` below still
             // enforces the WRITE gate.
-            let merged = match self.get_value_checked(checked.clone(), ctx.clone()).await {
-                Some(prior) => crate::pvdata::encode::fill_unmarked_from_prior(
-                    &desc,
-                    &changed,
-                    0,
-                    delta.clone(),
-                    &prior,
-                ),
-                None => delta.clone(),
+            let prior = self.get_value_checked(checked.clone(), ctx.clone()).await;
+            let value = match &prior {
+                Some(prior) => {
+                    let delta = delta.clone();
+                    fill_unmarked_from_prior(&desc, &changed, 0, delta, prior)
+                }
+                None => {
+                    prune_to_marked(&desc, &changed, 0, delta).unwrap_or_else(|| match &*desc {
+                        FieldDesc::Structure { struct_id, .. } => {
+                            PvField::Structure(PvStructure::new(struct_id))
+                        }
+                        _ => PvField::Null,
+                    })
+                }
             };
-            self.put_value_checked(checked, merged, ctx).await
+            self.put_value_checked(checked, value, ctx).await
         }
     }
 
@@ -1681,10 +1778,14 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// (server-equivalent) and treats the source's
     /// [`Self::subscribe_checked_opts_marked`] stream as updates-only —
     /// correct for every source whose subscription does not itself
-    /// replay the current value. A source that must capture the seed
-    /// atomically with subscriber registration (the PVA gateway's shared
-    /// upstream-monitor `snapshot`) overrides this to return both from
-    /// one critical section.
+    /// replay the current value. It reads after it subscribes, and an
+    /// update the stream already holds once the read is taken is folded
+    /// into the seed, not delivered after it: the client's first value is
+    /// the newest of them, and it sees none of them on its own. A read that
+    /// returns `None` leaves them queued and seeds nothing. A source that
+    /// must capture the seed atomically with subscriber registration (the
+    /// PVA gateway's shared upstream-monitor `snapshot`) overrides this to
+    /// return both from one critical section.
     ///
     /// The server opens the subscription at the op's INIT and answers the
     /// INIT with how it went, as a pvxs `onSubscribe` does through
@@ -1704,13 +1805,12 @@ pub trait ChannelSource: Send + Sync + 'static {
             else {
                 return Ok(None);
             };
-            let initial = self.read_checked(checked, ctx).await;
-            Ok(Some(SubscriptionSeed {
-                initial,
+            let read = self.read_checked(checked, ctx).await;
+            Ok(Some(SubscriptionSeed::read_after(
                 updates,
-                on_start: None,
-                rights: RightsChanges::Polled,
-            }))
+                read,
+                SourceRead::fold,
+            )))
         }
     }
 
@@ -1718,7 +1818,8 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// a decoded [`SourceRead`] seed (the server encodes the START frame
     /// through the regular path even on the raw path) plus the raw
     /// update stream. Default seeds via [`Self::read_checked`] and
-    /// delegates the stream to [`Self::subscribe_raw_checked_opts`].
+    /// delegates the stream to [`Self::subscribe_raw_checked_opts`], folding
+    /// what it holds by then into the seed as [`Self::subscribe_seeded`] does.
     /// `Ok(None)` is a source with no raw path, for which the server opens
     /// [`Self::subscribe_seeded`] instead; `Err` refuses the op's INIT.
     fn subscribe_raw_seeded(
@@ -1734,13 +1835,15 @@ pub trait ChannelSource: Send + Sync + 'static {
             else {
                 return Ok(None);
             };
-            let initial = self.read_checked(checked, ctx).await;
-            Ok(Some(SubscriptionSeed {
-                initial,
+            let intro = self
+                .get_introspection_checked(checked.pv_name(), ctx.clone())
+                .await;
+            let read = self.read_checked(checked, ctx).await;
+            Ok(Some(SubscriptionSeed::read_after(
                 updates,
-                on_start: None,
-                rights: RightsChanges::Polled,
-            }))
+                read,
+                |read, event| read.fold_raw(event, intro.as_ref()),
+            )))
         }
     }
 
@@ -1790,14 +1893,7 @@ pub trait ChannelSource: Send + Sync + 'static {
         }
     }
 
-    /// Notify the source that the per-connection monitor outbox for
-    /// `name` just crossed UP through its high watermark. Producers
-    /// can throttle their post() rate in response. Default impl is
-    /// a no-op; [`crate::server_native::shared_pv::SharedSource`]
-    /// overrides to fire the per-PV `on_high_mark` callback.
-    /// Mirrors pvxs `MonitorControlOp::onHighMark`.
-    ///
-    /// a downstream monitor op crossed a pipeline-window
+    /// A downstream monitor op of `name` crossed a pipeline-window
     /// watermark (`ev.kind`: [`WatermarkKind::Pause`] on the LOW edge,
     /// [`WatermarkKind::Resume`] on the HIGH edge) or its subscriber task
     /// ended ([`WatermarkKind::Withdraw`]). Default no-op;
@@ -1879,9 +1975,27 @@ pub trait ChannelSource: Send + Sync + 'static {
         let _ = (name, ctx, channel);
     }
 
+    /// An operation of `channel` is about to reach this source: a GET, a PUT
+    /// or its readback, an RPC, or the open of a MONITOR or a PUT, its access
+    /// checked just before under `ctx`. A source that has to end the channel
+    /// before it serves another operation there, as a name it now serves from
+    /// elsewhere, ends it here with [`ChannelControl::close_when_answered`]:
+    /// the operation is then dropped unanswered, and the client sends it again
+    /// on the channel it connects next. Default impl ignores it.
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &ChannelControl,
+    ) {
+        let _ = (name, ctx, channel);
+    }
+
     /// Register the server's [`ChannelInvalidator`] with this source. The
     /// server creates one per `PvaServer` and hands
-    /// it here before accepting connections. A source that can invalidate a
+    /// it here before accepting connections, or when the source is added to a
+    /// running server. A source served by several servers is handed one of
+    /// each. A source that can invalidate a
     /// channel out-of-band keeps the handle and `publish`es the PV name of
     /// every channel that must be force-disconnected; each per-connection
     /// task holds a receiver and, for a name it currently serves, tears that
@@ -2213,6 +2327,15 @@ impl crate::server_native::shared_pv::SquashTail for MonitorUpdate {
     fn is_rights_change(&self) -> bool {
         self.rights_changed
     }
+
+    fn queued_bytes(&self) -> usize {
+        let paths = |set: &[String]| size_of_val(set) + set.iter().map(String::len).sum::<usize>();
+        let marked = match &self.marked {
+            Some(Marks::Owned(set)) => paths(set),
+            Some(Marks::Shared(_)) | None => 0,
+        };
+        size_of_val(self) + held_bytes(&self.value) + marked + paths(&self.overrun)
+    }
 }
 
 /// A value the server is about to FRAME with a changed-bitset — a GET
@@ -2261,6 +2384,72 @@ impl ReadMarks {
 }
 
 impl SourceRead {
+    /// Take on `update`, a post no older than this read. Hands back one that
+    /// has no value in this read's type.
+    pub(crate) fn fold(&mut self, update: MonitorUpdate) -> Option<MonitorUpdate> {
+        if update.type_changed {
+            return Some(update);
+        }
+        if !update.rights_changed {
+            self.value = update.value.into_owned();
+            self.mark(update.marked.map(Marks::into_vec));
+        }
+        None
+    }
+
+    /// [`Self::fold`] for a raw body, which holds only the fields it marks;
+    /// `intro` reads one that carries no introspection of its own. Hands back
+    /// a malformed body too, for the server's malformed-raw policy.
+    fn fold_raw(
+        &mut self,
+        event: RawMonitorEvent,
+        intro: Option<&FieldDesc>,
+    ) -> Option<RawMonitorEvent> {
+        use crate::proto::BitSet;
+        if event.rights_changed {
+            return None;
+        }
+        if event.type_changed {
+            return Some(event);
+        }
+        let mut body = std::io::Cursor::new(&event.body_bytes[..]);
+        let mut apply = || {
+            let intro = event.intro.as_deref().or(intro)?;
+            let changed = BitSet::decode(&mut body, event.byte_order).ok()?;
+            crate::pvdata::encode::decode_pv_field_with_bitset_into(
+                &mut self.value,
+                intro,
+                &changed,
+                0,
+                &mut body,
+                event.byte_order,
+                &mut crate::pvdata::encode::TypeCache::new(),
+            )
+            .ok()?;
+            BitSet::decode(&mut body, event.byte_order).ok()?;
+            Some(
+                (!changed.get(0))
+                    .then(|| crate::pvdata::encode::changed_bitset_paths(intro, &changed)),
+            )
+        };
+        match apply() {
+            Some(marked) => {
+                self.mark(marked);
+                None
+            }
+            None => Some(event),
+        }
+    }
+
+    /// Mark `newer` too; `None`, on either side, is every leaf.
+    fn mark(&mut self, newer: Option<Vec<String>>) {
+        self.marked = self.marked.take().zip(newer).map(|(marked, newer)| {
+            let mut paths = marked.into_paths();
+            union_paths(&mut paths, &newer);
+            ReadMarks::Paths(paths)
+        });
+    }
+
     /// A read whose marked leaves the source declares explicitly.
     pub fn marked(value: PvField, marked: Vec<String>) -> Self {
         Self {
@@ -2469,9 +2658,32 @@ impl PlainMonitor {
 
     fn drain_bound(&self) -> Option<usize> {
         match &self.0 {
-            PlainMonitorKind::Channel(rx) => Some(rx.len()),
             PlainMonitorKind::Ring(_) => None,
-            PlainMonitorKind::Upstream(up) => Some(up.held()),
+            _ => Some(self.queued()),
+        }
+    }
+
+    fn sealer(&self) -> Option<Arc<dyn SealQueue>> {
+        match &self.0 {
+            PlainMonitorKind::Ring(ring) => Some(ring.sealer()),
+            PlainMonitorKind::Upstream(up) => Some(up.sealed.clone()),
+            PlainMonitorKind::Channel(_) => None,
+        }
+    }
+
+    fn close(&mut self) {
+        match &mut self.0 {
+            PlainMonitorKind::Channel(rx) => rx.close(),
+            PlainMonitorKind::Upstream(up) => up.close(),
+            PlainMonitorKind::Ring(_) => {}
+        }
+    }
+
+    fn queued(&self) -> usize {
+        match &self.0 {
+            PlainMonitorKind::Channel(rx) => rx.len(),
+            PlainMonitorKind::Ring(ring) => ring.queued(),
+            PlainMonitorKind::Upstream(up) => up.held(),
         }
     }
 
@@ -2479,6 +2691,12 @@ impl PlainMonitor {
         match &self.0 {
             PlainMonitorKind::Ring(ring) => ring.poll_holds(cx),
             PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => false,
+        }
+    }
+
+    fn charge_to(&self, budget: &Arc<QueueBudget>) {
+        if let PlainMonitorKind::Ring(ring) = &self.0 {
+            ring.charge_to(budget);
         }
     }
 
@@ -2550,6 +2768,33 @@ impl<T> MonitorStream<T> {
         }
     }
 
+    /// What closes the op's own queue when the op ends; a stream the server
+    /// drains is closed by its reader ([`Self::close`]), and what an
+    /// [`UpstreamMonitor`] has here only keeps the end of its subscription
+    /// from being the end of the monitor.
+    pub(crate) fn sealer(&self) -> Option<Arc<dyn SealQueue>>
+    where
+        T: Send + 'static,
+    {
+        match self {
+            Self::Ring(ring) => Some(ring.sealer()),
+            Self::Mapped { inner, .. } => inner.sealer(),
+            Self::Upstream(up) => Some(up.sealed.clone()),
+            Self::Channel(_) => None,
+        }
+    }
+
+    /// Take nothing more into a stream the server drains, so its drain ends.
+    /// What it holds still comes. A ring's op does this ([`Self::sealer`]).
+    pub(crate) fn close(&mut self) {
+        match self {
+            Self::Channel(rx) => rx.close(),
+            Self::Upstream(up) => up.close(),
+            Self::Mapped { inner, .. } => inner.close(),
+            Self::Ring(_) => {}
+        }
+    }
+
     /// Whether the producer has closed, so what is queued is all that will
     /// come. `false` when the stream cannot tell before it drains.
     pub(crate) fn producer_done(&self) -> bool {
@@ -2568,10 +2813,19 @@ impl<T> MonitorStream<T> {
     /// producer outrunning the drain cannot keep the pass from its send.
     pub(crate) fn drain_bound(&self) -> Option<usize> {
         match self {
-            Self::Channel(rx) => Some(rx.len()),
             Self::Ring(_) => None,
-            Self::Upstream(up) => Some(up.held()),
             Self::Mapped { inner, .. } => inner.drain_bound(),
+            _ => Some(self.queued()),
+        }
+    }
+
+    /// The updates this stream holds now.
+    fn queued(&self) -> usize {
+        match self {
+            Self::Channel(rx) => rx.len(),
+            Self::Ring(ring) => ring.queued(),
+            Self::Upstream(up) => up.held(),
+            Self::Mapped { inner, .. } => inner.queued(),
         }
     }
 
@@ -2606,6 +2860,20 @@ impl<T> MonitorStream<T> {
         }
     }
 
+    /// Have a [`MonitorStream::Ring`], the op's queue, count what it holds
+    /// against the connection's `budget`. What the server drains out of
+    /// another stream it counts in its own queue.
+    pub(crate) fn charge_to(&self, budget: &Arc<QueueBudget>)
+    where
+        T: crate::server_native::shared_pv::SquashTail,
+    {
+        match self {
+            Self::Ring(ring) => ring.charge_to(budget),
+            Self::Mapped { inner, .. } => inner.charge_to(budget),
+            Self::Channel(_) | Self::Upstream(_) => {}
+        }
+    }
+
     /// Post the connect-time `seed` as the op's first, into the op's queue:
     /// pvxs's initial post takes one of its `queueSize` slots
     /// (`servermon.cpp:273`). A ring is the op's queue and takes the seed at
@@ -2628,6 +2896,24 @@ impl<T> MonitorStream<T> {
             _ => return Err(seed),
         }
         Ok(())
+    }
+}
+
+impl MonitorStream<RawMonitorEvent> {
+    /// [`Self::seat_first`] for a seed the server keeps, not encoded yet: a
+    /// ring holds its slot until [`Self::release_first`].
+    pub(crate) fn hold_first(&self) {
+        if let Self::Ring(ring) = self {
+            ring.hold_first();
+        }
+    }
+
+    /// What a ring folded into the seed [`Self::hold_first`] seated.
+    pub(crate) fn release_first(&self) -> Option<RawMonitorEvent> {
+        match self {
+            Self::Ring(ring) => ring.release_first(),
+            _ => None,
+        }
     }
 }
 
@@ -2700,6 +2986,27 @@ pub struct UpstreamMonitor<T> {
     upstream: UpstreamSub<T>,
     /// Connect-time value delivered before the subscription's own events.
     seed: Option<T>,
+    /// Once closed, the subscription's events still to hand out.
+    left: Option<usize>,
+    sealed: Arc<Sealed>,
+}
+
+/// Set once the channel of an [`UpstreamMonitor`] closed. The monitor has no
+/// end from then on: its subscription ends next, with the PV, and its reader
+/// stops it, and neither is the source finishing it.
+#[derive(Default)]
+struct Sealed(std::sync::atomic::AtomicBool);
+
+impl SealQueue for Sealed {
+    fn seal(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Sealed {
+    fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// A subscription's transform. `None` = this event marks nothing and is
@@ -2745,6 +3052,8 @@ impl<T> UpstreamMonitor<T> {
         Self {
             upstream: UpstreamSub::Db(sub, Box::new(map)),
             seed: None,
+            left: None,
+            sealed: Default::default(),
         }
     }
 
@@ -2756,6 +3065,8 @@ impl<T> UpstreamMonitor<T> {
         Self {
             upstream: UpstreamSub::Pv(sub, Box::new(map)),
             seed: None,
+            left: None,
+            sealed: Default::default(),
         }
     }
 
@@ -2767,41 +3078,79 @@ impl<T> UpstreamMonitor<T> {
 
     /// The seed still to hand out and the events queued behind it.
     fn held(&self) -> usize {
-        usize::from(self.seed.is_some())
-            + match &self.upstream {
-                UpstreamSub::Db(s, _) => s.npend(),
-                UpstreamSub::Pv(s, _) => s.npend(),
+        let queued = self.queued();
+        usize::from(self.seed.is_some()) + self.left.map_or(queued, |left| left.min(queued))
+    }
+
+    fn queued(&self) -> usize {
+        match &self.upstream {
+            UpstreamSub::Db(s, _) => s.npend(),
+            UpstreamSub::Pv(s, _) => s.npend(),
+        }
+    }
+
+    /// Hand out what is queued now and then end. The subscription goes on
+    /// queueing until it is dropped.
+    fn close(&mut self) {
+        if self.left.is_none() {
+            self.left = Some(self.queued());
+        }
+    }
+
+    /// Count off the next event; `false` when a closed subscription has none
+    /// left.
+    fn next_is_due(&mut self) -> bool {
+        match &mut self.left {
+            Some(0) => false,
+            Some(left) => {
+                *left -= 1;
+                true
             }
+            None => true,
+        }
     }
 
     async fn recv(&mut self) -> Option<T> {
         if let Some(v) = self.seed.take() {
             return Some(v);
         }
-        loop {
+        while self.next_is_due() {
             let mapped = match &mut self.upstream {
-                UpstreamSub::Db(s, map) => map(s.recv_event().await?),
-                UpstreamSub::Pv(s, map) => map(s.recv_snapshot().await?),
+                UpstreamSub::Db(s, map) => s.recv_event().await.map(map),
+                UpstreamSub::Pv(s, map) => s.recv_snapshot().await.map(map),
             };
-            if let Some(v) = mapped {
-                return Some(v);
+            match mapped {
+                Some(Some(v)) => return Some(v),
+                Some(None) => {}
+                None => break,
             }
         }
+        if self.sealed.is_set() {
+            return std::future::pending().await;
+        }
+        None
     }
 
     fn try_recv(&mut self) -> Result<T, TryRecvError> {
         if let Some(v) = self.seed.take() {
             return Ok(v);
         }
-        loop {
+        while self.next_is_due() {
             let mapped = match &mut self.upstream {
-                UpstreamSub::Db(s, map) => map(s.try_recv_event().map_err(from_queue_err)?),
-                UpstreamSub::Pv(s, map) => map(s.try_recv_snapshot().map_err(from_queue_err)?),
+                UpstreamSub::Db(s, map) => s.try_recv_event().map(map),
+                UpstreamSub::Pv(s, map) => s.try_recv_snapshot().map(map),
             };
-            if let Some(v) = mapped {
-                return Ok(v);
+            match mapped.map_err(from_queue_err) {
+                Ok(Some(v)) => return Ok(v),
+                Ok(None) => {}
+                Err(TryRecvError::Empty) => return Err(TryRecvError::Empty),
+                Err(TryRecvError::Disconnected) => break,
             }
         }
+        Err(match self.sealed.is_set() {
+            true => TryRecvError::Empty,
+            false => TryRecvError::Disconnected,
+        })
     }
 }
 
@@ -2893,6 +3242,10 @@ impl crate::server_native::shared_pv::SquashTail for RawMonitorEvent {
     fn is_rights_change(&self) -> bool {
         self.rights_changed
     }
+
+    fn queued_bytes(&self) -> usize {
+        size_of_val(self) + self.body_bytes.len()
+    }
 }
 
 /// The single MONITOR seeding contract for [`ChannelSource`]. A
@@ -2941,6 +3294,40 @@ pub struct SubscriptionSeed<T> {
     /// How the subscription learns of a change to the source's access
     /// rights.
     pub rights: RightsChanges,
+}
+
+impl<T> SubscriptionSeed<T> {
+    /// The seed of `updates`, a subscription registered before `read` was
+    /// taken. A post it already holds is one `read` saw or a newer one, so
+    /// each is folded into the seed and none may follow it. One that `fold`
+    /// hands back is the end of the stream. Without a `read` the posts stay
+    /// queued: none of them passed its access check.
+    pub(crate) fn read_after(
+        mut updates: MonitorStream<T>,
+        read: Option<SourceRead>,
+        fold: impl Fn(&mut SourceRead, T) -> Option<T>,
+    ) -> Self {
+        let mut initial = read;
+        if let Some(seed) = &mut initial {
+            for _ in 0..updates.queued() {
+                let Ok(update) = updates.try_recv() else {
+                    break;
+                };
+                if let Some(last) = fold(seed, update) {
+                    let (tx, rx) = mpsc::channel(1);
+                    let _ = tx.try_send(last);
+                    (initial, updates) = (None, MonitorStream::Channel(rx));
+                    break;
+                }
+            }
+        }
+        Self {
+            initial,
+            updates,
+            on_start: None,
+            rights: RightsChanges::Polled,
+        }
+    }
 }
 
 /// A source's answer to a MONITOR's subscription open
@@ -3008,6 +3395,25 @@ impl std::fmt::Debug for MonitorGate {
 /// `Arc<MySource>` directly; this is mainly for the runtime internals.
 pub type DynSource = Arc<dyn ChannelSourceObj>;
 
+/// Who serves a channel, as [`ChannelSource::resolve_owner`] answers it.
+#[derive(Clone)]
+pub enum ChannelOwner {
+    /// The source that was asked.
+    Itself,
+    /// A source behind the one that was asked.
+    Source(DynSource),
+}
+
+impl ChannelOwner {
+    /// The owning source, where `asked` gave this answer.
+    pub fn of(self, asked: DynSource) -> DynSource {
+        match self {
+            Self::Itself => asked,
+            Self::Source(owner) => owner,
+        }
+    }
+}
+
 /// One `(order, name)` entry of pvxs's `Server` source map and the source
 /// added under it.
 #[derive(Clone)]
@@ -3027,33 +3433,94 @@ pub struct SourceShow {
     pub nested: bool,
 }
 
-/// Run one synchronous source lifecycle callback, containing a panic in it.
+/// Ask source `T` one thing, containing a panic in it: `None` is a source that
+/// gave no answer.
 ///
-/// INVARIANT: a panic out of user source code MUST NOT reach the connection
-/// state machine. pvxs learned this the hard way — a throw from `onSubscribe`,
-/// `onStart`, `onCancel` or `onClose` reached `ConnBase::bevRead`, which
-/// `reset()`s the circuit and so drops every *other* channel on that
-/// connection; and a throw escaping `ServerOp::cleanup` left the op short of
-/// `Dead`, which `~ServerOp` then asserts on (pvxs `cfcdff4`, `serverchan.cpp`
-/// / `serverconn.cpp` / `servermon.cpp`). Panicking is strictly worse here than
-/// throwing is there: two of the port's call sites run inside a `Drop`
-/// (`MonitorStartControl::drop`, the connection-teardown `channels.drain()`
-/// loop), where an unwind is either an immediate process abort or a silent loss
-/// of every remaining channel's close notification.
+/// INVARIANT: a panic out of user source code MUST NOT reach the server, which
+/// serves other sources and other channels beside this one. It answers as the
+/// source that says no: it does not claim the name, has no such channel, type
+/// or registry. pvxs lets a throw from `onSubscribe`, `onStart`, `onCancel` or
+/// `onClose` reach `ConnBase::bevRead`, which `reset()`s the circuit under
+/// every other channel on it, or escape `ServerOp::cleanup` short of `Dead`,
+/// which `~ServerOp` asserts on (pvxs `cfcdff4`, `serverchan.cpp` /
+/// `serverconn.cpp` / `servermon.cpp`). Here two of the notifications run
+/// inside a `Drop`, where an unwind aborts the process or loses every remaining
+/// channel's close.
 ///
-/// OWNER: this function, reached only through the [`ChannelSourceObj`] blanket
-/// forwarders below. The server holds every source as [`DynSource`], so the
-/// vtable is the *only* way it can enter user code — which makes the
-/// containment structural rather than a rule each call site has to remember.
-/// No call site in `server_native` wraps these callbacks itself.
-fn contain_callback_panic(what: &str, name: &[u8], f: impl FnOnce()) {
-    if epics_base_rs::runtime::background::facility::contain(std::panic::AssertUnwindSafe(f))
-        .is_err()
-    {
-        // pvxs logs and carries on (`log_err_printf(connsetup, ...)`); the
-        // transition the callback was reporting has already been committed by
-        // the caller, so there is nothing to roll back.
-        tracing::error!(pv = %String::from_utf8_lossy(name), "source {what} panicked; connection continues");
+/// OWNER: this function and [`contained_future`], reached only through the
+/// [`ChannelSourceObj`] forwarders below. The server holds every source as
+/// [`DynSource`], so that vtable is the only way into user code, and no caller
+/// contains these itself. The methods an operation runs (its access check, its
+/// open, read, write, call and subscription) are not contained there: their
+/// panic is that operation's error, which `catch_handler_panic` makes of it.
+fn contained<T: ?Sized, R>(what: &'static str, name: &[u8], f: impl FnOnce() -> R) -> Option<R> {
+    epics_base_rs::runtime::background::facility::contain(std::panic::AssertUnwindSafe(f))
+        .inspect_err(|_| PANICS.report(std::any::type_name::<T>(), what, name))
+        .ok()
+}
+
+/// [`contained`] for a question the source answers with a future: `fut` makes
+/// the source's future as well as polling it, since a method may panic before
+/// it returns one.
+fn contained_future<'a, T: ?Sized, R: Default>(
+    what: &'static str,
+    name: &'a [u8],
+    fut: impl std::future::Future<Output = R> + Send + 'a,
+) -> impl std::future::Future<Output = R> + Send + 'a {
+    epics_base_rs::runtime::background::facility::contain_future(std::panic::AssertUnwindSafe(fut))
+        .map(move |answer| {
+            answer
+                .inspect_err(|_| PANICS.report(std::any::type_name::<T>(), what, name))
+                .unwrap_or_default()
+        })
+}
+
+static PANICS: std::sync::LazyLock<PanicLog> = std::sync::LazyLock::new(PanicLog::default);
+
+/// What a source panicking in one method has logged. A client repeats a SEARCH
+/// many times a second, so a method that panics each time logs one line per
+/// [`Self::EVERY`], with the count it left out.
+#[derive(Default)]
+struct PanicLog {
+    /// Per source type and method, so no larger than the program.
+    seen: parking_lot::Mutex<
+        std::collections::HashMap<(&'static str, &'static str), (std::time::Instant, u64)>,
+    >,
+}
+
+impl PanicLog {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// How many panics of `source` in `what` have gone unlogged, when the one
+    /// at `now` is to be logged.
+    fn admit(
+        &self,
+        source: &'static str,
+        what: &'static str,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        let mut seen = self.seen.lock();
+        let Some((last, unlogged)) = seen.get_mut(&(source, what)) else {
+            seen.insert((source, what), (now, 0));
+            return Some(0);
+        };
+        if now.duration_since(*last) < Self::EVERY {
+            *unlogged += 1;
+            return None;
+        }
+        *last = now;
+        Some(std::mem::take(unlogged))
+    }
+
+    fn report(&self, source: &'static str, what: &'static str, name: &[u8]) {
+        if let Some(unlogged) = self.admit(source, what, std::time::Instant::now()) {
+            tracing::error!(
+                source,
+                pv = %String::from_utf8_lossy(name),
+                unlogged,
+                "source panicked in {what}; the server goes on without its answer"
+            );
+        }
     }
 }
 
@@ -3104,7 +3571,7 @@ pub trait ChannelSourceObj: Send + Sync {
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DynSource>> + Send + 'a>>;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<ChannelOwner>> + Send + 'a>>;
     /// dyn forwarder for the channel's source-supplied report info.
     fn channel_report_info<'a>(
         &'a self,
@@ -3289,6 +3756,7 @@ pub trait ChannelSourceObj: Send + Sync {
     fn notify_monitor_start(&self, name: &[u8], ctx: &ChannelContext, start: bool);
     fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
     fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
+    fn notify_channel_operation(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl);
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator);
     fn monitor_watermarks<'a>(
         &'a self,
@@ -3298,52 +3766,72 @@ pub trait ChannelSourceObj: Send + Sync {
 
 impl<T: ChannelSource + 'static> ChannelSourceObj for T {
     fn list_pvs(&self) -> Vec<RecordName> {
-        <Self as ChannelSource>::list_pvs(self)
+        contained::<T, _>("list_pvs", b"", || <Self as ChannelSource>::list_pvs(self))
+            .unwrap_or_default()
     }
     fn has_pv<'a>(
         &'a self,
         name: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::has_pv(self, name))
+        Box::pin(contained_future::<T, _>("has_pv", name, async move {
+            <Self as ChannelSource>::has_pv(self, name).await
+        }))
     }
     fn searchable<'a>(
         &'a self,
         name: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::searchable(self, name))
+        Box::pin(contained_future::<T, _>("searchable", name, async move {
+            <Self as ChannelSource>::searchable(self, name).await
+        }))
     }
     fn searchable_from<'a>(
         &'a self,
         name: &'a [u8],
         requester: SocketAddr,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::searchable_from(
-            self, name, requester,
+        Box::pin(contained_future::<T, _>(
+            "searchable_from",
+            name,
+            async move { <Self as ChannelSource>::searchable_from(self, name, requester).await },
         ))
     }
     fn claims(&self, name: &[u8], search: &crate::server_native::SearchContext<'_>) -> bool {
-        <Self as ChannelSource>::claims(self, name, search)
+        contained::<T, _>("claims", name, || {
+            <Self as ChannelSource>::claims(self, name, search)
+        })
+        .unwrap_or_default()
     }
     fn get_introspection<'a>(
         &'a self,
         name: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FieldDesc>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::get_introspection(self, name))
+        Box::pin(contained_future::<T, _>(
+            "get_introspection",
+            name,
+            async move { <Self as ChannelSource>::get_introspection(self, name).await },
+        ))
     }
     fn has_pv_checked<'a>(
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::has_pv_checked(self, name, ctx))
+        Box::pin(contained_future::<T, _>(
+            "has_pv_checked",
+            name,
+            async move { <Self as ChannelSource>::has_pv_checked(self, name, ctx).await },
+        ))
     }
     fn get_introspection_checked<'a>(
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FieldDesc>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::get_introspection_checked(
-            self, name, ctx,
+        Box::pin(contained_future::<T, _>(
+            "get_introspection_checked",
+            name,
+            async move { <Self as ChannelSource>::get_introspection_checked(self, name, ctx).await },
         ))
     }
     fn await_introspection<'a>(
@@ -3351,24 +3839,33 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<FieldDesc>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::await_introspection(
-            self, name, ctx,
+        Box::pin(contained_future::<T, _>(
+            "await_introspection",
+            name,
+            async move { <Self as ChannelSource>::await_introspection(self, name, ctx).await },
         ))
     }
     fn resolve_owner<'a>(
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<DynSource>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::resolve_owner(self, name, ctx))
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<ChannelOwner>> + Send + 'a>>
+    {
+        Box::pin(contained_future::<T, _>(
+            "resolve_owner",
+            name,
+            async move { <Self as ChannelSource>::resolve_owner(self, name, ctx).await },
+        ))
     }
     fn channel_report_info<'a>(
         &'a self,
         name: &'a [u8],
         ctx: ChannelContext,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::channel_report_info(
-            self, name, ctx,
+        Box::pin(contained_future::<T, _>(
+            "channel_report_info",
+            name,
+            async move { <Self as ChannelSource>::channel_report_info(self, name, ctx).await },
         ))
     }
     fn get_value<'a>(
@@ -3416,13 +3913,25 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         <Self as ChannelSource>::access(self)
     }
     fn beacon_change(&self) -> u64 {
-        <Self as ChannelSource>::beacon_change(self)
+        contained::<T, _>("beacon_change", b"", || {
+            <Self as ChannelSource>::beacon_change(self)
+        })
+        .unwrap_or_default()
     }
     fn registry_entries(&self) -> Option<Vec<RegistryEntry>> {
-        <Self as ChannelSource>::registry_entries(self)
+        contained::<T, _>("registry_entries", b"", || {
+            <Self as ChannelSource>::registry_entries(self)
+        })
+        .flatten()
     }
     fn show(&self) -> SourceShow {
-        <Self as ChannelSource>::show(self)
+        contained::<T, _>("show", b"", || <Self as ChannelSource>::show(self)).unwrap_or(
+            SourceShow {
+                kind: "Source",
+                names: Vec::new(),
+                nested: true,
+            },
+        )
     }
     fn revalidate_read<'a>(
         &'a self,
@@ -3477,7 +3986,9 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         &'a self,
         name: &'a [u8],
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
-        Box::pin(<Self as ChannelSource>::is_writable(self, name))
+        Box::pin(contained_future::<T, _>("is_writable", name, async move {
+            <Self as ChannelSource>::is_writable(self, name).await
+        }))
     }
     fn check_monitor_request<'a>(
         &'a self,
@@ -3616,27 +4127,39 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
         ))
     }
     fn notify_watermark(&self, name: &[u8], ctx: &ChannelContext, ev: WatermarkEvent) {
-        contain_callback_panic("notify_watermark", name, || {
+        contained::<T, _>("notify_watermark", name, || {
             <Self as ChannelSource>::notify_watermark(self, name, ctx, ev)
         });
     }
     fn notify_monitor_start(&self, name: &[u8], ctx: &ChannelContext, start: bool) {
-        contain_callback_panic("notify_monitor_start", name, || {
+        contained::<T, _>("notify_monitor_start", name, || {
             <Self as ChannelSource>::notify_monitor_start(self, name, ctx, start)
         });
     }
     fn notify_channel_open(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
-        contain_callback_panic("notify_channel_open", name, || {
+        contained::<T, _>("notify_channel_open", name, || {
             <Self as ChannelSource>::notify_channel_open(self, name, ctx, channel)
         });
     }
     fn notify_channel_close(&self, name: &[u8], ctx: &ChannelContext, channel: &ChannelControl) {
-        contain_callback_panic("notify_channel_close", name, || {
+        contained::<T, _>("notify_channel_close", name, || {
             <Self as ChannelSource>::notify_channel_close(self, name, ctx, channel)
         });
     }
+    fn notify_channel_operation(
+        &self,
+        name: &[u8],
+        ctx: &ChannelContext,
+        channel: &ChannelControl,
+    ) {
+        contained::<T, _>("notify_channel_operation", name, || {
+            <Self as ChannelSource>::notify_channel_operation(self, name, ctx, channel)
+        });
+    }
     fn set_channel_invalidator(&self, invalidator: ChannelInvalidator) {
-        <Self as ChannelSource>::set_channel_invalidator(self, invalidator);
+        contained::<T, _>("set_channel_invalidator", b"", || {
+            <Self as ChannelSource>::set_channel_invalidator(self, invalidator)
+        });
     }
     fn monitor_watermarks<'a>(
         &'a self,
@@ -3651,6 +4174,37 @@ impl<T: ChannelSource + 'static> ChannelSourceObj for T {
 mod tests {
     use super::*;
     use crate::server_native::shared_pv::{MonitorRing, SquashTail};
+
+    /// Closing a stream fed by a subscription keeps the seed and what was
+    /// queued, and takes nothing posted after it.
+    #[epics_macros_rs::epics_test]
+    async fn a_closed_upstream_ends_after_what_it_held() {
+        use epics_base_rs::server::pv::{ProcessVariable, PvSubscription};
+        use epics_base_rs::types::EpicsValue;
+        for queued in [false, true] {
+            let pv = Arc::new(ProcessVariable::new("dut", EpicsValue::Long(0)));
+            let sub = PvSubscription::subscribe(pv.clone()).await.expect("sub");
+            let mut stream = MonitorStream::Upstream(
+                UpstreamMonitor::from_pv(sub, |snap| match snap.value {
+                    EpicsValue::Long(v) => Some(v),
+                    _ => None,
+                })
+                .with_seed(-1),
+            );
+            if queued {
+                pv.set(EpicsValue::Long(1))
+                    .expect("a value of the PV's type");
+            }
+            stream.close();
+            pv.set(EpicsValue::Long(2))
+                .expect("a value of the PV's type");
+            let mut got = Vec::new();
+            while let Some(v) = stream.recv().await {
+                got.push(v);
+            }
+            assert_eq!(got, if queued { vec![-1, 1] } else { vec![-1] });
+        }
+    }
 
     /// Boundary, one case per lifecycle callback: every synchronous
     /// notification a source can override is contained at the
@@ -3707,6 +4261,18 @@ mod tests {
                 self.seen.lock().expect("seen").push("notify_channel_close");
                 panic!("notify_channel_close");
             }
+            fn notify_channel_operation(
+                &self,
+                _n: &[u8],
+                _c: &ChannelContext,
+                _ch: &ChannelControl,
+            ) {
+                self.seen
+                    .lock()
+                    .expect("seen")
+                    .push("notify_channel_operation");
+                panic!("notify_channel_operation");
+            }
         }
 
         let src = Arc::new(PanickyLifecycle::default());
@@ -3727,6 +4293,7 @@ mod tests {
         let channel = ChannelControl::new(1, mpsc::unbounded_channel().0);
         // Each call must return; reaching the line after it IS the assertion.
         dyn_src.notify_channel_open(b"dut", &ctx, &channel);
+        dyn_src.notify_channel_operation(b"dut", &ctx, &channel);
         dyn_src.notify_monitor_start(b"dut", &ctx, true);
         dyn_src.notify_watermark(
             b"dut",
@@ -3743,12 +4310,324 @@ mod tests {
             *src.seen.lock().expect("seen"),
             vec![
                 "notify_channel_open",
+                "notify_channel_operation",
                 "notify_monitor_start",
                 "notify_watermark",
                 "notify_channel_close",
             ],
             "every callback ran, and a panic in one did not skip the next"
         );
+    }
+
+    #[test]
+    fn a_repeated_panic_logs_one_line_an_interval() {
+        use epics_base_rs::runtime::time::deadline_after;
+        let log = PanicLog::default();
+        let start = std::time::Instant::now();
+        let next = deadline_after(start, PanicLog::EVERY);
+        let just = std::time::Duration::from_nanos(1);
+        assert_eq!(log.admit("source", "claims", start), Some(0));
+        assert_eq!(log.admit("source", "claims", start), None);
+        assert_eq!(log.admit("source", "claims", next - just), None);
+        assert_eq!(log.admit("source", "has_pv", start), Some(0));
+        assert_eq!(log.admit("other", "claims", start), Some(0));
+
+        assert_eq!(log.admit("source", "claims", next), Some(2));
+        assert_eq!(log.admit("source", "claims", next), None);
+        assert_eq!(
+            log.admit("source", "claims", deadline_after(next, PanicLog::EVERY)),
+            Some(1)
+        );
+    }
+
+    /// A post of a two-field PV: its value, and the fields it marks.
+    #[derive(Clone, Copy)]
+    enum Post {
+        Value((i32, i32), &'static [&'static str]),
+        TypeChange,
+    }
+
+    fn pair_desc() -> FieldDesc {
+        use crate::pvdata::ScalarType::Int;
+        FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("a".into(), FieldDesc::Scalar(Int)),
+                ("b".into(), FieldDesc::Scalar(Int)),
+            ]
+            .into(),
+        }
+    }
+
+    fn pair((a, b): (i32, i32)) -> PvField {
+        let mut s = crate::pvdata::PvStructure::new("");
+        for (name, v) in [("a", a), ("b", b)] {
+            s.fields
+                .push((name.into(), PvField::Scalar(ScalarValue::Int(v))));
+        }
+        PvField::Structure(s)
+    }
+
+    /// A source on the default `subscribe_seeded` / `subscribe_raw_seeded`,
+    /// `posts` being what it posts while the seed read runs. It names its type
+    /// only to a client, as a source with an access rule of its own may.
+    struct PostsDuringRead {
+        posts: Vec<Post>,
+        read: Option<(i32, i32)>,
+        decoded: Mutex<Option<mpsc::Sender<MonitorUpdate>>>,
+        raw: Mutex<Option<mpsc::Sender<RawMonitorEvent>>>,
+    }
+
+    impl PostsDuringRead {
+        fn post(&self, post: Post) {
+            if let Some(tx) = &*self.decoded.lock().unwrap() {
+                let update = match post {
+                    Post::Value(v, paths) => MonitorUpdate {
+                        value: pair(v).into(),
+                        ..marked(0, paths)
+                    },
+                    Post::TypeChange => MonitorUpdate::type_change(),
+                };
+                tx.try_send(update).unwrap();
+            }
+            if let Some(tx) = &*self.raw.lock().unwrap() {
+                tx.try_send(raw_event(post)).unwrap();
+            }
+        }
+    }
+
+    /// `post` as an upstream server's frame body, the marked fields only.
+    fn raw_event(post: Post) -> RawMonitorEvent {
+        let mut event = RawMonitorEvent {
+            rights_changed: false,
+            ..RawMonitorEvent::rights_change()
+        };
+        match post {
+            Post::Value(v, marked) => {
+                let marked: Vec<_> = marked.iter().map(|m| m.to_string()).collect();
+                let desc = pair_desc();
+                let changed = crate::pvdata::encode::marked_changed_bitset(&desc, &marked);
+                let mut body = Vec::new();
+                changed.write_into(event.byte_order, &mut body);
+                crate::pvdata::encode::encode_pv_field_with_bitset(
+                    &pair(v),
+                    &desc,
+                    &changed,
+                    0,
+                    event.byte_order,
+                    &mut body,
+                )
+                .unwrap();
+                crate::proto::BitSet::new().write_into(event.byte_order, &mut body);
+                event.body_bytes = body.into();
+            }
+            Post::TypeChange => event.type_changed = true,
+        }
+        event
+    }
+
+    impl ChannelSource for PostsDuringRead {
+        fn list_pvs(&self) -> Vec<RecordName> {
+            Vec::new()
+        }
+        async fn has_pv(&self, _n: &[u8]) -> bool {
+            true
+        }
+        async fn get_introspection(&self, _n: &[u8]) -> Option<FieldDesc> {
+            None
+        }
+        async fn get_introspection_checked(
+            &self,
+            _n: &[u8],
+            _ctx: ChannelContext,
+        ) -> Option<FieldDesc> {
+            Some(pair_desc())
+        }
+        async fn get_value(&self, _n: &[u8]) -> Option<PvField> {
+            self.posts.iter().for_each(|p| self.post(*p));
+            self.read.map(pair)
+        }
+        async fn put_value(&self, _n: &[u8], _v: PvField) -> Result<(), OpError> {
+            Ok(())
+        }
+        async fn is_writable(&self, _n: &[u8]) -> bool {
+            false
+        }
+        async fn subscribe(&self, _n: &[u8]) -> Option<MonitorStream<PvField>> {
+            None
+        }
+        async fn subscribe_checked_opts_marked(
+            &self,
+            _checked: AccessChecked,
+            _ctx: ChannelContext,
+            _opts: MonitorOptions,
+        ) -> Option<MonitorStream<MonitorUpdate>> {
+            let (tx, rx) = mpsc::channel(8);
+            *self.decoded.lock().unwrap() = Some(tx);
+            Some(rx.into())
+        }
+        async fn subscribe_raw(&self, _n: &[u8]) -> Option<MonitorStream<RawMonitorEvent>> {
+            let (tx, rx) = mpsc::channel(8);
+            *self.raw.lock().unwrap() = Some(tx);
+            Some(rx.into())
+        }
+    }
+
+    /// The seed of a monitor opened on the default path, then every update
+    /// queued behind it once the PV has posted `(9, 9)`: the value a client
+    /// holds after each, or `None` for a type change.
+    async fn opened(
+        raw: bool,
+        posts: &[Post],
+        read: Option<(i32, i32)>,
+    ) -> (Option<PvField>, Vec<Option<PvField>>) {
+        let source = PostsDuringRead {
+            posts: posts.to_vec(),
+            read,
+            decoded: Default::default(),
+            raw: Default::default(),
+        };
+        let ctx = ChannelContext {
+            peer: ([127, 0, 0, 1], 0).into(),
+            creds: Arc::new(crate::server_native::config::ClientCredentials {
+                account: Default::default(),
+                method: "anonymous".into(),
+                host: String::new(),
+                authority: String::new(),
+                roles: Vec::new(),
+            }),
+            pv_request: None,
+            log: Default::default(),
+        };
+        let checked = source.access().check("dut", "", "", "anonymous", "").await;
+        let last = Post::Value((9, 9), &["a", "b"]);
+        let mut seen = Vec::new();
+        if raw {
+            let open =
+                ChannelSource::subscribe_raw_seeded(&source, checked, ctx, Default::default());
+            let mut seed = open.await.unwrap().unwrap();
+            let ended = source.raw.lock().unwrap().as_ref().unwrap().is_closed();
+            if !ended {
+                source.post(last);
+            }
+            let initial = seed.initial.map(|r| r.value);
+            let mut held = SourceRead::from(initial.clone().unwrap_or_else(|| pair((0, 0))));
+            while let Ok(event) = seed.updates.try_recv() {
+                let folded = held.fold_raw(event, Some(&pair_desc())).is_none();
+                seen.push(folded.then(|| held.value.clone()));
+            }
+            (initial, seen)
+        } else {
+            let open = ChannelSource::subscribe_seeded(&source, checked, ctx, Default::default());
+            let mut seed = open.await.unwrap().unwrap();
+            let ended = source.decoded.lock().unwrap().as_ref().unwrap().is_closed();
+            if !ended {
+                source.post(last);
+            }
+            while let Ok(update) = seed.updates.try_recv() {
+                seen.push((!update.type_changed).then(|| update.value.into_owned()));
+            }
+            (seed.initial.map(|r| r.value), seen)
+        }
+    }
+
+    /// Each value once and none older than the seed, whichever of the store
+    /// and the post of a value the read fell between.
+    #[epics_macros_rs::epics_test]
+    async fn a_post_during_the_seed_read_is_delivered_once() {
+        const A: Post = Post::Value((2, 1), &["a"]);
+        const B: Post = Post::Value((2, 3), &["b"]);
+        for raw in [false, true] {
+            for (posts, read, seed) in [
+                (&[][..], (1, 1), (1, 1)),
+                (&[A], (2, 1), (2, 1)),
+                (&[A], (1, 1), (2, 1)),
+                (&[A, B], (1, 1), (2, 3)),
+            ] {
+                assert_eq!(
+                    opened(raw, posts, Some(read)).await,
+                    (Some(pair(seed)), vec![Some(pair((9, 9)))]),
+                    "raw {raw}, {} posts, read {read:?}",
+                    posts.len()
+                );
+            }
+        }
+    }
+
+    /// A read that returned nothing, denied or without a value, seeds nothing
+    /// and leaves the posts to the server's check of each update.
+    #[epics_macros_rs::epics_test]
+    async fn a_post_is_no_seed_when_the_read_returned_none() {
+        let post = Post::Value((2, 1), &["a", "b"]);
+        for raw in [false, true] {
+            assert_eq!(
+                opened(raw, &[post], None).await,
+                (None, vec![Some(pair((2, 1))), Some(pair((9, 9)))]),
+                "raw {raw}"
+            );
+        }
+    }
+
+    /// A type change during the read ends the monitor before any value.
+    #[epics_macros_rs::epics_test]
+    async fn a_type_change_during_the_seed_read_is_kept() {
+        let posts = [
+            Post::Value((2, 1), &["a"]),
+            Post::TypeChange,
+            Post::Value((3, 1), &["a"]),
+        ];
+        for raw in [false, true] {
+            assert_eq!(
+                opened(raw, &posts, Some((3, 1))).await,
+                (None, vec![None]),
+                "raw {raw}"
+            );
+        }
+    }
+
+    /// The seed marks what the read or a folded post marked; `None`, on
+    /// either side, is every leaf.
+    #[test]
+    fn a_folded_post_adds_its_marks_to_the_seed() {
+        for (read, post, want) in [
+            (Some("a"), &["b"][..], Some(vec!["a", "b"])),
+            (Some("a"), &["a"], Some(vec!["a"])),
+            (None, &["b"], None),
+        ] {
+            let mut decoded = SourceRead {
+                value: pair((1, 1)),
+                marked: read.map(|m| ReadMarks::Paths(vec![m.into()])),
+            };
+            let mut raw = decoded.clone();
+            let update = MonitorUpdate {
+                value: pair((1, 3)).into(),
+                ..marked(0, post)
+            };
+            assert!(decoded.fold(update).is_none());
+            let event = raw_event(Post::Value((1, 3), post));
+            assert!(raw.fold_raw(event, Some(&pair_desc())).is_none());
+            for seed in [decoded, raw] {
+                let paths = seed.marked.map(ReadMarks::into_paths);
+                assert_eq!(
+                    paths,
+                    want.clone()
+                        .map(|w| w.iter().map(|p| p.to_string()).collect::<Vec<_>>())
+                );
+            }
+        }
+    }
+
+    /// A raw body that does not decode reaches the server as it came.
+    #[test]
+    fn a_malformed_raw_body_is_handed_back() {
+        let mut event = raw_event(Post::Value((2, 1), &["a"]));
+        event.body_bytes.truncate(event.body_bytes.len() - 1);
+        let bytes = event.body_bytes.clone();
+        let mut read = SourceRead::from(pair((1, 1)));
+        let back = read
+            .fold_raw(event, Some(&pair_desc()))
+            .expect("handed back");
+        assert_eq!(back.body_bytes, bytes);
     }
 
     fn batch(names: &[&str]) -> Arc<[RecordName]> {
@@ -3878,7 +4757,8 @@ mod tests {
                 0,
                 ByteOrder::Little,
                 &mut body,
-            );
+            )
+            .unwrap();
             BitSet::new().write_into(ByteOrder::Little, &mut body);
             RawMonitorEvent {
                 body_bytes: body.into(),

@@ -136,7 +136,9 @@ impl SimMotorHolder {
                     .push(poll_cmd_tx);
                 // motorSimCreateController prints nothing; motorSimConfigAxis
                 // prints this (motorSimDriver.cpp:502-503).
-                println!("motorSimDriver:motorSimConfigAxis: configuring controller {port} axis 0");
+                epics_base_rs::stdout_println!(
+                    "motorSimDriver:motorSimConfigAxis: configuring controller {port} axis 0"
+                );
                 Ok(CommandOutcome::Continue)
             },
         )

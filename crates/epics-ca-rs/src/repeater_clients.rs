@@ -42,7 +42,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
 
 use crate::protocol::*;
 
@@ -114,7 +114,7 @@ impl Diag {
     /// unguarded in C still means "not without `-d`".
     pub(crate) fn printf(self, gate: DebugGate, args: fmt::Arguments<'_>) {
         if self.debug >= gate as u8 {
-            println!("{args}");
+            epics_base_rs::stdout_println!("{args}");
         }
     }
 
@@ -251,29 +251,15 @@ impl RepeaterClient {
         }
     }
 
-    /// Check if client is still alive by trying to bind to its address.
-    /// If bind succeeds, the client has released the port (dead).
+    /// Whether the client still holds its port, by C's bind test: INADDR_ANY
+    /// at that port, without reuse (`repeater.cpp:91-126`, `:285-311`).
     ///
-    /// C's bind test binds INADDR_ANY:port (`makeSocket(port, false)`,
-    /// `repeater.cpp:91-126`), which works there because C's clients bind
-    /// their UDP socket to INADDR_ANY (`udpiiu.cpp:241-249`) — so the
-    /// wildcard test collides (EADDRINUSE) with the wildcard client. This
-    /// port's clients bind SPECIFIC NIC addresses (the AsyncUdpV4 per-NIC
-    /// bundle, never a wildcard socket), and on Windows a wildcard bind
-    /// test does NOT collide with a socket bound to a specific address —
-    /// so an INADDR_ANY probe would report every live client as departed
-    /// and reap it. Bind the test to the client's OWN registered address
-    /// (`self.addr`, the datagram source the repeater stored) so it
-    /// collides with the client's specific-address socket on every
-    /// platform, preserving C's liveness semantics ("is this client's port
-    /// still held?") against the port's specific-address sockets.
+    /// INADDR_ANY because the clients' own sockets are wildcard ones: Windows
+    /// lets a bind to one address succeed beside those, and any platform
+    /// refuses an address that has left this host, whoever holds the port.
     fn verify(&self) -> bool {
-        let bind_addr = match self.addr {
-            SocketAddr::V4(v4) => v4,
-            _ => return false,
-        };
-        match StdUdpSocket::bind(bind_addr) {
-            Ok(_) => false, // addr free → client gone
+        match StdUdpSocket::bind((Ipv4Addr::UNSPECIFIED, self.addr.port())) {
+            Ok(_) => false, // port free → client gone
             Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
                 // C `repeaterClient::verify` (`repeater.cpp:282-304`).
                 self.diag.printf(
@@ -400,46 +386,57 @@ pub(crate) fn fan_out(clients: &mut HashMap<u16, RepeaterClient>, src: SocketAdd
     }
 }
 
-/// Read `EPICS_CAS_BEACON_ADDR_LIST` (or fall back to `EPICS_CA_ADDR_LIST`)
-/// through `addAddrToChannelAccessAddressList` and `removeDuplicateAddresses`
-/// (`repeater.cpp:545-550`), and join every multicast group (224.0.0.0/4) on
-/// `INADDR_ANY`. A join failure is reported and never aborts: the repeater
-/// keeps running for unicast/broadcast beacons.
-///
-/// `default_port` is the repeater port C passes to
-/// `addAddrToChannelAccessAddressList` (`repeater.cpp:533-534`) and which
-/// therefore appears in the failure line, since C renders the address with
-/// `ipAddrToDottedIP` — `a.b.c.d:port` (`osiSock.c:166-169`).
-pub(crate) fn join_beacon_multicast_groups(sock: &socket2::Socket, default_port: u16, diag: Diag) {
+/// The address list the beacon groups are read from and its variable's name:
+/// `EPICS_CAS_BEACON_ADDR_LIST`, or else `EPICS_CA_ADDR_LIST`.
+pub(crate) fn beacon_addr_list() -> Option<(String, &'static str)> {
     use epics_base_rs::runtime::env_table::{EPICS_CA_ADDR_LIST, EPICS_CAS_BEACON_ADDR_LIST};
     // C writes `if (!add(BEACON)) add(CA)`, and `add` returns 0 when it added
     // something, so C takes EPICS_CA_ADDR_LIST only when the beacon list was
     // used — the inverse of its own comment, "if no result, take
     // CA_ADDR_LIST". That C defect is not copied.
-    let Some((list, param)) = EPICS_CAS_BEACON_ADDR_LIST
-        .get()
-        .map(|l| (l, EPICS_CAS_BEACON_ADDR_LIST))
-        .or_else(|| EPICS_CA_ADDR_LIST.get().map(|l| (l, EPICS_CA_ADDR_LIST)))
-    else {
-        return;
-    };
-    let tokens =
-        crate::iocinf::add_addr_to_channel_access_address_list(&list, param.name(), default_port);
-    for token in crate::iocinf::remove_duplicate_addresses(tokens, |t| t.sock) {
-        let SocketAddr::V4(group) = token.sock else {
-            continue;
-        };
-        let (addr, port) = (*group.ip(), group.port());
-        if !addr.is_multicast() {
-            continue;
-        }
-        if let Err(e) = sock.join_multicast_v4(&addr, &Ipv4Addr::UNSPECIFIED) {
+    [EPICS_CAS_BEACON_ADDR_LIST, EPICS_CA_ADDR_LIST]
+        .into_iter()
+        .find_map(|param| Some((param.get()?, param.name())))
+}
+
+/// The multicast groups (224.0.0.0/4) of `list`, read through
+/// `addAddrToChannelAccessAddressList` and `removeDuplicateAddresses`
+/// (`repeater.cpp:545-550`). Blocks while a name in it is looked up.
+///
+/// `default_port` is the repeater port C passes to
+/// `addAddrToChannelAccessAddressList` (`repeater.cpp:533-534`).
+pub(crate) fn beacon_multicast_groups(
+    list: &str,
+    name: &str,
+    default_port: u16,
+) -> Vec<SocketAddrV4> {
+    let tokens = crate::iocinf::add_addr_to_channel_access_address_list(list, name, default_port);
+    crate::iocinf::remove_duplicate_addresses(tokens, |t| t.sock)
+        .into_iter()
+        .filter_map(|token| match token.sock {
+            SocketAddr::V4(group) if group.ip().is_multicast() => Some(group),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Join every group on `INADDR_ANY`. A join failure is reported and never
+/// aborts: the repeater keeps running for unicast/broadcast beacons. The port
+/// is only in the failure line, since C renders the address with
+/// `ipAddrToDottedIP` — `a.b.c.d:port` (`osiSock.c:166-169`).
+pub(crate) fn join_beacon_multicast_groups(
+    sock: &socket2::Socket,
+    groups: &[SocketAddrV4],
+    diag: Diag,
+) {
+    for group in groups {
+        if let Err(e) = sock.join_multicast_v4(group.ip(), &Ipv4Addr::UNSPECIFIED) {
             // C `repeater.cpp:563` — `errlogPrintf`, not a stream: the
             // line has to reach `errlogAddListener` consumers (the IOC log
             // client among them), which a `tracing::warn!` with different
             // wording never did.
             diag.errlog(format_args!(
-                "caR: Socket mcast join to {addr}:{port} failed: {}",
+                "caR: Socket mcast join to {group} failed: {}",
                 sock_err_string(&e)
             ));
         }
@@ -498,6 +495,13 @@ pub(crate) fn register_client(
 ) {
     let port = src.port();
 
+    // One port is one client: its wildcard socket registers from loopback and
+    // from an interface address by turns, and is reached at the one it used
+    // last, since the other can have left this host.
+    if clients.get(&port).is_some_and(|c| c.addr != src) {
+        clients.remove(&port);
+    }
+
     let mut new_client = false;
     if !clients.contains_key(&port) {
         // Rust-only soft cap (C has none): sweep first so a full table of
@@ -552,7 +556,6 @@ pub(crate) fn register_client(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::SocketAddrV4;
 
     fn header_bytes(cmmd: u16, available: u32) -> Vec<u8> {
         let mut h = CaHeader::new(cmmd);
@@ -562,6 +565,15 @@ mod tests {
 
     fn src_v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> SocketAddr {
         SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))
+    }
+
+    /// A live client's socket, bound as both CA client libraries bind it
+    /// (`udpiiu.cpp:241-249`), and the address it registers from. Windows lets
+    /// the sweep's bind succeed beside a socket bound to 127.0.0.1.
+    fn live_client() -> (StdUdpSocket, SocketAddr) {
+        let sock = StdUdpSocket::bind("0.0.0.0:0").expect("bind client");
+        let port = sock.local_addr().unwrap().port();
+        (sock, src_v4(127, 0, 0, 1, port))
     }
 
     /// Debug level 0. The four unguarded `debugPrintf` sites still print at
@@ -659,10 +671,9 @@ mod tests {
         // IP). A client registered on loopback:P must still receive a
         // beacon whose SOURCE is a server at a different IP but the same
         // port P — port-only skip wrongly suppressed it.
-        let recv = StdUdpSocket::bind("127.0.0.1:0").expect("bind recv");
+        let (recv, local) = live_client();
         recv.set_read_timeout(Some(std::time::Duration::from_millis(750)))
             .unwrap();
-        let local = recv.local_addr().unwrap();
         let port = local.port();
 
         let mut clients: HashMap<u16, RepeaterClient> = HashMap::new();
@@ -724,8 +735,7 @@ mod tests {
                 let departed = src_v4(127, 0, 0, 1, departed_port);
 
                 // A live client, still holding its port.
-                let live_sock = StdUdpSocket::bind("127.0.0.1:0").expect("bind live");
-                let live = live_sock.local_addr().unwrap();
+                let (live_sock, live) = live_client();
 
                 let mut clients: HashMap<u16, RepeaterClient> = HashMap::new();
                 clients.insert(
@@ -739,8 +749,7 @@ mod tests {
                 assert_eq!(clients.len(), 2);
 
                 // A brand-new client registers. C: newClient ⇒ verifyClients().
-                let newcomer_sock = StdUdpSocket::bind("127.0.0.1:0").expect("bind newcomer");
-                let newcomer = newcomer_sock.local_addr().unwrap();
+                let (newcomer_sock, newcomer) = live_client();
                 register_client(&mut clients, newcomer, quiet());
                 if clients.contains_key(&departed_port)
                     && named_port::udp_port_is_held(departed_port)
@@ -771,6 +780,74 @@ mod tests {
         );
     }
 
+    /// The sweep asks whether the client's port is held, not whether its
+    /// address is: a client registers from an interface address too
+    /// (`udpiiu.cpp:494-519`), and that address can leave the host.
+    #[test]
+    fn a_client_whose_address_left_the_host_lives_as_long_as_its_port_is_held() {
+        // TEST-NET-1, never a local address. Nothing is sent to it.
+        let gone = Ipv4Addr::new(192, 0, 2, 1);
+        let client = |port: u16| RepeaterClient {
+            sock: StdUdpSocket::bind("127.0.0.1:0").expect("client sock"),
+            addr: (gone, port).into(),
+            diag: quiet(),
+        };
+        let (_live, live_addr) = live_client();
+        let live_port = live_addr.port();
+
+        let (_lease, survivors) = named_port::on_a_named_port(|departed_port| {
+            let mut clients =
+                HashMap::from([departed_port, live_port].map(|port| (port, client(port))));
+            verify_clients(&mut clients, quiet());
+            if clients.contains_key(&departed_port) && named_port::udp_port_is_held(departed_port) {
+                return None;
+            }
+            Some(clients.into_keys().collect::<Vec<_>>())
+        });
+
+        assert_eq!(survivors, [live_port]);
+    }
+
+    /// A client registers from loopback and from an interface address by turns
+    /// (`udpiiu.cpp:494-519`), and the interface address can leave the host:
+    /// it is answered where it registers from now, and gets each beacon once.
+    #[test]
+    fn a_client_that_registers_from_another_address_is_reached_there() {
+        let (client, registers_from) = live_client();
+        client
+            .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .unwrap();
+        let port = registers_from.port();
+
+        // What is sent to the address that left goes to this socket.
+        let gone = StdUdpSocket::bind("127.0.0.1:0").expect("bind gone");
+        let sock = StdUdpSocket::bind("127.0.0.1:0").expect("client sock");
+        sock.connect(gone.local_addr().unwrap()).unwrap();
+        let mut clients = HashMap::from([(
+            port,
+            RepeaterClient {
+                sock,
+                addr: src_v4(192, 0, 2, 1, port),
+                diag: quiet(),
+            },
+        )]);
+
+        register_client(&mut clients, registers_from, quiet());
+        let beacons = [1, 2].map(|id| header_bytes(CA_PROTO_RSRV_IS_UP, id));
+        for beacon in &beacons {
+            fan_out(&mut clients, src_v4(127, 0, 0, 1, 1), beacon);
+        }
+
+        let received = || {
+            let mut buf = [0u8; 64];
+            let n = client.recv(&mut buf).expect("the client is sent to");
+            buf[..n].to_vec()
+        };
+        let confirm = header_bytes(CA_PROTO_REPEATER_CONFIRM, u32::from(Ipv4Addr::LOCALHOST));
+        assert_eq!(received(), confirm);
+        assert_eq!([received(), received()], beacons);
+    }
+
     /// A REPEAT registration from an already-registered client re-sends the
     /// CONFIRM and still fans the noop out to the others
     /// (`repeater.cpp:454-461`) — the pre-fix Rust returned early after the
@@ -778,14 +855,11 @@ mod tests {
     /// "don't accumulate sockets when there are no beacons" sweep never ran.
     #[test]
     fn repeat_registration_still_fans_the_noop_to_other_clients() {
-        let other = StdUdpSocket::bind("127.0.0.1:0").expect("bind other");
+        let (other, other_addr) = live_client();
         other
             .set_read_timeout(Some(std::time::Duration::from_millis(750)))
             .unwrap();
-        let other_addr = other.local_addr().unwrap();
-
-        let repeat_sock = StdUdpSocket::bind("127.0.0.1:0").expect("bind repeat");
-        let repeat_addr = repeat_sock.local_addr().unwrap();
+        let (_repeat_sock, repeat_addr) = live_client();
 
         let mut clients: HashMap<u16, RepeaterClient> = HashMap::new();
         clients.insert(
@@ -916,8 +990,11 @@ mod tests {
         .expect("probe socket");
         let port = 5065u16;
 
+        let (list, name) = beacon_addr_list().expect("the list is set");
+        let groups = beacon_multicast_groups(&list, name, port);
+
         // First join: the membership is taken, and C says nothing.
-        join_beacon_multicast_groups(&sock, port, Diag::new(0));
+        join_beacon_multicast_groups(&sock, &groups, Diag::new(0));
         let first = car(errlog.lines());
         assert!(
             first.is_empty(),
@@ -925,7 +1002,7 @@ mod tests {
         );
 
         // Second join of the same membership: EADDRINUSE.
-        join_beacon_multicast_groups(&sock, port, Diag::new(0));
+        join_beacon_multicast_groups(&sock, &groups, Diag::new(0));
         let lines = car(&errlog.finish());
         let prefix = format!("caR: Socket mcast join to {group}:{port} failed: ");
         assert_eq!(
@@ -949,31 +1026,12 @@ mod tests {
     }
     /// The beacon list is read by `addAddrToChannelAccessAddressList`
     /// (repeater.cpp:545-550), so a group is any `aToIPAddr` form: `%u` is
-    /// decimal and a bare number is a raw address. Each is seen joined by
-    /// the second join failing.
+    /// decimal and a bare number is a raw address.
     #[test]
     fn beacon_groups_are_read_as_c_a_to_ip_addr() {
         // 224.0.2.4 with a leading zero, and 224.0.2.7 as a raw number.
-        if own_process::rerun_with_env(&[("EPICS_CAS_BEACON_ADDR_LIST", "0224.0.2.4 3758096903")]) {
-            return;
-        }
-
-        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
-        let sock = socket2::Socket::new(
-            socket2::Domain::IPV4,
-            socket2::Type::DGRAM,
-            Some(socket2::Protocol::UDP),
-        )
-        .expect("probe socket");
-        join_beacon_multicast_groups(&sock, 5065, Diag::new(0));
-        join_beacon_multicast_groups(&sock, 5065, Diag::new(0));
-        let seen: Vec<String> = errlog
-            .finish()
-            .iter()
-            .filter_map(|l| l.strip_prefix("caR: Socket mcast join to "))
-            .map(|rest| rest.split(' ').next().unwrap_or("").to_string())
-            .collect();
-
-        assert_eq!(seen, ["224.0.2.4:5065", "224.0.2.7:5065"]);
+        let groups = beacon_multicast_groups("0224.0.2.4 127.0.0.1 3758096903", "LIST", 5065);
+        let group = |last| SocketAddrV4::new(Ipv4Addr::new(224, 0, 2, last), 5065);
+        assert_eq!(groups, [group(4), group(7)]);
     }
 }

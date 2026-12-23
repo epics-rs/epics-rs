@@ -12,6 +12,12 @@
 //!    rule matching uses the client cert's CN/SAN as the identity
 //!    instead of the spoofable `CA_PROTO_HOST_NAME` message.
 //!
+//! Every circuit is a full handshake, because rustls resumes a session without
+//! asking its verifier: a certificate that has expired since or was revoked
+//! would still be let in. So `acceptor` and `connector`, which alone make what
+//! a circuit is accepted or dialled with, turn resumption off, in a config set
+//! in code too.
+//!
 //! Use cases:
 //!
 //! - Encrypt control traffic across an untrusted LAN segment
@@ -23,6 +29,7 @@
 use std::io;
 #[cfg(feature = "experimental-rust-tls")]
 use std::path::Path;
+use std::path::PathBuf;
 #[cfg(feature = "experimental-rust-tls")]
 use std::sync::Arc;
 
@@ -31,13 +38,15 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 #[cfg(feature = "experimental-rust-tls")]
 pub use tokio_rustls::rustls::ServerConfig;
 #[cfg(feature = "experimental-rust-tls")]
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, client::Resumption};
 
 #[cfg(feature = "experimental-rust-tls")]
 pub mod ca_secure;
 
 /// CA-over-TLS configuration. Wraps `rustls` ClientConfig/ServerConfig
-/// with the conventions used by the CA TLS feature.
+/// with the conventions used by the CA TLS feature. No session is resumed,
+/// whatever the config says of its session storage, tickets or `resumption`:
+/// every circuit verifies the certificate of its peer.
 #[cfg(feature = "experimental-rust-tls")]
 #[derive(Clone)]
 pub enum TlsConfig {
@@ -109,93 +118,219 @@ impl TlsConfig {
             .map_err(|e| TlsError::Build(e.to_string()))?;
         Ok(TlsConfig::Client(Arc::new(cfg)))
     }
+
+    /// The config a server accepts with; a client config is an error.
+    pub(crate) fn into_server(self) -> Result<Arc<ServerConfig>, TlsError> {
+        match self {
+            TlsConfig::Server(cfg) => Ok(cfg),
+            TlsConfig::Client(_) => Err(TlsError::Build(
+                "a client TlsConfig was given to a server".into(),
+            )),
+        }
+    }
 }
 
-/// Helper: load a PEM-encoded certificate chain from a file.
+/// What a server accepts circuits with: `config`, resuming no session.
+#[cfg(all(feature = "experimental-rust-tls", tokio_backend))]
+pub(crate) fn acceptor(config: &ServerConfig) -> tokio_rustls::TlsAcceptor {
+    use tokio_rustls::rustls::server::{NoServerSessionStorage, ProducesTickets};
+
+    /// What rustls has by default, and does not export.
+    #[derive(Debug)]
+    struct NoTickets;
+    impl ProducesTickets for NoTickets {
+        fn enabled(&self) -> bool {
+            false
+        }
+        fn lifetime(&self) -> u32 {
+            0
+        }
+        fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+        fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+    }
+    let mut config = config.clone();
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTickets);
+    config.send_tls13_tickets = 0;
+    Arc::new(config).into()
+}
+
+/// What a client dials circuits with: `config`, resuming no session.
+#[cfg(feature = "experimental-rust-tls")]
+pub(crate) fn connector(config: &ClientConfig) -> tokio_rustls::TlsConnector {
+    let mut config = config.clone();
+    config.resumption = Resumption::disabled();
+    Arc::new(config).into()
+}
+
+/// `e`, naming the file it came from.
+#[cfg(feature = "experimental-rust-tls")]
+fn in_file(path: &Path, e: impl std::fmt::Display, kind: io::ErrorKind) -> io::Error {
+    io::Error::new(kind, format!("{}: {e}", path.display()))
+}
+
+/// Helper: load a PEM-encoded certificate chain from a file. A file with no
+/// certificate is an error.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn load_certs(path: impl AsRef<Path>) -> io::Result<Vec<CertificateDer<'static>>> {
-    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
-    rustls_pemfile::certs(&mut reader).collect::<io::Result<Vec<_>>>()
+    let path = path.as_ref();
+    let certs = std::fs::File::open(path)
+        .and_then(|f| {
+            rustls_pemfile::certs(&mut std::io::BufReader::new(f)).collect::<io::Result<Vec<_>>>()
+        })
+        .map_err(|e| in_file(path, &e, e.kind()))?;
+    if certs.is_empty() {
+        let kind = io::ErrorKind::InvalidData;
+        return Err(in_file(path, "no certificate found in file", kind));
+    }
+    Ok(certs)
 }
 
 /// Helper: load a PEM-encoded private key from a file. Tries PKCS#8,
 /// PKCS#1 (RSA), and SEC1 (EC) sequentially; returns the first match.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn load_private_key(path: impl AsRef<Path>) -> io::Result<PrivateKeyDer<'static>> {
-    let mut reader = std::io::BufReader::new(std::fs::File::open(&path)?);
-    if let Some(key) = rustls_pemfile::pkcs8_private_keys(&mut reader)
-        .next()
-        .transpose()?
-    {
-        return Ok(PrivateKeyDer::Pkcs8(key));
+    let path = path.as_ref();
+    let pem = std::fs::read(path).map_err(|e| in_file(path, &e, e.kind()))?;
+    let first = || -> io::Result<Option<PrivateKeyDer<'static>>> {
+        if let Some(key) = rustls_pemfile::pkcs8_private_keys(&mut &pem[..]).next() {
+            return key.map(|k| Some(PrivateKeyDer::Pkcs8(k)));
+        }
+        if let Some(key) = rustls_pemfile::rsa_private_keys(&mut &pem[..]).next() {
+            return key.map(|k| Some(PrivateKeyDer::Pkcs1(k)));
+        }
+        rustls_pemfile::ec_private_keys(&mut &pem[..])
+            .next()
+            .map(|key| key.map(PrivateKeyDer::Sec1))
+            .transpose()
+    };
+    match first() {
+        Ok(Some(key)) => Ok(key),
+        Ok(None) => Err(in_file(
+            path,
+            "no PKCS8/PKCS1/EC private key found in file",
+            io::ErrorKind::InvalidData,
+        )),
+        Err(e) => Err(in_file(path, &e, e.kind())),
     }
-    let mut reader = std::io::BufReader::new(std::fs::File::open(&path)?);
-    if let Some(key) = rustls_pemfile::rsa_private_keys(&mut reader)
-        .next()
-        .transpose()?
-    {
-        return Ok(PrivateKeyDer::Pkcs1(key));
-    }
-    let mut reader = std::io::BufReader::new(std::fs::File::open(&path)?);
-    if let Some(key) = rustls_pemfile::ec_private_keys(&mut reader)
-        .next()
-        .transpose()?
-    {
-        return Ok(PrivateKeyDer::Sec1(key));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "no PKCS8/PKCS1/EC private key found in file",
-    ))
 }
 
 /// Helper: build a `RootCertStore` from a PEM file containing one or
 /// more CA certificates.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn load_root_store(path: impl AsRef<Path>) -> io::Result<RootCertStore> {
+    let path = path.as_ref();
     let mut store = RootCertStore::empty();
     for cert in load_certs(path)? {
         store
             .add(cert)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+            .map_err(|e| in_file(path, e, io::ErrorKind::InvalidData))?;
     }
     Ok(store)
 }
 
-/// Build a server-side `TlsConfig` from environment variables.
-///
-/// Variables (all paths PEM-encoded):
-/// - `EPICS_CAS_TLS_CERT_FILE`        — server certificate chain (required)
-/// - `EPICS_CAS_TLS_KEY_FILE`         — server private key (required)
-/// - `EPICS_CAS_TLS_CLIENT_CA_FILE`   — client CA bundle (optional → mTLS)
-///
-/// Returns `Ok(None)` when neither cert nor key is set (TLS disabled).
-/// Returns `Err` when one is set without the other, or when files are
-/// unreadable / invalid.
+const SERVER_CERT: &str = "EPICS_CAS_TLS_CERT_FILE";
+const SERVER_KEY: &str = "EPICS_CAS_TLS_KEY_FILE";
+const SERVER_CLIENT_CA: &str = "EPICS_CAS_TLS_CLIENT_CA_FILE";
+
+/// For a server that has no TLS, which `why` says: an error when the
+/// environment asks it for TLS, so that it never serves plaintext instead.
+pub(crate) fn none_for_server(why: &str) -> epics_base_rs::error::CaResult<()> {
+    let asked = [SERVER_CERT, SERVER_KEY, SERVER_CLIENT_CA]
+        .into_iter()
+        .find(|var| file_var(var).is_some());
+    asked.map_or(Ok(()), |var| {
+        Err(epics_base_rs::error::CaError::InvalidValue(format!(
+            "CA server TLS setup: {var} is set, but {why}"
+        )))
+    })
+}
+
+/// The file `var` names. An empty variable is an unset one, as in C's
+/// `envGetConfigParamPtr`.
+fn file_var(var: &str) -> Option<PathBuf> {
+    let value = epics_base_rs::runtime::env::get(var)?;
+    (!value.is_empty()).then(|| value.into())
+}
+
+/// The PEM files a server's TLS setup is read from. With a client CA the
+/// server requires a client certificate (mTLS).
+#[cfg(feature = "experimental-rust-tls")]
+#[derive(Debug, Clone)]
+pub struct TlsPaths {
+    pub cert: PathBuf,
+    pub key: PathBuf,
+    pub client_ca: Option<PathBuf>,
+}
+
+#[cfg(feature = "experimental-rust-tls")]
+impl TlsPaths {
+    /// The files named here, each one not named taken from its variable:
+    /// - `EPICS_CAS_TLS_CERT_FILE`      — server certificate chain
+    /// - `EPICS_CAS_TLS_KEY_FILE`       — server private key
+    /// - `EPICS_CAS_TLS_CLIENT_CA_FILE` — client CA bundle (optional → mTLS)
+    ///
+    /// `Ok(None)` when none is given at all. Any other set without both a
+    /// certificate and a key is an error, so that a server asked for TLS
+    /// never serves plaintext.
+    pub fn or_env(
+        cert: Option<PathBuf>,
+        key: Option<PathBuf>,
+        client_ca: Option<PathBuf>,
+    ) -> Result<Option<Self>, TlsError> {
+        let or_var = |given: Option<PathBuf>, var| given.or_else(|| file_var(var));
+        let cert = or_var(cert, SERVER_CERT);
+        let key = or_var(key, SERVER_KEY);
+        let client_ca = or_var(client_ca, SERVER_CLIENT_CA);
+        match (cert, key, client_ca) {
+            (None, None, None) => Ok(None),
+            (Some(cert), Some(key), client_ca) => Ok(Some(Self {
+                cert,
+                key,
+                client_ca,
+            })),
+            (cert, key, _) => {
+                let missing = match (cert, key) {
+                    (None, None) => "a certificate and a key are",
+                    (None, Some(_)) => "a certificate is",
+                    _ => "a key is",
+                };
+                Err(TlsError::Build(format!(
+                    "{missing} missing: {SERVER_CERT} and {SERVER_KEY} \
+                     must both be set, or no EPICS_CAS_TLS_*_FILE at all"
+                )))
+            }
+        }
+    }
+
+    /// [`Self::or_env`] with every file from its variable.
+    pub fn from_env() -> Result<Option<Self>, TlsError> {
+        Self::or_env(None, None, None)
+    }
+
+    /// Read the files into a server config.
+    pub fn load(&self) -> Result<Arc<ServerConfig>, TlsError> {
+        let chain = load_certs(&self.cert)?;
+        let key = load_private_key(&self.key)?;
+        let cfg = match &self.client_ca {
+            Some(ca) => TlsConfig::server_mtls_from_pem(chain, key, load_root_store(ca)?)?,
+            None => TlsConfig::server_from_pem(chain, key)?,
+        };
+        cfg.into_server()
+    }
+}
+
+/// Build a server-side `TlsConfig` from the variables
+/// [`TlsPaths::or_env`] lists; `Ok(None)` when none of them is set.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn server_from_env() -> Result<Option<TlsConfig>, TlsError> {
-    let cert_path = epics_base_rs::runtime::env::get("EPICS_CAS_TLS_CERT_FILE");
-    let key_path = epics_base_rs::runtime::env::get("EPICS_CAS_TLS_KEY_FILE");
-    let client_ca_path = epics_base_rs::runtime::env::get("EPICS_CAS_TLS_CLIENT_CA_FILE");
-
-    match (cert_path, key_path) {
-        (None, None) => Ok(None),
-        (Some(cert), Some(key)) => {
-            let chain = load_certs(&cert)?;
-            let priv_key = load_private_key(&key)?;
-            let cfg = if let Some(client_ca) = client_ca_path {
-                let roots = load_root_store(&client_ca)?;
-                TlsConfig::server_mtls_from_pem(chain, priv_key, roots)?
-            } else {
-                TlsConfig::server_from_pem(chain, priv_key)?
-            };
-            Ok(Some(cfg))
-        }
-        _ => Err(TlsError::Build(
-            "EPICS_CAS_TLS_CERT_FILE and EPICS_CAS_TLS_KEY_FILE must both be set or both unset"
-                .into(),
-        )),
-    }
+    TlsPaths::from_env()?
+        .map(|paths| paths.load().map(TlsConfig::Server))
+        .transpose()
 }
 
 /// Build a client-side `TlsConfig` from environment variables.
@@ -205,23 +340,30 @@ pub fn server_from_env() -> Result<Option<TlsConfig>, TlsError> {
 /// - `EPICS_CA_TLS_CLIENT_CERT`   — client certificate (optional → mTLS)
 /// - `EPICS_CA_TLS_CLIENT_KEY`    — client private key (required when CERT is set)
 ///
-/// Returns `Ok(None)` when `EPICS_CA_TLS_ROOTS_FILE` is unset (TLS disabled).
+/// Returns `Ok(None)` when none of them is set (TLS disabled). A client
+/// certificate or key without the roots is an error, and so is a file that
+/// cannot be used; `CaClient::new` returns it rather than dial plaintext.
 #[cfg(feature = "experimental-rust-tls")]
 pub fn client_from_env() -> Result<Option<TlsConfig>, TlsError> {
-    let Some(roots_path) = epics_base_rs::runtime::env::get("EPICS_CA_TLS_ROOTS_FILE") else {
-        return Ok(None);
-    };
-    let roots = load_root_store(&roots_path)?;
-    let client_cert = epics_base_rs::runtime::env::get("EPICS_CA_TLS_CLIENT_CERT");
-    let client_key = epics_base_rs::runtime::env::get("EPICS_CA_TLS_CLIENT_KEY");
-
-    match (client_cert, client_key) {
-        (None, None) => Ok(Some(TlsConfig::client_from_roots(roots))),
-        (Some(cert), Some(key)) => {
-            let chain = load_certs(&cert)?;
-            let priv_key = load_private_key(&key)?;
-            Ok(Some(TlsConfig::client_mtls(roots, chain, priv_key)?))
+    match (
+        file_var("EPICS_CA_TLS_ROOTS_FILE"),
+        file_var("EPICS_CA_TLS_CLIENT_CERT"),
+        file_var("EPICS_CA_TLS_CLIENT_KEY"),
+    ) {
+        (None, None, None) => Ok(None),
+        (Some(roots), None, None) => {
+            Ok(Some(TlsConfig::client_from_roots(load_root_store(&roots)?)))
         }
+        (Some(roots), Some(cert), Some(key)) => Ok(Some(TlsConfig::client_mtls(
+            load_root_store(&roots)?,
+            load_certs(&cert)?,
+            load_private_key(&key)?,
+        )?)),
+        (None, _, _) => Err(TlsError::Build(
+            "EPICS_CA_TLS_CLIENT_CERT and EPICS_CA_TLS_CLIENT_KEY need \
+             EPICS_CA_TLS_ROOTS_FILE to be set"
+                .into(),
+        )),
         _ => Err(TlsError::Build(
             "EPICS_CA_TLS_CLIENT_CERT and EPICS_CA_TLS_CLIENT_KEY must both be set or both unset"
                 .into(),
@@ -345,24 +487,26 @@ fn reject_unusable_identity(s: String) -> Option<String> {
 /// back to a fingerprint identity.
 #[cfg(feature = "experimental-rust-tls")]
 fn parse_san_dns_or_cn(der: &[u8]) -> Option<String> {
+    use x509_parser::extensions::GeneralName;
     let (_, cert) = x509_parser::parse_x509_certificate(der).ok()?;
 
-    // Prefer SAN dNSName / URI.
     if let Ok(Some(san_ext)) = cert.tbs_certificate.subject_alternative_name() {
-        for name in &san_ext.value.general_names {
-            match name {
-                x509_parser::extensions::GeneralName::DNSName(s)
-                | x509_parser::extensions::GeneralName::URI(s) => {
-                    // A NUL-bearing or empty name is not a usable
-                    // identity (CVE-2009-2408 vector / pvxs len<=0 rule);
-                    // skip this entry and let a later SAN entry or the
-                    // fingerprint fallback supply the identity.
-                    if let Some(name) = reject_unusable_identity(s.to_string()) {
-                        return Some(name);
-                    }
-                }
-                _ => continue,
-            }
+        let names = &san_ext.value.general_names;
+        let dns = names.iter().filter_map(|name| match name {
+            GeneralName::DNSName(s) => Some(*s),
+            _ => None,
+        });
+        let uris = names.iter().filter_map(|name| match name {
+            GeneralName::URI(s) => Some(*s),
+            _ => None,
+        });
+        // A NUL-bearing or empty name is not a usable identity
+        // (CVE-2009-2408 vector / pvxs len<=0 rule): the next one is tried.
+        if let Some(name) = dns
+            .chain(uris)
+            .find_map(|s| reject_unusable_identity(s.to_string()))
+        {
+            return Some(name);
         }
     }
 
@@ -448,6 +592,30 @@ mod nul_identity_tests {
             Some("operator-bob")
         );
         assert_eq!(identity_from_cert(&cert), "operator-bob");
+    }
+
+    /// A certificate lists its names in any order; the DNS name is the host
+    /// identity, a URI only without a usable one.
+    #[test]
+    fn identity_prefers_a_dns_name_to_a_uri_listed_before_it() {
+        let named = |names: &[rcgen::SanType]| {
+            let mut params = rcgen::CertificateParams::new(Vec::new()).expect("params");
+            params.subject_alt_names = names.to_vec();
+            params
+                .distinguished_name
+                .push(rcgen::DnType::CommonName, "the-cn");
+            let key = rcgen::KeyPair::generate().expect("key");
+            let cert = params.self_signed(&key).expect("self-signed");
+            identity_from_cert(&CertificateDer::from(cert.der().to_vec()))
+        };
+        let uri = rcgen::SanType::URI("spiffe://site/ioc".try_into().expect("a URI"));
+        let dns = |name: &str| rcgen::SanType::DnsName(name.try_into().expect("a DNS name"));
+        let host = dns("ioc.example.org");
+        assert_eq!(named(&[uri.clone(), host.clone()]), "ioc.example.org");
+        assert_eq!(named(&[host, uri.clone()]), "ioc.example.org");
+        assert_eq!(named(&[uri.clone(), dns("a\0.evil")]), "spiffe://site/ioc");
+        assert_eq!(named(&[uri]), "spiffe://site/ioc");
+        assert_eq!(named(&[]), "the-cn");
     }
 
     /// The issuer DN feeds the ACF `AUTHORITY()` clause; an embedded NUL

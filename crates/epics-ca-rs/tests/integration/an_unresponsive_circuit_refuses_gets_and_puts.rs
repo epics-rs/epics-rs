@@ -14,16 +14,18 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use epics_base_rs::types::EpicsValue;
-use epics_ca_rs::client::{CaClient, ConnectionEvent};
+use epics_base_rs::types::{DBR_DOUBLE, EpicsValue};
+use epics_ca_rs::client::{CaClient, ConnectionEvent, DbrType};
 use epics_ca_rs::protocol::{
-    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_SEARCH, CA_PROTO_VERSION,
-    CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
+    CA_PROTO_ACCESS_RIGHTS, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO, CA_PROTO_EVENT_ADD,
+    CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY,
+    CaHeader, DBE_VALUE, ECA_NORMAL,
 };
 use epics_ca_rs::{CaError, DbFieldType};
 
 const MINOR: u16 = 13;
 const SID: u32 = 7;
+const VALUE: f64 = 2.5;
 
 /// A server for one DOUBLE channel with read and write rights, which stops
 /// reading its circuit while `answering` is clear, as a stopped IOC does, and
@@ -188,6 +190,17 @@ fn serve(
                     let value = body[..8].try_into().expect("a DOUBLE");
                     writes.lock().unwrap().push(f64::from_be_bytes(value));
                 }
+                // rsrv zero-pads the record's one element to the count asked
+                // (`camessage.c:515-520`).
+                CA_PROTO_EVENT_ADD | CA_PROTO_READ_NOTIFY => {
+                    let mut update = req;
+                    update.cid = ECA_NORMAL;
+                    let mut body = VALUE.to_be_bytes().to_vec();
+                    body.resize(8 * usize::from(req.count.max(1)), 0);
+                    update.postsize = body.len() as u16;
+                    reply.extend_from_slice(&update.to_bytes());
+                    reply.extend_from_slice(&body);
+                }
                 _ => {}
             }
             if stream.write_all(&reply).is_err() {
@@ -197,9 +210,8 @@ fn serve(
     }
 }
 
-#[epics_macros_rs::epics_test]
-async fn an_unresponsive_circuit_refuses_gets_and_puts() {
-    let Some(ports) = named_port::rerun_holding_ports(
+fn ports() -> Option<[u16; 2]> {
+    named_port::rerun_holding_ports(
         [named_port::HeldPort::udp, named_port::HeldPort::tcp],
         |[search, circuit]| {
             vec![
@@ -209,7 +221,53 @@ async fn an_unresponsive_circuit_refuses_gets_and_puts() {
                 ("EPICS_CA_CONN_TMO", "1".into()),
             ]
         },
-    ) else {
+    )
+}
+
+/// A subscription's count is a cap, so the re-read a recovery sends for it
+/// asks for no more elements than the PV has, as its EVENT_ADD did.
+#[epics_macros_rs::epics_test]
+async fn a_recovery_re_read_delivers_no_more_elements_than_the_pv_has() {
+    let Some(ports) = ports() else {
+        return;
+    };
+    let mock = Mock::start(ports);
+    let client = CaClient::new().await.expect("CA client");
+    let ch = client.create_channel("UNRESP:PV");
+    ch.wait_connected(fact_budget::FACT_BUDGET)
+        .await
+        .expect("connected");
+    let double = DbrType::new(DBR_DOUBLE).expect("DBR_DOUBLE");
+    let mut monitor = ch
+        .subscribe_with_mask_dbr_type(DBE_VALUE, double, 20)
+        .await
+        .expect("a subscription");
+    let mut next = async || {
+        epics_libcom_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, monitor.recv())
+            .await
+            .expect("an update inside the budget")
+            .expect("the subscription is live")
+            .map(|update| update.value)
+    };
+    let first = next().await;
+    mock.answering.store(false, Ordering::SeqCst);
+    let stalled = next().await;
+    mock.answering.store(true, Ordering::SeqCst);
+    let reread = next().await;
+
+    drop(monitor);
+    drop(ch);
+    client.shutdown().await;
+    mock.stop();
+
+    assert_eq!(first.ok(), Some(EpicsValue::Double(VALUE)));
+    assert!(matches!(stalled, Err(CaError::Disconnected)), "{stalled:?}");
+    assert_eq!(reread.ok(), Some(EpicsValue::Double(VALUE)));
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_unresponsive_circuit_refuses_gets_and_puts() {
+    let Some(ports) = ports() else {
         return;
     };
     let mock = Mock::start(ports);

@@ -10,8 +10,13 @@ pub enum ProcServError {
     #[error("forkpty failed: {0}")]
     Forkpty(String),
 
-    #[error("listener bind failed: {0}")]
-    ListenerBind(String),
+    #[error("listener bind failed: {role} {endpoint}: {source}")]
+    ListenerBind {
+        /// `control` or `log`.
+        role: &'static str,
+        endpoint: String,
+        source: std::io::Error,
+    },
 
     #[error("config error: {0}")]
     Config(String),

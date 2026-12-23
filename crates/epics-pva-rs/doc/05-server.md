@@ -117,6 +117,8 @@ into. Subscribers are tracked as `mpsc::Sender<PvField>`; a
 `force_post` retains receivers with full queues (drop-on-full),
 `try_post` keeps the slow ones too (next post may overwrite). User
 hooks: `on_first_connect`, `on_last_disconnect`, `on_put`, `on_rpc`.
+An `on_put` handler gets the client's `Value` with its marks, nothing merged
+in; `post_value` stores and posts the marked fields.
 Mirrors pvxs `sharedpv.cpp::SharedPV`.
 
 ## SharedSource / CompositeSource
@@ -155,22 +157,27 @@ Per-monitor-subscriber spawn structure:
 ```
 
 `PvaServerConfig::monitor_queue_depth` (default 4) is the squash
-threshold. Each op's deepest queue and squash count (pvxs `maxQueue`,
-`nSquash`) are in its channel's `ChannelReport::monitors`; nothing is
-logged. Each connection's writer task runs on the server's `PVASTX`
-executor (pvxs `PVXTCP`), apart from the `PVASTASK` monitor tasks.
+threshold of a client that names no `queueSize`. The monitors of one
+connection also share a byte bound, 256 MiB (4 MiB on embedded targets):
+past it a post squashes into its monitor's tail as at `queueSize`, and the
+update a monitor sends next is never refused, however large. Each op's
+deepest queue and squash count (pvxs `maxQueue`, `nSquash`) are in its
+channel's `ChannelReport::monitors`; nothing is logged. Each connection's
+writer task runs on the server's `PVASTX` executor (pvxs `PVXTCP`), apart
+from the `PVASTASK` monitor tasks.
 
 ## Auth + connection validation
 
 On accept, the server sends `SetByteOrder` + `CONNECTION_VALIDATION`
-request advertising `["ca", "anonymous"]`. The client replies with a
+request advertising `["anonymous", "ca"]`. The client replies with a
 chosen method + payload. `parse_client_credentials` (`tcp.rs`) takes
 the `ca` method's `user`; the host is the peer address, and the roles
 are the account's groups in the server's own database
 (`auth::osd_get_roles`). The resolved `ClientCredentials` is passed to the
 optional `auth_complete` hook configured on `PvaServerConfig`. ACL
-gating belongs in this hook; the protocol-level layer always
-`Status::ok()`s.
+gating belongs in this hook; the protocol-level layer answers
+`Status::ok()` to an advertised method and `Status::Error` to any other,
+and closes the connection for neither.
 
 ## Beacons + change_count
 

@@ -13,19 +13,27 @@
 //! 2. **Programmatic**: `CommandHandler::dispatch` for direct invocation
 //!    from tests or REST APIs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use arc_swap::ArcSwap;
+#[cfg(tokio_backend)]
+use epics_base_rs::{
+    error::CaError, runtime::background::facility, server::access_security::read_acf,
+};
 use tokio::sync::RwLock;
 
-use crate::error::BridgeResult;
+#[cfg(tokio_backend)]
+use crate::error::file_error;
+use crate::error::{BridgeError, BridgeResult};
 #[cfg(tokio_backend)]
 use crate::match_lane::MatchLane;
 
 use super::access::{AccessConfig, AccessSlot};
 use super::cache::PvCache;
+#[cfg(tokio_backend)]
+use super::control::ControlFlags;
 use super::pvlist::{PvList, parse_pvlist_file};
 use super::report::{self, PvReportEntry, StatsSnapshot};
 use super::stats::Stats;
@@ -43,7 +51,8 @@ pub enum GatewayCommand {
     ReportAccess,
     /// Reload access security file (.access) AND the pvlist, evicting
     /// now-denied PVs — matches C `gateServer::newAs`'s
-    /// `reInitialize(accessFile, listFile)`.
+    /// `reInitialize(accessFile, listFile)`. The two take effect as one, and
+    /// with either unreadable or broken neither does.
     ReloadAccess,
     /// Reload PV list (.pvlist) only. Rust extension; C has no such
     /// standalone command (its `AS` reloads both).
@@ -85,7 +94,9 @@ impl GatewayCommand {
 }
 
 #[cfg(tokio_backend)]
-/// Handles runtime commands against a live gateway.
+/// Handles runtime commands against a live gateway. Clones reload one at a
+/// time between them.
+#[derive(Clone)]
 pub struct CommandHandler {
     cache: Arc<RwLock<PvCache>>,
     pvlist: Served,
@@ -96,8 +107,8 @@ pub struct CommandHandler {
     access: Arc<AccessSlot>,
     pvlist_path: Option<PathBuf>,
     access_path: Option<PathBuf>,
-    /// Beacon-anomaly throttle, requested after each successful `AS`
-    /// reload and each `PVL` reload of a pvlist file (C `newAs`,
+    /// Beacon-anomaly throttle, requested after each `AS` reload and each
+    /// successful `PVL` reload of a pvlist file (C `newAs`,
     /// gateServer.cc:684-686). `None` in stat-only/test handlers.
     beacon_anomaly: Option<Arc<super::beacon::BeaconAnomaly>>,
     /// Stats counters, snapshotted into the R1/R2 report headers. `None`
@@ -107,10 +118,56 @@ pub struct CommandHandler {
     /// append C-compatible sections here and return only a status line;
     /// when `None` they return the rendered section (log-only fallback).
     report_path: Option<PathBuf>,
+    /// Held from reading a file to serving it, so the last reload asked for
+    /// is the one served.
+    reloading: Arc<tokio::sync::Mutex<()>>,
+    /// Whose quit a reload gives up its wait for, in the owner's clone.
+    quit: Option<Arc<ControlFlags>>,
+}
+
+/// What the parts of one command did, each run whatever became of the ones
+/// before it, as C `reInitialize` and `gateCommands` run theirs.
+#[cfg(tokio_backend)]
+#[derive(Default)]
+struct Parts {
+    output: String,
+    failed: Option<BridgeError>,
+}
+
+#[cfg(tokio_backend)]
+impl Parts {
+    fn add(&mut self, part: &str, done: BridgeResult<String>) {
+        if let Some(output) = self.done(part, done) {
+            self.output.push_str(&output);
+        }
+    }
+
+    /// What `part` came to, unless it failed.
+    fn done<T>(&mut self, part: &str, done: BridgeResult<T>) -> Option<T> {
+        done.map_err(|e| {
+            tracing::error!(part, error = %e, "ca-gateway-rs: command part failed");
+            self.failed.get_or_insert(e);
+        })
+        .ok()
+    }
+
+    /// The parts' output, or the first failure, the output then logged.
+    fn finish(self) -> BridgeResult<String> {
+        match self.failed {
+            None => Ok(self.output),
+            Some(e) => {
+                if !self.output.is_empty() {
+                    tracing::info!(output = %self.output.trim_end(), "ca-gateway-rs: command output");
+                }
+                Err(e)
+            }
+        }
+    }
 }
 
 /// The pvlist a handler reports and reloads, held by whoever stores it.
 #[cfg(tokio_backend)]
+#[derive(Clone)]
 enum Served {
     /// The upstream's, which a reload stores as it conforms every cached
     /// name to it.
@@ -147,15 +204,18 @@ impl CommandHandler {
             beacon_anomaly: None,
             stats: None,
             report_path: None,
+            reloading: Arc::default(),
+            quit: None,
         }
     }
 
     /// Attach the upstream manager so ReloadPvList can prune
     /// subscriptions for removed PVs. Must be called before
     /// the handler is used; cache-stat commands work without it.
-    /// From then on the handler serves the upstream's pvlist, not the one it
-    /// was built with.
+    /// From then on the handler serves the upstream's pvlist and access
+    /// policy, not the ones it was built with.
     pub fn with_upstream(mut self, upstream: Arc<UpstreamManager>) -> Self {
+        self.access = upstream.access().clone();
         self.pvlist = Served::Upstream(upstream);
         self
     }
@@ -180,7 +240,31 @@ impl CommandHandler {
         self
     }
 
-    /// Dispatch a command, returning the formatted output to print.
+    /// Give up a reload that waits when a quit is put to `flags`.
+    pub(super) fn until_quit(mut self, flags: Arc<ControlFlags>) -> Self {
+        self.quit = Some(flags);
+        self
+    }
+
+    /// What `wait` comes to, or an error once a quit is put: a name service
+    /// may hold a reload for as long as it likes, and no stop.
+    async fn unless_quit<T>(&self, wait: impl Future<Output = T>) -> BridgeResult<T> {
+        let Some(flags) = &self.quit else {
+            return Ok(wait.await);
+        };
+        tokio::select! {
+            biased;
+            () = flags.quit_put() => Err(BridgeError::GroupConfigError(
+                "reload given up, the gateway stops".into(),
+            )),
+            done = wait => Ok(done),
+        }
+    }
+
+    /// Dispatch a command, returning the formatted output to print. An `AS`
+    /// that cannot read or parse one of its files leaves the whole
+    /// configuration as it was: the first failure is returned, and every one
+    /// logged.
     pub async fn dispatch(&self, cmd: GatewayCommand) -> BridgeResult<String> {
         match cmd {
             GatewayCommand::Noop => Ok(String::new()),
@@ -218,16 +302,19 @@ impl CommandHandler {
                 let rules = pvlist.entries().len();
                 self.emit_report("R3", section, format!("{rules} pvlist rules"))
             }
-            GatewayCommand::ReloadPvList => match self.reload_pvlist_and_prune().await? {
-                Some((count, pruned)) => {
-                    self.announce_reload();
-                    Ok(format!(
-                        "Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n"
-                    ))
+            GatewayCommand::ReloadPvList => {
+                let _reloading = self.unless_quit(self.reloading.lock()).await?;
+                match self.read_pvlist().await? {
+                    Some(pvlist) => {
+                        let served = self.serve(None, Some(pvlist)).await;
+                        self.announce_reload();
+                        Ok(served)
+                    }
+                    None => Ok("No pvlist path configured\n".to_string()),
                 }
-                None => Ok("No pvlist path configured\n".to_string()),
-            },
+            }
             GatewayCommand::ReloadAccess => {
+                let _reloading = self.unless_quit(self.reloading.lock()).await?;
                 // C `gateServer::newAs` (gateServer.cc:580) calls
                 // `as->reInitialize(accessFile, listFile)`, which reloads
                 // BOTH the access file (gateAs::initialize) AND the
@@ -235,31 +322,21 @@ impl CommandHandler {
                 // walks the PV lists evicting any now-denied PV. The
                 // single `AS` command must therefore reload both, not
                 // just the ACF — the pvlist-only `PVL` command is a Rust
-                // extension, not a substitute for this.
-                let mut out = String::new();
-                match &self.access_path {
-                    Some(path) => {
-                        // In-flight puts that already loaded the previous
-                        // policy continue with the old rules; later puts
-                        // pick up the new ones. No lock against the
-                        // put hot path.
-                        let new_cfg = AccessConfig::from_file(path)?;
-                        self.access.store(new_cfg).await;
-                        out.push_str(&format!("Reloaded access file: {}\n", path.display()));
+                // extension, not a substitute for this. No client is served
+                // between the two in C, so neither is any here.
+                let mut parts = Parts::default();
+                let access = parts.done("access file reload", self.read_access().await);
+                let pvlist = parts.done("pvlist reload", self.read_pvlist().await);
+                if let (Some(access), Some(pvlist)) = (access, pvlist) {
+                    parts.output = self.serve(access, pvlist).await;
+                    if self.access_path.is_none() {
+                        parts.output.insert_str(0, "No access path configured\n");
                     }
-                    None => out.push_str("No access path configured\n"),
-                }
-                // Reload the pvlist + evict now-denied PVs, matching C
-                // reInitialize's second half.
-                if let Some((count, pruned)) = self.reload_pvlist_and_prune().await? {
-                    out.push_str(&format!(
-                        "Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n"
-                    ));
                 }
                 // `newAs` ends in one whatever files it read
                 // (gateServer.cc:684-686).
                 self.announce_reload();
-                Ok(out)
+                parts.finish()
             }
         }
     }
@@ -311,8 +388,8 @@ impl CommandHandler {
         }
     }
 
-    /// Collect one [`PvReportEntry`] per cached PV, resolving each PV's AS
-    /// group / level / alias target from the current pvlist match (the
+    /// Collect one [`PvReportEntry`] per cached upstream PV, resolving each
+    /// PV's AS group / level / alias target from the current pvlist match (the
     /// cache entry itself does not store ASG/ASL — it is a property of the
     /// matched rule, re-derived here as the report is built).
     async fn collect_pv_report(&self) -> Vec<PvReportEntry> {
@@ -320,6 +397,9 @@ impl CommandHandler {
         let entries = self.cache.read().await.entries();
         let mut out = Vec::with_capacity(entries.len());
         for (name, entry) in entries {
+            if entry.read().await.follows_own {
+                continue;
+            }
             let admitted = MatchLane::ca_gateway()
                 .match_name(pvlist.clone(), &name, None)
                 .await;
@@ -341,33 +421,70 @@ impl CommandHandler {
         out
     }
 
-    /// Reload the pvlist file and prune now-denied PVs. Returns
-    /// `Some((rule_count, pruned))` after a reload, or `None` if no
-    /// pvlist path is configured.
-    ///
-    /// Shared by the `PVL` command (pvlist-only reload, a Rust
-    /// extension) and the `AS` command, which — like C
-    /// `gateServer::newAs` → `gateAs::reInitialize(accessFile, listFile)`
-    /// — reloads both the access file and the pvlist.
-    async fn reload_pvlist_and_prune(&self) -> BridgeResult<Option<(usize, usize)>> {
-        let path = match &self.pvlist_path {
-            Some(p) => p,
-            None => return Ok(None),
+    /// The access file's rules, `None` with no file configured.
+    async fn read_access(&self) -> BridgeResult<Option<AccessConfig>> {
+        let Some(path) = &self.access_path else {
+            return Ok(None);
         };
-        let mut new = parse_pvlist_file(path, super::PVLIST_SYNTAX)?;
-        new.resolve_hosts().await?;
-        let count = new.entries().len();
-        let new_arc = Arc::new(new);
-        let pruned = match &self.pvlist {
-            // The upstream stores the list and conforms every cached name
-            // to it, in order with each subscribe's own conform.
-            Served::Upstream(upstream) => upstream.reload(new_arc).await.pruned,
-            Served::Alone(pvlist) => {
-                pvlist.store(new_arc);
+        let policy = self
+            .unless_quit(read_acf(path))
+            .await?
+            .map_err(|e| match e {
+                CaError::Io(e) => BridgeError::Io(file_error(path, e)),
+                e => BridgeError::GroupConfigError(format!("ACF parse: {e}")),
+            })?;
+        Ok(Some(AccessConfig::from_config(policy)))
+    }
+
+    /// The pvlist file's list, the hosts of its `DENY FROM` rows resolved;
+    /// `None` with no file configured.
+    async fn read_pvlist(&self) -> BridgeResult<Option<Arc<PvList>>> {
+        let Some(path) = self.pvlist_path.clone() else {
+            return Ok(None);
+        };
+        self.unless_quit(async {
+            // Not on `AS_OFFLOAD`, whose stack a deeply nested pattern
+            // overflows.
+            let read = move || parse_pvlist_file(&path, super::PVLIST_SYNTAX);
+            let mut list = match tokio::task::spawn_blocking(read).await {
+                Ok(list) => list?,
+                Err(e) => facility::resume(e.into_panic()),
+            };
+            list.resolve_hosts().await?;
+            Ok(Some(Arc::new(list)))
+        })
+        .await?
+    }
+
+    /// Serve what one reload read, in one step, and prune the PVs it denies:
+    /// the lines that report it.
+    async fn serve(&self, access: Option<AccessConfig>, pvlist: Option<Arc<PvList>>) -> String {
+        let mut output = String::new();
+        if let (Some(_), Some(path)) = (&access, &self.access_path) {
+            output = format!("Reloaded access file: {}\n", path.display());
+        }
+        let Some(pvlist) = pvlist else {
+            if let Some(access) = access {
+                self.access.store(access).await;
+            }
+            return output;
+        };
+        let count = pvlist.entries().len();
+        let pruned = match (&self.pvlist, access) {
+            (Served::Upstream(upstream), Some(access)) => {
+                upstream.reload_with(access, pvlist).await.pruned
+            }
+            (Served::Upstream(upstream), None) => upstream.reload(pvlist).await.pruned,
+            (Served::Alone(served), Some(access)) => {
+                self.access.store_with(access, served, pvlist).await;
+                0
+            }
+            (Served::Alone(served), None) => {
+                served.store(pvlist);
                 0
             }
         };
-        Ok(Some((count, pruned)))
+        output + &format!("Reloaded pvlist: {count} rules ({pruned} PVs pruned)\n")
     }
 
     /// A reload may admit names clients searched for in vain: a beacon
@@ -390,7 +507,9 @@ impl CommandHandler {
     /// (gateServer.cc:467). After the whole file is read, it runs at most
     /// ONE of each in a fixed order — `R1`, `R2`, `AS`, `R3`
     /// (gateServer.cc:476-493), with `R3` deliberately after `AS` so the
-    /// access report reflects the just-reloaded rules.
+    /// access report reflects the just-reloaded rules. Each runs whatever
+    /// became of the ones before it: the first failure is returned, and
+    /// every one logged.
     ///
     /// Three C-parity properties this gives a C-compatible command file:
     /// duplicate flags collapse to one action (`R2 R2` runs one summary);
@@ -401,8 +520,9 @@ impl CommandHandler {
     /// lowercase) is NOT honored here — those are reported as invalid, so
     /// the command-file path matches C exactly while the control-PV /
     /// programmatic APIs keep the extensions.
-    pub async fn process_file(&self, path: &PathBuf) -> BridgeResult<String> {
-        let content = std::fs::read_to_string(path)?;
+    pub async fn process_file(&self, path: &Path) -> BridgeResult<String> {
+        let content = crate::error::read_file(path)?;
+        let content = String::from_utf8_lossy(&content);
 
         // Pass 1: collapse the file into C's four flags and report invalid
         // tokens. Case-sensitive exact match, mirroring C `strcmp`.
@@ -428,20 +548,18 @@ impl CommandHandler {
         }
 
         // Pass 2: run at most one of each in C's fixed order R1, R2, AS, R3.
-        let mut combined = String::new();
-        if r1 {
-            combined.push_str(&self.dispatch(GatewayCommand::ReportFull).await?);
+        let mut parts = Parts::default();
+        for (asked, tok, command) in [
+            (r1, "R1", GatewayCommand::ReportFull),
+            (r2, "R2", GatewayCommand::ReportSummary),
+            (reload_as, "AS", GatewayCommand::ReloadAccess),
+            (r3, "R3", GatewayCommand::ReportAccess),
+        ] {
+            if asked {
+                parts.add(tok, self.dispatch(command).await);
+            }
         }
-        if r2 {
-            combined.push_str(&self.dispatch(GatewayCommand::ReportSummary).await?);
-        }
-        if reload_as {
-            combined.push_str(&self.dispatch(GatewayCommand::ReloadAccess).await?);
-        }
-        if r3 {
-            combined.push_str(&self.dispatch(GatewayCommand::ReportAccess).await?);
-        }
-        Ok(combined)
+        parts.finish()
     }
 }
 
@@ -849,6 +967,182 @@ mod tests {
             .expect("reload without a beacon handle must succeed");
 
         let _ = std::fs::remove_file(&pvl_path);
+    }
+
+    /// A handler over an empty pvlist and [`AccessConfig::allow_all`],
+    /// reading the two files under `dir`, with what an `AS` changes.
+    #[cfg(tokio_backend)]
+    fn handler_reading(
+        dir: &std::path::Path,
+    ) -> (
+        CommandHandler,
+        Arc<ArcSwap<PvList>>,
+        Arc<AccessSlot>,
+        Arc<super::super::beacon::BeaconAnomaly>,
+    ) {
+        let pvlist = Arc::new(ArcSwap::from_pointee(PvList::new()));
+        let access = Arc::new(AccessSlot::new(AccessConfig::allow_all()));
+        let beacon = Arc::new(super::super::beacon::BeaconAnomaly::new());
+        let handler = CommandHandler::new(
+            Arc::new(RwLock::new(PvCache::new())),
+            pvlist.clone(),
+            access.clone(),
+            Some(dir.join("gw.pvlist")),
+            Some(dir.join("gw.access")),
+        )
+        .with_beacon_anomaly(beacon.clone());
+        (handler, pvlist, access, beacon)
+    }
+
+    /// An `AS` that cannot read or parse one of its files serves neither: the
+    /// failure is returned and the configuration stays whole. It raises its
+    /// beacon anomaly either way, as C `newAs` does (gateServer.cc:684-686).
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn an_as_reload_serves_both_its_files_or_neither() {
+        const NO_WRITE: &str = "ASG(DEFAULT) { RULE(1,READ) }";
+        for (acf, pvl, writable, rules) in [
+            (Some(NO_WRITE), Some("Beam.* ALLOW\n"), false, 1),
+            (Some("ASG(DEFAULT) {"), Some("Beam.* ALLOW\n"), true, 0),
+            (None, Some("Beam.* ALLOW\n"), true, 0),
+            (Some(NO_WRITE), None, true, 0),
+            (None, None, true, 0),
+        ] {
+            let case = format!("{acf:?} {pvl:?}");
+            let dir = tempfile::tempdir().unwrap();
+            for (name, content) in [("gw.access", acf), ("gw.pvlist", pvl)] {
+                if let Some(content) = content {
+                    std::fs::write(dir.path().join(name), content).unwrap();
+                }
+            }
+            let (handler, pvlist, access, beacon) = handler_reading(dir.path());
+            let done = handler.dispatch(GatewayCommand::ReloadAccess).await;
+            assert_eq!(done.is_ok(), rules == 1, "{case}: {done:?}");
+            assert_eq!(
+                access.load().can_write(b"DEFAULT", 1, b"u", b"h"),
+                writable,
+                "{case}"
+            );
+            assert_eq!(pvlist.load().entries().len(), rules, "{case}");
+            assert!(beacon.elapsed().is_some(), "{case}: raised no anomaly");
+        }
+    }
+
+    /// An access file slow to be read, as one is whose HAG hosts the name
+    /// service is slow to give, holds no task of the runtime. The rights
+    /// served stay until it is read, and a reload asked for meanwhile, of a
+    /// newer file, is the one served in the end.
+    #[cfg(all(unix, tokio_backend))]
+    #[tokio::test]
+    async fn a_slow_access_file_holds_no_task_and_no_newer_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gw.access");
+        let fifo = std::ffi::CString::new(file.to_str().unwrap()).unwrap();
+        // SAFETY: `fifo` is NUL-terminated.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let (opened_tx, opened) = tokio::sync::oneshot::channel();
+        let (content, contents) = std::sync::mpsc::channel::<&str>();
+        let slow = file.clone();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let mut pipe = std::fs::File::options().write(true).open(slow).unwrap();
+            let _ = opened_tx.send(());
+            let content = contents.recv_timeout(fact_budget::FACT_BUDGET);
+            pipe.write_all(content.unwrap_or_default().as_bytes())
+                .unwrap();
+        });
+        std::fs::write(dir.path().join("gw.pvlist"), "Beam.* ALLOW\n").unwrap();
+        let (handler, _pvlist, access, _beacon) = handler_reading(dir.path());
+        let writable = |group: &[u8]| access.load().can_write(group, 1, b"u", b"h");
+
+        let mut earlier = std::pin::pin!(handler.dispatch(GatewayCommand::ReloadAccess));
+        assert!(futures_util::poll!(&mut earlier).is_pending());
+        assert!(writable(b"DEFAULT"), "the rights served are gone");
+
+        let newer = dir.path().join("newer");
+        std::fs::write(
+            &newer,
+            "ASG(DEFAULT) { RULE(1,READ) } ASG(A) { RULE(1,WRITE) }",
+        )
+        .unwrap();
+        opened.await.expect("the earlier reload reads");
+        std::fs::rename(&newer, &file).unwrap();
+        let mut later = std::pin::pin!(handler.dispatch(GatewayCommand::ReloadAccess));
+        assert!(futures_util::poll!(&mut later).is_pending());
+        assert!(writable(b"DEFAULT"), "the rights served are gone");
+
+        content
+            .send("ASG(DEFAULT) { RULE(1,READ) } ASG(A) { RULE(1,READ) }")
+            .unwrap();
+        writer.join().unwrap();
+        earlier.await.expect("the earlier reload");
+        assert!(!writable(b"DEFAULT") && !writable(b"A"), "the earlier file");
+        later.await.expect("the later reload");
+        assert!(!writable(b"DEFAULT") && writable(b"A"), "the newer file");
+    }
+
+    /// A command file's commands each run whatever became of the ones before
+    /// it, as C `gateCommands` runs its four (gateServer.cc:476-493): a
+    /// report file that cannot be written stops no reload, and a failed
+    /// reload no report. The failure is returned.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_command_file_runs_each_command_whatever_became_of_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join("gw.command");
+        std::fs::write(
+            dir.path().join("gw.access"),
+            "ASG(DEFAULT) { RULE(1,READ) }",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("gw.pvlist"), "Beam.* ALLOW\n").unwrap();
+
+        std::fs::write(&commands, "R1 R2 AS\n").unwrap();
+        let (handler, pvlist, _access, _beacon) = handler_reading(dir.path());
+        let unwritable = Some(dir.path().to_path_buf());
+        let done = handler
+            .with_report_path(unwritable)
+            .process_file(&commands)
+            .await;
+        assert!(done.is_err(), "{done:?}");
+        assert_eq!(pvlist.load().entries().len(), 1, "AS after a failed R1");
+
+        std::fs::write(dir.path().join("gw.access"), "ASG(DEFAULT) {").unwrap();
+        std::fs::write(&commands, "R1 AS R3\n").unwrap();
+        let report = dir.path().join("gw.report");
+        let (handler, _pvlist, _access, _beacon) = handler_reading(dir.path());
+        let done = handler
+            .with_report_path(Some(report.clone()))
+            .process_file(&commands)
+            .await;
+        assert!(done.is_err(), "{done:?}");
+        let written = std::fs::read_to_string(&report).unwrap();
+        assert!(written.contains("R3 (access security report)"), "{written}");
+    }
+
+    /// C `gateCommands` compares bytes: one in a comment that is no UTF-8
+    /// stops no command, and one in a token makes that token invalid.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_command_file_may_hold_bytes_that_are_no_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join("gw.command");
+        std::fs::write(
+            dir.path().join("gw.access"),
+            "ASG(DEFAULT) { RULE(1,READ) }",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("gw.pvlist"), "Beam.* ALLOW\n").unwrap();
+        for (file, rules) in [
+            (&b"# r\xe9glages\nAS # \xb0\n"[..], 1),
+            (&b"\xe9 AS\n"[..], 1),
+            (&b"AS\xe9\n"[..], 0),
+        ] {
+            std::fs::write(&commands, file).unwrap();
+            let (handler, pvlist, _access, _beacon) = handler_reading(dir.path());
+            handler.process_file(&commands).await.unwrap();
+            assert_eq!(pvlist.load().entries().len(), rules, "{file:?}");
+        }
     }
 
     /// C `reInitialize` clears every INP channel before the new load creates

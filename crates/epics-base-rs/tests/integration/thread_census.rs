@@ -14,9 +14,9 @@
 //! differ, and the floors got *tighter* — each is now this half's exact site
 //! count rather than a slack share of the combined one.
 //!
-//! The subject is `server/scan.rs`, the one file in this crate that creates
-//! threads, and `server/ioc_app.rs`, which hands its iocsh bodies to libcom's
-//! one `_main_` thread instead of creating its own.
+//! The subject is `server/scan.rs` and `server/shutdown_signal.rs`, the files
+//! in this crate that create threads, and `server/ioc_app.rs`, which hands its
+//! iocsh bodies to libcom's one `_main_` thread instead of creating its own.
 //!
 //! # Why the `Builder` sweeps became a ban
 //!
@@ -39,14 +39,18 @@
 
 use source_guard::{Comments, production};
 
-/// The two files this census covers, as (label, source) pairs.
-fn files() -> [(&'static str, &'static str); 2] {
+/// The three files this census covers, as (label, source) pairs.
+fn files() -> [(&'static str, &'static str); 3] {
     [
         (
             "server/ioc_app.rs",
             include_str!("../../src/server/ioc_app.rs"),
         ),
         ("server/scan.rs", include_str!("../../src/server/scan.rs")),
+        (
+            "server/shutdown_signal.rs",
+            include_str!("../../src/server/shutdown_signal.rs"),
+        ),
     ]
 }
 

@@ -47,7 +47,7 @@ pub static DEBUG_SAVE_DATA_MSG: AtomicI32 = AtomicI32::new(0);
 macro_rules! debug {
     ($d:expr, $($arg:tt)*) => {
         if $d <= $crate::save_data::mda::DEBUG_SAVE_DATA.load(std::sync::atomic::Ordering::Relaxed) {
-            print!($($arg)*);
+            epics_base_rs::stdout_print!($($arg)*);
         }
     };
 }
@@ -295,7 +295,7 @@ pub fn file_status(fname: &str) -> std::io::Result<()> {
         .unwrap_or(fname);
     std::fs::metadata(local).map(|_| ()).inspect_err(|e| {
         if DEBUG_SAVE_DATA.load(Ordering::Relaxed) != 0 {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveData: stat returned -1 for filename '{local}'; errno={}",
                 crt_errno::errno(e).unwrap_or(0)
             );
@@ -316,11 +316,13 @@ fn close(fd: MdaFile, who: &str, ffname: &str) -> bool {
     let mut w = fd.into_inner();
     if let Err(e) = w.flush() {
         let (errno, text) = errno_text(&e);
-        println!("saveData:{who}: fclose({ffname}) returned -1, errno = {errno} ('{text}')");
+        epics_base_rs::stdout_println!(
+            "saveData:{who}: fclose({ffname}) returned -1, errno = {errno} ('{text}')"
+        );
         std::thread::sleep(Duration::from_millis(100));
         if let Err(e) = w.flush() {
             let (errno, text) = errno_text(&e);
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveData:{who}: retry fclose({ffname}) returned -1, errno = {errno} ('{text}')"
             );
             return false;
@@ -411,7 +413,7 @@ pub fn write_scan_rec_in_progress(
             Ok(()) => Some(fd),
             Err(e) => {
                 let (errno, text) = errno_text(&e);
-                println!(
+                epics_base_rs::stdout_println!(
                     "saveData:writeScanRecInProgress: stat({}) set errno to {errno} ('{text}')",
                     scans[i].ffname
                 );
@@ -423,7 +425,7 @@ pub fn write_scan_rec_in_progress(
     let mut fd = match opened {
         Some(fd) => fd,
         None => {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveData:writeScanRecInProgress({}): can't open data file!!",
                 scans[i].name
             );
@@ -466,7 +468,7 @@ pub fn write_scan_rec_in_progress(
             env.set_save_status(STATUS_ACTIVE_OK);
         }
         if is_retry {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveData:writeScanRecInProgress({}): retry succeeded",
                 scans[i].name
             );
@@ -736,7 +738,7 @@ pub fn write_scan_rec_completed(
     let mut fd = match open(&scan.ffname, false) {
         Ok(fd) if file_status(&scan.ffname).is_ok() => fd,
         _ => {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveData:writeScanRecCompleted({}): can't open data file!!",
                 scan.name
             );
@@ -764,7 +766,7 @@ pub fn write_scan_rec_completed(
         for (n, d) in scan.det.iter_mut().enumerate() {
             if d.dxnv == XXNV_OK && d.dxda.is_none() {
                 d.dxda = Some(vec![0.0; scan.mpts.max(0) as usize]);
-                println!(
+                epics_base_rs::stdout_println!(
                     "saveData:writeScanRecCompleted: Allocated array for det {}.D{:02}DA",
                     scan.name,
                     n + 1
@@ -810,7 +812,7 @@ pub fn write_scan_rec_completed(
             env.set_save_status(STATUS_ACTIVE_OK);
         }
         if is_retry {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveData:writeScanRecCompleted({}): retry succeeded",
                 scan.name
             );
@@ -906,7 +908,7 @@ pub fn write_cpt(scan: &Scan, env: &mut impl Env) {
     let mut fd = match open(&scan.ffname, false) {
         Ok(fd) => fd,
         Err(_) => {
-            println!(
+            epics_base_rs::stdout_println!(
                 "saveData:proc_scan_cpt({}): can't open data file!!",
                 scan.name
             );

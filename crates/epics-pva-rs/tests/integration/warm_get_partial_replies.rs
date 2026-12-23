@@ -206,7 +206,8 @@ async fn serve_conn(mut sock: tokio::net::TcpStream, served: Arc<Served>) {
                     let mut changed = BitSet::new();
                     marks.iter().for_each(|&bit| changed.set(bit));
                     changed.write_into(ORDER, &mut p);
-                    encode_pv_field_with_bitset(&value, &desc(), &changed, 0, ORDER, &mut p);
+                    encode_pv_field_with_bitset(&value, &desc(), &changed, 0, ORDER, &mut p)
+                        .unwrap();
                 }
                 app_frame(Command::Get.code(), p)
             } else {

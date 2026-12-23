@@ -1,7 +1,11 @@
+use std::collections::HashSet;
+
 use clap::Parser;
+use epics_pva_rs::cli::OutputMode;
 use epics_pva_rs::client::PvaClient;
 use epics_pva_rs::pv_request::PvRequestExpr;
 use epics_pva_rs::{cli, format};
+use tokio::task::JoinSet;
 
 #[derive(Parser)]
 #[command(
@@ -81,7 +85,7 @@ async fn main() {
     // pvxs `-V` prints version_information and exits before any client
     // setup (tools/get.cpp:62-64).
     if args.version {
-        print!("{}", cli::version_information());
+        epics_libcom_rs::epics_print!("{}", cli::version_information());
         return;
     }
 
@@ -91,6 +95,8 @@ async fn main() {
     // here, before any operation (tools/get.cpp:47-70).
     epics_pva_rs::log::install_cli_logging(args.debug);
 
+    let mode = OutputMode::from_option(&args.mode);
+
     // Build the client with the parsed `-w` as the operation timeout,
     // applied once at construction so every op path uses the same owner.
     // pvxs `pvxget` waits for completion with `done.wait(timeout)`
@@ -98,9 +104,9 @@ async fn main() {
     // an immediate poll (epicsEvent.h:101-107). Route `-w` through
     // `wait_timeout_duration` so `-w 0` maps to an immediate (zero)
     // timeout rather than the generic `timeout_duration` 5 s clamp.
-    let client = PvaClient::builder()
-        .timeout(epics_pva_rs::cli::wait_timeout_duration(args.timeout))
-        .build();
+    let client = epics_pva_rs::cli::client_or_exit(
+        PvaClient::builder().timeout(epics_pva_rs::cli::wait_timeout_duration(args.timeout)),
+    );
 
     // pvxs `-v` prints the context's effective config once, before any
     // operation and before the pvRequest is parsed (tools/get.cpp:100-110).
@@ -129,17 +135,14 @@ async fn main() {
             match PvRequestExpr::parse_pvxs_compat(trimmed) {
                 Ok(req) => Some(req),
                 Err(e) => {
-                    epics_libcom_rs::stderr_println!(
+                    epics_pva_rs::cli::usage_error(format_args!(
                         "error: invalid pvRequest {:?}: {e}",
                         args.request
-                    );
-                    std::process::exit(1);
+                    ));
                 }
             }
         }
     };
-
-    let mode = args.mode.as_str();
 
     // Start a GET for every PV before awaiting any, then print each PV's
     // result the instant its task completes — completion order, not input
@@ -152,62 +155,75 @@ async fn main() {
     // sibling. Each
     // output block leads with the PV name, so completion-order output
     // stays self-identifying — exactly as pvxs prints `argv[n]` first.
-    let names: Vec<&str> = args.pv_names.iter().map(String::as_str).collect();
+    let request = request.map(|req| req.to_pv_field());
+    let mut gets = JoinSet::new();
+    for pv_name in args.pv_names {
+        let client = client.clone();
+        let request = request.clone();
+        gets.spawn(async move {
+            let read = match &request {
+                Some(req) => {
+                    client
+                        .pvget_pv_field_with_request_value_marked(&pv_name, req)
+                        .await
+                }
+                None => client.pvget_marked(&pv_name).await,
+            };
+            (pv_name, read)
+        });
+    }
+    client.hurry_up().await;
+
     let mut failed = false;
     let mut outstanding = 0usize;
-    client
-        .pvget_many_full_streaming(&names, request.as_ref(), |idx, result| {
-            let pv_name = &args.pv_names[idx];
-            match result {
-                Ok(result) => {
-                    // `-q` is a deprecated no-op (see Args::quiet); successful
-                    // values are always printed, matching pvAccessCPP pvget.
-                    let output = if let Some(vfmt) =
-                        format::parse_value_format(args.format.as_deref())
-                    {
-                        // pvxs `-F` path (get.cpp:112-117): print the PV-name
-                        // line, then the `Value::format()` output wrapped in one
-                        // `Indented` level (base_depth=1). A GET marks every
-                        // field it returns, so Delta shows them all (marked=None).
-                        let fmt = format::ValueFmt {
-                            format: vfmt,
-                            array_limit: args.array_limit,
-                            show_value: true,
-                        };
-                        format!(
-                            "{pv_name}\n{}",
-                            format::format_value(
-                                &result.introspection,
-                                Some(&result.value),
-                                &fmt,
-                                None,
-                                1,
-                            )
-                        )
-                    } else {
-                        match mode {
-                            "json" => format::format_json(pv_name, &result.value, None),
-                            "raw" => format::format_raw(
-                                pv_name,
-                                &result.introspection,
-                                &result.value,
-                                None,
-                            ),
-                            _ => format::format_nt(pv_name, &result.introspection, &result.value),
-                        }
+    while let Some(get) = gets.join_next().await {
+        let (pv_name, read) = get.expect("a GET task neither panics nor is aborted");
+        match read {
+            Ok(read) => {
+                // A server that marks the top (`None`) sent the whole value.
+                let marked: HashSet<String> = read
+                    .marked_paths()
+                    .unwrap_or_else(|| vec![String::new()])
+                    .into_iter()
+                    .collect();
+                // `-q` is a deprecated no-op (see Args::quiet); successful
+                // values are always printed, matching pvAccessCPP pvget.
+                let output = if let Some(vfmt) = format::parse_value_format(args.format.as_deref())
+                {
+                    // pvxs `-F` path (get.cpp:112-117): print the PV-name
+                    // line, then the `Value::format()` output wrapped in one
+                    // `Indented` level (base_depth=1).
+                    let fmt = format::ValueFmt {
+                        format: vfmt,
+                        array_limit: args.array_limit,
+                        show_value: true,
                     };
-                    print!("{output}");
-                }
-                // pvxs prints no line per PV for a timeout, only the count
-                // (tools/get.cpp:136-138).
-                Err(epics_pva_rs::error::PvaError::Timeout) => outstanding += 1,
-                Err(e) => {
-                    epics_libcom_rs::stderr_println!("{pv_name}: {e}");
-                    failed = true;
-                }
+                    format!(
+                        "{pv_name}\n{}",
+                        format::format_value(&read.desc, Some(&read.value), &fmt, Some(&marked), 1)
+                    )
+                } else {
+                    match mode {
+                        OutputMode::Json => {
+                            format::format_json(&pv_name, &read.value, Some(&marked))
+                        }
+                        OutputMode::Raw => {
+                            format::format_raw(&pv_name, &read.desc, &read.value, Some(&marked))
+                        }
+                        OutputMode::Nt => format::format_nt(&pv_name, &read.desc, &read.value),
+                    }
+                };
+                epics_libcom_rs::epics_print!("{output}");
             }
-        })
-        .await;
+            // pvxs prints no line per PV for a timeout, only the count
+            // (tools/get.cpp:136-138).
+            Err(epics_pva_rs::error::PvaError::Timeout) => outstanding += 1,
+            Err(e) => {
+                epics_libcom_rs::stderr_println!("{pv_name}: {e}");
+                failed = true;
+            }
+        }
+    }
     if outstanding > 0 {
         epics_libcom_rs::stderr_println!("Timeout with {outstanding} outstanding");
         std::process::exit(1);

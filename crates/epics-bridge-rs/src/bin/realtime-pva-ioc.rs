@@ -132,6 +132,8 @@
 //! the file are outside `mod ioc` and run in every host test pass, featured or
 //! not.
 
+#![warn(clippy::print_stdout)]
+
 use std::process::ExitCode;
 
 /// The built-in database, kept **outside** `mod ioc` deliberately.
@@ -369,7 +371,7 @@ mod ioc {
             builder = builder.register_subroutine("benchNoop", |_r| Ok(0));
         }
         if db_files.is_empty() {
-            println!(
+            epics_base_rs::stdout_println!(
                 "realtime-pva-ioc: no database named on the boot command line; \
                  loading the BUILT-IN DEMO database. A site database is named \
                  by putting its path on that line."
@@ -384,7 +386,7 @@ mod ioc {
                 builder = builder.db_string(&crate::demo_db::qsrv_load_probe_db(), &macros)?;
             }
         } else {
-            println!(
+            epics_base_rs::stdout_println!(
                 "realtime-pva-ioc: loading {} database file(s) from the boot \
                  command line: {}",
                 db_files.len(),
@@ -482,7 +484,7 @@ mod ioc {
                 Duration::from_secs(1),
             )
             .await?;
-            println!("UDPSEARCH broadcast_port={bport} pv={pv}");
+            epics_base_rs::stdout_println!("UDPSEARCH broadcast_port={bport} pv={pv}");
             let hit = timeout(
                 Duration::from_secs(5),
                 engine.find(pv, SearchReason::Initial),
@@ -495,9 +497,12 @@ mod ioc {
         });
 
         match outcome {
-            Ok(Ok(hit)) => println!(
+            Ok(Ok(hit)) => epics_base_rs::stdout_println!(
                 "UDPSEARCH reply pv={pv} server={} guid={:02x?} proto={} version={}",
-                hit.server, hit.guid, hit.proto, hit.peer_version
+                hit.server,
+                hit.guid,
+                hit.proto,
+                hit.peer_version
             ),
             Ok(Err(e)) => epics_base_rs::stderr_println!("UDPSEARCH failed pv={pv}: {e}"),
             Err(e) => epics_base_rs::stderr_println!("UDPSEARCH not runnable here: {e:?}"),
@@ -518,7 +523,7 @@ mod ioc {
         db: &Arc<PvDatabase>,
     ) {
         let rep = resolver.client_report();
-        println!(
+        epics_base_rs::stdout_println!(
             "STAGE5 seq={seq} links={} channels_total={} active={} searching={} \
              connecting={} name_servers={} connections={}",
             resolver.link_count(),
@@ -530,7 +535,7 @@ mod ioc {
             rep.connections.len(),
         );
         for c in &rep.connections {
-            println!(
+            epics_base_rs::stdout_println!(
                 "STAGE5 seq={seq} conn peer={} alive={} rx={} tx={} channels={:?}",
                 c.peer,
                 c.alive,
@@ -543,7 +548,7 @@ mod ioc {
             );
         }
         for d in resolver.channel_diagnostics() {
-            println!(
+            epics_base_rs::stdout_println!(
                 "STAGE5 seq={seq} link pv={} connected={} records={:?}",
                 d.pv_name,
                 d.connected,
@@ -557,7 +562,7 @@ mod ioc {
         let mem = epics_rtems_boot::stats::mem_usage();
         let mem_free = mem.free.map_or(-1, |v| v as i64);
         let mem_used = mem.used.map_or(-1, |v| v as i64);
-        println!(
+        epics_base_rs::stdout_println!(
             "STAGE5 seq={seq} dial attempts={dial_attempts} \
              MEM_FREE={mem_free} MEM_USED={mem_used}",
         );
@@ -565,7 +570,9 @@ mod ioc {
             let val = db.get_pv(rec).map(|v| v.text_g());
             let sevr = db.get_pv(format!("{rec}.SEVR")).map(|v| v.text_g());
             let stat = db.get_pv(format!("{rec}.STAT")).map(|v| v.text_g());
-            println!("STAGE5 seq={seq} record {rec} VAL={val:?} SEVR={sevr:?} STAT={stat:?}");
+            epics_base_rs::stdout_println!(
+                "STAGE5 seq={seq} record {rec} VAL={val:?} SEVR={sevr:?} STAT={stat:?}"
+            );
         }
     }
 
@@ -694,7 +701,7 @@ mod ioc {
                     .and_then(|v| v.trim().parse::<i32>().ok())
                     .unwrap_or(0);
                 epics_base_rs::server::scan::set_parallel_threads(count, reserve);
-                println!("SCANRIG pool count={count} reserve={reserve}");
+                epics_base_rs::stdout_println!("SCANRIG pool count={count} reserve={reserve}");
             }
             if let Ok(spec) = std::env::var("BENCH_SCAN_RATE_HELPERS") {
                 for item in spec.split(',').filter(|s| !s.trim().is_empty()) {
@@ -703,12 +710,18 @@ mod ioc {
                             match (ind.trim().parse::<usize>(), n.trim().parse::<i32>()) {
                                 (Ok(ind), Ok(n)) => {
                                     epics_base_rs::server::scan::set_rate_threads(ind, n);
-                                    println!("SCANRIG rate ind={ind} count={n}");
+                                    epics_base_rs::stdout_println!(
+                                        "SCANRIG rate ind={ind} count={n}"
+                                    );
                                 }
-                                _ => println!("SCANRIG rate spec '{item}' is not <ind>:<count>"),
+                                _ => epics_base_rs::stdout_println!(
+                                    "SCANRIG rate spec '{item}' is not <ind>:<count>"
+                                ),
                             }
                         }
-                        None => println!("SCANRIG rate spec '{item}' is not <ind>:<count>"),
+                        None => epics_base_rs::stdout_println!(
+                            "SCANRIG rate spec '{item}' is not <ind>:<count>"
+                        ),
                     }
                 }
             }
@@ -877,14 +890,16 @@ mod ioc {
             }
         };
 
-        println!(
+        epics_base_rs::stdout_println!(
             "realtime-pva-ioc: serving {} records on PVA TCP port {bound_tcp} ({search_status}), \
              GUID {}, {} driver, RTEMS execution model, no tokio runtime",
             names.len(),
             guid_hex(serving.server().guid()),
             serving.kind().as_str(),
         );
-        println!("realtime-pva-ioc: QSRV2 sources: qsrvSingle(0), qsrvGroup(1)");
+        epics_base_rs::stdout_println!(
+            "realtime-pva-ioc: QSRV2 sources: qsrvSingle(0), qsrvGroup(1)"
+        );
         // The pvalink resolver. Reported at
         // every boot — including `link_count == 0`, when the loaded database
         // configured none — because on a target with no shell the console is
@@ -893,7 +908,7 @@ mod ioc {
         // both ways now: UDP SEARCH broadcast to the interfaces' own
         // destinations, and any `EPICS_PVA_NAME_SERVERS` over TCP.
         if resolver.is_some() {
-            println!(
+            epics_base_rs::stdout_println!(
                 "realtime-pva-ioc: pvalink resolver installed — {link_count} pva record \
                  link{} pre-registered; `{{pva:…}}` INP/OUT resolve over UDP SEARCH \
                  broadcast and EPICS_PVA_NAME_SERVERS (TCP)",
@@ -901,7 +916,7 @@ mod ioc {
             );
         }
         for name in &names {
-            println!("realtime-pva-ioc: {name}");
+            epics_base_rs::stdout_println!("realtime-pva-ioc: {name}");
         }
 
         // STAGE-5 PROBE: the console reporter. One line group every 10 s, and
@@ -912,7 +927,7 @@ mod ioc {
         #[cfg(feature = "bringup-probes")]
         if let Some(probe_resolver) = resolver.clone() {
             let probe_db = db.clone();
-            println!(
+            epics_base_rs::stdout_println!(
                 "STAGE5 probe: EPICS_PVA_NAME_SERVERS={} (compiled in), reporting every 10 s",
                 STAGE5_NAME_SERVER,
             );
@@ -949,7 +964,9 @@ mod ioc {
                 ),
             }
         } else {
-            println!("STAGE5 probe: not started \u{2014} no pvalink resolver was installed");
+            epics_base_rs::stdout_println!(
+                "STAGE5 probe: not started \u{2014} no pvalink resolver was installed"
+            );
         }
 
         // Runs until the board is reset: an IOC has no self-shutdown path on

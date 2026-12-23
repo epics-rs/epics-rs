@@ -65,7 +65,7 @@ pub(crate) async fn deliver_monitor_event(
     // delivery was between its ring and the outbox.
     let delivered = m
         .gate
-        .deliver(|| super::tcp::append_event(m, outbox, prepared, credit, client_minor));
+        .deliver(|last| super::tcp::append_event(m, outbox, prepared, credit, client_minor, last));
     if delivered != Some(true) {
         return;
     }
@@ -78,6 +78,8 @@ pub(crate) async fn deliver_monitor_event(
     }
 }
 
+/// `false` when the channel's post chain dropped the update and nothing went
+/// out.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn send_event(
     chan: super::tcp::RefusalChannel<'_>,
@@ -93,7 +95,7 @@ pub(crate) fn send_event(
     client_minor: u16,
     // Read only when the update is refused.
     req_hdr: &CaHeader,
-) {
+) -> bool {
     if super::tcp::refuse_unframeable_update(
         outbox,
         chan,
@@ -103,14 +105,14 @@ pub(crate) fn send_event(
         client_minor,
         req_hdr,
     ) {
-        return;
+        return true;
     }
     // The channel's post chain and long-string boundary conversion
     // (`$` → CHAR[40]+NUL, or a long-string record field → scalar
     // DBR_STRING).
     let mut log = None;
     let Some(delivery) = update.prepare(stage, data_count, &mut log) else {
-        return;
+        return false;
     };
     // The header space reserved and the payload encoded straight into it,
     // in the client's send buffer where the sink has one — C
@@ -177,6 +179,7 @@ pub(crate) fn send_event(
             );
         }
     }
+    true
 }
 
 /// Why [`send_event`] built no frame.
@@ -458,7 +461,8 @@ mod tests {
                 let batch =
                     epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, drain.next())
                         .await
-                        .expect("the circuit sends its frames");
+                        .expect("the circuit sends its frames")
+                        .expect("the circuit is open");
                 let frames = crate::server::outbox::frames(&batch.to_vec()).len();
                 batch.written();
                 if frames > 0 {
@@ -530,7 +534,8 @@ mod tests {
             let (task, _reader) = start_circuit(&pv, false, &stats, outbox);
 
             for (i, v) in [1.0_f64, 2.0, 3.0].into_iter().enumerate() {
-                pv.set(EpicsValue::Double(v));
+                pv.set(EpicsValue::Double(v))
+                    .expect("a value of the PV's type");
                 wait_for(&stats.subscription_events_processed, i as u64 + 1).await;
             }
 
@@ -559,7 +564,8 @@ mod tests {
             let (outbox, _drain) = live_outbox();
             let (task, _reader) = start_circuit(&pv, true, &stats, outbox); // read access denied
 
-            pv.set(EpicsValue::Double(1.0));
+            pv.set(EpicsValue::Double(1.0))
+                .expect("a value of the PV's type");
             wait_for(&stats.subscription_events_posted, 1).await;
             // Give the task ample opportunity to (wrongly) process it.
             for _ in 0..16 {

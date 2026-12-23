@@ -160,14 +160,9 @@ pub(crate) fn parse_search_request(frame: &[u8]) -> Option<SearchRequest> {
         protocols.push(p.get_bytes(len).ok()?);
     }
     let n = p.get_u16(order).ok()? as usize;
-    // cap pre-alloc against attacker-announced
-    // count. Each (cid u32, name) consumes >= 5 wire bytes; in
-    // practice n is u16-bounded so the worst case is ~1.5MB but
-    // capping at remaining-bytes keeps the small-datagram common
-    // case tight.
-    let remaining = p.get_ref().len().saturating_sub(p.position() as usize);
-    let mut queries = Vec::with_capacity(n.min(remaining));
+    let mut queries = Vec::new();
     for _ in 0..n {
+        crate::proto::room_for_next(&mut queries, n);
         let cid = p.get_u32(order).ok()?;
         let name = decode_string_bytes(&mut p, order).ok().flatten()?;
         queries.push((cid, RecordName::from(name)));

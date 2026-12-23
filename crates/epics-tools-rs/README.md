@@ -6,10 +6,8 @@ dumpers, config validators.
 First tenant: **`procserv`** — a pure-Rust port of
 [`epics-modules/procServ`](https://github.com/epics-modules/procServ)
 at `v2.8.0-50-ge106eb8`. PTY-based process supervisor with a multi-client
-telnet console. It takes every C `procServ` option, so wrapper scripts and
-systemd units keep their flags, with one exception: the control endpoint
-must be given with `-P`. C's positional form, `procServ 4051 softIoc ...`,
-is not accepted.
+telnet console. It reads a command line as C `procServ` does, so wrapper
+scripts and systemd units run with only the name of the binary changed.
 
 Host platforms only, and `build.rs` owns that decision as an allowlist
 (`PROCSERV_HOST_TARGETS`: linux, macos, the four BSDs, solaris, illumos,
@@ -40,6 +38,7 @@ C states the same restriction outside its code, as
 | `endpoint` | `acceptFactory.cc` spec parsing | one `-P`/`-l` spec string → one `Endpoint` |
 | `client` | `clientFactory.cc` | a connected peer, its `readonly` flag and its mpsc |
 | `console` | `procServ.cc:566-569` | the launching terminal joined to the party line in foreground mode |
+| `outlet` | — | what waits for a terminal that does not read, and this process's stderr behind it |
 | `telnet` | libtelnet | `IAC WILL ECHO` / `IAC DO LINEMODE`, and nothing else |
 | `menu` | `clientItem::processInput` | the stateless command-key cascade |
 | `messages` | procServ's `@@@` console text | every string ported byte-for-byte, so `manage-procs` and telnet front-ends still recognise the output |
@@ -60,7 +59,7 @@ cargo build -p epics-tools-rs --release --bin procserv-rs
 
 The default features (`procserv`, `procserv-bin`) already pull in the
 binary; no extra `--features` flag is needed. To use the library only
-without the CLI dependencies (`clap`, `tracing-subscriber`):
+without the CLI dependency (`tracing-subscriber`):
 
 ```toml
 [dependencies]
@@ -69,11 +68,13 @@ epics-tools-rs = { version = "0.36", default-features = false, features = ["proc
 
 ## Run
 
-`procserv-rs` mirrors the C `procServ` flag surface. Common shapes:
+The command line is C's: `procserv-rs [options] -P <endpoint>... <command>
+<args...>`, or `procserv-rs [options] <endpoint> <command> <args...>` when no
+option names a control endpoint. Common shapes:
 
 ```bash
 # Foreground, port 4051, supervising a softIoc
-procserv-rs -f -P 4051 -- softIoc -d my.db
+procserv-rs -f 4051 softIoc -d my.db
 
 # Daemonized with log/pid/info files
 procserv-rs -P 4051 \
@@ -90,7 +91,11 @@ procserv-rs -f -P 4051 --allow -- softIoc -d my.db
 procserv-rs -f --unixpath /tmp/ioc.sock -- softIoc -d my.db
 ```
 
-Everything after `--` is the child program and its argv.
+The options end at the first argument that is not one, or at a `--`: what
+follows, options included, is the child's. A long option may be shortened to
+any beginning no other option shares, and the last of a repeated option holds,
+except that each `-P` adds an endpoint. A usage error exits 1, and an endpoint
+that cannot be bound exits with its errno (98 for a port in use).
 
 ### Flags
 
@@ -102,20 +107,20 @@ Everything after `--` is the child program and its argv.
 | `--restrict` | Restrict the log port to localhost | off |
 | `--unixpath <PATH>` | UNIX-domain socket path (`-P unix:<path>` reaches the same listener) | — |
 | `-f, --foreground` | Do not daemonize | off |
-| `-d, --debug` | Keep child in foreground + debug-level logging (also `PROCSERV_DEBUG` env) | off |
+| `-d, --debug` | Stay in the foreground, without a console unless `-f` is given: what the clients see goes to stdout as well, debug-level messages to stderr (also `PROCSERV_DEBUG` env) | off |
 | `-q, --quiet` | Suppress the no-log-file warning when daemonizing | off |
 | `-L, --logfile <PATH>` | Log file (`-` logs to stdout) | — |
 | `-S, --logstamp[=FMT]` | Timestamp each log line (FMT attached with `=`) | off |
 | `-F, --timefmt <FMT>` | strftime for banner / start-time lines | `%c` |
 | `-p, --pidfile <PATH>` | PID file (note: lowercase `-p`); falls back to `PROCSERV_PID` | — |
 | `-I, --info-file <PATH>` | `PROCSERV_INFO` info file | — |
-| `--holdoff <SEC>` | Hold-off between restarts | 15 |
+| `--holdoff <SEC>` | Shortest time from one start of the child to the next, or to the end of `--oneshot` | 15 |
 | `-w, --wait` | Do not start child until first console request | off |
 | `-N, --noautorestart` | Start with auto-restart disabled (server stays up) | off |
-| `-o, --oneshot` | Exit the supervisor when the child exits | off |
+| `-o, --oneshot` | Run the child once, then exit with its status | off |
 | `-c, --chdir <DIR>` | `chdir` before exec'ing child | — |
 | `-n, --name <NAME>` | Display name in banners | command |
-| `-e, --exec <PATH>` | Executable to run instead of the command | command |
+| `-e, --exec <PATH>` | Executable to run with the command and its arguments as arguments | the command |
 | `--max-restarts <N>` | Max restarts inside `--restart-window` | unlimited |
 | `--restart-window <SEC>` | Sliding window for `--max-restarts` | 600 |
 | `-C, --coresize <BYTES>` | Child `RLIMIT_CORE` soft limit | inherit |
@@ -127,6 +132,7 @@ Everything after `--` is the child program and its argv.
 
 Not in C: `--unixpath`, `--max-restarts` and `--restart-window`, and the
 short forms `-S`, `-F`, `-N`, `-T`, `-C` and `-K`, which C spells long only.
+A shortened long option means what it means in C, so `--rest` is `--restrict`.
 
 ### Connecting to the console
 
@@ -142,7 +148,8 @@ in a party-line fashion. The command keys:
 - `Ctrl-X` — force-kill the child (`SIGKILL` unless `-K` says otherwise).
   Rebind with `-k`, disable with an empty value.
 - `Ctrl-T` — cycle the restart mode, `OnExit` → `Disabled` → `OneShot`
-  (C `restart` → `norestart` → `oneshot`); `-T` rebinds it.
+  (C `restart` → `norestart` → `oneshot`); `-T` rebinds it. It counts at
+  once, also during the hold-off of a dead child.
 - `Ctrl-R` — manually restart the child when it is dead.
 - `Ctrl-Q` — shut the supervisor down. Always enabled and never exposed
   on the CLI (C `quitChar`, `procServ.cc:69`); it fires only while the
@@ -152,9 +159,39 @@ in a party-line fashion. The command keys:
   cannot express it — the escape covers `^A`..`^Z` alone, so `^]` parses
   to a literal `^`. Pass the raw byte: `--logoutcmd=$'\x1d'`.
 
+With `-f` the launching terminal is a client too. When it stops reading (`^S`,
+a stalled ssh session) the child, the other clients and the log go on without
+it: 1 MiB waits for it, and what is over that is missing on this terminal. In its
+place stands `@@@ N bytes of output are missing here`. C `procServ` waits for the
+terminal, and with it the child and all clients.
+
+### Signals and exit status
+
+The launching command ends when the server handles signals and its pid file is
+there, so `kill $(cat ioc.pid)` works from then on. It exits with 1 if the server
+ends before that.
+
+`SIGTERM` sends the child the kill signal, closes the ports, removes the Unix
+sockets and the info and pid files, waits for the child, which gets `SIGKILL` if
+it is still there half a second later, says so to the clients and the log and
+exits. A client or a terminal that does not read delays the exit by 10 s at most.
+The next server can start on the same ports and files as soon as the pid file is
+gone, although a child that does not end at once on its `--killsig` can still run
+for that half second; what the next server has put there by then stays. The pid and info files are written in
+place: a file that is there keeps its owner and mode, a link is followed, and
+the server needs no right to write to the directory, except to remove them. As with C `procServ`, the exit status is
+that of the last child that ended before the signal, 0 if none did, and what the
+child prints after the signal is not logged. `Ctrl-Q` and the end of `--oneshot`
+exit with the status of the last child too. When no child can be started, because
+there is no pty or no process left, the clients and the log get the reason, and
+the restart mode holds as for a child that ended; `--oneshot` exits with 1. `SIGHUP` opens the log file anew,
+for log rotation. `SIGINT` does what `SIGTERM` does, except with `-f`, where the
+console has it.
+
 ### Logging
 
-`procserv-rs` uses the `tracing` ecosystem with an `EnvFilter`:
+`procserv-rs` writes its own diagnostics to stderr, from warnings up, or from
+debug up with `-d` or `PROCSERV_DEBUG` set. `RUST_LOG` overrides either:
 
 ```bash
 RUST_LOG=debug procserv-rs -f -P 4051 -- softIoc -d my.db
@@ -179,7 +216,7 @@ hands them over with `ProcServ::with_prebound`, which is what the binary does so
 a bind failure fail-fasts before `fork_and_go`; library use as above lets `run`
 bind them.
 
-`cargo nextest run -p epics-tools-rs` runs 173 tests, the e2e ones over
+`cargo nextest run -p epics-tools-rs` runs its tests, the e2e ones over
 a real socket against a real `/bin/cat`.
 
 ## Architecture

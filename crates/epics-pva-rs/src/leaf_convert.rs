@@ -1,10 +1,10 @@
 //! Single owner of the `EpicsValue` ↔ PVA value-leaf type correspondence
-//! for the **serve and monitor-filter directions**.
+//! for the values served, filtered on a monitor, or read over a PVA link.
 //!
 //! Three converters used to hand-transcribe this same mapping — the
 //! single-record serve path (`server::native_source::snapshot_to_pv_field`
 //! and `snapshot_to_field_desc`) and the monitor-filter bridge
-//! (`server_native::tcp`'s forward + backward converters). That triplication
+//! (`server_native::monitor_filter`). That triplication
 //! is what let a `DBF_CHAR`-signedness fix land on the serve path (de500251)
 //! while the monitor-filter bridge kept the old unsigned mapping and turned
 //! every filtered `DBF_CHAR` monitor into a `DescriptorMismatch` (f9812674).
@@ -20,24 +20,20 @@
 //! correspondence here keeps those from drifting too.
 //!
 //! Scope boundary — this owner covers **only** the serve/monitor leaf
-//! direction. It must NOT absorb the inbound PUT-decode path
-//! (`native_source::scalar_to_epics` / `typed_array_to_epics`), whose
-//! `UByte -> Char` single-carrier fold is a deliberately different rule: that
-//! `EpicsValue` is a bit-preserving intermediate `put_pv` re-coerces to the
-//! record's declared DBF type and which never reaches a served descriptor.
-//! Forcing the distinct-carrier round-trip below onto that path would break
-//! the re-coercion.
+//! direction. The inbound PUT-decode path (`native_source::scalar_to_epics` /
+//! `typed_array_to_epics`) also takes a `boolean`, and hands `ushort` and
+//! `uint` on as `Enum` and `Int64`: that `EpicsValue` is an intermediate the
+//! put converts to the record's declared DBF type, and it never reaches a
+//! served descriptor.
 
 use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue, TypedScalarArray};
 use epics_base_rs::types::EpicsValue;
-// Only the PVA → EpicsValue direction rebuilds a `PvString`.
-use epics_base_rs::types::PvString;
 
 /// `EpicsValue` → PVA value-leaf `PvField` (scalar or scalar array).
 ///
 /// The single owner of the serve value leaf (`snapshot_to_pv_field`, after its
-/// `DBR_ENUM` → NTEnum intercept) and the monitor-filter backward bridge
-/// (`epics_value_to_pv_field`). Total over `EpicsValue`: adding a variant fails
+/// `DBR_ENUM` → NTEnum intercept) and of the value a monitor's filter made
+/// (`server_native::monitor_filter`). Total over `EpicsValue`: adding a variant fails
 /// to compile here, in one place, instead of silently diverging across the two
 /// call sites.
 pub(crate) fn epics_value_to_pv_leaf(v: &EpicsValue) -> PvField {
@@ -141,25 +137,19 @@ pub(crate) fn epics_value_to_field_desc_leaf(v: &EpicsValue) -> FieldDesc {
     }
 }
 
-/// PVA value-leaf `PvField` → `EpicsValue`, looking through an NT-style
-/// structure's `value` member.
+/// PVA value-leaf `PvField` → `EpicsValue`.
 ///
-/// The inverse of [`epics_value_to_pv_leaf`] for the monitor-filter **forward**
-/// bridge: it decodes an outbound monitor leaf into the `EpicsValue` the DBR
-/// filter engine operates on, so [`epics_value_to_pv_leaf`] can re-emit the
-/// transformed leaf on the same wire type. `Byte ↔ Char` and `UByte ↔ UChar`
-/// travel as distinct carriers precisely so this round-trip is unambiguous.
+/// The inverse of [`epics_value_to_pv_leaf`], keeping the leaf's width and
+/// sign. A monitor's filters run on the result, which
+/// [`epics_value_to_pv_leaf`] re-emits on the same wire type; a PVA link
+/// (`pvalink`) gives it to its record, and a PUT to a PV with no record
+/// converts it to the type held. `Byte ↔ Char` and `UByte ↔ UChar` travel as
+/// distinct carriers so that all three are unambiguous.
 ///
-/// Partial by design: a leaf with no `EpicsValue` counterpart (`boolean`,
-/// and shapes with no representable value leaf) returns `None`, which the
-/// caller fails closed as a filter incompatible with the negotiated
-/// descriptor — never a fabricated stand-in. Every type the serve mapping
-/// emits comes back, so a served record can always be filtered.
-///
-/// Both directions are target-neutral. This backward direction is only ever
-/// driven by an inbound PUT in `server_native::tcp`, which used to be
-/// host-only and carried this function behind the same gate; `tcp` is now
-/// target-neutral itself, so the gate is gone and RTEMS gets the PUT path.
+/// Partial by design: a leaf with no `EpicsValue` counterpart (`boolean`, an
+/// untyped array that is empty or that no one type fits, a structure) returns
+/// `None`, never a fabricated
+/// stand-in. Every scalar and array the serve mapping emits comes back.
 pub(crate) fn pv_leaf_to_epics_value(f: &PvField) -> Option<EpicsValue> {
     fn scalar(sv: &ScalarValue) -> Option<EpicsValue> {
         Some(match sv {
@@ -186,127 +176,8 @@ pub(crate) fn pv_leaf_to_epics_value(f: &PvField) -> Option<EpicsValue> {
             ScalarValue::Boolean(_) => return None,
         })
     }
-    fn array(items: &[ScalarValue]) -> Option<EpicsValue> {
-        // Empty array — default to a Double array (the filter slice of an empty
-        // array is still empty, so the element type is irrelevant here).
-        let first = items.first();
-        Some(match first {
-            Some(ScalarValue::Double(_)) | None => EpicsValue::DoubleArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::Double(d) => *d,
-                        _ => 0.0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::Float(_)) => EpicsValue::FloatArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::Float(v) => *v,
-                        _ => 0.0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::Int(_)) => EpicsValue::LongArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::Int(v) => *v,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::Long(_)) => EpicsValue::Int64Array(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::Long(v) => *v,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::Short(_)) => EpicsValue::ShortArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::Short(v) => *v,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::String(_)) => EpicsValue::StringArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::String(v) => v.clone(),
-                        _ => PvString::new(),
-                    })
-                    .collect(),
-            ),
-            // a PVA `ulong[]` monitor value must reach the `arr` filter as
-            // `UInt64Array` (mirrors the `scalar` helper's `ULong -> UInt64`);
-            // without this arm a filtered `DBF_UINT64` waveform fell through to
-            // a scalar `Double` and was emitted as an empty `ulong[]` payload.
-            Some(ScalarValue::ULong(_)) => EpicsValue::UInt64Array(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::ULong(v) => *v,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            // DBF_CHAR[] (signed byte[]) and DBF_UCHAR[] (unsigned ubyte[])
-            // carry distinctly (see the scalar helper): `Byte[] → CharArray`
-            // (`as u8`, wire byte unchanged) vs `UByte[] → UCharArray`.
-            Some(ScalarValue::Byte(_)) => EpicsValue::CharArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::Byte(v) => *v as u8,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::UByte(_)) => EpicsValue::UCharArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::UByte(v) => *v,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::UShort(_)) => EpicsValue::UShortArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::UShort(v) => *v,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::UInt(_)) => EpicsValue::ULongArray(
-                items
-                    .iter()
-                    .map(|s| match s {
-                        ScalarValue::UInt(v) => *v,
-                        _ => 0,
-                    })
-                    .collect(),
-            ),
-            Some(ScalarValue::Boolean(_)) => return None,
-        })
-    }
-    match f {
-        PvField::Scalar(sv) => scalar(sv),
-        PvField::ScalarArray(items) => array(items),
-        // Wire-decoded and served arrays are the typed form: the `arr`
-        // filter gets the same buffer, no elements copied. The element
-        // correspondence is the inverse of the serve mapping above.
-        PvField::ScalarArrayTyped(t) => Some(match t {
+    fn array(items: &TypedScalarArray) -> Option<EpicsValue> {
+        Some(match items {
             TypedScalarArray::Double(a) => EpicsValue::DoubleArray(a.to_shared()),
             TypedScalarArray::Float(a) => EpicsValue::FloatArray(a.to_shared()),
             TypedScalarArray::Int(a) => EpicsValue::LongArray(a.to_shared()),
@@ -321,12 +192,15 @@ pub(crate) fn pv_leaf_to_epics_value(f: &PvField) -> Option<EpicsValue> {
             }
             TypedScalarArray::UByte(a) => EpicsValue::UCharArray(a.to_shared()),
             TypedScalarArray::Boolean(_) => return None,
-        }),
-        PvField::Structure(s) => s
-            .fields
-            .iter()
-            .find_map(|(k, v)| (k == "value").then_some(v))
-            .and_then(pv_leaf_to_epics_value),
+        })
+    }
+    match f {
+        PvField::Scalar(sv) => scalar(sv),
+        PvField::ScalarArray(items) => array(&TypedScalarArray::from_untyped(items)?),
+        // Wire-decoded and served arrays are the typed form: the `arr`
+        // filter gets the same buffer, no elements copied. The element
+        // correspondence is the inverse of the serve mapping above.
+        PvField::ScalarArrayTyped(t) => array(t),
         _ => None,
     }
 }
@@ -334,6 +208,7 @@ pub(crate) fn pv_leaf_to_epics_value(f: &PvField) -> Option<EpicsValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use epics_base_rs::types::PvString;
 
     /// R17-84: a `histogram`'s bins are C `epicsUInt32` — `cvt_dbaddr`
     /// (`histogramRecord.c:299-308`) sets `field_type = dbr_field_type =

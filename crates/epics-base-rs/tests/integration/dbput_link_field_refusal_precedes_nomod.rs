@@ -123,8 +123,9 @@ record(seq, "SQ") {
     assert_eq!(heard(), [NOMOD]);
 
     for (rec, field, v) in [("W5", "VAL", 5.0), ("DF", "VAL", 6.0), ("SQ", "PROC", 1.0)] {
-        db.put_record_field_from_ca(rec, field, EpicsValue::Double(v))
+        db.put_record_field_from_ca_no_notify(rec, field, EpicsValue::Double(v))
             .await
+            .or_else(CaError::unless_process_status)
             .unwrap();
         // seq writes its links from a callback, after the put returns.
         let mut said = heard();

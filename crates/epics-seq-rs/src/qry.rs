@@ -24,11 +24,11 @@ use epics_libcom_rs::cfmt::CFloat;
 use crate::c::CSrc;
 use crate::prog::{seq_find_state_set, seq_traverse_prog};
 use crate::program::ProgOptions;
-use crate::pv::{pv_size_n, pv_time_get_current_double};
+use crate::pv::{put_value, pv_size_n, pv_time_get_current_double};
 use crate::pvt::{ProgInstance, Program};
 use crate::seq::SeqThreadId;
 use crate::state_set::StateSet;
-use crate::types::{ChId, MAX_STRING_SIZE, NOEVFLAG};
+use crate::types::{ChId, MAX_STRING_SIZE, NOEVFLAG, PvType};
 use crate::var::ProgramVars;
 
 struct Console {
@@ -162,9 +162,8 @@ fn user_input() -> i32 {
     atoi(&buf)
 }
 
-/// `printValue` of what [`crate::ChanCell::load`] returns, which is a
-/// `putType` value.
-fn print_value(value: &EpicsValue) {
+/// `printValue`: `value`, a variable's own type, as its `putType` `ty`.
+fn print_value(value: EpicsValue, ty: PvType, count: u32) {
     let char_ = |x: &u8| pr!(" {}", *x as c_char);
     let int = |x: i32| pr!(" {x}");
     let float = |x: f64| pr!(" {}", CFloat(x).g());
@@ -175,9 +174,9 @@ fn print_value(value: &EpicsValue) {
         pr_padded(&s[..end], 0);
         pr!("\"");
     };
-    match value {
-        EpicsValue::Char(x) => char_(x),
-        EpicsValue::CharArray(a) => a.iter().for_each(char_),
+    match &put_value(value, ty, count) {
+        EpicsValue::UChar(x) => char_(x),
+        EpicsValue::UCharArray(a) => a.iter().for_each(char_),
         EpicsValue::Short(x) => int((*x).into()),
         EpicsValue::ShortArray(a) => a.iter().for_each(|&x| int(x.into())),
         EpicsValue::Long(x) => int(*x),
@@ -495,7 +494,11 @@ impl<V: ProgramVars> Program<V> {
             pr!("    type = {}\n", ch.def.var_type.c_name());
             pr!("    count = {}\n", ch.def.count);
             pr!("  Value =");
-            print_value(&(ch.def.var)(vars).load(ch.def.count));
+            print_value(
+                (ch.def.var)(vars).load(ch.def.count),
+                ch.def.var_type.put_type(),
+                ch.def.count,
+            );
 
             match &db {
                 Some(d) => pr!("  Assigned to \"{}\"\n", d.db_name),
@@ -1175,7 +1178,7 @@ mod tests {
         )));
         assigned(&prog);
         prog.ss[0].var = Some(Vars {
-            c: Fixed(EpicsValue::Char(7)),
+            c: Fixed(EpicsValue::UChar(7)),
             ..Vars::zeroed()
         });
         *prog.ss[0].meta[1].lock() = meta(PvStat::High, PvSevr::Minor, Some("ss"));
@@ -1288,21 +1291,49 @@ mod tests {
 
     #[test]
     fn print_value_prints_each_element_as_its_put_type() {
-        let print = |v: EpicsValue| capture(b"", || print_value(&v));
-        assert_eq!(print(EpicsValue::Short(-3)), " -3\n");
-        assert_eq!(print(EpicsValue::LongArray(vec![1, -2].into())), " 1 -2\n");
+        let print = |v, ty: PrimType| capture(b"", || print_value(v, ty.put_type(), 2));
+        // C's `%d` of a `char`, whose sign is the platform's.
         assert_eq!(
-            print(EpicsValue::FloatArray(vec![0.1, 1e10].into())),
+            print(EpicsValue::Char(0x80), PrimType::Char),
+            format!(" {}\n", 0x80u8 as c_char)
+        );
+        assert_eq!(print(EpicsValue::Short(-3), PrimType::Short), " -3\n");
+        assert_eq!(
+            print(EpicsValue::LongArray(vec![1, -2].into()), PrimType::Int),
+            " 1 -2\n"
+        );
+        assert_eq!(
+            print(
+                EpicsValue::FloatArray(vec![0.1, 1e10].into()),
+                PrimType::Float
+            ),
             " 0.1 1e+10\n"
         );
-        assert_eq!(print(EpicsValue::Double(f64::NAN)), " nan\n");
+        assert_eq!(
+            print(EpicsValue::Double(f64::NAN), PrimType::Double),
+            " nan\n"
+        );
         let long = "x".repeat(MAX_STRING_SIZE + 5);
         assert_eq!(
-            print(EpicsValue::StringArray(
-                vec!["a".into(), b"b\0c".as_slice().into(), long.as_str().into()].into()
-            )),
-            format!(" \"a\" \"b\" \"{}\"\n", &long[..MAX_STRING_SIZE])
+            print(
+                EpicsValue::StringArray(
+                    vec![b"b\0c".as_slice().into(), long.as_str().into()].into()
+                ),
+                PrimType::String
+            ),
+            format!(" \"b\" \"{}\"\n", &long[..MAX_STRING_SIZE])
         );
-        assert_eq!(print(EpicsValue::Enum(1)), "\n");
+        // An unsigned variable prints as C's `char`, `short` or `int`.
+        assert_eq!(
+            print(
+                EpicsValue::UCharArray(vec![1, 0xff].into()),
+                PrimType::UChar
+            ),
+            format!(" 1 {}\n", 0xffu8 as c_char)
+        );
+        assert_eq!(print(EpicsValue::UShort(0xffff), PrimType::UShort), " -1\n");
+        assert_eq!(print(EpicsValue::ULong(u32::MAX), PrimType::UInt), " -1\n");
+        assert_eq!(print(EpicsValue::Int64(7), PrimType::Long), " 7\n");
+        assert_eq!(print(EpicsValue::UInt64(7), PrimType::ULong), " 7\n");
     }
 }

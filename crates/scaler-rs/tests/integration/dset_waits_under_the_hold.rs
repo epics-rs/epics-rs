@@ -108,12 +108,12 @@ fn assert_scoped(calls: &Calls, expect: &[&str]) {
 #[tokio::test]
 async fn a_user_count_start_and_stop_wait_inside_the_scope() {
     let (db, calls) = boot("0").await;
-    db.put_record_field_from_ca("SC", "CNT", EpicsValue::Short(1))
+    db.put_record_field_from_ca_no_notify("SC", "CNT", EpicsValue::Short(1))
         .await
         .unwrap();
     assert_scoped(&calls, &["reset", "preset", "arm"]);
     calls.lock().unwrap().clear();
-    db.put_record_field_from_ca("SC", "CNT", EpicsValue::Short(0))
+    db.put_record_field_from_ca_no_notify("SC", "CNT", EpicsValue::Short(0))
         .await
         .unwrap();
     assert_scoped(&calls, &["disarm"]);

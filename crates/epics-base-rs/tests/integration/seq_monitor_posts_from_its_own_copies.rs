@@ -149,7 +149,7 @@ async fn seq_posts_from_its_own_copies_as_softioc_does() {
         }
     }
     for (record, field, value) in STEPS {
-        db.put_record_field_from_ca(record, field, EpicsValue::String(value.into()))
+        db.put_record_field_from_ca_no_notify(record, field, EpicsValue::String(value.into()))
             .await
             .unwrap();
         // The groups run from the callback task; wait for `asyncFinish`.

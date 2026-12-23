@@ -15,8 +15,8 @@
 #![allow(clippy::disallowed_macros, reason = "tests may keep eprintln!")]
 #![cfg(feature = "client-core")]
 
-// RTEMS-EXEC-MODEL-ALLOW(9): measured, not argued — every case here is
-// `#[ignore]`d, and all nine pass under `EPICS_RS_BUILD_EXEC_BACKEND=thread
+// RTEMS-EXEC-MODEL-ALLOW(10): measured, not argued — every case here is
+// `#[ignore]`d, and all ten pass under `EPICS_RS_BUILD_EXEC_BACKEND=thread
 // cargo nextest run --profile interop -p epics-ca-rs --run-ignored all`.
 
 use std::time::Duration;
@@ -506,4 +506,19 @@ async fn wait_connected_inside_an_unresponsive_window_returns_at_recovery() {
         .await
         .expect("waiter task")
         .expect("a waiter from inside the window returns at recovery");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "spawns external libca softIoc; run with --include-ignored"]
+async fn a_put_stores_its_number_or_fails_on_softioc() {
+    let Some(port) = rerun_on_held_ioc_port(&[]) else {
+        return;
+    };
+    require_tool("softIoc");
+    let _ioc = spawn_softioc_on(&crate::a_put_stores_its_number_or_fails::db(), port);
+    let client = epics_ca_rs::client::CaClient::new()
+        .await
+        .expect("CaClient");
+    crate::a_put_stores_its_number_or_fails::check(&client).await;
+    crate::a_put_stores_its_number_or_fails::check_many(&client, false).await;
 }

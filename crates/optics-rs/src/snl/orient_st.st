@@ -88,6 +88,20 @@ option +r;	/* allow more than one copy of the program */
 #define PUTMSG(LINE1)  {strncpy(Msg, (LINE1), MSG_SIZE); pvPut(Msg); if (orientDebug) printf("orient: %s\n", Msg);}
 #define PUTALERT(LINE1)  {strncpy(Msg, (LINE1), MSG_SIZE); pvPut(Msg); PVPUT(Alert, 1); printf("orient: %s\n", Msg);}
 
+/*
+ * Drive a motor.  A refusal puts us in manual, and the motor's own value back in MOT.
+ * A pvPut that fails because our last drive of the motor is still under way is no
+ * refusal of the motor's: that drive goes on.
+ * C defect: the status went unread and MOT kept the refused angle, so the drive read
+ * as done and the same angle, put again, was not sent.
+ */
+#define DRIVE(MOT,ANGLE)  { \
+	(MOT) = (ANGLE); \
+	if ((pvPut(MOT, ASYNC) != pvStatOK) && pvPutComplete(MOT)) { \
+		pvGet(MOT); PVPUT(motPut_Auto, 0); \
+		PUTALERT("Drive refused; motPut_Auto now Manual"); \
+	}}
+
 char tmpstr[100];
 char *cp;
 
@@ -817,8 +831,12 @@ ss orient {
 		 * If the event indicates completion, we clear both flags and start the process of
 		 * reconciling HKL and angles with the new motor position (in case the motors did not
 		 * get where we told them to go).
+		 *
+		 * C defect: the completion arms also asked for efTest(motXXX_mon).  A completion
+		 * landing between that test and an efClear below lost its flag, and a pvPut that
+		 * failed never set one; waiting4motXXX and Busy then stayed on for good.
 		 */
-		when (efTest(motTTH_mon) && waiting4motTTH && pvPutComplete(motTTH)) {
+		when (waiting4motTTH && pvPutComplete(motTTH)) {
 			if (orientDebug) {printf("orient: motTTH done moving\n");}
 			efClear(motTTH_mon); PVPUT(waiting4motTTH, 0);
 			/*
@@ -838,7 +856,7 @@ ss orient {
 			efClear(motTTH_mon);
 		} state newMotors
 
-		when (efTest(motTH_mon) && waiting4motTH && pvPutComplete(motTH)) {
+		when (waiting4motTH && pvPutComplete(motTH)) {
 			if (orientDebug) {printf("orient: motTH done moving\n");}
 			efClear(motTH_mon); PVPUT(waiting4motTH, 0);
 			if (weWrote_motTH) PVPUT(weWrote_motTH, 0);
@@ -852,7 +870,7 @@ ss orient {
 			efClear(motTH_mon);
 		} state newMotors
 
-		when (efTest(motCHI_mon) && waiting4motCHI && pvPutComplete(motCHI)) {
+		when (waiting4motCHI && pvPutComplete(motCHI)) {
 			if (orientDebug) {printf("orient: motCHI done moving\n");}
 			efClear(motCHI_mon); PVPUT(waiting4motCHI, 0);
 			if (weWrote_motCHI) PVPUT(weWrote_motCHI, 0);
@@ -866,7 +884,7 @@ ss orient {
 			efClear(motCHI_mon);
 		} state newMotors
 
-		when (efTest(motPHI_mon) && waiting4motPHI && pvPutComplete(motPHI)) {
+		when (waiting4motPHI && pvPutComplete(motPHI)) {
 			if (orientDebug) {printf("orient: motPHI done moving\n");}
 			efClear(motPHI_mon); PVPUT(waiting4motPHI, 0);
 			if (weWrote_motPHI) PVPUT(weWrote_motPHI, 0);
@@ -907,10 +925,10 @@ ss orient {
 		/* User says "Move" -- i.e., send trial-angle values to the motors */
 		when (motPut) {
 			if (orientDebug) {printf("orient: motPut==%d\n", motPut);}
-			PVPUT(weWrote_motTTH, 1); motTTH = TTH; PVPUT(waiting4motTTH, 1); pvPut(motTTH, ASYNC);
-			PVPUT(weWrote_motTH,  1); motTH  = TH;  PVPUT(waiting4motTH,  1); pvPut(motTH, ASYNC);
-			PVPUT(weWrote_motCHI, 1); motCHI = CHI; PVPUT(waiting4motCHI, 1); pvPut(motCHI, ASYNC);
-			PVPUT(weWrote_motPHI, 1); motPHI = PHI; PVPUT(waiting4motPHI, 1); pvPut(motPHI, ASYNC);
+			PVPUT(weWrote_motTTH, 1); PVPUT(waiting4motTTH, 1); DRIVE(motTTH, TTH);
+			PVPUT(weWrote_motTH,  1); PVPUT(waiting4motTH,  1); DRIVE(motTH, TH);
+			PVPUT(weWrote_motCHI, 1); PVPUT(waiting4motCHI, 1); DRIVE(motCHI, CHI);
+			PVPUT(weWrote_motPHI, 1); PVPUT(waiting4motPHI, 1); DRIVE(motPHI, PHI);
 			/* Write to motPut without triggering event flag or setting Busy */
 			motPut = 0; PVPUT(load_motPut, motPut);
 			PVPUT(waiting4Mot, 1);
@@ -1121,22 +1139,22 @@ ss orient {
 					if (DIFFERENT(motTTH, TTH)) {
 						if (orientDebug) printf("putAll:newMotors: TTH=%8.4f, motTTH=%8.4f\n", TTH, motTTH);
 						PVPUT(weWrote_motTTH, 1); PVPUT(waiting4motTTH, 1);
-						motTTH = TTH; pvPut(motTTH, ASYNC);
+						DRIVE(motTTH, TTH);
 					}
 					if (DIFFERENT(motTH, TH)) {
 						if (orientDebug) printf("putAll:newMotors:  TH=%8.4f,  motTH=%8.4f\n", TH, motTH);
 						PVPUT(weWrote_motTH,  1); PVPUT(waiting4motTH,  1);
-						motTH = TH; pvPut(motTH, ASYNC);
+						DRIVE(motTH, TH);
 					}
 					if (DIFFERENT(motCHI, CHI)) {
 						if (orientDebug) printf("putAll:newMotors: CHI=%8.4f, motCHI=%8.4f\n", CHI, motCHI);
 						PVPUT(weWrote_motCHI , 1); PVPUT(waiting4motCHI, 1);
-						motCHI = CHI; pvPut(motCHI, ASYNC);
+						DRIVE(motCHI, CHI);
 					}
 					if (DIFFERENT(motPHI, PHI)) {
 						if (orientDebug) printf("putAll:newMotors: PHI=%8.4f, motPHI=%8.4f\n", PHI, motPHI);
 						PVPUT(weWrote_motPHI, 1); PVPUT(waiting4motPHI, 1);
-						motPHI = PHI; pvPut(motPHI, ASYNC);
+						DRIVE(motPHI, PHI);
 					}
 					if (waiting4motTTH || waiting4motTH || waiting4motCHI || waiting4motPHI) {
 						PVPUT(waiting4Mot, 1);

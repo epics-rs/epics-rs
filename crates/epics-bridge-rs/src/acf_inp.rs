@@ -284,6 +284,10 @@ impl Served {
             };
             slot._watch = client.watch(&slot.name, sink).await;
             slot.awaiting = slot._watch.is_some();
+            if slot.awaiting {
+                // As p4p's `monitor` starts (`client/thread.py:58-61`).
+                slot.deliver(&config, InpEvent::Disconnected);
+            }
             awaited += usize::from(slot.awaiting);
         }
         Self {
@@ -324,15 +328,21 @@ impl Served {
     fn deliver(&mut self, batch: Vec<(usize, InpEvent)>) {
         for (channel, event) in batch {
             let channel = &mut self.channels[channel];
-            channel.connected = matches!(event, InpEvent::Reading(_));
+            channel.connected = !matches!(event, InpEvent::Disconnected);
             if std::mem::take(&mut channel.awaiting)
                 && let Some(wait) = &mut self.wait
             {
                 wait.awaited -= 1;
             }
-            for (asg, index) in &channel.inputs {
-                self.config.deliver_input(asg, *index, event);
-            }
+            channel.deliver(&self.config, event);
+        }
+    }
+}
+
+impl InpChannel {
+    fn deliver(&self, config: &AccessSecurityConfig, event: InpEvent) {
+        for (asg, index) in &self.inputs {
+            config.deliver_input(asg, *index, event);
         }
     }
 }
@@ -386,8 +396,8 @@ impl InpClient for PvaInpClient {
             .pvmonitor_handle(
                 name,
                 move |_, value| {
-                    if let Some(reading) = nt_reading(value) {
-                        sink.post(InpEvent::Reading(reading));
+                    if let Some(event) = nt_event(value) {
+                        sink.post(event);
                     }
                 },
                 on_conn,
@@ -403,15 +413,29 @@ impl InpClient for PvaInpClient {
     }
 }
 
+/// What an update is to the policy. One without a `value` field says nothing
+/// of the input.
+#[cfg(feature = "pva-gateway")]
+fn nt_event(update: &epics_pva_rs::pvdata::PvField) -> Option<InpEvent> {
+    let epics_pva_rs::pvdata::PvField::Structure(root) = update else {
+        return None;
+    };
+    let value = root.get_field("value")?;
+    Some(InpEvent::Pva {
+        reading: nt_reading(root, value),
+        number: p4p_number(&root.struct_id, value),
+    })
+}
+
 /// An NT update as an input reading: `value`, or an NTEnum's `value.index`,
 /// with `alarm.severity`, `NO_ALARM` when the structure has no alarm.
 #[cfg(feature = "pva-gateway")]
-fn nt_reading(update: &epics_pva_rs::pvdata::PvField) -> Option<InpReading> {
+fn nt_reading(
+    root: &epics_pva_rs::pvdata::PvStructure,
+    value: &epics_pva_rs::pvdata::PvField,
+) -> Option<InpReading> {
     use epics_pva_rs::pvdata::{PvField, convert};
-    let PvField::Structure(root) = update else {
-        return None;
-    };
-    let value = match root.get_field("value")? {
+    let value = match value {
         PvField::Scalar(value) => scalar_f64(value)?,
         PvField::Structure(choice) => match choice.get_field("index")? {
             PvField::Scalar(index) => scalar_f64(index)?,
@@ -430,6 +454,57 @@ fn nt_reading(update: &epics_pva_rs::pvdata::PvField) -> Option<InpReading> {
         None => AlarmSeverity::NoAlarm,
     };
     Some(InpReading { value, severity })
+}
+
+/// The number p4p has for the `value` of a structure called `struct_id`: its
+/// client makes a Python value of the NT types it knows by name
+/// (`nt/__init__.py:26-31`), and `_var_update` calls `float` on that, 0 when
+/// it is no number. None where that depends on the numpy it runs on, or where
+/// the value does not fit the name, which ends p4p's subscription.
+#[cfg(feature = "pva-gateway")]
+fn p4p_number(struct_id: &str, value: &epics_pva_rs::pvdata::PvField) -> Option<f64> {
+    use epics_pva_rs::pvdata::{PvField, ScalarValue};
+    // An array of one is that number to an older numpy and none to a newer.
+    let array = |len: usize| (len > 1).then_some(0.0);
+    match (struct_id, value) {
+        ("epics:nt/NTScalar:1.0" | "epics:nt/NTScalarArray:1.0", value) => match value {
+            PvField::Scalar(ScalarValue::String(text)) => python_float(text.as_bytes()),
+            PvField::Scalar(number) => scalar_f64(number),
+            PvField::ScalarArray(elements) => array(elements.len()),
+            PvField::ScalarArrayTyped(elements) => array(elements.len()),
+            _ => None,
+        },
+        ("epics:nt/NTEnum:1.0", PvField::Structure(choice)) => {
+            choice.get_field("choices")?;
+            match choice.get_field("index")? {
+                PvField::Scalar(ScalarValue::Int(index)) => Some(f64::from(*index)),
+                _ => None,
+            }
+        }
+        ("epics:nt/NTEnum:1.0" | "epics:nt/NTNDArray:1.0", _) => None,
+        _ => Some(0.0),
+    }
+}
+
+/// Python's `float(text or 0.0)`, 0 when it raises. None for a text with a NUL
+/// or one that is not ASCII, whose digits and blanks Python knows more of.
+#[cfg(feature = "pva-gateway")]
+fn python_float(text: &[u8]) -> Option<f64> {
+    let text = std::str::from_utf8(text)
+        .ok()
+        .filter(|t| t.is_ascii() && !t.contains('\0'))?;
+    let text = text.trim_matches([' ', '\t', '\n', '\x0b', '\x0c', '\r']);
+    let digit = |at: Option<usize>| {
+        at.and_then(|at| text.as_bytes().get(at))
+            .is_some_and(u8::is_ascii_digit)
+    };
+    let underscores_between_digits = text
+        .match_indices('_')
+        .all(|(at, _)| digit(at.checked_sub(1)) && digit(Some(at + 1)));
+    let number = underscores_between_digits
+        .then(|| text.replace('_', "").parse().ok())
+        .flatten();
+    Some(number.unwrap_or(0.0))
 }
 
 #[cfg(feature = "pva-gateway")]
@@ -541,13 +616,15 @@ pub(crate) mod recording {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "pva-gateway")]
+    use epics_base_rs::server::access_security::AccessLevel;
     use epics_base_rs::server::access_security::{InpReading, parse_acf};
     use epics_base_rs::server::record::AlarmSeverity;
 
     use super::recording::Recording;
     use super::*;
 
-    // RTEMS-EXEC-MODEL-ALLOW(6): checked - these run and pass in the
+    // RTEMS-EXEC-MODEL-ALLOW(9): checked - these run and pass in the
     // exec-backend suite (`EPICS_RS_BUILD_EXEC_BACKEND=thread`).
 
     fn watcher(feed: PolicyFeed, client: Arc<Recording>) {
@@ -726,20 +803,29 @@ mod tests {
         PvField::Structure(root)
     }
 
+    /// What C's rules get of an update.
+    #[cfg(feature = "pva-gateway")]
+    fn cs(update: &epics_pva_rs::pvdata::PvField) -> Option<InpReading> {
+        match nt_event(update).expect("the update has a value") {
+            InpEvent::Pva { reading, .. } => reading,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[cfg(feature = "pva-gateway")]
     #[test]
     fn an_nt_update_reads_its_value_or_enum_index_with_its_severity() {
         use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue};
         let double = |v| PvField::Scalar(ScalarValue::Double(v));
         assert_eq!(
-            nt_reading(&nt(double(2.5), Some(2))),
+            cs(&nt(double(2.5), Some(2))),
             Some(InpReading {
                 value: 2.5,
                 severity: AlarmSeverity::Major
             })
         );
         assert_eq!(
-            nt_reading(&nt(double(1.0), None)),
+            cs(&nt(double(1.0), None)),
             Some(InpReading {
                 value: 1.0,
                 severity: AlarmSeverity::NoAlarm
@@ -747,7 +833,7 @@ mod tests {
             "no alarm field reads as NO_ALARM"
         );
         assert_eq!(
-            nt_reading(&nt(double(1.0), Some(7))).map(|r| r.severity),
+            cs(&nt(double(1.0), Some(7))).map(|r| r.severity),
             Some(AlarmSeverity::Invalid),
             "an out-of-range severity is INVALID"
         );
@@ -756,15 +842,184 @@ mod tests {
             .fields
             .push(("index".into(), PvField::Scalar(ScalarValue::Int(3))));
         assert_eq!(
-            nt_reading(&nt(PvField::Structure(choice), Some(0))).map(|r| r.value),
+            cs(&nt(PvField::Structure(choice), Some(0))).map(|r| r.value),
             Some(3.0),
             "an NTEnum reads as its index"
         );
         let text = PvField::Scalar(ScalarValue::String("x".into()));
+        assert_eq!(cs(&nt(text, Some(0))), None, "no number, no reading");
+    }
+
+    /// A rule granted by a string input's number stops granting when the
+    /// string no longer holds one, and grants again once it does.
+    #[cfg(feature = "pva-gateway")]
+    #[test]
+    fn a_grant_ends_when_its_pva_input_stops_being_a_number() {
+        use epics_pva_rs::pvdata::{PvField, ScalarValue};
+        let config = parse_acf(
+            "ASG(DEFAULT) { INPA(\"x\") RULE(1, READ) RULE(1, WRITE) { CALC(\"A=1\") } }",
+        )
+        .unwrap();
+        let level_after = |text: &str| {
+            let update = nt(PvField::Scalar(ScalarValue::String(text.into())), Some(0));
+            config.deliver_input(b"DEFAULT", 0, nt_event(&update).unwrap());
+            config.check_access_asl("DEFAULT", "h", "u", 1)
+        };
+        assert_eq!(level_after("0"), AccessLevel::Read);
+        assert_eq!(level_after("1"), AccessLevel::ReadWrite);
+        assert_eq!(level_after("off"), AccessLevel::Read);
+        assert_eq!(level_after("1"), AccessLevel::ReadWrite);
+        assert_eq!(level_after(""), AccessLevel::Read);
+    }
+
+    /// p4p's number is `float(value or 0.0)` of what its client makes of the
+    /// update: measured with p4p 4.2 on Python 3.12.
+    #[cfg(feature = "pva-gateway")]
+    #[test]
+    fn an_nt_update_has_p4ps_number() {
+        use epics_pva_rs::pvdata::{PvField, PvStructure, ScalarValue};
+        let text = |t: &str| PvField::Scalar(ScalarValue::String(t.into()));
+        let int = |n| PvField::Scalar(ScalarValue::Int(n));
+        let array = |n| PvField::ScalarArray(vec![ScalarValue::Double(5.0); n]);
+        let choice = |fields: Vec<(&str, PvField)>| {
+            let mut choice = PvStructure::new("enum_t");
+            for (name, field) in fields {
+                choice.fields.push((name.into(), field));
+            }
+            PvField::Structure(choice)
+        };
+        let choices = || PvField::ScalarArray(vec![ScalarValue::String("a".into())]);
+        let (scalar, enumeration) = ("epics:nt/NTScalar:1.0", "epics:nt/NTEnum:1.0");
+        for (id, value, number) in [
+            (scalar, PvField::Scalar(ScalarValue::Double(2.5)), Some(2.5)),
+            (
+                scalar,
+                PvField::Scalar(ScalarValue::Boolean(true)),
+                Some(1.0),
+            ),
+            (scalar, int(-3), Some(-3.0)),
+            (scalar, text("5"), Some(5.0)),
+            (scalar, text(" 5.\n"), Some(5.0)),
+            (scalar, text("1_0"), Some(10.0)),
+            (scalar, text("1e999"), Some(f64::INFINITY)),
+            (scalar, text(""), Some(0.0)),
+            (scalar, text("on"), Some(0.0)),
+            (scalar, text("0x10"), Some(0.0)),
+            (scalar, text("1__0"), Some(0.0)),
+            (scalar, text("_1"), Some(0.0)),
+            (scalar, text("\u{665}"), None),
+            (scalar, array(2), Some(0.0)),
+            (scalar, array(1), None),
+            (scalar, choice(vec![("index", int(3))]), None),
+            ("epics:nt/NTScalarArray:1.0", array(2), Some(0.0)),
+            (
+                enumeration,
+                choice(vec![("index", int(3)), ("choices", choices())]),
+                Some(3.0),
+            ),
+            (enumeration, choice(vec![("index", int(3))]), None),
+            (enumeration, int(3), None),
+            ("epics:nt/NTNDArray:1.0", array(2), None),
+            // p4p unwraps no other name: it is no number to `float`.
+            ("epics:nt/NTScalar:1.1", int(5), Some(0.0)),
+            ("", int(5), Some(0.0)),
+        ] {
+            let mut root = PvStructure::new(id);
+            root.fields.push(("value".into(), value.clone()));
+            let event = nt_event(&PvField::Structure(root));
+            let Some(InpEvent::Pva { number: ours, .. }) = event else {
+                panic!("{event:?}");
+            };
+            assert_eq!(ours, number, "{id} {value:?}");
+        }
+        let mut alarm_alone = PvStructure::new(scalar);
+        let alarm = epics_pva_rs::nt::Alarm::default().alarm_to_pv_field();
+        alarm_alone.fields.push(("alarm".into(), alarm));
+        let update = PvField::Structure(alarm_alone);
+        assert_eq!(nt_event(&update), None, "it says nothing of the value");
+    }
+
+    /// p4p's subscription starts disconnected, which is a 0. Before anybody
+    /// subscribes there is no number at all.
+    #[cfg(feature = "pva-gateway")]
+    #[tokio::test]
+    async fn a_watched_input_is_zero_to_p4ps_rules_until_it_posts() {
+        use epics_base_rs::server::access_security::{AccessGate, new_acf_cell, parse_p4p_acf};
+        let acf = r#"ASG(G) { INPA(x) RULE(1,PUT) { CALC("A==0") } }"#;
+        let cfg = parse_p4p_acf(acf, |_| Default::default()).unwrap();
+        let gate = AccessGate::required(
+            new_acf_cell(Some(cfg.clone())),
+            Arc::new(|name| Box::pin(async move { (name.to_string(), 0) })),
+        );
+        let puts = async || gate.check("G", "h", "u", "ca", "").await.allows_put();
+        assert!(!puts().await, "nobody reads x");
+
+        let publisher = PolicyPublisher::new(Some(Arc::new(cfg)));
+        let client = Recording::new();
+        watcher(publisher.subscribe(), client.clone());
+        within("the zero", async {
+            while !puts().await {
+                gate.bump_acl_version();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        client.sink("x").post(InpEvent::Pva {
+            reading: None,
+            number: Some(5.0),
+        });
+        within("the first number", async {
+            while puts().await {
+                gate.bump_acl_version();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+
+    /// A string input that turns from a number to a text ends what the number
+    /// granted, by C's words and by p4p's.
+    #[cfg(feature = "pva-gateway")]
+    #[tokio::test]
+    async fn a_text_ends_what_the_number_before_it_granted() {
+        use epics_base_rs::server::access_security::{AccessGate, new_acf_cell, parse_p4p_acf};
+        use epics_pva_rs::pvdata::{PvField, ScalarValue};
+        for word in ["WRITE", "PUT"] {
+            let acf = format!(r#"ASG(G) {{ INPA(x) RULE(1,{word}) {{ CALC("A") }} }}"#);
+            let cfg = parse_p4p_acf(acf, |_| Default::default()).unwrap();
+            let gate = AccessGate::required(
+                new_acf_cell(Some(cfg.clone())),
+                Arc::new(|name| Box::pin(async move { (name.to_string(), 0) })),
+            );
+            for (text, puts) in [("1", true), ("abc", false), ("1", true), ("", false)] {
+                let update = nt(PvField::Scalar(ScalarValue::String(text.into())), Some(0));
+                cfg.deliver_input(b"G", 0, nt_event(&update).unwrap());
+                gate.bump_acl_version();
+                let checked = gate.check("G", "h", "u", "ca", "").await;
+                assert_eq!(checked.allows_put(), puts, "{word} at '{text}'");
+            }
+        }
+    }
+
+    /// A value that is no number is still an update: the channel is connected
+    /// and a new load need not wait for it any longer.
+    #[cfg(feature = "pva-gateway")]
+    #[tokio::test]
+    async fn a_value_that_is_no_number_is_a_first_reading() {
+        let cfg = parse_acf(r#"ASG(G) { INPA(x) INPB(y) RULE(1,READ) }"#).unwrap();
+        let publisher = PolicyPublisher::new(Some(Arc::new(cfg)));
+        let client = Recording::new();
+        watcher(publisher.subscribe(), client.clone());
+        client.live_until(&["x", "y"]).await;
+        client.sink("x").post(InpEvent::Pva {
+            reading: None,
+            number: Some(0.0),
+        });
+        client.sink("y").post(InpEvent::Disconnected);
+        within("the first readings", publisher.served()).await;
         assert_eq!(
-            nt_reading(&nt(text, Some(0))),
-            None,
-            "no number, no reading"
+            client.reports(),
+            [[("x".to_owned(), true), ("y".to_owned(), false)]]
         );
     }
 
@@ -806,9 +1061,18 @@ mod tests {
             .expect("the monitor starts");
         let mut next = async || within("an INP post", posted.recv()).await.unwrap().1;
 
-        assert_eq!(next().await, reading(1.0, AlarmSeverity::NoAlarm));
+        let both = |value, severity| InpEvent::Pva {
+            reading: Some(InpReading { value, severity }),
+            number: Some(value),
+        };
+        assert_eq!(next().await, both(1.0, AlarmSeverity::NoAlarm));
         pv.try_post(nt(double(2.0), Some(3)));
-        assert_eq!(next().await, reading(2.0, AlarmSeverity::Invalid));
+        assert_eq!(next().await, both(2.0, AlarmSeverity::Invalid));
+        // `alarm.severity` alone goes over the wire.
+        let mut severity = epics_pva_rs::proto::BitSet::new();
+        severity.set(3);
+        pv.post_delta(&severity, &nt(double(9.0), Some(1))).unwrap();
+        assert_eq!(next().await, both(2.0, AlarmSeverity::Minor));
         pv.close();
         assert_eq!(next().await, InpEvent::Disconnected);
     }

@@ -3,6 +3,7 @@
 //! selects what `X` ran. A test that reads process state another test changes
 //! runs itself again in a process of its own.
 
+mod a_diagnostic_with_nowhere_to_go_is_dropped;
 mod a_panic_tokio_catches_is_contained;
 mod b107_parked_task_is_kept;
 mod b113_catch_inside_a_boundary;

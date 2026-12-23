@@ -534,7 +534,7 @@ async fn pva_latency(samples: usize, hogs: usize) -> Result<(), Box<dyn std::err
         // Put through the in-process db so the put itself is not the network
         // variable under test; the monitor delivery is.
         ioc.db
-            .put_record_field_from_ca("RT:AO", "VAL", EpicsValue::Double(v as f64))
+            .put_record_field_from_ca_no_notify("RT:AO", "VAL", EpicsValue::Double(v as f64))
             .await
             .ok();
         loop {

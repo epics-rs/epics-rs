@@ -18,6 +18,7 @@ use epics_base_rs::server::records::ai::AiRecord;
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::{DBR_CTRL_DOUBLE, DBR_STRING, DBR_TIME_DOUBLE, DbFieldType, EpicsValue};
 use epics_ca_rs::calink::{install_calink_resolver, register_calink_commands};
+use epics_ca_rs::client::CaClient;
 use epics_ca_rs::protocol::{CA_PROTO_READ_NOTIFY, CA_PROTO_SEARCH, CaHeader};
 use epics_ca_rs::server::CaServer;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -266,6 +267,306 @@ async fn a_network_string_monitor_of_an_enum_delivers_its_state_string() {
             within("no first event", monitor.recv()).await,
             Some(EpicsValue::String("Closed".into()))
         );
+    })
+    .await;
+    serving.abort();
+}
+
+/// A program's put goes out under the type of its own value, as
+/// `ca_array_put(typeToCA(type), ...)` sends one: the server converts it, so
+/// it does what the same put sent by hand under that type does.
+#[epics_macros_rs::epics_test]
+async fn a_network_put_does_what_its_own_type_does_at_the_server() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+    else {
+        return;
+    };
+    let server = CaServer::builder()
+        .port(port)
+        .tcp_port(0)
+        .db_string(
+            r#"
+            record(bo, "CCNET:bo") { field(ZNAM, "Open") field(ONAM, "Closed") }
+            record(mbbo, "CCNET:mbbo") { field(ZRST, "zero") field(ONST, "one") field(TWST, "two") }
+            record(ai, "CCNET:ai") {}
+            record(longin, "CCNET:longin") {}
+            record(stringin, "CCNET:stringin") {}
+            record(int64in, "CCNET:int64in") {}
+            record(waveform, "CCNET:doublewf") { field(FTVL, "DOUBLE") field(NELM, "4") }
+            record(waveform, "CCNET:charwf") { field(FTVL, "CHAR") field(NELM, "8") }
+            record(waveform, "CCNET:stringwf") { field(FTVL, "STRING") field(NELM, "4") }
+            "#,
+            &std::collections::HashMap::new(),
+        )
+        .expect("db")
+        .build()
+        .await
+        .expect("CA server");
+    let served = server.database().clone();
+    let serving = tokio::spawn(async move { server.run().await });
+
+    let text = |s: &str| EpicsValue::String(s.into());
+    let texts = |s: &[&str]| {
+        EpicsValue::StringArray(s.iter().map(|s| (*s).into()).collect::<Vec<_>>().into())
+    };
+    let doubles = |v: &[f64]| EpicsValue::DoubleArray(v.to_vec().into());
+    let chars = |v: &[u8]| EpicsValue::CharArray(v.to_vec().into());
+    // The value each record starts a put with, the put, and what it leaves
+    // in the record: `None` where the server refuses it.
+    let puts = vec![
+        (
+            "bo",
+            EpicsValue::Enum(0),
+            text("Closed"),
+            Some(EpicsValue::Enum(1)),
+        ),
+        ("bo", EpicsValue::Enum(1), text("junk"), None),
+        (
+            "bo",
+            EpicsValue::Enum(0),
+            EpicsValue::Double(1.0),
+            Some(EpicsValue::Enum(1)),
+        ),
+        (
+            "bo",
+            EpicsValue::Enum(0),
+            EpicsValue::Long(1),
+            Some(EpicsValue::Enum(1)),
+        ),
+        (
+            "mbbo",
+            EpicsValue::Enum(1),
+            text("two"),
+            Some(EpicsValue::Enum(2)),
+        ),
+        (
+            "mbbo",
+            EpicsValue::Enum(1),
+            text("2"),
+            Some(EpicsValue::Enum(2)),
+        ),
+        ("mbbo", EpicsValue::Enum(1), text("junk"), None),
+        (
+            "mbbo",
+            EpicsValue::Enum(1),
+            EpicsValue::Double(2.0),
+            Some(EpicsValue::Enum(2)),
+        ),
+        (
+            "mbbo",
+            EpicsValue::Enum(1),
+            EpicsValue::Short(2),
+            Some(EpicsValue::Enum(2)),
+        ),
+        (
+            "ai",
+            EpicsValue::Double(7.0),
+            text("12.5"),
+            Some(EpicsValue::Double(12.5)),
+        ),
+        ("ai", EpicsValue::Double(7.0), text("abc"), None),
+        (
+            "ai",
+            EpicsValue::Double(7.0),
+            EpicsValue::Long(3),
+            Some(EpicsValue::Double(3.0)),
+        ),
+        (
+            "ai",
+            EpicsValue::Double(7.0),
+            EpicsValue::Char(200),
+            Some(EpicsValue::Double(200.0)),
+        ),
+        ("ai", EpicsValue::Double(7.0), doubles(&[1.0, 2.0]), None),
+        (
+            "longin",
+            EpicsValue::Long(7),
+            text("12"),
+            Some(EpicsValue::Long(12)),
+        ),
+        ("longin", EpicsValue::Long(7), text("abc"), None),
+        (
+            "longin",
+            EpicsValue::Long(7),
+            text("1.5e3"),
+            Some(EpicsValue::Long(1)),
+        ),
+        (
+            "longin",
+            EpicsValue::Long(7),
+            EpicsValue::Double(2.75),
+            Some(EpicsValue::Long(2)),
+        ),
+        ("stringin", text("base"), text("two"), Some(text("two"))),
+        (
+            "stringin",
+            text("base"),
+            EpicsValue::Long(70000),
+            Some(text("70000")),
+        ),
+        (
+            "stringin",
+            text("base"),
+            EpicsValue::Double(1.5),
+            Some(text("1.500000")),
+        ),
+        (
+            "doublewf",
+            doubles(&[9.0]),
+            doubles(&[1.0, 2.0]),
+            Some(doubles(&[1.0, 2.0])),
+        ),
+        (
+            "doublewf",
+            doubles(&[9.0]),
+            EpicsValue::LongArray(vec![3, 4].into()),
+            Some(doubles(&[3.0, 4.0])),
+        ),
+        (
+            "doublewf",
+            doubles(&[9.0]),
+            texts(&["1.5", "2.5"]),
+            Some(doubles(&[1.5, 2.5])),
+        ),
+        ("doublewf", doubles(&[9.0]), text("abc"), None),
+        (
+            "doublewf",
+            doubles(&[9.0]),
+            EpicsValue::Double(5.0),
+            Some(doubles(&[5.0])),
+        ),
+        ("charwf", chars(b"base"), text("abc"), None),
+        ("charwf", chars(b"base"), text("12"), Some(chars(&[12]))),
+        ("charwf", chars(b"base"), chars(b"hi"), Some(chars(b"hi"))),
+        (
+            "stringwf",
+            texts(&["base"]),
+            texts(&["a", "b"]),
+            Some(texts(&["a", "b"])),
+        ),
+        (
+            "stringwf",
+            texts(&["base"]),
+            EpicsValue::LongArray(vec![1, 2].into()),
+            Some(texts(&["1", "2"])),
+        ),
+    ];
+
+    with_ioc("record(ao, \"CC:LOCAL\") {}\n", move |db| async move {
+        let ctx = db.ca_client();
+        let client = CaClient::new().await.expect("client");
+        let mut wrong = Vec::new();
+        for (record, start, value, want) in puts {
+            let name = format!("CCNET:{record}");
+            let ch = ctx.create_channel(&name).await.expect("a network half");
+            assert!(within("never connected", ch.connected()).await.is_some());
+            let by_hand = client.create_channel(&name);
+            by_hand
+                .wait_connected(fact_budget::FACT_BUDGET)
+                .await
+                .expect("connects");
+            let dbr_type = value.dbr_type() as u16;
+            for callback in [false, true] {
+                let what = format!("{record} {value:?} callback={callback}");
+                let mut stored = Vec::new();
+                for own in [false, true] {
+                    served
+                        .put_pv(&name, start.clone())
+                        .await
+                        .expect("start value");
+                    let put = if own {
+                        if callback {
+                            match by_hand.put_as_dbr_with_completion(dbr_type, &value).await {
+                                Ok(done) => within(&what, done).await.is_ok(),
+                                Err(_) => false,
+                            }
+                        } else {
+                            by_hand.put_as_dbr_nowait(dbr_type, &value).await.is_ok()
+                        }
+                    } else {
+                        match ch.put(value.clone(), callback).await {
+                            Ok(Some(done)) => within(&what, done).await.is_ok(),
+                            Ok(None) => true,
+                            Err(_) => false,
+                        }
+                    };
+                    // The circuit answers a read after the put ahead of it.
+                    if own {
+                        by_hand
+                            .get_with_timeout(fact_budget::FACT_BUDGET)
+                            .await
+                            .expect("get");
+                    } else {
+                        ch.get(DBR_STRING, 1).await.expect("get");
+                    }
+                    stored.push((put, served.get_pv(&name).expect("served")));
+                }
+                if stored[0] != stored[1]
+                    || stored[0].1 != want.clone().unwrap_or(start.clone())
+                    || (callback && stored[0].0 != want.is_some())
+                {
+                    wrong.push(format!("{what}: {stored:?}, want {want:?}"));
+                }
+            }
+        }
+        // An integer CA has no type for stays an integer to a string.
+        let ch = ctx
+            .create_channel("CCNET:stringin")
+            .await
+            .expect("a network half");
+        assert!(within("never connected", ch.connected()).await.is_some());
+        for value in [
+            EpicsValue::Int64(5),
+            EpicsValue::UInt64(6),
+            EpicsValue::ULong(7),
+        ] {
+            let done = ch.put(value.clone(), true).await.expect("issued");
+            within("no answer", done.expect("a completion"))
+                .await
+                .expect("stored");
+            let stored = served.get_pv("CCNET:stringin").expect("served");
+            if stored != value.convert_to(DbFieldType::String) {
+                wrong.push(format!("stringin {value:?}: {stored:?}"));
+            }
+        }
+        // And is stored as the nearest double or refused where the channel's
+        // type is another.
+        let rounded = EpicsValue::Int64(1 << 53);
+        for (name, value, stores) in [
+            ("CCNET:longin", EpicsValue::Int64(1 << 31), None),
+            ("CCNET:longin", EpicsValue::ULong(u32::MAX), None),
+            (
+                "CCNET:int64in",
+                EpicsValue::Int64((1 << 53) + 1),
+                Some(rounded),
+            ),
+        ] {
+            let ch = ctx.create_channel(name).await.expect("a network half");
+            assert!(within("never connected", ch.connected()).await.is_some());
+            for callback in [false, true] {
+                served
+                    .put_pv(name, EpicsValue::Long(9))
+                    .await
+                    .expect("start value");
+                let start = served.get_pv(name).expect("served");
+                let put = match ch.put(value.clone(), callback).await {
+                    Ok(Some(done)) => within("no answer", done).await.is_ok(),
+                    Ok(None) => true,
+                    Err(_) => false,
+                };
+                ch.get(DBR_STRING, 1).await.expect("get");
+                let stored = served.get_pv(name).expect("served");
+                let want = stores.clone().unwrap_or(start);
+                if stored != want || (callback && put != stores.is_some()) {
+                    wrong.push(format!(
+                        "{name} {value:?} callback={callback}: {put} {stored:?}, want {want:?}"
+                    ));
+                }
+            }
+        }
+        client.shutdown().await;
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     })
     .await;
     serving.abort();

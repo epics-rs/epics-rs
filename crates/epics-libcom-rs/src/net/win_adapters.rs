@@ -57,8 +57,8 @@ impl AdapterAddr {
     }
 }
 
-/// Every IPv4 and IPv6 unicast address of every up adapter.
-pub(crate) fn up_adapter_addrs() -> io::Result<Vec<AdapterAddr>> {
+/// Calls `each` with every adapter and its `AdapterName`, up or not.
+fn walk(mut each: impl FnMut(&IP_ADAPTER_ADDRESSES_LH, String)) -> io::Result<()> {
     let flags = GAA_FLAG_SKIP_ANYCAST
         | GAA_FLAG_SKIP_MULTICAST
         | GAA_FLAG_SKIP_DNS_SERVER
@@ -88,29 +88,55 @@ pub(crate) fn up_adapter_addrs() -> io::Result<Vec<AdapterAddr>> {
     if err != 0 {
         return Err(io::Error::from_raw_os_error(err as i32));
     }
-    let mut out = Vec::new();
     let mut adapter = buf.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
-    // SAFETY: the list and every pointer in it live in `buf`, which the
-    // successful call filled and which outlives the walk.
-    unsafe {
-        while !adapter.is_null() {
+    while !adapter.is_null() {
+        // SAFETY: the list and every pointer in it live in `buf`, which the
+        // successful call filled and which outlives the walk; a non-null
+        // `AdapterName` is a NUL-terminated ANSI string.
+        let (a, name) = unsafe {
             let a = &*adapter;
-            adapter = a.Next;
-            if a.OperStatus != IfOperStatusUp {
-                continue;
-            }
             let name = if a.AdapterName.is_null() {
                 "<AdapterName==NULL>".to_string()
             } else {
-                // SAFETY: a non-null `AdapterName` is a NUL-terminated ANSI
-                // string inside `buf`.
                 std::ffi::CStr::from_ptr(a.AdapterName.cast())
                     .to_string_lossy()
                     .into_owned()
             };
-            let loopback = a.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
-            let mut uni = a.FirstUnicastAddress;
-            while !uni.is_null() {
+            (a, name)
+        };
+        adapter = a.Next;
+        each(a, name);
+    }
+    Ok(())
+}
+
+/// Every adapter's name and index, up or not.
+pub(crate) fn adapter_indexes() -> io::Result<Vec<(String, u32)>> {
+    let mut out = Vec::new();
+    walk(|a, name| {
+        // SAFETY: both arms of the union are plain integers.
+        let index = match unsafe { a.Anonymous1.Anonymous.IfIndex } {
+            0 => a.Ipv6IfIndex,
+            index => index,
+        };
+        out.push((name, index));
+    })?;
+    Ok(out)
+}
+
+/// Every IPv4 and IPv6 unicast address of every up adapter.
+pub(crate) fn up_adapter_addrs() -> io::Result<Vec<AdapterAddr>> {
+    let mut out = Vec::new();
+    walk(|a, name| {
+        if a.OperStatus != IfOperStatusUp {
+            return;
+        }
+        let loopback = a.IfType == IF_TYPE_SOFTWARE_LOOPBACK;
+        let mut uni = a.FirstUnicastAddress;
+        while !uni.is_null() {
+            // SAFETY: as in `walk`: every pointer of the list lives in its
+            // buffer until this returns.
+            let (ip, index, prefix_len) = unsafe {
                 let u = &*uni;
                 uni = u.Next;
                 let sa = u.Address.lpSockaddr;
@@ -132,16 +158,17 @@ pub(crate) fn up_adapter_addrs() -> io::Result<Vec<AdapterAddr>> {
                     }
                     _ => continue,
                 };
-                out.push(AdapterAddr {
-                    name: name.clone(),
-                    index,
-                    ip,
-                    prefix_len: u.OnLinkPrefixLength,
-                    loopback,
-                });
-            }
+                (ip, index, u.OnLinkPrefixLength)
+            };
+            out.push(AdapterAddr {
+                name: name.clone(),
+                index,
+                ip,
+                prefix_len,
+                loopback,
+            });
         }
-    }
+    })?;
     Ok(out)
 }
 

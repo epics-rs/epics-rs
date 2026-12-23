@@ -17,6 +17,7 @@
 
 use clap::Parser;
 use epics_ca_rs::replay::{RecordedEvent, replay};
+use epics_libcom_rs::runtime::stdio::stdout_bytes_or_exit;
 
 #[derive(Parser)]
 #[command(name = "ca-replay-rs")]
@@ -50,7 +51,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             return;
         }
-        println!("{}", ev.to_json());
+        stdout_bytes_or_exit(format!("{}\n", ev.to_json()).as_bytes());
     })
     .await?;
     epics_libcom_rs::stderr_println!("replayed {count} events");

@@ -265,7 +265,7 @@ and reports `BADTYPE` on overflow.
 ### Decoding (client side)
 
 `decode_dbr(dbr_type, data, count)` reverses the encoding into a
-`Snapshot`. Used by `client/subscription.rs::on_monitor_data` and
+`Snapshot`. Used by `client/subscription.rs::SubscriptionSink::data` and
 `client/mod.rs::get_with_timeout`. For dbr_type ≤ 6 it skips the
 metadata fields and constructs a `Snapshot::new(value, 0, 0, now)`.
 For STS/TIME/GR/CTRL it parses the metadata into the appropriate

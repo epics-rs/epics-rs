@@ -65,6 +65,12 @@ mod monitor_seed_mask;
 #[path = "interop_pvxs_mods/monitor_stream.rs"]
 mod monitor_stream;
 #[cfg(unix)]
+#[path = "interop_pvxs_mods/monitor_type_change.rs"]
+mod monitor_type_change;
+#[cfg(unix)]
+#[path = "interop_pvxs_mods/partial_put.rs"]
+mod partial_put;
+#[cfg(unix)]
 #[path = "interop_pvxs_mods/pipeline_r1.rs"]
 mod pipeline_r1;
 #[cfg(unix)]
@@ -79,6 +85,9 @@ mod put_cross_impl;
 #[cfg(unix)]
 #[path = "interop_pvxs_mods/put_get_cmd12.rs"]
 mod put_get_cmd12;
+#[cfg(unix)]
+#[path = "interop_pvxs_mods/pv_end.rs"]
+mod pv_end;
 #[cfg(unix)]
 #[path = "interop_pvxs_mods/reverse_complex_types.rs"]
 mod reverse_complex_types;
@@ -112,3 +121,6 @@ mod type_cache;
 #[cfg(unix)]
 #[path = "interop_pvxs_mods/udp_v6_port_held.rs"]
 mod udp_v6_port_held;
+#[cfg(unix)]
+#[path = "interop_pvxs_mods/untyped_any.rs"]
+mod untyped_any;

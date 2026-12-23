@@ -272,7 +272,7 @@ async fn streams(
         }
         match *step {
             Step::Put(rec, field, value) => {
-                db.put_record_field_from_ca(rec, field, EpicsValue::String(value.into()))
+                db.put_record_field_from_ca_no_notify(rec, field, EpicsValue::String(value.into()))
                     .await
                     .unwrap();
             }

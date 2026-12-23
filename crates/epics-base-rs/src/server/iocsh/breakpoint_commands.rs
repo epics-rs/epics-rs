@@ -85,7 +85,7 @@ fn table_with_printer(ctx: &CommandContext) -> Arc<BreakpointTable> {
         let ctx = CommandContext::new(db.clone(), bridge.clone());
         ctx.console_println("");
         super::commands::dbpr_report(&ctx, name, 2);
-        print!("-> ");
+        crate::stdout_print!("-> ");
         use std::io::Write;
         let _ = std::io::stdout().flush();
     }));
@@ -137,14 +137,14 @@ fn cmd_dbb() -> CommandDef {
                     move || {
                         let closing = breakpoint::continuation_loop(db, id, ex);
                         // C `:628` prints this and leaves the prompt hanging.
-                        print!("{closing}");
+                        crate::stdout_print!("{closing}");
                         use std::io::Write;
                         let _ = std::io::stdout().flush();
                     },
                 );
                 if spawned.is_err() {
                     // C `:379-386`.
-                    println!("   BKPT> Cannot spawn task to process record");
+                    crate::stdout_println!("   BKPT> Cannot spawn task to process record");
                 }
             };
             match table.set(&db, name, spawn) {

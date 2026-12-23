@@ -162,7 +162,7 @@ record(motor, "W:m{card}") {{ field(DTYP, "TestSpeedWrites") field(OUT, "#C{card
 }
 
 async fn put(db: &PvDatabase, card: i32, field: &str, value: EpicsValue) {
-    db.put_record_field_from_ca(&format!("W:m{card}"), field, value)
+    db.put_record_field_from_ca_no_notify(&format!("W:m{card}"), field, value)
         .await
         .unwrap();
 }

@@ -23,19 +23,21 @@ use std::time::Duration;
 
 use epics_base_rs::runtime::task::Period;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 
+use crate::auth::{ClientTls, TlsClientConfig, TlsConfigError};
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{FieldDesc, PvField, RpcReply};
 
-use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector};
+use super::channel::{Channel, ClientThread, ConnectCb, ConnectionPool, Connector, Resolver};
+use super::login::Login;
 use super::ops_v2::{
-    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg,
+    MonitorConnEvent, MonitorEvent, MonitorEventMask, PutOp, PutSession, RpcArg, RpcOp,
     SubscriptionHandle, monitor_values, op_get_value, op_monitor_events, op_monitor_handle,
     op_monitor_raw_frames_handle, op_monitor_raw_frames_handle_with_request, op_put, op_rpc,
-    sentinel_all_fields, take_cached_get, warm_exec_reply,
+    op_rpc_open, op_rpc_with_request_value, sentinel_all_fields, take_cached_get, warm_exec_reply,
 };
-use super::search_engine::{ClientSearchConfig, IgnoreGuids, SearchEngine};
+use super::search_engine::{ClientSearchConfig, IgnoreGuids, NameServerConfig, SearchEngine};
 
 /// The empty pvRequest pvxs sends by default for a parameterless RPC
 /// (`pvRequest()` — an empty top-level structure). Used as the RPC
@@ -116,8 +118,8 @@ pub struct AssertedIdentity {
 pub struct PvaClientBuilder {
     timeout: Duration,
     server_addr: Option<SocketAddr>,
-    user: Option<epics_base_rs::types::PvString>,
-    host: Option<epics_base_rs::types::PvString>,
+    /// Shared with every circuit of the client built from it.
+    login: Arc<Login>,
     /// Default monitor pipeline window. `0` (the default) means the
     /// default monitor is **non-pipelined**, matching pvxs
     /// `MonitorBuilder` (`clientmon.cpp:50` — `pipeline=false`): the INIT
@@ -128,22 +130,16 @@ pub struct PvaClientBuilder {
     /// `MonitorFlow::from_record_options`). A non-zero value here turns
     /// every default monitor into a credit-windowed pipelined subscription.
     pipeline_size: u32,
-    tls: Option<Arc<crate::auth::TlsClientConfig>>,
+    /// An error when the environment names a keychain that cannot be loaded:
+    /// the client then connects nowhere.
+    tls: Result<ClientTls, Arc<TlsConfigError>>,
     name_servers: Vec<SocketAddr>,
-    /// Operation priority hint, propagated to TCP `IPTOS_PREC_*` bits
-    /// where the OS supports it. pvxs `CommonBuilder::priority(int)`
-    /// (client.h:692) — 0..7, default 0 (BEST_EFFORT). Stored for inspection
-    /// / future TCP TOS wiring.
+    /// See [`Self::priority`]: nothing reads it.
     priority: u8,
     /// TCP idle timeout for client-side connections. After this long
     /// without traffic the client closes the virtual circuit. pvxs
     /// `Config::tcpTimeout = 40s` (client.h:1040).
     tcp_timeout: Duration,
-    /// set by a gateway when this client's `user`/`host`
-    /// credentials are an assertion derived from a downstream peer
-    /// whose auth method (e.g. `x509`) cannot be forwarded verbatim
-    /// on the pvAccess wire. `None` for first-party clients.
-    asserted_identity: Option<AssertedIdentity>,
     /// optional opt-in cap on a single inbound message's
     /// payload length. `None` (the default) is **unbounded**, matching
     /// pvxs, which keeps no client-side RX message-size limit. `Some(n)`
@@ -165,25 +161,30 @@ impl PvaClientBuilder {
         Self {
             timeout: Duration::from_secs(5),
             server_addr: None,
-            user: None,
-            host: None,
+            login: Arc::new(Login::own(
+                crate::auth::authnz_default_user(),
+                crate::auth::authnz_default_host(),
+            )),
             // pvxs default monitor is non-pipelined (clientmon.cpp:50
             // `pipeline=false`); pipelining is opt-in via the builder or
             // a pvRequest `record._options.pipeline`. See the field doc.
             pipeline_size: 0,
-            tls: None,
+            tls: match crate::auth::load_client_config() {
+                Ok(None) => Ok(ClientTls::Off),
+                Ok(Some(tls)) => Ok(ClientTls::Offered(Arc::new(tls))),
+                Err(e) => Err(Arc::new(e)),
+            },
             name_servers: env.name_servers.clone(),
             priority: 0,
             tcp_timeout: env.enforced_tcp_timeout(),
-            asserted_identity: None,
             max_message_size: None,
             search_config: ClientSearchConfig::from_config(&env),
         }
     }
 
-    /// Mirrors pvxs `CommonBuilder::priority(int)` — propagates to
-    /// the TCP TOS / DSCP byte where the OS supports it. Range 0..7;
-    /// values outside the range are clamped.
+    /// Has no effect, as pvxs `CommonBuilder::priority(int)` (client.h:692)
+    /// has none: the value is kept, clamped to 0..7, and neither the wire nor
+    /// the socket's TOS byte carries it.
     pub fn priority(mut self, p: u8) -> Self {
         self.priority = p.min(7);
         self
@@ -260,19 +261,25 @@ impl PvaClientBuilder {
         self
     }
 
-    /// Default server TCP port — pvxs `Config::tcp_port` (client.h:1031-1033,
-    /// `EPICS_PVA_SERVER_PORT`, default 5075). The connect port for an
-    /// advertised server endpoint that omits a port.
+    /// The server TCP port [`PvaClient::config`] reports, pvxs
+    /// `Config::tcp_port` (client.h:1031-1033, `EPICS_PVA_SERVER_PORT`, default
+    /// 5075). Neither a search nor a connect reads it: a UDP reply that names
+    /// no port is dialled at port 0, as pvxs `procSearchReply` does, and an
+    /// `EPICS_PVA_NAME_SERVERS` entry without a port has taken the
+    /// environment's.
     pub fn server_port(mut self, port: u16) -> Self {
         self.search_config.server_port = port;
         self
     }
 
     /// Enable TLS for every connection. Pass an `Arc<TlsClientConfig>`
-    /// from `crate::auth::tls::load_client_config()` (or built from
-    /// scratch via `rustls`).
-    pub fn with_tls(mut self, tls: Arc<crate::auth::TlsClientConfig>) -> Self {
-        self.tls = Some(tls);
+    /// from `crate::auth::load_client_config()` (or built from
+    /// scratch via `rustls`). Replaces what [`Self::new`] loaded from the
+    /// environment, which only offers TLS: a server that answers with plain
+    /// `tcp` is still reached. TLS sessions are not resumed, whatever the
+    /// config's `resumption` says, so every circuit verifies its server.
+    pub fn with_tls(mut self, tls: Arc<TlsClientConfig>) -> Self {
+        self.tls = Ok(ClientTls::Required(tls));
         self
     }
 
@@ -287,12 +294,16 @@ impl PvaClientBuilder {
     }
 
     pub fn user(mut self, user: impl Into<epics_base_rs::types::PvString>) -> Self {
-        self.user = Some(user.into());
+        if let Some(account) = Arc::make_mut(&mut self.login).account_mut() {
+            account.user = user.into();
+        }
         self
     }
 
     pub fn host(mut self, host: impl Into<epics_base_rs::types::PvString>) -> Self {
-        self.host = Some(host.into());
+        if let Some(account) = Arc::make_mut(&mut self.login).account_mut() {
+            account.host = host.into();
+        }
         self
     }
 
@@ -306,8 +317,12 @@ impl PvaClientBuilder {
     /// [`PvaClient::asserted_identity`] for audit/diagnostic output so
     /// the conversion is explicit, not silently indistinguishable from
     /// a first-party `ca` login.
+    ///
+    /// Over TLS the client presents no certificate, as a server would take
+    /// that certificate's name over `user`. A server that requires one
+    /// (`client_cert=require`) refuses the client.
     pub fn asserted_identity(mut self, id: AssertedIdentity) -> Self {
-        self.asserted_identity = Some(id);
+        self.login = Arc::new(Arc::unwrap_or_clone(self.login).asserted_by(id));
         self
     }
 
@@ -319,40 +334,69 @@ impl PvaClientBuilder {
         self
     }
 
+    /// When the environment names a TLS keychain that cannot be loaded, every
+    /// operation of the client fails with the reason; [`Self::try_build`]
+    /// reports it at once.
     pub fn build(self) -> PvaClient {
-        self.build_ignoring(Default::default())
+        self.build_on(None, IgnoreGuids::default())
     }
 
-    fn build_ignoring(mut self, ignore_guids: IgnoreGuids) -> PvaClient {
+    /// [`Self::build`], or why the client could connect to nothing.
+    pub fn try_build(self) -> PvaResult<PvaClient> {
+        let client = self.build();
+        client.inner.config.client_tls()?;
+        Ok(client)
+    }
+
+    /// Builds a client that searches with `search`, or with an engine of its
+    /// own that reads `ignore_guids`.
+    fn build_on(
+        mut self,
+        search: Option<Arc<SharedSearch>>,
+        ignore_guids: IgnoreGuids,
+    ) -> PvaClient {
         self.tcp_timeout = crate::config::env::enforced_timeout(self.tcp_timeout.as_secs_f64());
         // pvxs `ContextImpl`'s `SockAttach` (`clientimpl.h:234`).
         crate::sock_attach::can_ipv6();
         let pool = ConnectionPool::new();
-        if self.tls.is_some() {
-            pool.set_tls(self.tls.clone());
+        self.tls = self.tls.map(|tls| self.login.tls(tls));
+        if let Ok(tls) = &self.tls {
+            pool.set_client_tls(tls.clone());
         }
         // thread the opt-in cap into the pool so every dialed
         // connection enforces it (default `None` = unbounded).
         pool.set_max_message_size(self.max_message_size);
+        let threads = Arc::new(ClientThreads(pool.clone()));
+        let search = search.unwrap_or_else(|| {
+            Arc::new(SharedSearch {
+                engine: tokio::sync::OnceCell::new(),
+                config: self.clone(),
+                ignore_guids: ignore_guids.clone(),
+                threads: threads.clone(),
+            })
+        });
         PvaClient {
             inner: Arc::new(ClientInner {
-                user: self
-                    .user
-                    .clone()
-                    .unwrap_or_else(super::super::auth::authnz_default_user),
-                host: self
-                    .host
-                    .clone()
-                    .unwrap_or_else(super::super::auth::authnz_default_host),
                 pool,
                 channels: RwLock::new(HashMap::new()),
-                search: tokio::sync::OnceCell::new(),
                 ignore_guids,
+                search: Mutex::new(Some(search)),
+                threads: Mutex::new(Some(threads)),
                 cache_cleaner: std::sync::Once::new(),
                 closing: std::sync::Once::new(),
                 config: self,
             }),
         }
+    }
+}
+
+impl PvaClientBuilder {
+    /// What the client does about TLS. Every path that opens a socket asks
+    /// first, so a keychain that cannot be loaded never means plaintext.
+    fn client_tls(&self) -> PvaResult<&ClientTls> {
+        self.tls
+            .as_ref()
+            .map_err(|e| PvaError::InvalidValue(format!("TLS configuration: {e}")))
     }
 }
 
@@ -362,20 +406,88 @@ impl Default for PvaClientBuilder {
     }
 }
 
+/// What a client and every client derived from it search with: one engine,
+/// started by the first of them to search and ended with the last, so that a
+/// gateway's client per user costs no search sockets.
+struct SharedSearch {
+    engine: tokio::sync::OnceCell<SearchEngine>,
+    /// Of the client the others derive from: its name-server connections carry
+    /// that client's login and certificate, whoever searches.
+    config: PvaClientBuilder,
+    /// [`PvaClient::ignore_server_guids`]'s list, which `engine` reads from
+    /// its start.
+    ignore_guids: IgnoreGuids,
+    /// Of the same client: `engine` runs on its task thread, which so outlives
+    /// its close.
+    threads: Arc<ClientThreads>,
+}
+
+impl SharedSearch {
+    /// One spawn for all, as pvxs's one `ContextImpl`: concurrent first
+    /// callers wait on it rather than each binding sockets.
+    async fn engine(&self) -> PvaResult<SearchEngine> {
+        let tls = self.config.client_tls()?;
+        // The engine's ring, its UDP receive loop and its name-server
+        // connections are reactor-bound tasks that outlive this call, and the
+        // builder that produced the client is a plain `fn` with no executor to
+        // take the capability from.
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the search engine is built on the client's executor");
+        let reactor = self.threads.0.bind(reactor)?;
+        // The engine carries the CA credentials, as TCP name-server handshakes
+        // authenticate (pvxs has no name-server auth exception,
+        // clientconn.cpp:215-263), and the client's UDP-search config, so a
+        // caller's `addr_list` / ports drive the SEARCH path instead of the
+        // process environment.
+        self.engine
+            .get_or_try_init(|| {
+                SearchEngine::spawn_for_client(
+                    &reactor,
+                    self.config.search_config.clone(),
+                    NameServerConfig {
+                        addrs: self.config.name_servers.clone(),
+                        login: self.config.login.clone(),
+                        tcp_timeout: self.config.tcp_timeout,
+                    },
+                    tls.clone(),
+                    self.ignore_guids.clone(),
+                )
+            })
+            .await
+            .cloned()
+    }
+}
+
+impl Drop for SharedSearch {
+    fn drop(&mut self) {
+        if let Some(engine) = self.engine.get() {
+            engine.close();
+        }
+    }
+}
+
+/// A hold on a client's threads, released once the client has closed and the
+/// engine they run for the clients derived from it has ended.
+struct ClientThreads(Arc<ConnectionPool>);
+
+impl Drop for ClientThreads {
+    fn drop(&mut self) {
+        self.0.release_threads();
+    }
+}
+
 struct ClientInner {
     /// The builder this client was built from, whole: what a client derived
     /// from this one (`with_asserted_identity`) starts from, so it carries
     /// every setting, one added later included.
     config: PvaClientBuilder,
-    /// `config`'s credentials, defaults filled in.
-    user: epics_base_rs::types::PvString,
-    host: epics_base_rs::types::PvString,
     pool: Arc<ConnectionPool>,
     channels: RwLock<HashMap<String, CacheEntry>>,
-    /// Lazy: only spawn the search engine when we actually need to resolve.
-    search: tokio::sync::OnceCell<SearchEngine>,
-    /// [`PvaClient::ignore_server_guids`]'s list, which `search` reads from
-    /// its start and every client derived from this one shares.
+    /// None once closed.
+    search: Mutex<Option<Arc<SharedSearch>>>,
+    /// None once closed.
+    threads: Mutex<Option<Arc<ClientThreads>>>,
+    /// [`SharedSearch::ignore_guids`], for a call after close too.
     ignore_guids: IgnoreGuids,
     /// Spawns the periodic [`cache_clean_loop`] exactly once, on the first
     /// channel cached. Deferred to the first cache insert (rather than
@@ -422,9 +534,8 @@ impl ClientInner {
         // connection before it drops the channels, so no channel sends a
         // DESTROY_CHANNEL on a circuit about to close.
         self.pool.clear();
-        if let Some(engine) = self.search.get() {
-            engine.close();
-        }
+        // The last client to let go of the engine ends it.
+        drop(self.search.lock().take());
         // A forced-server channel a `connect()` holds is not in the map. Each
         // channel's close tells its connectors it is down.
         channels.extend(self.pool.take_watched());
@@ -432,12 +543,18 @@ impl ClientInner {
             ch.close();
         }
     }
+
+    /// Lets go of the client's threads, which run on for a search engine that
+    /// a client derived from this one still uses.
+    fn release_threads(&self) {
+        drop(self.threads.lock().take());
+    }
 }
 
 impl Drop for ClientInner {
     fn drop(&mut self) {
         self.close();
-        self.pool.release_threads();
+        self.release_threads();
     }
 }
 
@@ -447,6 +564,10 @@ impl Drop for ClientInner {
 /// whole channel map so a long-lived client probing many PV names does not
 /// retain every idle channel until the context is closed.
 const CHANNEL_CACHE_CLEAN_INTERVAL: Period = Period::from_secs(NonZeroU64::new(10).unwrap());
+
+/// How long [`PvaClient::close`] waits with none of the client's callbacks
+/// returning.
+const STALLED_CALLBACK: Duration = Duration::from_secs(10);
 
 /// One channel-cache entry: the cached channel plus the GC's mark bit.
 ///
@@ -605,8 +726,7 @@ impl std::fmt::Debug for PvaClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PvaClient")
             .field("timeout", &self.inner.config.timeout)
-            .field("user", &self.inner.user)
-            .field("host", &self.inner.host)
+            .field("login", &self.inner.config.login)
             .finish()
     }
 }
@@ -617,7 +737,7 @@ impl PvaClient {
     }
 
     pub fn new() -> PvaResult<Self> {
-        Ok(Self::builder().build())
+        Self::builder().try_build()
     }
 
     /// the gateway-asserted downstream identity behind this
@@ -626,7 +746,7 @@ impl PvaClient {
     /// the gateway made on behalf of a downstream peer whose auth
     /// method could not be forwarded verbatim on the pvAccess wire.
     pub fn asserted_identity(&self) -> Option<&AssertedIdentity> {
-        self.inner.config.asserted_identity.as_ref()
+        self.inner.config.login.asserted()
     }
 
     /// Derive a new client that reaches the **same upstream server over
@@ -642,21 +762,41 @@ impl PvaClient {
     /// `server_addr` (and timeout / TLS / name-server config), so the
     /// derived client would fall back to UDP search and never reach a
     /// pinned or discovery-isolated upstream. This one starts from the
-    /// builder `self` was built from, so every setting carries across, and
-    /// shares `self`'s [`Self::ignore_server_guids`] list.
+    /// builder `self` was built from, so every setting but the TLS
+    /// certificate carries across
+    /// ([`PvaClientBuilder::asserted_identity`]).
+    ///
+    /// It searches with `self`'s search engine, which lasts until the last
+    /// client using it closes: it opens no search socket, shares `self`'s
+    /// [`Self::ignore_server_guids`] list, and a connection to a TCP name
+    /// server keeps `self`'s login and certificate, naming neither `user` nor
+    /// `host`.
     pub fn with_asserted_identity(
         &self,
         user: impl Into<epics_base_rs::types::PvString>,
         host: impl Into<epics_base_rs::types::PvString>,
         asserted: AssertedIdentity,
     ) -> PvaClient {
-        self.inner
-            .config
-            .clone()
-            .user(user)
-            .host(host)
-            .asserted_identity(asserted)
-            .build_ignoring(self.inner.ignore_guids.clone())
+        self.logging_in_as(Login::own(user, host).asserted_by(asserted))
+    }
+
+    /// [`Self::with_asserted_identity`] for a downstream peer that has no
+    /// account: the client logs in to the servers of its channels with the
+    /// `anonymous` method and presents no TLS certificate. A server
+    /// that offers only `ca` is sent `anonymous` all the same: a `ca` login
+    /// would claim an account.
+    pub fn with_anonymous_identity(&self, asserted: AssertedIdentity) -> PvaClient {
+        self.logging_in_as(Login::Anonymous(asserted))
+    }
+
+    fn logging_in_as(&self, login: Login) -> PvaClient {
+        let config = PvaClientBuilder {
+            login: Arc::new(login),
+            ..self.inner.config.clone()
+        };
+        // A closed client has no engine left to share.
+        let search = self.inner.search.lock().clone();
+        config.build_on(search, self.inner.ignore_guids.clone())
     }
 
     /// Backwards-compatible: targets a specific TCP port (UDP ignored —
@@ -691,50 +831,18 @@ impl PvaClient {
         cfg
     }
 
-    /// The client's search engine, started on first use. A client bound to
-    /// one server (`server_addr`) searches for nothing and has none.
-    async fn search_engine(&self) -> PvaResult<Option<&SearchEngine>> {
+    /// The engine this client searches with, started on first use. A client
+    /// bound to one server (`server_addr`) searches for nothing and has none.
+    async fn search_engine(&self) -> PvaResult<Option<SearchEngine>> {
+        self.inner.config.client_tls()?;
         if self.inner.config.server_addr.is_some() {
             return Ok(None);
         }
-        // The second owner-creation point on the client path, and for the same
-        // reason as `channel_with_forced`: the engine's ring, its UDP receive
-        // loop and its name-server connections are reactor-bound tasks that
-        // outlive this call, and the builder that produced the client is a
-        // plain `fn` with no executor to take the capability from.
-        let reactor = epics_base_rs::runtime::task::Reactor::current()
-            .expect("the search engine is built on the client's executor");
-        // Per-client engine carries the CA credentials so TCP name-server
-        // handshakes authenticate as this client's user/host (pvxs has no
-        // name-server auth exception, clientconn.cpp:215-263) and the
-        // per-client UDP-search config so a caller's `addr_list` / ports
-        // drive the SEARCH path instead of the process environment. One
-        // spawn per client, as pvxs's one `ContextImpl`: concurrent first
-        // callers wait on it rather than each binding sockets.
-        if self.inner.pool.is_shutdown() {
-            return Err(super::channel::context_closed());
-        }
-        let reactor = self.inner.pool.bind(reactor)?;
-        let engine = self
-            .inner
-            .search
-            .get_or_try_init(|| {
-                SearchEngine::spawn_for_client(
-                    &reactor,
-                    self.inner.config.search_config.clone(),
-                    self.inner.config.name_servers.clone(),
-                    self.inner.user.clone(),
-                    self.inner.host.clone(),
-                    self.inner.config.tcp_timeout,
-                    self.inner.ignore_guids.clone(),
-                )
-            })
-            .await?;
-        // One started by a call that raced `close` stops with it.
-        if self.inner.pool.is_shutdown() {
-            engine.close();
-        }
-        Ok(Some(engine))
+        // Held to the end: the engine started by a call that raced `close`
+        // stops as this is dropped.
+        let search = self.inner.search.lock().clone();
+        let search = search.ok_or_else(super::channel::context_closed)?;
+        search.engine().await.map(Some)
     }
 
     pub(crate) async fn channel(&self, pv_name: &str) -> PvaResult<Arc<Channel>> {
@@ -752,6 +860,7 @@ impl PvaClient {
         if pv_name.is_empty() {
             return Err(PvaError::InvalidValue("empty channel name".into()));
         }
+        self.inner.config.client_tls()?;
         // Closed-context gate. pvxs `Channel::build()` refuses to
         // construct a channel once the context has left `Running`,
         // throwing "Context close()d" (src/client.cpp:349-352). `close()`
@@ -787,36 +896,27 @@ impl PvaClient {
         }
 
         let direct = forced.or(self.inner.config.server_addr);
-        let ch = if let Some(addr) = direct {
+        let resolver = if let Some(addr) = direct {
             // Direct-server mode: no UDP search at all. Channel will go
             // straight to Connecting → Active using `addr`. Used for
             // both PvaClient-wide `server_addr` and per-channel
             // `forced_server` overrides (pvxs ConnectBuilder::server).
-            Arc::new(Channel::new_direct(
-                reactor.clone(),
-                pv_name.to_string(),
-                self.inner.user.clone(),
-                self.inner.host.clone(),
-                self.inner.config.tcp_timeout,
-                self.inner.pool.clone(),
-                addr,
-            ))
+            Resolver::Direct(addr)
         } else {
             let search = self
                 .search_engine()
                 .await?
-                .expect("a client with no server_addr searches")
-                .clone();
-            Arc::new(Channel::new(
-                reactor.clone(),
-                pv_name.to_string(),
-                self.inner.user.clone(),
-                self.inner.host.clone(),
-                self.inner.config.tcp_timeout,
-                self.inner.pool.clone(),
-                search,
-            ))
+                .expect("a client with no server_addr searches");
+            Resolver::Search(search)
         };
+        let ch = Arc::new(Channel::with_login(
+            reactor.clone(),
+            pv_name.to_string(),
+            self.inner.config.login.clone(),
+            self.inner.config.tcp_timeout,
+            self.inner.pool.clone(),
+            resolver,
+        ));
 
         if forced.is_some() {
             return Ok(ch);
@@ -1012,7 +1112,7 @@ impl PvaClient {
     /// before the callback fires. Decode failures surface as
     /// [`crate::error::PvaError::InvalidValue`] and end the monitor.
     #[deprecated(
-        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` and decode `MonitorEvent::Data`'s value with `T::from_pv_field`"
+        note = "reports no disconnect, so a server that goes away leaves its last value standing; use `pvmonitor_events` and decode `MonitorEvent::Data`'s value with `T::from_pv_field`, whose request must select whole structures (`field(value,alarm)`, not `field(value,alarm.severity)`)"
     )]
     pub async fn pvmonitor_typed<T, F>(&self, pv_name: &str, callback: F) -> PvaResult<()>
     where
@@ -1265,11 +1365,31 @@ impl PvaClient {
     ) -> PvaResult<
         tokio::sync::mpsc::UnboundedReceiver<crate::client_native::search_engine::Discovered>,
     > {
-        self.searching_engine().await?.discover().await
+        let mut heard = self.searching_engine().await?.discover().await?;
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("discovery is awaited on the client's executor");
+        let reactor = self.inner.pool.bind(reactor)?;
+        let (events, stream) = tokio::sync::mpsc::unbounded_channel();
+        let pool = self.inner.pool.clone();
+        // The engine may outlive this client, whose close ends the stream.
+        reactor.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = events.closed() => return,
+                    event = heard.recv() => match event {
+                        Some(event) => drop(events.send(event)),
+                        None => return,
+                    },
+                    () = pool.until_shutdown() => return,
+                }
+            }
+        });
+        Ok(stream)
     }
 
     /// [`Self::search_engine`] for a call that cannot be served without one.
-    async fn searching_engine(&self) -> PvaResult<&SearchEngine> {
+    async fn searching_engine(&self) -> PvaResult<SearchEngine> {
         self.search_engine().await?.ok_or_else(|| {
             PvaError::Protocol("a client bound to one server does not search".into())
         })
@@ -1293,24 +1413,34 @@ impl PvaClient {
     /// boundary (`channel_with_forced`) and the dial boundary
     /// (`ConnectionPool::get_or_connect`).
     ///
-    /// It stops the search engine, as pvxs `ContextImpl::close` cancels its
-    /// search timer (src/client.cpp:693-725), so no channel searches again,
-    /// one a handle holds outside the cache included.
+    /// No channel of this client searches again, one a handle holds outside the
+    /// cache included. The last client to close of this one and those derived
+    /// from it stops the search engine they share, as pvxs `ContextImpl::close`
+    /// cancels its search timer (src/client.cpp:693-725).
     ///
-    /// It returns once every `connect()`'s `on_disconnect` for the close has
-    /// run, as pvxs runs them during close and then syncs its callback worker
-    /// (src/client.cpp:718-733). Called from one of this client's callbacks it
-    /// does not wait: those run after the caller's. Then it lets go of the
-    /// client's threads, which an operation outliving the client does not
-    /// keep; the callback thread ends once the monitors and connects on it have.
+    /// It returns once every `connect()`'s `on_disconnect` for the close, and
+    /// every monitor's last callback, have run, as pvxs runs them during close
+    /// and then syncs its callback worker (src/client.cpp:718-733). A callback
+    /// that blocks holds it only until none has returned for 10 s, which pvxs
+    /// does not bound; that is logged. Called from one of this client's
+    /// callbacks it does not wait: those run after the caller's. Then it lets
+    /// go of the client's threads, which an operation outliving the client does
+    /// not keep, though the search engine does while a client derived from this
+    /// one uses it; the callback thread ends once the monitors and connects on it
+    /// have.
     ///
     /// Mirrors pvxs `Context::close` (src/client.cpp:422). Idempotent. Dropping
     /// the last clone of the client runs it too, as pvxs `~Pvt` does
     /// (src/client.cpp:1390-1393), but without the wait.
     pub fn close(&self) {
         self.inner.close();
-        self.inner.pool.sync_callbacks();
-        self.inner.pool.release_threads();
+        if !self.inner.pool.sync_callbacks(STALLED_CALLBACK) {
+            tracing::warn!(
+                "PVA client closed with a callback still running: none returned for {} s",
+                STALLED_CALLBACK.as_secs()
+            );
+        }
+        self.inner.release_threads();
     }
 
     pub async fn pvget_full(&self, pv_name: &str) -> PvaResult<PvGetResult> {
@@ -1373,6 +1503,25 @@ impl PvaClient {
     ) -> PvaResult<()> {
         let ch = self.channel(pv_name).await?;
         crate::client_native::ops_v2::op_put_args(
+            &ch,
+            tokens,
+            request.map(|r| r as _),
+            self.inner.config.timeout,
+        )
+        .await
+    }
+
+    /// [`pvput_args`](Self::pvput_args) of tokens as the shell gave them,
+    /// which need not be UTF-8: a string takes a token's bytes as they are,
+    /// and a value that has to be parsed is refused when it is not UTF-8.
+    pub async fn pvput_args_bytes(
+        &self,
+        pv_name: &str,
+        tokens: &[impl AsRef<[u8]>],
+        request: Option<&crate::pv_request::PvRequestExpr>,
+    ) -> PvaResult<()> {
+        let ch = self.channel(pv_name).await?;
+        crate::client_native::ops_v2::op_put_args_bytes(
             &ch,
             tokens,
             request.map(|r| r as _),
@@ -1952,8 +2101,19 @@ impl PvaClient {
     /// because no value bytes are transferred, which matters for large
     /// NTNDArray / NTTable PVs. Matches pvxs `Context::info(name).exec()`.
     pub async fn pvinfo(&self, pv_name: &str) -> PvaResult<FieldDesc> {
+        self.pvinfo_timeout(pv_name, self.inner.config.timeout)
+            .await
+    }
+
+    /// [`Self::pvinfo`] with `op_timeout` in place of the client's timeout.
+    /// `Duration::MAX` waits until the server answers, across reconnects.
+    pub async fn pvinfo_timeout(
+        &self,
+        pv_name: &str,
+        op_timeout: Duration,
+    ) -> PvaResult<FieldDesc> {
         let ch = self.channel(pv_name).await?;
-        crate::client_native::ops_v2::op_get_field(&ch, "", self.inner.config.timeout).await
+        crate::client_native::ops_v2::op_get_field(&ch, "", op_timeout).await
     }
 
     /// Like [`Self::pvinfo`] but also reports which server replied —
@@ -2035,6 +2195,44 @@ impl PvaClient {
             self.inner.config.timeout,
         )
         .await
+    }
+
+    /// [`Self::pvrpc_with_request`] for a pvRequest given without a type, as
+    /// a gateway holds the downstream one: it goes out under the type its own
+    /// value has. `timeout` limits the whole call, connecting the channel
+    /// included, in place of the client's operation timeout.
+    pub async fn pvrpc_with_request_value(
+        &self,
+        pv_name: &str,
+        pv_request: &PvField,
+        arg_desc: &FieldDesc,
+        arg_value: &PvField,
+        timeout: Duration,
+    ) -> PvaResult<RpcReply> {
+        let ch = self.channel(pv_name).await?;
+        op_rpc_with_request_value(
+            &ch,
+            pv_request,
+            RpcArg::Typed {
+                desc: arg_desc,
+                value: arg_value,
+            },
+            timeout,
+        )
+        .await
+    }
+
+    /// Open an RPC for [`RpcOp::execute`] to call: `timeout` bounds the
+    /// channel and the INIT. `None` sends [`Self::pvrpc`]'s empty pvRequest.
+    pub async fn pvrpc_open(
+        &self,
+        pv_name: &str,
+        pv_request: Option<&PvField>,
+        timeout: Duration,
+    ) -> PvaResult<RpcOp> {
+        let ch = self.channel(pv_name).await?;
+        let (_, empty) = empty_pv_request();
+        op_rpc_open(&ch, pv_request.unwrap_or(&empty), timeout).await
     }
 
     /// RPC with pvxs's **top-level null** argument
@@ -2774,6 +2972,36 @@ mod tests {
         }
     }
 
+    /// Whether the engine `client` searches with has been started.
+    fn searches(client: &PvaClient) -> bool {
+        let search = client.inner.search.lock();
+        search.as_ref().is_some_and(|s| s.engine.get().is_some())
+    }
+
+    /// Deriving a client starts no engine; its first search starts the one its
+    /// parent searches with too.
+    #[epics_macros_rs::epics_test]
+    async fn a_derived_client_starts_the_engine_it_shares() {
+        let beacons = named_port::HeldPort::udp();
+        let parent = PvaClient::builder()
+            .addr_list(Vec::new())
+            .auto_addr_list(false)
+            .name_servers(Vec::new())
+            .broadcast_port(beacons.port)
+            .build();
+        let alice = parent.with_asserted_identity(
+            "alice",
+            "peer-host",
+            AssertedIdentity {
+                downstream_method: "ca".into(),
+                downstream_authority: String::new(),
+            },
+        );
+        assert!(!searches(&parent) && !searches(&alice));
+        alice.start().await.expect("the engine starts");
+        assert!(searches(&parent), "alice started an engine of its own");
+    }
+
     /// A client bound to one server searches for nothing, so no call starts
     /// a search engine for it.
     #[epics_macros_rs::epics_test]
@@ -2786,19 +3014,13 @@ mod tests {
         client.ignore_server_guids(Vec::new());
         client.pvget_many_full(&[], None).await;
         client.pvinfo_many_full_streaming(&[], |_, _| ()).await;
-        assert!(
-            client.inner.search.get().is_none(),
-            "a cache or hurry call started one"
-        );
+        assert!(!searches(&client), "a cache or hurry call started one");
         client.start().await.unwrap();
         let ping = client.ping_all().await.err().map(|e| e.to_string());
         let discover = client.discover().await.err().map(|e| e.to_string());
         assert!(ping.is_some(), "ping_all sent nothing yet returned Ok");
         assert_eq!(ping, discover, "ping_all fails as discover does");
-        assert!(
-            client.inner.search.get().is_none(),
-            "a search call started one"
-        );
+        assert!(!searches(&client), "a search call started one");
     }
 
     // ── cache_clear CacheAction policy (pvxs Clean/Drop/Disconnect) ─────────
@@ -3081,10 +3303,7 @@ mod tests {
         // Resolving the engine must spawn a per-client engine.
         let engine = client.search_engine().await.expect("engine spawn");
         assert!(engine.is_some());
-        assert!(
-            client.inner.search.get().is_some(),
-            "per-client engine must be populated"
-        );
+        assert!(searches(&client), "per-client engine must be populated");
     }
 
     /// Concurrent first callers get one per-client engine: each spawn binds
@@ -3112,20 +3331,17 @@ mod tests {
                 client
                     .search_engine()
                     .await
-                    .map(|e| e.expect("a searching client") as *const SearchEngine as usize)
+                    .map(|e| assert!(e.is_some(), "a searching client"))
             });
         }
-        let mut engines = Vec::new();
         while let Some(r) = set.join_next().await {
-            engines.push(r.expect("task").expect("engine"));
+            r.expect("task").expect("engine");
         }
         let heard = errlog
             .finish()
             .iter()
             .filter(|m| m.contains("no search destinations"))
             .count();
-        engines.dedup();
-        assert_eq!(engines.len(), 1);
         assert_eq!(heard, 1);
     }
 
@@ -3162,8 +3378,9 @@ mod tests {
             a.search_engine().await.expect("engine").expect("searching"),
             b.search_engine().await.expect("engine").expect("searching"),
         );
+        let engine_of = |c: &PvaClient| c.inner.search.lock().clone().expect("open");
         assert!(
-            !std::ptr::eq(ea, eb),
+            !Arc::ptr_eq(&engine_of(&a), &engine_of(&b)),
             "each sharing client has its own engine"
         );
 
@@ -3413,10 +3630,11 @@ mod tests {
         let (attempt, attempts) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             for sock in listener.incoming() {
-                drop(sock);
+                // Before the drop, which ends the attempt for the client.
                 if attempt.send(()).is_err() {
                     break;
                 }
+                drop(sock);
             }
         });
         let client = PvaClient::builder().timeout(FACT_BUDGET).build();
@@ -3524,6 +3742,37 @@ mod tests {
         }
     }
 
+    /// A string PV holds a put argument's bytes, UTF-8 or not.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn an_argument_that_is_not_utf8_is_put_as_its_bytes() {
+        use crate::pvdata::{FieldDesc, PvField, ScalarType, ScalarValue, Value};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open_value(Value::create_from(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::String))].into(),
+        }))
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("BYTES:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        let client = server.client_config();
+
+        client
+            .pvput_args_bytes("BYTES:PV", &[b"a\xe9 b"], None)
+            .await
+            .expect("put");
+        let PvField::Structure(got) = client.pvget("BYTES:PV").await.expect("get") else {
+            panic!("a structure was put");
+        };
+        assert_eq!(
+            got.get_field("value"),
+            Some(&PvField::Scalar(ScalarValue::String(b"a\xe9 b"[..].into())))
+        );
+    }
+
     /// `close()` returns once each connect's `on_disconnect` for it has run,
     /// a forced-server connect's included, so dropping the handles at once
     /// loses neither. The callback thread is held while `close()` starts.
@@ -3598,6 +3847,68 @@ mod tests {
             );
         }
         releaser.join().unwrap();
+    }
+
+    /// `close()` returns behind a monitor's last callback, also when it starts
+    /// while an earlier one runs, before the monitor waits for its updates, and
+    /// when that one has itself closed the client.
+    #[cfg(tokio_backend)]
+    #[epics_macros_rs::epics_test]
+    async fn close_returns_behind_a_monitors_last_callback() {
+        use crate::client_native::ops_v2::MonitorConnEvent as Event;
+        use crate::pvdata::{FieldDesc, ScalarType, Value};
+        use crate::server_native::{PvaServer, SharedPV, SharedSource};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let pv = SharedPV::build_mailbox();
+        pv.open_value(Value::create_from(FieldDesc::Structure {
+            struct_id: "epics:nt/NTScalar:1.0".into(),
+            fields: vec![("value".into(), FieldDesc::Scalar(ScalarType::Double))].into(),
+        }))
+        .unwrap();
+        let source = SharedSource::new();
+        source.add("CLOSE:PV", pv);
+        let server = PvaServer::isolated(Arc::new(source)).expect("test PVA server must start");
+        for (initialized, closes_itself) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let client = server.client_config();
+            let ended = Arc::new(AtomicBool::new(false));
+            let (up, connected) = tokio::sync::oneshot::channel();
+            let mut up = Some(up);
+            let _handle = client
+                .pvmonitor_handle("CLOSE:PV", |_, _| {}, {
+                    let (client, ended) = (client.clone(), ended.clone());
+                    move |e: Event| {
+                        let last = matches!(e, Event::Disconnected);
+                        if !last {
+                            if initialized != matches!(e, Event::Initialized { .. }) {
+                                return;
+                            }
+                            if closes_itself {
+                                client.close();
+                            }
+                            let _ = up.take().unwrap().send(());
+                        }
+                        // absence-window: the outer close returning while
+                        // this callback runs.
+                        std::thread::sleep(Duration::from_millis(200));
+                        ended.fetch_or(last, Ordering::SeqCst);
+                    }
+                })
+                .await
+                .expect("the monitor starts");
+            epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, connected)
+                .await
+                .expect("the monitor never connected")
+                .unwrap();
+            client.close();
+            assert!(
+                ended.load(Ordering::SeqCst),
+                "initialized({initialized}), closes_itself({closes_itself}): \
+                 close() returned before the Disconnected callback"
+            );
+        }
     }
 
     /// `pvget_many` bounds the whole batch by one timeout: GETs against a

@@ -926,7 +926,10 @@ async fn child_exit_sigkills_orphaned_process_group() {
 
     let mut cfg = cat_config(0); // Disabled: child exits, server stays up
     cfg.child.program = PathBuf::from("/bin/sh");
-    cfg.child.args = vec!["-c".into(), format!("sleep 30 & echo $! > '{pf}'; exit 0")];
+    cfg.child.args = vec![
+        "-c".into(),
+        format!("sleep 30 & echo $! > '{pf}'; exit 0").into(),
+    ];
     let (server, _ports) = spawn_bound(cfg).await;
     let server_task = tokio::spawn(async move { server.run().await });
 
@@ -974,7 +977,7 @@ async fn teardown_sigkills_a_child_that_traps_the_configurable_kill_signal() {
     cfg.child.program = PathBuf::from("/bin/sh");
     cfg.child.args = vec![
         "-c".into(),
-        format!("trap '' TERM; echo $$ > '{pf}'; while true; do sleep 1; done"),
+        format!("trap '' TERM; echo $$ > '{pf}'; while true; do sleep 1; done").into(),
     ];
     let (server, _ports) = spawn_bound(cfg).await;
     let server_task = tokio::spawn(async move { server.run().await });
@@ -1022,7 +1025,7 @@ async fn norestart_keeps_server_alive_after_child_exit() {
     let mf = marker.to_str().unwrap().to_string();
     let mut cfg = cat_config(0); // Disabled == norestart
     cfg.child.program = PathBuf::from("/bin/sh");
-    cfg.child.args = vec!["-c".into(), format!("touch '{mf}'; exit 0")];
+    cfg.child.args = vec!["-c".into(), format!("touch '{mf}'; exit 0").into()];
     let (server, ports) = spawn_bound(cfg).await;
     let port = ports[0];
     let server_task = tokio::spawn(async move { server.run().await });
@@ -1107,7 +1110,7 @@ async fn toggle_into_oneshot_grants_one_more_run() {
     // it and the wait can only ever expire.
     let _ = read_until(&mut conn, "procServ server started at:").await;
 
-    // ^T → OnExit→Disabled (OFF); ^T → Disabled→OneShot (sets first_run).
+    // ^T → OnExit→Disabled (OFF); ^T → Disabled→OneShot, which allows one more run.
     conn.write_all(&[0x14]).await.unwrap();
     let off = read_until(&mut conn, "Toggled auto restart mode to OFF").await;
     assert!(
@@ -1121,7 +1124,7 @@ async fn toggle_into_oneshot_grants_one_more_run() {
         "got: {on:?}"
     );
 
-    // First kill: the child exits but oneshot+first_run grants one more
+    // First kill: the child exits but oneshot grants one more
     // run — a SECOND "@@@ The PID of new child" must appear (no shutdown).
     conn.write_all(&[0x18]).await.unwrap();
     let relaunch = read_until(&mut conn, "The PID of new child").await;
@@ -1130,8 +1133,8 @@ async fn toggle_into_oneshot_grants_one_more_run() {
         "toggle-into-oneshot must grant one more run, got: {relaunch:?}"
     );
 
-    // Second kill: the granted run is spent (first_run cleared by the
-    // relaunch's respawn_child) — this exit shuts the server down.
+    // Second kill: the granted run is spent, so this exit shuts the
+    // server down.
     conn.write_all(&[0x18]).await.unwrap();
     let shutdown = read_until(&mut conn, "oneshot mode: server will exit").await;
     assert!(

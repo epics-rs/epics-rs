@@ -100,6 +100,8 @@
 //! Citations into non-EPICS sources (libc, RTEMS, `rtems-libbsd`, vendored
 //! third-party) are outside this table and carry no pin.
 
+#![warn(clippy::print_stdout)]
+
 // `build.rs` derives `exec_backend`/`tokio_backend` from this crate's own
 // feature set, which is a fourth copy of a rule `epics-base-rs` owns. A copy
 // that drifts is worse than no copy: a `runtime::task::spawn` moved off the

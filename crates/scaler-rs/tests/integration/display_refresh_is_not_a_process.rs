@@ -215,7 +215,7 @@ record(calc, "SC:CNTR") {
     let put = |cnt: i16| {
         let db = server.database().clone();
         async move {
-            db.put_record_field_from_ca("SC", "CNT", EpicsValue::Short(cnt))
+            db.put_record_field_from_ca_no_notify("SC", "CNT", EpicsValue::Short(cnt))
                 .await
                 .unwrap()
         }

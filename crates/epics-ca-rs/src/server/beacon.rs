@@ -11,6 +11,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::Notify;
 
 use crate::protocol::*;
+use crate::server::pause;
 use epics_base_rs::runtime::taskwd::{self, CheckIn, TaskwdEntry};
 
 /// The ramp's first period, C `online_notify.c:66` `delay = 0.02`.
@@ -169,7 +170,15 @@ pub(crate) fn run_blocking_beacon_emitter(
         if sleep(cycle.interval()) {
             return;
         }
-        cycle.advance(false);
+        let mut resumed = false;
+        while pause::paused() {
+            watched.check_in();
+            if sleep(pause::RECHECK) {
+                return;
+            }
+            resumed = true;
+        }
+        cycle.advance(resumed);
     }
 }
 
@@ -192,7 +201,8 @@ pub(crate) fn run_blocking_beacon_emitter(
 /// the `generateBeaconAnomaly` analogue. The TCP path does NOT pulse it: C
 /// `rsrv_online_notify_task` sets the ramp's initial period once at task start
 /// (`online_notify.c:66` `delay = 0.02`) and restarts it in exactly one other
-/// place, the `beacon_ctl == ctlPause` wait loop (`online_notify.c:126-129`);
+/// place, the `beacon_ctl == ctlPause` wait loop (`online_notify.c:126-129`),
+/// as this emitter does after an `iocPause`;
 /// a client connect or disconnect never touches it. The port used to pulse on
 /// every accept and every disconnect, which restarted the 20 ms ramp and made
 /// every other client of the server flag `ShortPeriod` beacon anomalies (R6-30,
@@ -279,11 +289,16 @@ pub async fn run_beacon_emitter(
             s.emit(server_ip, server_port, cycle.beacon_id()).await;
         }
 
-        let reset = tokio::select! {
+        let mut restart = tokio::select! {
             () = epics_base_rs::runtime::task::sleep(cycle.interval()) => false,
             () = reset.notified() => true,
         };
-        cycle.advance(reset);
+        while pause::paused() {
+            watched.check_in();
+            epics_base_rs::runtime::task::sleep(pause::RECHECK).await;
+            restart = true;
+        }
+        cycle.advance(restart);
     }
 }
 
@@ -328,6 +343,102 @@ mod tests {
             [0, 0, 1, 2],
             "online_notify.c:124 latches after the sleep"
         );
+    }
+
+    fn announce(paused: bool) {
+        use epics_base_rs::server::ioc_app::{InitHookState, init_hook_announce};
+        init_hook_announce(if paused {
+            InitHookState::AfterCaServerPaused
+        } else {
+            InitHookState::AfterCaServerRunning
+        });
+    }
+
+    fn queued(rx: &std::net::UdpSocket) -> usize {
+        rx.set_nonblocking(true).unwrap();
+        std::iter::from_fn(|| rx.recv(&mut [0u8; 64]).ok()).count()
+    }
+
+    /// `online_notify.c:126-129`: a paused IOC sends no beacon, and the ramp
+    /// starts over when it runs again.
+    #[test]
+    fn a_pause_holds_the_blocking_emitter_and_restarts_its_ramp() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        pause::follow_ioc();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut sleeps = Vec::new();
+        run_blocking_beacon_emitter(
+            &beacon_socket().unwrap(),
+            5064,
+            &[rx.local_addr().unwrap()],
+            Duration::from_secs(15),
+            |d| {
+                sleeps.push(d);
+                match sleeps.len() {
+                    3 => announce(true),
+                    5 => {
+                        assert_eq!(queued(&rx), 3, "none while paused");
+                        announce(false);
+                    }
+                    _ => {}
+                }
+                sleeps.len() == 7
+            },
+        );
+        let ms = |n| Duration::from_millis(n);
+        assert_eq!(
+            sleeps,
+            [
+                ms(20),
+                ms(40),
+                ms(80),
+                pause::RECHECK,
+                pause::RECHECK,
+                ms(20),
+                ms(40)
+            ]
+        );
+        assert_eq!(queued(&rx), 2);
+    }
+
+    /// The same on the tokio emitter, on tokio's paused clock.
+    #[cfg(tokio_backend)]
+    #[test]
+    fn a_pause_holds_the_tokio_emitter_and_restarts_its_ramp() {
+        if own_process::rerun_on_loopback() {
+            return;
+        }
+        pause::follow_ioc();
+        let rx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let to = vec![rx.local_addr().unwrap()];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            // not-a-wait: paused clock; steps through the beacon ramp under test.
+            let wait = |ms| tokio::time::sleep(Duration::from_millis(ms));
+            tokio::spawn(run_beacon_emitter(
+                UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+                5064,
+                to,
+                Duration::from_secs(15),
+                Arc::new(Notify::new()),
+                #[cfg(feature = "cap-tokens")]
+                None,
+            ));
+            wait(400).await;
+            assert_eq!(queued(&rx), 5, "at 0, 20, 60, 140 and 300 ms");
+            announce(true);
+            wait(1000).await;
+            assert_eq!(queued(&rx), 0, "none while paused");
+            announce(false);
+            wait(300).await;
+            assert_eq!(queued(&rx), 4, "at once, then after 20, 40 and 80 ms");
+        });
     }
 
     /// A reset restarts the ramp without touching the id sequence.

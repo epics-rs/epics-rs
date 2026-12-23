@@ -44,6 +44,8 @@
 //! Citations into non-EPICS sources (libc, RTEMS, `rtems-libbsd`, vendored
 //! third-party) are outside this table and carry no pin.
 
+#![warn(clippy::print_stdout)]
+
 pub mod address;
 pub mod config;
 #[cfg(feature = "ioc")]

@@ -98,7 +98,7 @@ fn read_array(lines: &mut Lines<'_>, value: &[u8]) -> Vec<Vec<u8>> {
                     Some(line) => (cur, i) = (line, 0),
                     // C dereferences the NULL `fgets` gave it here (:505, :500).
                     None => {
-                        println!("read_array: *** EOF during array-parse");
+                        crate::stdout_println!("read_array: *** EOF during array-parse");
                         return elements;
                     }
                 },
@@ -116,7 +116,7 @@ fn read_array(lines: &mut Lines<'_>, value: &[u8]) -> Vec<Vec<u8>> {
                 match lines.fgets() {
                     Some(line) => (cur, i) = (line, 0),
                     None => {
-                        println!("read_array:array_restore: *** premature EOF.");
+                        crate::stdout_println!("read_array:array_restore: *** premature EOF.");
                         end_of_file = true;
                         break;
                     }
@@ -277,7 +277,7 @@ pub async fn do_as_verify(
         crate::runtime::fs::blocking(move || std::fs::read(file)).await
     };
     let Ok(data) = read else {
-        println!("asVerify: Can't open '{}'.", file.display());
+        crate::stdout_println!("asVerify: Can't open '{}'.", file.display());
         return -1;
     };
 
@@ -289,7 +289,7 @@ pub async fn do_as_verify(
     let mut fr = Vec::new();
     if let Some(path) = &trial {
         if crate::runtime::fs::write(path, Vec::new()).await.is_err() {
-            println!(
+            crate::stdout_println!(
                 "asVerify: Can't open restore_file '{}' for writing.",
                 path.display()
             );
@@ -307,7 +307,7 @@ pub async fn do_as_verify(
     let end_at = |back: usize| len >= back && &data[len - back..len - back + 5] == b"<END>";
     if !end_at(6) && !end_at(7) {
         if verbose > 0 {
-            println!("asVerify: Can't find <END> marker.  File may be bad.");
+            crate::stdout_println!("asVerify: Can't find <END> marker.  File may be bad.");
         }
         if trial.is_some() {
             fr.extend_from_slice(
@@ -320,8 +320,8 @@ pub async fn do_as_verify(
     let mut wrote_head = false;
     let mut header = || {
         if !std::mem::replace(&mut wrote_head, true) {
-            println!("    PVname saved_value live_value");
-            println!("    =============================");
+            crate::stdout_println!("    PVname saved_value live_value");
+            crate::stdout_println!("    =============================");
         }
     };
     let mut lines = Lines {
@@ -629,7 +629,7 @@ pub async fn do_as_verify(
 
     if verbose >= 0 {
         let s = |n: i32| if n == 1 { " " } else { "s " };
-        println!(
+        crate::stdout_println!(
             "{num_differences} PV{}differed.  ({num_pvs} PV{}checked; {num_not_connected} PV{}not connected)",
             s(num_differences),
             s(num_pvs),

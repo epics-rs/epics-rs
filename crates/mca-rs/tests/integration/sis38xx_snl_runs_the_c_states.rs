@@ -80,7 +80,7 @@ fn reads(db: &PvDatabase) -> [f64; 2] {
 /// A `caput` of `v` to `record.field`, then a quarter second for the
 /// program to answer.
 async fn put(db: &PvDatabase, record: &str, field: &str, v: u16) {
-    db.put_record_field_from_ca(record, field, EpicsValue::Enum(v))
+    db.put_record_field_from_ca_no_notify(record, field, EpicsValue::Enum(v))
         .await
         .unwrap();
     task::sleep(Duration::from_millis(250)).await;

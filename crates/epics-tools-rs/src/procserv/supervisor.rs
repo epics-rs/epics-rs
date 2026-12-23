@@ -34,27 +34,33 @@
 //! When the PTY emits output: child task → `child_rx` → supervisor
 //! → all clients' `outbound_tx`s + log file (never back to the child).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
+use std::future::{Future, poll_fn};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
+use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Local};
-use epics_base_rs::runtime::task::{self, Instant, Sleep};
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::procserv::child::{ChildEvent, ChildExit, ChildHandle, ChildSpec};
 use crate::procserv::client::{
-    ClientHandle, ClientId, ClientMeta, InboundEvent, IncomingClient, OutboundFrame, spawn_client,
+    CLIENT_SEND_TIMEOUT, ClientHandle, ClientId, ClientMeta, InboundEvent, IncomingClient,
+    OutboundFrame, spawn_client,
 };
 use crate::procserv::config::{KeyBindings, ProcServConfig};
-use crate::procserv::daemon::recv_optional_signal;
+use crate::procserv::daemon::{HeldSignals, Launcher, recv_optional_signal};
 use crate::procserv::error::{ProcServError, ProcServResult};
 use crate::procserv::listener::{PreboundListener, bind_endpoints};
 use crate::procserv::menu::{Action, scan as menu_scan};
 use crate::procserv::messages;
-use crate::procserv::restart::{RestartMode, RestartTracker};
+use crate::procserv::outlet::LAST_WORDS;
+use crate::procserv::restart::{Due, LaunchGate, RestartTracker};
 use crate::procserv::sidecar::{
-    InfoSnapshot, LogFile, remove_info_file, remove_pid_file, render_procserv_info_env,
-    stamp_lines, write_info_file, write_pid_file,
+    InfoSnapshot, LogFile, SideFile, render_procserv_info_env, stamp_lines,
 };
 
 /// Top-level handle. Construct via [`Self::new`], drive with [`Self::run`].
@@ -67,11 +73,19 @@ pub struct ProcServ {
     /// bind them itself, where a `?` failure already reaches the launching
     /// process directly.
     prebound: Option<Vec<PreboundListener>>,
+    launcher: Option<Launcher>,
     /// The launching terminal, attached as a client in foreground mode
     /// (C `AddConnection(clientFactory(0))`, `procServ.cc:568`). Built by
     /// the binary, which owns the `inFgMode && logFile != "-"` gate.
     console: Option<IncomingClient>,
+    log: Option<LogFile>,
+    debug_output: Option<LogFile>,
+    shutdown: Shutdown,
+    held_signals: Option<HeldSignals>,
 }
+
+/// The request to end the server.
+type Shutdown = Pin<Box<dyn Future<Output = ()> + Send + Sync>>;
 
 impl ProcServ {
     /// Construct from validated config. Does not yet open listeners
@@ -82,8 +96,52 @@ impl ProcServ {
         Ok(Self {
             config: Arc::new(config),
             prebound: None,
+            launcher: None,
             console: None,
+            log: None,
+            debug_output: None,
+            shutdown: Box::pin(std::future::pending()),
+            held_signals: None,
         })
+    }
+
+    /// Let these signals through once [`Self::run`] handles SIGHUP and before
+    /// it launches a child. The other handlers have to be there by then.
+    pub fn with_held_signals(mut self, signals: HeldSignals) -> Self {
+        self.held_signals = Some(signals);
+        self
+    }
+
+    /// Let the foreground command end once signals are handled and the pid file,
+    /// if there is one, is written.
+    pub fn with_launcher(mut self, launcher: Launcher) -> Self {
+        self.launcher = Some(launcher);
+        self
+    }
+
+    /// Take over the log that the launching process opened before it went to
+    /// the background, where it could still say that it did not open.
+    pub fn with_log(mut self, log: Option<LogFile>) -> Self {
+        self.log = log;
+        self
+    }
+
+    /// Write everything that goes to the clients to `output` as well, as
+    /// `--debug` does on stdout (C `debugFD`, `procServ.cc:750`).
+    pub fn with_debug_output(mut self, output: LogFile) -> Self {
+        self.debug_output = Some(output);
+        self
+    }
+
+    /// End the server when `shutdown` resolves, as C procServ does on
+    /// SIGTERM: the clients are told, the child is killed and [`Self::run`]
+    /// returns the last child exit code.
+    pub fn with_shutdown(
+        mut self,
+        shutdown: impl Future<Output = ()> + Send + Sync + 'static,
+    ) -> Self {
+        self.shutdown = Box::pin(shutdown);
+        self
     }
 
     /// Attach the launching terminal as a client, so the operator types
@@ -110,19 +168,23 @@ impl ProcServ {
     /// Returns when:
     /// - the configured restart policy refuses a respawn (limit hit)
     /// - the user issues the `quit` keystroke
-    /// - one-shot / no-restart mode ends the supervisor
-    /// - SIGTERM/SIGINT arrives (only when running with the daemon
-    ///   wrapper that wires those into a shutdown signal)
+    /// - one-shot mode ends the supervisor
+    /// - the future of [`Self::with_shutdown`] resolves
     pub async fn run(self) -> ProcServResult<i32> {
-        let mut state = SupervisorState::bootstrap(self.config, self.prebound).await?;
-        // C adds the console connection to the same list the accept items
-        // feed (`AddConnection`, `procServ.cc:568`), before the select
-        // loop starts — so the greeting is on screen before the child's
-        // first output.
-        if let Some(console) = self.console {
-            state.handle_new_client(console).await;
+        let mut state =
+            SupervisorState::bootstrap(self.config, self.prebound, self.launcher, self.log).await?;
+        state.debug_output = self.debug_output;
+        if let Some(signals) = self.held_signals {
+            signals.release();
         }
-        state.event_loop().await
+        // C adds the console connection to the same list the accept items
+        // feed (`AddConnection`, `procServ.cc:568`), before the loop that
+        // launches the first child — so the greeting and the launch are on
+        // screen before the child's first output.
+        if let Some(console) = self.console {
+            state.handle_new_client(console);
+        }
+        state.run_until(self.shutdown).await
     }
 }
 
@@ -134,19 +196,13 @@ struct SupervisorState {
     inbound_tx: mpsc::Sender<(ClientId, InboundEvent)>,
     inbound_rx: mpsc::Receiver<(ClientId, InboundEvent)>,
     incoming_rx: mpsc::Receiver<IncomingClient>,
+    held: Held,
     clients: HashMap<ClientId, ClientEntry>,
     child: Option<ChildSlot>,
-    restart_mode: RestartMode,
+    gate: LaunchGate,
     restart_tracker: RestartTracker,
-    /// C `firstRun` (`procServ.cc:59`): "has the child run for the purpose
-    /// of oneshot mode". `true` ⟹ a launch is owed that must NOT count as
-    /// the oneshot run. Set at startup (`procServ.cc:597`) and whenever the
-    /// operator toggles *into* oneshot mid-run (`clientFactory.cc:226-227`,
-    /// granting exactly one more launch), and cleared by the single launch
-    /// owner [`Self::respawn_child`] after each spawn (`procServ.cc:665`).
-    /// Only the `OneShot` exit arm reads it; `OnExit`/`Disabled` ignore it.
-    first_run: bool,
     log: Option<LogFile>,
+    debug_output: Option<LogFile>,
     /// SIGHUP stream. A hangup means "reopen the log file" (logrotate),
     /// NOT shutdown — C `OnSigHup` → `openLogFile()`
     /// (`procServ.cc:641-645`). The supervisor owns this rather than the
@@ -160,40 +216,39 @@ struct SupervisorState {
     /// normal exit (`WIFEXITED`), so a signal death leaves the prior
     /// value, and `main` returns it (`procServ.cc:798,701`). Defaults 0.
     child_exit_code: i32,
-    /// A respawn that is waiting out the crash-loop holdoff. Mirrors C
-    /// procServ's `_restartTime` deadline (`processFactory.cc:188`): the
-    /// child has exited and an auto/one-shot relaunch is due once
-    /// `Instant::now() >= at`. Kept as state (not an inline `sleep`) so
-    /// the event loop keeps polling keystrokes during the wait — C's
-    /// main loop `while(!shutdownServer)` re-checks
-    /// `processFactoryNeedsRestart()` every poll, so a manual restart
-    /// (`restartOnce()` zeros `_restartTime`, `processFactory.cc:289-291`)
-    /// or a kill is honored live rather than queued behind the sleep.
-    /// Invariant: `pending_restart.is_some()` ⟹ `child.is_none()` — set on
-    /// child exit or a failed (re)spawn ([`Self::schedule_spawn_retry`]),
-    /// cleared by [`Self::respawn_child`] (the single owner of the "child
-    /// now running" transition).
-    pending_restart: Option<PendingRestart>,
+    /// The last launch brought no child, so it has no exit code either.
+    launch_failed: bool,
     /// Wall-clock time the supervisor started, for the welcome banner's
     /// "@@@ procServ server started at:" line (C `procServStart`,
     /// `clientFactory.cc:126-128`). Distinct from any monotonic
     /// `Instant`: this is for human display, not elapsed-time math.
-    proc_started: DateTime<Local>,
+    proc_started: SystemTime,
     /// Directory the server was launched from, for infoMessage1's
     /// "@@@ Server startup directory:" line (C `myDir = getcwd(...)`,
     /// `procServ.cc:220`). Captured once at bootstrap.
     startup_dir: String,
 }
 
-/// A scheduled-but-not-yet-fired child relaunch: just the holdoff
-/// deadline. The relaunch announcement is C's `@@@ Restarting child`,
-/// emitted by [`SupervisorState::respawn_child`] when it fires (C
-/// processFactory), so nothing else needs carrying here.
-struct PendingRestart {
-    /// The deadline as its own timer, armed once per schedule and polled in
-    /// place by every event-loop pass, so a pass that does not reschedule
-    /// arms none.
-    due: Sleep,
+/// What the next server on the same endpoints needs. Dropping it gives all of
+/// it up, in the order of C (`procServ.cc:681-699`), which the fields have too:
+/// a script that sees the pid file go finds the endpoints free.
+#[derive(Default)]
+struct Held {
+    /// The accept loops, each the owner of its socket and its node.
+    accepting: Vec<Pin<Box<dyn Future<Output = ()> + Send>>>,
+    info: Option<SideFile>,
+    pid: Option<SideFile>,
+}
+
+impl Held {
+    async fn accept(&mut self) -> Infallible {
+        poll_fn(|cx| {
+            self.accepting
+                .retain_mut(|accepting| accepting.as_mut().poll(cx).is_pending());
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 struct ClientEntry {
@@ -212,80 +267,71 @@ struct ClientEntry {
     /// (readonly) clients are stamped, so it stays `false` for control
     /// clients.
     stamp_in_line: bool,
+    /// What the client is still to be told ([`SupervisorState::deliver`]).
+    owed: VecDeque<OutboundFrame>,
 }
 
 struct ChildSlot {
     handle: ChildHandle,
     rx: mpsc::Receiver<ChildEvent>,
-    /// When this child was spawned. The restart holdoff is measured
-    /// from here, mirroring C procServ's `_restartTime = holdoffTime +
-    /// time(0)` set at fork (`processFactory.cc:188`).
-    started_at: tokio::time::Instant,
+    /// What the clients typed and the child has not taken yet.
+    input: Vec<u8>,
     /// Wall-clock spawn time for the welcome banner's "@@@ Child started
-    /// at:" line (C `IOCStart`, `clientFactory.cc:130-132`). Separate from
-    /// the monotonic `started_at`, which can't render as a calendar time.
-    started_wall: DateTime<Local>,
+    /// at:" line (C `IOCStart`, `clientFactory.cc:130-132`).
+    started_wall: SystemTime,
+}
+
+/// How long a child has to end on the kill signal before the server that ends
+/// sends it `SIGKILL`. In C it has as long as the last messages take to write.
+const KILL_GRACE: Duration = Duration::from_millis(500);
+
+/// A client that does not read delays the end of the process by
+/// [`CLIENT_SEND_TIMEOUT`], the last messages on stderr included.
+const STOP_LIMIT: Duration = CLIENT_SEND_TIMEOUT.saturating_sub(LAST_WORDS);
+
+impl ChildSlot {
+    /// Wait until the child that has the kill signal is reaped, and send it
+    /// `SIGKILL` if it is still there after `grace`.
+    async fn end(&mut self, grace: Duration) {
+        if tokio::time::timeout(grace, self.reaped()).await.is_err() {
+            let _ = self.handle.signal(libc::SIGKILL);
+            self.reaped().await;
+        }
+    }
+
+    /// The events of a child end once it is reaped.
+    async fn reaped(&mut self) {
+        while self.rx.recv().await.is_some() {}
+    }
 }
 
 impl SupervisorState {
     async fn bootstrap(
         config: Arc<ProcServConfig>,
         prebound: Option<Vec<PreboundListener>>,
+        launcher: Option<Launcher>,
+        log: Option<LogFile>,
     ) -> ProcServResult<Self> {
+        // SIGHUP → reopen the log (logrotate). Registered here, before anyone
+        // can know of this server, and not in the daemon shutdown layer, so a
+        // hangup never tears down the IOC.
+        // This runs post-fork in the daemon child; C installs its SIGHUP
+        // handler pre-fork and unchecked (procServ.cc:501). A failure must
+        // not abort the already-daemonized child (PS-50, sibling of the
+        // PS-48 pidfile/log warn-continue policy) — log it and run without
+        // log-reopen-on-HUP.
+        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::error!(error = %e, "procserv-rs: unable to register SIGHUP handler; log reopen on HUP disabled");
+                None
+            }
+        };
+
         let (inbound_tx, inbound_rx) = mpsc::channel::<(ClientId, InboundEvent)>(256);
         let (incoming_tx, incoming_rx) = mpsc::channel::<IncomingClient>(8);
 
-        // Side-cars. The daemon writes its own pid here. In daemon mode the
-        // foreground parent already published this _same_ pid in
-        // `daemon::fork_and_go` (so a `Type=forking` systemd unit sees the
-        // pid file the instant the parent exits, procServ.cc:896-898); this
-        // write re-publishes the identical value (atomic rename, no torn
-        // read) and is the sole writer in foreground / library use, where
-        // there is no parent to write it.
-        if let Some(p) = &config.logging.pid_path
-            && let Err(e) = write_pid_file(p, std::process::id() as i32)
-        {
-            // C `writePidFile` warns and runs anyway on an unwritable path
-            // ("Don't stop here - just go without", procServ.cc:131-136). A
-            // pid file we cannot publish must not abort the IOC — otherwise,
-            // in daemon mode, the foreground parent has already reported
-            // success and exited, so aborting here is a silent false-start.
-            tracing::error!(
-                path = %p.display(),
-                error = %e,
-                "procserv-rs: unable to write PID file; continuing without it"
-            );
-        }
-
-        let log = if let Some(p) = &config.logging.log_path {
-            // The LOG uses `stamp_log` + `stamp_format` (raw line prefix),
-            // not the banner-facing `time_format`. With `stamp_log` off
-            // (C default) the log is written verbatim.
-            match LogFile::open(
-                p,
-                config.logging.stamp_log,
-                config.logging.stamp_format.clone(),
-            )
-            .await
-            {
-                Ok(lf) => Some(lf),
-                Err(e) => {
-                    // C `openLogFile` warns and runs anyway ("Don't stop
-                    // here - just go without", procServ.cc:925). Same as the
-                    // pid file above: a log we cannot open must not abort the
-                    // IOC, especially post-fork where the parent already
-                    // exited with success.
-                    tracing::error!(
-                        path = %p.display(),
-                        error = %e,
-                        "procserv-rs: unable to open log file; continuing without a log"
-                    );
-                    None
-                }
-            }
-        } else {
-            None
-        };
+        let log = log.or_else(|| LogFile::new(&config.logging));
 
         // Listeners. In daemon mode the foreground parent already bound
         // them (pre-fork, fail-fast — PS-49) and the fds were inherited
@@ -299,6 +345,20 @@ impl SupervisorState {
             Some(listeners) => listeners,
             None => bind_endpoints(&config.listen)?,
         };
+
+        // Not before the signals are handled: who reads the pid stops the
+        // server with it, and starts the next one at once.
+        let mut held = Held {
+            pid: config.logging.pid_path.as_deref().map(SideFile::pid),
+            ..Held::default()
+        };
+        let written = held.pid.as_ref().is_none_or(SideFile::publish);
+        if let Some(launcher) = launcher {
+            launcher.pid_file_is(written);
+        }
+        if let Some(file) = held.pid.as_ref().filter(|_| !written) {
+            file.say_not_open();
+        }
 
         // Publish the supervisor's identity + control endpoints ONCE, here at
         // startup, before the main loop and before any child exists — C calls
@@ -333,164 +393,195 @@ impl SupervisorState {
         // child is spawned, (b) the child gets a fresh copy via execvp at fork
         // time, so a torn read in another supervisor thread is harmless.
         unsafe { std::env::set_var("PROCSERV_INFO", render_procserv_info_env(&info)) };
-        if let Some(p) = &config.logging.info_path
-            && let Err(e) = write_info_file(p, &info)
-        {
-            // Same "warn and run anyway" contract as the pid file above.
-            tracing::error!(
-                path = %p.display(),
-                error = %e,
-                "procserv-rs: unable to write info file; continuing without it"
-            );
+        if let Some(path) = &config.logging.info_path {
+            let file = held.info.insert(SideFile::info(path, &info));
+            if !file.publish() {
+                file.say_not_open();
+            }
         }
 
-        // One accept loop task per listener. The readonly flag (set for the
+        // One accept loop per listener. The readonly flag (set for the
         // log endpoint in `bind_endpoints`, C `acceptFactory(..., true)`
         // procServ.cc:533) flows to each accepted client and gates its input
         // (client.rs read task).
         for pl in listeners {
-            let tx = incoming_tx.clone();
-            tokio::spawn(pl.accept(tx));
+            held.accepting
+                .push(Box::pin(pl.accept(incoming_tx.clone())));
         }
         // Drop our copy so listeners' txs are the only owners.
         drop(incoming_tx);
 
-        // SIGHUP → reopen the log (logrotate). Registered here, not in
-        // the daemon shutdown layer, so a hangup never tears down the IOC.
-        // This runs post-fork in the daemon child; C installs its SIGHUP
-        // handler pre-fork and unchecked (procServ.cc:501). A failure must
-        // not abort the already-daemonized child (PS-50, sibling of the
-        // PS-48 pidfile/log warn-continue policy) — log it and run without
-        // log-reopen-on-HUP.
-        let sighup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
-            Ok(s) => Some(s),
-            Err(e) => {
-                tracing::error!(error = %e, "procserv-rs: unable to register SIGHUP handler; log reopen on HUP disabled");
-                None
-            }
-        };
-
-        let mut state = Self {
-            restart_mode: config.restart_mode,
+        Ok(Self {
+            gate: LaunchGate::new(config.restart_mode, config.wait_for_manual_start),
             config,
             inbound_tx,
             inbound_rx,
             incoming_rx,
+            held,
             clients: HashMap::new(),
             child: None,
             restart_tracker: RestartTracker::new(),
-            // C `firstRun = true` (procServ.cc:597), cleared by the first
-            // `respawn_child` below — so the initial child's exit "counts"
-            // and `-o`/oneshot at startup runs the child exactly once.
-            first_run: true,
             log,
+            debug_output: None,
             sighup,
             child_exit_code: 0,
-            pending_restart: None,
-            proc_started: Local::now(),
+            launch_failed: false,
+            proc_started: SystemTime::now(),
             // C `myDir = getcwd(NULL, 512)` (procServ.cc:220). A failure
             // to read the cwd is non-fatal display data, so fall back to
             // "." rather than aborting startup.
             startup_dir: std::env::current_dir()
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|_| ".".to_string()),
-        };
-
-        // Initial child spawn unless `--wait` (manual start). A spawn
-        // failure here (forkpty/exec error — pty exhaustion, transient
-        // ENOENT) must NOT abort the supervisor: C treats a failed forkpty
-        // as a `markedForDeletion` child that still sets
-        // `_restartTime = holdoff + now` and retries on the next poll
-        // (processFactory.cc:158,188), never giving up. Schedule the
-        // holdoff retry instead of propagating the error.
-        if !state.config.wait_for_manual_start
-            && let Err(e) = state.respawn_child().await
-        {
-            state.schedule_spawn_retry(e)?;
-        }
-
-        Ok(state)
+        })
     }
 
-    async fn event_loop(&mut self) -> ProcServResult<i32> {
+    /// The event loop, and the end of the server after it. As in C
+    /// (`procServ.cc:681-699`) the child has the kill signal before the next
+    /// server can start, and what that one needs is given up before anything is
+    /// waited for.
+    ///
+    /// The log and each client have [`STOP_LIMIT`] to take what they are still
+    /// to be told, whatever the others do, and so has the child to die.
+    async fn run_until(&mut self, shutdown: Shutdown) -> ProcServResult<i32> {
+        let ended = self.event_loop(shutdown).await;
+        if let Some(slot) = &self.child {
+            let _ = slot.handle.signal(self.config.child.kill_signal);
+            self.say_child_is_shutting_down();
+        }
+        drop(std::mem::take(&mut self.held));
+        let child = &mut self.child;
+        let gone = async {
+            if let Some(slot) = child {
+                slot.end(KILL_GRACE).await;
+            }
+        };
+        let logs = self.log.iter_mut().chain(&mut self.debug_output);
+        let mut closing = JoinSet::new();
+        for (_, mut client) in self.clients.drain() {
+            closing.spawn(async move {
+                client.handle.deliver(&mut client.owed).await;
+                client.handle.close().await;
+            });
+        }
+        if tokio::time::timeout(STOP_LIMIT, async {
+            tokio::join!(gone, deliver_to_logs(logs), closing.join_all())
+        })
+        .await
+        .is_err()
+        {
+            tracing::warn!(
+                "procserv-rs: ending with a client that does not read or a child that does not die"
+            );
+        }
+        self.child = None;
+        ended
+    }
+
+    /// One event at a time. A handler waits for nothing: it leaves what is to be
+    /// written with the one it is for, and [`Self::deliver`] is where the loop
+    /// waits for the log and the clients. The shutdown ends that wait too, and
+    /// comes before any launch.
+    async fn event_loop(&mut self, mut shutdown: Shutdown) -> ProcServResult<i32> {
         loop {
-            // C's poll loop re-checks `processFactoryNeedsRestart()` on
-            // every iteration, after servicing connections
-            // (`procServ.cc:654`). Firing the due relaunch here — rather
-            // than from a `select!` arm — is the single owner of the
-            // "child now running" transition and cannot be starved by a
-            // client that keeps arm 1 ready. The timer arm below exists
-            // only to wake the loop when the holdoff elapses.
-            if self
-                .pending_restart
-                .as_ref()
-                .is_some_and(|p| p.due.deadline() <= Instant::now())
-            {
-                self.pending_restart = None;
-                // `respawn_child` emits C's `@@@ Restarting child`
-                // announcement itself. A failed (re)spawn reschedules
-                // behind the holdoff rather than aborting the supervisor
-                // (C never gives up on a forkpty failure,
-                // processFactory.cc:158,188).
-                if let Err(e) = self.respawn_child().await {
-                    self.schedule_spawn_retry(e)?;
-                }
+            tokio::select! {
+                biased;
+                () = &mut shutdown => return Ok(self.child_exit_code),
+                () = self.deliver() => {}
             }
 
-            // Build a future that resolves when the child sends an
-            // event — only if there IS a child. When there isn't,
-            // we use `pending` so the select arm is always polling
-            // a valid future.
+            let due = match &self.child {
+                None => self.gate.due(Instant::now()),
+                Some(_) => Due::Nothing,
+            };
+            let holdoff = match due {
+                Due::Launch { automatic } => {
+                    self.launch_child(automatic)?;
+                    continue;
+                }
+                Due::Shutdown if self.launch_failed => return Ok(1),
+                Due::Shutdown => return Ok(self.child_exit_code),
+                Due::At(at) => Some(at),
+                Due::Nothing => None,
+            };
+            // Not a timer of `epics_base_rs`: that one starts the threads of an
+            // IOC, and aborts where the system refuses one.
+            let held_off = async {
+                match holdoff {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+
+            // The arms of the child wait for ever while there is none.
+            let (rx, input) = match &mut self.child {
+                Some(ChildSlot {
+                    handle, rx, input, ..
+                }) => (Some(rx), (!input.is_empty()).then_some((&*handle, input))),
+                None => (None, None),
+            };
+            let typed_ahead = input.is_some();
             let child_event = async {
-                match self.child.as_mut() {
-                    Some(slot) => slot.rx.recv().await,
+                match rx {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let child_reads = async {
+                match input {
+                    Some((handle, input)) => handle.feed(input).await,
                     None => std::future::pending().await,
                 }
             };
 
             tokio::select! {
-                biased;
+                // Unordered: a child that prints without pause always has an
+                // event ready, and must not shut the others out.
 
-                // 1. Inbound event from a client (highest priority —
-                //    user-typed bytes shouldn't queue behind PTY
-                //    output, especially the kill keystroke).
-                Some((peer_id, event)) = self.inbound_rx.recv() => {
-                    if self.handle_inbound(peer_id, event).await? {
+                // SIGTERM.
+                () = &mut shutdown => return Ok(self.child_exit_code),
+
+                // What was typed before goes to the child first. That one may
+                // take it only when its output is taken, so no other arm waits.
+                fed = child_reads => {
+                    if let Err(e) = fed {
+                        tracing::debug!(error = %e, "procserv-rs: child stdin write failed");
+                    }
+                }
+
+                // Inbound event from a client.
+                Some((peer_id, event)) = self.inbound_rx.recv(), if !typed_ahead => {
+                    if self.handle_inbound(peer_id, event) {
                         return Ok(self.child_exit_code); // quit key
                     }
                 }
 
-                // 2. PTY child output.
+                // PTY child output.
                 ev = child_event => {
                     if let Some(ev) = ev {
-                        match self.handle_child_event(ev).await? {
-                            ChildLoopOutcome::Continue => {}
-                            ChildLoopOutcome::Shutdown => return Ok(self.child_exit_code),
-                        }
+                        self.handle_child_event(ev);
                     } else {
                         // child rx closed but slot still there — drop it
                         self.child = None;
                     }
                 }
 
-                // 3. New client accepted.
+                never = self.held.accept() => match never {},
+
+                // New client accepted.
                 Some(incoming) = self.incoming_rx.recv() => {
-                    self.handle_new_client(incoming).await;
+                    self.handle_new_client(incoming);
                 }
 
-                // 4. SIGHUP → reopen the log file (logrotate). Never a
-                //    shutdown — the loop continues. C OnSigHup →
-                //    openLogFile() (procServ.cc:641-645).
+                // SIGHUP → reopen the log file (logrotate). Never a
+                // shutdown — the loop continues. C OnSigHup →
+                // openLogFile() (procServ.cc:641-645).
                 _ = recv_optional_signal(&mut self.sighup) => {
-                    self.reopen_log().await;
+                    self.reopen_log();
                 }
 
-                // 5. Crash-loop holdoff elapsed → wake the loop so the
-                //    top-of-loop check above fires the relaunch. Lowest
-                //    priority so a keystroke (arm 1) still preempts the
-                //    wakeup; the relaunch itself is not owned here.
-                //    Parks forever when no restart is scheduled.
-                _ = restart_due(&mut self.pending_restart) => {}
+                // The hold-off is over: ask the gate again.
+                () = held_off => {}
             }
         }
     }
@@ -499,28 +590,19 @@ impl SupervisorState {
     /// configured (matches C `openLogFile()` short-circuiting on a NULL
     /// `logFile`). A reopen failure is logged but never shuts the
     /// supervisor down.
-    async fn reopen_log(&self) {
-        if let Some(log) = &self.log {
-            match log.reopen().await {
-                Ok(()) => tracing::info!("procserv-rs: reopened log file on SIGHUP"),
-                Err(e) => {
-                    tracing::warn!(error = %e, "procserv-rs: log reopen on SIGHUP failed")
-                }
-            }
+    fn reopen_log(&mut self) {
+        if let Some(log) = &mut self.log {
+            log.reopen();
         }
     }
 
-    /// Handle one inbound event from a client. Returns `Ok(true)`
+    /// Handle one inbound event from a client. Returns `true`
     /// if the user pressed the quit key (caller should exit the loop).
-    async fn handle_inbound(
-        &mut self,
-        client_id: ClientId,
-        event: InboundEvent,
-    ) -> ProcServResult<bool> {
+    fn handle_inbound(&mut self, client_id: ClientId, event: InboundEvent) -> bool {
         match event {
             InboundEvent::TelnetReply { bytes } => {
-                if let Some(entry) = self.clients.get(&client_id) {
-                    entry.handle.send(OutboundFrame::RawIac(bytes)).await;
+                if let Some(entry) = self.clients.get_mut(&client_id) {
+                    entry.owed.push_back(OutboundFrame::RawIac(bytes));
                 }
             }
             InboundEvent::Disconnected => {
@@ -543,44 +625,26 @@ impl SupervisorState {
                             // `processFactorySendSignal` no-ops without a
                             // running item (processFactory.cc:279-287) — so a
                             // kill key on a dead child still marks the console.
-                            self.send_to_all(b"\r\n@@@ Got a kill command\r\n", Origin::Server)
-                                .await;
+                            self.send_to_all(b"\r\n@@@ Got a kill command\r\n", Origin::Server);
                             if let Some(slot) = self.child.as_ref() {
                                 let _ = slot.handle.signal(self.config.child.kill_signal);
                             }
                         }
                         Action::RestartChild => {
                             // C `restartOnce()` (processFactory.cc:289-291)
-                            // does not spawn: it zeros `_restartTime` so the
-                            // *next* poll-loop iteration routes through
-                            // processFactory, which prints `@@@ Restarting
-                            // child` and forks. Request the relaunch the same
-                            // way — due immediately, fired at the top of the
-                            // event loop. Deferring is what keeps the same
-                            // keystroke's kill block (above, and after this in
-                            // C's scan order) from signalling a child that C
-                            // has not spawned yet.
-                            self.pending_restart = Some(PendingRestart {
-                                due: Sleep::until(Instant::now()),
-                            });
+                            // launches nothing itself; the next pass of the
+                            // loop does. So the kill block of the same
+                            // keystroke, after this one in C's scan order,
+                            // finds no child to signal.
+                            self.gate.restart_now();
                         }
                         Action::ToggleRestartMode => {
-                            self.restart_mode = self.restart_mode.next();
-                            // C sets `firstRun = true` when toggling INTO
-                            // oneshot (clientFactory.cc:226-227) so the child
-                            // is granted exactly one more run after the
-                            // current exit; only the *next* exit shuts the
-                            // server. The toggle cycle reaches oneshot only
-                            // via Disabled→OneShot, so keying on the new mode
-                            // is equivalent to C's `norestart→oneshot` branch.
-                            if self.restart_mode == RestartMode::OneShot {
-                                self.first_run = true;
-                            }
+                            let mode = self.gate.toggle_mode();
                             let msg = format!(
                                 "\r\n@@@ Toggled auto restart mode to {}\r\n",
-                                self.restart_mode.label()
+                                mode.label()
                             );
-                            self.send_to_all(msg.as_bytes(), Origin::Server).await;
+                            self.send_to_all(msg.as_bytes(), Origin::Server);
                         }
                         Action::LogoutClient => {
                             // C sets `_markedForDeletion` (clientFactory.cc:220)
@@ -588,7 +652,10 @@ impl SupervisorState {
                             // item — no goodbye, no drain of pending output,
                             // since `Send` stops writing to a marked client.
                             // Dropping the entry is exactly that destructor.
-                            self.clients.remove(&client_id);
+                            // What this same input has caused was before it.
+                            if let Some(mut entry) = self.clients.remove(&client_id) {
+                                entry.handle.queue(&mut entry.owed);
+                            }
                         }
                         Action::QuitServer => {
                             quit = true;
@@ -602,17 +669,15 @@ impl SupervisorState {
                 // the keystroke once when the PTY echoes it back. C keys
                 // recipients on sender class, not identity, so there is
                 // no per-client exclusion.
-                self.send_to_all(&bytes, Origin::Client).await;
-                if quit {
-                    return Ok(true);
-                }
+                self.send_to_all(&bytes, Origin::Client);
+                return quit;
             }
         }
-        Ok(false)
+        false
     }
 
     /// Handle one event from the PTY child.
-    async fn handle_child_event(&mut self, event: ChildEvent) -> ProcServResult<ChildLoopOutcome> {
+    fn handle_child_event(&mut self, event: ChildEvent) {
         match event {
             ChildEvent::Output(bytes) => {
                 // PTY output is a process sender: it reaches every
@@ -620,27 +685,12 @@ impl SupervisorState {
                 // with the process as sender, procServ.cc:725 → :759-763).
                 // The log write is folded into `send_to_all`, the single
                 // owner of the process/server fan-out.
-                self.send_to_all(&bytes, Origin::Child).await;
-                Ok(ChildLoopOutcome::Continue)
+                self.send_to_all(&bytes, Origin::Child);
             }
             ChildEvent::Exited { exit } => {
-                let (started_at, pid) = match self.child.take() {
-                    Some(slot) => {
-                        let pid = slot.handle.pid();
-                        // C ~processClass SIGKILLs the child's whole process
-                        // group on every death to reap grandchildren the
-                        // child spawned, before the next launch
-                        // (processFactory.cc:117). Hardcoded SIGKILL,
-                        // independent of killSig. The pgid equals the
-                        // (now-reaped) leader pid and stays valid while any
-                        // group member survives.
-                        let _ = slot.handle.signal(libc::SIGKILL);
-                        (Some(slot.started_at), pid)
-                    }
-                    // An exit event implies a child existed; default the pid
-                    // only to keep the arm total.
-                    None => (None, 0),
-                };
+                // An exit event implies a child existed; the default is there
+                // only to keep the expression total.
+                let pid = self.child.take().map_or(0, |slot| slot.handle.pid());
                 // C updates childExitCode only under WIFEXITED
                 // (procServ.cc:798); a signal death leaves the prior value.
                 if let ChildExit::Exited(code) = exit {
@@ -650,70 +700,25 @@ impl SupervisorState {
                 // C SIGCHLD reaper block (procServ.cc:788-807): blank line +
                 // ruler + the `Received a sigChild` line. Distinguishes a
                 // normal exit from a signal death; never 128+sig.
-                self.send_to_all(messages::child_reaped(pid, exit).as_bytes(), Origin::Server)
-                    .await;
-                // C ~processClass shutdown block (processFactory.cc:111-114):
-                // current time + mode-dependent reason + the command menu
-                // redisplayed unless oneshot. This is the single owner of the
-                // per-mode shutdown line — the restart_mode arms below no
-                // longer emit their own ad-hoc shutdown banners.
-                let info3 = messages::info_message3(&self.config.keys);
-                let now = Local::now()
-                    .format(&self.config.logging.time_format)
-                    .to_string();
-                self.send_to_all(
-                    &messages::child_shutting_down(&now, self.restart_mode, &info3),
-                    Origin::Server,
-                )
-                .await;
-
-                match exit_disposition(self.restart_mode, self.first_run) {
-                    ExitDisposition::AutoRestart => {
-                        match self.restart_tracker.try_record(&self.config.restart) {
-                            Ok(()) => {
-                                // Schedule the relaunch behind the holdoff
-                                // deadline rather than sleeping inline, so
-                                // the event loop keeps servicing keystrokes
-                                // during the wait (C polls continuously).
-                                self.schedule_restart(started_at);
-                                Ok(ChildLoopOutcome::Continue)
-                            }
-                            Err((max, win)) => Err(ProcServError::RestartLimitExceeded {
-                                attempts: max,
-                                window_secs: win,
-                            }),
-                        }
-                    }
-                    ExitDisposition::OneShotRerun => {
-                        // C's oneshot "one more run" granted by a mid-run
-                        // toggle into oneshot (clientFactory.cc:226-227):
-                        // relaunch behind the same holdoff C applies via
-                        // `_restartTime` (processFactory.cc:188), keeping
-                        // keystrokes live during the wait. `respawn_child`
-                        // clears `first_run`, so the next exit shuts down.
-                        // No crash-loop cap here — C has no restart limit,
-                        // and this is a single operator-requested run.
-                        self.schedule_restart(started_at);
-                        Ok(ChildLoopOutcome::Continue)
-                    }
-                    ExitDisposition::StayDead => {
-                        // C `norestart`: the child stays dead but the
-                        // SERVER stays up. processFactoryNeedsRestart()
-                        // returns false forever after the first launch
-                        // (`norestart && _restartTime`,
-                        // processFactory.cc:51), so shutdownServer is
-                        // never set (procServ.cc:654-669) — operators
-                        // reconnect and ^R to relaunch. Only `oneshot`
-                        // exits the server, never `norestart`.
-                        Ok(ChildLoopOutcome::Continue)
-                    }
-                    ExitDisposition::Shutdown => Ok(ChildLoopOutcome::Shutdown),
-                }
+                self.send_to_all(messages::child_reaped(pid, exit).as_bytes(), Origin::Server);
+                self.say_child_is_shutting_down();
             }
         }
     }
 
-    /// Spawn the configured child and store the handle.
+    /// C ~processClass shutdown block (processFactory.cc:111-114): current
+    /// time + mode-dependent reason + the command menu redisplayed unless
+    /// oneshot.
+    fn say_child_is_shutting_down(&mut self) {
+        let info3 = messages::info_message3(&self.config.keys);
+        let now = messages::format_time(SystemTime::now(), &self.config.logging.time_format);
+        self.send_to_all(
+            &messages::child_shutting_down(&now, self.gate.mode(), &info3),
+            Origin::Server,
+        );
+    }
+
+    /// Launch the child the gate asked for.
     ///
     /// The info file and `PROCSERV_INFO` are NOT written here: both carry
     /// supervisor identity (pid) + listening addresses, which are fixed for the
@@ -721,22 +726,20 @@ impl SupervisorState {
     /// (`procServ.cc:559-563`) independently of any child. `bootstrap` is that
     /// single publish site — it runs before the first spawn, so the child still
     /// inherits `PROCSERV_INFO` via `execvp`.
-    async fn respawn_child(&mut self) -> ProcServResult<()> {
-        // C `processFactory` announces the (re)launch BEFORE forking
-        // (processFactory.cc:66-72), naming the executable when it differs
-        // from the display name. C prints this on the first launch too,
-        // where it reaches only the log (no clients yet) — a server-origin
-        // `send_to_all` does the same here. This is the single
-        // restart-announce site, matching C where every relaunch routes
-        // through processFactory.
-        let command = self.config.child.program.display().to_string();
-        self.send_to_all(
-            messages::restarting_child(&self.config.child.name, &command).as_bytes(),
-            Origin::Server,
-        )
-        .await;
+    fn launch_child(&mut self, automatic: bool) -> ProcServResult<()> {
+        if automatic {
+            self.restart_tracker
+                .try_record(&self.config.restart)
+                .map_err(
+                    |(attempts, window_secs)| ProcServError::RestartLimitExceeded {
+                        attempts,
+                        window_secs,
+                    },
+                )?;
+        }
+        self.gate.launched(Instant::now(), self.config.holdoff);
 
-        // Spawn — child inherits the env var. The child's stdin ignore set
+        // The child's stdin ignore set
         // is the operator's explicit `--ignore` list PLUS the always-active
         // command keys, so a kill/toggle/logout keystroke triggers its
         // action but never reaches the child (C auto-appends these to
@@ -753,36 +756,55 @@ impl SupervisorState {
             core_size: self.config.child.core_size,
             child_exec: self.config.child.child_exec.clone(),
         };
-        let (handle, rx) = ChildHandle::spawn(&spec)?;
 
-        // A child is now running, so any holdoff that was waiting to
-        // relaunch one is satisfied — clear it here (the single owner of
-        // this transition) so a manual restart that fires mid-holdoff
-        // cancels the pending auto relaunch instead of double-spawning.
-        self.pending_restart = None;
-        // C clears `firstRun` after every (re)launch (procServ.cc:665-667):
-        // the launch this owns is the oneshot "one more run", so its own
-        // exit must now count toward the oneshot shutdown.
-        self.first_run = false;
-        // C `processClass` ctor, parent branch (processFactory.cc:193-196):
-        // the new child PID line followed by the ruler.
+        // C `processFactory` announces the (re)launch BEFORE forking
+        // (processFactory.cc:66-72), naming the argv[0] when that differs
+        // from the display name. C prints this on the first launch too,
+        // where it reaches only the log (no clients yet) — a server-origin
+        // `send_to_all` does the same here. This is the single
+        // restart-announce site, matching C where every relaunch routes
+        // through processFactory.
         self.send_to_all(
-            messages::new_child_pid(&self.config.child.name, handle.pid()).as_bytes(),
+            messages::restarting_child(
+                &self.config.child.name,
+                &spec.argv0().display().to_string(),
+            )
+            .as_bytes(),
             Origin::Server,
-        )
-        .await;
+        );
+
+        let spawned = ChildHandle::spawn(&spec);
+        self.launch_failed = spawned.is_err();
+        let (handle, rx) = match spawned {
+            Ok(spawned) => spawned,
+            Err(e) => {
+                tracing::error!(error = %e, "procserv-rs: child spawn failed");
+                let name = &self.config.child.name;
+                self.send_to_all(messages::not_started(name, &e).as_bytes(), Origin::Server);
+                // As of a child that is dead at once (processFactory.cc:158).
+                self.say_child_is_shutting_down();
+                return Ok(());
+            }
+        };
+        let pid = handle.pid();
         self.child = Some(ChildSlot {
             handle,
             rx,
-            started_at: tokio::time::Instant::now(),
-            started_wall: Local::now(),
+            input: Vec::new(),
+            started_wall: SystemTime::now(),
         });
+        // C `processClass` ctor, parent branch (processFactory.cc:193-196):
+        // the new child PID line followed by the ruler.
+        self.send_to_all(
+            messages::new_child_pid(&self.config.child.name, pid).as_bytes(),
+            Origin::Server,
+        );
         Ok(())
     }
 
     /// Roster: register a freshly-accepted client + send the welcome
     /// banner.
-    async fn handle_new_client(&mut self, incoming: IncomingClient) {
+    fn handle_new_client(&mut self, incoming: IncomingClient) {
         let (meta, handle) = spawn_client(incoming, self.inbound_tx.clone());
         let banner = self.welcome_banner(meta.readonly);
         // C order (clientFactory.cc:153-174): write the greeting/info
@@ -791,18 +813,17 @@ impl SupervisorState {
         // LINEMODE]`, not the IAC bytes ahead of the greeting (PS-26). C
         // negotiates with every client, readonly included, so this is
         // unconditional.
-        handle.send(OutboundFrame::Bytes(banner)).await;
-        handle
-            .send(OutboundFrame::RawIac(
-                crate::procserv::telnet::initial_negotiation(),
-            ))
-            .await;
+        let owed = VecDeque::from([
+            OutboundFrame::Bytes(banner),
+            OutboundFrame::RawIac(crate::procserv::telnet::initial_negotiation()),
+        ]);
         self.clients.insert(
             meta.id,
             ClientEntry {
                 handle,
                 meta: meta.clone(),
                 stamp_in_line: false,
+                owed,
             },
         );
         tracing::debug!(client = meta.id.raw(), peer = ?meta.peer, readonly = meta.readonly, "procserv-rs: client connected");
@@ -835,12 +856,19 @@ impl SupervisorState {
             .log_path
             .as_ref()
             .map(|p| p.display().to_string());
-        let proc_started = self.proc_started.format(tf).to_string();
+        let log = log_path.as_deref().map(|p| {
+            if self.log.as_ref().is_some_and(LogFile::is_open) {
+                messages::LogLine::Open(p)
+            } else {
+                messages::LogLine::NotOpen(p)
+            }
+        });
+        let proc_started = messages::format_time(self.proc_started, tf);
         // `Some` ⟹ child alive (its PID + start time); `None` ⟹ shut down.
         let child_started = self
             .child
             .as_ref()
-            .map(|slot| slot.started_wall.format(tf).to_string());
+            .map(|slot| messages::format_time(slot.started_wall, tf));
         let child = self.child.as_ref().and_then(|slot| {
             child_started.as_deref().map(|started| messages::ChildLine {
                 pid: slot.handle.pid(),
@@ -852,13 +880,13 @@ impl SupervisorState {
             readonly,
             version: env!("CARGO_PKG_VERSION"),
             keys: &self.config.keys,
-            restart_mode: self.restart_mode,
+            restart_mode: self.gate.mode(),
             pid: std::process::id() as i32,
             startup_dir: &self.startup_dir,
             child_dir: &child_dir,
             name: &self.config.child.name,
             command: &command,
-            log_path: log_path.as_deref(),
+            log,
             proc_started: &proc_started,
             child,
             // Counted before the new client is registered, so they exclude
@@ -894,15 +922,15 @@ impl SupervisorState {
     /// rule that a client's keystrokes never reach other clients holds
     /// by construction rather than per call site. Takes `&mut self`
     /// because logger stamping mutates each client's mid-line state.
-    async fn send_to_all(&mut self, bytes: &[u8], origin: Origin) {
+    ///
+    /// It waits for none of them: the event loop hands on what it leaves.
+    fn send_to_all(&mut self, bytes: &[u8], origin: Origin) {
         if let Origin::Client = origin {
             // Client → child only (C's loop forwards a non-process
             // sender's bytes solely to the process recipient,
             // procServ.cc:754-756). No fan-out to clients, no log write.
-            if let Some(slot) = self.child.as_ref()
-                && let Err(e) = slot.handle.write_stdin(bytes).await
-            {
-                tracing::debug!(error = %e, "procserv-rs: child stdin write failed");
+            if let Some(slot) = &mut self.child {
+                slot.input.extend(slot.handle.accepted(bytes));
             }
             return;
         }
@@ -914,114 +942,69 @@ impl SupervisorState {
         // C computes one timestamp per `SendToAll` and shares it between
         // the log file and the logger clients (procServ.cc:715-722). We
         // compute it once here too; the log file re-stamps with its own
-        // `Local::now()` read inside `write_chunk`, so the file and a
+        // `SystemTime::now()` read inside `write_chunk`, so the file and a
         // logger socket can differ by the sub-microsecond gap between the
         // two reads (only observable across a 1-second boundary — a
         // documented residual, PS-9).
-        let stamp = self.config.logging.stamp_log.then(|| {
-            Local::now()
-                .format(&self.config.logging.stamp_format)
-                .to_string()
-        });
-        // C's SO_SNDTIMEO bound lives on the socket write, in the client's
-        // write task (`client::CLIENT_SEND_TIMEOUT`), which is where C arms
-        // it. So a peer that stops reading loses its write task within that
-        // deadline, the outbound channel closes, and this `send` reports the
-        // client dead — C's `writeToFd` returning -1 and marking the item.
-        // Nothing needs a second, queue-level timeout here, and a queue-level
-        // one would additionally drop a slow-but-live peer that C keeps.
-        // Removal is deferred until after the loop so the iteration borrow
-        // stays valid.
-        let mut dead: Vec<ClientId> = Vec::new();
-        for (id, entry) in self.clients.iter_mut() {
-            let frame = match &stamp {
+        let stamp =
+            self.config.logging.stamp_log.then(|| {
+                messages::format_time(SystemTime::now(), &self.config.logging.stamp_format)
+            });
+        for log in self.log.iter_mut().chain(&mut self.debug_output) {
+            log.queue(bytes);
+        }
+        for entry in self.clients.values_mut() {
+            entry.owed.push_back(match &stamp {
                 // Logger client under --logstamp: prefix each new line.
                 Some(s) if entry.meta.readonly => {
                     OutboundFrame::Bytes(stamp_lines(bytes, s.as_bytes(), &mut entry.stamp_in_line))
                 }
                 // Control client, or stamping off: verbatim bytes.
                 _ => OutboundFrame::Bytes(bytes.to_vec()),
-            };
-            if !entry.handle.send(frame).await {
-                tracing::warn!(
-                    client = id.raw(),
-                    "procserv-rs: client send stalled or closed; dropping"
-                );
+            });
+        }
+    }
+
+    /// Wait until the log and the clients have all that the handlers left for
+    /// them. Dropped and called again, it goes on where it was.
+    ///
+    /// The log is first, as in C, and a client with a full queue last: no
+    /// other recipient waits for it.
+    async fn deliver(&mut self) {
+        deliver_to_logs(self.log.iter_mut().chain(&mut self.debug_output)).await;
+        for entry in self.clients.values_mut() {
+            entry.handle.queue(&mut entry.owed);
+        }
+        // C's SO_SNDTIMEO bound lives on the socket write, in the client's
+        // write task (`client::CLIENT_SEND_TIMEOUT`), which is where C arms
+        // it. So a peer that stops reading loses its write task within that
+        // deadline, the outbound channel closes, and this `deliver` reports the
+        // client dead — C's `writeToFd` returning -1 and marking the item.
+        // Nothing needs a second, queue-level timeout here, and a queue-level
+        // one would additionally drop a slow-but-live peer that C keeps.
+        // Removal is deferred until after the loop so the iteration borrow
+        // stays valid.
+        let mut dead: Vec<ClientId> = Vec::new();
+        for (id, entry) in &mut self.clients {
+            if !entry.handle.deliver(&mut entry.owed).await {
                 dead.push(*id);
             }
         }
         for id in dead {
+            tracing::warn!(
+                client = id.raw(),
+                "procserv-rs: client send stalled or closed; dropping"
+            );
             // Dropping the entry drops its `ClientHandle`, which aborts both
             // tasks and so closes the socket — C `~clientItem`. A later
             // `Disconnected` remove for the same id is a no-op.
             self.clients.remove(&id);
         }
-        if let Some(log) = &self.log
-            && let Err(e) = log.write_chunk(bytes).await
-        {
-            tracing::warn!(error = %e, "procserv-rs: log write failed");
-        }
     }
 
-    /// Schedule the child relaunch behind the restart holdoff deadline,
-    /// measured from the child's start instant. C procServ sets
-    /// `_restartTime = holdoffTime + time(0)` when the child is forked
-    /// (`processFactory.cc:188`) and `processFactoryNeedsRestart`
-    /// relaunches as soon as `now >= _restartTime` — so a child that
-    /// ran longer than the holdoff restarts immediately, and only a
-    /// fast crash-loop waits out `holdoff - uptime`.
-    ///
-    /// Unlike an inline `sleep`, recording the deadline as state lets the
-    /// event loop keep polling input during the wait (C's poll loop
-    /// re-checks the deadline every iteration), so a manual restart or
-    /// kill keystroke is honored live instead of queued behind the sleep.
-    fn schedule_restart(&mut self, started_at: Option<tokio::time::Instant>) {
-        let remaining = match started_at {
-            Some(t) => remaining_holdoff(self.config.holdoff, t.elapsed()),
-            None => self.config.holdoff,
-        };
-        self.pending_restart = Some(PendingRestart {
-            due: Sleep::until(task::deadline_from_now(remaining)),
-        });
-    }
-
-    /// Recover from a failed child (re)spawn the way C handles a `forkpty`
-    /// failure (`processFactory.cc:156-189`): log it, but do NOT abort the
-    /// supervisor — C builds a `markedForDeletion` child that still sets
-    /// `_restartTime = holdoff + now`, so the next poll retries. Schedule
-    /// the relaunch behind the full holdoff (no child ran, so there is no
-    /// uptime to subtract) and keep the server up.
-    ///
-    /// The retry is recorded against the Rust crash-loop cap
-    /// ([`RestartTracker`]), so a *persistent* spawn failure (binary
-    /// deleted, pty exhausted) with an explicit `--max-restarts` eventually
-    /// terminates instead of looping forever; when the cap is left at the
-    /// CLI default (unlimited, PS-41) it retries indefinitely, matching C's
-    /// never-give-up. Used only by the auto/initial spawn paths — the
-    /// manual `^R` path stays operator-driven (log-and-continue, no
-    /// auto-reschedule).
-    fn schedule_spawn_retry(&mut self, err: ProcServError) -> ProcServResult<()> {
-        tracing::error!(
-            error = %err,
-            "procserv-rs: child spawn failed; retrying after holdoff"
-        );
-        self.restart_tracker
-            .try_record(&self.config.restart)
-            .map_err(|(max, win)| ProcServError::RestartLimitExceeded {
-                attempts: max,
-                window_secs: win,
-            })?;
-        self.schedule_restart(None);
-        Ok(())
-    }
-
-    /// Minimal state for unit-testing the spawn-failure recovery
-    /// ([`Self::schedule_spawn_retry`]) without binding listeners, opening
-    /// a log, or forking a child. Only `config` (for `restart`/`holdoff`)
-    /// and the restart bookkeeping matter to the methods under test.
+    /// State without listeners, a log or a child.
     #[cfg(test)]
     fn for_test(config: ProcServConfig) -> Self {
-        let restart_mode = config.restart_mode;
         let (inbound_tx, inbound_rx) = mpsc::channel(8);
         let (_incoming_tx, incoming_rx) = mpsc::channel(8);
         let sighup = Some(
@@ -1029,68 +1012,31 @@ impl SupervisorState {
                 .expect("register SIGHUP in test runtime"),
         );
         Self {
-            restart_mode,
+            gate: LaunchGate::new(config.restart_mode, config.wait_for_manual_start),
             config: Arc::new(config),
             inbound_tx,
             inbound_rx,
             incoming_rx,
+            held: Held::default(),
             clients: HashMap::new(),
             child: None,
             restart_tracker: RestartTracker::new(),
-            first_run: true,
             log: None,
+            debug_output: None,
             sighup,
             child_exit_code: 0,
-            pending_restart: None,
-            proc_started: Local::now(),
+            launch_failed: false,
+            proc_started: SystemTime::now(),
             startup_dir: ".".to_string(),
         }
     }
 }
 
-/// Resolves when the crash-loop holdoff elapses; never when no restart is
-/// scheduled. This is the non-blocking equivalent of C's poll-loop
-/// re-checking `now >= _restartTime` every iteration — the event loop's input
-/// arms are still serviced while we wait.
-async fn restart_due(pending: &mut Option<PendingRestart>) {
-    match pending {
-        Some(p) => (&mut p.due).await,
-        None => std::future::pending().await,
-    }
-}
-
-#[derive(Debug)]
-enum ChildLoopOutcome {
-    Continue,
-    Shutdown,
-}
-
-/// What a child exit means for the supervisor — the pure core of C's
-/// `processFactoryNeedsRestart` gate (`procServ.cc:654-669`,
-/// `processFactory.cc:51`). Extracted from `handle_child_event` so the
-/// oneshot off-by-one (PS-20) is unit-testable without a live child.
-#[derive(Debug, PartialEq, Eq)]
-enum ExitDisposition {
-    /// `restart`: relaunch after the holdoff, subject to the Rust-only
-    /// crash-loop cap (`RestartTracker`).
-    AutoRestart,
-    /// `oneshot` with `first_run` still set: relaunch exactly once more
-    /// (the run granted by a mid-run toggle into oneshot), no cap.
-    OneShotRerun,
-    /// `norestart`: leave the child dead but keep the server up.
-    StayDead,
-    /// `oneshot` with the granted run already spent: shut the server down.
-    Shutdown,
-}
-
-/// Map (restart mode, oneshot `first_run`) to the exit disposition. Only
-/// `OneShot` consults `first_run`; `OnExit`/`Disabled` ignore it.
-fn exit_disposition(mode: RestartMode, first_run: bool) -> ExitDisposition {
-    match mode {
-        RestartMode::OnExit => ExitDisposition::AutoRestart,
-        RestartMode::Disabled => ExitDisposition::StayDead,
-        RestartMode::OneShot if first_run => ExitDisposition::OneShotRerun,
-        RestartMode::OneShot => ExitDisposition::Shutdown,
+async fn deliver_to_logs(logs: impl Iterator<Item = &mut LogFile>) {
+    for log in logs {
+        if let Err(e) = log.deliver().await {
+            tracing::warn!(error = %e, "procserv-rs: log write failed");
+        }
     }
 }
 
@@ -1134,42 +1080,10 @@ fn effective_ignore_chars(explicit: &[u8], keys: &KeyBindings) -> Vec<u8> {
     set
 }
 
-/// Remaining restart holdoff for a child that ran `uptime` before
-/// exiting: `holdoff - uptime`, clamped at zero. Mirrors C
-/// `processFactoryNeedsRestart`, which permits a restart once
-/// `now >= _restartTime` where `_restartTime = child_start + holdoff`
-/// (`processFactory.cc:188`, `processFactory.cc:51-54`).
-fn remaining_holdoff(
-    holdoff: std::time::Duration,
-    uptime: std::time::Duration,
-) -> std::time::Duration {
-    holdoff.saturating_sub(uptime)
-}
-
 impl Drop for SupervisorState {
     fn drop(&mut self) {
-        // C `main` cleans up BOTH side-car files after the main loop —
-        // `unlink(infofile)` then `unlink(pidFile)` (procServ.cc:696-699).
-        // The info file is what `manage-procs` reads to find a live
-        // procServ's control endpoint, so leaving it behind on a clean
-        // shutdown advertises a dead pid and a socket nobody is listening
-        // on. Same order as C.
-        if let Some(p) = &self.config.logging.info_path {
-            remove_info_file(p);
-        }
-        if let Some(p) = &self.config.logging.pid_path {
-            remove_pid_file(p);
-        }
-        if let Some(slot) = self.child.as_ref() {
-            // C teardown is two-step: send the configurable `killSig`
-            // (procServ.cc:637), then an unconditional `SIGKILL` to the
-            // group in the processClass destructor (processFactory.cc:117).
-            // The follow-up SIGKILL guarantees the group dies even when
-            // `killSig` is catchable/ignorable (e.g. `--killsig 2` SIGINT
-            // a child traps) — without it such a child would survive
-            // supervisor shutdown. When `kill_signal` is already SIGKILL
-            // the second send is a harmless ESRCH no-op (group already
-            // gone), exactly as in C.
+        if let Some(slot) = &self.child {
+            // `run` was dropped: nothing can wait for the child here.
             let _ = slot.handle.signal(self.config.child.kill_signal);
             let _ = slot.handle.signal(libc::SIGKILL);
         }
@@ -1178,17 +1092,19 @@ impl Drop for SupervisorState {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ExitDisposition, SupervisorState, effective_ignore_chars, exit_disposition,
-        remaining_holdoff,
-    };
+    use super::{ChildEvent, Instant, Origin, ProcServ, SupervisorState, effective_ignore_chars};
     use crate::procserv::config::{ChildConfig, ProcServConfig};
-    use crate::procserv::error::ProcServError;
+    use crate::procserv::endpoint::{Endpoint, UnixEndpoint};
+    use crate::procserv::error::{ProcServError, ProcServResult};
     use crate::procserv::restart::{RestartMode, RestartPolicy};
     use std::time::Duration;
-    use tokio::sync::mpsc;
 
     use crate::procserv::config::KeyBindings;
+
+    const _: () = {
+        const fn is_send_and_sync<T: Send + Sync>() {}
+        is_send_and_sync::<ProcServ>()
+    };
 
     fn full_keys() -> KeyBindings {
         KeyBindings {
@@ -1201,7 +1117,7 @@ mod tests {
     }
 
     /// A bare config sufficient for the spawn-retry tests; only `restart`
-    /// and `holdoff` are read by `schedule_spawn_retry`.
+    /// and `holdoff` are read there.
     fn min_config() -> ProcServConfig {
         ProcServConfig {
             foreground: true,
@@ -1209,7 +1125,7 @@ mod tests {
             keys: Default::default(),
             child: ChildConfig {
                 name: "test".into(),
-                program: "/bin/true".into(),
+                program: "/bin/echo".into(),
                 args: Vec::new(),
                 cwd: None,
                 kill_signal: 9,
@@ -1232,23 +1148,23 @@ mod tests {
     /// typing into the IOC shell work without a separate telnet session.
     #[tokio::test]
     async fn console_client_joins_the_roster_and_the_party_line() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
         use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
         use crate::procserv::console::ConsoleStream;
 
         let mut state = SupervisorState::for_test(min_config());
-        let (keystrokes_tx, keystrokes_rx) = mpsc::channel::<Vec<u8>>(4);
-        let (screen_tx, mut screen_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (terminal, near) = tokio::net::UnixStream::pair().unwrap();
+        let near = near.into_std().unwrap();
+        near.set_nonblocking(false).unwrap();
+        let (mut screen_rx, mut keyboard) = terminal.into_split();
 
-        state
-            .handle_new_client(IncomingClient {
-                stream: ClientStream::Console(ConsoleStream::from_channels(
-                    keystrokes_rx,
-                    screen_tx,
-                )),
-                peer: ClientPeer::Console,
-                readonly: false,
-            })
-            .await;
+        state.handle_new_client(IncomingClient {
+            stream: ClientStream::Console(ConsoleStream::over(near.into()).unwrap()),
+            peer: ClientPeer::Console,
+            readonly: false,
+        });
+        state.deliver().await;
 
         assert_eq!(
             state.clients.len(),
@@ -1260,17 +1176,12 @@ mod tests {
         // (C writes it from the `clientItem` constructor).
         let mut screen = Vec::new();
         let banner = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                match screen_rx.recv().await {
-                    Some(chunk) => {
-                        screen.extend_from_slice(&chunk);
-                        if String::from_utf8_lossy(&screen).contains("@@@ Welcome to procServ") {
-                            return true;
-                        }
-                    }
-                    None => return false,
+            while screen_rx.read_buf(&mut screen).await.unwrap() > 0 {
+                if String::from_utf8_lossy(&screen).contains("@@@ Welcome to procServ") {
+                    return true;
                 }
             }
+            false
         })
         .await;
         assert_eq!(
@@ -1283,10 +1194,7 @@ mod tests {
         // Keystrokes reach the supervisor's inbound — the same channel a
         // telnet client's bytes arrive on, so the menu keys and the
         // child's stdin work from the terminal.
-        keystrokes_tx
-            .send(b"dbl\r".to_vec())
-            .await
-            .expect("console read task is alive");
+        keyboard.write_all(b"dbl\r").await.unwrap();
         let typed = tokio::time::timeout(Duration::from_secs(2), state.inbound_rx.recv())
             .await
             .expect("keystrokes must reach the supervisor within 2s")
@@ -1297,6 +1205,451 @@ mod tests {
             }
             other => panic!("expected console keystrokes as Data, got {other:?}"),
         }
+    }
+
+    /// The console is a client before the first child is launched
+    /// (C procServ.cc:566-570), so the operator sees that launch.
+    #[tokio::test]
+    async fn the_console_sees_the_first_launch() {
+        use std::io::Read;
+
+        use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
+        use crate::procserv::console::ConsoleStream;
+
+        let mut cfg = min_config();
+        cfg.restart_mode = RestartMode::OneShot;
+        let any_port = Endpoint::Tcp("127.0.0.1:0".parse().unwrap());
+        cfg.listen.control.push(any_port);
+        let (near, mut terminal) = std::os::unix::net::UnixStream::pair().unwrap();
+        let console = IncomingClient {
+            stream: ClientStream::Console(ConsoleStream::over(near.into()).unwrap()),
+            peer: ClientPeer::Console,
+            readonly: false,
+        };
+        let server = super::ProcServ::new(cfg).unwrap().with_console(console);
+        assert_eq!(server.run().await.unwrap(), 0);
+        let mut screen = Vec::new();
+        terminal.set_nonblocking(true).unwrap();
+        let more = terminal.read_to_end(&mut screen).unwrap_err();
+        assert_eq!(more.kind(), std::io::ErrorKind::WouldBlock);
+        let screen = String::from_utf8_lossy(&screen);
+        let seen: Vec<_> = ["is SHUT DOWN", "Restarting child", "The PID of new child"]
+            .map(|line| screen.find(line))
+            .into();
+        assert!(
+            seen.iter().all(Option::is_some) && seen.is_sorted(),
+            "{screen}"
+        );
+    }
+
+    async fn connect(state: &mut SupervisorState) -> tokio::net::UnixStream {
+        use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
+
+        let (sock, peer) = tokio::net::UnixStream::pair().unwrap();
+        state.handle_new_client(IncomingClient {
+            stream: ClientStream::Unix(sock),
+            peer: ClientPeer::Unix(None),
+            readonly: false,
+        });
+        state.deliver().await;
+        peer
+    }
+
+    /// Clients in the middle of a write that their socket has no room for, with
+    /// a full queue of frames of `len` bytes behind it.
+    async fn connect_stalled(
+        state: &mut SupervisorState,
+        count: usize,
+        len: usize,
+    ) -> Vec<tokio::net::UnixStream> {
+        use crate::procserv::client::OutboundFrame;
+
+        let mut peers = Vec::new();
+        for _ in 0..count {
+            peers.push(connect(state).await);
+        }
+        for client in state.clients.values() {
+            for len in std::iter::once(1 << 20).chain([len; 64]) {
+                let frame = OutboundFrame::Bytes(vec![b'.'; len]);
+                assert!(client.handle.send(frame).await);
+            }
+        }
+        peers
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_client_that_does_not_read_delays_no_other() {
+        use tokio::io::AsyncReadExt;
+
+        let mut state = SupervisorState::for_test(min_config());
+        let _stalled = connect_stalled(&mut state, 8, 1).await;
+        let mut viewer = connect(&mut state).await;
+        let start = tokio::time::Instant::now();
+        let told = async {
+            let mut screen = Vec::new();
+            while !screen.ends_with(b"@@@ told") {
+                assert_ne!(viewer.read_buf(&mut screen).await.unwrap(), 0);
+            }
+            start.elapsed()
+        };
+        state.send_to_all(b"@@@ told", Origin::Server);
+        let (told, ()) = tokio::join!(told, state.deliver());
+        assert_eq!(told, Duration::ZERO);
+        assert_eq!(state.clients.len(), 1);
+    }
+
+    /// The shutdown comes while the server waits for that client to be told of
+    /// the launch.
+    #[tokio::test]
+    async fn a_shutdown_ends_the_child_before_a_client_that_does_not_read() {
+        use crate::procserv::client::CLIENT_SEND_TIMEOUT;
+        use tokio::io::AsyncReadExt;
+
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/sleep".into();
+        cfg.child.args = vec!["600".into()];
+        let mut state = SupervisorState::for_test(cfg);
+        let _stalled = connect_stalled(&mut state, 1, 1).await;
+        let mut viewer = connect(&mut state).await;
+
+        let start = tokio::time::Instant::now();
+        let (ask, asked) = tokio::sync::oneshot::channel();
+        let told = async {
+            let mut screen = Vec::new();
+            while !screen.windows(7).any(|w| w == b"The PID") {
+                assert_ne!(viewer.read_buf(&mut screen).await.unwrap(), 0);
+            }
+            ask.send(()).unwrap();
+            while !screen.windows(16).any(|w| w == b"is shutting down") {
+                assert_ne!(viewer.read_buf(&mut screen).await.unwrap(), 0);
+            }
+            start.elapsed()
+        };
+        let ended = state.run_until(Box::pin(async { asked.await.unwrap() }));
+        tokio::select! {
+            told = told => assert!(told < CLIENT_SEND_TIMEOUT, "{told:?}"),
+            ended = ended => panic!("{ended:?}"),
+        }
+    }
+
+    /// A server whose child does `on_signal` when it gets the kill signal.
+    async fn with_trap(dir: &std::path::Path, on_signal: &str) -> SupervisorState {
+        let script = format!("trap '{on_signal}' USR1; echo ready; while :; do sleep 1; done");
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/sh".into();
+        cfg.child.args = vec!["-c".into(), script.into()];
+        cfg.child.cwd = Some(dir.into());
+        cfg.child.kill_signal = libc::SIGUSR1;
+        let mut state = SupervisorState::for_test(cfg);
+        state.launch_child(false).unwrap();
+        // Anything it prints comes after its trap is set.
+        let said = state.child.as_mut().unwrap().rx.recv().await;
+        assert!(matches!(said, Some(ChildEvent::Output(_))), "{said:?}");
+        state
+    }
+
+    #[tokio::test]
+    async fn a_child_ends_by_itself_on_the_kill_signal() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = with_trap(dir.path(), ": > cleaned; exit").await;
+
+        let grace = fact_budget::FACT_BUDGET;
+        let slot = state.child.as_mut().unwrap();
+        slot.handle.signal(libc::SIGUSR1).unwrap();
+        let ended = tokio::time::timeout(grace, slot.end(grace)).await;
+        ended.expect("the child ends");
+        assert!(dir.path().join("cleaned").exists());
+    }
+
+    #[tokio::test]
+    async fn the_child_has_the_kill_signal_before_another_server_can_start() {
+        struct Accepting(std::path::PathBuf);
+        impl Drop for Accepting {
+            fn drop(&mut self) {
+                let start = std::time::Instant::now();
+                while !self.0.exists() && start.elapsed() < fact_budget::FACT_BUDGET {
+                    std::thread::yield_now();
+                }
+                assert!(self.0.exists());
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = with_trap(dir.path(), ": > signalled").await;
+        let accepting = Accepting(dir.path().join("signalled"));
+        state.held.accepting.push(Box::pin(async move {
+            let _accepting = accepting;
+            std::future::pending().await
+        }));
+
+        let ended = state.run_until(Box::pin(std::future::ready(()))).await;
+        assert_eq!(ended.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_child_that_stays_on_the_kill_signal_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = with_trap(dir.path(), ":").await;
+
+        let ended = state.run_until(Box::pin(std::future::ready(())));
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, ended).await;
+        assert_eq!(ended.expect("the server ends").unwrap(), 0);
+        assert!(state.child.is_none());
+    }
+
+    /// The log is a pipe that is full.
+    #[tokio::test]
+    async fn a_client_is_told_of_the_end_whatever_the_log_and_the_others_do() {
+        use std::io::Write;
+        use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt};
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a path that ends in NUL.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let mut pipe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&path)
+            .unwrap();
+        while pipe.write(&[b'.'; 4096]).is_ok() {}
+
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/sleep".into();
+        cfg.child.args = vec!["600".into()];
+        cfg.logging.log_path = Some(path);
+        let mut state = SupervisorState::for_test(cfg);
+        let _stalled = connect_stalled(&mut state, 1, 1).await;
+        let mut viewer = connect(&mut state).await;
+        state.log = super::LogFile::new(&state.config.logging);
+        assert!(state.log.as_ref().unwrap().is_open());
+        state.launch_child(false).unwrap();
+
+        let told = async {
+            let mut screen = Vec::new();
+            viewer.read_to_end(&mut screen).await.unwrap();
+            String::from_utf8_lossy(&screen).into_owned()
+        };
+        tokio::select! {
+            screen = told => {
+                assert!(screen.contains("The PID"), "{screen}");
+                assert!(screen.contains("is shutting down"), "{screen}");
+            }
+            ended = state.run_until(Box::pin(std::future::ready(()))) => panic!("{ended:?}"),
+        }
+        // The runtime waits for the write to the log: it has no reader now.
+        drop(pipe);
+    }
+
+    /// A server at `s`, a TCP port, `pid` and `info` in `dir`, that launches
+    /// nothing. Without a port it is any that is free.
+    async fn serve(dir: &std::path::Path, port: u16) -> ProcServResult<SupervisorState> {
+        let mut cfg = min_config();
+        cfg.wait_for_manual_start = true;
+        cfg.listen.control = vec![
+            Endpoint::Unix(UnixEndpoint::filesystem(dir.join("s"))),
+            Endpoint::Tcp(([127, 0, 0, 1], port).into()),
+        ];
+        cfg.logging.pid_path = Some(dir.join("pid"));
+        cfg.logging.info_path = Some(dir.join("info"));
+        SupervisorState::bootstrap(cfg.into(), None, None, None).await
+    }
+
+    fn there(dir: &std::path::Path) -> [bool; 3] {
+        ["s", "info", "pid"].map(|file| dir.join(file).exists())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_next_server_starts_while_a_client_still_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = serve(dir.path(), 0).await.unwrap();
+        assert_eq!(there(dir.path()), [true; 3]);
+        let info = std::fs::read_to_string(dir.path().join("info")).unwrap();
+        let port = info.lines().find_map(|l| l.strip_prefix("tcp:127.0.0.1:"));
+        let port = port.unwrap().parse().unwrap();
+        let _stalled = connect_stalled(&mut state, 1, 1).await;
+
+        let next = async {
+            while there(dir.path())[2] {
+                tokio::task::yield_now().await;
+            }
+            serve(dir.path(), port).await.unwrap()
+        };
+        let mut ended = Box::pin(state.run_until(Box::pin(std::future::ready(()))));
+        let next = tokio::select! {
+            next = next => next,
+            ended = &mut ended => panic!("{ended:?} before it gave anything up"),
+        };
+        assert_eq!(ended.await.unwrap(), 0);
+        drop(state);
+        assert_eq!(there(dir.path()), [true; 3]);
+        drop(next);
+        assert_eq!(there(dir.path()), [false; 3]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_panics_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = serve(dir.path(), 0).await.unwrap();
+        let ended = tokio::spawn(async move {
+            let _state = state;
+            panic!("as a bug would");
+        });
+        assert!(ended.await.unwrap_err().is_panic());
+        assert_eq!(there(dir.path()), [false; 3]);
+    }
+
+    #[tokio::test]
+    async fn what_another_server_has_put_there_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = serve(dir.path(), 0).await.unwrap();
+        std::fs::remove_file(dir.path().join("s")).unwrap();
+        let _other = std::os::unix::net::UnixListener::bind(dir.path().join("s")).unwrap();
+        for file in ["info", "pid"] {
+            std::fs::write(dir.path().join(file), "pid:1\n").unwrap();
+        }
+        drop(state);
+        assert_eq!(there(dir.path()), [true; 3]);
+    }
+
+    #[tokio::test]
+    async fn a_server_that_gets_no_endpoint_leaves_the_pid_file_alone() {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        std::fs::write(&pid_file, "1\n").unwrap();
+        let mut cfg = min_config();
+        cfg.listen.control = vec![Endpoint::Tcp(taken.local_addr().unwrap())];
+        cfg.logging.pid_path = Some(pid_file.clone());
+        let refused = ProcServ::new(cfg).unwrap().run().await;
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(&pid_file).unwrap(), b"1\n");
+    }
+
+    #[tokio::test]
+    async fn nothing_is_launched_after_the_shutdown() {
+        use tokio::io::AsyncReadExt;
+
+        let mut state = SupervisorState::for_test(min_config());
+        let mut viewer = connect(&mut state).await;
+        let ended = state.run_until(Box::pin(std::future::ready(()))).await;
+        assert_eq!(ended.unwrap(), 0);
+        let mut screen = Vec::new();
+        viewer.read_to_end(&mut screen).await.unwrap();
+        let screen = String::from_utf8_lossy(&screen);
+        assert!(screen.contains("Welcome"), "{screen}");
+        assert!(!screen.contains("Restarting child"), "{screen}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_waits_for_all_clients_within_one_deadline() {
+        use crate::procserv::client::CLIENT_SEND_TIMEOUT;
+        use tokio::io::AsyncReadExt;
+
+        let mut cfg = min_config();
+        cfg.wait_for_manual_start = true;
+        let mut state = SupervisorState::for_test(cfg);
+        for mut peer in connect_stalled(&mut state, 2, 256 * 1024).await {
+            // Slow, yet every write is within its own deadline.
+            tokio::spawn(async move {
+                let mut screen = vec![0; 1 << 20];
+                while peer.read_exact(&mut screen).await.is_ok() {
+                    tokio::time::sleep(CLIENT_SEND_TIMEOUT / 2).await;
+                }
+            });
+        }
+        let start = tokio::time::Instant::now();
+        let ended = state.run_until(Box::pin(std::future::ready(()))).await;
+        assert_eq!(ended.unwrap(), 0);
+        assert!(start.elapsed() < CLIENT_SEND_TIMEOUT * 2);
+    }
+
+    /// More than a terminal holds, for a child that reads none of it.
+    #[tokio::test]
+    async fn a_shutdown_does_not_wait_for_a_child_that_does_not_read() {
+        use crate::procserv::client::{ClientId, InboundEvent};
+
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/sleep".into();
+        cfg.child.args = vec!["600".into()];
+        let mut state = SupervisorState::for_test(cfg);
+        let inbound = state.inbound_tx.clone();
+        let bytes = b"0123456789abcde\n".repeat(64 * 1024);
+        inbound
+            .send((ClientId::new(), InboundEvent::Data { bytes }))
+            .await
+            .unwrap();
+        // All the queue is free again once the loop has taken the event.
+        let taken = async move {
+            let _ = inbound.reserve_many(inbound.max_capacity()).await;
+        };
+
+        let ended = state.run_until(Box::pin(taken));
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, ended).await;
+        assert_eq!(ended.expect("the server ends").unwrap(), 0);
+        assert!(state.child.is_none());
+    }
+
+    /// `cat` takes no more input while nobody takes its output.
+    #[tokio::test]
+    async fn a_long_paste_reaches_a_child_that_answers_it() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut cfg = min_config();
+        cfg.child.program = "/bin/cat".into();
+        let mut state = SupervisorState::for_test(cfg);
+        let (mut screen, mut keys) = connect(&mut state).await.into_split();
+        let typing = tokio::spawn(async move {
+            let paste = b"0123456789abcde\n".repeat(16 * 1024);
+            keys.write_all(&paste).await.unwrap();
+            keys.write_all(b"the end\n").await.unwrap();
+            keys
+        });
+        let seen = async move {
+            let mut seen = Vec::new();
+            while !seen.windows(7).any(|w| w == b"the end") {
+                seen.drain(..seen.len().saturating_sub(6));
+                assert_ne!(screen.read_buf(&mut seen).await.unwrap(), 0);
+            }
+        };
+
+        let ended = state.run_until(Box::pin(seen));
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, ended).await;
+        assert_eq!(ended.expect("the child has it all").unwrap(), 0);
+        typing.await.unwrap();
+    }
+
+    /// The shutdown comes while the end of the child is written to the log.
+    #[tokio::test]
+    async fn a_shutdown_leaves_no_message_half_told() {
+        use crate::procserv::sidecar::LogFile;
+        use tokio::io::AsyncReadExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        let mut cfg = min_config();
+        cfg.logging.log_path = Some(path.clone());
+        let mut state = SupervisorState::for_test(cfg);
+        state.log = LogFile::new(&state.config.logging);
+        let mut viewer = connect(&mut state).await;
+        let logged = std::future::poll_fn(move |_| {
+            let log = std::fs::read_to_string(&path).unwrap();
+            if log.contains("Received a sigChild") {
+                std::task::Poll::Ready(())
+            } else {
+                std::task::Poll::Pending
+            }
+        });
+
+        let ended = state.run_until(Box::pin(logged)).await;
+        assert_eq!(ended.unwrap(), 0);
+        let mut screen = Vec::new();
+        viewer.read_to_end(&mut screen).await.unwrap();
+        let screen = String::from_utf8_lossy(&screen);
+        assert!(screen.contains("Received a sigChild"), "{screen}");
+        assert!(screen.contains("is shutting down"), "{screen}");
     }
 
     #[test]
@@ -1336,220 +1689,41 @@ mod tests {
         assert_eq!(effective_ignore_chars(&[], &keys), vec![0x18]);
     }
 
-    // Boundaries of `_restartTime = child_start + holdoff`: the wait is
-    // `holdoff - uptime`, clamped at zero (C processFactory.cc:51-54,188).
-    #[test]
-    fn holdoff_zero_uptime_waits_full() {
-        assert_eq!(
-            remaining_holdoff(Duration::from_secs(15), Duration::ZERO),
-            Duration::from_secs(15)
-        );
-    }
-
-    #[test]
-    fn holdoff_short_uptime_waits_difference() {
-        assert_eq!(
-            remaining_holdoff(Duration::from_secs(15), Duration::from_secs(4)),
-            Duration::from_secs(11)
-        );
-    }
-
-    #[test]
-    fn holdoff_uptime_equals_holdoff_no_wait() {
-        assert_eq!(
-            remaining_holdoff(Duration::from_secs(15), Duration::from_secs(15)),
-            Duration::ZERO
-        );
-    }
-
-    #[test]
-    fn holdoff_long_uptime_restarts_immediately() {
-        // A child that outlived the holdoff restarts with no delay,
-        // matching C's `now >= _restartTime` being already true.
-        assert_eq!(
-            remaining_holdoff(Duration::from_secs(15), Duration::from_secs(3600)),
-            Duration::ZERO
-        );
-    }
-
-    // PS-20: the oneshot off-by-one. `first_run` only matters for OneShot;
-    // it grants exactly one more run (the mid-run-toggle grant), and once
-    // spent the next exit shuts down.
-    #[test]
-    fn exit_disposition_onexit_always_restarts() {
-        assert_eq!(
-            exit_disposition(RestartMode::OnExit, true),
-            ExitDisposition::AutoRestart
-        );
-        assert_eq!(
-            exit_disposition(RestartMode::OnExit, false),
-            ExitDisposition::AutoRestart
-        );
-    }
-
-    #[test]
-    fn exit_disposition_disabled_stays_dead() {
-        assert_eq!(
-            exit_disposition(RestartMode::Disabled, true),
-            ExitDisposition::StayDead
-        );
-        assert_eq!(
-            exit_disposition(RestartMode::Disabled, false),
-            ExitDisposition::StayDead
-        );
-    }
-
-    #[test]
-    fn exit_disposition_oneshot_first_run_grants_one_rerun() {
-        // Mid-run toggle into oneshot set first_run: relaunch once more.
-        assert_eq!(
-            exit_disposition(RestartMode::OneShot, true),
-            ExitDisposition::OneShotRerun
-        );
-    }
-
-    #[test]
-    fn exit_disposition_oneshot_spent_shuts_down() {
-        // first_run already cleared (child started in oneshot, or the
-        // granted rerun already happened): exit shuts the server down.
-        assert_eq!(
-            exit_disposition(RestartMode::OneShot, false),
-            ExitDisposition::Shutdown
-        );
-    }
-
-    // PS-21: a failed (re)spawn must schedule a holdoff retry instead of
-    // aborting the supervisor (C never gives up on a forkpty failure), and
-    // it must give up only when the explicit crash-loop cap is exceeded.
+    /// A child that cannot be launched is a dead child: tried again after the
+    /// hold-off, and the server stays, until `--max-restarts` gives up.
     #[tokio::test]
-    async fn spawn_retry_schedules_holdoff_when_under_cap() {
+    async fn a_failed_spawn_is_retried_up_to_the_restart_limit() {
         let mut cfg = min_config();
-        cfg.restart = RestartPolicy {
-            max_restarts: 5,
-            ..RestartPolicy::default()
-        };
-        let mut state = SupervisorState::for_test(cfg);
-        assert!(state.pending_restart.is_none());
-
-        let r = state.schedule_spawn_retry(ProcServError::Forkpty("pty exhausted".into()));
-        assert!(r.is_ok(), "a spawn failure under the cap must not abort");
-        assert!(
-            state.pending_restart.is_some(),
-            "a spawn failure must schedule a holdoff retry, not give up"
-        );
-    }
-
-    /// `--holdoff` takes any u64 of seconds. C reads it through `atoi` into an
-    /// int (procServ.cc:316) and adds it to `time(0)`; a deadline past the
-    /// clock's range must saturate, not panic the supervisor on its first
-    /// restart.
-    #[tokio::test]
-    async fn an_unbounded_holdoff_schedules_without_overflow() {
-        use epics_base_rs::runtime::task::deadline_from_now;
-        let mut cfg = min_config();
-        cfg.holdoff = Duration::from_secs(u64::MAX);
-        let mut state = SupervisorState::for_test(cfg);
-        state.schedule_restart(None);
-        let due = state
-            .pending_restart
-            .as_ref()
-            .expect("scheduled")
-            .due
-            .deadline();
-        assert!(due > deadline_from_now(Duration::from_secs(365 * 86_400)));
-    }
-
-    #[tokio::test]
-    async fn spawn_retry_gives_up_when_cap_exceeded() {
-        let mut cfg = min_config();
-        // Cap of 1: the first retry records and succeeds, the second
-        // exceeds the window and terminates the supervisor.
+        cfg.child.program = "with\0nul".into();
         cfg.restart = RestartPolicy {
             max_restarts: 1,
             window: Duration::from_secs(600),
             ..RestartPolicy::default()
         };
         let mut state = SupervisorState::for_test(cfg);
-
-        assert!(
-            state
-                .schedule_spawn_retry(ProcServError::Forkpty("boom".into()))
-                .is_ok(),
-            "first failure is within the cap"
-        );
+        let start = Instant::now();
         let err = state
-            .schedule_spawn_retry(ProcServError::Forkpty("boom".into()))
-            .expect_err("second failure must exceed the cap");
+            .event_loop(Box::pin(std::future::pending()))
+            .await
+            .expect_err("the limit is hit");
         assert!(
-            matches!(err, ProcServError::RestartLimitExceeded { .. }),
-            "exceeding the cap must surface RestartLimitExceeded, got: {err:?}"
+            matches!(err, ProcServError::RestartLimitExceeded { attempts: 1, .. }),
+            "{err:?}"
         );
+        assert!(state.child.is_none());
+        assert!(start.elapsed() >= Duration::from_secs(1), "two hold-offs");
     }
 
-    /// A loop pass that does not reschedule the relaunch arms no timer: the
-    /// holdoff sleep is armed once and held across passes. Driven on a thread
-    /// with no runtime, so it lands on the background timer, whose arms are
-    /// counted.
-    #[test]
-    fn a_pass_that_keeps_the_holdoff_arms_no_timer() {
-        use super::PendingRestart;
-        use crate::procserv::client::{ClientId, InboundEvent};
-        use epics_base_rs::runtime::task::{self, Sleep};
-
-        // Only `for_test`'s SIGHUP registration needs a runtime.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let mut cfg = min_config();
-        cfg.keys = full_keys();
-        let mut state = {
-            let _entered = rt.enter();
-            SupervisorState::for_test(cfg)
-        };
-        state.sighup = None;
-        let tx = state.inbound_tx.clone();
-        let base = task::background_timer_scheduled_total();
-        let supervisor = std::thread::spawn(move || {
-            task::block_on_sync(async move {
-                state.pending_restart = Some(PendingRestart {
-                    due: Sleep::until(task::deadline_from_now(Duration::from_secs(3600))),
-                });
-                state.event_loop().await
-            })
-            .expect("a plain thread parks")
-        });
-        // The holdoff is armed by the first pass that polls it.
-        let started = std::time::Instant::now();
-        while task::background_timer_scheduled_total() == base {
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "holdoff never armed"
-            );
-            std::thread::yield_now();
+    #[tokio::test]
+    async fn a_oneshot_ends_with_the_status_of_its_run_and_with_1_without_one() {
+        for (program, status) in [("/bin/echo", 0), ("with\0nul", 1)] {
+            let mut cfg = min_config();
+            cfg.child.program = program.into();
+            cfg.child.args.clear();
+            cfg.restart_mode = RestartMode::OneShot;
+            let mut state = SupervisorState::for_test(cfg);
+            let ended = state.event_loop(Box::pin(std::future::pending())).await;
+            assert_eq!(ended.unwrap(), status, "{program:?}");
         }
-        let before = task::background_timer_scheduled_total();
-        let stranger = ClientId::new();
-        for _ in 0..8 {
-            tx.try_send((stranger, InboundEvent::Disconnected)).unwrap();
-            // Drained, then a moment to park on the holdoff arm again.
-            while tx.capacity() < tx.max_capacity() {
-                std::thread::yield_now();
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        tx.try_send((
-            stranger,
-            InboundEvent::Data {
-                bytes: vec![full_keys().quit.unwrap()],
-            },
-        ))
-        .unwrap();
-        assert_eq!(supervisor.join().unwrap().unwrap(), 0);
-        assert_eq!(
-            task::background_timer_scheduled_total() - before,
-            0,
-            "timers armed by passes that kept the holdoff"
-        );
     }
 }

@@ -31,6 +31,8 @@
 //! [`cstr`] holds the C string and `<stdlib.h>` behaviour the sources
 //! depend on, [`cprintf`] the glibc printf of the standard converters.
 
+#![warn(clippy::print_stdout)]
+
 pub mod asyn;
 pub mod bcd_converter;
 pub mod binary;

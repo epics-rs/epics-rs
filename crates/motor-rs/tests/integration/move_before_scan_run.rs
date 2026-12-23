@@ -65,7 +65,7 @@ record(ao, "I:go") { field(PINI, "YES") field(VAL, "0.2") field(OUT, "I:m.VAL PP
     assert_eq!(db.get_pv("I:n").unwrap(), EpicsValue::Double(1.0));
 
     assert!(ioc.run().await);
-    db.put_record_field_from_ca("I:m", "VAL", EpicsValue::Double(0.3))
+    db.put_record_field_from_ca_no_notify("I:m", "VAL", EpicsValue::Double(0.3))
         .await
         .unwrap();
     assert!(wait_done(&db, "I:m").await, "later moves still finish");

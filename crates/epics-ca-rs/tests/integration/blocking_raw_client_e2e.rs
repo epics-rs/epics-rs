@@ -40,6 +40,7 @@ use std::thread;
 
 use epics_base_rs::runtime::task::block_on_sync;
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::pv::forward_at_once;
 use epics_base_rs::types::EpicsValue;
 use epics_ca_rs::protocol::{
     CA_MINOR_VERSION, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_ECHO, CA_PROTO_EVENT_ADD,
@@ -777,6 +778,108 @@ fn a_string_put_without_a_nul_forces_the_disconnect() {
         "{lines:?}"
     );
 
+    server.shutdown();
+    accept.join().unwrap();
+}
+
+/// C `cas_copy_in_header` (`caserverio.c:280-286`): with a send's worth of
+/// replies buffered the message thread waits for the socket before it serves
+/// another request, so a client that sends GETs and reads nothing cannot make
+/// the server hold every reply. A GET is answered with the value it finds when
+/// it is served, so the last of a batch far past what the socket buffers hold
+/// sees a change made after the first reply came.
+#[test]
+fn a_get_waits_for_a_client_that_does_not_read() {
+    const COUNT: usize = 8000;
+    const GETS: u32 = 500;
+    let db = seed_db(&[
+        ("RAW:BIG", EpicsValue::DoubleArray(vec![0.0; COUNT].into())),
+        ("RAW:LAST", EpicsValue::Double(1.0)),
+    ]);
+    let (server, addr, accept) = start_server(db.clone());
+    let mut c = connect_and_handshake(addr);
+    let big = create_channel(&mut c, 1, "RAW:BIG");
+    let last = create_channel(&mut c, 2, "RAW:LAST");
+
+    let mut get_big = CaHeader::new(CA_PROTO_READ_NOTIFY);
+    get_big.data_type = epics_base_rs::types::DBR_DOUBLE;
+    get_big.count = COUNT as u16;
+    get_big.cid = big;
+    let mut batch = Vec::new();
+    for ioid in 1..=GETS {
+        get_big.available = ioid;
+        batch.extend(get_big.to_bytes());
+    }
+    batch.extend(read_notify_frame(last, 0));
+    c.send(&batch);
+
+    assert_eq!(c.stream().peek(&mut [0]).expect("the first reply"), 1);
+    db.find_pv("RAW:LAST")
+        .expect("pv")
+        .set(EpicsValue::Double(2.0))
+        .expect("a value of the PV's type");
+    for ioid in 1..=GETS {
+        let r = c.expect(CA_PROTO_READ_NOTIFY, "GET of the array");
+        assert_eq!(ioid_of(&r), ioid);
+    }
+    let r = c.expect(CA_PROTO_READ_NOTIFY, "the last GET");
+    assert_eq!((ioid_of(&r), payload_double(&r)), (0, 2.0));
+
+    server.shutdown();
+    accept.join().unwrap();
+}
+
+/// A put may stop the server, and its answer still comes: a stop ends no
+/// circuit.
+#[test]
+fn a_put_that_stops_the_server_is_answered() {
+    let db = seed_db(&[("RAW:QUIT", EpicsValue::Double(0.0))]);
+    let (server, addr, accept) = start_server(db.clone());
+    let stop = server.clone();
+    db.find_pv("RAW:QUIT")
+        .expect("pv")
+        .set_write_hook(Arc::new(move |_value, _ctx| {
+            let stop = stop.clone();
+            Box::pin(async move {
+                Ok(forward_at_once(move |done| {
+                    stop.shutdown();
+                    done.expect("a put callback").succeed();
+                    Ok(())
+                }))
+            })
+        }));
+    let mut c = connect_and_handshake(addr);
+    let sid = create_channel(&mut c, 1, "RAW:QUIT");
+    c.send(&write_frame(CA_PROTO_WRITE_NOTIFY, sid, 9, 1.0));
+    let answer = c.expect(CA_PROTO_WRITE_NOTIFY, "the put that stops the server");
+    assert_eq!(ioid_of(&answer), 9);
+    accept.join().unwrap();
+}
+
+/// A client that hangs up behind its requests, and reads only then, gets
+/// every answer.
+#[test]
+fn a_client_that_hangs_up_behind_its_gets_has_them_answered() {
+    const COUNT: usize = 8000;
+    const GETS: u32 = 500;
+    let db = seed_db(&[("RAW:BIG", EpicsValue::DoubleArray(vec![0.0; COUNT].into()))]);
+    let (server, addr, accept) = start_server(db);
+    let mut c = connect_and_handshake(addr);
+    let mut get = CaHeader::new(CA_PROTO_READ_NOTIFY);
+    get.data_type = epics_base_rs::types::DBR_DOUBLE;
+    get.count = COUNT as u16;
+    get.cid = create_channel(&mut c, 1, "RAW:BIG");
+    let gets = (1..=GETS).flat_map(|ioid| {
+        get.available = ioid;
+        get.to_bytes()
+    });
+    c.send(&gets.collect::<Vec<_>>());
+    c.stream().shutdown(std::net::Shutdown::Write).unwrap();
+    for ioid in 1..=GETS {
+        let answer = c.expect(CA_PROTO_READ_NOTIFY, "GET of the array");
+        assert_eq!(ioid_of(&answer), ioid);
+    }
+    c.expect_closed("after the last answer");
     server.shutdown();
     accept.join().unwrap();
 }

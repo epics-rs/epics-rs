@@ -5,23 +5,25 @@
 //! supervisor as a new [`super::client::IncomingClient`]. Mirrors
 //! C `acceptFactory.cc` (`acceptItemTCP` / `acceptItemUNIX`).
 
+use std::io;
 use std::net::SocketAddr;
 use std::net::TcpListener as StdTcpListener;
+use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixListener as StdUnixListener;
+use std::path::{Path, PathBuf};
 
-use tokio::net::{TcpListener, TcpSocket, UnixListener};
+use epics_base_rs::runtime::socket::LISTEN_BACKLOG;
+use tokio::io::Interest;
+use tokio::io::unix::AsyncFd;
+use tokio::net::{TcpListener, TcpSocket, TcpStream, UnixListener};
 use tokio::sync::mpsc;
 
 use crate::procserv::client::{ClientPeer, ClientStream, IncomingClient};
 use crate::procserv::config::ListenConfig;
 use crate::procserv::endpoint::{Endpoint, UnixEndpoint};
 use crate::procserv::error::{ProcServError, ProcServResult};
-
-/// `listen(2)` backlog. C uses 5 (`acceptFactory.cc:216,363`); the Rust
-/// port keeps tokio's larger default so a connection burst is queued
-/// rather than refused past the 6th — a deliberate, strictly-more-tolerant
-/// divergence (PS-34), not bug-copied down to 5.
-const LISTEN_BACKLOG: u32 = 1024;
+use crate::procserv::sidecar::{alone_in_dir_of, remove_alone_in_dir_of};
 
 /// Backoff after a transient accept error. A *persistent* failure (e.g.
 /// `EMFILE` until a descriptor frees) would otherwise tight-loop
@@ -31,19 +33,63 @@ const LISTEN_BACKLOG: u32 = 1024;
 /// and just pause briefly so a stuck error doesn't busy-spin (PS-35).
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Removes a filesystem UNIX-socket node when its listener task ends,
-/// mirroring C's `~acceptItemUNIX` destructor (`acceptFactory.cc:331-335`,
-/// `unlink(addr.sun_path)` for non-abstract sockets). Held across the
-/// accept loop, it fires on normal return AND on task abort / runtime
-/// teardown alike — the future, and this guard with it, is dropped at the
-/// suspended `.await` — so the socket file never outlives the listener.
-/// Abstract sockets have no filesystem presence and get no guard (PS-36).
-struct UnlinkOnDrop(std::path::PathBuf);
+/// A bound TCP port. It is shut down and not only closed: a child that was
+/// just forked has a copy until it runs its program, and the port with it.
+struct TcpPort(StdTcpListener);
 
-impl Drop for UnlinkOnDrop {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl AsRawFd for TcpPort {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.as_raw_fd()
     }
+}
+
+impl Drop for TcpPort {
+    fn drop(&mut self) {
+        // SAFETY: a call on the descriptor that `self.0` owns.
+        unsafe { libc::shutdown(self.as_raw_fd(), libc::SHUT_RDWR) };
+    }
+}
+
+/// The node of a bound filesystem socket, removed with this as in C
+/// (`acceptFactory.cc:331-335`), unless the path names another socket by then:
+/// a server that starts removes the node it finds there and binds its own.
+struct SocketNode {
+    path: PathBuf,
+    id: (u64, u64),
+}
+
+impl SocketNode {
+    fn id(path: &Path) -> io::Result<(u64, u64)> {
+        let meta = std::fs::symlink_metadata(path)?;
+        Ok((meta.dev(), meta.ino()))
+    }
+
+    /// `None` if it is gone already.
+    fn just_bound(path: &Path) -> Option<Self> {
+        Some(Self {
+            path: path.to_path_buf(),
+            id: Self::id(path).ok()?,
+        })
+    }
+}
+
+impl Drop for SocketNode {
+    fn drop(&mut self) {
+        remove_alone_in_dir_of(&self.path, || {
+            if Self::id(&self.path).is_ok_and(|id| id == self.id) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        });
+    }
+}
+
+/// `node` goes before `listener`: once that is closed, the number of its inode
+/// can be the one of another server's socket.
+struct UnixBound {
+    /// `None` for an abstract socket.
+    node: Option<SocketNode>,
+    listener: StdUnixListener,
+    endpoint: UnixEndpoint,
 }
 
 /// A listener that is bound but not yet accepting — the bind half split
@@ -57,8 +103,8 @@ enum BoundEndpoint {
     /// The `SocketAddr` is read back from the kernel right after the bind
     /// (C `getsockname`, `acceptFactory.cc:222`), so a `:0` config carries
     /// the real assigned port from the moment the listener exists.
-    Tcp(StdTcpListener, SocketAddr),
-    Unix(StdUnixListener, UnixEndpoint),
+    Tcp(TcpPort, SocketAddr),
+    Unix(UnixBound),
 }
 
 /// A bound listener's address, for publishing (info file / `PROCSERV_INFO`).
@@ -89,7 +135,7 @@ impl PreboundListener {
     pub fn local_addr(&self) -> Option<SocketAddr> {
         match &self.listener {
             BoundEndpoint::Tcp(_, addr) => Some(*addr),
-            BoundEndpoint::Unix(..) => None,
+            BoundEndpoint::Unix(_) => None,
         }
     }
 
@@ -102,7 +148,7 @@ impl PreboundListener {
     pub fn bound_addr(&self) -> BoundAddr<'_> {
         match &self.listener {
             BoundEndpoint::Tcp(_, addr) => BoundAddr::Tcp(*addr),
-            BoundEndpoint::Unix(_, ep) => BoundAddr::Unix(ep),
+            BoundEndpoint::Unix(unix) => BoundAddr::Unix(&unix.endpoint),
         }
     }
 
@@ -119,7 +165,7 @@ impl PreboundListener {
     pub async fn accept(self, out: mpsc::Sender<IncomingClient>) {
         let res = match self.listener {
             BoundEndpoint::Tcp(l, _) => run_tcp_accept(l, self.readonly, out).await,
-            BoundEndpoint::Unix(l, ep) => run_unix_accept(l, ep, self.readonly, out).await,
+            BoundEndpoint::Unix(unix) => run_unix_accept(unix, self.readonly, out).await,
         };
         if let Err(e) = res {
             tracing::error!(error = %e, role = self.role, "procserv-rs: listener exited");
@@ -156,25 +202,31 @@ pub fn bind_endpoints(listen: &ListenConfig) -> ProcServResult<Vec<PreboundListe
 /// Bind a single [`Endpoint`] to its `std` listener form, applying UNIX
 /// permissions at bind time (as C does, pre-fork).
 fn bind_one(ep: Endpoint, readonly: bool, role: &'static str) -> ProcServResult<PreboundListener> {
-    let listener = match ep {
-        Endpoint::Tcp(addr) => {
-            let std_listener = tcp_listen(addr)?.into_std().map_err(ProcServError::Io)?;
-            // Read the real address back from the kernel while still in the
-            // fail-fast bind path (C `getsockname` right after `bind`+`listen`,
-            // `acceptFactory.cc:222`) — with port `0` this is the assigned
-            // port, and it is what gets published, not the config placeholder.
-            let bound = std_listener.local_addr().map_err(ProcServError::Io)?;
-            BoundEndpoint::Tcp(std_listener, bound)
-        }
-        Endpoint::Unix(u) => {
-            let std_listener = bind_unix(&u)?.into_std().map_err(ProcServError::Io)?;
-            BoundEndpoint::Unix(std_listener, u)
-        }
-    };
+    let endpoint = ep.to_string();
+    let listener = bind(ep).map_err(|source| ProcServError::ListenerBind {
+        role,
+        endpoint,
+        source,
+    })?;
     Ok(PreboundListener {
         listener,
         readonly,
         role,
+    })
+}
+
+fn bind(ep: Endpoint) -> io::Result<BoundEndpoint> {
+    Ok(match ep {
+        Endpoint::Tcp(addr) => {
+            let port = TcpPort(tcp_listen(addr)?.into_std()?);
+            // Read the real address back from the kernel while still in the
+            // fail-fast bind path (C `getsockname` right after `bind`+`listen`,
+            // `acceptFactory.cc:222`) — with port `0` this is the assigned
+            // port, and it is what gets published, not the config placeholder.
+            let bound = port.0.local_addr()?;
+            BoundEndpoint::Tcp(port, bound)
+        }
+        Endpoint::Unix(u) => BoundEndpoint::Unix(bind_unix(u)?),
     })
 }
 
@@ -184,26 +236,32 @@ fn bind_one(ep: Endpoint, readonly: bool, role: &'static str) -> ProcServResult<
 ///
 /// The listener was bound earlier by [`bind_endpoints`] (so a bind failure
 /// already fail-fasted in the foreground process, PS-49); here it is just
-/// re-adopted into the current runtime via `from_std`.
+/// registered with the current runtime.
 ///
 /// `readonly`: when true, every accepted client is read-only —
 /// matches C procServ's `--readonly` deployment for sites that want
 /// only log-style viewers (separate listening port for observers
 /// vs operators).
 async fn run_tcp_accept(
-    std_listener: StdTcpListener,
+    port: TcpPort,
     readonly: bool,
     out: mpsc::Sender<IncomingClient>,
 ) -> ProcServResult<()> {
-    std_listener
-        .set_nonblocking(true)
-        .map_err(ProcServError::Io)?;
-    let listener = TcpListener::from_std(std_listener).map_err(ProcServError::Io)?;
-    let bind = listener.local_addr().map_err(ProcServError::Io)?;
+    port.0.set_nonblocking(true)?;
+    let bind = port.0.local_addr()?;
+    // SAFETY: the `AsyncFd` owns the open socket, and nothing below takes it
+    // out or replaces it.
+    let port = unsafe { AsyncFd::register_with_interest(port, Interest::READABLE) }
+        .map_err(io::Error::from)?;
     tracing::info!(addr = %bind, readonly, "procserv-rs: TCP listener accepted");
 
     loop {
-        match listener.accept().await {
+        let accepted = port.async_io(Interest::READABLE, |port| port.0.accept());
+        let accepted = accepted.await.and_then(|(stream, peer)| {
+            stream.set_nonblocking(true)?;
+            Ok((TcpStream::from_std(stream)?, peer))
+        });
+        match accepted {
             Ok((stream, peer)) => {
                 let inc = IncomingClient {
                     stream: ClientStream::Tcp(stream),
@@ -233,21 +291,14 @@ async fn run_tcp_accept(
 /// `SO_REUSEADDR`, a restart while prior client connections linger in
 /// `TIME_WAIT` can fail `bind` with `EADDRINUSE` and abort startup. tokio's
 /// `TcpListener::bind` does not set the option, so go through `TcpSocket`.
-fn tcp_listen(bind: SocketAddr) -> ProcServResult<TcpListener> {
+fn tcp_listen(bind: SocketAddr) -> io::Result<TcpListener> {
     let socket = match bind {
         SocketAddr::V4(_) => TcpSocket::new_v4(),
         SocketAddr::V6(_) => TcpSocket::new_v6(),
-    }
-    .map_err(|e| ProcServError::ListenerBind(format!("TCP {bind}: {e}")))?;
-    socket
-        .set_reuseaddr(true)
-        .map_err(|e| ProcServError::ListenerBind(format!("TCP {bind} SO_REUSEADDR: {e}")))?;
-    socket
-        .bind(bind)
-        .map_err(|e| ProcServError::ListenerBind(format!("TCP {bind}: {e}")))?;
-    socket
-        .listen(LISTEN_BACKLOG)
-        .map_err(|e| ProcServError::ListenerBind(format!("TCP {bind} listen: {e}")))
+    }?;
+    socket.set_reuseaddr(true)?;
+    socket.bind(bind)?;
+    socket.listen(LISTEN_BACKLOG as u32)
 }
 
 /// UNIX-socket accept loop on a pre-bound listener (C `acceptItemUNIX`,
@@ -256,25 +307,21 @@ fn tcp_listen(bind: SocketAddr) -> ProcServResult<TcpListener> {
 /// [`bind_endpoints`]; here it is re-adopted into the current runtime via
 /// `from_std` and accepted in a loop.
 ///
-/// The filesystem socket node is `unlink`ed when this task ends (the
-/// [`UnlinkOnDrop`] guard below) for the same reason C does it in
-/// `~acceptItemUNIX` — a clean shutdown leaves no stale node. An abstract
-/// socket (Linux-only) has no filesystem presence, so it gets no guard.
+/// The [`SocketNode`] goes with this future.
 async fn run_unix_accept(
-    std_listener: StdUnixListener,
-    ep: UnixEndpoint,
+    bound: UnixBound,
     readonly: bool,
     out: mpsc::Sender<IncomingClient>,
 ) -> ProcServResult<()> {
-    std_listener
-        .set_nonblocking(true)
-        .map_err(ProcServError::Io)?;
-    let listener = UnixListener::from_std(std_listener).map_err(ProcServError::Io)?;
-    // Unlink the filesystem socket node when this task ends, so a clean
-    // shutdown leaves no stale node behind (C `~acceptItemUNIX`,
-    // acceptFactory.cc:331-335). Abstract sockets have no filesystem
-    // presence, so they get no guard (PS-36).
-    let _unlink_guard = (!ep.abstract_socket).then(|| UnlinkOnDrop(ep.name.clone()));
+    let UnixBound {
+        node,
+        listener,
+        endpoint: ep,
+    } = bound;
+    listener.set_nonblocking(true).map_err(ProcServError::Io)?;
+    let listener = UnixListener::from_std(listener).map_err(ProcServError::Io)?;
+    // Declared after the listener: dropped before it.
+    let _node = node;
     // `ClientPeer::Unix` is display-only; an abstract socket has no
     // filesystem path, so report `None` for it.
     let peer_path = (!ep.abstract_socket).then(|| ep.name.clone());
@@ -307,21 +354,29 @@ async fn run_unix_accept(
     }
 }
 
-/// Bind a [`UnixEndpoint`] to a tokio [`UnixListener`]. Filesystem and
+/// Bind a [`UnixEndpoint`]. Filesystem and
 /// abstract sockets take different paths; the abstract form is Linux-only
 /// (C errors out elsewhere, `acceptFactory.cc:294-299`).
-fn bind_unix(ep: &UnixEndpoint) -> ProcServResult<UnixListener> {
-    if ep.abstract_socket {
-        bind_abstract(&ep.name)
+fn bind_unix(ep: UnixEndpoint) -> io::Result<UnixBound> {
+    let (node, listener) = if ep.abstract_socket {
+        (None, bind_abstract(&ep.name)?)
     } else {
-        // Best-effort unlink of a stale socket — ignore "not found"
-        // (C `acceptFactory.cc:341-346`).
-        let _ = std::fs::remove_file(&ep.name);
-        let listener = UnixListener::bind(&ep.name)
-            .map_err(|e| ProcServError::ListenerBind(format!("UNIX {}: {e}", ep.name.display())))?;
-        apply_unix_perms(ep);
-        Ok(listener)
-    }
+        alone_in_dir_of(&ep.name, || {
+            match std::fs::remove_file(&ep.name) {
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            let listener = UnixListener::bind(&ep.name)?;
+            let node = SocketNode::just_bound(&ep.name);
+            apply_unix_perms(&ep);
+            Ok((node, listener))
+        })?
+    };
+    Ok(UnixBound {
+        node,
+        listener: listener.into_std()?,
+        endpoint: ep,
+    })
 }
 
 /// Apply C's post-bind access control to a filesystem UNIX socket
@@ -368,30 +423,25 @@ fn apply_unix_perms(ep: &UnixEndpoint) {
 /// tokio has no direct API, so build a std listener via `bind_addr` and
 /// adopt it (`acceptFactory.cc:316-325`).
 #[cfg(target_os = "linux")]
-fn bind_abstract(name: &std::path::Path) -> ProcServResult<UnixListener> {
+fn bind_abstract(name: &std::path::Path) -> io::Result<UnixListener> {
     use std::os::linux::net::SocketAddrExt;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::net::{SocketAddr as StdSocketAddr, UnixListener as StdUnixListener};
 
-    let label = || format!("UNIX abstract @{}", name.display());
-    let addr = StdSocketAddr::from_abstract_name(name.as_os_str().as_bytes())
-        .map_err(|e| ProcServError::ListenerBind(format!("{}: {e}", label())))?;
-    let std_listener = StdUnixListener::bind_addr(&addr)
-        .map_err(|e| ProcServError::ListenerBind(format!("{}: {e}", label())))?;
-    std_listener
-        .set_nonblocking(true)
-        .map_err(ProcServError::Io)?;
-    UnixListener::from_std(std_listener).map_err(ProcServError::Io)
+    let addr = StdSocketAddr::from_abstract_name(name.as_os_str().as_bytes())?;
+    let std_listener = StdUnixListener::bind_addr(&addr)?;
+    std_listener.set_nonblocking(true)?;
+    UnixListener::from_std(std_listener)
 }
 
 /// Non-Linux hosts have no abstract namespace; C exits with the same
 /// diagnostic (`acceptFactory.cc:294-298`).
 #[cfg(not(target_os = "linux"))]
-fn bind_abstract(name: &std::path::Path) -> ProcServResult<UnixListener> {
-    Err(ProcServError::ListenerBind(format!(
-        "Abstract unix sockets not supported by this host (@{})",
-        name.display()
-    )))
+fn bind_abstract(_name: &std::path::Path) -> io::Result<UnixListener> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Abstract unix sockets not supported by this host",
+    ))
 }
 
 #[cfg(test)]
@@ -415,7 +465,7 @@ mod tests {
         let std_l = listener.into_std().unwrap();
 
         let (tx, mut rx) = mpsc::channel(4);
-        let server = tokio::spawn(async move { run_tcp_accept(std_l, false, tx).await });
+        let server = tokio::spawn(async move { run_tcp_accept(TcpPort(std_l), false, tx).await });
 
         // Give the listener a moment to bind.
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -439,11 +489,74 @@ mod tests {
         server.abort();
     }
 
+    #[tokio::test]
+    async fn a_bind_failure_carries_its_errno_and_endpoint() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = held.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let control = |ep| ListenConfig {
+            control: vec![ep],
+            log: None,
+        };
+        let failure = |listen: &ListenConfig| match bind_endpoints(listen) {
+            Err(ProcServError::ListenerBind {
+                role,
+                endpoint,
+                source,
+            }) => (role, endpoint, source.raw_os_error().unwrap()),
+            _ => panic!("not a bind failure"),
+        };
+        assert_eq!(
+            failure(&control(Endpoint::Tcp(addr))),
+            ("control", format!("TCP {addr}"), libc::EADDRINUSE)
+        );
+        // What stands at the path is not removable: C stops there too.
+        let (_, _, errno) = failure(&control(Endpoint::Unix(UnixEndpoint::filesystem(
+            dir.path().into(),
+        ))));
+        let unlink = std::fs::remove_file(dir.path()).unwrap_err();
+        assert_eq!(Some(errno), unlink.raw_os_error());
+        let log = ListenConfig {
+            control: Vec::new(),
+            log: Some(Endpoint::Tcp(addr)),
+        };
+        assert_eq!(failure(&log).0, "log");
+    }
+
     /// The rewritten bind path (`TcpSocket` + `SO_REUSEADDR`, PS-23) must
     /// still bind and report a concrete local address. The rebind-over-
     /// `TIME_WAIT` effect of `SO_REUSEADDR` itself is OS/timing-dependent
     /// and not deterministically unit-testable; the accept test below
     /// exercises the full `run_tcp` path end-to-end.
+    #[tokio::test]
+    #[cfg(target_os = "linux")]
+    async fn a_port_given_up_is_free_while_a_forked_child_has_a_copy() {
+        let bind = |addr| bind_one(Endpoint::Tcp(addr), false, "control");
+        for accepts in [false, true] {
+            let port = bind("127.0.0.1:0".parse().unwrap()).unwrap();
+            let addr = port.local_addr().unwrap();
+            let BoundEndpoint::Tcp(bound, _) = &port.listener else {
+                unreachable!()
+            };
+            let _copy = bound.0.try_clone().unwrap();
+
+            let (tx, mut rx) = mpsc::channel(1);
+            let accepting = port.accept(tx);
+            let _client = if accepts {
+                let accepting = tokio::spawn(accepting);
+                let far = std::net::TcpStream::connect(addr).unwrap();
+                let near = rx.recv().await.unwrap();
+                accepting.abort();
+                assert!(accepting.await.is_err());
+                Some((far, near))
+            } else {
+                drop(accepting);
+                None
+            };
+            bind(addr).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn tcp_listen_binds_via_reuseaddr_path() {
         let bind = "127.0.0.1:0".parse::<SocketAddr>().unwrap();
@@ -460,8 +573,8 @@ mod tests {
         let ep = UnixEndpoint::filesystem(path.clone());
 
         let (tx, mut rx) = mpsc::channel(4);
-        let std_l = bind_unix(&ep).unwrap().into_std().unwrap();
-        let server = tokio::spawn(async move { run_unix_accept(std_l, ep, false, tx).await });
+        let bound = bind_unix(ep).unwrap();
+        let server = tokio::spawn(async move { run_unix_accept(bound, false, tx).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
         let mut conn = tokio::net::UnixStream::connect(&path).await.unwrap();
@@ -484,8 +597,7 @@ mod tests {
 
     /// PS-36: a filesystem socket node must be unlinked when the listener
     /// task ends (clean shutdown leaves nothing behind), mirroring C's
-    /// `~acceptItemUNIX` destructor. Aborting the task drops its future and
-    /// the in-scope `UnlinkOnDrop` guard with it.
+    /// `~acceptItemUNIX` destructor.
     #[tokio::test]
     async fn unix_socket_file_unlinked_when_listener_task_ends() {
         let dir = tempfile::tempdir().unwrap();
@@ -493,8 +605,8 @@ mod tests {
         let ep = UnixEndpoint::filesystem(path.clone());
 
         let (tx, _rx) = mpsc::channel(4);
-        let std_l = bind_unix(&ep).unwrap().into_std().unwrap();
-        let server = tokio::spawn(async move { run_unix_accept(std_l, ep, false, tx).await });
+        let bound = bind_unix(ep).unwrap();
+        let server = tokio::spawn(async move { run_unix_accept(bound, false, tx).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(path.exists(), "socket file should exist while listening");
 
@@ -506,6 +618,46 @@ mod tests {
             !path.exists(),
             "socket file should be unlinked after the listener task ends"
         );
+    }
+
+    #[tokio::test]
+    async fn a_listener_that_ends_leaves_the_socket_of_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let bound = || bind_unix(UnixEndpoint::filesystem(dir.path().join("s"))).unwrap();
+        for spins in (0..8000).map(|i| i * 41 % 1000) {
+            let old = bound();
+            let both = std::sync::Barrier::new(2);
+            let next = std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    both.wait();
+                    (0..spins).for_each(|_| std::hint::spin_loop());
+                    drop(old);
+                });
+                both.wait();
+                bound()
+            });
+            std::os::unix::net::UnixStream::connect(&next.endpoint.name).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_locked_directory_stops_no_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s");
+        let bound = || bind_unix(UnixEndpoint::filesystem(path.clone())).unwrap();
+        let connect = || std::os::unix::net::UnixStream::connect(&path);
+        let locked = std::fs::File::open(dir.path()).unwrap();
+        locked.lock().unwrap();
+        let old = bound();
+        connect().unwrap();
+        drop(old);
+        let left = connect().unwrap_err();
+        assert_eq!(left.kind(), io::ErrorKind::ConnectionRefused);
+        let next = bound();
+        connect().unwrap();
+        drop(locked);
+        drop(next);
+        assert!(!path.exists());
     }
 
     /// PS-24: C `chmod`s a filesystem socket to its `perms` after bind
@@ -522,8 +674,8 @@ mod tests {
             let mut ep = UnixEndpoint::filesystem(path.clone());
             ep.perms = perms;
             let (tx, _rx) = mpsc::channel(4);
-            let std_l = bind_unix(&ep).unwrap().into_std().unwrap();
-            let server = tokio::spawn(async move { run_unix_accept(std_l, ep, false, tx).await });
+            let bound = bind_unix(ep).unwrap();
+            let server = tokio::spawn(async move { run_unix_accept(bound, false, tx).await });
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             server.abort();

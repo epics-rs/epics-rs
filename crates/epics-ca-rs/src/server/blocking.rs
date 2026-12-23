@@ -43,9 +43,8 @@
 //! S1b adds the UDP name-search responder ([`BlockingCaServer::serve_udp_search`]),
 //! the analogue of C's `CAS-UDP` thread (`cast_server`, `cast_server.c:113`):
 //! a blocking `std::net::UdpSocket` `recv_from` loop that drives the shared
-//! `crate::server::udp::parse_search_datagram` decode on the thread (again
-//! via [`ParkToken::block_on`], taken once when it starts) and `sendto`s the
-//! reply, so a SEARCH
+//! `crate::server::udp::parse_search_datagram` decode on the thread, polls the
+//! lookups that wait between datagrams, and `sendto`s the reply, so a SEARCH
 //! reply is byte-identical to the async responder. The socket is bound with
 //! raw `libc` ([`bind_udp_search`]) so its `SO_REUSEADDR`/`SO_REUSEPORT`
 //! shared-port setup needs no `socket2`. The broadcast companion, the
@@ -70,10 +69,12 @@
 //! C serializes every write to one client's socket with `client->lock`
 //! (`SEND_LOCK`, `server.h:221`), because two threads write it — the
 //! `camsgtask` command thread and the `CAS-event` monitor thread
-//! (`dbEvent.c:1016`). We model that with an `Arc<Mutex<SendBuf>>`: the
-//! socket and C's per-client send buffer (`client->send`) under one lock. Both writers now exist (S1c): the client thread draining command
-//! replies AND the per-client event thread (`run_event_task`) writing
-//! monitor updates lock this same mutex, so the two never interleave a frame.
+//! (`dbEvent.c:1016`). C's per-client send buffer (`client->send`) is the
+//! circuit's `Outbox` here, which the client thread appends command replies
+//! to and the per-client event thread (`run_event_task`) monitor updates.
+//! Either sends the whole buffer, under an `Arc<Mutex<SendBuf>>` that owns the
+//! socket: the two never interleave a frame, and a reply held for more input
+//! goes out ahead of every update staged after it.
 //!
 //! # Scope and what is deferred
 //!
@@ -140,29 +141,36 @@ use std::time::Duration;
 use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::accept::AcceptBackoff;
 use epics_base_rs::runtime::blocking_io;
-use epics_base_rs::runtime::socket::AcceptWaker;
+use epics_base_rs::runtime::socket::{AcceptWaker, server_listener};
 use epics_base_rs::runtime::task::{
     ParkToken, StackSizeClass, ThreadPriority, block_on_sync, enter_ioc_thread,
 };
 use epics_base_rs::runtime::worker_pool::{AcquireError, Worker, WorkerPool, WorkerRole};
 use epics_base_rs::server::database::PvDatabase;
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use tokio::sync::mpsc;
 
 use crate::protocol::{
     CA_MINOR_VERSION, CA_PROTO_EVENT_ADD, CA_PROTO_EVENT_CANCEL, CA_PROTO_READ,
     CA_PROTO_READ_NOTIFY, CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
-use crate::server::outbox::{self, OutboxDrain};
+use crate::server::frame::{FrameBuf, PooledFrame};
+use crate::server::outbox::{self, Credit, FrameSink, Outbox, OutboxDrain};
+use crate::server::pause;
 use crate::server::recv::{Admit, Gate, RecvAccumulator};
-use crate::server::stats::ServerStats;
+use crate::server::send::RetryTransient;
+use crate::server::stats::{ClientSlot, ServerStats};
 use crate::server::tcp::{
-    Blocked, CircuitActivity, ClientState, ClientTable, Dispatched, EventTaskControl, LockedClient,
-    ReadStep, Resume, ServerCaps, SubscriptionDelivery, dispatch_message, finish_write,
-    is_peer_disconnect, log_circuit, on_event_add, on_event_cancel, on_read,
-    print_forcing_disconnect, report_gate_error, resume_write, run_event_task, serve_write_head,
-    start_reply_owner, write_end_queue,
+    Blocked, CircuitActivity, CircuitSearches, ClientState, ClientTable, Dispatched,
+    EventTaskControl, LeftWrites, ReadStep, Resume, ServerCaps, SubscriptionDelivery,
+    dispatch_message, finish_write, is_peer_disconnect, log_circuit, on_event_add, on_event_cancel,
+    on_read, print_forcing_disconnect, report_gate_error, resume_write, run_event_task,
+    serve_write_head, start_reply_owner, write_end_queue,
 };
-use crate::server::udp::{self, SearchReplyBatch};
+use crate::server::udp::{
+    self, Deferred, DeferredSearch, SearchReplyBatch, WaitingPlace, WaitingSearches,
+};
 
 /// The EPICS priority the TCP accept loop runs at.
 ///
@@ -190,7 +198,7 @@ const CAS_TCP_PRIORITY: ThreadPriority =
 /// traffic from every client on the subnet, and a search storm the server did
 /// not ask for must not be able to starve an accept, a command dispatch or a
 /// monitor send.
-const CAS_UDP_PRIORITY: ThreadPriority =
+pub(super) const CAS_UDP_PRIORITY: ThreadPriority =
     ThreadPriority::Custom(ThreadPriority::CaServerLow.value() - 4);
 
 /// The EPICS priority the `CAS-beacon` sender runs at: `threadPrios[3]`
@@ -426,6 +434,8 @@ pub(crate) struct RunControl {
     /// One per listener served under this run, opened with it, so the stop
     /// that ends the run opens nothing to wake its `accept`.
     wakers: Mutex<Vec<AcceptWaker>>,
+    /// Shared by its search threads and its circuits.
+    waiting: Arc<WaitingSearches>,
 }
 
 impl RunControl {
@@ -443,6 +453,7 @@ impl RunControl {
             state: Mutex::new(state),
             changed: Condvar::new(),
             wakers: Mutex::new(Vec::new()),
+            waiting: Arc::default(),
         }
     }
 
@@ -466,20 +477,22 @@ impl RunControl {
     /// Stop for good. Only the stop that ends a run dials its listeners,
     /// waking any `accept` parked in [`BlockingCaServer::serve`]: before the
     /// run nothing accepts. The dial neither opens a descriptor nor waits.
-    pub(crate) fn stop(&self) {
-        let ran = {
+    /// `false` when it was stopped already.
+    pub(crate) fn stop(&self) -> bool {
+        let was = {
             let mut state = self.lock();
-            let ran = *state == Run::Running;
+            let was = *state;
             *state = Run::Stopped;
             self.changed.notify_all();
-            ran
+            was
         };
-        if ran {
+        if was == Run::Running {
             let wakers = self.wakers.lock().unwrap_or_else(|e| e.into_inner());
             for waker in wakers.iter() {
                 let _ = waker.wake();
             }
         }
+        !was.is_stopped()
     }
 
     /// Wait out [`Run::Held`]; `true` once running, `false` once stopped.
@@ -491,6 +504,16 @@ impl RunControl {
         *state == Run::Running
     }
 
+    /// Wait until `iocRun` ends an `iocPause`; `false` once stopped.
+    fn wait_out_pause(&self) -> bool {
+        while pause::paused() {
+            if self.sleep(pause::RECHECK) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Sleep `period` or until stopped; `true` once stopped.
     fn sleep(&self, period: Duration) -> bool {
         let (state, _) = self
@@ -498,29 +521,6 @@ impl RunControl {
             .wait_timeout_while(self.lock(), period, |s| !s.is_stopped())
             .unwrap_or_else(|e| e.into_inner());
         state.is_stopped()
-    }
-}
-
-/// One served client's place in [`BlockingCaServer::active_connections`],
-/// returned however the client thread ends.
-///
-/// Taken *inside* the client thread rather than in the accept loop, and that
-/// placement is the whole design: a client that was refused because its thread
-/// could not be created was never served and must not be counted, and a client
-/// thread that panics must still give the slot back. Owning the decrement in a
-/// `Drop` is what covers the second — no cleanup on the normal exit path can.
-struct ClientSlot(Arc<ServerStats>);
-
-impl ClientSlot {
-    fn take(stats: Arc<ServerStats>) -> Self {
-        stats.connects_total.fetch_add(1, Ordering::AcqRel);
-        Self(stats)
-    }
-}
-
-impl Drop for ClientSlot {
-    fn drop(&mut self) {
-        self.0.disconnects_total.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -539,11 +539,14 @@ impl BlockingCaServer {
     /// Bind the accept socket. The server does not start accepting until
     /// [`serve`](Self::serve) is called.
     pub fn bind<A: ToSocketAddrs>(addr: A, db: Arc<PvDatabase>) -> std::io::Result<Self> {
-        Self::from_listener(
-            TcpListener::bind(addr)?,
-            db,
-            Arc::new(ServerStats::default()),
-        )
+        let mut refused = std::io::Error::other("no address to listen on");
+        for addr in addr.to_socket_addrs()? {
+            match server_listener(addr) {
+                Ok(l) => return Self::from_listener(l, db, Arc::new(ServerStats::default())),
+                Err(e) => refused = e,
+            }
+        }
+        Err(refused)
     }
 
     /// Serve on `listener`, already bound, counting clients into `stats`.
@@ -676,6 +679,7 @@ impl BlockingCaServer {
         if !self.run.wait_for_run() {
             return Ok(());
         }
+        let left_writes = Arc::new(LeftWrites::default());
         let mut backoff = AcceptBackoff::new();
         // Read before every `accept` as well as after: a stop that lands while
         // the loop is away (serving, refusing, backing off) is seen here even if
@@ -689,7 +693,7 @@ impl BlockingCaServer {
                     // A `shutdown()` wakes the blocking accept by dialing our
                     // own socket; the throwaway connection, or the queued
                     // client a full backlog hands over first, is dropped here.
-                    if self.run.state().is_stopped() {
+                    if self.run.state().is_stopped() || !self.run.wait_out_pause() {
                         break;
                     }
                     let peer = match stream.peer_addr() {
@@ -706,6 +710,8 @@ impl BlockingCaServer {
                     let tcp_port = self.tcp_port;
                     let caps = self.caps;
                     let stats = self.stats.clone();
+                    let left_writes = left_writes.clone();
+                    let waiting = self.run.waiting.clone();
                     // The single admission point. A client costs two threads,
                     // and it borrows both *together* — a client that could take
                     // the receiver and then wait for the event sender would, at
@@ -749,9 +755,11 @@ impl BlockingCaServer {
                         let _lease = lease;
                         // Held for the whole client: its `Drop` returns the
                         // slot however this job ends, panic included.
-                        let _slot = ClientSlot::take(stats.clone());
-                        let state =
+                        let _slot = ClientSlot::take(stats.clone(), peer);
+                        let mut state =
                             ClientState::new(tcp_port, db.clone(), Some(stats.clone()), caps);
+                        state.left_writes = left_writes;
+                        state.searches = CircuitSearches::new(waiting);
                         if let Err(e) =
                             handle_client_blocking(event_worker, stream, peer, state, db, stats)
                         {
@@ -1166,30 +1174,33 @@ fn handle_udp_search_blocking(
     tcp_port: u16,
     run: &RunControl,
 ) -> CaResult<()> {
-    // Every datagram parks this thread on the shared decode, and nothing here
-    // enters a runtime, so whether it may park is asked once, here.
-    let park = ParkToken::here().ok_or_else(|| {
-        CaError::Protocol("blocking UDP responder: thread is inside an async runtime".into())
-    })?;
+    if ParkToken::here().is_none() {
+        return Err(CaError::Protocol(
+            "blocking UDP responder: thread is inside an async runtime".into(),
+        ));
+    }
+    let answers_from = reply.local_addr();
     // C `cast_server` reaches the watchdog through `casAttachThreadToClient`
     // (`cast_server.c:151`), the same call its TCP siblings make — the UDP
     // name-search thread is a registered task there too. One entry per call
     // is C's one entry per `CAS-UDP`/`CAS-UDP2` thread, named by the
     // interface it answers from. Unbounded: the loop parks in `recv_from`.
     let _watched = epics_base_rs::runtime::taskwd::taskwd_insert(
-        match reply.local_addr() {
+        match &answers_from {
             Ok(a) => format!("{role} {}", a.ip()),
             Err(_) => role.to_string(),
         },
         epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
         None,
     );
-    // Cap each blocking `recv_from` so the loop can observe a stop between
-    // datagrams. C `cast_server` blocks in `recvfrom` forever; this timeout is
-    // only a clean-stop seam and is otherwise transparent to the protocol.
-    socket
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .map_err(CaError::Io)?;
+    let mut deferred = Deferred::new(
+        run.waiting.clone(),
+        answers_from.map_or(std::net::Ipv4Addr::UNSPECIFIED.into(), |a| a.ip()),
+    );
+    // The lookups that wait. This thread is the only executor here, so it
+    // polls them between datagrams.
+    let mut lookups = FuturesUnordered::new();
+    let mut read_timeout = None;
     // 64 KB = IPv4 max datagram, matching the async responder's recv buffer.
     let mut buf = vec![0u8; 64 * 1024];
 
@@ -1202,6 +1213,26 @@ fn handle_udp_search_blocking(
     let mut batch_addr: Option<SocketAddr> = None;
 
     while !run.state().is_stopped() {
+        while !lookups.is_empty()
+            && let Some(Some(found)) = lookups.next().now_or_never()
+        {
+            if let Some((true, place)) = found {
+                let (peer, dg) = WaitingPlace::reply(&place, tcp_port);
+                send_udp_reply(reply, peer, &dg);
+            }
+        }
+        // Cap each blocking `recv_from` so the loop can observe a stop, and an
+        // answered lookup, between datagrams. C `cast_server` blocks in
+        // `recvfrom` forever; the timeout is otherwise transparent to the
+        // protocol.
+        let cap = Some(match lookups.is_empty() {
+            true => Duration::from_millis(200),
+            false => Duration::from_millis(10),
+        });
+        if read_timeout != cap {
+            socket.set_read_timeout(cap).map_err(CaError::Io)?;
+            read_timeout = cap;
+        }
         let (len, src) = match socket.recv_from(&mut buf) {
             Ok(v) => v,
             // Idle cap fired: the recv queue is drained, so flush any held
@@ -1220,10 +1251,10 @@ fn handle_udp_search_blocking(
             }
         };
         // A start shows clients nothing until it runs, so a search before
-        // then is dropped, as is one from a `casIgnoreAddrs` source
-        // (`cast_server.c:182-189`); both still reach the FIONREAD flush.
+        // then is dropped, as is one during an `iocPause` (`cast_server.c:192`)
+        // or from a `casIgnoreAddrs` source (`cast_server.c:182-189`); both still reach the FIONREAD flush.
         let ignored = matches!(src, SocketAddr::V4(v4) if ignore.contains(v4.ip()));
-        if !ignored && run.state() == Run::Running {
+        if !ignored && run.state() == Run::Running && !pause::paused() {
             // Peer-change flush (C `cast_server.c:205-214`): a held batch belongs
             // to its source; if this datagram is from a different peer, flush the
             // held batch to the old peer before adopting the new one.
@@ -1241,7 +1272,6 @@ fn handle_udp_search_blocking(
             // datagram's source (C `cas_send_dg_msg` flushes each full batch as
             // it fills).
             let mut ready: Vec<Vec<u8>> = Vec::new();
-            let mut deferred = Vec::new();
             udp::parse_search_datagram(
                 &buf[..len],
                 &db,
@@ -1254,16 +1284,7 @@ fn handle_udp_search_blocking(
             for dg in &ready {
                 send_udp_reply(reply, src, dg);
             }
-            // This thread is the only executor here, so a lookup that waits is
-            // resolved on it, after the answers already found are sent.
-            if !deferred.is_empty() {
-                flush_held_batch(reply, &mut batch, &mut batch_addr);
-            }
-            for search in deferred {
-                if let Some((peer, dg)) = park.block_on(search.resolve()) {
-                    send_udp_reply(reply, peer, &dg);
-                }
-            }
+            lookups.extend(deferred.drain().map(DeferredSearch::resolve));
         }
 
         // FIONREAD batch-up gate (C `cast_server.c:268-281`): flush the held
@@ -1288,14 +1309,14 @@ fn is_read_timeout(kind: std::io::ErrorKind) -> bool {
     )
 }
 
-/// C `client->send` (`server.h:80`): the client's one send buffer, which
-/// both writers append complete frames to under the send lock, so the wire
-/// order of their frames is the order they were staged in. Allocated once,
-/// at `MAX_TCP`, like C's `casExpandSendBuffer`-less default.
+/// The sending end of C `client->send` (`server.h:80`): the circuit's socket
+/// and what its [`Outbox`] holds. Both writers append complete frames to that
+/// one buffer and send it under this lock, so the wire order of their frames
+/// is the order they were appended in.
 pub(crate) struct SendBuf<W = TcpStream> {
     sock: Arc<W>,
     activity: Arc<CircuitActivity>,
-    buf: Vec<u8>,
+    staged: OutboxDrain,
 }
 
 /// A circuit write that reports what went out to the circuit's
@@ -1321,146 +1342,93 @@ impl<W> SendBuf<W>
 where
     for<'a> &'a W: Write,
 {
-    fn new(sock: Arc<W>, activity: Arc<CircuitActivity>) -> Self {
+    fn new(sock: Arc<W>, activity: Arc<CircuitActivity>, staged: OutboxDrain) -> Self {
         Self {
             sock,
             activity,
-            buf: Vec::with_capacity(crate::protocol::MAX_TCP),
+            staged,
         }
     }
 
-    fn wire(&self) -> crate::server::send::RetryTransient<MarkingWrites<'_, &W>> {
-        crate::server::send::RetryTransient(MarkingWrites {
-            sock: &*self.sock,
-            activity: &self.activity,
-        })
-    }
-
-    /// C `cas_copy_in_header` (its flush, `caserverio.c:280-286`) +
-    /// `cas_commit_msg` (`:350`): a frame that does not fit sends what is
-    /// buffered first. A frame larger than the whole buffer goes out on its
-    /// own rather than growing it.
-    fn stage(&mut self, frame: &[u8]) -> std::io::Result<()> {
-        if self.buf.len() + frame.len() > crate::protocol::MAX_TCP {
-            self.send()?;
-        }
-        if frame.len() > crate::protocol::MAX_TCP {
-            return self.wire().write_all(frame);
-        }
-        self.buf.extend_from_slice(frame);
-        Ok(())
-    }
-
-    /// [`stage`](Self::stage) with the frame built straight into the buffer:
-    /// what does not fit is sent first, as there, on the expected size. A
-    /// frame larger than the whole buffer is built apart and goes out on its
-    /// own; one that outgrows its estimate stays staged and the next frame
-    /// sends it.
-    fn stage_with(
-        &mut self,
-        len_hint: usize,
-        build: impl FnOnce(&mut Vec<u8>),
-    ) -> std::io::Result<()> {
-        if len_hint > crate::protocol::MAX_TCP {
-            let mut frame = Vec::with_capacity(len_hint);
-            build(&mut frame);
-            return if frame.is_empty() {
-                Ok(())
-            } else {
-                self.stage(&frame)
-            };
-        }
-        if self.buf.len() + len_hint > crate::protocol::MAX_TCP {
-            self.send()?;
-        }
-        build(&mut self.buf);
-        Ok(())
-    }
-
-    /// C `cas_send_bs_msg`: everything staged, in one write. Wrapped in
+    /// C `cas_send_bs_msg`: everything staged, in order. Wrapped in
     /// [`crate::server::send::RetryTransient`] so an `EINTR` or an `ENOBUFS`
     /// retries the unsent remainder instead of ending the client, which is
     /// what C's send loop does under the same `SEND_LOCK`. The buffer is
     /// emptied on failure too: C resets `send.stk` once the circuit is gone.
     fn send(&mut self) -> std::io::Result<()> {
-        if self.buf.is_empty() {
-            return Ok(());
+        let batch = self.staged.take();
+        let mut wire = RetryTransient(MarkingWrites {
+            sock: &*self.sock,
+            activity: &self.activity,
+        });
+        for piece in batch.pieces() {
+            wire.write_all(piece)?;
         }
-        let sent = self.wire().write_all(&self.buf);
-        self.buf.clear();
-        sent
+        batch.written();
+        Ok(())
     }
 }
 
-/// The CAS-event thread's handle on the client's [`SendBuf`].
-struct EventSendBuf<W = TcpStream>(Arc<Mutex<SendBuf<W>>>);
+/// Send everything both writers have staged.
+fn send_staged<W>(send_lock: &Mutex<SendBuf<W>>) -> std::io::Result<()>
+where
+    for<'a> &'a W: Write,
+{
+    send_lock.lock().expect("CA send-lock poisoned").send()
+}
+
+/// C `cas_copy_in_header`'s flush (`caserverio.c:280-286`): a frame that does
+/// not fit sends what is buffered first, so the thread that stages it waits
+/// for the socket rather than growing the buffer.
+fn make_room<W>(outbox: &Outbox, send_lock: &Mutex<SendBuf<W>>, len: usize) -> std::io::Result<()>
+where
+    for<'a> &'a W: Write,
+{
+    if outbox.has_room(len) {
+        Ok(())
+    } else {
+        send_staged(send_lock)
+    }
+}
+
+/// The CAS-event thread's end of the circuit's send buffer.
+struct EventSendBuf<W = TcpStream> {
+    outbox: Outbox,
+    send_lock: Arc<Mutex<SendBuf<W>>>,
+}
 
 impl<W> super::tcp::EventSink for EventSendBuf<W>
 where
     for<'a> &'a W: Write,
 {
-    fn stage(&mut self, frame: &[u8]) -> std::io::Result<()> {
-        self.0.lock().expect("CA send-lock poisoned").stage(frame)
+    fn stage(&mut self, frame: PooledFrame) -> std::io::Result<()> {
+        make_room(&self.outbox, &self.send_lock, frame.len())?;
+        self.outbox.push(frame);
+        Ok(())
     }
 
     fn stage_with(
         &mut self,
+        hdr_len: usize,
         len_hint: usize,
-        build: impl FnOnce(&mut Vec<u8>),
+        build: impl FnOnce(&mut FrameBuf) -> Option<CaHeader>,
     ) -> std::io::Result<()> {
-        self.0
-            .lock()
-            .expect("CA send-lock poisoned")
-            .stage_with(len_hint, build)
+        make_room(&self.outbox, &self.send_lock, len_hint)?;
+        self.outbox
+            .frame_with(hdr_len, len_hint, Credit::none(), build);
+        Ok(())
     }
 
     fn send(&mut self) -> std::io::Result<()> {
-        self.0.lock().expect("CA send-lock poisoned").send()
+        send_staged(&self.send_lock)
     }
-}
-
-/// Stage one complete frame and send everything staged.
-fn write_frame_locked(send_lock: &Mutex<SendBuf>, frame: &[u8]) -> std::io::Result<()> {
-    let mut sb = send_lock.lock().expect("CA send-lock poisoned");
-    sb.stage(frame)?;
-    sb.send()
-}
-
-/// Stage every appended frame in append order, then send once. Single owner of
-/// "server bytes reach the socket" for the command path — the blocking
-/// analogue of `run_circuit_writer`'s flush, held under the
-/// `client->lock` send-lock (`server.h:83`). The send also carries whatever
-/// the event thread staged before it.
-fn drain_outbox_locked(send_lock: &Mutex<SendBuf>, drain: &mut OutboxDrain) -> std::io::Result<()> {
-    let mut sb = send_lock.lock().expect("CA send-lock poisoned");
-    let batch = drain.take();
-    for piece in batch.pieces() {
-        sb.stage(piece)?;
-    }
-    sb.send()?;
-    batch.written();
-    Ok(())
-}
-
-/// One client's channel table and what changes with it, under the lock pcas
-/// calls `casClientMutex`: the dispatch thread holds it for each batch of
-/// requests (`casStrmClient.cc:117`), the event thread to retire what a
-/// destroy left (`eventSysProcess`, `casCoreClient.h:173-177`).
-struct BlockingClient {
-    state: ClientState,
-    /// The dispatch thread's queued replies. A retirement drains them first,
-    /// so they keep their place ahead of its `CA_PROTO_SERVER_DISCONN`: pcas
-    /// has one `out` buffer.
-    drain: OutboxDrain,
-    /// The circuit's send buffer, which `drain` writes to.
-    send_lock: Arc<Mutex<SendBuf>>,
 }
 
 /// Take the client lock on the thread `park` was taken on.
 fn lock_client<'a>(
-    client: &'a tokio::sync::Mutex<BlockingClient>,
+    client: &'a tokio::sync::Mutex<ClientState>,
     park: &ParkToken,
-) -> tokio::sync::MutexGuard<'a, BlockingClient> {
+) -> tokio::sync::MutexGuard<'a, ClientState> {
     park.block_on(client.lock())
 }
 
@@ -1471,12 +1439,12 @@ fn lock_client<'a>(
 /// event thread. Returns the lock taken again, and where the request picks up
 /// ([`Blocked::into_resume`]).
 fn resume_after<'a>(
-    guard: tokio::sync::MutexGuard<'a, BlockingClient>,
-    client: &'a tokio::sync::Mutex<BlockingClient>,
+    guard: tokio::sync::MutexGuard<'a, ClientState>,
+    client: &'a tokio::sync::Mutex<ClientState>,
     mut blocked: Blocked,
     ev_tx: &mpsc::UnboundedSender<EventTaskControl>,
     park: &ParkToken,
-) -> (tokio::sync::MutexGuard<'a, BlockingClient>, Resume) {
+) -> (tokio::sync::MutexGuard<'a, ClientState>, Resume) {
     drop(guard);
     park.block_on(blocked.signalled());
     let (ack, swept) = tokio::sync::oneshot::channel();
@@ -1484,16 +1452,6 @@ fn resume_after<'a>(
         let _ = park.block_on(swept);
     }
     (lock_client(client, park), blocked.into_resume())
-}
-
-impl LockedClient for BlockingClient {
-    fn state(&mut self) -> &mut ClientState {
-        &mut self.state
-    }
-
-    fn send_queued(&mut self) -> bool {
-        drain_outbox_locked(&self.send_lock, &mut self.drain).is_ok()
-    }
 }
 
 /// Serve one CA client over a blocking `TcpStream`. C `camsgtask`
@@ -1547,7 +1505,7 @@ fn handle_client_blocking(
     // * `tcp_maxpersistidle = TCPTV_KEEP_IDLE` (`tcp_subr.c:1534` (both `rtems-libbsd` pins)), which is
     //   why the two are easy to mistake for one another.
     //
-    // So nothing in the stack reaps this client: `write_frame_locked` parks in
+    // So nothing in the stack reaps this client: `SendBuf::send` parks in
     // `write` under the send lock until the peer reads or resets. C parks in
     // `send` under `SEND_LOCK` for exactly as long, so the BEHAVIOUR here is
     // C-faithful and is deliberately left alone; only the rationale was wrong.
@@ -1615,11 +1573,14 @@ fn handle_client_blocking(
     );
 
     let stream = Arc::new(stream);
-    let mut reader: &TcpStream = &stream;
+    let reader: &TcpStream = &stream;
     let activity = Arc::new(CircuitActivity::new(Some(stats)));
-    let send_lock = Arc::new(Mutex::new(SendBuf::new(stream.clone(), activity.clone())));
-
     let (outbox, drain) = outbox::channel();
+    let send_lock = Arc::new(Mutex::new(SendBuf::new(
+        stream.clone(),
+        activity.clone(),
+        drain,
+    )));
     state.apply_connection_identity(peer, None, None);
 
     // C `create_tcp_client` (`caservertask.c:1526`) sends an unsolicited
@@ -1628,7 +1589,8 @@ fn handle_client_blocking(
     {
         let mut hdr = CaHeader::new(CA_PROTO_VERSION);
         hdr.count = CA_MINOR_VERSION;
-        write_frame_locked(&send_lock, &hdr.to_bytes()).map_err(CaError::Io)?;
+        outbox.push(hdr.to_bytes().to_vec());
+        send_staged(&send_lock).map_err(CaError::Io)?;
     }
 
     // The CAS-event monitor thread — the analogue of C `event_task`
@@ -1651,14 +1613,17 @@ fn handle_client_blocking(
     // accept loop's one `acquire`, which refuses *before* any of this runs.
     let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EventTaskControl>();
     let (write_ends, ended_writes) = write_end_queue();
-    let event_send_lock = send_lock.clone();
+    let sink = EventSendBuf {
+        outbox: outbox.clone(),
+        send_lock: send_lock.clone(),
+    };
     let event_user = state.event_user();
     let event_minor = state.circuit_minor();
-    let client = Arc::new(tokio::sync::Mutex::new(BlockingClient {
-        state,
-        drain,
-        send_lock: send_lock.clone(),
-    }));
+    // The channel table and what changes with it, under the lock pcas calls
+    // `casClientMutex`: this thread holds it for each batch of requests
+    // (`casStrmClient.cc:117`), the event thread to retire what a destroy left
+    // (`eventSysProcess`, `casCoreClient.h:173-177`).
+    let client = Arc::new(tokio::sync::Mutex::new(state));
     // Subscribed before any channel exists, so no destroy and no access
     // change goes unseen.
     let table = ClientTable {
@@ -1677,7 +1642,6 @@ fn handle_client_blocking(
             epics_base_rs::runtime::taskwd::CheckIn::Unbounded,
             None,
         );
-        let sink = EventSendBuf(event_send_lock);
         let task = run_event_task(event_user, ev_rx, ended_writes, table, sink, event_minor);
         if block_on_sync(task).is_err() {
             tracing::error!(
@@ -1697,6 +1661,11 @@ fn handle_client_blocking(
         let mut buf = vec![0u8; 8192];
 
         loop {
+            // C `camsgtask.c:47`.
+            if pause::paused() {
+                let _ = send_staged(&send_lock);
+                break;
+            }
             // C `camsgtask.c:52-67`: before blocking in `recv`, flush accumulated
             // replies only when the socket has no more bytes pending (FIONREAD ==
             // 0) or FIONREAD errors; otherwise hold them so replies to pipelined
@@ -1706,19 +1675,15 @@ fn handle_client_blocking(
             // next iteration (the client is then idle, so FIONREAD == 0), while a
             // pipelined burst coalesces into one write.
             match blocking_io::pending_bytes(reader) {
-                Ok(0) | Err(_) => {
-                    let drained =
-                        drain_outbox_locked(&send_lock, &mut lock_client(&client, &park).drain);
-                    match drained {
-                        Ok(()) => {}
-                        Err(ref e) if is_peer_disconnect(e.kind()) => break,
-                        Err(e) => return Err(CaError::Io(e)),
-                    }
-                }
+                Ok(0) | Err(_) => match send_staged(&send_lock) {
+                    Ok(()) => {}
+                    Err(ref e) if is_peer_disconnect(e.kind()) => break,
+                    Err(e) => return Err(CaError::Io(e)),
+                },
                 Ok(_) => { /* more bytes pending: hold to coalesce pipelined replies */ }
             }
 
-            let n = match reader.read(&mut buf) {
+            let n = match RetryTransient(reader).read(&mut buf) {
                 Ok(0) => break, // graceful EOF
                 Ok(n) => {
                     activity.received(n);
@@ -1773,23 +1738,27 @@ fn handle_client_blocking(
             // `casClientMutex` across its input (`casStrmClient.cc:117`).
             let mut guard = lock_client(&client, &park);
             loop {
+                match make_room(&outbox, &send_lock, 0) {
+                    Ok(()) => {}
+                    Err(ref e) if is_peer_disconnect(e.kind()) => return Ok(()),
+                    Err(e) => return Err(CaError::Io(e)),
+                }
                 let c = &mut *guard;
-                let (hdr, payload) = match accumulated.next_message(c.state.client_minor_version())
-                {
+                let (hdr, payload) = match accumulated.next_message(c.client_minor_version()) {
                     Gate::NeedMore => break,
                     Gate::Deliver { hdr, payload } => (hdr, payload),
                     Gate::Refuse(err) => {
                         // C `RSRV_OK`: the peer keeps every channel and
                         // subscription it holds; only this message is lost.
-                        report_gate_error(&outbox, &c.state, peer, &err);
+                        report_gate_error(&outbox, c, peer, &err);
                         continue;
                     }
                     Gate::TearDown { error, reason } => {
                         // C `RSRV_ERROR`: send what C sends, flush it, close.
                         if let Some(err) = error {
-                            report_gate_error(&outbox, &c.state, peer, &err);
+                            report_gate_error(&outbox, c, peer, &err);
                         }
-                        let _ = drain_outbox_locked(&send_lock, &mut c.drain);
+                        let _ = send_staged(&send_lock);
                         print_forcing_disconnect(peer);
                         return Err(reason);
                     }
@@ -1812,7 +1781,7 @@ fn handle_client_blocking(
                 let ran = if hdr.cmmd == CA_PROTO_READ || hdr.cmmd == CA_PROTO_READ_NOTIFY {
                     // No READ is postponed, and one that would park has no
                     // completion owner here (see the module doc).
-                    match on_read(&hdr, &c.state, &db, &outbox) {
+                    match on_read(&hdr, c, &db, &outbox) {
                         Ok(ReadStep::Done) => Ok(()),
                         #[cfg(tokio_backend)]
                         Ok(ReadStep::Park(_)) => {
@@ -1822,9 +1791,9 @@ fn handle_client_blocking(
                     }
                 } else if hdr.cmmd == CA_PROTO_EVENT_ADD {
                     let delivery = SubscriptionDelivery::HandOff(&write_ends);
-                    on_event_add(&hdr, &payload, &mut c.state, &outbox, peer, None, &delivery)
+                    on_event_add(&hdr, &payload, c, &outbox, peer, None, &delivery)
                 } else if hdr.cmmd == CA_PROTO_EVENT_CANCEL {
-                    on_event_cancel(&hdr, &mut c.state, &outbox, peer, None)
+                    on_event_cancel(&hdr, c, &outbox, peer, None)
                 } else {
                     // `park` drives the handler: it may only suspend on runtime-agnostic
                     // tokio::sync locks (DB / PV / ACF), Ready on the first
@@ -1863,31 +1832,21 @@ fn handle_client_blocking(
                             || hdr.cmmd == CA_PROTO_WRITE
                             || hdr.cmmd == CA_PROTO_WRITE_NOTIFY
                         {
-                            start_reply_owner(&hdr, &mut c.state, &outbox, &delivery);
+                            start_reply_owner(&hdr, c, &outbox, &delivery);
                             let head = match resume {
-                                Some(put) => park.block_on(resume_write(
-                                    &hdr, &payload, put, &c.state, &db, &outbox,
-                                )),
-                                None => park.block_on(serve_write_head(
-                                    &hdr, &payload, &c.state, &db, &outbox,
-                                )),
+                                Some(put) => park
+                                    .block_on(resume_write(&hdr, &payload, put, c, &db, &outbox)),
+                                None => {
+                                    park.block_on(serve_write_head(&hdr, &payload, c, &db, &outbox))
+                                }
                             };
                             match head {
-                                Ok(outcome) => {
-                                    finish_write(outcome, &mut c.state, &outbox, &delivery)
-                                }
+                                Ok(outcome) => finish_write(outcome, c, &outbox, &delivery),
                                 Err(e) => break Err(e),
                             }
                         } else {
                             match park.block_on(dispatch_message(
-                                &hdr,
-                                &payload,
-                                &mut c.state,
-                                &db,
-                                &outbox,
-                                peer,
-                                None,
-                                delivery,
+                                &hdr, &payload, c, &db, &outbox, peer, None, delivery,
                             )) {
                                 Ok(dispatched) => dispatched,
                                 Err(e) => break Err(e),
@@ -1896,7 +1855,7 @@ fn handle_client_blocking(
                         match dispatched {
                             Dispatched::Done => break Ok(()),
                             Dispatched::Postponed(blocked) => {
-                                let _ = drain_outbox_locked(&send_lock, &mut c.drain);
+                                let _ = send_staged(&send_lock);
                                 postponed = Some(blocked);
                             }
                         }
@@ -1906,8 +1865,7 @@ fn handle_client_blocking(
                     // Ship anything an earlier handler in this burst (or this
                     // handler's own error frame) queued, then end the circuit
                     // (C RSRV_ERROR).
-                    let c = &mut *guard;
-                    let _ = drain_outbox_locked(&send_lock, &mut c.drain);
+                    let _ = send_staged(&send_lock);
                     print_forcing_disconnect(peer);
                     return Err(e);
                 }
@@ -1923,9 +1881,7 @@ fn handle_client_blocking(
 
     // Every exit path cancels the circuit's subscriptions before its event
     // task is told to exit, C `destroy_tcp_client` (`caservertask.c:1221-1226`).
-    lock_client(&client, &park)
-        .state
-        .cancel_all_subscriptions(peer, None);
+    lock_client(&client, &park).cancel_all_subscriptions(peer, None);
     // Dropping the control sender ends `run_event_task`; join so the event
     // worker is finished with this client before its set can be handed to
     // another (C `db_close_events` + `event_task` exit). The pool would not
@@ -2926,8 +2882,12 @@ mod tests {
     fn a_stop_behind_a_full_backlog_returns_while_the_loop_is_busy() {
         use fact_budget::FACT_BUDGET;
 
-        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", seed_db(&[])).unwrap());
-        let addr = server.local_addr().unwrap();
+        // std's backlog of 128, which these clients can fill.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stats = Arc::new(ServerStats::default());
+        let server = BlockingCaServer::from_listener(listener, seed_db(&[]), stats).unwrap();
+        let server = Arc::new(server);
         // Up to the first connect the full backlog leaves unanswered.
         let waiting: Vec<TcpStream> = std::iter::from_fn(|| {
             // absence-window: a full backlog drops the SYN, so no reply can
@@ -3061,7 +3021,7 @@ mod tests {
     fn a_panicking_client_still_returns_its_slot() {
         let stats = Arc::new(ServerStats::default());
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _slot = ClientSlot::take(stats.clone());
+            let _slot = ClientSlot::take(stats.clone(), ([127, 0, 0, 1], 5064).into());
             assert_eq!(stats.active_clients(), 1);
             panic!("client thread blew up");
         }));
@@ -3513,6 +3473,33 @@ mod tests {
         accept.join().unwrap().unwrap();
     }
 
+    /// The error a circuit is torn down with reaches the client before the end
+    /// of the stream does.
+    #[test]
+    fn a_misaligned_message_is_told_why_before_the_socket_closes() {
+        let db = seed_db(&[("BLK:MA", EpicsValue::Double(1.0))]);
+        let server = Arc::new(BlockingCaServer::bind("127.0.0.1:0", db).unwrap());
+        let addr = server.local_addr().unwrap();
+        let srv = server.clone();
+        let accept = thread::spawn(move || srv.serve());
+
+        let (mut c, _sid) = connected_client(addr, "BLK:MA");
+        let mut bad = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        bad.postsize = 5;
+        // Header only: a body the server left unread would reset the circuit.
+        c.write_all(&bad.to_bytes()).unwrap();
+
+        let err = read_until_cmmd(&mut c, crate::protocol::CA_PROTO_ERROR);
+        assert_eq!(
+            u32::from_be_bytes([err[12], err[13], err[14], err[15]]),
+            crate::protocol::ECA_INTERNAL
+        );
+        assert_eq!(c.read(&mut [0u8; 1]).expect("end of stream, no reset"), 0);
+
+        server.shutdown();
+        accept.join().unwrap().unwrap();
+    }
+
     /// The paired negative control: a declared body EXACTLY AT the ceiling is
     /// not refused, so the test above is proving a boundary and not merely
     /// "every extended header is rejected". With only the 24-byte header
@@ -3735,6 +3722,7 @@ mod tests {
         for (file, src) in [
             ("server/blocking.rs", include_str!("blocking.rs")),
             ("server/tcp.rs", include_str!("tcp.rs")),
+            ("server/introspection.rs", include_str!("introspection.rs")),
         ] {
             // One accept loop per file today. Counting rather than merely
             // checking presence is what makes this catch a *newly added*
@@ -3742,6 +3730,9 @@ mod tests {
             let loops = src.matches(concat!("self.listener.acc", "ept()")).count()
                 + src
                     .matches(concat!("res = listener.acc", "ept() => match res {"))
+                    .count()
+                + src
+                    .matches(concat!("match listener.acc", "ept().aw", "ait {"))
                     .count();
             let backoffs = src.matches(concat!("AcceptBack", "off::new()")).count();
             assert_eq!(
@@ -3870,7 +3861,7 @@ mod tests {
             src,
             &mut batch,
             &mut ready,
-            &mut Vec::new(),
+            &mut Deferred::new(Arc::default(), src.ip()),
         );
         if let Some(dg) = batch.shape_trailing() {
             ready.push(dg);
@@ -4034,6 +4025,77 @@ mod tests {
 
         run.stop();
         udp_thread.join().unwrap().unwrap();
+    }
+
+    /// The blocking driver's server for [`udp::waiting_search_tests`].
+    fn serve_searches(
+        db: Arc<PvDatabase>,
+        waiting: Arc<WaitingSearches>,
+    ) -> udp::waiting_search_tests::Served {
+        let resp = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let target = resp.local_addr().unwrap();
+        let run = Arc::new(RunControl {
+            waiting,
+            ..RunControl::running()
+        });
+        let server = BlockingCaServer::with_run(
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap(),
+            db.clone(),
+            Arc::default(),
+            ServerCaps::from_env(),
+            run.clone(),
+        )
+        .unwrap();
+        let circuits = server.local_addr().unwrap();
+        let accept = thread::spawn(move || server.serve());
+        let ctl = run.clone();
+        let udp_thread = thread::spawn(move || {
+            handle_udp_search_blocking(&resp, &resp, "CAS-UDP", &[], db, 5064, &ctl)
+        });
+        udp::waiting_search_tests::Served {
+            target,
+            circuits,
+            stop: Box::new(move || {
+                run.stop();
+                udp_thread.join().unwrap().unwrap();
+                accept.join().unwrap().unwrap();
+            }),
+        }
+    }
+
+    #[test]
+    fn a_full_blocking_responder_drops_a_hosts_search() {
+        udp::waiting_search_tests::a_full_server_drops_a_hosts_search(serve_searches);
+    }
+
+    #[test]
+    fn ten_thousand_names_of_a_client_wait_at_a_blocking_responder() {
+        udp::waiting_search_tests::ten_thousand_names_of_a_client_wait(serve_searches);
+    }
+
+    #[test]
+    fn a_repeated_search_joins_the_one_that_waits_at_a_blocking_responder() {
+        udp::waiting_search_tests::a_repeated_search_joins_the_one_that_waits(serve_searches);
+    }
+
+    #[test]
+    fn a_hung_lookup_is_given_up_at_a_blocking_responder() {
+        udp::waiting_search_tests::a_hung_lookup_is_given_up(serve_searches);
+    }
+
+    #[test]
+    fn a_blocking_responder_stopped_while_full_ends_every_lookup() {
+        udp::waiting_search_tests::a_stop_while_full_ends_every_lookup(serve_searches);
+    }
+
+    #[test]
+    fn a_blocking_circuits_search_without_room_is_unanswered() {
+        udp::waiting_search_tests::a_circuits_search_without_room_is_unanswered(serve_searches);
+    }
+
+    #[test]
+    fn a_blocking_circuits_hung_lookup_is_given_up() {
+        udp::waiting_search_tests::a_circuits_hung_lookup_is_given_up(serve_searches);
     }
 
     /// No `ParkToken` is taken under a runtime, so a responder started inside
@@ -4260,7 +4322,7 @@ mod tests {
                 client_addr,
                 &mut batch,
                 &mut ready,
-                &mut Vec::new(),
+                &mut Deferred::new(Arc::default(), client_addr.ip()),
             );
             udp::parse_search_datagram(
                 &dg2,
@@ -4269,7 +4331,7 @@ mod tests {
                 client_addr,
                 &mut batch,
                 &mut ready,
-                &mut Vec::new(),
+                &mut Deferred::new(Arc::default(), client_addr.ip()),
             );
             assert!(
                 ready.is_empty(),
@@ -5256,7 +5318,9 @@ mod tests {
             drain_one_event_add(&mut drain)
         };
         let initial = next_frame();
-        simple_pv(&db, "REF:MON").set(EpicsValue::Double(update));
+        simple_pv(&db, "REF:MON")
+            .set(EpicsValue::Double(update))
+            .expect("a value of the PV's type");
         let update_frame = next_frame();
         (initial, update_frame)
     }
@@ -5288,7 +5352,8 @@ mod tests {
 
         // db_post_events: the event thread delivers the update over the socket.
         let pv = simple_pv(&db, "BLK:MON");
-        pv.set(EpicsValue::Double(99.0));
+        pv.set(EpicsValue::Double(99.0))
+            .expect("a value of the PV's type");
         let update = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
         assert_eq!(monitor_reply_value(&update), 99.0, "posted monitor update");
 
@@ -5339,10 +5404,12 @@ mod tests {
         let initial = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
         assert_eq!(get_fail(&initial), (16, vec![0, 0, 0, 0, 0, 152]));
         let pv = simple_pv(&db, "BLK:GF");
-        pv.set(EpicsValue::String("def".into()));
+        pv.set(EpicsValue::String("def".into()))
+            .expect("a value of the PV's type");
         let update = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
         assert_eq!(get_fail(&update), (16, vec![0, 0, 0, 0, 0, 152]));
-        pv.set(EpicsValue::String("1.5".into()));
+        pv.set(EpicsValue::String("1.5".into()))
+            .expect("a value of the PV's type");
         let value = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
         assert_eq!(&value[6..12], &[0, 1, 0, 0, 0, 1]);
         assert_eq!(monitor_reply_value(&value), 1.5);
@@ -5466,7 +5533,8 @@ mod tests {
 
         // Post an update while flow control is on: it must be held, not sent.
         let pv = simple_pv(&db, "BLK:GATE");
-        pv.set(EpicsValue::Double(2.0));
+        pv.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
 
         // A second READ_NOTIFY barrier: the dispatch thread has now cycled past
         // the post. Under EVENTS_OFF the ONLY frame that may follow is this
@@ -5526,7 +5594,8 @@ mod tests {
             c.write_all(&event_add_double_frame(sid, 0x01)).unwrap();
             let _ = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD); // initial
             let pv = simple_pv(&db, "BLK:LEAK");
-            pv.set(EpicsValue::Double(8.0));
+            pv.set(EpicsValue::Double(8.0))
+                .expect("a value of the PV's type");
             let upd = read_until_cmmd(&mut c, CA_PROTO_EVENT_ADD);
             assert_eq!(monitor_reply_value(&upd), 8.0);
             // Drop `c`: the client thread's read loop exits; its teardown
@@ -5566,7 +5635,8 @@ mod tests {
             "second subscriber sees the current value"
         );
         let pv2 = simple_pv(&db, "BLK:LEAK");
-        pv2.set(EpicsValue::Double(9.0));
+        pv2.set(EpicsValue::Double(9.0))
+            .expect("a value of the PV's type");
         let upd2 = read_until_cmmd(&mut c2, CA_PROTO_EVENT_ADD);
         assert_eq!(monitor_reply_value(&upd2), 9.0);
         drop(c2);
@@ -6933,7 +7003,8 @@ mod tests {
         );
 
         // And no update may reach the wire for the cleared channel.
-        pv.set(EpicsValue::Double(2.0));
+        pv.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
         c.set_read_timeout(Some(Duration::from_millis(400)))
             .unwrap();
         let mut probe = [0u8; 1];

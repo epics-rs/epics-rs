@@ -806,33 +806,35 @@ mod tests {
     #[test]
     fn a_callers_panic_waits_for_its_helpers() {
         use std::sync::atomic::{AtomicU8, Ordering};
-        // 0 no helper yet, 1 a helper inside, 2 that helper done.
-        let helper = AtomicU8::new(0);
+        // 0 no helper yet, 1 a helper inside, 2 the caller too, 3 that helper
+        // done.
+        let step = AtomicU8::new(0);
         let r = std::panic::catch_unwind(|| {
             super::map_indices(64, |_| {
                 if rayon::current_thread_index().is_some() {
-                    if helper
+                    let first = step
                         .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        std::thread::sleep(std::time::Duration::from_millis(20));
-                        helper.store(2, Ordering::SeqCst);
-                    }
-                    // Each helper holds its one index till then, so the
-                    // caller, which spawns them all first, still gets one.
-                    while helper.load(Ordering::SeqCst) != 2 {
+                        .is_ok();
+                    // Fewer helpers than indices: with one held by each, one
+                    // is left for the caller however late it comes.
+                    while step.load(Ordering::SeqCst) < 2 {
                         std::thread::yield_now();
+                    }
+                    if first {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        step.store(3, Ordering::SeqCst);
                     }
                     return;
                 }
-                while helper.load(Ordering::SeqCst) == 0 {
+                while step.load(Ordering::SeqCst) == 0 {
                     std::thread::yield_now();
                 }
+                step.store(2, Ordering::SeqCst);
                 panic!("caller");
             })
         });
         assert!(r.is_err());
-        assert_eq!(helper.load(Ordering::SeqCst), 2);
+        assert_eq!(step.load(Ordering::SeqCst), 3);
     }
 
     /// Every worker of a pinned pool runs on the domain's CPUs.

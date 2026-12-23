@@ -211,7 +211,9 @@ fn array_into(dbr: DbFieldType, value: EpicsValue, dest: ReadDest<'_>) -> Conver
 /// (`dbCa.c:478-496`): `ntoget` elements through `aConvert`, whose status is
 /// ignored, so a channel the request cannot convert still reads. `dbGet`'s
 /// one-element scalar convert has no place here, so a string read as
-/// `DBR_ENUM` converts as an array does.
+/// `DBR_ENUM` converts as an array does. A byte array stays an array at one
+/// element, which the wire delivers as a scalar: a letter, not a number, to
+/// the long string records.
 fn ca_array_read(
     dbr: DbFieldType,
     n_request: usize,
@@ -224,6 +226,8 @@ fn ca_array_read(
         value = element_0(value)?;
     }
     match array_into(dbr, value, dest) {
+        Ok(EpicsValue::Char(b)) => Some(EpicsValue::CharArray([b].as_slice().into())),
+        Ok(EpicsValue::UChar(b)) => Some(EpicsValue::UCharArray([b].as_slice().into())),
         Ok(v) => Some(v),
         Err(left) => left.map(|left| *left),
     }
@@ -955,22 +959,6 @@ impl ProcessTargetGate {
     }
 }
 
-/// One selected `seq` link group — C `linkGrp { dly, dol, dov, lnk }`.
-#[derive(Clone, Debug)]
-pub(crate) struct SeqGroup {
-    /// The group's index, 0..F.
-    pub idx: usize,
-    /// DOLn's parse, from the record's link cache.
-    pub dol: Arc<crate::server::record::ParsedLink>,
-    /// LNKn's parse, from the record's link cache.
-    pub lnk: Arc<crate::server::record::ParsedLink>,
-    /// DLYn per-group delay in seconds.
-    pub dly: f64,
-    /// DOn value-storage field (`linkGrp.dov`) — used when DOLn is
-    /// an empty/constant link.
-    pub dov: f64,
-}
-
 /// Typed multi-output payload — replaces the legacy `\0`-packed
 /// `Vec<String>` so a link string containing an embedded NUL can
 /// never mis-split (parity review 04-L3).
@@ -986,8 +974,10 @@ pub(crate) enum MultiOut {
     Fanout,
     /// dfanout — the parse of each selected output link (OUTA..OUTP).
     Dfanout(SelectedLinks),
-    /// seq — the selected link groups, in selection order.
-    Seq(Vec<SeqGroup>),
+    /// seq — each selected group (DLYn, DOLn, DOn, LNKn) is read when its turn
+    /// comes, through the `linkGrp` pointer `seqRecord.c` keeps in
+    /// `pcb->grps[]`: a put during a delay counts.
+    Seq,
 }
 
 /// The cached parse of each link a SELM selection picked, by link index; the
@@ -1000,8 +990,32 @@ impl MultiOut {
         match self {
             MultiOut::Fanout => LNK_LINK_FIELDS.len(),
             MultiOut::Dfanout(v) => v.len(),
-            MultiOut::Seq(_) => LNK_LINK_FIELDS.len(),
+            MultiOut::Seq => LNK_LINK_FIELDS.len(),
         }
+    }
+}
+
+/// DLYn and DOn of a `seq`'s group `i`, as they stand.
+fn seq_group_dly_dov(instance: &RecordInstance, i: usize) -> (f64, f64) {
+    const DLY_FIELDS: [&str; 16] = [
+        "DLY0", "DLY1", "DLY2", "DLY3", "DLY4", "DLY5", "DLY6", "DLY7", "DLY8", "DLY9", "DLYA",
+        "DLYB", "DLYC", "DLYD", "DLYE", "DLYF",
+    ];
+    let by_name = |field| {
+        let value = instance.record.get_field(field);
+        value.and_then(|v| v.to_f64()).unwrap_or(0.0)
+    };
+    instance
+        .record
+        .seq_group_cells(i)
+        .unwrap_or_else(|| (by_name(DLY_FIELDS[i]), by_name(SEQ_DO_FIELDS[i])))
+}
+
+/// How long `processNextLink` waits before group `i` (`seqRecord.c:210-215`).
+fn seq_group_delay(instance: &RecordInstance, i: usize) -> std::time::Duration {
+    match seq_group_dly_dov(instance, i).0 {
+        dly if dly > 0.0 => crate::runtime::time::duration_from_secs(dly),
+        _ => std::time::Duration::ZERO,
     }
 }
 
@@ -1455,7 +1469,7 @@ impl PvDatabase {
                     DbLinkAnswer::External => None,
                 };
                 TargetValue::NoRecord(
-                    self.simple_pv_bytes(&local_name(&target.record, &target.field))
+                    self.db_link_simple_pv(db)
                         .map(|pv| simple_pv_read(chain.as_deref(), &pv)),
                 )
             }
@@ -1592,6 +1606,14 @@ impl PvDatabase {
         if db.target_is_val() {
             return None;
         }
+        self.db_link_simple_pv(db)
+    }
+
+    /// The simple PV with the name `db` spells.
+    pub(super) fn db_link_simple_pv(
+        &self,
+        db: &crate::server::record::DbLink,
+    ) -> Option<Arc<crate::server::pv::ProcessVariable>> {
         let target = db.target();
         self.simple_pv_bytes(&local_name(&target.record, &target.field))
     }
@@ -2673,9 +2695,7 @@ impl PvDatabase {
                             self.db_link_answer(db),
                             DbLinkAnswer::Local(_) | DbLinkAnswer::Shadowed { .. }
                         ),
-                        LinkTarget::LocalNotRecord => self
-                            .simple_pv_bytes(&local_name(&target.record, &target.field))
-                            .is_some(),
+                        LinkTarget::LocalNotRecord => self.db_link_simple_pv(db).is_some(),
                         LinkTarget::External => false,
                     }
                 }
@@ -4224,10 +4244,7 @@ impl PvDatabase {
         let mut tail = super::field_io::PutTail::default();
         let failed = match shadow {
             // `put_pv_body`'s simple-PV arm, with the PV already settled.
-            Some(pv) => {
-                pv.set(src.into_value());
-                false
-            }
+            Some(pv) => pv.put(src.into_value()).is_err(),
             None => {
                 let mut chain = super::field_io::PutChain::root(&mut *out.visited);
                 let put = self.put_pv_body(&local_pv_name(target), src.into_value(), &mut chain);
@@ -5694,37 +5711,8 @@ impl PvDatabase {
                     let seln = Self::field_u16(&instance, "SELN");
                     let offs = Self::field_i16(&instance, "OFFS");
                     let shft = Self::field_i16(&instance, "SHFT");
-                    // C parity (seqRecord.c:86): 16 link groups 0..F,
-                    // each DOLn / DOn (value storage) / DLYn / LNKn.
-                    let dly_names = [
-                        "DLY0", "DLY1", "DLY2", "DLY3", "DLY4", "DLY5", "DLY6", "DLY7", "DLY8",
-                        "DLY9", "DLYA", "DLYB", "DLYC", "DLYD", "DLYE", "DLYF",
-                    ];
                     let sel = select_link_indices_ex(SelmKind::FanoutSeq, selm, seln, offs, shft);
-                    let by_name = |field| {
-                        instance
-                            .record
-                            .get_field(field)
-                            .and_then(|v| v.to_f64())
-                            .unwrap_or(0.0)
-                    };
-                    let groups: Vec<SeqGroup> = sel
-                        .indices()
-                        .map(|i| {
-                            let (dly, dov) =
-                                instance.record.seq_group_cells(i).unwrap_or_else(|| {
-                                    (by_name(dly_names[i]), by_name(SEQ_DO_FIELDS[i]))
-                                });
-                            SeqGroup {
-                                idx: i,
-                                dol: instance.dol_row_link(i).clone(),
-                                lnk: instance.out_row_link(i).clone(),
-                                dly,
-                                dov,
-                            }
-                        })
-                        .collect();
-                    Some((sel, MultiOut::Seq(groups), None))
+                    Some((sel, MultiOut::Seq, None))
                 }
                 _ => None,
             }
@@ -5860,7 +5848,7 @@ impl PvDatabase {
                     val.release();
                 }
             }
-            MultiOut::Seq(groups) => {
+            MultiOut::Seq => {
                 // C `dbLinkIsConstant` is true for empty and numeric-literal
                 // links; a real link is a DB/CA/PVA PV reference.
                 // C `seqRecord.c:182-189`: a group is processed iff its LNKn
@@ -5870,8 +5858,15 @@ impl PvDatabase {
                 // it, even though nothing is driven. C builds this list into
                 // `pcb->grps[]` inside `process()` (`seqRecord.c:182-193`); the
                 // callback chain then walks it by `pcb->index`.
-                let mut active = groups;
-                active.retain(|g| Self::seq_link_is_real(&g.lnk) || Self::seq_link_is_real(&g.dol));
+                let active: Vec<usize> = {
+                    let instance = rec.read();
+                    indices
+                        .filter(|&i| {
+                            Self::seq_link_is_real(instance.out_row_link(i))
+                                || Self::seq_link_is_real(instance.dol_row_link(i))
+                        })
+                        .collect()
+                };
                 // C `seqRecord.c:189-196`: an empty group list is the ONLY
                 // synchronous exit — `if (!i) return asyncFinish(prec)`. With
                 // one or more groups, `process` sets `prec->pact = TRUE`
@@ -5898,27 +5893,21 @@ impl PvDatabase {
                 // `process()` — "Set callback from PRIO",
                 // `callbackSetPriority(prec->prio, &pcb->callback)` — so the
                 // band is taken here, under the same write lock that sets PACT.
-                if !active.is_empty() {
+                if let Some(&group) = active.first() {
                     let rec_name = RecordName::from(name);
-                    let prio = {
+                    let (prio, first) = {
                         let instance = rec.write();
                         instance.enter_pact();
-                        instance.common.callback_priority()
+                        (
+                            instance.common.callback_priority(),
+                            seq_group_delay(&instance, group),
+                        )
                     };
                     let db = self.clone();
                     let rec = Arc::clone(rec.unframed());
-                    let group_delay = |dly: f64| {
-                        if dly > 0.0 {
-                            crate::runtime::time::duration_from_secs(dly)
-                        } else {
-                            std::time::Duration::ZERO
-                        }
-                    };
-                    let first = group_delay(active[0].dly);
                     let walk = move || async move {
-                        let last = active.len() - 1;
-                        for (index, grp) in active.iter().enumerate() {
-                            let delay = group_delay(grp.dly);
+                        let mut delay = first;
+                        for (index, &group) in active.iter().enumerate() {
                             // The spawn is the first group's request; a later
                             // one's is `processNextLink`'s choice again.
                             if index > 0 {
@@ -5937,10 +5926,14 @@ impl PvDatabase {
                             // seq is claimed as `processTarget`'s source.
                             let mut visited = crate::server::database::ProcStack::new();
                             visited.claim(&rec);
-                            db.with_frame(&rec, |frame| {
-                                db.seq_group_step(frame, grp, &mut visited);
-                                if index == last {
-                                    let _ = db.complete_async_in(rec_name.clone(), frame);
+                            delay = db.with_frame(&rec, |frame| {
+                                db.seq_group_step(frame, group, &mut visited);
+                                match active.get(index + 1) {
+                                    Some(&next) => seq_group_delay(&frame.read(), next),
+                                    None => {
+                                        let _ = db.complete_async_in(rec_name.clone(), frame);
+                                        std::time::Duration::ZERO
+                                    }
                                 }
                             });
                         }
@@ -6004,22 +5997,26 @@ impl PvDatabase {
     /// `dbPutLink` reads `psrce->nsta/nsev` at put time (`dbDbLink.c:382-383`)
     /// — so a group whose LNKn put failed propagates that LINK_ALARM into the
     /// NEXT group's target.
-    fn seq_group_step(&self, rec: InFrame<'_>, grp: &SeqGroup, visited: &mut ProcStack) {
-        let idx = grp.idx;
-        let lnk_real = Self::seq_link_is_real(&grp.lnk);
-        let dol_real = Self::seq_link_is_real(&grp.dol);
+    fn seq_group_step(&self, rec: InFrame<'_>, idx: usize, visited: &mut ProcStack) {
+        let (dol, dov) = {
+            let instance = rec.read();
+            (
+                Arc::clone(instance.dol_row_link(idx)),
+                seq_group_dly_dov(&instance, idx).1,
+            )
+        };
         // C `seqRecord.c:259` `dbGetLink(&dol, DBR_DOUBLE, &dov)`: read DOLn
         // into the DOn value field. A constant/empty DOL — or a failed read —
         // leaves DOn at its previous value. Through the read owner, so a dead
         // DOLn raises `setLinkAlarm` (LINK/INVALID, AMSG `field DOL0`) on the
         // seq itself the way every other `dbGetLink` in the port does.
-        let new_dov = if dol_real {
-            self.db_get_link_in(rec, DOL_LINK_FIELDS[idx], &grp.dol, visited)
+        let new_dov = if Self::seq_link_is_real(&dol) {
+            self.db_get_link_in(rec, DOL_LINK_FIELDS[idx], &dol, visited)
                 .value()
                 .and_then(|v| v.to_f64())
-                .unwrap_or(grp.dov)
+                .unwrap_or(dov)
         } else {
-            grp.dov
+            dov
         };
         // C `seqRecord.c:261` `recGblGetTimeStamp(prec)`, between the DOLn
         // read and the LNKn put: `seq` restamps once PER GROUP, so a group
@@ -6038,17 +6035,21 @@ impl PvDatabase {
         // DB link or an external CA or `{pva:…}` link — C `dbPutLink` routes
         // both through the link set's `putValue` (dbLink.c:432-446). Only a
         // real LNK does anything; a constant LNK is a no-op.
-        if lnk_real {
-            let (src_putf, src_notify) = {
-                let guard = rec.read();
-                (guard.common.putf, guard.notify.clone())
-            };
+        let (lnk, src_putf, src_notify) = {
+            let guard = rec.read();
+            (
+                Arc::clone(guard.out_row_link(idx)),
+                guard.common.putf,
+                guard.notify.clone(),
+            )
+        };
+        if Self::seq_link_is_real(&lnk) {
             // Through the put owner: a failed LNKn `dbPutLink` raises the seq
             // record's LINK_ALARM/INVALID from inside the put (C
             // `dbLink.c:442-444`). seq's `process()` returns 0.
             let _ = self.write_out_link_value(
                 rec,
-                Arc::clone(&grp.lnk),
+                lnk,
                 super::PutSrc::Owned(EpicsValue::Double(new_dov)),
                 OutLinkSrc {
                     putf: src_putf,
@@ -6062,7 +6063,7 @@ impl PvDatabase {
         // monitor only when it changed against `odov`, the value this group
         // started with. The field already holds that value, so an unchanged
         // DOn is neither written nor posted.
-        if new_dov != grp.dov {
+        if new_dov != dov {
             let field = SEQ_DO_FIELDS[idx];
             let mut inst = rec.write();
             if inst
@@ -9035,9 +9036,9 @@ mod a_dropped_link_takes_no_late_open {
         assert!(db.process_record("N").await.is_ok());
     }
 
-    /// A `.TIME` TSEL to a simple PV that spells it is a DB link with no
-    /// record to take a stamp from, so no CA lset is asked; one to a name
-    /// nothing here serves is a CA link, stamped by its lset.
+    /// A `.TIME` TSEL to a simple PV is a DB link and takes that PV's time, so
+    /// no CA lset is asked; one to a name nothing here serves is a CA link,
+    /// stamped by its lset. Neither has a tag to lend.
     #[epics_macros_rs::epics_test]
     async fn a_tsel_to_a_simple_pv_asks_no_ca_lset_for_its_stamp() {
         struct Stamps;
@@ -9054,16 +9055,21 @@ mod a_dropped_link_takes_no_late_open {
             }
         }
         let db = Arc::new(PvDatabase::new());
-        db.add_pv("SP:X.TIME", EpicsValue::Double(1.0))
-            .await
-            .unwrap();
+        db.add_pv("SP:X", EpicsValue::Double(1.0)).await.unwrap();
+        let own = crate::types::WallTime::from_unix(1_100_000_000, 5);
+        let mut posted = crate::server::snapshot::Snapshot::new(EpicsValue::Double(2.0), 0, 0, own);
+        posted.user_tag = 9;
+        let pv = db.find_pv("SP:X").unwrap();
+        pv.set_snapshot(posted).unwrap();
         db.register_link_set("ca", Arc::new(Stamps)).await;
         db.ca_link_init();
         crate::server::ioc_builder::IocBuilder::new()
             .with_database(db.clone())
             .db_string(
                 r#"record(ai, "R1") {field(TSEL, "SP:X.TIME")}
-                   record(ai, "R2") {field(TSEL, "OTHER.TIME")}"#,
+                   record(ai, "R2") {field(TSEL, "OTHER.TIME")}
+                   record(ai, "INP") {field(INP, "SP:X") field(TSE, "-2")}
+                   record(ai, "SIOL") {field(SIOL, "SP:X") field(SIMM, "1") field(TSE, "-2")}"#,
                 &HashMap::new(),
             )
             .unwrap()
@@ -9072,11 +9078,19 @@ mod a_dropped_link_takes_no_late_open {
             .unwrap();
         crate::server::ioc_app::init_links(&db).await;
         db.process_cp_links_on_connect().await;
-        for rec in ["R1", "R2"] {
+        for rec in ["R1", "R2", "INP", "SIOL"] {
             let _ = db.process_record(rec).await;
         }
-        assert_eq!(db.get_pv("R1.UTAG").unwrap(), EpicsValue::UInt64(0));
-        assert_eq!(db.get_pv("R2.UTAG").unwrap(), EpicsValue::UInt64(7));
+        let stamp = |rec: &str| {
+            let rec = db.get_record(rec).unwrap();
+            let c = &rec.read().common;
+            (c.time, c.utag)
+        };
+        let theirs = crate::types::WallTime::from_unix(1_000_000_000, 0);
+        for rec in ["R1", "INP", "SIOL"] {
+            assert_eq!(stamp(rec), (own, 0), "{rec}");
+        }
+        assert_eq!(stamp("R2"), (theirs, 0));
     }
 
     /// A simple PV spelling `REC.FLD` serves a DB link to that name with no

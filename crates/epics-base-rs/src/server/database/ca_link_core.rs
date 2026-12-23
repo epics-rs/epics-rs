@@ -64,7 +64,13 @@ impl LinkEventStore {
     /// One native-monitor event. Returns whether it adds `CA_DBPROCESS`: a
     /// native ENUM event does not while a string monitor exists
     /// (`dbCa.c:932-933`).
-    pub fn note_native(&self, snapshot: Snapshot, native_count: u32, string_wanted: bool) -> bool {
+    pub fn note_native(
+        &self,
+        mut snapshot: Snapshot,
+        native_count: u32,
+        string_wanted: bool,
+    ) -> bool {
+        snapshot.value = db_char(snapshot.value);
         let scan = !(matches!(snapshot.value, EpicsValue::Enum(_)) && string_wanted);
         // The stamp first, so a read that sees this value sees its stamp.
         self.stamp
@@ -99,6 +105,17 @@ impl LinkEventStore {
 
     pub fn stamp(&self) -> Option<LinkStamp> {
         self.stamp.load().as_deref().copied()
+    }
+}
+
+/// A `DBR_CHAR` element as a link reads it: `dbDBRoldToDBFnew` makes it the
+/// signed `DBF_CHAR` (`db_convert.h:48`, `dbCa.c:478`, `:494`), where a CA
+/// client's `dbr_char_t` is unsigned.
+fn db_char(value: EpicsValue) -> EpicsValue {
+    match value {
+        EpicsValue::UChar(b) => EpicsValue::Char(b),
+        EpicsValue::UCharArray(b) => EpicsValue::CharArray(b),
+        value => value,
     }
 }
 

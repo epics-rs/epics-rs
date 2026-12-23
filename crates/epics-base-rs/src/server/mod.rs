@@ -69,21 +69,30 @@ mod deferred_tail_owner_tests {
     //! `tokio::spawn` for `ReprocessAfter` — the exact opposite of the rule.
     //! The walk covers a new file the moment it exists.
 
-    /// The one source under `server/` that may name the ambient seam.
+    /// The sources under `server/` that may name the ambient seam.
     ///
-    /// `autosave/manager.rs`'s tasks are not on the record-processing chain:
-    /// all four save strategies are `interval` pollers started from
-    /// `IocApplication::run`, on its runtime, none of them reached from a
-    /// record callback.
+    /// `autosave/manager.rs`'s task is not on the record-processing chain: its
+    /// delays are awaited on the `save_restore` thread, which enters no
+    /// runtime, and no record callback reaches them.
+    ///
+    /// `shutdown_signal.rs`'s delay must be tokio's: only that timer fires
+    /// after tokio has told every listener of a signal.
     ///
     /// `event_queue.rs` used to need a line here too. It no longer does: its
     /// seam uses are inside its test module, which the slicer drops, so the
     /// walk clears it without a waiver. One fewer hand-written claim to trust.
-    const EXEMPT: &[(&str, &str)] = &[(
-        "src/server/autosave/manager.rs",
-        "off the record-processing chain; its interval pollers run on \
-         IocApplication::run's runtime",
-    )];
+    const EXEMPT: &[(&str, &str)] = &[
+        (
+            "src/server/autosave/manager.rs",
+            "off the record-processing chain; its delays are awaited on the \
+             save_restore thread, which enters no runtime",
+        ),
+        (
+            "src/server/shutdown_signal.rs",
+            "a server's run awaits its delay on the caller's runtime; no \
+             record processing reaches it",
+        ),
+    ];
 
     #[test]
     fn a_deferred_record_tail_never_uses_the_ambient_seam() {

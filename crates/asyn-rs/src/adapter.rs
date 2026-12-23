@@ -2179,7 +2179,7 @@ impl WriteReadSource {
     /// failed `dbGet`. `own` is the record the caller holds.
     fn command(&self, own: Option<OwnRecord<'_>>) -> Option<Vec<u8>> {
         let raw = self.db.get()?.get_dbr_string(&self.pv, own)?;
-        let mut cmd = crate::asyn_record::translate_escape(&raw.as_str_lossy());
+        let mut cmd = crate::asyn_record::translate_escape(raw.as_bytes());
         if let Some(nul) = cmd.iter().position(|&b| b == 0) {
             cmd.truncate(nul);
         }
@@ -3130,7 +3130,7 @@ impl AsynDeviceSupport {
     /// dset with different semantics; routing here to `OctetWriteBinary` would
     /// wrongly strip the terminator.)
     fn binary_write_op(&self, record: &dyn Record, val: &EpicsValue) -> Option<RequestOp> {
-        let EpicsValue::CharArray(data) = val else {
+        let (EpicsValue::CharArray(data) | EpicsValue::UCharArray(data)) = val else {
             // Not a CHAR waveform value (not expected for this dset): fall back to
             // the text path rather than silently dropping the write.
             return self.write_op(val);
@@ -3194,7 +3194,9 @@ impl AsynDeviceSupport {
                 Some(RequestOp::Float64Write { value: *v as f64 })
             }
             ("asynOctet", EpicsValue::String(s)) => Some(self.text_octet_write(s.as_bytes())),
-            ("asynOctet", EpicsValue::CharArray(data)) => Some(self.text_octet_write(data)),
+            ("asynOctet", EpicsValue::CharArray(data) | EpicsValue::UCharArray(data)) => {
+                Some(self.text_octet_write(data))
+            }
             // Coerce numeric types to octet (e.g. longout writing to NDArrayPort
             // string param). C's devAsynOctet takes no numeric record, so a
             // float is C `%g`.
@@ -11221,7 +11223,7 @@ mod tests {
         assert_eq!(tag.downcast_ref::<String>().unwrap(), "INT16");
     }
 
-    // RTEMS-EXEC-MODEL-ALLOW(20): the file-level marker's sites resume
+    // RTEMS-EXEC-MODEL-ALLOW(21): the file-level marker's sites resume
     // here; checked as it says.
     /// R11-48. C device support calls `drvUser->create` only when the port
     /// registered asynDrvUser **and** the record named a userParam
@@ -13707,6 +13709,40 @@ mod tests {
             vec![vec![0x01, 0x00, 0x02]],
             "binary write must send the full NORD bytes, interior NUL included"
         );
+    }
+
+    /// `initWfWrite` takes an FTVL of CHAR or UCHAR and writes `bptr` for
+    /// either (devAsynOctet.c:312, `callbackWfWrite`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_octet_write_sends_a_uchar_waveform_s_bytes() {
+        use epics_base_rs::server::ioc_app::DeviceSupportContext;
+        use epics_base_rs::server::records::waveform::WaveformRecord;
+        use epics_base_rs::types::DbFieldType;
+
+        let (handle, writes) = spawn_binary_write_port("uchar_wf");
+        crate::asyn_record::register_port("uchar_wf", handle, &crate::registry::open_owner())
+            .unwrap();
+        for (dtyp, sent) in [
+            ("asynOctetWrite", b"\x80A".as_slice()),
+            ("asynOctetWriteBinary", b"\x80A\0B".as_slice()),
+        ] {
+            for ftvl in [DbFieldType::Char, DbFieldType::UChar] {
+                let mut dev = universal_asyn_factory(&DeviceSupportContext {
+                    record_type: "waveform",
+                    dtyp,
+                    inp: "@asyn(uchar_wf,0)REG",
+                    out: "",
+                })
+                .expect("factory builds the device");
+                let mut rec = WaveformRecord::new(64, ftvl);
+                rec.put_field("VAL", EpicsValue::UCharArray(b"\x80A\0B".to_vec().into()))
+                    .unwrap();
+                dev.init(&mut rec).unwrap();
+                dev.read(&mut rec).unwrap();
+                assert_eq!(*writes.lock().unwrap(), [sent], "{dtyp} {ftvl:?}");
+                writes.lock().unwrap().clear();
+            }
+        }
     }
 
     /// An octet OUTPUT record keeps its .db VAL through init: C devAsynOctet

@@ -26,6 +26,10 @@
 //! answered before the CLEAR_CHANNEL reply or not at all, since that reply
 //! also waits for `db_flush_extra_labor_event` (`:1906`).
 //!
+//! A client that leaves while its put-callback is still QUEUED writes nothing,
+//! ever: `dbNotifyCancel` takes it off the restart list (`dbNotify.c:400-410`)
+//! and the next one in line gets the record.
+//!
 //! Both receive loops are driven, because each hands the completion to a
 //! different owner — the async loop to the circuit's write-notify queue, the
 //! blocking driver to its event thread — and the release rides on that owner
@@ -38,24 +42,28 @@ use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::records::busy::BusyRecord;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 use epics_ca_rs::protocol::{
     CA_MINOR_VERSION, CA_PROTO_CLEAR_CHANNEL, CA_PROTO_CREATE_CHAN, CA_PROTO_ECHO,
     CA_PROTO_VERSION, CA_PROTO_WRITE, CA_PROTO_WRITE_NOTIFY, CaHeader,
 };
 #[cfg(tokio_backend)]
 use epics_ca_rs::server::CaServer;
+use epics_ca_rs::server::ServerStats;
 use epics_ca_rs::server::blocking::BlockingCaServer;
 
 const PV: &str = "CANCEL:BUSY";
 const DBR_DOUBLE: u16 = 6;
 const IOID_A: u32 = 0x0000_1111;
 const IOID_B: u32 = 0x0000_2222;
+const IOID_C: u32 = 0x0000_3333;
 const RACE_ROUNDS: u32 = 400;
 /// Long enough that a completion which is coming at all has landed; the
 /// failing shape never completes, so this is the whole cost of a red run.
@@ -219,9 +227,11 @@ fn val(db: &PvDatabase) -> Option<EpicsValue> {
     db.get_record(PV)?.read().record.get_field("VAL")
 }
 
+type Case = fn(SocketAddr, &PvDatabase, &ServerStats);
+
 /// Run `case` against the blocking driver. This is also the embedded path,
 /// and the only one an exec-backend run can see.
-fn on_blocking_server(case: fn(SocketAddr, &PvDatabase)) {
+fn on_blocking_server(case: Case) {
     let db = Arc::new(PvDatabase::new());
     epics_base_rs::runtime::task::block_on_sync(db.add_record(PV, Box::new(BusyRecord::default())))
         .expect("no async runtime on this thread")
@@ -232,7 +242,7 @@ fn on_blocking_server(case: fn(SocketAddr, &PvDatabase)) {
     let srv = server.clone();
     let accept = thread::spawn(move || srv.serve());
 
-    case(addr, &db);
+    case(addr, &db, &server.stats());
 
     server.shutdown();
     let _ = accept.join();
@@ -251,14 +261,24 @@ fn the_blocking_loop_frees_a_cleared_channels_put_callback() {
 }
 
 #[test]
+fn the_blocking_loop_never_writes_the_queued_put_callback_of_a_client_that_left() {
+    on_blocking_server(assert_a_queued_clients_leaving_writes_nothing);
+}
+
+#[test]
+fn the_blocking_loop_never_writes_a_cleared_channels_queued_put_callback() {
+    on_blocking_server(assert_a_queued_channels_clear_writes_nothing);
+}
+
+#[test]
 fn the_blocking_loop_answers_a_racing_clears_put_callback_first_or_never() {
     on_blocking_server(assert_racing_clear_is_answered_first_or_never);
 }
 
 /// Run `case` against the async server, served on `rt`.
 #[cfg(tokio_backend)]
-fn on_async_server(rt: tokio::runtime::Runtime, case: fn(SocketAddr, &PvDatabase)) {
-    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<(u16, Arc<PvDatabase>)>();
+fn on_async_server(rt: tokio::runtime::Runtime, case: Case) {
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
     let server_thread = thread::spawn(move || {
         rt.block_on(async move {
@@ -270,7 +290,7 @@ fn on_async_server(rt: tokio::runtime::Runtime, case: fn(SocketAddr, &PvDatabase
                 .await
                 .expect("build CA server");
             ready_tx
-                .send((server.tcp_port(), server.database().clone()))
+                .send((server.tcp_port(), server.database().clone(), server.stats()))
                 .expect("report tcp port");
             tokio::select! {
                 _ = server.run() => {}
@@ -279,9 +299,9 @@ fn on_async_server(rt: tokio::runtime::Runtime, case: fn(SocketAddr, &PvDatabase
         });
     });
 
-    let (port, db) = ready_rx.recv().expect("server reports its port");
+    let (port, db, stats) = ready_rx.recv().expect("server reports its port");
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    case(addr, &db);
+    case(addr, &db, &stats);
 
     let _ = stop_tx.send(());
     let _ = server_thread.join();
@@ -313,6 +333,28 @@ fn the_async_loop_frees_a_cleared_channels_put_callback() {
 
 #[cfg(tokio_backend)]
 #[test]
+fn the_async_loop_never_writes_the_queued_put_callback_of_a_client_that_left() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    on_async_server(rt, assert_a_queued_clients_leaving_writes_nothing);
+}
+
+#[cfg(tokio_backend)]
+#[test]
+fn the_async_loop_never_writes_a_cleared_channels_queued_put_callback() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("build runtime");
+    on_async_server(rt, assert_a_queued_channels_clear_writes_nothing);
+}
+
+#[cfg(tokio_backend)]
+#[test]
 fn the_async_loop_answers_a_racing_clears_put_callback_first_or_never() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -324,7 +366,7 @@ fn the_async_loop_answers_a_racing_clears_put_callback_first_or_never() {
 
 /// Two clients, one record: the second is queued when the first dies, and C
 /// hands it the record from the teardown itself.
-fn assert_queued_client_is_answered(addr: SocketAddr, db: &PvDatabase) {
+fn assert_queued_client_is_answered(addr: SocketAddr, db: &PvDatabase, _: &ServerStats) {
     // Client A takes the record to BUSY. Its callback is withheld by contract,
     // so A owns the record's notify slot from here on.
     let (mut a, sid_a) = Raw::open(addr, 0x1111);
@@ -361,7 +403,7 @@ fn assert_queued_client_is_answered(addr: SocketAddr, db: &PvDatabase) {
 /// As [`assert_queued_client_is_answered`], with A clearing the channel
 /// instead of dying: the clear cancels A's put-callback, so B gets the record,
 /// and A's ioid is answered neither before the clear's echo nor after.
-fn assert_clear_frees_the_put_callback(addr: SocketAddr, db: &PvDatabase) {
+fn assert_clear_frees_the_put_callback(addr: SocketAddr, db: &PvDatabase, _: &ServerStats) {
     let (mut a, sid_a) = Raw::open(addr, 0x1111);
     a.put_notify(sid_a, IOID_A, 1.0);
     let (mut b, sid_b) = Raw::open(addr, 0x2222);
@@ -392,11 +434,74 @@ fn assert_clear_frees_the_put_callback(addr: SocketAddr, db: &PvDatabase) {
     );
 }
 
+fn assert_a_queued_clients_leaving_writes_nothing(
+    addr: SocketAddr,
+    db: &PvDatabase,
+    stats: &ServerStats,
+) {
+    assert_a_queued_put_callback_is_dropped(addr, db, |b, _sid| {
+        drop(b);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(READ_TIMEOUT);
+        while stats.disconnects_total.load(Ordering::Acquire) == 0 {
+            assert!(Instant::now() < deadline, "B's circuit was never torn down");
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+}
+
+fn assert_a_queued_channels_clear_writes_nothing(
+    addr: SocketAddr,
+    db: &PvDatabase,
+    _: &ServerStats,
+) {
+    assert_a_queued_put_callback_is_dropped(addr, db, |mut b, sid| {
+        b.send(&clear_channel_frame(sid, 0x2222));
+        b.until(CA_PROTO_CLEAR_CHANNEL);
+    });
+}
+
+/// A owns the record, B's 1 and C's 0 wait behind it, and B leaves. Once A is
+/// done the record goes to C, and B's 1 is never posted.
+fn assert_a_queued_put_callback_is_dropped(
+    addr: SocketAddr,
+    db: &PvDatabase,
+    leave: impl FnOnce(Raw, u32),
+) {
+    let mut posts = db
+        .get_record(PV)
+        .expect("the record is loaded")
+        .write()
+        .add_subscriber("VAL", 1, DbFieldType::Enum, EventMask::VALUE.bits())
+        .expect("subscribe to VAL");
+    let (mut a, sid_a) = Raw::open(addr, 0x1111);
+    a.put_notify(sid_a, IOID_A, 1.0);
+    let (mut b, sid_b) = Raw::open(addr, 0x2222);
+    b.put_notify(sid_b, IOID_B, 1.0);
+    let (mut c, sid_c) = Raw::open(addr, 0x3333);
+    c.put_notify(sid_c, IOID_C, 0.0);
+
+    leave(b, sid_b);
+    a.send(&write_frame(CA_PROTO_WRITE, sid_a, 0, 0.0));
+    for (client, ioid) in [(&mut a, IOID_A), (&mut c, IOID_C)] {
+        let reply = client.wait_for(CA_PROTO_WRITE_NOTIFY);
+        assert_eq!(answered(&reply), Some(ioid));
+    }
+    let mut posted = Vec::new();
+    while let Ok(event) = posts.try_recv() {
+        posted.push(event.value().as_value().cloned().expect("a VAL post"));
+    }
+    assert_eq!(posted, [EpicsValue::Enum(1), EpicsValue::Enum(0)]);
+}
+
 /// One client, one channel per round: a plain WRITE of 0 completes the
 /// put-callback while the CLEAR_CHANNEL sent behind it, after a gap that
 /// varies by round, cancels it. Whichever wins, the ioid is never answered
 /// after the CLEAR_CHANNEL reply.
-fn assert_racing_clear_is_answered_first_or_never(addr: SocketAddr, db: &PvDatabase) {
+fn assert_racing_clear_is_answered_first_or_never(
+    addr: SocketAddr,
+    db: &PvDatabase,
+    _: &ServerStats,
+) {
     let mut c = Raw::connect(addr);
     c.sock.set_nodelay(true).expect("set TCP_NODELAY");
     c.send(&version_frame());

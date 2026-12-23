@@ -283,6 +283,7 @@ fn assert_encodes_by_reference(
     use crate::proto::ByteOrder;
     let encode = |out: &mut Vec<u8>| {
         crate::pvdata::encode::encode_pv_field_with_bitset(v, desc, bits, 0, ByteOrder::Little, out)
+            .unwrap()
     };
     let mut first = Vec::new();
     encode(&mut first);

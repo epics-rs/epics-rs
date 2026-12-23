@@ -26,9 +26,7 @@
 
 use super::commands::check_pdbbase;
 use super::registry::*;
-use crate::server::record::{
-    Asl, FieldDeclaration, FieldDesc, HwLink, HwLinkKind, ParsedLink, Special,
-};
+use crate::server::record::{FieldDeclaration, FieldDesc, HwLink, HwLinkKind, ParsedLink, Special};
 use crate::types::{DbfCode, c_parse};
 
 /// Register the `dbStaticIocRegister.c` command set on `registry`.
@@ -311,13 +309,7 @@ fn dump_field_lines(desc: &FieldDesc, ind_record_type: Option<usize>) -> Vec<Str
         format!("\tprocess_passive: {}", u8::from(desc.pp)),
         format!("\t       property: {}", u8::from(desc.prop)),
         format!("\t       interest: {}", desc.interest),
-        format!(
-            "\t       as_level: {}",
-            match desc.asl {
-                Asl::Asl0 => 0,
-                Asl::Asl1 => 1,
-            }
-        ),
+        format!("\t       as_level: {}", desc.asl.level()),
         format!("\t        initial: {}", desc.initial.unwrap_or("")),
     ]);
     lines

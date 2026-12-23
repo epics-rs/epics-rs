@@ -4,7 +4,7 @@
 use super::{
     ChannelName, FilterChain, FilterParseError, parse_channel_name, try_parse_filter_chain,
 };
-use crate::server::database::PvDatabase;
+use crate::server::database::{PvDatabase, PvEntry};
 use crate::types::{DbFieldType, EpicsValue};
 
 /// A channel `dbChannelCreate` returned non-NULL for.
@@ -109,16 +109,79 @@ pub(crate) fn db_channel_create_unreported(
     raw: &[u8],
 ) -> Result<DbChannel, ChannelCreateError> {
     let name = parse_channel_name(raw);
-    // An undotted `REC$` is the port's record-level long string, which C
-    // refuses (see `split_channel_name`); its `$` is the caller's to judge.
-    let probe = if name.string_view && !raw.contains(&b'.') {
-        name.record_path.as_slice()
+    let registered = db.simple_pv_bytes(raw);
+    if registered.as_ref().is_some_and(|pv| pv.has_whole_name()) {
+        return Ok(DbChannel {
+            name: ChannelName {
+                record: raw.into(),
+                record_path: raw.to_vec(),
+                string_view: false,
+                json_suffix: None,
+                ..name
+            },
+            chain: FilterChain::new(),
+        });
+    }
+    let resolved = if name.record_path.len() == raw.len() {
+        registered.is_some() || db.resolve_record_channel(raw)
+    } else if name.string_view && !raw.contains(&b'.') {
+        // An undotted `REC$` is the port's record-level long string, which C
+        // refuses (see `split_channel_name`); its `$` is the caller's to judge.
+        db.resolve_channel_create(&name.record_path)
     } else {
-        raw
+        db.resolve_channel_create(raw)
     };
-    if !db.resolve_channel_create(probe) {
+    if !resolved {
         return Err(ChannelCreateError::NotFound);
     }
+    with_filters(name)
+}
+
+/// [`db_channel_create`] in all `db` serves, its simple PVs by the names they
+/// are registered under: the entry serving `raw`, and the channel to it.
+pub fn db_channel_create_served(
+    db: &PvDatabase,
+    raw: &[u8],
+) -> Result<(PvEntry, DbChannel), ChannelCreateError> {
+    let (entry, name) = db
+        .channel_entry_no_resolve(raw)
+        .ok_or(ChannelCreateError::NotFound)?;
+    let channel = db_channel_create_at(db, raw, &entry, name)?;
+    Ok((entry, channel))
+}
+
+/// [`db_channel_create`] of the channel `raw` a server found `entry` for,
+/// `name` being `raw` as that lookup read it.
+pub(crate) fn db_channel_create_at(
+    db: &PvDatabase,
+    raw: &[u8],
+    entry: &PvEntry,
+    name: ChannelName,
+) -> Result<DbChannel, ChannelCreateError> {
+    let resolved = match entry {
+        PvEntry::Simple(_) => true,
+        // Without a `$` the lookup read the very path the create resolves.
+        PvEntry::Record(rec) if !name.string_view => {
+            db.resolve_record_channel_by(&name.record_path, |base| match *base == *name.record {
+                true => Some(rec.clone()),
+                false => db.record_or_alias(base),
+            })
+        }
+        PvEntry::Record(_) if raw.contains(&b'.') => db.resolve_channel_create(raw),
+        // An undotted `REC$` is the port's record-level long string, as above.
+        PvEntry::Record(_) => db.resolve_record_channel(&name.record_path),
+    };
+    let channel = match resolved {
+        true => with_filters(name),
+        false => Err(ChannelCreateError::NotFound),
+    };
+    if let Err(e) = &channel {
+        e.report();
+    }
+    channel
+}
+
+fn with_filters(name: ChannelName) -> Result<DbChannel, ChannelCreateError> {
     let chain = match name.json_suffix.as_deref() {
         Some(json) => try_parse_filter_chain(json).map_err(ChannelCreateError::Filter)?,
         None => FilterChain::new(),
@@ -149,5 +212,39 @@ mod tests {
         let get = |name: &[u8]| db_channel_create(&db, name).unwrap().get(&db);
         assert_eq!(get(b"DCG:LSO.VAL"), Some(EpicsValue::String("abc".into())));
         assert_eq!(get(b"DCG:LSO.VAL$"), Some(EpicsValue::String("abc".into())));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_served_name_is_a_channel_exactly_when_it_is_one_created() {
+        let db_text = r#"record(ai, "CS:AI") {} record(lso, "CS:LSO") {}
+            record(waveform, "CS:WF") {}"#;
+        let (db, _) = IocBuilder::new()
+            .db_string(db_text, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.add_alias("CS:ALIAS", "CS:AI").await.unwrap();
+        let mut created = 0;
+        for record in ["CS:AI", "CS:LSO", "CS:WF", "CS:ALIAS", "CS:NONE"] {
+            for field in [
+                "", ".", ".VAL", ".val", ".DESC", ".INP", ".RTYP", ".MLOK", ".TIME", ".NOPE",
+                ".VAL.X", ".VAL ", ".T.VAL",
+            ] {
+                for suffix in ["", "$", "[0:1]", "$[0:1]", "{\"ts\":{}}", ".{}", "{", "$$"] {
+                    let name = format!("{record}{field}{suffix}");
+                    let own =
+                        db_channel_create(&db, &name).map(|c| (c.name.record_path, c.name.field));
+                    let served = db_channel_create_served(&db, name.as_bytes());
+                    let served = served.map(|(_, c)| (c.name.record_path, c.name.field));
+                    assert_eq!(served.is_ok(), own.is_ok(), "{name}");
+                    created += usize::from(own.is_ok());
+                    if let (Ok(served), Ok(own)) = (served, own) {
+                        assert_eq!(served, own, "{name}");
+                    }
+                }
+            }
+        }
+        assert!(created > 40, "{created}");
     }
 }

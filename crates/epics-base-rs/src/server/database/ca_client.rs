@@ -134,10 +134,11 @@ pub trait ClientChannel: Send + Sync {
         Ok(OrderedSubscription::new(subscription, None))
     }
 
-    /// `ca_array_put` (`callback == false`) or `ca_array_put_callback`: the
-    /// put is issued when this resolves, past a send backlog as
-    /// [`Self::issue_get`] is, and its completion is the returned future,
-    /// `None` for a plain put done. An in-process put runs on the
+    /// `ca_array_put` (`callback == false`) or `ca_array_put_callback` of
+    /// `value` under its own type, which the server or database converts to
+    /// the channel's: the put is issued when this resolves, past a send
+    /// backlog as [`Self::issue_get`] is, and its completion is the returned
+    /// future, `None` for a plain put done. An in-process put runs on the
     /// calling thread, as `dbContext` runs it; one that must wait there (a put
     /// callback behind the channel's in flight) waits on a plain thread, and
     /// on any other is queued on the caller's executor in the channel's
@@ -1275,11 +1276,25 @@ mod context_channel {
             self.events.0.0.running.run(record, start)
         }
 
-        /// `value` as the channel's native type and element count.
-        fn put_value(&self, value: EpicsValue) -> EpicsValue {
-            let mut value = value.into_type(self.channel.native_type());
-            value.truncate(self.channel.element_count() as usize);
-            value
+        /// `value` in its own type, a char the unsigned byte of CA's, cut to the
+        /// channel's elements as `dbPut` cuts it, which `dbPutField` does not
+        /// call for a link field.
+        fn put_value(&self, mut value: EpicsValue) -> EpicsValue {
+            let elements = self.channel.element_count();
+            if value.count() > elements && !self.is_link_field() {
+                value.truncate(elements as usize);
+            }
+            let carrier = value.db_field_type().wire_carrier();
+            value.into_type(carrier)
+        }
+
+        fn is_link_field(&self) -> bool {
+            match self.channel.target() {
+                ChannelTarget::SimplePv(_) => false,
+                ChannelTarget::RecordField { record, field } => {
+                    crate::types::dbf_link_class(record.rdes().record_type, field).is_some()
+                }
+            }
         }
     }
 

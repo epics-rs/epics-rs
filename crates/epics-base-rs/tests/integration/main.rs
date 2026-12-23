@@ -212,6 +212,7 @@ mod asub_reads_each_input_at_its_ftx;
 mod asub_reads_nox_elements_without_the_source;
 mod asub_removed_subl_is_a_silent_failed_read;
 mod asub_self_link_string_render;
+mod asub_serves_the_elements_in_use;
 mod asub_string_channel_renders_at_the_source_prec;
 mod async_handle_db_get;
 mod async_soft_channel_add_record_outcome;

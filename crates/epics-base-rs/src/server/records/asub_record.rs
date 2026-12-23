@@ -420,22 +420,18 @@ fn shape_channel_value(value: EpicsValue, ft: i16, no: i32) -> ChannelDelivery {
     }
 }
 
-/// Surface an output array channel: empty -> scalar 0.0, single
-/// element -> scalar, otherwise the array (matching the legacy
-/// access shape clients expect).
-fn channel_get(v: &EpicsValue) -> EpicsValue {
-    match v {
-        EpicsValue::DoubleArray(a) if a.is_empty() => EpicsValue::Double(0.0),
-        EpicsValue::DoubleArray(a) if a.len() == 1 => EpicsValue::Double(a[0]),
-        other => other.clone(),
-    }
-}
-
-/// Whether [`channel_get`] serves `v` as a scalar.
-fn channel_is_scalar(v: &EpicsValue) -> bool {
-    match v {
-        EpicsValue::DoubleArray(a) => a.len() <= 1,
-        other => !other.is_array(),
+/// What a reader gets of a channel cell: its first `count` elements, C
+/// `get_array_info`'s `NEx`/`NEVx` (`aSubRecord.c:508-519`). A one-element
+/// cell is held as a scalar and has no shorter form, so none of it in use is
+/// the empty FTx-typed array.
+fn elements_in_use(cell: &EpicsValue, ft: i16, count: i32) -> EpicsValue {
+    let count = count as u32;
+    if count >= cell.count() {
+        cell.clone()
+    } else if cell.is_array() {
+        cell.head(count as usize)
+    } else {
+        channel_ftype(ft).zeroed(0)
     }
 }
 
@@ -464,9 +460,9 @@ impl ASubRecord {
     fn get_channel(&self, name: &str) -> Option<EpicsValue> {
         let (chan, idx) = parse_channel(name)?;
         Some(match chan {
-            Chan::Value => self.a[idx].clone(),
+            Chan::Value => elements_in_use(&self.a[idx], self.fta[idx], self.nea[idx]),
             Chan::Inp => EpicsValue::String(self.inp[idx].clone().into()),
-            Chan::Val => channel_get(&self.vala[idx]),
+            Chan::Val => elements_in_use(&self.vala[idx], self.ftva[idx], self.neva[idx]),
             Chan::Out => EpicsValue::String(self.out[idx].clone().into()),
             Chan::Ft => EpicsValue::Short(self.fta[idx]),
             Chan::Ftv => EpicsValue::Short(self.ftva[idx]),
@@ -850,7 +846,7 @@ impl Record for ASubRecord {
     fn dbaddr_stored_as_scalar(&self, field: &str) -> bool {
         match parse_channel(field) {
             Some((Chan::Value, idx)) => !self.a[idx].is_array(),
-            Some((Chan::Val, idx)) => channel_is_scalar(&self.vala[idx]),
+            Some((Chan::Val, idx)) => !self.vala[idx].is_array(),
             _ => false,
         }
     }
@@ -1222,22 +1218,22 @@ mod tests {
         // An EMPTY array source delivers zero elements — dbGet clamps
         // nRequest to the source count (dbAccess.c:999-1000) and NEx records
         // it (aSubRecord.c:287) — but the clamped count then runs NO
-        // converter (dbAccess.c:1016-1017), so the cell keeps what the last
-        // real delivery left there. Both cell shapes.
+        // converter (dbAccess.c:1016-1017). A reader gets the zero elements
+        // in use. Both cell shapes.
         rec.put_field("B", EpicsValue::DoubleArray(vec![].into()))
             .unwrap();
         assert_eq!(
             rec.get_field("B"),
-            Some(EpicsValue::Double(5.5)),
-            "one-element cell retains the previous delivery"
+            Some(EpicsValue::DoubleArray(vec![].into())),
+            "one-element cell"
         );
         assert_eq!(rec.get_field("NEB"), Some(EpicsValue::ULong(0)));
         rec.put_field("A", EpicsValue::DoubleArray(vec![].into()))
             .unwrap();
         assert_eq!(
             rec.get_field("A"),
-            Some(EpicsValue::LongArray(vec![7].into())),
-            "NOx > 1 cell retains the previous delivery"
+            Some(EpicsValue::LongArray(vec![].into())),
+            "NOx > 1 cell"
         );
         assert_eq!(rec.get_field("NEA"), Some(EpicsValue::ULong(0)));
 
@@ -1266,9 +1262,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             rec.get_field("VALA"),
-            Some(EpicsValue::DoubleArray(vec![1.0, 2.0].into()))
+            Some(EpicsValue::DoubleArray(vec![].into()))
         );
         assert_eq!(rec.get_field("NEVA"), Some(EpicsValue::ULong(0)));
+
+        rec.put_field("NEVA", EpicsValue::ULong(2)).unwrap();
+        assert_eq!(
+            rec.get_field("VALA"),
+            Some(EpicsValue::DoubleArray(vec![1.0, 2.0].into()))
+        );
     }
 
     /// FTVx/NOVx declare the output cell the same way (C `initFields` runs

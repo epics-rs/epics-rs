@@ -360,14 +360,30 @@ pub(crate) struct LinePlace {
 
 impl LinePlace {
     /// The request is queued, or the circuit lost before it was.
-    async fn reached(mut self) -> Result<(), Refused> {
+    pub(crate) async fn reached(&mut self) -> Result<(), Refused> {
         (&mut self.reached).await.map_err(|_| Refused::Gone)
+    }
+
+    /// Take the request out of the line: whether it goes unsent. One the
+    /// drain queued is sent, though its caller was not told yet.
+    pub(crate) fn leave(&mut self) -> bool {
+        self.withdraw().is_some()
+            || matches!(
+                self.reached.try_recv(),
+                Err(oneshot::error::TryRecvError::Closed)
+            )
+    }
+
+    /// Hands the request out of the admission, to be dropped after it.
+    fn withdraw(&self) -> Option<Waiting> {
+        let mut admission = self.circuit.send.admission.lock();
+        admission.line.waiting.remove(&self.number)
     }
 
     /// The wait for a request [`CircuitIo::take`] took, none for one it queued.
     pub(crate) async fn queued(line: Option<Self>) -> Result<(), Refused> {
         match line {
-            Some(place) => Box::pin(place.reached()).await,
+            Some(mut place) => Box::pin(async move { place.reached().await }).await,
             None => Ok(()),
         }
     }
@@ -375,8 +391,7 @@ impl LinePlace {
 
 impl Drop for LinePlace {
     fn drop(&mut self) {
-        let send = &self.circuit.send;
-        let _unsent = send.admission.lock().line.waiting.remove(&self.number);
+        self.withdraw();
     }
 }
 
@@ -1921,7 +1936,7 @@ impl CircuitIo {
             return self.admit_at_once(enqueue);
         }
         let (made, request) = oneshot::channel();
-        let place = {
+        let mut place = {
             let mut gate = self.send.admission.lock();
             if self.takes_new(&gate) {
                 let holds = &gate.holds;

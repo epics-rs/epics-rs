@@ -1545,17 +1545,29 @@ impl Drop for PendingRead {
 struct UnsentRead {
     io: Arc<CircuitIo>,
     ioid: Option<u32>,
+    line: Option<LinePlace>,
 }
 
 impl UnsentRead {
     fn take(&mut self) -> Option<ReadWaiter> {
         self.io.take_read(self.ioid.take()?)
     }
+
+    async fn sent(mut self) {
+        if let Some(line) = &mut self.line
+            && line.reached().await.is_err()
+        {
+            return;
+        }
+        self.ioid = None;
+    }
 }
 
 impl Drop for UnsentRead {
     fn drop(&mut self) {
-        drop(self.take());
+        if self.line.as_mut().is_none_or(LinePlace::leave) {
+            drop(self.take());
+        }
     }
 }
 
@@ -3349,6 +3361,7 @@ impl CaChannel {
             let mut unsent = UnsentRead {
                 io: writer.io.clone(),
                 ioid: Some(ioid),
+                line: None,
             };
             let sent = Self::build_read_notify_frame(snap, &admit, ioid)
                 .and_then(|frame| snap.send(frame));
@@ -3359,9 +3372,8 @@ impl CaChannel {
         });
         match taken {
             Ok(Ok(mut read)) => {
-                if LinePlace::queued(line).await.is_ok() {
-                    read.ioid = None;
-                }
+                read.line = line;
+                read.sent().await;
             }
             Ok(Err((e, Some(waiter)))) => waiter.send(types::Answer::local(Err(e))),
             Ok(Err((_, None))) => {}
@@ -8791,6 +8803,42 @@ mod deadline_tests {
                 "{how}: {got:?}"
             );
             assert!(circuit(&ch).pending_reads().is_empty(), "{how}");
+        }
+    }
+
+    /// An ordered get the drain sent before its caller was polled again is
+    /// answered by the server alone, its caller dropped or not.
+    #[tokio::test(start_paused = true)]
+    async fn an_ordered_get_the_drain_sent_is_answered_by_the_server() {
+        for dropped in [false, true] {
+            let (ch, mut frames) = connected();
+            congest(&ch, &mut frames);
+            let (tx, answers) = std::sync::mpsc::channel();
+            let mut get = Some(Box::pin(ch.get_ordered(DBR_TIME_DOUBLE, 1, move |got| {
+                let _ = tx.send(got.is_ok());
+            })));
+            in_its_backlog_wait(get.as_mut().expect("asked").as_mut());
+            let io = circuit(&ch);
+            io.sent(types::SEND_BACKLOG_WAIT_ABOVE + 1);
+            assert_eq!(next_command(&mut frames), Some(CA_PROTO_READ_NOTIFY));
+            if dropped {
+                get = None;
+            }
+            assert!(answers.try_recv().is_err(), "dropped {dropped}");
+            let ioid = io.pending_reads()[0];
+            let Some(ReadClaim::Ordered(done)) = io.claim_read(ioid) else {
+                panic!("the server's answer is owed, dropped {dropped}");
+            };
+            done.answer(Ok(ReadReply::Raw {
+                data_type: DBR_TIME_DOUBLE,
+                count: 1,
+                data: vec![0; 24],
+            }));
+            if let Some(get) = get {
+                get.await;
+            }
+            let got: Vec<_> = answers.try_iter().collect();
+            assert_eq!(got, [true], "dropped {dropped}");
         }
     }
 

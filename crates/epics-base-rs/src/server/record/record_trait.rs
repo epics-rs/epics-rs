@@ -9109,7 +9109,7 @@ pub(crate) mod tests {
                     ("MASK", EpicsValue::ULong(0x8000_0ff0)),
                 ],
             ],
-            "bo" => &[
+            "bo" | "busy" => &[
                 &[("RVAL", EpicsValue::ULong(u32::MAX))],
                 &[("RVAL", EpicsValue::ULong(0x8000_0001))],
             ],

@@ -178,8 +178,9 @@ parser refuses (a bad escape, an octal escape past `\377`, a group name
 no grant defines) loads, as in p4p, which raises expanding it: a name its
 rule wins is refused, with a warning naming the line when the file loads.
 p4p then also bans the client's host for a while; this gateway bans
-nothing. A line without an ASL gets 0, and a malformed line refuses the file, as in
-p4p. So does a pattern the `regex` crate cannot match as Python does:
+nothing. A line without an ASL gets 0, and an ACF rule of a lower level than
+its name's grants nothing, as in C; p4p compares no levels. A malformed line
+refuses the file, as in p4p. So does a pattern the `regex` crate cannot match as Python does:
 lookaround, backreferences, conditional and atomic
 groups, possessive repeats, `\N{...}`, `\b`/`\B` outside `(?a:...)`,
 `(?a:...)` ignoring case, a global `(?flags)` (p4p's joined pattern

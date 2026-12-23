@@ -3158,7 +3158,7 @@ impl ChannelCache {
             subscription.open(client.clone(), pv_request.clone())
         };
         let unrun = Unrun(Some(fanout.clone()));
-        let run = run_upstream_monitor(fanout.clone(), pv_name.to_string(), RESUBSCRIBE, start);
+        let (fed, name) = (fanout.clone(), pv_name.to_string());
         Unplaced {
             entry: Arc::new(UpstreamEntry {
                 pv_name: pv_name.to_string(),
@@ -3169,7 +3169,8 @@ impl ChannelCache {
             }),
             task: Box::pin(async move {
                 unrun.ran();
-                run.await;
+                // Made here: a captured future would be held a second time.
+                run_upstream_monitor(fed, name, RESUBSCRIBE, start).await;
             }),
         }
     }
@@ -7497,6 +7498,30 @@ mod tests {
             cache.held_up("US:RACE"),
             Some(true),
             "the search's hold disturbed the admitted one"
+        );
+    }
+
+    /// A variant's upstream monitor task takes its future's room once.
+    #[epics_base_rs::epics_test]
+    async fn an_upstream_monitor_task_keeps_its_future_once() {
+        let cache = ChannelCache::new(
+            crate::test_reactor(),
+            Arc::new(PvaClient::builder().build()),
+            Period::new(Duration::from_secs(60)).unwrap(),
+        );
+        let key = pv_request_key(None).unwrap();
+        let task = cache.upstream_monitor("US:SIZE", None, &key).task;
+        let client = cache.client.clone();
+        let alone = run_upstream_monitor(
+            Fanout::new(Arc::default()).into(),
+            String::new(),
+            RESUBSCRIBE,
+            move |subscription: UpstreamSubscription| subscription.open(client.clone(), None),
+        );
+        let (task, alone) = (size_of_val(&*task), size_of_val(&alone));
+        assert!(
+            task < alone + alone / 2,
+            "{task} bytes for a future of {alone}"
         );
     }
 

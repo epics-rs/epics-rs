@@ -33,7 +33,7 @@ use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 use crate::server::database::PvDatabase;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
-use crate::server::shutdown_signal::{Application, ApplicationSignals};
+use crate::server::shutdown_signal::{Application, ApplicationSignals, unless_application_ends};
 use crate::server::{DeviceSupportFactory, access_security, autosave};
 use autosave::startup::AutosaveStartupConfig;
 
@@ -3006,16 +3006,21 @@ impl IocApplication {
         F: FnOnce(IocRunConfig) -> Fut + Send + 'static,
         Fut: std::future::Future<Output = CaResult<()>> + Send + 'static,
     {
+        let unless_exiting = || async {
+            if crate::runtime::exit::exiting() {
+                std::future::pending::<()>().await;
+            }
+        };
         let Some(application) = Application::begin() else {
+            unless_application_ends().await;
+            unless_exiting().await;
             let refused = "another IocApplication is running in this process";
             return Err(CaError::InvalidValue(refused.into()).into());
         };
         let signals = Arc::new(ApplicationSignals::of(&application));
         let result = self.run_to_completion(protocol_runner, &signals).await;
         crate::runtime::exit::call_at_exits();
-        if crate::runtime::exit::exiting() {
-            std::future::pending::<()>().await;
-        }
+        unless_exiting().await;
         #[cfg(unix)]
         if let Some(sig) = signals.ends_by() {
             super::shutdown_signal::exit_by(sig);

@@ -58,12 +58,15 @@ pub fn received() -> Option<ShutdownSignal> {
 }
 
 /// Whether this process has an [`Application`].
-#[derive(PartialEq)]
 enum Held {
     NotYet,
-    Now,
+    Now(Before),
     NoLonger,
 }
+
+/// How often SIGTERM and SIGINT had been answered when an [`Application`]
+/// began.
+type Before = [usize; 2];
 
 static HELD: LazyLock<watch::Sender<Held>> = LazyLock::new(|| watch::Sender::new(Held::NotYet));
 
@@ -71,17 +74,22 @@ static HELD: LazyLock<watch::Sender<Held>> = LazyLock::new(|| watch::Sender::new
 /// answers SIGTERM and SIGINT for every server in the process, with [`recv`]
 /// and then [`exit_if_received`], and what else is the process's is its to end.
 #[must_use = "dropped at once, it is no application"]
-pub struct Application(());
+pub struct Application(Before);
 
 impl Application {
     /// `None` while the process has one.
     pub fn begin() -> Option<Self> {
+        let mut begun = None;
         HELD.send_if_modified(|held| {
-            let free = *held != Held::Now;
-            *held = Held::Now;
-            free
-        })
-        .then(|| Application(()))
+            if !matches!(held, Held::Now(_)) {
+                let before = [ShutdownSignal::Terminate, ShutdownSignal::Interrupt]
+                    .map(|sig| answered(sig).load(Ordering::Acquire));
+                *held = Held::Now(before);
+                begun = Some(Application(before));
+            }
+            begun.is_some()
+        });
+        begun
     }
 }
 
@@ -94,7 +102,27 @@ impl Drop for Application {
 /// Whether an [`Application`] answers SIGTERM and SIGINT now, so that a server
 /// must leave them to it.
 pub fn application_owns() -> bool {
-    *HELD.borrow() == Held::Now
+    matches!(*HELD.borrow(), Held::Now(_))
+}
+
+/// Wait while the process's [`Application`] ends by a signal: it ends the
+/// process then, which who returns to `main` meanwhile would cut short.
+pub(crate) async fn unless_application_ends() {
+    let ends = |held: &Held| matches!(held, Held::Now(before) if since(*before).is_some());
+    let _ = HELD.subscribe().wait_for(|held| !ends(held)).await;
+}
+
+/// The signal an application that began at `before` was given: one answered
+/// since, or taken by a drain.
+fn since([terminate, interrupt]: Before) -> Option<ShutdownSignal> {
+    let more = |count: &AtomicUsize, before| count.load(Ordering::Acquire) > before;
+    if more(answered(ShutdownSignal::Terminate), terminate) || more(&CLAIMED, terminate) {
+        Some(ShutdownSignal::Terminate)
+    } else if more(answered(ShutdownSignal::Interrupt), interrupt) {
+        Some(ShutdownSignal::Interrupt)
+    } else {
+        None
+    }
 }
 
 /// Give both signals their default action back, so that the next one ends the
@@ -236,10 +264,10 @@ pub async fn recv_alone() -> ShutdownSignal {
     let mut held = HELD.subscribe();
     loop {
         // Its sender is a static.
-        let _ = held.wait_for(|held| *held != Held::Now).await;
+        let _ = held.wait_for(|held| !matches!(held, Held::Now(_))).await;
         tokio::select! {
             biased;
-            _ = held.wait_for(|held| *held == Held::Now) => {}
+            _ = held.wait_for(|held| matches!(held, Held::Now(_))) => {}
             () = recv(ShutdownSignal::Terminate) => return ShutdownSignal::Terminate,
             () = recv(ShutdownSignal::Interrupt) => return ShutdownSignal::Interrupt,
         }
@@ -252,7 +280,7 @@ pub async fn recv_alone() -> ShutdownSignal {
 pub async fn recv_after_application() -> ShutdownSignal {
     let _ = HELD
         .subscribe()
-        .wait_for(|held| *held == Held::NoLonger)
+        .wait_for(|held| matches!(held, Held::NoLonger))
         .await;
     recv_alone().await
 }
@@ -262,16 +290,14 @@ pub async fn recv_after_application() -> ShutdownSignal {
 ///
 /// [`IocApplication`]: crate::server::ioc_app::IocApplication
 pub(crate) struct ApplicationSignals {
-    /// How often SIGTERM and SIGINT had been answered when it began.
-    before: [usize; 2],
+    before: Before,
     told: OnceLock<ShutdownSignal>,
 }
 
 impl ApplicationSignals {
-    pub(crate) fn of(_application: &Application) -> Self {
+    pub(crate) fn of(application: &Application) -> Self {
         ApplicationSignals {
-            before: [ShutdownSignal::Terminate, ShutdownSignal::Interrupt]
-                .map(|sig| answered(sig).load(Ordering::Acquire)),
+            before: application.0,
             told: OnceLock::new(),
         }
     }
@@ -292,19 +318,7 @@ impl ApplicationSignals {
     /// its runner's has answered one or a drain has taken it. A claim that goes
     /// without ending the process leaves it to [`Self::told`].
     pub(crate) fn ends_by(&self) -> Option<ShutdownSignal> {
-        let [terminate, interrupt] = self.before;
-        let since = |count: &AtomicUsize, before| count.load(Ordering::Acquire) > before;
-        if let Some(sig) = self.told.get() {
-            Some(*sig)
-        } else if since(answered(ShutdownSignal::Terminate), terminate)
-            || since(&CLAIMED, terminate)
-        {
-            Some(ShutdownSignal::Terminate)
-        } else if since(answered(ShutdownSignal::Interrupt), interrupt) {
-            Some(ShutdownSignal::Interrupt)
-        } else {
-            None
-        }
+        self.told.get().copied().or_else(|| since(self.before))
     }
 }
 

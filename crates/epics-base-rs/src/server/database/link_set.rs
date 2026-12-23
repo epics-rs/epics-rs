@@ -1156,6 +1156,20 @@ mod tests {
             conv(EpicsValue::Double(2.5), T::Long, 1),
             Ok(EpicsValue::Long(2))
         );
+        // As `putInt64Double` casts; a string would turn a server's plain
+        // DOUBLE PV into one.
+        assert_eq!(
+            conv(EpicsValue::Int64((1 << 53) + 1), T::Double, 1),
+            Ok(EpicsValue::Double((1i64 << 53) as f64))
+        );
+        assert_eq!(
+            conv(
+                EpicsValue::UInt64Array(vec![1, u64::MAX].into()),
+                T::Double,
+                2
+            ),
+            Ok(EpicsValue::DoubleArray(vec![1.0, u64::MAX as f64].into()))
+        );
     }
 
     /// Boundary: a string to an enum channel stays one string, the first

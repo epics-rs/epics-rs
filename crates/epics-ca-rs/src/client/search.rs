@@ -2219,21 +2219,9 @@ where
                     }
                     continue;
                 }
-                // C `recvDog.sendTimeoutNotify` (`tcpRecvWatchdog.cpp:
-                // 200-214`), as on the data circuit, but without the
-                // transition's cancel: this circuit is retired on the
-                // watchdog's verdict rather than held unresponsive, so a
-                // cancelled watchdog would hold a dead name server forever.
                 Some(notice) = stall_rx.recv() => {
-                    match notice {
-                        PumpNotice::Stalled => {
-                            let frame = super::transport::ProbeFrame::for_minor(circuit.minor);
-                            if watchdog.send_timeout(frame) {
-                                let _ = echo_tx.send(frame);
-                            }
-                        }
-                        PumpNotice::BacklogMoved => watchdog.send_backlog_progress(),
-                    }
+                    let frame = super::transport::ProbeFrame::for_minor(circuit.minor);
+                    notice.heed(&mut watchdog, frame, &echo_tx);
                     continue;
                 }
                 // Rebuilt each iteration like the data circuit's, and safe
@@ -2258,6 +2246,15 @@ where
                     }
                 }, if watchdog.is_armed() && held_since.is_none() => {
                     let frame = super::transport::ProbeFrame::for_minor(circuit.minor);
+                    // What the pump did since the look at its notices above
+                    // still counts: C takes both under one mutex.
+                    let due = watchdog.expiry();
+                    while let Ok(notice) = stall_rx.try_recv() {
+                        notice.heed(&mut watchdog, frame, &echo_tx);
+                    }
+                    if watchdog.expiry() != due {
+                        continue;
+                    }
                     match watchdog.expired(frame) {
                         super::transport::WatchdogExpiry::SendEcho {
                             suspend_wake,
@@ -2514,6 +2511,29 @@ async fn pump_send<W: tokio::io::AsyncWrite + Unpin>(
 enum PumpNotice {
     Stalled,
     BacklogMoved,
+}
+
+impl PumpNotice {
+    /// C `recvDog.sendTimeoutNotify` and `sendBacklogProgressNotify`
+    /// (`tcpRecvWatchdog.cpp:174-214`), as on the data circuit, but without the
+    /// transition's cancel: this circuit is retired on the watchdog's verdict
+    /// rather than held unresponsive, so a cancelled watchdog would hold a dead
+    /// name server forever.
+    fn heed(
+        self,
+        watchdog: &mut super::transport::CircuitWatchdog,
+        frame: super::transport::ProbeFrame,
+        echo_tx: &mpsc::UnboundedSender<super::transport::ProbeFrame>,
+    ) {
+        match self {
+            Self::Stalled => {
+                if watchdog.send_timeout(frame) {
+                    let _ = echo_tx.send(frame);
+                }
+            }
+            Self::BacklogMoved => watchdog.send_backlog_progress(),
+        }
+    }
 }
 
 /// The name-service pump's answers to `send_on_circuit`. A name server has
@@ -6868,6 +6888,129 @@ mod tests {
         drop(waits);
         read_again.send(()).expect("the mock name server panicked");
         assert_probed_again(replies, peer).await;
+    }
+
+    /// The two halves of a circuit whose name server takes the one search sent
+    /// while the reader looks for bytes at the end of the probe's window.
+    struct TakesAtTheEnd {
+        window: epics_base_rs::runtime::task::Instant,
+        blocked: std::sync::mpsc::Receiver<std::task::Waker>,
+        takes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        told: std::sync::mpsc::Receiver<()>,
+        read_again: mpsc::UnboundedSender<()>,
+    }
+    struct TakenAtTheEnd {
+        greeted: bool,
+        blocked: std::sync::mpsc::Sender<std::task::Waker>,
+        takes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        told: std::sync::mpsc::Sender<()>,
+    }
+    impl tokio::io::AsyncRead for TakesAtTheEnd {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+            _buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.takes.load(Ordering::SeqCst) {
+                let _ = self.read_again.send(());
+            } else if epics_base_rs::runtime::task::Instant::now() >= self.window {
+                let budget = fact_budget::FACT_BUDGET;
+                let pump = self.blocked.recv_timeout(budget).expect("a held send");
+                self.takes.store(true, Ordering::SeqCst);
+                pump.wake();
+                self.told.recv_timeout(budget).expect("the pump's next");
+            }
+            std::task::Poll::Pending
+        }
+    }
+    impl tokio::io::AsyncWrite for TakenAtTheEnd {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.greeted && !self.takes.load(Ordering::SeqCst) {
+                let _ = self.blocked.send(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            self.greeted = true;
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+        /// After the search was taken, and the reader's watchdog told of it.
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            if self.takes.load(Ordering::SeqCst) {
+                let _ = self.told.send(());
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    /// A name server that took a held search by the time the probe's window is
+    /// judged is not retired, however late the reader comes to know: C restarts
+    /// the window under the mutex the expiry takes
+    /// (`tcpRecvWatchdog.cpp:174-188`).
+    #[epics_macros_rs::epics_test]
+    async fn a_backlog_that_moved_before_the_verdict_restarts_the_probes_window() {
+        // The circuit probes after a second; no send is given up.
+        let watchdog = crate::client::transport::CircuitWatchdog::new(Duration::from_secs(1));
+        let conn_tmo = Duration::from_secs(300);
+        let probed = watchdog.expiry().expect("an armed watchdog");
+        let (blocked_tx, blocked) = std::sync::mpsc::channel();
+        let (told_tx, told) = std::sync::mpsc::channel();
+        let (read_again_tx, mut read_again) = mpsc::unbounded_channel();
+        let takes = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = TakesAtTheEnd {
+            window: epics_base_rs::runtime::task::deadline_after(probed, ECHO_WINDOW),
+            blocked,
+            takes: takes.clone(),
+            told,
+            read_again: read_again_tx,
+        };
+        let writer = TakenAtTheEnd {
+            greeted: false,
+            blocked: blocked_tx,
+            takes,
+            told: told_tx,
+        };
+        let (searches, outgoing_rx) = mpsc::channel(1);
+        ns_try_send(&searches, build_search_payload(1, b"PV"));
+        let (engine, _replies) = mpsc::unbounded_channel();
+        let reactor = epics_base_rs::runtime::task::Reactor::current()
+            .expect("the test driver enters an executor");
+        let bridge = epics_base_rs::runtime::task::BlockingBridge::capture();
+        let (ended_tx, mut ended) = tokio::sync::oneshot::channel();
+        // The pump runs here, so that it can go on while the reader is held.
+        let pump = std::thread::spawn(move || {
+            let end = bridge.block_on(serve_nameserver_circuit(
+                &reactor,
+                SocketAddr::from(([127, 0, 0, 1], 1)),
+                (reader, writer, watchdog),
+                &mut NameQueue::new(outgoing_rx),
+                &NameReplies::new(engine),
+                None,
+                conn_tmo,
+            ));
+            let _ = ended_tx.send(end);
+        });
+        let kept = tokio::select! {
+            _ = &mut ended => false,
+            Some(()) = read_again.recv() => true,
+        };
+        drop(searches);
+        if kept {
+            let _ = ended.await.expect("the circuit panicked");
+        }
+        pump.join().expect("the circuit panicked");
+        assert!(kept, "a circuit that was draining is retired");
     }
 
     /// Fails every write once `broken`, and says so.

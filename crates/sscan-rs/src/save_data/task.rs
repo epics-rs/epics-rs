@@ -1972,15 +1972,18 @@ impl Task {
         );
     }
 
-    /// `ca_search` + `ca_pend_io(2.0)` of `<record>.DESC`, monitored into
-    /// `dest`.
-    fn watch_desc(&self, pv: &str, dest: Dest) -> Option<Watched> {
+    /// `ca_search` + `ca_pend_io(2.0)` of `<record>.DESC`: its value, and a
+    /// monitor of the later ones into `dest`. The start that had the name
+    /// read again is next in the queue, ahead of what a monitor sends first.
+    fn watch_desc(&self, pv: &str, dest: Dest) -> (Option<Watched>, Option<String>) {
         let name = bounded(&format!("{}.DESC", record_part(pv)), PVNAME_STRINGSZ);
         let (ch, up) = self.ca.connect(&name, 2.0);
         let Some(ch) = ch.filter(|_| up) else {
             debug!(2, "Unable to connect {name}\n");
-            return None;
+            return (None, None);
         };
+        let desc = self.ca.get(&ch, DBR_STRING, 1, 2.0);
+        let desc = desc.map(|s| bounded(&value_string(&s.value), MAX_STRING_SIZE));
         let sub = self.ca.monitor(&ch, DBR_STRING, 1, DBE_DEFAULT, move |s| {
             Some((
                 Msg::Text {
@@ -1990,7 +1993,7 @@ impl Task {
                 true,
             ))
         });
-        Some(Watched { _ch: ch, _sub: sub })
+        (Some(Watched { _ch: ch, _sub: sub }), desc)
     }
 
     /// `ca_search` + `ca_pend_io(2.0)` of the PV itself, and a
@@ -2029,14 +2032,14 @@ impl Task {
                     self.scans[scan].pos[i].pxpv = "ERROR".into();
                 }
                 Some(pv) => {
-                    self.chans[scan].pxds[i] = self.watch_desc(&pv, Dest::Pxds(scan, i));
+                    let (ds_ch, ds) = self.watch_desc(&pv, Dest::Pxds(scan, i));
+                    self.chans[scan].pxds[i] = ds_ch;
                     let (ch, eu) = self.connect_eu(&pv, DBR_CTRL_DOUBLE);
                     self.chans[scan].pxeu[i] = ch;
                     let p = &mut self.scans[scan].pos[i];
                     p.pxpv = pv;
-                    if let Some(eu) = eu {
-                        p.pxeu = eu;
-                    }
+                    p.pxds = ds.unwrap_or_default();
+                    p.pxeu = eu.unwrap_or_default();
                 }
             }
         }
@@ -2058,14 +2061,14 @@ impl Task {
                 self.scans[scan].pos[i].rxpv = "ERROR".into();
             }
             Some(pv) if val == XXNV_OK => {
-                self.chans[scan].rxds[i] = self.watch_desc(&pv, Dest::Rxds(scan, i));
+                let (ds_ch, ds) = self.watch_desc(&pv, Dest::Rxds(scan, i));
+                self.chans[scan].rxds[i] = ds_ch;
                 let (ch, eu) = self.connect_eu(&pv, DBR_CTRL_DOUBLE);
                 self.chans[scan].rxeu[i] = ch;
                 let p = &mut self.scans[scan].pos[i];
                 p.rxpv = pv;
-                if let Some(eu) = eu {
-                    p.rxeu = eu;
-                }
+                p.rxds = ds.unwrap_or_default();
+                p.rxeu = eu.unwrap_or_default();
             }
             Some(pv) => {
                 let p = &mut self.scans[scan].pos[i];
@@ -2104,14 +2107,14 @@ impl Task {
                     self.scans[scan].det[i].dxpv = "ERROR".into();
                 }
                 Some(pv) => {
-                    self.chans[scan].dxds[i] = self.watch_desc(&pv, Dest::Dxds(scan, i));
+                    let (ds_ch, ds) = self.watch_desc(&pv, Dest::Dxds(scan, i));
+                    self.chans[scan].dxds[i] = ds_ch;
                     let (ch, eu) = self.connect_eu(&pv, DBR_CTRL_FLOAT);
                     self.chans[scan].dxeu[i] = ch;
                     let d = &mut self.scans[scan].det[i];
                     d.dxpv = pv;
-                    if let Some(eu) = eu {
-                        d.dxeu = eu;
-                    }
+                    d.dxds = ds.unwrap_or_default();
+                    d.dxeu = eu.unwrap_or_default();
                 }
             }
         }
@@ -3330,6 +3333,34 @@ mod tests {
             check("not saved", &gone, 1, &[0, 1]);
             check("said twice", &here, 1, &[1]);
             check("over before the first event", &here, -1, &[1]);
+        })
+        .await;
+    }
+
+    /// A start that is next in the queue has the descriptions in its header,
+    /// as it has the units.
+    #[epics_base_rs::epics_test]
+    async fn a_description_is_read_with_the_units() {
+        on_task_thread(|t| {
+            for (field, val) in [("X.EGU", "X"), ("X.DESC", "the x")] {
+                let ch = t.ca.search(field);
+                t.ca.pend(&[ch.as_ref()], 5.0);
+                t.ca.put(ch.as_ref(), EpicsValue::String(val.into()));
+            }
+            // the PV's name is what .EGU holds
+            let name = t.ca.search("X.EGU");
+            t.ca.pend(&[name.as_ref()], 5.0);
+            t.chans[1].pxpv[0] = name.clone();
+            t.chans[1].rxpv[0] = name.clone();
+            t.chans[1].dxpv[0] = name;
+            let (scan, i, val) = (1, 0, XXNV_OK);
+            t.dispatch(Msg::Pxnv { scan, i, val });
+            t.dispatch(Msg::Rxnv { scan, i, val });
+            t.dispatch(Msg::Dxnv { scan, i, val });
+            let (p, d) = (&t.scans[1].pos[0], &t.scans[1].det[0]);
+            assert_eq!([&p.pxpv, &p.pxds, &p.pxeu], ["X", "the x", "X"]);
+            assert_eq!([&p.rxpv, &p.rxds, &p.rxeu], ["X", "the x", "X"]);
+            assert_eq!([&d.dxpv, &d.dxds, &d.dxeu], ["X", "the x", "X"]);
         })
         .await;
     }

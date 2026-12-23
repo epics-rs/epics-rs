@@ -446,6 +446,10 @@ pub struct SseqRecord {
     /// put-callback; cleared by `finish`.
     #[state]
     stopping: bool,
+    /// The sequence `finish` ended in this cycle was `stopping`; taken by
+    /// `check_alarms`.
+    #[state]
+    stopped: bool,
     #[state]
     steps: [SseqStep; NUM_STEPS],
     /// The `WAITn` put-callbacks currently outstanding (C the still-`waiting`
@@ -529,6 +533,7 @@ impl Default for SseqRecord {
             active: Vec::new(),
             cursor: 0,
             stopping: false,
+            stopped: false,
             steps,
             in_flight: Vec::new(),
             seq_wake: None,
@@ -1067,7 +1072,7 @@ impl SseqRecord {
         }
         self.active.clear();
         self.cursor = 0;
-        self.stopping = false;
+        self.stopped = std::mem::take(&mut self.stopping);
         self.phase = SeqPhase::Idle;
         // Drop the per-sequence concurrency state. Any waiter still running
         // holds its own `done` Arc and a clone of the (now replaced-on-next-
@@ -1840,6 +1845,11 @@ impl Record for SseqRecord {
                 crate::server::recgbl::alarm_status::SOFT_ALARM,
                 crate::server::record::AlarmSeverity::Invalid,
             );
+        }
+        // The PP that came with an `ABORT` put found the record active and set
+        // RPRO: it asked for a stop, not a new sequence (sseqRecord.c:483-491).
+        if std::mem::take(&mut self.stopped) {
+            common.rpro = 0;
         }
     }
 

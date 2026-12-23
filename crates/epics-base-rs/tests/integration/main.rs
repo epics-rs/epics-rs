@@ -1035,6 +1035,7 @@ mod special_after_gate_work_runs_once;
 mod special_link_write_finds_the_chain_active;
 mod special_posts_match_softioc;
 mod special_scan_store_keeps_the_scan_list;
+mod sseq_abort_drops_the_queued_process;
 mod sseq_async_machine;
 mod sseq_busy_clears_after_the_step_write;
 mod sseq_ca_link_to_a_local_pv;

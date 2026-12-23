@@ -1112,7 +1112,6 @@ impl<W: NDFileWriter, P: PortLock<FilePluginController<W>>> FileControl<W> for P
                         false,
                         &e,
                     );
-                    return out.set_updates(updates);
                 }
             }
             self.controller().file_base.set_mode(new_mode);
@@ -1998,6 +1997,47 @@ mod tests {
             "mode switch must close the open stream"
         );
         assert!(!c.capture_active);
+    }
+
+    /// The mode put is the mode frames are then saved in, whatever closing the
+    /// running Stream file returned.
+    #[test]
+    fn a_write_mode_switch_stores_the_mode_whatever_the_close_returns() {
+        for mode in [NDFileMode::Single, NDFileMode::Capture] {
+            for (capturing, fail_close) in [(false, false), (true, false), (true, true)] {
+                for auto_save in [false, true] {
+                    let what = format!("{mode:?} {capturing} {fail_close} {auto_save}");
+                    let mut c = write_port(0, NDFileMode::Stream as i32);
+                    c.auto_save = auto_save;
+                    c.latest_array = Some(Arc::new(array(0)));
+                    if capturing {
+                        capture_on(&mut c);
+                    }
+                    c.writer.lock().fail_close = fail_close;
+                    let put = mode as i32;
+                    let reason = c.params.write_mode.unwrap();
+                    let out = c.write_int32(reason, put, WriteVerdict::Accept(put), &mut ());
+                    c.writer.lock().fail_close = false;
+
+                    assert_eq!(out.verdict.kept(), put, "{what}");
+                    assert_eq!(c.file_base.mode(), mode, "{what}");
+                    assert!(!c.capture_active && !c.file_base.is_open(), "{what}");
+                    let status = c.params.write_status.unwrap();
+                    assert_eq!(side_int(&out, status), fail_close.then_some(1), "{what}");
+                    assert_eq!(message(&c, &out).is_some(), fail_close, "{what}");
+
+                    for id in 1..=3 {
+                        c.process_array(&Arc::new(array(id)), &mut ());
+                    }
+                    let saved = if auto_save && mode == NDFileMode::Single {
+                        3
+                    } else {
+                        0
+                    };
+                    assert_eq!(c.writer.lock().writes, saved, "{what}");
+                }
+            }
+        }
     }
 
     /// C buffers a Capture frame only while NumCaptured < NumCapture and ends

@@ -272,11 +272,7 @@ pub(super) fn chain(scans: &[Scan], i: usize) -> Vec<usize> {
 /// the caller then names.
 pub fn begin(scans: &mut [Scan], i: usize, saved: bool) {
     end(scans, i);
-    for s in scans.iter_mut().filter(|s| s.outer == Some(i)) {
-        if s.header == Header::Owed {
-            s.header = Header::Unsaved;
-        }
-    }
+    drop_owed(scans, i);
     let outer = scans[i]
         .next_outer
         .filter(|&o| scans[o].inner_runs < scans[o].npts);
@@ -303,6 +299,17 @@ pub fn begin(scans: &mut [Scan], i: usize, saved: bool) {
         if let Some(n) = scans[i].nxt.filter(|_| scans[i].scan_dim > 1) {
             scans[n].next_outer = Some(i);
         }
+    }
+}
+
+/// What is owed inside the run scan `i` was in goes unsaved, with the runs it
+/// was to have: its place went with that run's header.
+fn drop_owed(scans: &mut [Scan], i: usize) {
+    let owed = |s: &Scan| s.outer == Some(i) && s.header == Header::Owed;
+    while let Some(inner) = scans.iter().position(owed) {
+        scans[inner].header = Header::Unsaved;
+        end(scans, inner);
+        drop_owed(scans, inner);
     }
 }
 

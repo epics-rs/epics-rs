@@ -3786,6 +3786,57 @@ mod tests {
         .await;
     }
 
+    /// A run whose header was given up takes those inside it along when the
+    /// scan around it starts anew; the next of these is not held up by it.
+    #[epics_base_rs::epics_test]
+    async fn a_run_inside_one_given_up_has_a_file_of_its_own() {
+        on_task_thread(|t| {
+            RETRY_WAIT_IN_SECS.store(0, Ordering::Relaxed);
+            let (mut s, inner) = (Scan::new("innermost"), &t.scans[1]);
+            (s.data, s.mpts, s.next_npts) = (1, 2, 2);
+            (s.bcpt, s.det) = (2, inner.det.clone());
+            t.scans.push(s);
+            t.chans.push(ScanChans::new());
+            t.scans[1].trg[0].txsc = 0;
+            t.scans[1].trg[0].txpv_rec = "innermost".into();
+            t.dispatch(Msg::Txcd {
+                scan: 1,
+                i: 0,
+                val: 1.0,
+            });
+            assert_eq!(t.scans[1].nxt, Some(2));
+            let dir = tempfile::tempdir().unwrap();
+            let (here, there) = (dir.path().join("here"), dir.path().join("there"));
+            for in_a_run in [false, true] {
+                std::fs::create_dir(&here).unwrap();
+                t.directory(&here);
+                std::fs::rename(&here, &there).unwrap();
+                for scan in 0..=2 {
+                    t.scans[scan].counter = 1;
+                    t.data(scan, 0);
+                }
+                if !in_a_run {
+                    t.finish(2, 1.0);
+                }
+                t.data(0, 1);
+                std::fs::rename(&there, &here).unwrap();
+                let given_up = t.abandoned_writes;
+                t.data(0, 0);
+                if in_a_run {
+                    t.finish(2, 1.0);
+                }
+                t.run(2, 3, 5.0);
+                assert_eq!(t.abandoned_writes, given_up);
+                let names: Vec<_> = files(&here).into_keys().collect();
+                assert_eq!(names, ["t_0001.mda", "t_0003.mda"]);
+                std::fs::remove_dir_all(&here).unwrap();
+                t.data(1, 1);
+                t.data(0, 1);
+            }
+        })
+        .await;
+    }
+
     /// An inner scan that starts when each point of the outer one has had its
     /// own finds no place in that file.
     #[epics_base_rs::epics_test]

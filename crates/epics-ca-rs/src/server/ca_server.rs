@@ -14,6 +14,7 @@ use epics_base_rs::error::{CaError, CaResult};
 use epics_base_rs::runtime::net::cas_server_port;
 use epics_base_rs::runtime::task::BlockingBridge;
 use epics_base_rs::server::record::Record;
+use epics_base_rs::server::shutdown_signal::ShutdownSignal;
 use epics_base_rs::types::EpicsValue;
 use parking_lot::Mutex;
 
@@ -910,7 +911,7 @@ impl CaServer {
         let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
         let mut server_handle = runtime.spawn(async move {
             let stopped = async { drop(stopped.await) };
-            self.run_until(stopped).await
+            self.run_until(ShutdownSignal::BOTH, stopped).await
         });
         if let Some(ended) =
             epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await
@@ -976,7 +977,18 @@ impl CaServer {
     /// Run the server (UDP + TCP + beacon) until a part of it fails or the
     /// process is asked to end.
     pub async fn run(&self) -> CaResult<()> {
-        self.while_running(self.run_until(std::future::pending()))
+        self.run_answering(ShutdownSignal::BOTH).await
+    }
+
+    /// [`Self::run`] as a part of something that answers SIGTERM and SIGINT
+    /// itself, or leaves them their default action: only a SIGTERM that begins
+    /// this server's drain is its own.
+    pub async fn run_without_signals(&self) -> CaResult<()> {
+        self.run_answering(&[]).await
+    }
+
+    async fn run_answering(&self, signals: &'static [ShutdownSignal]) -> CaResult<()> {
+        self.while_running(self.run_until(signals, std::future::pending()))
             .await
     }
 
@@ -1000,9 +1012,14 @@ impl CaServer {
         ended
     }
 
-    /// [`Self::run`] until `stop`. However the run ends, what it owes outside
-    /// the process is done by the time this returns; see [`Leaving`].
-    async fn run_until(&self, stop: impl std::future::Future<Output = ()>) -> CaResult<()> {
+    /// [`Self::run`] until `stop`, or one of `signals` ends the process.
+    /// However the run ends, what it owes outside the process is done by the
+    /// time this returns; see [`Leaving`].
+    async fn run_until(
+        &self,
+        signals: &'static [ShutdownSignal],
+        stop: impl std::future::Future<Output = ()>,
+    ) -> CaResult<()> {
         // Every listener and poller below opens a socket or arms a timer, so
         // all of them are reactor-bound. `run` is the entry the caller awaits
         // on the runtime that owns them, which makes this the one place in the
@@ -1047,7 +1064,7 @@ impl CaServer {
         // grace and then leaves the same way. The exit callbacks running are
         // the one difference from C left (user decision 2026-10-17).
         #[cfg(unix)]
-        use epics_base_rs::server::shutdown_signal::{RunAlone, ShutdownSignal, TerminateClaim};
+        use epics_base_rs::server::shutdown_signal::{RunAlone, TerminateClaim};
         // Held until the process ends, so a second SIGTERM cannot cut the
         // exit callbacks short.
         #[cfg(unix)]
@@ -1055,11 +1072,11 @@ impl CaServer {
             .drain_grace_secs
             .map(|grace| (TerminateClaim::new(), grace));
         #[cfg(unix)]
-        let alone = RunAlone::begin(ShutdownSignal::BOTH, ShutdownSignal::BOTH);
+        let alone = RunAlone::begin(signals, signals);
         #[cfg(unix)]
         let signal = exit_signal(&alone, claim.as_ref(), &drain);
         #[cfg(not(unix))]
-        let signal = std::future::pending::<ExitSignal>();
+        let (_, signal) = (signals, std::future::pending::<ExitSignal>());
         tokio::pin!(signal);
 
         #[cfg(unix)]
@@ -1347,7 +1364,7 @@ impl CaServer {
 }
 
 #[cfg(unix)]
-type ExitSignal = epics_base_rs::server::shutdown_signal::ShutdownSignal;
+type ExitSignal = ShutdownSignal;
 #[cfg(not(unix))]
 type ExitSignal = std::convert::Infallible;
 
@@ -1359,7 +1376,7 @@ async fn exit_signal(
     drain: Option<&(epics_base_rs::server::shutdown_signal::TerminateClaim, u64)>,
     draining: &std::sync::atomic::AtomicBool,
 ) -> ExitSignal {
-    use epics_base_rs::server::shutdown_signal::{self as sig, ShutdownSignal};
+    use epics_base_rs::server::shutdown_signal as sig;
     let drained = async {
         let Some((claim, grace)) = drain else {
             return std::future::pending().await;
@@ -1969,7 +1986,7 @@ mod told_to_stop_tests {
         let server = server.unwrap();
         let mark = serving_mark([crate::server::RSRV_SERVER]);
         let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
-        let run = server.run_until(async { drop(stopped.await) });
+        let run = server.run_until(ShutdownSignal::BOTH, async { drop(stopped.await) });
         let mut run = std::pin::pin!(run);
         assert!(serving_or_ended(&mark, &mut run).await.is_none());
         drop(serving);
@@ -2095,8 +2112,10 @@ mod told_to_stop_tests {
         let stats = server.stats();
         let mark = serving_mark([crate::server::RSRV_SERVER]);
         let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
-        let mut run =
-            tokio::spawn(async move { server.run_until(async { drop(stopped.await) }).await });
+        let mut run = tokio::spawn(async move {
+            let stop = async { drop(stopped.await) };
+            server.run_until(ShutdownSignal::BOTH, stop).await
+        });
         assert!(serving_or_ended(&mark, &mut run).await.is_none());
 
         let mut peers = tokio::task::JoinSet::new();

@@ -948,8 +948,7 @@ fn main() -> ExitCode {
     if serve(ca, pva, signal).is_err() {
         return ExitCode::FAILURE;
     }
-    // SIGINT ends with 0, as p4p's gateway does, unless the CA server has
-    // ended the process by it.
+    // SIGINT ends with 0, as p4p's gateway does.
     if shutdown_signal::received() == Some(ShutdownSignal::Terminate) {
         shutdown_signal::exit_if_received();
     }
@@ -1088,9 +1087,9 @@ impl Verdict {
 /// to its [`Stop::bound`]. The result is every half's: any failure fails it,
 /// and a half's panic is resumed here.
 ///
-/// The CA server answers SIGTERM and SIGINT too, and ends the process from
-/// its own runtime: the exit callback registered here stops the PVA half
-/// first.
+/// The end of the CA server's drain, and a signal during the stop, end the
+/// process from elsewhere: the exit callback registered here stops the PVA
+/// half first.
 #[cfg(tokio_backend)]
 fn serve(
     ca: Option<(NonZeroUsize, HalfBody)>,

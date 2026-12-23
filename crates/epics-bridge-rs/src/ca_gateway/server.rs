@@ -1500,7 +1500,7 @@ impl GatewayServer {
         });
 
         tokio::select! {
-            r = downstream.run() => r.map(|()| RunEnd::Quit),
+            r = downstream.run_without_signals() => r.map(|()| RunEnd::Quit),
             end = quit_put => Ok(end),
         }
     }

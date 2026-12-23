@@ -148,7 +148,7 @@ impl RegressionIoc {
         // got, so nothing can take a number in between.
         let ca_server = CaServer::from_parts(db.clone(), ca_port, Some(0), None, None).await?;
         let ca_port = ca_server.udp_port();
-        let _ca_task = tokio::spawn(async move { ca_server.run().await });
+        let _ca_task = tokio::spawn(async move { ca_server.run_without_signals().await });
 
         // Native PVA server on an ephemeral loopback port; serves the same db.
         let source = Arc::new(PvDatabaseSource::new(db.clone()));

@@ -477,21 +477,24 @@ impl DownstreamServer {
     /// from downstream clients, handles UDP search broadcasts, and emits
     /// beacons. After this is called, [`Self::connection_events`] returns None.
     pub async fn run(&self) -> BridgeResult<()> {
-        let server = {
-            let mut guard = self.server.lock().await;
-            match guard.take() {
-                Some(s) => s,
-                None => {
-                    return Err(crate::error::BridgeError::PutRejected(
-                        "DownstreamServer already running or consumed".into(),
-                    ));
-                }
-            }
-        };
-        server
-            .run()
-            .await
-            .map_err(|e| crate::error::BridgeError::PutRejected(format!("CaServer run: {e}")))
+        Self::ended(self.take().await?.run().await)
+    }
+
+    /// [`Self::run`] inside a gateway, which answers the signals itself.
+    pub(super) async fn run_without_signals(&self) -> BridgeResult<()> {
+        Self::ended(self.take().await?.run_without_signals().await)
+    }
+
+    async fn take(&self) -> BridgeResult<CaServer> {
+        self.server.lock().await.take().ok_or_else(|| {
+            crate::error::BridgeError::PutRejected(
+                "DownstreamServer already running or consumed".into(),
+            )
+        })
+    }
+
+    fn ended(run: epics_base_rs::error::CaResult<()>) -> BridgeResult<()> {
+        run.map_err(|e| crate::error::BridgeError::PutRejected(format!("CaServer run: {e}")))
     }
 
     /// Reinstall the inner `CaServer` after a previous [`Self::run`] returned.

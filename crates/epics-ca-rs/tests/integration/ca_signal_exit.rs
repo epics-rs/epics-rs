@@ -289,6 +289,60 @@ async fn standalone_keeps_an_inherited_sig_ign() {
     killed_by(child, &rx, libc::SIGTERM, Duration::from_secs(5));
 }
 
+/// The child: a CA server that is a part of something else.
+async fn part() {
+    at_exit();
+    let server = epics_ca_rs::server::CaServer::builder()
+        .port(0)
+        .tcp_port(0)
+        .build()
+        .await
+        .unwrap();
+    let at = ([127, 0, 0, 1], server.tcp_port()).into();
+    let serving = async {
+        let answered = tokio::task::spawn_blocking(move || {
+            raw_ca::connect_and_handshake(at);
+        });
+        answered.await.unwrap();
+        println!("{SERVING}");
+        std::future::pending().await
+    };
+    tokio::select! {
+        ended = server.run_without_signals() => unreachable!("it ended: {ended:?}"),
+        () = serving => {}
+    }
+}
+
+/// Neither signal is caught, so each has its default action.
+#[epics_base_rs::epics_test]
+async fn a_part_leaves_both_signals_alone() {
+    if own_process::is_child() {
+        return part().await;
+    }
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        let test = "ca_signal_exit::a_part_leaves_both_signals_alone";
+        let (mut child, rx) = spawn_child(test, None, None);
+        while !rx.recv().expect("the child ended").contains(SERVING) {}
+        kill(&mut child, sig);
+        let status = ended(&mut child, fact_budget::FACT_BUDGET).expect("it outlived the signal");
+        assert_eq!(status.signal(), Some(sig), "{status:?}");
+        assert!(!rx.iter().any(|line| line.contains(AT_EXIT)));
+    }
+}
+
+#[epics_base_rs::epics_test]
+async fn a_part_s_sigterm_with_drain_waits_the_grace() {
+    if own_process::is_child() {
+        return part().await;
+    }
+    let (child, rx) = spawn_child(
+        "ca_signal_exit::a_part_s_sigterm_with_drain_waits_the_grace",
+        Some("1"),
+        None,
+    );
+    drains_then_ends(child, rx);
+}
+
 /// The child: a CA IOC under `IocApplication`.
 async fn ioc() {
     at_exit();

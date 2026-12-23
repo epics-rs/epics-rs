@@ -2790,7 +2790,7 @@ impl PvDatabase {
         let value = match at.put.field().slot() {
             Some(slot) => instance.record.get_slot_f64(slot).map(Ok),
             None => self
-                .read_field_at(&instance, field, at.put.field())
+                .read_field_through_link(&instance, field, at.put.field())
                 .map(|value| value.into_double()),
         };
         let alarm = inherits.then(|| LinkAlarm::committed(&instance.common));

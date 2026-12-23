@@ -3066,6 +3066,20 @@ impl FieldAddr {
     pub(crate) fn char_view(&self) -> bool {
         self.char_view
     }
+
+    /// The plain address of a [`FieldDesc::long_string`] field.
+    #[inline(always)]
+    pub(crate) fn is_long_string(&self) -> bool {
+        !self.char_view && self.desc.is_some_and(|d| d.long_string)
+    }
+
+    /// Its `cvt_dbaddr` leaves `SPC_DBADDR` in place, so `dbGet` asks
+    /// `get_array_info` for its element count.
+    #[inline]
+    pub(crate) fn is_dbaddr(&self) -> bool {
+        self.desc
+            .is_some_and(|d| d.special == super::Special::DbAddr)
+    }
 }
 
 /// How `dbPut` stores into a [`PutAddr`]: C's `dbFastPutConvertRoutine`

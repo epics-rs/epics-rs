@@ -1555,7 +1555,7 @@ impl PvDatabase {
             value = char_image_after_hold(instance, &target.field);
             render = None;
         } else {
-            value = self.read_field_at(&instance, &target.field, at.put.field());
+            value = self.read_field_through_link(&instance, &target.field, at.put.field());
             alarm = db_link_alarm(db, at, &instance);
             // A `$` source is a `DBF_CHAR` array, which renders with nothing
             // of the record's; a string renders as itself.
@@ -1608,13 +1608,38 @@ impl PvDatabase {
         let value = if addr.char_view() {
             char_image_after_hold(instance, &target.field)
         } else {
-            self.read_field_at(&instance, &target.field, addr)
+            self.read_field_through_link(&instance, &target.field, addr)
         };
         let value = match filter {
             Some((chain, head)) => value.map(|v| filter_read(chain, head, v)),
             None => value,
         };
         (value, alarm)
+    }
+
+    /// [`Self::read_field_at`] as `dbDbGetValue` reads it: a long string is
+    /// one `DBF_STRING` there (`cvt_dbaddr`), so a number is parsed from its
+    /// text and never taken from its first character. The one way a DB link
+    /// reads a field that is not a `$` view.
+    #[inline(always)]
+    pub(super) fn read_field_through_link(
+        &self,
+        instance: &crate::server::record::RecordInstance,
+        field: &str,
+        addr: crate::server::record::record_instance::FieldAddr,
+    ) -> Option<EpicsValue> {
+        match self.read_field_at(instance, field, addr) {
+            // printf's `cvt_dbaddr` keeps `SPC_DBADDR`: `dbGet` counts its
+            // LEN, and one element of an empty one is `S_db_onlyOne`.
+            Some(EpicsValue::CharArray(b))
+                if addr.is_long_string() && !(b.is_empty() && addr.is_dbaddr()) =>
+            {
+                Some(super::char_view::long_string_field_text(
+                    EpicsValue::CharArray(b),
+                ))
+            }
+            value => value,
+        }
     }
 
     /// `get_pv`'s own first question, and NOT redundant with the records
@@ -1908,6 +1933,11 @@ impl PvDatabase {
             None => {}
         }
         let link = link.parsed();
+        if let (LinkReadAs::Array { dbr, n_request }, EpicsValue::String(text)) = (read_as, &value)
+            && let Some(elems) = self.long_string_elements(held, link, n_request, text)
+        {
+            return self.array_read_of(link, dbr, n_request, elems, render, dest);
+        }
         let read = match read_as {
             LinkReadAs::Native => Some(value),
             // C `dbGetLink(..., DBR_DOUBLE, ...)`: an array source contributes
@@ -1934,6 +1964,11 @@ impl PvDatabase {
                 let value = if self.reads_through_db_ca(link) {
                     ca_array_read(DbFieldType::Char, max_elements, value, ReadDest::None)
                         .ok_or(None)?
+                } else if let EpicsValue::String(text) = &value
+                    && self.long_string_addr(link).is_some()
+                {
+                    // Its characters, where C parses a number.
+                    EpicsValue::CharArray(text.as_bytes().to_vec().into())
                 } else {
                     value
                 };
@@ -1958,6 +1993,43 @@ impl PvDatabase {
             },
         };
         read.ok_or(None)
+    }
+
+    fn long_string_addr(
+        &self,
+        link: &crate::server::record::ParsedLink,
+    ) -> Option<crate::server::record::record_instance::ResolvedTarget> {
+        let crate::server::record::ParsedLink::Db(db) = link else {
+            return None;
+        };
+        self.db_link_addr(db)
+            .filter(|at| at.put.field().is_long_string())
+    }
+
+    /// The elements of a long string's `text` where `dbGet` runs its array
+    /// convert on them (`dbAccess.c:982-1021`): it counts `LEN`
+    /// (`get_array_info`), and `cvt_dbaddr` allows one. `None` where one
+    /// element converts as a scalar.
+    fn long_string_elements(
+        &self,
+        held: Option<&crate::server::database::SetGuard>,
+        link: &crate::server::record::ParsedLink,
+        n_request: usize,
+        text: &PvString,
+    ) -> Option<EpicsValue> {
+        let at = self.long_string_addr(link)?;
+        if n_request == 1 && !at.put.field().is_dbaddr() {
+            return None;
+        }
+        let source = match held {
+            Some(set) => at.rec.read_in(set),
+            None => at.rec.read(),
+        };
+        match super::char_view::long_string_len(&*source) {
+            0 => Some(EpicsValue::StringArray(Vec::new().into())),
+            1 => None,
+            _ => Some(EpicsValue::StringArray(vec![text.clone()].into())),
+        }
     }
 
     /// [`LinkReadAs::Array`](crate::server::record::LinkReadAs::Array) of an array source: its first `n_request`

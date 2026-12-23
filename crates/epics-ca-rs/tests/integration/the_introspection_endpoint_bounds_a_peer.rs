@@ -84,15 +84,21 @@ fn an_endpoint_out_of_descriptors_says_so_and_recovers() {
     };
     let (_rt, addr) = serve(port);
     let mut console = epics_base_rs::runtime::log::ErrlogCapture::start();
-    let mut waiting = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-        .map(TcpStream::from)
-        .expect("socket");
+    // Two, as macOS closes a connection it has no descriptor for, where
+    // others keep it for the next accept.
+    let waiting = [(); 2].map(|()| {
+        socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .map(TcpStream::from)
+            .expect("socket")
+    });
     let mut said = Vec::new();
     {
         let _held = own_process::NoFdLeft::hold();
-        socket2::SockRef::from(&waiting)
-            .connect(&addr.into())
-            .expect("connect");
+        for waiting in &waiting {
+            socket2::SockRef::from(waiting)
+                .connect(&addr.into())
+                .expect("connect");
+        }
         let deadline = deadline_from_now(FACT_BUDGET);
         while !said
             .iter()
@@ -103,11 +109,15 @@ fn an_endpoint_out_of_descriptors_says_so_and_recovers() {
             said.extend(console.take());
         }
     }
-    waiting.set_read_timeout(Some(FACT_BUDGET)).unwrap();
-    waiting
-        .write_all(b"GET /healthz HTTP/1.1\r\n\r\n")
-        .expect("request");
-    let mut reply = String::new();
-    waiting.read_to_string(&mut reply).expect("reply");
-    assert!(reply.starts_with("HTTP/1.1 200 "), "{reply}");
+    const HEALTH: &[u8] = b"GET /healthz HTTP/1.1\r\n\r\n";
+    #[cfg(not(target_vendor = "apple"))]
+    for mut waiting in waiting {
+        waiting.set_read_timeout(Some(FACT_BUDGET)).unwrap();
+        waiting.write_all(HEALTH).expect("request");
+        let mut reply = String::new();
+        waiting.read_to_string(&mut reply).expect("reply");
+        assert!(reply.starts_with("HTTP/1.1 200 "), "waiting: {reply}");
+    }
+    let reply = ask(addr, HEALTH);
+    assert!(reply.starts_with("HTTP/1.1 200 "), "afterwards: {reply}");
 }

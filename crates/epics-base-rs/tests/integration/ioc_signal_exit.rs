@@ -647,27 +647,101 @@ mod with_another_run {
         });
     }
 
-    /// One refused while the first ends by a signal returns once that is gone
-    /// without ending the process.
+    #[cfg(tokio_backend)]
+    fn second() -> std::pin::Pin<Box<impl Future<Output = Result<(), CaError>>>> {
+        Box::pin(
+            IocApplication::new()
+                .port(0)
+                .run(|_config| async { Ok(()) }),
+        )
+    }
+
+    /// One refused while the first ends returns once that is gone without
+    /// ending the process: dropped as its runner stops, or ended by itself,
+    /// which it is after its exit callbacks.
     #[cfg(tokio_backend)]
     #[epics_base_rs::epics_test]
     async fn an_ioc_refused_by_an_ending_one_that_is_dropped_returns() {
         const TEST: &str = "an_ioc_refused_by_an_ending_one_that_is_dropped_returns";
         if own_process::is_child() {
-            let first = shutdown_signal::Application::begin().unwrap();
-            let caught = shutdown_signal::recv(shutdown_signal::ShutdownSignal::Terminate);
-            let mut caught = Box::pin(caught);
-            let mut second = Box::pin(
-                IocApplication::new()
-                    .port(0)
-                    .run(|_config| async { Ok(()) }),
-            );
+            let (serves, mut serving) = tokio::sync::oneshot::channel();
+            let mut first = Box::pin(IocApplication::new().port(0).run(|_config| async {
+                epics_base_rs::server::db_server::announce_serving("probe");
+                serves.send(()).unwrap();
+                std::future::pending().await
+            }));
+            tokio::select! {
+                _ = &mut first => unreachable!("nothing ends it"),
+                _ = &mut serving => {}
+            }
+            assert!(is_over(&mut second()).await, "the first goes on");
+            raise(libc::SIGTERM);
+            // This thread alone polls the runner, which the first waits for.
+            let refused = loop {
+                assert!(!is_over(&mut first).await);
+                let mut refused = second();
+                if !is_over(&mut refused).await {
+                    break refused;
+                }
+                tokio::task::yield_now().await;
+            };
+            drop(first);
+            assert!(matches!(refused.await, Err(CaError::InvalidValue(_))));
+            return;
+        }
+        let name = format!("ioc_signal_exit::with_another_run::{TEST}");
+        let ended = own_process::Child::new(&name).output();
+        assert!(ended.status.success(), "{ended:?}");
+    }
+
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn an_ioc_refused_in_the_callbacks_of_one_that_ends_by_itself_waits_for_them() {
+        const TEST: &str =
+            "an_ioc_refused_in_the_callbacks_of_one_that_ends_by_itself_waits_for_them";
+        if own_process::is_child() {
+            let (ends, ending) = std::sync::mpsc::channel();
+            let (goes_on, may_go_on) = std::sync::mpsc::channel::<()>();
+            epics_base_rs::runtime::exit::at_exit("ends", move || {
+                ends.send(()).unwrap();
+                may_go_on.recv().unwrap();
+                println!("{AT_EXIT}");
+            });
+            tokio::spawn(IocApplication::new().port(0).run(|_config| async {
+                epics_base_rs::server::db_server::announce_serving("probe");
+                Ok(())
+            }));
+            epics_base_rs::runtime::task::spawn_blocking(move || ending.recv().unwrap())
+                .await
+                .unwrap();
+            let mut refused = second();
+            assert!(!is_over(&mut refused).await);
+            goes_on.send(()).unwrap();
+            assert!(matches!(refused.await, Err(CaError::InvalidValue(_))));
+            // The end of `main`, with the first's callbacks run.
+            std::process::exit(0);
+        }
+        let name = format!("ioc_signal_exit::with_another_run::{TEST}");
+        let ended = own_process::Child::new(&name).output();
+        assert!(ended.status.success(), "{ended:?}");
+        let said = String::from_utf8_lossy(&ended.stdout);
+        assert!(said.contains(AT_EXIT), "{said}");
+    }
+
+    /// A signal the application answered and outlived is no end of it, for
+    /// which one refused would wait for good.
+    #[cfg(tokio_backend)]
+    #[epics_base_rs::epics_test]
+    async fn an_ioc_refused_by_one_that_answered_a_signal_and_goes_on_returns() {
+        use shutdown_signal::{Application, ShutdownSignal::Terminate, recv};
+        const TEST: &str = "an_ioc_refused_by_one_that_answered_a_signal_and_goes_on_returns";
+        if own_process::is_child() {
+            let _first = Application::begin().unwrap();
+            let mut caught = Box::pin(recv(Terminate));
             assert!(!is_over(&mut caught).await);
             raise(libc::SIGTERM);
             caught.await;
-            assert!(!is_over(&mut second).await);
-            drop(first);
-            assert!(matches!(second.await, Err(CaError::InvalidValue(_))));
+            assert!(is_over(&mut second()).await);
             return;
         }
         let name = format!("ioc_signal_exit::with_another_run::{TEST}");

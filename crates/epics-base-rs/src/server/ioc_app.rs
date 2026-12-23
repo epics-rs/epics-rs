@@ -33,7 +33,9 @@ use crate::server::record::{self, ContextSubroutineFn, Record, Subroutine};
 use crate::server::database::PvDatabase;
 use crate::server::device_support::DeviceSupport;
 use crate::server::iocsh::{self, registry::CommandDef};
-use crate::server::shutdown_signal::{Application, ApplicationSignals, unless_application_ends};
+use crate::server::shutdown_signal::{
+    Application, ApplicationSignals, application_ends, unless_application_ends,
+};
 use crate::server::{DeviceSupportFactory, access_security, autosave};
 use autosave::startup::AutosaveStartupConfig;
 
@@ -3019,6 +3021,7 @@ impl IocApplication {
         };
         let signals = Arc::new(ApplicationSignals::of(&application));
         let result = self.run_to_completion(protocol_runner, &signals).await;
+        application_ends();
         crate::runtime::exit::call_at_exits();
         unless_exiting().await;
         #[cfg(unix)]

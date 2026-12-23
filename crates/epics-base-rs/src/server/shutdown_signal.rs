@@ -61,8 +61,16 @@ pub fn received() -> Option<ShutdownSignal> {
 /// Whether this process has an [`Application`].
 enum Held {
     NotYet,
-    Now(Before),
+    Now,
+    /// It has one, whose run is over or was told to stop by a signal.
+    Ending,
     NoLonger,
+}
+
+impl Held {
+    fn is_held(&self) -> bool {
+        matches!(self, Held::Now | Held::Ending)
+    }
 }
 
 /// How often SIGTERM and SIGINT had been answered when an [`Application`]
@@ -82,16 +90,27 @@ impl Application {
     pub fn begin() -> Option<Self> {
         let mut begun = None;
         HELD.send_if_modified(|held| {
-            if !matches!(held, Held::Now(_)) {
+            if !held.is_held() {
                 let before = [ShutdownSignal::Terminate, ShutdownSignal::Interrupt]
                     .map(|sig| answered(sig).load(Ordering::Acquire));
-                *held = Held::Now(before);
+                *held = Held::Now;
                 begun = Some(Application(before));
             }
             begun.is_some()
         });
         begun
     }
+}
+
+/// Mark the process's [`Application`] as ending.
+pub(crate) fn application_ends() {
+    HELD.send_if_modified(|held| {
+        let ends = matches!(held, Held::Now);
+        if ends {
+            *held = Held::Ending;
+        }
+        ends
+    });
 }
 
 impl Drop for Application {
@@ -103,14 +122,16 @@ impl Drop for Application {
 /// Whether an [`Application`] answers SIGTERM and SIGINT now, so that a server
 /// must leave them to it.
 pub fn application_owns() -> bool {
-    matches!(*HELD.borrow(), Held::Now(_))
+    HELD.borrow().is_held()
 }
 
-/// Wait while the process's [`Application`] ends by a signal: it ends the
-/// process then, which who returns to `main` meanwhile would cut short.
+/// Wait while the process's [`Application`] is ending: who returns to `main`
+/// meanwhile would cut its exit callbacks short.
 pub(crate) async fn unless_application_ends() {
-    let ends = |held: &Held| matches!(held, Held::Now(before) if since(*before).is_some());
-    let _ = HELD.subscribe().wait_for(|held| !ends(held)).await;
+    let _ = HELD
+        .subscribe()
+        .wait_for(|held| !matches!(held, Held::Ending))
+        .await;
 }
 
 /// The signal an application that began at `before` was given: one answered
@@ -281,10 +302,10 @@ pub async fn recv_alone() -> ShutdownSignal {
     let mut held = HELD.subscribe();
     loop {
         // Its sender is a static.
-        let _ = held.wait_for(|held| !matches!(held, Held::Now(_))).await;
+        let _ = held.wait_for(|held| !held.is_held()).await;
         tokio::select! {
             biased;
-            _ = held.wait_for(|held| matches!(held, Held::Now(_))) => {}
+            _ = held.wait_for(Held::is_held) => {}
             () = recv(ShutdownSignal::Terminate) => return ShutdownSignal::Terminate,
             () = recv(ShutdownSignal::Interrupt) => return ShutdownSignal::Interrupt,
         }
@@ -328,6 +349,7 @@ impl ApplicationSignals {
             () = answer(ShutdownSignal::Interrupt, interrupt, ready(())) => ShutdownSignal::Interrupt,
             () = answer(ShutdownSignal::Terminate, terminate, ready(())) => ShutdownSignal::Terminate,
         };
+        application_ends();
         *self.told.get_or_init(|| sig)
     }
 

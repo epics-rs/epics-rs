@@ -266,12 +266,50 @@ impl FgetsLines<'_> {
     }
 }
 
-impl Iterator for FgetsLines<'_> {
-    type Item = Vec<u8>;
+struct RequestLine {
+    text: Vec<u8>,
+    /// What the cut took from the one buffer C keeps of the line.
+    cut: Vec<u8>,
+}
 
-    fn next(&mut self) -> Option<Vec<u8>> {
+impl RequestLine {
+    /// Say that the line loses its name or some of an include's arguments,
+    /// a setting that is then not saved. C does so at `save_restoreDebug`
+    /// only.
+    fn print_loss(&self, path: &Path, line_no: usize) {
+        let cut = trim_c_space(&self.cut);
+        if cut.is_empty() {
+            return;
+        }
+        let whole = [&self.text[..], &self.cut].concat();
+        let lost = match first_word(&whole).unwrap_or_default() {
+            b"file" => true,
+            [b'#', ..] => false,
+            name => Some(name) != first_word(&self.text),
+        };
+        if !lost {
+            return;
+        }
+        let why = if whole.len() == BUF_SIZE - 1 {
+            format!("is longer than {} bytes", BUF_SIZE - 2)
+        } else {
+            "has no newline at its end".to_string()
+        };
+        crate::epics_println!(
+            "save_restore:readReqFile: '{}' line {line_no} {why}: '{}' is not read",
+            path.display(),
+            String::from_utf8_lossy(cut)
+        );
+    }
+}
+
+impl Iterator for FgetsLines<'_> {
+    type Item = RequestLine;
+
+    fn next(&mut self) -> Option<RequestLine> {
         let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
         let mut line = self.fgets()?;
+        let mut cut = Vec::new();
         if line.last() != Some(&b'\n') {
             let mut eline = line.clone();
             while !eline.is_empty() && eline.last() != Some(&b'\n') {
@@ -295,12 +333,12 @@ impl Iterator for FgetsLines<'_> {
             while c > 0 && line[c] != b',' && !matches!(line[c], b' ' | b'\t'..=b'\r') {
                 c -= 1;
             }
-            line.truncate(c);
+            cut = line.split_off(c);
             if self.debug != 0 {
                 crate::epics_println!("save_restore:readReqFile: line='{}'", text(&line));
             }
         }
-        Some(line)
+        Some(RequestLine { text: line, cut })
     }
 }
 
@@ -331,7 +369,7 @@ fn read_req_file(
         crate::epics_println!("save_restore:readReqFile: unable to open file {req_file}. Exiting.");
         return Ok(None);
     };
-    let canonical = std::fs::canonicalize(&path).unwrap_or(path);
+    let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
     if walk.stack.contains(&canonical) {
         let mut chain: Vec<String> = walk.stack.iter().map(|p| p.display().to_string()).collect();
         chain.push(canonical.display().to_string());
@@ -352,8 +390,10 @@ fn read_req_file(
         rest: &content,
         debug,
     };
-    for (idx, raw_line) in lines.enumerate() {
+    for (idx, read) in lines.enumerate() {
         let line_no = idx + 1;
+        read.print_loss(&path, line_no);
+        let raw_line = read.text;
         let line = trim_c_space(&raw_line);
 
         // C expands only with definitions (`handle && pairs`).
@@ -373,10 +413,7 @@ fn read_req_file(
         // Once per line, the line as read, so macLib names it in a notice.
         let eline = macros.expand_bytes(&raw_line);
         if debug >= 2 {
-            let name = eline
-                .split(|&b| c_isspace(b as char))
-                .find(|t| !t.is_empty())
-                .unwrap_or_default();
+            let name = first_word(&eline).unwrap_or_default();
             crate::epics_println!(
                 "save_restore:readReqFile: line='{}', eline='{}', name='{}'",
                 String::from_utf8_lossy(&raw_line),
@@ -457,6 +494,12 @@ fn trim_c_space(line: &[u8]) -> &[u8] {
     let start = line.iter().position(space).unwrap_or(line.len());
     let end = line.iter().rposition(space).map_or(start, |i| i + 1);
     &line[start..end]
+}
+
+/// C `sscanf(line, "%s", ...)`.
+fn first_word(line: &[u8]) -> Option<&[u8]> {
+    line.split(|&b| c_isspace(b as char))
+        .find(|t| !t.is_empty())
 }
 
 /// C `readReqFile`'s split of a `file` line (save_restore.c:3622-3634):
@@ -606,9 +649,7 @@ fn include_defs(raw: &str, macros: &MacroContext) -> MacroDefs {
 /// line's first token, kept only when it starts with a PV character or `$`,
 /// so a `#` token is a comment and anything after the name is ignored.
 fn request_pv_name(expanded: &[u8]) -> Option<&[u8]> {
-    let name = expanded
-        .split(|&b| c_isspace(b as char))
-        .find(|t| !t.is_empty())?;
+    let name = first_word(expanded)?;
     (is_valid_first_pv_char(name) || name.starts_with(b"$")).then_some(name)
 }
 

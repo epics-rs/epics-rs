@@ -14977,7 +14977,9 @@ ASG(NewGroup) {
         beside.channel(name);
         beside.monitor(name, 1);
         answered.send(Some(true)).expect("the IOC's PV");
-        assert_eq!(beside.event(name), expected);
+        for server in [0, 1] {
+            beside.comes_to(server, name, "1.500000");
+        }
         assert_eq!(beside.get(name, 1), expected);
         let gone = beside.ioc.remove_simple_pv(name).await;
         gone.expect("the IOC's PV");

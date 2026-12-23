@@ -729,6 +729,7 @@ mod jlink_children_are_allocated_by_their_slot;
 mod jlink_syntax_error_is_reported_for_every_link_type;
 mod json_const_empty_string_loads;
 mod json_const_scalar_takes_the_c_cast;
+mod json_link_status_follows_its_lset;
 mod json_link_unknown_type_is_a_load_error;
 mod json_state_invalid_character_is_a_lexer_error;
 mod last_posted_subscriber_independent;

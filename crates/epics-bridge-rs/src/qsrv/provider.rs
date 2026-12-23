@@ -82,6 +82,11 @@ pub struct WriteGrant {
 /// Corresponds to C++ QSRV's per-channel ASCLIENT checks.
 /// Default implementation allows all access.
 ///
+/// It is asked about records only, never about a group's own name: a group is
+/// read and written by the rights to its members. A read verdict on a group is
+/// kept until [`BridgeProvider::set_access_control`] or a change of the access
+/// security rules, so a policy whose own answers change is set again.
+///
 /// The methods are **async** because an ACF answer depends on the record's
 /// `ASG`/`ASL` fields, which live behind the database's async locks
 /// ([`AcfAccessControl`]). A sync trait here would force each impl to invent a
@@ -885,8 +890,9 @@ impl BridgeProvider {
 
     /// The gate a source over this provider answers with: open, since the
     /// policy in [`Self::access_control`] decides each operation, and moving
-    /// with every change that policy can turn on, so the server asks
-    /// [`Self::can_read_creds`] again for a monitor opened before it.
+    /// with every change that policy can turn on, so the server asks for the
+    /// right of a monitor opened before it again, and a group channel judges
+    /// its own again.
     pub(crate) fn read_gate(&self) -> epics_base_rs::server::access_security::AccessGate {
         let swaps = self.access_swaps.clone();
         epics_base_rs::server::access_security::AccessGate::open_with_aggregator(Arc::new(
@@ -923,11 +929,6 @@ impl BridgeProvider {
     pub async fn can_write(&self, channel: &[u8], user: &[u8], host: &str) -> bool {
         let policy = self.access_cell.read().clone();
         policy.can_write(channel, user, host).await
-    }
-
-    /// [`Self::can_read`] by the client's full credentials.
-    pub(crate) async fn can_read_creds(&self, channel: &[u8], creds: &ClientCreds) -> bool {
-        self.access_control().can_read_creds(channel, creds).await
     }
 
     /// Check if a client can read from a channel.
@@ -1352,8 +1353,7 @@ impl BridgeProvider {
     }
 
     /// Write a single field of a group. Mirrors pvxs `putGroupField`.
-    /// Honors the BridgeProvider's live access policy at
-    /// `group_name` granularity (matching whole-group put semantics).
+    /// The write right asked for is the member's, as in a whole-group put.
     pub async fn put_group_field(
         &self,
         group: &str,
@@ -1362,12 +1362,6 @@ impl BridgeProvider {
         user: &[u8],
         host: &str,
     ) -> BridgeResult<()> {
-        if !self.can_write(group.as_bytes(), user, host).await {
-            return Err(crate::error::BridgeError::PutRejected(format!(
-                "write denied for group {group} (user='{}' host='{host}')",
-                String::from_utf8_lossy(user)
-            )));
-        }
         let (channel, mapping) = self
             .group_member(group, field)
             .ok_or_else(|| crate::error::BridgeError::RecordNotFound(format!("{group}.{field}")))?;
@@ -1377,6 +1371,12 @@ impl BridgeProvider {
         ) {
             return Err(crate::error::BridgeError::PutRejected(format!(
                 "{group}.{field}: Structure/Const members are not writable"
+            )));
+        }
+        if !self.can_write(&channel, user, host).await {
+            return Err(crate::error::BridgeError::PutRejected(format!(
+                "write denied for {group}.{field} (user='{}' host='{host}')",
+                String::from_utf8_lossy(user)
             )));
         }
         self.db
@@ -1489,6 +1489,7 @@ impl BridgeProvider {
         GroupChannel::new(self.db.clone(), def)
             .with_access(AccessContext::with_creds(self.live_access(), creds))
             .with_pump(self.group_pump.clone())
+            .with_read_gate(self.read_gate())
     }
 
     /// Whether [`Self::create_channel_with_creds`] would build `name`, asked

@@ -98,6 +98,8 @@ pub struct GroupPvDef {
     /// The group's flat GET layout, which every channel of the group shares,
     /// begun empty by [`Self::finalize`] for the members it binds.
     pub(crate) read_layout: std::sync::Arc<super::group::LayoutCache>,
+    /// What the console was told of members that refuse a client the group.
+    pub(crate) told_refusals: std::sync::Arc<super::group::ToldRefusals>,
 }
 
 /// pvxs's `DBManyLock` over a group's member records, built once per group
@@ -228,6 +230,7 @@ impl GroupPvDef {
         );
         self.record_locks = std::sync::Arc::new(GroupRecordLocks::of(&self.channels));
         self.read_layout = Default::default();
+        self.told_refusals = Default::default();
     }
 
     /// Whether `other` came of the same configuration, whatever each is bound
@@ -243,6 +246,7 @@ impl GroupPvDef {
             channels: _,
             record_locks: _,
             read_layout: _,
+            told_refusals: _,
         } = self;
         *name == other.name
             && *struct_id == other.struct_id
@@ -791,6 +795,7 @@ fn raw_to_group_def(
         channels: std::sync::Arc::new(Vec::new()),
         record_locks: std::sync::Arc::new(GroupRecordLocks::of(&[])),
         read_layout: Default::default(),
+        told_refusals: Default::default(),
     };
     def.finalize();
     Ok(def)

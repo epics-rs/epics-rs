@@ -8,9 +8,10 @@
 // suite.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+use epics_base_rs::server::access_security::AccessGate;
 use epics_base_rs::server::database::char_view::ChannelAddr;
 use epics_base_rs::server::database::db_access::{DbAttachment, SubscriptionActivation};
 use epics_base_rs::server::database::{PutSplit, PvDatabase};
@@ -1191,6 +1192,32 @@ pub struct GroupChannel {
     /// (tests) gets a private pump, which behaves identically with one
     /// group on it.
     pump: Arc<super::group_pump::GroupPump>,
+    read_right: Arc<ReadRight>,
+}
+
+/// The client's read right as [`GroupChannel::may_read`] last judged it, for a
+/// channel, its clones and its monitors. Kept only under the provider's gate,
+/// which moves with every change of the rules.
+#[derive(Default)]
+struct ReadRight {
+    gate: Option<AccessGate>,
+    judged: parking_lot::Mutex<Option<(u64, bool)>>,
+}
+
+/// The members the console has named as refusing a client the group, under the
+/// rules of the version kept beside them. Every channel of the group shares it.
+#[derive(Debug, Default)]
+pub(crate) struct ToldRefusals(parking_lot::Mutex<(u64, BTreeSet<usize>)>);
+
+impl ToldRefusals {
+    /// Whether `member` is still to be named under the rules of `version`.
+    fn first(&self, version: u64, member: usize) -> bool {
+        let mut told = self.0.lock();
+        if version > told.0 {
+            *told = (version, BTreeSet::new());
+        }
+        version == told.0 && told.1.insert(member)
+    }
 }
 
 #[cfg(test)]
@@ -1254,6 +1281,7 @@ impl GroupChannel {
             access: super::provider::AccessContext::allow_all(),
             stamp: OptionsStamp::Get,
             pump: super::group_pump::GroupPump::new(),
+            read_right: Arc::default(),
         }
     }
 
@@ -1276,6 +1304,16 @@ impl GroupChannel {
     /// Inject an access control context (for [`super::provider::BridgeProvider`]).
     pub fn with_access(mut self, access: super::provider::AccessContext) -> Self {
         self.access = access;
+        self.read_right = Arc::default();
+        self
+    }
+
+    /// Keep the read right this channel's access gives until `gate` moves.
+    pub(crate) fn with_read_gate(mut self, gate: AccessGate) -> Self {
+        self.read_right = Arc::new(ReadRight {
+            gate: Some(gate),
+            judged: Default::default(),
+        });
         self
     }
 
@@ -1360,8 +1398,51 @@ impl GroupChannel {
         self.read_group_with(atomic, None).await
     }
 
+    /// Whether the client may read the group. A group has no rights of its
+    /// own: each member whose value it shows must let the client read it.
     pub(crate) async fn may_read(&self) -> bool {
-        self.access.can_read(self.def.name.as_bytes()).await
+        let right = &self.read_right;
+        // Taken before judging, so a change meanwhile outdates the verdict.
+        let version = right.gate.as_ref().map(AccessGate::acl_version);
+        let judged = *right.judged.lock();
+        if let (Some(at), Some((judged_at, may))) = (version, judged)
+            && at == judged_at
+        {
+            return may;
+        }
+        let refusing = self.refusing_member().await;
+        if let Some(idx) = refusing
+            && self.def.told_refusals.first(version.unwrap_or(0), idx)
+        {
+            let member = &self.def.channels[idx];
+            epics_base_rs::runtime::log::errlog_vprintf(format_args!(
+                "group {}: not readable for a client without read access to member '{}' ({})\n",
+                self.def.name, member.def.field_name, member.pv_name
+            ));
+        }
+        let may = refusing.is_none();
+        *right.judged.lock() = version.map(|at| (at, may));
+        may
+    }
+
+    async fn refusing_member(&self) -> Option<usize> {
+        for (idx, member) in self.def.channels.iter().enumerate() {
+            let shown = member.has_channel() && member.def.mapping != FieldMapping::Proc;
+            if shown && !self.access.can_read(&member.pv_name).await {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    async fn check_read(&self) -> BridgeResult<()> {
+        if self.may_read().await {
+            return Ok(());
+        }
+        Err(BridgeError::PutRejected(format!(
+            "read denied for group {} (user='{}' host='{}')",
+            self.def.name, self.access.creds.user, self.access.creds.host
+        )))
     }
 
     async fn read_group_with(
@@ -1422,12 +1503,7 @@ impl GroupChannel {
         #[cfg(test)]
         COMPOSED.set(COMPOSED.get() + 1);
         let log_of = |idx: usize| log.filter(|(at, _)| *at == idx).map(|(_, ev)| ev);
-        if !self.may_read().await {
-            return Err(BridgeError::PutRejected(format!(
-                "read denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
+        self.check_read().await?;
 
         // For atomic groups, hold all record locks simultaneously to
         // prevent intermediate states from being observed (pvxs `onGet`'s
@@ -2244,16 +2320,6 @@ impl GroupChannel {
         atomic_override: Option<bool>,
         log: &RemoteLog,
     ) -> BridgeResult<()> {
-        if !self.access.can_write(self.def.name.as_bytes()).await {
-            // Group-level ACF gate (the per-member gate below mirrors pvxs's
-            // per-field SecurityClient). Both are write-ACF denials, so both
-            // carry pvxs's `doFieldPreProcessing` text (iocsource.cpp:385).
-            return Err(super::put_status::put_not_permitted(&format!(
-                "write denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
-
         // pvxs `putGroupField` (groupsource.cpp:554-561) computes
         // `marked && !putable` per group field and, when the client marked a
         // field the group cannot write (`+putorder` absent ⇒ `putOrder ==
@@ -2761,12 +2827,6 @@ impl super::provider::Channel for GroupChannel {
     }
 
     async fn get(&self, request: &PvStructure) -> BridgeResult<PvStructure> {
-        if !self.access.can_read(self.def.name.as_bytes()).await {
-            return Err(BridgeError::PutRejected(format!(
-                "read denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
         // pvRequest can override the group default atomicity.
         let atomic = super::channel::atomic_from_pv_request(request).unwrap_or(self.def.atomic);
         let full = self.read_group_atomic(atomic).await?;
@@ -2912,15 +2972,12 @@ impl GroupChannel {
     pub async fn create_monitor(&self) -> BridgeResult<GroupMonitor> {
         // Read enforcement: deny monitor creation when the client lacks
         // read access. start() also re-checks defensively.
-        if !self.access.can_read(self.def.name.as_bytes()).await {
-            return Err(BridgeError::PutRejected(format!(
-                "monitor create denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
-        Ok(GroupMonitor::new(self.db.clone(), self.def.clone())
+        self.check_read().await?;
+        let mut monitor = GroupMonitor::new(self.db.clone(), self.def.clone())
             .with_access(self.access.clone())
-            .with_pump(self.pump.clone()))
+            .with_pump(self.pump.clone());
+        monitor.read_right = self.read_right.clone();
+        Ok(monitor)
     }
 }
 
@@ -2975,6 +3032,7 @@ pub struct GroupMonitor {
     updates: Option<MonitorRing<MonitorUpdate>>,
     /// Access control context propagated from the parent GroupChannel.
     access: super::provider::AccessContext,
+    read_right: Arc<ReadRight>,
     /// The NEGOTIATED monitor queue limit the PVA server resolved for this
     /// operation (`MonitorOptions::queue_size` == pvxs `stats.limitQueue`).
     /// Stamped into every monitor value's `record._options.queueSize` via
@@ -3010,6 +3068,7 @@ impl GroupMonitor {
             delivery: None,
             updates: None,
             access: super::provider::AccessContext::allow_all(),
+            read_right: Arc::default(),
             queue_limit: epics_pva_rs::server_native::source::DEFAULT_MONITOR_QUEUE_LIMIT,
         }
     }
@@ -3025,6 +3084,7 @@ impl GroupMonitor {
     /// Inject an access control context. Called by `GroupChannel::create_monitor`.
     pub fn with_access(mut self, access: super::provider::AccessContext) -> Self {
         self.access = access;
+        self.read_right = Arc::default();
         self
     }
 
@@ -3247,14 +3307,24 @@ impl super::provider::PvaMonitor for GroupMonitor {
             return Ok(());
         }
 
+        // Create a reusable GroupChannel once (instead of per-event in the
+        // drain). Propagate the same access context so any subsequent reads
+        // triggered by trigger evaluation also honor read enforcement.
+        //
+        // The monitor stamp carries the per-operation negotiated queue limit,
+        // so every monitor value stamps `record._options.queueSize` with the
+        // depth the subscription actually got (pvxs `groupsource.cpp:404`
+        // `stats.limitQueue`). The drain's delivery clones this channel, so
+        // the seed and every drained update share one stamping by
+        // construction.
+        let mut group_channel = GroupChannel::new(self.db.clone(), self.def.clone())
+            .with_access(self.access.clone())
+            .with_monitor_stamp(self.queue_limit);
+        group_channel.read_right = self.read_right.clone();
+
         // Read enforcement: refuse to spin up upstream subscriptions
         // for a client that lacks read permission on this group.
-        if !self.access.can_read(self.def.name.as_bytes()).await {
-            return Err(BridgeError::PutRejected(format!(
-                "monitor read denied for group {} (user='{}' host='{}')",
-                self.def.name, self.access.creds.user, self.access.creds.host
-            )));
-        }
+        group_channel.check_read().await?;
 
         // Resolve every member's property mask once, before the first event
         // can arrive — which leaves that member's channel actually supplies
@@ -3268,20 +3338,6 @@ impl super::provider::PvaMonitor for GroupMonitor {
             }
             props
         };
-
-        // Create a reusable GroupChannel once (instead of per-event in the
-        // drain). Propagate the same access context so any subsequent reads
-        // triggered by trigger evaluation also honor read enforcement.
-        //
-        // The monitor stamp carries the per-operation negotiated queue limit,
-        // so every monitor value stamps `record._options.queueSize` with the
-        // depth the subscription actually got (pvxs `groupsource.cpp:404`
-        // `stats.limitQueue`). The drain's delivery clones this channel, so
-        // the seed and every drained update share one stamping by
-        // construction.
-        let group_channel = GroupChannel::new(self.db.clone(), self.def.clone())
-            .with_access(self.access.clone())
-            .with_monitor_stamp(self.queue_limit);
 
         // The update ring's capacity is the negotiated queue limit; on
         // overflow the newest update replaces the tail in place (C monitor
@@ -5855,8 +5911,7 @@ mod tests {
             "v": {"+type": "plain", "+channel": "MSG:rec.VAL", "+putorder": 0}
         } }"#;
 
-        // "Put not permitted" — per-member ACF denial (the group PV itself is
-        // writable, the member's backing channel is not).
+        // "Put not permitted" — per-member ACF denial.
         let member_denied = GroupChannel::new(db.clone(), group_of(putable)).with_access(
             AccessContext::with_identity(
                 Arc::new(DenyChannel("MSG:rec.VAL")),
@@ -5870,19 +5925,17 @@ mod tests {
             .expect_err("per-member ACF must reject");
         assert_eq!(wire_message(&err), "Put not permitted");
 
-        // "Put not permitted" — group-level ACF denial.
-        let group_denied = GroupChannel::new(db.clone(), group_of(putable)).with_access(
-            AccessContext::with_identity(
+        // A denial by the group's name refuses nothing: only members have
+        // rights.
+        GroupChannel::new(db.clone(), group_of(putable))
+            .with_access(AccessContext::with_identity(
                 Arc::new(DenyChannel("MSG:GRP")),
                 "alice".into(),
                 "host1".into(),
-            ),
-        );
-        let err = group_denied
+            ))
             .put(&v)
             .await
-            .expect_err("group-level ACF must reject");
-        assert_eq!(wire_message(&err), "Put not permitted");
+            .expect("a group has no write right of its own");
 
         // "Unable to put value: Field Disabled: S_db_putDisabled" — the
         // member's backing record is DISP-disabled (doPreProcessing).
@@ -5896,6 +5949,175 @@ mod tests {
             wire_message(&err),
             "Unable to put value: Field Disabled: S_db_putDisabled"
         );
+    }
+
+    /// Refuses the read of one channel name and counts what it is asked.
+    struct NoRead(&'static str, Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl super::super::provider::AccessControl for NoRead {
+        async fn can_read(&self, channel: &[u8], _: &[u8], _: &str) -> bool {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            channel != self.0.as_bytes()
+        }
+    }
+
+    /// `RR:G` shows `a` and the metadata of `m`, processes `p`, and has a
+    /// member without a channel.
+    async fn rights_group() -> super::super::provider::BridgeProvider {
+        use epics_base_rs::server::records::ai::AiRecord;
+
+        let db = Arc::new(PvDatabase::new());
+        for name in ["RR:a", "RR:m", "RR:p"] {
+            db.add_record(name, Box::new(AiRecord::new(1.0)))
+                .await
+                .unwrap();
+        }
+        let provider = super::super::provider::BridgeProvider::new(db);
+        provider
+            .load_group_config(
+                r#"{ "RR:G": {
+                    "a": {"+type": "plain", "+channel": "RR:a.VAL", "+putorder": 0},
+                    "":  {"+type": "meta", "+channel": "RR:m.VAL"},
+                    "p": {"+type": "proc", "+channel": "RR:p.VAL"},
+                    "s": {"+type": "structure", "+id": "some/id:1.0"}
+                } }"#,
+            )
+            .expect("load group");
+        assert_eq!(provider.process_groups().await, 1);
+        provider
+    }
+
+    async fn rights_channel(provider: &super::super::provider::BridgeProvider) -> GroupChannel {
+        provider
+            .create_group_channel_with_creds(b"RR:G", Default::default())
+            .await
+            .expect("RR:G")
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_group_is_read_by_the_right_of_every_shown_member() {
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        let provider = rights_group().await;
+        let request = PvStructure::new("");
+        for (unreadable, refused) in [
+            ("RR:G", false),
+            ("RR:p.VAL", false),
+            ("RR:a.VAL", true),
+            ("RR:m.VAL", true),
+        ] {
+            provider.set_access_control(Arc::new(NoRead(unreadable, Default::default())));
+            let group = rights_channel(&provider).await;
+            let read = group.get(&request).await;
+            assert_eq!(read.is_err(), refused, "{unreadable}: {read:?}");
+            assert_eq!(group.create_monitor().await.is_err(), refused);
+            if let Err(e) = read {
+                assert!(!e.to_string().contains(unreadable), "{e}");
+            }
+
+            let mut v = PvStructure::new("structure");
+            v.set("a", PvField::Scalar(ScalarValue::Double(2.0)));
+            group.put(&v).await.expect("a put asks for no read right");
+        }
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_groups_name_is_in_no_access_security_group() {
+        use super::super::provider::AcfAccessControl;
+        use epics_base_rs::server::access_security::parse_acf;
+        use epics_base_rs::types::EpicsValue;
+        use epics_pva_rs::pvdata::ScalarValue;
+
+        let provider = rights_group().await;
+        let db = provider.database().clone();
+        for (record, asg) in [("RR:a", "OP"), ("RR:m", "RO")] {
+            db.put_record_field_from_ca(record, "ASG", EpicsValue::String(asg.into()))
+                .await
+                .unwrap();
+        }
+        provider.set_access_control(Arc::new(AcfAccessControl::new(db.clone())));
+        for default in ["NONE", "READ"] {
+            let acf = format!(
+                "ASG(DEFAULT) {{ RULE(1, {default}) }} \
+                 ASG(OP) {{ RULE(1, WRITE) }} ASG(RO) {{ RULE(1, READ) }}"
+            );
+            db.acf().store(Some(Arc::new(parse_acf(&acf).unwrap())));
+            let group = rights_channel(&provider).await;
+            group
+                .get(&PvStructure::new(""))
+                .await
+                .unwrap_or_else(|e| panic!("DEFAULT {default}: {e}"));
+            let mut v = PvStructure::new("structure");
+            v.set("a", PvField::Scalar(ScalarValue::Double(2.0)));
+            group
+                .put(&v)
+                .await
+                .unwrap_or_else(|e| panic!("DEFAULT {default}: {e}"));
+        }
+    }
+
+    /// The generation of the rules and the errlog are the process's.
+    #[epics_base_rs::epics_test]
+    async fn a_groups_read_right_is_judged_and_told_once_per_change() {
+        use super::super::provider::PvaMonitor;
+        use std::sync::atomic::Ordering;
+
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let provider = rights_group().await;
+        let request = PvStructure::new("");
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        provider.set_access_control(Arc::new(NoRead("", asked.clone())));
+        let group = rights_channel(&provider).await;
+        for _ in 0..3 {
+            group.get(&request).await.unwrap();
+        }
+        let mut monitor = group.create_monitor().await.unwrap();
+        monitor.start().await.unwrap();
+        assert_eq!(asked.load(Ordering::Relaxed), 2, "one question per member");
+
+        let errlog = epics_base_rs::runtime::log::ErrlogCapture::start();
+        for change in 1..=2 {
+            provider.set_access_control(Arc::new(NoRead("RR:a.VAL", asked.clone())));
+            asked.store(0, Ordering::Relaxed);
+            for _ in 0..3 {
+                group.get(&request).await.unwrap_err();
+            }
+            assert_eq!(asked.load(Ordering::Relaxed), 2, "change {change}");
+            rights_channel(&provider)
+                .await
+                .get(&request)
+                .await
+                .unwrap_err();
+        }
+        monitor.stop().await;
+        let line = "group RR:G: not readable for a client without read access \
+                    to member 'a' (RR:a.VAL)\n";
+        assert_eq!(errlog.finish(), [line, line]);
+    }
+
+    #[epics_base_rs::epics_test]
+    async fn a_put_to_one_group_field_asks_for_its_members_write_right() {
+        use epics_base_rs::types::EpicsValue;
+
+        struct NoWrite(&'static str);
+        #[async_trait::async_trait]
+        impl super::super::provider::AccessControl for NoWrite {
+            async fn can_write(&self, channel: &[u8], _: &[u8], _: &str) -> bool {
+                channel != self.0.as_bytes()
+            }
+        }
+
+        let provider = rights_group().await;
+        for (unwritable, refused) in [("RR:G", false), ("RR:a.VAL", true)] {
+            provider.set_access_control(Arc::new(NoWrite(unwritable)));
+            let put = provider
+                .put_group_field("RR:G", "a", EpicsValue::Double(3.0), b"alice", "host1")
+                .await;
+            assert_eq!(put.is_err(), refused, "{unwritable}: {put:?}");
+        }
     }
 
     /// A NOMOD member is refused by `dbPut`, the put itself: pvxs's prep pass

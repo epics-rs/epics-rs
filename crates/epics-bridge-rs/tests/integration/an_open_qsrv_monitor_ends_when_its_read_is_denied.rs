@@ -1,5 +1,7 @@
 //! An open monitor of a QSRV channel, record or group, ends with an error at
 //! its next update once the policy denies its read, whatever moved the policy.
+//! A group's right is that of the group the monitor was opened on, which it
+//! serves on after a reload.
 #![cfg(feature = "qsrv")]
 #![cfg(tokio_backend)]
 
@@ -18,8 +20,11 @@ use epics_pva_rs::error::PvaError;
 use epics_pva_rs::server_native::{PvaServer, PvaServerConfig};
 use fact_budget::FACT_BUDGET;
 
-const DB: &str = r#"record(ao, "END:ao") {}"#;
-const GROUP: &str = r#"{"END:G": {"v": {"+channel": "END:ao.VAL"}}}"#;
+const DB: &str = r#"record(ao, "END:ao") {} record(ao, "END:other") {} record(ao, "END:apart") {}"#;
+const GROUP: &str = r#"{"END:G": {
+    "v": {"+channel": "END:ao.VAL"},
+    "w": {"+channel": "END:other.VAL"}
+}}"#;
 const OPEN: &str = "ASG(DEFAULT) { RULE(1, WRITE) } ASG(SHUT) { RULE(1, NONE) }";
 const SHUT: &str = "ASG(DEFAULT) { RULE(1, NONE) }";
 
@@ -49,7 +54,9 @@ async fn ioc() -> Ioc {
     db.acf().store(Some(Arc::new(parse_acf(OPEN).unwrap())));
     let provider = Arc::new(BridgeProvider::new(db.clone()));
     provider.set_access_control(Arc::new(AcfAccessControl::new(db.clone())));
-    provider.load_group_config(GROUP).expect("load group");
+    provider
+        .load_group_file_tracked("end.json", "", GROUP)
+        .expect("load group");
     assert_eq!(provider.process_groups().await, 1);
     let store = QsrvPvStore::new(
         epics_base_rs::runtime::task::Reactor::current().expect("the test enters a runtime"),
@@ -75,10 +82,11 @@ async fn ioc() -> Ioc {
     }
 }
 
-/// Opens a monitor of `pv`, lets `deny` change the policy after its first
-/// update, posts once more, and gives how the monitor ended.
-async fn end_of(pv: &'static str, deny: impl AsyncFn(&Ioc)) -> Result<(), PvaError> {
-    let ioc = ioc().await;
+type Updates = tokio::sync::mpsc::UnboundedReceiver<()>;
+type Monitor = tokio::task::JoinHandle<Result<(), PvaError>>;
+
+/// Opens a monitor of `pv` and waits for its first update.
+async fn open(ioc: &Ioc, pv: &'static str) -> (Updates, Monitor) {
     let (seen, mut updates) = tokio::sync::mpsc::unbounded_channel();
     let client = ioc.client.clone();
     let monitor = tokio::spawn(async move {
@@ -94,11 +102,30 @@ async fn end_of(pv: &'static str, deny: impl AsyncFn(&Ioc)) -> Result<(), PvaErr
         .await
         .expect("the first update")
         .expect("the monitor is open");
-    deny(&ioc).await;
+    (updates, monitor)
+}
+
+async fn post(ioc: &Ioc, value: f64) {
     ioc.db
-        .put_record_field_from_ca("END:ao", "VAL", EpicsValue::Double(3.0))
+        .put_record_field_from_ca("END:ao", "VAL", EpicsValue::Double(value))
         .await
         .expect("post");
+}
+
+async fn shut(ioc: &Ioc, record: &str) {
+    ioc.db
+        .put_record_field_from_ca(record, "ASG", EpicsValue::String("SHUT".into()))
+        .await
+        .expect("ASG put");
+}
+
+/// Opens a monitor of `pv`, lets `deny` change the policy after its first
+/// update, posts once more, and gives how the monitor ended.
+async fn end_of(pv: &'static str, deny: impl AsyncFn(&Ioc)) -> Result<(), PvaError> {
+    let ioc = ioc().await;
+    let (mut updates, monitor) = open(&ioc, pv).await;
+    deny(&ioc).await;
+    post(&ioc, 3.0).await;
     let end = tokio::time::timeout(FACT_BUDGET, monitor)
         .await
         .expect("the monitor ends")
@@ -140,10 +167,15 @@ async fn a_group_at_an_as_init() {
 #[tokio::test]
 async fn a_record_at_a_put_to_its_asg() {
     ends_denied("END:ao", async |ioc| {
-        ioc.db
-            .put_record_field_from_ca("END:ao", "ASG", EpicsValue::String("SHUT".into()))
-            .await
-            .expect("ASG put");
+        shut(ioc, "END:ao").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_group_at_a_put_to_one_members_asg() {
+    ends_denied("END:G", async |ioc| {
+        shut(ioc, "END:other").await;
     })
     .await;
 }
@@ -154,4 +186,33 @@ async fn a_group_at_a_new_access_control() {
         ioc.provider.set_access_control(Arc::new(DenyAll))
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_group_reloaded_without_the_member_that_is_shut() {
+    ends_denied("END:G", async |ioc| {
+        ioc.provider
+            .load_group_file_tracked(
+                "end.json",
+                "",
+                r#"{"END:G": {"v": {"+channel": "END:ao.VAL"}}}"#,
+            )
+            .expect("reload");
+        shut(ioc, "END:other").await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_removed_groups_monitor_goes_on_while_its_members_may_be_read() {
+    let ioc = ioc().await;
+    let (mut updates, monitor) = open(&ioc, "END:G").await;
+    assert_eq!(ioc.provider.remove_group_file("end.json", ""), 1);
+    shut(&ioc, "END:apart").await;
+    post(&ioc, 3.0).await;
+    tokio::time::timeout(FACT_BUDGET, updates.recv())
+        .await
+        .expect("an update")
+        .unwrap_or_else(|| panic!("the monitor ended"));
+    monitor.abort();
 }

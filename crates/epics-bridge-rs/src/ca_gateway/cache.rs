@@ -84,6 +84,17 @@ pub enum UpstreamState {
 pub struct Attachments {
     open: parking_lot::Mutex<Open>,
     changed: tokio::sync::Notify,
+    told: std::sync::OnceLock<UseTold>,
+}
+
+/// Told, with no attach or close landing until it returns, that the first
+/// channel opened (`true`) or the last one closed.
+struct UseTold(Box<dyn Fn(&Attachments, bool) + Send + Sync>);
+
+impl std::fmt::Debug for UseTold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UseTold")
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +140,13 @@ impl Attachments {
         f(&self.open.lock())
     }
 
+    /// Tell `told` from now on whether a channel is open, each time that
+    /// changes. The first one given stays.
+    #[cfg(tokio_backend)]
+    pub(crate) fn tell_use(&self, told: impl Fn(&Self, bool) + Send + Sync + 'static) {
+        let _ = self.told.set(UseTold(Box::new(told)));
+    }
+
     /// Resolves at the next change of whether monitors, property monitors or
     /// log monitors are open, or at once for one since the last wait.
     pub async fn interest_changed(&self) {
@@ -138,9 +156,15 @@ impl Attachments {
     fn apply(&self, counted: Counted, step: fn(&mut Open, Counted)) {
         let mut open = self.open.lock();
         let before = open.interest();
+        let used = open.channels > 0;
         step(&mut open, counted);
         if open.interest() != before {
             self.changed.notify_one();
+        }
+        if used != (open.channels > 0)
+            && let Some(UseTold(told)) = self.told.get()
+        {
+            told(self, !used);
         }
     }
 }

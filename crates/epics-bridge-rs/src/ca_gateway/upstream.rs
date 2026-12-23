@@ -401,6 +401,8 @@ struct UpstreamSubscription {
     task: AbortOnDrop,
     /// The shadow PV the task registered last.
     shadow: Shadow,
+    /// What clients have open on it.
+    attachments: Arc<Attachments>,
 }
 
 /// Test seam: while held, a monitor's events wait unread in its queue.
@@ -2165,7 +2167,12 @@ enum Slot {
         upstream: RecordName,
         done: watch::Sender<bool>,
     },
-    Live(UpstreamSubscription),
+    Live {
+        sub: UpstreamSubscription,
+        /// While no client has a channel to it, which name to become so it
+        /// was, the longest idle the first.
+        idle: Option<u64>,
+    },
     /// Its connect missed, and the channel kept goes on searching.
     Missed {
         kept: Parked,
@@ -2174,9 +2181,7 @@ enum Slot {
     },
     /// Its shadow PV went as it came here, and its subscription's task is
     /// stopping; `done` closes once that is gone.
-    Ending {
-        done: watch::Sender<bool>,
-    },
+    Ending { done: watch::Sender<bool> },
 }
 
 /// What a name's slot is told.
@@ -2190,6 +2195,8 @@ enum Event<'a> {
     /// An end of what the name holds of an upstream other than `keep`, or
     /// of any.
     Release(Option<&'a [u8]>),
+    /// The first channel to what these count opened, or the last one closed.
+    InUse(&'a Attachments, bool),
     /// The running end is over.
     Ended,
 }
@@ -2197,7 +2204,8 @@ enum Event<'a> {
 /// What a create made of its name.
 #[cfg(tokio_backend)]
 enum Made {
-    Live(UpstreamSubscription),
+    /// Whether a client has a channel to it already.
+    Live(UpstreamSubscription, bool),
     Missed(Parked),
     /// Nothing it keeps: a PV it registered goes.
     Nothing(Shadow),
@@ -2221,7 +2229,8 @@ enum Step {
     Wait(watch::Receiver<bool>),
     /// The asker runs the name's create, from the channel it kept if any.
     Create(CreateTurn, Option<Arc<CaChannel>>),
-    /// The asker runs the end of the name's subscription.
+    /// The asker runs the end of the name's subscription, or of the one of
+    /// the longest idle name, which left for this one.
     End(EndTurn, UpstreamSubscription),
     /// As many creates run as may for a name to be looked up: this one is not.
     Full,
@@ -2232,7 +2241,7 @@ enum Step {
     Idle,
 }
 
-/// The most names the gateway holds that no client can have open.
+/// The most names the gateway holds that no client has open.
 #[cfg(tokio_backend)]
 #[derive(Clone, Copy)]
 struct Limits {
@@ -2240,6 +2249,8 @@ struct Limits {
     creating: usize,
     /// Names whose connect missed.
     missed: usize,
+    /// Names served, or whose upstream went down.
+    idle: usize,
 }
 
 #[cfg(tokio_backend)]
@@ -2257,7 +2268,21 @@ impl Limits {
 mod names {
     use std::collections::BTreeMap;
 
-    use super::{HashMap, RecordName, Slot};
+    use super::{HashMap, RecordName, Slot, UpstreamSubscription};
+
+    /// Names in the order they came.
+    #[derive(Default)]
+    struct Line(BTreeMap<u64, RecordName>);
+
+    impl Line {
+        fn next(&self) -> u64 {
+            self.0.last_key_value().map_or(0, |(nth, _)| nth + 1)
+        }
+
+        fn first(&self) -> Option<RecordName> {
+            self.0.first_key_value().map(|(_, name)| name.clone())
+        }
+    }
 
     /// The slots by served name. A slot moves in and out only by
     /// [`Self::put`] and [`Self::take`], so the counts are those of the map.
@@ -2265,7 +2290,8 @@ mod names {
     pub(super) struct Names {
         map: HashMap<RecordName, Slot>,
         creating: usize,
-        missed: BTreeMap<u64, RecordName>,
+        missed: Line,
+        idle: Line,
     }
 
     impl std::ops::Deref for Names {
@@ -2282,12 +2308,21 @@ mod names {
         }
 
         pub(super) fn missed(&self) -> usize {
-            self.missed.len()
+            self.missed.0.len()
+        }
+
+        pub(super) fn idle(&self) -> usize {
+            self.idle.0.len()
         }
 
         /// The `nth` of the next miss.
         pub(super) fn next_miss(&self) -> u64 {
-            self.missed.last_key_value().map_or(0, |(nth, _)| nth + 1)
+            self.missed.next()
+        }
+
+        /// The `idle` of the next name to be so.
+        pub(super) fn next_idle(&self) -> u64 {
+            self.idle.next()
         }
 
         pub(super) fn take(&mut self, name: &[u8]) -> Option<(RecordName, Slot)> {
@@ -2295,17 +2330,29 @@ mod names {
             match &slot {
                 Slot::Creating { .. } => self.creating -= 1,
                 Slot::Missed { nth, .. } => {
-                    self.missed.remove(nth);
+                    self.missed.0.remove(nth);
                 }
-                Slot::Live(_) | Slot::Ending { .. } => {}
+                Slot::Live {
+                    idle: Some(nth), ..
+                } => {
+                    self.idle.0.remove(nth);
+                }
+                Slot::Live { idle: None, .. } | Slot::Ending { .. } => {}
             }
             Some((name, slot))
         }
 
         pub(super) fn drop_oldest_missed(&mut self) -> Option<RecordName> {
-            let (_, oldest) = self.missed.first_key_value()?;
-            let oldest = oldest.clone();
+            let oldest = self.missed.first()?;
             self.take(&oldest).map(|(name, _)| name)
+        }
+
+        pub(super) fn take_longest_idle(&mut self) -> Option<(RecordName, UpstreamSubscription)> {
+            let longest = self.idle.first()?;
+            match self.take(&longest)? {
+                (name, Slot::Live { sub, .. }) => Some((name, sub)),
+                _ => unreachable!("only a live name is idle"),
+            }
         }
 
         /// Hold `slot` for `name`, which holds none.
@@ -2313,9 +2360,14 @@ mod names {
             match &slot {
                 Slot::Creating { .. } => self.creating += 1,
                 Slot::Missed { nth, .. } => {
-                    self.missed.insert(*nth, name.clone());
+                    self.missed.0.insert(*nth, name.clone());
                 }
-                Slot::Live(_) | Slot::Ending { .. } => {}
+                Slot::Live {
+                    idle: Some(nth), ..
+                } => {
+                    self.idle.0.insert(*nth, name.clone());
+                }
+                Slot::Live { idle: None, .. } | Slot::Ending { .. } => {}
             }
             self.map.insert(name, slot);
         }
@@ -2328,11 +2380,14 @@ mod names {
 struct Slots {
     map: parking_lot::Mutex<names::Names>,
     limits: Limits,
-    /// The log says once that names were not looked up, and once that missed
-    /// ones left early.
+    /// The log says once that names were not looked up, once that missed ones
+    /// left early, and once that idle ones did.
     full: std::sync::Once,
     displaced: std::sync::Once,
+    idle_displaced: std::sync::Once,
     db: Arc<PvDatabase>,
+    /// The names' entries: one leaves with its name's slot.
+    cache: Arc<RwLock<PvCache>>,
     reactor: epics_base_rs::runtime::task::Reactor,
     /// Test-only hold on the next end, its task over and the name not yet
     /// absent.
@@ -2353,6 +2408,7 @@ impl Slot {
 impl Slots {
     fn new(
         db: Arc<PvDatabase>,
+        cache: Arc<RwLock<PvCache>>,
         reactor: epics_base_rs::runtime::task::Reactor,
         limits: Limits,
     ) -> Arc<Self> {
@@ -2361,7 +2417,9 @@ impl Slots {
             limits,
             full: std::sync::Once::new(),
             displaced: std::sync::Once::new(),
+            idle_displaced: std::sync::Once::new(),
             db,
+            cache,
             reactor,
             #[cfg(test)]
             end_gate: parking_lot::Mutex::new(None),
@@ -2374,7 +2432,9 @@ impl Slots {
     /// and waits out an end; only an end's own turn leaves its slot absent.
     /// No name is looked up while as many creates run as may; one of the
     /// gateway's own, or whose kept channel has connected, needs no lookup.
-    /// A miss past the names kept takes the place of the oldest.
+    /// A miss past the names kept takes the place of the oldest, and a name no
+    /// client is connected to past those kept that of the longest idle, whose
+    /// subscription it ends.
     /// A subscription's shadow PV goes in the step that ends it, so a lookup
     /// finds the PV of a name that is served or none, and asks for a create
     /// that waits the end out.
@@ -2402,7 +2462,7 @@ impl Slots {
                 };
                 (Some(Slot::Creating { upstream, done }), step)
             }
-            (Some(Slot::Live(sub)), Event::Create(asked, _)) => {
+            (Some(Slot::Live { sub, idle }), Event::Create(asked, _)) => {
                 let step = if *sub.upstream != *asked {
                     Step::OtherUpstream
                 } else if sub.shadow.holds() {
@@ -2410,7 +2470,7 @@ impl Slots {
                 } else {
                     Step::Unconnected
                 };
-                (Some(Slot::Live(sub)), step)
+                (Some(Slot::Live { sub, idle }), step)
             }
             (Some(Slot::Missed { kept, nth }), Event::Create(asked, _))
                 if *kept.upstream == *asked && kept.channel.native_field_type().is_err() =>
@@ -2438,9 +2498,10 @@ impl Slots {
                 (Some(Slot::Ending { done }), step)
             }
             (Some(Slot::Creating { done, .. }), Event::Created(made)) => match made {
-                Made::Live(sub) => {
+                Made::Live(sub, in_use) => {
                     done.send_replace(true);
-                    (Some(Slot::Live(sub)), Step::Idle)
+                    let (idle, step) = self.idle_unless(in_use, &mut names);
+                    (Some(Slot::Live { sub, idle }), step)
                 }
                 Made::Missed(kept) => {
                     let nth = names.next_miss();
@@ -2458,7 +2519,13 @@ impl Slots {
                     (None, Step::Idle)
                 }
             },
-            (Some(Slot::Live(sub)), Event::Release(keep))
+            (Some(Slot::Live { sub, .. }), Event::InUse(of, in_use))
+                if std::ptr::eq(&*sub.attachments, of) =>
+            {
+                let (idle, step) = self.idle_unless(in_use, &mut names);
+                (Some(Slot::Live { sub, idle }), step)
+            }
+            (Some(Slot::Live { sub, .. }), Event::Release(keep))
                 if keep.is_none_or(|keep| *sub.upstream != *keep) =>
             {
                 sub.shadow.end(&self.db);
@@ -2480,16 +2547,76 @@ impl Slots {
         step
     }
 
+    /// Hear from now on when `attachments`, what clients have open on `name`,
+    /// count its first channel and its last.
+    fn follow(self: &Arc<Self>, name: &[u8], attachments: &Attachments) {
+        let (slots, name) = (Arc::downgrade(self), RecordName::from(name));
+        attachments.tell_use(move |of, in_use| {
+            if let Some(slots) = slots.upgrade() {
+                let step = slots.transition(&name, Event::InUse(of, in_use));
+                slots.end_displaced(step);
+            }
+        });
+    }
+
+    /// Where a live name out of `names` goes among the idle, unless `in_use`,
+    /// and the end of the longest idle one if they were full.
+    fn idle_unless(
+        self: &Arc<Self>,
+        in_use: bool,
+        names: &mut names::Names,
+    ) -> (Option<u64>, Step) {
+        if in_use {
+            return (None, Step::Idle);
+        }
+        let nth = names.next_idle();
+        if names.idle() < self.limits.idle {
+            return (Some(nth), Step::Idle);
+        }
+        let step = names
+            .take_longest_idle()
+            .map_or(Step::Idle, |(longest, sub)| {
+                sub.shadow.end(&self.db);
+                let turn = EndTurn::new(self, &longest);
+                names.put(longest, Slot::ending());
+                Step::End(turn, sub)
+            });
+        (Some(nth), step)
+    }
+
+    /// Run the end `step` asks for, if any, of an idle name that left for
+    /// another. Its entry goes before the name is absent, so no create takes it
+    /// over.
+    fn end_displaced(&self, step: Step) {
+        let Step::End(turn, sub) = step else {
+            return;
+        };
+        self.idle_displaced.call_once(|| {
+            tracing::warn!(
+                names = self.limits.idle,
+                "ca-gateway-rs: the most names there may be are kept that no client is \
+                 connected to; the longest idle goes for each new one"
+            )
+        });
+        let cache = self.cache.clone();
+        self.reactor.spawn(async move {
+            cache.write().await.remove(&turn.name);
+            Self::stop(turn, sub).await;
+        });
+    }
+
     /// Stop the task of `sub`, then leave the name absent, on a task of its
     /// own that no caller's cancel stops.
-    fn end(&self, turn: EndTurn, mut sub: UpstreamSubscription) -> TaskHandle<()> {
-        self.reactor.spawn(async move {
-            sub.task.0.abort();
-            let _ = (&mut sub.task.0).await;
-            #[cfg(test)]
-            pause(&turn.slots.end_gate).await;
-            drop(turn);
-        })
+    fn end(&self, turn: EndTurn, sub: UpstreamSubscription) -> TaskHandle<()> {
+        self.reactor.spawn(Self::stop(turn, sub))
+    }
+
+    async fn stop(turn: EndTurn, mut sub: UpstreamSubscription) {
+        sub.task.0.abort();
+        let _ = (&mut sub.task.0).await;
+        #[cfg(test)]
+        pause(&turn.slots.end_gate).await;
+        drop(turn);
     }
 
     /// How many wait on `name`'s running create or end.
@@ -2504,7 +2631,7 @@ impl Slots {
     /// `f` of `name`'s live subscription.
     fn live<T>(&self, name: &[u8], f: impl FnOnce(&UpstreamSubscription) -> T) -> Option<T> {
         match self.map.lock().get(name) {
-            Some(Slot::Live(sub)) => Some(f(sub)),
+            Some(Slot::Live { sub, .. }) => Some(f(sub)),
             _ => None,
         }
     }
@@ -2533,7 +2660,9 @@ impl CreateTurn {
     }
 
     fn live(mut self, sub: UpstreamSubscription) {
-        self.tell(Made::Live(sub));
+        let attachments = sub.attachments.clone();
+        let step = attachments.hold(|open| self.tell(Made::Live(sub, open.channels > 0)));
+        self.slots.end_displaced(step);
     }
 
     /// The oldest missed name, if this one took its place.
@@ -2762,7 +2891,12 @@ impl UpstreamManager {
             },
         ));
         Ok(Self {
-            slots: Slots::new(cfg.shadow_db.clone(), reactor.clone(), Limits::GATEWAY),
+            slots: Slots::new(
+                cfg.shadow_db.clone(),
+                cfg.cache.clone(),
+                reactor.clone(),
+                Limits::GATEWAY,
+            ),
             reactor,
             client,
             cache: cfg.cache.clone(),
@@ -2840,7 +2974,7 @@ impl UpstreamManager {
         let slots = self.slots.map.lock();
         slots
             .values()
-            .filter(|slot| matches!(slot, Slot::Live(sub) if sub.channel.is_some()))
+            .filter(|slot| matches!(slot, Slot::Live { sub, .. } if sub.channel.is_some()))
             .count()
     }
 
@@ -2979,6 +3113,7 @@ impl UpstreamManager {
             };
             (entry, attachments)
         };
+        self.slots.follow(served_name, &attachments);
 
         if let Some(own) = own {
             return self
@@ -3171,7 +3306,7 @@ impl UpstreamManager {
         // life. NO-CACHE: none is armed until a downstream monitor holds it
         // open, and it is dropped when the last one closes.
         let cached = !self.cache_mode.is_no_cache();
-        let wants = (!cached || self.archive).then_some(attachments);
+        let wants = (!cached || self.archive).then(|| attachments.clone());
         let (value_hold, property_hold) = self.holds();
         let mut pv_task = PvTask {
             channel: Arc::downgrade(&channel),
@@ -3216,6 +3351,7 @@ impl UpstreamManager {
             acl,
             task,
             shadow,
+            attachments,
         });
         Ok(Created::Served)
     }
@@ -3268,6 +3404,7 @@ impl UpstreamManager {
             acl,
             task,
             shadow,
+            attachments,
         });
         Ok(Created::Served)
     }
@@ -3386,7 +3523,9 @@ impl UpstreamManager {
     /// connected within `timeout`.
     async fn channel_to(&self, upstream_name: &str, timeout: Duration) -> CaResult<Arc<CaChannel>> {
         let subscribed = self.slots.map.lock().values().find_map(|slot| match slot {
-            Slot::Live(sub) if *sub.upstream == *upstream_name.as_bytes() => sub.channel.clone(),
+            Slot::Live { sub, .. } if *sub.upstream == *upstream_name.as_bytes() => {
+                sub.channel.clone()
+            }
             _ => None,
         });
         if let Some(channel) = subscribed {
@@ -8392,6 +8531,7 @@ ASG(NewGroup) {
             Limits {
                 creating: 2,
                 missed: 10,
+                idle: 10,
             },
         )
         .await;
@@ -8413,6 +8553,7 @@ ASG(NewGroup) {
                     acl: Arc::new(ArcSwap::from_pointee(PvAcl::default())),
                     task: AbortOnDrop(mgr.slots.reactor.spawn(std::future::pending())),
                     shadow,
+                    attachments: Arc::default(),
                 })
             }),
             ("missed", &|turn| {
@@ -8473,6 +8614,7 @@ ASG(NewGroup) {
                 Limits {
                     creating: 1,
                     missed: 1,
+                    idle: 10,
                 },
             )
             .await,
@@ -8538,6 +8680,7 @@ ASG(NewGroup) {
             Limits {
                 creating: 1,
                 missed: 1,
+                idle: 10,
             },
         )
         .await;
@@ -8578,7 +8721,7 @@ ASG(NewGroup) {
         ask().await.expect("served from the kept channel");
         drop(other);
         let served = match mgr.slots.map.lock().get(b"Late".as_slice()) {
-            Some(Slot::Live(sub)) => sub.channel.clone().expect("its channel"),
+            Some(Slot::Live { sub, .. }) => sub.channel.clone().expect("its channel"),
             _ => panic!("the name is served"),
         };
         assert!(Arc::ptr_eq(&channel, &served));
@@ -8599,6 +8742,7 @@ ASG(NewGroup) {
             Limits {
                 creating: 2,
                 missed: 2,
+                idle: 10,
             },
         )
         .await;
@@ -8662,6 +8806,7 @@ ASG(NewGroup) {
                 Limits {
                     creating: 10,
                     missed: 2,
+                    idle: 10,
                 },
             )
             .await,
@@ -8757,6 +8902,7 @@ ASG(NewGroup) {
                 Limits {
                     creating: 3,
                     missed: 2,
+                    idle: 10,
                 },
             )
             .await,
@@ -8782,6 +8928,259 @@ ASG(NewGroup) {
         entries.sort();
         assert_eq!(slots, entries);
         assert_eq!(slots.len(), 2, "as many as are kept");
+
+        mgr.shutdown().await;
+    }
+
+    /// An upstream server hosting `UP:` and each of `names`, and a manager
+    /// keeping at most `idle` names no client is connected to, with its cache
+    /// and its database.
+    #[cfg(tokio_backend)]
+    async fn idling(
+        port: u16,
+        names: &[&str],
+        idle: usize,
+    ) -> (Arc<UpstreamManager>, Arc<RwLock<PvCache>>, Arc<PvDatabase>) {
+        let upstream_db = Arc::new(PvDatabase::new());
+        for name in names {
+            upstream_db
+                .add_pv(&format!("UP:{name}"), EpicsValue::Double(1.0))
+                .await
+                .expect("upstream hosts the PV");
+        }
+        let upstream = CaServer::from_parts(upstream_db, port, Some(0), None, None)
+            .await
+            .expect("upstream CA server");
+        tokio::spawn(async move { upstream.run().await });
+        let cache = Arc::new(RwLock::new(PvCache::new()));
+        let db = Arc::new(PvDatabase::new());
+        let limits = Limits {
+            creating: 10,
+            missed: 10,
+            idle,
+        };
+        let mgr = limited(db.clone(), cache.clone(), NO_CONNECT_DEADLINE, limits).await;
+        (Arc::new(mgr), cache, db)
+    }
+
+    #[cfg(tokio_backend)]
+    async fn serve(mgr: &UpstreamManager, name: &str) {
+        let upstream = format!("UP:{name}");
+        let asked = mgr.ensure_subscribed(name.as_bytes(), upstream.as_bytes(), None, 0);
+        tokio::time::timeout(fact_budget::FACT_BUDGET, asked)
+            .await
+            .expect("the create ends")
+            .expect("upstream hosts it");
+    }
+
+    /// Until the slots, the entries and the shadow PVs are all those of `want`.
+    #[cfg(tokio_backend)]
+    async fn until_held(
+        (mgr, cache, db): &(Arc<UpstreamManager>, Arc<RwLock<PvCache>>, Arc<PvDatabase>),
+        hosted: &[&str],
+        want: &[&str],
+    ) {
+        until(&format!("{want:?} are held"), || {
+            let mut slots: Vec<_> = mgr.slots.map.lock().keys().cloned().collect();
+            slots.sort();
+            let Ok(cache) = cache.try_read() else {
+                return false;
+            };
+            let mut entries = cache.names();
+            entries.sort();
+            let served = hosted.iter().filter(|name| db.find_pv(name).is_some());
+            slots == want && entries == want && served.eq(want)
+        })
+        .await;
+    }
+
+    #[cfg(tokio_backend)]
+    fn open_channel(db: &PvDatabase, name: &str) -> epics_base_rs::server::pv::Attached {
+        db.find_pv(name)
+            .expect("served")
+            .attachment(epics_base_rs::server::pv::Attach::Channel)
+            .expect("counted")
+    }
+
+    /// Past the names kept that no client is connected to, the longest idle
+    /// goes for each new one, with its subscription and entry. One with a
+    /// channel open is not among them until that closes. One gone is served
+    /// when asked again.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_longest_idle_name_goes_for_a_new_one() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let hosted = ["P:1", "P:2", "P:3", "P:4"];
+        let held = idling(port, &hosted, 2).await;
+        let (mgr, _, db) = &held;
+        let until_held = async |want: &[&str]| {
+            until_held(&held, &hosted, want).await;
+        };
+
+        serve(mgr, "P:1").await;
+        until_held(&["P:1"]).await;
+        serve(mgr, "P:2").await;
+        until_held(&["P:1", "P:2"]).await;
+        let channel = mgr.slots.live(b"P:1", |sub| sub.channel.clone()).flatten();
+        let channel = Arc::downgrade(&channel.expect("served over a channel"));
+        serve(mgr, "P:3").await;
+        until_held(&["P:2", "P:3"]).await;
+        until("its upstream channel closes", || {
+            channel.upgrade().is_none()
+        })
+        .await;
+
+        let client = open_channel(db, "P:2");
+        serve(mgr, "P:4").await;
+        until_held(&["P:2", "P:3", "P:4"]).await;
+        serve(mgr, "P:1").await;
+        until_held(&["P:1", "P:2", "P:4"]).await;
+        drop(client);
+        until_held(&["P:1", "P:2"]).await;
+
+        mgr.shutdown().await;
+    }
+
+    /// A name whose first client comes before its create has ended is not
+    /// among those without one.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_opened_as_its_create_ends_is_not_idle() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let hosted = ["P:1", "P:2"];
+        let held = idling(port, &hosted, 1).await;
+        let (mgr, _, db) = &held;
+        let (registered, resume) = mgr.hold_watcher();
+        let create = tokio::spawn({
+            let mgr = mgr.clone();
+            async move { serve(&mgr, "P:1").await }
+        });
+        registered.await.expect("its PV is registered");
+        let client = open_channel(db, "P:1");
+        let _ = resume.send(());
+        create.await.expect("the create ends");
+        assert_eq!(mgr.slots.map.lock().idle(), 0);
+        serve(mgr, "P:2").await;
+        until_held(&held, &hosted, &["P:1", "P:2"]).await;
+        drop(client);
+        until_held(&held, &hosted, &["P:1"]).await;
+
+        mgr.shutdown().await;
+    }
+
+    /// A client that asks for a name on its way out for a new one connects to
+    /// it once that is over, and keeps it though others come.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_client_asking_for_a_name_as_it_goes_connects() {
+        let Some([up, down]) = named_port::rerun_holding_ports(
+            [named_port::HeldPort::udp, named_port::HeldPort::udp],
+            own_process::ca_search,
+        ) else {
+            return;
+        };
+        let hosted = ["P:1", "P:2", "P:3"];
+        let held = idling(up, &hosted, 1).await;
+        let (mgr, _, db) = &held;
+        let asked = Arc::downgrade(mgr);
+        db.set_whole_name_resolver(Arc::new(move |name, _, _| {
+            // The manager's own search reaches this server too.
+            let mgr = asked.upgrade().filter(|_| !name.starts_with(b"UP:"));
+            Box::pin(async move {
+                let Some(mgr) = mgr else {
+                    return false;
+                };
+                let upstream = [b"UP:", &*name].concat();
+                mgr.ensure_subscribed(&name, &upstream, None, 0)
+                    .await
+                    .is_ok()
+            })
+        }))
+        .await;
+        let downstream = CaServer::from_parts(db.clone(), down, Some(0), None, None)
+            .await
+            .expect("downstream CA server");
+        tokio::spawn(async move { downstream.run().await });
+        let client = CaClient::new().await.expect("downstream client");
+
+        serve(mgr, "P:1").await;
+        let (ending, end) = mgr.hold_next_end();
+        serve(mgr, "P:2").await;
+        ending.await.expect("P:1 goes");
+        let channel = client.create_channel("P:1");
+        until("the client's search waits the end out", || {
+            mgr.slots.waiting(b"P:1") > 0
+        })
+        .await;
+        let _ = end.send(());
+        channel
+            .wait_connected(fact_budget::FACT_BUDGET)
+            .await
+            .expect("the client gets its channel");
+        serve(mgr, "P:3").await;
+        until_held(&held, &hosted, &["P:1", "P:3"]).await;
+        assert_eq!(
+            channel
+                .get_with_timeout(fact_budget::FACT_BUDGET)
+                .await
+                .expect("served")
+                .1,
+            EpicsValue::Double(1.0)
+        );
+
+        mgr.shutdown().await;
+    }
+
+    /// Names served, opened, closed and displaced on several threads at once
+    /// never pass the limit, and each has an entry exactly while it has a slot.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn racing_clients_leave_no_more_idle_names_than_are_kept() {
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let hosted = ["P:0", "P:1", "P:2", "P:3", "P:4"];
+        let (mgr, cache, db) = idling(port, &hosted, 2).await;
+        let racers: Vec<_> = (0..8_usize)
+            .map(|racer| {
+                let (mgr, db) = (mgr.clone(), db.clone());
+                tokio::spawn(async move {
+                    for round in 0..200 {
+                        let name = hosted[(racer + round) % hosted.len()];
+                        serve(&mgr, name).await;
+                        let client = db.find_pv(name).and_then(|pv| {
+                            pv.attachment(epics_base_rs::server::pv::Attach::Channel)
+                        });
+                        assert!(mgr.slots.map.lock().idle() <= 2);
+                        tokio::task::yield_now().await;
+                        drop(client);
+                    }
+                })
+            })
+            .collect();
+        for racer in racers {
+            racer.await.expect("a racer");
+        }
+        until("the last ends are over", || {
+            let names = mgr.slots.map.lock();
+            names.len() == 2 && names.idle() == 2
+        })
+        .await;
+        let mut slots: Vec<_> = mgr.slots.map.lock().keys().cloned().collect();
+        let mut entries = cache.read().await.names();
+        slots.sort();
+        entries.sort();
+        assert_eq!(slots, entries);
 
         mgr.shutdown().await;
     }
@@ -11404,13 +11803,14 @@ ASG(NewGroup) {
 
     /// A name's lifecycle rules as a reference model, written apart from
     /// [`Slots::transition`], against which a proptest plays random
-    /// interleavings of creates, ends, reload retargets and the live task's
-    /// deaths and revivals through the slots and a real shadow database,
+    /// interleavings of creates, ends, reload retargets, clients' channels and
+    /// the live task's deaths and revivals through the slots and a real shadow database,
     /// each create and end stepped one await point at a time as
     /// [`UpstreamManager::create`] and [`Slots::end`] take them.
     #[cfg(tokio_backend)]
     mod lifecycle_model {
         use super::*;
+        use epics_base_rs::server::pv::Attach;
         use proptest::prelude::*;
         use proptest::test_runner::{Config, TestCaseError, TestRunner};
 
@@ -11492,7 +11892,7 @@ ASG(NewGroup) {
             match slots.map.lock().get(NAME.as_bytes()) {
                 None => Model::Absent,
                 Some(Slot::Creating { upstream, .. }) => Model::Creating(upstream_of(upstream)),
-                Some(Slot::Live(sub)) => {
+                Some(Slot::Live { sub, .. }) => {
                     Model::Live(upstream_of(&sub.upstream), sub.shadow.holds())
                 }
                 Some(Slot::Missed { kept, .. }) => Model::Missed(upstream_of(&kept.upstream)),
@@ -11527,6 +11927,9 @@ ASG(NewGroup) {
             Retarget(usize, bool),
             Death,
             Revive,
+            /// A client's channel to the name opens, or one of them closes.
+            Open,
+            Close,
             /// The runnable actor next stepped, by index.
             Step(usize),
         }
@@ -11584,6 +11987,8 @@ ASG(NewGroup) {
             actors: Vec<Actor>,
             task: Option<Task>,
             shadows: Vec<Shadow>,
+            attachments: Arc<Attachments>,
+            channels: Vec<epics_base_rs::server::pv::Attached>,
         }
 
         impl World<'_> {
@@ -11684,6 +12089,7 @@ ASG(NewGroup) {
                             acl: Arc::new(ArcSwap::from_pointee(PvAcl::default())),
                             task: AbortOnDrop(self.slots.reactor.spawn(std::future::pending())),
                             shadow: shadow.clone(),
+                            attachments: self.attachments.clone(),
                         };
                         self.created(Told::CreatedLive, || turn.live(sub))?;
                         self.task = Some(Task {
@@ -11770,8 +12176,11 @@ ASG(NewGroup) {
 
             /// The PV registered under the name is the one a single owner
             /// holds, none is left once the name's subscription is ending, and
-            /// a live subscription whose task lives has its PV registered.
+            /// a live subscription whose task lives has its PV registered. The
+            /// name counts as idle exactly while it is live with no channel.
             fn check(&self) -> Result<(), TestCaseError> {
+                let idle = matches!(self.model, Model::Live(..)) && self.channels.is_empty();
+                prop_assert_eq!(self.slots.map.lock().idle(), usize::from(idle));
                 let registered = self.db.find_pv(NAME);
                 let held: Vec<_> = self
                     .shadows
@@ -11823,14 +12232,19 @@ ASG(NewGroup) {
         fn play(client: &CaClient, ops: &[Op]) -> Result<(), TestCaseError> {
             let reactor = epics_base_rs::runtime::task::Reactor::current().expect("a test reactor");
             let db = Arc::new(PvDatabase::new());
+            let slots = Slots::new(db.clone(), Arc::default(), reactor, Limits::GATEWAY);
+            let attachments = Arc::new(Attachments::default());
+            slots.follow(NAME.as_bytes(), &attachments);
             let mut world = World {
                 client,
-                slots: Slots::new(db.clone(), reactor, Limits::GATEWAY),
+                slots,
                 db,
                 model: Model::Absent,
                 actors: Vec::new(),
                 task: None,
                 shadows: Vec::new(),
+                attachments,
+                channels: Vec::new(),
             };
             for &op in ops {
                 let role = match op {
@@ -11850,6 +12264,18 @@ ASG(NewGroup) {
                     }
                     Op::Revive => {
                         world.revive()?;
+                        world.check()?;
+                        continue;
+                    }
+                    Op::Open => {
+                        world
+                            .channels
+                            .push(world.attachments.attach(Attach::Channel));
+                        world.check()?;
+                        continue;
+                    }
+                    Op::Close => {
+                        drop(world.channels.pop());
                         world.check()?;
                         continue;
                     }
@@ -11879,6 +12305,8 @@ ASG(NewGroup) {
                 2 => (0..2usize, any::<bool>()).prop_map(|(u, c)| Op::Retarget(u, c)),
                 1 => Just(Op::Death),
                 1 => Just(Op::Revive),
+                1 => Just(Op::Open),
+                1 => Just(Op::Close),
                 8 => any::<usize>().prop_map(Op::Step),
             ]
         }

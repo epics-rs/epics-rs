@@ -37,7 +37,7 @@ use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, CycleHooks, CycleMarks, CyclePostMask, FieldDeclaration,
     FieldMetadataOverride, ProcessOutcome, Record, RecordProcessResult, ScanType,
 };
-use epics_base_rs::types::{DbFieldType, EpicsValue};
+use epics_base_rs::types::{DbFieldType, EpicsValue, PvString};
 use epics_libcom_rs::runtime::background::{CallbackBody, CallbackCell};
 use epics_libcom_rs::runtime::epics_string::raw_from_escaped_into;
 
@@ -408,8 +408,8 @@ pub struct AsynRecord {
     pub f64iv: i32,    // asynFloat64 is valid
 
     // --- asynOctet output ---
-    pub aout: String,
-    pub oeos: String,
+    pub aout: PvString,
+    pub oeos: PvString,
     #[field(hand, get = Self::get_bout, put = Self::put_bout)]
     pub bout: Vec<u8>, // head of the OMAX-byte buffer; reads serve NOWT bytes
     pub omax: i32,
@@ -418,9 +418,9 @@ pub struct AsynRecord {
     pub ofmt: u16, // Output format (menu asynFMT)
 
     // --- asynOctet input ---
-    pub ainp: String,
+    pub ainp: PvString,
     pub tinp: String,
-    pub ieos: String,
+    pub ieos: PvString,
     #[field(hand, get = Self::get_binp, put = Self::put_binp)]
     pub binp: Vec<u8>, // head of the IMAX-byte buffer; reads serve NORD bytes
     pub imax: i32,
@@ -646,20 +646,21 @@ impl Default for OldStr {
 
 impl OldStr {
     /// C `REMEMBER_STATE` for a string.
-    fn remember(&mut self, cur: &str) {
+    fn remember(&mut self, cur: impl AsRef<[u8]>) {
         self.0 = Self::of(cur);
     }
 
     /// C `if (strncmp(cur, old, 40)) { strncpy(old, cur, 40); post; }`.
-    fn post_if_new(&mut self, cur: &str) -> bool {
+    fn post_if_new(&mut self, cur: impl AsRef<[u8]>) -> bool {
         let cur = Self::of(cur);
         std::mem::replace(&mut self.0, cur) != cur
     }
 
-    fn of(cur: &str) -> [u8; 40] {
+    fn of(cur: impl AsRef<[u8]>) -> [u8; 40] {
+        let cur = cur.as_ref();
         let mut buf = [0; 40];
         let n = cur.len().min(40);
-        buf[..n].copy_from_slice(&cur.as_bytes()[..n]);
+        buf[..n].copy_from_slice(&cur[..n]);
         buf
     }
 }
@@ -844,16 +845,16 @@ impl Default for AsynRecord {
             i32iv: 0,
             ui32iv: 0,
             f64iv: 0,
-            aout: String::new(),
-            oeos: String::new(),
+            aout: PvString::new(),
+            oeos: PvString::new(),
             bout: Vec::new(),
             omax: 80,
             nowt: 80,
             nawt: 0,
             ofmt: 0,
-            ainp: String::new(),
+            ainp: PvString::new(),
             tinp: String::new(),
-            ieos: String::new(),
+            ieos: PvString::new(),
             binp: Vec::new(),
             imax: 80,
             nrrd: 0,
@@ -1198,7 +1199,7 @@ struct IoOutcome {
     eomr: Option<u16>,
     nord: Option<i32>,
     tinp: Option<String>,
-    ainp: Option<String>,
+    ainp: Option<PvString>,
     binp: Option<Vec<u8>>,
     i32inp: Option<i32>,
     ui32inp: Option<u32>,
@@ -1703,7 +1704,7 @@ fn record_read_result(plan: &IoPlan, out: &mut IoOutcome, res: AsynResult<Reques
             out.eomr = Some(eom as u16);
             // NORD is the raw transfer count (C `nord = nbytesTransferred`,
             // asynRecord.c:1627) — independent of the overflow
-            // NUL-truncation below and of UTF-8-lossy expansion.
+            // NUL-truncation below.
             out.nord = Some(nread as i32);
             // C performOctetIO's overflow tests (asynRecord.c:1602-1621) are
             // plain length compares against the IFMT-selected buffer capacity
@@ -1729,13 +1730,14 @@ fn record_read_result(plan: &IoPlan, out: &mut IoOutcome, res: AsynResult<Reques
                 // On overflow C terminates AINP at the buffer end
                 // (`inptr[sizeof(ainp)-1] = '\0'`, :1608) — drop the
                 // final byte so the string leaves room for the
-                // conceptual terminator.
+                // conceptual terminator. A NUL from the device ends it too.
                 let bytes = if overflow {
                     &data[..plan.in_len - 1]
                 } else {
                     &data[..]
                 };
-                out.ainp = Some(String::from_utf8_lossy(bytes).to_string());
+                let text = bytes.split(|&b| b == 0).next().unwrap_or_default();
+                out.ainp = Some(text.into());
             } else {
                 let mut data = data;
                 // Hybrid overflow: C writes the NUL into the BINP buffer itself
@@ -3190,8 +3192,8 @@ impl AsynRecord {
     fn get_eos(&mut self, ieos: String, oeos: String) {
         self.old.ieos.remember(&self.ieos);
         self.old.oeos.remember(&self.oeos);
-        self.ieos = ieos;
-        self.oeos = oeos;
+        self.ieos = ieos.into();
+        self.oeos = oeos.into();
         if self.old.ieos.post_if_new(&self.ieos) {
             self.mark([EOS_AT]);
         }
@@ -6400,7 +6402,7 @@ mod tests {
         // Nor does the EOS put — C keeps it at Low priority with no waiver
         // (asynRecord.c:1296 for the readback half), so IEOS/OEOS stay refused on
         // a down port. Preserving that asymmetry is part of the parity.
-        rec.ieos = "\\r\\n".to_string();
+        rec.ieos = "\\r\\n".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert!(
             log.lock().unwrap().eos_sets.is_empty(),
@@ -7750,7 +7752,7 @@ mod tests {
     /// input field — ASCII into AINP, Binary/Hybrid into the BINP byte buffer
     /// (`asynRecord.c:1503-1509`) — and the monitor path posts only that field
     /// plus the always-escaped TINP (`asynRecord.c:1012-1018`). Pre-fix Rust
-    /// set AINP (lossy UTF-8), TINP, and BINP on every read regardless of
+    /// set AINP, TINP, and BINP on every read regardless of
     /// IFMT, so a client watching the unselected field saw values and changes
     /// Base never publishes.
     #[test]
@@ -7763,8 +7765,7 @@ mod tests {
         use crate::user::AsynUser;
         use tokio::sync::mpsc;
 
-        // A non-UTF8 leading byte makes the AINP lossy text observably
-        // different from the raw BINP bytes.
+        // No byte of it may change on the way, UTF-8 or not.
         const PAYLOAD: &[u8] = &[0xFF, b'A', b'B'];
 
         struct OctetDriver(PortDriverBase);
@@ -7810,7 +7811,7 @@ mod tests {
         );
         register_port(port_name, handle, &crate::registry::open_owner()).unwrap();
 
-        // ASCII read: AINP gets the (lossy) text; BINP must stay untouched.
+        // ASCII read: AINP gets the bytes; BINP must stay untouched.
         let mut ascii = AsynRecord::default();
         ascii.port = port_name.to_string();
         let _ = ascii.connect_device();
@@ -7822,7 +7823,7 @@ mod tests {
         ascii.process().unwrap();
         assert_eq!(ascii.errs, "");
         assert_eq!(ascii.nord, PAYLOAD.len() as i32);
-        assert_eq!(ascii.ainp, String::from_utf8_lossy(PAYLOAD));
+        assert_eq!(ascii.ainp.as_bytes(), PAYLOAD);
         assert_eq!(
             ascii.binp,
             b"SENTINEL".to_vec(),
@@ -7838,7 +7839,7 @@ mod tests {
         binary.tmod = TransferMode::Read as u16;
         binary.imax = 256;
         binary.ifmt = ASYN_FMT_BINARY;
-        binary.ainp = "SENTINEL".to_string();
+        binary.ainp = "SENTINEL".into();
         binary.process().unwrap();
         assert_eq!(binary.errs, "");
         assert_eq!(binary.nord, PAYLOAD.len() as i32);
@@ -7943,7 +7944,7 @@ mod tests {
 
         // The EOS readback runs through the same escape with the tighter
         // EOS_SIZE bound: six raw bytes escape to twelve characters, nine fit.
-        rec.ieos = r"\r".to_string();
+        rec.ieos = r"\r".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert_eq!(rec.errs, "");
         assert_eq!(rec.ieos, r"\r\n\r\n\", "IEOS is cut at EOS_SIZE - 1");
@@ -8034,7 +8035,7 @@ mod tests {
         ascii.ifmt = ASYN_FMT_ASCII;
         ascii.nord = 5;
         ascii.eomr = 2;
-        ascii.ainp = "STALE".to_string();
+        ascii.ainp = "STALE".into();
         ascii.tinp = "STALE".to_string();
         ascii.binp = b"KEEP".to_vec();
         ascii.process().unwrap();
@@ -8060,7 +8061,7 @@ mod tests {
         binary.nord = 7;
         binary.eomr = 3;
         binary.binp = b"STALE".to_vec();
-        binary.ainp = "KEEP".to_string();
+        binary.ainp = "KEEP".into();
         binary.tinp = "STALE".to_string();
         binary.process().unwrap();
         assert!(!binary.errs.is_empty(), "read error must set ERRS");
@@ -8081,7 +8082,7 @@ mod tests {
         writer.iface = 0;
         writer.tmod = TransferMode::Write as u16;
         writer.ofmt = ASYN_FMT_ASCII;
-        writer.aout = "hello".to_string();
+        writer.aout = "hello".into();
         writer.nawt = 9;
         writer.process().unwrap();
         assert!(!writer.errs.is_empty(), "write error must set ERRS");
@@ -8255,11 +8256,11 @@ mod tests {
         opt.special("LBAUD", true, &Default::default()).unwrap();
         assert_eq!(opt.errs, "Error setting option, opt boom");
 
-        opt.ieos = "\\n".to_string();
+        opt.ieos = "\\n".into();
         opt.special("IEOS", true, &Default::default()).unwrap();
         assert_eq!(opt.errs, "Error setting input eos, ieos boom");
 
-        opt.oeos = "\\r".to_string();
+        opt.oeos = "\\r".into();
         opt.special("OEOS", true, &Default::default()).unwrap();
         assert_eq!(opt.errs, "Error setting output eos, oeos boom");
         // The failed EOS sets fall through to the C `getEos` re-read (R9-47),
@@ -8488,7 +8489,7 @@ mod tests {
         // The EOS set fails. C reports it, then re-reads BOTH EOS strings and
         // shows the driver's actual terminators — escaped, as `getEos` does
         // with epicsStrSnPrintEscaped.
-        rec.ieos = "\\n".to_string();
+        rec.ieos = "\\n".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert_eq!(rec.errs, "Error setting input eos, ieos boom");
         assert_eq!(rec.ieos, "\\r\\n", "IEOS snaps back to the driver's EOS");
@@ -8580,7 +8581,7 @@ mod tests {
         rec.tmod = TransferMode::WriteRead as u16;
         rec.ofmt = ASYN_FMT_ASCII;
         rec.ifmt = ASYN_FMT_ASCII;
-        rec.aout = "CMD".to_string();
+        rec.aout = "CMD".into();
         rec.process().unwrap();
 
         assert_eq!(rec.ainp, "OK", "the write/read after the flush still ran");
@@ -9171,7 +9172,7 @@ mod tests {
         entry_handle.set_enable(-1, true).unwrap();
         entry_handle.disconnect_blocking().unwrap();
         log.lock().unwrap().eos_sets.clear();
-        rec.ieos = "\\n".to_string();
+        rec.ieos = "\\n".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert!(
             log.lock().unwrap().eos_sets.is_empty(),
@@ -9464,7 +9465,7 @@ mod tests {
 
         rec.iface = InterfaceType::Octet as u16;
         rec.tmod = TransferMode::WriteRead as u16;
-        rec.aout = "hi".to_string();
+        rec.aout = "hi".into();
         let before = gates();
         rec.process().unwrap();
         assert_eq!(gates() - before, 1, "one request for the whole cycle");
@@ -9860,7 +9861,7 @@ mod tests {
             rec.iface = 0; // asynOctet
             rec.tmod = TransferMode::Write as u16;
             rec.ofmt = ASYN_FMT_ASCII;
-            rec.aout = "hello".to_string(); // nwrite = 5
+            rec.aout = "hello".into(); // nwrite = 5
             rec.nawt = 99; // stale count from a previous cycle
             rec
         }
@@ -10010,7 +10011,7 @@ mod tests {
         // only) — only ERRS.
         let mut octet_wr = mk(0, TransferMode::Write);
         octet_wr.ofmt = ASYN_FMT_ASCII;
-        octet_wr.aout = "x".to_string();
+        octet_wr.aout = "x".into();
         octet_wr.process().unwrap();
         let mut c = CommonFields::default();
         octet_wr.check_alarms(&mut c);
@@ -10431,7 +10432,7 @@ mod tests {
         rec.tmod = TransferMode::WriteRead as u16;
         rec.ofmt = ASYN_FMT_ASCII;
         rec.ifmt = ASYN_FMT_ASCII;
-        rec.aout = "CMD".to_string();
+        rec.aout = "CMD".into();
         rec.process().unwrap();
 
         assert_eq!(
@@ -10790,12 +10791,16 @@ mod tests {
             (r"\xg", b"g", "g"),
         ] {
             for text in [put, shown] {
-                rec.ieos = text.to_string();
+                rec.ieos = text.into();
                 rec.special("IEOS", true, &Default::default()).unwrap();
-                rec.oeos = text.to_string();
+                rec.oeos = text.into();
                 rec.special("OEOS", true, &Default::default()).unwrap();
                 assert_eq!(rec.errs, "", "{text}");
-                assert_eq!((&*rec.ieos, &*rec.oeos), (shown, shown), "{text}");
+                assert_eq!(
+                    (&rec.ieos, &rec.oeos),
+                    (&shown.into(), &shown.into()),
+                    "{text}"
+                );
                 let user = || AsynUser::new(0);
                 assert_eq!(handle.get_input_eos_blocking(user()).unwrap(), eos);
                 assert_eq!(handle.get_output_eos_blocking(user()).unwrap(), eos);
@@ -10809,7 +10814,7 @@ mod tests {
 
         // ASCII: AOUT is escape-translated, full buffer (no NOWT clamp).
         rec.ofmt = ASYN_FMT_ASCII;
-        rec.aout = "hi\\r\\n".to_string();
+        rec.aout = "hi\\r\\n".into();
         rec.nowt = 2; // would have truncated under the old all-mode clamp
         assert_eq!(
             rec.octet_output_buffer(),
@@ -10828,7 +10833,7 @@ mod tests {
         rec.bout = b"\\x02Q\\x03".to_vec();
         assert_eq!(rec.octet_output_buffer(), b"\x02Q\x03");
         rec.ofmt = ASYN_FMT_ASCII;
-        rec.aout = r"\x02Q\x03".to_string();
+        rec.aout = r"\x02Q\x03".into();
         assert_eq!(rec.octet_output_buffer(), b"\x02Q\x03");
         rec.ofmt = ASYN_FMT_HYBRID;
         // Hybrid stops at an interior NUL (C-string semantics).
@@ -10876,7 +10881,7 @@ mod tests {
         // shortens `\\r\\n` to two bytes, so the bound is measured on the
         // translated payload, exactly as C's `outbuff` bounds it.
         rec.ofmt = ASYN_FMT_ASCII;
-        rec.aout = "ab\\r\\ncdef".to_string();
+        rec.aout = "ab\\r\\ncdef".into();
         assert_eq!(
             rec.octet_output_buffer(),
             vec![b'a', b'b', 0x0D, 0x0A],
@@ -13776,7 +13781,7 @@ A.OEOS
 
         // asynOctet is implemented, so the EOS put reaches the driver.
         rec.errs = Errs::EMPTY;
-        rec.ieos = "\\n".to_string();
+        rec.ieos = "\\n".into();
         rec.special("IEOS", true, &Default::default()).unwrap();
         assert_ne!(rec.errs, "No asynOctet interface");
     }
@@ -14312,7 +14317,7 @@ A.OEOS
                 .unwrap();
             rec.special(field, true, &Default::default()).unwrap();
             assert_eq!(rec.errs, "No asynOctet interface", "{field}");
-            assert_eq!((rec.ieos.as_str(), rec.oeos.as_str()), ("", ""), "{field}");
+            assert!(rec.ieos.is_empty() && rec.oeos.is_empty(), "{field}");
         }
     }
 

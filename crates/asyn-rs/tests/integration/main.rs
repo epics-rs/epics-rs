@@ -24,6 +24,7 @@ mod asyn_monitor_posts_its_read_fields;
 mod asyn_portless_errs_posts_once;
 #[cfg(feature = "epics")]
 mod asyn_record_hears_every_interrupt;
+mod asyn_record_keeps_device_bytes;
 mod asyn_record_refused_io_intr_is_passive;
 #[cfg(feature = "epics")]
 mod asyn_special_posts_in_c_order;

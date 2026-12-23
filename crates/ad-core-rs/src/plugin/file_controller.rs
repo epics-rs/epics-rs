@@ -1389,12 +1389,13 @@ fn act_int32<W: NDFileWriter, P: PortLock<FilePluginController<W>>>(
             c.push_error_updates(&mut updates, &mut out.trace, true, false, &err);
             return out.set_updates(updates);
         }
-        let path =
-            crate::driver::ndarray_driver::os_path(&c.file_base.open_file_name()).into_owned();
+        let name = c.file_base.open_file_name();
         let layout = NDArray::new(vec![NDDimension::new(1)], NDDataType::UInt8);
         let pool = c.pool.current();
-        let result =
-            PortIo::new(port).io(|w| read_file_base(w, &path, &layout, pool.pool()).map(Arc::new));
+        let result = name.and_then(|name| {
+            let path = crate::driver::ndarray_driver::os_path(&name);
+            PortIo::new(port).io(|w| read_file_base(w, &path, &layout, pool.pool()).map(Arc::new))
+        });
         let c = port.controller();
         let mut out = WriteOutcome::from(zeroed(result.is_ok()));
         return match result {
@@ -4470,6 +4471,59 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// NDPluginFile.cpp:47-52: no file is opened and FileNumber stays. The
+    /// Rust side also says so for a read, which C leaves at WriteStatus OK.
+    #[test]
+    fn a_template_no_name_fits_fails_every_open() {
+        const TEMPLATE: &str = "%s%s_%.70000d.tif";
+        const LINE: &str =
+            "createFileName: error creating full file name, fileTemplate=%s%s_%.70000d.tif\n";
+        let failed = |c: &FilePluginController<MockWriter>, out: &WriteOutcome<i32>, op: &str| {
+            assert!(
+                out.trace.iter().any(|(_, l)| l == LINE),
+                "{op}: {:?}",
+                out.trace
+            );
+            assert_eq!(
+                message(c, out).as_deref(),
+                Some("Error creating full file name"),
+                "{op}"
+            );
+            assert_eq!(
+                side_int(out, c.params.write_status.unwrap()),
+                Some(1),
+                "{op}"
+            );
+            assert_eq!(c.file_base.file_number, 5, "{op}");
+            // A capture start clears it (:847).
+            let name = c.file_base.full_file_name();
+            assert_eq!(name.ends_with(b"f_4"), op != "Stream", "{op}");
+            assert_eq!(name.is_empty(), op == "Stream", "{op}");
+            assert_eq!(c.writer.lock().opens, 1, "{op}");
+        };
+        for op in ["WriteFile", "ReadFile", "Stream"] {
+            let mut c = base_port();
+            c.file_base.file_number = 4;
+            c.file_base.auto_increment = true;
+            write_file(&mut c);
+            c.file_base.file_template = TEMPLATE.into();
+            let out = match op {
+                "WriteFile" => write_file(&mut c),
+                "ReadFile" => {
+                    let reason = c.params.read_file.unwrap();
+                    c.write_int32(reason, 1, WriteVerdict::Accept(1), &mut ())
+                }
+                _ => {
+                    let mode = c.params.write_mode.unwrap();
+                    let stream = NDFileMode::Stream as i32;
+                    c.store_int32(mode, WriteVerdict::Accept(stream).into());
+                    capture_on(&mut c)
+                }
+            };
+            failed(&c, &out, op);
+        }
+    }
+
     /// NDPluginFile.cpp:160-180, the double space included.
     #[test]
     fn a_failed_read_prints_read_file_base() {
@@ -5054,6 +5108,53 @@ mod tests {
         files.sort();
         assert_eq!(files, ["pv_0.h5", "renamed_0.h5"]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// NDPluginFile.cpp:570-572: the old file is closed before the new name
+    /// is made.
+    #[test]
+    fn a_renaming_frame_whose_name_fails_still_closes_the_old_file() {
+        for fail_close in [false, true] {
+            let dir = std::env::temp_dir().join(format!(
+                "fc-rename-noname-{}-{fail_close}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let (port, log) = streaming(true);
+            {
+                let mut c = port.lock();
+                c.file_base.file_path = format!("{}/", dir.display()).into();
+                c.file_base.file_name = b"pv".to_vec();
+                c.file_base.file_template = b"%s%s_%d.h5".to_vec();
+                c.file_base.temp_suffix = b".tmp".to_vec();
+                c.writer.lock().makes_files = true;
+            }
+            let frame = |frame| FileControl::process_array(&mut port.lock(), &frame, &mut ());
+            frame(Arc::new(array(1)));
+            port.lock().file_base.file_template = b"%s%s_%.70000d.h5".to_vec();
+            port.lock().writer.lock().fail_next_close = fail_close;
+            let renamed = with_str_attr(array(2), "FilePluginFileName", "renamed");
+            let r = frame(Arc::new(renamed));
+
+            assert_eq!(*log.lock(), ["open", "write", "close"], "{fail_close}");
+            assert_eq!(int_update(&r.param_updates, WRITE_STATUS), Some(1));
+            let line = |start: &str| r.trace.iter().position(|(_, l)| l.starts_with(start));
+            let closed = line("NDPluginFile::closeFileBase");
+            assert_eq!(closed, fail_close.then_some(0), "{:?}", r.trace);
+            assert!(line("createFileName: error") > closed, "{:?}", r.trace);
+            assert!(!port.lock().file_base.is_open());
+            let files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            assert_eq!(files, ["pv_0.h5"], "{fail_close}");
+
+            port.lock().file_base.file_template = b"%s%s_%d.h5".to_vec();
+            let r = frame(Arc::new(array(3)));
+            assert_eq!(int_update(&r.param_updates, WRITE_STATUS), Some(0));
+            assert_eq!(*log.lock(), ["open", "write", "close", "open", "write"]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// An autosave flush that ends after a stop and restart leaves the new

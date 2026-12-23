@@ -1135,6 +1135,93 @@ async fn a_put_session_forwards_only_its_marked_leaves_on_one_upstream_op() {
     assert_eq!(ops, [(1, 1)], "one upstream channel, one put op");
 }
 
+/// A downstream peer writes back what it read through the gateway from an
+/// upstream type that names a member twice: the gateway forwards each member
+/// in its place, by a whole PUT and by a marked one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_put_is_forwarded_when_its_type_names_a_member_twice() {
+    fn members<T>(m: Vec<(&str, T)>) -> Vec<(String, T)> {
+        m.into_iter().map(|(n, t)| (n.to_string(), t)).collect()
+    }
+    fn row(m: Vec<(&str, PvField)>) -> PvStructure {
+        PvStructure {
+            struct_id: String::new(),
+            fields: members(m),
+        }
+    }
+    let rows_of = |a| FieldDesc::StructureArray {
+        struct_id: String::new(),
+        fields: members(vec![("a", a)]).into(),
+    };
+    let member = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: members(vec![
+            ("x", rows_of(FieldDesc::Variant)),
+            ("x", rows_of(FieldDesc::Scalar(ScalarType::Int))),
+            ("y", FieldDesc::ScalarArray(ScalarType::Int)),
+        ])
+        .into(),
+    };
+    let desc = FieldDesc::Structure {
+        struct_id: String::new(),
+        fields: members(vec![(
+            "value",
+            FieldDesc::Union {
+                struct_id: String::new(),
+                variants: members(vec![("s", member)]),
+            },
+        )])
+        .into(),
+    };
+    let held = |a: i32| {
+        let rows = vec![Some(row(vec![("a", PvField::Scalar(ScalarValue::Int(a)))]))];
+        PvField::Structure(row(vec![(
+            "value",
+            PvField::Union {
+                selector: 0,
+                variant_name: "s".into(),
+                value: Box::new(PvField::Structure(row(vec![
+                    ("x", PvField::StructureArray(vec![])),
+                    ("x", PvField::StructureArray(rows)),
+                    (
+                        "y",
+                        PvField::ScalarArrayTyped(TypedScalarArray::Int([].into())),
+                    ),
+                ]))),
+            },
+        )]))
+    };
+
+    let pv = SharedPV::build_mailbox();
+    pv.open(desc.clone(), held(7)).unwrap();
+    let source = SharedSource::new();
+    source.add("GW:TWICE:PV", pv.clone());
+    let us = PvaServer::start(Arc::new(source), PvaServerConfig::isolated()).expect("upstream");
+    let upstream = PvaClient::builder()
+        .server_addr(us.tcp_addr())
+        .timeout(FACT_BUDGET)
+        .build();
+    let gw = PvaGateway::start(&test_reactor(), gateway_cfg(Arc::new(upstream))).expect("gateway");
+    let alice = peer(
+        SocketAddr::from(([127, 0, 0, 1], gw.report().tcp_port)),
+        "alice",
+    );
+
+    let read = alice.pvget("GW:TWICE:PV").await.expect("GET");
+    pv.try_post(held(8));
+    alice
+        .pvput_pv_field("GW:TWICE:PV", &read)
+        .await
+        .expect("whole PUT");
+    assert_eq!(pv.current(), Some(held(7)));
+
+    let mut changed = epics_pva_rs::proto::BitSet::new();
+    changed.set(desc.bit_for_path("value").unwrap());
+    let mut session = alice.pvput_open("GW:TWICE:PV", None).await.expect("put op");
+    session.put(&held(9), &changed).await.expect("marked PUT");
+    assert_eq!(pv.current(), Some(held(9)));
+}
+
 /// The gateway ACF gates every PUT on a put op: a user it does not let
 /// write is refused through the session, one it does is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

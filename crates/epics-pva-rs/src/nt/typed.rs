@@ -36,7 +36,7 @@
 //! convenience — `#[nt(meta)] alarm: Alarm` is the canonical NT
 //! shape.
 
-use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarValue};
+use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue, TypedScalarArray};
 
 /// Errors surfaced at the typed/untyped boundary.
 #[derive(Debug, Clone, thiserror::Error)]
@@ -132,9 +132,9 @@ impl Alarm {
             }
         };
         Ok(Self {
-            severity: get_i32(s, "severity").unwrap_or(0),
-            status: get_i32(s, "status").unwrap_or(0),
-            message: get_str(s, "message").unwrap_or_default(),
+            severity: read_int(s, "severity", ScalarType::Int)?,
+            status: read_int(s, "status", ScalarType::Int)?,
+            message: read_scalar(s, "message", ScalarType::String, get_str)?,
         })
     }
 }
@@ -192,9 +192,9 @@ impl TimeStamp {
             }
         };
         Ok(Self {
-            seconds_past_epoch: get_i64(s, "secondsPastEpoch").unwrap_or(0),
-            nanoseconds: get_i32(s, "nanoseconds").unwrap_or(0),
-            user_tag: get_i32(s, "userTag").unwrap_or(0),
+            seconds_past_epoch: read_int(s, "secondsPastEpoch", ScalarType::Long)?,
+            nanoseconds: read_int(s, "nanoseconds", ScalarType::Int)?,
+            user_tag: read_int(s, "userTag", ScalarType::Int)?,
         })
     }
 }
@@ -211,10 +211,10 @@ pub mod __rt {
     pub use crate::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 
     pub fn get_i32(s: &PvStructure, name: &str) -> Option<i32> {
-        super::get_i32(s, name)
+        super::get_int(s, name)?.try_into().ok()
     }
     pub fn get_i64(s: &PvStructure, name: &str) -> Option<i64> {
-        super::get_i64(s, name)
+        super::get_int(s, name)?.try_into().ok()
     }
     pub fn get_f32(s: &PvStructure, name: &str) -> Option<f32> {
         super::get_f32(s, name)
@@ -382,20 +382,49 @@ pub mod __rt {
     }
 }
 
-fn get_i32(s: &PvStructure, name: &str) -> Option<i32> {
-    match s.get_field(name)? {
-        PvField::Scalar(ScalarValue::Int(v)) => Some(*v),
-        PvField::Scalar(ScalarValue::Short(v)) => Some(*v as i32),
-        PvField::Scalar(ScalarValue::Byte(v)) => Some(*v as i32),
-        _ => None,
-    }
+/// Scalar member `name`, which `get` takes for a `ty`.
+fn read_scalar<T>(
+    s: &PvStructure,
+    name: &str,
+    ty: ScalarType,
+    get: fn(&PvStructure, &str) -> Option<T>,
+) -> Result<T, TypedNTError> {
+    get(s, name).ok_or_else(|| match s.get_field(name) {
+        None => __rt::missing(name),
+        Some(other) => {
+            __rt::wrong_type(name, &format!("expected {ty}, got {}", other.descriptor()))
+        }
+    })
 }
 
-fn get_i64(s: &PvStructure, name: &str) -> Option<i64> {
-    match s.get_field(name)? {
-        PvField::Scalar(ScalarValue::Long(v)) => Some(*v),
-        PvField::Scalar(ScalarValue::Int(v)) => Some(*v as i64),
-        _ => None,
+/// Integer member `name`, a `ty` but of any width on the wire.
+fn read_int<T: TryFrom<i128>>(
+    s: &PvStructure,
+    name: &str,
+    ty: ScalarType,
+) -> Result<T, TypedNTError> {
+    let v = read_scalar(s, name, ty, get_int)?;
+    v.try_into()
+        .map_err(|_| __rt::wrong_type(name, &format!("{v} does not fit {ty}")))
+}
+
+fn get_int(s: &PvStructure, name: &str) -> Option<i128> {
+    let PvField::Scalar(v) = s.get_field(name)? else {
+        return None;
+    };
+    match v {
+        ScalarValue::Byte(v) => Some((*v).into()),
+        ScalarValue::UByte(v) => Some((*v).into()),
+        ScalarValue::Short(v) => Some((*v).into()),
+        ScalarValue::UShort(v) => Some((*v).into()),
+        ScalarValue::Int(v) => Some((*v).into()),
+        ScalarValue::UInt(v) => Some((*v).into()),
+        ScalarValue::Long(v) => Some((*v).into()),
+        ScalarValue::ULong(v) => Some((*v).into()),
+        ScalarValue::Boolean(_)
+        | ScalarValue::Float(_)
+        | ScalarValue::Double(_)
+        | ScalarValue::String(_) => None,
     }
 }
 
@@ -564,18 +593,74 @@ fn nt_scalar_array_root(elem_type: crate::pvdata::ScalarType) -> FieldDesc {
     }
 }
 
+/// An element type [`read_array`] reads.
+trait ArrayElem: Sized {
+    const TYPE: ScalarType;
+    fn from_scalar(v: &ScalarValue) -> Option<Self>;
+    fn from_typed(a: &TypedScalarArray) -> Option<Vec<Self>>;
+}
+
+/// The elements of the array member `name`, which a decoded value holds as
+/// [`PvField::ScalarArrayTyped`] and a built one may hold as
+/// [`PvField::ScalarArray`].
+fn read_array<T: ArrayElem>(s: &PvStructure, name: &str) -> Result<Vec<T>, TypedNTError> {
+    let wrong = |detail| TypedNTError::WrongType {
+        field: name.into(),
+        detail,
+    };
+    match s.get_field(name) {
+        None => Err(TypedNTError::MissingField(name.into())),
+        Some(PvField::ScalarArray(items)) => items
+            .iter()
+            .map(|v| {
+                T::from_scalar(v)
+                    .ok_or_else(|| wrong(format!("expected {:?} elements, got {v:?}", T::TYPE)))
+            })
+            .collect(),
+        Some(PvField::ScalarArrayTyped(a)) => T::from_typed(a).ok_or_else(|| {
+            wrong(format!(
+                "expected {:?} elements, got {:?}",
+                T::TYPE,
+                a.scalar_type()
+            ))
+        }),
+        Some(other) => Err(wrong(format!(
+            "expected {:?}, got {:?}",
+            FieldDesc::ScalarArray(T::TYPE),
+            other.descriptor()
+        ))),
+    }
+}
+
 macro_rules! impl_typed_nt_scalar_array {
-    // Element decode helper: the String variant now stores a `PvString`, so
-    // take a lossy text view to land back in `Vec<String>`; numeric variants
-    // are identity. (Encode is uniform `.into()` — String→PvString or
-    // numeric identity — so only decode needs the per-variant split.)
+    // The String variant stores a `PvString`, read as its lossy text.
     (@from_elem String, $x:expr) => {
         $x.as_str_lossy().into_owned()
     };
     (@from_elem $sv:ident, $x:expr) => {
-        $x.clone()
+        *$x
     };
     ($t:ty, $st:ident, $sv:ident) => {
+        impl ArrayElem for $t {
+            const TYPE: ScalarType = ScalarType::$st;
+            fn from_scalar(v: &ScalarValue) -> Option<Self> {
+                match v {
+                    ScalarValue::$sv(x) => Some(impl_typed_nt_scalar_array!(@from_elem $sv, x)),
+                    _ => None,
+                }
+            }
+            fn from_typed(a: &TypedScalarArray) -> Option<Vec<Self>> {
+                match a {
+                    TypedScalarArray::$sv(a) => Some(
+                        a.iter()
+                            .map(|x| impl_typed_nt_scalar_array!(@from_elem $sv, x))
+                            .collect(),
+                    ),
+                    _ => None,
+                }
+            }
+        }
+
         impl TypedNT for ::std::vec::Vec<$t> {
             fn descriptor() -> FieldDesc {
                 nt_scalar_array_root(crate::pvdata::ScalarType::$st)
@@ -606,28 +691,7 @@ macro_rules! impl_typed_nt_scalar_array {
                         got: s.struct_id.clone(),
                     });
                 }
-                let items = match s.get_field("value") {
-                    Some(PvField::ScalarArray(items)) => items,
-                    _ => return Err(TypedNTError::MissingField("value".into())),
-                };
-                let mut out = ::std::vec::Vec::with_capacity(items.len());
-                for v in items {
-                    match v {
-                        ScalarValue::$sv(x) => {
-                            out.push(impl_typed_nt_scalar_array!(@from_elem $sv, x))
-                        }
-                        other => {
-                            return Err(TypedNTError::WrongType {
-                                field: "value[]".into(),
-                                detail: format!(
-                                    "expected {} element, got {other:?}",
-                                    stringify!($t)
-                                ),
-                            });
-                        }
-                    }
-                }
-                Ok(out)
+                read_array(s, "value")
             }
         }
     };
@@ -722,29 +786,13 @@ impl TypedNT for EnumValue {
         }
         let value_struct = match s.get_field("value") {
             Some(PvField::Structure(v)) => v,
-            _ => return Err(TypedNTError::MissingField("value".into())),
+            Some(_) => return Err(__rt::wrong_type("value", "expected enum_t structure")),
+            None => return Err(__rt::missing("value")),
         };
-        let index = get_i32(value_struct, "index").unwrap_or(0);
-        let choices = match value_struct.get_field("choices") {
-            Some(PvField::ScalarArray(items)) => items
-                .iter()
-                .map(|v| match v {
-                    ScalarValue::String(s) => Ok(s.as_str_lossy().into_owned()),
-                    other => Err(TypedNTError::WrongType {
-                        field: "choices[]".into(),
-                        detail: format!("expected string, got {other:?}"),
-                    }),
-                })
-                .collect::<Result<::std::vec::Vec<_>, _>>()?,
-            Some(other) => {
-                return Err(TypedNTError::WrongType {
-                    field: "choices".into(),
-                    detail: format!("expected scalar-array, got {other:?}"),
-                });
-            }
-            None => ::std::vec::Vec::new(),
-        };
-        Ok(Self { index, choices })
+        Ok(Self {
+            index: read_int(value_struct, "index", ScalarType::Int)?,
+            choices: read_array(value_struct, "choices")?,
+        })
     }
 }
 
@@ -874,5 +922,84 @@ mod tests {
         ));
         let err = f64::from_pv_field(&PvField::Structure(s)).unwrap_err();
         assert!(matches!(err, TypedNTError::WrongType { .. }));
+    }
+
+    /// `built`, whose integer member at `path` came as `raw` on the wire.
+    fn with_member(built: PvField, path: &[&str], raw: &ScalarValue) -> PvField {
+        let PvField::Structure(mut s) = built else {
+            panic!("expected a structure, got {built:?}");
+        };
+        let (_, member) = s.fields.iter_mut().find(|(n, _)| n == path[0]).unwrap();
+        *member = match &path[1..] {
+            [] => PvField::Scalar(raw.clone()),
+            rest => with_member(member.clone(), rest, raw),
+        };
+        PvField::Structure(s)
+    }
+
+    #[test]
+    fn an_integer_member_is_read_at_any_width() {
+        let widths = [
+            ScalarValue::Byte(3),
+            ScalarValue::UByte(3),
+            ScalarValue::Short(3),
+            ScalarValue::UShort(3),
+            ScalarValue::Int(3),
+            ScalarValue::UInt(3),
+            ScalarValue::Long(3),
+            ScalarValue::ULong(3),
+        ];
+        let choices = EnumValue {
+            index: 0,
+            choices: vec!["a".into()],
+        };
+        let mut wrong = Vec::new();
+        for raw in &widths {
+            let index = with_member(choices.to_pv_field(), &["value", "index"], raw);
+            let severity = with_member(Alarm::default().alarm_to_pv_field(), &["severity"], raw);
+            let time = |m| with_member(TimeStamp::default().ts_to_pv_field(), &[m], raw);
+            let read = [
+                EnumValue::from_pv_field(&index).map(|e| e.index as i64),
+                Alarm::alarm_from_pv_field(&severity).map(|a| a.severity as i64),
+                TimeStamp::ts_from_pv_field(&time("nanoseconds")).map(|t| t.nanoseconds as i64),
+                TimeStamp::ts_from_pv_field(&time("secondsPastEpoch"))
+                    .map(|t| t.seconds_past_epoch),
+            ];
+            if read.iter().any(|r| !matches!(r, Ok(3))) {
+                wrong.push(format!("{raw:?}: {read:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    #[test]
+    fn an_enum_index_that_fits_no_i32_is_an_error() {
+        let read = |raw| {
+            let e = EnumValue {
+                index: 0,
+                choices: vec!["a".into()],
+            };
+            EnumValue::from_pv_field(&with_member(e.to_pv_field(), &["value", "index"], &raw))
+                .map(|e| e.index)
+                .map_err(|e| e.to_string())
+        };
+        for (raw, index) in [
+            (ScalarValue::Long(i32::MAX as i64), i32::MAX),
+            (ScalarValue::Long(i32::MIN as i64), i32::MIN),
+            (ScalarValue::UInt(i32::MAX as u32), i32::MAX),
+        ] {
+            assert_eq!(read(raw), Ok(index));
+        }
+        for (raw, text) in [
+            (ScalarValue::Long(i32::MAX as i64 + 1), "2147483648"),
+            (ScalarValue::Long(i32::MIN as i64 - 1), "-2147483649"),
+            (ScalarValue::UInt(u32::MAX), "4294967295"),
+            (ScalarValue::ULong(u64::MAX), "18446744073709551615"),
+        ] {
+            let err = read(raw).unwrap_err();
+            assert!(err.contains("'index'") && err.contains(text), "{err}");
+        }
+        let err = read(ScalarValue::Double(1.0)).unwrap_err();
+        assert!(err.contains("got double"), "{err}");
     }
 }

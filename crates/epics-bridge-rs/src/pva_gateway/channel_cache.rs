@@ -1997,13 +1997,14 @@ fn canonical_request(pv_request: Option<&PvField>) -> Option<&PvField> {
 /// downstream connection's byte order — it is a dedup key, never sent on
 /// the wire (the forward path re-encodes per upstream connection). `None`
 /// maps to the empty default-fanout key.
-fn pv_request_key(pv_request: Option<&PvField>) -> Vec<u8> {
+fn pv_request_key(pv_request: Option<&PvField>) -> GwResult<Vec<u8>> {
     match pv_request {
         Some(req) => epics_pva_rs::client_native::ops_v2::encode_pv_request_value(
             req,
             epics_pva_rs::proto::ByteOrder::Little,
-        ),
-        None => Vec::new(),
+        )
+        .map_err(|e| GwError::Downstream(e.into())),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -2539,7 +2540,7 @@ impl ChannelCache {
         register: impl FnOnce(&Arc<UpstreamEntry>, &mut Subscribers, &EntryState) -> T,
     ) -> GwResult<T> {
         let pv_request = canonical_request(pv_request);
-        let req_key = pv_request_key(pv_request);
+        let req_key = pv_request_key(pv_request)?;
         // A new variant is built outside the lock and its monitor task
         // spawned once a pass places it; one that lost the race to place it
         // is dropped unstarted after unlock ([`Unplaced`]).
@@ -3475,7 +3476,8 @@ mod tests {
             0,
             ByteOrder::Little,
             &mut body,
-        );
+        )
+        .unwrap();
         body
     }
 
@@ -3760,7 +3762,8 @@ mod tests {
             0,
             ByteOrder::Big,
             &mut frame,
-        );
+        )
+        .unwrap();
         assert_eq!(
             fanout.publish(sub, &desc, frame.into(), ByteOrder::Big),
             Published::Folded
@@ -4135,7 +4138,7 @@ mod tests {
             .entry(pv_name.into())
             .or_insert_with(ChannelEntry::new)
             .monitors
-            .insert(pv_request_key(None), entry.clone());
+            .insert(pv_request_key(None).unwrap(), entry.clone());
         entry
     }
 
@@ -5336,7 +5339,8 @@ mod tests {
             0,
             ByteOrder::Big,
             &mut frame,
-        );
+        )
+        .unwrap();
         assert_eq!(
             fanout.publish(sub, &double, frame.into(), ByteOrder::Big),
             Published::Folded

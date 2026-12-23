@@ -3599,8 +3599,7 @@ impl PvDatabase {
         let name = name.as_ref();
         let simple = self.inner.simple_pvs.lock().get(name).cloned();
         if let Some(pv) = simple {
-            pv.set_snapshot(snapshot);
-            return Ok(());
+            return pv.set_snapshot(snapshot).map_err(|_| not_its_type(&pv));
         }
         Err(CaError::ChannelNotFound(
             String::from_utf8_lossy(name).into_owned(),
@@ -3653,7 +3652,9 @@ impl PvDatabase {
     /// upstream alarm state preserved (`setStatSevr`) and the undefined
     /// control-DBR timestamp left as-is (`gatePv.cc:1594-1595`).
     ///
-    /// Returns `ChannelNotFound` for record-backed PVs.
+    /// Returns `ChannelNotFound` for record-backed PVs, and `TypeMismatch`,
+    /// changing and posting nothing, for a value with no conversion to the
+    /// PV's type.
     pub async fn post_pv_property(
         &self,
         name: impl AsRef<[u8]>,
@@ -3662,9 +3663,9 @@ impl PvDatabase {
         let name = name.as_ref();
         let simple = self.inner.simple_pvs.lock().get(name).cloned();
         if let Some(pv) = simple {
-            pv.set_metadata(metadata_from_snapshot(&snapshot));
-            pv.post_property(snapshot).await;
-            return Ok(());
+            return pv
+                .refresh_property(metadata_from_snapshot(&snapshot), snapshot)
+                .map_err(|_| not_its_type(&pv));
         }
         Err(CaError::ChannelNotFound(
             String::from_utf8_lossy(name).into_owned(),
@@ -3707,8 +3708,9 @@ impl PvDatabase {
         // all we need here is to delegate.
         let simple = self.simple_pv_bytes(name);
         if let Some(pv) = simple {
-            pv.set_with_origin(value, origin);
-            return Ok(());
+            return pv
+                .set_with_origin(value, origin)
+                .map_err(|_| not_its_type(&pv));
         }
 
         // A public record-write API takes the same advisory write gate
@@ -5538,8 +5540,12 @@ pub struct RestoreTarget {
 
 /// The simple-PV arm of every `dbPut` analogue here.
 fn put_simple_pv(pv: &crate::server::pv::ProcessVariable, value: EpicsValue) -> CaResult<()> {
-    pv.put(value)
-        .map_err(|_| CaError::TypeMismatch(pv.name.to_string()))
+    pv.put(value).map_err(|_| not_its_type(pv))
+}
+
+/// The refusal of a value with no conversion to `pv`'s type.
+fn not_its_type(pv: &crate::server::pv::ProcessVariable) -> CaError {
+    CaError::TypeMismatch(pv.name.to_string())
 }
 
 /// Project a decoded `DBR_CTRL_*` / `DBR_GR_*` snapshot's metadata fields
@@ -5981,6 +5987,69 @@ mod tests {
             db.post_pv_property("no:such:pv", again).await,
             Err(CaError::ChannelNotFound(_))
         ));
+    }
+
+    /// A property event the PV's type has no conversion for leaves the PV as
+    /// it was; one it takes is posted once, read by the labels it brings.
+    #[epics_macros_rs::epics_test]
+    async fn post_pv_property_installs_only_what_the_pv_takes() {
+        use crate::error::CaError;
+        use crate::server::snapshot::{EnumInfo, Snapshot};
+        use crate::types::{DbFieldType, WallTime};
+
+        const DBE_ALL: u16 = 1 | 2 | 4 | 8;
+        const MAJOR: u16 = 2;
+        const HIGH: u16 = 3;
+
+        let event = |label: &str, status, severity, secs| {
+            let value = EpicsValue::String(label.into());
+            let time = WallTime::from_unix(secs, 0);
+            Snapshot::new(value, status, severity, time)
+        };
+        let db = PvDatabase::new();
+        db.add_pv("gw:switch", EpicsValue::Enum(0)).await.unwrap();
+        let pv = db.find_pv("gw:switch").expect("PV exists");
+        let mut held = event("OFF", HIGH, MAJOR, 1_000_000);
+        held.enums = Some(EnumInfo::new(vec!["OFF".into(), "ON".into()]));
+        db.set_pv_metadata("gw:switch", &held).await.unwrap();
+        db.put_pv_and_post_snapshot("gw:switch", held)
+            .await
+            .unwrap();
+        let mut rx = pv
+            .add_subscriber(1, DbFieldType::Enum, DBE_ALL)
+            .expect("subscriber added");
+        let seen = || {
+            let s = pv.snapshot();
+            let labels = s.enums.expect("labels").strings.to_vec();
+            (
+                s.value,
+                s.alarm.status,
+                s.alarm.severity,
+                s.timestamp,
+                labels,
+            )
+        };
+        let before = seen();
+
+        let mut refused = event("ON", 0, 0, 2_000_000);
+        refused.enums = Some(EnumInfo::new(vec!["SHUT".into(), "OPEN".into()]));
+        let mut taken = event("OPEN", 0, 0, 2_000_000);
+        taken.enums = refused.enums.clone();
+
+        assert!(matches!(
+            db.post_pv_property("gw:switch", refused).await,
+            Err(CaError::TypeMismatch(_))
+        ));
+        assert_eq!(seen(), before);
+        assert!(rx.try_recv().is_err(), "a refused event posts nothing");
+
+        db.post_pv_property("gw:switch", taken)
+            .await
+            .expect("one of its own labels");
+        let posted = rx.try_recv().expect("the property post");
+        assert_eq!(posted.value().as_value(), Some(&EpicsValue::Enum(1)));
+        assert_eq!(seen().4, ["SHUT", "OPEN"]);
+        assert!(rx.try_recv().is_err(), "posted once");
     }
 
     /// Regression: `put_record_field_from_ca` (the CA
@@ -7052,8 +7121,8 @@ record(ai, "OTHER") {
         assert_eq!(ids(), before);
     }
 
-    /// The `dbPut` analogues put a simple PV in the type it has; the driver's
-    /// `put_pv_and_post` is its owner's and sets the type.
+    /// Every put of a simple PV is in the type it has, its owner's
+    /// `put_pv_and_post` too.
     #[epics_macros_rs::epics_test]
     async fn a_put_of_a_simple_pv_keeps_its_type() {
         let db = PvDatabase::new();
@@ -7068,6 +7137,7 @@ record(ai, "OTHER") {
         for refused in [
             db.put_pv("P", text("abc")).await,
             db.put_pv_no_process("P", text("abc")).await,
+            db.put_pv_and_post("P", text("abc")).await,
         ] {
             assert!(matches!(
                 refused,
@@ -7075,8 +7145,8 @@ record(ai, "OTHER") {
             ));
         }
         assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(3.0));
-        db.put_pv_and_post("P", text("abc")).await.unwrap();
-        assert_eq!(db.get_pv("P").unwrap(), text("abc"));
+        db.put_pv_and_post("P", text("4.5")).await.unwrap();
+        assert_eq!(db.get_pv("P").unwrap(), EpicsValue::Double(4.5));
     }
 
     /// The `dbPutField` routes accept link fields, but their DISP, request

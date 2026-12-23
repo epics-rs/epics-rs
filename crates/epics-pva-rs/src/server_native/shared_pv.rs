@@ -992,7 +992,7 @@ impl SharedPV {
         // subsequent ones, so a startup-only descriptor/value mismatch
         // could be encoded under the advertised descriptor on the very
         // first GET / monitor snapshot.
-        if let Err(e) = crate::pvdata::value_matches_descriptor(&initial, &desc) {
+        if let Err(e) = crate::pvdata::value_goes_as(&initial, &desc) {
             return Err(crate::error::PvaError::InvalidValue(format!(
                 "SharedPV::open: initial value does not fit descriptor ({e})"
             )));
@@ -1122,7 +1122,7 @@ impl SharedPV {
                 "SharedPV not open".to_string(),
             ));
         };
-        if let Err(e) = crate::pvdata::value_matches_descriptor(&value, desc) {
+        if let Err(e) = crate::pvdata::value_goes_as(&value, desc) {
             return Err(crate::error::PvaError::InvalidValue(format!(
                 "SharedPV::try_post: value does not fit opened descriptor ({e})"
             )));
@@ -1398,7 +1398,7 @@ impl SharedPV {
                     // descriptor enforcement for the store path: the
                     // merged value must fit the opened descriptor, not a
                     // stale peer-cached `desc` (pvxs `sharedpv.cpp:417-431`).
-                    if let Err(e) = crate::pvdata::value_matches_descriptor(&merged, opened) {
+                    if let Err(e) = crate::pvdata::value_goes_as(&merged, opened) {
                         return Err(format!(
                             "SharedPV::put_delta: merged value does not fit opened descriptor ({e})"
                         ));

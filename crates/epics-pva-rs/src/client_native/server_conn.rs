@@ -1454,7 +1454,7 @@ impl ServerConn {
             // `flatten_type_cache_markers`. The per-op tasks then decode
             // self-contained frames, so a 0xFE reference can never be
             // decoded before the 0xFD define that fills its slot.
-            let mut reader_type_cache = crate::pvdata::encode::TypeCache::new();
+            let mut reader_type_cache = crate::pvdata::encode::TypeCache::without_ceiling();
             // One sleep, re-armed only when it expires, for where the last
             // byte has moved the deadline since, so a busy circuit arms no
             // timer per read.

@@ -34,7 +34,6 @@ use crate::error::{BridgeError, BridgeResult};
 // `epics_bridge_rs::qsrv::{ProcessMode, PutOptions,
 // dbe_mask_from_pv_request}` is a published path.
 pub use epics_base_rs::server::database::ProcessMode;
-use epics_pva_rs::pvdata::encode::default_value_for;
 use epics_pva_rs::server_native::source::RecordPutKind;
 pub use epics_pva_rs::server_native::source::{PutOptions, dbe_mask_from_pv_request};
 
@@ -628,27 +627,17 @@ impl BridgeChannel {
             )));
         }
 
-        // pvxs `SingleSource::onPut`'s decision on whether `value` is
-        // marked, the owner the native PVA source routes through too; here a
-        // present `value` is a marked one.
-        let desc = build_field_desc_for_nt(self.nt_type, dbf_to_scalar_type(self.value_dbf));
-        let value_marked = value.get_field("value").is_some();
-        let defaulted;
-        let value = match RecordPutKind::decide(&desc, value_marked, &opts) {
-            RecordPutKind::Write if value_marked => value,
-            RecordPutKind::Write => match default_value_for(&desc) {
-                PvField::Structure(s) => {
-                    defaulted = s;
-                    &defaulted
-                }
-                other => unreachable!("an NT type is a structure, not {other}"),
-            },
+        // The owner the native PVA source routes through too; here a present
+        // `value` is a sent one.
+        let value_sent = value.get_field("value").is_some();
+        match RecordPutKind::decide(value_sent, &opts) {
+            RecordPutKind::Write => {}
             kind => {
                 return self
                     .put_unwritten(grant, kind == RecordPutKind::PostProcess, opts)
                     .await;
             }
-        };
+        }
 
         // Extract value from the NormativeType structure
         let raw_val = pv_structure_to_epics(value).ok_or_else(|| BridgeError::TypeMismatch {
@@ -1574,10 +1563,10 @@ mod tests {
         }
     }
 
-    /// A non-blocking put that marks no scalar `value` writes the type
-    /// default, as pvxs writes a fresh unmarked value.
+    /// A put that sends no `value` leaves the record's as it is and
+    /// processes it.
     #[tokio::test]
-    async fn unmarked_scalar_put_writes_the_default() {
+    async fn unmarked_scalar_put_writes_nothing_and_processes() {
         let db = ioc_db(r#"record(ao, "AO") { field(VAL, "5") }"#).await;
         let ch = BridgeChannel::new(db.clone(), b"AO").await.unwrap();
         ch.put_with_options(
@@ -1587,7 +1576,7 @@ mod tests {
         .await
         .expect("an unmarked put is not a type mismatch");
         let val = db.get_record("AO").unwrap().read().resolve_field("VAL");
-        assert_eq!(val.and_then(|v| v.to_f64()), Some(0.0));
+        assert_eq!(val.and_then(|v| v.to_f64()), Some(5.0));
         assert!(has_processed(&db, "AO"));
     }
 

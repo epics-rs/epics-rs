@@ -356,7 +356,7 @@ fn with_value_leaf(mut value: PvField, leaf: PvField) -> Option<PvField> {
 }
 
 /// Whether `value`'s [`value_leaf`] is of the very type `desc` gives it. The
-/// encoder would coerce another one.
+/// encoder would convert or refuse another one.
 fn value_leaf_fits(value: &PvField, desc: &FieldDesc) -> bool {
     let leaf_desc = match desc {
         FieldDesc::Structure { fields, .. } => {

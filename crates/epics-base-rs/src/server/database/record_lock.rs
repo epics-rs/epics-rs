@@ -222,7 +222,10 @@
 //! >    (`PriorityInheritanceMutex`).
 //! > 2. **L46** — `PvDatabaseInner::registration_mutex`
 //! >    (`UnlistedPriorityInheritanceMutex`).
-//! > 3. the leaves, none of which is ever held while another lock is taken:
+//! > 3. the lock of each `OpeningWatch`, held by a server while it looks up
+//! >    what a channel is opened on, and by the end of a PV or record while
+//! >    its name moves on.
+//! > 4. the leaves, none of which is ever held while another lock is taken:
 //! >    **L8a** `simple_pvs`, **L8b** one `scan_index` bucket (both
 //! >    `PriorityInheritanceMutex`) and **L7** `ProcessVariable::subscribers`
 //! >    (`SubscriberList`), plus

@@ -50,7 +50,7 @@ fn golden_pvxs_struct_array_two_present() {
         }),
     ]);
     let mut out = Vec::new();
-    encode_pv_field(&arr, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&arr, &desc, ByteOrder::Big, &mut out).unwrap();
     // pvxs emits: Size(2) + presence(0x01) + int + presence(0x01) + int.
     assert_eq!(hex(&out), golden("struct_array_two_present"));
 }
@@ -72,7 +72,7 @@ fn golden_pvxs_union_array_present_int_selector() {
         value: PvField::Scalar(ScalarValue::Int(7)),
     })]);
     let mut out = Vec::new();
-    encode_pv_field(&arr, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&arr, &desc, ByteOrder::Big, &mut out).unwrap();
     // pvxs emits: Size(1) + presence(0x01) + Size(0=selector) + Int(7) BE.
     assert_eq!(hex(&out), golden("union_array_present_int_selector"));
 }
@@ -86,7 +86,7 @@ fn golden_pvxs_variant_array_present_int() {
         value: PvField::Scalar(ScalarValue::Int(9)),
     })]);
     let mut out = Vec::new();
-    encode_pv_field(&arr, &desc, ByteOrder::Big, &mut out);
+    encode_pv_field(&arr, &desc, ByteOrder::Big, &mut out).unwrap();
     // pvxs emits: Size(1) + presence(0x01) + type_code(0x22 = Int) + Int(9) BE.
     assert_eq!(hex(&out), golden("variant_array_present_int"));
 }

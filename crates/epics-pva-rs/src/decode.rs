@@ -22,7 +22,7 @@ use std::net::SocketAddr;
 use crate::error::{PvaError, PvaResult};
 use crate::proto::{
     BitSet, ByteOrder, Command, ControlCommand, HeaderFlags, PvaHeader, ReadExt, Status,
-    decode_size, decode_string, ip_from_bytes_allow_unspec,
+    decode_size, decode_string, ip_from_bytes_allow_unspec, room_for_next,
 };
 use crate::pvdata::{FieldDesc, PvField};
 
@@ -257,9 +257,7 @@ pub fn decode_search_response(frame: &Frame) -> PvaResult<SearchResponse> {
         .map_err(|e| PvaError::Decode(e.to_string()))?;
     // cap pre-allocation at remaining-bytes / 4 so a peer
     // can't trick us into reserving 256 KB up-front for cids that
-    // the trailing payload could never supply. u16 already bounds
-    // the worst case but the pattern matches `safe_capacity` in
-    // pvdata/encode.rs.
+    // the trailing payload could never supply.
     let mut cids = Vec::new();
     if carries_ids(found, &protocol) {
         let remaining = (cur.get_ref().len()).saturating_sub(cur.position() as usize);
@@ -339,12 +337,9 @@ pub fn decode_connection_validation_request(
             ));
         }
     };
-    // cap allocation against attacker-controlled count. Each
-    // auth method string consumes at least 1 byte (Size + NUL); the
-    // remaining cursor bytes bound how many can really arrive.
-    let remaining = cur.get_ref().len().saturating_sub(cur.position() as usize);
-    let mut auth_methods = Vec::with_capacity(count.min(remaining));
+    let mut auth_methods = Vec::new();
     for _ in 0..count {
+        room_for_next(&mut auth_methods, count);
         auth_methods.push(
             decode_string(&mut cur, order)
                 .map_err(|e| PvaError::Decode(e.to_string()))?
@@ -484,7 +479,7 @@ pub fn decode_op_response(
     frame: &Frame,
     introspection: Option<&FieldDesc>,
 ) -> PvaResult<OpResponse> {
-    let mut empty = crate::pvdata::encode::TypeCache::new();
+    let mut empty = crate::pvdata::encode::TypeCache::without_ceiling();
     decode_op_response_cached(frame, introspection, &mut empty)
 }
 
@@ -680,16 +675,13 @@ pub fn decode_op_response_cached(
         // if(data) from_wire_full(...)` (`clientget.cpp:415-421`) leaves
         // `data` an empty `Value`. Decoding the value body only when the
         // descriptor is present mirrors that `if(data)` guard.
-        let resp_desc =
-            crate::pvdata::encode::decode_type_desc_cached_opt(&mut cur, order, type_cache)
-                .map_err(|e| PvaError::Decode(e.to_string()))?;
-        let resp_value = match &resp_desc {
-            Some(desc) => {
-                crate::pvdata::encode::decode_pv_field_cached(desc, &mut cur, order, type_cache)
-                    .map_err(|e| PvaError::Decode(e.to_string()))?
-            }
-            None => PvField::Null,
-        };
+        let (resp_desc, resp_value) =
+            match crate::pvdata::encode::decode_typed_value_cached(&mut cur, order, type_cache)
+                .map_err(|e| PvaError::Decode(e.to_string()))?
+            {
+                Some((desc, value)) => (Some(desc), value),
+                None => (None, PvField::Null),
+            };
         let mut all = BitSet::new();
         all.set(0);
         return Ok(OpResponse::Data(OpDataResponse {
@@ -811,7 +803,7 @@ pub(crate) fn decode_monitor_frame_into(
         }
     }
     let changed = BitSet::decode(&mut cur, order).map_err(de)?;
-    let mut no_markers = crate::pvdata::encode::TypeCache::new();
+    let mut no_markers = crate::pvdata::encode::TypeCache::without_ceiling();
     crate::pvdata::encode::decode_pv_field_with_bitset_into(
         value,
         intro,
@@ -884,7 +876,7 @@ pub fn flatten_type_cache_markers(
             // DATA value follow-up to value-flatten, so no introspection
             // capture is needed.
             if any_after(&frame.payload, 4, is_cache_marker) {
-                rewrite_after_status(frame, order, cache, 4, 1);
+                rewrite_after_status(frame, order, cache, 4);
             }
             None
         }
@@ -900,9 +892,7 @@ pub fn flatten_type_cache_markers(
                 }) {
                     return None;
                 }
-                let d = rewrite_after_status(frame, order, cache, 5, 1)?
-                    .into_iter()
-                    .next()?;
+                let d = rewrite_after_status(frame, order, cache, 5)?;
                 return crate::pvdata::encode::desc_contains_variant(&d).then_some((ioid, d));
             }
             // MONITOR FINISH (MONITOR-specific) ends the op. It may still
@@ -932,13 +922,20 @@ pub fn flatten_type_cache_markers(
                 return None; // RPC INIT carries no type descriptor
             }
             // RPC DATA: ioid+subcmd+status+type+full_value. The type is in
-            // the frame; flatten it, then walk the fully-present value.
-            flatten_rpc_data_value(frame, order, cache);
+            // the frame; flatten it, then walk the fully-present value. A
+            // long value is walked, not searched: that skips its arrays.
+            if frame.payload.len() > RPC_SEARCH_MAX || any_after(&frame.payload, 5, is_cache_marker)
+            {
+                flatten_rpc_data_value(frame, order, cache);
+            }
             None
         }
         _ => None,
     }
 }
+
+/// Longest RPC reply that is searched for a cache marker before it is read.
+const RPC_SEARCH_MAX: usize = 4096;
 
 /// Whether a byte of `payload` after its `prefix_len` fixed bytes is one
 /// `hit` accepts. A descriptor reads the type cache only through a
@@ -949,7 +946,7 @@ pub fn flatten_type_cache_markers(
 fn any_after(payload: &[u8], prefix_len: usize, hit: impl Fn(u8) -> bool) -> bool {
     payload
         .get(prefix_len..)
-        .is_some_and(|tail| tail.iter().any(|&b| hit(b)))
+        .is_some_and(|tail| crate::pvdata::encode::any_byte(tail, hit))
 }
 
 fn is_cache_marker(b: u8) -> bool {
@@ -962,21 +959,20 @@ fn is_variant_code(b: u8) -> bool {
 }
 
 /// Rewrite a frame whose layout is `prefix_len` fixed bytes, then a
-/// `Status`, then `desc_count` type descriptors, then an arbitrary tail.
+/// `Status`, then a type descriptor, then an arbitrary tail.
 ///
 /// The fixed prefix, the `Status` bytes, and the tail are copied verbatim;
-/// each descriptor is decoded against `cache` (resolving 0xFD/0xFE markers)
-/// and re-emitted inline. Returns the decoded descriptors in wire order so
-/// the caller can capture an op's introspection. Returns `None` when the
-/// frame is short, the status is non-success (descriptors absent), or a
-/// descriptor fails to resolve — in which case the frame is left untouched.
+/// the descriptor is decoded against `cache` (resolving 0xFD/0xFE markers)
+/// and re-emitted inline. Returns the decoded descriptor so the caller can
+/// capture an op's introspection. Returns `None` when the frame is short, the
+/// status is non-success (descriptor absent), or the descriptor fails to
+/// resolve — in which case the frame is left untouched.
 fn rewrite_after_status(
     frame: &mut Frame,
     order: ByteOrder,
     cache: &mut crate::pvdata::encode::TypeCache,
     prefix_len: usize,
-    desc_count: u8,
-) -> Option<Vec<FieldDesc>> {
+) -> Option<FieldDesc> {
     if frame.payload.len() < prefix_len {
         return None;
     }
@@ -988,31 +984,14 @@ fn rewrite_after_status(
     if !status.is_success() {
         return None;
     }
-    let descs_start = cur.position() as usize;
-
-    // Decode + re-emit each descriptor inline, capturing it so the caller
-    // can record the op's introspection.
-    let mut inline = Vec::new();
-    let mut descs = Vec::with_capacity(desc_count as usize);
-    for _ in 0..desc_count {
-        let d = crate::pvdata::encode::decode_type_desc_cached(&mut cur, order, cache).ok()?;
-        crate::pvdata::encode::encode_type_desc(&d, order, &mut inline);
-        descs.push(d);
+    let start = cur.position() as usize;
+    let desc = crate::pvdata::encode::decode_type_desc_cached(&mut cur, order, cache).ok()?;
+    let end = cur.position() as usize;
+    let wire = &frame.payload[start..end];
+    if let Some(inline) = crate::pvdata::encode::spelled_out(&desc, wire, order) {
+        splice(frame, start, end, &inline);
     }
-    let descs_end = cur.position() as usize;
-
-    // Fast path: if the descriptor region already had no markers the
-    // flattened bytes are byte-identical; skip the realloc.
-    if inline.as_slice() != &frame.payload[descs_start..descs_end] {
-        let mut rebuilt =
-            Vec::with_capacity(descs_start + inline.len() + (frame.payload.len() - descs_end));
-        rebuilt.extend_from_slice(&frame.payload[..descs_start]);
-        rebuilt.extend_from_slice(&inline);
-        rebuilt.extend_from_slice(&frame.payload[descs_end..]);
-        frame.header.payload_length = rebuilt.len() as u32;
-        frame.payload = rebuilt.into();
-    }
-    Some(descs)
+    Some(desc)
 }
 
 /// Flatten 0xFD/0xFE markers embedded in `any` payloads of a
@@ -1062,15 +1041,8 @@ fn flatten_op_data_value(
         cache,
     ) {
         Ok((value_end, Some(rewritten))) => {
-            // Tail (MONITOR overrun BitSet, else nothing) copied verbatim.
-            let mut rebuilt = Vec::with_capacity(
-                value_start + rewritten.len() + (frame.payload.len() - value_end),
-            );
-            rebuilt.extend_from_slice(&frame.payload[..value_start]);
-            rebuilt.extend_from_slice(&rewritten);
-            rebuilt.extend_from_slice(&frame.payload[value_end..]);
-            frame.header.payload_length = rebuilt.len() as u32;
-            frame.payload = rebuilt.into();
+            // The tail is a MONITOR's overrun BitSet, else nothing.
+            splice(frame, value_start, value_end, &rewritten);
         }
         // No marker rewritten → value already self-contained, route verbatim.
         Ok((_, None)) => {}
@@ -1079,59 +1051,33 @@ fn flatten_op_data_value(
     }
 }
 
-/// Flatten an RPC DATA frame: `ioid+subcmd+status+type+full_value`. The type
-/// descriptor is in the frame; flatten it (capturing the decoded FieldDesc),
-/// then walk the fully-present value against the same connection cache.
+/// Flatten an RPC DATA frame: `ioid+subcmd+status+type+full_value`.
 fn flatten_rpc_data_value(
     frame: &mut Frame,
     order: ByteOrder,
     cache: &mut crate::pvdata::encode::TypeCache,
 ) {
-    // Flatten the in-frame type descriptor (after ioid+subcmd+status) first,
-    // registering its 0xFD defines into `cache` so a value-tail 0xFE can
-    // resolve them.
-    let Some(resp_desc) =
-        rewrite_after_status(frame, order, cache, 5, 1).and_then(|descs| descs.into_iter().next())
-    else {
-        return;
-    };
-    if !crate::pvdata::encode::desc_contains_variant(&resp_desc) {
+    let mut cur = Cursor::new(&frame.payload[..]);
+    cur.set_position(5);
+    if !Status::decode(&mut cur, order).is_ok_and(|status| status.is_success()) {
         return;
     }
-    // Re-locate the value start in the (possibly rebuilt) frame: skip the
-    // status and the now-inline type descriptor.
-    let value_start = {
-        let mut cur = Cursor::new(&frame.payload[..]);
-        cur.set_position(5);
-        if Status::decode(&mut cur, order).is_err() {
-            return;
-        }
-        if crate::pvdata::encode::decode_type_desc(&mut cur, order).is_err() {
-            return;
-        }
-        cur.position() as usize
-    };
+    let start = cur.position() as usize;
+    if let Ok((end, Some(rewritten))) =
+        crate::pvdata::encode::flatten_typed_value_markers(&frame.payload, start, order, cache)
+    {
+        splice(frame, start, end, &rewritten);
+    }
+}
 
-    match crate::pvdata::encode::flatten_value_markers_full(
-        &frame.payload,
-        value_start,
-        &resp_desc,
-        order,
-        cache,
-    ) {
-        Ok((value_end, Some(rewritten))) => {
-            let mut rebuilt = Vec::with_capacity(
-                value_start + rewritten.len() + (frame.payload.len() - value_end),
-            );
-            rebuilt.extend_from_slice(&frame.payload[..value_start]);
-            rebuilt.extend_from_slice(&rewritten);
-            rebuilt.extend_from_slice(&frame.payload[value_end..]);
-            frame.header.payload_length = rebuilt.len() as u32;
-            frame.payload = rebuilt.into();
-        }
-        Ok((_, None)) => {}
-        Err(_) => {}
-    }
+/// Replace `frame`'s payload bytes `start..end` with `with`.
+fn splice(frame: &mut Frame, start: usize, end: usize, with: &[u8]) {
+    let mut rebuilt = Vec::with_capacity(start + with.len() + (frame.payload.len() - end));
+    rebuilt.extend_from_slice(&frame.payload[..start]);
+    rebuilt.extend_from_slice(with);
+    rebuilt.extend_from_slice(&frame.payload[end..]);
+    frame.header.payload_length = rebuilt.len() as u32;
+    frame.payload = rebuilt.into();
 }
 
 /// Read a single byte at `off` from a payload slice, `None` if short.
@@ -1183,7 +1129,7 @@ pub fn decode_get_field_response(frame: &Frame) -> PvaResult<GetFieldResponse> {
     let introspection = crate::pvdata::encode::decode_type_desc_cached_opt(
         &mut cur,
         order,
-        &mut crate::pvdata::encode::TypeCache::new(),
+        &mut crate::pvdata::encode::TypeCache::without_ceiling(),
     )
     .map_err(|e| PvaError::Decode(e.to_string()))?;
     Ok(GetFieldResponse {
@@ -1204,6 +1150,9 @@ pub fn is_set_byte_order(header: &PvaHeader) -> bool {
 pub fn is_server_frame(flags: HeaderFlags) -> bool {
     flags.is_server()
 }
+
+#[cfg(all(test, feature = "client"))]
+mod budget_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1613,6 +1562,53 @@ mod tests {
             decode_op_response_cached(&build(), Some(&intro), &mut empty).is_err(),
             "0xFE slot-5 reference must miss without the connection cache that defined it"
         );
+    }
+
+    /// An RPC reply whose type is a reference is read against the memory its
+    /// own length allows, not the length it has once the type is written out.
+    #[test]
+    fn a_short_rpc_reply_of_a_wide_type_is_not_decoded() {
+        use crate::pvdata::encode::{CachedType, TypeCache};
+
+        let order = ByteOrder::Little;
+        let reply = |body: &[u8]| {
+            let mut payload = 9u32.to_le_bytes().to_vec();
+            payload.push(0x00);
+            Status::ok().write_into(order, &mut payload);
+            payload.extend_from_slice(body);
+            Frame {
+                header: PvaHeader::application(
+                    true,
+                    order,
+                    Command::Rpc.code(),
+                    payload.len() as u32,
+                ),
+                payload: payload.into(),
+            }
+        };
+        let empty = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: Vec::new().into(),
+        };
+        let rows = FieldDesc::StructureArray {
+            struct_id: String::new(),
+            fields: (0..10_000)
+                .map(|i| (format!("m{i}"), empty.clone()))
+                .collect(),
+        };
+        let mut cache = TypeCache::new();
+        cache.insert(5, CachedType::new(rows));
+        let read = |n: u8, cache: &mut TypeCache| {
+            let mut body = vec![0xFE, 5, 0, n];
+            body.extend(std::iter::repeat_n(1, n as usize));
+            let mut frame = reply(&body);
+            flatten(&mut frame, cache, &dashmap::DashMap::new());
+            decode_op_response_cached(&frame, None, &mut TypeCache::new())
+        };
+        assert!(matches!(read(1, &mut cache), Ok(OpResponse::Data(_))));
+        let (outcome, peak) = crate::test_alloc::peak_bytes(|| read(200, &mut cache).is_ok());
+        assert!(!outcome, "decoded, taking {peak} bytes");
+        assert!(peak < 8 << 20, "refused after taking {peak} bytes");
     }
 
     /// End-to-end regression.
@@ -2056,7 +2052,8 @@ mod tests {
             0,
             order,
             &mut payload,
-        );
+        )
+        .unwrap();
         payload.extend_from_slice(&BitSet::new().encode(order));
         Frame {
             header: PvaHeader::application(
@@ -2229,7 +2226,8 @@ mod tests {
             0,
             order,
             &mut payload,
-        );
+        )
+        .unwrap();
         let mut overrun = BitSet::new();
         overrun.set(1);
         payload.extend_from_slice(&overrun.encode(order));
@@ -2335,7 +2333,8 @@ mod tests {
             0,
             order,
             &mut payload,
-        );
+        )
+        .unwrap();
 
         let header = PvaHeader::application(true, order, Command::Get.code(), payload.len() as u32);
         let frame = Frame {

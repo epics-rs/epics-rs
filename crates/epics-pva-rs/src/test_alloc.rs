@@ -6,29 +6,46 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 
 thread_local! {
     static ALLOCS: Cell<u64> = const { Cell::new(0) };
+    static LIVE: Cell<isize> = const { Cell::new(0) };
+    static PEAK: Cell<isize> = const { Cell::new(0) };
+}
+
+static PROCESS_LIVE: AtomicIsize = AtomicIsize::new(0);
+static PROCESS_PEAK: AtomicIsize = AtomicIsize::new(0);
+
+fn resize(from: usize, to: usize) {
+    let by = to as isize - from as isize;
+    let live = LIVE.get() + by;
+    LIVE.set(live);
+    PEAK.set(PEAK.get().max(live));
+    PROCESS_PEAK.fetch_max(PROCESS_LIVE.fetch_add(by, Relaxed) + by, Relaxed);
 }
 
 struct Counting;
 
-// SAFETY: forwards every call to `System` unchanged; the counter is a
-// const-initialised thread-local `Cell`, which never allocates.
+// SAFETY: forwards every call to `System` unchanged; the counters are
+// const-initialised thread-local `Cell`s, which never allocate.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         ALLOCS.with(|n| n.set(n.get() + 1));
         large::take(layout.size());
+        resize(0, layout.size());
         unsafe { System.alloc(layout) }
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         large::give(layout.size());
+        resize(layout.size(), 0);
         unsafe { System.dealloc(ptr, layout) }
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         ALLOCS.with(|n| n.set(n.get() + 1));
         large::give(layout.size());
         large::take(new_size);
+        resize(layout.size(), new_size);
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -77,5 +94,34 @@ pub(crate) mod large {
         pub(crate) fn most(&self) -> usize {
             MOST.load(SeqCst) - self.0
         }
+    }
+}
+
+/// What `f` returns, and the most bytes this thread held at once during it
+/// beyond what it held before.
+pub(crate) fn peak_bytes<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = LIVE.get();
+    PEAK.set(before);
+    let out = f();
+    (out, (PEAK.get() - before) as usize)
+}
+
+/// The most bytes all threads together held at once since [`Self::start`],
+/// beyond what they held then: for a test whose work runs on the client's
+/// threads. Only `cargo nextest`, one process to a test, keeps other tests
+/// out of it.
+#[cfg(feature = "client")]
+pub(crate) struct ProcessPeak(isize);
+
+#[cfg(feature = "client")]
+impl ProcessPeak {
+    pub(crate) fn start() -> Self {
+        let before = PROCESS_LIVE.load(Relaxed);
+        PROCESS_PEAK.store(before, Relaxed);
+        Self(before)
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        (PROCESS_PEAK.load(Relaxed) - self.0) as usize
     }
 }

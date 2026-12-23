@@ -43,8 +43,8 @@ use crate::proto::{
     ReadExt, Status, WriteExt, encode_size_into, encode_string_into,
 };
 use crate::pvdata::encode::{
-    EncodeTypeCache, TypeCache, decode_pv_field_cached, decode_pv_field_with_bitset_into,
-    encode_pv_field, encode_type_desc, encode_type_desc_cached,
+    EncodeTypeCache, TypeCache, decode_pv_field_with_bitset_into, encode_pv_field,
+    encode_type_desc, encode_type_desc_cached,
 };
 use crate::pvdata::{FieldDesc, NoConvert, PvField, RpcReply};
 
@@ -4422,14 +4422,21 @@ async fn decoded_monitor(
                 // There is no third form: the port does not reconstruct a
                 // marked set by diffing snapshots, which pvxs never does.
                 // `changed` is that bitset, computed at enqueue.
-                let payload = build_monitor_payload(
+                let payload = match build_monitor_payload(
                     ioid,
                     intro,
                     &value,
                     &changed,
                     env.order_now(),
                     &mut frame_size,
-                );
+                ) {
+                    Ok(payload) => payload,
+                    Err(e) => {
+                        let err = build_monitor_error(ioid, &unsendable(&e), env.order_now());
+                        fin.reply(tx, err).await;
+                        return;
+                    }
+                };
                 let Ok(permit) = tx.reserve(payload).await else {
                     return;
                 };
@@ -4863,35 +4870,30 @@ fn parse_client_credentials(
     // later reference it by `0xFE <slot>` from a pvRequest/EXEC body, and
     // vice versa — pvxs shares one connection `rxRegistry` (conn.h:23)
     // across every inbound decode, including CONNECTION_VALIDATION.
-    let auth_desc =
-        crate::pvdata::encode::decode_type_desc_cached_opt(&mut cur, order, decode_cache)
-            .map_err(|e| PvaError::Decode(format!("CONN_VALIDATION auth desc: {e}")))?;
-    if let Some(desc) = auth_desc {
-        let value = decode_pv_field_cached(&desc, &mut cur, order, decode_cache)
-            .map_err(|e| PvaError::Decode(format!("CONN_VALIDATION auth value: {e}")))?;
-        if let PvField::Structure(s) = value {
-            for (name, field) in &s.fields {
-                match (name.as_str(), field) {
-                    ("user", PvField::Scalar(crate::pvdata::ScalarValue::String(v))) => {
-                        creds.account = v.clone();
-                    }
-                    // NOTE the absence of a `host` arm, and do not add one.
-                    // A client MAY advertise `host`, and pvxs has no field to
-                    // put it in: `server::ClientCredentials`
-                    // (`src/pvxs/srvcommon.h:36-56`) carries peer, iface,
-                    // method, account, raw and roles() and no host at all.
-                    // QSRV derives the ACF host from the socket instead
-                    // (`ioc/credentials.cpp:27-29`). We used to copy the wire
-                    // string straight into the field the HAG gate matches,
-                    // which let a client pick its own host identity — so the
-                    // field is now written only by `with_server_derived`, from
-                    // the peer, and this parser cannot reach it.
-                    //
-                    // Same rule, same reason, as the `groups`/`roles` field a
-                    // client MAY also advertise: trusting it would be an ACL
-                    // bypass. Both are ignored here and derived below.
-                    _ => {}
+    let auth = crate::pvdata::encode::decode_typed_value_cached(&mut cur, order, decode_cache)
+        .map_err(|e| PvaError::Decode(format!("CONN_VALIDATION auth: {e}")))?;
+    if let Some((_, PvField::Structure(s))) = auth {
+        for (name, field) in &s.fields {
+            match (name.as_str(), field) {
+                ("user", PvField::Scalar(crate::pvdata::ScalarValue::String(v))) => {
+                    creds.account = v.clone();
                 }
+                // NOTE the absence of a `host` arm, and do not add one.
+                // A client MAY advertise `host`, and pvxs has no field to
+                // put it in: `server::ClientCredentials`
+                // (`src/pvxs/srvcommon.h:36-56`) carries peer, iface,
+                // method, account, raw and roles() and no host at all.
+                // QSRV derives the ACF host from the socket instead
+                // (`ioc/credentials.cpp:27-29`). We used to copy the wire
+                // string straight into the field the HAG gate matches,
+                // which let a client pick its own host identity — so the
+                // field is now written only by `with_server_derived`, from
+                // the peer, and this parser cannot reach it.
+                //
+                // Same rule, same reason, as the `groups`/`roles` field a
+                // client MAY also advertise: trusting it would be an ACL
+                // bypass. Both are ignored here and derived below.
+                _ => {}
             }
         }
     }
@@ -7760,27 +7762,6 @@ impl std::ops::DerefMut for ConnChannels {
     }
 }
 
-/// Decode the VALUE body of an INIT pvRequest, after its descriptor
-/// has already been read from `cur`.
-///
-/// pvxs `from_wire_type_value` (`dataencode.cpp:747-752`): once the
-/// descriptor yields a non-null `Value`, it ALWAYS runs `from_wire_full`
-/// to read the value body, and the decoded `Value` is the request, however
-/// few bytes its body took; a wire fault there leaves the buffer bad and
-/// the caller `bev.reset()`s the connection (`serverget.cpp:371-375`,
-/// `servermon.cpp:489-501`). A request made only of empty structures, such
-/// as `field(value)`, takes zero value bytes and still selects: its
-/// meaning is in the descriptor.
-fn decode_init_pv_request_value(
-    cur: &mut std::io::Cursor<&[u8]>,
-    req_desc: &FieldDesc,
-    order: ByteOrder,
-    decode_cache: &mut TypeCache,
-) -> Result<PvField, String> {
-    decode_pv_field_cached(req_desc, cur, order, decode_cache)
-        .map_err(|e| format!("invalid pvRequest value: {e}"))
-}
-
 /// Decode an INIT pvRequest (`type + full value`) — the single owner of the
 /// INIT pvRequest wire shape for every op kind (GET / PUT / MONITOR / RPC).
 ///
@@ -7808,20 +7789,17 @@ fn decode_init_pv_request_value(
 ///
 /// A present-but-malformed descriptor, or a non-null descriptor whose value
 /// body is truncated, is still the `!M.good()` fault the callers turn into a
-/// connection reset.
+/// connection reset. A request made only of empty structures, such as
+/// `field(value)`, takes zero value bytes and still selects: its meaning is in
+/// the descriptor.
 fn decode_init_pv_request(
     cur: &mut std::io::Cursor<&[u8]>,
     order: ByteOrder,
     decode_cache: &mut TypeCache,
 ) -> Result<(Option<FieldDesc>, Option<PvField>), String> {
-    let Some(req_desc) =
-        crate::pvdata::encode::decode_type_desc_cached_opt(cur, order, decode_cache)
-            .map_err(|e| format!("invalid pvRequest descriptor: {e}"))?
-    else {
-        return Ok((None, None));
-    };
-    let req_value = decode_init_pv_request_value(cur, &req_desc, order, decode_cache)?;
-    Ok((Some(req_desc), Some(req_value)))
+    crate::pvdata::encode::decode_typed_value_cached(cur, order, decode_cache)
+        .map(Option::unzip)
+        .map_err(|e| format!("invalid pvRequest: {e}"))
 }
 
 /// The last INIT pvRequest a channel decoded that the connection's type
@@ -7932,19 +7910,12 @@ fn decode_rpc_exec_arg(
         return Ok((FieldDesc::Variant, PvField::Null));
     }
     // NULL (0xFF) type code: parameterless RPC (pvxs interop). Routed through
-    // `decode_type_desc_cached_opt`, the single owner of the NULL-type rule,
-    // rather than a local peek.
-    let Some(desc) = crate::pvdata::encode::decode_type_desc_cached_opt(cur, order, decode_cache)
-        .map_err(|e| format!("invalid RPC argument descriptor: {e}"))?
-    else {
-        return Ok((FieldDesc::Variant, PvField::Null));
-    };
-    // Present, non-null descriptor: decode the full value or fail fatally —
-    // a present-but-undecodable body is a protocol error, not a
-    // parameterless call.
-    let value = decode_pv_field_cached(&desc, cur, order, decode_cache)
-        .map_err(|e| format!("invalid RPC argument value: {e}"))?;
-    Ok((desc, value))
+    // `decode_typed_value_cached`, the single owner of the NULL-type rule,
+    // rather than a local peek. A present-but-undecodable body is a protocol
+    // error, not a parameterless call.
+    crate::pvdata::encode::decode_typed_value_cached(cur, order, decode_cache)
+        .map(|arg| arg.unwrap_or((FieldDesc::Variant, PvField::Null)))
+        .map_err(|e| format!("invalid RPC argument: {e}"))
 }
 
 /// Build a minimal [`OpState`] for non-MONITOR ops (GET / PUT /
@@ -10211,49 +10182,6 @@ async fn handle_op(
                 };
                 let result = catch_handler_panic(call)
                     .await
-                    .map_err(OpError::failed)
-                    .and_then(|r| r);
-                exec_fin_guard
-                    .reply(&tx_clone, move |tx| {
-                        match result {
-                            Ok(reply) => {
-                                let mut payload = tx.frame();
-                                payload.put_u32(ioid, order);
-                                // pvxs `serverget.cpp:83` echoes the request subcmd.
-                                payload.put_u8(subcmd);
-                                Status::ok().write_into(order, &mut payload);
-                                // pvxs `serverget.cpp:105-109`:
-                                //     auto type = Value::Helper::desc(value);
-                                //     to_wire(R, type);
-                                //     if(value) to_wire_full(R, value);
-                                // — the descriptor is ALWAYS written, the value
-                                // body only when the reply carries one.
-                                // `ExecOp::reply()` (the no-argument overload,
-                                // `srvcommon.h:108`) replies with a
-                                // default-constructed `Value`, so `desc()` is
-                                // `nullptr` and `to_wire(Buf&, const FieldDesc*)`
-                                // writes the single `0xFF` NULL type code
-                                // (`dataencode.cpp:29-33`).
-                                match reply {
-                                    RpcReply::Empty => {
-                                        payload.put_u8(crate::pvdata::encode::TAG_NULL);
-                                    }
-                                    RpcReply::Value(desc, value) => {
-                                        // Inline, not through the connection's
-                                        // EncodeTypeCache: that is the read loop's.
-                                        encode_type_desc(&desc, order, &mut payload);
-                                        encode_pv_field(&value, &desc, order, &mut payload);
-                                    }
-                                }
-                                ExecReply::done(payload.seal(true, order, Command::Rpc.code()))
-                            }
-                            Err(e) => {
-                                ExecReply::error(OpKind::Rpc, ioid, subcmd, e.wire_status(), order)
-                            }
-                        }
-                        .after(&op_log, ioid, order)
-                    })
-                    .await
             });
             finish_exec_data_task(&mut ch, ioid, subcmd, run);
         }
@@ -10516,7 +10444,7 @@ fn read_changed_bitset(intro: &FieldDesc, mask: &BitSet, marked: Option<&[String
 /// The success frame that carries a source's read: a GET's, and a PUT's
 /// readback (`subcmd & 0x40`), which pvxs sends through one call
 /// (`serverget.cpp:103-104`). `Err` is the refusal for a read the op's opened
-/// type does not fit, which the encoder would coerce or send as defaults.
+/// type cannot carry.
 #[allow(clippy::too_many_arguments)]
 fn read_reply(
     tx: &SrvTx,
@@ -10529,16 +10457,8 @@ fn read_reply(
     order: ByteOrder,
 ) -> Result<Vec<u8>, Status> {
     let read = match read {
-        FlatRead::Flat(v) if v.fits(intro) => FlatRead::Flat(v),
-        other => {
-            let read = other.into_tree();
-            crate::pvdata::value_matches_descriptor(&read.value, intro).map_err(|e| {
-                Status::error(format!(
-                    "source value does not match opened descriptor: {e}"
-                ))
-            })?;
-            FlatRead::Tree(read)
-        }
+        FlatRead::Flat(v) if v.lays_out(intro) => FlatRead::Flat(v),
+        other => FlatRead::Tree(other.into_tree()),
     };
     let mut payload = tx.frame();
     payload.put_u32(ioid, order);
@@ -10547,11 +10467,11 @@ fn read_reply(
     // pvxs `serverget.cpp:104`: `to_wire_valid(R, value, &pvMask)` — the
     // leaves the source assigned into the reply value, not every leaf the
     // request selected.
-    match &read {
+    let sent = match &read {
         FlatRead::Flat(v) => {
             let changed = v.wire_changed(mask);
             changed.write_into(order, &mut payload);
-            v.encode_with_bitset(&changed, order, &mut payload);
+            v.encode_with_bitset(&changed, order, &mut payload)
         }
         FlatRead::Tree(read) => {
             let changed = source_read_changed_bitset(intro, mask, read.marked.as_ref());
@@ -10563,10 +10483,17 @@ fn read_reply(
                 0,
                 order,
                 &mut payload,
-            );
+            )
         }
-    }
+    };
+    sent.map_err(|e| Status::error(unsendable(&e)))?;
     Ok(payload.seal(true, order, kind.command().code()))
+}
+
+/// What a GET, a PUT's readback and a monitor say of a source's value that
+/// the opened type cannot carry.
+fn unsendable(e: &crate::pvdata::encode::EncodeError) -> String {
+    format!("source value does not match opened descriptor: {e}")
 }
 
 /// Build a complete MONITOR data frame (header + payload) for a single value
@@ -10583,17 +10510,17 @@ fn build_monitor_payload(
     changed: &BitSet,
     order: ByteOrder,
     size_hint: &mut usize,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, crate::pvdata::encode::EncodeError> {
     let mut payload = Vec::with_capacity((*size_hint).max(PvaHeader::SIZE));
     payload.resize(PvaHeader::SIZE, 0);
     payload.put_u32(ioid, order);
     payload.put_u8(0x00);
-    encode_monitor_body(intro, value, changed, order, &mut payload);
+    encode_monitor_body(intro, value, changed, order, &mut payload)?;
     let len = (payload.len() - PvaHeader::SIZE) as u32;
     let h = PvaHeader::application(true, order, Command::Monitor.code(), len);
     payload[..PvaHeader::SIZE].copy_from_slice(&h.encode());
     *size_hint = payload.len();
-    payload
+    Ok(payload)
 }
 
 /// A MONITOR DATA body: changed bitset, the partial value, overrun bitset.
@@ -10603,9 +10530,9 @@ fn encode_monitor_body(
     changed: &BitSet,
     order: ByteOrder,
     out: &mut Vec<u8>,
-) {
+) -> Result<(), crate::pvdata::encode::EncodeError> {
     changed.write_into(order, out);
-    crate::pvdata::encode::encode_pv_field_with_bitset(value, intro, changed, 0, order, out);
+    crate::pvdata::encode::encode_pv_field_with_bitset(value, intro, changed, 0, order, out)?;
     // pvxs `servermon.cpp:174-176` always writes a single 0x00 (empty
     // BitSet) for the trailing overrun mask — `// TODO: placeholder for
     // overrun mask` — regardless of any server-side squash. Emit that
@@ -10613,6 +10540,7 @@ fn encode_monitor_body(
     // set `servSquash=true` and bump `nSrvSquash` (clientmon.cpp:554-564),
     // a counter that stays 0 against a real pvxs server.
     BitSet::new().write_into(order, out);
+    Ok(())
 }
 
 /// The raw path's connect-time seed: the decoded snapshot as the raw event
@@ -10622,17 +10550,17 @@ fn raw_seed_event(
     mask: &BitSet,
     initial: &crate::server_native::source::SourceRead,
     order: ByteOrder,
-) -> crate::server_native::RawMonitorEvent {
+) -> Result<crate::server_native::RawMonitorEvent, crate::pvdata::encode::EncodeError> {
     let changed = source_read_changed_bitset(intro, mask, initial.marked.as_ref());
     let mut body = Vec::new();
-    encode_monitor_body(intro, &initial.value, &changed, order, &mut body);
-    crate::server_native::RawMonitorEvent {
+    encode_monitor_body(intro, &initial.value, &changed, order, &mut body)?;
+    Ok(crate::server_native::RawMonitorEvent {
         body_bytes: body.into(),
         byte_order: order,
         type_changed: false,
         rights_changed: false,
         intro: Some(Arc::clone(intro)),
-    }
+    })
 }
 
 /// outcome of turning one [`crate::server_native::RawMonitorEvent`]
@@ -10739,7 +10667,8 @@ fn reencode_raw_monitor(
         0,
         downstream_order,
         &mut payload,
-    );
+    )
+    .map_err(|e| e.to_string())?;
     overrun.write_into(downstream_order, &mut payload);
     Ok(payload.seal(true, downstream_order, Command::Monitor.code()))
 }
@@ -11462,9 +11391,11 @@ mod tests {
         let changed = BitSet::all_set(intro.total_bits());
         for order in [ByteOrder::Little, ByteOrder::Big] {
             let mut hint = 0;
-            let first = build_monitor_payload(7, &intro, &value, &changed, order, &mut hint);
+            let first =
+                build_monitor_payload(7, &intro, &value, &changed, order, &mut hint).unwrap();
             assert_eq!(hint, first.len());
-            let second = build_monitor_payload(7, &intro, &value, &changed, order, &mut hint);
+            let second =
+                build_monitor_payload(7, &intro, &value, &changed, order, &mut hint).unwrap();
             assert_eq!(second, first);
             assert_eq!(second.capacity(), first.len(), "sized by the last frame");
             let h = PvaHeader::decode(&mut std::io::Cursor::new(&second[..])).expect("a header");
@@ -12115,8 +12046,17 @@ mod tests {
     /// `decode_pv_field(..).ok()` collapsed both into `None`, silently
     /// dropping `_filter` / pipeline / `process`|`block` options.
     /// Tested by the presence/validity boundary, not by scenario.
-    mod decode_init_pv_request_value_owner {
+    mod decode_init_pv_request_owner {
         use super::*;
+
+        fn decode(desc: &FieldDesc, value: &[u8]) -> Result<Option<PvField>, String> {
+            let order = ByteOrder::Little;
+            let mut wire = Vec::new();
+            crate::pvdata::encode::encode_type_desc(desc, order, &mut wire);
+            wire.extend_from_slice(value);
+            let mut cur = std::io::Cursor::new(&wire[..]);
+            decode_init_pv_request(&mut cur, order, &mut TypeCache::new()).map(|(_, value)| value)
+        }
 
         /// A descriptor that requires value bytes (scalar Int) but whose
         /// frame ends before them is the `from_wire_full` -> `!M.good()`
@@ -12125,16 +12065,8 @@ mod tests {
         #[test]
         fn absent_body_for_scalar_descriptor_is_err() {
             let desc = FieldDesc::Scalar(ScalarType::Int);
-            let buf: &[u8] = &[];
-            let mut cur = std::io::Cursor::new(buf);
             assert!(
-                decode_init_pv_request_value(
-                    &mut cur,
-                    &desc,
-                    ByteOrder::Little,
-                    &mut TypeCache::new()
-                )
-                .is_err(),
+                decode(&desc, &[]).is_err(),
                 "a non-null descriptor needing value bytes with none present \
                  must fault, not collapse to None",
             );
@@ -12166,15 +12098,9 @@ mod tests {
                 )]
                 .into(),
             };
-            let buf: &[u8] = &[];
-            let mut cur = std::io::Cursor::new(buf);
-            let got = decode_init_pv_request_value(
-                &mut cur,
-                &desc,
-                ByteOrder::Little,
-                &mut TypeCache::new(),
-            )
-            .expect("an all-empty request decodes from no bytes");
+            let got = decode(&desc, &[])
+                .expect("an all-empty request decodes from no bytes")
+                .expect("and is not absent");
             assert_eq!(got.descriptor(), desc);
         }
 
@@ -12182,16 +12108,9 @@ mod tests {
         #[test]
         fn present_valid_body_decodes() {
             let desc = FieldDesc::Scalar(ScalarType::Int);
-            let buf: &[u8] = &[42, 0, 0, 0]; // i32 LE = 42
-            let mut cur = std::io::Cursor::new(buf);
             assert_eq!(
-                decode_init_pv_request_value(
-                    &mut cur,
-                    &desc,
-                    ByteOrder::Little,
-                    &mut TypeCache::new()
-                ),
-                Ok(PvField::Scalar(ScalarValue::Int(42))),
+                decode(&desc, &[42, 0, 0, 0]),
+                Ok(Some(PvField::Scalar(ScalarValue::Int(42)))),
             );
         }
 
@@ -12201,16 +12120,8 @@ mod tests {
         #[test]
         fn present_malformed_body_is_err() {
             let desc = FieldDesc::Scalar(ScalarType::Int);
-            let buf: &[u8] = &[1, 2]; // truncated i32
-            let mut cur = std::io::Cursor::new(buf);
             assert!(
-                decode_init_pv_request_value(
-                    &mut cur,
-                    &desc,
-                    ByteOrder::Little,
-                    &mut TypeCache::new()
-                )
-                .is_err(),
+                decode(&desc, &[1, 2]).is_err(),
                 "a present-but-truncated value body must error, not collapse to None",
             );
         }
@@ -12424,7 +12335,7 @@ mod tests {
     /// pvRequest = select all fields) consumes zero value bytes and
     /// `from_wire_full` stays good, so a descriptor-only frame whose
     /// descriptor needs NO bytes is NOT fatal — it registers the op and
-    /// replies, exactly as before. Guards the `decode_init_pv_request_value`
+    /// replies, exactly as before. Guards the `decode_init_pv_request`
     /// fix against over-firing on the common default GET/MONITOR INIT.
     #[epics_macros_rs::epics_test]
     async fn init_empty_selector_descriptor_only_registers_op() {
@@ -13259,7 +13170,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Monitor, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -13377,7 +13289,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x88);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         // The 0x80 bit obliges the initial-nack rider (`servermon.cpp:494-496`).
         init_payload.put_u32(4, order);
         let init_frame = synth_frame(Command::Monitor, order, init_payload);
@@ -13475,7 +13388,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x88);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         init_payload.put_u32(4, order); // initial nack (window credit)
         let init_frame = synth_frame(Command::Monitor, order, init_payload);
         handle_op(
@@ -13672,7 +13586,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x88);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         init_payload.put_u32(2, order);
         let init_frame = synth_frame(Command::Monitor, order, init_payload);
         handle_op(
@@ -13782,7 +13697,7 @@ mod tests {
         payload.put_u32(ioid, order);
         payload.put_u8(0x08); // INIT (no 0x80 pipeline bit)
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut payload).unwrap();
         synth_frame(Command::Monitor, order, payload)
     }
 
@@ -14560,7 +14475,8 @@ mod tests {
         changed.write_into(order, &mut body);
         crate::pvdata::encode::encode_pv_field_with_bitset(
             &value, &intro, &changed, 0, order, &mut body,
-        );
+        )
+        .unwrap();
         BitSet::new().write_into(order, &mut body); // required empty overrun trailer
         crate::server_native::RawMonitorEvent {
             body_bytes: bytes::Bytes::from(body),
@@ -15360,7 +15276,8 @@ mod tests {
             .expect("MONITOR START/STOP ok");
         }
         for a in 1..=8 {
-            pv.set(EpicsValue::Long(a));
+            pv.set(EpicsValue::Long(a))
+                .expect("a value of the PV's type");
         }
         pvx61_until_squashed(&stat, 6).await;
         pvx61_drive(
@@ -15378,7 +15295,8 @@ mod tests {
         .expect("MONITOR START ok");
 
         let seq = pvx61_take_data_a(&mut rx, &intro, order, 2, || {
-            pv.set(EpicsValue::Long(PVX61_END));
+            pv.set(EpicsValue::Long(PVX61_END))
+                .expect("a value of the PV's type");
         })
         .await;
         assert_eq!(
@@ -15437,7 +15355,7 @@ mod tests {
         let req_desc = req_val.descriptor();
         let mut init = vec![0x88];
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init).unwrap();
         init.put_u32(1, order);
         let mut ack = vec![0x80];
         ack.put_u32(1, order);
@@ -15545,7 +15463,7 @@ mod tests {
         let req_desc = req_val.descriptor();
         let mut init = vec![0x88];
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init).unwrap();
         init.put_u32(1, order);
         let mut ack = vec![0x80];
         ack.put_u32(8, order);
@@ -15650,7 +15568,7 @@ mod tests {
         let req_desc = req_val.descriptor();
         let mut init = vec![0x88];
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init).unwrap();
         init.put_u32(1, order);
         for (frame, starts) in [(op_frame(&init), false), (op_frame(&[0x44]), true)] {
             if starts {
@@ -15748,7 +15666,7 @@ mod tests {
         let req_desc = req_val.descriptor();
         let mut init = vec![0x88];
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init).unwrap();
         init.put_u32(1, order);
         let mut ack = vec![0x80];
         ack.put_u32(1, order);
@@ -16106,7 +16024,7 @@ mod tests {
         init.put_u32(ioid, order);
         init.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init).unwrap();
         let mut ack = Vec::new();
         ack.put_u32(sid, order);
         ack.put_u32(ioid, order);
@@ -16212,7 +16130,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Monitor, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -16352,7 +16271,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Monitor, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -16455,7 +16375,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Monitor, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -18146,7 +18067,8 @@ mod tests {
             &changed,
             order,
             &mut 0,
-        );
+        )
+        .unwrap();
         let (frame, used) = try_parse_frame(&bytes).unwrap().expect("complete frame");
         assert_eq!(used, bytes.len());
 
@@ -18203,7 +18125,7 @@ mod tests {
         // must still be empty (pvxs placeholder).
         let marked = vec!["a".to_string()];
         let changed = read_changed_bitset(&intro, &mask, Some(&marked));
-        let bytes = build_monitor_payload(ioid, &intro, &value, &changed, order, &mut 0);
+        let bytes = build_monitor_payload(ioid, &intro, &value, &changed, order, &mut 0).unwrap();
         let (frame, used) = try_parse_frame(&bytes).unwrap().expect("complete frame");
         assert_eq!(used, bytes.len());
         let data = match decode_op_response(&frame, Some(&intro)).unwrap() {
@@ -18219,7 +18141,7 @@ mod tests {
         // The plain full-value builder must likewise emit an empty
         // overrun bitset.
         let changed = read_changed_bitset(&intro, &mask, None);
-        let bytes = build_monitor_payload(ioid, &intro, &value, &changed, order, &mut 0);
+        let bytes = build_monitor_payload(ioid, &intro, &value, &changed, order, &mut 0).unwrap();
         let (frame, _) = try_parse_frame(&bytes).unwrap().expect("complete frame");
         let data = match decode_op_response(&frame, Some(&intro)).unwrap() {
             OpResponse::Data(d) => d,
@@ -18269,7 +18191,7 @@ mod tests {
         // (bit 1), never `b` (bit 2).
         let marked = vec!["a".to_string()];
         let changed = read_changed_bitset(&intro, &mask, Some(&marked));
-        let narrowed = build_monitor_payload(ioid, &intro, &curr, &changed, order, &mut 0);
+        let narrowed = build_monitor_payload(ioid, &intro, &curr, &changed, order, &mut 0).unwrap();
         let (frame, _) = try_parse_frame(&narrowed).unwrap().expect("complete frame");
         let data = match decode_op_response(&frame, Some(&intro)).unwrap() {
             OpResponse::Data(d) => d,
@@ -18290,7 +18212,7 @@ mod tests {
         // `store[bit].valid`, and `Value::mark` (data.cpp:256-270) never
         // validates a parent structure, so a root bit cannot appear.
         let changed = read_changed_bitset(&intro, &mask, None);
-        let full = build_monitor_payload(ioid, &intro, &curr, &changed, order, &mut 0);
+        let full = build_monitor_payload(ioid, &intro, &curr, &changed, order, &mut 0).unwrap();
         let (full_frame, _) = try_parse_frame(&full).unwrap().expect("complete frame");
         let full_data = match decode_op_response(&full_frame, Some(&intro)).unwrap() {
             OpResponse::Data(d) => d,
@@ -18530,7 +18452,8 @@ mod tests {
         );
 
         let frame =
-            build_monitor_payload(ioid, &intro, &ev.update.value, &ev.changed, order, &mut 0);
+            build_monitor_payload(ioid, &intro, &ev.update.value, &ev.changed, order, &mut 0)
+                .unwrap();
         // 8-byte PVA header, then the payload.
         let payload = &frame[8..];
 
@@ -18659,7 +18582,7 @@ mod tests {
         let mut wire = Vec::new();
         encode_type_desc(&desc, order, &mut wire);
         let desc_len = wire.len();
-        encode_pv_field(&value, &desc, order, &mut wire);
+        encode_pv_field(&value, &desc, order, &mut wire).unwrap();
         let mut cur = std::io::Cursor::new(wire.as_slice());
         assert_eq!(
             decode_rpc_exec_arg(&mut cur, order, &mut TypeCache::new()).unwrap(),
@@ -19620,7 +19543,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08); // INIT
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Put, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -19662,7 +19586,7 @@ mod tests {
         exec_payload.put_u8(0x40); // PUT get readback
         let bs = BitSet::all_set(intro.total_bits());
         bs.write_into(order, &mut exec_payload);
-        crate::pvdata::encode::encode_pv_field(&new_val, &intro, order, &mut exec_payload);
+        crate::pvdata::encode::encode_pv_field(&new_val, &intro, order, &mut exec_payload).unwrap();
         let exec_frame = synth_frame(Command::Put, order, exec_payload);
 
         handle_op(
@@ -19791,7 +19715,8 @@ mod tests {
             &req_desc,
             order,
             &mut init_payload,
-        );
+        )
+        .unwrap();
         handle_op(
             &crate::test_reactor(),
             &synth_frame(Command::Put, order, init_payload),
@@ -19837,7 +19762,8 @@ mod tests {
             0,
             order,
             &mut exec_payload,
-        );
+        )
+        .unwrap();
         handle_op(
             &crate::test_reactor(),
             &synth_frame(Command::Put, order, exec_payload),
@@ -19967,7 +19893,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Put, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -20007,7 +19934,7 @@ mod tests {
         exec_payload.put_u8(0x00);
         let bs = BitSet::all_set(intro.total_bits());
         bs.write_into(order, &mut exec_payload);
-        crate::pvdata::encode::encode_pv_field(&new_val, &intro, order, &mut exec_payload);
+        crate::pvdata::encode::encode_pv_field(&new_val, &intro, order, &mut exec_payload).unwrap();
         let exec_frame = synth_frame(Command::Put, order, exec_payload);
 
         handle_op(
@@ -20490,13 +20417,13 @@ mod tests {
         def_buf.put_u8(0xFD);
         def_buf.put_u16(SLOT, order);
         encode_type_desc(&arg_desc, order, &mut def_buf);
-        encode_pv_field(&arg_val, &arg_desc, order, &mut def_buf);
+        encode_pv_field(&arg_val, &arg_desc, order, &mut def_buf).unwrap();
 
         // Frame 2: a `0xFE <slot>` reference + value.
         let mut ref_buf = Vec::new();
         ref_buf.put_u8(0xFE);
         ref_buf.put_u16(SLOT, order);
-        encode_pv_field(&arg_val, &arg_desc, order, &mut ref_buf);
+        encode_pv_field(&arg_val, &arg_desc, order, &mut ref_buf).unwrap();
 
         let mut cache = TypeCache::new();
         let mut cur1 = std::io::Cursor::new(def_buf.as_slice());
@@ -20852,7 +20779,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Put, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -20900,7 +20828,8 @@ mod tests {
             0,
             order,
             &mut exec_payload,
-        );
+        )
+        .unwrap();
         let exec_frame = synth_frame(Command::Put, order, exec_payload);
         handle_op(
             &crate::test_reactor(),
@@ -22101,7 +22030,8 @@ mod tests {
         changed.write_into(order, &mut body);
         crate::pvdata::encode::encode_pv_field_with_bitset(
             &value, &intro, &changed, 0, order, &mut body,
-        );
+        )
+        .unwrap();
         if with_overrun {
             // Mark bit 1 (field `a`) so a NON-EMPTY overrun is exercised.
             let mut overrun = BitSet::new();
@@ -23552,7 +23482,8 @@ mod tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Monitor, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -23739,7 +23670,7 @@ mod tests {
         };
         let req_val = PvField::Structure(PvStructure::new(""));
         crate::pvdata::encode::encode_type_desc(&req_desc, order, payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, payload).unwrap();
     }
 
     #[cfg(tokio_backend)]
@@ -24321,7 +24252,8 @@ mod tests {
         req_struct.set("field", PvField::Scalar(ScalarValue::Int(0)));
         let req_val = PvField::Structure(req_struct);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&req_val, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Get, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -24503,7 +24435,7 @@ mod tests {
         payload.put_u16(0, order);
         encode_string_into("ca", order, &mut payload);
         encode_type_desc(&auth_desc, order, &mut payload);
-        encode_pv_field(&auth_val, &auth_desc, order, &mut payload);
+        encode_pv_field(&auth_val, &auth_desc, order, &mut payload).unwrap();
         let header = PvaHeader::application(
             false,
             order,
@@ -24643,7 +24575,7 @@ mod tests {
         payload.put_u16(0, order);
         encode_string_into(method, order, &mut payload);
         encode_type_desc(&auth_desc, order, &mut payload);
-        encode_pv_field(&auth_val, &auth_desc, order, &mut payload);
+        encode_pv_field(&auth_val, &auth_desc, order, &mut payload).unwrap();
         let header = PvaHeader::application(
             false,
             order,
@@ -24967,7 +24899,8 @@ mod autoexec_tests {
         init_payload.put_u32(ioid, order);
         init_payload.put_u8(0x08);
         crate::pvdata::encode::encode_type_desc(&req_desc, order, &mut init_payload);
-        crate::pvdata::encode::encode_pv_field(&pv_request, &req_desc, order, &mut init_payload);
+        crate::pvdata::encode::encode_pv_field(&pv_request, &req_desc, order, &mut init_payload)
+            .unwrap();
         let init_frame = synth_frame(Command::Put, order, init_payload);
         handle_op(
             &crate::test_reactor(),
@@ -25006,7 +24939,7 @@ mod autoexec_tests {
         exec_payload.put_u8(0x00);
         let bs = BitSet::all_set(intro.total_bits());
         bs.write_into(order, &mut exec_payload);
-        crate::pvdata::encode::encode_pv_field(&new_val, &intro, order, &mut exec_payload);
+        crate::pvdata::encode::encode_pv_field(&new_val, &intro, order, &mut exec_payload).unwrap();
         let exec_frame = synth_frame(Command::Put, order, exec_payload);
         handle_op(
             &crate::test_reactor(),
@@ -25444,34 +25377,39 @@ mod flat_get_tests {
     }
 
     #[epics_macros_rs::epics_test]
-    async fn a_flat_read_off_its_type_is_refused_as_the_tree() {
-        let mut flat = FlatValue::new(FlatType::new(Arc::new(intro())));
-        flat.set("value", PvField::Scalar(ScalarValue::Int(2)));
-        let tree = SourceRead::from(flat.to_tree());
-        let refused = |reply: &[u8]| {
-            String::from_utf8_lossy(reply).contains("source value does not match opened descriptor")
-        };
-        let tree_reply = get_reply(FlatSource {
-            intro: intro(),
-            tree: tree.clone(),
-            flat: None,
-        })
-        .await;
-        let flat_reply = get_reply(FlatSource {
-            intro: intro(),
-            tree,
-            flat: Some(flat),
-        })
-        .await;
-        assert!(refused(&tree_reply), "{tree_reply:?}");
-        assert_eq!(flat_reply, tree_reply);
+    async fn a_flat_read_off_its_type_is_answered_as_the_tree() {
+        for (value, refused) in [
+            (ScalarValue::Int(2), false),
+            (ScalarValue::String("abc".into()), true),
+        ] {
+            let mut flat = FlatValue::new(FlatType::new(Arc::new(intro())));
+            flat.set("value", PvField::Scalar(value));
+            let tree = SourceRead::marked(flat.to_tree(), vec!["value".into()]);
+            let tree_reply = get_reply(FlatSource {
+                intro: intro(),
+                tree: tree.clone(),
+                flat: None,
+            })
+            .await;
+            let flat_reply = get_reply(FlatSource {
+                intro: intro(),
+                tree,
+                flat: Some(flat),
+            })
+            .await;
+            let said = String::from_utf8_lossy(&tree_reply);
+            let text = "Unable to assign double with string in field 'value'";
+            assert_eq!(said.contains(text), refused, "{said}");
+            assert_eq!(flat_reply, tree_reply);
+        }
     }
 
     #[epics_macros_rs::epics_test]
     async fn a_put_readback_is_refused_and_framed_as_a_get_is() {
         for (value, fits) in [
             (ScalarValue::Double(2.5), true),
-            (ScalarValue::Int(2), false),
+            (ScalarValue::Int(2), true),
+            (ScalarValue::String("abc".into()), false),
         ] {
             let mut read = FlatValue::new(FlatType::new(Arc::new(intro())));
             read.set("value", PvField::Scalar(value));
@@ -25652,7 +25590,8 @@ mod bfr15_tests {
         payload.put_u8(0x00); // EXEC: subcmd & 0x40 == 0 → a real write
         let bs = BitSet::all_set(intro.total_bits());
         bs.write_into(order, &mut payload);
-        crate::pvdata::encode::encode_pv_field(&nt_scalar_value(2.5), &intro, order, &mut payload);
+        crate::pvdata::encode::encode_pv_field(&nt_scalar_value(2.5), &intro, order, &mut payload)
+            .unwrap();
         synth_frame(Command::Put, order, payload)
     }
 

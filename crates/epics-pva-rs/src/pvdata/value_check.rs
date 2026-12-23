@@ -1,46 +1,17 @@
 //! Check that a [`PvField`] value
 //! structurally matches a [`FieldDesc`].
 //!
-//! pvxs `dataencode.cpp` is descriptor-driven: every wire encode uses
-//! the FieldDesc tree the channel was opened with, and the typed value
-//! arms assume the runtime value matches that descriptor at every
-//! level (`assert(Value::Helper::desc(elem) == &desc->members[0])`).
-//! When a producer hands the server a descriptor-mismatched value,
-//! pvxs throws and turns the mismatch into a wire-level operation
-//! error.
-//!
-//! Rust pre-fix routed descriptor-mismatched value/desc pairs through
-//! `pvdata::encode::encode_pv_field`'s "Generic fallback"
-//! which silently emits a default/coerced wire shape under the
-//! advertised descriptor. That converts an upstream producer bug
-//! into a valid-looking PVA response — exactly the descriptor
-//! mismatch this check rejects.
-//!
-//! The check walks the value and descriptor trees together, mirroring
-//! the encoder's coercion surface: at every leaf where the encoder
-//! would silently coerce a mismatched scalar (`encode_pv_field` /
-//! `encode_pv_field_generic`) or empty/retype a mismatched scalar
-//! array, this function returns an error instead so the mismatch is
-//! turned into a wire-level operation error (pvxs' outer throw).
-//! Compound types (`Structure`, `StructureArray`, `Union`,
-//! `UnionArray`) are recursed so a leaf mismatch nested under a
-//! matching outer shape — e.g. `value: Int` posted under an
-//! `NTScalar<Double>` descriptor that shares the same `struct_id` — is
-//! caught rather than coerced. An earlier revision compared only the
-//! outer shape (`struct_id` for a structure, length for an array) and
-//! let nested leaf mismatches reach the coercing fallback; that was
-//! the defect this closes. `Variant`/`VariantArray` are accepted as-is
-//! because the value carries its own descriptor (the encoder emits it
-//! inline rather than coercing to a fixed type). A `Null` value fits
-//! only a `Variant`/Any slot — at every level, top-level or nested —
-//! where the wire is the 0xFF null marker; under any concrete
-//! descriptor it is rejected. pvxs allocates typed storage per member
-//! and has no nested-null concept (`data.cpp:96-121`), so a producer
-//! that hands a concrete field a `Null` would have the encoder coerce
-//! it to that descriptor's zero/default and pass fabricated data off
-//! as real — exactly the coercion this check refuses.
+//! It holds for a value the encoder writes as it is; what it refuses,
+//! [`encode_pv_field`] converts to the type or refuses as well. The
+//! two trees are walked together, so a leaf of another type under a
+//! structure of the right id is found. An `any` brings its own type, and
+//! what it holds is checked against that. A `Null` fits only an `any`:
+//! pvxs allocates storage per member and has no nested null
+//! (`data.cpp:96-121`).
 
-use super::{FieldDesc, PvField, PvStructure, ScalarValue};
+use super::encode::encode_pv_field;
+use super::{FieldDesc, PvField, PvStructure, ScalarValue, VariantValue};
+use crate::proto::ByteOrder;
 
 /// Reason a value does not fit a descriptor.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -63,17 +34,33 @@ pub enum ValueDescMismatch {
     MissingField { name: String },
     #[error("value carries field `{name}` not present in the descriptor")]
     UnexpectedField { name: String },
+    #[error("an `any` holds a value without its type: {0}")]
+    UntypedAny(String),
 }
 
-/// True iff `value` can be encoded under `desc` without taking the
-/// `encode::encode_pv_field` "generic fallback" silent-coerce
-/// path. Used by the server wire layer (and `SharedPV::try_post`) to
-/// reject producer-side descriptor/value mismatches before the bytes
-/// hit the wire — matching pvxs' "throw on mismatch" contract.
+/// Whether an `any` that goes out as the type given may hold the value.
+type AnyRule = fn(&PvField, &FieldDesc) -> Result<(), ValueDescMismatch>;
+
+/// `Ok` when `value` is a value of type `desc` as it stands, with nothing
+/// to convert.
 pub fn value_matches_descriptor(
     value: &PvField,
     desc: &FieldDesc,
 ) -> Result<(), ValueDescMismatch> {
+    fits(value, desc, value_matches_descriptor)
+}
+
+/// [`value_matches_descriptor`], but for what an `any` holds, which need
+/// only encode as the type the `any` goes out with.
+pub(crate) fn value_goes_as(value: &PvField, desc: &FieldDesc) -> Result<(), ValueDescMismatch> {
+    fits(value, desc, |held, d| match value_goes_as(held, d) {
+        Err(_) if matches!(held, PvField::Null) => Ok(()),
+        Err(_) if encode_pv_field(held, d, ByteOrder::Little, &mut Vec::new()).is_ok() => Ok(()),
+        done => done,
+    })
+}
+
+fn fits(value: &PvField, desc: &FieldDesc, held: AnyRule) -> Result<(), ValueDescMismatch> {
     match (value, desc) {
         // Scalar
         (PvField::Scalar(v), FieldDesc::Scalar(t)) => {
@@ -87,11 +74,7 @@ pub fn value_matches_descriptor(
                 })
             }
         }
-        // Scalar arrays: the element type must equal the descriptor's.
-        // A mismatch routes through `encode_pv_field_generic`, which
-        // coerces every element to the descriptor type (or empties the
-        // array) — silent corruption, e.g. a `uint[]` posted under an
-        // `int[]` descriptor. An empty enum-tagged array carries no
+        // An empty enum-tagged array carries no
         // element type and so always fits.
         (PvField::ScalarArray(items), FieldDesc::ScalarArray(st)) => {
             match items.iter().map(scalar_type_of).find(|t| t != st) {
@@ -109,20 +92,8 @@ pub fn value_matches_descriptor(
                 })
             }
         }
-        // Structure: `struct_id` must match AND every value field the
-        // encoder will emit must fit its descriptor. The encoder
-        // recurses per descriptor-named field (`encode_pv_field`'s
-        // Structure arm), coercing leaf mismatches; matching only
-        // `struct_id` let `value: Int` ride out under an
-        // `NTScalar<Double>` descriptor of the same id.
         (PvField::Structure(s), FieldDesc::Structure { struct_id, fields }) => {
-            if &s.struct_id != struct_id {
-                return Err(ValueDescMismatch::StructureIdMismatch {
-                    desc_id: struct_id.clone(),
-                    value_id: s.struct_id.clone(),
-                });
-            }
-            structure_fields_match(s, fields)
+            members_match(s, struct_id, fields, held)
         }
         // Structure array: every present element must carry the
         // descriptor's element `struct_id`, then match its field list.
@@ -135,38 +106,26 @@ pub fn value_matches_descriptor(
         // diagnostics see `other_t`, every peer decodes `row_t`. A `None`
         // (absent) element emits a presence byte only and cannot corrupt.
         (PvField::StructureArray(items), FieldDesc::StructureArray { struct_id, fields }) => {
-            for elem in items.iter().flatten() {
-                if &elem.struct_id != struct_id {
-                    return Err(ValueDescMismatch::StructureIdMismatch {
-                        desc_id: struct_id.clone(),
-                        value_id: elem.struct_id.clone(),
-                    });
-                }
-                structure_fields_match(elem, fields)?;
-            }
-            Ok(())
+            let mut rows = items.iter().flatten();
+            rows.try_for_each(|row| members_match(row, struct_id, fields, held))
         }
-        // Union: a null selector (`< 0`) encodes as the 0xFF null marker
-        // and cannot corrupt. An in-range selector picks a variant whose
-        // held value must match. An out-of-range selector is a producer
-        // bug the encoder masks as a null marker — reject it here so a
-        // checked server reply / SharedPV post cannot silently send null.
         (
             PvField::Union {
                 selector, value, ..
             },
             FieldDesc::Union { variants, .. },
-        ) => check_union_selector(*selector, value, variants),
+        ) => check_union_selector(*selector, value, variants, held),
         (PvField::UnionArray(items), FieldDesc::UnionArray { variants, .. }) => {
             for it in items.iter().flatten() {
-                check_union_selector(it.selector, &it.value, variants)?;
+                check_union_selector(it.selector, &it.value, variants, held)?;
             }
             Ok(())
         }
-        // Variant / VariantArray — pvxs Any/AnyA accepts any
-        // payload because the value carries its own descriptor.
-        (PvField::Variant(_), FieldDesc::Variant) => Ok(()),
-        (PvField::VariantArray(_), FieldDesc::VariantArray) => Ok(()),
+        (PvField::Variant(any), FieldDesc::Variant) => check_any(any, held),
+        (PvField::VariantArray(items), FieldDesc::VariantArray) => {
+            let mut items = items.iter().flatten();
+            items.try_for_each(|any| check_any(any, held))
+        }
         // Null value with any descriptor: allowed only for an
         // unspecified Variant slot (pvxs writes 0xFF for null Any).
         (PvField::Null, FieldDesc::Variant) => Ok(()),
@@ -183,11 +142,12 @@ pub fn value_matches_descriptor(
 /// `desc` (root 0, depth-first): a set structure bit copies the whole
 /// subtree, a set leaf bit copies that leaf, and an unmarked leaf of
 /// `delta` is neither read nor checked. Every marked subtree is checked
-/// against its descriptor ([`value_matches_descriptor`]) before anything
-/// is copied, so on `Err` `cur` is untouched. A marked subtree that
-/// `delta` lacks is `MissingField`; a non-structure where a marked bit
-/// lies below is `VariantMismatch`. `cur` must fit `desc`, as an opened
-/// value does; a marked child it lacks is appended.
+/// against its descriptor, as [`value_matches_descriptor`] but that what an
+/// `any` holds need only encode as its type, before anything is copied, so
+/// on `Err` `cur` is untouched. A marked subtree that `delta` lacks is
+/// `MissingField`; a non-structure where a marked bit lies below is
+/// `VariantMismatch`. `cur` must fit `desc`, as an opened value does; a
+/// marked child it lacks is appended.
 pub fn apply_marked_delta(
     desc: &FieldDesc,
     marks: &crate::proto::BitSet,
@@ -207,7 +167,7 @@ fn check_marked(
     delta: &PvField,
 ) -> Result<(), ValueDescMismatch> {
     if marks.get(bit) {
-        return value_matches_descriptor(delta, desc);
+        return value_goes_as(delta, desc);
     }
     let FieldDesc::Structure { fields, .. } = desc else {
         return Ok(());
@@ -224,10 +184,11 @@ fn check_marked(
         };
     };
     let mut child_bit = bit + 1;
+    let mut pairing = Pairing::default();
     for (i, (name, child_desc)) in fields.iter().enumerate() {
         let span = child_desc.total_bits();
-        match field_at(s, i, name) {
-            Some(child) => check_marked(child_desc, marks, child_bit, child)?,
+        match pairing.find(fields, i, &s.fields) {
+            Some(at) => check_marked(child_desc, marks, child_bit, &s.fields[at].1)?,
             None => {
                 if marked_below(child_bit, child_bit + span) {
                     return Err(ValueDescMismatch::MissingField { name: name.clone() });
@@ -260,10 +221,12 @@ pub(crate) fn copy_marked(
         return;
     };
     let mut child_bit = bit + 1;
+    let (mut from, mut to) = (Pairing::default(), Pairing::default());
     for (i, (name, child_desc)) in fields.iter().enumerate() {
-        if let Some(d) = field_at(ds, i, name) {
-            match field_at_mut(cs, i, name) {
-                Some(c) => copy_marked(child_desc, marks, child_bit, d, c),
+        if let Some(at) = from.find(fields, i, &ds.fields) {
+            let d = &ds.fields[at].1;
+            match to.find(fields, i, &cs.fields) {
+                Some(at) => copy_marked(child_desc, marks, child_bit, d, &mut cs.fields[at].1),
                 None => {
                     let mut c = d.clone();
                     copy_marked(child_desc, marks, child_bit, d, &mut c);
@@ -275,24 +238,60 @@ pub(crate) fn copy_marked(
     }
 }
 
-/// The field named `name`, trying position `i` first: a value built from
-/// the descriptor keeps its order, so the lookup is O(1) on that path.
-fn field_at<'a>(s: &'a PvStructure, i: usize, name: &str) -> Option<&'a PvField> {
-    match s.fields.get(i) {
-        Some((n, v)) if n == name => Some(v),
-        _ => s.get_field(name),
+/// Pairs the members of one member list with another's: the nth member of a
+/// name with the nth of that name, which is the same position when both keep
+/// their type's order. A type may repeat a name, so a lookup by name alone
+/// takes one member for another.
+#[derive(Default)]
+pub(crate) struct Pairing {
+    /// Leading positions known to hold the same name in both lists.
+    same: usize,
+}
+
+impl Pairing {
+    /// The member of `there` that pairs with `here[i]`. One `Pairing` serves
+    /// one pair of lists.
+    #[inline]
+    pub(crate) fn find<A, B>(
+        &mut self,
+        here: &[(String, A)],
+        i: usize,
+        there: &[(String, B)],
+    ) -> Option<usize> {
+        if i == self.same && there.get(i).is_some_and(|t| t.0 == here[i].0) {
+            self.same += 1;
+            return Some(i);
+        }
+        self.find_apart(here, i, there)
+    }
+
+    #[inline(never)]
+    fn find_apart<A, B>(
+        &mut self,
+        here: &[(String, A)],
+        i: usize,
+        there: &[(String, B)],
+    ) -> Option<usize> {
+        while self.same <= i
+            && there
+                .get(self.same)
+                .is_some_and(|t| t.0 == here[self.same].0)
+        {
+            self.same += 1;
+        }
+        if i < self.same {
+            return Some(i);
+        }
+        let name = &here[i].0;
+        let nth = here[self.same..i].iter().filter(|m| m.0 == *name).count();
+        (self.same..there.len())
+            .filter(|&at| there[at].0 == *name)
+            .nth(nth)
     }
 }
 
-fn field_at_mut<'a>(s: &'a mut PvStructure, i: usize, name: &str) -> Option<&'a mut PvField> {
-    let hit = matches!(s.fields.get(i), Some((n, _)) if n == name);
-    if hit {
-        s.fields.get_mut(i).map(|(_, v)| v)
-    } else {
-        s.get_field_mut(name)
-    }
-}
-
+/// Whether `s` is a structure of type `struct_id`/`fields`.
+///
 /// A full value must carry the descriptor's exact member set: every
 /// descriptor field present (and fitting), and no field the descriptor
 /// does not name.
@@ -302,33 +301,50 @@ fn field_at_mut<'a>(s: &'a mut PvStructure, i: usize, name: &str) -> Option<&'a 
 /// through the descriptor's `mlookup` table (`data.cpp:827-852`), so a
 /// posted value's member set is structurally the descriptor's — never a
 /// subset or superset. `SharedPV::post` accepts only the exact opened
-/// descriptor (`sharedpv.cpp:417-431`). An absent field would otherwise
-/// be silently encoded as `default_value_for(child_desc)`
-/// (`encode.rs` Structure arm) and shipped as if real; an extra field
-/// is never visited by the encoder, so a peer can never receive it
-/// while local diagnostics see data no PVA client gets.
+/// descriptor (`sharedpv.cpp:417-431`).
 ///
 /// This is the FULL-value contract. Partial PUT deltas are not checked
 /// here: they ride a separate changed-BitSet representation and are
 /// merged against the prior complete value (`fill_unmarked_from_prior`)
 /// into a complete value *before* reaching this check — so a checked
 /// path only ever validates a structurally-complete value.
-fn structure_fields_match(
+pub(super) fn structure_matches(
     s: &PvStructure,
+    struct_id: &str,
     fields: &[(String, FieldDesc)],
 ) -> Result<(), ValueDescMismatch> {
-    for (name, child_desc) in fields {
-        match s.get_field(name) {
-            Some(child_val) => value_matches_descriptor(child_val, child_desc)?,
+    members_match(s, struct_id, fields, value_matches_descriptor)
+}
+
+fn members_match(
+    s: &PvStructure,
+    struct_id: &str,
+    fields: &[(String, FieldDesc)],
+    held: AnyRule,
+) -> Result<(), ValueDescMismatch> {
+    if s.struct_id != struct_id {
+        return Err(ValueDescMismatch::StructureIdMismatch {
+            desc_id: struct_id.to_string(),
+            value_id: s.struct_id.clone(),
+        });
+    }
+    let mut pairing = Pairing::default();
+    for (i, (name, child_desc)) in fields.iter().enumerate() {
+        match pairing.find(fields, i, &s.fields) {
+            Some(at) => fits(&s.fields[at].1, child_desc, held)?,
             None => return Err(ValueDescMismatch::MissingField { name: name.clone() }),
         }
     }
-    for (name, _) in &s.fields {
-        if !fields.iter().any(|(n, _)| n == name) {
-            return Err(ValueDescMismatch::UnexpectedField { name: name.clone() });
-        }
+    if s.fields.len() == fields.len() {
+        return Ok(());
     }
-    Ok(())
+    let mut pairing = Pairing::default();
+    match (0..s.fields.len()).find(|&i| pairing.find(&s.fields, i, fields).is_none()) {
+        Some(i) => Err(ValueDescMismatch::UnexpectedField {
+            name: s.fields[i].0.clone(),
+        }),
+        None => Ok(()),
+    }
 }
 
 /// Validate a union selector and, when it selects a variant, the held
@@ -336,24 +352,32 @@ fn structure_fields_match(
 ///
 /// pvxs decode treats the null selector (`-1` Size sentinel) as null but
 /// FAULTS an out-of-range selector — `dataencode.cpp:520-538` for `Union`
-/// and `:624-650` for present `UnionA` elements. A locally-built union
-/// whose selector is past the variant list is a producer bug pvxs would
-/// never put on the wire; the Rust encoder masks it as the 0xFF null
-/// marker, so it must be rejected here before a checked path emits it.
+/// and `:624-650` for present `UnionA` elements.
 fn check_union_selector(
     selector: i32,
     value: &PvField,
     variants: &[(String, FieldDesc)],
+    held: AnyRule,
 ) -> Result<(), ValueDescMismatch> {
     if selector < 0 {
         return Ok(()); // null union — the 0xFF marker, no value bytes
     }
     match variants.get(selector as usize) {
-        Some((_, vdesc)) => value_matches_descriptor(value, vdesc),
+        Some((_, vdesc)) => fits(value, vdesc, held),
         None => Err(ValueDescMismatch::UnionSelectorOutOfRange {
             selector,
             variants: variants.len(),
         }),
+    }
+}
+
+fn check_any(any: &VariantValue, held: AnyRule) -> Result<(), ValueDescMismatch> {
+    if any.desc.is_none() && matches!(any.value, PvField::Null) {
+        return Ok(());
+    }
+    match any.value_type() {
+        Ok(desc) => held(&any.value, &desc),
+        Err(why) => Err(ValueDescMismatch::UntypedAny(why)),
     }
 }
 
@@ -375,7 +399,7 @@ fn scalar_type_of(v: &ScalarValue) -> super::ScalarType {
     }
 }
 
-fn value_label(v: &PvField) -> &'static str {
+pub(super) fn value_label(v: &PvField) -> &'static str {
     match v {
         PvField::Scalar(_) => "Scalar",
         PvField::ScalarArray(_) => "ScalarArray",
@@ -803,15 +827,35 @@ mod tests {
     }
 
     #[test]
-    fn variant_accepts_any_payload() {
-        // Variant carries its own descriptor; the encoder emits it
-        // inline, so any payload fits.
-        let desc = FieldDesc::Variant;
-        let value = PvField::Variant(Box::new(VariantValue {
-            desc: Some(FieldDesc::Scalar(ScalarType::Int)),
-            value: PvField::Scalar(ScalarValue::Int(3)),
-        }));
-        assert!(value_matches_descriptor(&value, &desc).is_ok());
+    fn an_any_fits_when_it_holds_the_type_it_declares() {
+        let any = |desc: Option<ScalarType>, value| VariantValue {
+            desc: desc.map(FieldDesc::Scalar),
+            value,
+        };
+        let string = PvField::Scalar(ScalarValue::String("abc".into()));
+        let int = PvField::Scalar(ScalarValue::Int(3));
+        let nested = VariantValue {
+            desc: Some(FieldDesc::Variant),
+            value: PvField::Variant(Box::new(any(Some(ScalarType::Double), string.clone()))),
+        };
+        for (held, fits) in [
+            (any(Some(ScalarType::Int), int.clone()), true),
+            (any(None, PvField::Null), true),
+            (any(None, int), true),
+            (any(Some(ScalarType::Double), string), false),
+            (any(Some(ScalarType::Double), PvField::Null), false),
+            (nested, false),
+        ] {
+            let one = PvField::Variant(Box::new(held.clone()));
+            let many = PvField::VariantArray(vec![None, Some(held)]);
+            for (value, desc) in [(one, FieldDesc::Variant), (many, FieldDesc::VariantArray)] {
+                assert_eq!(
+                    value_matches_descriptor(&value, &desc).is_ok(),
+                    fits,
+                    "{value:?}"
+                );
+            }
+        }
     }
 
     /// { value: Int, alarm { severity: Int, message: String } } — bits: 0
@@ -991,5 +1035,41 @@ mod tests {
             cur,
             alarmed_value(ScalarValue::Int(5), ScalarValue::Int(0), "ok")
         );
+    }
+
+    /// A type that names a member twice describes a value whose members have
+    /// those types in that order, and no other.
+    #[test]
+    fn members_of_one_name_are_checked_in_place() {
+        let desc = FieldDesc::Structure {
+            struct_id: String::new(),
+            fields: vec![
+                ("x".into(), FieldDesc::Scalar(ScalarType::Double)),
+                ("x".into(), FieldDesc::Scalar(ScalarType::Int)),
+            ]
+            .into(),
+        };
+        let double = || ("x".to_string(), PvField::Scalar(ScalarValue::Double(1.5)));
+        let int = |x| ("x".to_string(), PvField::Scalar(ScalarValue::Int(x)));
+        let of = |fields| {
+            PvField::Structure(PvStructure {
+                struct_id: String::new(),
+                fields,
+            })
+        };
+        assert!(value_matches_descriptor(&of(vec![double(), int(1)]), &desc).is_ok());
+        for wrong in [
+            vec![int(1), double()],
+            vec![double()],
+            vec![double(), int(1), int(1)],
+        ] {
+            assert!(value_matches_descriptor(&of(wrong), &desc).is_err());
+        }
+
+        let mut marks = crate::proto::BitSet::new();
+        marks.set(2);
+        let mut cur = of(vec![double(), int(1)]);
+        copy_marked(&desc, &marks, 0, &of(vec![double(), int(2)]), &mut cur);
+        assert_eq!(cur, of(vec![double(), int(2)]));
     }
 }

@@ -3635,6 +3635,16 @@ impl RecordCell {
         let Some(desc) = field_desc_in(self.rdes.fields, field) else {
             return self.names_bare_noaccess(field).then_some(DbfCode::NoAccess);
         };
+        self.declared_field_type(desc, field, own)
+    }
+
+    /// [`Self::addressed_field_type`] of `field`, declared as `desc`.
+    pub(crate) fn declared_field_type(
+        &self,
+        desc: &FieldDesc,
+        field: &str,
+        own: Option<&dyn Record>,
+    ) -> Option<DbfCode> {
         if !desc.runtime_typed {
             return Some(desc.addressed_dbf());
         }

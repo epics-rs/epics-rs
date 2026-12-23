@@ -74,7 +74,8 @@ mod scripted {
             0,
             ORDER,
             &mut p,
-        );
+        )
+        .unwrap();
         p.extend_from_slice(&BitSet::new().encode(ORDER));
         app_frame(Command::Monitor.code(), p)
     }

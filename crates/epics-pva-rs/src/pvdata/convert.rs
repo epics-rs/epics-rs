@@ -30,6 +30,7 @@ use std::borrow::Cow;
 
 use epics_base_rs::runtime::stdlib::{c_isspace, strtod, strtoll_errno, strtoull_errno};
 
+use super::own_type::nearest_element_type;
 use super::scalar::{ScalarType, ScalarValue};
 use super::structure::PvField;
 
@@ -126,9 +127,7 @@ pub fn kind(f: &PvField) -> Kind {
     match f {
         PvField::Scalar(sv) => scalar_type_kind(sv.scalar_type()),
         PvField::ScalarArrayTyped(a) => scalar_type_kind(a.scalar_type()),
-        PvField::ScalarArray(v) => v
-            .first()
-            .map_or(Kind::Null, |sv| scalar_type_kind(sv.scalar_type())),
+        PvField::ScalarArray(v) => nearest_element_type(v).map_or(Kind::Null, scalar_type_kind),
         PvField::Structure(_)
         | PvField::StructureArray(_)
         | PvField::Union { .. }
@@ -279,6 +278,21 @@ pub fn as_u32(f: &PvField) -> Result<u32, NoConvert> {
 /// form `ioc/singlesource.cpp:135` uses for `record._options.DBE`.
 pub fn as_u8(f: &PvField) -> Result<u8, NoConvert> {
     as_u64(f).map(|v| v as u8)
+}
+
+/// `v` as the state number of an `epicsEnum16` field. The one deviation here
+/// from pvxs, which casts: a number the field cannot hold, a fraction
+/// included, would store a state nobody sent.
+pub fn enum_index(v: &ScalarValue) -> Result<u16, NoConvert> {
+    let index = match store_of_scalar(v) {
+        Store::Bool(b) => Some(u16::from(b)),
+        Store::Integer(n) => u16::try_from(n).ok(),
+        Store::UInteger(n) => u16::try_from(n).ok(),
+        Store::Real(n) => Some(n as u16).filter(|&i| f64::from(i) == n),
+        Store::Str(s) => u16::try_from(parse_to_i64(&s)?).ok(),
+        Store::Array | Store::Compound(_) | Store::Null => None,
+    };
+    index.ok_or_else(|| NoConvert::new(format!("{v} is no enum index (0 to 65535)")))
 }
 
 /// pvxs `Value::as<std::string>()` / `Value::as(std::string&)` — `copyOut`
@@ -601,6 +615,38 @@ mod tests {
             parse_to_i64("x").unwrap_err().message(),
             "Invalid input : \"x\""
         );
+    }
+
+    #[test]
+    fn enum_index_takes_only_a_number_the_field_holds() {
+        use ScalarValue as S;
+        for (v, index) in [
+            (S::Int(0), 0),
+            (S::Int(65535), 65535),
+            (S::ULong(65535), 65535),
+            (S::Double(65535.0), 65535),
+            (S::Double(-0.0), 0),
+            (S::Boolean(true), 1),
+            (S::String("0x10".into()), 16),
+        ] {
+            assert_eq!(enum_index(&v), Ok(index), "{v}");
+        }
+        for v in [
+            S::Byte(-1),
+            S::Int(65536),
+            S::Long(i64::MIN),
+            S::ULong(u64::MAX),
+            S::Float(-0.5),
+            S::Double(1.5),
+            S::Double(65536.0),
+            S::Double(f64::NAN),
+            S::Double(f64::INFINITY),
+            S::String("-1".into()),
+            S::String("65536".into()),
+        ] {
+            let reason = enum_index(&v).unwrap_err();
+            assert!(reason.message().contains(&v.to_string()), "{reason}");
+        }
     }
 
     #[test]

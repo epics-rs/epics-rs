@@ -42,8 +42,10 @@ use std::fmt;
 
 use epics_base_rs::types::PvString;
 
+use super::own_type::element_type;
 use super::pv_array::PvArray;
 use super::scalar::{ScalarType, ScalarValue};
+use super::value::{ScalarCopy, coerce_scalar};
 
 /// Typed, reference-counted scalar array. Each variant wraps a
 /// [`PvArray<T>`] so cloning is O(1).
@@ -126,6 +128,16 @@ impl TypedScalarArray {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The array `values` make in the type every one of them fits.
+    pub(crate) fn from_untyped(values: &[ScalarValue]) -> Option<Self> {
+        let element = element_type(values).ok()?;
+        Self::from_scalar_values(values, element).or_else(|| {
+            let convert = |v| coerce_scalar(v, element, ScalarCopy::Array);
+            let values = values.iter().map(convert).collect::<Option<Vec<_>>>()?;
+            Self::from_scalar_values(&values, element)
+        })
     }
 
     /// Build a typed array from the legacy `Vec<ScalarValue>`

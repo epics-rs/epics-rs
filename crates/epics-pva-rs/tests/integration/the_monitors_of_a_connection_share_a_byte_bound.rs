@@ -69,7 +69,7 @@ fn request() -> Vec<u8> {
     let queue_size = PvField::Scalar(ScalarValue::UInt(100_000));
     let value = held("record", held("_options", held("queueSize", queue_size)));
     let mut out = define(7, &desc);
-    encode_pv_field(&value, &desc, ORDER, &mut out);
+    encode_pv_field(&value, &desc, ORDER, &mut out).unwrap();
     out
 }
 

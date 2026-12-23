@@ -161,6 +161,8 @@ pub fn put_denied(checked: &AccessChecked, ctx: &ChannelContext) -> OpError {
 pub struct PutOptions {
     pub process: ProcessMode,
     /// If true, block until record processing completes (uses put_notify).
+    /// A blocking put without a value waits for the record and does not
+    /// process it.
     pub block: bool,
 }
 
@@ -174,14 +176,10 @@ impl Default for PutOptions {
 }
 
 /// What a record channel's PUT does to the record, decided once for every
-/// IOC source as pvxs `SingleSource::onPut` decides it
-/// (`singlesource.cpp:347-383`): a blocking put whose `value` is unmarked is
-/// `processRequest`, which neither writes nor processes (`dbNotify.c:233-252`);
-/// a non-blocking one whose unmarked `value` is an array writes nothing
-/// (`putArray` of a null array) and still post-processes; any other put
-/// writes `value`, its type default when unmarked (`iocsource.cpp:589-591`).
-/// pvxs empties a string array there (`putStringArray`), where this keeps it
-/// as it does any other array.
+/// IOC source: a value the client did not send is never written, and the
+/// record then processes as the options ask, as in pvxs 1.5.4
+/// (`iocsource.cpp:589`). A blocking put without a value is `processRequest`,
+/// which waits for the record and does not process it (`dbNotify.c:233-252`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordPutKind {
     Write,
@@ -190,22 +188,15 @@ pub enum RecordPutKind {
 }
 
 impl RecordPutKind {
-    /// `desc` is the channel's type; `value_marked` whether the client
-    /// marked its `value`.
-    pub fn decide(desc: &FieldDesc, value_marked: bool, opts: &PutOptions) -> Self {
-        let array = match desc {
-            FieldDesc::Structure { fields, .. } => fields
-                .iter()
-                .any(|(n, d)| n == "value" && matches!(d, FieldDesc::ScalarArray(_))),
-            _ => false,
-        };
+    /// `value_sent` is whether the client marked the leaf that is written:
+    /// `value`, or an NTEnum's `value.index`.
+    pub fn decide(value_sent: bool, opts: &PutOptions) -> Self {
         // `forceProcessing == False` clears `doWait` (`singlesource.cpp:349-351`).
         let waits = opts.block && opts.process != ProcessMode::Inhibit;
-        match (value_marked, waits) {
+        match (value_sent, waits) {
             (true, _) => Self::Write,
             (false, true) => Self::Nothing,
-            (false, false) if array => Self::PostProcess,
-            (false, false) => Self::Write,
+            (false, false) => Self::PostProcess,
         }
     }
 }
@@ -723,6 +714,12 @@ pub enum OpErrorKind {
     /// Any other operation failure: PV not found, malformed value,
     /// upstream timeout, backend error. Maps to pvxs's "Failed".
     Failed,
+}
+
+impl From<epics_base_rs::error::DbStatus> for OpError {
+    fn from(status: epics_base_rs::error::DbStatus) -> Self {
+        Self::failed(status.text())
+    }
 }
 
 impl OpError {
@@ -1456,7 +1453,8 @@ pub trait ChannelSource: Send + Sync + 'static {
         }
     }
 
-    /// Apply a PUT.
+    /// Apply a PUT. `value` lacks the fields the client did not send when
+    /// this PV's value cannot be read ([`Self::put_delta_checked`]).
     fn put_value(
         &self,
         name: &[u8],
@@ -1494,6 +1492,10 @@ pub trait ChannelSource: Send + Sync + 'static {
     /// PV (two writers read the same prior; the second write drops
     /// the first's disjoint fields).
     ///
+    /// A PV whose value cannot be read has nothing to merge with: the value
+    /// handed on then holds the marked fields alone, so a field that is
+    /// missing from it was not sent.
+    ///
     /// The default impl forwards to [`Self::put_value_checked`] (not
     /// the ctx-less `put_value`) so credential-aware sources — the
     /// pva-gateway routes PUTs through a per-`(account, method)`
@@ -1520,6 +1522,7 @@ pub trait ChannelSource: Send + Sync + 'static {
         delta: &PvField,
         ctx: ChannelContext,
     ) -> impl std::future::Future<Output = Result<(), OpError>> + Send {
+        use crate::pvdata::encode::{fill_unmarked_from_prior, prune_to_marked};
         async move {
             // Default (non-atomic) merge for sources without a
             // contained merge primitive. Single-client correct.
@@ -1529,24 +1532,28 @@ pub trait ChannelSource: Send + Sync + 'static {
             // through the ctx-less `get_value` would let an
             // access-controlled or credential-routed source resolve
             // the prior under an anonymous/default context — a denied
-            // or differently-resolved read then replaces unmarked leaves
-            // with type defaults. Route the prior read through
+            // or differently-resolved read then loses the unmarked leaves.
+            // Route the prior read through
             // `get_value_checked` with a clone of the same `checked`
             // token and `ctx`, so credential-aware sources merge under
             // their own identity. `put_value_checked` below still
             // enforces the WRITE gate.
-            let prior = self
-                .get_value_checked(checked.clone(), ctx.clone())
-                .await
-                .unwrap_or_else(|| crate::pvdata::encode::default_value_for(&desc));
-            let merged = crate::pvdata::encode::fill_unmarked_from_prior(
-                &desc,
-                &changed,
-                0,
-                delta.clone(),
-                &prior,
-            );
-            self.put_value_checked(checked, merged, ctx).await
+            let prior = self.get_value_checked(checked.clone(), ctx.clone()).await;
+            let value = match &prior {
+                Some(prior) => {
+                    let delta = delta.clone();
+                    fill_unmarked_from_prior(&desc, &changed, 0, delta, prior)
+                }
+                None => {
+                    prune_to_marked(&desc, &changed, 0, delta).unwrap_or_else(|| match &*desc {
+                        FieldDesc::Structure { struct_id, .. } => {
+                            PvField::Structure(PvStructure::new(struct_id))
+                        }
+                        _ => PvField::Null,
+                    })
+                }
+            };
+            self.put_value_checked(checked, value, ctx).await
         }
     }
 
@@ -2616,7 +2623,8 @@ impl PlainMonitor {
     fn sealer(&self) -> Option<Arc<dyn SealQueue>> {
         match &self.0 {
             PlainMonitorKind::Ring(ring) => Some(ring.sealer()),
-            PlainMonitorKind::Channel(_) | PlainMonitorKind::Upstream(_) => None,
+            PlainMonitorKind::Upstream(up) => Some(up.sealed.clone()),
+            PlainMonitorKind::Channel(_) => None,
         }
     }
 
@@ -2717,8 +2725,10 @@ impl<T> MonitorStream<T> {
         }
     }
 
-    /// What closes the op's own queue when the op ends; `None` for a stream
-    /// the server drains, which its reader closes ([`Self::close`]).
+    /// What closes the op's own queue when the op ends; a stream the server
+    /// drains is closed by its reader ([`Self::close`]), and what an
+    /// [`UpstreamMonitor`] has here only keeps the end of its subscription
+    /// from being the end of the monitor.
     pub(crate) fn sealer(&self) -> Option<Arc<dyn SealQueue>>
     where
         T: Send + 'static,
@@ -2726,7 +2736,8 @@ impl<T> MonitorStream<T> {
         match self {
             Self::Ring(ring) => Some(ring.sealer()),
             Self::Mapped { inner, .. } => inner.sealer(),
-            Self::Channel(_) | Self::Upstream(_) => None,
+            Self::Upstream(up) => Some(up.sealed.clone()),
+            Self::Channel(_) => None,
         }
     }
 
@@ -2934,6 +2945,25 @@ pub struct UpstreamMonitor<T> {
     seed: Option<T>,
     /// Once closed, the subscription's events still to hand out.
     left: Option<usize>,
+    sealed: Arc<Sealed>,
+}
+
+/// Set once the channel of an [`UpstreamMonitor`] closed. The monitor has no
+/// end from then on: its subscription ends next, with the PV, and its reader
+/// stops it, and neither is the source finishing it.
+#[derive(Default)]
+struct Sealed(std::sync::atomic::AtomicBool);
+
+impl SealQueue for Sealed {
+    fn seal(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl Sealed {
+    fn is_set(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 /// A subscription's transform. `None` = this event marks nothing and is
@@ -2980,6 +3010,7 @@ impl<T> UpstreamMonitor<T> {
             upstream: UpstreamSub::Db(sub, Box::new(map)),
             seed: None,
             left: None,
+            sealed: Default::default(),
         }
     }
 
@@ -2992,6 +3023,7 @@ impl<T> UpstreamMonitor<T> {
             upstream: UpstreamSub::Pv(sub, Box::new(map)),
             seed: None,
             left: None,
+            sealed: Default::default(),
         }
     }
 
@@ -3041,12 +3073,17 @@ impl<T> UpstreamMonitor<T> {
         }
         while self.next_is_due() {
             let mapped = match &mut self.upstream {
-                UpstreamSub::Db(s, map) => map(s.recv_event().await?),
-                UpstreamSub::Pv(s, map) => map(s.recv_snapshot().await?),
+                UpstreamSub::Db(s, map) => s.recv_event().await.map(map),
+                UpstreamSub::Pv(s, map) => s.recv_snapshot().await.map(map),
             };
-            if let Some(v) = mapped {
-                return Some(v);
+            match mapped {
+                Some(Some(v)) => return Some(v),
+                Some(None) => {}
+                None => break,
             }
+        }
+        if self.sealed.is_set() {
+            return std::future::pending().await;
         }
         None
     }
@@ -3057,14 +3094,20 @@ impl<T> UpstreamMonitor<T> {
         }
         while self.next_is_due() {
             let mapped = match &mut self.upstream {
-                UpstreamSub::Db(s, map) => map(s.try_recv_event().map_err(from_queue_err)?),
-                UpstreamSub::Pv(s, map) => map(s.try_recv_snapshot().map_err(from_queue_err)?),
+                UpstreamSub::Db(s, map) => s.try_recv_event().map(map),
+                UpstreamSub::Pv(s, map) => s.try_recv_snapshot().map(map),
             };
-            if let Some(v) = mapped {
-                return Ok(v);
+            match mapped.map_err(from_queue_err) {
+                Ok(Some(v)) => return Ok(v),
+                Ok(None) => {}
+                Err(TryRecvError::Empty) => return Err(TryRecvError::Empty),
+                Err(TryRecvError::Disconnected) => break,
             }
         }
-        Err(TryRecvError::Disconnected)
+        Err(match self.sealed.is_set() {
+            true => TryRecvError::Empty,
+            false => TryRecvError::Disconnected,
+        })
     }
 }
 
@@ -4095,10 +4138,12 @@ mod tests {
                 .with_seed(-1),
             );
             if queued {
-                pv.set(EpicsValue::Long(1));
+                pv.set(EpicsValue::Long(1))
+                    .expect("a value of the PV's type");
             }
             stream.close();
-            pv.set(EpicsValue::Long(2));
+            pv.set(EpicsValue::Long(2))
+                .expect("a value of the PV's type");
             let mut got = Vec::new();
             while let Some(v) = stream.recv().await {
                 got.push(v);
@@ -4303,7 +4348,8 @@ mod tests {
                     0,
                     event.byte_order,
                     &mut body,
-                );
+                )
+                .unwrap();
                 crate::proto::BitSet::new().write_into(event.byte_order, &mut body);
                 event.body_bytes = body.into();
             }
@@ -4643,7 +4689,8 @@ mod tests {
                 0,
                 ByteOrder::Little,
                 &mut body,
-            );
+            )
+            .unwrap();
             BitSet::new().write_into(ByteOrder::Little, &mut body);
             RawMonitorEvent {
                 body_bytes: body.into(),

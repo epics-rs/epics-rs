@@ -3207,12 +3207,14 @@ mod tests {
         // wants change before the next round, so a release made by now lets
         // at most one of these two through.
         for v in [6.0, 12.0] {
-            upstream_pv.set_snapshot(epics_base_rs::server::snapshot::Snapshot::new(
-                epics_base_rs::types::EpicsValue::Double(v),
-                0,
-                0,
-                std::time::SystemTime::now(),
-            ));
+            upstream_pv
+                .set_snapshot(epics_base_rs::server::snapshot::Snapshot::new(
+                    epics_base_rs::types::EpicsValue::Double(v),
+                    0,
+                    0,
+                    std::time::SystemTime::now(),
+                ))
+                .expect("a value of the PV's type");
             assert_eq!(next_value(&mut value, "the value event"), v);
         }
         assert_eq!(next_value(&mut kept_log, "the first log event"), 6.0);

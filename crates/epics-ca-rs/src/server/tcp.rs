@@ -12552,9 +12552,11 @@ mod non_graceful_disconnect_teardown_tests {
         let get_fail = vec![0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 152, 0, 0, 0, 7];
         assert_eq!(next_event_add(&mut client).await, get_fail);
         let pv = db.find_pv("gf:simple").expect("simple pv");
-        pv.set(EpicsValue::String("def".into()));
+        pv.set(EpicsValue::String("def".into()))
+            .expect("a value of the PV's type");
         assert_eq!(next_event_add(&mut client).await, get_fail);
-        pv.set(EpicsValue::String("1.5".into()));
+        pv.set(EpicsValue::String("1.5".into()))
+            .expect("a value of the PV's type");
         let value = next_event_add(&mut client).await;
         assert_eq!(&value[2..12], &[0, 8, 0, 6, 0, 1, 0, 0, 0, 1]);
         assert_eq!(&value[16..], &1.5f64.to_be_bytes());
@@ -17870,7 +17872,8 @@ mod cancel_confirmation_ordering_tests {
             // Post while the cancel is on its way: this is what puts the
             // producer inside a delivery at the moment the echo is queued.
             for i in 0..64 {
-                pv.set(EpicsValue::Double(f64::from(i)));
+                pv.set(EpicsValue::Double(f64::from(i)))
+                    .expect("a value of the PV's type");
             }
             client
                 .write_all(&event_cancel_frame(sid, sub_id))
@@ -18010,7 +18013,8 @@ mod cancel_confirmation_ordering_tests {
         // Post without reading a byte. The producer parks on outbox credit
         // after the first few frames; every later post coalesces in the ring.
         for i in 1..=POSTS {
-            pv.set(EpicsValue::Double(f64::from(i)));
+            pv.set(EpicsValue::Double(f64::from(i)))
+                .expect("a value of the PV's type");
             if i % 256 == 0 {
                 tokio::task::yield_now().await;
             }
@@ -18960,10 +18964,14 @@ mod circuit_event_order_tests {
 
         let a = db.find_pv("ORD:a").expect("added");
         let b = db.find_pv("ORD:b").expect("added");
-        a.set(EpicsValue::Double(1.0));
-        b.set(EpicsValue::Double(1.0));
-        a.set(EpicsValue::Double(2.0));
-        b.set(EpicsValue::Double(2.0));
+        a.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
+        b.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
+        a.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
+        b.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
         assert_eq!(event_add_ids(&mut client, 4).await, [1, 2, 1, 2]);
 
         drop(client);
@@ -19367,7 +19375,8 @@ mod access_change_walk_tests {
         }
         db.find_pv("AR:VAL")
             .expect("added")
-            .set(EpicsValue::Double(2.5));
+            .set(EpicsValue::Double(2.5))
+            .expect("a value of the PV's type");
         let events = state.event_user();
         let Some(CircuitEvent::Event { context, event, .. }) =
             std::future::poll_fn(|cx| events.poll_next(cx)).now_or_never()
@@ -19814,8 +19823,10 @@ mod access_change_tests {
         };
         // The initial value, then two updates.
         let pv = db.find_pv("AR:LIVE").unwrap();
-        pv.set(EpicsValue::Double(2.0));
-        pv.set(EpicsValue::Double(3.0));
+        pv.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
+        pv.set(EpicsValue::Double(3.0))
+            .expect("a value of the PV's type");
 
         let (access_tx, access) = broadcast::channel(4);
         acf.install_async(parse_acf(READ_ONLY).unwrap()).await;
@@ -20069,7 +20080,8 @@ mod access_change_tests {
         acf.install_async(parse_acf(NO_ACCESS).unwrap()).await;
         acf_tx.send(()).unwrap();
         let posted = stats.subscription_events_posted.load(Ordering::Relaxed);
-        pv.set(EpicsValue::Double(2.0));
+        pv.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
         // The delivery counts the post right before it checks read access.
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while stats.subscription_events_posted.load(Ordering::Relaxed) == posted {
@@ -20173,7 +20185,8 @@ mod access_change_tests {
                 updates(&seen).len()
             );
             let before = updates(&seen).len();
-            pv.set(EpicsValue::Double(value as f64));
+            pv.set(EpicsValue::Double(value as f64))
+                .expect("a value of the PV's type");
             read_until(&mut client, &mut acc, &mut seen, |s| {
                 updates(s).len() > before
             })
@@ -20680,7 +20693,8 @@ mod circuit_writer_tests {
 
         db.find_pv("BIG")
             .expect("pv")
-            .set(EpicsValue::DoubleArray(vec![1.0; COUNT].into()));
+            .set(EpicsValue::DoubleArray(vec![1.0; COUNT].into()))
+            .expect("a value of the PV's type");
         let mut head = [0u8; CaHeader::SIZE];
         tokio::time::timeout(FACT_BUDGET, c.client.read_exact(&mut head))
             .await
@@ -20719,7 +20733,8 @@ mod circuit_writer_tests {
 
         db.find_pv("BIG")
             .expect("pv")
-            .set(EpicsValue::DoubleArray(vec![1.0; COUNT].into()));
+            .set(EpicsValue::DoubleArray(vec![1.0; COUNT].into()))
+            .expect("a value of the PV's type");
         let mut head = [0u8; CaHeader::SIZE];
         tokio::time::timeout(FACT_BUDGET, c.client.read_exact(&mut head))
             .await

@@ -184,6 +184,47 @@ async fn a_put_of_another_shape_is_refused() {
     }
 }
 
+/// A number the PV's 16 bits cannot hold is refused by name and assigns
+/// nothing, whatever type it comes in.
+#[epics_macros_rs::epics_test]
+async fn a_number_outside_the_held_width_is_refused() {
+    use ScalarValue as S;
+    let states = || EpicsValue::EnumArray(vec![1, 1].into());
+    let array = |v| PvField::ScalarArrayTyped(TypedScalarArray::Double(vec![0.0, v].into()));
+    let scalar = PvField::Scalar;
+    for (held, sent, named) in [
+        (EpicsValue::Enum(1), scalar(S::Double(f64::NAN)), "nan"),
+        (EpicsValue::Enum(1), scalar(S::Double(-0.5)), "-0.5"),
+        (EpicsValue::Enum(1), scalar(S::Long(-1)), "-1"),
+        (
+            EpicsValue::Enum(1),
+            scalar(S::ULong(1 << 63)),
+            "9223372036854775808",
+        ),
+        (states(), array(65536.0), "65536"),
+        (
+            states(),
+            PvField::ScalarArray(vec![S::Int(0), S::Int(-1)]),
+            "-1",
+        ),
+    ] {
+        let source = mailbox(held.clone()).await;
+        let refused = source.put_value(PV.as_bytes(), sent.clone()).await;
+        let reason = refused.expect_err(named).message;
+        assert!(reason.contains(named), "{reason}");
+        assert_eq!(source.db.get_pv(PV).unwrap(), held, "{named}");
+    }
+    for severity in [-1, 65536] {
+        let source = mailbox(EpicsValue::Double(1.0)).await;
+        let sent = [("value", double(2.0)), ("alarm.severity", int(severity))];
+        let reason = put(&source, &sent).await.unwrap_err();
+        assert!(reason.contains(&severity.to_string()), "{reason}");
+        let now = get(&source).await;
+        assert_eq!(leaf(&now, "value"), double(1.0));
+        assert_eq!(leaf(&now, "alarm.severity"), int(0));
+    }
+}
+
 /// Each alarm field reads back as it was PUT, and a later PUT that leaves
 /// them unmarked keeps them.
 #[epics_macros_rs::epics_test]

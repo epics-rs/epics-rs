@@ -411,10 +411,42 @@ mod tsel_stamp {
 }
 
 /// Unified entry in the PV database.
+#[derive(Clone)]
 pub enum PvEntry {
     Simple(Arc<ProcessVariable>),
     Record(Arc<RecordCell>),
 }
+
+impl PvEntry {
+    /// Whether both are the one PV or record, not two that had one name.
+    pub fn is(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Simple(a), Self::Simple(b)) => Arc::ptr_eq(a, b),
+            (Self::Record(a), Self::Record(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// A server whose channels find their target in the database by name
+/// ([`PvDatabase::watch_openings`]).
+///
+/// A watch has one lock, under which it looks up what a channel is opened on
+/// and notes the channel, and which [`Self::end`] takes. It comes after the
+/// registration lock and before the locks of the PV maps.
+pub trait OpeningWatch: Send + Sync {
+    /// End the channels on `entry`, and keep the lock in what is returned:
+    /// `entry`'s name still finds it, and finds nothing, or the PV that takes
+    /// its place, before that is dropped. So a channel is opened either on
+    /// `entry`, and ends with it, or on its successor. Must not add or remove
+    /// a PV, whose lock the caller holds.
+    fn end<'a>(&'a self, entry: &PvEntry) -> Box<dyn OpeningHold + 'a>;
+}
+
+/// What an [`OpeningWatch`] holds while an opening ends.
+pub trait OpeningHold {}
+
+impl<T> OpeningHold for T {}
 
 /// Async hook invoked by [`PvDatabase::has_name`] when a name is not yet
 /// in the database. Used by the CA gateway and similar proxy components
@@ -847,7 +879,7 @@ struct PvDatabaseInner {
     simple_pvs:
         crate::runtime::sync::PriorityInheritanceMutex<HashMap<RecordName, Arc<ProcessVariable>>>,
     /// Moved by every `simple_pvs` insert and remove, after it, through
-    /// [`PvDatabase::insert_simple_pv`] / [`PvDatabase::take_simple_pv`]: a
+    /// [`PvDatabase::insert_simple_pv`] / [`PvDatabase::remove_simple_pv_if`]: a
     /// simple PV spelled `REC.FLD` shadows that field, so a cached link
     /// address must not outlive one appearing.
     simple_pvs_revision: std::sync::atomic::AtomicU64,
@@ -859,6 +891,8 @@ struct PvDatabaseInner {
     /// a `.{filter}` suffix on the client's channel name cannot make the
     /// match miss the way a name comparison would.
     pv_destroyed_tx: tokio::sync::broadcast::Sender<()>,
+    /// See [`PvDatabase::watch_openings`].
+    opening_watches: parking_lot::Mutex<Vec<std::sync::Weak<dyn OpeningWatch>>>,
     /// Every registered record, keyed by its canonical name.
     ///
     /// The key is an `Arc<str>` because it is the ONE allocation of that name:
@@ -1678,6 +1712,7 @@ impl PvDatabase {
                     ),
                     simple_pvs_revision: std::sync::atomic::AtomicU64::new(0),
                     pv_destroyed_tx: tokio::sync::broadcast::channel(16).0,
+                    opening_watches: Default::default(),
                     breakpoints: ArcSwapOption::empty(),
                     debugging: std::sync::atomic::AtomicBool::new(false),
                     search_resolver: ArcSwapOption::empty(),
@@ -2593,26 +2628,6 @@ impl PvDatabase {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
     }
 
-    fn take_simple_pv(
-        &self,
-        name: &[u8],
-        which: impl FnOnce(&Arc<ProcessVariable>) -> bool,
-    ) -> Option<Arc<ProcessVariable>> {
-        let removed = {
-            let mut pvs = self.inner.simple_pvs.lock();
-            match pvs.get(name) {
-                Some(pv) if which(pv) => pvs.remove(name),
-                _ => None,
-            }
-        };
-        if removed.is_some() {
-            self.inner
-                .simple_pvs_revision
-                .fetch_add(1, std::sync::atomic::Ordering::Release);
-        }
-        removed
-    }
-
     pub(crate) fn simple_pvs_revision(&self) -> u64 {
         self.inner
             .simple_pvs_revision
@@ -2713,8 +2728,7 @@ impl PvDatabase {
         // records), but a stale alias whose name MATCHES this PV
         // would have been rejected at add_alias time. No alias
         // cleanup needed for simple-PV removal.
-        let removed = self.take_simple_pv(name, |_| true);
-        self.destroy_removed(removed)
+        self.remove_simple_pv_if(name, |_| true)
     }
 
     /// [`Self::remove_simple_pv`] of `pv` alone: it goes if it is the PV
@@ -2722,24 +2736,82 @@ impl PvDatabase {
     /// stays. Whether it went.
     pub fn remove_this_simple_pv(&self, pv: &Arc<ProcessVariable>) -> bool {
         let _gate = self.lock_registration("remove_this_simple_pv");
-        let removed = self.take_simple_pv(pv.name.as_bytes(), |held| Arc::ptr_eq(held, pv));
-        self.destroy_removed(removed).is_some()
+        self.remove_simple_pv_if(pv.name.as_bytes(), |held| Arc::ptr_eq(held, pv))
+            .is_some()
     }
 
-    fn destroy_removed(
+    /// Put `pv` in the place of the simple PV of its name, as a new opening:
+    /// the PV the channels are on is destroyed, which ends them on every
+    /// protocol, and `pv`, of any type, shape and element count, takes the
+    /// name, with the old one's hooks and metadata where it has none of its
+    /// own ([`ProcessVariable::respawn`]). The name finds one of the two at
+    /// every moment. Returns the registered PV.
+    pub fn reopen_simple_pv(&self, pv: ProcessVariable) -> CaResult<Arc<ProcessVariable>> {
+        let _gate = self.lock_registration("reopen_simple_pv");
+        let name = pv.name.clone();
+        let Some(old) = self.simple_pv_bytes(name.as_bytes()) else {
+            return Err(CaError::ChannelNotFound(name.to_string()));
+        };
+        let pv = Arc::new(old.respawn(pv));
+        self.end_opening(&PvEntry::Simple(old), || {
+            self.insert_simple_pv(name, pv.clone());
+        });
+        Ok(pv)
+    }
+
+    /// Remove the simple PV `name` if it is `which`. The caller holds the
+    /// registration gate, so the PV found is the PV unlisted.
+    fn remove_simple_pv_if(
         &self,
-        removed: Option<Arc<ProcessVariable>>,
+        name: &[u8],
+        which: impl FnOnce(&Arc<ProcessVariable>) -> bool,
     ) -> Option<Arc<ProcessVariable>> {
-        if let Some(pv) = &removed {
-            // Removal IS destruction: this funnel is `destroy`'s only
-            // caller, so a PV cannot leave the directory while a server
-            // still serves it. C ca-gateway does the same on upstream
-            // death — `delete vc` (gatePv.cc:601), the downstream monitors
-            // stop rather than take one more frame.
-            pv.destroy();
-            self.signal_destroyed();
+        let pv = self.simple_pv_bytes(name).filter(which)?;
+        self.end_opening(&PvEntry::Simple(pv.clone()), || {
+            self.inner.simple_pvs.lock().remove(name);
+            self.inner
+                .simple_pvs_revision
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        });
+        Some(pv)
+    }
+
+    /// The end of a PV's or record's time under its name, and the only one:
+    /// `unlist` takes it out of every map a name is looked up in, or puts its
+    /// successor there, and it is destroyed with that, so nothing leaves the
+    /// directory while a server still serves it. C ca-gateway does the same
+    /// on upstream death — `delete vc` (gatePv.cc:601), the downstream
+    /// monitors stop rather than take one more frame.
+    ///
+    /// The watches come first: a channel closed before its target is gone is
+    /// a disconnect to its client, not a failed op or a finished subscription.
+    fn end_opening(&self, entry: &PvEntry, unlist: impl FnOnce()) {
+        let watches: Vec<_> = {
+            let mut watches = self.inner.opening_watches.lock();
+            watches.retain(|w| w.strong_count() > 0);
+            watches
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect()
+        };
+        let holds: Vec<_> = watches.iter().map(|watch| watch.end(entry)).collect();
+        unlist();
+        drop(holds);
+        match entry {
+            PvEntry::Simple(pv) => {
+                pv.destroy();
+            }
+            PvEntry::Record(rec) => {
+                rec.write().destroy();
+            }
         }
-        removed
+        self.signal_destroyed();
+    }
+
+    /// Have `watch` told of every opening that ends from now on, for as long
+    /// as it lives.
+    pub fn watch_openings(&self, watch: std::sync::Weak<dyn OpeningWatch>) {
+        self.inner.opening_watches.lock().push(watch);
     }
 
     /// Register an already-built [`ProcessVariable`] under its own name.
@@ -2764,7 +2836,9 @@ impl PvDatabase {
     /// A server that holds channels on this database races this against its
     /// socket read and sweeps out every channel whose target now answers
     /// `is_destroyed()`. Lagging is harmless: one missed wake still means
-    /// "re-check", which is what the sweep does.
+    /// "re-check", which is what the sweep does. A server whose channels find
+    /// their target by name is told of the removal ahead of the next PV of that
+    /// name instead ([`Self::watch_openings`]).
     pub fn pv_destroyed_events(&self) -> tokio::sync::broadcast::Receiver<()> {
         self.inner.pv_destroyed_tx.subscribe()
     }
@@ -3987,47 +4061,39 @@ impl PvDatabase {
                 break (rec_arc, record_gate, gate);
             }
         };
-        // 1) Remove from main map.
-        self.inner.records.write().remove(name);
+        // The record table keeps the cell for the IOC's life (C never frees a
+        // record), so what a dropped cell used to let go of — its scan-list
+        // key, monitors, lent link addresses, queued put-notifies — is
+        // released here.
+        let scan = rec_arc.read().common.scan;
+        self.end_opening(&PvEntry::Record(rec_arc.clone()), || {
+            self.inner.records.write().remove(name);
 
-        // 2) Drop the CP/CPP edges the record held.
-        self.inner
-            .external_cp_links
-            .update(|cp| cp.remove_record(name));
+            // Drop the CP/CPP edges the record held.
+            self.inner
+                .external_cp_links
+                .update(|cp| cp.remove_record(name));
 
-        // 3) Purge aliases that pointed AT the
-        // removed record. Otherwise `find_pv("ALT")` returns None
-        // (target gone) but `add_pv("ALT", ...)` still fails with
-        // "already registered as an alias" — orphan blocks reuse.
-        // The alias nodes go with the record, and their load sequences with
-        // them: the sequence is a field of the node, so a sequence outliving
-        // the node it describes is unrepresentable.
-        self.inner
-            .aliases
-            .write()
-            .retain(|_alias, node| *node.target != *name);
+            // Purge aliases that pointed AT the
+            // removed record. Otherwise `find_pv("ALT")` returns None
+            // (target gone) but `add_pv("ALT", ...)` still fails with
+            // "already registered as an alias" — orphan blocks reuse.
+            // The alias nodes go with the record, and their load sequences with
+            // them: the sequence is a field of the node, so a sequence outliving
+            // the node it describes is unrepresentable.
+            self.inner
+                .aliases
+                .write()
+                .retain(|_alias, node| *node.target != *name);
 
-        self.destroy_record(&rec_arc, name);
+            self.delete_from_scan_list(scan, name);
+        });
         Some(rec_arc)
     }
 
-    /// The finalizer of a removed record, and the only one: the record
-    /// table keeps the cell for the IOC's life (C never frees a record), so
-    /// what a dropped cell used to let go of — its scan-list key, monitors,
-    /// lent link addresses, queued put-notifies — is released here.
-    ///
-    /// Same rule as `remove_simple_pv`: removal IS destruction. The cell
-    /// outlives the map entry, so without the mark a downstream monitor or a
-    /// bound forward would keep serving a record the database no longer has.
-    fn destroy_record(&self, rec: &RecordCell, name: &[u8]) {
-        let scan = rec.read().common.scan;
-        self.delete_from_scan_list(scan, name);
-        rec.write().destroy();
-        self.signal_destroyed();
-    }
-
-    /// Internal: synchronous lookup without invoking the search resolver.
-    async fn find_entry_no_resolve(&self, name: &[u8]) -> Option<PvEntry> {
+    /// [`Self::find_entry`] in what the database holds, asking neither the
+    /// search resolver nor the existence gate.
+    pub fn find_entry_no_resolve(&self, name: &[u8]) -> Option<PvEntry> {
         // a channel name may carry a `.{"arr":...}` filter
         // suffix. Strip it before lookup — the suffix is a per-channel
         // filter spec, not part of the PV identity. `split_channel_name`
@@ -4439,7 +4505,7 @@ impl PvDatabase {
         peer: Option<std::net::SocketAddr>,
     ) -> Option<PvEntry> {
         let name = name.as_ref();
-        if let Some(entry) = self.find_entry_no_resolve(name).await {
+        if let Some(entry) = self.find_entry_no_resolve(name) {
             // A cached simple PV must still pass the per-request
             // existence gate (CA gateway host/state admission). When the
             // gate denies it, answer does-not-exist for this requester
@@ -4457,7 +4523,7 @@ impl PvDatabase {
         }
         let resolver = self.search_resolver()?;
         if resolver(name.into(), peer, Lookup::Create).await {
-            return self.find_entry_no_resolve(name).await;
+            return self.find_entry_no_resolve(name);
         }
         None
     }
@@ -5749,6 +5815,233 @@ mod tests {
             .unwrap();
         // alias name "PVX" collides with the simple PV — must fail.
         assert!(db.add_alias("PVX", "TARGET").await.is_err());
+    }
+
+    /// Another type is a new opening: the PV the channels are on is destroyed
+    /// and says so, and the one that takes its name has its hooks and metadata.
+    #[epics_macros_rs::epics_test]
+    async fn reopen_simple_pv_destroys_the_old_pv_and_keeps_its_hooks() {
+        use crate::server::pv::{AccessDecision, PvMetadata};
+
+        let db = PvDatabase::new();
+        db.add_pv("P", EpicsValue::Double(1.0)).await.unwrap();
+        let old = db.find_pv("P").unwrap();
+        old.set_access_hook(Arc::new(|_, _| AccessDecision {
+            read: true,
+            write: false,
+        }));
+        let units = crate::server::snapshot::DisplayInfo {
+            units: "mm".into(),
+            ..Default::default()
+        };
+        old.set_metadata(PvMetadata {
+            display: Some(units),
+            ..Default::default()
+        });
+        let mut destroyed = db.pv_destroyed_events();
+
+        let new = db
+            .reopen_simple_pv(ProcessVariable::new("P", EpicsValue::String("abc".into())))
+            .expect("P is there");
+        assert!(old.is_destroyed() && !new.is_destroyed());
+        assert_eq!(old.get(), EpicsValue::Double(1.0));
+        assert!(Arc::ptr_eq(&new, &db.find_pv("P").unwrap()));
+        assert_eq!(new.get(), EpicsValue::String("abc".into()));
+        assert!(new.access_hook().is_some());
+        assert_eq!(new.metadata().display.unwrap().units, "mm");
+        assert_eq!(destroyed.try_recv(), Ok(()));
+    }
+
+    /// What the owner gave the new PV stands; the old one's fills in the rest.
+    #[epics_macros_rs::epics_test]
+    async fn reopen_simple_pv_keeps_what_the_new_pv_brings() {
+        use crate::server::pv::{AccessDecision, PvMetadata};
+        use crate::server::snapshot::{DisplayInfo, EnumInfo};
+
+        let access = |write: bool| {
+            let hook: crate::server::pv::AccessHook =
+                Arc::new(move |_, _| AccessDecision { read: true, write });
+            hook
+        };
+        let metadata = |units: &str, labels: Option<&str>| PvMetadata {
+            display: Some(DisplayInfo {
+                units: units.into(),
+                ..Default::default()
+            }),
+            enums: labels.map(|l| EnumInfo::new(vec![l.into()])),
+            ..Default::default()
+        };
+        let db = PvDatabase::new();
+        db.add_pv("P", EpicsValue::Double(1.0)).await.unwrap();
+        let old = db.find_pv("P").unwrap();
+        old.set_access_hook(access(false));
+        old.set_read_hook(Arc::new(|| Box::pin(async { Err(CaError::Disconnected) })));
+        old.set_metadata(metadata("mm", Some("OLD")));
+
+        let new = ProcessVariable::new("P", EpicsValue::Enum(0));
+        new.set_access_hook(access(true));
+        new.set_metadata(metadata("cm", None));
+        let new = db.reopen_simple_pv(new).expect("P is there");
+        assert!(new.access_hook().unwrap()(b"u", b"h").write, "its own hook");
+        assert!(new.read_hook().is_some(), "the old one's");
+        let served = new.metadata();
+        assert_eq!(served.display.unwrap().units, "cm", "its own units");
+        assert_eq!(served.enums.unwrap().strings, ["OLD"], "the old labels");
+    }
+
+    /// The new opening has the element count its owner declares, whatever the
+    /// length of the value it starts with or of the old one's.
+    #[epics_macros_rs::epics_test]
+    async fn reopen_simple_pv_has_the_element_count_declared() {
+        let db = PvDatabase::new();
+        let doubles = EpicsValue::DoubleArray(vec![1.0; 4].into());
+        db.add_pv("P", doubles).await.unwrap();
+        let longs = |n: usize| EpicsValue::LongArray(vec![1; n].into());
+        let as_long_as_its_value = db
+            .reopen_simple_pv(ProcessVariable::new("P", longs(2)))
+            .expect("P is there");
+        assert_eq!(as_long_as_its_value.no_elements(), 2);
+        let declared = db
+            .reopen_simple_pv(ProcessVariable::new("P", longs(2)).with_no_elements(10))
+            .expect("P is there");
+        assert_eq!(declared.no_elements(), 10);
+        assert_eq!(declared.get(), longs(2));
+    }
+
+    /// Only a simple PV is reopened: not a name nobody has, nor a record's.
+    #[epics_macros_rs::epics_test]
+    async fn reopen_simple_pv_of_no_simple_pv_adds_none() {
+        let db = PvDatabase::new();
+        let record = crate::server::records::ai::AiRecord::new(1.0);
+        db.add_record("R", Box::new(record)).await.unwrap();
+        for name in ["ABSENT", "R"] {
+            let refused = db.reopen_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)));
+            assert!(
+                matches!(&refused, Err(CaError::ChannelNotFound(n)) if n == name),
+                "{name}: {:?}",
+                refused.err()
+            );
+            assert!(db.find_pv(name).is_none(), "{name}");
+        }
+        assert!(!db.get_record("R").unwrap().read().is_destroyed());
+    }
+
+    /// A name whose PV is reopened finds a PV at every moment.
+    #[epics_macros_rs::epics_test]
+    async fn a_reopened_name_is_never_without_a_pv() {
+        const REOPENS: i32 = 20_000;
+        let db = PvDatabase::new();
+        db.add_pv("P", EpicsValue::Long(0)).await.unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let look = || {
+                let (mut looks, mut missed) = (0u32, 0u32);
+                while !done.load(std::sync::atomic::Ordering::Acquire) {
+                    looks += 1;
+                    missed += u32::from(db.find_pv("P").is_none());
+                }
+                (looks, missed)
+            };
+            let lookers = [s.spawn(look), s.spawn(look)];
+            for n in 1..=REOPENS {
+                db.reopen_simple_pv(ProcessVariable::new("P", EpicsValue::Long(n)))
+                    .expect("P is there");
+            }
+            done.store(true, std::sync::atomic::Ordering::Release);
+            for looker in lookers {
+                let (looks, missed) = looker.join().unwrap();
+                assert_eq!(missed, 0, "of {looks} looks");
+            }
+        });
+        assert_eq!(db.find_pv("P").unwrap().get(), EpicsValue::Long(REOPENS));
+    }
+
+    /// However a PV or record goes, a watch is told while the name still finds
+    /// it alive, and what the watch holds then is dropped when the name finds
+    /// it no more: nothing, or the PV it is reopened as.
+    #[epics_macros_rs::epics_test]
+    async fn a_watch_holds_from_the_end_until_the_name_is_moved_on() {
+        #[derive(Debug, PartialEq)]
+        enum Finds {
+            Entry,
+            Other,
+            Nothing,
+        }
+        struct Watch {
+            db: PvDatabase,
+            heard: parking_lot::Mutex<Vec<(&'static str, Finds, bool)>>,
+        }
+        impl Watch {
+            fn hear(&self, call: &'static str, entry: &PvEntry) {
+                let alive = match entry {
+                    PvEntry::Simple(pv) => !pv.is_destroyed(),
+                    PvEntry::Record(rec) => !rec.read().is_destroyed(),
+                };
+                let mut found = ["P", "ALIAS.DESC"]
+                    .iter()
+                    .filter_map(|name| self.db.find_entry_no_resolve(name.as_bytes()));
+                let finds = match found.next() {
+                    Some(e) if e.is(entry) => Finds::Entry,
+                    Some(_) => Finds::Other,
+                    None => Finds::Nothing,
+                };
+                self.heard.lock().push((call, finds, alive));
+            }
+        }
+        struct Held<'a>(&'a Watch, PvEntry);
+        impl Drop for Held<'_> {
+            fn drop(&mut self) {
+                self.0.hear("dropped", &self.1);
+            }
+        }
+        impl OpeningWatch for Watch {
+            fn end<'a>(&'a self, entry: &PvEntry) -> Box<dyn OpeningHold + 'a> {
+                self.hear("end", entry);
+                Box::new(Held(self, entry.clone()))
+            }
+        }
+
+        let db = PvDatabase::new();
+        let watch = Arc::new(Watch {
+            db: db.clone(),
+            heard: Default::default(),
+        });
+        db.watch_openings(Arc::downgrade(&watch) as std::sync::Weak<dyn OpeningWatch>);
+        for how in ["remove", "remove this", "reopen", "record"] {
+            if how == "record" {
+                let record = crate::server::records::ai::AiRecord::new(1.0);
+                db.add_record("R", Box::new(record)).await.unwrap();
+                db.add_alias("ALIAS", "R").await.unwrap();
+                assert!(db.remove_record("R").await);
+            } else {
+                db.add_pv("P", EpicsValue::Double(1.0)).await.unwrap();
+                let pv = db.find_pv("P").unwrap();
+                match how {
+                    "remove" => drop(db.remove_simple_pv("P").await.expect("P is there")),
+                    "remove this" => assert!(db.remove_this_simple_pv(&pv)),
+                    _ => {
+                        db.reopen_simple_pv(ProcessVariable::new("P", EpicsValue::Long(1)))
+                            .expect("P is there");
+                        assert!(!db.remove_this_simple_pv(&pv), "it is gone already");
+                        db.remove_simple_pv("P").await.expect("the new P is there");
+                        watch.heard.lock().truncate(2);
+                    }
+                }
+            }
+            let heard = std::mem::take(&mut *watch.heard.lock());
+            let then = match how {
+                "reopen" => Finds::Other,
+                _ => Finds::Nothing,
+            };
+            let expected = [("end", Finds::Entry, true), ("dropped", then, true)];
+            assert_eq!(heard, expected, "{how}");
+        }
+        let gone = Arc::downgrade(&watch);
+        drop(watch);
+        assert!(
+            gone.upgrade().is_none(),
+            "the database keeps no watch alive"
+        );
     }
 
     /// Concurrent `add_pv` and `add_record` with

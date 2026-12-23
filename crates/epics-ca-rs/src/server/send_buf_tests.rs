@@ -163,7 +163,8 @@ fn updates_built_in_place_are_the_frames_built_apart() {
     };
     let post = |pvs: &[Arc<epics_base_rs::server::pv::ProcessVariable>]| {
         for (i, pv) in pvs.iter().enumerate().rev() {
-            pv.set(EpicsValue::Double(i as f64 + 0.5));
+            pv.set(EpicsValue::Double(i as f64 + 0.5))
+                .expect("a value of the PV's type");
         }
     };
     let wire = Arc::new(Wire::default());
@@ -429,7 +430,8 @@ fn updates_ready_together_reach_the_wire_in_one_write() {
     ));
     assert!(poll_once(task.as_mut()).is_pending());
     for pv in &pvs {
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
     }
     assert!(poll_once(task.as_mut()).is_pending());
     let writes = wire.writes();
@@ -474,7 +476,8 @@ fn the_last_event_of_a_drained_queue_sends_what_is_staged() {
     assert!(poll_once(task.as_mut()).is_pending());
     calls.0.lock().unwrap().clear();
     for pv in &pvs {
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
     }
     assert!(poll_once(task.as_mut()).is_pending());
     assert_eq!(*calls.0.lock().unwrap(), ["stage", "stage", "send", "send"]);
@@ -502,7 +505,8 @@ fn a_cancelled_last_event_sends_nothing() {
     assert!(poll_once(task.as_mut()).is_pending());
     calls.0.lock().unwrap().clear();
     for (pv, _) in &pvs {
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
     }
     pvs[1].1.gate.revoke();
     assert!(poll_once(task.as_mut()).is_pending());
@@ -554,7 +558,9 @@ fn a_failed_send_at_a_drained_queue_ends_the_task() {
     assert_eq!(*sink.0.0.lock().unwrap(), ["send"], "the peer was there");
     sink.0.0.lock().unwrap().clear();
     sink.1.store(true, Ordering::Relaxed);
-    pvs[0].set(EpicsValue::Double(1.0));
+    pvs[0]
+        .set(EpicsValue::Double(1.0))
+        .expect("a value of the PV's type");
     // Another channel's retirement is one staged frame, reached only if the
     // task outlives the drained-queue send.
     destroyed.destroy(7);
@@ -603,7 +609,8 @@ fn a_failed_update_stage_ends_the_task() {
     assert!(poll_once(task.as_mut()).is_pending());
     sink.0.0.lock().unwrap().clear();
     for pv in &pvs {
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
     }
     assert!(
         poll_once(task.as_mut()).is_ready(),
@@ -671,14 +678,16 @@ fn delivering_events_through_the_real_sink_allocates_nothing() {
 
     // Prime: the first delivery's one-time growth is not per event.
     for pv in &pvs {
-        pv.set(EpicsValue::Double(1.0));
+        pv.set(EpicsValue::Double(1.0))
+            .expect("a value of the PV's type");
     }
     assert!(poll_once(task.as_mut()).is_pending());
     let primed = wire.0.load(Ordering::Relaxed);
     assert!(primed > 0, "the priming updates were delivered");
 
     for pv in &pvs {
-        pv.set(EpicsValue::Double(2.0));
+        pv.set(EpicsValue::Double(2.0))
+            .expect("a value of the PV's type");
     }
     let before = super::super::delivery_alloc_tests::allocs();
     assert!(poll_once(task.as_mut()).is_pending());

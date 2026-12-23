@@ -712,6 +712,12 @@ impl CpRegistry {
         self.links_initialized = true;
     }
 
+    /// The link whose edge `field` of `holder` carries.
+    pub(crate) fn edge_of(&self, holder: &RecordName, field: &str) -> Option<LinkSerial> {
+        let key = (holder.clone(), field.to_string());
+        self.by_link.get(&key).map(|edge| edge.link)
+    }
+
     /// The one writer: the link `field` of `holder` now carries `edge`, or
     /// none.
     pub(crate) fn set_link(&mut self, holder: &[u8], field: &str, edge: Option<CpSource>) {

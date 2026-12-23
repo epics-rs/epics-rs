@@ -6546,13 +6546,13 @@ impl PvDatabase {
     /// for each one (`dbCa.c:958-962`). `OTHER CP CA` is not such a link: `CA`
     /// and `CP` are one process class and `CA` is matched first
     /// (`dbStaticLib.c:2369-2373`).
-    fn classify_cp_link(parsed: crate::server::record::ParsedLink) -> Option<CpEdge> {
+    fn classify_cp_link(parsed: &crate::server::record::ParsedLink) -> Option<CpEdge> {
         match parsed {
             crate::server::record::ParsedLink::Ca(ca) => {
                 ca.policy.cp_passive_only().map(|passive_only| CpEdge {
-                    pv: ca.pv.into(),
+                    pv: ca.pv.clone(),
                     passive_only,
-                    open: ca.open,
+                    open: ca.open.clone(),
                 })
             }
             _ => None,
@@ -6570,7 +6570,7 @@ impl PvDatabase {
             // (`record_link_fields`). A CP/CPP link is `Ca` whatever its
             // target (`dbLink.c:118-127`).
             for (field, _raw, parsed) in self.record_link_fields(&holder) {
-                if let Some(edge) = Self::classify_cp_link(parsed) {
+                if let Some(edge) = Self::classify_cp_link(&parsed) {
                     out.push((holder.clone(), field, edge));
                 }
             }
@@ -6677,40 +6677,44 @@ impl PvDatabase {
     /// link the record holds now: none once its links are closed or the
     /// field is left removed (base reads `link_unadded` then), whichever
     /// put stored it. `adds` is false for a load's set, which adds nothing.
+    ///
+    /// The holder is held from the read of its link until the link's edge is
+    /// published, as C does both under `dbScanLockMany`: of two puts to one
+    /// field, whichever finishes last publishes the link the record holds.
     pub(crate) fn relink_cp_link(&self, holder: &[u8], field: &str, adds: bool) {
-        let holder = self.canonical_name(holder);
-        let rec = self.get_record(&holder);
-        let mut added = false;
-        if let Some(rec) = &rec {
-            let field = rec.canonical_field(field);
-            self.inner.link_puts.remove_link(rec.index(), &field);
-            let inst = rec.read();
-            added = adds && !inst.links_closed() && !inst.link_unadded(&field);
-        }
-        if !self.inner.external_cp_links.load().links_initialized() {
+        let Some(rec) = self.get_record(holder) else {
             return;
-        }
-        let link = self
-            .record_link_fields(&holder)
-            .into_iter()
-            .find(|(f, _, _)| added && f.eq_ignore_ascii_case(field))
-            .map(|(_, _, parsed)| parsed);
-        if let Some(link) = &link {
-            self.each_external_view(link, &mut |external| {
-                self.stage_external_link_open(external);
-            });
-        }
-        let edge = link.and_then(Self::classify_cp_link);
-        let field = rec.as_ref().map_or_else(
-            || crate::server::record::record_instance::upper_field(field),
-            |rec| rec.canonical_field(field),
-        );
-        let keyed = edge.as_ref().map(Self::cp_source);
-        self.inner
-            .external_cp_links
-            .update(|cp| cp.set_link(&holder, &field, keyed));
-        // The open staged above may have run its first pass already.
-        if let Some(edge) = &edge {
+        };
+        let field = rec.canonical_field(field);
+        self.inner.link_puts.remove_link(rec.index(), &field);
+        let link = {
+            let inst = rec.read();
+            let registry = self.inner.external_cp_links.load();
+            if inst.is_destroyed() || !registry.links_initialized() {
+                return;
+            }
+            let added = !inst.links_closed() && !inst.link_unadded(&field);
+            let link = inst.stored_link(&field).filter(|_| added);
+            let published = registry.edge_of(rec.name(), &field);
+            let edge = link
+                .and_then(Self::classify_cp_link)
+                .map(|edge| Self::cp_source(&edge))
+                .filter(|edge| adds || published == Some(edge.link));
+            if edge.as_ref().map(|edge| edge.link) != published {
+                self.inner
+                    .external_cp_links
+                    .update(|cp| cp.set_link(rec.name(), &field, edge));
+            }
+            link.filter(|_| adds).cloned()
+        };
+        let Some(link) = link.map(|link| self.held_view(link)) else {
+            return;
+        };
+        self.each_external_view(&link, &mut |external| {
+            self.stage_external_link_open(external);
+        });
+        // The link's first pass may have run before its edge was published.
+        if let Some(edge) = Self::classify_cp_link(&link) {
             let (scheme, link) = Self::external_link_ref(edge.external());
             super::link_put_queue::find_lset(&self.inner, scheme, |lset| {
                 lset.join_cp_link(link);
@@ -9300,6 +9304,65 @@ mod a_dropped_link_takes_no_late_open {
         assert!(edge());
         first.finish(&db, b"R");
         assert!(edge());
+    }
+
+    /// Two puts to one link field, both finished: the CP edge is the link's
+    /// the record holds. The record is held for as long as the first one's edge
+    /// waits to be published, so the second cannot store its link in between.
+    #[epics_macros_rs::epics_test]
+    async fn of_two_puts_the_edge_is_the_stored_link_s() {
+        let db = crate::server::ioc_builder::IocBuilder::new()
+            .db_string(
+                r#"record(ai, "R") {}
+                   record(ai, "A") {}
+                   record(ai, "B") {}"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap()
+            .0;
+        crate::server::ioc_app::init_links(&db).await;
+        let rec = db.get_record("R").unwrap();
+        db.put_pv_no_process("R.INP", EpicsValue::String("A CP".into()))
+            .await
+            .unwrap();
+        let store = |text: &str| {
+            let mut inst = rec.write();
+            let change = db.change_link(&mut inst, "INP");
+            assert!(inst.load_link("INP", text));
+            change
+        };
+        let first = store("A CP");
+        let held = std::thread::scope(|threads| {
+            let (publishing, is_publishing) = std::sync::mpsc::channel();
+            let (publish, may_publish) = std::sync::mpsc::channel::<()>();
+            let cell = &db.inner.external_cp_links;
+            threads.spawn(move || {
+                cell.update(|_| {
+                    publishing.send(()).unwrap();
+                    let _ = may_publish.recv();
+                })
+            });
+            is_publishing.recv().unwrap();
+            let put = threads.spawn(|| first.finish(&db, b"R"));
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            let mut refused = 0;
+            while refused < 10_000 && std::time::Instant::now() < deadline {
+                let free = rec.lock_record().try_acquire().is_some();
+                refused = if free { 0 } else { refused + 1 };
+                std::thread::yield_now();
+            }
+            drop(publish);
+            put.join().unwrap();
+            refused == 10_000
+        });
+        assert!(held, "the edge waits with the record held");
+        store("B CP").finish(&db, b"R");
+        let registry = db.inner.external_cp_links.load();
+        assert!(registry.targets(b"A").is_none());
+        assert!(registry.targets(b"B").is_some());
     }
 
     /// `dbPutLinkLS` returns 0 for a link with no `dbGetLinkDBFtype`, a CA

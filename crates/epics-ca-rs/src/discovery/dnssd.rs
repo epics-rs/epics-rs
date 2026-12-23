@@ -28,7 +28,8 @@
 
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use epics_base_rs::runtime::task::{Instant, deadline_from_now, sleep, timeout};
 use futures_util::stream::{FuturesUnordered, StreamExt};
@@ -71,9 +72,13 @@ const ASK_AGAIN: Duration = Duration::from_secs(1);
 const FIRST_PAUSE: Duration = Duration::from_secs(30);
 const LONGEST_PAUSE: Duration = Duration::from_secs(300);
 
+/// Reads the DNS settings. They are read for each round: a client can start
+/// before its host has any, and the host can move to another network.
+type Settings = Arc<dyn Fn() -> (ResolverConfig, ResolverOpts) + Send + Sync>;
+
 pub struct DnsSdBackend {
     zone: String,
-    resolver: TokioAsyncResolver,
+    settings: Settings,
     /// What the last `discover()` left open, for `subscribe()` to finish.
     unfinished: parking_lot::Mutex<Option<Chain>>,
 }
@@ -81,17 +86,36 @@ pub struct DnsSdBackend {
 impl DnsSdBackend {
     pub fn new(zone: impl Into<String>) -> Result<Self, std::io::Error> {
         // Try the system resolver first; fall back to a default config
-        // (Cloudflare DNS) if that fails.
-        let (config, options) = match hickory_resolver::system_conf::read_system_conf() {
+        // (Google DNS) if that fails.
+        let system = || match hickory_resolver::system_conf::read_system_conf() {
             Ok(system) => system,
             Err(e) => {
                 tracing::warn!(error = %e, "system DNS config unavailable; using defaults");
                 (ResolverConfig::default(), ResolverOpts::default())
             }
         };
-        Ok(Self {
-            zone: zone.into(),
-            resolver,
+        Ok(Self::with_settings(zone.into(), Arc::new(system)))
+    }
+
+    fn with_settings(zone: String, settings: Settings) -> Self {
+        Self {
+            zone,
+            settings,
+            unfinished: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// The chain before its first lookup. RFC 6763 §4.1 places PTR records at
+    /// the service-type name, one per service instance; SRV records do not
+    /// live there.
+    fn chain(&self) -> Result<Chain, ProtoError> {
+        let service = format!("_epics-ca._tcp.{}", self.zone).into_name()?;
+        Ok(Chain {
+            zone: self.zone.clone(),
+            settings: self.settings.clone(),
+            open: VecDeque::from([Question::new(service, Asks::Instances)]),
+            found: HashSet::new(),
+            records: 0,
         })
     }
 }
@@ -130,41 +154,39 @@ impl Question {
     }
 }
 
-#[async_trait::async_trait]
-impl Backend for DnsSdBackend {
-    async fn discover(&self) -> Vec<SocketAddr> {
-        let svc = self.service_fqdn();
+/// The lookup chain of one zone, from the questions still open to the
+/// addresses found.
+struct Chain {
+    zone: String,
+    settings: Settings,
+    open: VecDeque<Question>,
+    found: HashSet<SocketAddr>,
+    /// Records in all answers; none past `MAX_RECORDS` is followed.
+    records: usize,
+}
 
-        // The whole of `discover()` — the PTR query plus the per-instance
-        // SRV/A/AAAA lookups — is hard-bounded by the aggregate
-        // `RESOLVE_BUDGET` deadline: every individual lookup is timed out
-        // at `min(PER_LOOKUP_TIMEOUT, remaining budget)`, so total wall
-        // time cannot exceed `RESOLVE_BUDGET` plus the latency of at most
-        // one in-flight lookup. `discover()` runs during `CaClient::new()`,
-        // so this bounds how long an untrusted/slow zone can stall client
-        // construction. Whatever resolved before the deadline is returned.
-        let deadline = epics_base_rs::runtime::time::deadline_from_now(RESOLVE_BUDGET);
-        // Per-lookup timeout clamped to the remaining aggregate budget,
-        // so a lookup started late in the phase cannot overshoot it.
-        let lookup_timeout =
-            || PER_LOOKUP_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-
-        // Step 1: PTR query on the service-type name. RFC 6763 §4.1
-        // places PTR records here, one per service instance.
-        // `srv_lookup` would NOT work — it issues a single SRV query
-        // and does not chase PTR; SRV records do not live at the
-        // service-type name.
-        let ptr = match tokio::time::timeout(
-            lookup_timeout(),
-            self.resolver.lookup(svc.as_str(), RecordType::PTR),
-        )
-        .await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                tracing::warn!(zone = %self.zone, error = %e,
-                    "DNS-SD: PTR lookup failed");
-                return Vec::new();
+impl Chain {
+    /// Ask every open question once, and what the records lead to, until
+    /// `deadline`. Open afterwards is what there was no time for, and then what
+    /// got no records. `found` is given each address that is new, with its
+    /// instance.
+    async fn round(
+        &mut self,
+        deadline: Option<Instant>,
+        mut found: impl FnMut(&Name, SocketAddr) + Send,
+    ) {
+        let (config, mut options) = (self.settings)();
+        // The names that search domains make of one share a lookup's time: a
+        // silent server is not to take all of it for the first.
+        options.timeout = options.timeout.min(PER_LOOKUP_TIMEOUT);
+        // A new one for each round, so that hickory's cache does not answer for
+        // the server.
+        let resolver = TokioAsyncResolver::tokio(config, options);
+        let mut asking = std::mem::take(&mut self.open);
+        while let Some(mut question) = asking.pop_front() {
+            if self.records > MAX_RECORDS {
+                self.open.clear();
+                return;
             }
             let within = match deadline {
                 Some(deadline) => {
@@ -180,24 +202,26 @@ impl Backend for DnsSdBackend {
                 self.open = asking;
                 return;
             }
-        };
-
-        // Collect the instance FQDNs the PTR records point at. They stay
-        // `Name`s: hickory reads a `&str` as a host name, which an instance
-        // name need not be (`motor_ioc`, `a b`). Dedup via a HashSet (O(1))
-        // and cap the count: a hostile zone could return an unbounded PTR
-        // answer, and each instance below costs three sequential DNS
-        // round-trips.
-        let mut seen_instances: HashSet<Name> = HashSet::new();
-        let mut instances: Vec<Name> = Vec::new();
-        for rdata in ptr.iter() {
-            if let RData::PTR(target) = rdata {
-                if seen_instances.insert(target.0.clone()) {
-                    instances.push(target.0.clone());
-                    if instances.len() >= MAX_INSTANCES {
-                        tracing::warn!(zone = %self.zone, cap = MAX_INSTANCES,
-                            "DNS-SD: PTR answer exceeds instance cap; truncating");
-                        break;
+            match ask(&resolver, &question, within).await {
+                // In the answer's order, and before what was already waiting:
+                // an instance is resolved to its addresses before the next one.
+                Ok(records) => {
+                    for next in self
+                        .follow(&question, records, &mut found)
+                        .into_iter()
+                        .rev()
+                    {
+                        asking.push_front(next);
+                    }
+                }
+                // Cut short, so it has not failed.
+                Err(_) if deadline.is_some_and(|deadline| deadline <= Instant::now()) => {
+                    asking.push_front(question);
+                }
+                Err(error) => {
+                    if !std::mem::replace(&mut question.failed, true) {
+                        tracing::warn!(zone = %self.zone, name = %question.name,
+                            kind = %question.kind(), error, "DNS-SD: lookup failed");
                     }
                     self.open.push_back(question);
                 }
@@ -205,19 +229,23 @@ impl Backend for DnsSdBackend {
         }
     }
 
-        // Step 2+3: for each instance, SRV-resolve to (target host,
-        // port), then A/AAAA-resolve that SRV's *own* target. Pairing
-        // each IP with that SRV's port avoids the cartesian-product
-        // bug where two IOCs on ports 5064/5066 would each be emitted
-        // with both ports. Shares the `deadline`/`lookup_timeout` bound
-        // established above.
-        let mut out_set: HashSet<SocketAddr> = HashSet::new();
-        let mut out: Vec<SocketAddr> = Vec::new();
-        for instance in &instances {
-            if Instant::now() >= deadline {
-                tracing::warn!(zone = %self.zone, budget = ?RESOLVE_BUDGET,
-                    "DNS-SD: resolve budget exhausted; returning partial result");
-                break;
+    /// Take the addresses in `records`, or return the questions they lead to.
+    fn follow(
+        &mut self,
+        question: &Question,
+        records: Vec<RData>,
+        found: &mut impl FnMut(&Name, SocketAddr),
+    ) -> Vec<Question> {
+        let mut next = Vec::new();
+        let mut instances = HashSet::new();
+        for record in records {
+            self.records += 1;
+            if self.records > MAX_RECORDS {
+                if self.records == MAX_RECORDS + 1 {
+                    tracing::warn!(zone = %self.zone, cap = MAX_RECORDS,
+                        "DNS-SD: the zone's answers exceed the record cap; truncating");
+                }
+                return next;
             }
             match (&question.asks, record) {
                 (Asks::Instances, RData::PTR(instance)) => {
@@ -250,6 +278,20 @@ impl Backend for DnsSdBackend {
             }
         }
         next
+    }
+}
+
+/// The records that answer `question`: hickory makes an error of none.
+async fn ask(
+    resolver: &TokioAsyncResolver,
+    question: &Question,
+    within: Duration,
+) -> Result<Vec<RData>, String> {
+    let lookup = || resolver.lookup(question.name.clone(), question.kind());
+    match timeout(within, ask_until_answered(lookup)).await {
+        Ok(Ok(answer)) => Ok(answer.iter().cloned().collect()),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timed out".to_string()),
     }
 }
 
@@ -330,7 +372,6 @@ mod tests {
     use hickory_resolver::proto::op::{Message, MessageType, Query, ResponseCode};
     use hickory_resolver::proto::rr::Record;
     use hickory_resolver::proto::rr::rdata::{A, PTR, SOA, SRV};
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::net::UdpSocket;
 
@@ -407,6 +448,11 @@ mod tests {
     /// The zone `test`, looked up as resolv.conf says that lists `servers` and
     /// `search other site`.
     fn backend(servers: &[SocketAddr]) -> DnsSdBackend {
+        let settings = settings(servers);
+        DnsSdBackend::with_settings("test".into(), Arc::new(move || settings.clone()))
+    }
+
+    fn settings(servers: &[SocketAddr]) -> (ResolverConfig, ResolverOpts) {
         let mut config = ResolverConfig::new();
         config.add_search("other".parse().unwrap());
         config.add_search("site".parse().unwrap());
@@ -415,7 +461,7 @@ mod tests {
             server.trust_negative_responses = false;
             config.add_name_server(server);
         }
-        DnsSdBackend::with_config("test".into(), config, ResolverOpts::default())
+        (config, ResolverOpts::default())
     }
 
     fn ioc(port: u16) -> SocketAddr {
@@ -499,6 +545,23 @@ mod tests {
         let site = serve(zone("test", &[b"motor"]), site).await;
         let public = serve(Vec::new(), |_| Some(ResponseCode::NXDomain)).await;
         let backend = backend(&[site, public]);
+        assert_eq!(backend.discover().await, []);
+        let mut live = backend.subscribe().expect("a lookup is open");
+        let found = live.recv().await;
+        assert!(matches!(found, Some(DiscoveryEvent::Added { addr, .. }) if addr == ioc(5000)));
+    }
+
+    /// A client that starts before its host has a DNS server finds the IOCs once
+    /// there is one.
+    #[tokio::test(start_paused = true)]
+    async fn the_dns_settings_are_read_for_each_round() {
+        let dns = serve(zone("test", &[b"motor"]), answers).await;
+        let reads = AtomicUsize::new(0);
+        let late = move || match reads.fetch_add(1, Ordering::Relaxed) {
+            0..3 => settings(&[]),
+            _ => settings(&[dns]),
+        };
+        let backend = DnsSdBackend::with_settings("test".into(), Arc::new(late));
         assert_eq!(backend.discover().await, []);
         let mut live = backend.subscribe().expect("a lookup is open");
         let found = live.recv().await;

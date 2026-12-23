@@ -53,9 +53,10 @@ let client = CaClient::new_with_config(CaClientConfig {
 The client reads the zone once, when it starts, for at most 10 s. A lookup that
 finds no records then, or that is left no time, is repeated until it finds some,
 at first after 30 s and in the end every 5 min, and the IOC is searched from then
-on. An IOC added to a zone that already lists others is not noticed until the
-client restarts. Only IPv4 addresses (`A` records) are looked up: the client does
-not search over IPv6.
+on. Each time the host's DNS settings are read anew, so a client may start before
+the network is up. An IOC added to a zone that already lists others is not
+noticed until the client restarts. Only IPv4 addresses (`A` records) are looked
+up: the client does not search over IPv6.
 
 ## DNS-SD setup (BIND example)
 

@@ -51,9 +51,18 @@
 //! scrypt would need more than OpenSSL's 32 MiB, or all of them together
 //! more than 10,000,000 steps.
 //!
+//! ## Sessions
+//!
+//! Every circuit is a full handshake, because rustls resumes a session without
+//! asking its verifier: a certificate that has expired since, was revoked or
+//! came from a CA that is trusted no more would still be let in. So
+//! `TlsServerConfig::acceptor` and `TlsClientConfig::connector`, which alone
+//! make what a circuit is accepted or dialled with, turn resumption off, in a
+//! config set in code too. pvxs's server refuses every resumed session as well.
+//!
 //! This module produces ready-to-use `rustls::ClientConfig` / `ServerConfig`
-//! values; the client/server runtime layers wrap them in `TlsConnector`/
-//! `TlsAcceptor` on demand. We deliberately *don't* spin up a TLS connection
+//! values; the client/server runtime layers take a `TlsConnector`/
+//! `TlsAcceptor` from them. We deliberately *don't* spin up a TLS connection
 //! here — that work belongs in `client_native::server_conn` / `server_native::accept`,
 //! which can decide per-target whether to upgrade the socket.
 
@@ -66,13 +75,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{verify_server_cert_signed_by_trust_anchor, verify_server_name};
+use rustls::client::{Resumption, verify_server_cert_signed_by_trust_anchor, verify_server_name};
 use rustls::crypto::{
     CryptoProvider, WebPkiSupportedAlgorithms, verify_tls12_signature, verify_tls13_signature,
 };
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, TrustAnchor, UnixTime};
 use rustls::server::{
-    ParsedCertificate, ResolvesServerCert, ResolvesServerCertUsingSni, WebPkiClientVerifier,
+    NoServerSessionStorage, ParsedCertificate, ProducesTickets, ResolvesServerCert,
+    ResolvesServerCertUsingSni, WebPkiClientVerifier,
 };
 use rustls::{
     CertificateError, ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig,
@@ -152,6 +162,8 @@ pub enum TlsConfigError {
 
 /// Server-side TLS configuration.
 pub struct TlsServerConfig {
+    /// A server resumes no TLS session, whatever this says of its session
+    /// storage and tickets: a client is verified for every circuit.
     pub config: Arc<ServerConfig>,
     /// Whether `config` refuses a client without a certificate. This must say
     /// what `config` does: [`PvaServerConfig::with_tls_env`] goes by it where
@@ -170,13 +182,20 @@ impl TlsServerConfig {
         self.require_client_cert
     }
 
+    #[cfg(tokio_backend)]
+    pub(crate) fn acceptor(&self) -> tokio_rustls::TlsAcceptor {
+        let mut config = ServerConfig::clone(&self.config);
+        resume_nothing(&mut config);
+        Arc::new(config).into()
+    }
+
     /// Whether [`plain_config`] and [`keep_settings`] can make `config` again.
     /// rustls shows a verifier and the TLS versions only in its `Debug` text,
     /// where a cache or a store reads differently while another thread uses
     /// it. So whatever is carried over or left behind is not compared: `rest`
     /// takes it from `plain`, which no other thread has.
     fn is_plain(&self) -> Result<bool, TlsConfigError> {
-        let plain = plain_config(
+        let mut plain = plain_config(
             self.config.crypto_provider().clone(),
             Arc::new(ResolvesServerCertUsingSni::new()),
             &self.trust_roots,
@@ -184,19 +203,53 @@ impl TlsServerConfig {
         )?;
         let mut rest = ServerConfig::clone(&self.config);
         keep_settings(&mut rest, &plain);
-        rest.session_storage = plain.session_storage.clone();
-        rest.ticketer = plain.ticketer.clone();
+        resume_nothing(&mut plain);
+        resume_nothing(&mut rest);
         rest.cert_resolver = plain.cert_resolver.clone();
         Ok(format!("{plain:?}") == format!("{rest:?}"))
     }
 }
 
+/// Leaves a server no session to resume and no ticket to hand out.
+fn resume_nothing(config: &mut ServerConfig) {
+    /// What rustls has by default, and does not export.
+    #[derive(Debug)]
+    struct NoTickets;
+    impl ProducesTickets for NoTickets {
+        fn enabled(&self) -> bool {
+            false
+        }
+        fn lifetime(&self) -> u32 {
+            0
+        }
+        fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+        fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+    }
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTickets);
+    config.send_tls13_tickets = 0;
+}
+
 /// Client-side TLS configuration.
 pub struct TlsClientConfig {
+    /// A client offers no TLS session to resume, whatever this says of
+    /// `resumption`: a server is verified for every circuit.
     pub config: Arc<ClientConfig>,
     /// The roots `config` verifies servers against. A server's `authority`
     /// is the one its certificate leads to; with none here it stays empty.
     pub trust_roots: Arc<RootCertStore>,
+}
+
+impl TlsClientConfig {
+    pub(crate) fn connector(&self) -> tokio_rustls::TlsConnector {
+        let mut config = ClientConfig::clone(&self.config);
+        config.resumption = Resumption::disabled();
+        Arc::new(config).into()
+    }
 }
 
 pub use crate::config::env::tls_disabled;
@@ -407,7 +460,7 @@ fn serve(
                     pvxs_log::Level::Warn,
                     format_args!(
                         "The environment changes how the TLS set in code verifies clients: \
-                         {option}, against {} root CA(s).  Its session tickets are not kept",
+                         {option}, against {} root CA(s)",
                         trust_roots.len()
                     ),
                 );
@@ -464,9 +517,8 @@ fn plain_config(
 
 /// Takes over what `from` says of anything but certificates, except the two
 /// fields our oldest rustls or our features lack, `max_tls13_tickets` and
-/// `require_ems`: [`TlsServerConfig::is_plain`] finds those. Its sessions and
-/// tickets stay behind: rustls resumes one without asking for a certificate, so
-/// a client that began without one would pass a verifier that now requires it.
+/// `require_ems`: [`TlsServerConfig::is_plain`] finds those. What it says of
+/// sessions has no effect ([`resume_nothing`]) and stays behind.
 fn keep_settings(config: &mut ServerConfig, from: &ServerConfig) {
     config.ignore_client_order = from.ignore_client_order;
     config.max_fragment_size = from.max_fragment_size;
@@ -475,14 +527,10 @@ fn keep_settings(config: &mut ServerConfig, from: &ServerConfig) {
     config.enable_secret_extraction = from.enable_secret_extraction;
     config.max_early_data_size = from.max_early_data_size;
     config.send_half_rtt_data = from.send_half_rtt_data;
-    config.send_tls13_tickets = from.send_tls13_tickets;
     config.time_provider = from.time_provider.clone();
     config.cert_compressors = from.cert_compressors.clone();
     config.cert_compression_cache = from.cert_compression_cache.clone();
     config.cert_decompressors = from.cert_decompressors.clone();
-    if !from.session_storage.can_cache() {
-        config.session_storage = from.session_storage.clone();
-    }
 }
 
 /// The file a keychain variable names and the password to open it with.

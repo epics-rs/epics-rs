@@ -82,6 +82,13 @@ a connection to the server is answered with the transport its beacons
 name. Beacons name the plaintext port, and the TLS port only when
 there is no plaintext one.
 
+Every circuit verifies the certificate of its peer: TLS sessions are not
+resumed, by server or client, even where a config set in code keeps them
+(`session_storage`, `ticketer`, `resumption`). A certificate that has expired is
+refused by the next circuit. One that was revoked is refused only where a config
+set in code has a verifier with the revocation list, as none is read from a
+keychain. A circuit that is already up stays up.
+
 ### Loading
 
 `auth::load_client_config()` and `load_server_config()` read the

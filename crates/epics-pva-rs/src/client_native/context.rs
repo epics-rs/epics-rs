@@ -279,7 +279,8 @@ impl PvaClientBuilder {
     /// from `crate::auth::load_client_config()` (or built from
     /// scratch via `rustls`). Replaces what [`Self::new`] loaded from the
     /// environment, which only offers TLS: a server that answers with plain
-    /// `tcp` is still reached.
+    /// `tcp` is still reached. TLS sessions are not resumed, whatever the
+    /// config's `resumption` says, so every circuit verifies its server.
     pub fn with_tls(mut self, tls: Arc<TlsClientConfig>) -> Self {
         self.tls = Ok(ClientTls::Required(tls));
         self

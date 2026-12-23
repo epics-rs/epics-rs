@@ -292,10 +292,7 @@ pub(crate) async fn serve_listener(listener: HeldListener, server: Serving) -> P
         .expect("the PVA accept loop is awaited on the server's reactor");
 
     #[cfg(feature = "tls")]
-    let tls_acceptor = config
-        .tls
-        .as_ref()
-        .map(|cfg| tokio_rustls::TlsAcceptor::from(cfg.config.clone()));
+    let tls_acceptor = config.tls.as_ref().map(|tls| tls.acceptor());
     // Without the `tls` feature there is no rustls type to build an acceptor
     // from — and none is needed: `TlsServerConfig` is uninhabited, so
     // `config.tls` is provably `None` and the config handle itself stands in

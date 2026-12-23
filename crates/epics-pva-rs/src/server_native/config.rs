@@ -178,7 +178,9 @@ pub struct PvaServerConfig {
     /// This mixed-mode dispatch lets a single port serve both TLS and
     /// plain clients, resolving the name-server collision. The native
     /// drivers serve plain TCP only and do not start with this set, unless
-    /// it is [`Self::shared_tls`].
+    /// it is [`Self::shared_tls`]. TLS sessions are not resumed, even if
+    /// this keeps some or has a ticketer, so a certificate that has expired
+    /// or was revoked is refused by the next circuit.
     pub tls: Option<std::sync::Arc<crate::auth::TlsServerConfig>>,
     /// What [`Self::with_tls_env`] got from the `EPICS_PVA_TLS_KEYCHAIN` a
     /// host's clients and servers share, where no option asks for client
@@ -1672,7 +1674,6 @@ mod tests {
         let config = Arc::get_mut(&mut tls.config).unwrap();
         config.alpn_protocols = vec![b"pva".to_vec()];
         config.max_fragment_size = Some(1024);
-        config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
         let by_hand = PvaServerConfig {
             tls: Some(Arc::new(tls)),
             ..PvaServerConfig::isolated()
@@ -1696,7 +1697,6 @@ mod tests {
                 assert_eq!(tls.config.crypto_provider().cipher_suites, [suite]);
                 assert_eq!(tls.config.alpn_protocols, [b"pva"]);
                 assert_eq!(tls.config.max_fragment_size, Some(1024));
-                assert!(!tls.config.session_storage.can_cache());
             }
             // Only a new way to verify clients can lose something.
             assert_eq!(said.len(), roots.len(), "{said:?}");

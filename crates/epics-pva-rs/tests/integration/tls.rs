@@ -21,7 +21,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use fact_budget::FACT_BUDGET;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::server::WebPkiClientVerifier;
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
@@ -55,7 +57,7 @@ fn generate_self_signed() -> (CertificateDer<'static>, PrivateKeyDer<'static>) {
 }
 
 // Build a self-signed root CA with the given CommonName.
-fn make_ca(cn: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
+pub(crate) fn make_ca(cn: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
     let mut params = rcgen::CertificateParams::new(Vec::new()).expect("ca params");
     params.distinguished_name = rcgen::DistinguishedName::new();
     params
@@ -68,7 +70,7 @@ fn make_ca(cn: &str) -> (rcgen::Certificate, rcgen::KeyPair) {
 }
 
 // Build a leaf cert (CN + 127.0.0.1 SAN) signed by `ca`.
-fn make_leaf(
+pub(crate) fn make_leaf(
     cn: &str,
     ca: &rcgen::Certificate,
     ca_key: &rcgen::KeyPair,
@@ -1697,7 +1699,7 @@ struct Identity {
     key: PrivateKeyDer<'static>,
 }
 
-fn roots_of(cas: &[&rcgen::Certificate]) -> Arc<RootCertStore> {
+pub(crate) fn roots_of(cas: &[&rcgen::Certificate]) -> Arc<RootCertStore> {
     let mut roots = RootCertStore::empty();
     for ca in cas {
         roots.add(ca.der().clone()).unwrap();
@@ -1892,6 +1894,208 @@ async fn refusal_of(client: &TlsClientConfig, addr: std::net::SocketAddr) -> Str
         },
         Err(e) => e.to_string(),
     }
+}
+
+/// The time by which a server verifies clients, for a test to move on.
+#[derive(Debug)]
+pub(crate) struct Clock(std::sync::atomic::AtomicI64);
+
+impl Clock {
+    /// The end of the certificates of [`expiring_leaf`].
+    fn end() -> i64 {
+        rcgen::date_time_ymd(2100, 1, 1).unix_timestamp()
+    }
+
+    pub(crate) fn before_the_end() -> Arc<Self> {
+        Arc::new(Self((Self::end() - 5).into()))
+    }
+
+    pub(crate) fn pass_the_end(&self) {
+        self.0
+            .store(Self::end() + 5, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl rustls::time_provider::TimeProvider for Clock {
+    fn current_time(&self) -> Option<UnixTime> {
+        let now = self.0.load(std::sync::atomic::Ordering::SeqCst);
+        Some(UnixTime::since_unix_epoch(Duration::from_secs(
+            now.unsigned_abs(),
+        )))
+    }
+}
+
+/// A certificate that ends as [`Clock`] says.
+pub(crate) fn expiring_leaf(
+    ca: &rcgen::Certificate,
+    ca_key: &rcgen::KeyPair,
+) -> (rcgen::Certificate, rcgen::KeyPair) {
+    let mut params = rcgen::CertificateParams::new(Vec::new()).unwrap();
+    params.not_after = rcgen::date_time_ymd(2100, 1, 1);
+    params.serial_number = Some(7.into());
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = params.signed_by(&key, ca, ca_key).unwrap();
+    (cert, key)
+}
+
+/// The verifier of a program that reads its CAs and revocation lists again
+/// while its server runs.
+#[derive(Debug)]
+struct Reread(parking_lot::Mutex<Arc<dyn ClientCertVerifier>>);
+
+impl Reread {
+    fn now(&self) -> Arc<dyn ClientCertVerifier> {
+        self.0.lock().clone()
+    }
+}
+
+impl ClientCertVerifier for Reread {
+    fn client_auth_mandatory(&self) -> bool {
+        self.now().client_auth_mandatory()
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.now()
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.now().verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        self.now().verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.now().supported_verify_schemes()
+    }
+}
+
+/// rustls resumes a session without asking its verifier, so a server that
+/// kept one would let in a client whose certificate is good no more.
+#[tokio::test]
+async fn a_client_certificate_is_verified_for_every_circuit() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let [(ca, ca_key), (new_ca, _)] = ["Site CA", "New Site CA"].map(make_ca);
+    let (leaf, leaf_key) = expiring_leaf(&ca, &ca_key);
+    let crl = rcgen::CertificateRevocationListParams {
+        this_update: rcgen::date_time_ymd(2020, 1, 1),
+        next_update: rcgen::date_time_ymd(2200, 1, 1),
+        crl_number: 1.into(),
+        issuing_distribution_point: None,
+        revoked_certs: vec![rcgen::RevokedCertParams {
+            serial_number: 7.into(),
+            revocation_time: rcgen::date_time_ymd(2020, 1, 1),
+            reason_code: None,
+            invalidity_date: None,
+        }],
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&ca, &ca_key)
+    .unwrap();
+
+    let cases = rustls::ALL_VERSIONS
+        .iter()
+        .flat_map(|version| [true, false].map(|require| (*version, require)))
+        .flat_map(|(version, require)| {
+            ["CertificateExpired", "UnknownCA", "CertificateRevoked"]
+                .map(|since| (version, require, since))
+        })
+        .flat_map(|(version, require, since)| {
+            [false, true].map(|tickets| (version, require, since, tickets))
+        });
+    let (ca, ca_key, new_ca, leaf, leaf_key, crl) = (&ca, &ca_key, &new_ca, &leaf, &leaf_key, &crl);
+    futures_util::future::join_all(cases.map(
+        |(version, require_client_cert, since, tickets)| async move {
+            let what = format!(
+                "{:?}, require {require_client_cert}, {since}, tickets {tickets}",
+                version.version
+            );
+            let verifier = |ca, crls: &[_]| {
+                let verifier =
+                    WebPkiClientVerifier::builder(roots_of(&[ca])).with_crls(crls.iter().cloned());
+                if require_client_cert {
+                    verifier.build().unwrap()
+                } else {
+                    verifier.allow_unauthenticated().build().unwrap()
+                }
+            };
+            let clock = Clock::before_the_end();
+            let clients = Arc::new(Reread(parking_lot::Mutex::new(verifier(ca, &[]))));
+            let (server_cert, server_key) = make_leaf("server", ca, ca_key);
+            let mut config = ServerConfig::builder_with_protocol_versions(&[version])
+                .with_client_cert_verifier(clients.clone())
+                .with_single_cert(vec![server_cert], server_key)
+                .unwrap();
+            config.time_provider = clock.clone();
+            if tickets {
+                config.ticketer = rustls::crypto::ring::Ticketer::new().unwrap();
+            }
+            let source = Arc::new(StaticSource::new());
+            source.put("AGAIN:PV", 1.5).await;
+            let server = PvaServer::start(
+                source,
+                PvaServerConfig {
+                    tls: Some(Arc::new(TlsServerConfig {
+                        config: Arc::new(config),
+                        require_client_cert,
+                        trust_roots: roots_of(&[ca]),
+                    })),
+                    ..PvaServerConfig::isolated()
+                },
+            )
+            .unwrap();
+            let addr = server.tls_addr().unwrap();
+            // Ours, and in `refusal_of` one that offers the sessions it was given.
+            let client = Arc::new(client_config(
+                &[ca],
+                Some(Identity {
+                    chain: vec![leaf.der().clone()],
+                    key: PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+                }),
+            ));
+            let ours = |timeout| {
+                PvaClient::builder()
+                    .timeout(timeout)
+                    .server_addr(addr)
+                    .with_tls(client.clone())
+                    .build()
+            };
+            for _ in 0..2 {
+                let refused = refusal_of(&client, addr).await;
+                assert_eq!(refused, "none: the server speaks PVA", "{what}");
+            }
+            let got = ours(FACT_BUDGET).pvget("AGAIN:PV").await.unwrap();
+            assert_eq!(value_of(got), 1.5, "{what}");
+
+            match since {
+                "CertificateExpired" => clock.pass_the_end(),
+                "UnknownCA" => *clients.0.lock() = verifier(new_ca, &[]),
+                _ => *clients.0.lock() = verifier(ca, std::slice::from_ref(crl.der())),
+            }
+            let refused = refusal_of(&client, addr).await;
+            assert!(refused.contains(since), "{what}: {refused}");
+            let got = ours(Duration::from_millis(500)).pvget("AGAIN:PV").await;
+            assert!(got.is_err(), "{what}: {got:?}");
+            server.stop();
+        },
+    ))
+    .await;
 }
 
 #[test]

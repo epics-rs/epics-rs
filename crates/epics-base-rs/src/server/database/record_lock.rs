@@ -414,14 +414,15 @@ struct LockSet {
     /// `many_holds`' word: the fields before [`Self::trace`] stay one line.
     has_owed: AtomicBool,
     /// [`OWED_CALLBACKS`]: [`Self::callbacks`] is not empty; [`OWED_READS`]:
-    /// [`Self::reads`] is not. One byte, so every outermost release reads
-    /// both with the one load, in `has_owed`'s padding.
+    /// [`Self::reads`] is not; [`KEPT_BY_PARK`]. One byte, so every outermost
+    /// release reads them with the one load, in `has_owed`'s padding.
     release_owed: AtomicU8,
     /// The mutex guard of the current outermost hold, kept here rather than
     /// in that hold's [`SetGuard`] so that a frame which does not own the
-    /// guard can still give the set up and take it back — [`Self::unheld`],
-    /// C's `dbScanUnlock` from inside `dbBkpt` (`dbBkpt.c:795`). Touched only
-    /// by the thread named in `owner`, under the mutex itself.
+    /// guard can still give the set up and take it back —
+    /// [`PvDatabase::unheld`], C's `dbScanUnlock` from inside `dbBkpt`
+    /// (`dbBkpt.c:795`). Touched only by the thread named in `owner`, under
+    /// the mutex itself.
     held: std::cell::UnsafeCell<Option<PriorityInheritanceMutexGuard<'static, ()>>>,
     /// C's `lockSet::trace` (`dbLockPvt.h`): the record whose TPRO
     /// `dbProcess` is running under this set, as [`InFrame::trace_enter`]'s
@@ -447,6 +448,8 @@ struct LockSet {
 /// [`LockSet::release_owed`]'s bits.
 const OWED_CALLBACKS: u8 = 1;
 const OWED_READS: u8 = 2;
+/// The set is one of its holder's [`Kept::sets`].
+const KEPT_BY_PARK: u8 = 4;
 
 /// A driver callback [`owe_callback`] deferred: run once its record is free.
 pub(crate) type OwedCallback = Box<dyn FnOnce() + Send>;
@@ -467,7 +470,7 @@ pub(crate) trait OwedRead: Send + Sync {
 
 // SAFETY: `held` is the one non-`Sync` field, and it is read or written only
 // by the thread that holds `lock` (`acquire`'s fresh arm, `SetGuard::drop`'s
-// outermost arm, and `unheld`, each of which checks or establishes
+// outermost arm, and the park's `unheld`, each of which checks or establishes
 // `owner == thread_key()` first). The guard never leaves that thread: the
 // same thread that stashes it takes it out, so the `!Send` guard's
 // unlock-by-owner rule holds.
@@ -646,12 +649,6 @@ impl LockRecord {
     /// does: a record cannot leave a held set.
     pub(crate) fn held_by_this_thread(&self) -> bool {
         self.set().owner.load(Ordering::Acquire) == thread_key()
-    }
-
-    /// See [`LockSet::unheld`]: give up the set this record is in for the
-    /// duration of `f`. This thread must hold that set exactly once.
-    pub(crate) fn unheld<R>(&self, f: impl FnOnce() -> R) -> R {
-        self.set().unheld(f)
     }
 
     fn as_ptr(set: Set) -> *mut LockSet {
@@ -1355,23 +1352,41 @@ impl LockSet {
         struct Unlock(&'static LockSet);
         impl Drop for Unlock {
             fn drop(&mut self) {
-                self.0.unlock_outermost();
+                if self.0.kept_by_park() {
+                    Kept::drop_guard();
+                } else {
+                    self.0.unlock_outermost();
+                }
             }
         }
         let _unlock = Unlock(self);
-        while !std::thread::panicking() {
-            let jobs = self.take_callbacks(None);
-            let reads = self.take_reads();
-            if jobs.is_empty() && reads.is_empty() {
-                break;
-            }
-            for job in jobs {
-                job();
-            }
-            for read in reads {
-                read.serve(None);
-            }
+        // A callback may park, which keeps the set.
+        while match self.kept_by_park() {
+            true => Kept::run_owed(),
+            false => self.run_owed(),
+        } {}
+    }
+
+    /// Run what the set is owed now. Whether it was owed anything.
+    fn run_owed(&self) -> bool {
+        if std::thread::panicking() {
+            return false;
         }
+        let jobs = self.take_callbacks(None);
+        let reads = self.take_reads();
+        let owed = !jobs.is_empty() || !reads.is_empty();
+        for job in jobs {
+            job();
+        }
+        for read in reads {
+            read.serve(None);
+        }
+        owed
+    }
+
+    #[inline(always)]
+    fn kept_by_park(&self) -> bool {
+        self.release_owed.load(Ordering::Relaxed) & KEPT_BY_PARK != 0
     }
 
     /// Release the mutex this thread holds and clear the hold. Only the
@@ -1388,64 +1403,170 @@ impl LockSet {
         drop(guard);
     }
 
-    /// Run `f` with this set given up, then take it back — C's
-    /// `dbScanUnlock(precord); epicsThreadSuspendSelf(); dbScanLock(precord);`
-    /// (`dbBkpt.c:794-796`), the breakpoint park.
-    ///
-    /// The set is released from a frame that does not own the outermost
-    /// [`SetGuard`] (a `FLNK` target's hook parks under the entry record's
-    /// gate), which is why the guard lives in [`Self::held`] and not in that
-    /// `SetGuard`. The same set is retaken so the outer guard's release
-    /// stays paired with its acquisition, whatever moved meanwhile: a record
-    /// re-linked out of this set while it was given up is guarded by its new
-    /// set on every later access, because every access goes through
-    /// [`LockRecord::acquire`] and not through the outer gate.
-    ///
-    /// # Panics
-    ///
-    /// If this thread does not hold the set, or holds it more than once —
-    /// a nested hold means a record borrow is live, and nothing may borrow
-    /// record data across a park.
-    fn unheld<R>(&'static self, f: impl FnOnce() -> R) -> R {
-        let me = thread_key();
-        assert_eq!(
-            self.owner.load(Ordering::Acquire),
-            me,
-            "a lock set was given up by a thread that does not hold it"
-        );
-        assert_eq!(
-            self.depth.load(Ordering::Relaxed),
-            1,
-            "a lock set was given up with a nested hold live"
-        );
-        assert_eq!(
-            self.many_holds.load(Ordering::Relaxed),
-            0,
-            "a lock set was given up from inside a many-lock transaction"
-        );
-        // The set is retaken on every exit of the release and `f`, an unwind
-        // included: the frame's outer `SetGuard` releases a hold this thread
-        // must own.
-        let _retake = Retake { set: self, me };
-        self.release_outermost();
-        f()
-    }
-
     /// C's `epicsMutexTryLock` probe in `dbLockShowLocked` (`dbLock.c:963-965`).
     fn is_locked(&self) -> bool {
         self.lock.try_lock().is_none()
     }
 }
 
-/// Takes back the set [`LockSet::unheld`] gave up, when dropped.
+/// The sets this thread took back from a park ([`PvDatabase::unheld`]).
+///
+/// A relink during the park moves records away from the set a guard on the
+/// stack names, so a guard of any of these holds them all, and the last one
+/// gives them up. Until then each keeps one level of `depth`.
+#[derive(Default)]
+struct Kept {
+    sets: Vec<Set>,
+    /// The guards whose level is the one their set keeps.
+    guards: usize,
+}
+
+thread_local! {
+    static KEPT: std::cell::RefCell<Kept> =
+        const { std::cell::RefCell::new(Kept { sets: Vec::new(), guards: 0 }) };
+}
+
+impl Kept {
+    /// [`LockSet::run_owed`] of the kept sets, when their last guard drops:
+    /// under another, a frame may be inside its record.
+    fn run_owed() -> bool {
+        let sets = KEPT.with_borrow(|kept| {
+            let last = kept.guards == 1 && kept.nested().next().is_none();
+            last.then(|| kept.sets.clone())
+        });
+        sets.is_some_and(|sets| sets.iter().any(|set| set.run_owed()))
+    }
+
+    /// A guard drops on a kept set's last level of `depth`, which stays unless
+    /// it was the last guard.
+    fn drop_guard() {
+        KEPT.with_borrow_mut(|kept| {
+            kept.guards -= 1;
+            if kept.guards == 0 {
+                let nested: Vec<Set> = kept.nested().collect();
+                kept.guards = nested.len();
+                for set in nested {
+                    set.depth.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            if kept.guards == 0 {
+                std::mem::take(kept).give_up();
+            }
+        });
+    }
+
+    /// The sets a guard holds by a level of its own.
+    fn nested(&self) -> impl Iterator<Item = Set> {
+        let sets = self.sets.iter().copied();
+        sets.filter(|set| set.depth.load(Ordering::Relaxed) > 1)
+    }
+
+    fn give_up(self) {
+        for set in self.sets {
+            set.release_owed.fetch_and(!KEPT_BY_PARK, Ordering::Relaxed);
+            set.unlock_outermost();
+        }
+    }
+}
+
+/// Takes back what [`PvDatabase::unheld`] gave up, when dropped.
 struct Retake {
-    set: &'static LockSet,
-    me: u64,
+    held: Vec<Set>,
+    /// The records `held` guarded.
+    records: Vec<Arc<LockRecord>>,
+    guards: usize,
 }
 
 impl Drop for Retake {
     fn drop(&mut self) {
-        self.set.lock_fresh(self.me);
+        let sets = loop {
+            let mut sets = self.held.clone();
+            sets.extend(self.records.iter().map(|record| record.set()));
+            let taken = hold_sorted(&sets);
+            if self
+                .records
+                .iter()
+                .all(|record| record.held_by_this_thread())
+            {
+                break taken
+                    .into_iter()
+                    .map(|guard| std::mem::ManuallyDrop::new(guard).set)
+                    .collect::<Vec<Set>>();
+            }
+        };
+        for set in &sets {
+            set.release_owed.fetch_or(KEPT_BY_PARK, Ordering::Relaxed);
+        }
+        KEPT.set(Kept {
+            sets,
+            guards: self.guards,
+        });
+    }
+}
+
+impl PvDatabase {
+    /// Run `f` with the lock set of `record` given up, and with it those
+    /// [`Kept`] from an earlier park — C's `dbScanUnlock(precord);
+    /// epicsThreadSuspendSelf(); dbScanLock(precord);` (`dbBkpt.c:794-796`).
+    ///
+    /// **Invariant:** afterwards this thread holds the set of every record the
+    /// ones given up had, wherever a relink moved it meanwhile. The frames up
+    /// the stack go on with those records; C takes back `precord`'s set alone.
+    ///
+    /// The sets are given up from a frame that does not own their outermost
+    /// [`SetGuard`] (a `FLNK` target's hook parks under the entry record's
+    /// gate), which is why the mutex guard lives in [`LockSet::held`] and not
+    /// in that `SetGuard`.
+    ///
+    /// # Panics
+    ///
+    /// If this thread does not hold one of the sets exactly once — a nested
+    /// hold means a record borrow is live, and nothing may borrow record data
+    /// across a park.
+    pub(crate) fn unheld<R>(&self, record: &Arc<LockRecord>, f: impl FnOnce() -> R) -> R {
+        let held = loop {
+            let own = record.set();
+            let mut held = KEPT.with_borrow(|kept| kept.sets.clone());
+            if !own.kept_by_park() {
+                held.push(own);
+            }
+            for set in &held {
+                assert_eq!(
+                    set.owner.load(Ordering::Acquire),
+                    thread_key(),
+                    "a lock set was given up by a thread that does not hold it"
+                );
+                assert_eq!(
+                    set.depth.load(Ordering::Relaxed),
+                    1,
+                    "a lock set was given up with a nested hold live"
+                );
+                assert_eq!(
+                    set.many_holds.load(Ordering::Relaxed),
+                    0,
+                    "a lock set was given up from inside a many-lock transaction"
+                );
+            }
+            // Under all the holds. A callback may itself park, after which
+            // other sets are kept.
+            if !held.iter().any(|set| set.run_owed()) {
+                break held;
+            }
+        };
+        let mut records = self.inner.record_locks.lock().members_of(&held);
+        records.push(Arc::clone(record));
+        let kept = KEPT.take();
+        let _retake = Retake {
+            guards: kept.guards + held.len() - kept.sets.len(),
+            held,
+            records,
+        };
+        Kept {
+            sets: _retake.held.clone(),
+            guards: 0,
+        }
+        .give_up();
+        f()
     }
 }
 
@@ -1482,12 +1603,15 @@ impl SetGuard {
         self.set.trace.load(Ordering::Relaxed) != 0
     }
 
-    /// Whether `record` is in the set this guard holds — C `dbLockGetLockId`
-    /// equality. Rule R makes the answer stable for the guard's lifetime:
-    /// a record cannot leave a set while a thread holds it.
+    /// Whether this guard holds `record` — C `dbLockGetLockId` equality, or
+    /// both sets are [`Kept`]. Rule R makes the answer stable for the guard's
+    /// lifetime: a record cannot leave a set while a thread holds it.
     #[inline]
     pub(crate) fn holds(&self, record: &LockRecord) -> bool {
         std::ptr::eq(record.set(), self.set)
+            || self.set.kept_by_park()
+                && record.set().kept_by_park()
+                && record.held_by_this_thread()
     }
 }
 
@@ -1619,6 +1743,14 @@ impl Registry {
             },
         );
         set
+    }
+
+    fn members_of(&self, sets: &[Set]) -> Vec<Arc<LockRecord>> {
+        sets.iter()
+            .filter_map(|set| self.active.get(&set.id))
+            .flat_map(|state| &state.members)
+            .filter_map(|name| self.of_record.get(name).cloned())
+            .collect()
     }
 
     /// The cell `name` locks through, or `None` when the name has none —
@@ -3126,10 +3258,19 @@ impl<'a> InFrame<'a> {
     }
 
     /// C `dbProcess`'s `if (set_trace) *ptrace = 0;` (`dbAccess.c:620-621`).
+    /// The trace is on in the set the pass entered, as C's `ptrace` names it.
+    /// A resumed frame has the one a relink at a stop moved its record to; the
+    /// other is [`Kept`].
     pub(crate) fn trace_exit(&self) {
-        let trace = &self.set.set.trace;
-        if trace.load(Ordering::Relaxed) == Arc::as_ptr(self.cell) as usize {
-            trace.store(0, Ordering::Relaxed);
+        let own = self.set.set;
+        let mine = |set: &Set| set.trace.load(Ordering::Relaxed) == Arc::as_ptr(self.cell) as usize;
+        let on = if own.kept_by_park() {
+            KEPT.with_borrow(|kept| kept.sets.iter().copied().find(mine))
+        } else {
+            Some(own).filter(mine)
+        };
+        if let Some(set) = on {
+            set.trace.store(0, Ordering::Relaxed);
         }
     }
 
@@ -3156,10 +3297,11 @@ impl<'a> InFrame<'a> {
         self.cell
     }
 
-    /// Whether a member of the frame's set is owed a driver callback.
+    /// Whether [`Self::run_owed_callbacks`] may have any to run: a member of
+    /// the frame's set is owed one, or its records may be in another.
     #[inline(always)]
     pub(crate) fn callbacks_owed(&self) -> bool {
-        self.set.set.release_owed.load(Ordering::Relaxed) & OWED_CALLBACKS != 0
+        self.set.set.release_owed.load(Ordering::Relaxed) & (OWED_CALLBACKS | KEPT_BY_PARK) != 0
     }
 
     /// The driver callbacks this record was owed inside its dset call
@@ -3168,7 +3310,8 @@ impl<'a> InFrame<'a> {
     #[cold]
     #[inline(never)]
     pub(crate) fn run_owed_callbacks(&self) {
-        for job in self.set.set.take_callbacks(Some(self.cell)) {
+        let set = self.cell.lock_record().set();
+        for job in set.take_callbacks(Some(self.cell)) {
             job();
         }
     }
@@ -5000,7 +5143,7 @@ mod tests {
         assert_eq!(scan_lock_held(), Some(true), "free take");
         drop(db.lock_instance(&cell));
         assert_eq!(scan_lock_held(), Some(true), "a re-entry's release");
-        cell.unheld(|| assert_eq!(scan_lock_held(), Some(false), "unheld"));
+        cell.unheld(&db, || assert_eq!(scan_lock_held(), Some(false), "unheld"));
         assert_eq!(scan_lock_held(), Some(true), "retake");
         {
             let _init = InitPass::enter();
@@ -5030,7 +5173,7 @@ mod tests {
         let outer = db.lock_instance(&cell);
         let set = cell.lock_record().set();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            cell.unheld(|| {
+            cell.unheld(&db, || {
                 assert!(!set.is_locked());
                 panic!("park unwound");
             })
@@ -5045,6 +5188,225 @@ mod tests {
         assert_eq!(set.depth.load(Ordering::Relaxed), 1);
         drop(again);
         assert!(!set.is_locked());
+    }
+
+    /// `<p>:A` with its `FLNK` to `<p>:B` in one set, and `<p>:C` in another.
+    fn linked_pair(p: &str) -> (PvDatabase, [Arc<crate::server::record::RecordCell>; 3]) {
+        let db = PvDatabase::new();
+        let names = ["A", "B", "C"].map(|n| format!("{p}:{n}"));
+        add_linking(&db, &names[0], &names[1]);
+        add_ao(&db, &names[1]).unwrap();
+        add_ao(&db, &names[2]).unwrap();
+        db.build_lock_sets();
+        let cells = names.map(|name| db.get_record(&name).expect("record"));
+        (db, cells)
+    }
+
+    fn cut_flnk(db: &PvDatabase, name: &str) {
+        let none = crate::types::EpicsValue::String("".into());
+        ready(db.put_record_field_from_ca(name, "FLNK", none)).expect("cut FLNK");
+    }
+
+    /// Boundary: a record split off during the park moves once more while the
+    /// thread waits for the set it was split into. The set taken back is the
+    /// one it is in, and every guard then holds every record, whichever guard
+    /// drops last.
+    #[test]
+    fn a_record_moved_while_the_park_takes_its_set_back_is_held() {
+        let (db, [a, b, c]) = linked_pair("KP");
+        let sets = || [&a, &b, &c].map(|cell| cell.lock_record().set());
+        let outer = db.lock_instance(&a);
+        let mut moving = None;
+        b.unheld(&db, || {
+            cut_flnk(&db, "KP:A");
+            let (db, b) = (db.clone(), b.clone());
+            let split = b.lock_record().set();
+            let (held_tx, held) = std::sync::mpsc::channel();
+            moving = Some(std::thread::spawn(move || {
+                let _held = db.lock_instance(&b);
+                held_tx.send(()).unwrap();
+                while !waited_for(split) {
+                    std::thread::yield_now();
+                }
+                db.merge_sets(b"KP:C", b"KP:B");
+            }));
+            held.recv().unwrap();
+        });
+        moving.unwrap().join().unwrap();
+
+        let [sa, sb, sc] = sets();
+        assert!(!std::ptr::eq(sa, sb) && std::ptr::eq(sb, sc));
+        assert_eq!([sa, sb].map(LockSet::is_locked), [true; 2]);
+        let inner = db.lock_instance(&b);
+        for guard in [outer.set(), inner.set()] {
+            assert_eq!(
+                [&a, &b].map(|cell| guard.holds(cell.lock_record())),
+                [true; 2]
+            );
+        }
+        drop(outer);
+        assert!(inner.set().holds(a.lock_record()) && sa.is_locked());
+        drop(inner);
+        assert_eq!([sa, sb].map(LockSet::is_locked), [false; 2]);
+        assert_eq!(
+            [sa, sb].map(|set| set.depth.load(Ordering::Relaxed)),
+            [0; 2]
+        );
+        assert!(!sa.kept_by_park() && !sb.kept_by_park());
+    }
+
+    /// Boundary: a callback owed to a record a relink at the park took out of
+    /// the set its frame's gate names.
+    #[test]
+    fn a_record_split_off_at_the_park_keeps_its_callbacks() {
+        let (db, [a, b, _]) = linked_pair("KT");
+        let outer = db.lock_instance(&a);
+        let gate = FrameGate::of_held(b.lock_record());
+        let frame = gate.frame(&b);
+        b.unheld(&db, || cut_flnk(&db, "KT:A"));
+
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran2 = ran.clone();
+        owe_callback(
+            &b,
+            Box::new(move || {
+                ran2.fetch_add(1, Ordering::Relaxed);
+            }),
+        );
+        assert!(frame.callbacks_owed());
+        frame.run_owed_callbacks();
+        assert_eq!(ran.load(Ordering::Relaxed), 1);
+
+        drop(outer);
+        assert!(!b.lock_record().set().is_locked());
+    }
+
+    /// Boundary: a relink at the park splits the entry's set while a trace is
+    /// on there — turned on before the park by the entry, or after it by the
+    /// record split off. It stays on for the frames that entered under it, and
+    /// is on in neither set once the pass that turned it on has ended, in its
+    /// own frame or in a resumed one.
+    #[test]
+    fn a_trace_stays_in_the_set_its_pass_entered() {
+        for (n, (entry_traces, resumed)) in
+            [(true, false), (true, true), (false, false), (false, true)]
+                .into_iter()
+                .enumerate()
+        {
+            let case = format!("entry traces {entry_traces}, resumed {resumed}");
+            let (db, [a, b, _]) = linked_pair(&format!("KE{n}"));
+            let outer = db.lock_instance(&a);
+            let gates = [&a, &b].map(|rec| FrameGate::of_held(rec.lock_record()));
+            assert_eq!(gates[0].frame(&a).trace_enter(entry_traces), entry_traces);
+            let entered = a.lock_record().set();
+            b.unheld(&db, || cut_flnk(&db, &format!("KE{n}:A")));
+            assert!(!std::ptr::eq(a.lock_record().set(), b.lock_record().set()));
+
+            assert!(gates[1].frame(&b).trace_enter(!entry_traces), "{case}");
+            assert!(gates[1].set().tracing(), "{case}");
+            let on = [&a, &b].map(|rec| rec.lock_record().tracing());
+            let stayed = [&a, &b].map(|rec| std::ptr::eq(rec.lock_record().set(), entered));
+            assert_eq!(on, stayed, "{case}");
+
+            let rec = if entry_traces { &a } else { &b };
+            let gate = if resumed {
+                FrameGate::of_held(rec.lock_record())
+            } else {
+                gates
+                    .into_iter()
+                    .nth(usize::from(!entry_traces))
+                    .expect("gate")
+            };
+            gate.frame(rec).trace_exit();
+            let on = [&a, &b].map(|rec| rec.lock_record().tracing());
+            assert_eq!(on, [false; 2], "{case}");
+            drop(outer);
+        }
+    }
+
+    /// Boundary: a callback the park runs before it gives the sets up parks
+    /// itself, and a record is split off there. The outer park gives up both
+    /// sets, and holds both again after.
+    #[test]
+    fn a_park_after_a_callback_that_parked_gives_up_what_that_one_kept() {
+        let (db, [a, b, _]) = linked_pair("KN");
+        let locked = {
+            let (a, b) = (a.clone(), b.clone());
+            move || [&a, &b].map(|cell| cell.lock_record().set().is_locked())
+        };
+        let outer = db.lock_instance(&a);
+        let (db2, b2) = (db.clone(), b.clone());
+        owe_callback(
+            &a,
+            Box::new(move || b2.unheld(&db2, || cut_flnk(&db2, "KN:A"))),
+        );
+        a.unheld(&db, || {
+            assert!(!std::ptr::eq(a.lock_record().set(), b.lock_record().set()));
+            assert_eq!(locked(), [false; 2]);
+        });
+        assert_eq!(locked(), [true; 2]);
+        drop(outer);
+        assert_eq!(locked(), [false; 2]);
+    }
+
+    /// Boundary: a callback owed to a kept set parks as the last guard drops.
+    /// It runs under all of them, and its park gives them all up.
+    #[test]
+    fn a_callback_that_parks_at_the_last_release_gives_every_kept_set_up() {
+        let (db, [a, b, _]) = linked_pair("KL");
+        let locked = {
+            let (a, b) = (a.clone(), b.clone());
+            move || [&a, &b].map(|cell| cell.lock_record().set().is_locked())
+        };
+        let outer = db.lock_instance(&a);
+        b.unheld(&db, || cut_flnk(&db, "KL:A"));
+        let inner = db.lock_instance(&b);
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (l, db2, a2, seen) = (log.clone(), db.clone(), a.clone(), locked.clone());
+        owe_callback(
+            &a,
+            Box::new(move || {
+                l.lock().unwrap().push(seen());
+                a2.unheld(&db2, || l.lock().unwrap().push(seen()));
+                l.lock().unwrap().push(seen());
+            }),
+        );
+        drop(outer);
+        assert!(log.lock().unwrap().is_empty());
+        drop(inner);
+        assert_eq!(*log.lock().unwrap(), [[true; 2], [false; 2], [true; 2]]);
+        assert_eq!(locked(), [false; 2]);
+        KEPT.with_borrow(|kept| assert!(kept.sets.is_empty() && kept.guards == 0));
+    }
+
+    /// Boundary: a chain split in three at a park, then a park under guards of
+    /// two of the sets. All stay held after it until the second guard drops.
+    #[test]
+    fn a_park_under_two_guards_of_kept_sets_leaves_the_sets_to_both() {
+        let db = PvDatabase::new();
+        add_linking(&db, "KG:A", "KG:B");
+        add_linking(&db, "KG:B", "KG:C");
+        add_ao(&db, "KG:C").unwrap();
+        db.build_lock_sets();
+        let cells = ["KG:A", "KG:B", "KG:C"].map(|name| db.get_record(name).expect("record"));
+        let [a, b, c] = &cells;
+        let locked = || {
+            cells
+                .each_ref()
+                .map(|cell| cell.lock_record().set().is_locked())
+        };
+        let outer = db.lock_instance(a);
+        b.unheld(&db, || {
+            cut_flnk(&db, "KG:A");
+            cut_flnk(&db, "KG:B");
+        });
+        let (first, second) = (db.lock_instance(b), db.lock_instance(c));
+        drop(outer);
+        b.unheld(&db, || assert_eq!(locked(), [false; 3]));
+        drop(first);
+        assert_eq!(locked(), [true; 3]);
+        drop(second);
+        assert_eq!(locked(), [false; 3]);
     }
 
     /// The park gives the mutex up as the outermost release does, so what
@@ -5062,7 +5424,7 @@ mod tests {
             Box::new(move || l.lock().unwrap().push(set.is_locked())),
         );
         let l = log.clone();
-        cell.unheld(|| l.lock().unwrap().push(set.is_locked()));
+        cell.unheld(&db, || l.lock().unwrap().push(set.is_locked()));
         assert_eq!(*log.lock().unwrap(), [true, false]);
         drop(outer);
         assert!(!set.is_locked());
@@ -5095,7 +5457,7 @@ mod tests {
         owe_callback(&cell, Box::new(|| panic!("owed callback unwound")));
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _outer = outer;
-            cell.unheld(|| ());
+            cell.unheld(&db, || ());
         }));
         assert!(r.is_err());
         assert!(!set.is_locked());
@@ -5114,7 +5476,7 @@ mod tests {
             let gate = FrameGate::of_held(cell.lock_record());
             let frame = gate.frame(&cell);
             let _b = frame.read();
-            cell.unheld(|| ());
+            cell.unheld(&db, || ());
         }));
         assert!(r.is_err());
         assert!(set.is_locked());
@@ -5135,7 +5497,7 @@ mod tests {
             let gate = FrameGate::of_held(cell.lock_record());
             let frame = gate.frame(&cell);
             let _b = frame.write();
-            cell.unheld(|| ());
+            cell.unheld(&db, || ());
         }));
         assert!(r.is_err());
         assert!(set.is_locked());
@@ -5158,7 +5520,7 @@ mod tests {
             let frame = gate.frame(&outer_cell);
             let _b = frame.read();
             let _inner = db.lock_instance(&parked);
-            parked.unheld(|| ());
+            parked.unheld(&db, || ());
         }));
         let msg = r.expect_err("the park must be refused");
         let msg = msg

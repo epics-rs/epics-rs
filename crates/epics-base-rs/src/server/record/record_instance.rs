@@ -4414,7 +4414,11 @@ impl RecordCell {
     ///
     /// If a borrow of this record is live, or as the lock set's `unheld`.
     #[cold]
-    pub(crate) fn unheld<R>(&self, f: impl FnOnce() -> R) -> R {
+    pub(crate) fn unheld<R>(
+        &self,
+        db: &crate::server::database::PvDatabase,
+        f: impl FnOnce() -> R,
+    ) -> R {
         assert_eq!(
             self.borrow.load(std::sync::atomic::Ordering::Relaxed),
             0,
@@ -4427,7 +4431,7 @@ impl RecordCell {
             0,
             "a record was given up to a park with a borrow of a record in its set live"
         );
-        self.lock_record.unheld(f)
+        db.unheld(&self.lock_record, f)
     }
 
     /// The lock-set cell — C `precord->lset`.

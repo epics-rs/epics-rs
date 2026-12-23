@@ -468,7 +468,7 @@ impl BreakpointTable {
         // of the set still process while one is stopped. The thread marks
         // itself suspended here and nowhere else, so what
         // `epicsThreadShowAll` reports is this call, not a flag beside it.
-        rec.unheld(crate::runtime::task::suspend_self);
+        rec.unheld(db, crate::runtime::task::suspend_self);
         Before::Run
     }
 
@@ -1602,6 +1602,8 @@ mod tests {
     /// Wait for `pred` to hold of the stopped record, or give up. Polling is
     /// how a shell user waits too: the stop happens on the continuation
     /// thread, which the shell has no handle on.
+    /// A stop is reached once its thread is suspended: `dbc` and `dbs` do
+    /// nothing to one still on its way there.
     fn await_stop(table: &BreakpointTable, pred: impl Fn(Option<&str>) -> bool) -> Option<String> {
         let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
         while Instant::now() < deadline {
@@ -1611,7 +1613,15 @@ mod tests {
                     .sets
                     .front()
                     .and_then(|s| s.stopped_at.as_ref().map(|n| n.to_string()));
-                if pred(at.as_deref()) {
+                let suspended = || {
+                    let taskid = stack.sets.front().and_then(|s| s.cont.as_ref());
+                    taskid
+                        .and_then(|id| {
+                            crate::runtime::task::thread_by_id(id.load(Ordering::Relaxed))
+                        })
+                        .is_some_and(|t| t.is_suspended())
+                };
+                if pred(at.as_deref()) && (at.is_none() || suspended()) {
                     return at;
                 }
             }
@@ -1740,17 +1750,12 @@ mod tests {
                 .await
                 .expect("add_record");
         }
-        // BPO:new links to BPO:tgt so the re-point below keeps the parked
-        // target in the source's set: a re-point that splits it off leaves
-        // the resumed frame on a set that no longer holds it.
-        for (from, to) in [
-            ("BPO:src", "BPO:tgt.VAL PP"),
-            ("BPO:new", "BPO:tgt.VAL NPP"),
-        ] {
-            let rec = db.get_record(from).expect("record");
-            let mut inst = rec.write();
-            assert!(inst.load_link("OUT", to));
-        }
+        assert!(
+            db.get_record("BPO:src")
+                .expect("record")
+                .write()
+                .load_link("OUT", "BPO:tgt.VAL PP")
+        );
         db.build_lock_sets();
         let table = db.breakpoints_or_install();
         let joiner = {
@@ -1826,5 +1831,146 @@ mod tests {
             Some(9.0),
             "the next cycle writes through the new link"
         );
+    }
+
+    /// Boundary: a link put during the stop moves records of the stopped chain
+    /// to another lock set — none, the stopped record as a target or as the
+    /// entry, the whole chain into a lower set, or a frame's again at a second
+    /// stop. A stop holds none of them, and what runs after it runs with all
+    /// of them held.
+    // RTEMS-EXEC-MODEL-ALLOW(1): parks a real OS thread, the std-thread backend's own primitive; the runtime only awaits add_record and the puts; passes on the exec backend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_chain_relinked_at_a_stop_goes_on_with_its_records_held() {
+        use crate::server::record::{Record, Subroutine};
+        use crate::server::records::sub_record::SubRecord;
+        use crate::types::EpicsValue;
+        /// BPR:a, c, b and d are the chain; BPR:e has the lowest set.
+        const NAMES: [&str; 5] = ["BPR:e", "BPR:a", "BPR:c", "BPR:b", "BPR:d"];
+        type Relinks = &'static [(&'static str, &'static str)];
+
+        fn held_elsewhere(db: &PvDatabase) -> [bool; 5] {
+            let db = db.clone();
+            std::thread::spawn(move || {
+                NAMES.map(|name| {
+                    let rec = db.get_record(name).expect("record");
+                    rec.lock_record().try_acquire().is_none()
+                })
+            })
+            .join()
+            .expect("probe")
+        }
+        fn await_true(what: &str, is: impl Fn() -> bool) {
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !is() {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        async fn relink(db: &PvDatabase, from: &str, to: &str) {
+            db.put_record_field_from_ca(from, "FLNK", EpicsValue::String(to.into()))
+                .await
+                .expect("put FLNK");
+        }
+
+        // The entry, whether BPR:e is held too, and the FLNK puts at each stop.
+        let cases: [(&str, bool, &[(&str, Relinks)]); 6] = [
+            ("BPR:a", false, &[("BPR:b", &[])]),
+            ("BPR:a", false, &[("BPR:b", &[("BPR:a", "")])]),
+            ("BPR:a", false, &[("BPR:b", &[("BPR:c", "")])]),
+            ("BPR:b", false, &[("BPR:b", &[("BPR:c", "")])]),
+            ("BPR:a", true, &[("BPR:b", &[("BPR:e", "BPR:a")])]),
+            (
+                "BPR:a",
+                false,
+                &[
+                    ("BPR:b", &[("BPR:a", ""), ("BPR:c", ""), ("BPR:a", "BPR:b")]),
+                    ("BPR:d", &[("BPR:a", "")]),
+                ],
+            ),
+        ];
+        for (entry, e_held, stops) in cases {
+            let case = format!("{entry} {stops:?}");
+            let db = PvDatabase::new();
+            let ran = Arc::new(Mutex::new(Vec::new()));
+            let runs = NAMES.map(|name| {
+                let (ran, probe) = (ran.clone(), db.clone());
+                let run = Subroutine::Plain(Box::new(move |_| {
+                    let held = held_elsewhere(&probe);
+                    ran.lock().expect("ran").push((name, held));
+                    Ok(0)
+                }));
+                (name.to_string(), Arc::new(run))
+            });
+            db.install_subroutine_registry(runs.into()).await;
+            for name in NAMES {
+                let mut sub = SubRecord::default();
+                sub.put_field("SNAM", EpicsValue::String(name.into()))
+                    .expect("SNAM");
+                db.add_record(name, Box::new(sub))
+                    .await
+                    .expect("add_record");
+            }
+            for link in NAMES[1..].windows(2) {
+                set_flnk(&db, link[0], link[1]);
+            }
+            let table = db.breakpoints_or_install();
+            let joiner = {
+                let owned = db.clone();
+                let cell: Arc<Mutex<Option<std::thread::JoinHandle<String>>>> = Arc::default();
+                let out = cell.clone();
+                table
+                    .set(&db, "BPR:b", move |key, ex| {
+                        *cell.lock().expect("cell") = Some(std::thread::spawn(move || {
+                            continuation_loop(owned, key, ex)
+                        }));
+                    })
+                    .expect("dbb");
+                out.lock().expect("cell").take().expect("spawned")
+            };
+            db.process_record_with_links(entry, &mut crate::server::database::ProcStack::new())
+                .await
+                .expect("foreign entry falls out of dbProcess");
+
+            for (n, (stop, relinks)) in stops.iter().enumerate() {
+                assert_eq!(
+                    await_stop(&table, |at| at == Some(*stop)).as_deref(),
+                    Some(*stop),
+                    "{case}"
+                );
+                assert_eq!(held_elsewhere(&db), [false; 5], "{case}: held at {stop}");
+                for (from, to) in *relinks {
+                    relink(&db, from, to).await;
+                }
+                if n + 1 < stops.len() {
+                    table.step(&db, None).expect("dbs");
+                } else {
+                    table.cont(&db, None).expect("dbc");
+                }
+            }
+
+            let from = NAMES.iter().position(|name| *name == entry).expect("entry");
+            let chain = &NAMES[from..];
+            await_true(&format!("{case}: the chain did not run out"), || {
+                ran.lock().expect("ran").len() == chain.len()
+            });
+            let stopped = chain.iter().position(|name| *name == "BPR:b");
+            for (n, (name, held)) in ran.lock().expect("ran").iter().enumerate() {
+                assert_eq!(*name, chain[n], "{case}");
+                let e = e_held && Some(n) >= stopped;
+                assert_eq!(*held, [e, true, true, true, true], "{case}: {name}");
+            }
+            await_true(&format!("{case}: a set stayed held"), || {
+                held_elsewhere(&db) == [false; 5]
+            });
+
+            // `dbd` looks for the set `dbb` named, which a relink can empty.
+            let ex = {
+                let mut stack = table.lock();
+                stack.sets[0].breakpoints.clear();
+                stack.sets[0].ex.clone()
+            };
+            ex.signal();
+            joiner.join().expect("the thread ended without a panic");
+        }
     }
 }

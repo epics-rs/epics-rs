@@ -106,21 +106,21 @@ use crate::pvxs_log;
 pub enum TlsConfigError {
     #[error("env var {0} not set")]
     MissingEnv(&'static str),
-    #[error("I/O error reading {path:?}: {source}")]
+    #[error("I/O error reading \"{path}\": {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("PEM parse error in {path:?}: {source}")]
+    #[error("PEM parse error in \"{path}\": {source}")]
     Pem {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("no certificate found in {0:?}")]
+    #[error("no certificate found in \"{0}\"")]
     NoCert(PathBuf),
-    #[error("no private key found in {0:?}")]
+    #[error("no private key found in \"{0}\"")]
     NoKey(PathBuf),
     #[error("rustls error: {0}")]
     Rustls(#[from] rustls::Error),
@@ -133,32 +133,32 @@ pub enum TlsConfigError {
     /// PKCS#12 keychain failed to parse or decrypt. Most commonly a
     /// wrong/missing `EPICS_PVA*_TLS_KEYCHAIN_PASSWORD`, or a MAC or bag
     /// encryption the [module](self) does not list.
-    #[error("PKCS#12 parse error in {path:?}: {reason}")]
+    #[error("PKCS#12 parse error in \"{path}\": {reason}")]
     Pkcs12 { path: PathBuf, reason: String },
     /// The crate was built without the `pkcs12` feature but the keychain
     /// content is not PEM (no `-----BEGIN` marker).
     #[error(
-        "{0:?} is not a PEM bundle and PKCS#12 support is disabled (enable the `pkcs12` feature)"
+        "\"{0}\" is not a PEM bundle and PKCS#12 support is disabled (enable the `pkcs12` feature)"
     )]
     Pkcs12Disabled(PathBuf),
     /// The loaded keychain leaf is a CA certificate, but an end-entity
     /// certificate is required for the local TLS identity. Mirrors pvxs
     /// `ossl.cpp:260` (`tls` `b3a10bf0`): `flags & EXFLAG_CA` → "Found CA
     /// Certificate when End Entity expected".
-    #[error("keychain {0:?} leaf is a CA certificate; an end-entity certificate is required")]
+    #[error("keychain \"{0}\" leaf is a CA certificate; an end-entity certificate is required")]
     LeafIsCa(PathBuf),
     /// The loaded keychain leaf's `extendedKeyUsage` does not permit the
     /// required SSL role. Mirrors pvxs `ossl.cpp:263-266` (`tls` `b3a10bf0`)
     /// ("extendedKeyUsage does not permit usage by SSL Client/Server").
-    #[error("keychain {path:?} leaf extendedKeyUsage does not permit usage by {role}")]
+    #[error("keychain \"{path}\" leaf extendedKeyUsage does not permit usage by {role}")]
     LeafEkuForbidsRole { path: PathBuf, role: &'static str },
     /// The keychain has a private key but no certificate for it, or one that
     /// failed to parse for the config-time role/CA sanity check.
-    #[error("keychain {path:?} has no valid leaf certificate: {reason}")]
+    #[error("keychain \"{path}\" has no valid leaf certificate: {reason}")]
     LeafInvalid { path: PathBuf, reason: String },
     /// The keychain's own certificate has expired, so that every peer refuses
     /// it.
-    #[error("{variable}: keychain {path:?}: {reason}")]
+    #[error("{variable}: keychain \"{path}\": {reason}")]
     OutOfDate {
         variable: &'static str,
         path: PathBuf,
@@ -959,7 +959,10 @@ impl CaCerts {
 
     /// What is wrong with `path` for whoever needs a root to verify `peer`.
     fn no_root(&self, path: &Path, peer: &str) -> String {
-        let mut wrong = format!("{path:?} has no root CA certificate to verify a {peer} with");
+        let mut wrong = format!(
+            "\"{}\" has no root CA certificate to verify a {peer} with",
+            path.display()
+        );
         if !self.not_roots.is_empty() {
             wrong += &format!(": {}", self.not_roots.join("; "));
         }
@@ -982,7 +985,7 @@ impl CaCerts {
                 pvxs_log::log(
                     log,
                     pvxs_log::Level::Err,
-                    format_args!("{variable}: keychain {path:?}: {why}"),
+                    format_args!("{variable}: keychain \"{}\": {why}", path.display()),
                 );
                 Ok(())
             }
@@ -4320,6 +4323,50 @@ pub(crate) mod tests {
     fn with_unread_key(leaf: &Party, root: &Party, label: &str) -> (tempfile::TempDir, PathBuf) {
         let key = leaf.key.serialize_pem().replace("PRIVATE KEY", label);
         write_temp((leaf.cert.pem() + &key + &root.cert.pem()).as_bytes())
+    }
+
+    /// Whoever reads an error can copy the path out of it: a backslash, of which
+    /// Windows' paths are full, stands there once.
+    #[test]
+    fn an_error_shows_the_path_as_it_was_given() {
+        let given = r"C:\Users\ioc\keychain.p12";
+        let path = || PathBuf::from(given);
+        let source = || std::io::Error::other("why");
+        let reason = || "why".to_string();
+        for error in [
+            TlsConfigError::Io {
+                path: path(),
+                source: source(),
+            },
+            TlsConfigError::Pem {
+                path: path(),
+                source: source(),
+            },
+            TlsConfigError::NoCert(path()),
+            TlsConfigError::NoKey(path()),
+            TlsConfigError::Pkcs12 {
+                path: path(),
+                reason: reason(),
+            },
+            TlsConfigError::Pkcs12Disabled(path()),
+            TlsConfigError::LeafIsCa(path()),
+            TlsConfigError::LeafEkuForbidsRole {
+                path: path(),
+                role: "SSL Client",
+            },
+            TlsConfigError::LeafInvalid {
+                path: path(),
+                reason: reason(),
+            },
+            TlsConfigError::OutOfDate {
+                variable: "EPICS_PVA_TLS_KEYCHAIN",
+                path: path(),
+                reason: reason(),
+            },
+        ] {
+            let shown = error.to_string();
+            assert!(shown.contains(&format!("\"{given}\"")), "{shown}");
+        }
     }
 
     #[test]

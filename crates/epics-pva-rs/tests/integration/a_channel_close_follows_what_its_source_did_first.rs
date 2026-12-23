@@ -560,7 +560,8 @@ impl Case {
                 monitor.try_send(value(2.0).into()).expect("post");
                 script.policy(&held, READ_REVOKED);
                 let monitor = held.monitor.as_ref().expect("monitor");
-                monitor.try_send(value(3.0).into()).expect("post");
+                // The revocation may have ended the op by now.
+                let _ = monitor.try_send(value(3.0).into());
             }
             Case::FinishThenClose | Case::FinishThenInvalidate => drop(held.monitor.take()),
             Case::PutThenClose | Case::PutThenCancel => {

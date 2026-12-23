@@ -38,6 +38,8 @@ $(P)
 $(P)saveData_status
 [message]
 $(P)saveData_message
+[fullPathName]
+$(P)saveData_fullPathName
 [counter]
 $(P)saveData_scanNumber
 [fileSystem]
@@ -84,7 +86,8 @@ async fn put(db: &PvDatabase, record: &str, field: &str, value: EpicsValue) {
         .unwrap();
 }
 
-/// Data goes to `dir` from here on.
+/// Data goes to `dir` from here on. The status alone may be 1 before it does:
+/// root may write to `/`, the directory of an empty name.
 async fn save_to(db: &PvDatabase, dir: &Path) {
     let name = dir.to_str().unwrap();
     put(
@@ -94,13 +97,21 @@ async fn save_to(db: &PvDatabase, dir: &Path) {
         EpicsValue::CharArray(name.as_bytes().to_vec().into()),
     )
     .await;
+    let path = format!("{name}/");
+    until("saveData takes the directory", || {
+        text(db, "saveData_fullPathName") == path && text(db, "saveData_status") == "1"
+    })
+    .await;
 }
 
-/// A whole scan; saveData takes its end before the next one starts.
+/// A whole scan. Its end sets `AWAIT`, which saveData clears once it is done
+/// with the scan's file.
 async fn scan(db: &PvDatabase) {
     put(db, "scan1", "EXSC", EpicsValue::Short(1)).await;
-    until("the scan ends", || {
-        text(db, "scan1.DATA") == "1" && text(db, "scan1.BUSY") == "0"
+    until("saveData is done with the scan", || {
+        ["scan1.EXSC", "scan1.BUSY", "scan1.AWAIT"]
+            .iter()
+            .all(|field| text(db, field) == "0")
     })
     .await;
 }
@@ -153,29 +164,19 @@ async fn scans_are_saved_after_a_failed_write_nobody_can_read_of() {
     }
 
     save_to(&db, &lost).await;
-    until("saveData takes the directory", || {
-        text(&db, "saveData_status") == "1"
-    })
-    .await;
     drop(console);
     std::fs::remove_dir(&lost).unwrap();
     scan(&db).await;
-    until("the write fails", || text(&db, "saveData_status") == "3").await;
+    assert_eq!(text(&db, "saveData_status"), "3", "the write failed");
 
     save_to(&db, &kept).await;
-    until("saveData takes the good directory", || {
-        text(&db, "saveData_status") == "1"
-    })
-    .await;
     scan(&db).await;
-    let saved = || std::fs::read_dir(&kept).unwrap().count();
-    until("a later scan is saved", || saved() == 1).await;
-    until("the scan is written", || {
-        text(&db, "saveData_status") == "1"
-    })
-    .await;
-    let file = std::fs::read_dir(&kept).unwrap().next().unwrap().unwrap();
-    let bytes = std::fs::read(file.path()).unwrap();
+    let saved: Vec<_> = std::fs::read_dir(&kept)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .collect();
+    assert_eq!(saved.len(), 1, "a later scan is saved: {saved:?}");
+    let bytes = std::fs::read(&saved[0]).unwrap();
     let first = b"first of them";
     assert!(
         bytes.windows(first.len()).any(|w| w == first),

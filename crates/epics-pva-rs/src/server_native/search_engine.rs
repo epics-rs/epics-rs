@@ -22,8 +22,6 @@
 //! Nothing here names a socket type, a runtime, or an address enumerator.
 
 use std::io::{self, Cursor};
-#[cfg(target_os = "linux")]
-use std::net::SocketAddrV4;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
@@ -36,7 +34,9 @@ use crate::proto::PvaHeader;
 use crate::proto::{ByteOrder, ip_to_bytes};
 
 use super::search::{Claims, SearchRequest, build_search_response_proto, parse_search_request};
-use crate::udp_collector::{Dests, Family, Group, SearchListener, UdpManager};
+use crate::udp_collector::{
+    Asked, Dest, Family, Listened, McastGroup, SearchListener, Takes, UdpManager,
+};
 use epics_base_rs::runtime::task::Reactor;
 /// Generate a 12-byte server GUID from the platform's entropy source.
 ///
@@ -255,76 +255,125 @@ pub(crate) fn filter_inbound(peer: SocketAddr, ignore_addrs: &[(IpAddr, u16)]) -
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct SearchReply {
     pub(crate) dest: SocketAddr,
-    /// The address to send from; `None` lets the OS route, as for a SEARCH
-    /// forwarded under a wildcard ORIGIN_TAG, which names no interface.
-    pub(crate) iface_hint: Option<Ipv4Addr>,
     pub(crate) bytes: Vec<u8>,
 }
 
-/// The source a [`SearchReply`] leaves with: `iface_hint` when the
-/// decode named one (`udp_collector.cpp:514-518` pins a tagged SEARCH's
-/// reply to the tag's address). The one wildcard collector has no per-NIC
-/// socket to pin with, so the source goes in an `IP_PKTINFO` control message
-/// ([`send_from_v4`]).
-///
-/// Only Linux does this. Elsewhere the OS picks the source from the route to
-/// `dest`, which differs from the hint only for a multi-homed host replying
-/// to a peer that its routing table reaches through another NIC.
-#[cfg(target_os = "linux")]
-pub(crate) fn reply_pin(
-    dest: SocketAddr,
-    iface_hint: Option<Ipv4Addr>,
-) -> Option<(SocketAddrV4, Ipv4Addr)> {
-    match (iface_hint, dest) {
-        (Some(src), SocketAddr::V4(dest)) => Some((dest, src)),
-        _ => None,
+/// Where a SEARCH reply leaves from, pvxs `replySrc` and `srcIface`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ReplyFrom {
+    /// The first of these the host still has. An unspecified one leaves the
+    /// choice to the routing table.
+    pub(crate) ips: Vec<IpAddr>,
+    /// 0 for the interface the routing table picks, as for every v4 reply,
+    /// where pvxs names one: Linux takes a v4 peer with no route through it
+    /// as on-link there, and the reply is lost without an error.
+    pub(crate) ifindex: u32,
+}
+
+#[cfg(test)]
+impl From<Ipv4Addr> for ReplyFrom {
+    fn from(ip: Ipv4Addr) -> Self {
+        Self {
+            ips: vec![ip.into()],
+            ifindex: 0,
+        }
     }
 }
 
+impl ReplyFrom {
+    /// `ip` as a reply from here reaches it: a link-local address is one of
+    /// this interface's.
+    fn reach(&self, ip: IpAddr, port: u16) -> SocketAddr {
+        let mut addr = SocketAddr::new(ip, port);
+        if let SocketAddr::V6(v6) = &mut addr
+            && v6.ip().is_unicast_link_local()
+        {
+            v6.set_scope_id(self.ifindex);
+        }
+        addr
+    }
+}
+
+/// Send `bytes` to `dest` from `src` on interface `ifindex`, named in an
+/// `IP_PKTINFO` or `IPV6_PKTINFO` control message as pvxs's `sendtox` does:
+/// the one wildcard collector has no per-interface socket to send from.
+///
+/// Only Linux does this. Elsewhere the OS picks the source from the route to
+/// `dest`, which differs only for a multi-homed host replying to a peer that
+/// its routing table reaches through another interface.
 #[cfg(target_os = "linux")]
-pub(crate) fn send_from_v4<S: std::os::fd::AsFd>(
+pub(crate) fn send_from<S: std::os::fd::AsFd>(
     socket: &S,
     bytes: &[u8],
-    dest: SocketAddrV4,
-    src: Ipv4Addr,
+    dest: SocketAddr,
+    src: IpAddr,
+    ifindex: u32,
+) -> io::Result<usize> {
+    match src {
+        IpAddr::V4(src) => send_with(
+            socket,
+            bytes,
+            dest,
+            (libc::IPPROTO_IP, libc::IP_PKTINFO),
+            libc::in_pktinfo {
+                ipi_ifindex: ifindex as libc::c_int,
+                ipi_spec_dst: libc::in_addr {
+                    s_addr: u32::from(src).to_be(),
+                },
+                ipi_addr: libc::in_addr { s_addr: 0 },
+            },
+        ),
+        IpAddr::V6(src) => send_with(
+            socket,
+            bytes,
+            dest,
+            (libc::IPPROTO_IPV6, libc::IPV6_PKTINFO),
+            libc::in6_pktinfo {
+                ipi6_addr: libc::in6_addr {
+                    s6_addr: src.octets(),
+                },
+                ipi6_ifindex: ifindex,
+            },
+        ),
+    }
+}
+
+/// `sendmsg` with one control message, `info` under its `(level, type)`.
+#[cfg(target_os = "linux")]
+fn send_with<S: std::os::fd::AsFd, T: Copy>(
+    socket: &S,
+    bytes: &[u8],
+    dest: SocketAddr,
+    (level, kind): (libc::c_int, libc::c_int),
+    info: T,
 ) -> io::Result<usize> {
     use std::mem::{size_of, zeroed};
     use std::os::fd::AsRawFd;
 
+    let addr = socket2::SockAddr::from(dest);
     // SAFETY: every pointer handed to `sendmsg` points at a local that
-    // outlives the call, and `cmsg_space` is the `CMSG_SPACE` of the one
-    // `in_pktinfo` this fills.
+    // outlives the call, and `cmsg_space` is the `CMSG_SPACE` of the one `T`
+    // this fills, written unaligned because `CMSG_DATA` promises none.
     unsafe {
-        let mut addr: libc::sockaddr_in = zeroed();
-        addr.sin_family = libc::AF_INET as libc::sa_family_t;
-        addr.sin_port = dest.port().to_be();
-        addr.sin_addr.s_addr = u32::from(*dest.ip()).to_be();
         let mut iov = libc::iovec {
             iov_base: bytes.as_ptr() as *mut libc::c_void,
             iov_len: bytes.len(),
         };
-        let cmsg_space = libc::CMSG_SPACE(size_of::<libc::in_pktinfo>() as u32) as usize;
+        let cmsg_space = libc::CMSG_SPACE(size_of::<T>() as u32) as usize;
         // u64 elements give the control buffer the alignment `cmsghdr` needs.
         let mut control = vec![0u64; cmsg_space.div_ceil(size_of::<u64>())];
         let mut msg: libc::msghdr = zeroed();
-        msg.msg_name = &mut addr as *mut _ as *mut libc::c_void;
-        msg.msg_namelen = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        msg.msg_name = addr.as_ptr() as *mut libc::c_void;
+        msg.msg_namelen = addr.len();
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = cmsg_space as _;
         let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        (*cmsg).cmsg_level = libc::IPPROTO_IP;
-        (*cmsg).cmsg_type = libc::IP_PKTINFO;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<libc::in_pktinfo>() as u32) as _;
-        let info = libc::in_pktinfo {
-            ipi_ifindex: 0,
-            ipi_spec_dst: libc::in_addr {
-                s_addr: u32::from(src).to_be(),
-            },
-            ipi_addr: libc::in_addr { s_addr: 0 },
-        };
-        std::ptr::write(libc::CMSG_DATA(cmsg) as *mut libc::in_pktinfo, info);
+        (*cmsg).cmsg_level = level;
+        (*cmsg).cmsg_type = kind;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(size_of::<T>() as u32) as _;
+        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg) as *mut T, info);
         let n = libc::sendmsg(socket.as_fd().as_raw_fd(), &msg, libc::MSG_DONTWAIT);
         if n < 0 {
             Err(io::Error::last_os_error())
@@ -447,25 +496,20 @@ pub(crate) fn answer_search(
         ignore_addrs,
         &search.frame,
         search.src,
-        search.reply_from,
+        &search.reply_from,
         search.origin,
     );
-    for SearchReply {
-        dest,
-        iface_hint,
-        bytes,
-    } in replies
-    {
-        if let Err(e) = listener.reply(&bytes, dest, iface_hint) {
-            debug!(%dest, ?iface_hint, "SEARCH reply: {e}");
+    for SearchReply { dest, bytes } in replies {
+        if let Err(e) = listener.reply(&bytes, dest, &search.reply_from) {
+            debug!(%dest, from = ?search.reply_from, "SEARCH reply: {e}");
         }
     }
 }
 
 /// Process one SEARCH datagram: drain it for chained PVA messages (pvxs
 /// `udp_collector.cpp::process_one` L329) and reply to each SEARCH that
-/// matches a hosted PV. Replies leave from `reply_iface_ip` (with OS
-/// fallback), to the SEARCH payload's announced reply addr when present.
+/// matches a hosted PV. Replies leave from `reply_from`, to the SEARCH
+/// payload's announced reply addr when present.
 ///
 /// **I/O-free.** It decides *what* to send and returns it; the caller owns
 /// the socket and performs the sends ([`answer_search`]), so every driver
@@ -491,7 +535,7 @@ pub(crate) fn process_search_datagram(
     ignore_addrs: &[(IpAddr, u16)],
     frame: &[u8],
     udp_src: SocketAddr,
-    reply_iface_ip: Ipv4Addr,
+    reply_from: &ReplyFrom,
     origin: Origin,
 ) -> Vec<SearchReply> {
     let mut out_dgs: Vec<SearchReply> = Vec::new();
@@ -519,7 +563,7 @@ pub(crate) fn process_search_datagram(
                 // sentinel arrives via ORIGIN_TAG (the forwarder is
                 // not the original requester).
                 let reply_dest = match req.reply_addr {
-                    Some(ip) => SocketAddr::new(ip, req.reply_port),
+                    Some(ip) => reply_from.reach(ip, req.reply_port),
                     None => {
                         // Any forwarded origin (tagged ORIGIN_TAG or
                         // untagged local forward) cannot reply to the
@@ -539,10 +583,13 @@ pub(crate) fn process_search_datagram(
                             // out, as they were already sent before.
                             return out_dgs;
                         }
-                        // Direct origin: keep the UDP source's IP
-                        // but use the announced reply port (pvxs
+                        // Direct origin: keep the UDP source, a
+                        // link-local one's interface with it, but use the
+                        // announced reply port (pvxs
                         // `replyDest.setPort(port)`).
-                        SocketAddr::new(udp_src.ip(), req.reply_port)
+                        let mut sender = udp_src;
+                        sender.set_port(req.reply_port);
+                        sender
                     }
                 };
 
@@ -572,21 +619,8 @@ pub(crate) fn process_search_datagram(
                             req.byte_order,
                             transport.protocol,
                         );
-                        // `reply_iface_ip = UNSPECIFIED` is the sentinel
-                        // we set on FromOriginTag packets whose peeled
-                        // origDest was the all-zeros isAny() — there's no
-                        // useful NIC pin so go straight to OS routing
-                        // instead of paying the AddrNotAvailable round-trip.
-                        // Resolved to `None` here so the field the caller reads
-                        // means one thing: a NIC to send from.
-                        let iface_hint = if reply_iface_ip.is_unspecified() {
-                            None
-                        } else {
-                            Some(reply_iface_ip)
-                        };
                         out_dgs.push(SearchReply {
                             dest: reply_dest,
-                            iface_hint,
                             bytes: resp,
                         });
                     }
@@ -776,6 +810,7 @@ pub(crate) fn classify_loopback_datagram<'a>(
 /// the interface it arrived on, which is what makes a SEARCH `Forwarding`.
 /// The unicast flag plays no part in that, in pvxs or here.
 #[cfg(not(epics_embedded_target))]
+#[derive(Default)]
 pub(crate) struct IfaceRoutes {
     by_index: std::collections::HashMap<u32, IfaceAddrs>,
 }
@@ -786,7 +821,8 @@ pub(crate) struct IfaceRoutes {
 pub(crate) enum DestClass {
     /// An address of the arrival interface, pvxs `Forwarding`.
     Unicast(Ipv4Addr),
-    /// A broadcast or group, pvxs `Broadcast`: answered from this address.
+    /// A broadcast or group, pvxs `Broadcast`: answered from this address by
+    /// a server that listens on it.
     Broadcast(Ipv4Addr),
 }
 
@@ -855,77 +891,6 @@ impl IfaceRoutes {
     }
 }
 
-/// The multicast memberships a UDP collector takes, server and client alike:
-/// pvxs `addGroups` (`config.cpp:310-335`) resolved by
-/// `SockEndpoint::resolve` (`:88-120`).
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct McastJoins {
-    /// `(group, interface address)`; `0.0.0.0` where pvxs joins on
-    /// `INADDR_ANY`.
-    pub(crate) v4: Vec<(Ipv4Addr, Ipv4Addr)>,
-    /// `(group, interface index)`; 0 where pvxs's `index_of` finds none
-    /// (`evhelper.cpp:852-858`).
-    pub(crate) v6: Vec<(Ipv6Addr, u32)>,
-}
-
-impl McastJoins {
-    /// The multicast entries of `listed` as given, then under `expand` those
-    /// of `dests`, one per `all_external` interface when an entry names none
-    /// — the server's interfaces and `auto_beacon` beacon destinations, or
-    /// the client's interfaces and `autoAddrList` address list (`:517`,
-    /// `:642`). An `@iface` joins on what `ifmap` resolves it to, the
-    /// wildcard when nothing.
-    pub(crate) fn new(
-        listed: &[crate::config::Endpoint],
-        dests: &[crate::config::Endpoint],
-        expand: bool,
-        ifmap: &crate::config::IfaceMap,
-    ) -> Self {
-        let mut out = Self::default();
-        let external = ifmap.external();
-        let mut push = |ep: &crate::config::Endpoint, wildcard: &[(Ipv4Addr, u32)]| match (
-            ep.addr,
-            ep.iface.is_some(),
-        ) {
-            (SocketAddr::V4(g), true) => out.v4.push((*g.ip(), ep.mcast_iface_v4(ifmap))),
-            (SocketAddr::V4(g), false) => {
-                out.v4.extend(wildcard.iter().map(|&(ip, _)| (*g.ip(), ip)))
-            }
-            (SocketAddr::V6(g), true) => out.v6.push((*g.ip(), ep.mcast_iface_v6(ifmap))),
-            (SocketAddr::V6(g), false) => out
-                .v6
-                .extend(wildcard.iter().map(|&(_, index)| (*g.ip(), index))),
-        };
-        // A listed entry without `@iface` is one `INADDR_ANY` / index-0 join.
-        let any = [(Ipv4Addr::UNSPECIFIED, 0)];
-        for ep in listed.iter().filter(|ep| ep.addr.ip().is_multicast()) {
-            push(ep, &any);
-        }
-        if expand {
-            for ep in dests.iter().filter(|ep| ep.addr.ip().is_multicast()) {
-                push(ep, &external);
-            }
-        }
-        // pvxs keys collector memberships by value (`mcast_grps`).
-        let mut seen = std::collections::HashSet::new();
-        out.v4.retain(|g| seen.insert(*g));
-        let mut seen = std::collections::HashSet::new();
-        out.v6.retain(|g| seen.insert(*g));
-        out
-    }
-
-    /// [`Self::new`] against this host's interfaces, for the client's
-    /// collector.
-    #[cfg(feature = "client")]
-    pub(crate) fn resolve(
-        listed: &[crate::config::Endpoint],
-        dests: &[crate::config::Endpoint],
-        expand: bool,
-    ) -> Self {
-        Self::new(listed, dests, expand, &crate::config::IfaceMap::current())
-    }
-}
-
 /// The server's interface list after pvxs `server::Config::expand`
 /// (`config.cpp:488-523`), the one source every bind, listener, group join
 /// and beacon fan-out reads.
@@ -935,14 +900,9 @@ pub(crate) struct ServerInterfaces {
     /// entry — its `@iface` address, else the wildcard of its family
     /// (`:497-509`). Empty is the unconfigured default, pvxs's `0.0.0.0`.
     pub(crate) addrs: Vec<SocketAddr>,
-    /// `(group, interface)` to join: the listed multicast entries, then
-    /// under `auto_beacon` the multicast beacon destinations (`addGroups`,
-    /// `:310-335`). The interface is `0.0.0.0` where pvxs joins on
-    /// `INADDR_ANY` (`SockEndpoint::resolve`, `:88-120`).
-    pub(crate) groups: Vec<(Ipv4Addr, Ipv4Addr)>,
-    /// The v6 groups the same way, joined on an interface index, 0 where
-    /// pvxs's `index_of` finds none (`evhelper.cpp:852-858`).
-    pub(crate) groups_v6: Vec<(Ipv6Addr, u32)>,
+    /// The groups to join: the listed ones, then under `auto_beacon` the
+    /// multicast beacon destinations.
+    pub(crate) groups: Vec<McastGroup>,
 }
 
 impl ServerInterfaces {
@@ -970,11 +930,9 @@ impl ServerInterfaces {
         auto_beacon: bool,
         ifmap: &crate::config::IfaceMap,
     ) -> io::Result<Self> {
-        let McastJoins { v4, v6 } = McastJoins::new(interfaces, beacon_dests, auto_beacon, ifmap);
         let mut out = Self {
-            groups: v4,
-            groups_v6: v6,
-            ..Self::default()
+            addrs: Vec::new(),
+            groups: McastGroup::asked(interfaces, beacon_dests, auto_beacon),
         };
         let mut derived = Vec::new();
         for ep in interfaces {
@@ -1019,34 +977,36 @@ impl ServerInterfaces {
     /// unconfigured default's `0.0.0.0` or a v4 group
     /// (`UDPManager::onSearch` per entry, `server.cpp:411-437`).
     pub(crate) fn has_v4(&self) -> bool {
-        self.addrs.is_empty() || !self.v4().is_empty() || !self.groups.is_empty()
+        self.addrs.is_empty()
+            || !self.v4().is_empty()
+            || self.groups.iter().any(|g| g.group.is_ipv4())
     }
 
     /// pvxs `isAny` (`server.cpp:413-418`): the default or a v4 wildcard
     /// entry, so the v4 search listener takes every destination.
-    #[cfg(not(epics_embedded_target))]
     pub(crate) fn any(&self) -> bool {
         self.addrs.is_empty() || self.v4().contains(&Ipv4Addr::UNSPECIFIED)
     }
 
-    /// What pvxs's listeners on the v4 collector take (`server.cpp:411-437`):
-    /// everything under [`Self::any`], else each listed address, its
-    /// broadcasts on `ifaces`, and each joined group.
-    #[cfg(not(epics_embedded_target))]
-    pub(crate) fn v4_dests(&self, ifaces: &[epics_base_rs::net::IfaceInfo]) -> Dests {
-        if self.any() {
-            return Dests::Any;
+    /// Where its TCP listeners are: a wildcard entry of either family makes
+    /// one of both ([`super::serv_iface::tcp_bind_addresses`]).
+    fn listened(&self) -> Listened {
+        if self.addrs.is_empty() || self.addrs.iter().any(|a| a.ip().is_unspecified()) {
+            return Listened::Any;
         }
-        let listed = self.v4();
-        let mut dests: Vec<IpAddr> = listed.iter().map(|&a| a.into()).collect();
-        dests.extend(
-            ifaces
-                .iter()
-                .filter(|i| listed.contains(&i.ip))
-                .filter_map(|i| i.broadcast.map(IpAddr::V4)),
-        );
-        dests.extend(self.groups.iter().map(|&(group, _)| IpAddr::V4(group)));
-        Dests::Only(dests)
+        Listened::only(&self.addrs)
+    }
+
+    /// What pvxs's listeners on the v4 collector take (`server.cpp:411-437`):
+    /// everything under [`Self::any`], else each listed address, the
+    /// broadcasts of its network, and each joined group.
+    pub(crate) fn v4_dests(&self) -> Takes {
+        if self.any() {
+            return Takes::Any;
+        }
+        let listed = self.v4().into_iter().map(Asked::Nic);
+        let groups = self.groups.iter().filter(|g| g.group.is_ipv4());
+        Takes::Only(listed.chain(groups.cloned().map(Asked::Group)).collect())
     }
 
     /// What pvxs's listeners on its `[::]` collector take, `None` when no
@@ -1054,49 +1014,31 @@ impl ServerInterfaces {
     /// defaults `IPV6_V6ONLY` off (`udp_collector.cpp:124-151`) yet answers
     /// no v4 sender, its reply going from a v6 address (`:299-313`); this one
     /// is v6-only (see [`epics_base_rs::net::search_udp::CollectorUdpSocket`]).
-    pub(crate) fn v6(&self) -> Option<Dests> {
-        let v6: Vec<Ipv6Addr> = self
-            .addrs
-            .iter()
-            .filter_map(|a| match a.ip() {
-                IpAddr::V6(v6) => Some(v6),
-                IpAddr::V4(_) => None,
-            })
+    pub(crate) fn v6(&self) -> Option<Takes> {
+        let v6 = self.addrs.iter().filter(|a| a.is_ipv6());
+        let listed: Vec<Dest> = v6.map(|a| Dest::of(*a)).collect();
+        if listed.iter().any(|d| d.ip.is_unspecified()) {
+            return Some(Takes::Any);
+        }
+        let groups = self.groups.iter().filter(|g| g.group.is_ipv6());
+        let takes: Vec<Asked> = listed
+            .into_iter()
+            .map(|dest| Asked::Addr(dest.into()))
+            .chain(groups.cloned().map(Asked::Group))
             .collect();
-        if v6.is_empty() && self.groups_v6.is_empty() {
-            return None;
-        }
-        if v6.contains(&Ipv6Addr::UNSPECIFIED) {
-            return Some(Dests::Any);
-        }
-        Some(Dests::Only(
-            v6.into_iter()
-                .chain(self.groups_v6.iter().map(|&(g, _)| g))
-                .map(IpAddr::V6)
-                .collect(),
-        ))
+        (!takes.is_empty()).then_some(Takes::Only(takes))
     }
 
     /// pvxs's v4 search listeners on `manager`'s collector on `port`, its
     /// groups joined.
     pub(crate) fn listen_v4(&self, manager: &UdpManager, port: u16) -> io::Result<SearchListener> {
-        #[cfg(not(epics_embedded_target))]
-        let dests = self.v4_dests(&epics_base_rs::net::IfaceMap::new()?.all());
-        #[cfg(epics_embedded_target)]
-        let dests = Dests::Any;
-        manager.on_search(Family::V4, port, dests, &self.joins())
-    }
-
-    fn joins(&self) -> Vec<Group> {
-        let v4 = self
-            .groups
-            .iter()
-            .map(|&(group, iface)| Group::V4 { group, iface });
-        let v6 = self
-            .groups_v6
-            .iter()
-            .map(|&(group, index)| Group::V6 { group, index });
-        v4.chain(v6).collect()
+        // A build that reads no destination has none to choose by.
+        let dests = if cfg!(epics_embedded_target) {
+            Takes::Any
+        } else {
+            self.v4_dests()
+        };
+        manager.on_search_of(Family::V4, port, dests, &self.groups, self.listened())
     }
 
     /// pvxs's search listeners for these interfaces (`server.cpp:411-438`),
@@ -1110,11 +1052,11 @@ impl ServerInterfaces {
     /// pair and asks the kernel again; pvxs does not retry.
     pub(crate) fn listen(&self, manager: &UdpManager, port: u16) -> io::Result<SearchListeners> {
         const EPHEMERAL_TRIES: usize = 32;
-        let joins = self.joins();
         let v6 = self.v6();
         if !self.has_v4() {
             let dests = v6.ok_or_else(|| io::Error::other("no search interface to bind"))?;
-            let v6 = manager.on_search(Family::V6, port, dests, &joins)?;
+            let v6 =
+                manager.on_search_of(Family::V6, port, dests, &self.groups, self.listened())?;
             return Ok(SearchListeners {
                 port: v6.port(),
                 v4: None,
@@ -1134,7 +1076,7 @@ impl ServerInterfaces {
             };
             #[cfg(test)]
             BEFORE_V6_BIND.with_borrow_mut(|hook| hook.as_mut().map(|h| h(bound)));
-            match manager.on_search(Family::V6, bound, dests, &joins) {
+            match manager.on_search_of(Family::V6, bound, dests, &self.groups, self.listened()) {
                 Ok(v6) => {
                     return Ok(SearchListeners {
                         v4: Some(v4),
@@ -1212,7 +1154,7 @@ mod tests {
                 &[],
                 &wire,
                 "127.0.0.1:5076".parse().unwrap(),
-                Ipv4Addr::LOCALHOST,
+                &Ipv4Addr::LOCALHOST.into(),
                 Origin::Direct,
             );
             assert!(out.is_empty(), "length {len:#x}");
@@ -1536,8 +1478,7 @@ mod tests {
             got,
             ServerInterfaces {
                 addrs: vec![SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))],
-                groups: vec![(group, Ipv4Addr::UNSPECIFIED)],
-                groups_v6: Vec::new(),
+                groups: vec![asked(group, None)],
             }
         );
         assert!(got.any());
@@ -1558,40 +1499,25 @@ mod tests {
                     SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
                     SocketAddr::from((nic, 0)),
                 ],
-                groups: vec![(group, nic)],
-                groups_v6: Vec::new(),
+                groups: vec![asked(group, Some("n0"))],
             }
         );
         assert!(!got.any());
-        let bcast = Ipv4Addr::new(10, 9, 0, 255);
-        let d0 = epics_base_rs::net::IfaceInfo {
-            index: 2,
-            name: "d0".into(),
-            ip: nic,
-            netmask: Ipv4Addr::new(255, 255, 255, 0),
-            broadcast: Some(bcast),
-            up_non_loopback: true,
-        };
         assert_eq!(
-            got.v4_dests(&[d0]),
-            Dests::Only(
-                [Ipv4Addr::LOCALHOST, nic, bcast, group]
-                    .map(IpAddr::V4)
-                    .to_vec()
-            )
+            got.v4_dests(),
+            Takes::Only(vec![
+                Asked::Nic(Ipv4Addr::LOCALHOST),
+                Asked::Nic(nic),
+                Asked::Group(asked(group, Some("n0"))),
+            ])
         );
     }
 
-    /// `addGroups` (`config.cpp:310-335`) runs only under `auto_beacon`, and
-    /// a modifier-less beacon group is joined on every external NIC.
+    /// `addGroups` (`config.cpp:310-335`) runs only under `auto_beacon`.
     #[cfg(not(epics_embedded_target))]
     #[test]
     fn beacon_groups_join_only_under_auto_beacon() {
-        let nics = [
-            (Ipv4Addr::new(10, 9, 0, 1), 2),
-            (Ipv4Addr::new(10, 8, 0, 1), 3),
-        ];
-        let map = IfaceMap::of_v4(&nics);
+        let map = IfaceMap::default();
         let dests = [crate::config::Endpoint::parse("224.0.7.7", 5076).unwrap()];
         let group = Ipv4Addr::new(224, 0, 7, 7);
         assert!(
@@ -1601,53 +1527,36 @@ mod tests {
                 .is_empty()
         );
         let got = ServerInterfaces::new(&[], &dests, true, &map).unwrap();
-        assert_eq!(got.groups, vec![(group, nics[0].0), (group, nics[1].0)]);
+        assert_eq!(got.groups, vec![asked(group, None)]);
         assert!(got.addrs.is_empty() && got.any());
     }
 
-    /// The client's joins, pvxs `Config::expand` (`config.cpp:640-643`):
+    /// The client's groups, pvxs `Config::expand` (`config.cpp:640-643`):
     /// listed interface groups always, address-list groups only under
-    /// `autoAddrList`, a modifier-less one on every external interface in
-    /// both families, an `@iface` one there alone; unicast joins nothing.
-    #[cfg(not(epics_embedded_target))]
+    /// `autoAddrList`; unicast joins nothing.
     #[test]
     fn address_list_groups_join_only_under_auto_addr_list() {
-        let nics = [
-            (Ipv4Addr::LOCALHOST, 1),
-            (Ipv4Addr::new(10, 9, 0, 1), 2),
-            (Ipv4Addr::UNSPECIFIED, 3),
-        ];
-        let map = IfaceMap::of_v4(&nics);
         let addr_list = intf(&["224.0.2.3", "239.1.1.1@n0", "ff02::42", "10.0.0.7"]);
         let listed = intf(&["224.0.9.9", "10.9.0.1"]);
-        let (g, e, l) = (
-            Ipv4Addr::new(224, 0, 2, 3),
-            Ipv4Addr::new(239, 1, 1, 1),
-            Ipv4Addr::new(224, 0, 9, 9),
-        );
-        let v6: Ipv6Addr = "ff02::42".parse().unwrap();
-        let off = McastJoins::new(&listed, &addr_list, false, &map);
+        let l = asked(Ipv4Addr::new(224, 0, 9, 9), None);
+        let without = McastGroup::asked(&listed, &addr_list, false);
+        assert_eq!(without, std::slice::from_ref(&l));
         assert_eq!(
-            off,
-            McastJoins {
-                v4: vec![(l, Ipv4Addr::UNSPECIFIED)],
-                v6: Vec::new(),
-            }
+            McastGroup::asked(&listed, &addr_list, true),
+            [
+                l,
+                asked(Ipv4Addr::new(224, 0, 2, 3), None),
+                asked(Ipv4Addr::new(239, 1, 1, 1), Some("n0")),
+                asked("ff02::42".parse::<Ipv6Addr>().unwrap(), None),
+            ]
         );
-        let on = McastJoins::new(&listed, &addr_list, true, &map);
-        assert_eq!(
-            on,
-            McastJoins {
-                v4: vec![
-                    (l, Ipv4Addr::UNSPECIFIED),
-                    (g, nics[0].0),
-                    (g, nics[1].0),
-                    (g, nics[2].0),
-                    (e, Ipv4Addr::LOCALHOST),
-                ],
-                v6: vec![(v6, 1), (v6, 2), (v6, 3)],
-            }
-        );
+    }
+
+    fn asked(group: impl Into<IpAddr>, iface: Option<&str>) -> McastGroup {
+        McastGroup {
+            group: group.into(),
+            iface: iface.map(String::from),
+        }
     }
 
     fn intf(list: &[&str]) -> Vec<crate::config::Endpoint> {
@@ -1668,11 +1577,12 @@ mod tests {
         } else {
             Vec::new()
         };
-        let only = |dest: Ipv6Addr| Some(Dests::Only(vec![IpAddr::V6(dest)]));
-        let cases: [(&[&str], bool, bool, Option<Dests>, Vec<Ipv4Addr>); 5] = [
+        let only =
+            |dest: Ipv6Addr| Some(Takes::Only(vec![Asked::Addr(Dest::anywhere(dest).into())]));
+        let cases: [(&[&str], bool, bool, Option<Takes>, Vec<Ipv4Addr>); 5] = [
             (&[], true, true, None, vec![any]),
             (&["127.0.0.1"], true, false, None, vec![Ipv4Addr::LOCALHOST]),
-            (&["[::]"], false, false, Some(Dests::Any), linux_any.clone()),
+            (&["[::]"], false, false, Some(Takes::Any), linux_any.clone()),
             (
                 &["::1"],
                 false,
@@ -1684,7 +1594,7 @@ mod tests {
                 &["0.0.0.0", "[::]"],
                 true,
                 true,
-                Some(Dests::Any),
+                Some(Takes::Any),
                 [vec![any], linux_any].concat(),
             ),
         ];
@@ -1697,34 +1607,45 @@ mod tests {
         }
     }
 
-    /// A v6 group entry joins on its `@iface` index, else 0, and adds the
-    /// iface's address or the v6 wildcard (`config.cpp:497-509`); a v6
-    /// beacon group joins on every external NIC under `auto_beacon`
-    /// (`addGroups`).
+    #[test]
+    fn a_v6_address_or_group_is_listened_for_on_its_interface() {
+        let ip: Ipv6Addr = "fe80::1".parse().unwrap();
+        let group: Ipv6Addr = "ff02::42".parse().unwrap();
+        let groups = [asked(group, Some("n0")), asked(group, None)];
+        let got = ServerInterfaces {
+            addrs: vec![std::net::SocketAddrV6::new(ip, 0, 0, 3).into()],
+            groups: groups.to_vec(),
+        };
+        let at = Dest {
+            ip: ip.into(),
+            ifindex: 3,
+        };
+        let listed = Asked::Addr(at.into());
+        let [named, any] = groups.map(Asked::Group);
+        assert_eq!(got.v6(), Some(Takes::Only(vec![listed, named, any])));
+    }
+
+    /// A v6 group entry adds its `@iface`'s address, else the v6 wildcard
+    /// (`config.cpp:497-509`); a v6 beacon group adds none.
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_v6_group_joins_on_its_interface_index() {
+    fn a_v6_group_adds_the_address_of_its_interface() {
         let group: Ipv6Addr = "ff02::42:1".parse().unwrap();
         let host = IfaceMap::current();
         let got = ServerInterfaces::new(&intf(&["[ff02::42:1]@lo"]), &[], false, &host).unwrap();
         assert_eq!(got.addrs, vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))]);
-        assert_eq!(got.groups_v6, vec![(group, host.index_of("lo"))]);
-        assert_ne!(host.index_of("lo"), 0);
+        assert_eq!(got.groups, vec![asked(group, Some("lo"))]);
         let got = ServerInterfaces::new(&intf(&["[ff02::42:1]"]), &[], false, &host).unwrap();
         assert_eq!(
             got.addrs,
             vec![SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0))]
         );
-        assert_eq!(got.groups_v6, vec![(group, 0)]);
+        assert_eq!(got.groups, vec![asked(group, None)]);
         assert!(!got.has_v4());
         let dests = intf(&["[ff02::42:1]"]);
-        let nics = [
-            (Ipv4Addr::new(10, 9, 0, 1), 2),
-            (Ipv4Addr::new(10, 8, 0, 1), 3),
-        ];
-        let got = ServerInterfaces::new(&[], &dests, true, &IfaceMap::of_v4(&nics)).unwrap();
-        assert_eq!(got.groups_v6, vec![(group, 2), (group, 3)]);
-        assert!(got.groups.is_empty() && got.has_v4());
+        let got = ServerInterfaces::new(&[], &dests, true, &IfaceMap::default()).unwrap();
+        assert_eq!(got.groups, vec![asked(group, None)]);
+        assert!(got.addrs.is_empty() && got.has_v4());
     }
 
     /// pvxs classifies against every address of the arrival interface

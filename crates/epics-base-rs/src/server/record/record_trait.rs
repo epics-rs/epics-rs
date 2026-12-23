@@ -2660,7 +2660,8 @@ impl CycleHooks {
     /// [`Record::take_time_stamp_request`]: outside [`Self::ALL`], declared by
     /// a type whose C `process()` calls `recGblGetTimeStamp` only on some
     /// passes (`mcaRecord.c:762`, `:811`). The cycle stamps such a pass only
-    /// when its `process()` asked, and reads no `TSEL` otherwise.
+    /// when its `process()` asked, and reads no `TSEL` otherwise;
+    /// [`Record::own_time_stamp`] is the TIME such a pass has all the same.
     pub const STAMP_REQUEST: Self = Self(8192);
     /// [`Record::monitor_resets_alarms`]: outside [`Self::ALL`], declared by a
     /// type whose C `monitor()` calls `recGblResetAlarms` only on some cycles
@@ -5652,6 +5653,15 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// the pass posts: C's code after `recGblGetTimeStamp` reads the fresh
     /// `prec->time` (mcaRecord.c:762-764 RTIM, :811-814 STIM).
     fn time_stamped(&mut self, _time: crate::types::WallTime) {}
+
+    /// The TIME a [`CycleHooks::STAMP_REQUEST`] type stores itself on a pass
+    /// that completes and whose [`Self::take_time_stamp_request`] answered
+    /// `false`: C's `epicsTimeFromTime_t(&prec->time, time(0))` in place of
+    /// `recGblGetTimeStamp` (timestampRecord.c:90-91). TSEL is not read, UTAG
+    /// stays, and the time comes back through [`Self::time_stamped`].
+    fn own_time_stamp(&mut self) -> Option<crate::types::WallTime> {
+        None
+    }
 
     /// Whether this record type's support reads SIML through the `recGbl`
     /// simulation helpers (`recGblGetSimm`/`recGblInitSimm`, and therefore

@@ -5841,8 +5841,8 @@ impl PvDatabase {
         siol: &crate::server::record::ParsedLink,
         visited: &mut ProcStack,
     ) -> (super::TselStamp, SiolStamp) {
-        if Self::cycle_stamp_withheld_in(rec) {
-            return (super::TselStamp::Withheld, SiolStamp::Keep);
+        if let Some(withheld) = Self::withheld_stamp(rec) {
+            return (withheld, SiolStamp::Keep);
         }
         let (link, own_tse) = {
             let instance = rec.read();
@@ -5941,8 +5941,8 @@ impl PvDatabase {
     /// of the cycle stores TIME for it.
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn cycle_tsel(&self, rec: InFrame<'_>, visited: &mut ProcStack) -> super::TselStamp {
-        if Self::cycle_stamp_withheld_in(rec) {
-            return super::TselStamp::Withheld;
+        if let Some(withheld) = Self::withheld_stamp(rec) {
+            return withheld;
         }
         self.read_tsel(rec, visited)
     }
@@ -5957,13 +5957,31 @@ impl PvDatabase {
         self.cycle_tsel(rec, visited)
     }
 
-    /// Whether this pass's cycle stamp is withheld: always for an own-stamp
-    /// type, and for a [`CycleHooks::STAMP_REQUEST`] type unless the pass's
-    /// `process()` asked — which the asking consumes. The plan answers for
-    /// every type that never withholds, without the lock.
+    /// The stamp of a pass whose cycle stamp is withheld, `None` for every
+    /// other: always for an own-stamp type, and for a
+    /// [`CycleHooks::STAMP_REQUEST`] type unless the pass's `process()` asked
+    /// — which the asking consumes. The plan answers for every type that
+    /// never withholds, without the lock.
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn cycle_stamp_withheld_in(rec: InFrame<'_>) -> bool {
-        rec.process_plan().hooks.withholds_cycle_stamp() && !Self::stamp_requested(&mut rec.write())
+    fn withheld_stamp(rec: InFrame<'_>) -> Option<super::TselStamp> {
+        if !rec.process_plan().hooks.withholds_cycle_stamp() {
+            return None;
+        }
+        Self::unrequested_stamp(&mut rec.write())
+    }
+
+    /// [`crate::server::record::Record::own_time_stamp`]'s TIME for a pass
+    /// that did not ask, stored where a TSEL source's would be.
+    #[cold]
+    #[inline(never)]
+    fn unrequested_stamp(instance: &mut RecordInstance) -> Option<super::TselStamp> {
+        if Self::stamp_requested(instance) {
+            return None;
+        }
+        Some(match instance.record.own_time_stamp() {
+            Some(time) => super::TselStamp::Time(time, None),
+            None => super::TselStamp::Withheld,
+        })
     }
 
     #[cold]

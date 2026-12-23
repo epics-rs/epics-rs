@@ -23,7 +23,7 @@ const EPICS_EPOCH_OFFSET: u64 = 631152000;
 /// a date. Saturating pinned it to `0` — C's *uninitialized* value — so a
 /// running IOC whose RTC never started answered `<undefined>` where C answers
 /// a date, and the `ai` path read `0.0` where C reads ~4.29e9.
-fn epics_time_parts(ts: WallTime) -> (u32, u32) {
+pub(crate) fn epics_time_parts(ts: WallTime) -> (u32, u32) {
     // C's uninitialized `epicsTimeStamp` is the literal `{0, 0}`; this port
     // carries it as `UNIX_EPOCH`, and the `secPastEpoch == 0 && nsec == 0`
     // test below is C's own check for it (`epicsTime.cpp:176`). A sentinel,
@@ -38,6 +38,13 @@ fn epics_time_parts(ts: WallTime) -> (u32, u32) {
         dur.as_secs().wrapping_sub(EPICS_EPOCH_OFFSET) as u32,
         dur.subsec_nanos(),
     )
+}
+
+/// The local date of `sec_past_epoch`, which C `epicsTimeToStrftime` formats:
+/// a TIME beyond 2106 is the date its wrapped seconds name.
+pub(crate) fn local_time(sec_past_epoch: u32) -> DateTime<Local> {
+    let unix = WallTime::from_unix(EPICS_EPOCH_OFFSET + u64::from(sec_past_epoch), 0);
+    DateTime::from(std::time::SystemTime::from(unix))
 }
 
 /// "Time of Day" device support for stringin records.
@@ -115,7 +122,7 @@ impl DeviceSupport for TimeOfDayStringDeviceSupport {
         } else {
             // C formats with a trailing `.%09f` then truncates at the last
             // '.', so the result is whole-second resolution either way.
-            let local: DateTime<Local> = DateTime::<Local>::from(std::time::SystemTime::from(ts));
+            let local = local_time(sec_past_epoch);
             if phas != 0 {
                 local.format("%m/%d/%y %H:%M:%S").to_string()
             } else {
@@ -366,6 +373,21 @@ mod tests {
             other => panic!("expected String VAL, got {other:?}"),
         };
         assert_ne!(val, "<undefined>", "a pre-1990 clock is not C's {{0, 0}}");
+    }
+
+    #[test]
+    fn time_of_day_beyond_2106_is_the_date_of_its_wrapped_seconds() {
+        let text = |secs: u64| {
+            let mut dev = TimeOfDayStringDeviceSupport::new();
+            let mut rec = StringinRecord::new("");
+            dev.time = WallTime::from_unix(secs, 0);
+            dev.read(&mut rec).unwrap();
+            rec.get_field("VAL").unwrap()
+        };
+        let past_epoch = EPICS_EPOCH_OFFSET + 1_000_000;
+        for wraps in [1, 1 << 28] {
+            assert_eq!(text(past_epoch + (wraps << 32)), text(past_epoch));
+        }
     }
 
     /// The wrap itself, read straight off the conversion.

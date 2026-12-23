@@ -811,7 +811,8 @@ mod tests {
             .spawn()
             .unwrap();
         let tree = ProcessTree::new(Pid::from_raw(child.id() as i32));
-        let not_a_terminal = tempfile::tempfile().unwrap().into();
+        // A kqueue watches a file, but no directory.
+        let not_a_terminal = std::fs::File::open("/").unwrap().into();
         let refused = ChildHandle::over(tree, child_ends().unwrap(), not_a_terminal, &[]);
         assert!(matches!(refused, Err(ProcServError::Forkpty(_))));
         let left = child.try_wait().unwrap_err();

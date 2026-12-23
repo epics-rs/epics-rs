@@ -194,39 +194,17 @@ fn is_number(value: &EpicsValue) -> bool {
 /// The no-cache read a life starts from, at connect and at every revival:
 /// the read a client's first read makes C issue, `eventType()` =
 /// `DBR_TIME_<native>` (gatePv.cc:976-979), so its alarm and time come with
-/// the value. Best-effort: a slow upstream does not hold the life back.
-async fn connect_read(channel: &CaChannel, pv: impl std::fmt::Display) -> Option<Snapshot> {
-    match channel
-        .get_with_metadata_count(
-            DbrClass::Time,
-            ReqCount::Autosize(0),
-            Duration::from_millis(500),
-        )
-        .await
-    {
-        Ok(snap) => Some(snap),
-        Err(CaError::Timeout) => {
-            tracing::info!(
-                pv = %pv,
-                "ca-gateway-rs: no-cache connect read timed out; \
-                 readying with the native type/count placeholder"
-            );
-            None
-        }
-        Err(e) => {
-            tracing::info!(
-                pv = %pv,
-                error = %e,
-                "ca-gateway-rs: no-cache connect read failed; \
-                 readying with the native type/count placeholder"
-            );
-            None
-        }
-    }
+/// the value. Like C's it has no deadline.
+#[cfg(tokio_backend)]
+async fn connect_read(channel: Weak<CaChannel>) -> CaResult<Snapshot> {
+    let channel = channel.upgrade().ok_or(CaError::Shutdown)?;
+    let answer = class_get(&channel, DbFieldType::time_dbr_type).await?;
+    drop(channel);
+    answer.await
 }
 
-/// The shadow PV a life starts from: the connect read's value, alarm and
-/// time, or with none a placeholder of the type the channel connected with.
+/// The shadow PV a life starts from, with a placeholder of the type the
+/// channel connected with that no client is shown as a value.
 ///
 /// It announces what the upstream would announce to a new channel now: a PV of
 /// a Rust IOC that has grown announces its longer value. A `long_string`, an
@@ -234,14 +212,10 @@ async fn connect_read(channel: &CaChannel, pv: impl std::fmt::Display) -> Option
 fn shadow_pv(
     name: impl Into<RecordName>,
     long_string: bool,
-    read: Option<Snapshot>,
     channel: &CaChannel,
 ) -> epics_base_rs::server::pv::ProcessVariable {
-    let pv = match read {
-        Some(snap) => epics_base_rs::server::pv::ProcessVariable::from_snapshot(name, snap),
-        None => epics_base_rs::server::pv::ProcessVariable::new(name, channel_placeholder(channel)),
-    }
-    .under_whole_name();
+    let pv = epics_base_rs::server::pv::ProcessVariable::new(name, channel_placeholder(channel))
+        .under_whole_name();
     let elements = channel_elements(channel);
     match long_string {
         true => pv.announcing(elements),
@@ -624,13 +598,14 @@ enum Wait {
     Retry,
     Wants,
     Precision,
+    ConnectRead,
     ValueHold,
     PropertyHold,
 }
 
 #[cfg(tokio_backend)]
 impl Wait {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::Connection,
         Self::Value,
         Self::Property,
@@ -638,6 +613,7 @@ impl Wait {
         Self::Retry,
         Self::Wants,
         Self::Precision,
+        Self::ConnectRead,
         Self::ValueHold,
         Self::PropertyHold,
     ];
@@ -890,6 +866,8 @@ enum Input {
     WantsChanged,
     /// The answer [`ZeroPrecision::Asked`] waits for.
     Precision(CaResult<Snapshot>),
+    /// The answer a [`ShadowLife::Pending`] waits for.
+    ConnectRead(CaResult<Snapshot>),
     ValueReleased,
     PropertyReleased,
 }
@@ -916,31 +894,35 @@ enum ZeroPrecision {
 /// from the life it already served. A live life holds the PV it registered,
 /// which its events post to: the name is looked up only to register or
 /// remove it.
+#[cfg(tokio_backend)]
 enum ShadowLife {
     /// The PV is registered [`pending`], so its name is answered, while the
-    /// life's control get, and no-cache its connect read, are in flight; no
-    /// monitor is armed. C `life()` answers the exist tests at connect
-    /// (gatePv.cc:512-518), before `activate`'s get (:398-401).
+    /// life's control get is in flight; no monitor is armed. C `life()`
+    /// answers the exist tests at connect (gatePv.cc:512-518), before
+    /// `activate`'s get (:398-401).
     ///
     /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
     Registered(u64, Arc<ProcessVariable>),
     Alive(u64, Arc<ProcessVariable>),
-    /// Cached mode: the PV is registered [`pending`] and the monitors are
-    /// armed; their first event readies it, as C `getCB` arms both
-    /// (gatePv.cc:1703-1705) and `eventCB` / `propEventCB` `vcAdd` the vc
-    /// (:1432-1441, 1598-1602).
+    /// The PV is registered [`pending`] and the monitors are armed; their
+    /// first event readies it, as C `getCB` arms both (gatePv.cc:1703-1705)
+    /// and `eventCB` / `propEventCB` `vcAdd` the vc (:1432-1441, 1598-1602).
+    /// No-cache a property event does not, and while no client has the value
+    /// monitor armed the [`connect_read`] does. Beside that monitor its answer
+    /// could be newer than the event the task takes next.
     ///
     /// [`pending`]: epics_base_rs::server::pv::ProcessVariable::pending
-    Pending(u64, Arc<ProcessVariable>),
+    Pending(u64, Arc<ProcessVariable>, Option<Armed<CaResult<Snapshot>>>),
     /// No PV registered and no monitor armed.
     Dead(u64),
 }
 
+#[cfg(tokio_backend)]
 impl ShadowLife {
     /// The life the monitors serve, a pending one included.
     fn armed(&self) -> Option<u64> {
         match self {
-            Self::Alive(n, _) | Self::Pending(n, _) => Some(*n),
+            Self::Alive(n, _) | Self::Pending(n, ..) => Some(*n),
             Self::Registered(..) | Self::Dead(_) => None,
         }
     }
@@ -949,7 +931,7 @@ impl ShadowLife {
     /// no longer served is dropped.
     fn shadow(&self) -> Option<&Arc<ProcessVariable>> {
         match self {
-            Self::Registered(_, pv) | Self::Alive(_, pv) | Self::Pending(_, pv) => {
+            Self::Registered(_, pv) | Self::Alive(_, pv) | Self::Pending(_, pv, _) => {
                 (!pv.is_destroyed()).then_some(pv)
             }
             Self::Dead(_) => None,
@@ -958,7 +940,7 @@ impl ShadowLife {
 
     /// Upstream is gone and the shadow PV removed: the PV the life held.
     fn die(&mut self) -> Option<Arc<ProcessVariable>> {
-        let (Self::Registered(n, pv) | Self::Alive(n, pv) | Self::Pending(n, pv)) = self else {
+        let (Self::Registered(n, pv) | Self::Alive(n, pv) | Self::Pending(n, pv, _)) = self else {
             return None;
         };
         let (n, pv) = (*n, pv.clone());
@@ -973,17 +955,36 @@ impl ShadowLife {
         }
     }
 
-    /// Cached mode, the registered life's monitors armed.
+    /// The registered life's monitors may be armed.
     fn arm(&mut self) {
         if let Self::Registered(n, pv) = self {
-            *self = Self::Pending(*n, pv.clone());
+            *self = Self::Pending(*n, pv.clone(), None);
         }
     }
 
-    /// No-cache, the registered life readied by its connect read; or cached,
-    /// the pending life readied by its first event.
+    /// The connect read a pending life waits for beside its events, if any.
+    fn wait_for(&mut self, read: Option<Armed<CaResult<Snapshot>>>) {
+        if let Self::Pending(_, _, waiting) = self {
+            *waiting = read;
+        }
+    }
+
+    /// The connect read's answer, which it gives once.
+    fn poll_read(&mut self, due: &mut Due) -> Poll<CaResult<Snapshot>> {
+        let Self::Pending(_, _, waiting) = self else {
+            return Poll::Pending;
+        };
+        let Some(read) = waiting else {
+            return Poll::Pending;
+        };
+        let answer = std::task::ready!(read.poll(due, Wait::ConnectRead));
+        *waiting = None;
+        Poll::Ready(answer)
+    }
+
+    /// The pending life readied by its first event or its connect read.
     fn revive(&mut self) {
-        if let Self::Registered(n, pv) | Self::Pending(n, pv) = self {
+        if let Self::Pending(n, pv, _) = self {
             *self = Self::Alive(*n, pv.clone());
         }
     }
@@ -1461,8 +1462,7 @@ struct PvTask {
     ctrl_timeout: Duration,
     /// Written only by [`Self::access`].
     rights: UpstreamRights,
-    /// Cached mode: a revival registers pending and its monitors' first
-    /// event readies it.
+    /// Cached mode: a life is readied by its monitors' first event alone.
     cached: bool,
     stats: Arc<Stats>,
     /// Upstream monitor event mask (C `-mask`), for every value subscribe.
@@ -1570,6 +1570,7 @@ impl PvTask {
                 Input::Retry => Box::pin(self.retry()).await,
                 Input::WantsChanged => Box::pin(self.follow_wants()).await,
                 Input::Precision(answer) => self.precision_answered(answer),
+                Input::ConnectRead(answer) => Box::pin(self.connect_read_answered(answer)).await,
                 Input::ValueReleased => self.value.hold = Hold::default(),
                 Input::PropertyReleased => self.property.hold = Hold::default(),
             }
@@ -1601,6 +1602,9 @@ impl PvTask {
                 && let Poll::Ready(answer) = answer.poll(due, Wait::Precision)
             {
                 return Poll::Ready(Input::Precision(answer));
+            }
+            if let Poll::Ready(answer) = self.life.poll_read(due) {
+                return Poll::Ready(Input::ConnectRead(answer));
             }
             if !*arrived && let Some(input) = self.next_arrived(due) {
                 *arrived = true;
@@ -1734,12 +1738,7 @@ impl PvTask {
         };
         self.opened_as = connected_as(channel).await;
         let shadow = dead
-            .respawn(shadow_pv(
-                self.name.clone(),
-                self.long_string,
-                None,
-                channel,
-            ))
+            .respawn(shadow_pv(self.name.clone(), self.long_string, channel))
             .pending();
         let Some(pv) = self.register(shadow).await else {
             return;
@@ -1752,11 +1751,11 @@ impl PvTask {
     /// (gatePv.cc:398-401, 1688-1706) for the registered life: the control
     /// get's metadata, then, cached, `monitor()` + `propMonitor()`
     /// (`:1703-1705`), whose first event readies the PV ([`Self::offer`]).
-    /// No-cache `activate` adds the vc at once (`:397-398`): the PV is
-    /// readied with [`connect_read`]'s value, which `getTimeCB` stores as the
-    /// event data the first monitor event is compared against
-    /// (`:1789-1794`). A failed control get leaves the metadata to the
-    /// property monitor.
+    /// No-cache `activate` adds the vc with no wait for a value (`:397-398`):
+    /// upstream answers its GETs and takes its puts once the metadata that
+    /// converts them is here, and with no value monitor armed
+    /// [`connect_read`]'s value readies the PV. A failed control get leaves
+    /// the metadata to the property monitor.
     async fn activate(&mut self, channel: &CaChannel) {
         if !matches!(self.life, ShadowLife::Registered(..)) {
             return;
@@ -1775,18 +1774,37 @@ impl PvTask {
                 self.precision_answered(answer);
             }
         }
-        if self.cached {
-            self.life.arm();
-        } else {
-            let read = connect_read(channel, &self.name).await;
-            self.make_ready(&pv, read.clone().unwrap_or_else(|| pv.snapshot()));
-            if let Some(snap) = read {
-                self.entry.write().await.set_event_data(snap);
-            }
-            self.life.revive();
+        if !self.cached {
+            pv.forward_pending(&self.reactor);
         }
+        self.life.arm();
         for monitor in Monitor::ALL {
             self.subscribe(monitor).await;
+        }
+        if !self.cached && self.value.monitor.is_none() {
+            let read = Armed::new(connect_read(self.channel.clone()));
+            self.life.wait_for(Some(read));
+        }
+    }
+
+    /// `getTimeCB` stores the value as the event data the first monitor
+    /// event is compared against (gatePv.cc:1789-1794), unless a client's
+    /// read, C's only one, was answered meanwhile. With no value the monitors
+    /// wait for upstream's next event, as C's do for its answer.
+    async fn connect_read_answered(&mut self, answer: CaResult<Snapshot>) {
+        match answer {
+            Ok(snapshot) => {
+                let mut entry = self.entry.write().await;
+                entry.cached.get_or_insert_with(|| snapshot.clone());
+                drop(entry);
+                self.offer(snapshot, false);
+            }
+            Err(error) => tracing::info!(
+                pv = %self.name,
+                %error,
+                "ca-gateway-rs: no-cache connect read failed; \
+                 the monitors wait for the next upstream event"
+            ),
         }
     }
 
@@ -1927,7 +1945,12 @@ impl PvTask {
         let name = self.name.clone();
         let follower = self.follower(monitor);
         match result {
-            Ok(handle) => follower.monitor = Some(listen(handle)),
+            Ok(handle) => {
+                follower.monitor = Some(listen(handle));
+                if monitor == Monitor::Value {
+                    self.life.wait_for(None);
+                }
+            }
             // Coordinator gone — retrying would spin forever.
             Err(CaError::Shutdown) => {
                 tracing::debug!(
@@ -2208,7 +2231,9 @@ impl PvTask {
     /// 1580-1602): its first event readies the PV — `vcAdd`, which answers
     /// the reads queued meanwhile and gives each monitor its first event; a
     /// property event's metadata goes in first (`setPvData`,
-    /// gatePv.cc:1580). On a ready life the event comes back to post.
+    /// gatePv.cc:1580). No-cache that is all of it, as its time is undefined
+    /// and the value is still to come. On a ready life the event comes back
+    /// to post.
     fn offer(&mut self, snapshot: Snapshot, property: bool) -> Option<Snapshot> {
         match &mut self.zero_precision {
             ZeroPrecision::Asked(_, number_since) => *number_since |= is_number(&snapshot.value),
@@ -2222,6 +2247,9 @@ impl PvTask {
                 if let Some(pv) = self.life.shadow().cloned() {
                     if property {
                         self.take_metadata(&pv, &snapshot);
+                        if !self.cached {
+                            return None;
+                        }
                     }
                     self.make_ready(&pv, snapshot);
                 }
@@ -3357,9 +3385,10 @@ impl UpstreamManager {
 
         // C `life()` answers the exist tests at connect (gatePv.cc:512-518,
         // `flushAsyncETQueue`): the shadow PV is registered pending with its
-        // hooks now, and its task reads the control metadata — no-cache, the
-        // connect read too — and readies it ([`PvTask::activate`]). A read
-        // before then waits for it (gateVc.cc:1323-1326).
+        // hooks now, and its task reads the control metadata and readies it
+        // with upstream's first value ([`PvTask::activate`]). A read before
+        // then waits for it (gateVc.cc:1323-1326), or no-cache for its own
+        // answer.
         //
         // The placeholder takes the *connected* channel's CA native type AND
         // element count (`ca_field_type`/`ca_element_count`), not a
@@ -3403,7 +3432,7 @@ impl UpstreamManager {
         // downstream lookup of the alias resolves; the hook above still
         // forwards puts to `upstream_name` (the real PV).
         let long_string = parse_channel_name(upstream_name.as_bytes()).string_view;
-        let pv = shadow_pv(served_name, long_string, None, &channel).pending();
+        let pv = shadow_pv(served_name, long_string, &channel).pending();
         pv.set_write_hook(hook);
         pv.set_access_hook(access_hook);
         pv.set_attach_hook(attachments.hook());
@@ -8592,7 +8621,7 @@ ASG(NewGroup) {
             name,
             Arc::new(RwLock::new(PvCache::new())),
             db.clone(),
-            ShadowLife::Pending(3, pv.clone()),
+            ShadowLife::Pending(3, pv.clone(), None),
             Follower::new(true, None, None),
             Follower::new(true, None, None),
         )
@@ -11515,7 +11544,7 @@ ASG(NewGroup) {
 
     /// The name is answered at the upstream connect, while the life's control
     /// get — and no-cache its connect read — have no answer yet: the shadow
-    /// PV is registered pending, and readied once they end. C `life()`
+    /// PV is registered pending, and readied by the IOC's value. C `life()`
     /// answers the exist tests at connect (gatePv.cc:512-518) and
     /// `activate`'s `get(ctrlType)` follows (:398-401).
     #[cfg(tokio_backend)]
@@ -12697,8 +12726,9 @@ ASG(NewGroup) {
         mgr.shutdown().await;
     }
 
-    /// No-cache, a monitor opened while the upstream grants no read comes to
-    /// hold the upstream's value once it does, whatever its class.
+    /// No-cache, a monitor opened while the upstream grants no read gets
+    /// nothing, and the upstream's value first once it does, whatever its
+    /// class.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_read_granted_after_the_monitors_reaches_every_class() {
@@ -12744,23 +12774,629 @@ ASG(NewGroup) {
                 .await
                 .expect("upstream connects");
             let pv = db.find_pv(name).expect("shadow PV");
-            until("the denied connect read readies the PV", || {
-                !pv.is_pending()
-            })
-            .await;
             let monitor = shadow_monitor(&db, name, sid as u32, mask);
-            monitors.push((name, monitor, open_monitor(&db, name, mask)));
+            monitors.push((name, pv, monitor, open_monitor(&db, name, mask)));
             let upstream = server.database().find_pv(name).expect("upstream PV");
             until("the gateway's monitor is in place", || {
                 upstream.subscriber_count() > 0
             })
             .await;
         }
+        for (name, pv, monitor, _open) in &mut monitors {
+            assert!(pv.is_pending(), "{name}: ready with no value");
+            assert!(monitor.try_recv().is_err(), "{name}: an event");
+        }
         std::fs::write(&acf, "ASG(DEFAULT) {\n RULE(1, READ)\n}\n").expect("rewrite acf");
         server.reload_acf().await.expect("reload acf");
-        for (name, monitor, _open) in &mut monitors {
-            assert_eq!(values_through(monitor, 7.0).await, [0.0, 7.0], "{name}");
+        for (name, _, monitor, _open) in &mut monitors {
+            assert_eq!(values_through(monitor, 7.0).await, [7.0], "{name}");
         }
+        mgr.shutdown().await;
+    }
+
+    /// An upstream IOC that knows `names` but has no value for them, so it
+    /// answers no read and no monitor on them until the test makes its PV
+    /// ready, and a gateway without its cache over it, subscribed to them.
+    /// The IOC stops when its task is aborted.
+    #[cfg(tokio_backend)]
+    async fn no_cache_over_a_silent_ioc(
+        port: u16,
+        names: &[&str],
+    ) -> (
+        Arc<PvDatabase>,
+        tokio::task::JoinHandle<()>,
+        Arc<PvDatabase>,
+        UpstreamManager,
+    ) {
+        let (upstream_db, ioc) = ioc_without_values(port, names).await;
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager_full(
+            db.clone(),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        for name in names {
+            mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+                .await
+                .expect("upstream connects");
+        }
+        (upstream_db, ioc, db, mgr)
+    }
+
+    /// The IOC of [`no_cache_over_a_silent_ioc`].
+    #[cfg(tokio_backend)]
+    async fn ioc_without_values(
+        port: u16,
+        names: &[&str],
+    ) -> (Arc<PvDatabase>, tokio::task::JoinHandle<()>) {
+        let server = CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .build()
+            .await
+            .expect("CA server");
+        let db = server.database().clone();
+        for name in names {
+            db.add_simple_pv(
+                epics_base_rs::server::pv::ProcessVariable::new(*name, EpicsValue::Double(-1.0))
+                    .pending(),
+            )
+            .expect("a free name");
+        }
+        let ioc = tokio::spawn(async move {
+            let _ = server.run().await;
+        });
+        (db, ioc)
+    }
+
+    /// The IOC of `upstream_db` answers what waits on `name` with `value`.
+    #[cfg(tokio_backend)]
+    fn ioc_answers(upstream_db: &PvDatabase, name: &str, value: f64) {
+        upstream_db
+            .find_pv(name)
+            .expect("upstream PV")
+            .make_ready(no_alarm(value), &reactor());
+    }
+
+    #[cfg(tokio_backend)]
+    fn reactor() -> epics_base_rs::runtime::task::Reactor {
+        epics_base_rs::runtime::task::Reactor::current().expect("the test's runtime")
+    }
+
+    /// A downstream GET on the shadow PV of `name`.
+    #[cfg(tokio_backend)]
+    fn shadow_get(db: &PvDatabase, name: &str) -> tokio::task::JoinHandle<CaResult<Snapshot>> {
+        let pv = db.find_pv(name).expect("shadow PV");
+        tokio::spawn(async move { pv.read_snapshot(DBR_TIME_DOUBLE).await })
+    }
+
+    /// A downstream put to the shadow PV of `name`, taken by it.
+    #[cfg(tokio_backend)]
+    async fn shadow_put(db: &PvDatabase, name: &str, value: f64) {
+        use epics_base_rs::server::database::channel_io;
+        use epics_base_rs::server::pv::PutStarted;
+        let target = channel_io::ChannelTarget::SimplePv(db.find_pv(name).expect("shadow PV"));
+        let value = EpicsValue::Double(value);
+        let mode = channel_io::LongStringMode::Plain;
+        let writer = || WriteContext {
+            peer: "127.0.0.1:40000".into(),
+            ..WriteContext::default()
+        };
+        match channel_io::put(db, &target, mode, value, false, writer).await {
+            Ok(PutStarted::Started(_) | PutStarted::Posted(_)) => {}
+            Ok(PutStarted::Failed(status)) => panic!("the put failed: {status}"),
+            Ok(PutStarted::Postponed(_)) => panic!("the put is postponed"),
+            Err(refused) => panic!("the put is refused: {refused:?}"),
+        }
+    }
+
+    /// The values `rx` takes up to and including `last`, one of each run of
+    /// the same: an event comes again with what the upstream monitors' first
+    /// ones and late metadata add to it.
+    #[cfg(tokio_backend)]
+    async fn distinct_through(
+        rx: &mut epics_base_rs::server::event_queue::EventReader,
+        last: f64,
+    ) -> Vec<f64> {
+        let mut values = values_through(rx, last).await;
+        values.dedup();
+        values
+    }
+
+    /// The answer `get` waited for.
+    #[cfg(tokio_backend)]
+    async fn got(get: tokio::task::JoinHandle<CaResult<Snapshot>>) -> CaResult<EpicsValue> {
+        tokio::time::timeout(fact_budget::FACT_BUDGET, get)
+            .await
+            .expect("the GET ends")
+            .expect("join")
+            .map(|snapshot| snapshot.value)
+    }
+
+    /// No-cache, an IOC that takes 2 s to answer: a monitor and a GET get
+    /// nothing meanwhile, then its value first.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_first_value_waits_for_a_slow_ioc() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "SLOW:2s";
+        let (upstream_db, _ioc, db, mgr) = no_cache_over_a_silent_ioc(port, &[name]).await;
+        let pv = db.find_pv(name).expect("shadow PV");
+        let mut monitor = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let _open = open_monitor(&db, name, DBE_VALUE);
+        let get = shadow_get(&db, name);
+
+        // absence-window: the silent IOC must not be answered for, as the
+        // gateway once did after 500 ms
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(pv.is_pending(), "ready without the IOC's value");
+        assert!(monitor.try_recv().is_err(), "an event before the IOC's");
+        assert!(!get.is_finished(), "a GET answered before the IOC did");
+
+        ioc_answers(&upstream_db, name, 5.0);
+        assert_eq!(got(get).await.expect("answered"), EpicsValue::Double(5.0));
+        until("the answer readies the PV", || !pv.is_pending()).await;
+        upstream_caught_up(&mgr, name).await;
+        upstream_db
+            .find_pv(name)
+            .expect("upstream PV")
+            .set_snapshot(no_alarm(6.0))
+            .expect("a value of the PV's type");
+        assert_eq!(distinct_through(&mut monitor, 6.0).await, [5.0, 6.0]);
+        mgr.shutdown().await;
+    }
+
+    /// No-cache, an IOC that never answers: a put reaches it all the same,
+    /// and the gateway's stop ends the GET and the monitor that wait.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_wait_for_a_silent_ioc_ends_with_the_gateway() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "SLOW:never";
+        let (upstream_db, _ioc, db, mgr) = no_cache_over_a_silent_ioc(port, &[name]).await;
+        let puts = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        upstream_db
+            .find_pv(name)
+            .expect("upstream PV")
+            .set_write_hook({
+                let puts = puts.clone();
+                Arc::new(move |write, _| {
+                    let epics_base_rs::server::pv::PvWrite::Value(value) = write else {
+                        panic!("a put of a value");
+                    };
+                    puts.lock().push(value);
+                    Box::pin(async {
+                        Ok(epics_base_rs::server::pv::forward_at_once(|done| {
+                            if let Some(done) = done {
+                                done.succeed();
+                            }
+                            Ok(())
+                        }))
+                    })
+                })
+            });
+        let pv = db.find_pv(name).expect("shadow PV");
+        let mut monitor = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let _open = open_monitor(&db, name, DBE_VALUE);
+        let get = shadow_get(&db, name);
+        shadow_put(&db, name, 3.0).await;
+        until("the put reaches the IOC", || {
+            *puts.lock() == [EpicsValue::Double(3.0)]
+        })
+        .await;
+        assert!(pv.is_pending(), "ready without the IOC's value");
+        assert!(monitor.try_recv().is_err(), "an event before the IOC's");
+        assert!(!get.is_finished(), "a GET answered before the IOC did");
+
+        mgr.shutdown().await;
+        got(get).await.expect_err("the GET fails with the stop");
+        let end = tokio::time::timeout(fact_budget::FACT_BUDGET, monitor.recv())
+            .await
+            .expect("the monitor ends with the stop");
+        assert!(end.is_none(), "{end:?}");
+    }
+
+    /// No-cache, the circuit drops before the IOC answered: the GET and the
+    /// monitor that wait end, and the revival waits for the new IOC's value.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_wait_ends_with_the_circuit() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "SLOW:drop";
+        let (_, ioc, db, mgr) = no_cache_over_a_silent_ioc(port, &[name]).await;
+        let mut monitor = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let open = open_monitor(&db, name, DBE_VALUE);
+        let get = shadow_get(&db, name);
+
+        ioc.abort();
+        let _ = ioc.await;
+        got(get).await.expect_err("the GET fails with the circuit");
+        let end = tokio::time::timeout(fact_budget::FACT_BUDGET, monitor.recv())
+            .await
+            .expect("the monitor ends with the circuit");
+        assert!(end.is_none(), "{end:?}");
+        until("the PV dies", || db.find_pv(name).is_none()).await;
+        drop(open);
+
+        let (upstream_db, _ioc) = ioc_without_values(port, &[name]).await;
+        until("the PV revives", || db.find_pv(name).is_some()).await;
+        let mut monitor = shadow_monitor(&db, name, 2, DBE_VALUE);
+        let _open = open_monitor(&db, name, DBE_VALUE);
+        let get = shadow_get(&db, name);
+        let upstream = upstream_db.find_pv(name).expect("upstream PV");
+        until("the revived life's monitor arms upstream", || {
+            upstream.subscriber_count() > 0
+        })
+        .await;
+        assert!(monitor.try_recv().is_err(), "an event before the IOC's");
+        ioc_answers(&upstream_db, name, 7.0);
+        assert_eq!(values_through(&mut monitor, 7.0).await, [7.0]);
+        assert_eq!(got(get).await.expect("answered"), EpicsValue::Double(7.0));
+        mgr.shutdown().await;
+    }
+
+    /// No-cache, the only client leaves before the IOC answered: its monitor
+    /// upstream goes, and the PV is evicted as an idle one.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_wait_ends_with_its_last_client() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "SLOW:left";
+        let (upstream_db, _ioc, db, mgr) = no_cache_over_a_silent_ioc(port, &[name]).await;
+        let upstream = upstream_db.find_pv(name).expect("upstream PV");
+        let monitor = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let open = open_monitor(&db, name, DBE_VALUE);
+        let get = shadow_get(&db, name);
+        until("the monitor arms upstream", || {
+            upstream.subscriber_count() > 0
+        })
+        .await;
+
+        get.abort();
+        drop(monitor);
+        drop(open);
+        until("the monitor upstream goes", || {
+            upstream.subscriber_count() == 0
+        })
+        .await;
+        let past = CacheTimeouts {
+            inactive_timeout: Duration::ZERO,
+            ..CacheTimeouts::default()
+        };
+        assert_eq!(mgr.cleanup(&past).await, [name]);
+        assert!(db.find_pv(name).is_none(), "still registered");
+        mgr.shutdown().await;
+    }
+
+    /// No-cache, a second client joins before the IOC answered, one after:
+    /// each monitor takes the IOC's value first.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_no_cache_client_of_a_slow_ioc_takes_its_value_first() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "SLOW:join";
+        let (upstream_db, _ioc, db, mgr) = no_cache_over_a_silent_ioc(port, &[name]).await;
+        let upstream = upstream_db.find_pv(name).expect("upstream PV");
+        let pv = db.find_pv(name).expect("shadow PV");
+        let mut first = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let _first = open_monitor(&db, name, DBE_VALUE);
+        until("the first monitor arms upstream", || {
+            upstream.subscriber_count() > 0
+        })
+        .await;
+        let mut second = shadow_monitor(&db, name, 2, DBE_VALUE);
+        let _second = open_monitor(&db, name, DBE_VALUE);
+        assert!(first.try_recv().is_err(), "an event before the IOC's");
+        assert!(second.try_recv().is_err(), "an event before the IOC's");
+
+        ioc_answers(&upstream_db, name, 5.0);
+        until("the answer readies the PV", || !pv.is_pending()).await;
+        upstream_caught_up(&mgr, name).await;
+        let mut third = shadow_monitor(&db, name, 3, DBE_VALUE);
+        let _third = open_monitor(&db, name, DBE_VALUE);
+        upstream
+            .set_snapshot(no_alarm(6.0))
+            .expect("a value of the PV's type");
+        for (which, monitor) in [&mut first, &mut second, &mut third]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(distinct_through(monitor, 6.0).await, [5.0, 6.0], "{which}");
+        }
+        mgr.shutdown().await;
+    }
+
+    /// No-cache, a monitor opened while the connect read waits starts from its
+    /// own subscription's event, not from the read, which may be newer.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_monitor_starts_from_its_event_not_from_the_read() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "SLOW:order";
+        let (upstream_db, _ioc, db, mgr) = no_cache_over_a_silent_ioc(port, &[name]).await;
+        let upstream = upstream_db.find_pv(name).expect("upstream PV");
+        upstream.set_read_hook(Arc::new(|_| Box::pin(async { Ok(no_alarm(6.0)) })));
+        let mut monitor = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let _open = open_monitor(&db, name, DBE_VALUE);
+        until("the monitor arms upstream", || {
+            upstream.subscriber_count() > 0
+        })
+        .await;
+        ioc_answers(&upstream_db, name, 5.0);
+        let pv = db.find_pv(name).expect("shadow PV");
+        until("the event readies the PV", || !pv.is_pending()).await;
+        upstream_caught_up(&mgr, name).await;
+        upstream
+            .set_snapshot(no_alarm(7.0))
+            .expect("a value of the PV's type");
+        assert_eq!(distinct_through(&mut monitor, 7.0).await, [5.0, 7.0]);
+        mgr.shutdown().await;
+    }
+
+    /// No-cache, a revived life's property event that comes before its value
+    /// leaves the PV waiting, with the event's metadata: its time is undefined.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_no_cache_property_event_readies_no_pv() {
+        use epics_base_rs::server::snapshot::DisplayInfo;
+        let name = "OWN:property";
+        let db = Arc::new(PvDatabase::new());
+        let pv = db
+            .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)).pending())
+            .expect("registered");
+        let mut task = played_task(
+            std::sync::Weak::new(),
+            name,
+            Arc::new(RwLock::new(PvCache::new())),
+            db.clone(),
+            ShadowLife::Pending(1, pv.clone(), None),
+            Follower::new(true, None, None),
+            Follower::new(true, None, None),
+        )
+        .await;
+        task.cached = false;
+        let mut property = no_alarm(3.0);
+        property.timestamp = std::time::SystemTime::UNIX_EPOCH.into();
+        property.display = Some(DisplayInfo {
+            units: "mm".into(),
+            ..DisplayInfo::default()
+        });
+        task.property_event(Some(Ok(property)), true).await;
+        assert!(pv.is_pending(), "readied with an undefined time");
+        assert_eq!(pv.metadata().display.expect("the metadata").units, "mm");
+
+        let value = no_alarm(4.0);
+        assert!(task.offer(value.clone(), false).is_none());
+        assert!(!pv.is_pending());
+        assert_eq!(pv.snapshot().timestamp, value.timestamp);
+    }
+
+    /// No-cache, a client's GET answered while the connect read waited stays
+    /// the event data, whose value a put log shows as the old one.
+    #[cfg(tokio_backend)]
+    #[tokio::test]
+    async fn a_connect_read_leaves_a_clients_read_the_event_data() {
+        for (read, expected) in [(None, 1.0), (Some(2.0), 2.0)] {
+            let name = "OWN:read";
+            let db = Arc::new(PvDatabase::new());
+            let pv = db
+                .add_simple_pv(ProcessVariable::new(name, EpicsValue::Double(0.0)).pending())
+                .expect("registered");
+            let mut task = played_task(
+                std::sync::Weak::new(),
+                name,
+                Arc::new(RwLock::new(PvCache::new())),
+                db.clone(),
+                ShadowLife::Pending(0, pv.clone(), None),
+                Follower::new(false, None, None),
+                Follower::new(false, None, None),
+            )
+            .await;
+            task.cached = false;
+            task.entry.write().await.cached = read.map(no_alarm);
+            task.connect_read_answered(Ok(no_alarm(1.0))).await;
+            assert!(!pv.is_pending());
+            let stored = task.entry.read().await.cached.clone().expect("event data");
+            assert_eq!(stored.value, EpicsValue::Double(expected));
+        }
+    }
+
+    /// No-cache, one PV of an IOC has no value yet: another on the same
+    /// circuit serves its GETs, puts and monitors.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_pv_holds_up_no_other_without_the_cache() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let (silent, other) = ("SLOW:silent", "SLOW:other");
+        let (upstream_db, _ioc, db, mgr) = no_cache_over_a_silent_ioc(port, &[silent, other]).await;
+        let _silent_open = open_monitor(&db, silent, DBE_VALUE);
+        let silent_get = shadow_get(&db, silent);
+        ioc_answers(&upstream_db, other, 4.0);
+
+        let mut monitor = shadow_monitor(&db, other, 1, DBE_VALUE);
+        let _open = open_monitor(&db, other, DBE_VALUE);
+        assert_eq!(values_through(&mut monitor, 4.0).await, [4.0]);
+        assert_eq!(
+            got(shadow_get(&db, other)).await.expect("answered"),
+            EpicsValue::Double(4.0)
+        );
+        shadow_put(&db, other, 6.0).await;
+        until("the put reaches the IOC", || {
+            let upstream = upstream_db.find_pv(other).expect("upstream PV");
+            upstream.snapshot().value == EpicsValue::Double(6.0)
+        })
+        .await;
+        assert!(db.find_pv(silent).expect("shadow PV").is_pending());
+        assert!(!silent_get.is_finished(), "answered before the IOC did");
+        mgr.shutdown().await;
+    }
+
+    /// No-cache, a GET of an array of reals as strings that comes before the
+    /// control get's answer waits for it: the strings are made here, with the
+    /// precision it brings.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_string_read_of_an_array_waits_for_the_metadata() {
+        use epics_base_rs::server::snapshot::DisplayInfo;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "SLOW:strings";
+        let value = EpicsValue::DoubleArray(vec![1.25, 2.5].into());
+        let server = CaServer::builder()
+            .port(port)
+            .tcp_port(0)
+            .pv(name, value.clone())
+            .build()
+            .await
+            .expect("CA server");
+        let mut ctrl = no_alarm(0.0);
+        ctrl.value = value;
+        ctrl.display = Some(DisplayInfo {
+            precision: 2,
+            ..DisplayInfo::default()
+        });
+        let upstream_db = server.database().clone();
+        let metadata = upstream_db.set_pv_metadata(name, &ctrl).await;
+        metadata.expect("upstream metadata");
+        let (release, released) = tokio::sync::watch::channel(false);
+        let upstream = upstream_db.find_pv(name).expect("upstream PV");
+        let held = Arc::downgrade(&upstream);
+        upstream.set_read_hook(Arc::new(move |dbr_type| {
+            let (mut released, held) = (released.clone(), held.clone());
+            Box::pin(async move {
+                if DbrClass::from_dbr_type(dbr_type) == Some(DbrClass::Ctrl) {
+                    let _ = released.wait_for(|&released| released).await;
+                }
+                let upstream = held.upgrade().ok_or(CaError::Shutdown)?;
+                Ok(upstream.snapshot())
+            })
+        }));
+        let _server = tokio::spawn(async move { server.run().await });
+
+        let db = Arc::new(PvDatabase::new());
+        let mut mgr = pinned_manager_full(
+            db.clone(),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.metadata_seed_timeout = Duration::MAX;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("upstream connects");
+        let pv = db.find_pv(name).expect("shadow PV");
+        let as_strings = DbFieldType::String.time_dbr_type();
+        let get = tokio::spawn(async move { pv.read_snapshot(as_strings).await });
+        // absence-window: a GET that does not wait has asked upstream by then.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!get.is_finished(), "answered without the metadata");
+        release.send_replace(true);
+        let read = tokio::time::timeout(fact_budget::FACT_BUDGET, get).await;
+        let read = read.expect("the GET ends").expect("join");
+        let shown = read.expect("answered").display.expect("the metadata");
+        assert_eq!(shown.precision, 2);
+        mgr.shutdown().await;
+    }
+
+    /// No-cache, an IOC that fails the read of a PV: a GET takes its error,
+    /// and a monitor waits for the event that brings a value.
+    // Same in-process `CaServer` gate as the tests above.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_no_cache_get_with_no_value_yet_takes_the_iocs_error() {
+        use epics_ca_rs::protocol::DBE_VALUE;
+        let Some([port]) =
+            named_port::rerun_holding_ports([named_port::HeldPort::udp], own_process::ca_search)
+        else {
+            return;
+        };
+        let name = "SLOW:error";
+        let (upstream_db, _ioc) = ioc_without_values(port, &[name]).await;
+        let upstream = upstream_db.find_pv(name).expect("upstream PV");
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        upstream.set_read_hook({
+            let reads = reads.clone();
+            Arc::new(move |_| {
+                reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Err(CaError::Timeout) })
+            })
+        });
+        upstream.forward_pending(&reactor());
+        let db = Arc::new(PvDatabase::new());
+        let mgr = pinned_manager_full(
+            db.clone(),
+            Arc::new(RwLock::new(PvCache::new())),
+            CacheMode::NoCache,
+            NO_CONNECT_DEADLINE,
+        )
+        .await;
+        mgr.ensure_subscribed(name.as_bytes(), name.as_bytes(), None, 0)
+            .await
+            .expect("upstream connects");
+        let pv = db.find_pv(name).expect("shadow PV");
+        let mut monitor = shadow_monitor(&db, name, 1, DBE_VALUE);
+        let _open = open_monitor(&db, name, DBE_VALUE);
+        until("the connect reads fail", || {
+            reads.load(std::sync::atomic::Ordering::SeqCst) >= 2
+        })
+        .await;
+        got(shadow_get(&db, name))
+            .await
+            .expect_err("the IOC's error reaches the GET");
+        assert!(pv.is_pending(), "ready with no value");
+        assert!(monitor.try_recv().is_err(), "an event with no value");
+
+        ioc_answers(&upstream_db, name, 5.0);
+        assert_eq!(values_through(&mut monitor, 5.0).await, [5.0]);
         mgr.shutdown().await;
     }
 

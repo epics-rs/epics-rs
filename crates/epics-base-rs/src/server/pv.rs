@@ -365,14 +365,37 @@ struct WriteIo {
     unblocked: tokio::sync::watch::Sender<()>,
 }
 
+/// What a PV has to serve its clients with.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Serving {
+    /// Nothing yet: reads, writes and monitors all wait.
+    Nothing,
+    /// Its source, not a value: writes go through and a read hook answers
+    /// GETs, while a GET without one and the monitors wait.
+    Source,
+    /// The value it was made with or its source gave.
+    Value,
+}
+
 /// The writes a PV has not sent, in arrival order. Writes are held while the
-/// PV is pending and while its sender runs, so one made then goes behind
-/// them: `writes` is empty unless the PV is pending or `sending`.
+/// PV serves [`Serving::Nothing`] and while its sender runs, so one made then
+/// goes behind them: `writes` is empty unless one of the two holds.
 #[derive(Default)]
 struct Held {
     writes: std::collections::VecDeque<DeferredWrite>,
-    /// The sender [`ProcessVariable::make_ready`] started still runs.
+    /// The sender of the held writes still runs.
     sending: bool,
+}
+
+impl Held {
+    /// Whether a sender is to be started for the held writes, which counts
+    /// as running from here.
+    fn start_sending(&mut self) -> bool {
+        let start = !self.sending && !self.writes.is_empty();
+        self.sending |= start;
+        start
+    }
 }
 
 impl WriteIo {
@@ -1344,12 +1367,12 @@ pub struct ProcessVariable {
     /// Optional hook told of every channel and monitor a server opens on
     /// this PV. See [`AttachHook`].
     attach_hook: parking_lot::RwLock<Option<AttachHook>>,
-    /// Whether the PV still waits for the value it will serve
-    /// ([`Self::pending`]). Cleared only by [`Self::make_ready`], under the
-    /// `value` write hold an attach reads it under.
-    pending: std::sync::atomic::AtomicBool,
-    /// Wakes the GETs parked on a pending PV, at [`Self::make_ready`] or
-    /// [`Self::destroy`].
+    /// A [`Serving`], which only grows. [`Self::make_ready`] sets
+    /// [`Serving::Value`] under the `value` write hold an attach reads it
+    /// under.
+    serving: std::sync::atomic::AtomicU8,
+    /// Wakes the GETs parked on a pending PV, at [`Self::forward_pending`],
+    /// [`Self::make_ready`] or [`Self::destroy`].
     ready_wake: tokio::sync::Notify,
     /// The writes held, the put callbacks in flight, and the writes
     /// postponed on them.
@@ -1445,7 +1468,7 @@ impl ProcessVariable {
             access_hook: parking_lot::RwLock::new(None),
             read_hook: parking_lot::RwLock::new(None),
             attach_hook: parking_lot::RwLock::new(None),
-            pending: std::sync::atomic::AtomicBool::new(false),
+            serving: std::sync::atomic::AtomicU8::new(Serving::Value as u8),
             ready_wake: tokio::sync::Notify::new(),
             writes: Arc::new(WriteIo {
                 held: parking_lot::Mutex::new(Held::default()),
@@ -1527,13 +1550,44 @@ impl ProcessVariable {
     /// `read` returning `S_casApp_asyncCompletion` while the ca-gateway vc is
     /// not ready (gateVc.cc:1323-1347, casStrmClient.cc:2085-2097).
     pub fn pending(self) -> Self {
-        self.pending.store(true, Ordering::Release);
+        self.serve(Serving::Nothing);
         self
     }
 
     /// Whether [`Self::make_ready`] is still owed.
     pub fn is_pending(&self) -> bool {
-        self.pending.load(Ordering::Acquire)
+        self.serving() != Serving::Value
+    }
+
+    fn serving(&self) -> Serving {
+        match self.serving.load(Ordering::Acquire) {
+            0 => Serving::Nothing,
+            1 => Serving::Source,
+            _ => Serving::Value,
+        }
+    }
+
+    fn serve(&self, serving: Serving) {
+        self.serving.store(serving as u8, Ordering::Release);
+    }
+
+    /// Let a [`Self::pending`] PV's source serve it while it has no value, as
+    /// ca-gateway without its cache does (gateVc.cc:1361-1369): the writes
+    /// held meanwhile are sent as [`Self::make_ready`] sends them, later ones
+    /// go through, and the read hook answers every GET. The monitors, and a
+    /// GET without a read hook, still wait for [`Self::make_ready`].
+    pub fn forward_pending(&self, reactor: &crate::runtime::task::Reactor) {
+        let mut held = self.writes.held.lock();
+        if self.serving() != Serving::Nothing {
+            return;
+        }
+        let send = held.start_sending();
+        self.serve(Serving::Source);
+        drop(held);
+        self.ready_wake.notify_waiters();
+        if send {
+            reactor.spawn(self.writes.clone().send_held());
+        }
     }
 
     /// End [`Self::pending`] with `snapshot`, as ca-gateway's `vcAdd` →
@@ -1549,10 +1603,9 @@ impl ProcessVariable {
         if !self.is_pending() {
             return;
         }
-        // Set in the hold that clears `pending`, so a write that finds the
-        // PV ready goes behind the held ones.
-        let send = !held.writes.is_empty();
-        held.sending = send;
+        // Set in the hold that ends `Serving::Nothing`, so a write that finds
+        // the PV ready goes behind the held ones.
+        let send = held.start_sending();
         self.ready(held, snapshot);
         if send {
             reactor.spawn(self.writes.clone().send_held());
@@ -1568,7 +1621,7 @@ impl ProcessVariable {
             user_tag: snapshot.user_tag,
         });
         *value = snapshot.value;
-        self.pending.store(false, Ordering::Release);
+        self.serve(Serving::Value);
         // Loaded in the write hold: a monitor attached after it found the PV
         // ready and took its own first event.
         let waiting = self.subscribers.load();
@@ -1583,8 +1636,8 @@ impl ProcessVariable {
     }
 
     /// Send `forward`, the write a [`WriteHook`] accepted, as a put callback
-    /// when `notify`. A pending PV holds it for [`Self::make_ready`] instead,
-    /// as ca-gateway queues a write to a vc that is not ready
+    /// when `notify`. A PV with [`Serving::Nothing`] holds it instead, as
+    /// ca-gateway queues a write to a vc that is not ready
     /// (gateVc.cc:1464-1482), and a PV whose sender still runs holds it
     /// behind the writes it sends; a destroyed one refuses it. Past
     /// `maxSimlWriteIO` held writes the write is postponed (gateVc.cc:1467),
@@ -1622,7 +1675,7 @@ impl ProcessVariable {
         notify: bool,
     ) -> Result<Taken, CaError> {
         self.refuse_if_destroyed()?;
-        let ready = !self.is_pending();
+        let ready = self.serving() != Serving::Nothing;
         if ready && self.writes.in_flight.load(Ordering::SeqCst) >= MAX_SIMUL_WRITE_IO {
             // A put callback that ends after the subscribe wakes it; one that
             // ended before it shows in the second count.
@@ -1662,14 +1715,19 @@ impl ProcessVariable {
         Ok(Taken::Notify(forward, done, posted))
     }
 
-    /// Park until [`Self::make_ready`]; `Err` if the PV is destroyed first, as
-    /// C's `delete vc` drops the queued reads unanswered (gatePv.cc:599).
-    async fn until_ready(&self) -> Result<(), CaError> {
+    /// Park until a GET can be answered, and by which hook, none for the
+    /// stored value; `Err` if the PV is destroyed first, as C's `delete vc`
+    /// drops the queued reads unanswered (gatePv.cc:599).
+    async fn until_readable(&self) -> Result<Option<ReadHook>, CaError> {
         loop {
             // Taken before the checks, so a wake between them is kept.
             let woken = self.ready_wake.notified();
-            if !self.is_pending() {
-                return Ok(());
+            let serving = self.serving();
+            if serving != Serving::Nothing {
+                let hook = self.read_hook();
+                if hook.is_some() || serving == Serving::Value {
+                    return Ok(hook);
+                }
             }
             if self.is_destroyed() {
                 return Err(CaError::Disconnected);
@@ -1894,11 +1952,15 @@ impl ProcessVariable {
     /// monitor with its upstream subscription's events rather than a
     /// per-event upstream get.
     ///
-    /// A [`Self::pending`] PV parks the read until [`Self::make_ready`], and
-    /// fails it if the PV is destroyed first.
+    /// A [`Self::pending`] PV parks the read until [`Self::make_ready`], or
+    /// with a read hook [`Self::forward_pending`], and fails it if the PV is
+    /// destroyed first.
     pub async fn read_snapshot(&self, dbr_type: u16) -> Result<Snapshot, CaError> {
-        self.until_ready().await?;
-        match self.read_hook() {
+        let hook = match self.serving() {
+            Serving::Value => self.read_hook(),
+            _ => self.until_readable().await?,
+        };
+        match hook {
             Some(hook) => {
                 // Never graft the fresh value onto the stored snapshot's
                 // alarm/time, which may be stale or the bare-PV default.
@@ -4254,6 +4316,132 @@ mod pending_tests {
 
         started(forward_write_now(&pv, forward(&sent, 3, true), false));
         assert_eq!(sent.lock().last(), Some(&(3, false)), "sent at once");
+    }
+
+    /// A read hook that answers every GET with `answer`.
+    fn source(pv: &ProcessVariable, answer: Result<f64, CaError>) {
+        let answer = Arc::new(parking_lot::Mutex::new(Some(answer)));
+        pv.set_read_hook(Arc::new(move |_| {
+            let answer = answer.lock().take().expect("one GET is forwarded");
+            Box::pin(async move { answer.map(first) })
+        }));
+    }
+
+    /// `forward_pending` sends the held writes once and in order, and later
+    /// ones behind them, while the PV still has no value.
+    #[epics_macros_rs::epics_test]
+    async fn forward_pending_sends_the_held_writes_and_lets_later_ones_through() {
+        let pv = pending();
+        let sent = Sent::default();
+        let (waits, room) = waits_for_room(&sent, 1);
+        let mut first_end = started(forward_write_now(&pv, waits, false)).expect("held");
+        pv.forward_pending(&reactor());
+        assert!(pv.is_pending(), "no value came");
+
+        let mut second =
+            started(forward_write_now(&pv, forward(&sent, 2, true), true)).expect("held");
+        assert!(sent.lock().is_empty(), "nothing overtakes the held write");
+        room.send(()).unwrap();
+        sender_done(&pv).await;
+        assert_eq!(*sent.lock(), [(1, false), (2, true)]);
+        assert_eq!(first_end.try_end(), Some(Ok(())));
+        assert_eq!(second.try_end(), Some(Ok(())));
+
+        started(forward_write_now(&pv, forward(&sent, 3, true), false));
+        assert_eq!(sent.lock().last(), Some(&(3, false)), "sent at once");
+        assert!(pv.is_pending());
+    }
+
+    /// The value comes while the sender of `forward_pending` runs: that
+    /// sender goes on, and a second one sends nothing past it.
+    #[epics_macros_rs::epics_test]
+    async fn make_ready_leaves_the_writes_to_the_sender_that_runs() {
+        let pv = pending();
+        let sent = Sent::default();
+        let (waits, room) = waits_for_room(&sent, 1);
+        started(forward_write_now(&pv, waits, false)).expect("held");
+        pv.forward_pending(&reactor());
+        while !pv.writes.held.lock().writes.is_empty() {
+            crate::runtime::task::yield_now().await;
+        }
+        started(forward_write_now(&pv, forward(&sent, 2, true), true)).expect("held");
+        assert!(!pv.writes.held.lock().start_sending(), "one runs");
+        pv.make_ready(first(1.0), &reactor());
+        assert!(!pv.is_pending());
+        started(forward_write_now(&pv, forward(&sent, 3, true), true)).expect("held");
+        assert!(sent.lock().is_empty(), "nothing overtakes the held write");
+        room.send(()).unwrap();
+        sender_done(&pv).await;
+        assert_eq!(*sent.lock(), [(1, false), (2, true), (3, true)]);
+    }
+
+    /// `forward_pending` has the read hook answer a parked GET, with its
+    /// error too, and leaves the PV without a value.
+    #[epics_macros_rs::epics_test]
+    async fn forward_pending_answers_a_parked_get_by_the_read_hook() {
+        for answer in [Ok(9.0), Err(CaError::Timeout)] {
+            let pv = pending();
+            source(
+                &pv,
+                answer.as_ref().map(|v| *v).map_err(|_| CaError::Timeout),
+            );
+            let mut read = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
+            assert!(poll_once(read.as_mut()).await.is_pending());
+
+            pv.forward_pending(&reactor());
+            assert!(pv.read_snapshot_local().is_none(), "no sync answer");
+            match (read.await, answer) {
+                (Ok(got), Ok(value)) => assert_eq!(got.value, EpicsValue::Double(value)),
+                (Err(CaError::Timeout), Err(_)) => {}
+                (got, answer) => panic!("{got:?} for {answer:?}"),
+            }
+            assert!(pv.is_pending());
+        }
+    }
+
+    /// What only the value can answer still waits after `forward_pending`:
+    /// a monitor, and a GET without a read hook.
+    #[epics_macros_rs::epics_test]
+    async fn forward_pending_answers_nothing_from_the_placeholder() {
+        let pv = pending();
+        pv.forward_pending(&reactor());
+        let mut monitor = pv
+            .add_monitor_on(
+                &EventUser::new(),
+                1,
+                DbFieldType::Double,
+                DBE_VALUE,
+                no_context(),
+                FilterChain::new(),
+            )
+            .expect("a monitor");
+        let mut read = std::pin::pin!(pv.read_snapshot(DBR_TIME_DOUBLE));
+        assert!(poll_once(read.as_mut()).await.is_pending());
+        assert!(pv.read_snapshot_local().is_none(), "no sync answer");
+        assert!(monitor.try_recv().is_err(), "no first event");
+
+        pv.make_ready(first(9.0), &reactor());
+        assert_eq!(read.await.expect("answered").value, EpicsValue::Double(9.0));
+        let event = monitor.try_recv().expect("its first event");
+        assert_eq!(value_of(event), EpicsValue::Double(9.0));
+        assert!(monitor.try_recv().is_err(), "one first event");
+    }
+
+    /// A PV that has its value keeps it, whether it was made with one or a
+    /// source gave it.
+    #[epics_macros_rs::epics_test]
+    async fn forward_pending_leaves_a_ready_pv_alone() {
+        let readied = pending();
+        readied.make_ready(first(9.0), &reactor());
+        let made = Arc::new(ProcessVariable::new("P:made", EpicsValue::Double(9.0)));
+        for pv in [readied, made] {
+            pv.forward_pending(&reactor());
+            assert!(!pv.is_pending());
+            assert_eq!(
+                pv.read_snapshot_local().map(|s| s.value),
+                Some(EpicsValue::Double(9.0))
+            );
+        }
     }
 
     /// A write to a ready PV meets `maxSimlWriteIO` put callbacks in flight

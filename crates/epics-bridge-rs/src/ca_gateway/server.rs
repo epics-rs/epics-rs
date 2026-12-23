@@ -5698,7 +5698,7 @@ mod tests {
         }
     }
 
-    /// A monitor's first value without the cache is the connect's read, as
+    /// A monitor's first event without the cache is a value the IOC gave, as
     /// long as the array is.
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]

@@ -331,6 +331,21 @@ pub fn rgb_dims(mode: NDColorMode, x: usize, y: usize) -> Option<Vec<NDDimension
     Some(sizes.into_iter().map(NDDimension::new).collect())
 }
 
+/// The dimensions `src` of an image laid out as `from`, for its pixels laid
+/// out as `to`: x, y and colour take their offset, binning and reverse along;
+/// a colour axis `src` has none of is new. A mode that is not RGB is (x, y).
+pub fn moved_dims(src: &[NDDimension], from: NDColorMode, to: NDColorMode) -> Vec<NDDimension> {
+    let [x, y, colour] = rgb_axes(from)
+        .unwrap_or([0, 1, 2])
+        .map(|axis| src.get(axis).cloned().unwrap_or(NDDimension::new(3)));
+    match to {
+        NDColorMode::RGB1 => vec![colour, x, y],
+        NDColorMode::RGB2 => vec![x, colour, y],
+        NDColorMode::RGB3 => vec![x, y, colour],
+        _ => vec![x, y],
+    }
+}
+
 /// The element strides over (ix, c, iy) of an RGB layout of `x` by `y`
 /// pixels; a run along x is then a strided copy, contiguous in RGB2 and
 /// RGB3. `None` for a mode that is not RGB.

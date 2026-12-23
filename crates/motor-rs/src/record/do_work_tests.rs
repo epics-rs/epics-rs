@@ -293,3 +293,103 @@ fn a_home_held_across_a_completion_starts_there() {
     axis.set("JOGF", 1);
     assert_eq!(axis.stopped(5.0), []);
 }
+
+#[test]
+fn a_stop_in_a_closed_loop_starts_nothing_later() {
+    let mut axis = Axis::new();
+    axis.close_the_loop();
+    axis.write("VAL", 5.0);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    assert_eq!(axis.moving(2.0), []);
+    axis.write("VAL", 9.0);
+    assert_eq!(axis.pass(), []);
+    axis.set("STOP", 1);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(2.5), []);
+    assert_eq!(axis.val(), 9.0, "the loop's target stays");
+    assert_eq!(axis.pass(), []);
+}
+
+/// Stop and Go before the axis has stopped arm the end of the stop on the
+/// move that follows it.
+fn resumed_before_it_stopped() -> Axis {
+    let mut axis = Axis::to_five();
+    axis.set("SPMG", STOP);
+    assert_eq!(axis.pass(), [Stop]);
+    axis.set("SPMG", GO);
+    assert_eq!(axis.pass(), [Move(5.0)]);
+    assert_eq!(axis.moving(3.0), []);
+    axis
+}
+
+#[test]
+fn a_move_of_one_leg_ends_the_motion_before_it_too() {
+    let mut axis = resumed_before_it_stopped();
+    assert_eq!(axis.stopped(5.0), []);
+    assert_eq!(axis.stopped(5.03), [], "a driver's own update");
+    assert_eq!(axis.val(), 5.0);
+}
+
+#[test]
+fn a_move_of_one_leg_is_retried_after_a_stop_and_go() {
+    let mut axis = resumed_before_it_stopped();
+    axis.set("RTRY", 1);
+    axis.rec.retry.rdbd = 0.05;
+    assert_eq!(axis.stopped(4.0), [Move(5.0)]);
+}
+
+fn backlash(axis: &mut Axis) {
+    axis.write("BDST", 1.0);
+    axis.write("BVEL", 0.5);
+    axis.write("FRAC", 0.5);
+    axis.set("RTRY", 0);
+}
+
+#[test]
+fn a_scaled_last_leg_leaves_the_target_alone() {
+    let mut axis = Axis::new();
+    backlash(&mut axis);
+    axis.write("VAL", 5.0);
+    assert_eq!(axis.pass(), [Move(4.0)]);
+    assert_eq!(axis.stopped(4.0), [Move(4.5)]);
+    assert_eq!(axis.stopped(4.5), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.val(), 5.0);
+}
+
+/// A jog released at 3, on its first backlash leg.
+fn first_jog_backlash_leg() -> Axis {
+    let mut axis = Axis::new();
+    backlash(&mut axis);
+    axis.set("JOGF", 1);
+    assert_eq!(axis.pass(), [Jog]);
+    assert_eq!(axis.moving(2.0), []);
+    axis.set("JOGF", 0);
+    assert_eq!(axis.pass(), [Stop]);
+    assert_eq!(axis.stopped(3.0), [Move(2.0)]);
+    axis
+}
+
+#[test]
+fn a_scaled_jog_backlash_leaves_the_target_alone() {
+    let mut axis = first_jog_backlash_leg();
+    assert_eq!(axis.stopped(2.0), [Move(2.5)]);
+    assert_eq!(axis.stopped(2.5), []);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.val(), 3.0);
+}
+
+#[test]
+fn a_target_put_during_a_jog_backlash_moves_at_the_end_of_that_leg() {
+    // First leg to the target less the backlash.
+    let mut axis = first_jog_backlash_leg();
+    axis.write("VAL", 8.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.stopped(2.0), [Move(7.0)]);
+
+    let mut axis = first_jog_backlash_leg();
+    assert_eq!(axis.stopped(2.0), [Move(2.5)]);
+    axis.write("VAL", 8.0);
+    assert_eq!(axis.pass(), []);
+    assert_eq!(axis.stopped(2.5), [Move(7.0)]);
+}

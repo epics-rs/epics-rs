@@ -132,9 +132,7 @@ impl MotorRecord {
                 // C 2345-2347: update the previous-target registers so the
                 // suppressed divergence is not re-detected on every later
                 // pass (move-block gate, overtaken-target replay).
-                self.internal.ldvl = self.pos.dval;
-                self.internal.lval = self.pos.val;
-                self.internal.lrvl = self.pos.rval;
+                self.save_lasts();
                 return;
             }
         }
@@ -326,9 +324,7 @@ impl MotorRecord {
         // the target being dispatched. For in-flight same-direction retarget,
         // this keeps (dval - ldvl) in the next is_preferred_direction call
         // tracking each successive target, not only the original one.
-        self.internal.ldvl = self.pos.dval;
-        self.internal.lval = self.pos.val;
-        self.internal.lrvl = self.pos.rval;
+        self.save_lasts();
 
         let (rel_distance, abs_position, velocity, acceleration) = if backlash {
             // Case 3 (C 2515-2524): first leg to the pretarget at slew
@@ -461,15 +457,12 @@ impl MotorRecord {
                 self.stat.mip = MipFlags::empty();
                 self.mark(m::MIP);
                 self.finalize_motion();
-                self.internal.lval = self.pos.val;
-                self.internal.ldvl = self.pos.dval;
-                self.internal.lrvl = self.pos.rval;
+                self.save_lasts();
             }
         } else {
             if self.stat.movn != 0 {
                 // C 1890-1893: the readback sync and DMOV wait for the axis
-                // to stop (postProcess 827-849, check_completion's
-                // MIP_STOP branch via postprocess_sync()).
+                // to stop (post_process).
                 self.internal.pp = 1;
                 self.clear_buttons();
             } else {

@@ -5488,6 +5488,7 @@ fn test_homing_finalize_clears_home_button() {
     rec.ctrl.homf = 1;
     rec.stat.mip.insert(MipFlags::HOMF);
     rec.stat.dmov = 0;
+    rec.internal.pp = 1;
 
     rec.stat.msta = MstaFlags::DONE;
     rec.check_completion();
@@ -9510,61 +9511,6 @@ fn test_val_written_during_jog_dropped_on_commanded_stop() {
         "commanded jog stop must not replay"
     );
     assert_eq!(rec.pos.val, 30.0, "write dropped by the completion sync");
-}
-
-#[test]
-fn test_val_written_during_jog_backlash_replays_at_bl2_done() {
-    // C: MIP_JOG_BL2 passes the replay gate — a VAL written during the
-    // jog backlash correction re-fires when BL2 completes.
-    let mut rec = MotorRecord::new();
-    rec.conv.mres = 1.0;
-    rec.init_record(1).unwrap();
-    rec.put_field("HLM", EpicsValue::Double(1000.0)).unwrap();
-    rec.put_field("LLM", EpicsValue::Double(-1000.0)).unwrap();
-    rec.retry.bdst = 2.0;
-    // Keep the replayed move single-leg (C case 1 needs BVEL == VELO
-    // AND BACC == ACCL) so the replay assertion sees the target itself.
-    rec.put_field("BACC", EpicsValue::Double(rec.vel().accl))
-        .unwrap();
-    rec.put_field("JOGF", EpicsValue::Short(1)).unwrap();
-    rec.plan_motion(CommandSource::Jogf);
-    rec.stat.msta = MstaFlags::MOVING;
-    rec.stat.movn = 1;
-
-    // Commanded stop → jog backlash runs (BL1 then BL2).
-    rec.ctrl.jogf = 0;
-    rec.plan_motion(CommandSource::Jogf);
-    let effects = complete_stop_at(&mut rec, 30.0);
-    assert!(
-        rec.stat
-            .mip
-            .intersects(MipFlags::JOG_BL1 | MipFlags::JOG_BL2)
-    );
-    assert!(!effects.commands.is_empty(), "BL1 dispatched");
-    rec.stat.msta = MstaFlags::MOVING;
-    rec.stat.movn = 1;
-
-    // VAL written during the backlash: C 2160-2161 return before the
-    // VAL collection, leaving val != lval for the BL2-done replay.
-    rec.put_field("VAL", EpicsValue::Double(80.0)).unwrap();
-    let effects = rec.plan_motion(CommandSource::Val);
-    assert!(effects.commands.is_empty());
-
-    // BL1 done → BL2 dispatched.
-    let effects = complete_stop_at(&mut rec, 28.0);
-    assert!(!effects.commands.is_empty(), "BL2 dispatched");
-    rec.stat.msta = MstaFlags::MOVING;
-    rec.stat.movn = 1;
-
-    // BL2 done → replay toward the overtaken target.
-    let effects = complete_stop_at(&mut rec, 30.0);
-    assert!(
-        effects.commands.iter().any(|c| matches!(
-            c,
-            MotorCommand::MoveAbsolute { position, .. } if (position - 80.0).abs() < 1e-9
-        )),
-        "BL2 completion replays the overtaken target"
-    );
 }
 
 #[test]

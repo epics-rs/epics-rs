@@ -324,26 +324,15 @@ impl MotorRecord {
         // which is encoder counts under UEIP=Yes (or the RDBL scaling
         // under URIP) and differs whenever ERES != MRES.
         self.pos.rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
-        self.internal.lval = self.pos.val;
-        self.internal.ldvl = self.pos.dval;
-        self.internal.lrvl = self.pos.rval;
+        self.save_lasts();
         self.mark(m::VAL | m::DVAL | m::RVAL);
     }
 
-    /// Motion-completion drive resync (C postProcess 827-849).
-    ///
-    /// C gates the resync on `omsl != menuOmslclosed_loop` (827): under
-    /// closed-loop OMSL the drive values belong to the DOL cascade, and a
-    /// stop or completion must not overwrite them with the readback. The
-    /// remaining C conjuncts — `!(mip & (MIP_MOVE | MIP_MOVE_BL |
-    /// MIP_JOG_BL1 | MIP_JOG_BL2))` — hold structurally at the call
-    /// sites: the state machine reaches them only at genuine completions,
-    /// never with a move/backlash continuation still pending.
-    pub(crate) fn postprocess_sync(&mut self) {
-        if self.links.omsl != 1 {
-            self.sync_positions();
-            self.mark(m::DIFF | m::RDIF);
-        }
+    /// What the drive fields hold is no longer new to do_work.
+    pub(crate) fn save_lasts(&mut self) {
+        self.internal.lval = self.pos.val;
+        self.internal.ldvl = self.pos.dval;
+        self.internal.lrvl = self.pos.rval;
     }
 
     /// C `init_record`'s device half (motorRecord.cc:645-733 with
@@ -589,8 +578,6 @@ impl MotorRecord {
             }
         }
         self.derive_diff();
-        self.internal.lval = self.pos.val;
-        self.internal.ldvl = self.pos.dval;
-        self.internal.lrvl = self.pos.rval;
+        self.save_lasts();
     }
 }

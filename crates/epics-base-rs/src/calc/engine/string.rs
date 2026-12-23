@@ -1586,19 +1586,22 @@ fn bin_read(subject: &[u8], f: &[u8]) -> Result<f64, CalcError> {
         _ => 0,
     };
 
-    let w = field.width();
-    let bytes = raw.get(skip..skip + w).ok_or(CalcError::InvalidFormat)?;
+    // A text cannot hold a NUL, so the bytes it is short of read as 0. C's memcpy
+    // is sure only of the closing NUL; behind it lies leftover memory.
+    let tail = raw.get(skip..).ok_or(CalcError::InvalidFormat)?;
+    let mut field_bytes = [0u8; 8];
+    for (to, from) in field_bytes.iter_mut().zip(tail.iter().take(field.width())) {
+        *to = *from;
+    }
+    let bits = u64::from_le_bytes(field_bytes);
     Ok(match field {
         // `char c` / `short h`: exactly as wide as the field, so these sign-extend.
-        BinField::Char => bytes[0] as i8 as f64,
-        BinField::Int(2) => i16::from_le_bytes([bytes[0], bytes[1]]) as f64,
+        BinField::Char => bits as i8 as f64,
+        BinField::Int(2) => bits as i16 as f64,
         // `long l = 0L` with a 4-byte memcpy: zero-extended. See BinField.
-        BinField::Int(_) | BinField::Uint(4) => {
-            u32::from_le_bytes(bytes.try_into().unwrap()) as f64
-        }
-        BinField::Uint(_) => u16::from_le_bytes([bytes[0], bytes[1]]) as f64,
-        BinField::Float(4) => f32::from_le_bytes(bytes.try_into().unwrap()) as f64,
-        BinField::Float(_) => f64::from_le_bytes(bytes.try_into().unwrap()),
+        BinField::Int(_) | BinField::Uint(_) => bits as f64,
+        BinField::Float(4) => f32::from_bits(bits as u32) as f64,
+        BinField::Float(_) => f64::from_bits(bits),
     })
 }
 
@@ -2220,9 +2223,47 @@ mod parity_tests {
         };
         assert_eq!(read("%*2c%c"), Ok(StackValue::Double(f64::from(b'c'))));
         assert_eq!(read("%*0c%c"), Ok(StackValue::Double(f64::from(b'a'))));
-        for count in ["8", "2147483647", "2147483648", "18446744073709551615"] {
+        assert_eq!(read("%*8c%c"), Ok(StackValue::Double(0.0)));
+        for count in ["9", "2147483647", "2147483648", "18446744073709551615"] {
             assert!(read(&format!("%*{count}c%c")).is_err(), "{count}");
             assert!(read(&format!("%*{count}ld%d")).is_err(), "{count}");
+        }
+    }
+
+    #[test]
+    fn read_takes_the_bytes_a_text_is_short_of_as_zero() {
+        let read = |text: &str, fmt: &str| {
+            let mut inp = StringInputs::new();
+            inp.str_vars[0] = text.into();
+            inp.str_vars[1] = fmt.into();
+            scalc("READ(AA,BB)", &mut inp)
+        };
+        for (text, fmt, value) in [
+            (r"\x05", "%hd", 5.0),
+            (r"\x05", "%hu", 5.0),
+            (r"\xff", "%c", -1.0),
+            (r"\xff", "%hd", 255.0),
+            (r"\xff\xff", "%hd", -1.0),
+            (r"\xff\xff", "%d", 65535.0),
+            (r"\x05\x01\x02", "%d", 131333.0),
+            (r"\x05\x01\x02", "%u", 131333.0),
+            (r"\xff\xff\xff\xff\xff", "%d", 4294967295.0),
+            (r"\x01", "%f", f64::from(f32::from_bits(1))),
+            (r"\x01", "%lf", f64::from_bits(1)),
+            ("", "%c", 0.0),
+            ("", "%hd", 0.0),
+            ("", "%lf", 0.0),
+            (r"ab\x05", "%*2c%hd", 5.0),
+            ("ab", "%*2c%d", 0.0),
+        ] {
+            assert_eq!(
+                read(text, fmt),
+                Ok(StackValue::Double(value)),
+                "{text} {fmt}"
+            );
+        }
+        for (text, fmt) in [("ab", "%*3c%c"), ("", "%*c%c"), ("abc", "%*2hd%hd")] {
+            assert!(read(text, fmt).is_err(), "{text} {fmt}");
         }
     }
 

@@ -26,7 +26,7 @@
 // suite.
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
@@ -42,6 +42,7 @@ use std::time::Duration;
 use crate::config::Endpoint;
 use crate::server_native::search_engine::McastJoins;
 use epics_base_rs::net::search_udp::{SearchDatagram, SearchUdpSocket, SearchUdpSocketV6};
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 // The periodic/one-shot timers come from the `runtime::task` seam, NOT from
@@ -73,10 +74,14 @@ use super::beacon_throttle::{BeaconAction, BeaconTracker};
 use super::decode::{
     PeerRole, SearchResponse, SegmentAssembler, decode_search_response, try_parse_frame_role,
 };
+use super::login::Login;
 use super::server_conn::{
-    Progress, ReadSide, Stalled, accept_connection_validated, answer_connection_validation,
-    heartbeat_timeout, read_handshake_init, wait_for_validated, within_progress,
+    Dialed, ReadSide, Stalled, WriteSide, accept_connection_validated,
+    answer_connection_validation, dial_circuit, heartbeat_timeout, read_handshake_init,
+    wait_for_validated, within_progress,
 };
+use super::transport::{dial_with, offered};
+use crate::auth::{ClientTls, TlsClientConfig};
 use crate::frame_rx::FrameRx;
 use crate::liveness_clock::LivenessClock;
 
@@ -258,13 +263,8 @@ pub enum Discovered {
 /// pvxs decodes `{guid, server, proto, peerVersion}` from every
 /// `SEARCH_RESPONSE` and, while the channel is still `Searching`, stores
 /// the reply GUID directly on the channel (`chan->guid = guid`,
-/// src/client.cpp:925-927) so later duplicate / server-replacement checks
-/// compare against the GUID that *actually resolved the channel*. Returning
-/// a bare `SocketAddr` from `find()` forced the channel to re-derive the
-/// GUID from the beacon tracker (`guid_for(addr)`), which can be absent
-/// (no beacon yet) or — since the tracker is keyed by `(server, proto)` —
-/// an arbitrary protocol's GUID. Carrying the hit makes the channel's
-/// `expected_guid` come from the search reply, as pvxs intends.
+/// src/client.cpp:925-927), so a later duplicate reply is told from the GUID
+/// that *actually resolved the channel*.
 #[derive(Debug, Clone)]
 pub struct SearchHit {
     /// Advertised TCP server endpoint (loopback-rewritten to the UDP peer
@@ -272,8 +272,8 @@ pub struct SearchHit {
     pub server: SocketAddr,
     /// Server GUID decoded from this `SEARCH_RESPONSE`.
     pub guid: [u8; 12],
-    /// Advertised transport protocol of the reply (always `"tcp"` for a
-    /// found=true reply the engine acts on; see the `proto != "tcp"` gate).
+    /// The protocol of the reply, one the SEARCH offered: `"tcp"`, or `"tls"`
+    /// for a client that uses TLS.
     pub proto: String,
     /// PVA header version of the reply frame (pvxs `peerVersion`).
     pub peer_version: u8,
@@ -319,9 +319,8 @@ pub struct ClientSearchConfig {
     /// `udp_port`). The port SEARCH datagrams are sent to and beacons are
     /// received on.
     pub broadcast_port: u16,
-    /// `EPICS_PVA_SERVER_PORT` — the server TCP port (pvxs `tcp_port`),
-    /// the default connect port for an advertised server endpoint. Carried
-    /// on the per-client config so a gateway can pin it per upstream.
+    /// `EPICS_PVA_SERVER_PORT` — the server TCP port (pvxs `tcp_port`). The
+    /// engine does not read it; it is what `PvaClient::config` reports.
     pub server_port: u16,
     /// `EPICS_PVA_INTF_ADDR_LIST` (pvxs `interfaces`): the interfaces the
     /// auto address list expands over and the address-list groups join on.
@@ -405,24 +404,15 @@ struct SearchAddrList {
 #[derive(PartialEq)]
 struct HostIfaces {
     v4: Vec<epics_base_rs::net::iface_v4::IfaceV4>,
-    /// Interface names to addresses and indices, for a multicast entry's
-    /// `@iface`; empty when no entry names one.
-    names: crate::config::IfaceMap,
+    /// [`read_ifaces`] of the listed entries.
+    names: Option<crate::config::IfaceMap>,
 }
 
 impl HostIfaces {
-    /// Before the interfaces are first read.
-    fn unread(list: &SearchAddrList) -> Self {
-        Self {
-            v4: Vec::new(),
-            names: crate::config::IfaceMap::for_endpoints(list.extra_targets.iter()),
-        }
-    }
-
     fn sample(list: &SearchAddrList) -> std::io::Result<Self> {
         Ok(Self {
             v4: epics_base_rs::net::iface_v4::enumerate()?,
-            ..Self::unread(list)
+            names: read_ifaces(&list.extra_targets),
         })
     }
 }
@@ -435,7 +425,7 @@ impl HostIfaces {
 struct SearchDestinations {
     list: SearchAddrList,
     host: HostIfaces,
-    /// When `host` was read; `None` until the interfaces are.
+    /// When all of `host` was last read; `None` until it is.
     sampled: Option<Instant>,
     targets: Vec<SearchTarget>,
 }
@@ -443,7 +433,10 @@ struct SearchDestinations {
 impl SearchDestinations {
     fn new(list: SearchAddrList, host: std::io::Result<HostIfaces>) -> Self {
         let mut destinations = Self {
-            host: HostIfaces::unread(&list),
+            host: HostIfaces {
+                v4: Vec::new(),
+                names: None,
+            },
             targets: search_targets(&list, &[]),
             list,
             sampled: None,
@@ -463,30 +456,42 @@ impl SearchDestinations {
         }
     }
 
-    /// Takes `host` as read now; returns whether the destinations changed. A
-    /// failed read keeps the last one, and the next burst reads again.
+    /// Takes `host` as read now; returns whether the destinations changed.
+    /// What could not be read stays as last read, and the next burst reads
+    /// again.
     fn refresh_from(&mut self, host: std::io::Result<HostIfaces>) -> bool {
-        let Ok(host) = host else {
+        let Ok(mut host) = host else {
             return false;
         };
-        self.sampled = Some(Instant::now());
+        if host.names.is_some() {
+            self.sampled = Some(Instant::now());
+        } else {
+            host.names = self.host.names.clone();
+        }
         if host == self.host {
             return false;
         }
-        self.targets = search_targets(&self.list, &host.v4);
+        let mut targets = search_targets(&self.list, &host.v4);
+        for st in &mut targets {
+            st.failing = self
+                .targets
+                .iter()
+                .any(|old| old.failing && old.ep == st.ep);
+        }
+        self.targets = targets;
         self.host = host;
         true
     }
 }
 
 impl UdpTransport {
-    fn burst(&self) -> UdpBurst<'_> {
+    fn burst(&mut self) -> UdpBurst<'_> {
         UdpBurst {
-            destinations: &self.destinations,
             v4: self.search_socket.serving(),
             v6: self.search_socket_v6.as_ref().map(|s| s.serving()),
             port_v4: self.response_port(),
             port_v6: self.response_port_v6(),
+            destinations: &mut self.destinations,
         }
     }
 
@@ -810,19 +815,15 @@ impl SearchTransport {
     /// an empty SEARCH with the `MustReply` flag, zero protocols and zero
     /// channels, which every reachable PVA server answers. UDP-only by
     /// nature — discovery has no name-server equivalent.
-    async fn broadcast_discover(
-        &mut self,
-        frame: &mut SearchFrame,
-        send_errs: &mut HashSet<SocketAddr>,
-    ) {
-        if let Some(udp) = self.udp_burst() {
+    async fn broadcast_discover(&mut self, frame: &mut SearchFrame) {
+        if let Some(mut udp) = self.udp_burst() {
             // Stamp the fixed pvxs `search_seq` ("find") rather than a fresh
             // randomized id: the discovery-pong receive path gates on this
             // exact value (src/client.cpp:889) so an unrelated found=false reply
             // is not promoted to a fake beacon.
             frame.begin_discover(SEARCH_SEQ);
             frame.finish();
-            udp.send(frame, send_errs).await;
+            udp.send(frame).await;
         }
     }
 }
@@ -864,6 +865,9 @@ pub(crate) enum Entry {
 /// buckets on, to slow its reconnect loop (`client.cpp:156-165`, `:213`).
 const HOLDOFF_BUCKETS: usize = 10;
 
+/// [`HOLDOFF_BUCKETS`] of the ring's 1 s ticks.
+pub(super) const RING_HOLDOFF: Duration = Duration::from_secs(HOLDOFF_BUCKETS as u64);
+
 impl SearchEngine {
     /// Spawn the engine. Returns a handle that channels use to issue
     /// `find()` requests.
@@ -879,10 +883,12 @@ impl SearchEngine {
         Self::spawn_inner(
             reactor,
             Self::env_transport(extra_targets).await?,
-            name_servers,
-            Default::default(),
-            Default::default(),
-            heartbeat_timeout(),
+            NameServerConfig {
+                addrs: name_servers,
+                login: Arc::new(Login::own("", "")),
+                tcp_timeout: heartbeat_timeout(),
+            },
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
@@ -914,33 +920,32 @@ impl SearchEngine {
         Self::spawn_inner(
             reactor,
             Self::config_transport(config, extra_targets).await?,
-            name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            NameServerConfig {
+                addrs: name_servers,
+                login: Arc::new(Login::own(ns_user, ns_host)),
+                tcp_timeout: ns_tcp_timeout,
+            },
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
     }
 
-    /// [`Self::spawn_with_config`] for a client, dropping the replies of the
-    /// servers its `ignore_guids` names.
-    pub(crate) async fn spawn_for_client(
+    /// [`Self::spawn_with_config`] for a client, searching for the servers
+    /// `tls` lets it use and dropping the replies of those its `ignore_guids`
+    /// names. The other constructors search as a client without TLS.
+    pub(super) async fn spawn_for_client(
         reactor: &epics_base_rs::runtime::task::Reactor,
         config: ClientSearchConfig,
-        name_servers: Vec<SocketAddr>,
-        ns_user: epics_base_rs::types::PvString,
-        ns_host: epics_base_rs::types::PvString,
-        ns_tcp_timeout: Duration,
+        name_servers: NameServerConfig,
+        tls: ClientTls,
         ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         Self::spawn_inner(
             reactor,
             Self::config_transport(config, Vec::new()).await?,
             name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            tls,
             ignore_guids,
         )
         .await
@@ -973,10 +978,12 @@ impl SearchEngine {
         Self::spawn_inner(
             reactor,
             Self::env_transport(extra_targets).await?,
-            name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            NameServerConfig {
+                addrs: name_servers,
+                login: Arc::new(Login::own(ns_user, ns_host)),
+                tcp_timeout: ns_tcp_timeout,
+            },
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
@@ -1005,10 +1012,12 @@ impl SearchEngine {
         Self::spawn_inner(
             reactor,
             SearchTransport::NameServersOnly,
-            name_servers,
-            ns_user,
-            ns_host,
-            ns_tcp_timeout,
+            NameServerConfig {
+                addrs: name_servers,
+                login: Arc::new(Login::own(ns_user, ns_host)),
+                tcp_timeout: ns_tcp_timeout,
+            },
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
@@ -1017,10 +1026,8 @@ impl SearchEngine {
     async fn spawn_inner(
         reactor: &epics_base_rs::runtime::task::Reactor,
         transport: SearchTransport,
-        name_servers: Vec<SocketAddr>,
-        ns_user: epics_base_rs::types::PvString,
-        ns_host: epics_base_rs::types::PvString,
-        ns_tcp_timeout: Duration,
+        name_servers: NameServerConfig,
+        tls: ClientTls,
         ignore_guids: IgnoreGuids,
     ) -> PvaResult<Self> {
         let beacons = BeaconTracker::new();
@@ -1032,7 +1039,7 @@ impl SearchEngine {
         // sees only timeouts, and only when `searchDest` and `nameServers`
         // are both empty (src/client.cpp:633): a name-servers-only client
         // resolves every search over TCP.
-        if transport.has_no_udp_destinations() && name_servers.is_empty() {
+        if transport.has_no_udp_destinations() && name_servers.addrs.is_empty() {
             crate::pvxs_log::log(
                 crate::pvxs_log::CLIENT_SETUP,
                 crate::pvxs_log::Level::Err,
@@ -1048,12 +1055,8 @@ impl SearchEngine {
             cmd_rx,
             watch_rx,
             transport,
-            NameServerConfig {
-                addrs: name_servers,
-                user: ns_user,
-                host: ns_host,
-                tcp_timeout: ns_tcp_timeout,
-            },
+            name_servers,
+            tls,
             Shared {
                 beacons: beacons.clone(),
                 ignore_guids: ignore_guids.clone(),
@@ -1147,11 +1150,8 @@ impl SearchEngine {
             .await;
     }
 
-    /// Most recent GUID this engine's BeaconTracker has observed for
-    /// `addr`. Used by Channel::ensure_active to detect server
-    /// replacement at the same address. None when the
-    /// address has never produced a beacon (or we have no beacon
-    /// listener for it).
+    /// Most recent GUID this engine heard in a beacon from `addr`; see
+    /// [`BeaconTracker::guid_for`].
     pub fn beacon_guid_for(&self, addr: SocketAddr) -> Option<[u8; 12]> {
         self.beacons.guid_for(addr)
     }
@@ -1747,12 +1747,11 @@ fn dedup_name_servers(name_servers: Vec<SocketAddr>) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// The TCP name servers, and the credentials and timeout of their circuits.
-struct NameServerConfig {
-    addrs: Vec<SocketAddr>,
-    user: epics_base_rs::types::PvString,
-    host: epics_base_rs::types::PvString,
-    tcp_timeout: Duration,
+/// The TCP name servers, and the login and timeout of their circuits.
+pub(super) struct NameServerConfig {
+    pub(super) addrs: Vec<SocketAddr>,
+    pub(super) login: Arc<Login>,
+    pub(super) tcp_timeout: Duration,
 }
 
 async fn run_engine(
@@ -1764,6 +1763,7 @@ async fn run_engine(
     // and SEARCH leaves only over the TCP name-server connections.
     mut transport: SearchTransport,
     name_servers: NameServerConfig,
+    tls: ClientTls,
     shared: Shared,
 ) {
     let Shared {
@@ -1771,6 +1771,10 @@ async fn run_engine(
         ignore_guids,
         closed,
     } = shared;
+    let taken = TakenReplies {
+        offered: offered(&tls),
+        ignore_guids,
+    };
     // pvxs has no separate search counter: it reuses each channel's CID as
     // its searchID (`clientimpl.h:184`). The port keeps searchInstanceID a
     // distinct namespace, so — in the spirit of pvxs 3b641bed — seed it from
@@ -1786,6 +1790,8 @@ async fn run_engine(
     let mut pending: HashMap<u32, Pending> = HashMap::new(); // by search_id
     let mut reply_windows = ReplyWindows::default();
     let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
+    // Yields as a subscriber's reader goes.
+    let mut unsubscribed = FuturesUnordered::new();
     // Search bucket ring (pvxs client.cpp searchBuckets[30]). Each
     // bucket holds the search_ids whose retry slot is "this bucket"
     // on the rotating cursor. Tick advances the cursor and processes
@@ -1854,10 +1860,10 @@ async fn run_engine(
             ready,
             queued_bytes,
             NsConnParams {
-                user: name_servers.user.clone(),
-                host: name_servers.host.clone(),
+                login: name_servers.login.clone(),
                 tcp_timeout: name_servers.tcp_timeout,
-                ignore_guids: Arc::clone(&ignore_guids),
+                tls: dial_with(&tls, false),
+                taken: taken.clone(),
             },
         ));
     }
@@ -1886,7 +1892,6 @@ async fn run_engine(
     let mut search_buf = vec![0u8; 64 * 1024];
     let mut search_buf_v6 = vec![0u8; 64 * 1024];
     let mut beacon_buf = vec![0u8; 64 * 1024];
-    let mut search_send_errs: HashSet<SocketAddr> = HashSet::new();
     let mut search_frame = SearchFrame::new(&codec);
 
     loop {
@@ -1991,6 +1996,8 @@ async fn run_engine(
                 }
                 Some(SearchCommand::Subscribe { responder }) => {
                     let (tx, rx) = mpsc::unbounded_channel::<Discovered>();
+                    let reader = tx.clone();
+                    unsubscribed.push(async move { reader.closed().await });
                     subscribers.push(tx);
                     let _ = responder.send(rx);
                 }
@@ -2022,10 +2029,12 @@ async fn run_engine(
                     // in `SearchTransport::broadcast_discover`; a
                     // name-servers-only engine emits nothing, discovery
                     // being UDP-only.
-                    transport.broadcast_discover(&mut search_frame, &mut search_send_errs).await;
+                    transport.broadcast_discover(&mut search_frame).await;
                 }
                 None => break,
             },
+
+            Some(()) = unsubscribed.next() => subscribers.retain(|tx| !tx.is_closed()),
 
             Some(Watch { pv_name, waiter, entry }) = watch_rx.recv() => {
                 // A search of its own, as for Find.
@@ -2051,7 +2060,7 @@ async fn run_engine(
                         buf: &mut search_buf,
                         pending: &mut pending,
                         beacons: &beacons,
-                        ignore_guids: &ignore_guids,
+                        taken: &taken,
                         subscribers: &mut subscribers,
                         poke: false,
                     };
@@ -2073,7 +2082,7 @@ async fn run_engine(
                         buf: &mut search_buf_v6,
                         pending: &mut pending,
                         beacons: &beacons,
-                        ignore_guids: &ignore_guids,
+                        taken: &taken,
                         subscribers: &mut subscribers,
                         poke: false,
                     };
@@ -2162,7 +2171,7 @@ async fn run_engine(
                         buf: &mut search_buf,
                         pending: &mut pending,
                         beacons: &beacons,
-                        ignore_guids: &ignore_guids,
+                        taken: &taken,
                         subscribers: &mut subscribers,
                         poke: false,
                     };
@@ -2172,7 +2181,6 @@ async fn run_engine(
                         &entries,
                         &ns_senders,
                         &mut replies,
-                        &mut search_send_errs,
                     )
                     .await;
                     if replies.poke {
@@ -2280,7 +2288,7 @@ async fn run_engine(
                         buf: &mut search_buf,
                         pending: &mut pending,
                         beacons: &beacons,
-                        ignore_guids: &ignore_guids,
+                        taken: &taken,
                         subscribers: &mut subscribers,
                         poke: false,
                     };
@@ -2290,7 +2298,6 @@ async fn run_engine(
                         &to_send,
                         &ns_senders,
                         &mut replies,
-                        &mut search_send_errs,
                     )
                     .await;
                     poked_by_replies = replies.poke;
@@ -2407,6 +2414,104 @@ fn maybe_poke(
 struct SearchTarget {
     ep: Endpoint,
     unicast: bool,
+    /// Whether its last SEARCH failed: one group on two interfaces is two
+    /// destinations, each with its own outage.
+    failing: bool,
+}
+
+impl SearchTarget {
+    /// Record a send; a failure warns once per outage.
+    fn sent(&mut self, result: std::io::Result<()>) {
+        let Err(e) = result else {
+            self.failing = false;
+            return;
+        };
+        let to = match &self.ep.iface {
+            Some(iface) => format!("{}@{iface}", self.ep.addr),
+            None => self.ep.addr.to_string(),
+        };
+        if std::mem::replace(&mut self.failing, true) {
+            debug!("search broadcast to {to} failed: {e}");
+        } else {
+            warn!("search broadcast to {to} failed: {e}");
+        }
+    }
+}
+
+/// The host's interfaces for the `@iface` of `eps`, `None` when they could not
+/// be read: [`crate::config::IfaceMap`] turns that into an empty map, and one
+/// that was read lists the loopback at least. Empty when none is named.
+pub(super) fn read_ifaces(eps: &[Endpoint]) -> Option<crate::config::IfaceMap> {
+    let map = crate::config::IfaceMap::for_endpoints(eps.iter());
+    let named = eps.iter().any(|ep| ep.iface.is_some());
+    (!named || map != crate::config::IfaceMap::default()).then_some(map)
+}
+
+/// Where a SEARCH goes, a group with the interface it leaves by.
+#[derive(Debug, PartialEq)]
+pub(super) enum Egress {
+    /// The interface holds the address; `0.0.0.0` leaves it to the routing
+    /// table.
+    GroupV4(SocketAddrV4, Ipv4Addr),
+    /// The interface has the index; 0 leaves it to the routing table.
+    GroupV6(SocketAddrV6, u32),
+    Routed(SocketAddr),
+}
+
+/// Where the SEARCH to `ep` goes: a group leaves by the endpoint's interface,
+/// as pvxs `evsocket::mcast_prep_sendto` has it (`evhelper.cpp:573-609`), and
+/// a link-local address takes that interface as its scope.
+///
+/// An interface that is not up, or not known because none could be read, is
+/// an error. pvxs asks for none then, and the SEARCH leaves by whichever one
+/// the routing table has first.
+pub(super) fn egress(
+    ep: &Endpoint,
+    read: Option<&crate::config::IfaceMap>,
+) -> std::io::Result<Egress> {
+    let unread = crate::config::IfaceMap::default();
+    let ifmap = read.unwrap_or(&unread);
+    // `Endpoint::parse` turns an address into its interface's name for a v4
+    // group alone, and `IfaceMap` cannot say which holds a v6 one: that is
+    // left to the routing table.
+    let iface = ep
+        .iface
+        .as_deref()
+        .and_then(|iface| match iface.parse::<IpAddr>() {
+            Ok(IpAddr::V4(held)) => ifmap.name_of_v4(held).or(Some(iface)),
+            Ok(IpAddr::V6(_)) => None,
+            Err(_) => Some(iface),
+        });
+    let down = |iface: &str| {
+        let why = match read {
+            Some(_) => "is not up or has no address of this family",
+            None => "is not known: the interfaces could not be read",
+        };
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("{iface} {why}"),
+        )
+    };
+    let index = || match iface.map(|name| (name, ifmap.index_of(name))) {
+        Some((name, 0)) => Err(down(name)),
+        Some((_, index)) => Ok(index),
+        None => Ok(0),
+    };
+    Ok(match ep.addr {
+        SocketAddr::V4(v4) if v4.ip().is_multicast() => {
+            let held = iface.map_or(Ipv4Addr::UNSPECIFIED, |name| ifmap.address_of_v4(name));
+            match iface {
+                Some(name) if held.is_unspecified() => return Err(down(name)),
+                _ => Egress::GroupV4(v4, held),
+            }
+        }
+        SocketAddr::V6(v6) if v6.ip().is_multicast() => Egress::GroupV6(v6, index()?),
+        SocketAddr::V6(mut v6) if v6.ip().is_unicast_link_local() && v6.scope_id() == 0 => {
+            v6.set_scope_id(index()?);
+            Egress::Routed(v6.into())
+        }
+        addr => Egress::Routed(addr),
+    })
 }
 
 /// Build the deduplicated UDP SEARCH destination list over `host`'s
@@ -2445,15 +2550,9 @@ fn search_targets(
         );
     }
 
-    // pvxs's `bcasts` is every NIC's broadcast whatever the interface list
-    // (`client.cpp:570-574`), and an entry is unicast unless it is multicast
-    // or one of those (`client.cpp:612-615`) — a loopback or `255.255.255.255`
-    // entry included.
-    let bcasts: std::collections::HashSet<IpAddr> =
-        crate::config::env::expand_addr_list_over(host, &wildcard, 0)
-            .into_iter()
-            .map(|sa| sa.ip())
-            .collect();
+    // An entry is unicast unless it is multicast or a NIC's broadcast
+    // (`client.cpp:612-615`) — a loopback or `255.255.255.255` entry included.
+    let bcasts = nic_broadcasts(host);
 
     // First sighting of an `(address, interface)` wins, as `removeDups`.
     let mut seen = std::collections::HashSet::new();
@@ -2462,8 +2561,23 @@ fn search_targets(
         .map(|ep| {
             let ip = ep.addr.ip();
             let unicast = !ip.is_multicast() && !bcasts.contains(&ip);
-            SearchTarget { ep, unicast }
+            SearchTarget {
+                ep,
+                unicast,
+                failing: false,
+            }
         })
+        .collect()
+}
+
+/// pvxs's `bcasts`: every NIC's broadcast, whatever the interface list
+/// (`client.cpp:570-574`).
+pub(super) fn nic_broadcasts(
+    host: &[epics_base_rs::net::iface_v4::IfaceV4],
+) -> std::collections::HashSet<IpAddr> {
+    crate::config::env::expand_addr_list_over(host, &[Ipv4Addr::UNSPECIFIED], 0)
+        .into_iter()
+        .map(|sa| sa.ip())
         .collect()
 }
 
@@ -2471,7 +2585,7 @@ fn search_targets(
 /// the response ports they advertise. A stopped socket's destinations get
 /// nothing until it is bound again.
 struct UdpBurst<'a> {
-    destinations: &'a SearchDestinations,
+    destinations: &'a mut SearchDestinations,
     v4: Option<Arc<SearchUdpSocket>>,
     /// `None` without a v6 socket, `Some(None)` while it is stopped.
     v6: Option<Option<Arc<SearchUdpSocketV6>>>,
@@ -2484,50 +2598,34 @@ impl UdpBurst<'_> {
     /// with the Unicast flag set or clear for it (`src/client.cpp:1180-1187`);
     /// the response port is written per family too, the v6 socket having a
     /// port of its own.
-    async fn send(&self, frame: &mut SearchFrame, send_errs: &mut HashSet<SocketAddr>) {
-        let ifmap = &self.destinations.host.names;
-        for st in &self.destinations.targets {
-            let ep = &st.ep;
-            let t = ep.addr;
-            let port = if t.is_ipv4() {
-                self.port_v4
-            } else {
-                self.port_v6
-            };
+    async fn send(&mut self, frame: &mut SearchFrame) {
+        let SearchDestinations { host, targets, .. } = &mut *self.destinations;
+        for st in targets {
+            let is_v4 = st.ep.addr.is_ipv4();
+            if is_v4 && self.v4.is_none() || !is_v4 && matches!(self.v6, Some(None)) {
+                continue;
+            }
+            let port = if is_v4 { self.port_v4 } else { self.port_v6 };
             let pkt = frame.addressed(st.unicast, port);
-            // A multicast group is one send with its endpoint's TTL and
-            // `@iface`, pvxs `mcast_prep_sendto` (`client.cpp:1182-1194`). A v6
-            // destination reaching here without a v6 socket was let through
-            // by a programmatic list; it errs for visibility.
-            let result = match (t, self.v4.as_deref(), &self.v6) {
-                (SocketAddr::V4(_), None, _) | (SocketAddr::V6(_), _, Some(None)) => continue,
-                (SocketAddr::V4(v4), Some(s4), _) if v4.ip().is_multicast() => s4
-                    .send_multicast_v4(pkt, v4, ep.mcast_ttl(), ep.mcast_iface_v4(ifmap))
-                    .await
-                    .map(|_| ()),
-                (SocketAddr::V4(_), Some(s4), _) => s4.send_to(pkt, t).await.map(|_| ()),
-                (SocketAddr::V6(v6), _, Some(Some(s6))) if v6.ip().is_multicast() => s6
-                    .send_multicast_v6(pkt, v6, ep.mcast_ttl(), ep.mcast_iface_v6(ifmap))
-                    .await
-                    .map(|_| ()),
-                (SocketAddr::V6(_), _, Some(Some(s6))) => s6.send_to(pkt, t).await.map(|_| ()),
-                (SocketAddr::V6(_), _, None) => Err(std::io::Error::new(
+            let ttl = st.ep.mcast_ttl();
+            let result = match (egress(&st.ep, host.names.as_ref()), &self.v4, &self.v6) {
+                (Err(e), ..) => Err(e),
+                (Ok(Egress::GroupV4(to, iface)), Some(s4), _) => {
+                    s4.send_multicast_v4(pkt, to, ttl, iface).await
+                }
+                (Ok(Egress::GroupV6(to, index)), _, Some(Some(s6))) => {
+                    s6.send_multicast_v6(pkt, to, ttl, index).await
+                }
+                (Ok(Egress::Routed(to)), Some(s4), _) if is_v4 => s4.send_to(pkt, to).await,
+                (Ok(Egress::Routed(to)), _, Some(Some(s6))) if !is_v4 => s6.send_to(pkt, to).await,
+                // A programmatic list may hold a v6 destination without there
+                // being a v6 socket.
+                (Ok(_), ..) => Err(std::io::Error::new(
                     std::io::ErrorKind::AddrNotAvailable,
                     "no IPv6 search socket; v6 entry routed despite v6 disabled",
                 )),
             };
-            match result {
-                Ok(()) => {
-                    send_errs.remove(&t);
-                }
-                Err(e) => {
-                    if send_errs.insert(t) {
-                        warn!("search broadcast to {t} failed: {e}");
-                    } else {
-                        debug!("search broadcast to {t} failed: {e}");
-                    }
-                }
-            }
+            st.sent(result.map(|_| ()));
         }
     }
 }
@@ -2550,7 +2648,7 @@ struct Replies<'a> {
     buf: &'a mut [u8],
     pending: &'a mut HashMap<u32, Pending>,
     beacons: &'a Arc<BeaconTracker>,
-    ignore_guids: &'a IgnoreGuids,
+    taken: &'a TakenReplies,
     subscribers: &'a mut Vec<mpsc::UnboundedSender<Discovered>>,
     /// A reply asked for a poke, which the owner of the search timer makes.
     poke: bool,
@@ -2560,14 +2658,13 @@ impl Replies<'_> {
     /// Every message in the first `n` bytes of `buf`: pvxs packs many
     /// SEARCH_RESPONSE messages into one datagram.
     fn apply(&mut self, n: usize, peer: SocketAddr) {
-        let ignore_guids = self.ignore_guids.read();
         let mut pos = 0usize;
         while pos < n {
             let consumed = handle_search_response(
                 &self.buf[pos..n],
                 self.pending,
                 self.beacons,
-                &ignore_guids,
+                self.taken,
                 self.subscribers,
                 &mut self.poke,
                 peer,
@@ -2614,22 +2711,21 @@ async fn send_searches(
     entries: &[(u32, String)],
     name_servers: &[NsHandle],
     replies: &mut Replies<'_>,
-    send_errs: &mut HashSet<SocketAddr>,
 ) {
-    let udp = transport.udp_burst();
+    let mut udp = transport.udp_burst();
     let mut rest = entries;
     while !rest.is_empty() {
         // pvxs stamps the fixed `search_seq` ("find") into every SEARCH
         // (src/client.cpp:1072); the searchSequenceID is redundant but must
         // match the contract.
-        frame.begin(SEARCH_SEQ);
+        frame.begin(SEARCH_SEQ, replies.taken.offered);
         let packed = rest
             .iter()
             .take_while(|(cid, name)| frame.push(*cid, name, MAX_SEARCH_PAYLOAD))
             .count();
         frame.finish();
-        if let Some(udp) = &udp {
-            udp.send(frame, send_errs).await;
+        if let Some(udp) = &mut udp {
+            udp.send(frame).await;
         }
         ns_forward(name_servers, frame);
         if let Some(udp) = &udp {
@@ -2738,20 +2834,21 @@ fn flush_expired_pending(pending: &mut HashMap<u32, Pending>, search_buckets: &m
 
 /// Deliver a discovery event to every live subscriber.
 ///
-/// Single owner of the subscriber-eviction policy. pvxs runs each
-/// discovery callback inline on the client loop and never drops an event:
-/// `ContextImpl::serverEvent` (client.cpp) calls every live discoverer's
-/// callback synchronously, and a discovery operation is removed only when
-/// the caller cancels it (clientdiscover.cpp:83-112) — a slow consumer is
-/// never reinterpreted as cancellation or as a reason to skip an event.
+/// pvxs runs each discovery callback inline on the client loop and never
+/// drops an event: `ContextImpl::serverEvent` (client.cpp) calls every live
+/// discoverer's callback synchronously, and a discovery operation is removed
+/// only when the caller cancels it (clientdiscover.cpp:83-112) — a slow
+/// consumer is never reinterpreted as cancellation or as a reason to skip an
+/// event.
 ///
 /// Each subscriber owns an unbounded queue, so this delivery is lossless
 /// by construction: there is no "queue full" state to drop on, a slow
 /// consumer's backlog grows rather than losing Online/Timeout transitions,
 /// and `send` fails only once the receiver has been dropped — which is
-/// exactly the caller cancelling, so that subscriber is removed. This is
-/// the structural analog of the inline pvxs callback: no bounded queue,
-/// no overflow branch, removal only on cancellation.
+/// exactly the caller cancelling, so that subscriber is removed; between
+/// events [`run_engine`] removes it. This is the structural analog of the
+/// inline pvxs callback: no bounded queue, no overflow branch, removal only
+/// on cancellation.
 fn publish_discovery(subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>, evt: Discovered) {
     // `send` on an unbounded channel never blocks and never drops; it errors
     // only when the receiver is gone (the discovery operation was cancelled).
@@ -2825,7 +2922,7 @@ fn handle_search_response(
     bytes: &[u8],
     pending: &mut HashMap<u32, Pending>,
     beacons: &Arc<BeaconTracker>,
-    ignore_guids: &std::collections::HashSet<[u8; 12]>,
+    taken: &TakenReplies,
     subscribers: &mut Vec<mpsc::UnboundedSender<Discovered>>,
     poke_request: &mut bool,
     peer: SocketAddr,
@@ -2842,10 +2939,9 @@ fn handle_search_response(
     }
     // An invalid datagram is dropped (src/client.cpp:998-1004), after the ids
     // read before a cut channel-id list are used; a name-server circuit
-    // decodes its own and is reset instead (`ns_run_once`). An ignored
-    // server's reply is dropped whole (:879-887).
+    // decodes its own and is reset instead (`ns_run_once`).
     if let Ok(resp) = decode_search_response(&frame)
-        && !ignore_guids.contains(&resp.guid)
+        && taken.takes(&resp)
     {
         apply_search_response(
             resp,
@@ -2877,8 +2973,8 @@ impl ReplyVia {
     }
 }
 
-/// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply from a
-/// server that is not ignored.
+/// pvxs `procSearchReply` (src/client.cpp:851-946) on a decoded reply that
+/// [`TakenReplies::takes`].
 fn apply_search_response(
     resp: SearchResponse,
     peer_version: u8,
@@ -2953,20 +3049,6 @@ fn apply_search_response(
         }
         return;
     }
-    // pvxs `src/client.cpp:872-904` drops any found SEARCH_RESPONSE whose
-    // `proto != "tcp"`. The comparison is exact: pvxs's string decoder
-    // can map a null/omitted marker to an empty `std::string`, but that
-    // empty string still fails `proto != "tcp"` (pvaproto.h:392-405,
-    // src/client.cpp:902-904) — there is no empty-protocol exception for
-    // found=true channel resolution. The Rust UDP search engine only
-    // opens plain TCP connections, so a server that did not advertise
-    // exactly `"tcp"` (empty, a null marker, "tls", or an experimental
-    // scheme) must be dropped rather than dialed on a transport it never
-    // offered. The discovery-pong (found=false) path above is the only
-    // place an empty/other protocol is tolerated, matching pvxs.
-    if resp.protocol != "tcp" {
-        return;
-    }
     for cid in resp.cids {
         let mut server = advertised_server(resp.server_addr, via.peer());
         // pvxs src/client.cpp:828-846: TCP NS with port=0 → use the NS connection port.
@@ -2992,9 +3074,7 @@ fn apply_search_response(
                 // Single responder: deliver the resolving hit and remove.
                 // pvxs likewise moves the channel to Connecting on the first
                 // reply (src/client.cpp:921-933); subsequent same-round replies
-                // are only diagnostic. The channel captures `expected_guid`
-                // from this hit, so a later reconnect that resolves to a
-                // different GUID is what surfaces server replacement.
+                // are only diagnostic.
                 let p = pending.remove(&cid).unwrap();
                 if let Responder::Single(once) = p.responder {
                     once.send(hit);
@@ -3218,9 +3298,28 @@ fn ns_forward(handles: &[NsHandle], frame: &mut SearchFrame) {
 
 /// pvxs `ignoreServerGUIDs`: the servers whose SEARCH_RESPONSEs (discovery
 /// pongs included) are dropped, their BEACONs still tracked, as pvxs
-/// `onBeacon` checks no list. Shared so a name-server circuit judges a reply
-/// the way `procSearchReply` does before the engine sees it.
+/// `onBeacon` checks no list.
 pub(crate) type IgnoreGuids = Arc<parking_lot::RwLock<HashSet<[u8; 12]>>>;
+
+/// Which SEARCH_RESPONSEs count, as pvxs `procSearchReply` drops the rest
+/// whole before it reads a channel id (src/client.cpp:879-904). A name-server
+/// circuit judges a reply by it before the engine sees it.
+#[derive(Clone)]
+struct TakenReplies {
+    /// The protocols every SEARCH offers.
+    offered: &'static [&'static str],
+    ignore_guids: IgnoreGuids,
+}
+
+impl TakenReplies {
+    /// A found reply must name a protocol the SEARCH offered, to the letter:
+    /// the client dials what the reply names, and an empty or unknown name
+    /// is no transport it has. A discovery pong may name any.
+    fn takes(&self, resp: &SearchResponse) -> bool {
+        (!resp.found || self.offered.contains(&resp.protocol.as_str()))
+            && !self.ignore_guids.read().contains(&resp.guid)
+    }
+}
 
 /// What a [`SearchEngine`] handle shares with its task.
 struct Shared {
@@ -3229,13 +3328,13 @@ struct Shared {
     closed: tokio_util::sync::CancellationToken,
 }
 
-/// Client identity and TCP timeout for one name-server connection,
+/// What one name-server connection is made with,
 /// grouped so the long-lived connect/handshake task signatures stay readable.
 struct NsConnParams {
-    user: epics_base_rs::types::PvString,
-    host: epics_base_rs::types::PvString,
+    login: Arc<Login>,
     tcp_timeout: Duration,
-    ignore_guids: IgnoreGuids,
+    tls: Option<Arc<TlsClientConfig>>,
+    taken: TakenReplies,
 }
 
 /// Long-running task for one EPICS_PVA_NAME_SERVERS entry.
@@ -3315,13 +3414,19 @@ async fn ns_task(
 /// The same defect on the server side is `tcp.rs`'s inactivity deadline,
 /// which is answered the other way — there a writer task already existed,
 /// so the deadline moved to it.
+///
+/// Flushed, as `ServerConn`'s writes are: TLS may keep ciphertext its write
+/// took the plaintext for until a flush sends it.
 async fn ns_write_all<W: AsyncWriteExt + Unpin>(
-    writer: &mut Progress<W>,
+    writer: &mut W,
     written: &AtomicU64,
     bytes: &[u8],
     stall_after: Option<Duration>,
 ) -> std::io::Result<()> {
-    let write = writer.write_all(bytes);
+    let write = async {
+        writer.write_all(bytes).await?;
+        writer.flush().await
+    };
     match within_progress(&LivenessClock::System, written, stall_after, write).await {
         Ok(res) => res,
         // A partial frame may be on the wire. That is survivable only
@@ -3355,32 +3460,35 @@ async fn ns_run_once(
     params: &NsConnParams,
 ) -> std::io::Result<()> {
     let NsConnParams {
-        user,
-        host,
+        login,
         tcp_timeout,
-        ignore_guids,
+        tls,
+        taken,
     } = params;
     let tcp_timeout = *tcp_timeout;
-    // The same dial `ServerConn::connect` uses — one seam, two callers. A
-    // name-server connection is an ordinary PVA TCP circuit (pvxs only flips
-    // `nameserver = true` after `Connection::build()`), so it has no business
-    // choosing its own transport: on RTEMS it must be the blocking pump, and a
-    // second `TcpStream::connect` here would be a second place to remember
-    // that.
+    // The same dial every `ServerConn` starts with. A name-server connection
+    // is an ordinary PVA circuit (pvxs only flips `nameserver = true` after
+    // `Connection::build()`), so it has no business choosing its own
+    // transport: on RTEMS it must be the blocking pump, and a second
+    // `TcpStream::connect` here would be a second place to remember that.
     //
     // `tcp_timeout` bounds the dial, the handshake and the idle circuit, as
     // pvxs's one `tcpTimeout` does for every connection.
-    let (reader, writer) = super::server_conn::dial_pva(ns_addr, tcp_timeout)
+    let clock = LivenessClock::System;
+    let Dialed { read, write, .. } = dial_circuit(ns_addr, tls.as_deref(), tcp_timeout, &clock)
         .await
         .map_err(std::io::Error::other)?;
-    let stall_after = writer.writer_owns_stall().then_some(tcp_timeout);
-    let (mut writer, written) = Progress::new(writer);
-    let clock = LivenessClock::System;
     let ReadSide {
         mut reader,
         last_rx: arrived,
         ..
-    } = ReadSide::plain(reader, &clock);
+    } = read;
+    let WriteSide {
+        mut writer,
+        written,
+        owns_stall,
+    } = write;
+    let stall_after = owns_stall.then_some(tcp_timeout);
 
     // `None` message cap = pvxs-parity unbounded; the handshake read is
     // deadlined by `tcp_timeout`.
@@ -3390,20 +3498,14 @@ async fn ns_run_once(
     // same Connection::build()/auth negotiation as ordinary TCP servers and
     // only flips `nameserver = true` afterward (src/client.cpp:674-685); there is
     // no name-server auth exception (clientconn.cpp:215-263). Reuse the normal
-    // client handshake helpers so the NS sees the same "ca"-preferred user/host
-    // identity a regular server connection presents, instead of forced anonymous.
+    // client handshake helpers so the NS sees the same login a regular server
+    // connection presents, instead of forced anonymous.
     let (mut byte_order, validation) =
         read_handshake_init(&mut reader, &mut rx, &clock, &arrived, tcp_timeout)
             .await
             .map_err(std::io::Error::other)?;
-    let reply = answer_connection_validation(
-        ns_addr,
-        &validation,
-        byte_order,
-        user.as_bytes(),
-        host.as_bytes(),
-    )
-    .map_err(std::io::Error::other)?;
+    let reply = answer_connection_validation(ns_addr, &validation, byte_order, login)
+        .map_err(std::io::Error::other)?;
     ns_write_all(&mut writer, &written, &reply, stall_after).await?;
     wait_for_validated(ns_addr, &mut reader, &mut rx, &clock, &arrived, tcp_timeout)
         .await
@@ -3449,17 +3551,18 @@ async fn ns_run_once(
     // The read deadline, on the same rule the data connection uses: nothing
     // inbound for a whole `tcpTimeout` means the peer is gone, and `ns_task`
     // re-dials. Without it, the echo would trade a 40 s churn for a circuit
-    // that can wedge forever against a black-holed peer. Re-armed only when it
-    // expires, for where the last byte has moved it since.
+    // that can wedge forever against a black-holed peer. Any inbound byte (a
+    // SEARCH_RESPONSE, the echo reply, a control frame) moves `arrived`, which
+    // is read only when the deadline expires.
     let tcp_nanos = crate::liveness_clock::nanos(tcp_timeout);
-    let mut last_rx = clock.now_nanos();
-    let mut deadline = std::pin::pin!(clock.sleep_until(last_rx.saturating_add(tcp_nanos)));
+    let due = || arrived.load(Ordering::SeqCst).saturating_add(tcp_nanos);
+    let mut deadline = std::pin::pin!(clock.sleep_until(due()));
 
     // ── Main loop: forward SEARCH frames out; route SEARCH_RESPONSE back ────
     loop {
         tokio::select! {
             () = deadline.as_mut() => {
-                let due = last_rx.saturating_add(tcp_nanos);
+                let due = due();
                 if clock.now_nanos() >= due {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -3500,10 +3603,6 @@ async fn ns_run_once(
                         "NS closed",
                     ));
                 }
-                // Any inbound byte — a SEARCH_RESPONSE, the echo reply, a
-                // control frame — proves the peer is alive, the same rule
-                // `ServerConn`'s reader applies to `last_rx_nanos`.
-                last_rx = clock.now_nanos();
                 // The same frame rules as every other circuit (pvxs
                 // `ConnBase::bevRead`): direction bit, 8-byte control frames,
                 // a SetEndian re-latching the send order, segment reassembly.
@@ -3521,11 +3620,11 @@ async fn ns_run_once(
                     };
                     if frame.header.command == Command::SearchResponse.code() {
                         // pvxs `Connection::handle_SEARCH_RESPONSE` (src/client.cpp:1007-1018):
-                        // an ignored server's reply is dropped whole (:879-887),
+                        // one that does not count is dropped whole (:879-904),
                         // and a cut channel-id list resets the circuit after the
                         // ids before the cut are used.
                         let fault = match decode_search_response(&frame) {
-                            Ok(resp) if ignore_guids.read().contains(&resp.guid) => None,
+                            Ok(resp) if !taken.takes(&resp) => None,
                             Ok(resp) => {
                                 let cut_short = resp.ids_cut_short();
                                 // Waited for, not tried: a full queue would
@@ -3560,14 +3659,9 @@ async fn ns_run_once(
                     } else if frame.header.command == Command::ConnectionValidation.code() {
                         // A name server is an ordinary circuit: pvxs answers
                         // a re-validation on it too (clientconn.cpp:215-288).
-                        let reply = answer_connection_validation(
-                            ns_addr,
-                            &frame,
-                            byte_order,
-                            user.as_bytes(),
-                            host.as_bytes(),
-                        )
-                        .map_err(std::io::Error::other)?;
+                        let reply =
+                            answer_connection_validation(ns_addr, &frame, byte_order, login)
+                                .map_err(std::io::Error::other)?;
                         ns_write_all(&mut writer, &written, &reply, stall_after).await?;
                     } else if frame.header.command == Command::ConnectionValidated.code() {
                         accept_connection_validated(ns_addr, &frame)
@@ -3592,7 +3686,7 @@ mod tests {
 
     /// Destinations of just `addr`, worked out over a host with no
     /// interfaces, so it is unicast.
-    #[cfg(all(exec_backend, unix))]
+    #[cfg(any(feature = "tls", all(exec_backend, unix)))]
     fn unicast_to(addr: SocketAddr) -> SearchDestinations {
         SearchDestinations::new(
             SearchAddrList {
@@ -3603,9 +3697,25 @@ mod tests {
             },
             Ok(HostIfaces {
                 v4: Vec::new(),
-                names: Default::default(),
+                names: Some(Default::default()),
             }),
         )
+    }
+
+    fn no_name_servers() -> NameServerConfig {
+        NameServerConfig {
+            addrs: Vec::new(),
+            login: Arc::new(Login::own("", "")),
+            tcp_timeout: heartbeat_timeout(),
+        }
+    }
+
+    /// The replies a client without TLS takes from any server but `ignored`.
+    fn over_tcp(ignored: &[[u8; 12]]) -> TakenReplies {
+        TakenReplies {
+            offered: offered(&ClientTls::Off),
+            ignore_guids: Arc::new(parking_lot::RwLock::new(ignored.iter().copied().collect())),
+        }
     }
 
     /// The engine state [`Replies`] updates, owned by a test.
@@ -3613,7 +3723,7 @@ mod tests {
         buf: Vec<u8>,
         pending: HashMap<u32, Pending>,
         beacons: Arc<BeaconTracker>,
-        ignore_guids: IgnoreGuids,
+        taken: TakenReplies,
         subscribers: Vec<mpsc::UnboundedSender<Discovered>>,
     }
 
@@ -3623,7 +3733,7 @@ mod tests {
                 buf: vec![0u8; 64 * 1024],
                 pending: HashMap::new(),
                 beacons: BeaconTracker::new(),
-                ignore_guids: IgnoreGuids::default(),
+                taken: over_tcp(&[]),
                 subscribers: Vec::new(),
             }
         }
@@ -3633,7 +3743,7 @@ mod tests {
                 buf: &mut self.buf,
                 pending: &mut self.pending,
                 beacons: &self.beacons,
-                ignore_guids: &self.ignore_guids,
+                taken: &self.taken,
                 subscribers: &mut self.subscribers,
                 poke: false,
             }
@@ -3650,6 +3760,85 @@ mod tests {
         }
     }
 
+    /// A SEARCH names what the client can dial, TLS first, and a reply for
+    /// anything else finds nothing.
+    #[cfg(feature = "tls")]
+    #[epics_macros_rs::epics_test]
+    async fn a_client_takes_only_the_protocols_its_tls_state_offers() {
+        use crate::server_native::search::{build_search_response_proto, parse_search_request};
+        let config = Arc::new(crate::client_native::server_conn::tests::localhost_tls().1);
+        for (tls, protocols) in [
+            (ClientTls::Off, &["tcp"][..]),
+            (ClientTls::Offered(config.clone()), &["tls", "tcp"]),
+            (ClientTls::Required(config), &["tls"]),
+        ] {
+            let server = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("server");
+            server
+                .set_read_timeout(Some(fact_budget::FACT_BUDGET))
+                .expect("read timeout");
+            let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
+                search_socket: Rebinding::new(
+                    "test search socket",
+                    bind_ephemeral_udp().await.expect("search socket"),
+                    || async { None },
+                ),
+                search_socket_v6: None,
+                beacons: Beacons::none(),
+                destinations: unicast_to(server.local_addr().expect("server addr")),
+            }));
+            let mut state = ReplyState::new();
+            state.taken.offered = offered(&tls);
+            send_searches(
+                &mut transport,
+                &mut SearchFrame::new(&PvaCodec::new()),
+                &[(1, "OFFERED:PV".into())],
+                &[],
+                &mut state.replies(),
+            )
+            .await;
+            let mut buf = [0u8; 2048];
+            let n = server.recv(&mut buf).expect("a SEARCH datagram");
+            let request = parse_search_request(&buf[..n]).expect("a SEARCH");
+            let named: Vec<&[u8]> = protocols.iter().map(|p| p.as_bytes()).collect();
+            assert_eq!(request.protocols, named);
+
+            for protocol in ["tcp", "tls"] {
+                let (tx, mut rx) = oneshot::channel::<SearchHit>();
+                state.pending.insert(
+                    1,
+                    Pending {
+                        pv_name: "OFFERED:PV".into(),
+                        responder: Responder::Single(tx.into()),
+                        n_search: 1,
+                        bucket: None,
+                    },
+                );
+                let reply = build_search_response_proto(
+                    [0x42; 12],
+                    SEARCH_SEQ,
+                    5075,
+                    &[1],
+                    ByteOrder::Little,
+                    protocol,
+                );
+                handle_search_response(
+                    &reply,
+                    &mut state.pending,
+                    &state.beacons,
+                    &state.taken,
+                    &mut state.subscribers,
+                    &mut false,
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 5076)),
+                );
+                let found = rx.try_recv().ok().map(|hit| hit.proto);
+                assert_eq!(
+                    found.as_deref(),
+                    protocols.contains(&protocol).then_some(protocol)
+                );
+            }
+        }
+    }
+
     /// The SEARCH destinations follow the interfaces: a sample like the last
     /// leaves them as they are, one with another broadcast address replaces
     /// them.
@@ -3657,7 +3846,7 @@ mod tests {
     fn the_search_destinations_change_only_with_the_interfaces() {
         let host = |bcast| HostIfaces {
             v4: vec![broadcast_nic(Ipv4Addr::new(192, 0, 2, 1), bcast)],
-            names: Default::default(),
+            names: Some(Default::default()),
         };
         let mut dests = SearchDestinations::new(
             SearchAddrList {
@@ -3696,7 +3885,7 @@ mod tests {
                 Ipv4Addr::new(192, 0, 2, 1),
                 Ipv4Addr::new(192, 0, 2, 255),
             )],
-            names: Default::default(),
+            names: Some(Default::default()),
         });
         let failed = || Err(std::io::Error::other("getifaddrs failed"));
         let mut dests = SearchDestinations::new(list(), host);
@@ -3734,7 +3923,7 @@ mod tests {
                 Ipv4Addr::new(192, 0, 2, 1),
                 Ipv4Addr::LOCALHOST,
             )],
-            names: Default::default(),
+            names: Some(Default::default()),
         };
         let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
             search_socket: Rebinding::new(
@@ -3755,7 +3944,6 @@ mod tests {
             &entries,
             &[],
             &mut ReplyState::new().replies(),
-            &mut HashSet::new(),
         )
         .await;
         let (mut datagrams, mut names) = (0usize, 0usize);
@@ -3816,10 +4004,8 @@ mod tests {
         let engine = SearchEngine::spawn_inner(
             &reactor,
             transport,
-            Vec::new(),
-            Default::default(),
-            Default::default(),
-            heartbeat_timeout(),
+            no_name_servers(),
+            ClientTls::Off,
             IgnoreGuids::default(),
         )
         .await
@@ -3896,19 +4082,22 @@ mod tests {
                 }
             }
         };
-        let u = UdpTransport {
-            search_socket: Rebinding::new(
-                "test search socket",
-                SearchUdpSocket::bind_ephemeral_on(true, &stopping).expect("search socket"),
-                rebind,
-            ),
-            search_socket_v6: None,
-            beacons: Beacons::none(),
-            destinations: unicast_to(target.local_addr().expect("target addr")),
-        };
+        let search_socket = Rebinding::new(
+            "test search socket",
+            SearchUdpSocket::bind_ephemeral_on(true, &stopping).expect("search socket"),
+            rebind,
+        );
+        let mut destinations = unicast_to(target.local_addr().expect("target addr"));
         stopping.shutdown();
-        let stopped = u.search_socket.current();
-        let mut rebinding = std::pin::pin!(u.search_socket.received(
+        let stopped = search_socket.current();
+        let mut burst = UdpBurst {
+            destinations: &mut destinations,
+            v4: None,
+            v6: None,
+            port_v4: 0,
+            port_v6: 0,
+        };
+        let mut rebinding = std::pin::pin!(search_socket.received(
             &stopped,
             Err::<(), _>(std::io::ErrorKind::BrokenPipe.into())
         ));
@@ -3921,13 +4110,14 @@ mod tests {
         let mut frame = SearchFrame::new(&PvaCodec { big_endian: false });
         frame.begin_discover(SEARCH_SEQ);
         frame.finish();
-        let mut send_errs = HashSet::new();
-        u.burst().send(&mut frame, &mut send_errs).await;
+        burst.v4 = search_socket.serving();
+        burst.send(&mut frame).await;
         bind_again.notify_one();
         assert!(rebinding.await.is_none());
-        let bound_again = u.search_socket.current();
+        let bound_again = search_socket.current();
         assert!(!Arc::ptr_eq(&bound_again, &stopped));
-        u.burst().send(&mut frame, &mut send_errs).await;
+        burst.v4 = search_socket.serving();
+        burst.send(&mut frame).await;
         let mut buf = [0u8; 2048];
         let (_, from) = target.recv_from(&mut buf).expect("the search goes out");
         assert_eq!(
@@ -4181,7 +4371,7 @@ mod tests {
                 &frame,
                 &mut pending,
                 &BeaconTracker::new(),
-                &std::collections::HashSet::new(),
+                &over_tcp(&[]),
                 &mut Vec::new(),
                 &mut false,
                 peer,
@@ -4225,7 +4415,7 @@ mod tests {
         let frame = found_false_response();
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore_guids = over_tcp(&[]);
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new(); // no discover() active
         let mut poke = false;
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076);
@@ -4263,7 +4453,7 @@ mod tests {
         let frame = found_false_response();
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore_guids = over_tcp(&[]);
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx]; // discover() active
         let mut poke = false;
@@ -4317,7 +4507,7 @@ mod tests {
         );
         let beacons = BeaconTracker::new();
         let mut pending: HashMap<u32, Pending> = HashMap::new();
-        let ignore_guids: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore_guids = over_tcp(&[]);
         let (tx, mut rx) = mpsc::unbounded_channel::<Discovered>();
         let mut subscribers: Vec<mpsc::UnboundedSender<Discovered>> = vec![tx]; // discover() active
         let mut poke = false;
@@ -4454,7 +4644,7 @@ mod tests {
         use tokio::sync::oneshot;
         const IG: [u8; 12] = [0x42u8; 12];
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076);
-        let ignore: std::collections::HashSet<[u8; 12]> = std::iter::once(IG).collect();
+        let ignore = over_tcp(&[IG]);
 
         // (1) found=true SEARCH_RESPONSE with an ignored GUID must NOT
         // resolve the pending channel.
@@ -4589,7 +4779,7 @@ mod tests {
             &frame,
             &mut pending,
             &BeaconTracker::new(),
-            &HashSet::new(),
+            &over_tcp(&[]),
             &mut Vec::new(),
             &mut false,
             SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 5076),
@@ -4642,7 +4832,7 @@ mod tests {
                 },
             );
             let beacons = BeaconTracker::new();
-            let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+            let ignore = over_tcp(&[]);
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
             let mut poke = false;
             let consumed = handle_search_response(
@@ -4674,7 +4864,7 @@ mod tests {
             },
         );
         let beacons = BeaconTracker::new();
-        let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore = over_tcp(&[]);
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
         handle_search_response(
@@ -4702,8 +4892,7 @@ mod tests {
     /// decoded from *that reply*, even when no beacon has ever been observed
     /// for the server. pvxs stores `chan->guid = guid` straight off the reply
     /// (src/client.cpp:925-927); the Rust engine hands the resolving `SearchHit`
-    /// (carrying `resp.guid`) to `find()` so the channel's `expected_guid`
-    /// comes from the search reply, not a (possibly absent) beacon.
+    /// (carrying `resp.guid`) to `find()`.
     #[test]
     fn found_reply_delivers_search_hit_guid_without_beacon() {
         use tokio::sync::oneshot;
@@ -4728,7 +4917,7 @@ mod tests {
             beacons.guid_for(server).is_none(),
             "precondition: no beacon GUID for the server"
         );
-        let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore = over_tcp(&[]);
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
         let frame = crate::server_native::search::build_search_response_proto(
@@ -4764,14 +4953,7 @@ mod tests {
     /// Point 3: a transient
     /// `tls` beacon recorded for the *same server address* with a different
     /// GUID must NOT influence the GUID a `tcp` `SEARCH_RESPONSE` resolves
-    /// with. The beacon tracker is keyed by `(server, proto)` and
-    /// `guid_for(addr)` collapses by address alone, so an `expected_guid`
-    /// taken from `last_guid_for(addr)` could be the tls beacon's GUID. The
-    /// resolving `SearchHit` carries the reply's own GUID, and the channel
-    /// sets `expected_guid: cand.guid.or_else(|| last_guid_for(..))` — so with
-    /// a present hit GUID the beacon fallback is never consulted. The
-    /// `guid_for` precondition shows the contrast: address-only lookup yields
-    /// the *tls* GUID.
+    /// with: the resolving `SearchHit` carries the reply's own GUID.
     #[test]
     fn found_tcp_reply_guid_unaffected_by_tls_beacon_same_addr() {
         use tokio::sync::oneshot;
@@ -4801,7 +4983,7 @@ mod tests {
                 bucket: Some(0),
             },
         );
-        let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore = over_tcp(&[]);
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
         let frame = crate::server_native::search::build_search_response_proto(
@@ -4877,7 +5059,7 @@ mod tests {
                 },
             );
             let beacons = BeaconTracker::new();
-            let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+            let ignore = over_tcp(&[]);
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
             let mut poke = false;
             // Second reply: same cid, different GUID B, from server B.
@@ -5132,7 +5314,7 @@ mod tests {
         for proto in ["", "tls", "TCP", "udp"] {
             let (mut pending, _rx) = make_pending();
             let beacons = BeaconTracker::new();
-            let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+            let ignore = over_tcp(&[]);
             let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
             let mut poke = false;
             handle_search_response(
@@ -5153,7 +5335,7 @@ mod tests {
         // Exactly "tcp" resolves the pending channel.
         let (mut pending, mut rx) = make_pending();
         let beacons = BeaconTracker::new();
-        let ignore: std::collections::HashSet<[u8; 12]> = std::collections::HashSet::new();
+        let ignore = over_tcp(&[]);
         let mut subs: Vec<mpsc::UnboundedSender<Discovered>> = Vec::new();
         let mut poke = false;
         handle_search_response(
@@ -5536,7 +5718,7 @@ mod tests {
             &pong,
             &mut pending,
             &beacons,
-            &std::collections::HashSet::new(),
+            &over_tcp(&[]),
             &mut subs,
             &mut poke,
             peer,
@@ -6770,10 +6952,10 @@ mod tests {
             Arc::clone(&ready),
             Arc::new(AtomicUsize::new(0)),
             NsConnParams {
-                user: Default::default(),
-                host: Default::default(),
+                login: Arc::new(Login::own("", "")),
                 tcp_timeout: Duration::from_secs(5),
-                ignore_guids: Default::default(),
+                tls: None,
+                taken: over_tcp(&[]),
             },
         ));
 
@@ -7218,10 +7400,10 @@ mod tests {
         let (ready_tx, mut ready_rx) = mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
-            user: "op".into(),
-            host: "box".into(),
+            login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
-            ignore_guids: Default::default(),
+            tls: None,
+            taken: over_tcp(&[]),
         };
         let client = ns_run_once(
             ns_addr,
@@ -7295,10 +7477,10 @@ mod tests {
         let (ready_tx, mut ready_rx) = mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
-            user: "op".into(),
-            host: "box".into(),
+            login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
-            ignore_guids: Arc::new(parking_lot::RwLock::new(ignored.iter().copied().collect())),
+            tls: None,
+            taken: over_tcp(ignored),
         };
         let client = ns_run_once(
             ns_addr,
@@ -7382,10 +7564,10 @@ mod tests {
         let (ready_tx, _ready_rx) = mpsc::channel(1);
         let (ready, queued) = (AtomicBool::new(false), AtomicUsize::new(0));
         let params = NsConnParams {
-            user: "op".into(),
-            host: "box".into(),
+            login: Arc::new(Login::own("op", "box")),
             tcp_timeout: Duration::from_secs(30),
-            ignore_guids: Arc::default(),
+            tls: None,
+            taken: over_tcp(&[]),
         };
         let client = ns_run_once(
             ns_addr,
@@ -7791,6 +7973,288 @@ mod tests {
         );
     }
 
+    fn on_iface(addr: &str, ttl: i32, iface: &str) -> Endpoint {
+        Endpoint {
+            addr: addr.parse().expect("an address"),
+            ttl,
+            iface: Some(iface.to_owned()),
+        }
+    }
+
+    /// A transport that sends to `extra_targets` alone, on a host whose one
+    /// interface is a `lo` with the index 7.
+    async fn sends_to(extra_targets: Vec<Endpoint>) -> UdpTransport {
+        let list = SearchAddrList {
+            extra_targets,
+            client_interfaces: Vec::new(),
+            broadcast_port: 0,
+            auto_addr_list: false,
+        };
+        let host = HostIfaces {
+            v4: Vec::new(),
+            names: Some(only_lo()),
+        };
+        UdpTransport {
+            search_socket: Rebinding::new(
+                "test search socket",
+                bind_ephemeral_udp().await.expect("search socket"),
+                || async { None },
+            ),
+            search_socket_v6: None,
+            beacons: Beacons::none(),
+            destinations: SearchDestinations::new(list, Ok(host)),
+        }
+    }
+
+    fn only_lo() -> crate::config::IfaceMap {
+        crate::config::IfaceMap::from_ifaces(vec![crate::config::iface::Iface {
+            name: "lo".to_owned(),
+            index: 7,
+            v4: vec![Ipv4Addr::LOCALHOST],
+            bcast: Vec::new(),
+            v6: None,
+        }])
+    }
+
+    /// The WARN messages logged on this thread while `f` runs.
+    fn warnings(f: impl FnOnce()) -> Vec<String> {
+        use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+        struct Message(String);
+        impl tracing::field::Visit for Message {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                if field.name() == "message" {
+                    self.0 = format!("{value:?}");
+                }
+            }
+        }
+        struct Warnings(std::sync::mpsc::Sender<String>);
+        impl<S: tracing::Subscriber> Layer<S> for Warnings {
+            fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut message = Message(String::new());
+                    event.record(&mut message);
+                    let _ = self.0.send(message.0);
+                }
+            }
+        }
+
+        let (tx, seen) = std::sync::mpsc::channel();
+        let subscriber = tracing_subscriber::registry().with(Warnings(tx));
+        tracing::subscriber::with_default(subscriber, f);
+        seen.try_iter().collect()
+    }
+
+    fn discover() -> SearchFrame {
+        let mut frame = SearchFrame::new(&PvaCodec { big_endian: false });
+        frame.begin_discover(SEARCH_SEQ);
+        frame.finish();
+        frame
+    }
+
+    fn warnings_of_a_burst(u: &mut UdpTransport) -> Vec<String> {
+        use futures_util::FutureExt;
+        warnings(|| {
+            u.burst()
+                .send(&mut discover())
+                .now_or_never()
+                .expect("nothing is sent")
+        })
+    }
+
+    /// One group on two interfaces is two destinations: each has its own
+    /// outage, which warns once and names its interface, whatever the other
+    /// does and however often the list is worked out again.
+    #[epics_macros_rs::epics_test]
+    async fn an_outage_on_one_interface_is_not_the_others() {
+        let group = "224.0.0.1:9";
+        let mut u = sends_to(vec![on_iface(group, 0, "a"), on_iface(group, 0, "b")]).await;
+        let first = warnings_of_a_burst(&mut u);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert!(first[0].contains("224.0.0.1:9@a"), "{first:?}");
+        assert!(first[1].contains("224.0.0.1:9@b"), "{first:?}");
+
+        let changed = HostIfaces {
+            v4: vec![broadcast_nic(
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 255),
+            )],
+            names: Some(only_lo()),
+        };
+        assert!(u.destinations.refresh_from(Ok(changed)));
+        u.destinations.targets[1].sent(Ok(()));
+        let second = warnings_of_a_burst(&mut u);
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert!(second[0].contains("224.0.0.1:9@b"), "{second:?}");
+    }
+
+    /// An interface that is listed and that the system then refuses for the
+    /// send is an outage of its destination, warned once.
+    #[epics_macros_rs::epics_test]
+    async fn an_interface_the_system_refuses_is_an_outage() {
+        let mut u = sends_to(vec![
+            on_iface("224.0.0.1:9", 0, "gone0"),
+            on_iface("[ff02::1]:9", 0, "gone0"),
+        ])
+        .await;
+        u.search_socket_v6 = Some(Rebinding::new(
+            "test v6 search socket",
+            bind_search_udp_v6().await.expect("v6 search socket"),
+            || async { None },
+        ));
+        let gone = crate::config::iface::Iface {
+            name: "gone0".to_owned(),
+            index: i32::MAX as u32,
+            v4: vec![Ipv4Addr::new(203, 0, 113, 99)],
+            bcast: Vec::new(),
+            v6: None,
+        };
+        u.destinations.host.names = Some(crate::config::IfaceMap::from_ifaces(vec![gone]));
+        let first = warnings_of_a_burst(&mut u);
+        assert_eq!(first.len(), 2, "{first:?}");
+        assert!(first[0].contains("224.0.0.1:9@gone0"), "{first:?}");
+        assert!(first[1].contains("[ff02::1]:9@gone0"), "{first:?}");
+        assert_eq!(warnings_of_a_burst(&mut u), [""; 0]);
+    }
+
+    /// Every host has joined 224.0.0.1 on every interface, so the test's
+    /// socket takes a SEARCH sent by any of them; a TTL of 0 keeps it here.
+    #[cfg(target_os = "linux")]
+    #[epics_macros_rs::epics_test]
+    async fn a_group_on_an_interface_that_is_down_is_not_sent_by_another() {
+        let rx = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("receiver");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
+        let port = rx.local_addr().expect("addr").port();
+        let group = format!("224.0.0.1:{port}");
+        let mut u = sends_to(vec![
+            on_iface(&group, 0, "gone0"),
+            on_iface(&group, 0, "lo"),
+            Endpoint::from(SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
+        ])
+        .await;
+        u.burst().send(&mut discover()).await;
+        let mut buf = [0u8; 2048];
+        let mut unicast = [0, 1].map(|_| {
+            rx.recv(&mut buf).expect("a SEARCH");
+            buf[12] & 0x80 != 0
+        });
+        unicast.sort();
+        assert_eq!(unicast, [false, true]);
+        rx.set_nonblocking(true).expect("nonblocking");
+        assert!(rx.recv(&mut buf).is_err(), "a SEARCH by another interface");
+    }
+
+    /// A read of the interfaces that failed says of none that it is down: the
+    /// SEARCH goes on by the last read, and the next burst reads again.
+    #[cfg(target_os = "linux")]
+    #[epics_macros_rs::epics_test]
+    async fn a_group_is_still_sent_after_a_failed_read_of_its_interface() {
+        let rx = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("receiver");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("read timeout");
+        let port = rx.local_addr().expect("addr").port();
+        let mut u = sends_to(vec![on_iface(&format!("224.0.0.1:{port}"), 0, "lo")]).await;
+        u.destinations.sampled = None;
+        let unread = HostIfaces {
+            v4: vec![broadcast_nic(
+                Ipv4Addr::new(192, 0, 2, 1),
+                Ipv4Addr::new(192, 0, 2, 255),
+            )],
+            names: None,
+        };
+        assert!(
+            u.destinations.refresh_from(Ok(unread)),
+            "the v4 half is taken"
+        );
+        let sender = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("sender");
+        u.burst().send(&mut discover()).await;
+        sender
+            .send_to(b"end", (Ipv4Addr::LOCALHOST, port))
+            .expect("the end");
+        let mut buf = [0u8; 2048];
+        let n = rx.recv(&mut buf).expect("a datagram");
+        assert_ne!(&buf[..n], b"end", "no SEARCH went out");
+        assert!(u.destinations.due());
+    }
+
+    /// Until the interfaces are read, a group on a named one is refused for
+    /// that reason and not as one that is down; others go out.
+    #[test]
+    fn an_interface_not_yet_read_is_not_called_down() {
+        let e = egress(&on_iface("224.0.0.1:9", 0, "lo"), None).expect_err("unknown");
+        assert!(e.to_string().contains("could not be read"), "{e}");
+        let addr = SocketAddr::from(([192, 0, 2, 1], 9));
+        for ep in [on_iface("192.0.2.1:9", -1, "lo"), addr.into()] {
+            assert_eq!(egress(&ep, None).expect("routed"), Egress::Routed(addr));
+        }
+    }
+
+    /// A process out of file descriptors cannot read its interfaces.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_read_of_the_interfaces_is_not_an_empty_host() {
+        if own_process::rerun_with_env(&[("EPICS_PVA_ADDR_LIST", None::<&str>)]) {
+            return;
+        }
+        let named = [on_iface("224.0.0.1:9", 0, "lo")];
+        assert!(read_ifaces(&named).is_some());
+        let none = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `none` outlives the call; the limit is this child's own.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &none) }, 0);
+        assert_eq!(read_ifaces(&named), None);
+        assert!(read_ifaces(&[]).is_some(), "nothing to read");
+    }
+
+    /// Only a destination that needs the interface it names, a group or a
+    /// link-local address, is refused while that one is not up.
+    #[test]
+    fn a_destination_leaves_by_the_interface_it_names() {
+        let ifmap = only_lo();
+        let to = |addr: &str, iface: &str| egress(&on_iface(addr, -1, iface), Some(&ifmap));
+        for addr in ["239.255.7.7:5076", "[ff02::1]:5076", "[fe80::1]:5076"] {
+            for gone in ["gone0", "192.0.2.7"] {
+                let refused = to(addr, gone).expect_err(addr);
+                assert!(refused.to_string().contains(gone), "{refused}");
+            }
+        }
+        let v4: SocketAddrV4 = "239.255.7.7:5076".parse().unwrap();
+        let v6: SocketAddrV6 = "[ff02::1]:5076".parse().unwrap();
+        for lo in ["lo", "127.0.0.1"] {
+            assert_eq!(
+                to("239.255.7.7:5076", lo).unwrap(),
+                Egress::GroupV4(v4, Ipv4Addr::LOCALHOST)
+            );
+            assert_eq!(to("[ff02::1]:5076", lo).unwrap(), Egress::GroupV6(v6, 7));
+            assert_eq!(
+                to("[fe80::1]:5076", lo).unwrap(),
+                Egress::Routed("[fe80::1%7]:5076".parse().unwrap())
+            );
+        }
+        for addr in ["192.0.2.1:5076", "[2001:db8::1]:5076", "[fe80::1%3]:5076"] {
+            assert_eq!(
+                to(addr, "gone0").expect(addr),
+                Egress::Routed(addr.parse().unwrap())
+            );
+        }
+        let routed = |addr: &str| {
+            let ep = Endpoint::from(addr.parse::<SocketAddr>().unwrap());
+            egress(&ep, Some(&ifmap)).expect(addr)
+        };
+        assert_eq!(
+            routed("239.255.7.7:5076"),
+            Egress::GroupV4(v4, Ipv4Addr::UNSPECIFIED)
+        );
+        assert_eq!(routed("[ff02::1]:5076"), Egress::GroupV6(v6, 0));
+        assert_eq!(
+            routed("[fe80::1]:5076"),
+            Egress::Routed("[fe80::1]:5076".parse().unwrap())
+        );
+    }
+
     /// PVX-81 classification edge: a multicast address in EPICS_PVA_ADDR_LIST
     /// is NOT a unicast destination (pvxs `isucast = !isMCast()`), so its
     /// SEARCH keeps the Unicast bit clear; a plain host alongside it is
@@ -7984,7 +8448,7 @@ mod tests {
     /// pack the name into one datagram and forward it to ready connections.
     fn ns_forward_one(handles: &[NsHandle], codec: &PvaCodec, sid: u32, pv_name: &str) {
         let mut frame = SearchFrame::new(codec);
-        frame.begin(SEARCH_SEQ);
+        frame.begin(SEARCH_SEQ, &["tcp"]);
         frame.push(sid, pv_name, MAX_SEARCH_PAYLOAD);
         frame.finish();
         ns_forward(handles, &mut frame);
@@ -8110,7 +8574,7 @@ mod tests {
                 Ipv4Addr::new(192, 0, 2, 1),
                 Ipv4Addr::LOCALHOST,
             )],
-            names: Default::default(),
+            names: Some(Default::default()),
         };
         let mut transport = SearchTransport::Udp(Box::new(UdpTransport {
             search_socket: Rebinding::new(
@@ -8142,7 +8606,6 @@ mod tests {
             &entries,
             std::slice::from_ref(&name_server),
             &mut ReplyState::new().replies(),
-            &mut HashSet::new(),
         )
         .await;
 
@@ -8250,7 +8713,7 @@ mod tests {
                 },
                 Ok(HostIfaces {
                     v4: Vec::new(),
-                    names: Default::default(),
+                    names: Some(Default::default()),
                 }),
             ),
         }));
@@ -8292,7 +8755,6 @@ mod tests {
             &entries,
             &[],
             &mut state.replies(),
-            &mut HashSet::new(),
         )
         .await;
         let answered = awaiting
@@ -8325,7 +8787,7 @@ mod tests {
                 },
                 Ok(HostIfaces {
                     v4: Vec::new(),
-                    names: Default::default(),
+                    names: Some(Default::default()),
                 }),
             ),
         }));
@@ -8572,12 +9034,8 @@ mod tests {
                 cmd_rx,
                 mpsc::unbounded_channel().1,
                 SearchTransport::NameServersOnly,
-                NameServerConfig {
-                    addrs: Vec::new(),
-                    user: Default::default(),
-                    host: Default::default(),
-                    tcp_timeout: heartbeat_timeout(),
-                },
+                no_name_servers(),
+                ClientTls::Off,
                 Shared {
                     beacons: BeaconTracker::new(),
                     ignore_guids: IgnoreGuids::default(),
@@ -8631,6 +9089,44 @@ mod tests {
             0,
             "timers armed by nine passes that moved no deadline"
         );
+        drop(cmd_tx);
+        engine.join().unwrap();
+    }
+
+    /// A subscriber goes with its reader, without an event to find it gone.
+    /// Closing a receiver is to its senders what dropping it is.
+    #[test]
+    fn a_discover_subscriber_goes_with_its_reader() {
+        let (cmd_tx, engine) = idle_engine(|| {});
+        let subscribe = || {
+            let (responder, rx) = oneshot::channel();
+            cmd_tx
+                .blocking_send(SearchCommand::Subscribe { responder })
+                .unwrap();
+            rx.blocking_recv().unwrap()
+        };
+        let mut kept = subscribe();
+        let mut gone = subscribe();
+        gone.close();
+        let start = std::time::Instant::now();
+        while gone.sender_strong_count() > 0 {
+            assert!(
+                start.elapsed() < fact_budget::FACT_BUDGET,
+                "the engine kept a subscriber nobody reads"
+            );
+            std::thread::yield_now();
+        }
+        let server = SocketAddr::from(([127, 0, 0, 1], 1));
+        cmd_tx
+            .blocking_send(SearchCommand::BeaconObserved {
+                server,
+                guid: [7; 12],
+            })
+            .unwrap();
+        assert!(matches!(
+            kept.blocking_recv(),
+            Some(Discovered::Online { server: s, .. }) if s == server
+        ));
         drop(cmd_tx);
         engine.join().unwrap();
     }

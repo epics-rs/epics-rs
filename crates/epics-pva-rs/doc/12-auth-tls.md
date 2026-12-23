@@ -19,7 +19,9 @@ PVA has a two-stage authentication model:
 |--------|------|
 | `auth/mod.rs` | `osd_get_roles()`, the server's group lookup; `ClientTls`, what a client does about TLS |
 | `auth/tls.rs` | `TlsClientConfig` / `TlsServerConfig`, env-driven loaders |
-| `client_native/server_conn.rs::connect_tls` | client-side `pvas://` TCP wrapper |
+| `client_native/transport.rs` | which protocols a SEARCH offers and which servers are dialled over TLS |
+| `client_native/login.rs` | who a client logs in as: the method it answers with and whether it presents its certificate |
+| `client_native/server_conn.rs::dial_circuit` | the client's TCP or TLS dial, for channels and name servers alike |
 | `server_native/config.rs` | `ClientCredentials`; `PvaServerConfig::tls`, the server-side TLS config slot |
 
 ## CONNECTION_VALIDATION
@@ -59,6 +61,20 @@ server-side identity comes from the verified client cert
 the client's certificate, the authority that of the root in
 `trust_roots` it was verified against.
 
+A client with an asserted identity (`PvaClient::with_asserted_identity`,
+which the PVA gateway puts and calls through) presents no certificate, so
+the server sees the user the gateway names and not the gateway itself.
+
+For a downstream peer without an account there is
+`PvaClient::with_anonymous_identity`: it presents no certificate either and
+answers `"anonymous"` whatever the server offers.
+
+A server with `client_cert=require` refuses both, as the gateway has no
+certificate to vouch for the user with. Behind such a server the gateway's
+reads (GET and monitors, which it makes under its own certificate) work,
+while puts and RPCs do not: they fail with an error that says the server
+requires a client certificate.
+
 ## TLS (transport layer)
 
 | Direction | Knob |
@@ -77,6 +93,29 @@ only `tcp` to a server with `disable_plaintext`; the same search over
 a connection to the server is answered with the transport its beacons
 name. Beacons name the plaintext port, and the TLS port only when
 there is no plaintext one.
+A server with TLS names `tls` in its beacons and search replies. A client
+names in its SEARCH the protocols it takes, ignores a reply for any other,
+and dials what the reply names:
+
+| Client | SEARCH offers | Server given by address, name server |
+|--------|---------------|--------------------------------------|
+| without TLS | `tcp` | plaintext |
+| TLS offered | `tls`, `tcp` | plaintext, as nothing says it has TLS |
+| every connection | `tls` | TLS |
+
+A TLS connection that fails is not tried again in plaintext.
+
+A client from `with_asserted_identity` or `with_anonymous_identity` searches
+through the client it was made from, so a gateway opens no search sockets per
+user. The connection to a TCP name server (`EPICS_PVA_NAME_SERVERS`) is the
+gateway's own, under its login and certificate, and names no user.
+
+Every circuit verifies the certificate of its peer: TLS sessions are not
+resumed, by server or client, even where a config set in code keeps them
+(`session_storage`, `ticketer`, `resumption`). A certificate that has expired is
+refused by the next circuit. One that was revoked is refused only where a config
+set in code has a verifier with the revocation list, as none is read from a
+keychain. A circuit that is already up stays up.
 
 ### Loading
 

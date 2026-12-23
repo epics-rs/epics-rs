@@ -849,7 +849,8 @@ impl AsyncUdpV4 {
     /// through. A bound source alone selects the egress on Linux for
     /// multicast, so the two agree.
     ///
-    /// An `iface` this host does not have is `AddrNotAvailable`.
+    /// An `iface` this host does not have is `AddrNotAvailable`; one the system
+    /// refuses is an error too, and nothing is sent.
     ///
     /// `IP_MULTICAST_TTL`/`_IF` are sticky per socket: the caller MUST be the
     /// sole multicast sender on this bundle, which the SEARCH engine's one
@@ -878,20 +879,7 @@ impl AsyncUdpV4 {
                     format!("AsyncUdpV4: no NIC socket bound to {src} for multicast {dest}"),
                 )
             })?;
-        if let Err(e) = super::mcast_prep_v4(&*nic.sock, ttl, iface) {
-            // The socket still names the previous endpoint's interface.
-            if e.kind() == io::ErrorKind::AddrNotAvailable {
-                return Err(e);
-            }
-            // pvxs logs a failed option and sends anyway.
-            tracing::debug!(
-                target: "epics_base_rs::net",
-                iface_ip = %nic.iface_ip,
-                %dest,
-                error = %e,
-                "multicast TTL/IF prep failed"
-            );
-        }
+        super::mcast_prep_v4(&*nic.sock, ttl, iface)?;
         nic.sock.send_to(buf, SocketAddr::V4(dest)).await
     }
 

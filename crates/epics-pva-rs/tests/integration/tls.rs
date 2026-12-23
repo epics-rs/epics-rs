@@ -18,18 +18,21 @@
 use epics_base_rs::types::RecordName;
 use epics_pva_rs::server_native::MonitorStream;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use fact_budget::FACT_BUDGET;
+use rustls::client::danger::HandshakeSignatureValid;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::io::AsyncReadExt;
 use tokio::sync::Mutex;
 
 use epics_pva_rs::auth::{TlsClientConfig, TlsServerConfig};
-use epics_pva_rs::client_native::context::PvaClient;
+use epics_pva_rs::client_native::context::{AssertedIdentity, PvaClient};
+use epics_pva_rs::error::PvaError;
 use epics_pva_rs::proto::{Command, WriteExt, encode_string_into};
 use epics_pva_rs::pvdata::{FieldDesc, PvField, PvStructure, ScalarType, ScalarValue};
 use epics_pva_rs::server_native::PvaServer;
@@ -1572,4 +1575,432 @@ fn with_tls_replaces_what_the_environment_names() {
         assert_eq!(value_of(client.pvget("ENV:PV").await.unwrap()), 8.5);
         server.stop();
     });
+}
+
+/// A server of `name` with a certificate from `ca`, on loopback ports of its
+/// own, and in plaintext unless `disable_plaintext`.
+async fn serve(
+    name: &str,
+    value: f64,
+    (ca, ca_key): (&rcgen::Certificate, &rcgen::KeyPair),
+    disable_plaintext: bool,
+) -> PvaServer {
+    let (cert, key) = make_leaf("server", ca, ca_key);
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert], key)
+                .unwrap(),
+        ),
+        require_client_cert: false,
+        trust_roots: Arc::new(RootCertStore::empty()),
+    };
+    serve_from(
+        name,
+        value,
+        PvaServerConfig {
+            tls: Some(Arc::new(tls)),
+            disable_plaintext,
+            ..PvaServerConfig::isolated()
+        },
+    )
+    .await
+}
+
+async fn serve_from(name: &str, value: f64, config: PvaServerConfig) -> PvaServer {
+    let source = StaticSource::new();
+    source.put(name, value).await;
+    PvaServer::start(Arc::new(source), config).unwrap()
+}
+
+/// A client that searches `servers` over UDP and nothing else.
+fn searching(servers: &[&PvaServer]) -> epics_pva_rs::client_native::context::PvaClientBuilder {
+    let targets = servers.iter().map(|server| {
+        epics_pva_rs::config::Endpoint::parse("127.0.0.1", server.report().udp_port).unwrap()
+    });
+    PvaClient::builder()
+        .timeout(FACT_BUDGET)
+        .auto_addr_list(false)
+        .addr_list(targets.collect())
+}
+
+/// A client whose keychain comes from the environment uses TLS with a server
+/// that has it and plaintext with one that has not, found by UDP or through a
+/// name server.
+#[test]
+fn a_client_offering_tls_finds_tls_and_plaintext_servers() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let (ca, ca_key) = make_ca("Env CA");
+    name_keychain("EPICS_PVA_TLS_KEYCHAIN", &dir, &[ca.pem()]);
+    runtime().block_on(async {
+        let secure = serve("SECURE:PV", 1.5, (&ca, &ca_key), true).await;
+        let plain = serve_from("PLAIN:PV", 2.5, PvaServerConfig::isolated()).await;
+        let client = searching(&[&secure, &plain]).build();
+        assert_eq!(value_of(client.pvget("SECURE:PV").await.unwrap()), 1.5);
+        assert_eq!(value_of(client.pvget("PLAIN:PV").await.unwrap()), 2.5);
+        let client = searching(&[]).name_servers(vec![plain.tcp_addr()]).build();
+        assert_eq!(value_of(client.pvget("PLAIN:PV").await.unwrap()), 2.5);
+        secure.stop();
+        plain.stop();
+    });
+}
+
+/// `with_tls` makes every connection TLS and still finds its servers by
+/// itself, by UDP or through a name server.
+#[test]
+fn a_client_requiring_tls_finds_a_tls_server() {
+    let (ca, ca_key) = make_ca("Given CA");
+    runtime().block_on(async {
+        let server = serve("SECURE:PV", 1.5, (&ca, &ca_key), true).await;
+        let by_name = searching(&[]).name_servers(vec![server.tls_addr().unwrap()]);
+        for builder in [searching(&[&server]), by_name] {
+            let client = builder
+                .with_tls(Arc::new(client_config(&[&ca], None)))
+                .build();
+            assert_eq!(value_of(client.pvget("SECURE:PV").await.unwrap()), 1.5);
+        }
+        server.stop();
+    });
+}
+
+/// A client under an asserted identity is that user to a TLS server too, the
+/// certificate of the gateway it came from notwithstanding, whether the
+/// certificate is from the environment or was given to `with_tls`.
+#[test]
+fn an_asserted_identity_is_not_overridden_by_a_certificate() {
+    let Some(dir) = own_process::rerun_in_temp_dir("KEYCHAIN_DIR") else {
+        return;
+    };
+    let (ca, ca_key) = make_ca("Site CA");
+    let mut params = rcgen::CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.distinguished_name = rcgen::DistinguishedName::new();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "gateway");
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    let key = rcgen::KeyPair::generate().unwrap();
+    let leaf = params.signed_by(&key, &ca, &ca_key).unwrap();
+    name_keychain(
+        "EPICS_PVA_TLS_KEYCHAIN",
+        &dir,
+        &[leaf.pem(), key.serialize_pem(), ca.pem()],
+    );
+    let given = client_config(
+        &[&ca],
+        Some(Identity {
+            chain: vec![leaf.der().clone()],
+            key: PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+        }),
+    );
+
+    let (server_cert, server_key) = make_leaf("server", &ca, &ca_key);
+    let trust_roots = roots_of(&[&ca]);
+    let verifier = rustls::server::WebPkiClientVerifier::builder(trust_roots.clone())
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(verifier)
+                .with_single_cert(vec![server_cert], server_key)
+                .unwrap(),
+        ),
+        require_client_cert: false,
+        trust_roots,
+    };
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel();
+    let auth_complete: AuthCompleteHook = Arc::new(move |_peer, cred| {
+        let _ = seen_tx.send((cred.method.clone(), cred.account.to_string()));
+    });
+    let config = PvaServerConfig {
+        tls: Some(Arc::new(tls)),
+        disable_plaintext: true,
+        auth_complete: Some(auth_complete),
+        ..PvaServerConfig::isolated()
+    };
+    runtime().block_on(async {
+        let server = serve_from("WHO:PV", 1.5, config).await;
+        let from_env = searching(&[&server]).build();
+        let from_with_tls = searching(&[&server]).with_tls(Arc::new(given)).build();
+        for gateway in [from_env, from_with_tls] {
+            gateway.pvget("WHO:PV").await.unwrap();
+            assert_eq!(
+                seen_rx.recv().await.unwrap(),
+                ("x509".to_string(), "gateway".to_string())
+            );
+            let alice = gateway.with_asserted_identity(
+                "alice",
+                "peer-host",
+                AssertedIdentity {
+                    downstream_method: "x509".into(),
+                    downstream_authority: "Site CA".into(),
+                },
+            );
+            alice.pvget("WHO:PV").await.unwrap();
+            assert_eq!(
+                seen_rx.recv().await.unwrap(),
+                ("ca".to_string(), "alice".to_string())
+            );
+        }
+        server.stop();
+    });
+}
+
+/// What `peer` answers to a CONNECTION_VALIDATION offering `methods`: the
+/// method and the credential, as sent.
+async fn login_answered(
+    mut peer: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    methods: &[&str],
+) -> Vec<u8> {
+    let mut offer = vec![0x00, 0x00, 0x01, 0x00, 0xFF, 0x7F, methods.len() as u8];
+    for method in methods {
+        offer.push(method.len() as u8);
+        offer.extend_from_slice(method.as_bytes());
+    }
+    let mut hello = vec![0xCA, 2, 0x41, 2, 0, 0, 0, 0, 0xCA, 2, 0x40, 1];
+    hello.extend_from_slice(&(offer.len() as u32).to_le_bytes());
+    hello.extend_from_slice(&offer);
+    peer.write_all(&hello).await.unwrap();
+    peer.flush().await.unwrap();
+    loop {
+        let mut header = [0; 8];
+        peer.read_exact(&mut header).await.unwrap();
+        if header[2] & 1 != 0 {
+            continue;
+        }
+        let mut payload = vec![0; u32::from_le_bytes(header[4..].try_into().unwrap()) as usize];
+        peer.read_exact(&mut payload).await.unwrap();
+        if header[3] == 1 {
+            // Past the buffer size, the registry size and the QoS.
+            return payload.split_off(8);
+        }
+    }
+}
+
+/// A client that logs in as anonymous claims no account and presents no
+/// certificate, to a server and to a name server, over TCP and TLS, and when
+/// `ca` is all it is offered.
+#[tokio::test]
+async fn an_anonymous_identity_sends_no_account_and_no_certificate() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (ca, ca_key) = make_ca("Site CA");
+    let (server_cert, server_key) = make_leaf("server", &ca, &ca_key);
+    let verifier = rustls::server::WebPkiClientVerifier::builder(roots_of(&[&ca]))
+        .allow_unauthenticated()
+        .build()
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(
+        ServerConfig::builder()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![server_cert], server_key)
+            .unwrap(),
+    ));
+    let gateway_tls = Arc::new(client_config(
+        &[&ca],
+        Some(issued_by("gateway", (&ca, &ca_key), Vec::new())),
+    ));
+    let beacons = named_port::HeldPort::udp();
+
+    for methods in [&["anonymous", "ca"][..], &["ca"]] {
+        for by_name_server in [false, true] {
+            for over_tls in [false, true] {
+                let case = format!("{methods:?}, name server: {by_name_server}, TLS: {over_tls}");
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let mut builder = PvaClient::builder()
+                    .timeout(FACT_BUDGET)
+                    .auto_addr_list(false)
+                    .addr_list(Vec::new())
+                    .broadcast_port(beacons.port)
+                    .user("gateway")
+                    .host("gwhost");
+                builder = match by_name_server {
+                    false => builder.server_addr(addr),
+                    true => builder.name_servers(vec![addr]),
+                };
+                if over_tls {
+                    builder = builder.with_tls(gateway_tls.clone());
+                }
+                let gateway = builder.build();
+                let anonymous = gateway.with_anonymous_identity(AssertedIdentity {
+                    downstream_method: "anonymous".into(),
+                    downstream_authority: String::new(),
+                });
+
+                let accepted = async |client: &PvaClient| {
+                    let answer = async {
+                        let (tcp, _) = listener.accept().await.unwrap();
+                        if !over_tls {
+                            return (login_answered(tcp, methods).await, false);
+                        }
+                        let mut tls = acceptor.accept(tcp).await.unwrap();
+                        let answer = login_answered(&mut tls, methods).await;
+                        (answer, tls.get_ref().1.peer_certificates().is_some())
+                    };
+                    tokio::select! {
+                        got = client.pvget("WHO:PV") => panic!("{case}: {got:?}"),
+                        answer = tokio::time::timeout(FACT_BUDGET, answer) => answer.expect(&case),
+                    }
+                };
+                let (answer, certificate) = accepted(&gateway).await;
+                assert!(answer.starts_with(b"\x02ca\xFD"), "{case}: {answer:?}");
+                assert!(
+                    answer.ends_with(b"\x07gateway\x06gwhost"),
+                    "{case}: {answer:?}"
+                );
+                assert_eq!(certificate, over_tls, "{case}");
+                gateway.close();
+
+                let (answer, certificate) = accepted(&anonymous).await;
+                assert_eq!(answer, b"\x09anonymous\xFF", "{case}");
+                assert!(!certificate, "{case}");
+                anonymous.close();
+            }
+        }
+    }
+}
+
+/// Verifies as `trusting` does, and takes a client without a certificate
+/// only once `waived`.
+#[derive(Debug)]
+struct RequiredUntilWaived {
+    trusting: Arc<dyn ClientCertVerifier>,
+    waived: Arc<AtomicBool>,
+}
+
+impl ClientCertVerifier for RequiredUntilWaived {
+    fn client_auth_mandatory(&self) -> bool {
+        !self.waived.load(Ordering::SeqCst)
+    }
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        self.trusting.root_hint_subjects()
+    }
+    fn verify_client_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        self.trusting
+            .verify_client_cert(end_entity, intermediates, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.trusting.verify_tls12_signature(message, cert, dss)
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.trusting.verify_tls13_signature(message, cert, dss)
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.trusting.supported_verify_schemes()
+    }
+}
+
+/// Behind a server that requires a client certificate a gateway still reads
+/// under its own, while what it puts or calls for a user ends with the
+/// reason and not with a timeout. A connector waits, and connects once the
+/// server takes the user.
+#[tokio::test]
+async fn a_client_acting_for_a_user_says_why_the_server_refused_it() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (ca, ca_key) = make_ca("Site CA");
+    let (server_cert, server_key) = make_leaf("server", &ca, &ca_key);
+    let trust_roots = roots_of(&[&ca]);
+    let waived = Arc::new(AtomicBool::new(false));
+    let verifier = RequiredUntilWaived {
+        trusting: rustls::server::WebPkiClientVerifier::builder(trust_roots.clone())
+            .build()
+            .unwrap(),
+        waived: waived.clone(),
+    };
+    let tls = TlsServerConfig {
+        config: Arc::new(
+            ServerConfig::builder()
+                .with_client_cert_verifier(Arc::new(verifier))
+                .with_single_cert(vec![server_cert], server_key)
+                .unwrap(),
+        ),
+        require_client_cert: true,
+        trust_roots,
+    };
+    let config = PvaServerConfig {
+        tls: Some(Arc::new(tls)),
+        disable_plaintext: true,
+        ..PvaServerConfig::isolated()
+    };
+    let server = serve_from("WHO:PV", 1.5, config).await;
+    let gateway_tls = Arc::new(client_config(
+        &[&ca],
+        Some(issued_by("gateway", (&ca, &ca_key), Vec::new())),
+    ));
+    let forced = PvaClient::builder()
+        .timeout(FACT_BUDGET)
+        .server_addr(server.tls_addr().unwrap());
+
+    let mut connected = Vec::new();
+    for (how, builder) in [("searched", searching(&[&server])), ("forced", forced)] {
+        let gateway = builder.with_tls(gateway_tls.clone()).build();
+        assert_eq!(value_of(gateway.pvget("WHO:PV").await.unwrap()), 1.5);
+        let asserted = || AssertedIdentity {
+            downstream_method: "ca".into(),
+            downstream_authority: String::new(),
+        };
+        let alice = gateway.with_asserted_identity("alice", "peer-host", asserted());
+        let anonymous = gateway.with_anonymous_identity(asserted());
+        for (client, who) in [(alice, "user 'alice'"), (anonymous, "an anonymous user")] {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let tx = Mutex::new(Some(tx));
+            let connector = client
+                .connect("WHO:PV")
+                .on_connect(move || {
+                    if let Some(tx) = tx.try_lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                })
+                .exec()
+                .await
+                .unwrap();
+            let refused = |op: &str, got: Result<(), PvaError>| {
+                let said = got
+                    .expect_err("the server requires a certificate")
+                    .to_string();
+                assert!(
+                    said.contains("requires a client certificate") && said.contains(who),
+                    "{how} {op} for {who}: {said}"
+                );
+            };
+            refused("put", client.pvput("WHO:PV", "2.5").await);
+            // Before the channel tries again.
+            refused("put", client.pvput("WHO:PV", "2.5").await);
+            let argument = PvField::Structure(PvStructure::new(""));
+            let desc = argument.descriptor();
+            let called = client.pvrpc("WHO:PV", &desc, &argument).await;
+            refused("rpc", called.map(drop));
+            connected.push((client, connector, rx));
+        }
+        assert_eq!(value_of(gateway.pvget("WHO:PV").await.unwrap()), 1.5);
+    }
+
+    waived.store(true, Ordering::SeqCst);
+    for (client, _connector, connects) in connected {
+        tokio::time::timeout(FACT_BUDGET, connects)
+            .await
+            .expect("a refused connector gave up")
+            .unwrap();
+        assert_eq!(value_of(client.pvget("WHO:PV").await.unwrap()), 1.5);
+    }
+    server.stop();
 }

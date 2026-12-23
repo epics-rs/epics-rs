@@ -1996,14 +1996,15 @@ fn canonical_request(pv_request: Option<&PvField>) -> Option<&PvField> {
 /// map. Fixed little-endian so the key is stable regardless of the
 /// downstream connection's byte order — it is a dedup key, never sent on
 /// the wire (the forward path re-encodes per upstream connection). `None`
-/// maps to the empty default-fanout key.
+/// maps to the empty default-fanout key. A request the upstream monitor
+/// could not send has no key.
 fn pv_request_key(pv_request: Option<&PvField>) -> GwResult<Vec<u8>> {
     match pv_request {
         Some(req) => epics_pva_rs::client_native::ops_v2::encode_pv_request_value(
             req,
             epics_pva_rs::proto::ByteOrder::Little,
         )
-        .map_err(|e| GwError::Downstream(e.into())),
+        .map_err(GwError::Upstream),
         None => Ok(Vec::new()),
     }
 }

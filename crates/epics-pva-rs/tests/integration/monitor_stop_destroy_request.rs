@@ -5,8 +5,9 @@
 //! ended (`clientmon.cpp:743-753`).
 //!
 //! pvxs `_cancel` destroys a subscription only from Idle or Running
-//! (`clientmon.cpp:317-318`). A server's DESTROY_CHANNEL has already moved
-//! the channel's ops to Connecting through `disconnected()`
+//! (`clientmon.cpp:317-318`), this client one whose INIT is unanswered too
+//! (`an_unanswered_op_is_destroyed`). A server's DESTROY_CHANNEL has already
+//! moved the channel's ops to Connecting through `disconnected()`
 //! (`clientconn.cpp:443`, `client.cpp:198-203`, `clientmon.cpp:420-421`), so a
 //! stop after it sends nothing.
 //!
@@ -429,6 +430,36 @@ async fn a_dropped_monitor_future_destroys_its_op() {
         frames.contains(&Seen::Destroy { sid: SID, ioid }),
         "the dropped monitor {ioid:#x} sent no DESTROY_REQUEST: {frames:?}"
     );
+    drop(client);
+}
+
+/// A subscription whose callback panicked, with its handle still held.
+#[cfg(tokio_backend)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_panicked_monitor_callback_destroys_its_op_and_fails_its_handle() {
+    let (client, mut seen) = scripted(mpsc::unbounded_channel().1, Init::Typed(0x08)).await;
+    let handle = tokio::time::timeout(
+        FACT_BUDGET,
+        client.pvmonitor_handle("MON:PV", |_, _| panic!("the subscriber's callback"), |_| {}),
+    )
+    .await
+    .expect("monitor setup timed out")
+    .expect("subscribe");
+    let Some(Seen::MonitorInit { ioid }) = tokio::time::timeout(FACT_BUDGET, seen.recv())
+        .await
+        .expect("no MONITOR INIT")
+    else {
+        panic!("the server saw no MONITOR INIT first");
+    };
+    let frames = frames_until_destroy(&mut seen, ioid).await;
+    assert!(
+        frames.contains(&Seen::Destroy { sid: SID, ioid }),
+        "the panicked monitor {ioid:#x} sent no DESTROY_REQUEST: {frames:?}"
+    );
+    let end = tokio::time::timeout(FACT_BUDGET, handle.wait_terminal())
+        .await
+        .expect("the panicked monitor's task never ended");
+    assert!(matches!(end, MonitorTermination::Failed(_)), "{end:?}");
     drop(client);
 }
 

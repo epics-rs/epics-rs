@@ -164,7 +164,9 @@ impl SearchUdpSocket {
 
     /// One send to a multicast group, pvxs `mcast_prep_sendto` then `sendto`
     /// (`client.cpp:1182-1194`): `ttl` and the egress `iface` of the
-    /// endpoint, `0.0.0.0` leaving the choice to the routing table.
+    /// endpoint, `0.0.0.0` leaving the choice to the routing table. An
+    /// interface the system refuses is an error and nothing is sent; pvxs
+    /// sends by the interface of the destination before.
     pub async fn send_multicast_v4(
         &self,
         buf: &[u8],
@@ -693,9 +695,7 @@ impl SearchUdpSocketV6 {
         hops: u32,
         index: u32,
     ) -> io::Result<usize> {
-        if let Err(e) = self.0.prep_v6(hops, index) {
-            prep_failed(&e, SocketAddr::V6(dest));
-        }
+        self.0.prep_v6(hops, index)?;
         self.0.send_to(buf, SocketAddr::V6(dest)).await
     }
 
@@ -718,17 +718,6 @@ impl SearchUdpSocketV6 {
     pub async fn send_to(&self, buf: &[u8], dest: SocketAddr) -> io::Result<usize> {
         self.0.send_to(buf, dest).await
     }
-}
-
-/// pvxs logs a failed multicast option and sends anyway
-/// (`evhelper.cpp:588-606`).
-fn prep_failed(e: &io::Error, dest: SocketAddr) {
-    tracing::debug!(
-        target: "epics_base_rs::net",
-        %dest,
-        error = %e,
-        "multicast TTL/IF prep failed"
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1288,9 +1277,7 @@ mod sys {
             ttl: u32,
             iface: Ipv4Addr,
         ) -> io::Result<usize> {
-            if let Err(e) = crate::net::mcast_prep_v4(self.socket(), ttl, iface) {
-                super::prep_failed(&e, SocketAddr::V4(dest));
-            }
+            crate::net::mcast_prep_v4(self.socket(), ttl, iface)?;
             self.send_to(buf, SocketAddr::V4(dest)).await
         }
     }
@@ -2092,6 +2079,41 @@ mod tests {
         assert_eq!(dg.drops, 0, "a single quiet datagram overflows nothing");
     }
 
+    /// A group whose interface is refused does not leave by the one the
+    /// socket was last given.
+    #[epics_macros_rs::epics_test]
+    async fn a_group_whose_interface_is_refused_is_not_sent() {
+        let group = Ipv4Addr::new(224, 0, 9, 42);
+        let rx = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("receiver");
+        rx.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST)
+            .expect("join on loopback");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("receiver timeout");
+        let port = rx.local_addr().expect("receiver address").port();
+        let to = SocketAddrV4::new(group, port);
+        let sock = bind();
+        sock.send_multicast_v4(b"by lo", to, 1, Ipv4Addr::LOCALHOST)
+            .await
+            .expect("loopback takes a group");
+        sock.send_multicast_v4(b"by none", to, 1, Ipv4Addr::new(203, 0, 113, 99))
+            .await
+            .expect_err("no interface has that address");
+        sock.send_to(b"end", (Ipv4Addr::LOCALHOST, port).into())
+            .await
+            .expect("send");
+        assert_eq!(datagrams_until_end(&rx), [b"by lo"]);
+    }
+
+    /// What `rx` reads before an `end`.
+    fn datagrams_until_end(rx: &std::net::UdpSocket) -> Vec<Vec<u8>> {
+        let mut buf = [0u8; 16];
+        std::iter::from_fn(|| {
+            let n = rx.recv(&mut buf).expect("a datagram");
+            (&buf[..n] != b"end").then(|| buf[..n].to_vec())
+        })
+        .collect()
+    }
+
     // ── IPv6 ────────────────────────────────────────────────────────────
 
     /// The v6 cases need an IPv6 stack and a routable `::1`; a host without
@@ -2113,6 +2135,25 @@ mod tests {
             assert!(a.is_ipv6(), "an AF_INET6 bind reports a v6 address: {a}");
             assert_ne!(a.port(), 0, "ephemeral bind assigns a real port: {a}");
         }
+    }
+
+    /// The v6 half of [`a_group_whose_interface_is_refused_is_not_sent`], sent
+    /// to `::1`: a loopback without a route for groups takes none.
+    #[epics_macros_rs::epics_test]
+    async fn v6_an_interface_that_is_refused_sends_nothing() {
+        let rx = std::net::UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)).expect("receiver");
+        rx.set_read_timeout(Some(fact_budget::FACT_BUDGET))
+            .expect("receiver timeout");
+        let to = SocketAddrV6::new(Ipv6Addr::LOCALHOST, rx.local_addr().unwrap().port(), 0, 0);
+        let sock = bind_v6();
+        sock.send_multicast_v6(b"by any", to, 1, 0)
+            .await
+            .expect("no interface is named");
+        sock.send_multicast_v6(b"by none", to, 1, i32::MAX as u32)
+            .await
+            .expect_err("no interface has that index");
+        sock.send_to(b"end", to.into()).await.expect("send");
+        assert_eq!(datagrams_until_end(&rx), [b"by any"]);
     }
 
     /// Round-trip over `::1`, through whichever receive path this build

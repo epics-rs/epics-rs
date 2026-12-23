@@ -42,7 +42,7 @@ searched + circuit lost       → ring, current bucket        (≤1s)
 searched + CREATE refusal     → ring, furthest bucket       (~30s)
 direct   + TCP failure        → DIRECT_RECONNECT_HOLDOFF    (2s)
 direct   + circuit lost       → DIRECT_RECONNECT_HOLDOFF    (2s)
-direct   + CREATE refusal     → DIRECT_REFUSAL_HOLDOFF      (10s)
+direct   + CREATE refusal     → DIRECT_RECONNECT_HOLDOFF    (2s)
 either   + local dial failure → LOCAL_FAILURE_HOLDOFF       (10s)
 ```
 

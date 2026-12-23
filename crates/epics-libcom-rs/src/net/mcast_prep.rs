@@ -20,29 +20,37 @@ pub trait McastSocket: std::os::windows::io::AsSocket {}
 #[cfg(windows)]
 impl<T: std::os::windows::io::AsSocket> McastSocket for T {}
 
-/// `IP_MULTICAST_TTL` then `IP_MULTICAST_IF`. pvxs logs each failure and
-/// sends anyway; the caller decides the same way.
+/// `IP_MULTICAST_TTL` then `IP_MULTICAST_IF`. A refused TTL is sent at the
+/// default, 1.
+///
+/// An error means the socket still holds an earlier destination's option, so
+/// the caller must not send. pvxs logs it and sends anyway.
 pub fn mcast_prep_v4<S: McastSocket>(sock: &S, ttl: u32, iface: Ipv4Addr) -> io::Result<()> {
-    let ttl = set_int(sock, sys::IPPROTO_IP, sys::IP_MULTICAST_TTL, ttl as i32);
-    let ifr = sys::set_if_v4(sock, iface);
-    ttl.and(ifr)
+    set_ttl(sock, sys::IPPROTO_IP, sys::IP_MULTICAST_TTL, ttl)?;
+    sys::set_if_v4(sock, iface)
 }
 
-/// `IPV6_MULTICAST_HOPS` then `IPV6_MULTICAST_IF`.
+/// `IPV6_MULTICAST_HOPS` then `IPV6_MULTICAST_IF`, as [`mcast_prep_v4`].
 pub fn mcast_prep_v6<S: McastSocket>(sock: &S, hops: u32, index: u32) -> io::Result<()> {
-    let hops = set_int(
-        sock,
-        sys::IPPROTO_IPV6,
-        sys::IPV6_MULTICAST_HOPS,
-        hops as i32,
-    );
-    let ifr = set_int(
+    set_ttl(sock, sys::IPPROTO_IPV6, sys::IPV6_MULTICAST_HOPS, hops)?;
+    // Darwin refuses index 0 (`in6p_set_multicast_if`: `IF_INDEX_IN_RANGE`), so
+    // a group that names no interface leaves by the last one named, as pvxs's.
+    if cfg!(target_vendor = "apple") && index == 0 {
+        return Ok(());
+    }
+    set_int(
         sock,
         sys::IPPROTO_IPV6,
         sys::IPV6_MULTICAST_IF,
         index as i32,
-    );
-    hops.and(ifr)
+    )
+}
+
+fn set_ttl<S: McastSocket>(sock: &S, level: i32, name: i32, ttl: u32) -> io::Result<()> {
+    set_int(sock, level, name, ttl as i32).or_else(|error| {
+        tracing::debug!(target: "epics_base_rs::net", ttl, %error, "multicast TTL refused");
+        set_int(sock, level, name, 1)
+    })
 }
 
 fn set_int<S: McastSocket>(sock: &S, level: i32, name: i32, value: i32) -> io::Result<()> {
@@ -165,23 +173,71 @@ mod tests {
         assert_eq!(s.multicast_if_v4().unwrap(), Ipv4Addr::UNSPECIFIED);
     }
 
-    /// Darwin refuses index 0 with EINVAL (`in6p_set_multicast_if`:
-    /// `IF_INDEX_IN_RANGE`), which pvxs logs before sending anyway; the hops
-    /// are set first either way.
     #[cfg(not(epics_embedded_target))]
     #[test]
     fn prep_v6_sets_hops_and_index() {
         let Ok(sock) = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)) else {
             return; // no v6 stack on this host
         };
-        let prep = mcast_prep_v6(&sock, 3, 0);
+        mcast_prep_v6(&sock, 3, 0).unwrap();
         let s = socket2::SockRef::from(&sock);
         assert_eq!(s.multicast_hops_v6().unwrap(), 3);
-        if cfg!(target_vendor = "apple") {
-            assert_eq!(prep.unwrap_err().kind(), io::ErrorKind::InvalidInput);
-        } else {
-            prep.unwrap();
-            assert_eq!(s.multicast_if_v6().unwrap(), 0);
+        assert_eq!(s.multicast_if_v6().unwrap(), 0);
+    }
+
+    /// A group that names no interface is sent behind one that does.
+    #[cfg(any(target_os = "linux", target_vendor = "apple"))]
+    #[test]
+    fn prep_v6_takes_no_interface_after_a_named_one() {
+        const LOOPBACK: u32 = 1;
+        let Ok(sock) = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)) else {
+            return; // no v6 stack on this host
+        };
+        mcast_prep_v6(&sock, 1, LOOPBACK).unwrap();
+        let s = socket2::SockRef::from(&sock);
+        assert_eq!(s.multicast_if_v6().unwrap(), LOOPBACK);
+        mcast_prep_v6(&sock, 1, 0).unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(s.multicast_if_v6().unwrap(), 0);
+    }
+
+    /// Whatever the destination before it left, a destination gets its own TTL,
+    /// or the default when no socket takes that; an interface the host has not
+    /// is an error either way.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_refused_ttl_leaves_the_default() {
+        let any_v4 = Ipv4Addr::UNSPECIFIED;
+        let v4 = std::net::UdpSocket::bind((any_v4, 0)).unwrap();
+        // No v6 stack on this host: the v4 half still counts.
+        let v6 = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0)).ok();
+        let ttls = [
+            (0, 0),
+            (1, 1),
+            (255, 255),
+            (256, 1),
+            (300, 1),
+            (-5i32 as u32, 1),
+        ];
+        for (before, _) in ttls {
+            for (ttl, set) in ttls {
+                mcast_prep_v4(&v4, 32, any_v4).unwrap();
+                mcast_prep_v4(&v4, before, any_v4).unwrap();
+                mcast_prep_v4(&v4, ttl, any_v4).unwrap();
+                let left = socket2::SockRef::from(&v4).multicast_ttl_v4().unwrap();
+                assert_eq!(left, set, "v4: {ttl} after {before}");
+                let Some(v6) = &v6 else { continue };
+                mcast_prep_v6(v6, 32, 0).unwrap();
+                mcast_prep_v6(v6, before, 0).unwrap();
+                mcast_prep_v6(v6, ttl, 0).unwrap();
+                let left = socket2::SockRef::from(v6).multicast_hops_v6().unwrap();
+                assert_eq!(left, set, "v6: {ttl} after {before}");
+            }
+            let absent = Ipv4Addr::new(203, 0, 113, 99);
+            mcast_prep_v4(&v4, before, absent).unwrap_err();
+            if let Some(v6) = &v6 {
+                mcast_prep_v6(v6, before, i32::MAX as u32).unwrap_err();
+            }
         }
     }
 }

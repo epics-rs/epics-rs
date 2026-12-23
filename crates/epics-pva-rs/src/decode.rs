@@ -206,13 +206,13 @@ pub struct SearchResponse {
     /// The channel-id count the server declared.
     pub count: u16,
     /// The channel ids as pvxs `procSearchReply` reads them
-    /// (src/client.cpp:902-912): only from a found `"tcp"` reply, and only
-    /// as many as the body holds.
+    /// (src/client.cpp:902-912): only from a found `"tcp"` or `"tls"` reply,
+    /// and only as many as the body holds.
     pub cids: Vec<u32>,
 }
 
 impl SearchResponse {
-    /// A found `"tcp"` reply whose body ends before its `count` ids. pvxs
+    /// A found `"tcp"` or `"tls"` reply whose body ends before its `count` ids. pvxs
     /// uses the ids before the cut, then treats the reply as invalid.
     pub fn ids_cut_short(&self) -> bool {
         carries_ids(self.found, &self.protocol) && self.cids.len() < usize::from(self.count)
@@ -220,7 +220,7 @@ impl SearchResponse {
 }
 
 fn carries_ids(found: bool, protocol: &str) -> bool {
-    found && protocol == "tcp"
+    found && matches!(protocol, "tcp" | "tls")
 }
 
 pub fn decode_search_response(frame: &Frame) -> PvaResult<SearchResponse> {
@@ -853,8 +853,8 @@ pub(crate) fn decode_monitor_frame_into(
 /// An INIT's descriptor is returned with its IOID rather than stored, for
 /// the caller to store only while the op is still registered: pvxs stores
 /// nothing for an IOID with no op (`clientget.cpp:445-456`). The
-/// introspection entry is dropped on MONITOR FINISH here, and on any op's
-/// teardown via `ServerConn::unregister_ioid`.
+/// introspection entry is dropped on MONITOR FINISH here, and with the op's
+/// slot (`Circuit::forget_ioid`).
 ///
 /// On any parse difficulty the frame payload is left untouched — the per-op
 /// decoder will then surface a precise error rather than this masking it.

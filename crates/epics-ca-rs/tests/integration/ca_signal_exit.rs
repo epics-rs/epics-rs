@@ -2404,6 +2404,7 @@ mod once_the_run_has_gone {
 
     use epics_base_rs::server::shutdown_signal::received;
     use epics_ca_rs::server::CaServer;
+    use std::pin::Pin;
     use tokio::signal::unix::{Signal, SignalKind, signal};
 
     const BOTH: [i32; 2] = [libc::SIGTERM, libc::SIGINT];
@@ -2451,8 +2452,32 @@ mod once_the_run_has_gone {
                 assert!(run.await.unwrap_err().is_cancelled());
             }
             "returned" => server.run_with_shell(|_| {}).await.unwrap(),
+            // It finds no descriptor for its beacons.
+            "failed" => {
+                let was = descriptors(None);
+                descriptors(Some(libc::rlimit { rlim_cur: 0, ..was }));
+                let ended = server.run().await;
+                descriptors(Some(was));
+                ended.unwrap_err();
+            }
             _ => unreachable!("{how}"),
         }
+    }
+
+    /// The limit on this process's descriptors, once it is `to`.
+    fn descriptors(to: Option<libc::rlimit>) -> libc::rlimit {
+        let mut now = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: both take a pointer to a `rlimit` that outlives the call.
+        unsafe {
+            if let Some(to) = to {
+                assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &to), 0);
+            }
+            assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut now), 0);
+        }
+        now
     }
 
     fn spawn(test: &str, how: &str, drain: Option<&str>, ignore: Option<i32>) -> (Ioc, Lines) {
@@ -2475,35 +2500,6 @@ mod once_the_run_has_gone {
         const TEST: &str = "a_signal_ends_the_process";
         if own_process::is_child() {
             match how().as_str() {
-                "with its runtime" => {
-                    at_exit();
-                    let runtime = tokio::runtime::Runtime::new().unwrap();
-                    runtime.block_on(async {
-                        let server = server().await;
-                        tokio::spawn(async move { server.run().await });
-                        caught().await;
-                    });
-                    drop(runtime);
-                    println!("{GONE}");
-                    loop {
-                        std::thread::park();
-                    }
-                }
-                "as its runtime went" => {
-                    at_exit();
-                    let runtime = tokio::runtime::Runtime::new().unwrap();
-                    let handle = runtime.handle().clone();
-                    let run = std::thread::spawn(move || {
-                        handle.block_on(async { server().await.run().await })
-                    });
-                    runtime.block_on(caught());
-                    drop(runtime);
-                    let _ = run.join();
-                    println!("{GONE}");
-                    loop {
-                        std::thread::park();
-                    }
-                }
                 "beside a wait elsewhere" => child(async {
                     gone("dropped").await;
                     for kind in [SignalKind::terminate(), SignalKind::interrupt()] {
@@ -2525,8 +2521,7 @@ mod once_the_run_has_gone {
                 "dropped",
                 "aborted",
                 "returned",
-                "with its runtime",
-                "as its runtime went",
+                "failed",
                 "beside a wait elsewhere",
             ] {
                 for sig in BOTH {
@@ -2541,10 +2536,76 @@ mod once_the_run_has_gone {
         });
     }
 
+    /// Nothing of the run's is left to end the process in the middle of what
+    /// it does for a signal.
+    #[test]
+    fn a_signal_after_its_runtime_is_the_programs() {
+        const TEST: &str = "a_signal_after_its_runtime_is_the_programs";
+        const SAVING: &str = "ca-signal-exit: saving";
+        if own_process::is_child() {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let handle = runtime.handle().clone();
+            match how().as_str() {
+                "with its runtime" => runtime.block_on(async {
+                    let server = server().await;
+                    tokio::spawn(async move { server.run().await });
+                    caught().await;
+                }),
+                "as its runtime went" => {
+                    std::thread::spawn(move || {
+                        let _ = handle.block_on(async { server().await.run().await });
+                    });
+                    runtime.block_on(caught());
+                }
+                "before its runtime" => runtime.block_on(gone("dropped")),
+                how => unreachable!("{how}"),
+            }
+            drop(runtime);
+            child(async {
+                let mut terminate = signal(SignalKind::terminate()).unwrap();
+                let mut interrupt = signal(SignalKind::interrupt()).unwrap();
+                println!("{GONE}");
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = interrupt.recv() => {}
+                }
+                println!("{SAVING}");
+                a_line_comes_in().await;
+            });
+        }
+        std::thread::scope(|all| {
+            for how in [
+                "with its runtime",
+                "as its runtime went",
+                "before its runtime",
+            ] {
+                for sig in BOTH {
+                    all.spawn(move || {
+                        let (mut child, rx) = spawn(TEST, how, None, None);
+                        has_gone(&rx);
+                        kill(&mut child, sig);
+                        assert!(rx.iter().any(|line| line.contains(SAVING)), "{how} {sig}");
+                        saves_then_exits(child, &format!("{how} {sig}"));
+                    });
+                }
+            }
+        });
+    }
+
+    /// `child` goes on until its stdin ends, and exits 0 then.
+    fn saves_then_exits(mut child: Ioc, what: &str) {
+        let saving = ended(&mut child, Duration::from_millis(400));
+        assert_eq!(saving, None, "{what}");
+        drop(child.0.process().stdin.take());
+        let ended = ended(&mut child, fact_budget::FACT_BUDGET);
+        assert_eq!(ended.expect("it goes on").code(), Some(0), "{what}");
+    }
+
     #[test]
     fn the_signal_a_caller_dropped_it_for_is_the_callers() {
         const TEST: &str = "the_signal_a_caller_dropped_it_for_is_the_callers";
         const ANOTHER: &str = "another";
+        const SHELL: &str = "shell";
         if own_process::is_child() {
             child(async {
                 let own = |kind| -> Signal { signal(kind).unwrap() };
@@ -2554,7 +2615,13 @@ mod once_the_run_has_gone {
                 let mark = epics_base_rs::server::db_server::serving_mark([
                     epics_ca_rs::server::RSRV_SERVER,
                 ]);
-                let mut run = Box::pin(server.run());
+                type Run<'a> =
+                    Pin<Box<dyn Future<Output = epics_base_rs::error::CaResult<()>> + 'a>>;
+                let mut run: Run = if how().contains(SHELL) {
+                    Box::pin(server.run_with_shell(|_| {}))
+                } else {
+                    Box::pin(async move { server.run().await })
+                };
                 let failed =
                     epics_base_rs::server::db_server::serving_or_ended(&mark, &mut run).await;
                 assert!(failed.is_none());
@@ -2569,23 +2636,20 @@ mod once_the_run_has_gone {
             });
         }
         std::thread::scope(|all| {
-            for then in ["nothing", ANOTHER] {
+            for how in ["", ANOTHER, SHELL, "shell, another"] {
                 for sig in BOTH {
                     all.spawn(move || {
-                        let (mut child, rx) = spawn(TEST, then, None, None);
+                        let (mut child, rx) = spawn(TEST, how, None, None);
                         assert!(rx.iter().any(|line| line.contains(SERVING)));
                         kill(&mut child, sig);
                         has_gone(&rx);
-                        let saving = ended(&mut child, Duration::from_millis(400));
-                        assert_eq!(saving, None, "{sig}");
-                        if then == ANOTHER {
-                            kill(&mut child, sig);
-                            return killed_by(child, &rx, sig, fact_budget::FACT_BUDGET);
+                        if !how.contains(ANOTHER) {
+                            return saves_then_exits(child, &format!("{how} {sig}"));
                         }
-                        use std::io::Write as _;
-                        writeln!(child.0.process().stdin.as_mut().unwrap()).unwrap();
-                        let ended = ended(&mut child, fact_budget::FACT_BUDGET);
-                        assert_eq!(ended.expect("it goes on").code(), Some(0), "{sig}");
+                        let saving = ended(&mut child, Duration::from_millis(400));
+                        assert_eq!(saving, None, "{how} {sig}");
+                        kill(&mut child, sig);
+                        killed_by(child, &rx, sig, fact_budget::FACT_BUDGET);
                     });
                 }
             }
@@ -2652,8 +2716,9 @@ mod once_the_run_has_gone {
         if own_process::is_child() {
             child(async {
                 let server = server().await;
-                println!("{SERVING}");
                 let draining = async {
+                    caught().await;
+                    println!("{SERVING}");
                     once(|| received().is_some()).await;
                     let looks = std::cell::Cell::new(0);
                     once(|| looks.replace(looks.get() + 1) == 20).await;
@@ -2671,7 +2736,6 @@ mod once_the_run_has_gone {
         let test = "a_run_dropped_in_its_drain_ends_the_process_after_the_grace";
         let (mut child, rx) = spawn(test, "", Some("1"), None);
         assert!(rx.iter().any(|line| line.contains(SERVING)));
-        wait_caught(&mut child, libc::SIGTERM);
         kill(&mut child, libc::SIGTERM);
         has_gone(&rx);
         assert_eq!(ended(&mut child, Duration::from_millis(400)), None);

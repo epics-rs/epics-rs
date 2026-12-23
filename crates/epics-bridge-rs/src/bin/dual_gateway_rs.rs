@@ -518,7 +518,7 @@ async fn run_ca_gateway(args: &Args, stop: Stop) -> Result<(), String> {
     };
     let shutdown = server.shutdown_handle();
     stop.may_wait(server.shutdown_bound());
-    let run = server.run();
+    let run = server.run_to_end();
     tokio::pin!(run);
     let ended_first = tokio::select! {
         r = &mut run => Some(r),
@@ -531,7 +531,9 @@ async fn run_ca_gateway(args: &Args, stop: Stop) -> Result<(), String> {
             run.await
         }
     };
-    result.map_err(|e| format!("CA runtime error: {e}"))
+    result
+        .map(|_| ())
+        .map_err(|e| format!("CA runtime error: {e}"))
 }
 
 #[cfg(tokio_backend)]

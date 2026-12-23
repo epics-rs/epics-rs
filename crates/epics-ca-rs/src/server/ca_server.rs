@@ -843,13 +843,10 @@ impl CaServer {
     where
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
-        let server = Arc::new(self);
-        server
-            .while_running(server.clone().serve_and_prompt(register_fn))
-            .await
+        self.while_running(self.serve_and_prompt(register_fn)).await
     }
 
-    async fn serve_and_prompt<F>(self: Arc<Self>, register_fn: F) -> CaResult<()>
+    async fn serve_and_prompt<F>(&self, register_fn: F) -> CaResult<()>
     where
         F: FnOnce(&iocsh::IocShell) + Send + 'static,
     {
@@ -895,61 +892,50 @@ impl CaServer {
         let ca_cmds = crate::server::iocsh::ca_server_commands();
 
         let mark = epics_base_rs::server::db_server::serving_mark([crate::server::RSRV_SERVER]);
-        // `run` drives `tokio::net` listeners, so it belongs on the tokio
-        // runtime and nowhere else. `bridge.reactor()` used to place it, and
-        // under `exec_backend` that is a callback band with no reactor at all:
-        // the server bound its sockets at construction and then panicked
-        // inside `tokio::net` on the first accepted client, which reads from
-        // the outside as an IOC that announces its port and never answers.
-        // The bridge itself stays — the shell thread below still needs it to
-        // re-enter this runtime.
-        let runtime = tokio::runtime::Handle::try_current().expect(
-            "CaServer::run_with_shell is awaited on the runtime its listeners bind sockets to",
-        );
-        // Dropped with this future too, so a caller that gives up on it stops
-        // the server as the shell's end does.
-        let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
-        let mut server_handle = runtime.spawn(async move {
-            let stopped = async { drop(stopped.await) };
-            self.run_until(ShutdownSignal::BOTH, stopped).await
-        });
-        if let Some(ended) =
-            epics_base_rs::server::db_server::serving_or_ended(&mark, &mut server_handle).await
-        {
-            return ended.unwrap_or_else(|e| {
-                Err(CaError::InvalidValue(format!("CA server task failed: {e}")))
-            });
-        }
-
-        // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
-        // (`osdThread.c:406-412`), after whatever `main` ran there first.
-        let shell_result = match epics_base_rs::runtime::task::run_on_main_thread(move || {
-            // The shell administers the policy cell this server enforces,
-            // `db`'s, so an interactive `asInit` is a real ACF (re)load.
-            let shell = iocsh::IocShell::new(db, bridge);
-            for cmd in ca_cmds {
-                shell.register(cmd);
+        let opened = std::sync::atomic::AtomicBool::new(false);
+        let shell = async {
+            epics_base_rs::server::db_server::serving_after(&mark).await;
+            opened.store(true, std::sync::atomic::Ordering::Relaxed);
+            // C runs `iocsh()` on the thread `epicsThreadInit` listed as `_main_`
+            // (`osdThread.c:406-412`), after whatever `main` ran there first.
+            let ended = match epics_base_rs::runtime::task::run_on_main_thread(move || {
+                // The shell administers the policy cell this server enforces,
+                // `db`'s, so an interactive `asInit` is a real ACF (re)load.
+                let shell = iocsh::IocShell::new(db, bridge);
+                for cmd in ca_cmds {
+                    shell.register(cmd);
+                }
+                register_fn(&shell);
+                shell.run_main_prompt()
+            }) {
+                Ok(rx) => rx.await,
+                Err(e) => Ok(Err(format!("could not start the _main_ thread: {e}"))),
+            };
+            match ended {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(e)) => {
+                    epics_libcom_rs::stderr_println!("shell error: {e}");
+                    Err(CaError::InvalidValue(e))
+                }
+                Err(_) => {
+                    epics_libcom_rs::stderr_println!("shell thread dropped unexpectedly");
+                    Err(CaError::InvalidValue("shell thread dropped".to_string()))
+                }
             }
-            register_fn(&shell);
-            shell.run_main_prompt()
-        }) {
-            Ok(rx) => rx.await,
-            Err(e) => Ok(Err(format!("could not start the _main_ thread: {e}"))),
         };
+        tokio::pin!(shell);
 
-        drop(serving);
-        let _ = server_handle.await;
-
-        match shell_result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => {
-                epics_libcom_rs::stderr_println!("shell error: {e}");
-                Err(CaError::InvalidValue(e))
-            }
-            Err(_) => {
-                epics_libcom_rs::stderr_println!("shell thread dropped unexpectedly");
-                Err(CaError::InvalidValue("shell thread dropped".to_string()))
-            }
+        let mut left = None;
+        let ended = self
+            .run_until(ShutdownSignal::BOTH, async {
+                left = Some(shell.as_mut().await);
+            })
+            .await;
+        match left {
+            Some(left) => left,
+            // A server that ends leaves its prompt open.
+            None if opened.load(std::sync::atomic::Ordering::Relaxed) => shell.await,
+            None => ended,
         }
     }
 
@@ -1043,7 +1029,7 @@ impl CaServer {
         // will drive the sockets `run` starts.
         let runtime = tokio::runtime::Handle::try_current()
             .expect("CaServer::run is awaited on the runtime its listeners bind sockets to");
-        let (started, shared, exiting) = Started::new(runtime.clone(), self.audit.clone());
+        let (started, shared, exiting) = Started::new(runtime, self.audit.clone());
         // The exit callbacks may have run without this run's own.
         if epics_base_rs::runtime::exit::exiting() {
             std::future::pending::<()>().await;
@@ -1093,13 +1079,8 @@ impl CaServer {
         };
         match (started.stop().await, end) {
             (true, RunEnd::Ended(ended)) => {
-                // A runtime that goes cancels the serving parts before it
-                // drops this run, which is no failure of theirs. It starts no
-                // task from then on.
                 #[cfg(unix)]
-                if runtime.spawn(async {}).await.is_ok() {
-                    alone.failed();
-                }
+                alone.over();
                 return ended;
             }
             (_, RunEnd::Told) => {}

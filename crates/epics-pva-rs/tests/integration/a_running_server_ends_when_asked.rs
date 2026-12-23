@@ -61,7 +61,7 @@ mod a_sigterm {
     use super::*;
 
     use epics_base_rs::server::shutdown_signal::{
-        Application, ShutdownSignal, TerminateClaim, recv, recv_claimed,
+        Application, ShutdownSignal, TerminateClaim, received, recv, recv_claimed,
     };
     use std::os::unix::process::ExitStatusExt as _;
     use tokio::signal::unix::{SignalKind, signal};
@@ -163,6 +163,28 @@ mod a_sigterm {
         }
         let test = "ends_the_process_once_the_application_has_ended";
         ends(test, &[ANSWERED, STOPPED]);
+    }
+
+    #[tokio::test]
+    async fn that_stops_the_server_ends_the_process_also_when_the_run_is_dropped() {
+        if own_process::is_child() {
+            drop(TerminateClaim::new());
+            let mut run = Box::pin(server().run());
+            assert!(run.as_mut().now_or_never().is_none(), "run ended by itself");
+            raise(libc::SIGTERM);
+            let stopping = std::future::poll_fn(|_| match received() {
+                Some(_) => std::task::Poll::Ready(()),
+                None => std::task::Poll::Pending,
+            });
+            tokio::select! {
+                biased;
+                ended = run => unreachable!("it was dropped before: {ended:?}"),
+                () = stopping => println!("{ANSWERED}"),
+            }
+            return std::future::pending().await;
+        }
+        let test = "that_stops_the_server_ends_the_process_also_when_the_run_is_dropped";
+        ends(test, &[ANSWERED]);
     }
 
     /// One that waits for the signal itself, beside the server, ends as it

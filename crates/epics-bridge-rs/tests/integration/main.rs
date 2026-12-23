@@ -13,6 +13,7 @@ mod a_channel_the_gateway_ends_answers_its_puts;
 mod a_compress_pva_inp_of_an_empty_array_keeps_its_ring;
 mod a_gateway_monitor_waits_for_a_late_upstream;
 mod a_gateway_peer_sees_one_order_at_any_worker_count;
+mod a_gateway_run_ends_the_process;
 mod a_gateway_waits_for_a_late_upstream_type;
 mod a_group_put_refuses_a_link_member;
 mod a_group_put_to_an_active_record_prints_the_pvxs_line;

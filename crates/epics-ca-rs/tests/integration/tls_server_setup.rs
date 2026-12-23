@@ -73,6 +73,49 @@ async fn answers(port: u16, server: impl AsRef<Path>, client: Option<&Pem>) -> b
         .is_ok()
 }
 
+/// A client that hangs up behind its requests gets every answer, then the
+/// server's `close_notify`: without it, a TLS peer cannot tell the end from a
+/// cut.
+#[epics_macros_rs::epics_test]
+async fn a_circuit_ends_with_its_last_answer_and_close_notify() {
+    use epics_ca_rs::protocol::{CA_MINOR_VERSION, CA_PROTO_ECHO, CA_PROTO_VERSION, CaHeader};
+    const ECHOS: usize = 100;
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let own = pem();
+    let chain = tls::load_certs(own.cert.path()).unwrap();
+    let key = tls::load_private_key(own.key.path()).unwrap();
+    let tls = TlsConfig::server_from_pem(chain, key).unwrap();
+    let (server, _running) = serve(builder().with_tls(tls).build().await.unwrap());
+    let roots = tls::load_root_store(own.cert.path()).unwrap();
+    let TlsConfig::Client(config) = TlsConfig::client_from_roots(roots) else {
+        unreachable!()
+    };
+    let answers = async {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", server.tcp_port())).await?;
+        let name = ServerName::try_from("ca-rs-test").unwrap();
+        let mut circuit = tokio_rustls::TlsConnector::from(config)
+            .connect(name, tcp)
+            .await?;
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        circuit.write_all(&version.to_bytes()).await?;
+        let echo = CaHeader::new(CA_PROTO_ECHO).to_bytes();
+        circuit.write_all(&echo.repeat(ECHOS)).await?;
+        circuit.shutdown().await?;
+        let mut answers = Vec::new();
+        circuit.read_to_end(&mut answers).await?;
+        std::io::Result::Ok(answers)
+    };
+    let answers = tokio::time::timeout(fact_budget::FACT_BUDGET, answers)
+        .await
+        .expect("the server ends the circuit")
+        .expect("a close_notify ends it");
+    // The server's VERSION comes first.
+    assert_eq!(answers.len(), CaHeader::SIZE * (1 + ECHOS));
+}
+
 fn builder() -> epics_ca_rs::server::CaServerBuilder {
     CaServer::builder().port(0).tcp_port(0)
 }

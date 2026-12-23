@@ -1054,7 +1054,7 @@ impl CaServer {
         // will drive the sockets `run` starts.
         let runtime = tokio::runtime::Handle::try_current()
             .expect("CaServer::run is awaited on the runtime its listeners bind sockets to");
-        let (started, left_writes, exiting) = Started::new(runtime, self.audit.clone());
+        let (started, shared, exiting) = Started::new(runtime, self.audit.clone());
         // The exit callbacks may have run without this run's own.
         if epics_base_rs::runtime::exit::exiting() {
             std::future::pending::<()>().await;
@@ -1093,7 +1093,7 @@ impl CaServer {
             by = &mut signal => RunEnd::Signal(by),
             () = &mut stop => RunEnd::Told,
             _ = exiting => RunEnd::Exiting,
-            ended = self.serve(&started, left_writes, drain.clone()) => RunEnd::Ended(ended),
+            ended = self.serve(&started, shared, drain.clone()) => RunEnd::Ended(ended),
         };
         let end = match (started.stop().await, end) {
             (true, end) => end,
@@ -1120,7 +1120,7 @@ impl CaServer {
     async fn serve(
         &self,
         started: &Started,
-        left_writes: tcp::LeftWrites,
+        shared: tcp::ServerWide,
         drain: Arc<std::sync::atomic::AtomicBool>,
     ) -> CaResult<()> {
         let reactor = started.runtime.clone();
@@ -1181,11 +1181,7 @@ impl CaServer {
         #[cfg(feature = "cap-tokens")]
         let cap_token_verifier_for_tcp = self.cap_token_verifier.clone();
         let stats_for_tcp = Some(self.stats.clone());
-        let waiting = Arc::<udp::WaitingSearches>::default();
-        let shared = tcp::ServerWide {
-            left_writes: Arc::new(left_writes),
-            waiting: waiting.clone(),
-        };
+        let waiting = shared.waiting.clone();
         let tcp_handle = started.spawn(async move {
             #[cfg(feature = "experimental-rust-tls")]
             {
@@ -1496,10 +1492,10 @@ impl Started {
         audit: Option<crate::audit::AuditLogger>,
     ) -> (
         Self,
-        tcp::LeftWrites,
+        tcp::ServerWide,
         tokio::sync::oneshot::Receiver<std::convert::Infallible>,
     ) {
-        let (left_writes, all_logged) = tcp::LeftWrites::new();
+        let (shared, circuits) = tcp::ServerWide::new();
         let (running, exiting) = tokio::sync::oneshot::channel();
         let (logged_at_exit, logged) = std::sync::mpsc::channel();
         let (dns_withdrawn, withdrawn) = std::sync::mpsc::channel();
@@ -1513,7 +1509,7 @@ impl Started {
             mdns: None,
             leaving: Leaving {
                 lines: LastLines {
-                    all_logged,
+                    circuits,
                     audit,
                     _written: (logged_at_exit, left_run.clone()),
                 },
@@ -1529,7 +1525,7 @@ impl Started {
             left,
             withdrawn,
         };
-        (started, left_writes, exiting)
+        (started, shared, exiting)
     }
 
     fn spawn<T: Send + 'static>(
@@ -1639,12 +1635,12 @@ impl Leaving {
     }
 }
 
-/// The last audit lines of a run.
-struct LastLines {
-    /// See [`tcp::LeftWrites::new`].
-    all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+/// The last audit lines of a run, and the last bytes to its clients.
+pub(super) struct LastLines {
+    circuits: tcp::ServerLeaves,
     audit: Option<crate::audit::AuditLogger>,
-    /// Close when they are written, for [`end_at_exit`] and [`Started::stop`].
+    /// Close when both are written, for [`end_at_exit`] and
+    /// [`Started::stop`].
     _written: (
         std::sync::mpsc::Sender<std::convert::Infallible>,
         tokio::sync::mpsc::Sender<std::convert::Infallible>,
@@ -1652,18 +1648,22 @@ struct LastLines {
 }
 
 impl LastLines {
-    /// How long clients may take to go and their last audit lines to be
-    /// written. A callback of the application, or a disk, can hold either.
-    const WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
+    /// How long clients may take to go and to read what is staged for them,
+    /// and their last audit lines to be written. A callback of the
+    /// application, a peer, or a disk can hold each.
+    pub(super) const WITHIN: std::time::Duration = std::time::Duration::from_secs(1);
 
     async fn write(mut self) {
+        let sent = self.circuits.all_sent.recv();
         let logged = async {
-            let _ = self.all_logged.recv().await;
+            let _ = self.circuits.all_logged.recv().await;
             if let Some(audit) = &self.audit {
                 audit.flush().await;
             }
         };
-        if tokio::time::timeout(Self::WITHIN, logged).await.is_err() {
+        // Side by side: a peer that reads nothing takes no audit line along.
+        let both = async { tokio::join!(sent, logged) };
+        if tokio::time::timeout(Self::WITHIN, both).await.is_err() {
             tracing::warn!(
                 "the CA server stopped, but its clients or its audit log did not finish within {:?}",
                 Self::WITHIN
@@ -2102,6 +2102,116 @@ mod told_to_stop_tests {
         });
         stop_at_exit(CaServer::builder().audit(audit)).await;
         assert!(written.load(Ordering::SeqCst));
+    }
+
+    /// What the circuits have staged gets the time the last audit lines get,
+    /// and is cut off then.
+    #[tokio::test(start_paused = true)]
+    async fn its_circuits_have_so_long_to_send() {
+        for peer_reads in [true, false] {
+            let (shared, circuits) = tcp::ServerWide::new();
+            let sending = shared.sending.clone().unwrap();
+            drop(shared);
+            let lines = LastLines {
+                circuits,
+                audit: None,
+                _written: (
+                    std::sync::mpsc::channel().0,
+                    tokio::sync::mpsc::channel(1).0,
+                ),
+            };
+            let sends = async {
+                match peer_reads {
+                    // not-a-wait: the time the peer takes, on a paused clock.
+                    true => tokio::time::sleep(LastLines::WITHIN / 2).await,
+                    false => sending.closed().await,
+                }
+                drop(sending);
+            };
+            let told = tokio::time::Instant::now();
+            tokio::join!(lines.write(), sends);
+            let took = told.elapsed();
+            let limit = LastLines::WITHIN / if peer_reads { 2 } else { 1 };
+            assert_eq!(took, limit, "peer reads: {peer_reads}");
+        }
+    }
+
+    /// Peers that read nothing hold a stop up by its one limit, however many
+    /// there are.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_peers_that_read_nothing_do_not_hold_a_stop() {
+        use crate::protocol::{
+            CA_MINOR_VERSION, CA_PROTO_CREATE_CHAN, CA_PROTO_READ_NOTIFY, CA_PROTO_VERSION,
+            CaHeader,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const VALUES: usize = 12_500;
+        const READS: usize = 100;
+        // macOS lets a process have 256 descriptors.
+        const PEERS: usize = if cfg!(target_os = "macos") { 50 } else { 200 };
+        let env = [
+            ("EPICS_CAS_INTF_ADDR_LIST", "127.0.0.1"),
+            // So that only the stop's own limit can end a circuit in time.
+            ("EPICS_CAS_SEND_TMO", "86400"),
+        ];
+        if own_process::rerun_with_env(&env) {
+            return;
+        }
+        let big = EpicsValue::DoubleArray(vec![1.0; VALUES].into());
+        let server = CaServer::builder().port(0).tcp_port(0).pv("BIG", big);
+        let server = server.build().await.unwrap();
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], server.tcp_port()));
+        let stats = server.stats();
+        let mark = serving_mark([crate::server::RSRV_SERVER]);
+        let (serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+        let mut run =
+            tokio::spawn(async move { server.run_until(async { drop(stopped.await) }).await });
+        assert!(serving_or_ended(&mark, &mut run).await.is_none());
+
+        let mut peers = tokio::task::JoinSet::new();
+        for _ in 0..PEERS {
+            peers.spawn(async move {
+                let socket = tokio::net::TcpSocket::new_v4().unwrap();
+                socket.set_recv_buffer_size(4096).unwrap();
+                let mut peer = socket.connect(addr).await.unwrap();
+                let mut version = CaHeader::new(CA_PROTO_VERSION);
+                version.count = CA_MINOR_VERSION;
+                let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+                create.postsize = 8;
+                create.cid = 1;
+                create.available = u32::from(CA_MINOR_VERSION);
+                let ask = [
+                    &version.to_bytes()[..],
+                    &create.to_bytes(),
+                    b"BIG\0\0\0\0\0",
+                ];
+                peer.write_all(&ask.concat()).await.unwrap();
+                // VERSION, ACCESS_RIGHTS, CREATE_CHAN.
+                let mut answers = [0; 3 * CaHeader::SIZE];
+                peer.read_exact(&mut answers).await.unwrap();
+                let sid = answers[answers.len() - 4..].try_into().unwrap();
+                let mut read = CaHeader::new(CA_PROTO_READ_NOTIFY);
+                read.data_type = epics_base_rs::types::DBR_DOUBLE;
+                read.cid = u32::from_be_bytes(sid);
+                read.set_payload_size(0, VALUES as u32, CA_MINOR_VERSION)
+                    .unwrap();
+                let reads = read.to_bytes_extended().repeat(READS);
+                peer.write_all(&reads).await.unwrap();
+                peer
+            });
+        }
+        let _peers = peers.join_all().await;
+        let mut sent = 0;
+        while sent != stats.bytes_out.load(Ordering::Relaxed) {
+            sent = stats.bytes_out.load(Ordering::Relaxed);
+            // not-a-wait: sampled until the server can send no more.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(sent < (PEERS * READS * VALUES * 8) as u64, "{sent}");
+
+        drop(serving);
+        let ended = tokio::time::timeout(fact_budget::FACT_BUDGET, run).await;
+        ended.expect("the stop has a limit").unwrap().unwrap();
     }
 }
 

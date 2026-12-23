@@ -588,7 +588,7 @@ impl Drop for LeftWrite {
 
 impl LeftWrites {
     /// With what closes when every circuit is gone and every write logged.
-    pub(crate) fn new() -> (Self, tokio::sync::mpsc::Receiver<std::convert::Infallible>) {
+    fn new() -> (Self, tokio::sync::mpsc::Receiver<std::convert::Infallible>) {
         let (owed, all_logged) = tokio::sync::mpsc::channel(1);
         let server = tokio::sync::watch::Sender::default();
         (Self { server, owed }, all_logged)
@@ -633,11 +633,42 @@ fn posted_status(status: Result<(), epics_base_rs::error::DbStatus>) -> u32 {
 
 /// What the circuits of one server share.
 #[cfg(tokio_backend)]
-#[derive(Default)]
+#[cfg_attr(test, derive(Default))]
 pub(crate) struct ServerWide {
     pub(crate) left_writes: Arc<LeftWrites>,
     /// Shared with the searches that come as datagrams.
     pub(crate) waiting: Arc<WaitingSearches>,
+    /// Held by each circuit's writer while it runs; see
+    /// [`ServerLeaves::all_sent`]. `None` only in tests.
+    pub(crate) sending: Option<tokio::sync::mpsc::Sender<std::convert::Infallible>>,
+}
+
+/// What a server that stops waits for.
+#[cfg(tokio_backend)]
+pub(crate) struct ServerLeaves {
+    /// Closes when every circuit is gone and every write logged.
+    pub(crate) all_logged: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+    /// Closes when every circuit has sent what it had staged. Dropping it
+    /// cuts off, all at once, those whose peers have not taken it by then.
+    pub(crate) all_sent: tokio::sync::mpsc::Receiver<std::convert::Infallible>,
+}
+
+#[cfg(tokio_backend)]
+impl ServerWide {
+    pub(crate) fn new() -> (Self, ServerLeaves) {
+        let (left_writes, all_logged) = LeftWrites::new();
+        let (sending, all_sent) = tokio::sync::mpsc::channel(1);
+        let shared = Self {
+            left_writes: Arc::new(left_writes),
+            waiting: Arc::default(),
+            sending: Some(sending),
+        };
+        let leaves = ServerLeaves {
+            all_logged,
+            all_sent,
+        };
+        (shared, leaves)
+    }
 }
 
 /// A `caput` audit line whose result is not known yet. It is written when this
@@ -2180,8 +2211,21 @@ pub async fn run_tcp_listener(
     >,
     #[cfg(feature = "cap-tokens")] cap_token_verifier: Option<Arc<crate::cap_token::TokenVerifier>>,
 ) -> CaResult<()> {
+    let (shared, mut circuits) = ServerWide::new();
+    // Dropped with this future, starts the time its circuits have left.
+    let (_serving, stopped) = tokio::sync::oneshot::channel::<std::convert::Infallible>();
+    let reactor = epics_base_rs::runtime::task::Reactor::current()
+        .expect("run_tcp_listener needs a tokio runtime");
+    reactor.spawn(async move {
+        let _ = stopped.await;
+        let _ = tokio::time::timeout(
+            super::ca_server::LastLines::WITHIN,
+            circuits.all_sent.recv(),
+        )
+        .await;
+    });
     serve_tcp(
-        Arc::default(),
+        Arc::new(shared),
         db,
         bound,
         acf_reload_tx,
@@ -2680,33 +2724,21 @@ pub(crate) fn is_peer_disconnect(kind: std::io::ErrorKind) -> bool {
 /// innermost writer is a [`crate::server::send::RetryTransientAsync`], so both
 /// inherit C's transient-failure handling without a branch.
 ///
-/// `stop` is looked at only between batches, and what is staged then still
-/// goes out, so a stopped writer leaves the wire on a frame boundary.
+/// Once the circuit is over it sends what is staged and shuts the socket
+/// down, which over TLS sends `close_notify` as the last thing.
 #[cfg(tokio_backend)]
 async fn run_circuit_writer<W: AsyncWrite + Unpin>(
     mut sock: W,
     mut drain: OutboxDrain,
-    mut stop: tokio::sync::oneshot::Receiver<()>,
 ) -> std::io::Result<()> {
-    loop {
-        let batch = tokio::select! {
-            biased;
-            _ = &mut stop => break,
-            batch = drain.next() => batch,
-        };
+    while let Some(batch) = drain.next().await {
         for piece in batch.pieces() {
             sock.write_all(piece).await?;
         }
         sock.flush().await?;
         batch.written();
     }
-    let batch = drain.take();
-    for piece in batch.pieces() {
-        sock.write_all(piece).await?;
-    }
-    sock.flush().await?;
-    batch.written();
-    Ok(())
+    sock.shutdown().await
 }
 
 /// The circuit's socket write half, reporting to the circuit's
@@ -2751,28 +2783,77 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for CountedWrites<W> {
 /// `handle_client`'s handle on its [`run_circuit_writer`].
 #[cfg(tokio_backend)]
 enum CircuitWriter {
-    Running {
-        task: WriterTask,
-        stop: tokio::sync::oneshot::Sender<()>,
-    },
+    Running(WriterTask),
     /// The error the writer stopped on, which every later caller sees too.
     Failed(std::io::Error),
 }
 
-/// Dropping it stops the writer, so an aborted circuit leaves no task holding
-/// its socket.
+/// Dropping it ends the circuit as [`CircuitWriter::stop`] does, so one that is
+/// aborted still sends the replies it has staged.
 #[cfg(tokio_backend)]
-struct WriterTask(epics_base_rs::runtime::task::TaskHandle<std::io::Result<()>>);
+struct WriterTask {
+    task: epics_base_rs::runtime::task::TaskHandle<std::io::Result<()>>,
+    outbox: Outbox,
+    /// Dropped, starts the time the writer has left.
+    open: Option<tokio::sync::oneshot::Sender<std::convert::Infallible>>,
+}
+
+#[cfg(tokio_backend)]
+impl WriterTask {
+    fn end(&mut self) {
+        self.outbox.end();
+        self.open = None;
+    }
+}
 
 #[cfg(tokio_backend)]
 impl Drop for WriterTask {
     fn drop(&mut self) {
-        self.0.abort();
+        self.end();
     }
 }
 
 #[cfg(tokio_backend)]
 impl CircuitWriter {
+    /// Run the writer until its circuit is over. A peer that stopped reading
+    /// then gets the send timeout to take what is staged, or less when the
+    /// server stops, and the writer is cut off mid-frame. The task limits
+    /// itself, so it needs nobody once its circuit is gone.
+    fn start<W: AsyncWrite + Unpin + Send + 'static>(
+        reactor: &epics_base_rs::runtime::task::Reactor,
+        sock: W,
+        outbox: Outbox,
+        drain: OutboxDrain,
+        sending: Option<tokio::sync::mpsc::Sender<std::convert::Infallible>>,
+    ) -> Self {
+        let (open, over) = tokio::sync::oneshot::channel();
+        let task = reactor.spawn(async move {
+            let server_gives_up = async {
+                match &sending {
+                    Some(sending) => sending.closed().await,
+                    None => std::future::pending().await,
+                }
+            };
+            let out_of_time = async {
+                let _ = over.await;
+                tokio::select! {
+                    () = tokio::time::sleep(send_timeout()) => {}
+                    () = server_gives_up => {}
+                }
+            };
+            tokio::select! {
+                biased;
+                ended = run_circuit_writer(sock, drain) => ended,
+                () = out_of_time => Err(std::io::ErrorKind::TimedOut.into()),
+            }
+        });
+        Self::Running(WriterTask {
+            task,
+            outbox,
+            open: Some(open),
+        })
+    }
+
     /// Wait until every frame queued in `outbox` before this call is on the
     /// wire.
     async fn flushed(&mut self, outbox: &Outbox) -> std::io::Result<()> {
@@ -2796,32 +2877,28 @@ impl CircuitWriter {
     async fn failed(&mut self) -> std::io::Error {
         let error = match self {
             CircuitWriter::Failed(error) => return copy_error(error),
-            CircuitWriter::Running { task, .. } => match (&mut task.0).await {
-                Ok(Err(e)) => e,
-                // The writer ends cleanly only on `stop`, which this handle
-                // still holds unsent.
-                Ok(Ok(())) => std::io::Error::other("the circuit writer ended on an open circuit"),
-                Err(join) => std::io::Error::other(join),
-            },
+            CircuitWriter::Running(writer) => {
+                match (&mut writer.task).await {
+                    Ok(Err(e)) => e,
+                    // The writer ends cleanly only once this handle has ended
+                    // the circuit.
+                    Ok(Ok(())) => {
+                        std::io::Error::other("the circuit writer ended on an open circuit")
+                    }
+                    Err(join) => std::io::Error::other(join),
+                }
+            }
         };
         let seen = copy_error(&error);
         *self = CircuitWriter::Failed(error);
         seen
     }
 
-    /// Stop the writer at its next frame boundary and wait until it has let
-    /// go of the socket. A peer that stopped reading gets the send timeout to
-    /// take the frame on the wire, then the writer is cut off mid-frame.
+    /// End the circuit and wait until the writer has let go of the socket.
     async fn stop(self) {
-        if let CircuitWriter::Running { mut task, stop } = self {
-            let _ = stop.send(());
-            if tokio::time::timeout(send_timeout(), &mut task.0)
-                .await
-                .is_err()
-            {
-                task.0.abort();
-                let _ = (&mut task.0).await;
-            }
+        if let CircuitWriter::Running(mut writer) = self {
+            writer.end();
+            let _ = (&mut writer.task).await;
         }
     }
 }
@@ -2969,11 +3046,13 @@ where
         sock.write_all(&hdr.to_bytes()).await?;
         sock.flush().await?;
     }
-    let (stop_writer, writer_stop) = tokio::sync::oneshot::channel();
-    let mut writer = CircuitWriter::Running {
-        task: WriterTask(conn_reactor.spawn(run_circuit_writer(sock, outbox_drain, writer_stop))),
-        stop: stop_writer,
-    };
+    let mut writer = CircuitWriter::start(
+        &conn_reactor,
+        sock,
+        outbox.clone(),
+        outbox_drain,
+        shared.sending.clone(),
+    );
 
     let mut buf = vec![0u8; 8192];
     let mut accumulated = RecvAccumulator::new();
@@ -11420,6 +11499,88 @@ mod drain_tests {
             "the client connected before drain is still served"
         );
         server.abort();
+    }
+}
+
+#[cfg(tokio_backend)]
+#[cfg(test)]
+mod aborted_listener_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Aborting the listener lets go of a peer that reads nothing, whatever
+    /// the send timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_aborted_listener_lets_go_of_a_peer_that_reads_nothing() {
+        const VALUES: usize = 12_500;
+        const READS: usize = 100;
+        if own_process::rerun_with_env(&[("EPICS_CAS_SEND_TMO", "inf")]) {
+            return;
+        }
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", EpicsValue::DoubleArray(vec![1.0; VALUES].into()))
+            .await
+            .expect("add pv");
+        let bound = BoundTcp::loopback().await;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], bound.port()));
+        let stats = Arc::new(super::super::stats::ServerStats::default());
+        let server = tokio::spawn(run_tcp_listener(
+            db,
+            bound,
+            broadcast::Sender::new(4),
+            None,
+            None,
+            Arc::default(),
+            Some(stats.clone()),
+            #[cfg(feature = "experimental-rust-tls")]
+            None,
+            #[cfg(feature = "cap-tokens")]
+            None,
+        ));
+
+        let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+        socket.set_recv_buffer_size(4096).expect("SO_RCVBUF");
+        let mut peer = socket.connect(addr).await.expect("connect");
+        let mut version = CaHeader::new(CA_PROTO_VERSION);
+        version.count = CA_MINOR_VERSION;
+        let mut create = CaHeader::new(CA_PROTO_CREATE_CHAN);
+        create.postsize = 8;
+        create.available = u32::from(CA_MINOR_VERSION);
+        let ask = [
+            &version.to_bytes()[..],
+            &create.to_bytes(),
+            b"BIG\0\0\0\0\0",
+        ];
+        peer.write_all(&ask.concat()).await.expect("connect BIG");
+        // VERSION, ACCESS_RIGHTS, CREATE_CHAN.
+        let mut answers = [0; 3 * CaHeader::SIZE];
+        peer.read_exact(&mut answers).await.expect("connected");
+        let sid = answers[answers.len() - 4..].try_into().expect("a sid");
+        let mut read = CaHeader::new(CA_PROTO_READ_NOTIFY);
+        read.data_type = epics_base_rs::types::DBR_DOUBLE;
+        read.cid = u32::from_be_bytes(sid);
+        read.set_payload_size(0, VALUES as u32, CA_MINOR_VERSION)
+            .expect("a size");
+        let reads = read.to_bytes_extended().repeat(READS);
+        peer.write_all(&reads).await.expect("READ_NOTIFY");
+        let mut sent = 0;
+        while sent != stats.bytes_out.load(Ordering::Relaxed) {
+            sent = stats.bytes_out.load(Ordering::Relaxed);
+            // not-a-wait: sampled until the server can send no more.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(sent < (READS * VALUES * 8) as u64, "{sent}");
+
+        server.abort();
+        let refused = async {
+            while peer.write_all(&[0]).await.is_ok() {
+                // not-a-wait: written until nothing holds the server's end.
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(fact_budget::FACT_BUDGET, refused)
+            .await
+            .expect("the server closes the connection");
     }
 }
 
@@ -21086,6 +21247,8 @@ mod circuit_writer_tests {
         stats: Arc<super::super::stats::ServerStats>,
         /// The server's hold on what the circuit leaves behind.
         left_writes: Arc<super::LeftWrites>,
+        /// What the server waits for when it stops.
+        leaves: super::ServerLeaves,
         _acf_reload: broadcast::Sender<()>,
     }
 
@@ -21107,12 +21270,9 @@ mod circuit_writer_tests {
         );
         let (acf_reload, acf_reload_rx) = broadcast::channel::<()>(4);
         let stats = Arc::new(super::super::stats::ServerStats::default());
-        let left_writes = Arc::<super::LeftWrites>::default();
         let (client, server_io) = tokio::io::duplex(duplex);
-        let shared = super::ServerWide {
-            left_writes: left_writes.clone(),
-            ..Default::default()
-        };
+        let (shared, leaves) = super::ServerWide::new();
+        let left_writes = shared.left_writes.clone();
         let server = tokio::spawn(handle_client(
             Arc::new(shared),
             Budgeted {
@@ -21145,6 +21305,7 @@ mod circuit_writer_tests {
             budget,
             stats,
             left_writes,
+            leaves,
             _acf_reload: acf_reload,
         }
     }
@@ -21485,6 +21646,175 @@ mod circuit_writer_tests {
             c.stats.bytes_out.load(Ordering::Relaxed),
             c.client.received as u64
         );
+    }
+
+    /// A put may end the server, as one to a gateway's quit PV does. The
+    /// circuit cut under it still sends the put's answer.
+    #[tokio::test]
+    async fn a_put_that_ends_the_server_is_answered() {
+        use epics_base_rs::server::pv::forward_at_once;
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("QUIT", EpicsValue::Double(0.0))
+            .await
+            .expect("add pv");
+        let mut c = circuit(db.clone(), 8192);
+        let [sid] = connected(&mut c, ["QUIT"]).await;
+        let server = c.server.abort_handle();
+        db.find_pv("QUIT")
+            .expect("pv")
+            .set_write_hook(Arc::new(move |_value, _ctx| {
+                let server = server.clone();
+                Box::pin(async move {
+                    Ok(forward_at_once(move |done| {
+                        server.abort();
+                        done.expect("a put callback").succeed();
+                        Ok(())
+                    }))
+                })
+            }));
+        c.client
+            .write_all(&write_notify_frame(sid, 9, 1.0))
+            .await
+            .expect("write WRITE_NOTIFY");
+        let answered = answer(&mut c, CA_PROTO_WRITE_NOTIFY).await;
+        assert_eq!((answered.available, answered.cid), (9, ECA_NORMAL));
+        let mut rest = Vec::new();
+        tokio::time::timeout(FACT_BUDGET, c.client.read_to_end(&mut rest))
+            .await
+            .expect("the circuit closes within the budget")
+            .expect("read to the close");
+        assert!(rest.is_empty(), "{rest:?}");
+        assert!(c.server.await.expect_err("aborted").is_cancelled());
+    }
+
+    const BIG: usize = 2000;
+
+    fn big(value: f64) -> EpicsValue {
+        EpicsValue::DoubleArray(vec![value; BIG].into())
+    }
+
+    /// Until every task waits for something, on the paused clock.
+    async fn settled() {
+        // not-a-wait: this clock only advances once no task can run.
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    /// A circuit whose writer is part way through the monitor frame of
+    /// `big(1.0)`, which its peer has read the header of.
+    async fn stuck_mid_frame() -> (Circuit, Arc<PvDatabase>) {
+        let db = Arc::new(PvDatabase::new());
+        db.add_pv("BIG", big(0.0)).await.expect("add pv");
+        let mut c = circuit(db.clone(), 1024);
+        monitoring(&mut c, "BIG", BIG as u32).await;
+        db.put_pv("BIG", big(1.0)).await.expect("post");
+        let mut head = [0u8; CaHeader::SIZE];
+        tokio::time::timeout(FACT_BUDGET, c.client.read_exact(&mut head))
+            .await
+            .expect("the monitor frame starts within the budget")
+            .expect("the monitor frame's header");
+        (c, db)
+    }
+
+    /// A circuit cut while its peer reads nothing lets go of the socket after
+    /// the send timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_circuit_cut_mid_frame_to_a_peer_that_stopped_reading_lets_go() {
+        let (mut c, _db) = stuck_mid_frame().await;
+        c.server.abort();
+        let cut = tokio::time::Instant::now();
+        assert!(c.leaves.all_sent.recv().await.is_none());
+        assert_eq!(cut.elapsed(), send_timeout());
+        c.client
+            .write_all(&[0])
+            .await
+            .expect_err("nothing holds the socket");
+    }
+
+    /// The server's stop waits for what a circuit has staged, but no longer
+    /// than the peer takes to read it or to go.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopping_server_waits_for_what_a_circuit_has_staged() {
+        let (mut c, _db) = stuck_mid_frame().await;
+        c.server.abort();
+        let mut frame = vec![0; 8 * BIG];
+        c.client.read_exact(&mut frame).await.expect("the rest");
+        assert_eq!(c.client.read(&mut [0]).await.expect("the close"), 0);
+        assert!(c.leaves.all_sent.recv().await.is_none());
+
+        let (mut gone, _db) = stuck_mid_frame().await;
+        let cut = tokio::time::Instant::now();
+        gone.server.abort();
+        settled().await;
+        drop(gone.client);
+        assert!(gone.leaves.all_sent.recv().await.is_none());
+
+        let mut idle = circuit(Arc::new(PvDatabase::new()), 1024);
+        read_frame(&mut idle.client).await;
+        idle.server.abort();
+        assert!(idle.leaves.all_sent.recv().await.is_none());
+        assert!(cut.elapsed() < Duration::from_millis(10), "{cut:?}");
+    }
+
+    /// Once the server gives up on its circuits, each is cut at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_server_that_gives_up_cuts_a_circuit_short() {
+        let (mut c, _db) = stuck_mid_frame().await;
+        c.server.abort();
+        settled().await;
+        assert!(
+            c.leaves.all_sent.try_recv() == Err(mpsc::error::TryRecvError::Empty),
+            "the frame is not out yet"
+        );
+        let gave_up = tokio::time::Instant::now();
+        drop(c.leaves);
+        settled().await;
+        let mut rest = Vec::new();
+        c.client.read_to_end(&mut rest).await.expect("the close");
+        assert!(rest.len() < 8 * BIG, "{}", rest.len());
+        assert!(gave_up.elapsed() < Duration::from_millis(10));
+    }
+
+    /// Whoever ends a circuit, a value posted before still goes out, and one
+    /// posted after does not.
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_a_circuit_divides_its_events() {
+        use epics_base_rs::server::ioc_app::{InitHookState, init_hook_announce};
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        pause::follow_ioc();
+        enum By {
+            HangUp,
+            ServerStop,
+            IocPause,
+        }
+        // The pause last: the process stays paused.
+        for by in [By::HangUp, By::ServerStop, By::IocPause] {
+            let (mut c, db) = stuck_mid_frame().await;
+            db.put_pv("BIG", big(2.0)).await.expect("post");
+            settled().await;
+            match by {
+                By::HangUp => c.client.shutdown().await.expect("hang up"),
+                By::ServerStop => c.server.abort(),
+                By::IocPause => {
+                    init_hook_announce(InitHookState::AfterCaServerPaused);
+                    c.client.write_all(&[0]).await.expect("a byte to look at");
+                }
+            }
+            settled().await;
+            db.put_pv("BIG", big(3.0)).await.expect("post");
+            settled().await;
+
+            let mut frame = vec![0; 8 * BIG];
+            c.client.read_exact(&mut frame).await.expect("the rest");
+            assert_eq!(frame[..8], 1f64.to_be_bytes());
+            let (hdr, value) = read_frame(&mut c.client).await;
+            assert_eq!(hdr.cmmd, CA_PROTO_EVENT_ADD);
+            assert_eq!(value[..8], 2f64.to_be_bytes());
+            let mut after = Vec::new();
+            c.client.read_to_end(&mut after).await.expect("the close");
+            assert!(after.is_empty(), "{} bytes more", after.len());
+        }
     }
 
     /// Bytes a write put on the wire before it failed count in `bytes_out`:

@@ -1056,15 +1056,13 @@ fn seq_group_cells(instance: &RecordInstance, i: usize) -> (f64, f64) {
 
 /// `rec`'s forward links, by field.
 fn forward_links(
-    rec: &crate::server::record::RecordCell,
-) -> Vec<(&'static str, Arc<crate::server::record::ParsedLink>)> {
-    let inst = rec.read();
+    inst: &crate::server::record::RecordInstance,
+) -> impl Iterator<Item = (&'static str, &Arc<crate::server::record::ParsedLink>)> {
     crate::server::record::declared_fields(inst.record.record_type())
         .filter(|desc| {
             crate::types::link_class_of(desc) == Some(crate::types::DbfLinkClass::FwdLink)
         })
-        .filter_map(|desc| Some((desc.name, inst.stored_link_shared(desc.name)?.clone())))
-        .collect()
+        .filter_map(|desc| Some((desc.name, inst.stored_link_shared(desc.name)?)))
 }
 
 /// `dbInitLink`'s warning for a CA forward link that will never forward
@@ -2815,6 +2813,7 @@ impl PvDatabase {
                 }
                 retired.push(link);
             }
+            self.bind_forwards(&inst);
         }
         drop((retired, removed, opens));
         converted
@@ -2823,9 +2822,8 @@ impl PvDatabase {
     /// `dbInitLink`'s answer for the link `name.field` holds
     /// (`dbLink.c:92-143`), `None` when it stays as held: the empty link for
     /// a type no lset serves (`dbJLink.c:262-266`), the CA view of its own
-    /// latch for a DB link whose `dbDbInitLink` fails, a CA forward link that
-    /// will never forward warned (`dbLink.c:135-140`), and, through
-    /// [`Self::add_link`], a local forward bound to its target.
+    /// latch for a DB link whose `dbDbInitLink` fails, and a CA forward link
+    /// that will never forward warned (`dbLink.c:135-140`).
     fn init_link(
         &self,
         name: &[u8],
@@ -2844,7 +2842,7 @@ impl PvDatabase {
                 refusal.report();
             }
         }
-        let next = self.add_link(link, ftype);
+        let next = self.relink(link);
         if let (Some(ParsedLink::None), Some(scheme)) = (&next, self.unserved_link_type(link)) {
             crate::runtime::log::errlog_vprintf(format_args!(
                 "dbJLinkInit: Link type '{scheme}' not found\n"
@@ -2863,16 +2861,14 @@ impl PvDatabase {
     /// the put's hold, after its `special()` pass 1 and before its posts.
     /// C `dbAddLink`'s change of the link `field` stores now, in place, for a
     /// static set after iocInit, whose store is the load's: what
-    /// [`Self::add_link`] makes of it. The link it replaced comes back, for
+    /// [`Self::relink`] makes of it. The link it replaced comes back, for
     /// the caller to drop after the hold.
     pub(crate) fn add_stored_link(
         &self,
         instance: &mut crate::server::record::RecordInstance,
         field: &str,
     ) -> Option<crate::server::record::RemovedLink> {
-        let class = crate::types::dbf_link_class(instance.record.record_type(), field)?;
-        let ftype = crate::server::record::LinkFieldType::for_class(class);
-        let next = self.add_link(instance.stored_link(field)?, ftype)?;
+        let next = self.relink(instance.stored_link(field)?)?;
         Some(self.change_stored_link(instance, field, Arc::new(next)))
     }
 
@@ -2908,8 +2904,9 @@ impl PvDatabase {
         instance.init_stored_link(field, next)
     }
 
-    /// A record whose links [`Self::open_record_links`] has not claimed opens
-    /// nothing here: that pass opens what the put stored. What an open its
+    /// A forward link is bound here ([`Self::bind_forward`]). A record whose
+    /// links [`Self::open_record_links`] has not claimed opens nothing: that
+    /// pass opens what the put stored. What an open its
     /// lset left with none takes off the record comes back, for the caller
     /// to drop once the hold is down.
     pub(crate) fn open_put_link(
@@ -2917,17 +2914,19 @@ impl PvDatabase {
         instance: &mut crate::server::record::RecordInstance,
         field: &str,
     ) -> crate::server::record::RemovedLink {
-        if !instance.links_opened() {
-            return Default::default();
-        }
-        let holder = super::LinkHolder::new(
-            instance.record.record_type(),
-            instance.name.as_bytes(),
-            field,
-        );
         let Some(link) = instance.stored_link_shared(field) else {
             return Default::default();
         };
+        let record_type = instance.record.record_type();
+        if crate::types::dbf_link_class(record_type, field)
+            == Some(crate::types::DbfLinkClass::FwdLink)
+        {
+            self.bind_forward(link);
+        }
+        if !instance.links_opened() {
+            return Default::default();
+        }
+        let holder = super::LinkHolder::new(record_type, instance.name.as_bytes(), field);
         self.open_db_link(link);
         match self.open_link(holder, link) {
             Some(open) => self.bind_opened(instance, field, open),
@@ -3210,10 +3209,8 @@ impl PvDatabase {
             links,
         };
         if posted.links.iter().next().is_some() {
-            let targets = posted.links.iter().map(|link| link.parsed());
-            let targets = targets.filter_map(|parsed| self.local_link_target(parsed));
-            posted._gate =
-                Some(self.lock_records(targets.chain(std::iter::once(rec.name().clone()))));
+            let links = posted.links.iter().map(|link| link.parsed());
+            posted._gate = Some(self.lock_with_link_targets(rec.name(), links));
             let fields = posted.links.iter().map(|link| link.field()).collect();
             posted._relink = self.link_fields_post(rec.name(), fields);
         }
@@ -4115,8 +4112,7 @@ impl PvDatabase {
             notify: src_notify,
         } = src;
         let mut tg = target_rec.write_under(held);
-        // A forward bound before the target was removed still reaches its
-        // cell (the record table keeps it); a removed record runs nothing.
+        // A removed record's cell outlives it; it runs nothing.
         if tg.is_destroyed() {
             return false;
         }
@@ -6255,22 +6251,6 @@ impl PvDatabase {
             .map(crate::server::database::filters::ChannelCreateError::Filter)
     }
 
-    /// C `dbAddLink` (`dbLink.c:145-190`) for a link put: [`Self::relink`],
-    /// and a local forward that stays as parsed bound ([`Self::bind_forward`]).
-    /// An external one gets its handle from the put's open
-    /// ([`Self::open_put_link`]).
-    pub(crate) fn add_link(
-        &self,
-        parsed: &crate::server::record::ParsedLink,
-        ftype: crate::server::record::LinkFieldType,
-    ) -> Option<crate::server::record::ParsedLink> {
-        let next = self.relink(parsed);
-        if next.is_none() && ftype == crate::server::record::LinkFieldType::Fwd {
-            self.bind_forward(parsed, ftype);
-        }
-        next
-    }
-
     /// The lset's `scanForward` handle stored in an external forward link, so
     /// a dispatch only runs it. The one writer of a
     /// [`ForwardSlot`](crate::server::record::ForwardSlot), called only for a
@@ -6303,7 +6283,10 @@ impl PvDatabase {
             return;
         }
         for (_, rec) in self.iterate_records() {
-            for (field, link) in forward_links(&rec) {
+            let links: Vec<_> = forward_links(&rec.read())
+                .map(|(field, link)| (field, link.clone()))
+                .collect();
+            for (field, link) in links {
                 self.open_unopened_forward(&rec, field, &link);
             }
         }
@@ -6344,22 +6327,22 @@ impl PvDatabase {
         }
     }
 
-    /// C `dbDbInitLink`'s `precord` for a local forward link: the target's
-    /// record-table index, written into the link so a dispatch reads it and
-    /// resolves no name. Only [`Self::add_link`] calls it.
-    pub(crate) fn bind_forward(
-        &self,
-        parsed: &crate::server::record::ParsedLink,
-        ftype: crate::server::record::LinkFieldType,
-    ) {
-        if ftype != crate::server::record::LinkFieldType::Fwd {
-            return;
+    /// C `dbDbInitLink`'s `precord` for a local forward link: the
+    /// record-table index of the target its name reaches now, or none,
+    /// written into the link so a dispatch reads it and resolves no name.
+    /// Made under the hold of the record that stores the link, and made again
+    /// when a name changes ([`Self::bind_forwards`]), so a dispatch never
+    /// locks a record that left. A record still being added is none.
+    fn bind_forward(&self, link: &crate::server::record::ParsedLink) {
+        if let crate::server::record::ParsedLink::Db(db) = link {
+            db.bind_forward(self.db_link_addr(db).and_then(|at| at.rec.forward_index()));
         }
-        let crate::server::record::ParsedLink::Db(db) = parsed else {
-            return;
-        };
-        if let Some(index) = self.db_link_addr(db).and_then(|at| at.rec.index()) {
-            db.bind_forward(index);
+    }
+
+    /// [`Self::bind_forward`] of every forward link `inst` stores.
+    pub(super) fn bind_forwards(&self, inst: &crate::server::record::RecordInstance) {
+        for (_, link) in forward_links(inst) {
+            self.bind_forward(link);
         }
     }
 
@@ -7923,6 +7906,88 @@ mod db_link_addr_tests {
             .await
             .unwrap();
         assert_eq!(read(&db, &link), Some(EpicsValue::Double(7.0)));
+    }
+
+    /// A forward link follows its name: nothing runs while no record has it,
+    /// and the record re-added under it, or under an alias of it, runs once
+    /// its init has ended.
+    #[epics_macros_rs::epics_test]
+    async fn a_forward_link_reaches_the_record_its_name_has_now() {
+        use crate::server::records::{calc::CalcRecord, fanout::FanoutRecord};
+        let counter = || Box::new(CalcRecord::new("VAL+1"));
+        for (by, field) in [("AI", "FLNK"), ("FAN", "LNK1")] {
+            let db = PvDatabase::new();
+            let source: Box<dyn crate::server::record::Record> = match by {
+                "FAN" => Box::new(FanoutRecord::new()),
+                _ => Box::new(AiRecord::new(0.0)),
+            };
+            db.add_record(by, source).await.unwrap();
+            db.add_record("B", counter()).await.unwrap();
+            db.build_lock_sets();
+            db.initialize_link_locality().await;
+            let link = EpicsValue::String("B".into());
+            db.put_record_field_from_ca(by, field, link).await.unwrap();
+            let ran = async |name: &str| {
+                db.process_record(by).await.unwrap();
+                db.get_pv(name).unwrap()
+            };
+
+            let start = ran("B").await.to_f64().unwrap();
+            let old = db.get_record("B").unwrap();
+            assert!(db.remove_record("B").await);
+            db.process_record(by).await.unwrap();
+            assert_eq!(
+                old.read().resolve_field("VAL"),
+                Some(EpicsValue::Double(start))
+            );
+
+            let during_init = db.clone();
+            db.schedule_record_init(b"B", async move {
+                let link = EpicsValue::String("B".into());
+                let put = during_init.put_record_field_from_ca(by, field, link);
+                put.await.unwrap();
+                during_init.process_record(by).await.unwrap();
+            });
+            db.add_record("B", counter()).await.unwrap();
+            assert_eq!(ran("B").await, EpicsValue::Double(1.0), "{by}.{field}");
+
+            assert!(db.remove_record("B").await);
+            db.add_record("C", counter()).await.unwrap();
+            db.add_alias("B", "C").await.unwrap();
+            assert_eq!(ran("C").await, EpicsValue::Double(1.0), "{by}.{field}");
+        }
+    }
+
+    /// A link put parsed before its target was replaced forwards to the
+    /// replacement: the target is bound under the put's hold.
+    #[epics_macros_rs::epics_test]
+    async fn a_forward_link_put_prepared_before_a_re_add_binds_the_new_record() {
+        let db = PvDatabase::new();
+        let fanout = Box::new(crate::server::records::fanout::FanoutRecord::new());
+        db.add_record("A", fanout).await.unwrap();
+        db.add_record("B", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.build_lock_sets();
+        db.initialize_link_locality().await;
+        let a = db.get_record("A").unwrap();
+        let link = EpicsValue::String("B".into());
+        let mut posted = super::PostedLinks {
+            _relink: None,
+            _gate: None,
+            links: crate::server::record::PreparedLinks::for_puts(&db, &a, [("LNK1", &link)]),
+        };
+        assert!(db.remove_record("B").await);
+        db.add_record("B", Box::new(AiRecord::new(0.0)))
+            .await
+            .unwrap();
+        db.put_internal_field_opening(&mut a.write(), 0, "LNK1", link, &mut posted)
+            .unwrap();
+        let bound = match a.read().stored_link("LNK1") {
+            Some(ParsedLink::Db(link)) => link.forward(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(bound, db.get_record("B").unwrap().index());
     }
 
     /// The read carries the source's alarm only for a link that inherits

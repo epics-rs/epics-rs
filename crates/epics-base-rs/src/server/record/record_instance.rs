@@ -1482,7 +1482,6 @@ mod link_cache {
     /// dropped after the hold.
     pub(crate) struct PreparedCommonLink {
         pub(super) field: &'static str,
-        ftype: LinkFieldType,
         pub(super) text: PvString,
         pub(super) parsed: Arc<ParsedLink>,
         /// `dbParseLink`'s answer, which [`Self::relink`] leaves alone.
@@ -1552,7 +1551,6 @@ mod link_cache {
             let parsed = parse(text.as_bytes(), ftype);
             Some(PreparedCommonLink {
                 field,
-                ftype,
                 as_parsed: Arc::clone(&parsed),
                 parsed,
                 text,
@@ -1569,11 +1567,8 @@ mod link_cache {
 
         /// C `dbAddLink`'s view of the parse: `relink` answers what the link
         /// becomes in this IOC, `None` for unchanged.
-        pub(crate) fn relink(
-            &mut self,
-            relink: impl FnOnce(&ParsedLink, LinkFieldType) -> Option<ParsedLink>,
-        ) {
-            if let Some(parsed) = relink(&self.parsed, self.ftype) {
+        pub(crate) fn relink(&mut self, relink: impl FnOnce(&ParsedLink) -> Option<ParsedLink>) {
+            if let Some(parsed) = relink(&self.parsed) {
                 self.parsed = Arc::new(parsed);
             }
         }
@@ -1863,7 +1858,6 @@ mod link_cache {
     /// moves it in ([`super::RecordInstance::put_link_field`]).
     pub(crate) struct PreparedLink {
         field: &'static str,
-        ftype: LinkFieldType,
         parsed: Arc<ParsedLink>,
         /// [`PreparedCommonLink`]'s.
         as_parsed: Arc<ParsedLink>,
@@ -1899,7 +1893,6 @@ mod link_cache {
             let parsed = parse(text.as_bytes(), ftype);
             Some(PreparedLink {
                 field: desc.name,
-                ftype,
                 as_parsed: Arc::clone(&parsed),
                 parsed,
                 common_text: is_common_link(desc.name).then(|| text.clone()),
@@ -1933,11 +1926,8 @@ mod link_cache {
         }
 
         /// [`PreparedCommonLink::relink`].
-        pub(crate) fn relink(
-            &mut self,
-            relink: impl FnOnce(&ParsedLink, LinkFieldType) -> Option<ParsedLink>,
-        ) {
-            if let Some(parsed) = relink(&self.parsed, self.ftype) {
+        pub(crate) fn relink(&mut self, relink: impl FnOnce(&ParsedLink) -> Option<ParsedLink>) {
+            if let Some(parsed) = relink(&self.parsed) {
                 self.parsed = Arc::new(parsed);
             }
         }
@@ -1984,7 +1974,7 @@ mod link_cache {
 
     impl<'a> PreparedLinks<'a> {
         /// Each link put of the batch parsed and relinked as a field put is
-        /// ([`PvDatabase::add_link`](crate::server::database::PvDatabase)).
+        /// ([`PvDatabase::relink`](crate::server::database::PvDatabase)).
         pub(crate) fn for_puts<'v>(
             db: &'a crate::server::database::PvDatabase,
             holder: &'a super::RecordCell,
@@ -1994,7 +1984,7 @@ mod link_cache {
                 .into_iter()
                 .map(|(field, value)| {
                     let mut link = PreparedLink::for_put(holder.rdes().fields, field, value)?;
-                    link.relink(|parsed, ftype| db.add_link(parsed, ftype));
+                    link.relink(|parsed| db.relink(parsed));
                     Some(link)
                 })
                 .collect();
@@ -2007,7 +1997,7 @@ mod link_cache {
             }
         }
 
-        pub(crate) fn iter(&self) -> impl Iterator<Item = &PreparedLink> {
+        pub(crate) fn iter(&self) -> impl Iterator<Item = &PreparedLink> + Clone {
             self.links.iter().flatten()
         }
 
@@ -2723,6 +2713,9 @@ pub struct RecordCell {
     /// answer is the record's own, and the owed-ness cannot name a record
     /// that does not exist.
     init_owed: std::sync::atomic::AtomicBool,
+    /// Not while the record is being added. Written under every lock set once
+    /// they are built, read where a forward link is bound.
+    takes_forwards: AtomicBool,
     /// C `processTarget`'s `psrc->pact = TRUE` (`dbDbLink.c:457`, restored at
     /// `:514`): this record is the source of a PP or FLNK target being
     /// processed. Read as the PACT field (through `RecordCold::cell`), so a
@@ -3660,6 +3653,7 @@ impl RecordCell {
             load_order,
             index: None,
             init_owed: std::sync::atomic::AtomicBool::new(init_owed),
+            takes_forwards: AtomicBool::new(true),
             chain_pact: AtomicBool::new(false),
             in_process: AtomicBool::new(false),
             once_queued: AtomicBool::new(false),
@@ -3703,6 +3697,19 @@ impl RecordCell {
     /// This record's record-table index; see [`Self::indexed`].
     pub(crate) fn index(&self) -> Option<crate::server::database::RecordIdx> {
         self.index
+    }
+
+    /// [`Self::index`] for a forward link, `None` while the record is added.
+    pub(crate) fn forward_index(&self) -> Option<crate::server::database::RecordIdx> {
+        self.index.filter(|_| {
+            self.takes_forwards
+                .load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    pub(crate) fn set_takes_forwards(&self, takes: bool) {
+        self.takes_forwards
+            .store(takes, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Is this record's `init_record` still owed to `iocInit`?
@@ -8219,8 +8226,9 @@ impl RecordInstance {
             return None;
         }
         let flnk = match self.parsed_flnk.link() {
-            // Unbound only before `iocInit`, when C's link is still a
-            // PV_LINK with no lset to forward through.
+            // Unbound before `iocInit`, when C's link is still a PV_LINK
+            // with no lset to forward through, and while no record has the
+            // name.
             ParsedLink::Db(l) => match l.forward() {
                 Some(target) => ForwardTarget::Db {
                     target,
@@ -13245,6 +13253,7 @@ mod record_cell_layout_tests {
             name,
             // Not read by a process cycle from here on.
             init_owed,
+            takes_forwards,
             chain_pact,
             in_process,
             once_queued,

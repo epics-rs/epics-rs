@@ -51,11 +51,11 @@
 //! one pointing at the **bootstrap set** ([`bootstrap_set`], id 0, never on
 //! the active or free list) — C's null `lset` made lockable — until the
 //! registry adopts the cell at registration ([`Registry::adopt`]) and moves
-//! it onto a set of its own ([`Registry::mint_for`]). After `iocInit` the
-//! two happen together: a record the registry adopts once
-//! [`PvDatabase::build_lock_sets`] has run is minted a set before it is
-//! published, so no registered record is ever on the bootstrap set then and
-//! no set-taker after `iocInit` needs to reach for id 0.
+//! it onto a set of its own ([`Registry::mint_for`]). A record published once
+//! [`PvDatabase::build_lock_sets`] has run is minted a set first
+//! ([`PvDatabase::hold_membership`]), so no registered record is ever on the
+//! bootstrap set then and no set-taker after `iocInit` needs to reach for
+//! id 0.
 //!
 //! * A plain CA/PVA write (`put_record_field_from_ca`, `put_pv`,
 //!   `process_record`) takes the target record's set for the duration of the
@@ -84,9 +84,15 @@
 //! A link-field put takes both ends up front — the record and the local
 //! target its new text names — as C's `dbPutFieldLink` does through
 //! `dbScanLockMany`, and the relink runs inside that window
-//! ([`RelinkScope::LinkEdit`]). A change of membership (a record added,
-//! removed, or re-aliased after `iocInit`) relinks over every set with
-//! nothing held on entry ([`RelinkScope::Membership`]).
+//! ([`RelinkScope::LinkEdit`]).
+//!
+//! **Rule M — a name resolves to a record only behind the set the record is
+//! processed under.** A record or an alias that appears, or a record that
+//! goes, after `iocInit` changes what links anywhere in the database reach,
+//! so it is published, removed and its sets re-derived under every set, taken
+//! with nothing held on entry ([`MembershipHold`]). A thread that follows a
+//! link under a set it holds then never meets a record behind another one,
+//! which it would have to take out of id order.
 //!
 //! ### How a set is built, and what still is not
 //!
@@ -230,7 +236,7 @@
 //! >    readers never queue behind a waiting writer, so a reader under L1
 //! >    cannot be wedged by a writer that is itself waiting for L1; and
 //! >    whose readers never take L1 fresh under the guard, so a writer
-//! >    under L1 — `remove_record_entry` — cannot be wedged by a reader).
+//! >    under L1 — `remove_record` — cannot be wedged by a reader).
 //! >    A record's data has no lock of its own: it is behind L1.
 //! >
 //! > Every rung is a blocking lock. There is no async lock left anywhere on
@@ -242,18 +248,19 @@
 //! first and consults or edits the registry inside — and no lock set is ever
 //! acquired while it is held. A guard's release path deliberately does not
 //! touch it — everything a release needs lives in the set's own cell. The
-//! alias table is written under it in one place, [`NameHold::alias`]; no
+//! alias table is written under it in one place, [`MembershipHold::alias`]; no
 //! alias-table guard is held while it is taken.
 //!
 //! **Owner/Gate:** [`PvDatabase::update_scan_index`],
-//! `PvDatabase::remove_record` and [`PvDatabase::add_alias`] are the
-//! **only** production functions that take L46 from inside an L1-held
-//! window, and each does it the same way: the record or name is looked up,
-//! its set taken, the gate taken, and the entry re-verified by
-//! `Arc::ptr_eq` under the gate, retrying if it changed. Every
+//! [`PvDatabase::hold_membership`] (which `add_loaded_record`,
+//! `remove_record` and `add_alias` change the database through) and
+//! `init_sets` are the **only** production functions that take L46 from
+//! inside an L1-held window. The first two do it the same way: the record or
+//! name is looked up, its set taken, the gate taken, and the entry
+//! re-verified by `Arc::ptr_eq` under the gate, retrying if it changed. Every
 //! other L46 holder (`add_pv`, `add_pv_with_hooks_full`, `remove_simple_pv`,
-//! `remove_this_simple_pv`, `add_loaded_record`,
-//! `add_breaktables`) is a registration
+//! `remove_this_simple_pv`, `add_loaded_record` while it builds a record not
+//! yet published, `add_breaktables`) is a registration
 //! entry point reached from `.db` load, iocsh or the gateway, never from
 //! inside a put/process cycle, and reads no record data under the gate
 //! (`add_breaktables` drops it before installing its tables) — verified with
@@ -261,7 +268,7 @@
 //! `qsrv/group.rs` and `pvalink/integration.rs`, where every hit is inside a
 //! `#[cfg(test)]` module. `LockSet::acquire` asserts the rule in debug
 //! builds: a fresh L1 acquisition on a thread holding L46 panics naming both
-//! ends. A third function that nests L46 under L1 follows the same shape, or
+//! ends. A further function that nests L46 under L1 follows the same shape, or
 //! the order above stops being checkable by reading one function.
 //!
 //! The table orders the rungs against each other; it does not say what
@@ -1184,7 +1191,7 @@ impl LockSet {
              gate is taken, or through a set this thread already holds"
         );
         // The records map and the alias table are leaves too, and
-        // `remove_record_entry` writes them while holding the removed
+        // `remove_record` writes them while holding the removed
         // record's set: a fresh set taken under a read guard on either is
         // the reader that writer can be waiting on. Clone the cell out, drop
         // the guard, then lock (`RecursiveReadLock`, `mod.rs`).
@@ -1665,14 +1672,13 @@ impl Registry {
     /// registry-only cell with a real set; the record's cell takes that set
     /// over, so the epoch that holds it goes on excluding the record.
     ///
-    /// After [`PvDatabase::build_lock_sets`] the cell is minted a set here as
-    /// well — `createLockRecord` at the only moment C could not reach it —
-    /// so that a registered record is never on the bootstrap set once the
-    /// IOC is initialised. That is what lets every set-taker after `iocInit`
-    /// ([`Registry::every_set`], [`PvDatabase::relink_lock_sets`]) leave the
-    /// bootstrap set alone: a `LinkEdit` relink runs under a put that already
-    /// holds the seed's set, and reaching for id 0 from there would invert
-    /// the id order a `Membership` relink takes the sets in.
+    /// After [`PvDatabase::build_lock_sets`] there always is one
+    /// ([`PvDatabase::hold_membership`] mints it), so that a registered record
+    /// is never on the bootstrap set once the IOC is initialised. That is what
+    /// lets every set-taker after `iocInit` ([`Registry::every_set`],
+    /// [`PvDatabase::relink_lock_sets`]) leave the bootstrap set alone: a
+    /// `LinkEdit` relink runs under a put that already holds the seed's set,
+    /// and reaching for id 0 from there would invert the id order.
     fn adopt(&mut self, name: &[u8], lr: &Arc<LockRecord>) {
         match self.of_record.get(name) {
             Some(existing) if Arc::ptr_eq(existing, lr) => {}
@@ -1682,21 +1688,16 @@ impl Registry {
                 self.revision += 1;
             }
             None => {
+                debug_assert!(!self.built, "a record joined without a set");
                 self.of_record.insert(RecordName::from(name), lr.clone());
-                if self.built {
-                    self.mint_for(name, lr);
-                }
             }
         }
     }
 
     /// Give a bootstrap cell a set of its own — `dbLockInitRecords`'
     /// `createLockRecord` for one record. **The caller holds the bootstrap
-    /// set, or nothing can hold the cell yet**: the cell is being moved out
-    /// of the bootstrap set, and [`Self::place`]'s rule is that a mover holds
-    /// the set it moves a record out of. [`Self::adopt`] is the one caller
-    /// that holds nothing — it runs before the record is in the records map,
-    /// so no thread can be inside the record's data through the cell.
+    /// set**: the cell is being moved out of it, and [`Self::place`]'s rule is
+    /// that a mover holds the set it moves a record out of.
     fn mint_for(&mut self, name: &[u8], lr: &Arc<LockRecord>) {
         if !lr.is_bootstrap() {
             return;
@@ -1773,10 +1774,10 @@ impl Registry {
         self.free.push_back(moved.set);
     }
 
-    /// **The partition transition itself** — see [`PvDatabase::relink_lock_sets`],
-    /// which is its only caller.
+    /// **The partition transition itself** — [`PvDatabase::relink_lock_sets`]
+    /// and [`MembershipHold::settle`] are its only callers.
     ///
-    /// `seed` is the record whose link text just moved. The affected region is
+    /// `seed` is the record whose link text or name just moved. The affected region is
     /// the closure of `seed` under two relations at once: "is linked to" and
     /// "is currently in the same set as". Closing over both is what makes one
     /// rule cover creation, removal and retarget — a merge widens the region
@@ -1785,8 +1786,7 @@ impl Registry {
     ///
     /// `held` is every set the caller holds, and every set a record of the
     /// region is behind MUST be among them — see [`Self::place`]. The seed's
-    /// own set is real: [`PvDatabase::relink_lock_sets`] minted it before
-    /// taking the region.
+    /// own set is real: both callers minted it before taking the region.
     fn repartition(&mut self, seed: &[u8], adjacency: &Adjacency, held: &[Set]) {
         let Some(seed_set) = self.of_record.get(seed).map(|lr| lr.set()) else {
             return;
@@ -2188,11 +2188,6 @@ impl RecordLockRegistry {
         registry.built.then_some(registry.revision)
     }
 
-    /// See [`Registry::adopt`].
-    pub(crate) fn adopt(&self, name: &[u8], lr: &Arc<LockRecord>) {
-        self.lock().adopt(name, lr);
-    }
-
     fn partners_of(&self, record: &[u8]) -> Vec<RecordName> {
         self.partners
             .lock()
@@ -2226,16 +2221,18 @@ impl PvDatabase {
             .into_iter()
             .map(|(name, _)| name)
             .collect();
-        // Every edge is collected BEFORE the registry lock is taken:
-        // `record_link_fields` reads the record map and each record's own
-        // lock, and neither may be acquired underneath the registry.
+        self.init_sets(&names);
+        // Read once `built` is up: a record added before it is in this walk,
+        // and one added after it joins through its own [`MembershipHold`].
+        // Collected BEFORE the registry lock is taken: `record_link_fields`
+        // reads the record map and each record's own lock, and neither may be
+        // acquired underneath the registry.
         let mut edges: Vec<(RecordName, Option<String>, RecordName)> = Vec::new();
-        for name in &names {
-            for (field, target) in self.db_links(name) {
+        for (name, _) in self.iterate_records() {
+            for (field, target) in self.db_links(&name) {
                 edges.push((name.clone(), field, target));
             }
         }
-        self.init_sets(&names);
         {
             let mut registry = self.inner.record_locks.lock();
             for (from, field, _) in &edges {
@@ -2258,8 +2255,12 @@ impl PvDatabase {
     /// record adopted after `names` was read is registered but unnamed, and
     /// `built` promises that no registered record is on the bootstrap set
     /// from here on ([`Registry::every_set`]).
+    ///
+    /// `built` goes up under L46, so it stands still for a
+    /// [`MembershipHold`].
     fn init_sets(&self, names: &[RecordName]) {
         let _out_of = bootstrap_set().acquire();
+        let _gate = self.lock_registration("init_sets");
         let mut registry = self.inner.record_locks.lock();
         for name in names {
             let lr = registry.lock_record_of(name);
@@ -2529,38 +2530,72 @@ impl PvDatabase {
         })
     }
 
-    /// The same obligation for a change of MEMBERSHIP rather than of link
-    /// text: a record added or removed after `iocInit`, or an alias that
-    /// makes a link resolve to a record it did not resolve to before.
+    /// Take what a change of the database's MEMBERSHIP needs before it is
+    /// made: a record added or removed, or an alias that makes a link resolve
+    /// to a record it did not resolve to before.
     ///
-    /// One owner covers all three because the owner re-derives the component
-    /// instead of tracking a verb — see the module doc. Declare it above the
-    /// mutation, so the relink sees the database as it is afterwards.
-    pub(crate) fn lock_set_membership_change<'a>(
-        &'a self,
-        record: &[u8],
-    ) -> Option<LockSetEdit<'a>> {
-        if !self.inner.record_locks.lock().built {
-            return None;
+    /// After `iocInit` that is every set, in id order, with L46 under them: a
+    /// link in any set may name `name`, and a thread that followed it to a
+    /// record not yet in its set would take a second set out of id order.
+    /// Before `iocInit` no set spans a link and names are still minted theirs
+    /// on demand, so only the set `name` is behind is held, and for a new
+    /// record the one it will be behind.
+    ///
+    /// The caller holds no set after `iocInit`.
+    pub(super) fn hold_membership(
+        &self,
+        name: &[u8],
+        change: Membership,
+        site: &'static str,
+    ) -> MembershipHold<'_> {
+        if change == Membership::Leaves {
+            self.ensure_set(name);
         }
-        Some(LockSetEdit {
-            db: self,
-            record: self
-                .resolve_alias(record)
-                .unwrap_or_else(|| RecordName::from(record)),
-            scope: RelinkScope::Membership,
-        })
-    }
-
-    /// Hold the set `name` is behind, without minting one: the stray set a
-    /// by-name lock gave a name no record has, or none. Taken before L46.
-    pub(super) fn hold_name(&self, name: &[u8]) -> NameHold<'_> {
-        let cell = self.inner.record_locks.lock().of_record.get(name).cloned();
-        NameHold {
-            db: self,
-            name: RecordName::from(name),
-            _held: cell.as_ref().map(|cell| cell.acquire()),
-            cell,
+        loop {
+            let (built, revision, cell, region) = {
+                let mut registry = self.inner.record_locks.lock();
+                let built = registry.built;
+                let cell = if built && change == Membership::Joins {
+                    Some(registry.lock_record_of(name))
+                } else {
+                    registry.of_record.get(name).cloned()
+                };
+                let region = match &cell {
+                    _ if built => registry.every_set(),
+                    Some(cell) => vec![cell.set()],
+                    None if change == Membership::Joins => vec![bootstrap_set()],
+                    None => Vec::new(),
+                };
+                (built, registry.revision, cell, region)
+            };
+            #[cfg(debug_assertions)]
+            assert!(
+                !built || SETS_HELD.with(std::cell::Cell::get) == 0,
+                "`{site}` changed the database's records under a hold"
+            );
+            let held = hold_sorted(&region);
+            let gate = self.lock_registration(site);
+            let hold = MembershipHold {
+                db: self,
+                name: RecordName::from(name),
+                cell,
+                built,
+                region,
+                held,
+                gate: Some(gate),
+                seed: None,
+                left: None,
+                rebind: false,
+            };
+            let current = {
+                let registry = self.inner.record_locks.lock();
+                registry.built == built
+                    && (!built || registry.revision == revision)
+                    && hold.holds_name(&registry)
+            };
+            if current {
+                return hold;
+            }
         }
     }
 
@@ -2571,36 +2606,27 @@ impl PvDatabase {
     /// in and re-partitions every set that component touches
     /// ([`Registry::repartition`]). See the module doc.
     ///
-    /// Private, and reachable only by dropping a [`LockSetEdit`].
+    /// Private, and reachable only by dropping a [`LockSetEdit`]. A change of
+    /// membership re-partitions from its [`MembershipHold`], which already
+    /// holds every set.
     ///
     /// The sets are the records' data locks, so the region is taken before
     /// it is read and held while it is re-partitioned — C's `dbPutFieldLink`
     /// holds both `dbLockSetMerge` operands through `dbScanLockMany`
-    /// (`dbAccess.c:1115-1123`, `dbLock.c:587-607`). Which sets make up the
-    /// region is the scope's business:
+    /// (`dbAccess.c:1115-1123`, `dbLock.c:587-607`). The region is the
+    /// seed's set and the sets of the records its links now reach. A link
+    /// put or a post already holds them ([`Self::lock_with_link_targets`]
+    /// takes them as `dbPutFieldLink` does), so its acquisition here is a
+    /// re-entry; a partner declaration ([`Self::set_lock_partners`]) holds
+    /// none, and takes them here in id order. The partition invariant puts
+    /// every OTHER link of the region inside it; a target found outside is an
+    /// invariant already broken, and the loop widens the region to it rather
+    /// than move a record it does not hold.
     ///
-    /// * [`RelinkScope::LinkEdit`], [`RelinkScope::Post`] and
-    ///   [`RelinkScope::Partners`] — the
-    ///   seed's set and the sets of the records its links now reach. A link
-    ///   put already holds them ([`PvDatabase::acquire_put_gate`] takes them
-    ///   as `dbPutFieldLink` does), so its acquisition here is a re-entry; a
-    ///   partner declaration ([`Self::set_lock_partners`]) holds none, and
-    ///   takes them here in id order. The
-    ///   partition invariant puts every OTHER link of the region inside it;
-    ///   a target found outside is an invariant already broken, and the loop
-    ///   widens the region to it rather than move a record it does not hold.
-    /// * [`RelinkScope::Membership`] — every active set. A record added,
-    ///   removed or newly reachable through an alias can join or leave a
-    ///   component from anywhere, and the links that name it can be in any
-    ///   set. Registration-path only, with no set held by the caller, so
-    ///   taking them all in id order is the plain `dbScanLockMany`
-    ///   discipline.
-    ///
-    /// Neither scope takes the bootstrap set: after `iocInit` no registered
-    /// record is on it ([`Registry::adopt`] mints the set before the record
-    /// is published), and a `LinkEdit` relink, entered under the seed's set,
-    /// could not take id 0 in id order anyway — a `Membership` relink that
-    /// held it first would be waiting on the seed's set.
+    /// No scope takes the bootstrap set: after `iocInit` no registered record
+    /// is on it ([`PvDatabase::hold_membership`] mints the set before the
+    /// record is published), and a `LinkEdit` relink, entered under the
+    /// seed's set, could not take id 0 in id order anyway.
     ///
     /// Sets are taken first and the registry lock under them, never the
     /// reverse; [`Registry::revision`] proves, under that lock, that the sets
@@ -2610,26 +2636,20 @@ impl PvDatabase {
         loop {
             let revision = {
                 let registry = self.inner.record_locks.lock();
-                match scope {
-                    RelinkScope::Membership => region = registry.every_set(),
-                    RelinkScope::LinkEdit { .. } | RelinkScope::Partners | RelinkScope::Post(_) => {
-                        // On every pass: with no set held, as a partner
-                        // declaration has, the seed moves until it is taken.
-                        if let Some(set) = registry.real_set_of(record)
-                            && !region.iter().any(|held| std::ptr::eq(*held, set))
-                        {
-                            region.push(set);
-                        }
-                    }
+                // On every pass: with no set held, as a partner declaration
+                // has, the seed moves until it is taken.
+                if let Some(set) = registry.real_set_of(record)
+                    && !region.iter().any(|held| std::ptr::eq(*held, set))
+                {
+                    region.push(set);
                 }
                 registry.revision
             };
-            if *scope != RelinkScope::Membership {
-                // The targets are read under the seed's set when a put holds
-                // it, and the region's links are read again below under the
-                // region either way; their sets come from the registry, not
-                // from a lock.
-                let targets = self.db_link_targets(record);
+            // The targets are read under the seed's set when a put holds it,
+            // and the region's links are read again below under the region
+            // either way; their sets come from the registry, not from a lock.
+            let targets = self.db_link_targets(record);
+            {
                 let registry = self.inner.record_locks.lock();
                 for target in &targets {
                     let Some(set) = registry.set_of_registered(target) else {
@@ -2641,24 +2661,19 @@ impl PvDatabase {
                 }
             }
             let held = hold_sorted(&region);
-            let adjacency = match scope {
-                RelinkScope::Membership => self.db_link_adjacency(),
-                RelinkScope::LinkEdit { .. } | RelinkScope::Partners | RelinkScope::Post(_) => {
-                    let members: Vec<RecordName> = {
-                        let registry = self.inner.record_locks.lock();
-                        region
-                            .iter()
-                            .filter_map(|set| registry.active.get(&set.id))
-                            .flat_map(|state| state.members.iter().cloned())
-                            .collect()
-                    };
-                    let without = match scope {
-                        RelinkScope::LinkEdit { field, .. } => Some((record, field.as_str())),
-                        _ => None,
-                    };
-                    self.db_link_adjacency_of(&members, without)
-                }
+            let members: Vec<RecordName> = {
+                let registry = self.inner.record_locks.lock();
+                region
+                    .iter()
+                    .filter_map(|set| registry.active.get(&set.id))
+                    .flat_map(|state| state.members.iter().cloned())
+                    .collect()
             };
+            let without = match scope {
+                RelinkScope::LinkEdit { field, .. } => Some((record, field.as_str())),
+                _ => None,
+            };
+            let adjacency = self.db_link_adjacency_of(&members, without);
             let new_target = match scope {
                 RelinkScope::LinkEdit { field, .. } => self.db_link_of(record, field),
                 _ => None,
@@ -2698,9 +2713,7 @@ impl PvDatabase {
                     new_target.as_deref(),
                     &adjacency,
                 ),
-                RelinkScope::Partners | RelinkScope::Membership => {
-                    registry.repartition(record, &adjacency, &region)
-                }
+                RelinkScope::Partners => registry.repartition(record, &adjacency, &region),
                 RelinkScope::Post(_) => {
                     for (field, is_link) in posted {
                         registry.link_removed(record, field);
@@ -2808,36 +2821,154 @@ impl Drop for LockSetEdit<'_> {
     }
 }
 
-/// [`PvDatabase::hold_name`]'s hold: a name becomes an alias only through
-/// it, so a by-name lock holding the set the name reached never sees the
-/// name re-pointed under it.
-pub(super) struct NameHold<'a> {
+/// What becomes of the name [`PvDatabase::hold_membership`] holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Membership {
+    /// It becomes a record.
+    Joins,
+    /// The record it names goes.
+    Leaves,
+    /// It becomes an alias.
+    Aliases,
+    /// The record it names has had its init: forward links may reach it.
+    Opens,
+}
+
+/// [`PvDatabase::hold_membership`]'s hold, and the only way a record or an
+/// alias becomes visible or a record goes: the partition is re-derived when
+/// it is dropped, before any other thread can take the sets it holds, so a
+/// name always resolves to a record behind the set it is processed under.
+///
+/// A by-name lock holding the set the name reached never sees the name
+/// re-pointed under it either: that set is among the ones held.
+#[must_use = "the sets are released and re-derived as soon as the hold is dropped"]
+pub(super) struct MembershipHold<'a> {
     db: &'a PvDatabase,
     name: RecordName,
     cell: Option<Arc<LockRecord>>,
-    _held: Option<SetGuard>,
+    built: bool,
+    region: Vec<Set>,
+    held: Vec<SetGuard>,
+    gate: Option<super::RegistrationGate<'a>>,
+    seed: Option<RecordName>,
+    left: Option<Arc<RecordCell>>,
+    /// Which record a forward link reaches has changed.
+    rebind: bool,
 }
 
-impl NameHold<'_> {
-    /// Insert `node` as the held name's alias node, unless the name was given
-    /// a cell other than the one held. The registry is locked over the
+impl MembershipHold<'_> {
+    /// Whether the name still has the cell it had, behind a set held here.
+    fn holds_name(&self, registry: &Registry) -> bool {
+        match (registry.of_record.get(&self.name), &self.cell) {
+            (None, None) => true,
+            (Some(now), Some(held)) => {
+                Arc::ptr_eq(now, held)
+                    && self.region.iter().any(|set| std::ptr::eq(*set, held.set()))
+            }
+            _ => false,
+        }
+    }
+
+    /// Publish `rec` as the record the name reaches, behind a set held here;
+    /// refused as [`Self::alias`] refuses. C `createLockRecord` allocates the
+    /// `lockRecord` INTO the record: the registry's answer for the name is
+    /// the record's own cell, adopted before anyone reaches it.
+    pub(super) fn join(&mut self, rec: &Arc<RecordCell>) -> bool {
+        {
+            let mut registry = self.db.inner.record_locks.lock();
+            if !self.holds_name(&registry) {
+                return false;
+            }
+            registry.adopt(&self.name, rec.lock_record());
+        }
+        self.seed = Some(self.name.clone());
+        self.db
+            .inner
+            .records
+            .write()
+            .insert(self.name.clone(), rec.clone());
+        true
+    }
+
+    /// Insert `node` as the name's alias node, unless the name was given a
+    /// cell other than the one held. The registry is locked over the
     /// insertion, so a cell minted for the name is minted either before it,
     /// and refused here, or after, and its locker then sees the alias.
-    pub(super) fn alias(&self, node: impl FnOnce() -> super::AliasNode) -> bool {
+    pub(super) fn alias(&mut self, node: impl FnOnce() -> super::AliasNode) -> bool {
         let registry = self.db.inner.record_locks.lock();
-        let unchanged = match (registry.of_record.get(&self.name), &self.cell) {
-            (None, None) => true,
-            (Some(now), Some(held)) => Arc::ptr_eq(now, held),
-            _ => false,
-        };
+        let unchanged = self.holds_name(&registry);
         if unchanged {
+            let node = node();
+            self.seed = Some(node.target.clone());
+            self.rebind = true;
             self.db
                 .inner
                 .aliases
                 .write()
-                .insert(self.name.clone(), node());
+                .insert(self.name.clone(), node);
         }
         unchanged
+    }
+
+    /// Take the record the name reaches out of the records map.
+    pub(super) fn leave(&mut self) -> Option<Arc<RecordCell>> {
+        let rec = self.db.inner.records.write().remove(&self.name)?;
+        self.seed = Some(self.name.clone());
+        self.left = Some(rec.clone());
+        self.rebind = true;
+        Some(rec)
+    }
+
+    /// Let forward links reach `rec`, the record the name was given to.
+    pub(super) fn open(&mut self, rec: &RecordCell) {
+        rec.set_takes_forwards(true);
+        self.rebind = true;
+    }
+
+    /// Let go of all but the set `rec`, the record that joined, is now behind.
+    pub(super) fn keep(mut self, rec: &RecordCell) -> SetGuard {
+        self.settle();
+        rec.lock_record().acquire()
+    }
+
+    fn settle(&mut self) {
+        self.gate = None;
+        // Before the sets move: a record split off the removed one's set
+        // must not reach its cell, which stays behind that set. A handle made
+        // later would need the map to still answer the name.
+        let left = self.left.take();
+        if self.rebind && (self.built || left.is_some()) {
+            // The sweep takes sets one at a time, so out of id order unless
+            // all of them are held.
+            if !self.built {
+                self.held.clear();
+            }
+            let records: Vec<Arc<RecordCell>> =
+                self.db.inner.records.read().values().cloned().collect();
+            for rec in &records {
+                let mut inst = rec.write();
+                if let Some(removed) = &left {
+                    inst.release_link_targets_to(removed);
+                }
+                self.db.bind_forwards(&inst);
+            }
+        }
+        if self.built
+            && let Some(seed) = self.seed.take()
+        {
+            let adjacency = self.db.db_link_adjacency();
+            self.db
+                .inner
+                .record_locks
+                .lock()
+                .repartition(&seed, &adjacency, &self.region);
+        }
+    }
+}
+
+impl Drop for MembershipHold<'_> {
+    fn drop(&mut self) {
+        self.settle();
     }
 }
 
@@ -2857,9 +2988,6 @@ enum RelinkScope {
     /// The seed's own post stored these link fields at once, holding what a
     /// put of each would hold. No put of C stores more than one.
     Post(Vec<&'static str>),
-    /// The seed joined or left the database, or an alias changed what a
-    /// link naming it resolves to; nothing is held.
-    Membership,
 }
 
 /// RAII guard for one record's lock set.
@@ -3188,6 +3316,32 @@ impl PvDatabase {
         }
     }
 
+    /// C `dbPutFieldLink`'s `dbScanLockMany` (`dbAccess.c:1115-1123`): the
+    /// sets of `record` and of the local record each of `links` reaches.
+    ///
+    /// Taken again when what a link reaches changed before `record`'s set was
+    /// held. Once it is, a [`MembershipHold`] waits for it, so no target can
+    /// appear that the relink would have to take under it.
+    pub(super) fn lock_with_link_targets<'l>(
+        &self,
+        record: &RecordName,
+        links: impl Iterator<Item = &'l crate::server::record::ParsedLink> + Clone,
+    ) -> ManyRecordWriteGuard {
+        let targets = || -> Vec<RecordName> {
+            links
+                .clone()
+                .filter_map(|link| self.local_link_target(link))
+                .collect()
+        };
+        loop {
+            let reached = targets();
+            let held = self.lock_records(reached.iter().chain(std::iter::once(record)));
+            if targets() == reached {
+                return held;
+            }
+        }
+    }
+
     /// Each of `records`' alias target, if any, and the set it is behind,
     /// minted for a name that has none.
     fn resolve_sets(&self, records: &[RecordName]) -> Vec<(Option<RecordName>, Set)> {
@@ -3351,6 +3505,7 @@ impl PvDatabase {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::CaResult;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -3594,11 +3749,11 @@ mod tests {
         assert!(!new.is_locked());
     }
 
-    /// Boundary: `add_alias` publishes the alias before its relink bumps the
-    /// partition revision. A [`ManyLock`] planned before it and locked in
-    /// that window holds the alias target's set, which the put will follow.
+    /// Boundary: a [`ManyLock`] planned before `add_alias` and locked while
+    /// it waits for its sets holds the name's own set, since the name is no
+    /// alias yet, and the alias target's once it is.
     #[test]
-    fn a_many_lock_in_add_alias_s_window_holds_the_alias_target_s_set() {
+    fn a_many_lock_across_an_add_alias_holds_the_set_the_name_reaches() {
         use crate::server::records::ai::AiRecord;
 
         let db = PvDatabase::new();
@@ -3612,38 +3767,250 @@ mod tests {
         let lock = ManyLock::new(["AW:AL"]);
         drop(db.lock_many(&lock));
         assert!(stall.id < target.id && stall.id < stray.id);
-        let revision = db.inner.record_locks.built_revision();
-        assert!(
-            lock.plan.lock().unwrap().as_ref().is_some_and(|plan| {
-                Some(plan.revision) == revision
-                    && matches!(plan.sets.as_slice(), [set] if std::ptr::eq(*set, stray))
-            }),
-            "the window's lock reuses a plan naming AW:AL's own set"
-        );
 
         let stalled = db.lock_record("AW:STALL");
         std::thread::scope(|s| {
             let adding = s.spawn(|| ready(db.add_alias("AW:AL", "AW:Y")));
-            while db.resolve_alias("AW:AL").is_none() {
-                assert!(
-                    !adding.is_finished(),
-                    "add_alias returned before its relink"
-                );
+            while !waited_for(stall) {
+                assert!(!adding.is_finished(), "add_alias left a set out");
                 std::thread::yield_now();
             }
-            assert_eq!(
-                db.inner.record_locks.built_revision(),
-                revision,
-                "the relink is waiting on AW:STALL's set"
-            );
-
+            assert_eq!(db.resolve_alias("AW:AL"), None);
             let held = db.lock_many(&lock);
-            assert_eq!(target.owner.load(Ordering::Relaxed), thread_key());
-            assert!(!stray.is_locked());
+            assert_eq!(stray.owner.load(Ordering::Relaxed), thread_key());
+            assert!(!target.is_locked());
             drop(held);
             drop(stalled);
             adding.join().unwrap().expect("add_alias");
         });
+
+        let held = db.lock_many(&lock);
+        assert_eq!(target.owner.load(Ordering::Relaxed), thread_key());
+        assert!(!stray.is_locked());
+        drop(held);
+    }
+
+    /// `name` with `link` as its `FLNK`.
+    fn add_linking(db: &PvDatabase, name: &str, link: &str) {
+        use crate::server::records::ao::AoRecord;
+        let load = super::super::RecordLoad::from_common_fields(vec![(
+            "FLNK".to_string(),
+            crate::types::EpicsValue::String(link.into()),
+        )]);
+        ready(db.add_loaded_record(name, Box::new(AoRecord::default()), load))
+            .expect("add_loaded_record");
+    }
+
+    fn add_ao(db: &PvDatabase, name: &str) -> CaResult<()> {
+        use crate::server::records::ao::AoRecord;
+        ready(db.add_record(name, Box::new(AoRecord::default())))
+    }
+
+    /// Boundary: a name some link already spells becomes a record or an alias
+    /// only with the link's set held, and is behind that set when it does.
+    #[test]
+    fn a_name_a_link_spells_appears_under_the_link_s_set() {
+        let changes: [(&str, bool, fn(&PvDatabase) -> CaResult<()>); 3] = [
+            ("add_record", false, |db| add_ao(db, "NA:B")),
+            ("add_record again", true, |db| add_ao(db, "NA:B")),
+            ("add_alias", false, |db| ready(db.add_alias("NA:B", "NA:C"))),
+        ];
+        let name = "NA:B";
+        for (change, removed, make) in changes {
+            let db = PvDatabase::new();
+            add_linking(&db, "NA:A", name);
+            add_ao(&db, "NA:C").unwrap();
+            if removed {
+                add_ao(&db, name).unwrap();
+            }
+            db.build_lock_sets();
+            assert_eq!(ready(db.remove_record(name)), removed);
+
+            let linking = db.ensure_set(b"NA:A").set();
+            let held = db.lock_record("NA:A");
+            std::thread::scope(|s| {
+                let changing = s.spawn(|| make(&db));
+                while !waited_for(linking) {
+                    assert!(!changing.is_finished(), "{change} left NA:A's set out");
+                    std::thread::yield_now();
+                }
+                assert!(
+                    !db.has_name_no_resolve(name.as_bytes()),
+                    "{change}: {name} is reachable under a hold of NA:A"
+                );
+                drop(held);
+                changing.join().unwrap().expect(change);
+            });
+
+            let target = db.resolve_alias(name).unwrap_or_else(|| name.into());
+            assert_eq!(
+                db.inner.record_locks.set_id_of(&target),
+                db.inner.record_locks.set_id_of(b"NA:A"),
+                "{change}"
+            );
+        }
+    }
+
+    /// Boundary: a record whose creation waits for its sets has its name
+    /// already, and it alone.
+    #[test]
+    fn a_name_is_taken_while_its_record_is_created() {
+        let db = PvDatabase::new();
+        add_ao(&db, "NT:A").unwrap();
+        db.build_lock_sets();
+        let set = db.ensure_set(b"NT:A").set();
+        let held = db.lock_record("NT:A");
+        std::thread::scope(|s| {
+            let adding = s.spawn(|| add_ao(&db, "NT:B"));
+            while !waited_for(set) {
+                assert!(!adding.is_finished());
+                std::thread::yield_now();
+            }
+            let simple = ready(db.add_pv("NT:B", crate::types::EpicsValue::Long(0)));
+            for second in [simple, add_ao(&db, "NT:B")] {
+                let refusal = second.expect_err("NT:B is being created").to_string();
+                assert!(
+                    refusal.contains("already registered as a record"),
+                    "{refusal}"
+                );
+            }
+            ready(db.add_pv("NT:C", crate::types::EpicsValue::Long(0))).expect("NT:C is free");
+            drop(held);
+            adding.join().unwrap().expect("add_record");
+        });
+        assert!(ready(db.remove_record("NT:B")));
+        ready(db.add_pv("NT:B", crate::types::EpicsValue::Long(0))).expect("NT:B is free again");
+    }
+
+    /// Boundary: a record added before `iocInit` built the partition, and
+    /// published after, joins the partition.
+    #[test]
+    fn an_add_that_build_lock_sets_overtakes_joins_the_partition() {
+        let db = PvDatabase::new();
+        add_linking(&db, "BO:A", "BO:B");
+        let held = bootstrap_set().acquire();
+        std::thread::scope(|s| {
+            let adding = s.spawn(|| add_ao(&db, "BO:B"));
+            while !waited_for(bootstrap_set()) {
+                assert!(!adding.is_finished());
+                std::thread::yield_now();
+            }
+            db.build_lock_sets();
+            drop(held);
+            adding.join().unwrap().expect("add_record");
+        });
+        let set = db.inner.record_locks.set_id_of(b"BO:B");
+        assert!(set.is_some());
+        assert_eq!(set, db.inner.record_locks.set_id_of(b"BO:A"));
+    }
+
+    /// Boundary: a link's target that is added after the link was resolved
+    /// and before its record's set is held is behind the hold as well.
+    #[test]
+    fn a_link_target_added_while_it_is_locked_is_locked() {
+        let db = PvDatabase::new();
+        add_ao(&db, "LT:A").unwrap();
+        db.build_lock_sets();
+        AFTER_RESOLVE.set(Some(|db| {
+            std::thread::scope(|s| s.spawn(|| add_ao(db, "LT:B")).join().unwrap())
+                .expect("add_record");
+        }));
+        let link = crate::server::record::parse_output_link_v2("LT:B");
+        let held = db.lock_with_link_targets(&"LT:A".into(), std::iter::once(&link));
+        for name in ["LT:A", "LT:B"] {
+            let set = db.ensure_set(name.as_bytes()).set();
+            assert_eq!(set.owner.load(Ordering::Relaxed), thread_key(), "{name}");
+        }
+        drop(held);
+    }
+
+    /// Records are removed and re-added while other threads process the
+    /// records that link to them, and the links move: no cycle wedges, and
+    /// none reaches a record before its `init_record(1)`.
+    #[test]
+    fn re_adding_a_record_under_processing_neither_wedges_nor_shows_it_uninitialised() {
+        use crate::server::record::{FieldDesc, ProcessOutcome, Record};
+        use crate::types::EpicsValue;
+        use std::sync::atomic::AtomicBool;
+
+        const PAIRS: usize = 6;
+        const RE_ADDS: usize = 200;
+        static EARLY: AtomicBool = AtomicBool::new(false);
+        static DONE: AtomicBool = AtomicBool::new(false);
+        #[derive(Default)]
+        struct Target {
+            up: bool,
+        }
+        impl Record for Target {
+            fn record_type(&self) -> &'static str {
+                "re_add_target"
+            }
+            fn init_record(&mut self, pass: u8) -> CaResult<()> {
+                self.up |= pass == 1;
+                Ok(())
+            }
+            fn process(&mut self) -> CaResult<ProcessOutcome> {
+                if !self.up {
+                    EARLY.store(true, Ordering::Relaxed);
+                }
+                Ok(ProcessOutcome::complete())
+            }
+            fn get_field(&self, _name: &str) -> Option<EpicsValue> {
+                None
+            }
+            fn put_field(&mut self, _name: &str, _value: EpicsValue) -> CaResult<()> {
+                Ok(())
+            }
+            fn declared_fields(&self) -> &'static [FieldDesc] {
+                &[]
+            }
+        }
+        let add = |db: &PvDatabase, name: &str| {
+            ready(db.add_record(name, Box::new(Target::default()))).expect("add_record")
+        };
+
+        let db = Arc::new(PvDatabase::new());
+        for i in 0..PAIRS {
+            add_linking(&db, &format!("RA:A{i}"), &format!("RA:B{i}"));
+            add(&db, &format!("RA:B{i}"));
+        }
+        db.build_lock_sets();
+        ready(db.initialize_link_locality());
+        for i in 0..PAIRS {
+            let db = Arc::clone(&db);
+            std::thread::spawn(move || {
+                let name = format!("RA:A{i}");
+                while !DONE.load(Ordering::Relaxed) {
+                    let mut visited = super::super::ProcStack::new();
+                    let _ = db.process_record_with_links_sync(name.as_bytes(), &mut visited);
+                }
+            });
+        }
+        // Unscoped, so that a wedge fails the test instead of its join.
+        let (finished, wedged) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut random = 88_172_645_463_325_252_u64;
+            for _ in 0..RE_ADDS {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let name = format!("RA:B{}", random % PAIRS as u64);
+                assert!(ready(db.remove_record(&*name)));
+                add(&db, &name);
+                // Moving a link leaves sets in every id order.
+                if random & 64 != 0 {
+                    let from = format!("RA:A{}", (random >> 8) % PAIRS as u64);
+                    let link = EpicsValue::String(name.as_str().into());
+                    ready(db.put_record_field_from_ca_no_notify(&*from, "FLNK", link))
+                        .expect("a link put");
+                }
+            }
+            finished.send(()).unwrap();
+        });
+        let outcome = wedged.recv_timeout(fact_budget::FACT_BUDGET);
+        DONE.store(true, Ordering::Relaxed);
+        outcome.expect("re-adding a record wedged against the processing threads");
+        assert!(!EARLY.load(Ordering::Relaxed), "processed before pass 1");
     }
 
     /// Whether a thread is waiting to take `set`.
@@ -3699,14 +4066,16 @@ mod tests {
             target: RecordName::from("NC:Y"),
             order: 0,
         };
-        let unminted = db.hold_name(b"NC:AL");
-        let locked = db.lock_record("NC:AL");
+        let hold = || db.hold_membership(b"NC:AL", Membership::Aliases, "a_test");
+        let mut unminted = hold();
+        std::thread::scope(|s| {
+            s.spawn(|| drop(db.lock_record("NC:AL"))).join().unwrap();
+        });
         assert!(!unminted.alias(node));
         assert_eq!(db.resolve_alias("NC:AL"), None);
         drop(unminted);
-        drop(locked);
 
-        assert!(db.hold_name(b"NC:AL").alias(node));
+        assert!(hold().alias(node));
         assert_eq!(db.resolve_alias("NC:AL"), Some(RecordName::from("NC:Y")));
     }
 
@@ -3887,6 +4256,7 @@ mod tests {
             );
             db.inner
                 .record_locks
+                .lock()
                 .adopt(name.as_bytes(), cell.lock_record());
             db.ensure_set_for(name.as_bytes(), cell.lock_record());
             cell
@@ -3924,17 +4294,35 @@ mod tests {
 
     /// A record cell as `add_loaded_record` hands it to the registry:
     /// adopted, not yet in the records map, no lock taken through it.
-    fn adopted_cell(db: &PvDatabase, name: &str) -> Arc<crate::server::record::RecordCell> {
+    fn unadopted_cell(name: &str) -> Arc<crate::server::record::RecordCell> {
         use crate::server::record::{RecordCell, RecordInstance};
         use crate::server::records::calc::CalcRecord;
-        let cell = RecordCell::new(
+        RecordCell::new(
             RecordInstance::new(name, CalcRecord::default()),
             0,
             false,
             None,
+        )
+    }
+
+    fn joined_cell(db: &PvDatabase, name: &str) -> Arc<crate::server::record::RecordCell> {
+        let cell = unadopted_cell(name);
+        let mut hold = db.hold_membership(name.as_bytes(), Membership::Joins, "a_test");
+        assert!(hold.join(&cell));
+        assert!(!cell.lock_record().is_bootstrap());
+        assert_eq!(
+            cell.lock_record().set().owner.load(Ordering::Relaxed),
+            thread_key()
         );
+        drop(hold);
+        cell
+    }
+
+    fn adopted_cell(db: &PvDatabase, name: &str) -> Arc<crate::server::record::RecordCell> {
+        let cell = unadopted_cell(name);
         db.inner
             .record_locks
+            .lock()
             .adopt(name.as_bytes(), cell.lock_record());
         cell
     }
@@ -3956,7 +4344,10 @@ mod tests {
             false,
             None,
         );
-        db.inner.record_locks.adopt(b"OW:CALC", cell.lock_record());
+        db.inner
+            .record_locks
+            .lock()
+            .adopt(b"OW:CALC", cell.lock_record());
         db.build_lock_sets();
         db.ensure_set(b"OW:B");
         let amem = |cell: &RecordCell| cell.read().record.get_field("AMEM");
@@ -4275,15 +4666,14 @@ mod tests {
         assert_eq!(db.inner.record_locks.set_id_of(b"AD:PRE"), None);
     }
 
-    /// Boundary `built == true`: a record adopted after `iocInit` has a real
-    /// set before anything can lock it, so no relink has to reach for the
-    /// bootstrap set on its behalf.
+    /// Boundary `built == true`: a record that joins after `iocInit` has a
+    /// real set, held, when it is published, so no relink has to reach for
+    /// the bootstrap set on its behalf.
     #[test]
-    fn adopt_after_build_mints_the_record_s_set() {
+    fn a_record_that_joins_after_build_has_a_set_of_its_own() {
         let db = PvDatabase::new();
         db.build_lock_sets();
-        let cell = adopted_cell(&db, "AD:POST");
-        assert!(!cell.lock_record().is_bootstrap());
+        let cell = joined_cell(&db, "AD:POST");
         assert_eq!(
             db.inner.record_locks.set_id_of(b"AD:POST"),
             Some(cell.lock_record().set().id)
@@ -4304,7 +4694,7 @@ mod tests {
     }
 
     /// Boundary: a fresh set taken under a records-map read guard is the
-    /// reader `remove_record_entry` can be waiting on while it holds that
+    /// reader `remove_record` can be waiting on while it holds that
     /// set. Debug builds fail on the offending thread.
     #[cfg(debug_assertions)]
     #[test]
@@ -4340,7 +4730,7 @@ mod tests {
         drop(db.lock_record("MR:OTHER"));
     }
 
-    /// The set a `Membership` relink takes never includes the bootstrap set,
+    /// The sets a [`MembershipHold`] takes never include the bootstrap set,
     /// so no relink can invert id order against a `LinkEdit` relink that
     /// enters already holding a seed's set.
     #[test]
@@ -4348,7 +4738,7 @@ mod tests {
         let db = PvDatabase::new();
         adopted_cell(&db, "AD:ES1");
         db.build_lock_sets();
-        adopted_cell(&db, "AD:ES2");
+        joined_cell(&db, "AD:ES2");
         let registry = db.inner.record_locks.lock();
         let sets = registry.every_set();
         assert_eq!(sets.len(), 2);

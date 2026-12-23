@@ -2819,11 +2819,11 @@ impl PvDatabase {
         // CA from this put on, as at iocInit.
         let mut link = PreparedLink::for_put(rec.rdes().fields, &field, &value);
         if let Some(l) = link.as_mut() {
-            l.relink(|parsed, ftype| self.add_link(parsed, ftype));
+            l.relink(|parsed| self.relink(parsed));
         }
         let mut common = PreparedCommonLink::for_put(&field, &value);
         if let Some(l) = common.as_mut() {
-            l.relink(|parsed, ftype| self.add_link(parsed, ftype));
+            l.relink(|parsed| self.relink(parsed));
             l.ask_add_record(self, rec);
         }
         LinkPutParses {
@@ -2974,9 +2974,9 @@ impl PvDatabase {
         field: &str,
         value: Option<&EpicsValue>,
     ) -> PutGate {
-        if let Some(target) = value.and_then(|value| self.db_link_put_target(rec, field, value)) {
+        if let Some(link) = value.and_then(|value| self.link_put(rec, field, value)) {
             return PutGate::Many {
-                _held: self.lock_records([name.clone(), target]),
+                _held: self.lock_with_link_targets(name, std::iter::once(&link)),
                 #[cfg(test)]
                 _probe: crate::server::record::record_instance::put_gate_probe::Under::enter(),
             };
@@ -3109,16 +3109,14 @@ impl PvDatabase {
         }
     }
 
-    /// The local record a DB link field `field` of `rec` would reach with
-    /// `value` as its text — `dbPutFieldLink`'s second lock operand. The
-    /// locality rule is `db_link_targets`': only a link that resolves to a
-    /// record this IOC has merges lock sets, so only such a link is locked.
-    fn db_link_put_target(
+    /// The link a put of `value` to `rec.field` stores; `None` when the
+    /// field is no link field.
+    fn link_put(
         &self,
         rec: &std::sync::Arc<crate::server::record::RecordCell>,
         field: &str,
         value: &EpicsValue,
-    ) -> Option<RecordName> {
+    ) -> Option<crate::server::record::ParsedLink> {
         let EpicsValue::String(text) = value else {
             return None;
         };
@@ -3132,13 +3130,16 @@ impl PvDatabase {
             crate::types::DbfLinkClass::OutLink => crate::server::record::LinkFieldType::Out,
             crate::types::DbfLinkClass::FwdLink => crate::server::record::LinkFieldType::Fwd,
         };
-        self.local_link_target(&crate::server::record::parse_link_field(
+        Some(crate::server::record::parse_link_field(
             text.as_bytes(),
             ftype,
         ))
     }
 
-    /// The local record DB link `link` reaches, an alias resolved.
+    /// The local record DB link `link` reaches, an alias resolved —
+    /// `dbPutFieldLink`'s second lock operand. The locality rule is
+    /// `db_link_targets`': only a link that resolves to a record this IOC has
+    /// merges lock sets, so only such a link is locked.
     pub(super) fn local_link_target(
         &self,
         link: &crate::server::record::ParsedLink,
@@ -5590,7 +5591,7 @@ enum PutGate {
 }
 
 /// Whether a put gate just taken on `rec` holds the record its lookup found.
-/// `remove_record_entry` unregisters and destroys a record under its own
+/// `remove_record` unregisters and destroys a record under its own
 /// set: a live cell whose set this thread holds is still the one its name
 /// resolves to. Any other was removed after the lookup.
 #[inline(always)]

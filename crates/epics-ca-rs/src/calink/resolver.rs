@@ -902,7 +902,7 @@ impl CaLinkResolver {
         // `run_link` is lost for good — no attributes are fetched and the write
         // right stays at its default `true` (C `connectionCallback` scheduling
         // `CA_GET_ATTRIBUTES` and reading `ca_write_access`).
-        let (channel, conn_rx) = client.create_channel_with_events(&pv_name, CA_PRIORITY_DB_LINKS);
+        let (channel, conn_rx) = client.create_link_channel(&pv_name, CA_PRIORITY_DB_LINKS);
         let channel = Arc::new(channel);
         let events = Arc::new(LinkEvents::new());
         let connected = Arc::new(LinkConnState::new(self.db.clone(), link));

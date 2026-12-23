@@ -954,12 +954,31 @@ impl SearchEngineState {
     /// C `searchTimer::installChannel`: `cid` joins the tail of early rung
     /// `rung`'s request list.
     fn install_early(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
+        let slot = self.line_up(rung, cid, now);
+        self.rungs[rung].restart_if_answered(now);
+        slot
+    }
+
+    fn line_up(&mut self, rung: usize, cid: u32, now: Instant) -> Slot {
         let key = self.tail_key;
         self.tail_key += 1;
-        let r = &mut self.rungs[rung];
-        r.req.push_back(key, cid, now, self.tick);
-        r.restart_if_answered(now);
+        self.rungs[rung].req.push_back(key, cid, now, self.tick);
         Slot::EarlyReq { rung, key }
+    }
+
+    /// A database link's `cid` joins the first rung and waits for its expiry,
+    /// where the links opened with it fill the datagrams. An idle rung starts
+    /// its period over; C's timer runs on and can expire amid them.
+    fn install_link(&mut self, cid: u32, now: Instant) -> Slot {
+        let period = rung_period(0, &self.rtte, self.tick);
+        if period >= self.tick {
+            return self.enter_ring(cid);
+        }
+        let r = &mut self.rungs[0];
+        if r.is_idle() {
+            r.next_expiry = r.next_expiry.max(deadline_after(now, period));
+        }
+        self.line_up(0, cid, now)
     }
 
     /// Put `cid`, in no list, on early rung `rung`, or in the ring when that
@@ -2653,6 +2672,7 @@ fn handle_request(state: &mut SearchEngineState, req: SearchRequest, now: Instan
             let slot = match reason {
                 _ if governed => Slot::Governed,
                 SearchReason::Initial | SearchReason::Reconnect => state.enlist_from(0, cid, now),
+                SearchReason::Link => state.install_link(cid, now),
                 SearchReason::Refused | SearchReason::Undialable => Slot::Governed,
             };
             state
@@ -3725,6 +3745,51 @@ mod tests {
             state.next_due(),
             Some(deadline_after(now, rung_period(0, &state.rtte, state.tick)))
         );
+    }
+
+    /// Links opened one by one wait a period of the first rung from the first
+    /// of them on, so that each datagram holds as many as fit, and an answered
+    /// one is followed by the next at once.
+    #[test]
+    fn links_opened_one_by_one_fill_their_datagrams() {
+        let after = |t: Instant, us: u64| deadline_after(t, Duration::from_micros(us));
+        let mut state = engine(Instant::now());
+        let period = rung_period(0, &state.rtte, state.tick);
+        for idle in [Duration::ZERO, period / 2, period * 10] {
+            let opened = deadline_after(state.rungs[0].last.at, idle);
+            for cid in 0..100 {
+                let now = after(opened, 100 * u64::from(cid));
+                schedule(&mut state, cid, SearchReason::Link, now);
+                assert_eq!(state.next_due(), Some(deadline_after(opened, period)));
+            }
+            let mut now = deadline_after(opened, period);
+            let mut datagrams = Vec::new();
+            while !state.pending.is_empty() {
+                let frames = state.expire_due(now);
+                datagrams.extend(frames.iter().map(|frame| searches(frame).1));
+                now = after(now, 500);
+                answer(&mut state, &frames, now);
+            }
+            let sizes: Vec<usize> = datagrams.iter().map(Vec::len).collect();
+            assert_eq!(sizes, [42, 42, 16]);
+            assert_eq!(datagrams.concat(), (0..100).collect::<Vec<_>>());
+        }
+    }
+
+    /// A link holds up no search a caller waits for, and no round due.
+    #[test]
+    fn a_link_moves_no_expiry_another_search_has_set() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        let later = |ms| deadline_after(t0, Duration::from_millis(ms));
+        schedule(&mut state, 1, SearchReason::Link, t0);
+        schedule(&mut state, 2, SearchReason::Initial, later(1));
+        assert_eq!(state.next_due(), Some(later(1)));
+        assert_eq!(searches(&state.expire_due(later(1))[0]).1, [1, 2]);
+
+        let due = state.next_due();
+        schedule(&mut state, 3, SearchReason::Link, later(2));
+        assert_eq!(state.next_due(), due);
     }
 
     #[test]

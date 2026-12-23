@@ -307,7 +307,9 @@ impl OneShotChannelCache {
         }
 
         // Legacy one-shot API has no priority knob — default (0).
-        let channel = client.create_channel_expanded(pv_name.clone(), 0).0;
+        let channel = client
+            .create_channel_expanded(pv_name.clone(), 0, SearchReason::Initial)
+            .0;
         self.channels.insert(pv_name.clone(), channel.clone());
         self.order.push_back(pv_name);
 
@@ -526,6 +528,8 @@ enum CoordRequest {
         /// the coordinator's `ChannelInner` and threaded into every
         /// `TransportCommand` the coordinator builds for this channel.
         priority: u8,
+        /// Where its first search goes.
+        search: SearchReason,
         conn_tx: state::ConnEvents,
     },
     WaitConnected {
@@ -1123,8 +1127,7 @@ impl CaClient {
     /// Uses CA `priorityDefault` (0). To request a specific virtual-circuit
     /// priority, use [`Self::create_channel_with_priority`].
     pub fn create_channel(&self, name: impl AsRef<[u8]>) -> CaChannel {
-        self.create_channel_expanded(expand_pv_name(name.as_ref()), 0)
-            .0
+        self.create_channel_with_priority(name, 0)
     }
 
     /// [`Self::create_channel_with_priority`] plus a
@@ -1137,7 +1140,20 @@ impl CaClient {
         name: impl AsRef<[u8]>,
         priority: u8,
     ) -> (CaChannel, broadcast::Receiver<ConnectionEvent>) {
-        self.create_channel_expanded(expand_pv_name(name.as_ref()), priority.min(99))
+        self.create_channel_expanded(
+            expand_pv_name(name.as_ref()),
+            priority.min(99),
+            SearchReason::Initial,
+        )
+    }
+
+    /// [`Self::create_channel_with_events`] for one of a database's links.
+    pub(crate) fn create_link_channel(
+        &self,
+        name: impl AsRef<[u8]>,
+        priority: u8,
+    ) -> (CaChannel, broadcast::Receiver<ConnectionEvent>) {
+        self.create_channel_expanded(expand_pv_name(name.as_ref()), priority, SearchReason::Link)
     }
 
     /// Create a persistent channel at a specific CA priority (`0..=99`,
@@ -1152,14 +1168,14 @@ impl CaClient {
     /// clamped to 99 to match libca's range check
     /// (`cac.cpp:512-520`).
     pub fn create_channel_with_priority(&self, name: impl AsRef<[u8]>, priority: u8) -> CaChannel {
-        self.create_channel_expanded(expand_pv_name(name.as_ref()), priority.min(99))
-            .0
+        self.create_channel_with_events(name, priority).0
     }
 
     fn create_channel_expanded(
         &self,
         pv_name: PvString,
         priority: u8,
+        search: SearchReason,
     ) -> (CaChannel, broadcast::Receiver<ConnectionEvent>) {
         // reserve the cid against the live-set. Released by the
         // coordinator at `DropChannel` (the single channel-removal site).
@@ -1186,6 +1202,7 @@ impl CaClient {
             cid,
             pv_name: pv_name.clone(),
             priority,
+            search,
             conn_tx,
         });
 
@@ -4606,7 +4623,7 @@ async fn run_coordinator(
             req = coord_rx.recv() => {
                 let Some(req) = req else { return };
                 match req {
-                    CoordRequest::RegisterChannel { cid, pv_name, priority, conn_tx } => {
+                    CoordRequest::RegisterChannel { cid, pv_name, priority, search, conn_tx } => {
                         // Searched for from here, after which its replies
                         // find it registered; one that finds no channel is
                         // of a channel dropped since.
@@ -4614,7 +4631,7 @@ async fn run_coordinator(
                             let _ = search_tx.send(SearchRequest::Schedule {
                                 cid,
                                 pv_name: pv_name.clone(),
-                                reason: SearchReason::Initial,
+                                reason: search,
                             });
                             Link::Searching
                         } else {
@@ -7565,6 +7582,7 @@ mod receive_watchdog_delay_tests {
                 cid: ch.cid,
                 pv_name: "WD:PV".into(),
                 priority: 0,
+                search: SearchReason::Initial,
                 conn_tx,
             })
             .unwrap();
@@ -7992,6 +8010,7 @@ mod disconnect_transition_tests {
                 cid: 1,
                 pv_name: "XR:PV".into(),
                 priority: 0,
+                search: SearchReason::Initial,
                 conn_tx,
             })
             .unwrap();
@@ -10692,6 +10711,7 @@ mod review_race_tests {
                 cid: 1,
                 pv_name: "RACE:PV".into(),
                 priority: 0,
+                search: SearchReason::Initial,
                 conn_tx,
             })
             .unwrap();
@@ -10783,6 +10803,7 @@ mod review_race_tests {
                 cid: 1,
                 pv_name: "RACE:PV".into(),
                 priority: 0,
+                search: SearchReason::Initial,
                 conn_tx,
             })
             .unwrap();
@@ -10840,6 +10861,7 @@ mod review_race_tests {
                 cid: 1,
                 pv_name: "RACE:PV".into(),
                 priority: 0,
+                search: SearchReason::Initial,
                 conn_tx,
             })
             .unwrap();
@@ -11043,6 +11065,7 @@ mod review_race_tests {
                 cid: 2,
                 pv_name: "RACE:PV".into(),
                 priority: 0,
+                search: SearchReason::Initial,
                 conn_tx,
             })
             .unwrap();
@@ -11456,6 +11479,7 @@ mod review_race_tests {
                 cid,
                 pv_name: name.into(),
                 priority: 0,
+                search: SearchReason::Initial,
                 conn_tx,
             })
             .unwrap();

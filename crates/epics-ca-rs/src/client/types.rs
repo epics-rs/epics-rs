@@ -3381,7 +3381,7 @@ mod id_alloc_tests {
 
 /// Why a search is being initiated — decides where the search engine puts it.
 ///
-/// `Initial` and `Reconnect` searches start on the engine's
+/// `Initial`, `Link` and `Reconnect` searches start on the engine's
 /// early rungs (libca's round-trip-scaled timers below the ring's tick) and
 /// join its pvxs-style 30-bucket ring only if those go unanswered; a
 /// `Refused` or `Undialable` one waits for the disconnect governor.
@@ -3389,6 +3389,10 @@ mod id_alloc_tests {
 pub(crate) enum SearchReason {
     /// Fresh channel creation.
     Initial,
+    /// Fresh channel of a database link. Links are created in numbers, so it
+    /// waits for the rung's expiry, as every channel of C does, and the
+    /// datagrams go out full.
+    Link,
     /// Re-search after TCP disconnect / server disconnect.
     Reconnect,
     /// The server refused the channel it announced; it would refuse again.

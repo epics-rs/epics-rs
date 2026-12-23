@@ -172,6 +172,27 @@ Command lines
 - QSRV: a put takes about 4 % fewer instructions than before, and a group put as many, with the checks this release adds.
 - CA gateway: a search takes about 7 % fewer instructions than before and a connect about 13 % more, for the limits against floods.
 
+### Records
+
+- An IOC adding a record while it runs no longer hangs.
+- A record disabled while its delay (`ODLY`, `SDLY`, sseq's `DLYn`) or its asynchronous read runs sends its outputs and can be processed again; it stayed active until a restart.
+- A swait with an output whose `FLNK` names itself processes once; it ran without end.
+- transform, dfanout, aSub, seq, scaler and scanparm take each output link and its value when that output is put, so an output changed by the one before it goes where C sends it.
+- scalcout, acalcout, busy and fanout set TIME after their outputs, and swait's output delay no longer clears its alarm; the inputs of a cycle are read once, before its delay, so what is sent after `ODLY` is of the values before it.
+- calcout: `ODLY` with "Async Soft Channel" writes OUT; scalcout and acalcout finish `WAIT`. epid waits until a `TRIG` on another IOC, over CA or PVA, has completed; it computed on the value read before.
+- Put-callbacks that wait behind another one on a throttle are applied and answered when its `DLY` ends; the third and all later ones never were. A put-callback over a loop of `OUT PP` or `FLNK` links is answered when the work is done, not before.
+- A put-callback queued behind a record that is then disabled is completed; `PUTF`, `RPRO` and `LCNT` are as in C.
+- epid reads STPL, INP and OUTL as doubles; a link to a text reads its number.
+- epid: a number in INP no longer replaces the setpoint at `iocInit`.
+- waveform, aai, aao and subArray of `FTVL` ENUM, and aSub's ENUM arrays, refuse every text, as C does: a word was stored as 0, and digits, which were taken, are refused too, so a stringout that writes "2" to one gets a LINK alarm. `caput` and `dbpf` send numbers and still work.
+- An array of texts with a NaN or infinity, put to a ULONG field, stores the others and leaves that element as it was (0 where a link sends the array to another IOC); it stored none and reported success.
+- mbboDirect sends VAL as an unsigned number, and busy sends `IVOV` under INVALID.
+- table and motor post every field a put derives, the speeds included; table derives nothing while it is active.
+- Only the enum field of a record has state strings.
+- Record types of your own that name their `CycleHooks` and wait with `ReprocessAfter` read their inputs once, before the wait: add `CycleHooks::DEVICE_INPUTS` to read them again after it, as 0.38.2 did. A type without `cycle_hooks` reads them as before.
+- `arr` filters take the length of the channel, and a JSON filter keeps a bare key at the end of its text.
+- iocsh: `dbtpn`, `dbtgf`, `gft` and `pft` open names with filters and `$` as `dbChannelCreate` does; `dbpf` keeps the last character of a text that fills the array.
+
 ## v0.38.2 — 2026-12-17
 
 Patch release with one fix; the pinned toolchain stays at 1.99.1 and no

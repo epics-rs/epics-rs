@@ -1183,9 +1183,9 @@ where
         }
     }
 
-    fn release(mut self) -> ExecReply {
+    fn release(mut self) -> (ExecReply, ReplyTurn) {
         match std::mem::replace(&mut self.reply, UnsentReply::Released) {
-            UnsentReply::Encoded(reply, _turn) => reply,
+            UnsentReply::Encoded(reply, turn) => (reply, turn),
             UnsentReply::Waiting(_) | UnsentReply::Released => {
                 unreachable!("an OwedReply is released once, by value, after encode")
             }
@@ -5093,8 +5093,8 @@ impl TxBudget {
 struct ReplyTurn(#[expect(dead_code)] tokio::sync::OwnedSemaphorePermit);
 
 /// Bytes of [`TxBudget`] held for one frame, from the producer's reservation
-/// until the writer has written it ([`WriteBatch::write_to`]); dropping them
-/// anywhere, a cancelled producer included, returns them once.
+/// until the writer has written and freed it ([`WriteBatch::reset`]); dropping
+/// them anywhere, a cancelled producer included, returns them once.
 struct TxBytes(tokio::sync::OwnedSemaphorePermit);
 
 /// A frame for the writer: `head`, encoded for this connection, then `body`,
@@ -6018,9 +6018,10 @@ impl WriterQueues {
 struct WriteBatch {
     wire: WireBatch,
     lens: Vec<usize>,
-    held: Option<TxBytes>,
     spent: Vec<Vec<u8>>,
     bufs: Arc<FrameBufs>,
+    /// Last, so that a batch dropped unwritten frees its frames first too.
+    held: Option<TxBytes>,
 }
 
 #[cfg(test)]
@@ -6035,17 +6036,20 @@ impl WriteBatch {
         Self {
             wire: WireBatch::default(),
             lens: Vec::new(),
-            held: None,
             spent: Vec::new(),
             bufs,
+            held: None,
         }
     }
 
+    /// Free the frames, then return their bytes: a reply waiting for those
+    /// is encoded as soon as they are back.
     fn reset(&mut self) {
         let run = self.wire.clear();
         self.bufs
             .give(std::iter::once(run).chain(self.spent.drain(..)));
         self.lens.clear();
+        self.held = None;
     }
 
     fn len(&self) -> usize {
@@ -6055,20 +6059,21 @@ impl WriteBatch {
     /// Write the frames to `w`, giving up once `stall_after`, when given,
     /// passes with no byte taken, or once a [`SinceProgress`] beneath `w`
     /// does; once they have left for the socket buffer, and not before,
-    /// return their bytes.
+    /// [`Self::reset`]. Returns how many bytes left.
     async fn write_to(
         &mut self,
         w: &mut (impl tokio::io::AsyncWrite + Unpin),
         stall_after: Option<Duration>,
-    ) -> Result<std::io::Result<()>, Stalled> {
+    ) -> Result<std::io::Result<usize>, Stalled> {
         let res = match stall_after {
             None => self.wire.write_to(w).await,
             Some(after) => self.wire.write_to(&mut SinceProgress::new(w, after)).await,
         };
         match res {
             Ok(()) => {
-                self.held = None;
-                Ok(Ok(()))
+                let sent = self.len();
+                self.reset();
+                Ok(Ok(sent))
             }
             Err(e) if e.get_ref().is_some_and(|e| e.is::<Stalled>()) => Err(Stalled),
             Err(e) => Ok(Err(e)),
@@ -6353,22 +6358,30 @@ impl ChannelTx {
     where
         E: FnOnce(&SrvTx) -> ExecReply + Send + 'static,
     {
-        let (ExecReply { frame, ok }, slot) = match self.reserve_reply_now(reply) {
-            Ok((reply, slot)) => (reply, Some(slot)),
+        let (ExecReply { frame, ok }, slot, _turn) = match self.reserve_reply_now(reply) {
+            Ok((reply, slot)) => (reply, Some(slot), None),
             Err(reply) => {
                 let mut owed = OwedReply { tx: self, reply };
                 let len = owed.encode().await;
                 let slot = self.tx.reserve_rx(len).await;
-                (owed.release(), slot.ok())
+                let (reply, turn) = owed.release();
+                (reply, slot.ok(), Some(turn))
             }
         };
-        let permit = slot.filter(|_| ok || !self.channel.ends_ops()).map(|slot| {
-            self.stat.add_tx(frame.len());
-            TxPermit {
-                slot: TxSlot::Writer(slot),
-                frame: frame.into(),
+        let permit = match slot {
+            Some(slot) if ok || !self.channel.ends_ops() => {
+                self.stat.add_tx(frame.len());
+                Some(TxPermit {
+                    slot: TxSlot::Writer(slot),
+                    frame: frame.into(),
+                })
             }
-        });
+            // Freed before the turn and the slot are given up to the next.
+            _ => {
+                drop(frame);
+                None
+            }
+        };
         (ok, permit)
     }
 
@@ -6824,15 +6837,14 @@ pub(super) async fn handle_connection_io(
             // Both queues are emptied before the next `select!`, which only
             // wakes for `rx` and the subscribers.
             loop {
-                batch.reset();
                 queues.fill(first.take(), &mut batch).await;
                 if batch.lens.is_empty() {
                     break;
                 }
                 match batch.write_to(&mut writer_raw, stall_after).await {
-                    Ok(Ok(())) => {
+                    Ok(Ok(sent)) => {
                         // bytes_out counter for PvaServer::report().
-                        peer_entry_writer.touch_tx(batch.len());
+                        peer_entry_writer.touch_tx(sent);
                     }
                     Ok(Err(e)) => {
                         debug!(peer = ?writer_peer, error = %e, "writer task: TCP write failed, dropping connection");
@@ -26438,6 +26450,64 @@ mod bfr15_tests {
         }
     }
 
+    /// The next reply is encoded at once when the refused one gives up its
+    /// turn, as on another thread.
+    #[epics_macros_rs::epics_test]
+    async fn a_reply_the_ended_writer_refuses_is_freed_before_the_next_turn() {
+        use std::task::{Context, Wake, Waker};
+        type Reply = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+        const LEN: usize = 256 * 1024;
+
+        struct Next(parking_lot::Mutex<Reply>);
+        impl Next {
+            fn poll(self: &Arc<Self>) -> bool {
+                let waker = Waker::from(self.clone());
+                let mut reply = self.0.lock();
+                reply
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_ready()
+            }
+        }
+        impl Wake for Next {
+            fn wake(self: Arc<Self>) {
+                self.poll();
+            }
+        }
+
+        let (srv_tx, _rx, budget, _subscribers) = SrvTx::channel(8, LEN);
+        let chan_tx = ChannelTx::new(
+            srv_tx,
+            crate::server_native::peers::ChannelStat::new(String::new()),
+        );
+        chan_tx.send(vec![0u8; LEN / 2]).await.expect("a frame");
+        let encoded = Arc::new(AtomicUsize::new(0));
+        let reply = || {
+            let (chan_tx, encoded) = (chan_tx.clone(), encoded.clone());
+            Box::pin(async move {
+                let encode = move |_: &SrvTx| {
+                    encoded.fetch_add(1, Ordering::Relaxed);
+                    ExecReply::done(vec![1u8; LEN])
+                };
+                let sent = chan_tx.reserve_reply(UnsentReply::Waiting(encode)).await;
+                assert!(sent.1.is_none(), "the writer has ended");
+            })
+        };
+        let ((), held) = crate::test_alloc::peak_bytes(|| {
+            let mut first = reply();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(first.as_mut().poll(&mut cx).is_pending());
+            let next = Arc::new(Next(parking_lot::Mutex::new(reply())));
+            assert!(!next.poll(), "the first reply has the turn");
+            assert_eq!(encoded.load(Ordering::Relaxed), 1);
+
+            budget.sem.close();
+            assert!(first.as_mut().poll(&mut cx).is_ready());
+            assert_eq!(encoded.load(Ordering::Relaxed), 2);
+        });
+        assert!(held < 2 * LEN, "{held} bytes held for one reply of {LEN}");
+    }
+
     /// The defect this reservation exists to close, end to end: the owner
     /// applies the completion signal the instant it arrives, and applying it
     /// drops `OpState::data_task_end` — ending the very task that sent it.
@@ -26951,8 +27021,7 @@ mod tx_byte_budget_tests {
             queues.fill(first, &mut batch).await;
             assert_eq!(batch.frames().len(), n, "one write takes the burst");
             let written = batch.write_to(&mut tokio::io::sink(), None).await;
-            assert!(matches!(written, Ok(Ok(()))));
-            batch.reset();
+            assert!(matches!(written, Ok(Ok(_))));
         };
         const BURST: usize = 6;
 
@@ -27004,8 +27073,7 @@ mod tx_byte_budget_tests {
             let first = queues.rx.try_recv().ok();
             queues.fill(first, &mut batch).await;
             let written = batch.write_to(&mut tokio::io::sink(), None).await;
-            assert!(matches!(written, Ok(Ok(()))));
-            batch.reset();
+            assert!(matches!(written, Ok(Ok(_))));
         };
         const SPIKE: usize = 24;
         const BURST: usize = 4;
@@ -27059,8 +27127,7 @@ mod tx_byte_budget_tests {
             let first = queues.rx.try_recv().ok();
             queues.fill(first, &mut batch).await;
             let written = batch.write_to(&mut tokio::io::sink(), None).await;
-            assert!(matches!(written, Ok(Ok(()))));
-            batch.reset();
+            assert!(matches!(written, Ok(Ok(_))));
         };
         const BURST: usize = 6;
         const LARGE: usize = 3000;
@@ -27181,11 +27248,57 @@ mod tx_byte_budget_tests {
         assert_eq!(budget.sem.available_permits(), free - replies);
         let mut wire = vec![0u8; sent];
         let (done, read) = tokio::join!(write, peer.read_exact(&mut wire));
-        assert!(matches!(done, Ok(Ok(()))));
+        assert!(matches!(done, Ok(Ok(_))));
         read.expect("the peer reads every frame");
         assert_eq!(budget.sem.available_permits(), free);
         queues.fill(None, &mut WriteBatch::default()).await;
         assert_eq!(unwritten(&queues), (0, 0));
+    }
+
+    /// The next reply is encoded on another thread as soon as the bytes are
+    /// back, so a frame freed after that is held beyond the budget.
+    #[epics_macros_rs::epics_test]
+    async fn a_written_frame_is_freed_before_its_bytes_return() {
+        use std::sync::atomic::AtomicUsize;
+        const LEN: usize = 64 * 1024;
+        struct Body {
+            bytes: Vec<u8>,
+            budget: TxBudget,
+            free_at_drop: Arc<AtomicUsize>,
+        }
+        impl AsRef<[u8]> for Body {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        impl Drop for Body {
+            fn drop(&mut self) {
+                let free = self.budget.sem.available_permits();
+                self.free_at_drop.store(free, Ordering::Relaxed);
+            }
+        }
+
+        let (tx, rx, budget, subscribers) = SrvTx::channel(8, 4 * LEN);
+        let mut queues = WriterQueues::new(rx, subscribers);
+        let free = budget.sem.available_permits();
+        let free_at_drop = Arc::new(AtomicUsize::new(usize::MAX));
+        tx.send(TxFrame {
+            head: vec![0u8; 8],
+            body: bytes::Bytes::from_owner(Body {
+                bytes: vec![1u8; LEN],
+                budget: budget.clone(),
+                free_at_drop: free_at_drop.clone(),
+            }),
+        })
+        .await
+        .expect("a frame");
+        let mut batch = WriteBatch::default();
+        let first = queues.rx.try_recv().ok();
+        queues.fill(first, &mut batch).await;
+        let written = batch.write_to(&mut tokio::io::sink(), None).await;
+        assert!(matches!(written, Ok(Ok(_))));
+        assert_eq!(budget.sem.available_permits(), free);
+        assert_eq!(free_at_drop.load(Ordering::Relaxed), free - 8 - LEN);
     }
 
     /// A write that keeps taking bytes is never stalled however long it
@@ -27227,7 +27340,7 @@ mod tx_byte_budget_tests {
         };
         let (done, ()) = tokio::join!(write, reader);
         assert!(
-            matches!(done, Ok(Ok(()))),
+            matches!(done, Ok(Ok(_))),
             "a write that kept moving stalled"
         );
         assert!(
@@ -27336,7 +27449,7 @@ mod tx_byte_budget_tests {
             };
             let ((done, waited), ()) = tokio::join!(write, reader);
             if reads {
-                assert!(matches!(done, Ok(Ok(()))), "{done:?} after {waited:?}");
+                assert!(matches!(done, Ok(Ok(_))), "{done:?} after {waited:?}");
                 assert!(
                     waited > 3 * STALL,
                     "the write outlasts STALL, or it proves nothing"

@@ -437,6 +437,20 @@ impl RowTail {
     }
 }
 
+/// The cell of the grid `dims` after `count` others, in C's order
+/// (`extendDataSet`, NDFileHDF5Dataset.cpp:137-157). C goes round to the
+/// first cell again; past the last there is none to write without losing
+/// another's data.
+fn next_cell(count: usize, dims: &[u64]) -> ADResult<Vec<u64>> {
+    let total = dims.iter().fold(1u64, |n, &d| n.saturating_mul(d));
+    if count as u64 >= total {
+        return Err(ADError::UnsupportedConversion(format!(
+            "HDF5 extra-dimension capacity exceeded: frame {count} >= {total}"
+        )));
+    }
+    Ok(Hdf5Writer::unravel(count as u64, dims))
+}
+
 /// The element `cell` of `cells`, which grows by `fill` to hold it.
 fn cell_mut<'a>(cells: &'a mut Vec<u8>, cell: usize, fill: &[u8]) -> ADResult<&'a mut [u8]> {
     let end = checked_product([cell.saturating_add(1), fill.len()])?;
@@ -627,12 +641,12 @@ impl AttributeDataset {
         at: Option<Vec<u64>>,
         swmr: Option<&mut SwmrFileWriter>,
     ) -> ADResult<()> {
-        let count = self.count as u64;
-        let coords = at.unwrap_or_else(|| match &self.shape {
-            AttrShape::Series { .. } => vec![count],
-            AttrShape::Grid { dims, .. } => Hdf5Writer::unravel(count, dims),
-            AttrShape::Scalar => Vec::new(),
-        });
+        let coords = match (at, &self.shape) {
+            (Some(at), _) => at,
+            (None, AttrShape::Series { .. }) => vec![self.count as u64],
+            (None, AttrShape::Grid { dims, .. }) => next_cell(self.count, dims)?,
+            (None, AttrShape::Scalar) => Vec::new(),
+        };
         let fill = match self.shape {
             AttrShape::Grid { .. } => self.fill(),
             _ => Vec::new(),
@@ -3743,8 +3757,7 @@ impl Hdf5Writer {
             let det = &mut detectors.datasets[index];
 
             // The frame's leading-axis coordinates: its positions, or the
-            // per-dataset odometer, which a fixed extra-dim layout bounds by
-            // the product of the extra-dim sizes.
+            // per-dataset odometer.
             let frame_idx = det.frame_count as u64;
             // Frames in order along the one extensible axis go out a whole
             // `fc`-deep chunk at a time.
@@ -3752,16 +3765,7 @@ impl Hdf5Writer {
             let coords = match (positions, &leading) {
                 (Some(offsets), _) => offsets,
                 (None, Some(lead)) => {
-                    let total: u64 = lead.iter().product();
-                    if frame_idx >= total {
-                        return Err(FrameError::Dataset(ADError::UnsupportedConversion(
-                            format!(
-                                "HDF5 extra-dimension capacity exceeded: frame {} >= {}",
-                                frame_idx, total
-                            ),
-                        )));
-                    }
-                    Self::unravel(frame_idx, lead)
+                    next_cell(det.frame_count, lead).map_err(FrameError::Dataset)?
                 }
                 (None, None) => vec![frame_idx],
             };
@@ -4405,10 +4409,13 @@ impl Hdf5Writer {
 
         // A grid frame's leading coordinates: its positions, or this
         // dataset's odometer (C `nextRecord_`).
-        let leading_coords = grid.as_ref().map(|g| match positions {
-            Some(p) => std::borrow::Cow::Borrowed(p),
-            None => std::borrow::Cow::Owned(Self::unravel(det.frame_count as u64, &g.leading)),
-        });
+        let leading_coords = match (grid, positions) {
+            (None, _) => None,
+            (Some(_), Some(p)) => Some(std::borrow::Cow::Borrowed(p)),
+            (Some(g), None) => Some(std::borrow::Cow::Owned(
+                next_cell(det.frame_count, &g.leading).map_err(FrameError::Dataset)?,
+            )),
+        };
         let staged = match chunk_bytes {
             Some(_) => None,
             None => Some(
@@ -8410,6 +8417,76 @@ mod tests {
         }
         let ids = h5.dataset("entry/instrument/NDAttributes/A").unwrap();
         assert_eq!(ids.read_raw::<i32>().unwrap(), [1, 2]);
+    }
+
+    /// A frame past the last cell of the extra dimensions is refused, and
+    /// writes over none of the frames or attribute values before it.
+    #[test]
+    fn a_frame_past_the_extra_dimensions_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for (swmr, dim_att) in [(false, false), (false, true), (true, false), (true, true)] {
+            let what = format!("swmr={swmr} dim_att={dim_att}");
+            let path = dir.path().join(format!("{swmr}_{dim_att}.h5"));
+            let mut w = Hdf5Writer::new();
+            w.set_swmr_mode(swmr);
+            w.set_store_attributes(true);
+            w.set_dim_att_datasets(dim_att);
+            w.set_n_extra_dims(1);
+            w.set_extra_dim_size(0, 2);
+            w.set_extra_dim_size(1, 3);
+            w.set_num_capture(6);
+            let multi = NDFileOpenMode::WRITE | NDFileOpenMode::MULTIPLE;
+            w.open_file(&path, multi, &stamped_frame(0)).unwrap();
+            // A client's put of 0 while the file is open: the capture goes on.
+            w.set_num_capture(0);
+            for i in 1..=6 {
+                w.write_file(&stamped_frame(i)).unwrap();
+            }
+            let past = w.write_file(&stamped_frame(7));
+            assert!(matches!(past, Err(ADError::Aborted(_))), "{what} {past:?}");
+            let h5 = H5File::open(&path).unwrap();
+            let data = h5.dataset("entry/instrument/detector/data").unwrap();
+            assert_eq!(data.shape().unwrap()[..2], [3, 2], "{what}");
+            let ids = h5.dataset("entry/instrument/NDAttributes/A").unwrap();
+            assert_eq!(ids.read_raw::<i32>().unwrap(), [1, 2, 3, 4, 5, 6], "{what}");
+            let stamps = h5
+                .dataset("entry/instrument/NDAttributes/NDArrayTimeStamp")
+                .unwrap();
+            let want: Vec<f64> = (1..=6).map(|i| 1e6 + f64::from(i)).collect();
+            assert_eq!(stamps.read_raw::<f64>().unwrap(), want, "{what}");
+        }
+    }
+
+    /// The cells of a grid in order, the last included, and none after it.
+    #[test]
+    fn an_attribute_grid_takes_an_element_a_cell() {
+        let attr = NDAttribute::new_static("A", "", NDAttrSource::Driver, NDAttrValue::Int32(0));
+        let shape = AttrShape::Grid {
+            dims: vec![2, 3],
+            chunk: vec![2, 3],
+        };
+        let mut ds = AttributeDataset::new(
+            &attr,
+            String::new(),
+            "A".into(),
+            LayoutWhen::OnFrame,
+            shape,
+            Vec::new(),
+        );
+        ds.sink = AttrSink::SwmrGrid {
+            index: 0,
+            cells: Vec::new(),
+            dirty: Default::default(),
+        };
+        for i in 0..6i32 {
+            ds.put(&i.to_le_bytes(), None, None).unwrap();
+        }
+        assert!(ds.put(&6i32.to_le_bytes(), None, None).is_err());
+        let AttrSink::SwmrGrid { cells, .. } = &ds.sink else {
+            unreachable!()
+        };
+        let want: Vec<u8> = (0..6i32).flat_map(i32::to_le_bytes).collect();
+        assert_eq!((cells, ds.count), (&want, 6));
     }
 
     /// An open file whose frames wait in their band, so that only the rows,

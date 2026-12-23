@@ -103,6 +103,9 @@ impl Default for PrintfRecord {
     }
 }
 
+/// The most SIZV can be once the record is initialised.
+const MAX_SIZV: u16 = 0x7fff;
+
 /// One step of a compiled FMT.
 enum FmtOp {
     /// `fmt[start..end]` copied verbatim: literal text or the `%` of `%%`.
@@ -612,9 +615,15 @@ impl PrintfRecord {
                 }
                 b'e' | b'E' | b'f' | b'F' | b'g' | b'G' => {
                     let v = arg.to_f64().unwrap_or(0.0);
+                    // Past MAX_SIZV a double's digits are zeros VAL never
+                    // shows, and only `%g` without `#` drops them.
+                    let shown = conv_prec.min(usize::from(MAX_SIZV));
                     result.extend_from_slice(
-                        format_float_conv(d.conv, v, conv_prec, d.alt_form).as_bytes(),
+                        format_float_conv(d.conv, v, shown, d.alt_form).as_bytes(),
                     );
+                    if v.is_finite() && (d.alt_form || !matches!(d.conv, b'g' | b'G')) {
+                        left_out = conv_prec - shown;
+                    }
                     push_sign(result, start, d.sign);
                     zero_pad &= v.is_finite();
                 }
@@ -956,7 +965,7 @@ impl Record for PrintfRecord {
     /// C `printfRecord.c:335-344`: SIZV clamps to [16, 0x7fff].
     fn init_record(&mut self, pass: u8) -> CaResult<()> {
         if pass == 0 {
-            self.sizv = self.sizv.clamp(16, 0x7fff);
+            self.sizv = self.sizv.clamp(16, MAX_SIZV);
             // C callocs VAL here, with `len = 0`.
             self.val = LongStringVal::default();
         }
@@ -2178,6 +2187,30 @@ mod tests {
             long("%99999999999999999999d", "               "),
             long("%-99999999999999999999d", "42             "),
             long("%.99999999999999999999d", "000000000000000"),
+        ]);
+    }
+
+    #[test]
+    fn a_float_precision_past_what_format_takes_prints_the_same_digits() {
+        let half = |fmt, want| (fmt, EpicsValue::Double(0.5), want);
+        let neg = |fmt, want| (fmt, EpicsValue::Double(-0.5), want);
+        let inf = |fmt, want| (fmt, EpicsValue::Double(f64::INFINITY), want);
+        assert_prints(&[
+            half("%.32767f", "0.5000000000000"),
+            half("%.32768f", "0.5000000000000"),
+            half("%.65535f", "0.5000000000000"),
+            half("%.65536f", "0.5000000000000"),
+            half("%99999.99999f", "0.5000000000000"),
+            half("%100005.99999f", "    0.500000000"),
+            neg("%100005.99999f", "   -0.500000000"),
+            half("%.65536e", "5.0000000000000"),
+            half("%.65535g", "0.5"),
+            half("%.99999g", "0.5"),
+            half("%20.99999g", "               "),
+            half("%#.99999g", "0.5000000000000"),
+            half("%#100005.99998g", "     0.50000000"),
+            inf("%.99999f", "inf"),
+            inf("%20.99999f", "               "),
         ]);
     }
 }

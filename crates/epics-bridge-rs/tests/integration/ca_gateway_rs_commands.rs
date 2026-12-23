@@ -155,8 +155,13 @@ impl Gateway {
             assert!(warned.is_empty(), "{warned:?}");
         } else {
             assert_eq!(warned.len(), 1, "{warned:?}");
-            let dir = self.dir.path().canonicalize().unwrap();
-            assert!(warned[0].contains(&format!("dir={} ", dir.display())));
+            // macOS names its directory only to a process that can read it.
+            let dir = match cfg!(target_vendor = "apple") {
+                true => ".".into(),
+                false => self.dir.path().canonicalize().unwrap(),
+            };
+            let dir = format!("dir={} ", dir.display());
+            assert!(warned[0].contains(&dir), "{warned:?} not {dir}");
             let files = format!("files=\"{}\"", unnamed.join(", "));
             assert!(warned[0].contains(&files), "{warned:?} not {files}");
         }

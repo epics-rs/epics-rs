@@ -52,58 +52,52 @@ async fn child_task() {
     );
     let task = mgr.clone().start(db);
     // The parent kills this child once it has read enough.
-    epics_base_rs::runtime::task::sleep(Duration::from_secs(30)).await;
+    epics_base_rs::runtime::task::sleep(fact_budget::FACT_BUDGET).await;
     mgr.shutdown();
     drop(task);
 }
 
-/// The child's connect and timeout lines, each with when the parent read
-/// it, up to its `n`th timeout.
-fn console_until(n: usize) -> Vec<(Duration, String)> {
+/// When the parent read each of the child's first `n` timeout lines, counted
+/// from before the child started. A parent held up reads a line late, never
+/// early, so each is no less than what the task had waited by then; the time
+/// between two lines is not, once the first of them was read late.
+fn timeouts_read(n: usize) -> Vec<Duration> {
     let mut child = own_process::Child::new("autosave_trigger_search::child_task");
     // Nothing reads a piped stderr until the kill, so a full pipe would stall
     // the child's stdout.
     child.command().stderr(std::process::Stdio::inherit());
-    let mut child = child.spawn();
     let start = Instant::now();
+    let mut child = child.spawn();
+    let mut connected = false;
     let mut out = Vec::new();
     for line in std::io::BufReader::new(child.process().stdout.take().unwrap()).lines() {
         let line = line.unwrap();
-        if line.contains("PV's connected") || line.contains(TIMEOUT) {
-            out.push((start.elapsed(), line));
+        connected |= line.contains("1 of 1 PV's connected");
+        if line.contains(TIMEOUT) {
+            assert!(connected, "the list connects before its trigger's search");
+            out.push(start.elapsed());
         }
-        if out.iter().filter(|(_, l)| l.contains(TIMEOUT)).count() == n {
+        if out.len() == n {
             break;
         }
     }
     child.process().kill().unwrap();
     child.wait_with_output();
+    assert_eq!(out.len(), n, "{out:?}");
     out
 }
 
 #[test]
 fn a_trigger_search_that_times_out_holds_the_pass_two_seconds() {
-    let lines = console_until(1);
-    let at = |text: &str| lines.iter().find(|(_, l)| l.contains(text)).unwrap().0;
-    let held = at(TIMEOUT) - at("1 of 1 PV's connected");
-    assert!(
-        held >= Duration::from_millis(1900) && held < Duration::from_secs(3),
-        "{held:?} {lines:?}"
-    );
+    let read = timeouts_read(1);
+    assert!(read[0] >= Duration::from_secs(2), "{read:?}");
 }
 
 #[test]
 fn the_next_pass_starts_a_second_after_the_held_one_ends() {
-    let lines = console_until(3);
-    let timeouts: Vec<Duration> = lines
-        .iter()
-        .filter(|(_, l)| l.contains(TIMEOUT))
-        .map(|(at, _)| *at)
-        .collect();
-    for gap in timeouts.windows(2).map(|w| w[1] - w[0]) {
-        assert!(
-            gap >= Duration::from_millis(2900) && gap < Duration::from_secs(4),
-            "{gap:?} {lines:?}"
-        );
+    let read = timeouts_read(3);
+    // Two seconds held in each pass and a second before each but the first.
+    for (at, waited) in read.iter().zip([2, 5, 8]) {
+        assert!(*at >= Duration::from_secs(waited), "{read:?}");
     }
 }

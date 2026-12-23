@@ -220,6 +220,19 @@ pub trait OctetInterpose: Send + Sync {
         None
     }
 
+    /// The value of an option of this layer's own; `None` passes the key on.
+    /// C's layer interposes asynOption beside asynOctet
+    /// (asynInterposeDelay.c:200) and hands a key it does not know to the
+    /// interface below.
+    fn get_option(&self, _user: &AsynUser, _key: &str) -> Option<AsynResult<String>> {
+        None
+    }
+
+    /// The write half of [`Self::get_option`].
+    fn set_option(&mut self, _user: &AsynUser, _key: &str, _value: &str) -> Option<AsynResult<()>> {
+        None
+    }
+
     /// Drop every piece of state scoped to the *current* link, because the
     /// port's connection state just changed (connected → disconnected or
     /// back). Default no-op: a layer whose state is pure configuration
@@ -392,6 +405,39 @@ impl OctetInterposeStack {
             .iter()
             .find_map(|l| l.output_eos(user))
             .map(<[u8]>::to_vec)
+    }
+
+    /// The chains an option on `addr` is looked for in: the device's, then the
+    /// port's. C resolves an interface per type (`findInterface`,
+    /// asynManager.c:1494-1503), so a device whose layers have no options uses
+    /// those of the port's layers, unlike its octet transfers.
+    fn option_chains(&self, addr: i32) -> impl Iterator<Item = i32> + use<> {
+        let device = crate::port::eos_device_key(self.multi_device, addr);
+        std::iter::once(device).chain((device != PORT_CHAIN).then_some(PORT_CHAIN))
+    }
+
+    /// The answer of the outermost layer that has the option, `None` when it
+    /// is the driver's to answer.
+    pub fn get_option(&self, user: &AsynUser, key: &str) -> Option<AsynResult<String>> {
+        self.option_chains(user.addr)
+            .filter_map(|chain| self.chains.get(&chain))
+            .flatten()
+            .find_map(|layer| layer.get_option(user, key))
+    }
+
+    /// The write half of [`Self::get_option`].
+    pub fn set_option(
+        &mut self,
+        user: &AsynUser,
+        key: &str,
+        value: &str,
+    ) -> Option<AsynResult<()>> {
+        self.option_chains(user.addr).find_map(|chain| {
+            let layers = self.chains.get_mut(&chain)?;
+            layers
+                .iter_mut()
+                .find_map(|layer| layer.set_option(user, key, value))
+        })
     }
 
     /// Tell every layer, on every device's chain, that the port's connection

@@ -1,10 +1,17 @@
 //! Delay interpose — inserts a delay after each character on write.
 
+use std::cell::Cell;
 use std::time::Duration;
 
-use crate::error::AsynResult;
+use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::scanf::sscanf;
+
+use crate::drivers::option_parse::is_option_key;
+use crate::error::{AsynError, AsynResult, AsynStatus};
 use crate::interpose::{OctetInterpose, OctetNext, OctetReadResult};
 use crate::user::AsynUser;
+
+const DELAY_KEY: &str = "delay";
 
 /// The single owner of every `f64 seconds` → per-character delay conversion.
 ///
@@ -29,15 +36,17 @@ impl DelayInterpose {
         Self { delay }
     }
 
-    /// Set delay from a string value (seconds, e.g. "0.001").
+    /// Set delay from a string value (seconds, e.g. "0.001"), as C's
+    /// `sscanf(val, "%lf")` reads it (asynInterposeDelay.c:154).
     pub fn set_delay(&mut self, secs_str: &str) -> AsynResult<()> {
-        let secs: f64 = secs_str
-            .parse()
-            .map_err(|_| crate::error::AsynError::Status {
-                status: crate::error::AsynStatus::Error,
-                message: format!("invalid delay value: '{secs_str}'"),
-            })?;
-        self.delay = delay_from_secs(secs);
+        let secs = Cell::new(0.0f64);
+        if sscanf(secs_str, "%lf", &[&secs]) != 1 {
+            return Err(AsynError::Status {
+                status: AsynStatus::Error,
+                message: format!("Bad number {secs_str}"),
+            });
+        }
+        self.delay = delay_from_secs(secs.get());
         Ok(())
     }
 }
@@ -86,6 +95,14 @@ impl OctetInterpose for DelayInterpose {
 
     fn flush(&mut self, user: &mut AsynUser, next: &mut dyn OctetNext) -> AsynResult<()> {
         next.flush(user)
+    }
+
+    fn get_option(&self, _user: &AsynUser, key: &str) -> Option<AsynResult<String>> {
+        is_option_key(key, DELAY_KEY).then(|| Ok(CFloat(self.delay.as_secs_f64()).g().to_string()))
+    }
+
+    fn set_option(&mut self, _user: &AsynUser, key: &str, value: &str) -> Option<AsynResult<()>> {
+        is_option_key(key, DELAY_KEY).then(|| self.set_delay(value))
     }
 }
 
@@ -216,6 +233,23 @@ mod tests {
         d.set_delay("0.001").unwrap();
         assert_eq!(d.delay, Duration::from_millis(1));
         assert!(d.set_delay("invalid").is_err());
+        assert_eq!(d.delay, Duration::from_millis(1), "a refused value");
+    }
+
+    #[test]
+    fn the_outermost_delay_layer_answers_the_delay_option() {
+        let mut stack = OctetInterposeStack::new(false);
+        let user = AsynUser::default();
+        assert!(stack.get_option(&user, "delay").is_none());
+        for ms in [1, 2] {
+            stack.install(-1, Box::new(DelayInterpose::new(Duration::from_millis(ms))));
+        }
+        let outermost = stack.get_option(&user, "delay").unwrap();
+        assert_eq!(outermost.unwrap(), "0.002");
+        stack.set_option(&user, "delay", "0.5").unwrap().unwrap();
+        let outermost = stack.get_option(&user, "delay").unwrap();
+        assert_eq!(outermost.unwrap(), "0.5");
+        assert!(stack.set_option(&user, "baud", "9600").is_none());
     }
 
     /// R9-54: the same `Duration::from_secs_f64`-on-parsed-input panic lived on

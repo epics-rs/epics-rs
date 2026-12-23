@@ -3923,7 +3923,10 @@ impl PortActor {
             },
             RequestOp::GetOption { key } => {
                 // The request's own AsynUser, as `SetOption` below.
-                let val = self.driver.get_option(user, key)?;
+                let val = match self.driver.base().interpose_octet.get_option(user, key) {
+                    Some(answer) => answer?,
+                    None => self.driver.get_option(user, key)?,
+                };
                 Ok(RequestResult::option_read(val))
             }
             RequestOp::SetOption { key, value } => {
@@ -3931,7 +3934,11 @@ impl PortActor {
                 // pasynUser (asynRecord.c:1758-1832 passes the record's, whose
                 // timeout is TMOT; asynShellCommands.c:119 passes iocsh's 2 s).
                 // A COM port's negotiation is bounded by exactly that timeout.
-                self.driver.set_option(user, key, value)?;
+                let layers = &mut self.driver.base_mut().interpose_octet;
+                match layers.set_option(user, key, value) {
+                    Some(answer) => answer?,
+                    None => self.driver.set_option(user, key, value)?,
+                }
                 Ok(RequestResult::write_ok())
             }
             RequestOp::Report { level, sync_locked } => {

@@ -6577,6 +6577,9 @@ ASG(NewGroup) {
     #[cfg(tokio_backend)]
     #[tokio::test(flavor = "multi_thread")]
     async fn a_put_does_through_the_gateway_what_it_does_direct() {
+        use epics_base_rs::server::database::channel_io;
+        use epics_base_rs::server::pv::PutStarted;
+
         let Some([up, down]) = named_port::rerun_holding_ports(
             [named_port::HeldPort::udp, named_port::HeldPort::udp],
             own_process::ca_search,
@@ -6590,9 +6593,13 @@ ASG(NewGroup) {
             ("longin", EpicsValue::Long(1)),
             ("int64in", EpicsValue::Double(1.0)),
             ("mbbo", EpicsValue::Enum(1)),
+            ("mbbi", EpicsValue::Enum(1)),
+            ("mbbo0", EpicsValue::Long(1)),
+            ("menu.SCAN", EpicsValue::Enum(1)),
             ("stringin", text("base")),
             ("charwf", EpicsValue::CharArray(b"base".to_vec().into())),
             ("doublewf", EpicsValue::DoubleArray(vec![1.0, 2.0].into())),
+            ("enumwf", EpicsValue::EnumArray(vec![1, 2].into())),
             ("sync", EpicsValue::Double(0.0)),
         ];
         let upstream = CaServer::builder()
@@ -6604,9 +6611,13 @@ ASG(NewGroup) {
                 record(longin, "UP:longin") {}
                 record(int64in, "UP:int64in") {}
                 record(mbbo, "UP:mbbo") { field(ZRST, "zero") field(ONST, "one") field(TWST, "two") }
+                record(mbbi, "UP:mbbi") {}
+                record(mbbo, "UP:mbbo0") {}
+                record(ai, "UP:menu") {}
                 record(stringin, "UP:stringin") {}
                 record(waveform, "UP:charwf") { field(FTVL, "CHAR") field(NELM, "32") }
                 record(waveform, "UP:doublewf") { field(FTVL, "DOUBLE") field(NELM, "8") }
+                record(waveform, "UP:enumwf") { field(FTVL, "ENUM") field(NELM, "8") }
                 record(ai, "UP:sync") {}
                 "#,
                 &HashMap::new(),
@@ -6629,7 +6640,7 @@ ASG(NewGroup) {
             })
             .await;
         }
-        let downstream = CaServer::from_parts(db, down, Some(0), None, None)
+        let downstream = CaServer::from_parts(db.clone(), down, Some(0), None, None)
             .await
             .expect("downstream CA server");
         tokio::spawn(async move { downstream.run().await });
@@ -6669,6 +6680,15 @@ ASG(NewGroup) {
             ("mbbo", text("junk"), None),
             ("mbbo", text("99"), None),
             ("mbbo", EpicsValue::Short(2), Some(EpicsValue::Enum(2))),
+            ("mbbo", EpicsValue::Double(2.75), Some(EpicsValue::Enum(2))),
+            // Without states an mbbi is a menu of none, an mbbo a number.
+            ("mbbi", text("5"), None),
+            ("mbbi", EpicsValue::Long(5), Some(EpicsValue::Enum(5))),
+            ("mbbo0", text("5"), Some(EpicsValue::UShort(5))),
+            ("mbbo0", text("abc"), None),
+            // Choices that begin with a digit.
+            ("menu.SCAN", text("5 second"), Some(EpicsValue::Enum(4))),
+            ("menu.SCAN", text("5 mm"), None),
             ("stringin", text("abc"), Some(text("abc"))),
             ("stringin", EpicsValue::Long(70000), Some(text("70000"))),
             ("charwf", text("abc"), None),
@@ -6693,6 +6713,11 @@ ASG(NewGroup) {
                 "doublewf",
                 texts(&["1.5", "2.5"]),
                 Some(EpicsValue::DoubleArray(vec![1.5, 2.5].into())),
+            ),
+            (
+                "enumwf",
+                EpicsValue::DoubleArray(vec![2.75, 7.0].into()),
+                Some(EpicsValue::EnumArray(vec![2, 7].into())),
             ),
         ];
         for (name, put, leaves) in &puts {
@@ -6749,6 +6774,38 @@ ASG(NewGroup) {
                 "{name}, UpstreamManager::put of {put:?}: {answer:?}"
             );
         }
+
+        // One held until upstream's first value readies the PV.
+        let (release_value, release) = epics_base_rs::runtime::sync::oneshot::channel();
+        *mgr.value_gate.lock() = Some(release);
+        mgr.ensure_subscribed(b"late", b"UP:menu.SCAN", None, 0)
+            .await
+            .expect("subscribes");
+        let late = db.find_pv("late").expect("registered");
+        let target = channel_io::ChannelTarget::SimplePv(late.clone());
+        let started = channel_io::put(
+            &db,
+            &target,
+            channel_io::LongStringMode::Plain,
+            text("5 second"),
+            true,
+            || WriteContext {
+                peer: "127.0.0.1:40000".into(),
+                ..Default::default()
+            },
+        );
+        let end = match started.await {
+            Ok(PutStarted::Posted(end)) => end,
+            Ok(_) => panic!("the put was not held"),
+            Err(refused) => panic!("{refused:?}"),
+        };
+        assert!(late.is_pending(), "nothing readied it yet");
+        release_value.send(()).expect("the PV waits for its value");
+        let answer = tokio::time::timeout(bound, end).await.expect("answered");
+        assert_eq!(
+            (answer, upstream_db.get_pv("UP:menu.SCAN").expect("hosted")),
+            (Ok(()), EpicsValue::Enum(4))
+        );
         mgr.shutdown().await;
     }
 
@@ -9341,7 +9398,10 @@ ASG(NewGroup) {
                 turn.live(UpstreamSubscription {
                     upstream: b"A".as_slice().into(),
                     channel: Some(channel("A")),
-                    acl: Arc::new(ArcSwap::from_pointee(PvAcl::default())),
+                    acl: Arc::new(ArcSwap::from_pointee(judged(
+                        &mgr.write_env,
+                        PvAcl::default(),
+                    ))),
                     task: AbortOnDrop(mgr.slots.reactor.spawn(std::future::pending())),
                     shadow,
                     attachments: Arc::default(),
@@ -9367,7 +9427,7 @@ ASG(NewGroup) {
             let c = run("C");
             assert!(matches!(ask("D"), Step::Full), "{how}: one place came back");
             drop((b, c));
-            mgr.release(b"A", None).await;
+            mgr.conform(b"A", &mgr.pvlist(), None).await;
             assert!(mgr.slots.map.lock().is_empty());
         }
         mgr.shutdown().await;

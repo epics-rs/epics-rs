@@ -496,6 +496,19 @@ pub mod m {
     pub const POST_RDBD: u64 = 1 << 63;
 }
 
+/// A `load_pos` on its way to the controller, and what the record goes back to
+/// when it is refused. A put that shifts the user frame shifts this one too.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionLoad {
+    /// What its SetPosition carries.
+    pub position: f64,
+    /// Where the axis stands without it.
+    pub dval: f64,
+    pub off: f64,
+    /// VAL as its pass found it, in a closed loop DOL's.
+    pub val: f64,
+}
+
 /// Internal bookkeeping fields (not directly exposed as PVs).
 #[derive(Debug, Clone, Default)]
 pub struct InternalFields {
@@ -516,17 +529,18 @@ pub struct InternalFields {
     pub ueip_posted: bool,
     /// The record's STAT is COMM_ALARM, as the last pass committed it and as
     /// a put finds it: what C `build_trans` reads in `do_work`, ahead of
-    /// `alarm_sub`, and in `special()`. Not the alarm of `port_refused`,
-    /// which says nothing about the controller.
+    /// `alarm_sub`, and in `special()`. Not that of a refusal, which
+    /// says nothing about the controller: the next command must reach the
+    /// port to find it enabled.
     pub comm_alarm: bool,
-    /// This pass reads that the port's queue refused the record's last
-    /// commands.
-    pub refused: bool,
-    /// asynManager refused what the last pass sent: the pass ended the move
-    /// and raised COMM_ALARM.
-    pub port_refused: bool,
-    /// OFF as the last `load_pos` found it.
-    pub off_before_load: f64,
+    /// The commands the last pass learned the port's queue refused, its own or
+    /// an earlier pass's.
+    pub refused: Vec<MotorCommand>,
+    /// COMM_ALARM for a refused command that acts on the axis, from its pass up
+    /// to a later one the queue takes or the end of a motion.
+    pub refusal_stands: bool,
+    /// The `load_pos` sent and not yet answered, oldest first.
+    pub loads: Vec<PositionLoad>,
     /// The literal `DBE_VAL_LOG` posts `special()` and `process()` make
     /// themselves ([`m`]'s `PUT_*` and `POST_*` bits), drained by the put or
     /// the `monitor()` that follows.

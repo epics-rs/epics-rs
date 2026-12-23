@@ -17,11 +17,11 @@ mod scenario_tests;
 
 use epics_base_rs::error::CaResult;
 use epics_base_rs::server::device_support::DevicePost;
-use epics_base_rs::server::recgbl::alarm_status::COMM_ALARM;
+use epics_base_rs::server::recgbl::{alarm_status, alarm_status::COMM_ALARM, rec_gbl_set_sevr};
 use epics_base_rs::server::record::{
-    CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, InputLinkRequest, LinkRead,
-    LinkReadAs, LinkType, ParsedLink, ProcessAction, ProcessActions, ProcessOutcome, Record,
-    load_constant_link_scalar, parse_link_v2,
+    AlarmSeverity, CycleMarks, CyclePostMask, EventMask, FieldDesc, FieldIx, InputLinkRequest,
+    LinkRead, LinkReadAs, LinkType, ParsedLink, ProcessAction, ProcessActions, ProcessOutcome,
+    Record, load_constant_link_scalar, parse_link_v2,
 };
 use epics_base_rs::types::{DbFieldType, EpicsValue};
 
@@ -1097,8 +1097,10 @@ impl Record for MotorRecord {
         if after {
             return Ok(());
         }
-        self.internal.comm_alarm =
-            !self.internal.port_refused && [common.stat, common.nsta].contains(&COMM_ALARM);
+        // Else what the last pass found stays: STAT may be the refusal's.
+        if !self.refusal_shows() {
+            self.internal.comm_alarm = [common.stat, common.nsta].contains(&COMM_ALARM);
+        }
         field_access::check_loadpos(self, field)?;
         if common.disa == common.disv || common.disp != 0 {
             return Ok(());
@@ -1240,24 +1242,19 @@ impl Record for MotorRecord {
         self.alarm_sub(common);
         // No later alarm displaces an INVALID one: a COMM_ALARM nsta here
         // is the stat this pass commits.
-        self.internal.comm_alarm = !self.internal.port_refused && common.nsta == COMM_ALARM;
-        // Past `comm_alarm`: a refusal is over once the port is enabled, and
-        // the next command must reach the port to find that out.
-        if self.internal.refused {
-            epics_base_rs::server::recgbl::rec_gbl_set_sevr(
-                common,
-                COMM_ALARM,
-                epics_base_rs::server::record::AlarmSeverity::Invalid,
-            );
+        self.internal.comm_alarm = common.nsta == COMM_ALARM;
+        if self.refusal_shows() {
+            rec_gbl_set_sevr(common, COMM_ALARM, AlarmSeverity::Invalid);
         }
     }
 }
 
 impl MotorRecord {
-    fn alarm_sub(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
-        use epics_base_rs::server::recgbl::{alarm_status, rec_gbl_set_sevr};
-        use epics_base_rs::server::record::AlarmSeverity;
+    fn refusal_shows(&self) -> bool {
+        self.internal.refusal_stands || !self.internal.refused.is_empty()
+    }
 
+    fn alarm_sub(&mut self, common: &mut epics_base_rs::server::record::CommonFields) {
         // C closed-loop DOL (1999-2005): the DOL read outcome drives
         // UDF — a failed dbGetLink marks VAL undefined, a successful
         // one clears it. Applied here because this hook is where the
@@ -1265,11 +1262,6 @@ impl MotorRecord {
         // udf as-is, like C falling through the collection block.
         if let Some(undefined) = self.internal.dol_udf.take() {
             common.udf = undefined as u8;
-        }
-
-        // Ahead of the checks that return, and INVALID, so none displaces it.
-        if self.internal.port_refused {
-            rec_gbl_set_sevr(common, COMM_ALARM, AlarmSeverity::Invalid);
         }
 
         // C 3372-3376: an undefined VAL short-circuits every other check.

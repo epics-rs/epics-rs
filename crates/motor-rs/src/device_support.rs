@@ -14,7 +14,7 @@ use tokio::sync::mpsc;
 
 use std::sync::Mutex;
 
-use asyn_rs::error::QueueRefusal;
+use asyn_rs::error::AsynError;
 use asyn_rs::interfaces::motor::{AsynMotor, MotorStatus};
 
 use crate::device_state::*;
@@ -852,8 +852,8 @@ impl CommandPort {
     /// (asynManager.c:1538-1579). C parks a request for a disabled address
     /// of a port that can block, and runs it once the address is enabled;
     /// here it is refused as well, so that no axis starts by itself then.
-    fn queue_refusal(&self) -> Option<String> {
-        let (name, addr) = (self.trace.port(), self.trace.addr());
+    fn queue_refusal(&self) -> Option<AsynError> {
+        let name = self.trace.port();
         if name.is_empty() {
             return None;
         }
@@ -862,16 +862,7 @@ impl CommandPort {
         } else {
             crate::devices::controller_port_handle(name)
         }?;
-        let port = handle.dp_cells(-1);
-        if !port.enabled() {
-            Some(QueueRefusal::PortDisabled(name).to_string())
-        } else if !port.connected() {
-            Some(QueueRefusal::PortNotConnected(name).to_string())
-        } else if !handle.dp_cells(addr).enabled() {
-            Some(format!("port {name}  or device {addr} not enabled"))
-        } else {
-            None
-        }
+        handle.check_enabled(self.trace.addr()).err()
     }
 
     /// Send the pass's commands one transaction at a time, as its INIT_MSG

@@ -5,6 +5,7 @@ use crate::MotorRecord;
 use crate::device_state::{SharedDeviceState, StampedStatus, new_shared_state};
 use crate::flags::*;
 use asyn_rs::interfaces::motor::MotorStatus;
+use epics_base_rs::server::recgbl::alarm_status::COMM_ALARM;
 use epics_base_rs::server::record::{
     CommonFields, EventMask, LinkRead, LinkType, ProcessAction, Record,
 };
@@ -170,6 +171,28 @@ impl Axis {
         assert_eq!(axis.pass(), [Move(5.0)]);
         assert_eq!(axis.moving(2.0), []);
         axis
+    }
+
+    /// The alarm the last pass raised.
+    fn alarm(&mut self) -> u16 {
+        let mut common = CommonFields::default();
+        common.udf = 0;
+        self.rec.check_alarms(&mut common);
+        common.nsta
+    }
+
+    /// The poller learns that the port's queue refused the loads of `dials`.
+    fn refuse(&mut self, dials: &[f64]) {
+        let commands = dials
+            .iter()
+            .flat_map(|dial| {
+                let position = dial / self.rec.conv.mres;
+                [MotorCommand::SetPosition { position }, MotorCommand::Poll]
+            })
+            .collect::<Vec<_>>();
+        if !commands.is_empty() {
+            self.state.lock().unwrap().commands_refused(commands, 0);
+        }
     }
 
     fn val(&self) -> f64 {
@@ -732,4 +755,334 @@ fn init_starts_at_go_whatever_spmg_was_loaded() {
             .collect();
         assert_eq!(moves, sent, "{restored:?}");
     }
+}
+
+/// Of two positions on their way the controller stands at the last it got, and
+/// the record's frame is that one's, whoever drives its targets.
+#[test]
+fn a_refused_position_goes_back_to_the_last_one_loaded() {
+    for (omsl, frozen) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+        for (refused, at) in [
+            (&[][..], 30.0),
+            (&[20.0], 30.0),
+            (&[30.0], 20.0),
+            (&[20.0, 30.0], 0.0),
+        ] {
+            let mut axis = Axis::new();
+            axis.set("OMSL", omsl);
+            axis.set("FOFF", frozen);
+            axis.set("SET", 1);
+            axis.pass();
+            axis.stopped(0.0);
+            axis.write("DVAL", 20.0);
+            assert_eq!(axis.pass(), [Load(20.0)]);
+            axis.set("STOP", 1);
+            axis.pass();
+            // The STOP took the readback.
+            let kept = axis.rec.pos.val;
+            axis.write("DVAL", 30.0);
+            assert_eq!(axis.pass(), [Load(30.0)]);
+            axis.refuse(refused);
+            axis.stopped(at);
+            let off = match at {
+                _ if frozen == 1 => 0.0,
+                30.0 => kept - at,
+                _ => -at,
+            };
+            let pos = &axis.rec.pos;
+            assert_eq!(
+                (pos.off, pos.rbv, pos.val, axis.rec.stat.dmov),
+                (off, at + off, pos.dval + off, 1),
+                "OMSL {omsl} FOFF {frozen} refused {refused:?}"
+            );
+            if omsl == 0 {
+                assert_eq!(pos.dval, at, "FOFF {frozen} refused {refused:?}");
+            }
+        }
+    }
+}
+
+/// What the user calls the place where the axis stands stays so, whether the
+/// loads it was put beside go out or not.
+#[test]
+fn a_user_position_put_beside_a_refused_one_stays() {
+    for (field, put, dir, refused, off) in [
+        ("VAL", 100.0, 0, &[][..], 70.0),
+        ("VAL", 100.0, 0, &[30.0], 80.0),
+        ("VAL", 100.0, 0, &[20.0, 30.0], 100.0),
+        ("VAL", 100.0, 1, &[30.0], 120.0),
+        ("OFF", 80.0, 0, &[20.0, 30.0], 80.0),
+    ] {
+        let mut axis = Axis::new();
+        axis.set("DIR", dir);
+        axis.set("SET", 1);
+        axis.pass();
+        axis.stopped(0.0);
+        for dial in [20.0, 30.0] {
+            axis.set("STOP", 1);
+            axis.pass();
+            axis.write("DVAL", dial);
+            assert_eq!(axis.pass(), [Load(dial)]);
+        }
+        axis.write(field, put);
+        axis.pass();
+        axis.refuse(refused);
+        let at = [30.0, 20.0, 0.0][refused.len()];
+        axis.stopped(at);
+        let user = if dir == 0 { at + off } else { off - at };
+        let pos = &axis.rec.pos;
+        assert_eq!(
+            (pos.off, pos.rbv, pos.val, pos.dval),
+            (off, user, user, at),
+            "{field} {put} DIR {dir} refused {refused:?}"
+        );
+    }
+}
+
+/// The DOL value of a refused load is no new target: neither the load goes out
+/// again by itself nor a move there once SET is 0.
+#[test]
+fn a_position_dol_gave_is_not_sent_again_once_refused() {
+    for set in [0, 1] {
+        let mut axis = Axis::new();
+        axis.set("FOFF", 1);
+        axis.close_the_loop();
+        axis.set("SET", 1);
+        axis.pass();
+        axis.stopped(0.0);
+        axis.source(20.0);
+        assert_eq!(axis.pass(), [Load(20.0)]);
+        axis.refuse(&[20.0]);
+        assert_eq!(axis.stopped(0.0), []);
+        axis.set("SET", set);
+        assert_eq!(axis.pass(), []);
+        assert_eq!(axis.stopped(0.0), []);
+        axis.source(30.0);
+        let next = if set == 1 { Load(30.0) } else { Move(30.0) };
+        assert_eq!(axis.pass(), [next]);
+    }
+}
+
+#[test]
+fn a_dol_steady_after_two_refused_loads_sends_nothing() {
+    for set in [0, 1] {
+        let mut axis = Axis::new();
+        axis.set("FOFF", 1);
+        axis.close_the_loop();
+        axis.set("SET", 1);
+        axis.pass();
+        axis.stopped(0.0);
+        axis.source(20.0);
+        assert_eq!(axis.pass(), [Load(20.0)]);
+        axis.set("STOP", 1);
+        assert_eq!(axis.pass().len(), 1);
+        axis.source(30.0);
+        assert_eq!(axis.pass(), [Load(30.0)]);
+        axis.refuse(&[20.0, 30.0]);
+        axis.set("SET", set);
+        assert_eq!(axis.stopped(0.0), []);
+        assert_eq!(axis.pass(), []);
+    }
+}
+
+/// What DOL gives while a load is on its way is a new target, refused or not.
+#[test]
+fn a_position_dol_gives_behind_a_refused_one_is_sent() {
+    for refused in [&[][..], &[20.0]] {
+        for (set, next) in [(1, Load(30.0)), (0, Move(30.0))] {
+            let mut axis = Axis::new();
+            axis.set("FOFF", 1);
+            axis.close_the_loop();
+            axis.set("SET", 1);
+            axis.pass();
+            axis.stopped(0.0);
+            axis.source(20.0);
+            assert_eq!(axis.pass(), [Load(20.0)]);
+            axis.set("SET", set);
+            axis.source(30.0);
+            assert_eq!(axis.pass(), []);
+            axis.refuse(refused);
+            let mut sent = axis.stopped(if refused.is_empty() { 20.0 } else { 0.0 });
+            assert_eq!(axis.rec.retry.miss, 0, "SET {set} refused {refused:?}");
+            sent.extend(axis.pass());
+            assert_eq!(sent, [next], "SET {set} refused {refused:?}");
+        }
+    }
+}
+
+/// A refused load leaves VAL at DOL's value, whoever asked for the load.
+#[test]
+fn a_dial_put_refused_beside_a_steady_dol_sends_nothing() {
+    for case in 0..8 {
+        let [frozen, set, dir] = [case & 1, case >> 1 & 1, case >> 2];
+        let mut axis = Axis::new();
+        axis.set("FOFF", frozen);
+        axis.close_the_loop();
+        axis.source(5.0);
+        assert_eq!(axis.pass(), [Move(5.0)]);
+        axis.stopped(5.0);
+        axis.set("SET", 1);
+        axis.write("DVAL", 20.0);
+        assert_eq!(axis.pass(), [Load(20.0)]);
+        axis.set("DIR", dir);
+        axis.refuse(&[20.0]);
+        assert_eq!(axis.stopped(5.0), []);
+        axis.set("SET", set);
+        assert_eq!(axis.pass(), [], "FOFF {frozen} SET {set} DIR {dir}");
+        let pos = &axis.rec.pos;
+        let (dval, off) = match (dir, frozen) {
+            (0, _) => (5.0, 0.0),
+            (_, 0) => (5.0, 10.0),
+            _ => (-5.0, 0.0),
+        };
+        assert_eq!((pos.val, pos.dval, pos.off), (5.0, dval, off));
+    }
+}
+
+/// The alarm goes with a command that acts on the axis: a later one clears it,
+/// also one of the very pass that hears of the refusal; a status request, which
+/// a scan sends each time, neither sets nor clears it.
+#[test]
+fn a_status_request_leaves_the_alarm_of_a_refusal_alone() {
+    let mut axis = Axis::to_five();
+    assert_eq!(axis.alarm(), 0);
+    let stop = MotorCommand::Stop { acceleration: 1.0 };
+    let refuse = |axis: &Axis, command: &MotorCommand| {
+        let mut state = axis.state.lock().unwrap();
+        state.commands_refused(vec![command.clone()], 0);
+    };
+    refuse(&axis, &stop);
+    axis.moving(3.0);
+    assert_eq!(axis.alarm(), COMM_ALARM);
+    axis.set("STUP", 1);
+    axis.pass();
+    axis.moving(3.5);
+    assert_eq!(axis.alarm(), COMM_ALARM);
+    refuse(&axis, &stop);
+    axis.set("STOP", 1);
+    assert_eq!(axis.moving(4.0), [Stop]);
+    axis.alarm();
+    axis.moving(4.0);
+    assert_eq!(axis.alarm(), 0);
+    axis.stopped(4.0);
+    axis.stopped(4.0);
+    refuse(&axis, &MotorCommand::Poll);
+    axis.stopped(4.0);
+    assert_eq!(axis.alarm(), COMM_ALARM);
+    axis.stopped(4.0);
+    assert_eq!(axis.alarm(), 0);
+}
+
+/// A refused DVAL load leaves what the same puts leave without it, whatever was
+/// put or given by DOL while it was on its way. Left out: a target that sends
+/// no load, a load accepted behind a refused one, and a DIR put in a closed loop
+/// with FOFF Frozen, after which VAL and DVAL do not agree in C either.
+#[test]
+fn a_refused_load_is_as_if_never_put() {
+    type Step = (&'static str, f64);
+    const STEPS: [Step; 7] = [
+        ("DVAL", 20.0),
+        ("DVAL", 30.0),
+        ("VAL", 97.0),
+        ("OFF", 80.0),
+        ("DIR", 1.0),
+        ("DOL", 50.0),
+        ("status", 0.0),
+    ];
+    const MODES: [&str; 6] = [
+        "Variable",
+        "Frozen",
+        "Variable, DOL",
+        "Frozen, DOL",
+        "Variable, DOL, short of its target",
+        "Frozen, DOL, short of its target",
+    ];
+    // Each status asked for is posted, each load sent since is accepted.
+    fn settle(axis: &mut Axis, at: &mut f64) {
+        for _ in 0..3 {
+            if let Some(Load(dial)) = axis.stopped(*at).first() {
+                *at = *dial;
+            }
+        }
+    }
+    // Where it comes to rest, with the loads of the steps in `refused`
+    // refused, `None` for what is left out.
+    fn run(mode: usize, steps: &[Step], refused: usize) -> Option<[f64; 6]> {
+        let (frozen, closed_loop, short) = (mode & 1 == 1, mode >= 2, mode >= 4);
+        let mut axis = Axis::new();
+        let mut at = 0.0;
+        if short {
+            axis.set("RTRY", 0);
+            axis.write("VAL", 5.0);
+            axis.pass();
+            at = 3.0;
+            axis.stopped(at);
+        }
+        axis.set("FOFF", frozen.into());
+        axis.set("SET", 1);
+        axis.pass();
+        axis.stopped(at);
+        if closed_loop {
+            axis.close_the_loop();
+        }
+        let mut lost = Vec::new();
+        for (n, &(field, value)) in steps.iter().enumerate() {
+            match field {
+                "DOL" => axis.source(value),
+                "DIR" if frozen && closed_loop => return None,
+                "DIR" => axis.set(field, value as i16),
+                "status" => {
+                    axis.refuse(&std::mem::take(&mut lost));
+                    settle(&mut axis, &mut at);
+                    continue;
+                }
+                _ => axis.write(field, value),
+            }
+            let sent = axis.pass();
+            let load = sent.iter().find_map(|c| match c {
+                Load(dial) => Some(*dial),
+                _ => None,
+            });
+            let target = field == "DVAL" || field == "VAL" && frozen && !closed_loop;
+            if load.is_none() && target {
+                return None;
+            }
+            if refused >> n & 1 == 1 {
+                lost.push(load.filter(|_| field == "DVAL")?);
+            } else if let Some(dial) = load {
+                if !lost.is_empty() {
+                    return None;
+                }
+                at = dial;
+            }
+        }
+        axis.refuse(&lost);
+        settle(&mut axis, &mut at);
+        assert_eq!(axis.pass(), [], "{steps:?}");
+        let pos = &axis.rec.pos;
+        let dmov = axis.rec.stat.dmov.into();
+        Some([pos.val, pos.dval, pos.off, pos.rbv, at, dmov])
+    }
+    const LENGTH: usize = 3;
+    let mut judged = 0;
+    for case in 0..MODES.len() * STEPS.len().pow(LENGTH as u32) {
+        let mode = case % MODES.len();
+        let steps = [1, 7, 49].map(|digit| STEPS[case / MODES.len() / digit % STEPS.len()]);
+        for refused in 1..1 << LENGTH {
+            let Some(end) = run(mode, &steps, refused) else {
+                continue;
+            };
+            let kept: Vec<_> = (0..LENGTH)
+                .filter(|n| refused >> n & 1 == 0)
+                .map(|n| steps[n])
+                .collect();
+            let label = format!("{} {steps:?} refused {refused:03b}", MODES[mode]);
+            let Some(kept) = run(mode, &kept, 0) else {
+                continue;
+            };
+            assert_eq!(end, kept, "{label}");
+            judged += 1;
+        }
+    }
+    assert!(judged > 500, "{judged}");
 }

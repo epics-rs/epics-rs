@@ -5,7 +5,8 @@
 //! same for the one axis whose address is disabled.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::future::Future;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use asyn_rs::error::AsynResult;
@@ -14,17 +15,21 @@ use asyn_rs::port_handle::PortHandle;
 use asyn_rs::registry::open_owner;
 use asyn_rs::user::AsynUser;
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::event_queue::EventReader;
 use epics_base_rs::server::ioc_builder::IocBuilder;
+use epics_base_rs::server::recgbl::EventMask;
 use epics_base_rs::server::record::ProcessCompletion;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{DbFieldType, EpicsValue};
 use motor_rs::builder::{ControllerAxis, ControllerBuilder};
 use motor_rs::devices::{device_support_factory, devices, register_axis, register_controller_port};
 use motor_rs::trace::TraceUser;
 
-use crate::common::{PortTrace, startup_pass_ended, wait_until};
+use crate::common::{PortTrace, drain, startup_pass_ended, wait_until};
 
 const COMM: i16 = 9;
 const INVALID: i16 = 3;
+/// `MIP_JOG_REQ`, a jog pressed and not yet begun.
+const JOG_REQ: i16 = 0x1000;
 
 /// One axis: a move or a jog runs until the test lets it arrive, or a stop.
 #[derive(Default)]
@@ -34,6 +39,8 @@ struct Stage {
     on_limit: bool,
     polls: u32,
     sent: Vec<String>,
+    /// The next loop command waits in the driver until its sender is gone.
+    held: Option<mpsc::Receiver<()>>,
 }
 
 #[derive(Clone, Default)]
@@ -84,6 +91,10 @@ impl AsynMotor for Axis {
         self.log(format!("load {to}"))
     }
     fn set_closed_loop(&mut self, _: &AsynUser, on: bool) -> AsynResult<()> {
+        let held = self.0.lock().unwrap().held.take();
+        if let Some(held) = held {
+            let _ = held.recv();
+        }
         self.log(format!("closed loop {on}"))
     }
     fn set_pid_gain(&mut self, _: &AsynUser, _: PidGainKind, gain: f64) -> AsynResult<()> {
@@ -107,6 +118,28 @@ impl AsynMotor for Axis {
         Ok(())
     }
 }
+
+/// The addresses disabled, -1 for the port; `queued` when that comes between
+/// the pass that sends its commands and the poller that fetches them.
+#[derive(Clone, Copy, Debug)]
+struct Refusal {
+    off: &'static [i32],
+    queued: bool,
+}
+
+const REFUSALS: [Refusal; 6] = {
+    const fn of(off: &'static [i32], queued: bool) -> Refusal {
+        Refusal { off, queued }
+    }
+    [
+        of(&[-1], false),
+        of(&[0], false),
+        of(&[-1, 0], false),
+        of(&[-1], true),
+        of(&[0], true),
+        of(&[-1, 0], true),
+    ]
+};
 
 /// Two axes of one controller, records `DP:m0` and `DP:m1`.
 struct Rig {
@@ -247,6 +280,65 @@ impl Rig {
         );
     }
 
+    /// Axis 0's `put`, its commands refused.
+    async fn refused<T>(&self, refusal: Refusal, put: impl Future<Output = T>) -> T {
+        let disable = || {
+            for &addr in refusal.off {
+                self.port.set_enable(addr, false).unwrap();
+            }
+        };
+        if !refusal.queued {
+            disable();
+            return put.await;
+        }
+        let release = self.hold().await;
+        let put = put.await;
+        disable();
+        drop(release);
+        put
+    }
+
+    /// The poller stays in axis 1's driver until the sender is dropped.
+    async fn hold(&self) -> mpsc::Sender<()> {
+        let (release, held) = mpsc::channel();
+        let other = || self.axes[1].0.lock().unwrap();
+        other().held = Some(held);
+        self.put_during(1, "CNEN", EpicsValue::Short(1)).await;
+        assert!(wait_until(|| other().held.is_none()).await, "not held");
+        release
+    }
+
+    fn alarm(&self) -> [i16; 2] {
+        ["STAT", "SEVR"].map(|field| self.short(0, field))
+    }
+
+    fn enable(&self, refusal: Refusal) {
+        for &addr in refusal.off {
+            self.port.set_enable(addr, true).unwrap();
+        }
+    }
+
+    fn dmov_posts(&self) -> EventReader {
+        let record = self.db.get_record("DP:m0").unwrap();
+        let mut posts = record
+            .write()
+            .add_subscriber("DMOV", 1, DbFieldType::Short, EventMask::VALUE.bits())
+            .unwrap();
+        drain(&mut posts);
+        posts
+    }
+
+    /// Axis 0 at rest, where it began, with no target left behind.
+    async fn back_to_zero(&self) {
+        let put = self.go(0, 0.0).await;
+        self.until(0, "MOVN", 1).await;
+        self.axes[0].arrive(0.0);
+        called_back(put).await;
+        self.until(0, "DMOV", 1).await;
+        assert_eq!(self.double(0, "DRBV"), 0.0);
+        self.axes[0].0.lock().unwrap().sent.clear();
+    }
+
     async fn go(&self, addr: usize, to: f64) -> ProcessCompletion {
         self.put(addr, "VAL", EpicsValue::Double(to)).await
     }
@@ -289,36 +381,51 @@ async fn called_back(put: ProcessCompletion) {
 
 #[epics_base_rs::epics_test]
 async fn a_move_ends_refused_and_the_next_one_goes() {
-    for (name, addr, message, fields) in [
-        ("DPWHOLE", -1, "port DPWHOLE disabled", ""),
-        ("DPADDR", 0, "port DPADDR  or device 0 not enabled", ""),
-        (
-            "DPLEGS",
-            -1,
-            "port DPLEGS disabled",
-            r#"field(BDST, "-1") field(BVEL, "5")"#,
-        ),
+    for (name, fields) in [
+        ("DPMOVE", ""),
+        ("DPLEGS", r#"field(BDST, "-1") field(BVEL, "5")"#),
     ] {
         let rig = Rig::new(name, fields).await;
-        rig.port.set_enable(addr, false).unwrap();
-        let before = rig.refusals(message);
-        called_back(rig.go(0, 5.0).await).await;
-        rig.ended_refused(0);
-        assert!(rig.refusals(message) > before, "{:?}", rig.trace.lines());
-        assert_eq!(rig.short(0, "MISS"), 1);
+        for (to, refusal) in [5.0, 10.0, 15.0, 20.0, 25.0, 30.0]
+            .into_iter()
+            .zip(REFUSALS)
+        {
+            let message = if refusal.off.contains(&-1) {
+                format!("port {name} disabled")
+            } else {
+                format!("port {name}  or device 0 not enabled")
+            };
+            let before = rig.refusals(&message);
+            let mut dmov = rig.dmov_posts();
+            called_back(rig.refused(refusal, rig.go(0, to)).await).await;
+            rig.ended_refused(0);
+            assert!(rig.refusals(&message) > before, "{:?}", rig.trace.lines());
+            assert_eq!(rig.short(0, "MISS"), 1, "{refusal:?}");
 
-        rig.port.set_enable(addr, true).unwrap();
-        rig.nudge(0).await;
-        rig.sent(0, &[]).await;
-        assert_eq!(rig.double(0, "VAL"), 5.0);
-        // The target the refused put left is a move again.
-        let put = rig.go(0, 5.0).await;
-        rig.sent(0, &["move 5"]).await;
-        rig.axes[0].arrive(0.0);
-        called_back(put).await;
-        assert_eq!(rig.short(0, "SEVR"), 0);
-        assert_eq!(rig.short(0, "DMOV"), 1);
-        assert_eq!(rig.short(0, "MISS"), 0);
+            rig.enable(refusal);
+            rig.nudge(0).await;
+            rig.sent(0, &[]).await;
+            assert_eq!(rig.double(0, "VAL"), to);
+            assert_eq!(
+                drain(&mut dmov),
+                [0, 1].map(EpicsValue::Short),
+                "{refusal:?}"
+            );
+            // The target the refused put left is a move again.
+            let put = rig.go(0, to).await;
+            rig.sent(0, &[&format!("move {to}")]).await;
+            rig.axes[0].arrive(0.0);
+            called_back(put).await;
+            assert_eq!(rig.short(0, "SEVR"), 0);
+            assert_eq!(rig.short(0, "DMOV"), 1);
+            assert_eq!(rig.short(0, "MISS"), 0);
+            assert_eq!(
+                drain(&mut dmov),
+                [0, 1].map(EpicsValue::Short),
+                "{refusal:?}"
+            );
+            rig.axes[0].0.lock().unwrap().sent.clear();
+        }
     }
 }
 
@@ -347,21 +454,27 @@ async fn a_refused_button_is_not_left_pressed() {
         ("HOMF", "home"),
         ("HOMR", "home"),
     ] {
-        rig.port.set_enable(-1, false).unwrap();
-        called_back(rig.put(0, button, EpicsValue::Short(1)).await).await;
-        rig.ended_refused(0);
-        assert_eq!(rig.short(0, button), 0, "{button}");
-        rig.port.set_enable(-1, true).unwrap();
-        rig.polled().await;
-        rig.sent(0, &[]).await;
-        let put = rig.put(0, button, EpicsValue::Short(1)).await;
-        rig.sent(0, &[command]).await;
-        rig.stop(0).await;
-        rig.sent(0, &[command, "stop"]).await;
-        called_back(put).await;
-        rig.until(0, "DMOV", 1).await;
-        rig.polled().await;
-        rig.axes[0].0.lock().unwrap().sent.clear();
+        for refusal in REFUSALS {
+            let mut dmov = rig.dmov_posts();
+            let press = || rig.put(0, button, EpicsValue::Short(1));
+            called_back(rig.refused(refusal, press()).await).await;
+            rig.ended_refused(0);
+            assert_eq!(rig.short(0, button), 0, "{button} {refusal:?}");
+            rig.enable(refusal);
+            rig.nudge(0).await;
+            rig.sent(0, &[]).await;
+            let ends = drain(&mut dmov);
+            let ends = ends.iter().filter(|v| **v == EpicsValue::Short(1));
+            assert_eq!(ends.count(), 1, "{button} {refusal:?}");
+            let put = press().await;
+            rig.sent(0, &[command]).await;
+            rig.stop(0).await;
+            rig.sent(0, &[command, "stop"]).await;
+            called_back(put).await;
+            rig.until(0, "DMOV", 1).await;
+            rig.polled().await;
+            rig.axes[0].0.lock().unwrap().sent.clear();
+        }
     }
 }
 
@@ -393,21 +506,71 @@ async fn a_move_under_way_ends_at_its_refused_leg() {
         ),
         // The limit is where the axis is to stay.
         ("DPLIMIT", "", "move 50", 5.0, 45.0),
+        // The target put behind the one under way.
+        ("DPBEHIND", "", "move 50", 5.0, 60.0),
     ] {
         let rig = Rig::new(name, fields).await;
         let put = rig.go(0, 50.0).await;
         rig.sent(0, &[first]).await;
         rig.port.set_enable(-1, false).unwrap();
-        rig.axes[0].0.lock().unwrap().on_limit = name == "DPLIMIT";
+        if name == "DPBEHIND" {
+            rig.put_during(0, "VAL", EpicsValue::Double(target)).await;
+        }
+        rig.axes[0].0.lock().unwrap().on_limit = target != 50.0;
         rig.axes[0].arrive(short);
         called_back(put).await;
         rig.ended_refused(0);
-        assert_eq!(rig.short(0, "MISS"), i16::from(target == 50.0), "{name}");
+        assert_eq!(rig.short(0, "MISS"), i16::from(target != 45.0), "{name}");
         rig.port.set_enable(-1, true).unwrap();
         rig.axes[0].0.lock().unwrap().on_limit = false;
         rig.nudge(0).await;
         rig.sent(0, &[first]).await;
         assert_eq!(rig.double(0, "VAL"), target, "{name}");
+    }
+}
+
+/// A target that comes with the very pass whose status request is refused was
+/// never sent, whichever field it came by: it is given up and does not start by
+/// itself. DISA holds the put until the delay after a move has expired.
+#[epics_base_rs::epics_test]
+async fn a_target_beside_a_refused_status_request_is_given_up() {
+    let fields = r#"field(RDBD, "1") field(DLY, "0.3")"#;
+    let rig = Rig::new("DPBESIDE", fields).await;
+    for (field, value) in [
+        ("VAL", EpicsValue::Double(60.0)),
+        ("DVAL", EpicsValue::Double(60.0)),
+        ("RVAL", EpicsValue::Long(60)),
+        ("RLV", EpicsValue::Double(10.0)),
+    ] {
+        let put = rig.go(0, 50.0).await;
+        rig.sent(0, &["move 50"]).await;
+        rig.axes[0].arrive(0.0);
+        // MOVE | DELAY_REQ
+        rig.until(0, "MIP", 0x420).await;
+        rig.put_during(0, "DISA", EpicsValue::Short(1)).await;
+        // Its delay begins after that of axis 0.
+        let other = rig.go(1, 5.0).await;
+        rig.sent(1, &["move 5"]).await;
+        rig.axes[1].arrive(0.0);
+        called_back(other).await;
+        rig.port.set_enable(-1, false).unwrap();
+        rig.put_during(0, field, value).await;
+        rig.put_during(0, "DISA", EpicsValue::Short(0)).await;
+        rig.put_during(0, "PROC", EpicsValue::Short(1)).await;
+        called_back(put).await;
+        rig.ended_refused(0);
+        assert_eq!(rig.short(0, "MISS"), 1, "{field}");
+        rig.port.set_enable(-1, true).unwrap();
+        rig.nudge(0).await;
+        rig.sent(0, &["move 50"]).await;
+        let target = [rig.double(0, "VAL"), rig.double(0, "DVAL")];
+        assert_eq!(target, [60.0; 2], "{field}");
+        rig.back_to_zero().await;
+        let back = rig.go(1, 0.0).await;
+        rig.sent(1, &["move 5", "move 0"]).await;
+        rig.axes[1].arrive(0.0);
+        called_back(back).await;
+        rig.axes[1].0.lock().unwrap().sent.clear();
     }
 }
 
@@ -417,30 +580,54 @@ async fn a_move_under_way_ends_at_its_refused_leg() {
 async fn a_home_refused_with_its_stop_is_not_left_waiting() {
     let rig = Rig::new("DPQUEUED", "").await;
     for button in ["HOMF", "HOMR"] {
-        rig.axes[0].0.lock().unwrap().sent.clear();
-        let put = rig.go(0, 50.0).await;
-        rig.sent(0, &["move 50"]).await;
-        rig.until(0, "MOVN", 1).await;
-        rig.port.set_enable(-1, false).unwrap();
-        rig.put_during(0, button, EpicsValue::Short(1)).await;
-        assert_eq!(rig.short(0, button), 0, "{button}");
-        assert_eq!(rig.short(0, "SEVR"), INVALID);
-        assert_eq!(rig.short(0, "DMOV"), 0);
-        rig.port.set_enable(-1, true).unwrap();
-        rig.axes[0].arrive(0.0);
-        called_back(put).await;
-        rig.until(0, "DMOV", 1).await;
-        rig.nudge(0).await;
-        rig.sent(0, &["move 50"]).await;
-        assert_eq!(rig.short(0, "MIP"), 0);
+        for refusal in REFUSALS {
+            let press = || rig.put_during(0, button, EpicsValue::Short(1));
+            let put = rig.go(0, 50.0).await;
+            rig.sent(0, &["move 50"]).await;
+            rig.until(0, "MOVN", 1).await;
+            rig.refused(refusal, press()).await;
+            rig.until(0, "SEVR", INVALID).await;
+            assert_eq!(rig.short(0, button), 0, "{button} {refusal:?}");
+            assert_eq!(rig.short(0, "DMOV"), 0);
+            rig.enable(refusal);
+            rig.axes[0].arrive(0.0);
+            called_back(put).await;
+            rig.until(0, "DMOV", 1).await;
+            rig.nudge(0).await;
+            rig.sent(0, &["move 50"]).await;
+            assert_eq!(rig.short(0, "MIP"), 0);
+            rig.back_to_zero().await;
+        }
+    }
+}
 
-        let put = rig.put(0, button, EpicsValue::Short(1)).await;
-        rig.sent(0, &["move 50", "home"]).await;
-        rig.stop(0).await;
-        called_back(put).await;
-        rig.until(0, "DMOV", 1).await;
-        rig.axes[0].0.lock().unwrap().position = 0.0;
-        assert!(wait_until(|| rig.double(0, "DRBV") == 0.0).await);
+/// The jog SPMG's Stop holds begins with a STOP where Go finds the axis moved by
+/// others. Refused, it does not begin at that motion's end either.
+#[epics_base_rs::epics_test]
+async fn a_jog_refused_with_its_stop_is_not_left_waiting() {
+    let rig = Rig::new("DPHELD", "").await;
+    let spmg = |to| rig.put_during(0, "SPMG", EpicsValue::Enum(to));
+    for button in ["JOGF", "JOGR"] {
+        for refusal in REFUSALS {
+            spmg(0).await;
+            rig.sent(0, &["stop"]).await;
+            rig.put_during(0, button, EpicsValue::Short(1)).await;
+            assert_eq!(rig.short(0, "MIP"), JOG_REQ);
+            rig.axes[0].0.lock().unwrap().target = Some(50.0);
+            rig.until(0, "MOVN", 1).await;
+            rig.axes[0].0.lock().unwrap().sent.clear();
+            rig.refused(refusal, spmg(3)).await;
+            rig.until(0, "SEVR", INVALID).await;
+            assert_eq!(rig.short(0, button), 0, "{button} {refusal:?}");
+            assert_eq!(rig.short(0, "DMOV"), 0);
+            rig.enable(refusal);
+            rig.axes[0].arrive(0.0);
+            rig.until(0, "DMOV", 1).await;
+            rig.nudge(0).await;
+            rig.sent(0, &[]).await;
+            assert_eq!(rig.short(0, "MIP"), 0);
+            rig.back_to_zero().await;
+        }
     }
 }
 
@@ -449,26 +636,75 @@ async fn a_home_refused_with_its_stop_is_not_left_waiting() {
 async fn a_refused_position_leaves_the_offset_and_the_limits() {
     for (name, foff) in [("DPSETVAR", "Variable"), ("DPSETFRZ", "Frozen")] {
         let rig = Rig::new(name, &format!(r#"field(FOFF, "{foff}")"#)).await;
-        called_back(rig.put(0, "SET", EpicsValue::Short(1)).await).await;
-        rig.until(0, "STUP", 0).await;
-        rig.port.set_enable(-1, false).unwrap();
-        called_back(rig.put(0, "DVAL", EpicsValue::Double(20.0)).await).await;
-        rig.ended_refused(0);
-        for (field, want) in [
-            ("OFF", 0.0),
-            ("HLM", 100.0),
-            ("LLM", -100.0),
-            ("VAL", 0.0),
-            ("DVAL", 0.0),
-            ("RBV", 0.0),
-        ] {
-            assert_eq!(rig.double(0, field), want, "{name}: {field}");
+        for refusal in REFUSALS {
+            called_back(rig.put(0, "SET", EpicsValue::Short(1)).await).await;
+            rig.until(0, "STUP", 0).await;
+            let load = rig.put(0, "DVAL", EpicsValue::Double(20.0));
+            called_back(rig.refused(refusal, load).await).await;
+            rig.ended_refused(0);
+            rig.enable(refusal);
+            for (field, want) in [
+                ("OFF", 0.0),
+                ("HLM", 100.0),
+                ("LLM", -100.0),
+                ("VAL", 0.0),
+                ("DVAL", 0.0),
+                ("RBV", 0.0),
+            ] {
+                assert_eq!(rig.double(0, field), want, "{name}: {field} {refusal:?}");
+            }
+            called_back(rig.put(0, "SET", EpicsValue::Short(0)).await).await;
+            rig.sent(0, &[]).await;
+            let put = rig.go(0, 5.0).await;
+            rig.sent(0, &["move 5"]).await;
+            rig.axes[0].arrive(0.0);
+            called_back(put).await;
+            rig.back_to_zero().await;
         }
-        rig.port.set_enable(-1, true).unwrap();
-        called_back(rig.put(0, "SET", EpicsValue::Short(0)).await).await;
-        rig.sent(0, &[]).await;
-        let _put = rig.go(0, 5.0).await;
-        rig.sent(0, &["move 5"]).await;
+    }
+}
+
+/// What a refused position takes back is its own: an offset put since stays,
+/// and a target put since, in a frame that never was, does not go out.
+#[epics_base_rs::epics_test]
+async fn a_refused_position_takes_back_what_it_changed() {
+    for (name, foff) in [("DPBACKVAR", "Variable"), ("DPBACKFRZ", "Frozen")] {
+        let rig = Rig::new(name, &format!(r#"field(FOFF, "{foff}")"#)).await;
+        let put = |field, value| rig.put_during(0, field, value);
+        let stands = |refusal, want: [f64; 3]| {
+            let got = ["OFF", "DVAL", "VAL"].map(|field| rig.double(0, field));
+            assert_eq!(got, want, "{name} {refusal:?}");
+        };
+        for refusal in REFUSALS.into_iter().filter(|r| r.queued) {
+            put("SET", EpicsValue::Short(1)).await;
+            rig.until(0, "STUP", 0).await;
+            let offset_since = async {
+                put("DVAL", EpicsValue::Double(20.0)).await;
+                put("OFF", EpicsValue::Double(5.0)).await;
+            };
+            rig.refused(refusal, offset_since).await;
+            rig.until(0, "SEVR", INVALID).await;
+            stands(refusal, [5.0, 0.0, 5.0]);
+            rig.enable(refusal);
+            put("OFF", EpicsValue::Double(0.0)).await;
+            rig.nudge(0).await;
+            rig.axes[0].0.lock().unwrap().position = 0.0;
+            rig.polled().await;
+
+            let target_since = async {
+                put("DVAL", EpicsValue::Double(20.0)).await;
+                put("SET", EpicsValue::Short(0)).await;
+                put("DVAL", EpicsValue::Double(30.0)).await;
+            };
+            rig.refused(refusal, target_since).await;
+            rig.until(0, "DMOV", 1).await;
+            rig.until(0, "SEVR", INVALID).await;
+            rig.enable(refusal);
+            rig.nudge(0).await;
+            rig.sent(0, &[]).await;
+            assert_eq!(rig.double(0, "OFF"), 0.0);
+            rig.back_to_zero().await;
+        }
     }
 }
 
@@ -519,21 +755,186 @@ async fn a_status_request_refused_in_a_pause_leaves_the_target_it_holds() {
 #[epics_base_rs::epics_test]
 async fn a_refused_stop_leaves_the_motion_under_way() {
     let rig = Rig::new("DPSTOP", "").await;
-    let put = rig.go(0, 50.0).await;
-    rig.sent(0, &["move 50"]).await;
-    rig.until(0, "MOVN", 1).await;
-    rig.port.set_enable(-1, false).unwrap();
-    rig.stop(0).await;
-    assert_eq!(rig.short(0, "DMOV"), 0);
-    assert_eq!(rig.short(0, "MOVN"), 1);
-    rig.port.set_enable(-1, true).unwrap();
-    rig.polled().await;
-    rig.sent(0, &["move 50"]).await;
-    rig.stop(0).await;
-    rig.sent(0, &["move 50", "stop"]).await;
-    called_back(put).await;
-    rig.until(0, "DMOV", 1).await;
-    assert_eq!(rig.short(0, "MIP"), 0);
+    for refusal in REFUSALS {
+        let mut dmov = rig.dmov_posts();
+        let put = rig.go(0, 50.0).await;
+        rig.sent(0, &["move 50"]).await;
+        rig.until(0, "MOVN", 1).await;
+        rig.refused(refusal, rig.stop(0)).await;
+        rig.until(0, "SEVR", INVALID).await;
+        assert_eq!(rig.short(0, "DMOV"), 0, "{refusal:?}");
+        assert_eq!(rig.short(0, "MOVN"), 1);
+        rig.enable(refusal);
+        rig.polled().await;
+        rig.sent(0, &["move 50"]).await;
+        rig.stop(0).await;
+        rig.sent(0, &["move 50", "stop"]).await;
+        called_back(put).await;
+        rig.until(0, "DMOV", 1).await;
+        assert_eq!(rig.short(0, "MIP"), 0);
+        assert_eq!(
+            drain(&mut dmov),
+            [0, 1].map(EpicsValue::Short),
+            "{refusal:?}"
+        );
+        rig.axes[0].0.lock().unwrap().sent.clear();
+    }
+}
+
+/// A refused setting was no move's: with none, one running or one paused, that
+/// is as it was. A move or a STOP refused along with it ends as by itself, and
+/// the first command after the enable goes out.
+#[epics_base_rs::epics_test]
+async fn a_refusal_is_of_its_own_commands() {
+    let rig = Rig::new("DPOWN", "").await;
+    let state = || ["DMOV", "MOVN", "MIP", "MISS"].map(|field| rig.short(0, field));
+    let settings = || async {
+        rig.put_during(0, "CNEN", EpicsValue::Short(1)).await;
+        rig.put_during(0, "DHLM", EpicsValue::Double(70.0)).await;
+        rig.put_during(0, "PCOF", EpicsValue::Double(0.5)).await;
+    };
+    let gain_goes = |refusal, sent: Vec<&'static str>| {
+        let rig = &rig;
+        async move {
+            rig.enable(refusal);
+            rig.put_during(0, "PCOF", EpicsValue::Double(0.25)).await;
+            rig.sent(0, &[&sent[..], &["gain 0.25"]].concat()).await;
+        }
+    };
+    let clear = || rig.axes[0].0.lock().unwrap().sent.clear();
+    for refusal in REFUSALS {
+        for (moves, spmg) in [(false, 3), (true, 3), (true, 1)] {
+            let mut sent = Vec::new();
+            let mut put = None;
+            if moves {
+                put = Some(rig.go(0, 50.0).await);
+                rig.until(0, "MOVN", 1).await;
+                sent.push("move 50");
+            }
+            if spmg == 1 {
+                rig.put_during(0, "SPMG", EpicsValue::Enum(spmg)).await;
+                rig.until(0, "MOVN", 0).await;
+                rig.polled().await;
+                sent.push("stop");
+            }
+            let before = state();
+            assert_eq!(before[0], i16::from(!moves));
+            rig.refused(refusal, settings()).await;
+            rig.polled().await;
+            assert_eq!(state(), before, "{refusal:?}");
+            gain_goes(refusal, sent).await;
+            clear();
+
+            let with_setting = async {
+                settings().await;
+                match (moves, spmg) {
+                    (false, _) => rig.put_during(0, "VAL", EpicsValue::Double(50.0)).await,
+                    (true, 3) => rig.stop(0).await,
+                    _ => rig.put_during(0, "SPMG", EpicsValue::Enum(3)).await,
+                }
+            };
+            rig.refused(refusal, with_setting).await;
+            rig.until(0, "SEVR", INVALID).await;
+            if (moves, spmg) == (true, 3) {
+                // The axis goes on under the STOP it never got, as in C.
+                assert_eq!(state(), [0, 1, 0x200, 0], "{refusal:?}");
+                gain_goes(refusal, Vec::new()).await;
+                rig.axes[0].arrive(0.0);
+            } else {
+                rig.ended_refused(0);
+                assert_eq!(rig.short(0, "MISS"), 1, "{refusal:?}");
+                assert_eq!(rig.double(0, "VAL"), 50.0);
+                gain_goes(refusal, Vec::new()).await;
+            }
+            if let Some(put) = put {
+                called_back(put).await;
+            }
+            rig.until(0, "DMOV", 1).await;
+            rig.nudge(0).await;
+            rig.back_to_zero().await;
+        }
+    }
+}
+
+/// The alarm of a refusal is of the command, so neither a status nor a setting
+/// the queue takes clears it: a STOP refused in a motion shows until one goes
+/// out or the axis comes to rest, a move until the next one.
+#[epics_base_rs::epics_test]
+async fn the_alarm_of_a_refusal_outlives_the_status_posts() {
+    let rig = Rig::new("DPALARM", "").await;
+    let gain = || rig.put_during(0, "PCOF", EpicsValue::Double(0.5));
+    for refusal in REFUSALS {
+        let shows = || assert_eq!(rig.alarm(), [COMM, INVALID], "{refusal:?}");
+        for second_stop in [false, true] {
+            let put = rig.go(0, 50.0).await;
+            rig.until(0, "MOVN", 1).await;
+            rig.refused(refusal, rig.stop(0)).await;
+            rig.until(0, "SEVR", INVALID).await;
+            rig.nudge(0).await;
+            shows();
+            rig.enable(refusal);
+            gain().await;
+            rig.nudge(0).await;
+            shows();
+            if second_stop {
+                let release = rig.hold().await;
+                rig.stop(0).await;
+                assert_eq!(rig.alarm(), [0, 0], "{refusal:?}");
+                assert_eq!(rig.short(0, "MOVN"), 1);
+                drop(release);
+            } else {
+                rig.axes[0].arrive(0.0);
+            }
+            called_back(put).await;
+            rig.until(0, "DMOV", 1).await;
+            assert_eq!(rig.alarm(), [0, 0], "{refusal:?}");
+            rig.back_to_zero().await;
+        }
+
+        called_back(rig.refused(refusal, rig.go(0, 50.0)).await).await;
+        rig.until(0, "SEVR", INVALID).await;
+        rig.nudge(0).await;
+        shows();
+        rig.enable(refusal);
+        gain().await;
+        rig.nudge(0).await;
+        shows();
+        let put = rig.go(0, 60.0).await;
+        rig.until(0, "MOVN", 1).await;
+        assert_eq!(rig.alarm(), [0, 0], "{refusal:?}");
+        rig.axes[0].arrive(0.0);
+        called_back(put).await;
+        rig.back_to_zero().await;
+    }
+}
+
+/// An axis at rest has nothing to stop, so a refused STOP does there what one
+/// sent does: it gives up what a Pause holds and leaves the next put free.
+#[epics_base_rs::epics_test]
+async fn a_stop_refused_at_rest_holds_nothing_up() {
+    let rig = Rig::new("DPSTOPREST", "").await;
+    for refusal in REFUSALS {
+        rig.refused(refusal, rig.stop(0)).await;
+        rig.until(0, "SEVR", INVALID).await;
+        rig.ended_refused(0);
+        rig.enable(refusal);
+        let paused = rig.go(0, 50.0).await;
+        rig.sent(0, &["move 50"]).await;
+        rig.until(0, "MOVN", 1).await;
+        rig.put_during(0, "SPMG", EpicsValue::Enum(1)).await;
+        rig.until(0, "MOVN", 0).await;
+        rig.polled().await;
+        assert_eq!(rig.short(0, "DMOV"), 0);
+        rig.refused(refusal, rig.stop(0)).await;
+        called_back(paused).await;
+        rig.until(0, "SEVR", INVALID).await;
+        rig.ended_refused(0);
+        rig.enable(refusal);
+        rig.put_during(0, "SPMG", EpicsValue::Enum(3)).await;
+        rig.nudge(0).await;
+        rig.sent(0, &["move 50", "stop"]).await;
+        rig.back_to_zero().await;
+    }
 }
 
 #[epics_base_rs::epics_test]

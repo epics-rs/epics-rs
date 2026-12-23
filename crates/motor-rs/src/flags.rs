@@ -505,6 +505,17 @@ impl MotorCommand {
         self.is_move() && !matches!(self, Self::JogVelocity { .. })
     }
 
+    /// A command whose answer the record waits for. A put that `special()`
+    /// answers waits for none.
+    pub(crate) fn is_awaited(&self) -> bool {
+        self.acts_on_axis() || matches!(self, Self::Poll)
+    }
+
+    /// A command whose refusal leaves the axis other than it was told to be.
+    pub(crate) fn acts_on_axis(&self) -> bool {
+        self.is_move() || matches!(self, Self::Stop { .. })
+    }
+
     /// Whether this command closes its C transaction: every INIT_MSG ..
     /// SEND_MSG in motorRecord.cc, and each of motordevCom.cc's init
     /// transactions (:326-376), carries one such command, after the speed

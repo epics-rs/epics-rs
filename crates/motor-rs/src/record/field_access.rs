@@ -251,6 +251,10 @@ pub(crate) fn motor_put_field(
                         return Err(refused(name, "offset is not finite"));
                     }
                     rec.pos.off = v;
+                    for load in &mut rec.internal.loads {
+                        load.val += v - load.off;
+                        load.off = v;
+                    }
                     // Recalculate user coords from dial
                     rec.pos.val = coordinate::dial_to_user(rec.pos.dval, rec.conv.dir, rec.pos.off);
                     rec.pos.rbv = coordinate::dial_to_user(rec.pos.drbv, rec.conv.dir, rec.pos.off);
@@ -287,6 +291,7 @@ pub(crate) fn motor_put_field(
                             return Err(refused(name, "offset is not finite"));
                         };
                         rec.pos.off = off;
+                        rec.reframe_loads(dir, None);
                         rec.mark(m::OFF);
                     }
                     rec.conv.dir = dir;

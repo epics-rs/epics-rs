@@ -81,15 +81,6 @@ impl MotorRecord {
         if self.ls_error_update(effects) {
             return BlockExit::ProcessExit;
         }
-        if self.internal.refused
-            && !self.stat.mip.intersects(
-                MipFlags::STOP | MipFlags::JOG_STOP | MipFlags::DELAY_REQ | MipFlags::DELAY_ACK,
-            )
-            && (!self.stat.mip.is_empty() || self.stat.dmov == 0)
-        {
-            self.end_refused();
-            return BlockExit::DoWork;
-        }
         // C 1382-1402. C jumps to do_work with pp still TRUE on a replay, so
         // the replayed move's end runs postProcess: an extra backlash leg, or
         // no maybeRetry. That defect is not copied.
@@ -199,6 +190,7 @@ impl MotorRecord {
         // pp is not touched: only a completion's pp pass consumes it.
         self.internal.backlash_pending = false;
         self.internal.queued_motion = None;
+        self.internal.refusal_stands = false;
         // No blanket button clear here: C clears the buttons only at
         // specific sites — the stop/pause pass while moving (1893/1900),
         // a controller that stops a jog on its own (1357-1364, 9c8a8e8c),
@@ -338,34 +330,6 @@ impl MotorRecord {
             self.finalize_motion();
         }
         BlockExit::DoWork
-    }
-
-    /// The port's queue refused the leg MIP names, so the axis is not going
-    /// to make it: the motion ends where the axis rests, with no retry and no
-    /// further leg. A move keeps its target, as at maybeRetry's give-up
-    /// (motorRecord.cc:1059-1073); anything else takes the readback, as in
-    /// postProcess (827-849). The buttons are released, or a held jog would
-    /// start again by itself. A target written meanwhile is do_work's.
-    fn end_refused(&mut self) {
-        const TARGETED: MipFlags = MipFlags::MOVE
-            .union(MipFlags::MOVE_BL)
-            .union(MipFlags::RETRY)
-            .union(MipFlags::JOG_BL1)
-            .union(MipFlags::JOG_BL2);
-        if self.stat.mip.intersects(TARGETED) {
-            if (self.pos.dval - self.pos.drbv).abs() >= self.retry.rdbd {
-                self.retry.miss = 1;
-                self.mark(m::MISS);
-            }
-        } else if self.pos.val == self.internal.lval {
-            self.sync_positions();
-            self.mark(m::DIFF | m::RDIF);
-        }
-        self.internal.pp = 0;
-        self.clear_buttons();
-        self.stat.mip = MipFlags::empty();
-        self.mark(m::MIP);
-        self.finalize_motion();
     }
 
     /// C "Do another update after LS error" (motorRecord.cc:1367-1380): a

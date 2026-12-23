@@ -3251,7 +3251,8 @@ pub(crate) fn build_trans_flow(
 /// devMotorAsyn's line for each of `commands` that asynManager would not
 /// queue for `refusal`: `build_trans`'s (devMotorAsyn.c:641-648), or
 /// init_controller's for its SyncIO writes.
-pub(crate) fn refuse_queue(trace: &MotorTrace, commands: &[MotorCommand], refusal: &str) {
+pub(crate) fn refuse_queue(trace: &MotorTrace, commands: &[MotorCommand], refusal: &AsynError) {
+    let refusal = refusal.message_display();
     for command in commands {
         let function = driver_reason(trace, command).unwrap_or(0);
         if MotorAsynMessage::of(command).is_none() {
@@ -3979,42 +3980,14 @@ pub fn refuse_commands(trace: &MotorTrace, missing: MissingAxis, commands: &[Mot
 }
 
 /// The commands of `batch` from `at` on, refused by their port's queue with
-/// `e`: C `build_trans`'s line for each (devMotorAsyn.c:641-647), and the
-/// record ends the motion they were for.
-///
-/// C defect, not copied: `build_trans` has counted the move and the record
-/// has cleared DMOV by then, so C's record waits for a callback that never
-/// comes.
+/// `e`, for the record to end what they were to begin.
 fn refuse_queued(records: &AxisSubscribers, batch: &CommandBatch, at: usize, e: &AsynError) {
     let Some(record) = batch.record else {
         return;
     };
-    let trace = &batch.trace;
-    let (mut refused, mut moves) = (false, 0);
-    for command in &batch.commands[at..] {
-        match command {
-            MotorCommand::MoveDirection { .. } => {}
-            MotorCommand::InitEncoderRatio { .. } | MotorCommand::InitPosition { .. } => {
-                dev_motor_asyn_reply(trace, command, 0, Some(&e.message_display()));
-            }
-            _ => {
-                trace.print(
-                    TraceMask::ERROR,
-                    trace.update_status_reason(),
-                    format_args!(
-                        "devMotorAsyn::build_trans: {} error calling queueRequest, {}\n",
-                        trace.record(),
-                        e.message_display()
-                    ),
-                );
-                refused = true;
-                moves += u32::from(command.is_move());
-            }
-        }
-    }
-    if refused {
-        records.refused(record, moves);
-    }
+    let commands = &batch.commands[at..];
+    refuse_queue(&batch.trace, commands, e);
+    records.refused(record, commands);
 }
 
 /// devMotorAsyn's own line for a finished `cmd`: `init_controller`'s report
@@ -4481,7 +4454,8 @@ mod tests {
             state.lock().unwrap().move_queued();
             poll_loop.axes[0].execute(0, &batch, &controller_poll, Instant::now());
             assert_eq!(reads.take().len(), 1);
-            assert_eq!(state.lock().unwrap().take_refused(), !enabled);
+            let refused = state.lock().unwrap().take_refused();
+            assert_eq!(refused.expect("no move is pending").is_empty(), enabled);
         }
     }
 

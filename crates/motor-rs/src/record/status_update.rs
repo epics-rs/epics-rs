@@ -25,7 +25,7 @@ impl MotorRecord {
         let (cdir, delay_id, update, refused) = self.device_state.as_ref().and_then(|state| {
             let mut ds = state.lock().ok()?;
             let update = ds.update_values();
-            let refused = update.is_some() && ds.take_refused();
+            let refused = update.as_ref().and_then(|_| ds.take_refused());
             Some((
                 ds.driver_cdir.take(),
                 ds.expired_delay_id.take(),
@@ -33,7 +33,10 @@ impl MotorRecord {
                 refused,
             ))
         })?;
-        self.internal.refused = refused;
+        if refused.as_ref().is_some_and(Vec::is_empty) {
+            self.internal.loads.clear();
+        }
+        self.internal.refused = refused.unwrap_or_default();
         if let Some(cdir) = cdir {
             self.stat.cdir = i16::from(cdir);
         }
@@ -67,11 +70,13 @@ impl MotorRecord {
         });
 
         let commands = self.transaction(effects.commands.clone(), true);
-        self.internal.port_refused = commands == Err(BuildError::Queue);
-        if self.internal.port_refused {
-            self.end_port_refused(&effects.commands);
-            // A target nothing was sent for does not start by itself either.
-            self.save_lasts();
+        if commands == Err(BuildError::Queue) {
+            if self.end_refused(&effects.commands) {
+                self.give_up_waiting_target();
+            }
+            self.internal.refused.extend_from_slice(&effects.commands);
+        } else if commands.is_ok() && effects.commands.iter().any(MotorCommand::acts_on_axis) {
+            self.internal.refusal_stands = false;
         }
         DeviceActions {
             commands: commands.unwrap_or_default(),
@@ -80,10 +85,11 @@ impl MotorRecord {
         }
     }
 
-    /// The port refused `commands`, so no callback of theirs will end what
-    /// they were to begin. C leaves such a record with DMOV FALSE for good.
-    /// An axis in motion ends it by coming to rest.
-    fn end_port_refused(&mut self, commands: &[MotorCommand]) {
+    /// The port's queue refused `commands`, so no callback of theirs will end
+    /// what they were to begin. C leaves such a record with DMOV FALSE for
+    /// good. Whether the record is done here: an axis in motion ends it by
+    /// coming to rest.
+    pub(super) fn end_refused(&mut self, commands: &[MotorCommand]) -> bool {
         let refused = |test: fn(&MotorCommand) -> bool| commands.iter().any(test);
         let asked = refused(|c| matches!(c, MotorCommand::Poll));
         if asked && self.stat.stup == 2 {
@@ -91,7 +97,7 @@ impl MotorRecord {
             self.mark(m::STUP);
         }
         if refused(|c| matches!(c, MotorCommand::SetPosition { .. })) {
-            self.undo_load_pos();
+            self.undo_loads(commands);
         }
         if refused(|c| matches!(c, MotorCommand::Stop { .. })) {
             self.drop_button_behind_stop();
@@ -102,9 +108,15 @@ impl MotorRecord {
         let waits = asked
             && self.stat.dmov == 0
             && (mip.is_empty() && self.internal.pp != 0 || mip.contains(MipFlags::DELAY_ACK));
-        if self.stat.movn == 0 && (waits || refused(MotorCommand::starts_motion)) {
+        let ends = self.stat.movn == 0 && (waits || refused(MotorCommand::starts_motion));
+        if ends {
             self.end_where_the_axis_rests();
         }
+        // After the end, which clears it.
+        if refused(MotorCommand::acts_on_axis) {
+            self.internal.refusal_stands = true;
+        }
+        ends
     }
 
     /// A move keeps its target, as where maybeRetry gives up (motorRecord.cc:
@@ -116,12 +128,9 @@ impl MotorRecord {
             .union(MipFlags::RETRY)
             .union(MipFlags::JOG_BL1)
             .union(MipFlags::JOG_BL2);
-        if self.stat.mip.intersects(TARGETED) || self.pos.val != self.internal.lval {
-            if (self.pos.dval - self.pos.drbv).abs() >= self.retry.rdbd {
-                self.retry.miss = 1;
-                self.mark(m::MISS);
-            }
-        } else {
+        if self.stat.mip.intersects(TARGETED) {
+            self.mark_missed_target();
+        } else if self.pos.val == self.internal.lval {
             self.take_readback();
         }
         self.internal.pp = 0;
@@ -129,6 +138,13 @@ impl MotorRecord {
         self.stat.mip = MipFlags::empty();
         self.mark(m::MIP);
         self.finalize_motion();
+    }
+
+    pub(super) fn mark_missed_target(&mut self) {
+        if (self.pos.dval - self.pos.drbv).abs() >= self.retry.rdbd {
+            self.retry.miss = 1;
+            self.mark(m::MISS);
+        }
     }
 
     /// Update readback positions from driver status. The runtime poll path

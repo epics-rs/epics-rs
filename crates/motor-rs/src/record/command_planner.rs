@@ -137,16 +137,7 @@ impl MotorRecord {
             }
             return;
         }
-        // C 2294-2305: the collection does not know which field moved
-        // DVAL, so VAL and RVAL are re-derived from it.
-        self.pos.val = coordinate::dial_to_user(self.pos.dval, self.conv.dir, self.pos.off);
-        self.mark_val_collected();
-        if self.conv.mres != 0.0 {
-            self.pos.rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
-        }
-        if self.pos.rval != self.internal.lrvl {
-            self.mark(m::RVAL);
-        }
+        self.derive_from_dval();
         // C too_small (2309-2348): a RETRY dispatch is too small when the
         // remaining error is under RDBD in steps (2329-2330); a plain
         // dispatch when under one motor step or inside the open SPDB
@@ -1085,6 +1076,10 @@ impl MotorRecord {
             }
             off
         };
+        let last = self.internal.loads.last();
+        let dval = last.map_or(self.pos.drbv, |load| load.position * self.conv.mres);
+        let off = self.pos.off;
+        let val = self.pos.val;
         self.internal.ldvl = self.pos.dval;
         self.internal.lval = self.pos.val;
         if self.conv.mres != 0.0 {
@@ -1095,7 +1090,6 @@ impl MotorRecord {
             self.pos.rval = rval;
         }
         self.internal.lrvl = self.pos.rval;
-        self.internal.off_before_load = self.pos.off;
         if let Some(off) = variable_off {
             // C 3792-3800: adjust the offset to keep VAL and retranslate
             // the user limits.
@@ -1118,19 +1112,78 @@ impl MotorRecord {
         self.stat.mip = MipFlags::LOAD_P;
         self.mark(m::MIP);
         self.set_dmov(false);
-        effects.commands.push(MotorCommand::SetPosition {
-            position: self.raw_position(self.pos.dval),
-        });
+        let position = self.raw_position(self.pos.dval);
+        if self.device_state.is_some() {
+            self.internal.loads.push(PositionLoad {
+                position,
+                dval,
+                off,
+                val,
+            });
+        }
+        effects
+            .commands
+            .push(MotorCommand::SetPosition { position });
         // C sends GET_INFO after LOAD_POS (motorRecord.cc:3814-3816).
         effects.commands.push(MotorCommand::Poll);
     }
 
-    /// The controller never got the position load_pos redefined: OFF is what
-    /// it was, and the drive fields take the readback once the axis rests. C
-    /// keeps the new OFF, and every later move goes to the wrong dial position.
-    pub(super) fn undo_load_pos(&mut self) {
-        self.pos.off = self.internal.off_before_load;
-        self.mark(m::OFF);
+    /// A put that turns the axis (`dir`) or gives its place another user value
+    /// (`val`) does so for the place a refused load goes back to as well.
+    pub(super) fn reframe_loads(&mut self, dir: MotorDir, val: Option<f64>) {
+        let closed_loop = self.closed_loop_dol_collection();
+        for load in &mut self.internal.loads {
+            let dial = if closed_loop {
+                coordinate::user_to_dial(load.val, self.conv.dir, load.off)
+            } else {
+                load.dval
+            };
+            let user = coordinate::dial_to_user(dial, self.conv.dir, load.off);
+            load.off = val.unwrap_or(user) - dir.sign() * dial;
+            load.val = val.unwrap_or(load.val);
+        }
+    }
+
+    /// The controller never got the positions of `refused`: OFF and the drive
+    /// fields are what they were, and a target written since, in a frame that
+    /// never was, is given up. C keeps the new OFF, and every later move goes
+    /// to the wrong dial position.
+    pub(super) fn undo_loads(&mut self, refused: &[MotorCommand]) {
+        let (mut newest, mut oldest) = (None, None);
+        for command in refused.iter().rev() {
+            let MotorCommand::SetPosition { position } = command else {
+                continue;
+            };
+            // One the controller has got since is where it stands.
+            let Some(load) = self.internal.loads.pop_if(|l| l.position == *position) else {
+                break;
+            };
+            newest.get_or_insert(load.val);
+            oldest = Some(load);
+        }
+        if let (Some(tried), Some(load)) = (newest, oldest) {
+            if self.pos.off != load.off {
+                self.pos.off = load.off;
+                self.mark(m::OFF);
+            }
+            let val = self.pos.val;
+            let closed_loop = self.closed_loop_dol_collection();
+            // The value DOL gave for one is no new target, one given since is.
+            let given_since = closed_loop && val != self.internal.lval;
+            if closed_loop {
+                self.pos.val = tried;
+                self.pos.dval = coordinate::user_to_dial(tried, self.conv.dir, load.off);
+            } else {
+                self.pos.val = coordinate::dial_to_user(load.dval, self.conv.dir, load.off);
+                self.pos.dval = load.dval;
+            }
+            self.pos.rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
+            self.mark(m::DVAL | m::VAL | m::RVAL);
+            self.save_lasts();
+            if given_since {
+                self.pos.val = val;
+            }
+        }
         self.set_userlimits();
         self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
         self.mark(m::RBV);
@@ -1251,6 +1304,37 @@ impl MotorRecord {
         false
     }
 
+    /// C 2294-2305: the collection does not know which field moved DVAL, so
+    /// VAL and RVAL are re-derived from it.
+    fn derive_from_dval(&mut self) {
+        self.pos.val = coordinate::dial_to_user(self.pos.dval, self.conv.dir, self.pos.off);
+        self.mark_val_collected();
+        if self.conv.mres != 0.0 {
+            self.pos.rval = coordinate::to_long((self.pos.dval / self.conv.mres).round());
+        }
+        if self.pos.rval != self.internal.lrvl {
+            self.mark(m::RVAL);
+        }
+    }
+
+    /// A target nothing was sent for, in whichever field, does not start by
+    /// itself once the port is enabled.
+    pub(super) fn give_up_waiting_target(&mut self) {
+        if !self.closed_loop_dol_collection() {
+            self.collect_relative_and_raw();
+        }
+        let given = self.pos.val != self.internal.lval;
+        if given && self.collect_val() {
+            return;
+        }
+        if given || self.pos.dval != self.internal.ldvl {
+            self.mark(m::DVAL);
+            self.derive_from_dval();
+            self.mark_missed_target();
+            self.save_lasts();
+        }
+    }
+
     /// C SET + FOFF=Variable VAL collection (motorRecord.cc:2206-2227):
     /// redefine VAL to `new_val` by adjusting the offset (DVAL
     /// untouched), retranslate the user limits and RBV, sync LVAL, and
@@ -1272,6 +1356,7 @@ impl MotorRecord {
                 self.pos.dval = dval;
                 self.pos.rval = rval;
                 self.pos.off = off;
+                self.reframe_loads(self.conv.dir, Some(new_val));
                 self.set_userlimits();
                 self.pos.rbv = coordinate::dial_to_user(self.pos.drbv, self.conv.dir, self.pos.off);
                 self.internal.lval = self.pos.val;
@@ -1442,6 +1527,7 @@ impl MotorRecord {
         // process_exit 1498-1502); consumed here so it never outlives
         // the pass that carried the callback.
         let stup_ack = std::mem::take(&mut self.internal.stup_ack);
+        let refused = self.internal.refused.clone();
 
         // C process() 1276-1293: what update_values read, or a settle
         // delay's ACK, makes this a CALLBACK_DATA pass whether or not a
@@ -1458,7 +1544,8 @@ impl MotorRecord {
                 // lives in check_completion's still-moving path, which
                 // C also runs: the gate only covers the stopped case),
                 // and the next poll evaluates completion.
-                if stup_ack && self.stat.movn == 0 {
+                let ended = self.end_refused(&refused);
+                if ended || stup_ack && self.stat.movn == 0 {
                     let mut effects = ProcessEffects::default();
                     self.recompute_lvio_during_motion();
                     self.callback_do_work(&mut effects);
@@ -1471,6 +1558,7 @@ impl MotorRecord {
                 // (C 1299, 1416).
                 if let Some(status) = self.delay_update.take() {
                     self.process_motor_info(&status);
+                    self.end_refused(&refused);
                 }
                 // C callbackFunc (motorRecord.cc:460-480): the delay
                 // watchdog may have been rescinded between arming and

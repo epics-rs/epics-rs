@@ -25,6 +25,11 @@ const SIM_MOTORS: &str = r#"
 record(motor, "H:p1") { field(DTYP, "asynMotor") field(OUT, "@asyn(HRSIM_p1,0)") field(MRES, "1") field(VELO, "1000000") field(ACCL, "0.01") field(DHLM, "1500000") field(DLLM, "10000") }
 record(motor, "H:p2") { field(DTYP, "asynMotor") field(OUT, "@asyn(HRSIM_p2,0)") field(MRES, "1") field(VELO, "1000000") field(ACCL, "0.01") field(DHLM, "1500000") field(DLLM, "10000") }
 "#;
+const SETTLE: &str = r#"
+record(motor, "H:p1") { field(FLNK, "H:settle") }
+record(seq, "H:settle") { field(DLY1, "1") field(DOL1, "H:p1.VAL") field(LNK1, "H:settled PP") }
+record(ao, "H:settled") { field(PREC, "6") }
+"#;
 
 async fn f64_of(ioc: &PvDatabase, pv: &str) -> f64 {
     ioc.get_pv(pv).unwrap().to_f64().unwrap()
@@ -59,6 +64,11 @@ async fn boot() -> (Arc<PvDatabase>, ScanOwner) {
 /// [`boot`] with the motors on simulated axes, at the same positions, so a
 /// move ends and its put completes.
 async fn boot_sim() -> (Arc<PvDatabase>, ScanOwner) {
+    boot_sim_with("").await
+}
+
+/// [`boot_sim`] with `records` loaded after the motors.
+async fn boot_sim_with(records: &str) -> (Arc<PvDatabase>, ScanOwner) {
     use motor_rs::builder::{AxisSetup, MotorBuilder};
     use std::sync::Mutex;
     for m in ["p1", "p2"] {
@@ -90,6 +100,8 @@ async fn boot_sim() -> (Arc<PvDatabase>, ScanOwner) {
             motor_rs::devices::device_support_factory(),
         )
         .db_string(SIM_MOTORS, &macros())
+        .unwrap()
+        .db_string(records, &macros())
         .unwrap();
     boot_on(builder, |_| {}).await
 }
@@ -441,6 +453,31 @@ async fn a_move_put_just_after_an_operator_ack_is_taken() {
     put_process(&ioc, "H:HR1_ModeBO", 1.0).await;
     put_process(&ioc, "H:HR1_OperAckBO", 1.0).await;
     moves_on_the_next_put(&ioc).await;
+}
+
+/// A move is Done though its put completes after the motors read done, here
+/// behind a phi1 forward link that settles for a second. updateRdbk read the
+/// completion in its entry only and stayed Busy for good (C defect).
+#[epics_base_rs::epics_test]
+async fn a_move_completing_after_dmov_is_done() {
+    if own_process::rerun_with_env::<&str>(&[]) {
+        return;
+    }
+    let (ioc, _scan) = boot_sim_with(SETTLE).await;
+    let db = PvDatabase::clone(&ioc);
+    idle(&db, "H:HR1_OperAckBO", "H:HR1_SeqMsg1SI").await;
+    put_process(&ioc, "H:HR1_ModeBO", 1.0).await;
+    let mut moving = DbSubscription::subscribe(&db, "H:HR1_Moving")
+        .await
+        .unwrap();
+    put_process(&ioc, "H:HR1_Theta1AO", 20.0).await;
+    shows(&mut moving, 1.0).await;
+    shows(&mut moving, 0.0).await;
+    let (settled, want) = (f64_of(&ioc, "H:settled").await, desired(&ioc, 20.0).await);
+    assert!(
+        (settled - want).abs() < 1e-4,
+        "Done before the put completed: {settled}, want {want}"
+    );
 }
 
 /// Put theta1 30 a client's reaction later, and find phi1 driven there and

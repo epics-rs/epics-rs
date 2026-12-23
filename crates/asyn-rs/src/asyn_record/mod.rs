@@ -24,7 +24,7 @@ pub use crate::registry::{
 };
 
 use epics_base_rs::server::record::{RecordFields, record_impl};
-use io_intr::{IoIntrBinding, IoIntrSample, IoIntrScan, RegisterRefusal};
+use io_intr::{CycleStart, IoIntrBinding, IoIntrSample, IoIntrScan, RegisterRefusal, Slot};
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
@@ -828,6 +828,7 @@ fn read_head(buf: &[u8], count: i32, cap: i32) -> Vec<u8> {
 
 impl Default for AsynRecord {
     fn default() -> Self {
+        let io_intr = Arc::new(IoIntrScan::new());
         Self {
             port: String::new(),
             addr: 0,
@@ -918,7 +919,7 @@ impl Default for AsynRecord {
             band: RecordBand::default(),
             special_lane: CallbackCell::new(SpecialLane::default()),
             special_cells: Vec::new(),
-            process_job: Arc::default(),
+            process_job: Arc::new(ProcessJob::new(io_intr.slot().clone())),
             process_cell: None,
             io_pending: false,
             status_dirty: Arc::new(AtomicBool::new(false)),
@@ -928,7 +929,7 @@ impl Default for AsynRecord {
             cancel_scan_owed: false,
             io_alarm: None,
             old_trace_file_id: TraceFile::Errlog.id(),
-            io_intr: Arc::new(IoIntrScan::new()),
+            io_intr,
             old: PvtOld::default(),
             post_marks: 0,
             post_cursor: 0,
@@ -950,13 +951,25 @@ impl Default for AsynRecord {
 /// `queueTimeoutCallbackProcess` read and write (asynRecord.c:808-832,
 /// :919-927). The record writes the plan in place before it queues; the port
 /// thread leaves the outcome for the completion re-entry.
-#[derive(Default)]
 struct ProcessJob {
     request: parking_lot::Mutex<ProcessRequest>,
     outcome: parking_lot::Mutex<Option<IoOutcome>>,
     /// The completion's `epicsCallback`, kept in the record's private structure
     /// as C keeps it in `asynRecPvt` (asynRecord.c:227); set at `add_record`.
     reentry: parking_lot::Mutex<Option<ProcessCallback>>,
+    /// The interrupt value that may land beside the transfer.
+    slot: Arc<Slot>,
+}
+
+impl ProcessJob {
+    fn new(slot: Arc<Slot>) -> Self {
+        Self {
+            request: Default::default(),
+            outcome: Default::default(),
+            reentry: Default::default(),
+            slot,
+        }
+    }
 }
 
 struct ProcessRequest {
@@ -983,6 +996,8 @@ impl CellBody for ProcessJob {
     /// C `asynCallbackProcess`'s `performIO` (asynRecord.c:819-827).
     fn process(&self, port: &mut dyn PortCalls) {
         let out = run_io_phases(&mut self.request.lock().plan, port);
+        // What landed before the read returned is the older value of the two.
+        self.slot.drop_value_if(|sample| out.read_field_of(sample));
         *self.outcome.lock() = Some(out);
     }
 
@@ -1206,6 +1221,16 @@ struct IoOutcome {
 }
 
 impl IoOutcome {
+    /// Whether the cycle's read wrote the field `sample` is for.
+    fn read_field_of(&self, sample: &IoIntrSample) -> bool {
+        match sample {
+            IoIntrSample::Octet(_) => self.tinp.is_some(),
+            IoIntrSample::Int32(_) => self.i32inp.is_some(),
+            IoIntrSample::UInt32(_) => self.ui32inp.is_some(),
+            IoIntrSample::Float64(_) => self.f64inp.is_some(),
+        }
+    }
+
     /// The outcome of a cycle C's `asynCallbackProcess` entered: the field
     /// writes it makes whatever the transfers then do.
     fn entered(plan: &IoPlan) -> Self {
@@ -4403,10 +4428,17 @@ impl AsynRecord {
                 Some(out)
             }
         };
-        if let Some(out) = out {
-            self.apply_io_outcome(out);
-        }
+        self.finish_transfer(out.unwrap_or_default());
         ProcessOutcome::complete()
+    }
+
+    /// The end of every cycle [`Slot::begin_cycle`] called a transfer: its
+    /// results, then the interrupt value newer than them, if one stands.
+    fn finish_transfer(&mut self, out: IoOutcome) {
+        self.apply_io_outcome(out);
+        if let Some(sample) = self.io_intr.slot().end_transfer() {
+            self.apply_io_intr_sample(sample);
+        }
     }
 
     /// The record's process request on `handle`'s port — made by
@@ -5060,20 +5092,9 @@ impl Record for AsynRecord {
         Ok(())
     }
 
-    /// C `process()` (asynRecord.c:324-372). The body is `Self::process_cycle`;
-    /// this wrapper is C's `done:` label (:369-371), whose `gotValue = 0` is the
-    /// invariant that keeps the interrupt cell honest:
-    ///
-    /// > **An interrupt sample MUST NOT outlive the process cycle it was visible
-    /// > to.** The only cycle that may leave it set is one that returns with
-    /// > `pact = TRUE` — C returns from *inside* the `stateIdle` arm (:349-351)
-    /// > and never reaches `done:`.
-    ///
-    /// Every other arm — the completion re-entry, the `stateNoDevice` refusal,
-    /// the interrupt-driven cycle itself, the inline `performIO`, a failed
-    /// `queueRequest` — falls into `done:` and clears the flag. Enforcing that
-    /// here, at the single exit, is what makes it hold by construction: no arm
-    /// of `process_cycle` can forget to discard a sample it did not consume.
+    /// C `process()` (asynRecord.c:324-372): `process_cycle`, then the
+    /// `monitor()` that every arm but the one returning with `pact = TRUE`
+    /// (:349-351) reaches.
     fn process(&mut self) -> CaResult<ProcessOutcome> {
         let outcome = self.process_cycle();
         let went_async = matches!(
@@ -5084,7 +5105,6 @@ impl Record for AsynRecord {
             )
         );
         if !went_async {
-            self.io_intr.clear_sample();
             self.mark_monitor();
         }
         outcome
@@ -5249,9 +5269,7 @@ impl AsynRecord {
         self.post_marks |= bits << HELD_POSTS;
     }
 
-    /// The body of C's `process()` — every arm of its `state` chain. The
-    /// `done:` epilogue that closes the interrupt-cell invariant lives in the
-    /// [`Record::process`] wrapper that calls this.
+    /// The body of C's `process()` — every arm of its `state` chain.
     fn process_cycle(&mut self) -> CaResult<ProcessOutcome> {
         // Completion re-entry of a blocking-port cycle: the port thread left
         // the outcome in the process request and fired the async-record
@@ -5261,7 +5279,7 @@ impl AsynRecord {
         // a completion never re-issues I/O.
         if std::mem::take(&mut self.io_pending) {
             let outcome = self.process_job.outcome.lock().take();
-            self.apply_io_outcome(outcome.unwrap_or_default());
+            self.finish_transfer(outcome.unwrap_or_default());
             return Ok(ProcessOutcome::complete());
         }
 
@@ -5287,8 +5305,8 @@ impl AsynRecord {
         // port to send it to.
         //
         // A record with no port therefore never even *looks* at the interrupt
-        // flag; whatever a driver pushed before the port went away is discarded
-        // by `done:` (the `process` wrapper above), not published. Placing the
+        // flag; what a driver pushed before the port went away was dropped with
+        // the registration ([`IoIntrScan::rebind`]), not published. Placing the
         // interrupt gate above this refusal — which the wave-9 d9xg9 merge did,
         // on a misreading of C's :340-341 as textually-above-means-first — let a
         // portless record publish a stale interrupt value with NO_ALARM and an
@@ -5323,9 +5341,13 @@ impl AsynRecord {
         // The gate sits below `reset_error` (C's :339 precedes it) and above the
         // dispatch, because C's `goto done` jumps past the `queueRequest` that
         // would have run `asynCallbackProcess` at all.
-        if let Some(sample) = self.io_intr.take_sample() {
-            self.apply_io_intr_sample(sample);
-            return Ok(ProcessOutcome::complete());
+        match self.io_intr.slot().begin_cycle() {
+            CycleStart::Deliver(sample) => {
+                self.apply_io_intr_sample(sample);
+                return Ok(ProcessOutcome::complete());
+            }
+            CycleStart::Nothing => return Ok(ProcessOutcome::complete()),
+            CycleStart::Transfer => {}
         }
 
         // C asynCallbackProcess (asynRecord.c:819-827) dispatches by priority: a
@@ -13842,7 +13864,7 @@ A.OEOS
     /// published.
     #[test]
     fn a_process_queue_timeout_reports_the_c_text_and_state_major() {
-        let job = ProcessJob::default();
+        let job = ProcessJob::new(IoIntrScan::new().slot().clone());
         job.unrun(Unrun::TimedOut);
         let out = job.outcome.lock().take().unwrap();
         assert_eq!(out.errs.as_deref(), Some("process queueRequest timeout"));
@@ -14799,13 +14821,11 @@ A.OEOS
         assert_eq!(rec.i32inp, 42, "the driver's read, not the interrupt value");
     }
 
-    /// R11-46. C's callback drops its value when the record has not processed the
-    /// previous one: "If gotValue is 1 then the record has not yet processed the
-    /// previous interrupt" — `if (pasynRecPvt->gotValue) return` (asynRecord.c:
-    /// 717-719,739-741,760-762,781-783). The FIRST unprocessed value is kept, not
-    /// the latest.
+    /// C keeps the first value the record has not processed (asynRecord.c:
+    /// 717-719,739-741,760-762,781-783) and so ends a burst on a stale one; the
+    /// record shows the last.
     #[test]
-    fn a_second_interrupt_before_the_record_processes_is_dropped() {
+    fn a_burst_before_the_record_processes_ends_on_its_last_value() {
         use crate::param::ParamValue;
 
         let (rt, _reads) = io_intr_port("r11_46_drop");
@@ -14835,9 +14855,8 @@ A.OEOS
         );
 
         rec.process().unwrap();
-        assert_eq!(rec.i32inp, 7, "C keeps the first unprocessed value");
+        assert_eq!(rec.i32inp, 9);
 
-        // The cell reopens once the record consumed it.
         fire_interrupt(
             &rt,
             0,

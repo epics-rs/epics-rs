@@ -20,6 +20,7 @@ use epics_base_rs::server::record::{
 use epics_base_rs::types::EpicsValue;
 use epics_base_rs::types::c_parse::{long_to_int, strtol_errno, strtoul_errno, ulong_to_uint};
 use epics_libcom_rs::cfmt::CFloat;
+use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 
 use crate::error::{AsynError, AsynResult, AsynStatus};
 use crate::interfaces::InterfaceType;
@@ -679,13 +680,23 @@ struct CachedInterrupt {
 /// C's callbacks return before the ring push while the gate is closed
 /// (`devAsynInt32.c:545-556`, `:663`; `devAsynOctet.c:526-532`;
 /// `devAsynUInt32Digital.c:449-460`; `devAsynXXXArray.cpp:407-410`).
-struct RecordGate {
-    bound: std::sync::OnceLock<Arc<epics_libcom_rs::runtime::interrupt_accept::InterruptGate>>,
+pub(crate) struct RecordGate {
+    bound: std::sync::OnceLock<Arc<InterruptGate>>,
     port: Arc<crate::interrupt::InterruptManager>,
 }
 
 impl RecordGate {
-    fn open(&self) -> bool {
+    pub(crate) fn new(
+        port: Arc<crate::interrupt::InterruptManager>,
+        bound: Option<Arc<InterruptGate>>,
+    ) -> Self {
+        Self {
+            bound: bound.map_or_else(std::sync::OnceLock::new, Into::into),
+            port,
+        }
+    }
+
+    pub(crate) fn open(&self) -> bool {
         match self.bound.get() {
             Some(gate) => gate.is_open(),
             None => self.port.accepting(),
@@ -1035,10 +1046,7 @@ impl AsynDeviceSupport {
     /// Create from a [`PortHandle`].
     pub fn from_handle(handle: PortHandle, link: AsynLink, iface_type: &str) -> Self {
         let iface = InterfaceType::from_asyn_name(iface_type);
-        let gate = Arc::new(RecordGate {
-            bound: std::sync::OnceLock::new(),
-            port: handle.interrupts().clone(),
-        });
+        let gate = Arc::new(RecordGate::new(handle.interrupts().clone(), None));
         let (bell, scan_io_rx) = tokio::sync::mpsc::channel(16);
         Self {
             gate,
@@ -4949,10 +4957,7 @@ impl DeviceSupport for AsynDeviceSupport {
 
     /// The record's own database: the ring drops while it is closed. The
     /// port's flush and its seed follow the port's owner, not this gate.
-    fn bind_interrupt_gate(
-        &mut self,
-        gate: &Arc<epics_libcom_rs::runtime::interrupt_accept::InterruptGate>,
-    ) {
+    fn bind_interrupt_gate(&mut self, gate: &Arc<InterruptGate>) {
         let _ = self.gate.bound.set(gate.clone());
     }
 

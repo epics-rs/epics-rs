@@ -17,24 +17,26 @@
 //!   * `cancelIOInterruptScan` (:794-806) — REASON / IFACE / UI32MASK / PCNCT=0
 //!     puts force SCAN back to Passive, which is what cancels the registration.
 //!
-//! # The `gotValue` gate
+//! # The slot
 //!
-//! C's `gotValue` is an `int` flag beside the value it describes: the callback
-//! writes the record field *and* sets the flag, `process` reads the flag to skip
-//! its read, and the end of `process` clears it. Three sites, two pieces of
-//! state, one invariant held by convention.
+//! C's `gotValue` is an `int` beside the field it describes: the callback sets
+//! both and asks for a scan, `process` reads the flag to skip its read, and
+//! `done:` clears it. A callback that finds the flag set returns before
+//! `scanIoRequest`, so once a pass clears no flag (DISA, a wake refused by
+//! `iocPause`) C's record hears no interrupt again.
 //!
-//! Here the flag and the value are ONE cell — [`IoIntrScan::sample`], an
-//! `Option<IoIntrSample>`. `Some` *is* `gotValue == 1`, and it carries the value
-//! the interrupt delivered, so:
+//! Here value and flag are one [`Slot`], under one rule:
 //!
-//! * the callback cannot set the flag without a value, or a value without the
-//!   flag;
-//! * `process` consumes the cell with `take()` — the read of the flag, the read
-//!   of the value and C's `gotValue = 0` are one operation that cannot be
-//!   half-done;
-//! * the "callback while unprocessed" drop rule is `slot.is_some()`, not a
-//!   separate flag test.
+//! MUST: a value that lands has a [`Taker`] on its way when [`Slot::land`]
+//! returns, and only one.
+//!
+//! * the latest value stands, and it rings only when nothing is on its way to
+//!   take it, so a burst costs one pass and ends on its last value;
+//! * a wake's pass delivers the slot and never does the record's own transfer,
+//!   whatever became of the value it was rung for;
+//! * a transfer takes what lands beside it: a read into the same field
+//!   replaces a value older than itself, any other value is delivered by the
+//!   cycle that ends the transfer.
 //!
 //! # The registration invariant
 //!
@@ -48,22 +50,21 @@
 //! *through* it, so the subscription can never describe a binding the record no
 //! longer has.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use epics_libcom_rs::runtime::interrupt_accept::{EdgeDone, InterruptGate};
 use tokio::sync::mpsc;
 
 use super::InterfaceType;
+use crate::adapter::RecordGate;
 use crate::interrupt::{InterruptFilter, InterruptValue, SyncCallbackSubscription};
 use crate::param::ParamValue;
 use crate::port_handle::PortHandle;
 use crate::trace::TraceIoMask;
 
-/// Depth of the `scanIoRequest` wakeup channel. One pending wakeup is all the
-/// record can use: a second interrupt cannot even be stored while the first is
-/// unprocessed (the `sample` cell is occupied), so a deeper channel would only
-/// queue redundant process requests. C's `scanIoRequest` collapses the same way
-/// — the record is on the scan list once.
-const WAKEUP_DEPTH: usize = 1;
+/// Depth of the `scanIoRequest` wakeup channel: the one wake that is out, and
+/// beside it one that `iocPause` refused and the pump has not thrown away yet.
+const WAKEUP_DEPTH: usize = 2;
 
 /// One interrupt value, in the shape of the record field C's callback writes it
 /// to (`asynRecord.c:709-792`).
@@ -104,6 +105,131 @@ impl IoIntrSample {
     }
 }
 
+/// Who takes the slot's next value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum Taker {
+    /// Nobody: a value that lands rings.
+    #[default]
+    Nobody,
+    /// The pass of a wake already sent.
+    Wake,
+    /// The pass of a wake, begun and not yet at the slot.
+    Pass,
+    /// The end of the record's own transfer.
+    Transfer,
+}
+
+#[derive(Default)]
+struct SlotState {
+    value: Option<IoIntrSample>,
+    taker: Taker,
+}
+
+/// What a cycle that starts finds in the slot.
+#[derive(Debug, PartialEq)]
+pub(crate) enum CycleStart {
+    /// An interrupt's value: C's `if (gotValue) goto done` (asynRecord.c:341).
+    Deliver(IoIntrSample),
+    /// A wake's pass whose value another cycle took or a new registration
+    /// dropped. It does no I/O either: no one asked for a transfer.
+    Nothing,
+    /// The record's own transfer, begun; [`Slot::end_transfer`] ends it.
+    Transfer,
+}
+
+/// The interrupt value the record has not taken yet, and who will take it.
+/// See the module doc.
+pub(crate) struct Slot {
+    state: Mutex<SlotState>,
+    /// C `scanIoRequest(pasynRecPvt->ioScanPvt)`.
+    tx: mpsc::Sender<()>,
+}
+
+impl Slot {
+    fn ring(&self) {
+        // Full means an admitted wake is queued.
+        let _ = self.tx.try_send(());
+    }
+
+    /// C `callbackInterrupt*` (asynRecord.c:709-792), on the driver's thread.
+    fn land(&self, sample: IoIntrSample) {
+        {
+            let mut slot = self.state.lock().unwrap();
+            slot.value = Some(sample);
+            if slot.taker != Taker::Nobody {
+                return;
+            }
+            slot.taker = Taker::Wake;
+        }
+        self.ring();
+    }
+
+    /// `interruptAccept` went true: a wake sent as it went false was refused
+    /// and brings no pass.
+    fn reopened(&self) {
+        {
+            let mut slot = self.state.lock().unwrap();
+            if !matches!(slot.taker, Taker::Nobody | Taker::Wake) {
+                return;
+            }
+            if slot.value.is_none() {
+                slot.taker = Taker::Nobody;
+                return;
+            }
+            slot.taker = Taker::Wake;
+        }
+        self.ring();
+    }
+
+    /// A wake's pass begins. One that meets the record's transfer ends at
+    /// PACT and leaves the slot to it.
+    pub(crate) fn pass_begins(&self) {
+        let mut slot = self.state.lock().unwrap();
+        if slot.taker != Taker::Transfer {
+            slot.taker = Taker::Pass;
+        }
+    }
+
+    /// A wake's pass is over. One that never reached the slot (DISA, a
+    /// breakpoint) leaves the value for the next cycle or interrupt: ringing
+    /// again would spin on a disabled record.
+    pub(crate) fn pass_ends(&self) {
+        let mut slot = self.state.lock().unwrap();
+        if slot.taker == Taker::Pass {
+            slot.taker = Taker::Nobody;
+        }
+    }
+
+    /// A cycle of the idle record starts.
+    pub(crate) fn begin_cycle(&self) -> CycleStart {
+        let mut slot = self.state.lock().unwrap();
+        let in_pass = slot.taker == Taker::Pass;
+        if in_pass {
+            slot.taker = Taker::Nobody;
+        }
+        match slot.value.take() {
+            Some(sample) => CycleStart::Deliver(sample),
+            None if in_pass => CycleStart::Nothing,
+            None => {
+                slot.taker = Taker::Transfer;
+                CycleStart::Transfer
+            }
+        }
+    }
+
+    /// Drop a value that is out of date.
+    pub(crate) fn drop_value_if(&self, stale: impl FnOnce(&IoIntrSample) -> bool) {
+        self.state.lock().unwrap().value.take_if(|v| stale(v));
+    }
+
+    /// The transfer is over; the value that landed beside it, if one did.
+    pub(crate) fn end_transfer(&self) -> Option<IoIntrSample> {
+        let mut slot = self.state.lock().unwrap();
+        slot.taker = Taker::Nobody;
+        slot.value.take()
+    }
+}
+
 /// What the record's interrupt subscription is bound to — the record fields C's
 /// `registerInterrupts` reads off `pasynRec` at registration time
 /// (asynRecord.c:599-656).
@@ -126,10 +252,8 @@ struct Registration {
     binding: Option<IoIntrBinding>,
     /// The live driver registration. RAII — dropping it is C `cancelInterrupts`.
     sub: Option<SyncCallbackSubscription>,
-    /// C `interruptAccept` (asynRecord.c:716,738,759,780): no interrupt may
-    /// drive a scan before the IOC has finished initialising. Set when the
-    /// framework takes the wakeup receiver (`iocInit`'s `setup_io_intr`), which
-    /// is the point the record's I/O Intr scan actually exists.
+    /// The framework has taken the wakeup receiver, so the record's scan list
+    /// exists and a registration may.
     started: bool,
 }
 
@@ -154,18 +278,17 @@ pub(crate) enum RegisterRefusal {
     Refused(crate::error::AsynError),
 }
 
-/// The record's I/O Intr machinery: the `gotValue` cell, the driver
-/// registration, and the `scanIoRequest` wakeup channel. Shared (`Arc`) between
+/// The record's I/O Intr machinery: the slot, the driver registration, and the
+/// `scanIoRequest` wakeup channel. Shared (`Arc`) between
 /// the record and its `asynRecordDevice` device support, which is the
 /// framework's `get_ioint_info` seam.
 pub(crate) struct IoIntrScan {
     reg: Mutex<Registration>,
-    /// C `gotValue` + the value it describes, as one cell. See the module doc.
-    /// Its own `Arc` because the driver callback must reach it without holding a
-    /// reference to the record or to `IoIntrScan`.
-    sample: Arc<Mutex<Option<IoIntrSample>>>,
-    /// C `scanIoRequest(pasynRecPvt->ioScanPvt)`.
-    tx: mpsc::Sender<()>,
+    /// Its own `Arc` because the driver callback and the record's process
+    /// request reach it without a reference to the record.
+    slot: Arc<Slot>,
+    /// `interruptAccept` of the record's database.
+    gate: OnceLock<Arc<InterruptGate>>,
     rx: Mutex<Option<mpsc::Receiver<()>>>,
 }
 
@@ -174,16 +297,36 @@ impl IoIntrScan {
         let (tx, rx) = mpsc::channel(WAKEUP_DEPTH);
         Self {
             reg: Mutex::new(Registration::default()),
-            sample: Arc::new(Mutex::new(None)),
-            tx,
+            slot: Arc::new(Slot {
+                state: Mutex::default(),
+                tx,
+            }),
+            gate: OnceLock::new(),
             rx: Mutex::new(Some(rx)),
         }
     }
 
+    pub(crate) fn slot(&self) -> &Arc<Slot> {
+        &self.slot
+    }
+
+    /// Take the database's `interruptAccept`, once, before the receiver is.
+    pub(crate) fn bind_gate(&self, gate: &Arc<InterruptGate>) {
+        if self.gate.set(gate.clone()).is_ok() {
+            let slot = Arc::downgrade(&self.slot);
+            gate.on_open(move || {
+                if let Some(slot) = slot.upgrade() {
+                    slot.reopened();
+                }
+                EdgeDone::Inline
+            });
+        }
+    }
+
     /// The framework's `get_ioint_info` seam: hand over the wakeup receiver
-    /// (C `*iopvt = pasynRecPvt->ioScanPvt`) and arm the record's
-    /// `interruptAccept` gate. Taken once, at `iocInit`; a record that loaded
-    /// with SCAN="I/O Intr" registers in [`Self::scan_add`] right after.
+    /// (C `*iopvt = pasynRecPvt->ioScanPvt`). Taken once, at `iocInit`; a record
+    /// that loaded with SCAN="I/O Intr" registers in [`Self::scan_add`] right
+    /// after.
     pub(crate) fn take_receiver(&self) -> Option<mpsc::Receiver<()>> {
         let rx = self.rx.lock().unwrap().take()?;
         self.reg.lock().unwrap().started = true;
@@ -230,39 +373,15 @@ impl IoIntrScan {
         self.reg.lock().unwrap().active
     }
 
-    /// C `process`'s `if (pasynRecPvt->gotValue) goto done` (:341) *and* its
-    /// `gotValue = 0` (:370), as one operation. `Some` means this cycle was
-    /// driven by an interrupt: the value is already in hand, so the record does
-    /// no I/O.
-    pub(crate) fn take_sample(&self) -> Option<IoIntrSample> {
-        self.sample.lock().unwrap().take()
-    }
-
-    /// C `process`'s `gotValue = 0` at `done:` (asynRecord.c:370) for the cycles
-    /// that did NOT consume the value — the `stateNoDevice` refusal, the
-    /// completion re-entry, the "Special is active" arm. C clears the flag on
-    /// every path that reaches `done:`, so an interrupt the record could not act
-    /// on is discarded, never carried into a later cycle.
-    pub(crate) fn clear_sample(&self) {
-        *self.sample.lock().unwrap() = None;
-    }
-
     /// The single owner of the registration invariant (see the module doc):
     /// the subscription exists exactly while the record is on the I/O Intr list,
     /// is bound to a port, and the port implements IFACE.
     fn refresh(&self) -> Result<(), RegisterRefusal> {
         let mut reg = self.reg.lock().unwrap();
 
-        // Every binding change discards whatever the *previous* binding pushed.
-        // C clears `gotValue` when it (re)registers (`getIoIntInfo` cmd == 0,
-        // asynRecord.c:589) — "a fresh registration never inherits a value left
-        // over from a previous one" — and its `process` `done:` clears it on the
-        // cancel side. Doing it here, on every path through the single owner of
-        // the subscription, is the same rule with one owner instead of two: the
-        // sample and the subscription that produced it are replaced together, so
-        // a value from a port the record is no longer bound to cannot be
-        // published.
-        *self.sample.lock().unwrap() = None;
+        // C clears `gotValue` when it registers (`getIoIntInfo` cmd == 0,
+        // asynRecord.c:589): a value belongs to the registration it came from.
+        self.slot.drop_value_if(|_| true);
 
         let binding = match (reg.active && reg.started, reg.binding.clone()) {
             (true, Some(b)) => b,
@@ -302,38 +421,110 @@ impl IoIntrScan {
         };
 
         let iface = binding.iface;
-        let tx = self.tx.clone();
-        let sample_cell = self.sample.clone();
-        // C registers a *synchronous* callback (`registerInterruptUser`): the
-        // driver invokes it inline, per value. The mailbox path would coalesce
-        // to the LATEST value, which is the opposite of C's rule — C keeps the
-        // FIRST unprocessed value and drops the ones after it (`if (gotValue ==
-        // 1) return`).
-        let sub = binding.handle.interrupts().register_sync_callback(
-            filter,
-            move |iv: &InterruptValue| {
-                let Some(sample) = IoIntrSample::from_value(iface, &iv.value) else {
-                    return;
-                };
-                {
-                    let mut slot = sample_cell.lock().unwrap();
-                    // C `callbackInterrupt*`: "If gotValue==1 then the record
-                    // has not yet finished processing the previous interrupt,
-                    // just return" (:717-719).
-                    if slot.is_some() {
-                        return;
-                    }
-                    *slot = Some(sample);
-                }
-                // C `scanIoRequest(pasynRecPvt->ioScanPvt)`. The callback runs
-                // inline on the driver's thread and must not block; a full
-                // channel means a process request is already pending, which is
-                // what a second `scanIoRequest` would collapse into anyway.
-                let _ = tx.try_send(());
-            },
-        );
+        let slot = self.slot.clone();
+        let port = binding.handle.interrupts();
+        let gate = RecordGate::new(port.clone(), self.gate.get().cloned());
+        let sub = port.register_sync_callback(filter, move |iv: &InterruptValue| {
+            if !gate.open() {
+                return;
+            }
+            if let Some(sample) = IoIntrSample::from_value(iface, &iv.value) {
+                slot.land(sample);
+            }
+        });
 
         reg.sub = Some(sub.map_err(RegisterRefusal::Refused)?);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn slot() -> (Slot, mpsc::Receiver<()>) {
+        let (tx, rx) = mpsc::channel(WAKEUP_DEPTH);
+        let state = Mutex::default();
+        (Slot { state, tx }, rx)
+    }
+
+    fn deliver(v: i32) -> CycleStart {
+        CycleStart::Deliver(IoIntrSample::Int32(v))
+    }
+
+    #[test]
+    fn a_burst_rings_once_and_its_pass_delivers_the_last_value() {
+        let (slot, mut rx) = slot();
+        slot.land(IoIntrSample::Int32(1));
+        slot.land(IoIntrSample::Int32(2));
+        assert_eq!(rx.len(), 1);
+
+        rx.try_recv().unwrap();
+        slot.pass_begins();
+        slot.land(IoIntrSample::Int32(3));
+        assert_eq!(slot.begin_cycle(), deliver(3));
+        assert_eq!(rx.len(), 0);
+
+        slot.land(IoIntrSample::Int32(4));
+        slot.pass_ends();
+        assert_eq!(rx.len(), 1, "landed behind the take, in the same pass");
+    }
+
+    #[test]
+    fn a_wake_whose_value_a_put_took_does_no_transfer() {
+        let (slot, _rx) = slot();
+        slot.land(IoIntrSample::Int32(1));
+        assert_eq!(slot.begin_cycle(), deliver(1));
+        slot.pass_begins();
+        assert_eq!(slot.begin_cycle(), CycleStart::Nothing);
+        slot.pass_ends();
+        assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
+    }
+
+    #[test]
+    fn a_value_beside_a_transfer_is_the_transfers() {
+        let (slot, rx) = slot();
+        assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
+        slot.land(IoIntrSample::Int32(1));
+        slot.pass_begins();
+        slot.pass_ends();
+        assert_eq!(rx.len(), 0);
+        assert_eq!(slot.end_transfer(), Some(IoIntrSample::Int32(1)));
+
+        slot.land(IoIntrSample::Int32(2));
+        assert_eq!(rx.len(), 1);
+    }
+
+    /// A wake sent as the IOC pauses is refused, and may still be queued when
+    /// the IOC runs again.
+    #[test]
+    fn a_value_whose_wake_a_pause_refused_rings_when_the_ioc_runs() {
+        let (slot, rx) = slot();
+        slot.reopened();
+        assert_eq!(rx.len(), 0, "no value, no wake");
+
+        slot.land(IoIntrSample::Int32(1));
+        slot.reopened();
+        assert_eq!(rx.len(), 2);
+
+        assert_eq!(slot.begin_cycle(), deliver(1));
+        slot.reopened();
+        slot.land(IoIntrSample::Int32(2));
+        assert_eq!(slot.state.lock().unwrap().taker, Taker::Wake);
+    }
+
+    #[test]
+    fn a_gate_that_opens_leaves_a_pass_and_a_transfer_alone() {
+        let (slot, rx) = slot();
+        slot.pass_begins();
+        slot.land(IoIntrSample::Int32(1));
+        slot.reopened();
+        assert_eq!(slot.begin_cycle(), deliver(1));
+
+        assert_eq!(slot.begin_cycle(), CycleStart::Transfer);
+        slot.land(IoIntrSample::Int32(2));
+        slot.reopened();
+        assert_eq!(slot.end_transfer(), Some(IoIntrSample::Int32(2)));
+        assert_eq!(rx.len(), 0);
     }
 }

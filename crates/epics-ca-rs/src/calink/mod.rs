@@ -35,9 +35,9 @@
 //! The IOC runners (`run_ca_ioc_app`, the bridge's `run_qsrv_ioc_app`) wire
 //! the link set once, at construction, via the base `register_link_type`
 //! seam, so a head that runs through one never names it. The installer fires at the
-//! iocInit `AfterCaLinkInit` hook — BEFORE `setup_cp_links` warms Passive
-//! CP holders — so CA links (including a Passive CP/CPP holder's source)
-//! resolve with no further setup:
+//! iocInit `AfterCaLinkInit` hook — BEFORE `setup_external_link_opens` opens
+//! the records' links — so CA links (including a Passive CP/CPP holder's
+//! source) resolve with no further setup:
 //!
 //! ```ignore
 //! // `run_ca_ioc_app`, not `IocApplication::run(run_ca_ioc)`: it runs C's
@@ -68,7 +68,7 @@ pub use resolver::{CaLink, CaLinkError, CaLinkResolver, install_calink_resolver}
 /// Installs the `"ca"` link set on `db` and returns the `dbcaxr` iocsh
 /// command. Registered at IOC construction, it is fired
 /// by `IocApplication::run` at the `AfterCaLinkInit` hook — before
-/// `setup_cp_links` warms Passive CP holders — so this is all a
+/// `setup_external_link_opens` opens the records' links — so this is all a
 /// CA-serving IOC needs to make CA links resolve: no feature opt-in, no
 /// manual open calls. The shared CA client is
 /// created lazily on the first link open.

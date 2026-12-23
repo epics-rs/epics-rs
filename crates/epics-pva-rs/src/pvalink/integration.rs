@@ -4002,7 +4002,7 @@ mod tests {
         // options are registered under the per-link IDENTITY KEY — the
         // string epics-base-rs hands the lset for a PvaJson link
         // (`external_pv_name()` → `link_identity_key()` →
-        // `resolve_external_pv(&key)`), so the steady-state hot path
+        // `read_external`), so the steady-state hot path
         // resolves the config by that same key. Computing it from the
         // same `(pv, options)` proves base and bridge agree.
         let key = pvajson_identity_key(&j.pv, &j.options);
@@ -4189,7 +4189,7 @@ mod tests {
     ///
     /// Before the fix the JSON path keyed `link_options` by the bare PV
     /// (`j.pv`), so the second link's config overwrote the first
-    /// (last-writer-wins) and `resolve_external_pv(&j.pv)` returned the
+    /// (last-writer-wins) and a read of `j.pv` returned the
     /// same config for both records. The structural fix mints a per-link
     /// identity key (`pvajson_identity_key`) on BOTH sides of the lset
     /// boundary — base via `external_pv_name()` → `link_identity_key()`,

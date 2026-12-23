@@ -756,6 +756,10 @@ pub struct CaLinkResolver {
     /// only created once a link is added). Seeded eagerly by
     /// [`Self::with_client`] when a caller wants to share/pin a client.
     client: Arc<tokio::sync::OnceCell<Arc<CaClient>>>,
+    /// Held by the one open that may create the client, and a channel: in
+    /// the order the opens asked, so those the client keeps waiting go on in
+    /// theirs.
+    opening: Arc<tokio::sync::Mutex<()>>,
     /// Open links by [`LinkSerial`], each with its PV name.
     links: Arc<RwLock<HashMap<LinkSerial, (RecordName, Arc<CaLink>)>>>,
     /// Database handle the link's processor uses to process external
@@ -786,6 +790,7 @@ impl CaLinkResolver {
     pub fn new(reactor: task::Reactor) -> Self {
         Self {
             client: Arc::new(tokio::sync::OnceCell::new()),
+            opening: Arc::default(),
             links: Arc::new(RwLock::new(HashMap::new())),
             db: Arc::new(RwLock::new(None)),
             reactor,
@@ -807,6 +812,7 @@ impl CaLinkResolver {
                 None => std::sync::OnceLock::new(),
             }),
             client: Arc::new(tokio::sync::OnceCell::new_with(Some(client))),
+            opening: Arc::default(),
             links: Arc::new(RwLock::new(HashMap::new())),
             db: Arc::new(RwLock::new(None)),
         }
@@ -858,7 +864,7 @@ impl CaLinkResolver {
     /// external CP/CPP holder records on each remote change
     /// ([`ExternalCpProcess::run_worker`]). Called by
     /// [`install_calink_resolver`] at IOC assembly — before iocInit's
-    /// `setup_cp_links` warms any external CP link — so the handle is
+    /// `setup_external_link_opens` opens any link — so the handle is
     /// always present by the time the first monitor event fires. The
     /// cross-IOC twin of `pvalink`'s `PvaLinkResolver::attach_database`.
     pub fn attach_database(&self, db: PvDatabase) {
@@ -874,6 +880,7 @@ impl CaLinkResolver {
         if let Some(existing) = self.cached_link(link) {
             return Some(existing);
         }
+        let _opening = self.opening.lock().await;
         let client = self.client().await.ok()?;
         // The link starts as its entry is published, under this lock: two
         // first opens of one link start one channel, and an open the link's
@@ -1602,7 +1609,7 @@ impl LinkSet for CaLinkResolver {
 /// lset scheme. After this, a record whose link field resolves to
 /// `ParsedLink::Ca` (a non-local PV name, or one with a ` CA` modifier)
 /// reads through the monitor-backed CA cache via
-/// `PvDatabase::resolve_external_pv`.
+/// `PvDatabase::read_external`.
 ///
 /// Returns the resolver so the caller can pre-open links
 /// (`CaLinkResolver::open`) at IOC init and query stats.
@@ -1616,9 +1623,8 @@ pub async fn install_calink_resolver(db: &PvDatabase, reactor: task::Reactor) ->
     let resolver = CaLinkResolver::new(reactor);
     // Attach the DB before registering the lset, so the monitor callback
     // can request the holders' process from the first event on.
-    // This runs before iocInit's `setup_cp_links` warms any external CP
-    // link, so the handle is always
-    // present when the first warmed-link event arrives.
+    // This runs before iocInit's `setup_external_link_opens` opens any
+    // link, so the handle is always present when the first event arrives.
     resolver.attach_database(db.clone());
     db.register_link_set("ca", Arc::new(resolver.clone())).await;
     resolver

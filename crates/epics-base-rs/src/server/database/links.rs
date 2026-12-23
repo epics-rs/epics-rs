@@ -3546,9 +3546,10 @@ impl PvDatabase {
 
     /// C `getValue` of an external link: the value, the alarm it raises on
     /// its reader and the time it lends, off one
-    /// [`LinkSet::read_link`](super::LinkSet::read_link), with a miss staging
-    /// the link's open as [`Self::resolve_external_pv`] does. A DB link whose
-    /// target is not served here reads as the CA link C makes it.
+    /// [`LinkSet::read_link`](super::LinkSet::read_link), never
+    /// the network. A miss stages the link's open on the link-put queue, C's
+    /// `addAction(pca, CA_CONNECT)` (`dbCa.c:393`). A DB link whose target is
+    /// not served here reads as the CA link C makes it.
     fn read_external(
         &self,
         link: crate::server::record::ExternalRef<'_>,
@@ -4778,7 +4779,7 @@ impl PvDatabase {
     /// `dbCaPutLink` stages into `pca->pputNative` and returns
     /// (`dbCa.c:515-602`).
     ///
-    /// This is the OUTPUT-side twin of [`Self::resolve_external_pv`]:
+    /// This is the OUTPUT-side twin of [`Self::read_external`]:
     /// the input side dispatches a `ParsedLink::Ca`/`Pva` read through
     /// `lset.get_value`, this dispatches a record's OUT-link write
     /// through `lset.put_value`. Mirrors C `dbLink.c::dbPutLink`
@@ -6609,21 +6610,17 @@ impl PvDatabase {
         }
     }
 
-    /// Scan all records for CP/CPP links, register them, and open each one's
-    /// channel. A Passive holder is never scanned, so its link would never
-    /// open lazily and the monitor that drives it would never exist; C's
-    /// `dbInitLink` → `dbCaAddLink` adds every CA link at init. A no-op
-    /// open when no matching link set is installed.
+    /// Register every record's CP/CPP links, then open them with the rest
+    /// ([`Self::setup_external_link_opens`]): a link's first event needs its
+    /// CP edge.
     pub async fn setup_cp_links(&self) {
         let names = self.all_record_names();
         let links = self.cp_links_of(names);
         self.set_cp_links(&links);
-        for (_, _, edge) in &links {
-            let _ = self.resolve_external_pv(edge.external());
-        }
         if !links.is_empty() {
             tracing::debug!("iocInit: {} CP link subscriptions", links.len());
         }
+        self.setup_external_link_opens().await;
     }
 
     /// C `dbCaRun` (`iocInit.c:260`, after `scanRun` and the PINI=YES pass):
@@ -6744,12 +6741,9 @@ impl PvDatabase {
     ///   `DBF_INLINK`, `DBF_OUTLINK` and `DBF_FWDLINK` alike (`dbLink.c:118`
     ///   onwards; the `dbfType` check below it only sets `pvlOptInpNative` /
     ///   `pvlOptFWD`). An OUT-only external link is opened at init too.
-    /// * **Every link field, not just the CP/CPP subset.**
-    ///   [`Self::setup_cp_links`] warms only CP/CPP links, because those have
-    ///   a chicken-and-egg problem a lazy open cannot solve (a Passive holder
-    ///   is never scanned, so its monitor is never created). Every other
-    ///   external link would otherwise wait for its first cache miss to stage
-    ///   the open — one cold scan cycle per link that C does not spend.
+    /// * **C's order.** `iterateRecords(doResolveLinks)` (`iocInit.c:483-507`,
+    ///   `:534-558`) adds the links by record type, then record, then field,
+    ///   and the queue's owner has their channels created in that order.
     ///
     /// The field enumeration is [`super::PvDatabase::record_link_fields`], the
     /// same single owner `setup_cp_links` uses, so "what is a link field"
@@ -6759,17 +6753,11 @@ impl PvDatabase {
     /// owner and never on a record-processing thread; nothing here calls
     /// `LinkSet::connect_link` directly.
     ///
-    /// Idempotent against `setup_cp_links`: the queue's open state is
-    /// per-`LinkKey` and terminal, and both passes
-    /// derive the key from the same boundary name, so a CP link already warmed
-    /// above is not staged a second time.
-    ///
     /// Returns the number of links this pass staged.
     pub async fn setup_external_link_opens(&self) -> usize {
-        let names = self.all_record_names();
         let mut staged = 0usize;
-        for record_name in &names {
-            for (_field, _raw, parsed) in self.record_link_fields(record_name) {
+        for (record_name, _) in self.iterate_records() {
+            for (_field, _raw, parsed) in self.record_link_fields(&record_name) {
                 // A local `Db` link, a `Constant` and a hardware link have
                 // none: C's `dbDbInitLink` and `dbConstInitLink` never reach
                 // `dbCaAddLink`. A `lnkCalc` link's children are opened as

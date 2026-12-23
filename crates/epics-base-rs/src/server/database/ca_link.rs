@@ -478,13 +478,7 @@ impl LinkSet for CaLinks {
             // With no network half the link can never connect; dropping
             // `init` releases `dbCaRun` rather than holding it forever.
             None => match self.network() {
-                // `dbCaTask` services no `CA_CONNECT` before `dbCaRun`
-                // (`dbCa.c:1106-1108`), and by then `dbInitServers` has bound
-                // this IOC's own server: an earlier first search could be lost.
-                Some(net) => {
-                    self.ca_run.reached().await;
-                    net.connect_link(link, init).await
-                }
+                Some(net) => net.connect_link(link, init).await,
                 None => drop(init),
             },
         }

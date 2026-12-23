@@ -1169,7 +1169,7 @@ struct PvDatabaseInner {
     /// `false` with a live table.
     debugging: std::sync::atomic::AtomicBool,
     /// Per-scheme link sets — pluggable backends for `pva` / `ca` link
-    /// resolution, the only route `resolve_external_pv` takes.
+    /// resolution, the only route `read_external` takes.
     /// Mirrors the C-EPICS lset abstraction.
     ///
     /// Read-modify-write cell (`register_link_set` inserts one scheme into
@@ -2602,42 +2602,6 @@ impl PvDatabase {
             ParsedLink::Db(db) if self.db_link_is_external(db) => ParsedLink::Ca(db.ca_view()),
             _ => link,
         }
-    }
-
-    /// Resolve an external PV name through the one lset the link is
-    /// addressed to
-    /// ([`ExternalRef::lset`](crate::server::record::ExternalRef::lset)). No
-    /// other lset is asked — C picks one lset per link and never searches
-    /// across them (`dbLink.c:107-128`).
-    ///
-    /// # Cached read, then a staged open — C `dbCaGetLink`
-    ///
-    /// This is the record-processing read, so it reads the lset's
-    /// monitor-fed cache ([`LinkSet::get_cached_value`]) and never the
-    /// network: C `dbCaGetLink` (`dbCa.c:419-506`) copies out of
-    /// `pca->pgetNative`, which the CA monitor callback keeps fresh on the
-    /// `dbCaTask`, and returns -1 while the link is down (`dbCa.c:430-435`).
-    ///
-    /// A miss stages the link's OPEN on the same work queue the OUT writes
-    /// use — the `addAction(pca, CA_CONNECT)` C reaches through
-    /// `dbCaAddLink` (`dbCa.c:397-401`), which is `dbCa.c:393` inside
-    /// `dbCaAddLinkCallback` (`:373-395`) — and returns `None` for this
-    /// cycle.
-    /// C's open happens at record init rather than at
-    /// first read, but in both designs the connect runs on the link task and
-    /// the reading record takes LINK/INVALID until the cache is warm.
-    pub(crate) fn resolve_external_pv(
-        &self,
-        link: crate::server::record::ExternalRef<'_>,
-    ) -> Option<EpicsValue> {
-        let (scheme, lref) = Self::external_link_ref(link);
-        if let Some(v) =
-            link_put_queue::find_lset(&self.inner, scheme, |lset| lset.get_cached_value(lref))
-        {
-            return Some(v);
-        }
-        self.stage_external_link_open(link);
-        None
     }
 
     /// `link` as the one lset it is addressed to addresses it.

@@ -291,11 +291,8 @@ async fn record_with_ca_inp_link_reads_remote_value() {
 ///
 /// The holder is Passive on purpose: a Passive record never self-scans,
 /// so its CA link never opens lazily and the monitor that drives the
-/// dispatch is never created — the chicken-and-egg the iocInit warm in
-/// `setup_cp_links` closes. Pre-fix, `setup_cp_links` matched only
-/// `ParsedLink::Db`, so the holder was never registered, never warmed,
-/// and `run_monitor` had no dispatch hook: VAL stayed at its initial 0.0
-/// forever. Two observations prove the fix:
+/// dispatch is never created — the chicken-and-egg iocInit's open of every
+/// link (`setup_external_link_opens`) closes. Two observations prove it:
 ///   1. the warm's first monitor event drives VAL to the source's 5.0;
 ///   2. an independent remote write to 42.0 drives VAL to 42.0.
 #[tokio::test(flavor = "multi_thread")]
@@ -356,8 +353,8 @@ async fn ca_cp_holder_processes_on_remote_change() {
     )
     .await;
 
-    // iocInit step: registers the external CP edge AND warms (opens) the
-    // monitor for the Passive holder's source PV.
+    // iocInit: registers the external CP edge and opens the monitor for the
+    // Passive holder's source PV.
     db.setup_cp_links().await;
     // C `dbCaRun`, which releases the processor.
     db.process_cp_links_on_connect().await;
@@ -686,7 +683,7 @@ fn ca_modifier_link_classifies_as_ca() {
 ///
 /// Pre-fix, calink was installed inside the Phase-3 protocol runner — AFTER
 /// `setup_cp_links` had already warmed Passive CP holders — so the holder's
-/// `resolve_external_pv` open no-op'd (no `ca` link set was registered yet)
+/// open no-op'd (no `ca` link set was registered yet)
 /// and VAL stayed at its initial 0.0; the pure-CA `run_ca_ioc` runner never
 /// installed calink at all. This test fails on either of those.
 ///

@@ -1093,9 +1093,8 @@ mod ioc {
         // Counted against the database's DECLARED external PV set, after
         // waiting for the registry to reach it.
         //
-        // iocInit's two link phases STAGE opens (`setup_cp_links` ->
-        // `resolve_external_pv`, `setup_external_link_opens` ->
-        // `stage_external_link_open_by_name`); each open then runs on the
+        // iocInit STAGES the opens (`setup_external_link_opens` ->
+        // `stage_external_link_open`); each open then runs on the
         // link work owner and only registers its `CaLink` after a
         // `subscribe()` round-trip to the upstream IOC completes. A count
         // sampled the instant `run()` returns is therefore a race against the

@@ -336,8 +336,8 @@ pub(super) fn check_link_put(
     check_link_text(links, record_type, dtyp, field, text)
 }
 
-/// [`check_link_put`] for a put whose text [`PvDatabase::parse_link_put`]
-/// derived before the gate: only `dbCanSetLink`, which reads DTYP under the
+/// [`check_link_put`] for a put whose text [`PvDatabase::link_put`]
+/// read before the gate: only `dbCanSetLink`, which reads DTYP under the
 /// lock (`dbAccess.c:1128-1135`), is left for the hold.
 fn check_parsed_link_put(
     links: &crate::server::record::LinkList,
@@ -348,8 +348,8 @@ fn check_parsed_link_put(
     text: Option<PvString>,
 ) -> CaResult<Option<EpicsValue>> {
     let Some(text) = text else {
-        // `parse_link_put` derives the text from the same value by the same
-        // switch, so a link put it left unparsed is one the switch refuses.
+        // `link_put` read the same value by the same switch, so a link put
+        // left unparsed is one the switch refuses.
         let derived = check_link_put(links, record_type, dtyp, field, value)?;
         debug_assert!(
             derived.is_none(),
@@ -463,6 +463,14 @@ fn link_put_text(record_type: &str, field: &str, value: &EpicsValue) -> CaResult
         _ => return Err(bad_type()),
     };
     Ok(Some(text))
+}
+
+/// What a put writes into the DBF link field `field`, read once before its
+/// gate: the gate locks the record `link` reaches, the body stores `text`.
+struct LinkPut<'f> {
+    field: std::borrow::Cow<'f, str>,
+    text: PvString,
+    link: crate::server::record::ParsedLink,
 }
 
 /// The parses of a link-field put, made before its gate as C `dbPutFieldLink`
@@ -2657,8 +2665,8 @@ impl PvDatabase {
         field: &'n str,
         value: &EpicsValue,
     ) -> HeldRecord<'n> {
-        let Ok(gated) = self.gate_put_at(at, field, Some(value), |name, rec| {
-            Ok::<_, std::convert::Infallible>(self.parse_link_put(name, rec, field, value))
+        let Ok(gated) = self.gate_put_at(at, field, Some(value), |name, rec, link| {
+            Ok::<_, std::convert::Infallible>(self.parse_link_put(name, rec, link))
         });
         let (parses, target) = gated.map_or_else(Default::default, |(p, t)| (p, Some(t)));
         HeldRecord {
@@ -2759,23 +2767,20 @@ impl PvDatabase {
             .map_err(|e| crate::error::DbStatus::of_error(&e))
     }
 
-    /// What a put of `value` to `canonical`.`field` makes before its gate
-    /// when `field` is a DBF link field: the text, both parses and the new
-    /// dset ([`LinkPutParses`]). Empty for any other field, and for a value
-    /// the request-type switch refuses, which the body refuses under the gate.
+    /// What the link put `put` to `canonical` makes before its gate: the
+    /// text, both parses and the new dset ([`LinkPutParses`]). Empty for a put
+    /// that is none ([`Self::link_put`]).
     fn parse_link_put(
         &self,
         canonical: &[u8],
         rec: &std::sync::Arc<RecordCell>,
-        field: &str,
-        value: &EpicsValue,
+        put: Option<&LinkPut<'_>>,
     ) -> LinkPutParses {
-        let (field, _) = rec.put_name(field);
-        let Ok(Some(text)) = link_put_text(rec.rdes().record_type, &field, value) else {
+        let Some(LinkPut { field, text, .. }) = put else {
             return LinkPutParses::default();
         };
         if let Some(desc) =
-            crate::server::record::record_instance::field_desc_in(rec.rdes().fields, &field)
+            crate::server::record::record_instance::field_desc_in(rec.rdes().fields, field)
             && let Some(class) = crate::types::link_class_of(desc)
         {
             crate::server::record::warn_discarded_cp(
@@ -2788,17 +2793,17 @@ impl PvDatabase {
         let value = EpicsValue::String(text.clone());
         // C `dbPutFieldLink` → `dbAddLink`: a link naming no record here is
         // CA from this put on, as at iocInit.
-        let mut link = PreparedLink::for_put(rec.rdes().fields, &field, &value);
+        let mut link = PreparedLink::for_put(rec.rdes().fields, field, &value);
         if let Some(l) = link.as_mut() {
             l.relink(|parsed| self.relink(parsed));
         }
-        let mut common = PreparedCommonLink::for_put(&field, &value);
+        let mut common = PreparedCommonLink::for_put(field, &value);
         if let Some(l) = common.as_mut() {
             l.relink(|parsed| self.relink(parsed));
             l.ask_add_record(self, rec);
         }
         LinkPutParses {
-            text: Some(text),
+            text: Some(text.clone()),
             link,
             common,
         }
@@ -2924,15 +2929,14 @@ impl PvDatabase {
     /// `dbPutField` does `dbScanLock(precord)` … `dbScanUnlock(precord)`
     /// around a `dbPut` that itself never blocks (`dbAccess.c:1246-1300`).
     ///
-    /// The gate a put of `value` to `rec.field` needs — C's
-    /// `dbScanLock(precord)`, or for a DBF link field `dbPutFieldLink`'s
+    /// The gate a put to `rec` needs — C's
+    /// `dbScanLock(precord)`, or for the link put `put` `dbPutFieldLink`'s
     /// `dbScanLockMany` over the record AND the local record the new link
     /// names (`dbAccess.c:1115-1123`). The relink that follows a link write
     /// moves records between exactly those two sets, and a mover holds the
     /// sets it moves out of (`record_lock.rs`, `Registry::place`); taking
     /// both here, in id order, is what lets the relink run inside the
     /// window as a re-entry rather than nest a second set under the first.
-    /// `value` is `None` for a gate that guards no write.
     ///
     /// A caller that reaches a link-field write already holding the record's
     /// set (`*_already_locked`, a deferred put-notify restart) does nest the
@@ -2942,12 +2946,11 @@ impl PvDatabase {
         &self,
         name: &RecordName,
         rec: &std::sync::Arc<RecordCell>,
-        field: &str,
-        value: Option<&EpicsValue>,
+        put: Option<&LinkPut<'_>>,
     ) -> PutGate {
-        if let Some(link) = value.and_then(|value| self.link_put(rec, field, value)) {
+        if let Some(LinkPut { link, .. }) = put {
             return PutGate::Many {
-                _held: self.lock_with_link_targets(name, std::iter::once(&link)),
+                _held: self.lock_with_link_targets(name, std::iter::once(link)),
                 #[cfg(test)]
                 _probe: crate::server::record::record_instance::put_gate_probe::Under::enter(),
             };
@@ -2962,7 +2965,8 @@ impl PvDatabase {
     /// `record` resolved once, `prepare` run on the cell it names, and the
     /// gate a put of `value` to its `field` takes ([`Self::acquire_put_gate`])
     /// taken on that same cell, so the cell a put writes is the one its gate
-    /// holds. `prepare` is what C makes before `dbScanLock`; its refusal
+    /// holds. `prepare` is what C makes before `dbScanLock`, given the
+    /// [`LinkPut`] the gate locks by; its refusal
     /// returns before any gate. `Ok(None)` when `record` names no record: a
     /// simple PV has no `dbCommon` and therefore no `dbScanLock` in C either.
     /// The prepared value comes first, so a caller's bindings drop the gate
@@ -2972,7 +2976,11 @@ impl PvDatabase {
         record: &[u8],
         field: &str,
         value: Option<&EpicsValue>,
-        prepare: impl FnOnce(&RecordName, &std::sync::Arc<RecordCell>) -> Result<P, E>,
+        prepare: impl FnOnce(
+            &RecordName,
+            &std::sync::Arc<RecordCell>,
+            Option<&LinkPut<'_>>,
+        ) -> Result<P, E>,
     ) -> Result<Option<(P, GatedRecord)>, E> {
         self.gate_put_at(PutAt::Named(record), field, value, prepare)
     }
@@ -2984,15 +2992,20 @@ impl PvDatabase {
         at: PutAt<'_>,
         field: &str,
         value: Option<&EpicsValue>,
-        prepare: impl FnOnce(&RecordName, &std::sync::Arc<RecordCell>) -> Result<P, E>,
+        prepare: impl FnOnce(
+            &RecordName,
+            &std::sync::Arc<RecordCell>,
+            Option<&LinkPut<'_>>,
+        ) -> Result<P, E>,
     ) -> Result<Option<(P, GatedRecord)>, E> {
         let Some((name, rec)) = self.resolve_put_at(at) else {
             return Ok(None);
         };
         // Once, as C's `dbPutFieldLink` parses once: a retry repeats only
         // the gate ([`Self::regate_put`]).
-        let prepared = prepare(&name, &rec)?;
-        let gate = self.acquire_put_gate(&name, &rec, field, value);
+        let put = value.and_then(|value| self.link_put(&rec, field, value));
+        let prepared = prepare(&name, &rec, put.as_ref())?;
+        let gate = self.acquire_put_gate(&name, &rec, put.as_ref());
         if gate_holds(&rec) {
             return Ok(Some((
                 prepared,
@@ -3005,7 +3018,7 @@ impl PvDatabase {
         }
         drop(gate);
         Ok(self
-            .regate_put(name, rec, field, value)
+            .regate_put(name, rec, put.as_ref())
             .map(|gated| (prepared, gated)))
     }
 
@@ -3029,14 +3042,13 @@ impl PvDatabase {
         &self,
         name: RecordName,
         rec: std::sync::Arc<RecordCell>,
-        field: &str,
-        value: Option<&EpicsValue>,
+        put: Option<&LinkPut<'_>>,
     ) -> Option<GatedRecord> {
         loop {
             if rec.read().is_destroyed() {
                 return None;
             }
-            let gate = self.acquire_put_gate(&name, &rec, field, value);
+            let gate = self.acquire_put_gate(&name, &rec, put);
             if gate_holds(&rec) {
                 return Some(GatedRecord {
                     _gate: gate,
@@ -3069,7 +3081,8 @@ impl PvDatabase {
     ) -> Option<GatedRecord> {
         loop {
             let (name, rec) = self.resolve_put_at(at)?;
-            let gate = self.acquire_put_gate(&name, &rec, field, value);
+            let put = value.and_then(|value| self.link_put(&rec, field, value));
+            let gate = self.acquire_put_gate(&name, &rec, put.as_ref());
             if gate_holds(&rec) {
                 return Some(GatedRecord {
                     _gate: gate,
@@ -3080,31 +3093,24 @@ impl PvDatabase {
         }
     }
 
-    /// The link a put of `value` to `rec.field` stores; `None` when the
-    /// field is no link field.
-    fn link_put(
+    /// The [`LinkPut`] a put of `value` to `rec.field` is; `None` when the
+    /// field is no link field, or when the request-type switch refuses the
+    /// value, which the body then refuses under the gate.
+    fn link_put<'f>(
         &self,
-        rec: &std::sync::Arc<crate::server::record::RecordCell>,
-        field: &str,
+        rec: &RecordCell,
+        field: &'f str,
         value: &EpicsValue,
-    ) -> Option<crate::server::record::ParsedLink> {
-        let EpicsValue::String(text) = value else {
-            return None;
-        };
-        let (field_upper, _) = rec.put_name(field);
-        let class = {
-            let guard = rec.read();
-            crate::types::dbf_link_class(guard.record.record_type(), &field_upper)?
-        };
-        let ftype = match class {
-            crate::types::DbfLinkClass::InLink => crate::server::record::LinkFieldType::In,
-            crate::types::DbfLinkClass::OutLink => crate::server::record::LinkFieldType::Out,
-            crate::types::DbfLinkClass::FwdLink => crate::server::record::LinkFieldType::Fwd,
-        };
-        Some(crate::server::record::parse_link_field(
+    ) -> Option<LinkPut<'f>> {
+        let record_type = rec.rdes().record_type;
+        let (field, _) = rec.put_name(field);
+        let class = crate::types::dbf_link_class(record_type, &field)?;
+        let text = link_put_text(record_type, &field, value).ok()??;
+        let link = crate::server::record::parse_link_field(
             text.as_bytes(),
-            ftype,
-        ))
+            crate::server::record::LinkFieldType::for_class(class),
+        );
+        Some(LinkPut { field, text, link })
     }
 
     /// The local record DB link `link` reaches, an alias resolved —
@@ -3711,7 +3717,7 @@ impl PvDatabase {
         // (`dbScanLock` analogue) as every other put, held across the
         // whole `dbPut`, so a gateway or sequencer write cannot land
         // between the member writes of an atomic group.
-        let gated = self.gate_put(base, field, Some(&value), |_, rec| {
+        let gated = self.gate_put(base, field, Some(&value), |_, rec, _| {
             crate::server::record::record_instance::PutAddr::resolve_named(rec, field)
         })?;
         if let Some(((field, at), held)) = gated {
@@ -5074,10 +5080,10 @@ impl PvDatabase {
         // until return.
         // Parsed before the gate, and bound ahead of it so the parses
         // the put replaces drop after it.
-        let gated = self.gate_put(base, field, Some(&value), |name, rec| {
+        let gated = self.gate_put(base, field, Some(&value), |name, rec, link| {
             let (field, at) =
                 crate::server::record::record_instance::PutAddr::resolve_named(rec, field)?;
-            let parses = self.parse_link_put(name, rec, &field, &value);
+            let parses = self.parse_link_put(name, rec, link);
             Ok::<_, CaError>((field, at, parses))
         })?;
         if let Some(((field, at, mut parses), held)) = gated {
@@ -5293,7 +5299,7 @@ impl PvDatabase {
             base,
             field,
             Some(&EpicsValue::String(def.value.clone())),
-            |_, rec| Ok::<_, std::convert::Infallible>(rec.put_name(field).0),
+            |_, rec, _| Ok::<_, std::convert::Infallible>(rec.put_name(field).0),
         );
         let (put_name, held) = gated
             .ok_or_else(|| CaError::ChannelNotFound(String::from_utf8_lossy(name).into_owned()))?;
@@ -5433,7 +5439,7 @@ impl PvDatabase {
     pub fn put_pv_array_static(&self, name: impl AsRef<[u8]>, value: EpicsValue) -> CaResult<()> {
         let name = name.as_ref();
         let (base, field) = super::parse_pv_name(name);
-        let Ok(gated) = self.gate_put(base, field, Some(&value), |_, rec| {
+        let Ok(gated) = self.gate_put(base, field, Some(&value), |_, rec, _| {
             Ok::<_, std::convert::Infallible>(rec.put_name(field).0)
         });
         let (field, held) = gated
@@ -7274,6 +7280,111 @@ record(ai, "OTHER") {
             assert!(refused.is_err(), "{name}: {refused:?}");
         }
         assert_eq!(ids(), before);
+    }
+
+    /// `LINK:A` and `LINK:B`, a lock set each.
+    async fn two_linkable_records() -> PvDatabase {
+        let db = PvDatabase::new();
+        for name in ["LINK:A", "LINK:B"] {
+            let ai = Box::new(crate::server::records::ai::AiRecord::new(0.0));
+            db.add_record(name, ai).await.unwrap();
+        }
+        db.build_lock_sets();
+        db
+    }
+
+    /// Every request `dbPutFieldLink`'s switch (`dbAccess.c:1084-1096`) reads
+    /// `text` from.
+    fn link_text_requests(text: &str) -> Vec<(&'static str, EpicsValue)> {
+        let chars = |tail: &str| [text, tail].concat().into_bytes();
+        let mut requests = vec![
+            ("INP", EpicsValue::String(text.into())),
+            ("INP", EpicsValue::StringArray(vec![text.into()].into())),
+            ("INP", EpicsValue::CharArray(chars("\0").into())),
+            ("INP$", EpicsValue::CharArray(chars("\0").into())),
+            ("INP$", EpicsValue::UCharArray(chars("\0junk\0").into())),
+        ];
+        if text.is_empty() {
+            requests.extend([
+                ("INP$", EpicsValue::Char(0)),
+                ("INP", EpicsValue::UChar(0)),
+                ("INP$", EpicsValue::CharArray(Vec::new().into())),
+            ]);
+        }
+        requests
+    }
+
+    /// C `dbPutFieldLink` locks the target of the text it stores
+    /// (`dbAccess.c:1115-1123`), whichever request type brought the text; a
+    /// request its switch refuses stores nothing.
+    #[epics_macros_rs::epics_test]
+    async fn a_link_put_s_gate_holds_the_target_its_text_names() {
+        const TEXT: &str = "LINK:B NPP NMS";
+        let db = two_linkable_records().await;
+        let target = db.get_record("LINK:B").unwrap();
+        let stores =
+            |text: &str| db.get_pv("LINK:A.INP").unwrap() == EpicsValue::String(text.into());
+        let put = |field, value: &EpicsValue| {
+            let held = db.lock_for_put("LINK:A", field, value);
+            let target_held = target.lock_record().held_by_this_thread();
+            let put = db.put_record_field_from_ca_no_notify_already_locked(held, value.clone());
+            (put.is_ok(), target_held)
+        };
+        for (field, value) in link_text_requests(TEXT) {
+            for (clear_field, clear) in link_text_requests("") {
+                assert_eq!(put(field, &value), (true, true), "{value:?}");
+                assert!(stores(TEXT), "{value:?}");
+                assert!(put(clear_field, &clear).0, "{clear:?}");
+                assert!(stores(""), "{clear:?}");
+            }
+        }
+
+        for value in [
+            EpicsValue::Double(0.0),
+            EpicsValue::Char(1),
+            EpicsValue::CharArray(TEXT.as_bytes().to_vec().into()),
+            EpicsValue::StringArray(vec![TEXT.into(), TEXT.into()].into()),
+            EpicsValue::StringArray(Vec::new().into()),
+        ] {
+            assert!(!put("INP", &value).0, "{value:?}");
+            assert!(stores(""), "{value:?}");
+        }
+    }
+
+    /// Two records linked at each other from two threads: a put that took
+    /// its target's set under its own would wedge both.
+    #[epics_macros_rs::epics_test]
+    async fn crossed_link_puts_of_any_request_type_never_wedge() {
+        let db = two_linkable_records().await;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let putters = [("LINK:A", "LINK:B"), ("LINK:B", "LINK:A")].map(|(record, target)| {
+            let (db, done) = (db.clone(), done.clone());
+            std::thread::spawn(move || {
+                let requests = || link_text_requests(target).into_iter();
+                let clears = link_text_requests("").into_iter().cycle();
+                for _ in 0..500 {
+                    for (set, clear) in requests().zip(clears.clone()) {
+                        for (field, value) in [set, clear] {
+                            let held = db.lock_for_put(record, field, &value);
+                            db.put_record_field_from_ca_no_notify_already_locked(held, value)
+                                .unwrap();
+                        }
+                    }
+                }
+                done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+        });
+        let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while done.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "crossed link puts wedged"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        for putter in putters {
+            putter.join().unwrap();
+        }
     }
 
     /// C `dbPutFieldLink` parses the text (`dbAccess.c:1101`) before

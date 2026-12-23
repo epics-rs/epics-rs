@@ -102,7 +102,7 @@ impl ProcStack {
             claimed: cycle_end.claimed,
             in_process_was: cycle_end.in_process.hand_on(),
             pact_was: None,
-            exit: cycle_end.exit.take(),
+            owes: std::mem::take(&mut cycle_end.owes),
             after,
             hop,
         });
@@ -2382,13 +2382,11 @@ enum SimSwitch {
     Simulate(SimArm),
 }
 
-/// The YES/RAW arm's inputs: the SIOL link, SIMS, whether RAW carries RVAL,
-/// and C's `prec->pact`, which the arm clears.
+/// The YES/RAW arm's inputs: the SIOL link, SIMS, whether RAW carries RVAL.
 struct SimArm {
     siol: Arc<crate::server::record::ParsedLink>,
     sims: i16,
     raw_mode: bool,
-    pact_held: bool,
 }
 
 /// What an input's `readValue` left the cycle to do.
@@ -3423,8 +3421,8 @@ struct Cont {
     /// The source PACT the target's `processTarget` holds, put back as the
     /// cycle resumes.
     pact_was: Option<bool>,
-    /// The cycle end's token ([`CycleEndGuard`]).
-    exit: Option<PactExit>,
+    /// What the cycle still owes ([`CycleEndGuard`]).
+    owes: Owes,
     after: After,
     /// The target the cycle handed out, which [`PvDatabase::enter_hop`]
     /// enters.
@@ -4423,10 +4421,9 @@ impl PvDatabase {
         //
         // The TPRO trace shares the gate (`dbAccess.c:519-526`, `:620-621`):
         // a TPRO record turns its set's trace on until it returns, FLNK chain
-        // included. A continuation is C's `prset->process`: it neither turns
-        // the trace on nor prints.
+        // included. A continuation is C's `prset->process`, past both.
         let mut traced = false;
-        if debug_armed() {
+        if debug_armed() && !is_continuation {
             if let Some(table) = self.breakpoints_if_debugging() {
                 if table.before_process(self, name)
                     == crate::server::database::breakpoint::Before::Skip
@@ -4441,10 +4438,8 @@ impl PvDatabase {
                     return Ok(());
                 }
             }
-            if !is_continuation {
-                let frame = record_gate.frame(rec);
-                traced = frame.trace_enter(frame.read().common.tpro != 0);
-            }
+            let frame = record_gate.frame(rec);
+            traced = frame.trace_enter(frame.read().common.tpro != 0);
         }
 
         // NO `.await` may appear below this line while `_record_gate` is
@@ -4474,7 +4469,7 @@ impl PvDatabase {
         // support, under the same `lset_stack_count` guard. Reloaded rather
         // than reusing the handle above: a `dbd` during this record's own
         // processing can have retired the observer, and C re-tests the count.
-        if debug_armed() {
+        if debug_armed() && !is_continuation {
             if let Some(table) = self.breakpoints_if_debugging() {
                 table.after_process(self, name);
             }
@@ -4634,7 +4629,7 @@ impl PvDatabase {
             claimed,
             in_process_was,
             pact_was,
-            exit,
+            owes,
             after,
             hop: _,
         } = visited.conts.pop();
@@ -4647,7 +4642,7 @@ impl PvDatabase {
         let parked = visited.parked();
         *result = {
             let mut cycle_end =
-                CycleEndGuard::resumed(self, name, frame, claimed, exit, in_process_was);
+                CycleEndGuard::resumed(self, name, frame, claimed, owes, in_process_was);
             let mut guard = DataGuard::new(frame);
             let result = self.after_hop(name, after, result, &mut cycle_end, &mut guard, visited);
             if visited.parked() > parked {
@@ -4678,7 +4673,7 @@ impl PvDatabase {
             claimed,
             in_process_was,
             pact_was,
-            exit,
+            owes,
             after,
             hop,
         } = cont;
@@ -4689,7 +4684,7 @@ impl PvDatabase {
         let gate = FrameGate::of_held(rec.lock_record());
         let frame = gate.frame(&rec);
         let _cycle_end =
-            CycleEndGuard::resumed(self, rec.name(), frame, claimed, exit, in_process_was);
+            CycleEndGuard::resumed(self, rec.name(), frame, claimed, owes, in_process_was);
         drop(DataGuard::new(frame));
     }
 
@@ -7407,8 +7402,14 @@ impl PvDatabase {
         // into the next cycle and stalling CA WRITE_NOTIFY callers
         // (the put_notify_tx never fired so the CA dispatcher waited
         // until socket disconnect to release the operation).
+        //
+        // It is `dbProcess`'s test, so a cycle meets it as it starts: a
+        // resumed one is C's callback calling `prset->process` itself.
         let no_sim_pact_exit;
-        {
+        if !PLAIN && is_continuation {
+            cycle_end.resume();
+            no_sim_pact_exit = guard.hold().pact_exit_without_release();
+        } else {
             // C `dbGetLink(&precord->sdis, DBR_SHORT, &precord->disa, 0, 0)`
             // (`dbAccess.c:566`) reads the SDIS link regardless of its type
             // (DB / CA / PVA / constant) via the lset — so it goes through the
@@ -7515,7 +7516,7 @@ impl PvDatabase {
             if let Some(message) = refusal {
                 let notify = {
                     let instance = guard.hold();
-                    instance.enter_pact();
+                    cycle_end.hold_pact(instance);
                     // C returns from `process()` without reaching
                     // `recGblFwdLink`, so its `dbNotifyCompletion` never fires
                     // and a put-notify parked on such a record waits for a
@@ -7560,9 +7561,8 @@ impl PvDatabase {
         // that declares the input-stage shape (`false` included), so the flag
         // cannot outlive the cycle it belongs to.
         let mut sim_input_stage = false;
-        // The PACT the SDLY defer held, released by the SIM continuation arms —
-        // carried to whichever `recGblFwdLink` tail this cycle ends at, so the
-        // put-notify parked on that window is replayed there (C
+        // Carried to whichever `recGblFwdLink` tail this cycle ends at, so the
+        // put-notify parked on an SDLY window is replayed there (C
         // `dbNotifyCompletion`) instead of being stranded.
         let (sim_outcome, sim_pact_exit) = match plan.simm {
             Some(simm)
@@ -7580,6 +7580,7 @@ impl PvDatabase {
         match sim_outcome {
             SimOutcome::NotSimulated => {}
             SimOutcome::Simulated(read) => {
+                cycle_end.release_pact(&mut rec.write());
                 cycle_status.io(read);
                 if HOP {
                     *tail_out = Some(CycleTail::Sim(cycle_status));
@@ -7606,6 +7607,7 @@ impl PvDatabase {
                         rec.process_plan(),
                         rec.rdes(),
                     );
+                    cycle_end.release_pact(&mut instance);
                 }
                 if HOP {
                     *tail_out = Some(CycleTail::Sim(cycle_status));
@@ -7630,7 +7632,7 @@ impl PvDatabase {
                 {
                     let mut instance = rec.write();
                     instance.simpvt = true;
-                    instance.enter_pact();
+                    cycle_end.hold_pact(&instance);
                 }
                 self.schedule_delayed_reprocess(name, rec, delay);
                 // This arm is reachable only with PACT clear on entry, so nothing
@@ -8103,7 +8105,7 @@ impl PvDatabase {
                             };
                         }
                         if let Ok(crate::server::device_support::ReadStart::Pending) = begun {
-                            instance.enter_pact();
+                            cycle_end.hold_pact(instance);
                             instance.device = Some(dev);
                             if rec.callbacks_owed() {
                                 guard.run_owed_callbacks();
@@ -8402,7 +8404,7 @@ impl PvDatabase {
                 // sets PACT here for the entry guard to refuse the next
                 // `dbProcess`.
                 if async_pending {
-                    guard.hold().enter_pact();
+                    cycle_end.hold_pact(guard.hold());
                 } else if let crate::server::record::RecordProcessResult::CompleteNoEmit {
                     raise: Some((stat, sevr)),
                 } = process_result
@@ -8432,13 +8434,12 @@ impl PvDatabase {
                     self.run_process_actions(name, rec, process_actions, visited, &mut Ok(()))
                 {
                     cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, e.pact, cycle_end.take());
+                    self.return_from_process(name, rec, e.pact, cycle_end);
                     return cycle_status.frame_result(guard);
                 }
                 // A record left idle replays a queued notify straight away; one
-                // that went async again (the SIM continuation released the SDLY
-                // PACT and the body re-entered it) leaves the queue head where it
-                // is, the deferral closed under its own restart.
+                // that went async leaves the queue head where it is, the
+                // deferral closed under its own restart.
                 self.apply_pact_exit(name, cycle_end.take());
                 // `if (!pact && prec->pact) return 0` (aiRecord.c:153).
                 if async_pending {
@@ -8484,7 +8485,7 @@ impl PvDatabase {
                     // bails; the delayed callback re-enters (`pact==TRUE`, `dlya`
                     // branch) and clears pact. Mirror that: when this notify
                     // schedules a `ReprocessAfter` (the continuation that clears
-                    // PACT at the `is_continuation` arm below), hold PACT now.
+                    // PACT), hold PACT now.
                     //
                     // The gate is the `ReprocessAfter` itself, not a flag: holding
                     // PACT is sound ONLY because a continuation is scheduled to
@@ -8496,7 +8497,7 @@ impl PvDatabase {
                     // to the presence of its own release keeps the invariant by
                     // construction and leaves motor's path untouched.
                     if holds_pact_until_continuation {
-                        instance.enter_pact();
+                        cycle_end.hold_pact(&instance);
                     }
                     posts
                 };
@@ -8511,7 +8512,7 @@ impl PvDatabase {
                     ControlFlow::Continue(status) => cycle_status.record(status),
                     ControlFlow::Break(e) => {
                         cycle_status.record(Err(e.status));
-                        self.return_from_process(name, rec, e.pact, cycle_end.take());
+                        self.return_from_process(name, rec, e.pact, cycle_end);
                         return cycle_status.frame_result(guard);
                     }
                 }
@@ -8599,16 +8600,13 @@ impl PvDatabase {
             // On the alarm-only path this segment `break`s the whole `'epilogue`.
             let (restamps_after, skip_out, out_time_reads) = {
                 let instance = guard.hold();
+                cycle_end.release_pact(instance);
                 // Folded into the guard the moment it is minted, and never
                 // threaded onward by value: one carrier, so the exits between
                 // here and the tail — the `?` on the device write, the
                 // async-output `write_begin` early return, the `break 'epilogue`
                 // — all release it without a site of their own.
-                cycle_end.merge_in(if is_continuation {
-                    instance.leave_pact()
-                } else {
-                    instance.pact_exit_without_release()
-                });
+                cycle_end.merge_in(instance.pact_exit_without_release());
 
                 // NOTE: the MS-class input-link alarm propagation
                 // (`inherit_sevr_msg`) already ran BEFORE the record body — see the
@@ -8931,9 +8929,6 @@ impl PvDatabase {
                     SimSwitch::Simulate(arm) => {
                         let instance = guard.hold();
                         raise_simm_alarm(&mut instance.common, arm.sims);
-                        if arm.pact_held {
-                            cycle_end.merge_in(instance.leave_pact());
-                        }
                         sim_output = Some((arm.siol, arm.raw_mode));
                     }
                 }
@@ -9430,7 +9425,7 @@ impl PvDatabase {
                 ControlFlow::Continue(status) => cycle_status.record(status),
                 ControlFlow::Break(e) => {
                     cycle_status.record(Err(e.status));
-                    self.return_from_process(name, rec, e.pact, cycle_end.take());
+                    self.return_from_process(name, rec, e.pact, cycle_end);
                     return ControlFlow::Break(cycle_status.frame_result(guard));
                 }
             }
@@ -9859,11 +9854,9 @@ impl PvDatabase {
 
         // 9. `recGblFwdLink`'s put-notify completion and PUTF clear, on a
         // cycle that made the call.
-        // The guard holds both releases — the SDLY/SIM continuation's and the
-        // `is_continuation` arm's — merged. At most one of
-        // them can carry the parked put. Taking it here disarms the guard, so
-        // the release happens once whether the cycle reaches this line or leaves
-        // by one of the exits above.
+        // Taking the token here disarms the guard, so the restart check runs
+        // once whether the cycle reaches this line or leaves by one of the
+        // exits above.
         // The fetch buffers back to the chain, from exactly the cycle that
         // took them — the gates are the same facts the takes were: an input
         // stage exists only past `fetch_input_stage`'s take, and a set-link
@@ -10525,12 +10518,12 @@ impl PvDatabase {
         name: &[u8],
         rec: InFrame<'_>,
         pact: crate::server::record::ReturnPact,
-        exit: crate::server::record::PactExit,
+        cycle_end: &mut CycleEndGuard<'_>,
     ) {
         if pact == crate::server::record::ReturnPact::Held {
-            rec.read().enter_pact();
+            cycle_end.hold_pact(&rec.read());
         }
-        self.apply_pact_exit(name, exit);
+        self.apply_pact_exit(name, cycle_end.take());
     }
 
     #[cold]
@@ -12642,8 +12635,6 @@ impl PvDatabase {
         // Check SIMM. The dispatch is the record's own C `switch (prec->simm)`,
         // whose legal arms are the choices of ITS SIMM menu — `resolve_sim_mode`
         // is the single owner of that fact.
-        // PACT, if held, belongs to the continuation arm of the uniform body —
-        // released there, with its park. Read beside the mode, under one guard.
         let (mode, no_sim_exit) = resolved.unwrap_or_else(|| {
             let instance = rec.read();
             (
@@ -12672,21 +12663,7 @@ impl PvDatabase {
                 crate::server::recgbl::alarm_status::SOFT_ALARM,
                 crate::server::record::AlarmSeverity::Invalid,
             );
-            // Reachable with PACT held only on an SDLY continuation whose SIMM
-            // was made illegal (by a `caput`) during the delay: C's `readValue`
-            // re-reads SIMM only when `!pact`, so the continuation's switch sees
-            // the new value and takes `default:` — which does NOT clear `pact`,
-            // but the record's `process()` ends with `prec->pact = FALSE` on the
-            // way out. Release it here for the same reason the YES/RAW branches
-            // do (below and at the `Simulated` tail): the cycle ends, so the
-            // record must be left idle. The release carries the put-notify
-            // parked on the SDLY window out to the caller's tail.
-            let exit = if pact_held {
-                instance.leave_pact()
-            } else {
-                instance.pact_exit_without_release()
-            };
-            return (SimSwitch::Illegal, exit);
+            return (SimSwitch::Illegal, instance.pact_exit_without_release());
         }
 
         // The simulated paths below are the only readers of SIOL.
@@ -12730,7 +12707,6 @@ impl PvDatabase {
                 siol: siol_link,
                 sims,
                 raw_mode,
-                pact_held,
             }),
             exit,
         )
@@ -12836,7 +12812,6 @@ impl PvDatabase {
             siol: siol_link,
             sims,
             raw_mode,
-            pact_held,
         } = arm;
         // swait: the simulation replaces the record's input STAGE, not its
         // whole cycle. Declared by the record, not by a type-name list — the
@@ -13100,21 +13075,7 @@ impl PvDatabase {
             }
         };
 
-        // C `readValue`/`writeValue` clears `pact` on the synchronous branch
-        // (`prec->pact = FALSE`, aiRecord.c:496 / aoRecord.c:578). On the
-        // SDLY continuation this releases the PACT held across the delay so the
-        // forward-link tail and any subsequent foreign process see the record
-        // idle (C posts `monitor()` + `recGblFwdLink` with pact already
-        // FALSE). An entry that never held PACT (a fresh `sdly < 0` cycle, or a
-        // `pact=FALSE` re-trigger) has nothing to release, so the clear is gated
-        // on `pact_held` to avoid a needless write-lock there.
-        let exit = if pact_held {
-            let mut instance = rec.write();
-            instance.leave_pact()
-        } else {
-            rec.read().pact_exit_without_release()
-        };
-
+        let exit = rec.read().pact_exit_without_release();
         (SimOutcome::Simulated(read_status), exit)
     }
 }
@@ -13171,7 +13132,6 @@ fn pact_pass_sim_switch(
                     .clone(),
                 sims,
                 raw_mode: mode == SimMode::Raw,
-                pact_held: true,
             })
         }
     }
@@ -13427,6 +13387,20 @@ fn post_hand_marks(guard: &mut DataGuard<'_>) {
     }
 }
 
+/// What a cycle has yet to do before it ends.
+#[derive(Default)]
+enum Owes {
+    /// Nothing: it has not reached C's `recGblFwdLink` paths, has run its
+    /// tail, or another pass will.
+    #[default]
+    Nothing,
+    /// C's `recGblFwdLink` tail.
+    Tail(PactExit),
+    /// That tail, and `prec->pact = FALSE` before it: a resumed cycle, until
+    /// it releases PACT or holds it for the next one.
+    Release,
+}
+
 /// The single finalizer for a process cycle, for every path that can end one.
 ///
 /// **Invariant:** a cycle that ENDS runs [`PvDatabase::end_process_cycle`]
@@ -13452,11 +13426,13 @@ fn post_hand_marks(guard: &mut DataGuard<'_>) {
 /// [`Self::hand_off_to_async_completion`] for the async-output early return,
 /// which does not end the cycle at all — `complete_async_record_inner` does,
 /// later, from its own token.
+///
+/// It owns the PACT a resumed cycle comes back under as well ([`Owes`]).
 struct CycleEndGuard<'a> {
     db: &'a PvDatabase,
     name: &'a [u8],
     rec: InFrame<'a>,
-    exit: Option<crate::server::record::PactExit>,
+    owes: Owes,
     /// Whether the frame the cycle runs in claimed `rec` on the chain: what
     /// a cycle that parks hands its continuation to unwind.
     claimed: bool,
@@ -13472,7 +13448,7 @@ impl<'a> CycleEndGuard<'a> {
             db,
             name,
             rec,
-            exit: None,
+            owes: Owes::Nothing,
             claimed,
             in_process: rec.unframed().hold_in_process(),
         }
@@ -13484,33 +13460,58 @@ impl<'a> CycleEndGuard<'a> {
         name: &'a [u8],
         rec: InFrame<'a>,
         claimed: bool,
-        exit: Option<PactExit>,
+        owes: Owes,
         in_process_was: bool,
     ) -> Self {
         Self {
             db,
             name,
             rec,
-            exit,
+            owes,
             claimed,
             in_process: rec.unframed().resume_in_process(in_process_was),
         }
     }
 
-    /// Fold a release into the cycle's token at the moment it is minted, so the
-    /// exits between here and the tail carry it without a site of their own.
-    fn merge_in(&mut self, other: crate::server::record::PactExit) {
-        self.exit = Some(match self.exit.take() {
-            Some(held) => held.merge(other),
-            None => other,
-        });
+    /// This cycle is one C's callback resumes at `prset->process`: the PACT the
+    /// pass before it left is its to release, on every way out.
+    fn resume(&mut self) {
+        self.owes = Owes::Release;
     }
 
-    /// Disarm and hand the token to a site that ends the cycle itself.
-    fn take(&mut self) -> crate::server::record::PactExit {
-        self.exit
-            .take()
-            .unwrap_or_else(|| crate::server::record::PactExit::new(false))
+    /// C `process()`'s `prec->pact = FALSE`, of a resumed cycle.
+    fn release_pact(&mut self, instance: &mut RecordInstance) {
+        if matches!(self.owes, Owes::Release) {
+            self.owes = Owes::Tail(instance.leave_pact());
+        }
+    }
+
+    /// `prec->pact = TRUE` ahead of a return: the next pass's to release.
+    fn hold_pact(&mut self, instance: &RecordInstance) {
+        instance.enter_pact();
+        if matches!(self.owes, Owes::Release) {
+            self.owes = Owes::Nothing;
+        }
+    }
+
+    /// Fold a release into the cycle's token at the moment it is minted, so the
+    /// exits between here and the tail carry it without a site of their own.
+    fn merge_in(&mut self, other: PactExit) {
+        self.owes = match std::mem::take(&mut self.owes) {
+            Owes::Nothing => Owes::Tail(other),
+            Owes::Tail(held) => Owes::Tail(held.merge(other)),
+            Owes::Release => Owes::Release,
+        };
+    }
+
+    /// Disarm and hand the token to a site that ends the cycle itself, with the
+    /// data guard given up.
+    fn take(&mut self) -> PactExit {
+        match std::mem::take(&mut self.owes) {
+            Owes::Nothing => PactExit::new(false),
+            Owes::Tail(exit) => exit,
+            Owes::Release => self.rec.write().leave_pact(),
+        }
     }
 
     /// Disarm because this cycle is NOT ending: the async-output `write_begin`
@@ -13518,7 +13519,7 @@ impl<'a> CycleEndGuard<'a> {
     /// `complete_async_record_inner` owns the tail and mints its own token from
     /// the record when the device write lands.
     fn hand_off_to_async_completion(&mut self) {
-        self.exit = None;
+        self.owes = Owes::Nothing;
     }
 }
 
@@ -13527,7 +13528,8 @@ impl CycleEndGuard<'_> {
     /// normal exit disarms it first.
     #[cold]
     #[inline(never)]
-    fn end_armed(&mut self, exit: crate::server::record::PactExit) {
+    fn end_armed(&mut self) {
+        let exit = self.take();
         let rest = self.rec.read().fwd_link().map(|call| call.rest);
         self.db.end_process_cycle(self.name, self.rec, exit, rest);
     }
@@ -13536,10 +13538,8 @@ impl CycleEndGuard<'_> {
 impl Drop for CycleEndGuard<'_> {
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn drop(&mut self) {
-        if self.exit.is_some() {
-            if let Some(exit) = self.exit.take() {
-                self.end_armed(exit);
-            }
+        if !matches!(self.owes, Owes::Nothing) {
+            self.end_armed();
         }
     }
 }

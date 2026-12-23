@@ -688,11 +688,8 @@ impl PactExit {
         PactExit { restart_pending }
     }
 
-    /// Fold two releases of the same cycle into one token.
-    ///
-    /// A simulated SDLY continuation releases PACT in its simulation arm and
-    /// again at the `is_continuation` arm; one restart check covers both, so
-    /// either half owing a restart makes the folded token owe one.
+    /// Fold two tokens of the same cycle into one: one restart check covers
+    /// both, so either half owing a restart makes the folded token owe one.
     pub(crate) fn merge(self, other: PactExit) -> PactExit {
         PactExit {
             restart_pending: self.restart_pending || other.restart_pending,

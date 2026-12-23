@@ -5,6 +5,7 @@
 //! integer or `1` for a bool.
 
 use epics_base_rs::runtime::stdlib::{strtod, strtoull_errno};
+use epics_libcom_rs::cfmt::CFloat;
 
 use crate::error::{PvaError, PvaResult};
 use crate::pvdata::{PvField, ScalarType, ScalarValue};
@@ -43,6 +44,47 @@ pub(super) fn parse_to_pod(st: ScalarType, text: impl AsRef<[u8]>) -> PvaResult<
         ScalarType::String => Ok(V::String(bytes.into())),
     };
     read.map_err(|why| PvaError::InvalidValue(format!("parseToPOD: {why}")))
+}
+
+/// Whether a number read from `text` is the one it names, neither rounded nor
+/// wrapped; `None` for a bool or a string, which hold no number. The text is
+/// read as the held type reads it: `010` is 8 for an integer and 10 for a real.
+pub(super) fn holds_exactly(held: &ScalarValue, text: &str) -> Option<bool> {
+    use ScalarValue as V;
+    let text = text.trim();
+    // To the last digit of the smallest double.
+    let digits = |v: f64| decimal(&format!("{:.1074}", CFloat(v)));
+    let v = match held {
+        V::Boolean(_) | V::String(_) => return None,
+        V::Float(v) => f64::from(*v),
+        V::Double(v) => *v,
+        whole => return Some(integer(text).is_ok_and(|v| v.to_string() == whole.to_string())),
+    };
+    let named = decimal(text).or_else(|| match integer(text) {
+        Ok(hex) => decimal(&hex.to_string()),
+        Err(_) => digits(real(text).ok()?),
+    });
+    Some(named.is_some() && named == digits(v))
+}
+
+/// A decimal number as its sign, its significant digits and the power of ten
+/// of the last of them.
+fn decimal(text: &str) -> Option<(bool, String, i64)> {
+    let magnitude = text.trim_start_matches(['+', '-']);
+    let (mantissa, exponent) = magnitude.split_once(['e', 'E']).unwrap_or((magnitude, "0"));
+    let (whole, fraction) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let digits = [whole, fraction].concat();
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let significant = digits.trim_end_matches('0');
+    if significant.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    let places = whole.len() as i64 - significant.len() as i64;
+    let power = i64::from(exponent.parse::<i32>().ok()?) + places;
+    let significant = significant.trim_start_matches('0').to_string();
+    Some((text.starts_with('-'), significant, power))
 }
 
 /// An enum's index, by an integer's spelling only: `3.0` or a word is a label
@@ -212,7 +254,8 @@ fn real(text: &str) -> Result<f64, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        EXTRANEOUS, NO_DIGITS, TOO_LARGE, TOO_SMALL, bracket_elements, parse_index, parse_to_pod,
+        EXTRANEOUS, NO_DIGITS, TOO_LARGE, TOO_SMALL, bracket_elements, holds_exactly, parse_index,
+        parse_to_pod,
     };
     use crate::pvdata::{ScalarType as T, ScalarValue as V};
 
@@ -309,6 +352,47 @@ mod tests {
             (T::ULong, "-18446744073709551615", Ok(V::ULong(1))),
             (T::ULong, "-18446744073709551616", Err(TOO_LARGE)),
         ]);
+    }
+
+    #[test]
+    fn a_number_is_held_exactly_or_rounded_or_wrapped() {
+        for (st, text, exact) in [
+            (T::Double, "9007199254740992", Some(true)),
+            (T::Double, "9007199254740993", Some(false)),
+            (T::Double, "0x20000000000001", Some(false)),
+            (T::Long, "0x20000000000001", Some(true)),
+            (T::Long, " 9007199254740993.0 ", Some(true)),
+            (T::ULong, "18446744073709551615", Some(true)),
+            (T::Double, "18446744073709551615", Some(false)),
+            (T::Double, "18446744073709551616", Some(true)),
+            (T::ULong, "-1", Some(false)),
+            (T::Double, "-1", Some(true)),
+            (T::Double, "-0", Some(true)),
+            (T::Double, "0.1", Some(false)),
+            (T::Float, "-1.25e-1", Some(true)),
+            (T::Float, "16777216.5", Some(false)),
+            (T::Double, "16777216.5", Some(true)),
+            // 2^130, past what `integer` reads.
+            (T::Float, "1361129467683753853853498429727072845824", None),
+            (
+                T::Double,
+                "1361129467683753853853498429727072845824",
+                Some(true),
+            ),
+            (T::Double, "1e40", Some(false)),
+            (T::Double, "nan", Some(false)),
+            (T::Long, "010", Some(true)),
+            (T::Double, "010", Some(true)),
+            (T::Float, "0x1000001p-1", Some(false)),
+            (T::Double, "0x1000001p-1", Some(true)),
+            (T::Int, "true", Some(false)),
+            (T::Boolean, "1", None),
+            (T::String, "1", None),
+        ] {
+            let held = parse_to_pod(st, text).ok();
+            let got = held.and_then(|held| holds_exactly(&held, text));
+            assert_eq!(got, exact, "{text:?} into {st:?}");
+        }
     }
 
     #[test]

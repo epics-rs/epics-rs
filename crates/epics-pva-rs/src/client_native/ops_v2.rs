@@ -47,7 +47,9 @@ use super::decode::{
     decode_op_response,
 };
 use super::monitor_queue::DeliveryTask;
-use super::pvput_text::{bracket_elements, parse_elements, parse_index, parse_to_pod};
+use super::pvput_text::{
+    bracket_elements, holds_exactly, parse_elements, parse_index, parse_to_pod,
+};
 use super::server_conn::{CircuitId, Reply, ServerConn};
 
 /// Decode a one-shot GET/PUT/RPC op-response frame, closing the virtual
@@ -6235,7 +6237,9 @@ fn json_onto(
 /// unselects it, each key of an object selects that member, keeping what it
 /// held if it was selected, and assigns into it, so the last key stands, and
 /// a scalar goes into the selected member, or else the first member it
-/// converts into (`data.cpp:708-727`) that holds it. An array assigns none.
+/// converts into (`data.cpp:708-727`) that holds it, a number not into one
+/// that rounds or wraps it, as pvxs would, while another holds it exactly. An
+/// array assigns none.
 fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaResult<PvField> {
     let FieldDesc::Union { variants, .. } = desc else {
         return Err(PvaError::InvalidValue(format!(
@@ -6295,15 +6299,32 @@ fn json_into_union(desc: &FieldDesc, j: &PutJson, cur: Option<&PvField>) -> PvaR
                     crate::pvdata::copy_in_field(member, None, Some(ty), v).is_some()
                 })
             };
-            variants
+            let exact = |value: &PvField| match (value, j) {
+                (PvField::Scalar(held), PutJson::Number(text) | PutJson::String(text)) => {
+                    holds_exactly(held, text)
+                }
+                _ => None,
+            };
+            let mut takers: Vec<_> = variants
                 .iter()
                 .enumerate()
                 .filter_map(|(i, (_, member))| {
                     let value = parse_json_into_field(member, j, 0, &mut BitSet::new()).ok()?;
-                    Some((!converts(member), select(i, value)))
+                    Some((exact(&value), !converts(member), i, value))
                 })
-                .min_by_key(|(respelled, _)| *respelled)
-                .map(|(_, u)| u)
+                .collect();
+            takers.sort_by_key(|(_, respelled, ..)| *respelled);
+            let taker = match takers.first() {
+                Some((Some(false), ..)) => takers
+                    .iter()
+                    .position(|(exact, ..)| *exact == Some(true))
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            takers
+                .into_iter()
+                .nth(taker)
+                .map(|(_, _, i, value)| select(i, value))
                 .ok_or_else(|| PvaError::InvalidValue(format!("no member of the union takes {j}")))
         }
     }
@@ -7372,6 +7393,112 @@ mod tests {
             let PvField::Union { selector: 0, .. } = put(any, &["text"]).unwrap() else {
                 panic!("a string goes into an `any` member")
             };
+        }
+
+        /// A number goes past a member that rounds or wraps it to one that
+        /// holds it exactly, in JSON and bare. One that none holds goes as
+        /// pvxs converts it, and a string or an `any` is no number.
+        #[test]
+        fn a_union_member_that_holds_the_number_goes_before_one_that_rounds_it() {
+            use ScalarType as T;
+            use ScalarValue as S;
+            let scalars = |types: &[T]| types.iter().map(|t| FieldDesc::Scalar(*t)).collect();
+            let past_53: f64 = 9007199254740992.0;
+            let past_24: f32 = 16777216.0;
+            let cases: [(Vec<FieldDesc>, &str, i32, S); 17] = [
+                (
+                    scalars(&[T::Double, T::Long]),
+                    "9007199254740992",
+                    0,
+                    S::Double(past_53),
+                ),
+                (
+                    scalars(&[T::Double, T::Long]),
+                    "9007199254740993",
+                    1,
+                    S::Long((1 << 53) + 1),
+                ),
+                (
+                    scalars(&[T::Double, T::Long]),
+                    "-9007199254740993",
+                    1,
+                    S::Long(-(1 << 53) - 1),
+                ),
+                (
+                    scalars(&[T::Byte, T::Float, T::ULong]),
+                    "18446744073709551615",
+                    2,
+                    S::ULong(u64::MAX),
+                ),
+                (scalars(&[T::UByte, T::Short]), "-1", 1, S::Short(-1)),
+                (scalars(&[T::UByte, T::Float]), "-1", 1, S::Float(-1.0)),
+                (scalars(&[T::UByte]), "-1", 0, S::UByte(255)),
+                (
+                    scalars(&[T::Float, T::Double]),
+                    "16777217",
+                    1,
+                    S::Double(16777217.0),
+                ),
+                (
+                    scalars(&[T::Float, T::Double]),
+                    "16777216.5",
+                    1,
+                    S::Double(16777216.5),
+                ),
+                (scalars(&[T::Float, T::Double]), "0.1", 0, S::Float(0.1)),
+                (
+                    scalars(&[T::Float, T::Double]),
+                    "9007199254740993",
+                    0,
+                    S::Float(past_53 as f32),
+                ),
+                (
+                    scalars(&[T::Float, T::String]),
+                    "16777217",
+                    0,
+                    S::Float(past_24),
+                ),
+                (
+                    vec![FieldDesc::Scalar(T::Float), FieldDesc::Variant],
+                    "16777217",
+                    0,
+                    S::Float(past_24),
+                ),
+                (
+                    scalars(&[T::Float, T::String, T::Double]),
+                    "16777217",
+                    2,
+                    S::Double(16777217.0),
+                ),
+                (
+                    scalars(&[T::String, T::Long]),
+                    "5",
+                    0,
+                    S::String("5".into()),
+                ),
+                (scalars(&[T::Double, T::Long]), "010", 0, S::Double(10.0)),
+                (scalars(&[T::Long, T::Double]), "010", 0, S::Long(8)),
+            ];
+            for (members, number, selector, want) in cases {
+                let names = ["a", "b", "c"].map(String::from);
+                let desc = FieldDesc::Union {
+                    struct_id: String::new(),
+                    variants: names.iter().cloned().zip(members).collect(),
+                };
+                // JSON has no number that starts with 0.
+                let quote = if number == "010" { "\"" } else { "" };
+                for arg in [number, &format!("{{\"value\":{quote}{number}{quote}}}")] {
+                    assert_eq!(
+                        put(desc.clone(), &[arg]).unwrap(),
+                        PvField::Union {
+                            selector,
+                            variant_name: names[selector as usize].clone(),
+                            value: Box::new(PvField::Scalar(want.clone())),
+                        },
+                        "{arg} into {desc}"
+                    );
+                }
+            }
         }
 
         /// A bare text into an array of unions or structures is held or

@@ -146,6 +146,7 @@ Command lines
 - iocsh: of several lines pasted at the prompt, or typed while a command runs, every one is run; only the first was.
 - saveData: it reads its file system, directory and base name, which it took for empty, so that it saved no scan. An extra PV that is an array of characters is saved whole.
 - saveData: an extra PV that is an array of strings is saved with its first string; it was saved empty.
+- sscan: GO in `alignParms.db` starts the scan behind the settings it sends. The start could arrive first, as it does in C, and the scan ran with the old ones; an IOC that loads its own copy of the file still does that.
 - autosave: a name that ends at its dot, such as `xxx:saveData_fileSystem.$`, is restored; nothing was, and the next save wrote empty values over the `.sav` file.
 - autosave: a write or an fsync that fails, as on a full disk, no longer replaces the last good save, request or `asVerify` file; the save is tried again.
 - autosave: a change or a trigger that comes while a set is being saved is in the next save; it was lost until the PV changed again.

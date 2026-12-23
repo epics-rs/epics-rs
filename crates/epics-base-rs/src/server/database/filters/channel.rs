@@ -160,6 +160,13 @@ pub(crate) fn db_channel_create_at(
 ) -> Result<DbChannel, ChannelCreateError> {
     let resolved = match entry {
         PvEntry::Simple(_) => true,
+        // Without a `$` the lookup read the very path the create resolves.
+        PvEntry::Record(rec) if !name.string_view => {
+            db.resolve_record_channel_by(&name.record_path, |base| match *base == *name.record {
+                true => Some(rec.clone()),
+                false => db.record_or_alias(base),
+            })
+        }
         PvEntry::Record(_) if raw.contains(&b'.') => db.resolve_channel_create(raw),
         // An undotted `REC$` is the port's record-level long string, as above.
         PvEntry::Record(_) => db.resolve_record_channel(&name.record_path),
@@ -205,5 +212,39 @@ mod tests {
         let get = |name: &[u8]| db_channel_create(&db, name).unwrap().get(&db);
         assert_eq!(get(b"DCG:LSO.VAL"), Some(EpicsValue::String("abc".into())));
         assert_eq!(get(b"DCG:LSO.VAL$"), Some(EpicsValue::String("abc".into())));
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_served_name_is_a_channel_exactly_when_it_is_one_created() {
+        let db_text = r#"record(ai, "CS:AI") {} record(lso, "CS:LSO") {}
+            record(waveform, "CS:WF") {}"#;
+        let (db, _) = IocBuilder::new()
+            .db_string(db_text, &HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        db.add_alias("CS:ALIAS", "CS:AI").await.unwrap();
+        let mut created = 0;
+        for record in ["CS:AI", "CS:LSO", "CS:WF", "CS:ALIAS", "CS:NONE"] {
+            for field in [
+                "", ".", ".VAL", ".val", ".DESC", ".INP", ".RTYP", ".MLOK", ".TIME", ".NOPE",
+                ".VAL.X", ".VAL ", ".T.VAL",
+            ] {
+                for suffix in ["", "$", "[0:1]", "$[0:1]", "{\"ts\":{}}", ".{}", "{", "$$"] {
+                    let name = format!("{record}{field}{suffix}");
+                    let own =
+                        db_channel_create(&db, &name).map(|c| (c.name.record_path, c.name.field));
+                    let served = db_channel_create_served(&db, name.as_bytes());
+                    let served = served.map(|(_, c)| (c.name.record_path, c.name.field));
+                    assert_eq!(served.is_ok(), own.is_ok(), "{name}");
+                    created += usize::from(own.is_ok());
+                    if let (Ok(served), Ok(own)) = (served, own) {
+                        assert_eq!(served, own, "{name}");
+                    }
+                }
+            }
+        }
+        assert!(created > 40, "{created}");
     }
 }

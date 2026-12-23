@@ -4570,11 +4570,20 @@ impl PvDatabase {
     /// [`Self::resolve_channel_create`] for a `record_path` no simple PV
     /// serves.
     pub(crate) fn resolve_record_channel(&self, record_path: &[u8]) -> bool {
+        self.resolve_record_channel_by(record_path, |base| self.record_or_alias(base))
+    }
+
+    /// [`Self::resolve_record_channel`], the record found by `record`.
+    pub(crate) fn resolve_record_channel_by(
+        &self,
+        record_path: &[u8],
+        record: impl FnOnce(&[u8]) -> Option<Arc<RecordCell>>,
+    ) -> bool {
         let (base, explicit_field) = match record_path.iter().rposition(|&b| b == b'.') {
             Some(dot) => (&record_path[..dot], Some(parse_pv_name(record_path).1)),
             None => (record_path, None),
         };
-        let Some(rec) = self.record_or_alias(base) else {
+        let Some(rec) = record(base) else {
             return false;
         };
         let Some(field) = explicit_field else {

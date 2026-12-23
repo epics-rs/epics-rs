@@ -1400,8 +1400,31 @@ fn read_leaves(snap: &Snapshot, is_value_field: bool) -> Vec<String> {
 /// and from the event queue, never from `dbChannelPut`, so the PUT path
 /// resolves the name and drops the chain on the floor.
 fn resolve_channel(db: &PvDatabase, name: &[u8]) -> Option<(ChannelName, FilterChain)> {
-    let (_, channel) = db_channel_create_served(db, name).ok()?;
-    Some((channel.name, channel.chain))
+    resolve_channel_entry(db, name).map(|(_, name, chain)| (name, chain))
+}
+
+/// [`resolve_channel`] with the entry it found the channel on.
+fn resolve_channel_entry(
+    db: &PvDatabase,
+    name: &[u8],
+) -> Option<(PvEntry, ChannelName, FilterChain)> {
+    let (entry, channel) = db_channel_create_served(db, name).ok()?;
+    Some((entry, channel.name, channel.chain))
+}
+
+/// [`resolve_channel`] and [`channel_entry`] of it. The gate and the refusal
+/// of a filtered name are a simple PV's, so a record is not looked up again.
+async fn resolve_channel_for(
+    db: &PvDatabase,
+    name: &[u8],
+    peer: Option<SocketAddr>,
+) -> Option<(PvEntry, ChannelName, FilterChain)> {
+    let (entry, cn, filters) = resolve_channel_entry(db, name)?;
+    let entry = match entry {
+        PvEntry::Record(_) => entry,
+        PvEntry::Simple(_) => channel_entry(db, name, &cn, peer).await?,
+    };
+    Some((entry, cn, filters))
 }
 
 /// The database entry a resolved channel addresses, for the client at
@@ -1647,8 +1670,8 @@ fn record_channel_desc(
 /// or `None` where pvxs refuses the channel. A record channel is answered
 /// from its address and takes no lock, as `onCreate` takes none.
 async fn channel_desc(db: &PvDatabase, name: &[u8], peer: Option<SocketAddr>) -> Option<FieldDesc> {
-    let (cn, filters) = resolve_channel(db, name)?;
-    if let PvEntry::Record(rec) = channel_entry(db, name, &cn, peer).await? {
+    let (entry, cn, filters) = resolve_channel_for(db, name, peer).await?;
+    if let PvEntry::Record(rec) = entry {
         let addr = ChannelAddr::of(db, &rec, &cn.field)?;
         let render = record_channel_render(&addr, &cn, &filters)?;
         return Some(record_channel_desc(&addr, render, &filters));
@@ -1934,11 +1957,10 @@ impl ChannelSource for PvDatabaseSource {
             // them from local defaults. A record-backed channel keeps the
             // field-write path: the record owns its alarm/time through
             // processing, and the client cannot stamp them.
-            let Some((cn, filters)) = resolve_channel(&db, &name) else {
-                return Err(OpError::failed(format!("PUT: no such PV '{name}'")));
-            };
-            match channel_entry(&db, &name, &cn, None).await {
-                Some(PvEntry::Simple(pv)) => pv.update_snapshot(|held| put_mailbox(held, &value)),
+            match resolve_channel_for(&db, &name, None).await {
+                Some((PvEntry::Simple(pv), ..)) => {
+                    pv.update_snapshot(|held| put_mailbox(held, &value))
+                }
                 // A record-backed channel is an EXTERNAL client put, so it
                 // owes C `dbPutField` (`dbAccess.c:1242-1282`), not `dbPut`:
                 // the DISP/no-mod gates, the field write, the device write,
@@ -1955,7 +1977,7 @@ impl ChannelSource for PvDatabaseSource {
                 // This PUT is non-blocking and has no receiver to await, and
                 // parking a wait-set whose receiver is dropped would occupy
                 // `RecordInstance::notify` until the record's async work ends.
-                Some(PvEntry::Record(rec)) => {
+                Some((PvEntry::Record(rec), cn, filters)) => {
                     let epics = record_put_value(&db, &rec, &cn, &value, &filters)?;
                     let result = start_record_field(&db, &cn, epics, &PutOptions::default())
                         .await
@@ -2011,9 +2033,9 @@ impl ChannelSource for PvDatabaseSource {
             }
             let name = checked.pv_name().clone();
             let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
-            let (cn, filters) = resolve_channel(&db, &name).ok_or_else(no_such_pv)?;
-            let entry = channel_entry(&db, &name, &cn, Some(ctx.peer)).await;
-            let rec = match entry.ok_or_else(no_such_pv)? {
+            let channel = resolve_channel_for(&db, &name, Some(ctx.peer)).await;
+            let (entry, cn, filters) = channel.ok_or_else(no_such_pv)?;
+            let rec = match entry {
                 PvEntry::Record(rec) => rec,
                 PvEntry::Simple(pv) => {
                     return pv.update_snapshot(|held| put_mailbox(held, &value));
@@ -2061,9 +2083,9 @@ impl ChannelSource for PvDatabaseSource {
             }
             let name = checked.pv_name();
             let no_such_pv = || OpError::failed(format!("PUT: no such PV '{name}'"));
-            let (cn, filters) = resolve_channel(&db, name).ok_or_else(no_such_pv)?;
-            let entry = channel_entry(&db, name, &cn, Some(ctx.peer)).await;
-            let rec = match entry.ok_or_else(no_such_pv)? {
+            let channel = resolve_channel_for(&db, name, Some(ctx.peer)).await;
+            let (entry, cn, filters) = channel.ok_or_else(no_such_pv)?;
+            let rec = match entry {
                 PvEntry::Record(rec) => rec,
                 PvEntry::Simple(pv) => {
                     let marked = prune_to_marked(&desc, &changed, 0, delta)
@@ -2136,11 +2158,8 @@ impl ChannelSource for PvDatabaseSource {
             let Some(PvField::Structure(req)) = pv_request.as_deref() else {
                 return Ok(());
             };
-            let Some((cn, _filters)) = resolve_channel(&db, &name) else {
-                return Ok(());
-            };
-            let entry = channel_entry(&db, &name, &cn, Some(peer)).await;
-            if !matches!(entry, Some(PvEntry::Record(_))) {
+            let channel = resolve_channel_for(&db, &name, Some(peer)).await;
+            if !matches!(channel, Some((PvEntry::Record(_), ..))) {
                 return Ok(());
             }
             crate::server_native::source::dbe_mask_from_pv_request(req, &log)?;
@@ -2235,8 +2254,7 @@ impl PvDatabaseSource {
         let events = self.events.clone();
         let name = RecordName::from(name);
         async move {
-            let (cn, filters) = resolve_channel(&db, &name)?;
-            let entry = channel_entry(&db, &name, &cn, peer).await?;
+            let (entry, cn, filters) = resolve_channel_for(&db, &name, peer).await?;
             match entry {
                 PvEntry::Simple(pv) => Some(mailbox_updates(pv).await),
                 PvEntry::Record(rec) => {

@@ -84,6 +84,17 @@ pub fn restore_default_action() {
     }
 }
 
+/// How many arrivals of a signal [`recv`] has returned for, its waits under way
+/// together each counting the same one.
+fn answered(sig: ShutdownSignal) -> &'static AtomicUsize {
+    static TERMINATE: AtomicUsize = AtomicUsize::new(0);
+    static INTERRUPT: AtomicUsize = AtomicUsize::new(0);
+    match sig {
+        ShutdownSignal::Terminate => &TERMINATE,
+        ShutdownSignal::Interrupt => &INTERRUPT,
+    }
+}
+
 static CLAIMS: AtomicUsize = AtomicUsize::new(0);
 /// Notified when the last claim is dropped.
 static UNCLAIMED: Notify = Notify::const_new();
@@ -91,13 +102,18 @@ static UNCLAIMED: Notify = Notify::const_new();
 /// SIGTERM is a drain's while this is held: [`recv`] does not return for it,
 /// and the holder waits with [`recv_claimed`] instead. Made on a tokio
 /// runtime, it catches SIGTERM from here on, before the first wait.
-pub struct TerminateClaim(());
+pub struct TerminateClaim {
+    /// [`answered`], of this claim's waits.
+    answered: AtomicUsize,
+}
 
 impl TerminateClaim {
     pub fn new() -> Self {
         CLAIMS.fetch_add(1, Ordering::AcqRel);
         catch(ShutdownSignal::Terminate);
-        TerminateClaim(())
+        TerminateClaim {
+            answered: AtomicUsize::new(answered(ShutdownSignal::Terminate).load(Ordering::Acquire)),
+        }
     }
 }
 
@@ -139,8 +155,10 @@ async fn unclaimed() {
 /// wait's while a [`TerminateClaim`] is held; one the claim leaves without
 /// ending the process is.
 ///
-/// A signal caught once stays arrived, so every wait for it returns, also one
-/// begun later: it asks for the process's end, which it can do only once.
+/// A signal that arrives once it is caught ends the waits under way or, with
+/// none, the next one, and no wait begun after that: each asks for one end. A
+/// wait dropped before it returns leaves its signal to the next. Several that
+/// arrive between two looks at them are one, as signals pending are.
 ///
 /// Never returns on a build without a tokio reactor: `tokio::signal` panics
 /// with none entered rather than reporting an error, and an `exec_backend`
@@ -151,16 +169,22 @@ async fn unclaimed() {
 /// ignored: a C IOC keeps the inherited `SIG_IGN`, which is how a background
 /// job survives the terminal's SIGINT.
 pub async fn recv(sig: ShutdownSignal) {
-    arrived(sig).await;
+    let answered = answered(sig);
+    let before = answered.load(Ordering::Acquire);
+    arrived(sig, before).await;
     if sig == ShutdownSignal::Terminate {
         unclaimed().await;
     }
+    answered.fetch_max(before + 1, Ordering::AcqRel);
     RECEIVED.store(sig.number(), Ordering::Release);
 }
 
-/// [`recv`] for SIGTERM, for the holder of `_claim`.
-pub async fn recv_claimed(_claim: &TerminateClaim) {
-    arrived(ShutdownSignal::Terminate).await;
+/// [`recv`] for SIGTERM, for the holder of `claim`: one this returns for is
+/// still [`recv`]'s and every other claim's.
+pub async fn recv_claimed(claim: &TerminateClaim) {
+    let before = claim.answered.load(Ordering::Acquire);
+    arrived(ShutdownSignal::Terminate, before).await;
+    claim.answered.fetch_max(before + 1, Ordering::AcqRel);
     RECEIVED.store(ShutdownSignal::Terminate.number(), Ordering::Release);
 }
 
@@ -170,8 +194,11 @@ use caught::arrived;
 #[cfg(all(unix, tokio_backend))]
 mod caught {
     use super::ShutdownSignal;
-    use std::sync::{Mutex, MutexGuard, PoisonError};
-    use std::task::{Context, Waker};
+    use crate::runtime::sync::Notify;
+    use std::future::Future;
+    use std::pin::pin;
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+    use std::task::{Context, Wake, Waker};
     use tokio::signal::unix::{Signal, SignalKind, signal};
 
     /// What this process does with one signal.
@@ -180,9 +207,9 @@ mod caught {
         Untouched,
         /// Started with `SIG_IGN`, and left so.
         Ignored,
-        /// Caught by this stream, which holds an arrival nobody waited for.
-        Installed(Signal),
-        Arrived,
+        /// Caught by the one stream that sees its arrivals, so that each is
+        /// counted once.
+        Installed { stream: Signal, arrivals: usize },
     }
 
     static TERMINATE: Mutex<Catch> = Mutex::new(Catch::Untouched);
@@ -214,38 +241,55 @@ mod caught {
             if super::disposition(sig.number()) == Some(libc::SIG_IGN) {
                 *state = Catch::Ignored;
             } else if let Some(stream) = open(sig) {
-                *state = Catch::Installed(stream);
+                *state = Catch::Installed {
+                    stream,
+                    arrivals: 0,
+                };
             }
         }
     }
 
-    /// Return once `sig` has arrived since it was first caught; at once if it
-    /// already has.
-    pub(super) async fn arrived(sig: ShutdownSignal) {
-        install(sig);
-        let woken = {
-            let mut state = catch(sig);
-            match &mut *state {
-                Catch::Arrived => return,
-                Catch::Untouched | Catch::Ignored => None,
-                Catch::Installed(stream) => {
-                    // Opened before the look at the kept stream, so an arrival
-                    // is seen by one of the two.
-                    let own = open(sig);
-                    let mut look = Context::from_waker(Waker::noop());
-                    if stream.poll_recv(&mut look).is_ready() {
-                        *state = Catch::Arrived;
-                        return;
-                    }
-                    own
-                }
-            }
+    /// Notified when a stream may have an arrival to count.
+    static ARRIVED: Notify = Notify::const_new();
+
+    /// Wakes every wait: a stream keeps the waker of its last look only.
+    struct WakeAll;
+
+    impl Wake for WakeAll {
+        fn wake(self: Arc<Self>) {
+            ARRIVED.notify_waiters();
+        }
+    }
+
+    /// How often `sig` has arrived since it was first caught, and
+    /// [`ARRIVED`] is notified when that goes up.
+    fn arrivals(sig: ShutdownSignal) -> usize {
+        let mut state = catch(sig);
+        let Catch::Installed { stream, arrivals } = &mut *state else {
+            return 0;
         };
-        match woken {
-            Some(mut own) => {
-                own.recv().await;
+        let waker = Waker::from(Arc::new(WakeAll));
+        let mut look = Context::from_waker(&waker);
+        // A task out of budget is told nothing has arrived.
+        while pin!(tokio::task::unconstrained(stream.recv()))
+            .poll(&mut look)
+            .is_ready()
+        {
+            *arrivals += 1;
+        }
+        *arrivals
+    }
+
+    /// Return once `sig` has arrived more than `before` times since it was
+    /// first caught.
+    pub(super) async fn arrived(sig: ShutdownSignal, before: usize) {
+        install(sig);
+        loop {
+            let more = ARRIVED.notified();
+            if arrivals(sig) > before {
+                return;
             }
-            None => std::future::pending().await,
+            more.await;
         }
     }
 }
@@ -272,7 +316,7 @@ pub(crate) fn ignore_hangup() {
 }
 
 #[cfg(all(not(unix), tokio_backend))]
-async fn arrived(sig: ShutdownSignal) {
+async fn arrived(sig: ShutdownSignal, _before: usize) {
     match sig {
         ShutdownSignal::Interrupt => {
             if tokio::signal::ctrl_c().await.is_err() {
@@ -284,7 +328,7 @@ async fn arrived(sig: ShutdownSignal) {
 }
 
 #[cfg(not(tokio_backend))]
-async fn arrived(_sig: ShutdownSignal) {
+async fn arrived(_sig: ShutdownSignal, _before: usize) {
     std::future::pending::<()>().await;
 }
 
@@ -306,7 +350,8 @@ pub fn exit_by(sig: ShutdownSignal) -> ! {
 
 /// Each boundary of "a SIGTERM has one owner, and is kept for it": the signal
 /// before the claim, between the claim and its first wait, and with a claim
-/// that goes without serving it.
+/// that goes without serving it. And of "it ends the present wait or the next,
+/// once": before a wait, between two, during several, and a second signal.
 #[cfg(all(test, unix, tokio_backend))]
 mod tests {
     use super::ShutdownSignal::Terminate;
@@ -415,6 +460,86 @@ mod tests {
             ends(recv_claimed(&claim), "the claim").await;
         }
         ends(application, "the application").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_wait_dropped_leaves_the_sigterm_to_the_next() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        assert!(is_waiting(&mut pin!(recv(Terminate))).await);
+        sigterm();
+        delivered().await;
+        {
+            let _claim = TerminateClaim::new();
+            // This one has seen the signal when it is dropped.
+            assert!(is_waiting(&mut pin!(recv(Terminate))).await);
+        }
+        ends(recv(Terminate), "the next wait").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_ends_the_waits_under_way_and_none_begun_after() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut first, mut second) = (pin!(recv(Terminate)), pin!(recv(Terminate)));
+        assert!(is_waiting(&mut first).await && is_waiting(&mut second).await);
+        sigterm();
+        delivered().await;
+        ends(first, "the first wait").await;
+        let mut third = pin!(recv(Terminate));
+        assert!(is_waiting(&mut third).await, "answered already");
+        ends(second, "the second wait").await;
+        assert!(is_waiting(&mut third).await, "answered already");
+        sigterm();
+        ends(third, "the third wait").await;
+        assert!(is_waiting(&mut pin!(recv(Terminate))).await);
+    }
+
+    /// The second arrives before every wait of the first has returned.
+    #[epics_macros_rs::epics_test]
+    async fn a_second_sigterm_is_the_next_waits() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let (mut first, mut second) = (pin!(recv(Terminate)), pin!(recv(Terminate)));
+        assert!(is_waiting(&mut first).await && is_waiting(&mut second).await);
+        sigterm();
+        delivered().await;
+        ends(first, "the first wait").await;
+        sigterm();
+        delivered().await;
+        ends(second, "the second wait").await;
+        ends(recv(Terminate), "the next wait").await;
+        assert!(is_waiting(&mut pin!(recv(Terminate))).await);
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_claims_next_wait_is_for_a_second_sigterm() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let claim = TerminateClaim::new();
+        sigterm();
+        ends(recv_claimed(&claim), "the claim").await;
+        let mut again = pin!(recv_claimed(&claim));
+        assert!(is_waiting(&mut again).await, "answered already");
+        sigterm();
+        ends(again, "the claim's second wait").await;
+    }
+
+    #[epics_macros_rs::epics_test]
+    async fn a_sigterm_is_seen_by_a_task_out_of_budget() {
+        if own_process::rerun_with_env::<&str>(&[]) {
+            return;
+        }
+        let mut wait = pin!(recv(Terminate));
+        assert!(is_waiting(&mut wait).await);
+        sigterm();
+        delivered().await;
+        while !is_waiting(&mut pin!(tokio::task::consume_budget())).await {}
+        assert!(!is_waiting(&mut wait).await, "looked at without a budget");
     }
 
     #[epics_macros_rs::epics_test]

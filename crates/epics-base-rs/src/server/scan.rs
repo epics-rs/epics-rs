@@ -2277,6 +2277,11 @@ mod tests {
                 self.started[0].load(Ordering::Acquire) / NREC[0]
             }
 
+            /// How many threads processed a PHAS-0 fast record.
+            fn thread_count(&self) -> usize {
+                self.threads.lock().expect("thread list").len()
+            }
+
             fn note_thread(&self) {
                 let me = std::thread::current()
                     .name()
@@ -2479,6 +2484,22 @@ mod tests {
             }
         }
 
+        /// Wait until the helpers `met` asks for have served, or fail: the
+        /// scheduler, not the number of passes, says when a woken helper runs.
+        async fn wait_for_helpers(observed: &Observed, met: impl Fn(&Observed) -> bool) {
+            let deadline = crate::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+            while !met(observed) {
+                assert!(
+                    Instant::now() < deadline,
+                    "helpers that never served: the fast list ran on {:?}, the \
+                     slow one had {} at once",
+                    observed.threads.lock().expect("thread list"),
+                    observed.slow_helpers_max.load(Ordering::Acquire)
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
         /// A pass is complete when every PHAS has started and finished the
         /// same number of passes as PHAS 0 — the C test's `waitPassComplete`.
         async fn wait_pass_complete(observed: &Observed) {
@@ -2538,6 +2559,7 @@ mod tests {
             );
 
             wait_for_passes(&observed, 3).await;
+            wait_for_helpers(&observed, |o| o.thread_count() > 1).await;
             stop.store(true, Ordering::Release);
             thread.join().expect("the leader");
             drop(guard);
@@ -2561,11 +2583,6 @@ mod tests {
                     "PHAS {k} left a record unfinished"
                 );
             }
-            let threads = observed.threads.lock().expect("thread list").clone();
-            assert!(
-                threads.len() > 1,
-                "the helpers never took part: PHAS 0 ran on {threads:?}"
-            );
         }
 
         /// The other boundary of the same mechanism: no pool at all, which is
@@ -2879,23 +2896,26 @@ mod tests {
                 })
                 .collect();
             wait_for_passes(&observed, 3).await;
+            // Else nothing had to come back up to its sleep band.
+            wait_for_helpers(&observed, a_slow_helper).await;
             stop.store(true, Ordering::Release);
             for thread in threads {
                 thread.join().expect("a leader");
             }
 
-            assert!(
-                observed.slow_helpers_max.load(Ordering::Acquire) >= 1,
-                "no pool helper entered the slow list, so nothing had to come                  back up to its sleep band"
-            );
             wait_for_idle_bands(&want).await;
             drop(guard);
+        }
+
+        fn a_slow_helper(observed: &Observed) -> bool {
+            observed.slow_helpers_max.load(Ordering::Acquire) >= 1
         }
 
         /// Drive the fast and the slow rate together over a pool of `count`
         /// helpers, `reserve` of which the pool keeps off the slower rates,
         /// plus `fast_threads` and `slow_threads` helpers dedicated to the two
-        /// rates, and hand back what was observed — the C test's `runWith`.
+        /// rates, until the `helpers` the case is about have served, and hand
+        /// back what was observed — the C test's `runWith`.
         ///
         /// The two assertions every case shares: the slow list completed a
         /// pass, and the fast list kept its PHAS order while that happened.
@@ -2904,6 +2924,7 @@ mod tests {
             reserve: usize,
             fast_threads: usize,
             slow_threads: usize,
+            helpers: impl Fn(&Observed) -> bool,
         ) -> Arc<Observed> {
             let fast = ScanType::SEC01;
             let slow = ScanType::SEC1;
@@ -2952,6 +2973,7 @@ mod tests {
                 .collect();
 
             wait_for_passes(&observed, 3).await;
+            wait_for_helpers(&observed, helpers).await;
             stop.store(true, Ordering::Release);
             for thread in threads {
                 thread.join().expect("a leader");
@@ -2983,13 +3005,12 @@ mod tests {
         /// reserve has simply stopped the pool from helping.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn the_reserve_caps_what_a_slower_rate_may_hold() {
-            let observed = run_with(4, 2, 0, 0).await;
+            let observed = run_with(4, 2, 0, 0, a_slow_helper).await;
             let peak = observed.slow_helpers_max.load(Ordering::Acquire);
             assert!(
                 peak <= 2,
                 "{peak} helpers were inside the slow list at once"
             );
-            assert!(peak > 0, "no helper ever reached the slow list");
         }
 
         /// BOUNDARY: `slow_cap == 0`, which `scanParallelThreads(n, n)` asks
@@ -2997,7 +3018,7 @@ mod tests {
         /// own leader's walk while the pool stays available to the fast one.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_full_reserve_keeps_every_helper_out_of_the_slower_rates() {
-            let observed = run_with(4, 4, 0, 0).await;
+            let observed = run_with(4, 4, 0, 0, |_| true).await;
             assert_eq!(
                 observed.slow_helpers_max.load(Ordering::Acquire),
                 0,
@@ -3014,7 +3035,10 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn dedicated_helpers_serve_their_own_rate_and_no_other() {
             const FAST_THREADS: usize = 2;
-            let observed = run_with(0, 0, FAST_THREADS, 1).await;
+            let observed = run_with(0, 0, FAST_THREADS, 1, |o| {
+                o.thread_count() > FAST_THREADS && a_slow_helper(o)
+            })
+            .await;
             let threads = observed.threads.lock().expect("thread list").clone();
             assert_eq!(
                 threads.len(),
@@ -3035,7 +3059,7 @@ mod tests {
         /// a `scanParallelThreads` on the same IOC.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_dedicated_helper_is_outside_the_reserve() {
-            let observed = run_with(2, 2, 0, 1).await;
+            let observed = run_with(2, 2, 0, 1, a_slow_helper).await;
             assert_eq!(
                 observed.slow_helpers_max.load(Ordering::Acquire),
                 1,

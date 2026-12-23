@@ -79,6 +79,19 @@ pub(crate) mod large {
         }
     }
 
+    /// Wait until none is live.
+    pub(crate) fn wait_for_none() {
+        let deadline = epics_base_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while LIVE.load(SeqCst) != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{} bytes never freed",
+                LIVE.load(SeqCst)
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
     /// A point in time to count from.
     pub(crate) struct Since(usize);
 

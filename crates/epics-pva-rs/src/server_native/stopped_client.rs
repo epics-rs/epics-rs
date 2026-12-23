@@ -422,17 +422,23 @@ fn echo() -> Vec<u8> {
 fn holds_one_send_budget_for_a_stopped_client<S>(
     serve: impl Fn(DynSource, PvaServerConfig) -> (S, SocketAddr),
 ) {
+    // The server before this one ends on its own threads. What it still encodes
+    // it encodes from a large block, so with none live there is none to come.
+    let start = |send_timeout| {
+        large::wait_for_none();
+        Served::start(&serve, send_timeout)
+    };
     for pv in NAMES {
-        Served::start(&serve, Duration::from_secs(1)).first_values_nobody_reads(pv);
-        Served::start(&serve, Duration::from_secs(1)).updates_nobody_reads(pv);
-        Served::start(&serve, FACT_BUDGET).an_echo_passes_the_updates_that_wait(pv);
+        start(Duration::from_secs(1)).first_values_nobody_reads(pv);
+        start(Duration::from_secs(1)).updates_nobody_reads(pv);
+        start(FACT_BUDGET).an_echo_passes_the_updates_that_wait(pv);
     }
     for (command, subcmd) in [
         (Command::Get, 0x00),
         (Command::Put, 0x40),
         (Command::Rpc, 0x00),
     ] {
-        Served::start(&serve, Duration::from_secs(1)).replies_nobody_reads(command, subcmd);
+        start(Duration::from_secs(1)).replies_nobody_reads(command, subcmd);
     }
 }
 

@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use parking_lot::Mutex;
@@ -160,12 +160,25 @@ fn request_scans(scans: &Arc<CallbackCell<OwedScans>>) {
 /// staged before it and refuses or keeps every one after.
 #[derive(Default)]
 pub(crate) struct Connection {
-    connected: AtomicBool,
+    /// The [`Seen`] of the channel's monitor.
+    seen: AtomicU8,
     /// [`Self::down`] is the one place the count moves.
     disconnects: AtomicUsize,
     /// [`Self::up`] is the one place the count moves.
     type_changes: AtomicUsize,
     outbox: OutboxCell,
+}
+
+/// What the channel's monitor last saw.
+#[derive(Clone, Copy, PartialEq)]
+#[repr(u8)]
+enum Seen {
+    /// No value since the channel had no server, or ever.
+    Opening,
+    /// A value: pvxs `connected`.
+    Up,
+    /// Its own end, by the server, which sends it no value.
+    Ended,
 }
 
 /// The channel's [`Outbox`] under its lock: a guard that changed it wakes
@@ -226,7 +239,7 @@ impl Connection {
     /// (`pvxs/ioc/pvalink_channel.cpp:342-353`).
     pub(crate) fn up(&self) -> bool {
         let _out = self.outbox.lock();
-        let connects = !self.connected.swap(true, Ordering::AcqRel);
+        let connects = !self.see(Seen::Up);
         if connects {
             self.type_changes.fetch_add(1, Ordering::Relaxed);
         }
@@ -234,13 +247,15 @@ impl Connection {
     }
 
     /// A link's write, staged under the lock its gates read: the put it
-    /// starts unless `defer`, and a `block` one's wait.
+    /// starts unless `defer`, and a `block` one's wait. `found` as
+    /// [`Self::takes_writes`] asks it.
     fn write(
         self: &Arc<Self>,
         link: Writer<'_>,
         field: &str,
         staged: StagedPut,
         defer: bool,
+        found: impl FnOnce() -> bool,
     ) -> Result<Written, Refused> {
         let (waiter, waited) = match staged.block && !defer {
             true => {
@@ -250,7 +265,7 @@ impl Connection {
             false => (None, None),
         };
         let mut out = self.outbox.lock();
-        if !staged.retry && !self.is_up() {
+        if !staged.retry && !self.takes_writes(found) {
             return Err(Refused::Disconnected);
         }
         // Under the lock `Outbox::detach` takes: a write in flight across
@@ -279,11 +294,16 @@ impl Connection {
         self.resend_from(&mut self.outbox.lock())
     }
 
-    /// The op of `data` ended without its reply, which no write waits for
-    /// any more.
+    /// The op of `data` ended without its reply: a `retry` write in it is to
+    /// send again and any other is over, whether or not the monitor, which
+    /// may have had no value yet, tells of the loss ([`Self::down`]).
     fn lost(self: &Arc<Self>, data: &Data) -> Option<Sending> {
         let mut out = self.outbox.lock();
         out.unanswered.retain(|u| u.data.at != data.at);
+        out.drop_writes(|w, taken| !w.put.retry && taken.is_some_and(|t| t.sent_in(data.at)));
+        if out.put.is_some() && !out.owes() {
+            return self.left(&mut out);
+        }
         self.resend_from(&mut out)
     }
 
@@ -303,12 +323,35 @@ impl Connection {
     /// ([`Outbox::lose_put`]), and the put [`Self::left`] starts.
     pub(crate) fn down(self: &Arc<Self>) -> Option<Option<Sending>> {
         let mut out = self.outbox.lock();
-        if !self.connected.swap(false, Ordering::AcqRel) {
+        if !self.is_up() {
             return None;
         }
+        self.see(Seen::Opening);
         self.disconnects.fetch_add(1, Ordering::Relaxed);
+        Some(self.lose(&mut out))
+    }
+
+    /// The channel may have lost its server before a value came: a write
+    /// taken since it was found goes as [`Self::down`]'s do.
+    fn lose_early(self: &Arc<Self>, found: impl FnOnce() -> bool) -> Option<Sending> {
+        let mut out = self.outbox.lock();
+        if self.takes_writes(found) {
+            return None;
+        }
+        self.lose(&mut out)
+    }
+
+    /// The monitor ended, whatever its channel: no write is taken for it
+    /// until a value comes.
+    fn ended(self: &Arc<Self>) -> Option<Sending> {
+        let mut out = self.outbox.lock();
+        self.see(Seen::Ended);
+        self.lose(&mut out)
+    }
+
+    fn lose(self: &Arc<Self>, out: &mut Outbox) -> Option<Sending> {
         out.lose_put();
-        Some(self.left(&mut out))
+        self.left(out)
     }
 
     /// `link` left the channel ([`Outbox::detach`]): the put [`Self::left`]
@@ -421,9 +464,39 @@ impl Connection {
     }
 
     fn is_up(&self) -> bool {
-        self.connected.load(Ordering::Acquire)
+        self.seen() == Seen::Up
+    }
+
+    fn seen(&self) -> Seen {
+        match self.seen.load(Ordering::Acquire) {
+            OPENING => Seen::Opening,
+            UP => Seen::Up,
+            _ => Seen::Ended,
+        }
+    }
+
+    /// Whether it was [`Seen::Up`].
+    fn see(&self, seen: Seen) -> bool {
+        self.seen.swap(seen as u8, Ordering::AcqRel) == UP
+    }
+
+    /// Whether a non-retry write is taken: the channel is connected, or its
+    /// server `found` and the first value on its way. Of a record's two links
+    /// whose servers come back together, the one it writes may have its value
+    /// later than the one that processes it; pvxs, which gives both theirs on
+    /// one thread by PV name (`pvxs/ioc/pvalink.cpp:66-77`), loses that write
+    /// if the target's name sorts last.
+    fn takes_writes(&self, found: impl FnOnce() -> bool) -> bool {
+        match self.seen() {
+            Seen::Up => true,
+            Seen::Opening => found(),
+            Seen::Ended => false,
+        }
     }
 }
+
+const OPENING: u8 = Seen::Opening as u8;
+const UP: u8 = Seen::Up as u8;
 
 /// The channel's writes and its put: the one owner of a write's state.
 #[derive(Default)]
@@ -464,7 +537,7 @@ impl LinkWrites {
 
 /// Why [`Connection::write`] refused a write.
 enum Refused {
-    /// A non-retry write to a down channel.
+    /// A non-retry write [`Connection::takes_writes`] does not take.
     Disconnected,
     /// Its link was removed.
     Removed,
@@ -1321,16 +1394,22 @@ impl Outbox {
     /// drops a retry link's too, its TODO at `pvalink_link.cpp:78`; we keep
     /// it, as `retry` is documented to (`pvalink.rst:99-100`).
     fn lose_put(&mut self) {
-        for w in self.writes.values_mut() {
-            w.staged.take_if(|w| !w.put.retry);
-            w.taken.take_if(|(w, _)| !w.put.retry);
-        }
-        self.writes.retain(|_, w| !w.is_empty());
+        self.drop_writes(|w, _| !w.put.retry);
         if self.owes()
             && let Some(slot) = &self.put
         {
             slot.op.state.send_replace(PutState::Kept);
         }
+    }
+
+    /// The staged and the taken writes `over` picks, their writers' waits
+    /// with them.
+    fn drop_writes(&mut self, over: impl Fn(&Write, Option<&Taken>) -> bool) {
+        self.writes.retain(|_, w| {
+            w.staged.take_if(|w| over(w, None));
+            w.taken.take_if(|(w, taken)| over(w, Some(taken)));
+            !w.is_empty()
+        });
     }
 
     /// `link` left the channel, pvxs's `~pvaLink` erasing it from `links`
@@ -1747,6 +1826,26 @@ fn inp_connect(
     }
 }
 
+/// Drops the writes taken for a channel that then loses its server before a
+/// value comes, for as long as its monitor runs.
+async fn inp_lose_early(
+    connected: &Arc<Connection>,
+    reactor: &epics_base_rs::runtime::task::Reactor,
+    client: &PvaClient,
+    pv_name: &str,
+) -> std::convert::Infallible {
+    let Ok(channel) = client.channel(pv_name).await else {
+        // The monitor ends with the same error.
+        match std::future::pending::<std::convert::Infallible>().await {}
+    };
+    let lost = || {
+        if let Some(next) = connected.lose_early(|| channel.is_found()) {
+            spawn_put(reactor, client, pv_name, next);
+        }
+    };
+    channel.watch_lost(lost).await
+}
+
 /// Take an INP link from connected to disconnected: stamp the
 /// disconnect time and enqueue the payload-less scan trigger that makes
 /// CP / passive-CPP targets process and expose LINK_ALARM/INVALID.
@@ -2002,9 +2101,9 @@ impl PvaLink {
     /// pvxs `pvaLinkChannel::open` (`pvxs/ioc/pvalink_channel.cpp:101-122`),
     /// once: the channel's re-subscribe loop on `reactor`, for as long as the
     /// channel lives. Every channel runs this one monitor, whichever links
-    /// attach to it. Its connection gates a non-retry write (`valid()`) and
-    /// its disconnect sorts the channel's writes and put, so an output link
-    /// needs it as much as an input link needs the value.
+    /// attach to it. It opens the channel a non-retry write needs a server
+    /// on, and its disconnect sorts the channel's writes and put, so an output
+    /// link needs it as much as an input link needs the value.
     pub(super) fn start_monitor(&self, reactor: &epics_base_rs::runtime::task::Reactor) {
         self.monitor.get_or_init(|| self.spawn_monitor(reactor));
     }
@@ -2085,17 +2184,20 @@ impl PvaLink {
                         );
                     }
                 };
-                let result = client_clone
-                    .pvmonitor_events(
-                        &pv_name,
-                        request.as_ref(),
-                        MonitorEventMask {
-                            mask_connected: true,
-                            mask_disconnected: false,
-                        },
-                        on_event,
-                    )
-                    .await;
+                let events = client_clone.pvmonitor_events(
+                    &pv_name,
+                    request.as_ref(),
+                    MonitorEventMask {
+                        mask_connected: true,
+                        mask_disconnected: false,
+                    },
+                    on_event,
+                );
+                let result = tokio::select! {
+                    result = events => result,
+                    never = inp_lose_early(&connected_for_task, &reactor_task, &client_clone, &pv_name)
+                        => match never {},
+                };
                 // The subscription future returned — the stream ended
                 // for good (`Remote`, or the channel closed),
                 // rather than dropping a circuit it re-subscribes to
@@ -2111,6 +2213,9 @@ impl PvaLink {
                     &snaps_task,
                     &scans_task,
                 );
+                if let Some(next) = connected_for_task.ended() {
+                    spawn_put(&reactor_task, &client_clone, &pv_name, next);
+                }
                 match &result {
                     Ok(()) => tracing::debug!(
                         pv = %pv_name,
@@ -2417,9 +2522,10 @@ impl PvaLink {
     /// `pvaPutValueX` / `pvaScanForward` under `lchan->lock`. Returns the
     /// number of upstream PUTs sent (0 or 1).
     ///
-    /// `if(!self->retry && !self->valid()) return -1` comes first, before
-    /// staging (`pvxs/ioc/pvalink_lset.cpp:609,677`): a non-retry write to a
-    /// down channel occupies nothing. `retry` is the writing link's own
+    /// pvxs's `if(!self->retry && !self->valid()) return -1`
+    /// (`pvxs/ioc/pvalink_lset.cpp:609,677`) comes first, before staging, as
+    /// [`Connection::takes_writes`]: a non-retry write to a channel with no
+    /// server occupies nothing. `retry` is the writing link's own
     /// option; the channel is shared and its `config` is the first opener's.
     /// A retry put on a down channel is sent all the same, its op waiting for
     /// the channel. The put replaces the channel's one, whose waiters then
@@ -2440,7 +2546,8 @@ impl PvaLink {
     ) -> PvaLinkResult<usize> {
         let retry = staged.retry;
         let pv_name = || self.config.pv_name.clone();
-        let written = match self.channel.write(link, field, staged, defer) {
+        let found = || self.client.is_found(&self.config.pv_name);
+        let written = match self.channel.write(link, field, staged, defer, found) {
             Ok(written) => written,
             Err(Refused::Disconnected) => return Err(PvaLinkError::Disconnected(pv_name())),
             Err(Refused::Removed) => return Err(PvaLinkError::Removed(pv_name())),
@@ -2492,10 +2599,10 @@ impl PvaLink {
     /// at `default:` without replying, so a forward link spelled that way
     /// leaves the remote record unprocessed and blocks to the op timeout.
     ///
-    /// Applies pvxs's validity gate verbatim — `if(!self->retry &&
-    /// !self->valid())` (`pvxs/ioc/pvalink_lset.cpp:677`), the SAME two-term test
-    /// `pvaPutValueX` uses at `:617`. A non-retry link on a disconnected
-    /// channel yields `Disconnected` and the caller raises LINK/INVALID,
+    /// Its gate is the one an OUT write has (`Connection::takes_writes`),
+    /// as pvxs tests `if(!self->retry && !self->valid())` in both
+    /// (`pvxs/ioc/pvalink_lset.cpp:617,677`). A non-retry link on a channel
+    /// with no server yields `Disconnected` and the caller raises LINK/INVALID,
     /// with no trigger sent and no blocking connect attempted. A `retry`
     /// link skips the gate and issues the put anyway: pvxs reaches
     /// `lchan->put(true)`, whose `doit = force` is unconditionally true
@@ -2533,6 +2640,13 @@ impl PvaLink {
     /// monitor falls back to "a value has been cached".
     pub fn is_connected(&self) -> bool {
         self.channel.is_up()
+    }
+
+    /// Whether a non-retry link's write or forward is taken: the channel is
+    /// connected, or it has a server and its first value is on its way.
+    pub(crate) fn takes_writes(&self) -> bool {
+        let found = || self.client.is_found(&self.config.pv_name);
+        self.channel.takes_writes(found)
     }
 
     /// pvxs `num_disconnect`: how many times the monitor lost its connection.
@@ -4368,6 +4482,8 @@ mod tests {
         /// Set: a PUT INIT or DATA that closes the circuit, or whose reply is
         /// held, waits for it first.
         release: Option<Arc<tokio::sync::Notify>>,
+        /// Set: the server refuses a MONITOR INIT, waiting for it first.
+        refuse_monitor: Option<Arc<tokio::sync::Notify>>,
         /// Set: the server accepts no circuit before it.
         accept: Option<Arc<tokio::sync::Notify>>,
         /// Set: notified, the server closes the circuit it serves.
@@ -4634,6 +4750,17 @@ mod tests {
                         .await
                         .is_err()
                     {
+                        return;
+                    }
+                } else if let Some(refuse) = (cmd == Command::Monitor.code())
+                    .then(|| obs.lock().unwrap().refuse_monitor.clone())
+                    .flatten()
+                {
+                    refuse.notified().await;
+                    let mut p = payload[4..8].to_vec();
+                    p.put_u8(0x08);
+                    Status::error("MONITOR refused").write_into(ORDER, &mut p);
+                    if sock.write_all(&app_frame(cmd, p)).await.is_err() {
                         return;
                     }
                 } else if cmd == Command::DestroyChannel.code() {
@@ -5297,7 +5424,7 @@ mod tests {
                 block: false,
                 retry: false,
             };
-            let written = channel.write(Writer::Own(link), "", staged, false);
+            let written = channel.write(Writer::Own(link), "", staged, false, || false);
             written
                 .ok()
                 .and_then(|w| w.sending)
@@ -5346,7 +5473,13 @@ mod tests {
                 block: false,
                 retry,
             };
-            let written = channel.write(Writer::Own(new_link().serial()), field, staged, false);
+            let written = channel.write(
+                Writer::Own(new_link().serial()),
+                field,
+                staged,
+                false,
+                || false,
+            );
             (written.ok().and_then(|w| w.sending)).expect("the write starts a put")
         };
         let _older = write("value", "1", true);
@@ -6214,10 +6347,11 @@ mod tests {
     }
 
     #[cfg(tokio_backend)]
-    /// A put a lost circuit left only a non-retry write, which its disconnect
-    /// drops, asks and sends nothing: no stale readback goes out.
+    /// A non-retry write is over with the circuit its DATA was on, its monitor
+    /// yet to tell of the loss, and the put it leaves nothing sends nothing:
+    /// no stale readback goes out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_put_left_only_writes_its_disconnect_drops_sends_nothing() {
+    async fn a_non_retry_write_is_over_with_the_circuit_of_its_data() {
         let (link, obs) = link_to_script(
             ConnSwitchObs {
                 drop_put_datas: 1,
@@ -6228,20 +6362,113 @@ mod tests {
         .await;
         link.channel.up();
         link.write(own(), "3").await.unwrap();
+        link.put_landed().await;
+        assert!(link.is_connected(), "no monitor told of the loss");
+        assert!(taken(&link).is_empty());
+        let seen = obs.lock().unwrap();
+        assert_eq!((seen.put_inits, seen.put_datas), (1, 1));
+    }
+
+    #[cfg(tokio_backend)]
+    async fn until_taken(link: &PvaLink) {
         let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
-        while !sent_on_a_lost_binding(&link) {
+        while !link.takes_writes() {
             assert!(
                 std::time::Instant::now() < deadline,
-                "the circuit never went"
+                "the channel never had a server"
             );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(link.put_in_flight(), "the put waits for its disconnect");
-        assert_eq!(request(&link), None, "with nothing to ask");
-        link.disconnect_for_test();
+    }
+
+    #[cfg(tokio_backend)]
+    /// A non-retry write is refused while its channel has no server and sent
+    /// once it has one, its monitor's first value still to come: the value
+    /// that processed its record may be a channel's found with it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_non_retry_write_waits_for_a_server_not_for_a_value() {
+        let accept = Arc::new(tokio::sync::Notify::new());
+        let (link, obs) = link_to_script(
+            ConnSwitchObs {
+                accept: Some(accept.clone()),
+                ..ConnSwitchObs::default()
+            },
+            false,
+        )
+        .await;
+        link.start_monitor(&crate::test_reactor());
+        let refused = link.write(own(), "3").await;
+        assert!(matches!(refused, Err(PvaLinkError::Disconnected(_))));
+        accept.notify_one();
+        until_taken(&link).await;
+        assert!(!link.is_connected(), "the server sends no value");
+        link.write(own(), "4").await.unwrap();
         link.put_landed().await;
         let seen = obs.lock().unwrap();
-        assert_eq!((seen.put_inits, seen.put_datas), (1, 1));
+        assert_eq!(seen.put_datas, 1);
+        assert_eq!(data_value(&seen), 4.0);
+    }
+
+    #[cfg(tokio_backend)]
+    /// A non-retry write taken before the first value is dropped with the
+    /// server it was taken for: the next server gets no old value.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_non_retry_write_is_dropped_with_a_server_lost_before_a_value() {
+        let release = Arc::new(tokio::sync::Notify::new());
+        let (link, obs) = link_to_script(
+            ConnSwitchObs {
+                drop_put_inits: 1,
+                release: Some(release.clone()),
+                ..ConnSwitchObs::default()
+            },
+            false,
+        )
+        .await;
+        link.start_monitor(&crate::test_reactor());
+        until_taken(&link).await;
+        link.write(own(), "3").await.unwrap();
+        until_server_saw(&obs, |o| o.put_inits == 1).await;
+        release.notify_one();
+        link.put_landed().await;
+        assert_eq!((taken(&link).len(), link.staged_count()), (0, 0));
+        assert_eq!(obs.lock().unwrap().put_datas, 0);
+        until_taken(&link).await;
+        link.write(own(), "4").await.unwrap();
+        link.put_landed().await;
+        let seen = obs.lock().unwrap();
+        assert_eq!(seen.put_datas, 1);
+        assert_eq!(data_value(&seen), 4.0);
+    }
+
+    #[cfg(tokio_backend)]
+    /// A channel whose server refuses its monitor gets no value to wait for:
+    /// no non-retry write is taken, its circuit up all the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_channel_whose_monitor_was_refused_takes_no_non_retry_write() {
+        let refuse = Arc::new(tokio::sync::Notify::new());
+        let (link, obs) = link_to_script(
+            ConnSwitchObs {
+                refuse_monitor: Some(refuse.clone()),
+                ..ConnSwitchObs::default()
+            },
+            false,
+        )
+        .await;
+        link.start_monitor(&crate::test_reactor());
+        until_taken(&link).await;
+        refuse.notify_one();
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while link.takes_writes() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the refused monitor's channel still takes writes"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(link.client.is_found("OUT:TGT"), "its circuit is up");
+        let refused = link.write(own(), "4").await;
+        assert!(matches!(refused, Err(PvaLinkError::Disconnected(_))));
+        assert_eq!(obs.lock().unwrap().put_inits, 0);
     }
 
     #[cfg(tokio_backend)]

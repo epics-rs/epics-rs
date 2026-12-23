@@ -104,8 +104,8 @@ pub struct Channel {
     /// Cancelled as the channel closes, or its client does: a task of the
     /// channel's, which holds it only weakly, learns of the close here.
     closed: tokio_util::sync::CancellationToken,
-    /// Pulsed whenever the state changes. Monitor loops await this to learn
-    /// of disconnect / reconnect.
+    /// Pulsed whenever the state changes, and as a `Coming` drops. Monitor
+    /// loops await this to learn of disconnect / reconnect.
     pub state_changed: Notify,
     login: Arc<Login>,
     /// The circuit bound threaded through `ConnectionPool::get_or_connect`
@@ -131,6 +131,8 @@ pub struct Channel {
     /// (`ServerConn::release_channel`) on the way out of Active. Changed only
     /// under the state lock.
     last_close_registration: parking_lot::Mutex<Option<Bound>>,
+    /// The [`Coming`]s there are.
+    coming: std::sync::atomic::AtomicUsize,
     /// Latched when a `find()` of this channel first returns. Only the first
     /// search is `SearchReason::Initial` (immediate broadcast); every later
     /// one, after a disconnect or a failed attempt, is
@@ -555,10 +557,30 @@ enum Search {
         op_waits: bool,
     },
     /// Answered, for whoever holds the transition lock to act on.
-    Found(SearchHit),
+    Found(SearchHit, Coming),
     /// The channel closed: no search starts again. Kept here, not read from
     /// the state, so a search can start under the state lock.
     Closed,
+}
+
+/// A server answered the channel's search ([`Channel::is_found`]): it goes
+/// with the answer, and is dropped as the attempt the answer led to has ended.
+struct Coming(std::sync::Weak<Channel>);
+
+impl Coming {
+    fn of(ch: &Arc<Channel>) -> Self {
+        ch.coming.fetch_add(1, Ordering::Release);
+        Self(Arc::downgrade(ch))
+    }
+}
+
+impl Drop for Coming {
+    fn drop(&mut self) {
+        if let Some(ch) = self.0.upgrade() {
+            ch.coming.fetch_sub(1, Ordering::Release);
+            ch.state_changed.notify_waiters();
+        }
+    }
 }
 
 /// The channel's search in the ring. The engine holds it weakly and hands
@@ -585,7 +607,7 @@ impl Drop for OpWaits<'_> {
                 *op_waits = false;
                 false
             }
-            Search::Found(_) => true,
+            Search::Found(..) => true,
             Search::None | Search::Closed => false,
         };
         if left {
@@ -1529,6 +1551,7 @@ impl Channel {
             hold: parking_lot::Mutex::new(None),
             link: Arc::default(),
             last_close_registration: parking_lot::Mutex::new(None),
+            coming: std::sync::atomic::AtomicUsize::new(0),
             searched_before: std::sync::atomic::AtomicBool::new(false),
             search: parking_lot::Mutex::default(),
             search_changed: Notify::new(),
@@ -1555,6 +1578,14 @@ impl Channel {
     pub fn is_active(&self) -> bool {
         matches!(*self.state.read(), ChannelState::Active { ref server, .. }
             if server.is_alive() && !self.bound_ended())
+    }
+
+    /// Whether the channel has a server: it is bound to one, or one answered
+    /// its search and the attempt with it has not ended. Two channels' servers
+    /// are found in the order of the answers, whichever's tasks run first.
+    pub(crate) fn is_found(&self) -> bool {
+        // In this order: `activate` binds before the attempt's `Coming` drops.
+        self.coming.load(Ordering::Acquire) > 0 || self.is_active()
     }
 
     /// Whether the SID the channel holds has ended. Read under the state lock,
@@ -1771,6 +1802,7 @@ impl Channel {
                     Some(std::mem::take(&mut *alts))
                 }
             };
+            let mut coming = None;
             let candidates = match cached {
                 Some(list) => list,
                 None => {
@@ -1798,7 +1830,10 @@ impl Channel {
                     // `find_all`'s reply window.
                     match &self.resolver {
                         Resolver::Search(engine) => match self.searched(engine, entry).await {
-                            Some(hit) => vec![Candidate::from(&hit)],
+                            Some((hit, found)) => {
+                                coming = Some(found);
+                                vec![Candidate::from(&hit)]
+                            }
                             None => Vec::new(),
                         },
                         Resolver::Direct(addr) => vec![Candidate {
@@ -1809,7 +1844,7 @@ impl Channel {
                     }
                 }
             };
-            let (back, attempt) = self.pass(resolving, candidates, is_direct).await?;
+            let (back, attempt) = self.pass(resolving, candidates, coming, is_direct).await?;
             resolving = back;
             match attempt {
                 Attempt::Bound(server, sid) => return Ok((server, sid)),
@@ -1840,6 +1875,7 @@ impl Channel {
         self: &Arc<Self>,
         resolving: Resolving,
         candidates: Vec<Candidate>,
+        coming: Option<Coming>,
         is_direct: bool,
     ) -> PvaResult<(Resolving, Attempt)> {
         let ch = Arc::downgrade(self);
@@ -1850,6 +1886,7 @@ impl Channel {
                 () = closed.cancelled() => Err(channel_closed()),
                 r = Self::attempt(&ch, &candidates, is_direct) => r,
             };
+            drop(coming);
             (resolving, attempt)
         });
         let (resolving, attempt) = pass
@@ -1987,7 +2024,11 @@ impl Channel {
     /// Waits for the channel's search to be answered, first starting one at
     /// `entry` if it has none. `None` once the engine is gone or the channel
     /// closed.
-    async fn searched(self: &Arc<Self>, engine: &SearchEngine, entry: Entry) -> Option<SearchHit> {
+    async fn searched(
+        self: &Arc<Self>,
+        engine: &SearchEngine,
+        entry: Entry,
+    ) -> Option<(SearchHit, Coming)> {
         let _waits = OpWaits(self);
         loop {
             let changed = self.search_changed.notified();
@@ -1996,7 +2037,7 @@ impl Channel {
             {
                 let mut slot = self.search.lock();
                 match std::mem::take(&mut *slot) {
-                    Search::Found(hit) => return Some(hit),
+                    Search::Found(hit, coming) => return Some((hit, coming)),
                     Search::Pending { ticket, .. } => {
                         *slot = Search::Pending {
                             ticket,
@@ -2040,7 +2081,7 @@ impl Channel {
                     *slot = Search::Pending { ticket, op_waits };
                     waiter
                 }
-                Search::Pending { .. } | Search::Found(_) => return true,
+                Search::Pending { .. } | Search::Found(..) => return true,
                 Search::Closed => return false,
             }
         };
@@ -2089,7 +2130,7 @@ impl Channel {
                 // A close since took it.
                 _ => return,
             };
-            *slot = Search::Found(hit);
+            *slot = Search::Found(hit, Coming::of(self));
             op_waits
         };
         self.search_changed.notify_waiters();
@@ -2122,7 +2163,7 @@ impl Channel {
             ch: ch.clone(),
             _lock: lock.lock_owned().await,
         };
-        let candidate = {
+        let (candidate, _coming) = {
             let Some(this) = ch.upgrade() else {
                 return;
             };
@@ -2130,14 +2171,14 @@ impl Channel {
             // (`client.cpp:926`): one bound since keeps its SID.
             if !matches!(this.live_or_unbind(), Ok(None)) {
                 let mut slot = this.search.lock();
-                if matches!(*slot, Search::Found(_)) {
+                if matches!(*slot, Search::Found(..)) {
                     *slot = Search::None;
                 }
                 return;
             }
             let mut slot = this.search.lock();
-            let hit = match std::mem::take(&mut *slot) {
-                Search::Found(hit) => hit,
+            let (hit, coming) = match std::mem::take(&mut *slot) {
+                Search::Found(hit, coming) => (hit, coming),
                 other => {
                     *slot = other;
                     return;
@@ -2146,7 +2187,7 @@ impl Channel {
             if !matches!(this.resolver, Resolver::Search(_)) {
                 return;
             }
-            Candidate::from(&hit)
+            (Candidate::from(&hit), coming)
         };
         if let Ok(Attempt::Refused) = Self::attempt(ch, &[candidate], false).await
             && let Some(this) = ch.upgrade()
@@ -2352,6 +2393,25 @@ impl Channel {
     /// (i.e. the `ServerConn` died OR the server sent CMD_DESTROY_CHANNEL
     /// for our SID). Used by monitor loops to drive reconnect.
     pub async fn wait_until_inactive(&self) {
+        self.watch(|| (!self.is_active()).then_some(())).await
+    }
+
+    /// Runs `lost` whenever the channel is seen with no server
+    /// ([`Self::is_found`]). A server that is back before this task runs is
+    /// not seen as lost.
+    pub(crate) async fn watch_lost(&self, mut lost: impl FnMut()) -> std::convert::Infallible {
+        self.watch(|| {
+            if !self.is_found() {
+                lost();
+            }
+            None
+        })
+        .await
+    }
+
+    /// `seen` of the channel's state, again after each change of it, until it
+    /// is `Some`.
+    async fn watch<T>(&self, mut seen: impl FnMut() -> Option<T>) -> T {
         loop {
             let state_n = self.state_changed.notified();
             let destroyed_n = self.link.ended.notified();
@@ -2363,8 +2423,8 @@ impl Channel {
             // leaves this loop blocked until the next transition.
             state_n.as_mut().enable();
             destroyed_n.as_mut().enable();
-            if !self.is_active() {
-                return;
+            if let Some(seen) = seen() {
+                return seen;
             }
             tokio::select! {
                 _ = state_n => {}
@@ -3738,6 +3798,71 @@ mod tests {
         (addr, seen)
     }
 
+    /// A channel has a server from its search's answer on: through the
+    /// attempt, bound or not, and while bound, with no moment between. One
+    /// whose attempt was refused has none again, and its watcher is told.
+    #[cfg(tokio_backend)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_channel_has_a_server_from_the_answer_to_the_attempts_end() {
+        let sink = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client = quiet_client(&sink);
+
+        for (pv, op_waits) in [("FOUND:BY:OP:PV", true), ("FOUND:BY:ACT:PV", false)] {
+            let (_server, hit) = serve_one(pv);
+            let ch = client.channel(pv).await.unwrap();
+            let _op = if op_waits {
+                let ch = ch.clone();
+                Some(tokio::spawn(
+                    async move { ch.ensure_active().await.map(|_| ()) },
+                ))
+            } else {
+                let Resolver::Search(engine) = &ch.resolver else {
+                    unreachable!("the client searches")
+                };
+                assert!(ch.ensure_search(engine, ch.ring_entry(), false));
+                None
+            };
+            assert!(!ch.is_found(), "{pv}: found with its search unanswered");
+            answer_search(&ch, hit).await;
+            assert!(ch.is_found(), "{pv}: not found by its answer");
+            tokio::task::spawn_blocking(move || {
+                let start = std::time::Instant::now();
+                while !ch.is_active() {
+                    assert!(ch.is_found(), "{pv}: not found on the way to its server");
+                    assert!(start.elapsed() < fact_budget::FACT_BUDGET, "{pv}: unbound");
+                }
+            })
+            .await
+            .unwrap();
+        }
+
+        let (addr, mut creates) = scripted_creates(vec![CreateAnswer::Refuse]).await;
+        let hit = super::super::search_engine::SearchHit {
+            server: addr,
+            guid: [0; 12],
+            proto: "tcp".into(),
+            peer_version: crate::proto::PVA_VERSION,
+        };
+        let ch = client.channel("FOUND:REFUSED:PV").await.unwrap();
+        let _op = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.ensure_active().await.map(|_| ()) }
+        });
+        answer_search(&ch, hit).await;
+        let (lost_tx, mut lost) = tokio::sync::mpsc::unbounded_channel();
+        let _watch = tokio::spawn({
+            let ch = ch.clone();
+            async move { ch.watch_lost(|| lost_tx.send(()).unwrap()).await }
+        });
+        epics_base_rs::runtime::task::timeout(fact_budget::FACT_BUDGET, async {
+            creates.recv().await.expect("no CREATE_CHANNEL");
+            lost.recv().await.expect("the watcher was not told");
+        })
+        .await
+        .expect("a refused channel still has a server");
+        assert!(!ch.is_found());
+    }
+
     /// Waits for `ch`'s search to be in the ring, and answers it with `hit`.
     #[cfg(tokio_backend)]
     async fn answer_search(ch: &Channel, hit: super::super::search_engine::SearchHit) {
@@ -4398,7 +4523,7 @@ mod tests {
         pending_ticket(&ch).found(hit);
 
         let start = std::time::Instant::now();
-        while matches!(*ch.search.lock(), Search::Found(_)) {
+        while matches!(*ch.search.lock(), Search::Found(..)) {
             assert!(
                 start.elapsed() < fact_budget::FACT_BUDGET,
                 "nothing took the answer"

@@ -129,16 +129,17 @@ type View = (
 /// forward, and the `value` of an NTScalar target and of an NTScalarArray
 /// member it writes in, each under the values still on their way to it; if
 /// its INIT asked something else, or any goes back and a reply came since, it
-/// asks again. A reply answers
-/// its own DATA's writes; a disconnect drops a non-retry write, a detach its
-/// link's; a DATA's lost binding leaves its retry writes a put, whatever the
-/// monitor saw; a put refused before its DATA ends the waits of the writes
-/// it would send, those of a DATA it was to take over staying in that one:
-/// the others go with the next put and ask for none, but a retry one after a
-/// lost binding, which the reply of the DATA it was in still answers, and
-/// those it held go once what they wait for left; a put
-/// left owing nothing, not by its own result, hands the staged
-/// writes to the next put.
+/// asks again. A reply answers its own DATA's writes; a non-retry write is
+/// taken connected, or from the channel's server found to the first value, but
+/// none once the monitor has ended; a disconnect drops it, as do the server
+/// lost before that value and the monitor's end, a detach its link's; a DATA's
+/// lost binding drops its own and leaves its retry ones a put, whatever the
+/// monitor saw; a put refused before its DATA ends the waits of the writes it
+/// would send, those of a DATA it was to take over staying in that one: the
+/// others go with the next put and ask for none, but a retry one after a lost
+/// binding, which the reply of the DATA it was in still answers, and those it
+/// held go once what they wait for left; a put left owing nothing, not by its
+/// own result, hands the staged writes to the next put.
 #[derive(Default)]
 struct Model {
     links: BTreeMap<usize, MLink>,
@@ -146,6 +147,10 @@ struct Model {
     holder: Option<usize>,
     ops: usize,
     up: bool,
+    /// The channel has a server.
+    found: bool,
+    /// The monitor ended, and no value came since.
+    ended: bool,
     alive: Vec<bool>,
     written: u64,
     built: u64,
@@ -328,7 +333,7 @@ impl Model {
         block: bool,
         defer: bool,
     ) -> Result<(Option<usize>, Option<usize>), Outcome> {
-        if !w.retry && !self.up {
+        if !w.retry && !self.takes_writes() {
             return Err(Outcome::Disconnected);
         }
         self.written += 1;
@@ -737,6 +742,26 @@ impl Model {
             return None;
         }
         self.up = false;
+        self.lose()
+    }
+
+    fn takes_writes(&self) -> bool {
+        self.up || self.found && !self.ended
+    }
+
+    fn lose_early(&mut self) -> Option<usize> {
+        if self.takes_writes() {
+            return None;
+        }
+        self.lose()
+    }
+
+    fn end_monitor(&mut self) -> Option<usize> {
+        (self.up, self.ended) = (false, true);
+        self.lose()
+    }
+
+    fn lose(&mut self) -> Option<usize> {
         for l in self.links.values_mut() {
             if let Some(mut w) = l.staged.take_if(|w| !w.retry) {
                 Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
@@ -766,13 +791,25 @@ impl Model {
         if self.up {
             return None;
         }
-        self.up = true;
+        (self.up, self.ended) = (true, false);
         self.resend()
     }
 
     /// DATA `at`'s op ended with no reply.
     fn lost(&mut self, at: u64) -> Option<usize> {
         self.datas.remove(&at);
+        for l in self.links.values_mut() {
+            let over = |(w, state): &mut (MWrite, State)| {
+                !w.retry && state.sent().is_some_and(|sent| sent.at == at)
+            };
+            if let Some((mut w, _)) = l.taken.take_if(over) {
+                Self::end(&mut self.waiters, &mut w, &Outcome::Disconnected);
+            }
+        }
+        self.tidy();
+        if self.holder.is_some() && !self.owes() {
+            return self.left();
+        }
         self.resend()
     }
 
@@ -1389,13 +1426,16 @@ enum Step {
     Lose,
     Shut,
     MonitorDown,
+    MonitorEnd,
+    Server,
+    LostEarly,
     DropHolder,
     Theirs,
 }
 
 /// How often each step comes: what goes wrong does so in some runs only, or
 /// few DATAs are ever sent.
-fn weights(rng: &mut Rng) -> [(Step, usize); 17] {
+fn weights(rng: &mut Rng) -> [(Step, usize); 20] {
     let mut up_to = |most: usize| rng.below(most + 1);
     [
         (Step::Write, 4 + 4 * up_to(3)),
@@ -1413,6 +1453,9 @@ fn weights(rng: &mut Rng) -> [(Step, usize); 17] {
         (Step::Lose, up_to(3).saturating_sub(1)),
         (Step::Shut, up_to(2).saturating_sub(1)),
         (Step::MonitorDown, up_to(2).saturating_sub(1)),
+        (Step::MonitorEnd, up_to(2).saturating_sub(1)),
+        (Step::Server, 2 * up_to(2)),
+        (Step::LostEarly, 2),
         (Step::DropHolder, up_to(4).saturating_sub(3)),
         (Step::Theirs, 3 * up_to(2)),
     ]
@@ -1453,7 +1496,7 @@ struct Driver {
     channel: Arc<Connection>,
     world: Shared,
     model: Model,
-    weights: [(Step, usize); 17],
+    weights: [(Step, usize); 20],
     /// The options of every link's writes, or each write its own.
     proc: Option<ProcMode>,
     /// How many writes in five wait.
@@ -1962,7 +2005,8 @@ impl Driver {
             retry: w.retry,
         };
         let writer = Writer::Own(self.links[link].serial);
-        let real = self.channel.write(writer, w.field, staged, defer);
+        let found = self.model.found;
+        let real = (self.channel).write(writer, w.field, staged, defer, || found);
         let model = self.model.write(link, w, block, defer);
         match (real, model) {
             (Err(Refused::Disconnected), Err(Outcome::Disconnected)) => {}
@@ -2249,6 +2293,22 @@ impl Driver {
         true
     }
 
+    fn monitor_end(&mut self) {
+        self.trace.push("monitor end".into());
+        let real = self.channel.ended();
+        let model = self.model.end_monitor();
+        self.spawned(real, model, "monitor end");
+    }
+
+    /// The task that watches the channel's server looks at it.
+    fn lost_early(&mut self) {
+        self.trace.push("server looked at".into());
+        let found = self.model.found;
+        let real = self.channel.lose_early(|| found);
+        let model = self.model.lose_early();
+        self.spawned(real, model, "server looked at");
+    }
+
     /// The monitor's first value since, of this binding or of the last.
     fn connect(&mut self) -> bool {
         if self.channel.is_up() {
@@ -2334,6 +2394,19 @@ impl Driver {
                 Step::Lose => self.lose(rng),
                 Step::Shut => self.shut(),
                 Step::MonitorDown => self.monitor_down(),
+                Step::MonitorEnd => {
+                    self.monitor_end();
+                    true
+                }
+                Step::Server => {
+                    self.model.found = !self.model.found;
+                    self.trace.push(format!("found {}", self.model.found));
+                    true
+                }
+                Step::LostEarly => {
+                    self.lost_early();
+                    true
+                }
                 Step::DropHolder => self.drop_holder(),
                 Step::Theirs => {
                     self.put_theirs(LEAVES[rng.below(LEAVES.len())]);
@@ -2354,13 +2427,7 @@ impl Driver {
         self.trace.push("drain".into());
         loop {
             self.settle(rng);
-            // A monitor hears of an ended binding in the end.
-            let unheard = self.model.links.values().any(|l| {
-                matches!(&l.taken, Some((w, State::Sent(sent)))
-                    if !w.retry && !self.model.alive[sent.binding])
-            });
-            let moved = unheard && self.monitor_down()
-                || self.connect()
+            let moved = self.connect()
                 || self.bind()
                 || self.read(rng)
                 || self.readback(rng)

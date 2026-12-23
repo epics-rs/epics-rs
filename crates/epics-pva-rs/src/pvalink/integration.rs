@@ -1253,10 +1253,8 @@ impl LinkSet for PvaLinkResolver {
     /// database asks this on the record-processing thread, inside the
     /// record's advisory write gate.
     ///
-    /// Reads the OUT link's own config for `retry`, and its channel's
-    /// connection, which the channel monitor keeps
-    /// (`pvxs/ioc/pvalink_channel.cpp:342-363`): pvxs gates the write on
-    /// `valid() = connected && root` (`pvxs/ioc/pvalink_lset.cpp:609`).
+    /// Reads the OUT link's own config for `retry`, and whether its channel
+    /// takes a write without it ([`PvaLink::takes_writes`]).
     ///
     /// A link attached to no channel is refused, retry or not: `put_value`
     /// opens none.
@@ -1282,7 +1280,7 @@ impl LinkSet for PvaLinkResolver {
             .try_get_channel(&cfg.pv_name, cfg.pipeline, cfg.queue_size)
         {
             None => PutAdmission::Refused,
-            Some(link) if cfg.retry || link.is_connected() => PutAdmission::Connected,
+            Some(link) if cfg.retry || link.takes_writes() => PutAdmission::Connected,
             Some(_) => PutAdmission::Refused,
         }
     }
@@ -1540,9 +1538,10 @@ impl LinkSet for PvaLinkResolver {
 /// The gate before staging is C's
 /// `if (!pca->isConnected || !pca->hasWriteAccess) return -1`
 /// (`dbCa.c:529-532`), which pvxs surfaces as `pvaScanForward`'s
-/// `if(!self->retry && !self->valid())` (`pvxs/ioc/pvalink_lset.cpp:677`); a
-/// link not yet open is refused too, as a cache miss on the value-read path
-/// is. A refusal is LINK/INVALID on the source record — pvxs's
+/// `if(!self->retry && !self->valid())` (`pvxs/ioc/pvalink_lset.cpp:677`),
+/// except that ours takes a forward from the channel's server found on
+/// ([`PvaLink::takes_writes`]); a link not yet open is refused too, as a cache
+/// miss on the value-read path is. A refusal is LINK/INVALID on the source record — pvxs's
 /// `recGblSetSevrMsg(..., "Disconn")` at `:678`. A failure of the put itself
 /// stays a console diagnostic and raises no alarm, because pvxs's is one
 /// too: `linkPutDone` reports it with `errlogPrintf` and carries an explicit
@@ -1573,7 +1572,7 @@ impl LinkForward for PvaForward {
         }
         // A retry link falls through and the client holds the put until the
         // channel connects.
-        if !shared.retry && !shared.link.is_connected() {
+        if !shared.retry && !shared.link.takes_writes() {
             return Err(LinkForwardRefused);
         }
         // A forward already pending has its wake on the way.
@@ -1995,6 +1994,47 @@ mod tests {
         assert!(!link.put_in_flight());
         assert_eq!(link.staged_count(), 0);
         assert!(seen.lock().unwrap().is_empty());
+    }
+
+    #[cfg(tokio_backend)]
+    /// A write and a forward without `retry` are admitted from their channel's
+    /// server found on, before its monitor's first value, and the write
+    /// reaches the target once that opens.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_put_without_retry_is_admitted_before_the_first_value() {
+        let (_server, client, pv, seen) = recording_server("RT:EARLY", false);
+        let (name, forwarding) = (b"RT:EARLY", b"RT:EARLY?sevr=MS");
+        let (resolver, link) = out_link_while_building(name, client);
+        assert_eq!(
+            LinkSet::open_link(
+                &resolver,
+                LinkHolder::new("ao", b"RT:SRC", "FLNK"),
+                lref(forwarding)
+            ),
+            LinkOpen::Lset
+        );
+        let forward = resolver.forward_handle(lref(forwarding));
+        assert!(forward.scan_forward().is_err(), "no server yet");
+        LinkSet::ioc_built(&resolver);
+        let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+        while LinkSet::put_admission(&resolver, lref(name)) == PutAdmission::Refused {
+            assert!(std::time::Instant::now() < deadline, "never admitted");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!link.is_connected(), "the target is not open");
+        assert!(forward.scan_forward().is_ok());
+        LinkSet::put_value(
+            &resolver,
+            lref(name),
+            EpicsValue::Double(5.0),
+            LinkPutOp::Plain,
+        )
+        .await
+        .unwrap();
+        open_double(&pv);
+        until_seen(&seen, 1).await;
+        link.put_landed().await;
+        assert!(seen.lock().unwrap().contains(&5.0));
     }
 
     #[cfg(tokio_backend)]
@@ -3688,7 +3728,7 @@ mod tests {
     /// On the OUT side that is a dropped write, not just a
     /// missing diagnostic: `PvaLink::open` is what starts the
     /// channel monitor, and the non-retry write gate refuses a
-    /// put while `is_connected()` is false, so the first put through a
+    /// put to a channel that has no server yet, so the first put through a
     /// lazily-opened OUT link was always discarded.
     ///
     /// Measured on the RTEMS target (stage 5):

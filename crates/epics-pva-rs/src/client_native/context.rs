@@ -849,6 +849,13 @@ impl PvaClient {
         self.channel_with_forced(pv_name, None).await
     }
 
+    /// [`Channel::is_found`] of the client's channel to `pv_name`; false with
+    /// none.
+    pub(crate) fn is_found(&self, pv_name: &str) -> bool {
+        let channels = self.inner.channels.read();
+        channels.get(pv_name).is_some_and(|e| e.chan.is_found())
+    }
+
     async fn channel_with_forced(
         &self,
         pv_name: &str,

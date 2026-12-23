@@ -1,7 +1,8 @@
 //! pvxs keeps a channel only while a link holds it (`linkGlobal->channels`
 //! holds `weak_ptr`s, `ioc/pvalink.h:118`, and `~pvaLinkChannel` erases the
 //! entry, `ioc/pvalink_channel.cpp:95-99`): a put that moves the only link
-//! off a channel frees it, so `dbpvar` no longer lists it.
+//! off a channel frees it, so `dbpvar` no longer lists it. So does the
+//! removal of the record that holds the link.
 //!
 //! Tokio only: the pvalink runtime is.
 #![cfg(all(feature = "pvalink", tokio_backend))]
@@ -19,7 +20,7 @@ record(ai, "H") { field(INP, {pva:{pv:"T:OLD"}}) }
 "#;
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_put_moving_the_last_link_off_a_channel_closes_it() {
+async fn a_channel_closes_as_its_last_link_moves_off_or_is_removed() {
     // Nothing listens on the name server, and the parent's hold keeps a
     // stranger from binding it until the test ends.
     if named_port::rerun_holding_ports(
@@ -61,4 +62,7 @@ async fn a_put_moving_the_last_link_off_a_channel_closes_it() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(channels(), ["T:NEW"]);
+
+    assert!(db.remove_record("H").await);
+    assert_eq!(channels(), [""; 0]);
 }

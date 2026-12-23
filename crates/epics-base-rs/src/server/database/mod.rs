@@ -4027,6 +4027,12 @@ impl PvDatabase {
             .retain(|_alias, node| *node.target != *name);
 
         self.destroy_record(&rec_arc, name);
+        drop(hold);
+        let links = self.remove_links(&mut rec_arc.write(), |_| true);
+        for (field, link) in links {
+            drop(link);
+            self.inner.link_puts.remove_link(rec_arc.index(), &field);
+        }
         true
     }
 

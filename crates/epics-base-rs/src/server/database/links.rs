@@ -3136,34 +3136,42 @@ impl PvDatabase {
             let Some(mut inst) = rec.try_write() else {
                 continue;
             };
-            let mut locked = false;
-            let fields = Self::link_field_texts(&inst);
-            // Dropped after the hold, with what the removals take off.
-            let mut removed = Vec::with_capacity(fields.len());
-            for (field, _, _) in &fields {
-                let closes = inst
-                    .stored_link_shared(field)
-                    .is_some_and(|link| match &**link {
-                        ParsedLink::Db(_) => isolated || self.db_link_is_ca(link),
-                        link => matches!(
-                            link.link_type_after_init(),
-                            DbLinkType::CaLink | DbLinkType::JsonLink
-                        ),
-                    });
-                if !closes {
-                    continue;
-                }
-                locked = true;
-                removed.push(self.remove_link(&mut inst, field));
-            }
-            locked |= inst.close_device();
-            if locked {
+            // Dropped after the hold.
+            let removed = self.remove_links(&mut inst, |link| match link {
+                ParsedLink::Db(_) => isolated || self.db_link_is_ca(link),
+                link => matches!(
+                    link.link_type_after_init(),
+                    DbLinkType::CaLink | DbLinkType::JsonLink
+                ),
+            });
+            if inst.close_device() || !removed.is_empty() {
                 inst.enter_pact();
             }
-            inst.close_link_opens();
             drop(inst);
-            drop((removed, fields));
+            drop(removed);
         }
+    }
+
+    /// [`Self::remove_link`] of each link of `instance` that `closes` picks,
+    /// after which none of its links opens again. What the removals took off
+    /// comes back by field, for the caller to drop once the hold is down.
+    pub(super) fn remove_links(
+        &self,
+        instance: &mut crate::server::record::RecordInstance,
+        closes: impl Fn(&crate::server::record::ParsedLink) -> bool,
+    ) -> Vec<(String, crate::server::record::RemovedLink)> {
+        let mut removed = Vec::new();
+        for (field, _, _) in Self::link_field_texts(instance) {
+            if instance
+                .stored_link_shared(&field)
+                .is_some_and(|link| closes(link))
+            {
+                let link = self.remove_link(instance, &field);
+                removed.push((field, link));
+            }
+        }
+        instance.close_link_opens();
+        removed
     }
 
     /// A record's own post of `field` under its hold. C's `dbPut` refuses a
@@ -9857,6 +9865,35 @@ mod one_link_per_field {
 
     fn serial(db: &PvDatabase) -> LinkSerial {
         inp(db).external().unwrap().open.serial()
+    }
+
+    /// The cell of a removed record stays for the IOC's life, so nothing
+    /// but the removal tells the lset its links are gone.
+    #[epics_macros_rs::epics_test]
+    async fn a_removed_record_has_its_links_removed() {
+        let lset = Arc::new(Ledger::default());
+        let installed = lset.clone();
+        let (db, _) = IocBuilder::new()
+            .register_link_type("pva", move |db| async move {
+                db.register_link_set("pva", installed).await;
+                Vec::new()
+            })
+            .db_string(
+                r#"record(bo, "R") {
+                    field(OUT, {pva:"A"}) field(SDIS, {pva:"B"}) field(FLNK, {pva:"C"})
+                }"#,
+                &HashMap::new(),
+            )
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        assert!(db.remove_record("R").await);
+        let (mut opened, mut removed) = lset.calls();
+        assert_eq!(opened.len(), 3, "{opened:?}");
+        opened.sort_by_key(|serial| format!("{serial:?}"));
+        removed.sort_by_key(|serial| format!("{serial:?}"));
+        assert_eq!(removed, opened);
     }
 
     /// A link type no lset serves empties the field's whole link, named at

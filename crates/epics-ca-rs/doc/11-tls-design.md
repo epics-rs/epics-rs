@@ -310,6 +310,13 @@ else the files and the environment, into the `Arc<ServerConfig>` every
 accept reads; `reload_tls()` reads those files again. Client-side: `CaClient::new_with_config`
 takes a `CaClientConfig { tls: Option<TlsConfig>, ... }`.
 
+No TLS session is resumed, by a server or a client and whatever a config set
+in code says of its sessions and tickets, because rustls resumes one without
+verifying the certificate again. A certificate that has expired is refused by
+the next circuit. One that was revoked is refused only where a config set in
+code has a verifier with the revocation list: the files and variables name
+none. A circuit that is already up stays up.
+
 ### Stream type
 
 The circuit's read and write loops are generic over the stream halves:
@@ -326,7 +333,7 @@ two ways and hands the halves to the same two loops:
 let (stream, _) = dial_ca(server_addr, conn_tmo).await?;
 if let Some(cfg) = tls {
     // bounded by tls_handshake_tmo
-    let tls_stream = TlsConnector::from(cfg).connect(server_name, stream).await?;
+    let tls_stream = tls::connector(cfg).connect(server_name, stream).await?;
     let (reader, writer) = tokio::io::split(tls_stream);
     // read_loop(reader, ..), write_loop(writer, ..)
 } else {

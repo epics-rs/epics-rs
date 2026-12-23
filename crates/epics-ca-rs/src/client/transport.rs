@@ -188,11 +188,6 @@ fn send_owing(
     applying
 }
 
-/// Optional client-side TLS handshaker. `None` means plaintext.
-/// Behind the `experimental-rust-tls` feature so default builds carry zero
-/// TLS code.
-#[cfg(feature = "experimental-rust-tls")]
-type TlsConnector = tokio_rustls::TlsConnector;
 #[cfg(feature = "experimental-rust-tls")]
 type ClientTlsConfig = Arc<tokio_rustls::rustls::ClientConfig>;
 
@@ -3059,7 +3054,7 @@ async fn connect_server(
                 return Err(DialError::Local);
             }
         };
-        let connector = TlsConnector::from(tls_cfg.clone());
+        let connector = crate::tls::connector(tls_cfg);
         // cap the client-side TLS handshake. A misbehaving (or
         // hostile) server that completes TCP but stalls during
         // ServerHello would otherwise leave the client awaiting

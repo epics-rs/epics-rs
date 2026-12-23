@@ -12,6 +12,12 @@
 //!    rule matching uses the client cert's CN/SAN as the identity
 //!    instead of the spoofable `CA_PROTO_HOST_NAME` message.
 //!
+//! Every circuit is a full handshake, because rustls resumes a session without
+//! asking its verifier: a certificate that has expired since or was revoked
+//! would still be let in. So `acceptor` and `connector`, which alone make what
+//! a circuit is accepted or dialled with, turn resumption off, in a config set
+//! in code too.
+//!
 //! Use cases:
 //!
 //! - Encrypt control traffic across an untrusted LAN segment
@@ -32,13 +38,15 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 #[cfg(feature = "experimental-rust-tls")]
 pub use tokio_rustls::rustls::ServerConfig;
 #[cfg(feature = "experimental-rust-tls")]
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
+use tokio_rustls::rustls::{ClientConfig, RootCertStore, client::Resumption};
 
 #[cfg(feature = "experimental-rust-tls")]
 pub mod ca_secure;
 
 /// CA-over-TLS configuration. Wraps `rustls` ClientConfig/ServerConfig
-/// with the conventions used by the CA TLS feature.
+/// with the conventions used by the CA TLS feature. No session is resumed,
+/// whatever the config says of its session storage, tickets or `resumption`:
+/// every circuit verifies the certificate of its peer.
 #[cfg(feature = "experimental-rust-tls")]
 #[derive(Clone)]
 pub enum TlsConfig {
@@ -120,6 +128,43 @@ impl TlsConfig {
             )),
         }
     }
+}
+
+/// What a server accepts circuits with: `config`, resuming no session.
+#[cfg(all(feature = "experimental-rust-tls", tokio_backend))]
+pub(crate) fn acceptor(config: &ServerConfig) -> tokio_rustls::TlsAcceptor {
+    use tokio_rustls::rustls::server::{NoServerSessionStorage, ProducesTickets};
+
+    /// What rustls has by default, and does not export.
+    #[derive(Debug)]
+    struct NoTickets;
+    impl ProducesTickets for NoTickets {
+        fn enabled(&self) -> bool {
+            false
+        }
+        fn lifetime(&self) -> u32 {
+            0
+        }
+        fn encrypt(&self, _plain: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+        fn decrypt(&self, _cipher: &[u8]) -> Option<Vec<u8>> {
+            None
+        }
+    }
+    let mut config = config.clone();
+    config.session_storage = Arc::new(NoServerSessionStorage {});
+    config.ticketer = Arc::new(NoTickets);
+    config.send_tls13_tickets = 0;
+    Arc::new(config).into()
+}
+
+/// What a client dials circuits with: `config`, resuming no session.
+#[cfg(feature = "experimental-rust-tls")]
+pub(crate) fn connector(config: &ClientConfig) -> tokio_rustls::TlsConnector {
+    let mut config = config.clone();
+    config.resumption = Resumption::disabled();
+    Arc::new(config).into()
 }
 
 /// `e`, naming the file it came from.

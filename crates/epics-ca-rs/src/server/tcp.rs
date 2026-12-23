@@ -2456,11 +2456,9 @@ async fn accept_loop(
         // without restarting the listener. Cheap read lock — only
         // contended against rare reload write locks.
         #[cfg(feature = "experimental-rust-tls")]
-        let tls_acceptor = tls.as_ref().and_then(|slot| {
-            slot.read()
-                .ok()
-                .map(|guard| tokio_rustls::TlsAcceptor::from(guard.clone()))
-        });
+        let tls_acceptor = tls
+            .as_ref()
+            .and_then(|slot| slot.read().ok().map(|guard| crate::tls::acceptor(&guard)));
 
         // Enable OS-level TCP keepalive on accepted socket so half-open
         // connections (e.g. NAT timeout, gateway down) are detected within

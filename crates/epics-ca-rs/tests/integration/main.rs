@@ -46,6 +46,7 @@ mod a_search_flood_leaves_the_circuits_served;
 mod a_second_shell_s_as_init_reaches_the_ca_server;
 mod a_send_backlog_waits_for_its_circuit_to_drain;
 mod a_server_that_cannot_start_opens_no_prompt;
+mod a_shell_runs_every_line_it_is_given;
 mod a_shell_runs_no_line_once_told_to_stop;
 mod a_shutdown_ends_a_waiting_wait_connected;
 #[cfg(target_os = "linux")]

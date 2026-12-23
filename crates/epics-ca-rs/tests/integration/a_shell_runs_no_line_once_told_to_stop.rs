@@ -20,14 +20,16 @@ use std::time::Duration;
 const SIGNALS: [i32; 2] = [libc::SIGTERM, libc::SIGINT];
 const PASTE_ON: &str = "\x1b[?2004h";
 const PASTE_OFF: &str = "\x1b[?2004l";
+/// What a terminal puts around a paste once [`PASTE_ON`] was written to it.
+pub(crate) const PASTED: [&str; 2] = ["\x1b[200~", "\x1b[201~"];
 const DIR: &str = "TOLD_TO_STOP_DIR";
 const SCRIPT: &str = "TOLD_TO_STOP_SCRIPT";
 
 /// What a script writes and the test looks for.
-struct Files(tempfile::TempDir);
+pub(crate) struct Files(tempfile::TempDir);
 
 impl Files {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let files = Self(tempfile::tempdir().unwrap());
         std::fs::write(files.path("x.db"), "record(ai, \"X\") {}\n").unwrap();
         for fifo in ["begun", "go", "ending", "end"] {
@@ -38,18 +40,18 @@ impl Files {
         files
     }
 
-    fn path(&self, name: &str) -> PathBuf {
+    pub(crate) fn path(&self, name: &str) -> PathBuf {
         self.0.path().join(name)
     }
 
-    fn name(&self, name: &str) -> String {
+    pub(crate) fn name(&self, name: &str) -> String {
         self.path(name).to_str().unwrap().to_owned()
     }
 
     /// A line under way from the test's open of `begun` to that of `go`: the
     /// shell opens one redirection after the other, and each waits for its
     /// reader.
-    fn under_way(&self) -> String {
+    pub(crate) fn under_way(&self) -> String {
         let (begun, go) = (self.name("begun"), self.name("go"));
         format!("dbgf X > {begun} 2> {go}")
     }
@@ -58,7 +60,7 @@ impl Files {
         format!("dbgf X > {}", self.name("further"))
     }
 
-    fn open(&self, fifo: &str) -> File {
+    pub(crate) fn open(&self, fifo: &str) -> File {
         let path = self.path(fifo);
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || tx.send(File::open(path)));
@@ -132,7 +134,7 @@ fn signal(ioc: &Ioc, signal: i32) {
     assert_eq!(unsafe { libc::kill(ioc.process.id() as i32, signal) }, 0);
 }
 
-fn until(what: &str, mut holds: impl FnMut() -> bool) {
+pub(crate) fn until(what: &str, mut holds: impl FnMut() -> bool) {
     let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     while !holds() {
         assert!(std::time::Instant::now() < deadline, "never: {what}");
@@ -369,8 +371,12 @@ fn read_until(from: &mut impl Read, parts: &[&str]) {
     }
 }
 
-fn half_typed(terminal: &mut File, line: &str) {
+pub(crate) fn prompt_reads(terminal: &File) {
     until("the prompt reads", || mode(terminal)[3] & libc::ICANON == 0);
+}
+
+fn half_typed(terminal: &mut File, line: &str) {
+    prompt_reads(terminal);
     terminal.write_all(line.as_bytes()).unwrap();
     read_until(terminal, &[line]);
 }
@@ -413,6 +419,42 @@ fn half_typed_at_the_prompt() {
                     }
                     let_end(&files, &mut ioc, &case);
                     assert_given_back(&case, terminal);
+                    let ended = ended(ioc);
+                    assert_eq!(ended.signal(), Some(sig), "{case}: {ended:?}");
+                    files.assert_not_run_on(&case);
+                });
+            }
+        }
+    });
+}
+
+/// The line after the one under way was typed, or pasted, with it.
+#[test]
+fn typed_ahead_at_the_prompt() {
+    if own_process::is_child() {
+        ioc_that_ends_when_let();
+    }
+    let test = &this_test();
+    std::thread::scope(|all| {
+        for sig in SIGNALS {
+            for [start, end] in [["", ""], PASTED] {
+                all.spawn(move || {
+                    let case = format!("signal {sig}, {start:?}");
+                    let files = Files::new();
+                    let (mut terminal, slave) = terminal();
+                    let mut child = child(test, &files);
+                    let stream = || slave.try_clone().unwrap();
+                    let command = child.command().env("TERM", "xterm");
+                    command.stdin(stream()).stdout(stream()).stderr(slave);
+                    let mut ioc = child.spawn();
+                    prompt_reads(&terminal);
+                    let lines = [files.under_way(), files.further()].join("\r");
+                    write!(terminal, "{start}{lines}{end}\r").unwrap();
+                    let begun = files.open("begun");
+                    kill(&mut ioc, sig);
+                    files.open("ending");
+                    end_the_line(&files, begun, &case);
+                    let_end(&files, &mut ioc, &case);
                     let ended = ended(ioc);
                     assert_eq!(ended.signal(), Some(sig), "{case}: {ended:?}");
                     files.assert_not_run_on(&case);
@@ -638,7 +680,8 @@ mod of_its_own {
         assert!(files.path("further").exists(), "its last line");
     }
 
-    /// The same for `ioc st.cmd | head` typed at a terminal.
+    /// The same for `ioc st.cmd | head` typed at a terminal, from the next line
+    /// end on, as its error says.
     #[epics_base_rs::epics_test]
     async fn a_shell_at_a_terminal_reads_on_once_its_stdout_is_gone() {
         const TEST: &str = "a_shell_at_a_terminal_reads_on_once_its_stdout_is_gone";
@@ -657,7 +700,7 @@ mod of_its_own {
         drop(out);
         terminal.write_all(b"\r").unwrap();
         until("the editor gives up", || mode(&terminal) == fresh);
-        let further = format!("epicsEnvShow HOME > {}\n\x04", files.name("further"));
+        let further = format!("\nepicsEnvShow HOME > {}\n\x04", files.name("further"));
         terminal.write_all(further.as_bytes()).unwrap();
         let ended = program.wait_with_output().status;
         assert_eq!(ended.code(), Some(0), "{ended:?}");
@@ -704,6 +747,38 @@ mod of_its_own {
             assert!(!files.path("rest").exists(), "the rest of the line ran");
             assert!(files.path("further").exists(), "the line after it");
         }
+    }
+
+    /// The same when it fails between two lines of a paste that the terminal
+    /// did not mark, for it had read on into the second.
+    #[epics_base_rs::epics_test]
+    async fn what_is_left_of_a_paste_the_editor_lost_is_not_run() {
+        const TEST: &str = "what_is_left_of_a_paste_the_editor_lost_is_not_run";
+        if own_process::is_child() {
+            prompt().await.unwrap().unwrap();
+            epics_base_rs::runtime::exit::exit(0)
+        }
+        let files = Files::new();
+        let (mut terminal, slave) = terminal();
+        let mut child = child(TEST, &files);
+        child.command().stdin(slave).env("TERM", "xterm");
+        let mut program = child.spawn();
+        let mut out = program.stdout();
+        read_until(&mut out, &[PASTE_ON, "epics> ", "\x1b[?2026l"]);
+        let [rest, further] =
+            ["rest", "further"].map(|to| format!("epicsEnvShow HOME > {}", files.name(to)));
+        // The editor reads 1 KiB at once, which ends in the blanks.
+        let (under_way, blanks) = (files.under_way(), " ".repeat(2000));
+        write!(terminal, "{under_way}\r#{blanks}{rest}\r").unwrap();
+        read_until(&mut out, &[&under_way]);
+        let _begun = files.open("begun");
+        drop(out);
+        let _go = files.open("go");
+        write!(terminal, "\n{further}\nexit\n").unwrap();
+        let ended = program.wait_with_output().status;
+        assert_eq!(ended.code(), Some(0), "{ended:?}");
+        assert!(!files.path("rest").exists(), "the rest of the line ran");
+        assert!(files.path("further").exists(), "the line after it");
     }
 
     fn catches_sigint(pid: u32) -> bool {

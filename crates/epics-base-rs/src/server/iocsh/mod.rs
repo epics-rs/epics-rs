@@ -15,6 +15,8 @@ pub(crate) use commands::{db_get_string, db_records_once_only, record_names_type
 mod completion;
 mod core_commands;
 mod dbstatic_commands;
+#[cfg(not(epics_embedded_target))]
+mod line_editor;
 pub(crate) mod misc_commands;
 mod queue_commands;
 pub mod registry;
@@ -1300,6 +1302,7 @@ impl IocShell {
 
     #[cfg(not(epics_embedded_target))]
     fn run_repl_interactive(&self) -> Result<(), String> {
+        use rustyline::error::ReadlineError;
         // C `gnuReadline.c:49-54`:
         //     long i = 50;                                 /* the table default */
         //     envGetLongConfigParam(&IOCSH_HISTSIZE, &i);
@@ -1311,27 +1314,7 @@ impl IocShell {
         let history_size =
             usize::try_from(crate::runtime::env_table::IOCSH_HISTSIZE.long_or_default())
                 .unwrap_or(0);
-        let config = rustyline::Config::builder()
-            .max_history_size(history_size)
-            .map_err(|e| format!("invalid rustyline history config: {e}"))?
-            // GNU readline's `rl_complete` — the function C binds TAB to
-            // (`iocsh.cpp:640`) — inserts the common prefix and lists the
-            // alternatives on a second TAB. That is rustyline's `List`,
-            // not its `Circular` default.
-            .completion_type(rustyline::CompletionType::List)
-            .build();
-        let mut rl: rustyline::Editor<completion::IocshCompleter, _> =
-            rustyline::Editor::with_config(config)
-                .map_err(|e| format!("failed to initialize readline: {e}"))?;
-        // C installs its completion hook on the same handle it reads
-        // lines from (`iocsh.cpp:639` `rl_attempted_completion_function
-        // = &iocsh_attempt_completion`, `:640` `rl_bind_key('\t',
-        // rl_complete)`), so TAB completes arguments by their declared
-        // type for the life of the interactive shell.
-        rl.set_helper(Some(completion::IocshCompleter::new(
-            self.registry.clone(),
-            self.ctx.db().clone(),
-        )));
+        let editor = line_editor::open(history_size)?;
 
         // epics-base 8-D `c0da3dd` ANSI color: tint the prompt
         // BRIGHT-GREEN (matching C `ANSI_GREEN` in errlog.h:282 —
@@ -1364,30 +1347,40 @@ impl IocShell {
         let (raw_prompt, styled_prompt) = iocsh_prompt_if(want_color);
         let prompt = (raw_prompt.as_str(), styled_prompt.as_str());
 
-        // The editor failed inside a line, and what is left of that line comes
-        // next: `#dbpf X 1` without its `#`, say.
+        // An editor that fails, or is left, takes what it has read ahead with
+        // it, so what comes next may be the rest of a line: `#dbpf X 1` without
+        // its `#`, say.
         let mut lost = false;
         loop {
             let read = self.next_line(|| {
+                let mut editor = line_editor::lock(editor);
+                if let Some(line) = editor.next_pasted() {
+                    return Some(Ok(line));
+                }
                 #[cfg(unix)]
                 let _lent = terminal::Lent::begin()?;
                 #[cfg(unix)]
                 let prompt = terminal::Prompt::new(prompt, self.ctx.application().is_some());
-                Some(rl.readline(&prompt))
+                // C installs its completion hook on the same handle it reads
+                // lines from (`iocsh.cpp:639` `rl_attempted_completion_function
+                // = &iocsh_attempt_completion`, `:640` `rl_bind_key('\t',
+                // rl_complete)`), so TAB completes arguments by their declared
+                // type for the life of the interactive shell.
+                let completer =
+                    completion::IocshCompleter::new(self.registry.clone(), self.ctx.db().clone());
+                Some(editor.read(&prompt, completer))
             });
             let Some(read) = read else {
-                return self.run_repl_piped(&styled_prompt, lost);
+                return self.run_repl_piped(&styled_prompt, true);
             };
-            let begun = rl.helper().is_some_and(|h| h.line_begun.take());
-            let rest = std::mem::take(&mut lost);
             match read {
-                Ok(_) if rest => continue,
+                Ok(_) if std::mem::take(&mut lost) => continue,
                 Ok(line) => {
                     let line = line.trim().to_string();
                     if line.is_empty() {
                         continue;
                     }
-                    let _ = rl.add_history_entry(&line);
+                    line_editor::lock(editor).remember(&line);
 
                     match self.execute_line(&line) {
                         // C guards the whole error reaction with
@@ -1398,19 +1391,17 @@ impl IocShell {
                         Err(e) => self.show_error(&e),
                     }
                 }
-                Err(rustyline::error::ReadlineError::Eof) => break,
-                Err(rustyline::error::ReadlineError::Interrupted) => continue,
+                // ^D and ^C, after which the next line typed is a whole one.
+                Err(ReadlineError::Eof) => break,
+                Err(ReadlineError::Interrupted) => lost = false,
                 Err(e) => {
-                    // A byte that is not UTF-8 was taken from the line.
-                    let bad_byte = matches!(&e, rustyline::error::ReadlineError::Io(e)
+                    lost = true;
+                    self.show_error(&format!(
+                        "readline error: {e}; nothing is run up to the next line end"
+                    ));
+                    // It reads on past a byte that is not UTF-8.
+                    let bad_byte = matches!(&e, ReadlineError::Io(e)
                         if e.kind() == std::io::ErrorKind::InvalidData);
-                    lost = rest || begun || bad_byte;
-                    let left = if lost {
-                        "; nothing is run up to the next line end"
-                    } else {
-                        ""
-                    };
-                    self.show_error(&format!("readline error: {e}{left}"));
                     if !bad_byte {
                         // Its prompt had no reader, say. Whether stdin has
                         // ended is for the read without it to say.

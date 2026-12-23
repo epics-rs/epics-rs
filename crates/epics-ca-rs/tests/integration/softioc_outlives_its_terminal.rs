@@ -87,6 +87,7 @@ pub(crate) fn start_on_a_terminal(args: &[&str]) -> (Ioc, File) {
     let stream = || Stdio::from(slave.try_clone().unwrap());
     let mut command = own_process::command(env!("CARGO_BIN_EXE_softioc-rs"));
     command.args(["--port", "0"]).args(args);
+    command.env("TERM", "xterm");
     let repeater = named_port::HeldPort::udp();
     command.env("EPICS_CA_REPEATER_PORT", repeater.port.to_string());
     command.stdin(stream()).stdout(stream()).stderr(stream());

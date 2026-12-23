@@ -808,7 +808,9 @@ struct PenaltyEntry {
 // ---------------------------------------------------------------------------
 
 struct SearchEngineState {
-    pending: HashMap<u32, PendingSearch>,
+    /// By cid, the order the channels were made: whatever takes several from
+    /// here at once lists them in it.
+    pending: BTreeMap<u32, PendingSearch>,
     /// The early rungs, C `udpiiu::ppSearchTmr` below the ring's tick.
     rungs: Vec<EarlyRung>,
     rtte: RoundTripEstimate,
@@ -910,7 +912,7 @@ impl SearchEngineState {
             .map(|i| EarlyRung::new(i, &rtte, tick, now))
             .collect();
         Self {
-            pending: HashMap::new(),
+            pending: BTreeMap::new(),
             rungs,
             rtte,
             tick,
@@ -1027,7 +1029,7 @@ impl SearchEngineState {
     /// governed ones stay governed, and one of the ring moved before and not
     /// sent since stays, as in `beacon_anomaly`.
     fn search_anew(&mut self, now: Instant) {
-        let mut waiting: Vec<(u32, Slot)> = self
+        let waiting: Vec<(u32, Slot)> = self
             .pending
             .iter()
             .filter(|(_, p)| match p.slot {
@@ -1037,7 +1039,6 @@ impl SearchEngineState {
             })
             .map(|(&cid, p)| (cid, p.slot))
             .collect();
-        waiting.sort_unstable_by_key(|&(cid, _)| cid);
         for (cid, slot) in waiting {
             self.delist(cid, slot);
             self.climb_to(0, cid, now);
@@ -4830,6 +4831,26 @@ mod tests {
         );
         let held: usize = state.ring.buckets().iter().map(BTreeSet::len).sum();
         assert_eq!(held, N as usize, "searches lost from the ring");
+    }
+
+    /// The channels a governor's tick releases search in the order they were
+    /// made, whichever was governed first.
+    #[test]
+    fn governed_channels_search_again_in_the_order_they_were_made() {
+        let t0 = Instant::now();
+        let mut state = engine(t0);
+        for cid in (1..=60).rev() {
+            schedule(&mut state, cid, SearchReason::Undialable, t0);
+        }
+        release_governed(&mut state, t0);
+        let mut sent = Vec::new();
+        while sent.len() < 60 {
+            let due = state.next_due().expect("released channels search");
+            for frame in state.expire_due(due) {
+                sent.extend(searches(&frame).1);
+            }
+        }
+        assert!(sent.into_iter().take(60).eq(1..=60));
     }
 
     /// A refused or undialable channel sits in no list, whatever

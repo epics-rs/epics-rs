@@ -2814,7 +2814,7 @@ mod tests {
                 8,
             ),
         ));
-        let mut channels = HashMap::from([(
+        let mut channels = crate::client::Channels::from([(
             100,
             ChannelInner {
                 cid: 100,
@@ -2853,7 +2853,6 @@ mod tests {
             &lane,
             crate::client::DisconnectKind::CircuitGone,
             |_| true,
-            |_| {},
         );
         assert!(
             conn_rx.try_recv().is_err(),

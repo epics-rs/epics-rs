@@ -47,7 +47,7 @@ pub use transport::dial_attempts;
 pub use circuit_breaker::{BreakerConfig, BreakerState};
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 
 use std::time::Duration;
@@ -4549,6 +4549,13 @@ fn monitor_queue_size() -> usize {
         .and_then(|s| s.parse::<usize>().ok());
     resolve_monitor_queue_size(env)
 }
+
+/// The client's channels by cid, so every walk over them is in the order they
+/// were made, as over C's lists. The search asks in the order it is told, so
+/// channels made one after the other, as a record's links, come back together
+/// from a lost circuit.
+type Channels = BTreeMap<u32, ChannelInner>;
+
 #[allow(clippy::too_many_arguments)]
 async fn run_coordinator(
     mut coord_rx: mpsc::UnboundedReceiver<CoordRequest>,
@@ -4566,7 +4573,7 @@ async fn run_coordinator(
     #[cfg(ca_beacon_monitor)] beacon_ctrl_tx: mpsc::UnboundedSender<beacon_monitor::BeaconControl>,
 ) {
     let lane = callback_thread.lane();
-    let mut channels: HashMap<u32, ChannelInner> = HashMap::new();
+    let mut channels = Channels::new();
     let mut subscriptions = SubscriptionRegistry::new();
 
     loop {
@@ -5170,7 +5177,6 @@ async fn run_coordinator(
                             lane,
                             DisconnectKind::Unresponsive,
                             connected_on,
-                            |_| {},
                         );
                         applied.done();
                     }
@@ -5343,17 +5349,15 @@ impl DisconnectKind {
 /// the cached rights stayed at their last value (possibly read+write) until
 /// reconnect (R8-17).
 ///
-/// `select` picks the channels this transition covers; `per_channel` runs
-/// the path-specific extras (reconnect backoff, re-search scheduling) that
-/// emit no user-visible callback. Returns the affected cids.
+/// `select` picks the channels this transition covers. Returns their cids;
+/// a caller whose channels left their circuit searches for them again.
 fn disconnect_channels(
-    channels: &mut HashMap<u32, ChannelInner>,
+    channels: &mut Channels,
     subscriptions: &mut SubscriptionRegistry,
     snapshots: &ChannelSnapshots,
     lane: &callbacks::CallbackLane,
     kind: DisconnectKind,
     select: impl Fn(&ChannelInner) -> bool,
-    mut per_channel: impl FnMut(&mut ChannelInner),
 ) -> Vec<u32> {
     let affected: Vec<u32> = channels
         .values()
@@ -5426,7 +5430,6 @@ fn disconnect_channels(
         // consumer handles.
         ch.announce(snapshots, state::Announce::Disconnected);
         ch.announce(snapshots, state::Announce::Rights(NO_RIGHTS));
-        per_channel(ch);
     }
 
     affected
@@ -5436,7 +5439,7 @@ fn disconnect_channels(
 /// for a channel the client still has, named by it: `cac::writeExcep` looks
 /// the echoed cid up and raises nothing when it misses (`cac.cpp:1050-1060`).
 fn raise_server_exception(
-    channels: &HashMap<u32, ChannelInner>,
+    channels: &Channels,
     slot: &types::CaExceptionSlot,
     mut exception: types::CaException,
     channel: Option<u32>,
@@ -5461,7 +5464,7 @@ fn raise_server_exception(
 /// ([`disconnect_channels`]) as `TcpClosed` and the echo timeout.
 #[allow(clippy::too_many_arguments)]
 fn handle_server_disconnect(
-    channels: &mut HashMap<u32, ChannelInner>,
+    channels: &mut Channels,
     subscriptions: &mut SubscriptionRegistry,
     search_tx: &mpsc::UnboundedSender<SearchRequest>,
     cid: u32,
@@ -5470,7 +5473,6 @@ fn handle_server_disconnect(
     snapshots: &ChannelSnapshots,
     exception_slot: &types::CaExceptionSlot,
 ) {
-    let mut pv_name = PvString::default();
     let affected = disconnect_channels(
         channels,
         subscriptions,
@@ -5478,18 +5480,12 @@ fn handle_server_disconnect(
         exception_slot.lane(),
         DisconnectKind::CircuitGone,
         |ch| ch.cid == cid && ch.link.installed_on(circuit),
-        |ch| {
-            pv_name = ch.pv_name.clone();
-            let _ = search_tx.send(SearchRequest::Schedule {
-                cid: ch.cid,
-                pv_name: ch.pv_name.clone(),
-                reason: SearchReason::Reconnect,
-            });
-        },
     );
-    if affected.is_empty() {
+    let Some(ch) = affected.first().and_then(|cid| channels.get(cid)) else {
         return;
-    }
+    };
+    let pv_name = ch.pv_name.clone();
+    schedule_search_again(ch, search_tx, types::Resume::Search);
     // CA-130: surface to per-client handler.
     types::dispatch_circuit_exception(
         exception_slot,
@@ -5564,7 +5560,7 @@ fn searching_again(ch: &ChannelInner) -> Link {
 /// leaves, for the disconnect governor; the server's other channels and their
 /// searches are untouched.
 fn handle_create_ch_fail(
-    channels: &mut HashMap<u32, ChannelInner>,
+    channels: &mut Channels,
     search_tx: &mpsc::UnboundedSender<SearchRequest>,
     cid: u32,
     circuit: &Arc<CircuitIo>,
@@ -5603,7 +5599,7 @@ fn schedule_search_again(
 
 #[allow(clippy::too_many_arguments)]
 fn handle_disconnect(
-    channels: &mut HashMap<u32, ChannelInner>,
+    channels: &mut Channels,
     subscriptions: &mut SubscriptionRegistry,
     search_tx: &mpsc::UnboundedSender<SearchRequest>,
     circuit: types::CircuitKey,
@@ -5643,12 +5639,6 @@ fn handle_disconnect(
     // `tcpiiu::disconnectAllIO` under `cac::destroyIIU`).
     io.close(exception_slot.lane().point(io.queue()));
 
-    let resume = io.resume();
-    for ch in channels.values_mut() {
-        if matches!(&ch.link, Link::Connecting(on) if Arc::ptr_eq(on, io)) {
-            requeue_create(ch, search_tx, resume);
-        }
-    }
     let affected_cids = disconnect_channels(
         channels,
         subscriptions,
@@ -5656,8 +5646,15 @@ fn handle_disconnect(
         exception_slot.lane(),
         DisconnectKind::CircuitGone,
         |ch| ch.link.circuit().is_some_and(|on| Arc::ptr_eq(on, io)),
-        |ch| schedule_search_again(ch, search_tx, resume),
     );
+    let resume = io.resume();
+    for ch in channels.values_mut() {
+        if matches!(&ch.link, Link::Connecting(on) if Arc::ptr_eq(on, io)) {
+            requeue_create(ch, search_tx, resume);
+        } else if affected_cids.binary_search(&ch.cid).is_ok() {
+            schedule_search_again(ch, search_tx, resume);
+        }
+    }
     if !affected_cids.is_empty() {
         diag.disconnections.fetch_add(1, Ordering::Relaxed);
         diag.record(DiagEvent::Disconnected {
@@ -5768,7 +5765,7 @@ where
 fn cancel_subscription(
     subid: u32,
     subscriptions: &mut SubscriptionRegistry,
-    channels: &HashMap<u32, ChannelInner>,
+    channels: &Channels,
     transport_tx: &mpsc::UnboundedSender<TransportCommand>,
 ) {
     let Some(rec) = subscriptions.remove(subid) else {
@@ -7664,7 +7661,7 @@ mod disconnect_transition_tests {
             let circuit = types::CircuitIo::new();
             ch.link = Link::Connecting(circuit.clone());
             ch.last_connected_at = connected_before.then(std::time::Instant::now);
-            let mut channels = HashMap::from([(42u32, ch)]);
+            let mut channels = Channels::from([(42u32, ch)]);
             handle_create_ch_fail(&mut channels, &search_tx, 42, &circuit, &snapshots);
             assert_eq!(
                 channels[&42].state(),
@@ -7697,7 +7694,7 @@ mod disconnect_transition_tests {
         }));
         let gate = types::ExceptionGate::new(addr());
         let queue = callbacks::LaneQueue::new();
-        let mut channels = HashMap::new();
+        let mut channels = Channels::new();
         channels.insert(42u32, connected_channel(42, 0).0);
         let exception = |op| types::CaException {
             kind: types::CaExceptionKind::ServerError,
@@ -7731,7 +7728,7 @@ mod disconnect_transition_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn r18_19_circuit_death_raises_eca_disconn() {
         for (channels_on_circuit, want) in [(1usize, 1usize), (0, 0)] {
-            let mut channels = HashMap::new();
+            let mut channels = Channels::new();
             if channels_on_circuit > 0 {
                 let (ch, _rx) = connected_channel(42, 0);
                 channels.insert(42u32, ch);
@@ -7794,7 +7791,7 @@ mod disconnect_transition_tests {
     /// reconnect and no rights event was emitted at all.
     #[tokio::test(flavor = "current_thread")]
     async fn r8_17_tcp_close_drops_the_channel_to_no_rights() {
-        let mut channels = HashMap::new();
+        let mut channels = Channels::new();
         let (ch, mut conn_rx) = connected_channel(42, 0);
         let circuit = ch.link.circuit().cloned().expect("connected");
         channels.insert(42u32, ch);
@@ -7833,6 +7830,49 @@ mod disconnect_transition_tests {
         );
     }
 
+    /// A lost circuit's channels go back to search in the order they were
+    /// made, whether each was connected or its create was still unanswered.
+    #[test]
+    fn a_lost_circuits_channels_search_again_in_the_order_they_were_made() {
+        for connecting in [
+            |_: u32| false,
+            |cid: u32| cid.is_multiple_of(3),
+            |_: u32| true,
+        ] {
+            let circuit = types::CircuitIo::new();
+            let mut channels = Channels::new();
+            for cid in (1..=60u32).rev() {
+                let (mut ch, _conn_rx) = connected_channel(cid, 0);
+                ch.link = if connecting(cid) {
+                    Link::Connecting(circuit.clone())
+                } else {
+                    Link::connected(DbFieldType::Double, circuit.clone())
+                };
+                channels.insert(cid, ch);
+            }
+            let (search_tx, mut search_rx) = mpsc::unbounded_channel();
+
+            handle_disconnect(
+                &mut channels,
+                &mut SubscriptionRegistry::new(),
+                &search_tx,
+                (addr(), 0),
+                &circuit,
+                &CaDiagnostics::default(),
+                &ChannelSnapshots::default(),
+                &types::CaExceptionSlot::default(),
+            );
+
+            let searched: Vec<u32> = std::iter::from_fn(|| search_rx.try_recv().ok())
+                .map(|request| match request {
+                    SearchRequest::Schedule { cid, .. } => cid,
+                    _ => panic!("a lost circuit only schedules searches"),
+                })
+                .collect();
+            assert_eq!(searched, (1..=60).collect::<Vec<_>>());
+        }
+    }
+
     /// C `cac::destroyIIU` acts on the dying tcpiiu itself
     /// (`cac.cpp:1232-1263`), and a server carries one circuit per priority:
     /// A's close must leave B's channels, its creates and IO, and the
@@ -7841,7 +7881,7 @@ mod disconnect_transition_tests {
     fn a_close_of_a_leaves_the_servers_other_priority_alone() {
         let a = types::CircuitIo::new();
         let b = types::CircuitIo::new();
-        let mut channels = HashMap::new();
+        let mut channels = Channels::new();
         let (mut on_b, _rx_b) = connected_channel(42, 1);
         on_b.link = Link::connected(DbFieldType::Double, b.clone());
         channels.insert(42u32, on_b);
@@ -8021,7 +8061,7 @@ mod disconnect_transition_tests {
     /// cid — and must not touch a sibling channel on the same circuit.
     #[tokio::test(flavor = "current_thread")]
     async fn r8_17_server_disconnect_drops_only_that_channel_to_no_rights() {
-        let mut channels = HashMap::new();
+        let mut channels = Channels::new();
         let (ch, mut conn_rx) = connected_channel(42, 0);
         let (mut other, mut other_rx) = connected_channel(43, 0);
         let io = ch.link.circuit().unwrap().clone();
@@ -8084,7 +8124,7 @@ mod disconnect_transition_tests {
     /// `disconnectNotify()` — `CA_OP_CONN_DOWN` — as a socket close.
     #[tokio::test(flavor = "current_thread")]
     async fn r18_18_unresponsive_is_a_disconnect_for_the_application() {
-        let mut channels = HashMap::new();
+        let mut channels = Channels::new();
         let (ch, mut conn_rx) = connected_channel(42, 0);
         channels.insert(42u32, ch);
         let mut subscriptions = SubscriptionRegistry::new();
@@ -8097,7 +8137,6 @@ mod disconnect_transition_tests {
             &callbacks::CallbackLane::inline(),
             DisconnectKind::Unresponsive,
             |ch| ch.state() == ChannelState::Connected,
-            |_| {},
         );
 
         let ch = channels.get(&42).unwrap();
@@ -8131,7 +8170,7 @@ mod disconnect_transition_tests {
     /// recorded sequence is therefore the send sequence.
     #[tokio::test(flavor = "current_thread")]
     async fn r8_20_io_failures_are_delivered_before_the_disconnect_event() {
-        let mut channels = HashMap::new();
+        let mut channels = Channels::new();
         let (ch, mut conn_rx) = connected_channel(42, 0);
         channels.insert(42u32, ch);
         let mut subscriptions = SubscriptionRegistry::new();
@@ -8181,7 +8220,6 @@ mod disconnect_transition_tests {
             &callbacks::CallbackLane::inline(),
             DisconnectKind::CircuitGone,
             |ch| ch.cid == 42,
-            |_| {},
         );
 
         io_task.await.unwrap();
@@ -8199,7 +8237,7 @@ mod disconnect_transition_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn owner_fails_pending_ios_on_every_path() {
         for kind in [DisconnectKind::CircuitGone, DisconnectKind::Unresponsive] {
-            let mut channels = HashMap::new();
+            let mut channels = Channels::new();
             let (ch, _rx) = connected_channel(42, 0);
             channels.insert(42u32, ch);
             let mut subscriptions = SubscriptionRegistry::new();
@@ -8225,7 +8263,6 @@ mod disconnect_transition_tests {
                 &callbacks::CallbackLane::inline(),
                 kind,
                 |ch| ch.cid == 42,
-                |_| {},
             );
 
             assert!(
@@ -9456,7 +9493,7 @@ mod held_put_tests {
             let reads = states_reads(&mut frames);
 
             let (conn_tx, _) = state::ConnEvents::new(16, 256, callbacks::CallbackLane::inline());
-            let mut channels = HashMap::from([(
+            let mut channels = Channels::from([(
                 ch.cid,
                 ChannelInner {
                     cid: ch.cid,
@@ -9480,7 +9517,6 @@ mod held_put_tests {
                 &callbacks::CallbackLane::inline(),
                 DisconnectKind::Unresponsive,
                 |_| true,
-                |_| {},
             );
             let end = start(&mut behind);
             assert!(

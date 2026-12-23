@@ -18,6 +18,7 @@ use asyn_rs::port::{PortDriver, PortDriverBase, PortFlags};
 use asyn_rs::request::{OctetReadOp, RequestOp};
 use asyn_rs::trace::{TraceFile, TraceMask};
 use asyn_rs::user::AsynUser;
+use epics_libcom_rs::runtime::interrupt_accept::InterruptGate;
 use epics_libcom_rs::runtime::task::{
     CallbackPriority, spawn_background, spawn_background_after, test_block_on,
 };
@@ -235,6 +236,17 @@ fn port_interrupting(
     can_block: bool,
     interrupts: InterfaceMask,
 ) -> asyn_rs::port_handle::PortHandle {
+    let owner = asyn_rs::registry::open_owner();
+    port_owned_by(&owner, name, interfaces, can_block, interrupts)
+}
+
+fn port_owned_by(
+    owner: &Arc<InterruptGate>,
+    name: &str,
+    interfaces: InterfaceMask,
+    can_block: bool,
+    interrupts: InterfaceMask,
+) -> asyn_rs::port_handle::PortHandle {
     let flags = PortFlags {
         can_block,
         ..PortFlags::default()
@@ -242,11 +254,7 @@ fn port_interrupting(
     let base = PortDriverBase::new(name, 1, flags, interfaces, interrupts);
     let manager = PortManager::new();
     manager
-        .register_port(
-            claim_port_driver(name).unwrap(),
-            Dev { base },
-            &asyn_rs::registry::open_owner(),
-        )
+        .register_port(claim_port_driver(name).unwrap(), Dev { base }, owner)
         .unwrap();
     manager.find_port_handle(name).unwrap()
 }
@@ -779,7 +787,14 @@ fn dropping_an_interface_cancels_its_waiting_lock() {
         return;
     }
     stream_rs::asyn::register();
-    let handle = port("CN", InterfaceMask::OCTET_TRANSPORT);
+    // An open owner's port queues a sweep of its own, which would count too.
+    let handle = port_owned_by(
+        &InterruptGate::new(),
+        "CN",
+        InterfaceMask::OCTET_TRANSPORT,
+        true,
+        InterfaceMask::OCTET,
+    );
     handle
         .submit_blocking(RequestOp::Connect, AsynUser::new(0))
         .unwrap();

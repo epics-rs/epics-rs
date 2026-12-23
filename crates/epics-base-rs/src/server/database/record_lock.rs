@@ -5472,7 +5472,7 @@ mod tests {
     fn a_panic_inside_a_landing_leaves_the_other_records_owed() {
         use crate::error::CaResult;
         use crate::server::device_support::{DevicePost, DeviceSupport};
-        use crate::server::record::Record;
+        use crate::server::record::{CommonFields, Record};
         struct Lands(Arc<AtomicUsize>, bool);
         impl DeviceSupport for Lands {
             fn write(&mut self, _: &mut dyn Record) -> CaResult<()> {
@@ -5481,7 +5481,11 @@ mod tests {
             fn dtyp(&self) -> &str {
                 "Lands"
             }
-            fn land_callback(&mut self, _: &mut dyn Record) -> Option<DevicePost> {
+            fn land_callback(
+                &mut self,
+                _: &mut dyn Record,
+                _: &mut CommonFields,
+            ) -> Option<DevicePost> {
                 assert!(!self.1, "landing unwound");
                 self.0.fetch_add(1, Ordering::Relaxed);
                 None

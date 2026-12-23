@@ -4205,12 +4205,14 @@ impl PvDatabase {
     }
 
     /// An output's callback-readback read, in its OUT stage: the device sets
-    /// VAL (and states UDF) from the callback; whether the read failed.
-    fn read_callback_value(instance: &mut RecordInstance) -> bool {
+    /// VAL (and states UDF) from the callback; whether the read failed. The
+    /// record stamped before it, so a `TIME` that `tsel`'s stamp left to the
+    /// device is taken here, with the value it belongs to.
+    fn read_callback_value(instance: &mut RecordInstance, tsel: super::TselStamp) -> bool {
         let Some(mut dev) = instance.device.take() else {
             return false;
         };
-        let failed = match dev.read(&mut *instance.record) {
+        let failed = match dev.read_common(&mut *instance.record, &mut instance.common) {
             Ok(outcome) => {
                 use crate::server::device_support::DeviceUdf;
                 match outcome.udf() {
@@ -4223,7 +4225,27 @@ impl PvDatabase {
             Err(_) => true,
         };
         instance.device = Some(dev);
+        if tsel.left_time_to_device(&instance.common) {
+            Self::take_device_time(instance);
+        }
         failed
+    }
+
+    /// Store the time and the tag the device gave with its last value. C
+    /// device support writes `prec->time` and `prec->utag` itself; they are
+    /// read in one borrow, so the pair is of one value.
+    #[inline(always)]
+    fn take_device_time(instance: &mut RecordInstance) {
+        let Some(dev) = &instance.device else {
+            return;
+        };
+        let (time, utag) = (dev.last_timestamp(), dev.last_utag());
+        if let Some(time) = time {
+            instance.common.time = time;
+        }
+        if let Some(utag) = utag {
+            instance.common.utag = utag;
+        }
     }
 
     /// Arm the frame's output driver-callback cycle before its readback pass
@@ -8652,25 +8674,8 @@ impl PvDatabase {
                 // device time; here the device time lands just below.
                 let begun = instance.common.begin_stamp();
 
-                // Device support timestamp override
                 if !is_soft {
-                    let (dev_ts, dev_utag) = if let Some(ref dev) = instance.device {
-                        (dev.last_timestamp(), dev.last_utag())
-                    } else {
-                        (None, None)
-                    };
-                    if let Some(ts) = dev_ts {
-                        instance.common.time = ts;
-                    }
-                    // C device support writes `prec->utag` directly during
-                    // `read()` — the event-system pulse-id path, since
-                    // `epicsTimeStamp` carries no tag. Adopt the device's
-                    // userTag when it supplies one; read in the same `dev`
-                    // borrow as the timestamp above so the time/tag pair is a
-                    // single consistent device snapshot.
-                    if let Some(utag) = dev_utag {
-                        instance.common.utag = utag;
-                    }
+                    Self::take_device_time(instance);
                 }
 
                 // The soft-channel half of the same override: for a `Soft
@@ -9082,7 +9087,7 @@ impl PvDatabase {
                             // cycles like any other C `dbProcess`: the motor record's
                             // retry / backlash / NTM-stop commands are emitted on exactly
                             // these passes.
-                            let read_failed = Self::read_callback_value(instance);
+                            let read_failed = Self::read_callback_value(instance, tsel);
                             if rec.callbacks_owed() {
                                 guard.run_owed_callbacks();
                                 instance = guard.hold();
@@ -10962,24 +10967,8 @@ impl PvDatabase {
                 // device time; here the device time lands just below.
                 let begun = instance.common.begin_stamp();
 
-                // Device support timestamp override. C device support writes
-                // `prec->utag` directly during `read()` — the event-system
-                // pulse-id path, since `epicsTimeStamp` carries no tag. Adopt the
-                // device's userTag when it supplies one; read in the same `dev`
-                // borrow as the timestamp so the time/tag pair is a single
-                // consistent device snapshot.
                 if !is_soft {
-                    let (dev_ts, dev_utag) = if let Some(ref dev) = instance.device {
-                        (dev.last_timestamp(), dev.last_utag())
-                    } else {
-                        (None, None)
-                    };
-                    if let Some(ts) = dev_ts {
-                        instance.common.time = ts;
-                    }
-                    if let Some(utag) = dev_utag {
-                        instance.common.utag = utag;
-                    }
+                    Self::take_device_time(&mut instance);
                 }
 
                 // Stamped before the alarm hooks, as the sync path is (C

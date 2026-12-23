@@ -381,6 +381,18 @@ mod tsel_stamp {
             }
             true
         }
+
+        /// Whether the stamp this made left `TIME` to the device. One still to
+        /// come ([`Self::Withheld`]) decides over what is there by then.
+        pub(crate) fn left_time_to_device(self, common: &CommonFields) -> bool {
+            match self {
+                TselStamp::Time(..) | TselStamp::TimeFailed => false,
+                TselStamp::Withheld => true,
+                TselStamp::None | TselStamp::Tse(_) | TselStamp::Failed => {
+                    common.tse() == crate::server::record::EPICS_TIME_EVENT_DEVICE_TIME
+                }
+            }
+        }
     }
 
     /// Apply timestamp to a record based on its TSE field, `TSE != -2`.

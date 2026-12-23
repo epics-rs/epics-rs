@@ -32,6 +32,7 @@ use epics_base_rs::server::event_queue::EventReader;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::record::AlarmSeverity;
 use epics_base_rs::types::{DbFieldType, EpicsValue};
+use fact_budget::FACT_BUDGET;
 
 const REC: &str = "RS0:REC";
 
@@ -62,9 +63,6 @@ impl PortDriver for Port {
 async fn ioc(port: &str, ty: ParamType, record: &str) -> (Arc<PvDatabase>, PortHandle) {
     let (db, handle) = ioc_before_iocrun(port, ty, record).await;
     db.scan_control().run();
-    for _ in 0..40 {
-        epics_base_rs::runtime::task::sleep(Duration::from_millis(5)).await;
-    }
     (db, handle)
 }
 
@@ -111,7 +109,7 @@ fn hold_band() -> mpsc::Sender<()> {
             let _ = release_rx.recv();
         });
     started_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(FACT_BUDGET)
         .expect("the band picked the hold up");
     release_tx
 }
@@ -142,7 +140,7 @@ fn subscribe(db: &PvDatabase) -> EventReader {
 }
 
 fn block_until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(fact_budget::FACT_BUDGET);
+    let deadline = epics_libcom_rs::runtime::time::deadline_from_now(FACT_BUDGET);
     while !done() {
         assert!(Instant::now() < deadline, "{what}");
         std::thread::sleep(Duration::from_millis(5));
@@ -328,6 +326,51 @@ async fn a_pass_stores_the_newest_callback_whole() {
         assert_eq!(SystemTime::from(inst.common.time), at(posts[2].0));
         drop(inst);
         drop(hold_band());
+    }
+}
+
+/// An array's callback stores `precord->time` with its copy, a failed one its
+/// time alone (devAsynXXXArray.cpp:414-420): what a get finds ahead of the
+/// pass is of one update.
+#[epics_base_rs::epics_test]
+async fn an_array_callbacks_time_comes_with_its_copy() {
+    for (port, record) in [
+        (
+            "rs0TimeOut",
+            r#"record(aao, "RS0:REC") {
+                field(DTYP, "asynInt32ArrayOut") field(OUT, "@asyn(PORT,0)P")
+                field(FTVL, "LONG") field(NELM, "4") info(asyn:READBACK, "1")
+            }"#,
+        ),
+        (
+            "rs0TimeIn",
+            r#"record(waveform, "RS0:REC") {
+                field(DTYP, "asynInt32ArrayIn") field(INP, "@asyn(PORT,0)P")
+                field(SCAN, "I/O Intr") field(FTVL, "LONG") field(NELM, "4")
+            }"#,
+        ),
+    ] {
+        let (db, handle) = ioc(port, ParamType::Int32Array, record).await;
+        let _band = hold_band();
+        for (n, aux_status, held) in [
+            (1, AsynStatus::Success, 1),
+            (2, AsynStatus::Success, 2),
+            (3, AsynStatus::Error, 2),
+        ] {
+            let timestamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + n as u64);
+            handle.interrupts().notify(InterruptValue {
+                reason: 0,
+                addr: 0,
+                value: ParamValue::Int32Array(Arc::from(&[n][..])),
+                iface: Some(InterfaceType::Int32Array),
+                timestamp,
+                aux_status,
+                ..Default::default()
+            });
+            assert_eq!(val(&db), Some(EpicsValue::LongArray(vec![held].into())));
+            let time = db.get_record(REC).unwrap().read().common.time;
+            assert_eq!(SystemTime::from(time), timestamp, "{port}, callback {n}");
+        }
     }
 }
 

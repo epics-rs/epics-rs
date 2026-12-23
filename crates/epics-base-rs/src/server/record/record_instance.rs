@@ -4391,7 +4391,7 @@ impl RecordCell {
         let mut guard = self.write();
         let instance = &mut *guard;
         if let Some(dev) = instance.device.as_mut()
-            && let Some(post) = dev.land_callback(&mut *instance.record)
+            && let Some(post) = dev.land_callback(&mut *instance.record, &mut instance.common)
         {
             instance.post_device_values(vec![post]);
         }

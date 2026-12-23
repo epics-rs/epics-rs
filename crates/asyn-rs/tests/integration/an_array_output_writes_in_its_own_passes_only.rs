@@ -18,8 +18,9 @@ use asyn_rs::runtime::{RuntimeConfig, create_port_runtime_unclaimed};
 use asyn_rs::user::AsynUser;
 use epics_base_rs::runtime::task::{CallbackPriority, sleep, spawn_blocking_background, timeout};
 use epics_base_rs::server::database::PvDatabase;
+use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
-use epics_base_rs::types::EpicsValue;
+use epics_base_rs::types::{EpicsValue, WallTime};
 use fact_budget::FACT_BUDGET;
 
 type Writes = Arc<Mutex<Vec<(usize, Vec<i32>)>>>;
@@ -41,6 +42,7 @@ impl PortDriver for UpToEight {
         let written = (user.reason, data.to_vec());
         self.writes.lock().unwrap().push(written);
         let took: Vec<i32> = data.iter().map(|&v| v.min(8)).collect();
+        self.base.set_time_stamp(WallTime::now().into());
         self.base
             .do_callbacks_array(user.reason, user.addr, ParamValue::Int32Array(took.into()))
     }
@@ -59,7 +61,7 @@ fn records(port: &str) -> Vec<(String, String)> {
                 let record = format!(
                     r#"record({rtype}, "{name}") {{ field(DTYP, "asynInt32ArrayOut")
                         field({link}, "@asyn({port},0)P{}") field(FTVL, "LONG")
-                        field(NELM, "4") info(asyn:FIFO, "{fifo}") {asks} }}"#,
+                        field(TSE, "-2") field(NELM, "4") info(asyn:FIFO, "{fifo}") {asks} }}"#,
                     records.len()
                 );
                 records.push((name, record));
@@ -210,4 +212,22 @@ async fn a_callback_inside_a_direct_write_is_taken() {
 #[epics_base_rs::epics_test]
 async fn a_callback_inside_a_queued_write_is_taken() {
     takes_what_came_inside_the_write("ARRQUEUED", true).await;
+}
+
+/// With `asyn:FIFO` 0 the callback is in VAL before the write is over, whose
+/// last pass posts it: with the callback's time, not the update's before it.
+#[epics_base_rs::epics_test]
+async fn the_end_of_a_queued_write_posts_the_callback_with_its_time() {
+    let (db, port, _, names) = ioc("ARRTIME", true).await;
+    for (reason, name) in names.iter().enumerate().filter(|(_, n)| n.contains(":0:")) {
+        let mut events = DbSubscription::subscribe(&db, name).await.unwrap();
+        driver_update(&port, reason, 5);
+        timeout(FACT_BUDGET, events.recv_snapshot()).await.unwrap();
+        let before = WallTime::now();
+        put(&db, name, 9).await;
+        let event = timeout(FACT_BUDGET, events.recv_snapshot()).await.unwrap();
+        let event = event.unwrap().unwrap();
+        assert_eq!(event.value, EpicsValue::LongArray(vec![8].into()), "{name}");
+        assert!(event.timestamp >= before, "{name}: {:?}", event.timestamp);
+    }
 }

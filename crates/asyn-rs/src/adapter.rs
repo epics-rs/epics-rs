@@ -996,11 +996,12 @@ impl InterruptFifo {
     /// The callbacks left land in the slot. `read` turns their value into the
     /// record's, which the caller, who holds the record, stores; `None`
     /// leaves it for the next process to store. One the interface cannot read
-    /// makes this a failed callback, alarmed as a read is.
+    /// makes this a failed callback, alarmed as a read is. Returns when the
+    /// callback came, and that value.
     fn land_left(
         &mut self,
         read: impl FnOnce(&CachedInterrupt) -> Option<AsynResult<EpicsValue>>,
-    ) -> Option<EpicsValue> {
+    ) -> Option<(SystemTime, Option<EpicsValue>)> {
         let LeftCallback {
             mut entry,
             good,
@@ -1012,7 +1013,8 @@ impl InterruptFifo {
             *owed = owed.saturating_add(more_owed);
             *held = held.saturating_add(more_held);
         }
-        match good.then(|| read(&entry)).flatten() {
+        let time = entry.timestamp;
+        let value = match good.then(|| read(&entry)).flatten() {
             Some(Ok(val)) => {
                 entry.value = crate::param::ParamValue::Undefined;
                 self.land(entry, Some(LatestValue::InRecord));
@@ -1030,7 +1032,8 @@ impl InterruptFifo {
                 self.land(entry, good.then_some(LatestValue::ForPass));
                 None
             }
-        }
+        };
+        Some((time, value))
     }
 
     /// The latest slot takes a callback: C copies a good value into the
@@ -3958,10 +3961,11 @@ impl AsynDeviceSupport {
 
     /// The record's read. `own` is the frame its holder lent the read
     /// ([`DeviceSupport::read_own`]), through which `asynOctetWriteRead` asks
-    /// for its command record.
+    /// for its command record. `common` is there in a read that has it lent.
     fn read_lent(
         &mut self,
         record: &mut dyn Record,
+        common: Option<&mut CommonFields>,
         own: Option<OwnFrame<'_>>,
     ) -> CaResult<DeviceReadOutcome> {
         if !self.reason_set {
@@ -4179,6 +4183,15 @@ impl AsynDeviceSupport {
                 self.last_alarm_status = status;
                 self.last_alarm_severity = severity;
                 self.last_ts = Some(ci.timestamp.into());
+                // These two store a ring entry's `precord->time` themselves
+                // (devAsynOctet.c:796, devAsynXXXArray.cpp:327): in an output
+                // that stamped ahead of its write it stands, whatever `TSE`.
+                if let Some(common) = common
+                    && ring
+                    && matches!(self.dset, Dset::Octet | Dset::Array)
+                {
+                    common.time = ci.timestamp.into();
+                }
                 // C gates the value store on the transport status:
                 // `if (result.status == asynSuccess) { pr->rval = … } else
                 // return -1` (processAi devAsynInt32.c:844-855; processBo
@@ -4807,7 +4820,15 @@ impl DeviceSupport for AsynDeviceSupport {
     }
 
     fn read(&mut self, record: &mut dyn Record) -> CaResult<DeviceReadOutcome> {
-        self.read_lent(record, None)
+        self.read_lent(record, None, None)
+    }
+
+    fn read_common(
+        &mut self,
+        record: &mut dyn Record,
+        common: &mut CommonFields,
+    ) -> CaResult<DeviceReadOutcome> {
+        self.read_lent(record, Some(common), None)
     }
 
     fn reads_own(&self) -> bool {
@@ -4819,7 +4840,7 @@ impl DeviceSupport for AsynDeviceSupport {
         record: &mut dyn Record,
         own: OwnFrame<'_>,
     ) -> CaResult<DeviceReadOutcome> {
-        self.read_lent(record, Some(own))
+        self.read_lent(record, None, Some(own))
     }
 
     fn write(&mut self, record: &mut dyn Record) -> CaResult<()> {
@@ -4959,14 +4980,28 @@ impl DeviceSupport for AsynDeviceSupport {
         self.band = band;
     }
 
-    fn land_callback(&mut self, record: &mut dyn Record) -> Option<DevicePost> {
+    fn land_callback(
+        &mut self,
+        record: &mut dyn Record,
+        common: &mut CommonFields,
+    ) -> Option<DevicePost> {
         let octet_cap = self.octet_read_cap();
-        let value = self.interrupt_fifo.lock().unwrap().land_left(|entry| {
+        let left = self.interrupt_fifo.lock().unwrap().land_left(|entry| {
             let read = buffer_value(&self.iface_type, &entry.value, entry.octet_nul)?;
             Some(read.map(|val| cap_octet_value(val, octet_cap)))
         });
-        if let Some(value) = value {
-            store_delivered(self.dset == Dset::Octet, record, value);
+        if let Some((time, value)) = left {
+            if let Some(value) = value {
+                store_delivered(self.dset == Dset::Octet, record, value);
+                // The end of a write posts the value ahead of its own pass.
+                self.last_ts = Some(time.into());
+            }
+            // Whatever the callback's status (devAsynXXXArray.cpp:420); an
+            // octet's stores none (devAsynOctet.c:490-509).
+            if self.dset == Dset::Array {
+                common.time = time.into();
+                self.last_ts = Some(common.time);
+            }
         }
         self.land_table(record);
         // C `db_post_events(pr, &pr->val, DBE_PROPERTY)` after `setEnums`

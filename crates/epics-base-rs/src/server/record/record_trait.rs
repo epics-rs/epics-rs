@@ -2681,15 +2681,26 @@ impl CycleHooks {
     /// type whose C `process()` goes on past `recGblFwdLink`
     /// (`scalerRecord.c:484-541`).
     pub const AFTER_FORWARD_LINK: Self = Self(1048576);
+    /// The type's [`Record::multi_input_links`] and
+    /// [`Record::pre_input_link_actions`] are its device support's reads
+    /// (`devHistogramSoft.c:52`, `devEpidSoftCallback.c:116-149`): made on
+    /// every pass that reaches the device. Without it they are a record's own
+    /// inputs, read only by the pass that finds PACT clear.
+    pub const DEVICE_INPUTS: Self = Self(2097152);
     /// No hook acts: the stock record.
     pub const NONE: Self = Self(0);
     /// Every per-cycle hook is asked — the default, so a type that never says
     /// otherwise pays the call and never loses an action.
-    pub const ALL: Self = Self(31 | 64 | 2048 | 4096);
+    pub const ALL: Self = Self(31 | 64 | 2048 | 4096 | Self::DEVICE_INPUTS.0);
 
     /// Both sets together.
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    /// These but `other`.
+    pub(crate) const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
     }
 
     /// Whether `hook` is among these.
@@ -2737,6 +2748,7 @@ const _: () = {
         CycleHooks::PROCESS_ENTRY.0,
         CycleHooks::OUTPUTS_FIRST.0,
         CycleHooks::AFTER_FORWARD_LINK.0,
+        CycleHooks::DEVICE_INPUTS.0,
     ];
     let mut seen = 0;
     let mut i = 0;
@@ -6877,9 +6889,11 @@ pub trait Record: RecordAny + Send + Sync + 'static {
     /// read `CVAL`. The trigger write therefore has to land before the
     /// `INP -> CVAL` fetch, in the same process pass.
     ///
-    /// Called once per cycle, while a record write lock is held; the
-    /// framework executes the returned actions (currently `WriteDbLink`
-    /// and `ReadDbLink`) and then performs the input-link fetch.
+    /// Called on every pass (on the one that finds PACT clear alone, for a type
+    /// that leaves [`CycleHooks::DEVICE_INPUTS`] out), while a record write
+    /// lock is held; the framework executes the returned actions
+    /// (currently `WriteDbLink` and `ReadDbLink`) and then performs the
+    /// input-link fetch.
     /// Default returns empty.
     fn pre_input_link_actions(
         &mut self,
@@ -8700,8 +8714,12 @@ pub(crate) mod tests {
                 .union(CycleHooks::STAMP_REQUEST),
             "calc" | "sel" => CycleHooks::INPUT_FETCH,
             "longout" => CycleHooks::OUTPUT_HOOKS,
-            "sseq" => CycleHooks::ALL.union(CycleHooks::OWN_FRAME),
+            "histogram" => CycleHooks::DEVICE_INPUTS,
+            "sseq" => CycleHooks::ALL
+                .without(CycleHooks::DEVICE_INPUTS)
+                .union(CycleHooks::OWN_FRAME),
             "scalcout" => CycleHooks::ALL
+                .without(CycleHooks::DEVICE_INPUTS)
                 .union(CycleHooks::PUT_REPORT)
                 .union(CycleHooks::LINK_CHECK),
             _ => CycleHooks::NONE,

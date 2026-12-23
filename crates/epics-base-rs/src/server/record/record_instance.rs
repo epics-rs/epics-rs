@@ -1180,6 +1180,24 @@ impl ProcessPlan {
             && can_device_write == p.can_device_write
     }
 
+    /// The plan of a pass that finds PACT set: what C reads in `process()`'s
+    /// `if (!prec->pact)` arm (`fetch_values`, `checkLinks`, the closed-loop
+    /// DOL) belongs to the pass that started the cycle.
+    #[cold]
+    pub(crate) fn resumed(&self) -> Self {
+        use crate::server::record::CycleHooks;
+        Self {
+            sel_nvl: false,
+            string_input: false,
+            resolves_subroutine_from_link: false,
+            fetches_dol_closed_loop: false,
+            hooks: self
+                .hooks
+                .without(CycleHooks::PRE_INPUT.union(CycleHooks::LINK_CHECK)),
+            ..*self
+        }
+    }
+
     /// The answers, asked of the record type once. Pure in the record's
     /// type: every input is a `Record` method or a table keyed on its name,
     /// so the plan is the same whenever it is built.

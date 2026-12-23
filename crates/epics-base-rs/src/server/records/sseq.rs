@@ -1808,7 +1808,9 @@ impl Record for SseqRecord {
     /// [`Self::special_own`] lends `special` the stored link.
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
         use crate::server::record::CycleHooks;
-        CycleHooks::ALL.union(CycleHooks::OWN_FRAME)
+        CycleHooks::ALL
+            .without(CycleHooks::DEVICE_INPUTS)
+            .union(CycleHooks::OWN_FRAME)
     }
 
     fn set_record_band(&mut self, band: crate::server::database::RecordBand) {

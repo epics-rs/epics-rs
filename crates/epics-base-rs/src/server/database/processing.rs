@@ -7406,9 +7406,14 @@ impl PvDatabase {
         // It is `dbProcess`'s test, so a cycle meets it as it starts: a
         // resumed one is C's callback calling `prset->process` itself.
         let no_sim_pact_exit;
+        // C `prec->pact` on entry; a device callback can also process an idle
+        // record (StreamDevice's I/O Intr output), which starts a cycle.
+        let mut resumed = false;
         if !PLAIN && is_continuation {
             cycle_end.resume();
-            no_sim_pact_exit = guard.hold().pact_exit_without_release();
+            let instance = guard.hold();
+            resumed = instance.is_processing();
+            no_sim_pact_exit = instance.pact_exit_without_release();
         } else {
             // C `dbGetLink(&precord->sdis, DBR_SHORT, &precord->disa, 0, 0)`
             // (`dbAccess.c:566`) reads the SDIS link regardless of its type
@@ -7567,7 +7572,9 @@ impl PvDatabase {
         let (sim_outcome, sim_pact_exit) = match plan.simm {
             Some(simm)
                 if simm.point == crate::server::record::record_instance::SimmPoint::ReadValue
-                    && !facts.not_simulating =>
+                    && !facts.not_simulating
+                    // `swaitRecord.c:394` returns ahead of the SIMM switch.
+                    && !(resumed && plan.substitutes_input_stage_when_simulating) =>
             {
                 self.read_value_simulation(guard, rec, &simm, visited)
             }
@@ -7665,7 +7672,14 @@ impl PvDatabase {
         } else if PLAIN && !DB_INP {
             Self::plain_input_stage(guard)
         } else {
-            self.fetch_input_stage(name, guard, plan, input_link_texts, visited)
+            let resumed_plan;
+            let (plan, texts) = if resumed && !plan.hooks.has(CycleHooks::DEVICE_INPUTS) {
+                resumed_plan = plan.resumed();
+                (&resumed_plan, &InputLinkTexts::READ_NONE)
+            } else {
+                (plan, input_link_texts)
+            };
+            self.fetch_input_stage(name, guard, plan, texts, visited)
         };
 
         // The constant arm's stage is `plain_input_stage`: nothing read, soft,

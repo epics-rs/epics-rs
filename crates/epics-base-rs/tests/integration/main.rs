@@ -44,6 +44,7 @@ mod a_contributed_type_s_noaccess_field_resolves;
 mod a_db_array_read_keeps_the_elements_before_a_failed_convert;
 mod a_db_file_that_will_not_open_is_not_found;
 mod a_db_link_with_a_refused_filter_is_a_ca_link;
+mod a_delayed_cycle_reads_its_inputs_once;
 mod a_departed_db_link_answers_as_its_ca_link;
 mod a_departed_db_link_opens_as_its_fields_ca_link;
 mod a_device_object_row_is_not_a_soft_channel;

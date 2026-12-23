@@ -10,6 +10,7 @@ use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::records::swait::SwaitRecord;
 use epics_base_rs::types::{EpicsValue, WallTime};
 
+const MINOR: f64 = 1.0;
 const INVALID: f64 = 3.0;
 
 async fn ioc(fields: &str) -> Arc<PvDatabase> {
@@ -59,6 +60,17 @@ async fn cycle(db: &PvDatabase) -> f64 {
     assert_eq!(state(db), started);
     assert_eq!(num(db, "W.NSEV"), 0.0, "owes no alarm");
     num(db, "W.SEVR")
+}
+
+#[epics_macros_rs::epics_test]
+async fn a_simulated_cycle_reads_siol_once() {
+    let db =
+        ioc(r#"field(SIMM, "YES") field(SIMS, "MINOR") field(SIOL, "SRC PP") field(CALC, "9")"#)
+            .await;
+    for read in [1.0, 2.0] {
+        assert_eq!(cycle(&db).await, MINOR);
+        assert_eq!((num(&db, "SRC"), num(&db, "W")), (read, read));
+    }
 }
 
 async fn calc(db: &PvDatabase, text: &str) {

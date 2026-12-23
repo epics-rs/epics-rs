@@ -1130,9 +1130,11 @@ impl Record for ScalcoutRecord {
     }
 
     fn cycle_hooks(&self) -> crate::server::record::CycleHooks {
-        crate::server::record::CycleHooks::ALL
-            .union(crate::server::record::CycleHooks::PUT_REPORT)
-            .union(crate::server::record::CycleHooks::LINK_CHECK)
+        use crate::server::record::CycleHooks;
+        CycleHooks::ALL
+            .without(CycleHooks::DEVICE_INPUTS)
+            .union(CycleHooks::PUT_REPORT)
+            .union(CycleHooks::LINK_CHECK)
     }
 
     fn link_check(&mut self) -> Option<LinkCheck<'_>> {

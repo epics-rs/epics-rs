@@ -287,6 +287,8 @@ whatever `EPICS_CA_ADDR_LIST` / `EPICS_CA_AUTO_ADDR_LIST` already
 provide. There's no way for discovery to *prevent* search from
 reaching a previously-known address: an address a backend reports gone
 stays while the environment, the application or another backend names it.
+A list given to `CaClient::set_address_list` replaces all of them: nothing
+discovered later is added to it.
 
 ## Security notes
 

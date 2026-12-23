@@ -4627,7 +4627,7 @@ mod tests {
     async fn an_address_list_request_reaches_the_destinations() {
         let mut state = SearchEngineState::new();
         let mut transport =
-            SearchTransport::bind_udp(SearchDests::default()).expect("bind UDP transport");
+            SearchTransport::bind_udp(SearchDests::empty()).expect("bind UDP transport");
         let a: SocketAddr = "10.0.0.7:5064".parse().unwrap();
         let b: SocketAddr = "10.0.0.8:5064".parse().unwrap();
 

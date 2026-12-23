@@ -25,9 +25,10 @@ pub(crate) struct SearchDests {
     interfaces: Option<InterfaceDests>,
     /// `EPICS_CA_ADDR_LIST` and the addresses the application gave.
     operator: Vec<AddrEntry>,
-    /// What each service discovery backend has now.
+    /// What each service discovery backend has now. `None` when replaced by
+    /// [`Self::set`].
     #[cfg(all(feature = "client", tokio_backend))]
-    discovered: Vec<Discovered>,
+    discovered: Option<Vec<Discovered>>,
     /// Every address above once, in that order.
     union: Vec<SocketAddr>,
 }
@@ -139,15 +140,18 @@ impl SearchDests {
         let mut dests = Self {
             interfaces,
             operator,
-            ..Self::default()
+            #[cfg(all(feature = "client", tokio_backend))]
+            discovered: Some(Vec::new()),
+            union: Vec::new(),
         };
         dests.union =
             crate::iocinf::remove_duplicate_addresses(dests.named().collect(), |addr| *addr);
         dests
     }
 
-    /// Exactly `list`, whatever the environment and the interfaces say: libca
-    /// `configureChannelAccessAddressList` (`iocinf.cpp:166`).
+    /// Exactly `list`, whatever the environment, the interfaces and service
+    /// discovery say, now and later: libca `configureChannelAccessAddressList`
+    /// (`iocinf.cpp:166`).
     pub(crate) fn set(&mut self, list: Vec<SocketAddr>) {
         tracing::info!(count = list.len(), "ca-rs: addr_list replaced");
         *self = Self {
@@ -172,8 +176,11 @@ impl SearchDests {
     /// What `backend`'s startup scan found.
     #[cfg(all(feature = "client", tokio_backend))]
     pub(crate) fn scanned(&mut self, backend: usize, addrs: Vec<SocketAddr>) {
+        let Some(discovered) = &mut self.discovered else {
+            return;
+        };
         for addr in addrs {
-            self.discovered(backend, addr);
+            entry(discovered, backend, addr);
         }
         self.unite();
     }
@@ -181,46 +188,29 @@ impl SearchDests {
     /// `backend`'s next live update.
     #[cfg(all(feature = "client", tokio_backend))]
     pub(crate) fn discovery(&mut self, backend: usize, event: &DiscoveryEvent) {
+        let Some(discovered) = &mut self.discovered else {
+            return;
+        };
         match *event {
             DiscoveryEvent::Added { addr, .. } => {
-                let at = self.discovered(backend, addr);
-                self.discovered[at].instances += 1;
+                let at = entry(discovered, backend, addr);
+                discovered[at].instances += 1;
                 tracing::info!(?addr, "ca-rs: addr_list += (discovery)");
             }
             DiscoveryEvent::Removed { addr, .. } => {
-                let Some(at) = self.position(backend, addr) else {
+                let Some(at) = position(discovered, backend, addr) else {
                     tracing::debug!(%addr, "discovery Removed for untracked address — ignored");
                     return;
                 };
-                let instances = &mut self.discovered[at].instances;
+                let instances = &mut discovered[at].instances;
                 *instances = instances.saturating_sub(1);
                 if *instances == 0 {
-                    self.discovered.remove(at);
+                    discovered.remove(at);
                     tracing::info!(?addr, "ca-rs: addr_list -= (discovery removal)");
                 }
             }
         }
         self.unite();
-    }
-
-    #[cfg(all(feature = "client", tokio_backend))]
-    fn position(&self, backend: usize, addr: SocketAddr) -> Option<usize> {
-        self.discovered
-            .iter()
-            .position(|d| d.backend == backend && d.addr == addr)
-    }
-
-    /// Where `backend`'s `addr` is in the list, added if it was not.
-    #[cfg(all(feature = "client", tokio_backend))]
-    fn discovered(&mut self, backend: usize, addr: SocketAddr) -> usize {
-        self.position(backend, addr).unwrap_or_else(|| {
-            self.discovered.push(Discovered {
-                backend,
-                addr,
-                instances: 0,
-            });
-            self.discovered.len() - 1
-        })
     }
 
     /// Where a SEARCH sent now goes.
@@ -268,7 +258,7 @@ impl SearchDests {
         });
         let named = interfaces.chain(self.operator.iter().map(|e| e.sock));
         #[cfg(all(feature = "client", tokio_backend))]
-        let named = named.chain(self.discovered.iter().map(|d| d.addr));
+        let named = named.chain(self.discovered.iter().flatten().map(|d| d.addr));
         named
     }
 
@@ -283,8 +273,40 @@ impl SearchDests {
     }
 }
 
+#[cfg(all(feature = "client", tokio_backend))]
+fn position(discovered: &[Discovered], backend: usize, addr: SocketAddr) -> Option<usize> {
+    discovered
+        .iter()
+        .position(|d| d.backend == backend && d.addr == addr)
+}
+
+/// Where `backend`'s `addr` is in the list, added if it was not.
+#[cfg(all(feature = "client", tokio_backend))]
+fn entry(discovered: &mut Vec<Discovered>, backend: usize, addr: SocketAddr) -> usize {
+    position(discovered, backend, addr).unwrap_or_else(|| {
+        discovered.push(Discovered {
+            backend,
+            addr,
+            instances: 0,
+        });
+        discovered.len() - 1
+    })
+}
+
 fn literal(addr: SocketAddr) -> AddrEntry {
     AddrEntry::new(addr, None, addr.port())
+}
+
+#[cfg(test)]
+impl SearchDests {
+    /// No address yet, and every source may name one.
+    pub(crate) fn empty() -> Self {
+        Self {
+            #[cfg(all(feature = "client", tokio_backend))]
+            discovered: Some(Vec::new()),
+            ..Self::default()
+        }
+    }
 }
 
 #[cfg(all(test, tokio_backend))]
@@ -420,7 +442,7 @@ mod tests {
     #[test]
     fn a_discovered_address_leaves_with_its_last_source() {
         let addr = at(NIC_A);
-        let mut dests = SearchDests::default();
+        let mut dests = SearchDests::empty();
         dests.scanned(0, vec![addr]);
         dests.discovery(0, &added(addr));
         dests.discovery(0, &added(addr));
@@ -443,7 +465,7 @@ mod tests {
     #[test]
     fn a_removal_leaves_the_operators_address() {
         let addr = at(NIC_A);
-        let mut dests = SearchDests::default();
+        let mut dests = SearchDests::empty();
         dests.scanned(0, vec![addr]);
         dests.add(addr);
         dests.discovery(0, &added(addr));
@@ -495,7 +517,7 @@ mod tests {
     #[cfg(all(feature = "client", tokio_backend))]
     #[test]
     fn a_removal_ends_an_address_only_the_scan_gave() {
-        let mut dests = SearchDests::default();
+        let mut dests = SearchDests::empty();
         dests.scanned(0, vec![at(NIC_A), at(NIC_B)]);
         dests.discovery(0, &removed(at(NIC_A)));
         assert_eq!(dests.current(), [at(NIC_B)]);
@@ -509,5 +531,17 @@ mod tests {
         dests.set(vec![at(NIC_B)]);
         assert_eq!(dests.current(), [at(NIC_B)]);
         assert!(dests.interfaces.is_none());
+    }
+
+    /// Nor does a discovery backend add to it, however late it reports.
+    #[cfg(all(feature = "client", tokio_backend))]
+    #[test]
+    fn a_set_list_ends_discovery() {
+        let mut dests = SearchDests::empty();
+        dests.scanned(0, vec![at(NIC_A)]);
+        dests.set(vec![at(NIC_B)]);
+        dests.scanned(1, vec![at(NIC_A)]);
+        dests.discovery(0, &added(at(NIC_A)));
+        assert_eq!(dests.current(), [at(NIC_B)]);
     }
 }

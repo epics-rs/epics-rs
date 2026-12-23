@@ -273,8 +273,8 @@ to:
   per-interface for the limited broadcast and multicast): the broadcast
   address of each interface that is up unless
   `EPICS_CA_AUTO_ADDR_LIST=NO`, read again every 15 s;
-  `EPICS_CA_ADDR_LIST`, which `set_address_list` replaces; and the
-  servers discovery found
+  `EPICS_CA_ADDR_LIST`; and the servers discovery found.
+  `set_address_list` replaces all three for good
 - Every TCP nameserver connection, through a bounded mpsc per
   connection (`ns_try_send`; a full queue drops the frame and counts
   it in `ca_client_nameserver_queue_drops_total`)

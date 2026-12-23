@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use alloc_count::thread;
 use epics_base_rs::runtime::task::{MandatoryThread, StackSizeClass, ThreadPriority};
-use epics_base_rs::server::database::{LinkForward, LinkRef, LinkSet, PvDatabase};
+use epics_base_rs::server::database::{LinkForward, LinkRef, LinkSet, LinkWant, PvDatabase};
 use epics_base_rs::server::record::{JlinkValue, OpenLatch, pvajson_identity_key};
 use epics_bridge_rs::pvalink::install_pvalink_resolver;
 
@@ -31,6 +31,12 @@ fn allocs(mut calls: impl FnMut()) -> u64 {
 fn unconnected_calls(lset: &dyn LinkSet, name: LinkRef<'_>, forward: &dyn LinkForward) {
     assert!(!lset.is_connected(name));
     assert!(lset.get_cached_value(name).is_none());
+    let want = LinkWant {
+        string: true,
+        time: true,
+        read_time: true,
+    };
+    assert!(lset.read_link(name, want).value.is_none());
     let _ = lset.put_admission(name);
     assert!(lset.alarm_message(name).is_none());
     assert!(lset.alarm_severity(name).is_none());

@@ -26,7 +26,7 @@ use epics_base_rs::runtime::background::{
     CallbackBody, CallbackCell, CallbackHandle, CallbackPriority,
 };
 use epics_base_rs::runtime::task::{self, TaskAbortHandle};
-use epics_base_rs::server::database::{LinkRef, LinkSerial};
+use epics_base_rs::server::database::{LinkRead, LinkRef, LinkSerial};
 
 use super::config::{ProcMode, PvaLinkConfig};
 
@@ -2192,7 +2192,7 @@ impl PvaLink {
                 // value-read latch: pvxs `pvaGetValue` copies the live
                 // `fld_severity` / `fld_message` into the snapshot on
                 // every connected read (`pvxs/ioc/pvalink_lset.cpp:412-422`).
-                self.latch_snapshot(field, v);
+                self.latch_snapshot(field, v, |_| ());
                 Ok(select_link_value(v, field).clone())
             }
             // Connected flag set but the first event has not yet
@@ -2238,8 +2238,41 @@ impl PvaLink {
         let v = cached.as_ref()?;
         // value-read latch — same as `read_with_field` (pvxs
         // `pvaGetValue` snapshot, `pvxs/ioc/pvalink_lset.cpp:412-422`).
-        self.latch_snapshot(field, v);
+        self.latch_snapshot(field, v, |_| ());
         Some(read(select_link_value(v, field)))
+    }
+
+    /// The value as `read` converts it, with the alarm behind `sevr`'s gate
+    /// and the time this read latched: `pvaGetValue` serves all of them of
+    /// one `lchan->root` under one lock (`pvxs/ioc/pvalink_lset.cpp:396-442`).
+    /// `None` while the link is not valid.
+    pub(super) fn read_link(
+        &self,
+        field: &str,
+        sevr: super::config::SevrMode,
+        read: impl FnOnce(&PvField) -> Option<epics_base_rs::types::EpicsValue>,
+    ) -> Option<LinkRead> {
+        if !self.is_connected() {
+            return None;
+        }
+        let cached = self.latest.lock();
+        let v = cached.as_ref()?;
+        let latched = self.latch_snapshot(field, v, |snap| {
+            let raised = sevr.propagates(snap.severity);
+            LinkRead {
+                severity: raised.then_some(snap.severity),
+                message: (raised && !snap.message.is_empty()).then(|| snap.message.clone()),
+                time: Some((snap.time.0, snap.time.1, snap.tag)),
+                ..LinkRead::default()
+            }
+        });
+        Some(match read(select_link_value(v, field)) {
+            Some(value) => LinkRead {
+                value: Some(value),
+                ..latched
+            },
+            None => LinkRead::default(),
+        })
     }
 
     /// Convenience: read the value as f64.
@@ -2601,7 +2634,7 @@ impl PvaLink {
     /// on a connected read. Reuses the existing key and the held message in
     /// steady state, so a hot read allocates only when the remote message
     /// text changes.
-    fn latch_snapshot(&self, field: &str, value: &PvField) {
+    fn latch_snapshot<R>(&self, field: &str, value: &PvField, serve: impl FnOnce(&Snap) -> R) -> R {
         let (severity, message) = Self::alarm_from_value(value, field);
         let (time, tag) = Self::stamp_from_value(value, field);
         let mut g = self.snaps.lock();
@@ -2611,6 +2644,7 @@ impl PvaLink {
                 snap.severity = severity;
                 snap.time = time;
                 snap.tag = tag;
+                serve(snap)
             }
             None => {
                 let message = shared_text(None, &message);
@@ -2620,7 +2654,9 @@ impl PvaLink {
                     time,
                     tag,
                 };
+                let served = serve(&snap);
                 g.fields.insert(field.to_string(), snap);
+                served
             }
         }
     }
@@ -2673,7 +2709,7 @@ impl PvaLink {
     /// excluded here: the value path (`get_value` → `None` → base
     /// LINK_ALARM/INVALID, gated by the parsed link type) owns that
     /// case. Excluding it also keeps the base bare-name alarm loop
-    /// (`external_link_alarm`, which tries every registered lset) from
+    /// (which tries every registered lset) from
     /// mis-claiming a name a sibling lset actually owns — a PVA lset
     /// asked about a CA name lazily opens a never-connecting PVA
     /// link, and must report `None` (not INVALID) so the loop falls
@@ -7500,7 +7536,7 @@ mod tests {
     /// Boundary (cached=None, connected=false): a monitor link that
     /// NEVER connected. Reads fail (no GET-bootstrap for monitor
     /// links), but `alarm_severity` returns `None` — NOT INVALID — so
-    /// the base `external_link_alarm` bare-name loop, which tries every
+    /// the base's bare-name alarm loop, which tries every
     /// registered lset, does not let a PVA lset mis-claim a name a
     /// sibling lset owns. The never-connected INVALID is owned by the
     /// value path (`get_value` → None → base LINK/INVALID, gated by the

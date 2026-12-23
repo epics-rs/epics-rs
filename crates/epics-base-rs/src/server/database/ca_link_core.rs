@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwapOption;
 
-use super::link_set::EnumString;
+use super::link_set::{EnumString, LinkRead, LinkWant};
 use crate::server::snapshot::{AlarmInfo, Snapshot};
 use crate::types::{DbFieldType, EpicsValue, PvString, WallTime};
 
@@ -33,12 +33,35 @@ impl LinkStamp {
         (t.as_secs() as i64, t.subsec_nanos() as i32, 0)
     }
 
-    fn of(alarm: &AlarmInfo, time: WallTime) -> Arc<Self> {
-        Arc::new(Self {
+    fn of(alarm: &AlarmInfo, time: WallTime) -> Self {
+        Self {
             status: alarm.status,
             severity: alarm.severity,
             time,
-        })
+        }
+    }
+
+    /// The read of the event this stamp came with.
+    fn read(self, value: EpicsValue) -> LinkRead {
+        LinkRead {
+            value: Some(value),
+            severity: Some(self.severity()).filter(|&s| s > 0),
+            status: Some(self.status()),
+            time: Some(self.time_stamp()),
+            ..LinkRead::default()
+        }
+    }
+}
+
+/// A string monitor's last event: `pgetString` and the stamp it came with.
+pub struct LinkString {
+    value: PvString,
+    stamp: LinkStamp,
+}
+
+impl LinkString {
+    pub fn value(&self) -> &PvString {
+        &self.value
     }
 }
 
@@ -73,8 +96,10 @@ impl LinkEventStore {
         snapshot.value = db_char(snapshot.value);
         let scan = !(matches!(snapshot.value, EpicsValue::Enum(_)) && string_wanted);
         // The stamp first, so a read that sees this value sees its stamp.
-        self.stamp
-            .store(Some(LinkStamp::of(&snapshot.alarm, snapshot.timestamp)));
+        self.stamp.store(Some(Arc::new(LinkStamp::of(
+            &snapshot.alarm,
+            snapshot.timestamp,
+        ))));
         self.native.store(Some(Arc::new(NativeValue {
             snapshot,
             native_count,
@@ -85,13 +110,13 @@ impl LinkEventStore {
     /// One `DBR_STRING`-monitor event, its value stored in `string`.
     /// Returns whether it adds `CA_DBPROCESS`: it does unless the event
     /// carries no string.
-    pub fn note_string(&self, string: &ArcSwapOption<PvString>, snapshot: Snapshot) -> bool {
-        let EpicsValue::String(s) = snapshot.value else {
+    pub fn note_string(&self, string: &ArcSwapOption<LinkString>, snapshot: Snapshot) -> bool {
+        let EpicsValue::String(value) = snapshot.value else {
             return false;
         };
-        self.stamp
-            .store(Some(LinkStamp::of(&snapshot.alarm, snapshot.timestamp)));
-        string.store(Some(Arc::new(s)));
+        let stamp = LinkStamp::of(&snapshot.alarm, snapshot.timestamp);
+        self.stamp.store(Some(Arc::new(stamp)));
+        string.store(Some(Arc::new(LinkString { value, stamp })));
         true
     }
 
@@ -140,7 +165,7 @@ pub trait CaLinkGet {
     /// for `native` it adds one (`pvlOptInpString`, `CA_MONITOR_STRING`)
     /// and answers as before it: C decides `!gotInString` before it queues
     /// the monitor (`dbCa.c:439-449`).
-    fn string(&self, native: (DbFieldType, u32)) -> Option<Arc<PvString>>;
+    fn string(&self, native: (DbFieldType, u32)) -> Option<Arc<LinkString>>;
 
     /// `pgetNative`'s value, without the bail or the mark; one closure, so
     /// every caller shares one `cached` instance.
@@ -174,6 +199,22 @@ pub trait CaLinkGet {
             return EnumString::Pending;
         }
         self.string(native)
-            .map_or(EnumString::Pending, |s| EnumString::Got((*s).clone()))
+            .map_or(EnumString::Pending, |s| EnumString::Got(s.value.clone()))
+    }
+
+    /// The whole read, off the one event whose value it serves, behind the
+    /// same bail and marks as [`Self::read`] and [`Self::enum_string`].
+    fn read_link(&self, want: LinkWant) -> LinkRead {
+        if !self.readable() {
+            return LinkRead::default();
+        }
+        let read = match self.native() {
+            Some(native @ (DbFieldType::Enum, _)) if want.string => self
+                .string(native)
+                .map(|s| s.stamp.read(EpicsValue::String(s.value.clone()))),
+            _ => self.cached(|s| LinkStamp::of(&s.alarm, s.timestamp).read(s.value.clone())),
+        };
+        self.monitor_native();
+        read.unwrap_or_default()
     }
 }

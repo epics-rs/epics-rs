@@ -34,7 +34,7 @@ pub use ca_client::{
     OrderedReads, OrderedSubscription, PutCompletion,
 };
 pub use ca_link::CA_LINK_EVENT_MASK;
-pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp};
+pub use ca_link_core::{CaLinkGet, LinkEventStore, LinkStamp, LinkString};
 pub use field_io::{
     ClientPutStarted, HeldPuts, HeldRecord, LockedRecord, ProcessMode, PutSplit, RestoreTarget,
     UnheldLinkPut,
@@ -48,9 +48,9 @@ pub(crate) use link_put_queue::LinkId;
 pub(crate) use link_set::CountsIocBuilt;
 pub use link_set::{
     DynLinkSet, EnumString, LinkBacking, LinkDbfType, LinkDiagnostics, LinkForward,
-    LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRef,
-    LinkSerial, LinkSet, LinkSetRegistry, LinkShape, PutAdmission, RemoteAlarm, StagedValue,
-    link_put_convert, report_put_not_issued,
+    LinkForwardRefused, LinkHolder, LinkMetadata, LinkOpen, LinkPutDone, LinkPutOp, LinkRead,
+    LinkRef, LinkSerial, LinkSet, LinkSetRegistry, LinkShape, LinkWant, PutAdmission, RemoteAlarm,
+    StagedValue, link_put_convert, report_put_not_issued,
 };
 #[cfg(test)]
 pub(crate) use links::ExternalDone;

@@ -66,6 +66,7 @@ mod a_held_dset_puts_a_link_field;
 mod a_held_dset_puts_from_inside_its_call;
 mod a_json_const_skips_a_type_constant_seed;
 mod a_link_put_that_does_not_convert_raises_a_link_alarm;
+mod a_link_read_is_one_update;
 mod a_link_relinked_before_ca_run_opens_at_ca_run;
 mod a_link_render_reads_the_reader_its_source_links_back_to;
 mod a_lnkcalc_string_arg_is_refused_at_load;

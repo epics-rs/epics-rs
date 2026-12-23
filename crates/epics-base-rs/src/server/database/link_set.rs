@@ -520,6 +520,37 @@ pub struct RemoteAlarm {
     pub message: Arc<str>,
 }
 
+/// What the reader of a link takes beside the value and its alarm.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkWant {
+    /// A `DBR_STRING` request, which an ENUM channel answers with the
+    /// server's string ([`LinkSet::get_cached_enum_string`]).
+    pub string: bool,
+    /// [`LinkRead::time`]; a read without it may leave that `None`.
+    pub time: bool,
+    /// [`LinkRead::read_time`]; a read without it may leave that `None`.
+    pub read_time: bool,
+}
+
+/// What one read of a link serves, every part of the source's one update:
+/// C's `getValue` hands out the value and raises `stat`/`sevr` under one
+/// `pca->lock`, and `dbLinkDoLocked` keeps `getTimeStampTag` under it too
+/// (`dbCa.c:448-539`, `:803`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LinkRead {
+    pub value: Option<EpicsValue>,
+    /// As [`LinkSet::alarm_severity`].
+    pub severity: Option<i32>,
+    /// As [`LinkSet::alarm_status`]; read only beside a [`Self::severity`].
+    pub status: Option<i32>,
+    /// As [`LinkSet::alarm_message`]; read only beside a [`Self::severity`].
+    pub message: Option<Arc<str>>,
+    /// As [`LinkSet::time_stamp`].
+    pub time: Option<(i64, i32, u64)>,
+    /// As [`LinkSet::read_time_stamp`], on a failed read too.
+    pub read_time: Option<(i64, i32, u64)>,
+}
+
 /// The record field a link lives in — C's `plink->precord` and
 /// `dbLinkFieldName(plink)`, which pvxs `pvaOpenLink` keeps on its `pvaLink`
 /// to scan the holder on a monitor event (`pvalink_lset.cpp:91-92`).
@@ -730,6 +761,44 @@ pub trait LinkSet: Send + Sync {
     fn get_cached_enum_string(&self, link: LinkRef<'_>) -> EnumString {
         let _ = link;
         EnumString::NotServed
+    }
+
+    /// C `getValue` with what its reader takes beside the value: the one
+    /// read record processing makes of a link. MUST NOT perform I/O.
+    ///
+    /// An implementer MUST answer value, alarm and time of the same update.
+    /// The default asks the methods it names one after another, so an lset
+    /// whose source can update between two of them has to override it, or a
+    /// record stores one update's value with the next one's alarm and time.
+    fn read_link(&self, link: LinkRef<'_>, want: LinkWant) -> LinkRead {
+        let value = self.get_cached_value(link);
+        let severity = self.alarm_severity(link);
+        let (status, message) = match severity {
+            Some(_) => (self.alarm_status(link), self.alarm_message(link)),
+            None => (None, None),
+        };
+        let read_time = want.read_time.then(|| self.read_time_stamp(link)).flatten();
+        let value = match value {
+            Some(v @ (EpicsValue::Enum(_) | EpicsValue::EnumArray(_))) if want.string => {
+                match self.get_cached_enum_string(link) {
+                    EnumString::Got(s) => Some(EpicsValue::String(s)),
+                    EnumString::Pending => None,
+                    EnumString::NotServed => Some(v),
+                }
+            }
+            value => value,
+        };
+        let time = (want.time && value.is_some())
+            .then(|| self.time_stamp(link))
+            .flatten();
+        LinkRead {
+            value,
+            severity,
+            status,
+            message,
+            time,
+            read_time,
+        }
     }
 
     /// Whether this lset's `getValue` raised `"<field> Disconn"` on the

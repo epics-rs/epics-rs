@@ -20,13 +20,13 @@ use epics_base_rs::runtime::sync::{broadcast, mpsc};
 use epics_base_rs::runtime::task;
 use epics_base_rs::server::database::{
     CaLinkGet, CaLinkInit, CpWorker, EnumString, ExternalCpProcess, LinkDiagnostics,
-    LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRef, LinkSerial, LinkSet,
-    LinkShape, LinkStamp, PutAdmission, PvDatabase, StagedValue, link_put_convert,
-    report_put_not_issued,
+    LinkEventStore, LinkHolder, LinkMetadata, LinkPutDone, LinkPutOp, LinkRead, LinkRef,
+    LinkSerial, LinkSet, LinkShape, LinkStamp, LinkString, LinkWant, PutAdmission, PvDatabase,
+    StagedValue, link_put_convert, report_put_not_issued,
 };
 use epics_base_rs::server::snapshot::Snapshot;
 use epics_base_rs::types::DBR_CTRL_DOUBLE;
-use epics_base_rs::types::{EpicsValue, PvString, RecordName};
+use epics_base_rs::types::{EpicsValue, RecordName};
 use parking_lot::RwLock;
 
 use epics_base_rs::server::database::CA_LINK_EVENT_MASK as CALINK_EVENT_MASK;
@@ -41,7 +41,7 @@ const CA_PRIORITY_DB_LINKS: u8 = 80;
 /// C's whole clear of the three (`dbCa.c:878-903`).
 struct StringMonitor {
     native: (DbFieldType, u32),
-    value: ArcSwapOption<PvString>,
+    value: ArcSwapOption<LinkString>,
     task: std::sync::OnceLock<AbortOnDrop>,
 }
 
@@ -75,7 +75,7 @@ impl LinkEvents {
         &self,
         native: (DbFieldType, u32),
         spawn: impl FnOnce(std::sync::Weak<StringMonitor>) -> AbortOnDrop,
-    ) -> Option<Arc<PvString>> {
+    ) -> Option<Arc<LinkString>> {
         let mut slot = self.string.lock();
         if let Some(open) = slot.as_ref().filter(|m| m.native == native) {
             return open.value.load_full();
@@ -728,7 +728,7 @@ impl CaLinkGet for CaLink {
     }
 
     /// `dbCa.c:1236-1248`.
-    fn string(&self, native: (DbFieldType, u32)) -> Option<Arc<PvString>> {
+    fn string(&self, native: (DbFieldType, u32)) -> Option<Arc<LinkString>> {
         self.events.read_string(native, |monitor| {
             AbortOnDrop(self.reactor.spawn(run_string_monitor(
                 self.channel.clone(),
@@ -1371,6 +1371,11 @@ impl LinkSet for CaLinkResolver {
     fn get_cached_enum_string(&self, link: LinkRef<'_>) -> EnumString {
         self.cached_link(link)
             .map_or(EnumString::Pending, |l| l.enum_string())
+    }
+
+    fn read_link(&self, link: LinkRef<'_>, want: LinkWant) -> LinkRead {
+        self.cached_link(link)
+            .map_or_else(LinkRead::default, |l| CaLinkGet::read_link(&*l, want))
     }
 
     /// C `dbCaAddLink`'s `CA_CONNECT` work (`dbCa.c:1140-1159`): create the
@@ -2141,14 +2146,20 @@ mod tests {
         let native = (DbFieldType::Enum, 1);
         let delivers_at_once = |monitor: std::sync::Weak<StringMonitor>| {
             let monitor = monitor.upgrade().expect("the monitor being opened");
-            monitor.value.store(Some(Arc::new(PvString::from("one"))));
+            let one = Snapshot::new(
+                EpicsValue::String("one".into()),
+                0,
+                0,
+                std::time::SystemTime::UNIX_EPOCH,
+            );
+            LinkEventStore::default().note_string(&monitor.value, one);
             AbortOnDrop(reactor.spawn(std::future::pending::<()>()))
         };
 
-        assert_eq!(events.read_string(native, delivers_at_once), None);
+        assert!(events.read_string(native, delivers_at_once).is_none());
         let next = events.read_string(native, |_| unreachable!("the monitor is open"));
         assert_eq!(
-            next.as_deref().map(|s| s.as_str_lossy()),
+            next.as_deref().map(|s| s.value().as_str_lossy()),
             Some("one".into())
         );
     }

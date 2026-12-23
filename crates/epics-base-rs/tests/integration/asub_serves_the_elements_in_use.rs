@@ -1,6 +1,8 @@
 //! C `aSubRecord.c:508-519`: `A`..`U` and `VALA`..`VALU` hold their first
 //! `NEx`/`NEVx` elements for every reader.
 
+use crate::module_records;
+
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
@@ -218,5 +220,124 @@ async fn an_output_serves_what_the_subroutine_left() {
         assert_eq!(get(&db, "TA.NORD"), EpicsValue::ULong(a.len() as u32));
         assert_eq!(get(&db, "OUT.VALB"), b);
         assert_eq!(get(&db, "OUT.NEVB"), EpicsValue::ULong(b.count()));
+    }
+}
+
+const EMPTY_PUTS: &str = r#"
+record(aSub, "ONE")
+{
+    field(FTA, "DOUBLE") field(FTB, "STRING") field(FTU, "CHAR")
+    field(FTVA, "DOUBLE") field(FTVB, "STRING") field(FTVU, "LONG")
+}
+record(aSub, "TWO")
+{
+    field(FTA, "DOUBLE") field(NOA, "2") field(FTB, "STRING") field(NOB, "2")
+    field(FTU, "CHAR") field(NOU, "2")
+    field(FTVA, "DOUBLE") field(NOVA, "2") field(FTVB, "STRING") field(NOVB, "2")
+    field(FTVU, "LONG") field(NOVU, "2")
+}
+record(waveform, "E0") { field(FTVL, "DOUBLE") field(NELM, "4") }
+record(aao, "XA")
+{
+    field(FTVL, "DOUBLE") field(NELM, "4")
+    field(OMSL, "closed_loop") field(DOL, "E0") field(OUT, "ONE.A")
+}
+record(aao, "XVA")
+{
+    field(FTVL, "DOUBLE") field(NELM, "4")
+    field(OMSL, "closed_loop") field(DOL, "E0") field(OUT, "ONE.VALA")
+}
+record(mbbo, "MO") { field(ONST, "1") field(ONVL, "7") }
+record(mbbi, "MI") { field(ONST, "1") field(ONVL, "7") }
+record(scalcout, "SC") { field(CALC, "0") }
+record(lsi, "LI") { field(SIZV, "40") }
+record(lso, "LO") { field(SIZV, "40") }
+"#;
+
+async fn empty_puts_ioc() -> Arc<PvDatabase> {
+    let scalcout = module_records::factories().remove("scalcout").unwrap();
+    let (db, _) = IocBuilder::new()
+        .register_record_type("scalcout", scalcout)
+        .db_string(EMPTY_PUTS, &HashMap::new())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    db
+}
+
+/// C `put_array_info` (`aSubRecord.c:531-541`) sets `NEx`/`NEVx` from a put of
+/// no elements whatever `NOx`/`NOVx` is.
+#[epics_macros_rs::epics_test]
+async fn an_empty_put_empties_a_channel_of_any_capacity() {
+    let db = empty_puts_ioc().await;
+    for rec in ["ONE", "TWO"] {
+        for (channel, count) in [
+            ("A", "NEA"),
+            ("B", "NEB"),
+            ("U", "NEU"),
+            ("VALA", "NEVA"),
+            ("VALB", "NEVB"),
+            ("VALU", "NEVU"),
+        ] {
+            let (channel, count) = (format!("{rec}.{channel}"), format!("{rec}.{count}"));
+            let field = channel.split_once('.').unwrap().1;
+            let ty = get(&db, &channel).db_field_type();
+            for text in ["7", "5"] {
+                db.put_record_field_from_ca(rec, field, EpicsValue::String(text.into()))
+                    .await
+                    .unwrap();
+                assert_eq!(get(&db, &channel).count(), 1, "{channel}");
+                assert_eq!(get(&db, &count), EpicsValue::ULong(1), "{count}");
+                for _ in 0..2 {
+                    db.put_record_field_from_ca(rec, field, doubles(&[]))
+                        .await
+                        .unwrap();
+                    assert_eq!(get(&db, &channel).count(), 0, "{channel}");
+                    assert_eq!(get(&db, &channel).db_field_type(), ty, "{channel}");
+                    assert_eq!(get(&db, &count), EpicsValue::ULong(0), "{count}");
+                }
+            }
+        }
+    }
+}
+
+#[epics_macros_rs::epics_test]
+async fn an_output_link_empties_a_one_element_channel() {
+    let db = empty_puts_ioc().await;
+    for (writer, field, count) in [("XA", "A", "ONE.NEA"), ("XVA", "VALA", "ONE.NEVA")] {
+        let channel = format!("ONE.{field}");
+        for v in [7.0, 5.0] {
+            db.put_record_field_from_ca("ONE", field, EpicsValue::Double(v))
+                .await
+                .unwrap();
+            assert_eq!(get(&db, &channel), EpicsValue::Double(v));
+            db.process_record(writer).await.unwrap();
+            assert_eq!(get(&db, &channel), doubles(&[]));
+            assert_eq!(get(&db, count), EpicsValue::ULong(0));
+        }
+    }
+}
+
+/// `put_array_info` is NULL for these, or leaves a `DBF_STRING` view alone.
+#[epics_macros_rs::epics_test]
+async fn an_empty_put_leaves_a_field_without_a_count() {
+    let db = empty_puts_ioc().await;
+    for (rec, field) in [
+        ("MO", "VAL"),
+        ("MI", "VAL"),
+        ("SC", "AA"),
+        ("LI", "VAL"),
+        ("LO", "VAL"),
+    ] {
+        let pv = format!("{rec}.{field}");
+        let initial = get(&db, &pv);
+        db.put_record_field_from_ca(rec, field, EpicsValue::String("1".into()))
+            .await
+            .unwrap();
+        let before = get(&db, &pv);
+        assert_ne!(before, initial, "{pv}");
+        let _ = db.put_record_field_from_ca(rec, field, doubles(&[])).await;
+        assert_eq!(get(&db, &pv), before, "{pv}");
     }
 }

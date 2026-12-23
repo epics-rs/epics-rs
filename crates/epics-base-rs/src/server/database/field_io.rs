@@ -1420,6 +1420,7 @@ fn dbput_request_unnamed(
     at: &crate::server::record::record_instance::PutAddr,
     value: EpicsValue,
 ) -> CaResult<PutRequest> {
+    use crate::server::record::FieldDeclaration;
     let shape = crate::server::record::StoredShape::put_at(record, field, at.field().char_view());
     // C `no_elements` for this destination: the count the ARRAY arm clamps to.
     let dest_is_array = shape.is_array();
@@ -1427,13 +1428,14 @@ fn dbput_request_unnamed(
         if !at.dbaddr() {
             return Ok(PutRequest::StoreNothing { alarm: true });
         }
-        // Array arm, `nRequest == 0`. A field this port stores as a Vec models
-        // `put_array_info(paddr, 0)` by storing the empty array — its NORD
-        // follows the value — and falls through to the coercion below. A
-        // `special(SPC_DBADDR)` field stored as a SCALAR (`mbbo.VAL`, an `aSub`
-        // channel at `NOA == 1`) has no valid length to drop, so it keeps the
-        // value C's zero-element copy left untouched.
-        if !dest_is_array {
+        // Array arm, `nRequest == 0`: `put_array_info(paddr, 0)` is the store.
+        // A field stored as a Vec takes the empty array as its count, and an
+        // `aSub` channel of one element, stored as a scalar, has `NEx` for it.
+        // `mbbo.VAL` has no count and a long string's `DBF_STRING` view leaves
+        // its own alone: both keep the value the zero-element copy did not touch.
+        let keeps_count = dest_is_array
+            || record.dbaddr_capacity(field).is_some() && !record.field_is_long_string(field);
+        if !keeps_count {
             return Ok(PutRequest::StoreNothing { alarm: false });
         }
     }

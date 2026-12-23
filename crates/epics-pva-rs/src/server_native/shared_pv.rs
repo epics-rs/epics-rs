@@ -633,7 +633,8 @@ enum PvState {
     /// `desc`; the root bit means every field.
     Open {
         desc: FieldDesc,
-        value: PvField,
+        /// Shared with every post of it that a monitor still holds.
+        value: Arc<PvField>,
         marks: BitSet,
         posted: PostedMarks,
     },
@@ -707,12 +708,12 @@ enum Subscriber {
 }
 
 impl Subscriber {
-    fn post(&self, value: &PvField, marked: Option<&Marks>) {
+    fn post(&self, value: &Arc<PvField>, marked: Option<&Marks>) {
         match self {
-            Self::Value(tx) => tx.post(value.clone(), false),
+            Self::Value(tx) => tx.post(PvField::clone(value), false),
             Self::Marked(tx) => tx.post(
                 MonitorUpdate {
-                    value: value.clone().into(),
+                    value: Arc::clone(value).into(),
                     marked: marked.cloned(),
                     type_changed: false,
                     rights_changed: false,
@@ -756,7 +757,7 @@ impl Subscribers {
     /// Queue a post of `value`, which assigned `marked` (`None`: all of it),
     /// on every subscriber. A full queue squashes its tail (pvxs
     /// `servermon.cpp:283-286`).
-    fn deliver(&self, value: &PvField, marked: Option<Marks>) {
+    fn deliver(&self, value: &Arc<PvField>, marked: Option<Marks>) {
         for (_, subscriber) in &self.live {
             subscriber.post(value, marked.as_ref());
         }
@@ -999,7 +1000,7 @@ impl SharedPV {
         }
         g.state = PvState::Open {
             desc,
-            value: initial,
+            value: Arc::new(initial),
             marks,
             posted: PostedMarks::default(),
         };
@@ -1070,7 +1071,7 @@ impl SharedPV {
     /// Current value (None while closed).
     pub fn current(&self) -> Option<PvField> {
         match &self.inner.lock().state {
-            PvState::Open { value, .. } => Some(value.clone()),
+            PvState::Open { value, .. } => Some(PvField::clone(value)),
             PvState::Closed => None,
         }
     }
@@ -1127,6 +1128,7 @@ impl SharedPV {
                 "SharedPV::try_post: value does not fit opened descriptor ({e})"
             )));
         }
+        let value = Arc::new(value);
         inner.subscribers.deliver(&value, None);
         *cur = value;
         *marks = every_field();
@@ -1185,11 +1187,13 @@ impl SharedPV {
                 "SharedPV::post_value: not the opened type".to_string(),
             ));
         }
-        crate::pvdata::apply_marked_delta(desc, marks, 0, delta, cur).map_err(|e| {
-            crate::error::PvaError::InvalidValue(format!(
-                "SharedPV::post_delta: delta does not fit opened descriptor ({e})"
-            ))
-        })?;
+        crate::pvdata::apply_marked_delta(desc, marks, 0, delta, Arc::make_mut(cur)).map_err(
+            |e| {
+                crate::error::PvaError::InvalidValue(format!(
+                    "SharedPV::post_delta: delta does not fit opened descriptor ({e})"
+                ))
+            },
+        )?;
         assigned.union_with(marks);
         let marked = posted.marks(desc, marks);
         inner.subscribers.deliver(cur, marked);
@@ -1224,7 +1228,7 @@ impl SharedPV {
             return None;
         };
         // Initial value: queue is empty so limit not yet reached.
-        let initial = value.clone();
+        let initial = PvField::clone(value);
         let (outbox, inbox) = make_monitor_queue(limit);
         outbox.post(initial, false);
         let id = g.subscribers.add(Subscriber::Value(outbox));
@@ -1274,7 +1278,7 @@ impl SharedPV {
             return None;
         };
         Some(SourceRead {
-            value: value.clone(),
+            value: PvField::clone(value),
             marked: marked_paths(desc, marks).map(ReadMarks::Paths),
         })
     }
@@ -1408,6 +1412,7 @@ impl SharedPV {
                     // squash-to-tail for a normal post; retain drops
                     // receivers that have closed.
                     let marked = marked_paths(desc, &posted).map(|m| Marks::Shared(m.into()));
+                    let merged = Arc::new(merged);
                     inner.subscribers.deliver(&merged, marked);
                     *prior = merged;
                     marks.union_with(&posted);
@@ -1711,7 +1716,7 @@ impl SharedPV {
         let g = self.inner.lock();
         match &g.state {
             PvState::Open { value, .. } => {
-                *out = Some(value.clone());
+                *out = Some(PvField::clone(value));
                 true
             }
             PvState::Closed => false,
@@ -4138,6 +4143,54 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert!(!post.post(update(4), false));
         assert_eq!(budget.used(), 0);
+    }
+
+    /// What a monitor has queued stays as it was posted, whatever changes the
+    /// PV's value before the monitor takes it.
+    #[test]
+    fn a_queued_value_stays_as_it_was_posted() {
+        let pv = SharedPV::build_mailbox();
+        let desc = nt_scalar_ts_desc();
+        pv.open(desc.clone(), nt_scalar_ts_value(0, 1, 0)).unwrap();
+        let mut slow: Vec<_> = (0..2).map(|_| pv.subscribe_seeded(8).unwrap().1).collect();
+        pv.try_post_checked(nt_scalar_ts_value(1, 1, 0)).unwrap();
+        pv.post_delta(&bits(&[1]), &nt_scalar_ts_value(2, 0, 0))
+            .unwrap();
+        pv.post_delta(&bits(&[3]), &nt_scalar_ts_value(0, 5, 0))
+            .unwrap();
+        pv.put_delta(&desc, &bits(&[1, 3]), nt_scalar_ts_value(3, 6, 0))
+            .unwrap();
+        pv.close();
+        pv.open(desc, nt_scalar_ts_value(9, 9, 9)).unwrap();
+        for rx in &mut slow {
+            let got: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .map(|u| u.value.into_owned())
+                .collect();
+            assert_eq!(
+                got,
+                [(1, 1), (2, 1), (2, 5), (3, 6)].map(|(v, s)| nt_scalar_ts_value(v, s, 0))
+            );
+        }
+        assert_eq!(pv.current().unwrap(), nt_scalar_ts_value(9, 9, 9));
+    }
+
+    /// Monitors that hold one posted value are each charged for all of it.
+    #[test]
+    fn a_shared_value_is_charged_to_every_monitor_that_holds_it() {
+        let pv = SharedPV::new();
+        pv.open(nt_scalar_ts_desc(), nt_scalar_ts_value(0, 0, 0))
+            .unwrap();
+        let each = MonitorUpdate::from(nt_scalar_ts_value(0, 0, 0)).queued_bytes();
+        let budget = Arc::new(QueueBudget::new(100 * each));
+        let mut rings: Vec<_> = (0..2).map(|_| pv.subscribe_seeded(8).unwrap().1).collect();
+        rings.iter().for_each(|rx| rx.charge_to(&budget));
+        for v in 1..=3 {
+            pv.try_post_checked(nt_scalar_ts_value(v, 0, 0)).unwrap();
+        }
+        // The value each monitor sends next is free.
+        assert_eq!(budget.used(), 2 * 2 * each);
+        while rings[0].try_recv().is_ok() {}
+        assert_eq!(budget.used(), 2 * each);
     }
 
     /// A ring the server adopts with a request mask drops what the mask

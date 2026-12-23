@@ -185,7 +185,10 @@ pub struct Scan {
     pub old_npts: i64,
     pub data: i16,
     pub mpts: i64,
+    /// The points of this run, which its header says.
     pub npts: i64,
+    /// `NPTS`, the points of the next run.
+    pub next_npts: i64,
     pub cpt: i64,
     pub bcpt: i64,
     pub cpt_fpos: i64,
@@ -224,6 +227,7 @@ impl Scan {
             data: -1,
             mpts: 0,
             npts: 0,
+            next_npts: 0,
             cpt: 0,
             bcpt: 0,
             cpt_fpos: 0,
@@ -263,6 +267,7 @@ pub fn begin(scans: &mut [Scan], i: usize, saved: bool) {
         .filter(|&o| scans[o].inner_runs < scans[o].npts);
     scans[i].outer = outer;
     scans[i].inner_runs = 0;
+    scans[i].npts = scans[i].next_npts;
     if let Some(o) = outer {
         scans[i].slot = scans[o].inner_runs;
         scans[o].inner_runs += 1;
@@ -1231,7 +1236,7 @@ mod tests {
         let mut env = env();
         let mut s = new_scan("ioc:scan1", 10);
         s.counter = 7;
-        s.npts = 5;
+        s.next_npts = 5;
         set_pos(&mut s, 0, XXNV_OK, XXNV_OK, "ioc");
         set_pos(&mut s, 2, XXNV_BADPV, XXNV_OK, "ioc");
         set_det(&mut s, 0, true, "ioc");
@@ -1273,10 +1278,10 @@ mod tests {
         let mut inner = new_scan("ioc:scan1", 4);
         o.nxt = Some(1);
         o.counter = 8;
-        o.npts = 3;
+        o.next_npts = 3;
         set_pos(&mut o, 1, XXNV_OK, XXNV_NOPV, "out");
         set_det(&mut o, 2, true, "out");
-        inner.npts = 4;
+        inner.next_npts = 4;
         set_pos(&mut inner, 0, XXNV_OK, XXNV_OK, "in");
         set_det(&mut inner, 0, true, "in");
         set_det(&mut inner, 1, true, "in");
@@ -1286,7 +1291,7 @@ mod tests {
         start(&mut scans, 0, rest, &mut env);
         for k in 1..=3 {
             if k == 3 {
-                scans[1].npts = 3;
+                scans[1].next_npts = 3;
             }
             start(&mut scans, 1, rest, &mut env);
             for p in 1..=scans[1].npts {
@@ -1328,7 +1333,7 @@ mod tests {
     #[test]
     fn a_link_made_in_mid_run_joins_no_file() {
         let scan = |name| Scan {
-            npts: 9,
+            next_npts: 9,
             ..new_scan(name, 9)
         };
         let mut scans = ["a", "b", "c"].map(scan);
@@ -1358,7 +1363,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut env = env();
         let mut s = new_scan("ioc:scan1", 4);
-        s.npts = 4;
+        s.next_npts = 4;
         set_det(&mut s, 0, true, "ioc");
         s.ffname = dir.path().join("cpt.mda").to_str().unwrap().into();
         let mut scans = vec![s];

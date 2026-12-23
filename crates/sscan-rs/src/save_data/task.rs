@@ -1595,12 +1595,12 @@ impl Task {
             }
             Msg::Npts { scan, val } => {
                 debug!(2, "saveDataTask: MSG_SCAN_NPTS, val={val}\n");
-                self.scans[scan].npts = i64::from(val);
+                self.scans[scan].next_npts = i64::from(val);
                 debug_msg!(
                     2,
                     "{} MSG_SCAN_NPTS({})\n",
                     self.scans[scan].name,
-                    self.scans[scan].npts
+                    self.scans[scan].next_npts
                 );
             }
             Msg::Cpt { scan, val } => {
@@ -1873,6 +1873,7 @@ impl Task {
         {
             self.scans[scan].bcpt = v.value.to_f64().unwrap_or(0.0) as i64;
         }
+        self.scans[scan].bcpt = self.scans[scan].bcpt.min(self.scans[scan].npts);
         if self.scans[scan].header != Header::Unsaved {
             self.with_retries(scan, |t, retry| {
                 let (scans, chans, mut io) = t.io();
@@ -1912,7 +1913,7 @@ impl Task {
         }
         self.scans[scan].cpt = val;
         let s = &self.scans[scan];
-        if s.data != 0 || s.header != Header::Written || s.cpt == 0 {
+        if s.data != 0 || s.header != Header::Written || !(1..=s.npts).contains(&s.cpt) {
             return;
         }
         debug!(
@@ -2237,7 +2238,7 @@ impl Task {
         });
         line(format!("{n}.DATA[{}]= {}", cs(&c.data), s.data));
         line(format!("{n}.MPTS[{}]= {}", cs(&c.mpts), s.mpts));
-        line(format!("{n}.NPTS[{}]= {}", cs(&c.npts), s.npts));
+        line(format!("{n}.NPTS[{}]= {}", cs(&c.npts), s.next_npts));
         line(format!("{n}.CPT [{}]= {}", cs(&c.cpt), s.cpt));
         line(format!("{n}.BCPT [{}]= {}", cs(&c.bcpt), s.bcpt));
         for k in 0..SCAN_NBP {
@@ -2998,7 +2999,7 @@ mod tests {
                 let mut s = Scan::new(name);
                 s.data = 1;
                 s.mpts = 2;
-                s.npts = 2;
+                s.next_npts = 2;
                 s.bcpt = 2;
                 s.det[0].dxnv = XXNV_OK;
                 s.det[0].dxda = Some(vec![0.0; 2]);
@@ -3188,7 +3189,7 @@ mod tests {
         std::fs::create_dir(&here).unwrap();
         t.directory(&here);
         t.scans[0].counter = 1;
-        t.scans[0].npts = 3;
+        t.scans[0].next_npts = 3;
         for step in 0..=7 {
             if step == away {
                 std::fs::rename(&here, &there).unwrap();
@@ -3262,6 +3263,39 @@ mod tests {
             );
             // The scan number is all they differ by.
             assert!(files["t_0001.mda"][8..] == files["t_0002.mda"][8..]);
+        })
+        .await;
+    }
+
+    /// NPTS may be written while its scan runs; the file has room for the
+    /// points its header says, the next run has the new number.
+    #[epics_base_rs::epics_test]
+    async fn a_run_keeps_the_npts_it_started_with() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            t.run_2d(1);
+            for (counter, npts) in [(2, 1), (3, 3)] {
+                t.dispatch(Msg::Npts { scan: 0, val: 2 });
+                t.scans[0].counter = counter;
+                t.data(0, 0);
+                t.dispatch(Msg::Npts { scan: 0, val: npts });
+                t.run(1, counter, 1.0);
+                t.run(1, counter, 2.0);
+                t.scans[0].det[0].dxcv = 4.0;
+                t.dispatch(Msg::Cpt { scan: 0, val: 3 });
+                t.scans[0].bcpt = 3;
+                t.finish(0, 3.0);
+            }
+            t.run_2d(4);
+            let mut files = files(dir.path());
+            let next = files.remove("t_0004.mda").unwrap();
+            assert_eq!(next[32..36], 3i32.to_be_bytes());
+            let whole = &files["t_0001.mda"][8..];
+            assert_eq!(files.len(), 3);
+            for (name, file) in &files {
+                assert!(&file[8..] == whole, "{name}");
+            }
         })
         .await;
     }

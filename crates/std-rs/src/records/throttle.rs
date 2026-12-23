@@ -799,32 +799,6 @@ impl Record for ThrottleRecord {
         // classify here — the record's OUT/SINP db fields are already loaded.
         self.refresh_link_status(LinkStatusPosts::All);
     }
-
-    fn put_field_internal(&mut self, name: &str, value: EpicsValue) -> CaResult<()> {
-        // OV/SIV (link-status classifier) and STS (the SYNC SINP read) are
-        // read-only to *clients* — the field_io `SPC_NOMOD` gate rejects a
-        // client put — but the trusted out-of-band post (`post_fields` →
-        // here) must land. Store them directly; the strict `put_field` arm
-        // still rejects a client write (same split sseq uses for its
-        // read-only DOLnV/LNKnV diagnostics). Every other field, including
-        // the writable VAL/SYNC the SYNC post also writes, falls through to
-        // `put_field`.
-        match (name, &value) {
-            ("OV", EpicsValue::Enum(v)) => {
-                self.link_status[0] = *v as i16;
-                Ok(())
-            }
-            ("SIV", EpicsValue::Enum(v)) => {
-                self.link_status[1] = *v as i16;
-                Ok(())
-            }
-            ("STS", EpicsValue::Short(v)) => {
-                self.sts = *v;
-                Ok(())
-            }
-            _ => self.put_field(name, value),
-        }
-    }
 }
 
 #[cfg(test)]

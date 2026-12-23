@@ -3,32 +3,16 @@ use std::any::Any;
 use std::time::Instant;
 
 use super::dbd_generated;
-use epics_base_rs::error::{CaError, CaResult};
+use epics_base_rs::error::CaResult;
 use epics_base_rs::server::device_support::Dpvt;
 use epics_base_rs::server::recgbl::{self, EventMask, alarm_status};
 use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, CycleHooks, CycleMarks, CyclePostMask, FieldDesc,
-    FieldMetadataOverride, LinkType, OutTarget, ProcessAction, ProcessActions, ProcessContext,
-    ProcessOutcome, Record, ResolvedInputLinks, parse_link_v2, parse_output_link_v2,
+    FieldMetadataOverride, InputLinkRequest, LinkRead, LinkReadAs, LinkType, OutTarget,
+    ProcessAction, ProcessActions, ProcessContext, ProcessOutcome, Record, ResolvedInputLinks,
+    parse_link_v2, parse_output_link_v2,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
-
-/// Record-specific `DBF_MENU` choice tables, in `.dbd` value order (the
-/// index↔string mapping is wire-visible to clients). Source: the C
-/// `epidRecord.dbd` menu definitions (std module). `FMOD` is
-/// `menu(epidFeedbackMode)`; `FBON`/`FBOP` are `menu(epidFeedbackState)`.
-/// The alarm severities are shared menus resolved by the base registry.
-/// `SMSL` ("Setpoint Mode Select", `epidRecord.dbd:17`) is `menu(menuOmsl)`,
-/// but its field *name* is record-specific — the base registry keys the
-/// shared `menuOmsl` table by the standard name `OMSL` — so it is mapped
-/// per record to [`epics_base_rs::server::record::dbd_generated::MENU_OMSL`].
-/// `ReadDbLink` target for the bumpless-transfer OUTL readback.
-///
-/// Deliberately NOT a `.dbd` field: it names the internal staging cell
-/// `EpidRecord::outl_seed`, not a CA-visible one. C reads OUTL inside
-/// `do_pid`, after the MDT gate, so the value must not be observable (nor
-/// monitor-posted) on a cycle C would have gated — see `pre_process_actions`.
-const OUTL_SEED_FIELD: &str = "__OUTL_SEED";
 
 /// Feedback mode for the epid record.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -259,7 +243,7 @@ pub struct EpidRecord {
     /// return(1);` gate (`devEpidSoft.c:125`), and lands the value straight in
     /// `do_pid`'s local `i` / `oval` (`:150-158`, `:178-184`) — a sub-MDT (or
     /// UDF-gated) cycle therefore never reads OUTL and never touches `.I` /
-    /// `.OVAL`. The framework's `ReadDbLink` can only run *before* `process()`,
+    /// `.OVAL`. The framework's `GetLink` can only run *before* `process()`,
     /// so it lands here instead of in the CA-visible field: this cell is the
     /// staging slot, written only by that pre-process read and consumed only
     /// by `do_pid` at C's line. A gated cycle simply leaves it unconsumed —
@@ -561,7 +545,7 @@ impl Record for EpidRecord {
     ///     `dbGetLink(&pepid->outl, DBR_DOUBLE, &oval, ...)` — the OUTL
     ///     readback lands in the output value `OVAL`.
     ///
-    /// The Rust framework's `ReadDbLink` pre-process action performs
+    /// The Rust framework's `GetLink` pre-process action performs
     /// exactly that synchronous read of the DB link's target value, but it
     /// can only run BEFORE `process()` / `do_pid`, whereas C reads OUTL
     /// *after* the `dt < MDT` gate (`devEpidSoft.c:125`) and the record's
@@ -583,10 +567,7 @@ impl Record for EpidRecord {
         self.outl_seed = None;
         let edge = self.fbon != 0 && self.fbop == 0;
         if edge && !parse_output_link_v2(&self.outl).is_constant_type() {
-            return ProcessActions::from(vec![ProcessAction::ReadDbLink {
-                link_field: "OUTL",
-                target_field: OUTL_SEED_FIELD,
-            }]);
+            return ProcessActions::from(vec![ProcessAction::GetLink { link_field: "OUTL" }]);
         }
         ProcessActions::new()
     }
@@ -954,61 +935,18 @@ impl Record for EpidRecord {
         Ok(())
     }
 
-    fn put_field_internal(
-        &mut self,
-        name: &str,
-        value: EpicsValue,
-    ) -> epics_base_rs::error::CaResult<()> {
-        // Bypass read-only checks for framework-internal writes (ReadDbLink).
-        // This allows the framework to write to CVAL, OVAL, etc. from link resolution.
-        match name {
-            // The bumpless-transfer OUTL readback. Staged, not committed:
-            // `do_pid` moves it into `I` (PID) or `OVAL` (MaxMin) at C's line,
-            // after the MDT gate. See `OUTL_SEED_FIELD`.
-            OUTL_SEED_FIELD => match value {
-                EpicsValue::Double(v) => {
-                    self.outl_seed = Some(v);
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "CVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.cval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "OVAL" => match value {
-                EpicsValue::Double(v) => {
-                    self.oval = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "P" => match value {
-                EpicsValue::Double(v) => {
-                    self.p = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "D" => match value {
-                EpicsValue::Double(v) => {
-                    self.d = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            "ERR" => match value {
-                EpicsValue::Double(v) => {
-                    self.err = v;
-                    Ok(())
-                }
-                _ => Err(CaError::TypeMismatch(name.into())),
-            },
-            _ => self.put_field(name, value),
+    /// The OUTL readback `pre_process_actions` asked for.
+    fn link_read_result(&mut self, link_field: &'static str, read: LinkRead) -> ProcessActions {
+        if let ("OUTL", LinkRead::Value(v)) = (link_field, read) {
+            self.outl_seed = v.to_f64();
         }
+        ProcessActions::new()
+    }
+
+    /// STPL (`epidRecord.c:190`), INP and OUTL (`devEpidSoft.c:113,155,181`)
+    /// are all read at `DBR_DOUBLE`.
+    fn input_link_request(&self, _link_field: &str) -> InputLinkRequest {
+        InputLinkRequest::As(LinkReadAs::Double)
     }
 
     /// C `epidRecord.c:158-164`:

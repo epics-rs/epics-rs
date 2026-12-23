@@ -535,7 +535,7 @@ fn test_pid_bumpless_turn_on() {
     // C `devEpidSoft.c:153-158`: on the bumpless edge the integral
     // term is seeded from the OUTL output link's *actual current
     // value*, NOT from the last commanded OVAL. The framework reads
-    // OUTL into `I` via the `ReadDbLink` pre-process action emitted by
+    // OUTL into `I` via the `GetLink` pre-process action emitted by
     // `EpidRecord::pre_process_actions` BEFORE `do_pid` runs. Simulate
     // that readback here: `I` already holds OUTL's value (37.0).
     rec.i = 37.0;
@@ -1192,7 +1192,7 @@ fn test_fast_set_output_port_wires_reader_from_asyn_port() {
 
 use epics_base_rs::server::device_support::DeviceSupport;
 use epics_base_rs::server::device_support::Dpvt;
-use epics_base_rs::server::record::{OutTarget, ProcessAction, parse_link_v2};
+use epics_base_rs::server::record::{LinkRead, OutTarget, ProcessAction, parse_link_v2};
 use std_rs::device_support::epid_soft_callback::EpidSoftCallbackDeviceSupport;
 
 /// The pre-input stage as the cycle runs it: the record's reads, then the
@@ -1499,7 +1499,7 @@ fn a_device_link_put_mid_trigger_fires_the_trigger_again() {
 }
 
 /// TASK 2 — bumpless transfer: on the feedback OFF->ON edge in PID
-/// mode, the epid record's `pre_process_actions` emits a `ReadDbLink`
+/// mode, the epid record's `pre_process_actions` emits a `GetLink`
 /// to seed the integral term `I` from the `OUTL` output link's actual
 /// current value (C `devEpidSoft.c:153-158`).
 #[test]
@@ -1512,16 +1512,10 @@ fn test_bumpless_edge_emits_outl_readback_for_db_link() {
 
     let actions = rec.pre_process_actions();
     assert!(
-        actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::ReadDbLink {
-                link_field: "OUTL",
-                target_field: "__OUTL_SEED"
-            }
-        )),
-        "bumpless OFF->ON edge with a DB OUTL must read OUTL — into the \
-         internal staging cell, since C only commits it to I inside do_pid, \
-         past the MDT gate (devEpidSoft.c:125,155), got {actions:?}"
+        actions
+            .iter()
+            .any(|a| matches!(a, ProcessAction::GetLink { link_field: "OUTL" })),
+        "bumpless OFF->ON edge with a DB OUTL must read OUTL, got {actions:?}"
     );
 }
 
@@ -1554,13 +1548,9 @@ fn test_bumpless_edge_reads_a_json_outl() {
 
     let actions = rec.pre_process_actions();
     assert!(
-        actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::ReadDbLink {
-                link_field: "OUTL",
-                ..
-            }
-        )),
+        actions
+            .iter()
+            .any(|a| matches!(a, ProcessAction::GetLink { link_field: "OUTL" })),
         "a JSON OUTL is read on the edge, got {actions:?}"
     );
 }
@@ -1884,29 +1874,12 @@ fn test_maxmin_bumpless_edge_emits_outl_readback_into_oval() {
 
     let actions = rec.pre_process_actions();
     assert!(
-        actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::ReadDbLink {
-                link_field: "OUTL",
-                target_field: "__OUTL_SEED"
-            }
-        )),
+        actions
+            .iter()
+            .any(|a| matches!(a, ProcessAction::GetLink { link_field: "OUTL" })),
         "MaxMin bumpless OFF->ON edge with a DB OUTL must read OUTL into the \
          internal staging cell, got {actions:?}"
     );
-    // The readback must not be committed to ANY CA-visible field before
-    // `do_pid` runs — C reads OUTL inside do_pid, past the MDT gate.
-    assert!(
-        !actions.iter().any(|a| matches!(
-            a,
-            ProcessAction::ReadDbLink {
-                target_field: "I" | "OVAL",
-                ..
-            }
-        )),
-        "the pre-process read must not land in I or OVAL, got {actions:?}"
-    );
-
     // `do_pid` is where C routes the seed by FMOD: MaxMin (fmod==1) puts it in
     // OVAL (devEpidSoft.c:181 reads into &oval), never in I (:155, PID-only).
     rec.mdt = 0.0;
@@ -1915,8 +1888,7 @@ fn test_maxmin_bumpless_edge_emits_outl_readback_into_oval() {
     rec.drvh = 100.0;
     rec.drvl = -100.0;
     rec.inp = "SENSOR".into();
-    rec.put_field_internal("__OUTL_SEED", EpicsValue::Double(7.0))
-        .unwrap();
+    rec.link_read_result("OUTL", LinkRead::Value(EpicsValue::Double(7.0)));
     std::thread::sleep(std::time::Duration::from_millis(5));
     EpidSoftDeviceSupport::do_pid(&mut rec);
     assert!(
@@ -1947,8 +1919,7 @@ fn test_bumpless_seed_is_gated_by_mdt() {
     rec.mdt = 100.0;
 
     // The framework stages the OUTL readback before process().
-    rec.put_field_internal("__OUTL_SEED", EpicsValue::Double(7.0))
-        .unwrap();
+    rec.link_read_result("OUTL", LinkRead::Value(EpicsValue::Double(7.0)));
     EpidSoftDeviceSupport::do_pid(&mut rec);
 
     assert_eq!(
@@ -1989,7 +1960,7 @@ fn test_maxmin_bumpless_edge_no_readback_for_constant_outl() {
 }
 
 /// BUG 2 — the MaxMin edge then uses the read-back OVAL. The
-/// framework's `ReadDbLink{OUTL->OVAL}` has already populated
+/// framework's `GetLink{OUTL}` has already populated
 /// `epid.oval` by the time `do_pid` runs; `do_pid`'s MaxMin edge
 /// outputs that value (devEpidSoft.c:181 `dbGetLink(...&oval...)`
 /// then the output is set to it).
@@ -2003,7 +1974,7 @@ fn test_maxmin_bumpless_edge_output_uses_readback_oval() {
     rec.drvh = 1000.0;
     rec.drvl = -1000.0;
     rec.mdt = 0.0;
-    // Simulate the framework having applied ReadDbLink{OUTL->OVAL}:
+    // Simulate the framework having applied GetLink{OUTL}:
     // the OUTL target's current value (7.0) is now in OVAL.
     rec.oval = 7.0;
 

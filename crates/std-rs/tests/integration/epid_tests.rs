@@ -1498,6 +1498,15 @@ fn a_device_link_put_mid_trigger_fires_the_trigger_again() {
     assert!(!fires(&pre_input(&mut rec, &mut dpvt, &[])));
 }
 
+/// What the cycle asks for ahead of `process()`, its input stage run with INP
+/// read.
+fn pre_process(rec: &mut EpidRecord, dtyp: &str) -> epics_base_rs::server::record::ProcessActions {
+    rec.set_process_context(&ctx_with_dtyp(dtyp));
+    pre_input(rec, &mut Dpvt::Null, &[]);
+    rec.set_fetch_gate_failed(false);
+    rec.pre_process_actions()
+}
+
 /// TASK 2 — bumpless transfer: on the feedback OFF->ON edge in PID
 /// mode, the epid record's `pre_process_actions` emits a `GetLink`
 /// to seed the integral term `I` from the `OUTL` output link's actual
@@ -1510,7 +1519,8 @@ fn test_bumpless_edge_emits_outl_readback_for_db_link() {
     rec.fbon = 1;
     rec.fbop = 0; // OFF -> ON edge
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(
         actions
             .iter()
@@ -1529,7 +1539,8 @@ fn test_bumpless_edge_no_readback_for_constant_outl() {
     rec.fbon = 1;
     rec.fbop = 0;
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(
         actions.is_empty(),
         "CONSTANT OUTL must not emit a bumpless readback"
@@ -1546,7 +1557,8 @@ fn test_bumpless_edge_reads_a_json_outl() {
     rec.fbon = 1;
     rec.fbop = 0;
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(
         actions
             .iter()
@@ -1565,8 +1577,36 @@ fn test_bumpless_edge_skips_an_outl_calc_without_out() {
     rec.fbon = 1;
     rec.fbop = 0;
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(actions.is_empty(), "got {actions:?}");
+}
+
+/// Only the two modes that start from OUTL read it (`devEpidSoft.c:155,181`),
+/// and only in the soft dsets: `devEpidFast.c` never touches OUTL.
+#[test]
+fn outl_is_read_back_in_two_modes_of_the_soft_dsets() {
+    for (dtyp, fmod, read) in [
+        ("Soft Channel", 0, true),
+        ("Soft Channel", 1, true),
+        ("Soft Channel", 2, false),
+        ("Async Soft Channel", 0, true),
+        ("Async Soft Channel", 1, true),
+        ("Async Soft Channel", 2, false),
+        ("Fast Epid", 0, false),
+        ("Fast Epid", 1, false),
+    ] {
+        let mut rec = EpidRecord::default();
+        rec.inp = "SENSOR".into();
+        rec.outl = "DAC:REC.VAL".into();
+        rec.fmod = fmod;
+        rec.fbon = 1;
+        assert_eq!(
+            !pre_process(&mut rec, dtyp).is_empty(),
+            read,
+            "{dtyp}, FMOD {fmod}"
+        );
+    }
 }
 
 /// No edge (feedback steady ON) — no bumpless readback.
@@ -1578,7 +1618,8 @@ fn test_no_bumpless_readback_when_no_edge() {
     rec.fbon = 1;
     rec.fbop = 1; // steady ON, not an edge
 
-    assert!(rec.pre_process_actions().is_empty());
+    rec.inp = "SENSOR".into();
+    assert!(pre_process(&mut rec, "Soft Channel").is_empty());
 }
 
 // ============================================================
@@ -1724,11 +1765,7 @@ fn test_process_closed_loop_keeps_udf_when_stpl_fetch_failed() {
     let p_before = rec.p;
     std::thread::sleep(std::time::Duration::from_millis(5));
 
-    // Framework reports NO link resolved this cycle (STPL fetch failed
-    // or STPL empty), then pushes udf=TRUE.
-    rec.set_resolved_input_links(epics_base_rs::server::record::ResolvedInputLinks::of_names(
-        &[],
-    ));
+    // No STPL read succeeded this cycle.
     rec.set_process_context(&ctx_with_udf(1));
     rec.process().unwrap();
 
@@ -1872,7 +1909,8 @@ fn test_maxmin_bumpless_edge_emits_outl_readback_into_oval() {
     rec.fbon = 1;
     rec.fbop = 0; // OFF -> ON edge
 
-    let actions = rec.pre_process_actions();
+    rec.inp = "SENSOR".into();
+    let actions = pre_process(&mut rec, "Soft Channel");
     assert!(
         actions
             .iter()
@@ -1887,7 +1925,6 @@ fn test_maxmin_bumpless_edge_emits_outl_readback_into_oval() {
     rec.oval = 0.0;
     rec.drvh = 100.0;
     rec.drvl = -100.0;
-    rec.inp = "SENSOR".into();
     rec.link_read_result("OUTL", LinkRead::Value(EpicsValue::Double(7.0)));
     std::thread::sleep(std::time::Duration::from_millis(5));
     EpidSoftDeviceSupport::do_pid(&mut rec);
@@ -1899,14 +1936,13 @@ fn test_maxmin_bumpless_edge_emits_outl_readback_into_oval() {
     assert_eq!(rec.i, 0.0, "MaxMin edge must not touch I");
 }
 
-/// R7-64: C `devEpidSoft.c:125` — `if (dt < pepid->mdt) return(1);` runs
-/// BEFORE the OUTL seed (`:150-158`). On a sub-MDT cycle the staged readback
-/// must NOT reach `.I`, and FBOP must stay 0 so the edge survives to the next
-/// cycle that actually computes.
+/// `devEpidSoft.c:125` returns ahead of the OUTL read: a pass inside MDT asks
+/// for none and leaves the edge to the next one.
 #[test]
 fn test_bumpless_seed_is_gated_by_mdt() {
     let mut rec = EpidRecord::default();
     rec.inp = "SENSOR".into();
+    rec.outl = "DAC:REC.VAL".into();
     rec.fmod = 0; // PID
     rec.kp = 1.0;
     rec.ki = 0.5;
@@ -1914,32 +1950,17 @@ fn test_bumpless_seed_is_gated_by_mdt() {
     rec.drvl = -100.0;
     rec.fbon = 1;
     rec.fbop = 0; // OFF -> ON edge
-    rec.i = 0.0;
-    // A long minimum delta-t: this cycle is sub-MDT.
     rec.mdt = 100.0;
 
-    // The framework stages the OUTL readback before process().
-    rec.link_read_result("OUTL", LinkRead::Value(EpicsValue::Double(7.0)));
-    EpidSoftDeviceSupport::do_pid(&mut rec);
+    assert!(pre_process(&mut rec, "Soft Channel").is_empty());
+    rec.process().unwrap();
+    assert_eq!((rec.i, rec.fbop), (0.0, 0));
 
-    assert_eq!(
-        rec.i, 0.0,
-        "a sub-MDT cycle must not commit the OUTL readback to I"
-    );
-    assert_eq!(
-        rec.fbop, 0,
-        "a sub-MDT cycle commits nothing, so the OFF->ON edge survives"
-    );
-
-    // Same staged value, now on a cycle that clears the MDT gate: seeded.
     rec.mdt = 0.0;
-    std::thread::sleep(std::time::Duration::from_millis(5));
-    EpidSoftDeviceSupport::do_pid(&mut rec);
-    assert!(
-        (rec.i - 7.0).abs() < 1e-9,
-        "the post-MDT cycle seeds I from the OUTL readback, got {}",
-        rec.i
-    );
+    assert!(!pre_process(&mut rec, "Soft Channel").is_empty());
+    rec.link_read_result("OUTL", LinkRead::Value(EpicsValue::Double(7.0)));
+    rec.process().unwrap();
+    assert_eq!((rec.i, rec.fbop), (7.0, 1));
 }
 
 /// BUG 2 — a CONSTANT OUTL link on the MaxMin edge emits no readback:
@@ -1953,8 +1974,9 @@ fn test_maxmin_bumpless_edge_no_readback_for_constant_outl() {
     rec.fbon = 1;
     rec.fbop = 0; // OFF -> ON edge
 
+    rec.inp = "SENSOR".into();
     assert!(
-        rec.pre_process_actions().is_empty(),
+        pre_process(&mut rec, "Soft Channel").is_empty(),
         "CONSTANT OUTL must not emit a MaxMin bumpless readback"
     );
 }

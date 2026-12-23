@@ -4,12 +4,12 @@ use std::time::Instant;
 
 use super::dbd_generated;
 use epics_base_rs::error::CaResult;
-use epics_base_rs::server::device_support::Dpvt;
+use epics_base_rs::server::device_support::{Dpvt, SoftDtyp};
 use epics_base_rs::server::recgbl::{self, EventMask, alarm_status};
 use epics_base_rs::server::record::{
     AlarmSeverity, CommonFields, CycleHooks, CycleMarks, CyclePostMask, FieldDesc,
-    FieldMetadataOverride, InputLinkRequest, LinkRead, LinkReadAs, LinkType, OutTarget,
-    ProcessAction, ProcessActions, ProcessContext, ProcessOutcome, Record, ResolvedInputLinks,
+    FieldMetadataOverride, InputFetchPolicy, InputLinkRequest, LinkRead, LinkReadAs, LinkType,
+    OutTarget, ProcessAction, ProcessActions, ProcessContext, ProcessOutcome, Record,
     parse_link_v2, parse_output_link_v2,
 };
 use epics_base_rs::types::{EpicsValue, PvString};
@@ -236,28 +236,22 @@ pub struct EpidRecord {
     /// `before_outputs` raises it.
     #[state]
     pub(crate) link_failed: bool,
-    /// The OUTL readback captured for THIS cycle's bumpless turn-on, or
-    /// `None` if OUTL was not read.
-    ///
-    /// C reads OUTL *inside* `do_pid`, after the `if (dt<pepid->mdt)
-    /// return(1);` gate (`devEpidSoft.c:125`), and lands the value straight in
-    /// `do_pid`'s local `i` / `oval` (`:150-158`, `:178-184`) — a sub-MDT (or
-    /// UDF-gated) cycle therefore never reads OUTL and never touches `.I` /
-    /// `.OVAL`. The framework's `GetLink` can only run *before* `process()`,
-    /// so it lands here instead of in the CA-visible field: this cell is the
-    /// staging slot, written only by that pre-process read and consumed only
-    /// by `do_pid` at C's line. A gated cycle simply leaves it unconsumed —
-    /// no field write, no monitor, and FBOP stays 0 so the next full cycle
-    /// re-reads and seeds for real.
+    /// OUTL's value on the feedback-on edge, C's `i` / `oval` local
+    /// (`devEpidSoft.c:155,181`); `None` if this pass read none.
     #[state]
     pub(crate) outl_seed: Option<f64>,
-    /// Whether the record runs `devEpidSoftCallback` (`devEpidSoftCallback.c`,
-    /// which drives the TRIG readback link) rather than `devEpidSoft`
-    /// (`devEpidSoft.c`, no TRIG). Taken from the dset bound at init through
+    /// `do_pid`'s `epicsTimeGetCurrent(&ct)` (`devEpidSoft.c:122`), when this
+    /// pass took it ahead of the OUTL read: the read and the PID stand on one
+    /// answer to `dt < mdt`.
+    #[state]
+    pub(crate) pid_now: Option<Instant>,
+    /// The soft dset the record runs: `devEpidSoftCallback` for `Async` (the
+    /// one that drives TRIG), `devEpidSoft` for the rest, `None` for a device
+    /// of its own (`devEpidFast`). Taken from the dset bound at init through
     /// [`Record::set_process_context`]; a runtime DTYP put leaves it, as C
     /// leaves `prec->dset`.
     #[state]
-    async_callback: bool,
+    soft: Option<SoftDtyp>,
     /// This cycle reached a C `udf = FALSE` site; the `before_outputs` hook,
     /// sole owner of `common.udf` ([`Record::clears_udf`] is false), applies
     /// it. C clears `udf` only at init for a CONSTANT `STPL`
@@ -353,13 +347,14 @@ impl Default for EpidRecord {
             inp_constant: false,
             pid_status: Ok(()),
             monitor_marks: 0,
-            async_callback: false,
+            soft: Some(SoftDtyp::Plain),
             udf: 1,
             udfs: AlarmSeverity::Invalid,
             outl_write: false,
             course: None,
             link_failed: false,
             outl_seed: None,
+            pid_now: None,
             udf_cleared: false,
             trig_type: LinkType::Constant,
         }
@@ -446,7 +441,12 @@ impl EpidRecord {
     }
 
     pub fn is_async_callback_dtyp(&self) -> bool {
-        self.async_callback
+        self.soft == Some(SoftDtyp::Async)
+    }
+
+    /// `do_pid`'s `dt` at `now` (`devEpidSoft.c:121-124`).
+    pub(crate) fn dt_at(&self, now: Instant) -> f64 {
+        now.duration_since(self.ct).as_secs_f64()
     }
 
     /// Owner setter for `EpidRecord::outl_write`. Only `do_pid` calls
@@ -528,48 +528,32 @@ impl Record for EpidRecord {
             })
     }
 
-    /// Bumpless-transfer readback — C `devEpidSoft.c:153-158` (PID) and
-    /// `devEpidSoft.c:178-184` / `devEpidSoftCallback.c:214-220`
-    /// (MaxMin).
+    /// The feedback-on edge (`FBOP==0 && FBON!=0`) reads OUTL to start from:
+    /// into `I` for PID (`devEpidSoft.c:155`), into `OVAL` for Max/Min
+    /// (`:181`). `do_pid` takes it from `outl_seed`.
     ///
-    /// On the feedback OFF->ON edge (`FBOP==0 && FBON!=0`) C seeds the
-    /// turn-on state from the `OUTL` output link's *actual current
-    /// value* via `dbGetLink(&pepid->outl, DBR_DOUBLE, ...)`, guarded by
-    /// `outl.type != CONSTANT`. The seeded field differs by FMOD:
-    ///
-    ///   - PID (`fmod==0`), C `devEpidSoft.c:155`:
-    ///     `dbGetLink(&pepid->outl, DBR_DOUBLE, &i, ...)` — the OUTL
-    ///     readback lands in the integral term `I`.
-    ///   - MaxMin (`fmod==1`), C `devEpidSoft.c:181` /
-    ///     `devEpidSoftCallback.c:217`:
-    ///     `dbGetLink(&pepid->outl, DBR_DOUBLE, &oval, ...)` — the OUTL
-    ///     readback lands in the output value `OVAL`.
-    ///
-    /// The Rust framework's `GetLink` pre-process action performs
-    /// exactly that synchronous read of the DB link's target value, but it
-    /// can only run BEFORE `process()` / `do_pid`, whereas C reads OUTL
-    /// *after* the `dt < MDT` gate (`devEpidSoft.c:125`) and the record's
-    /// UDF gate (`epidRecord.c:195`). So the read does NOT land in `.I` /
-    /// `.OVAL` here — it lands in `EpidRecord::outl_seed`, and `do_pid`
-    /// consumes it at C's line. A cycle that C would have gated leaves the
-    /// staged value unconsumed: no field write, no monitor, and FBOP stays
-    /// 0 so the next ungated cycle re-reads and seeds for real.
-    ///
-    /// `FBOP` still holds the *previous* cycle's `FBON` at this point
-    /// (it is committed at the end of `do_pid`), so the edge is
-    /// detectable here. The action is emitted only for a non-CONSTANT
-    /// `OUTL` link, mirroring C's `outl.type != CONSTANT` guard — for a
-    /// CONSTANT/empty `OUTL` nothing is staged and the seeded field keeps
-    /// its prior value.
+    /// The read processes a `PP` target and inherits its `MS` severity, so it
+    /// is asked for only on a pass that comes to C's line: past the UDF gate
+    /// (`epidRecord.c:195`), the TRIG and INP returns (`devEpidSoft.c:110-116`)
+    /// and `dt < mdt` (`:125`). `devEpidFast.c` has no such line.
     fn pre_process_actions(&mut self) -> ProcessActions {
-        // The staged readback is per-cycle: whatever a previous cycle left
-        // behind must not be mistaken for this cycle's OUTL value.
         self.outl_seed = None;
-        let edge = self.fbon != 0 && self.fbop == 0;
-        if edge && !parse_output_link_v2(&self.outl).is_constant_type() {
-            return ProcessActions::from(vec![ProcessAction::GetLink { link_field: "OUTL" }]);
+        self.pid_now = None;
+        let edge = self.fbon != 0 && self.fbop == 0 && matches!(self.fmod, 0 | 1);
+        if !edge
+            || self.soft.is_none()
+            || self.course != Some(Course::Run)
+            || parse_link_v2(&self.inp).is_constant_type()
+            || parse_output_link_v2(&self.outl).is_constant_type()
+        {
+            return ProcessActions::new();
         }
-        ProcessActions::new()
+        let now = Instant::now();
+        self.pid_now = Some(now);
+        if self.dt_at(now) < self.mdt {
+            return ProcessActions::new();
+        }
+        ProcessActions::from(vec![ProcessAction::GetLink { link_field: "OUTL" }])
     }
 
     fn process(&mut self) -> CaResult<ProcessOutcome> {
@@ -770,8 +754,7 @@ impl Record for EpidRecord {
     fn set_process_context(&mut self, ctx: &ProcessContext) {
         self.udf = ctx.udf;
         self.udfs = ctx.udfs;
-        self.async_callback =
-            ctx.soft == Some(epics_base_rs::server::device_support::SoftDtyp::Async);
+        self.soft = ctx.soft;
     }
 
     /// C `devEpidSoftCallback.c:120-132` — the DB-type TRIG readback
@@ -987,11 +970,12 @@ impl Record for EpidRecord {
         matches!(self.course, Some(c) if c != Course::Run).then_some(&[])
     }
 
-    fn set_resolved_input_links(&mut self, resolved: ResolvedInputLinks<'_>) {
-        if self.course == Some(Course::Run)
-            && !resolved.contains("INP")
-            && !parse_link_v2(&self.inp).is_constant_type()
-        {
+    fn input_fetch_policy(&self) -> InputFetchPolicy {
+        InputFetchPolicy::AbortOnFirstFailure
+    }
+
+    fn set_fetch_gate_failed(&mut self, failed: bool) {
+        if failed && self.course == Some(Course::Run) {
             self.course = Some(Course::InpFailed);
         }
     }

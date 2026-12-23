@@ -18,6 +18,7 @@ mod epid_link_failure_raises_link_alarm;
 mod epid_links_read_every_field_type;
 mod epid_monitor_posts_against_its_own_copies;
 mod epid_nan_val_deadband;
+mod epid_reads_outl_back_where_do_pid_does;
 mod epid_rset_metadata;
 mod epid_secondary_monitor_mask;
 mod epid_tests;

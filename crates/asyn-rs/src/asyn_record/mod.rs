@@ -15052,12 +15052,12 @@ A.OEOS
         fire_interrupt(
             &rt,
             0,
-            ParamValue::UInt32Digital(0x03),
+            ParamValue::UInt32Digital(0xF3),
             RegIface::UInt32Digital,
             0x03,
         );
         rec.process().unwrap();
-        assert_eq!(rec.ui32inp, 0x03);
+        assert_eq!(rec.ui32inp, 0x03, "the bits UI32MASK selects, as a read");
     }
 
     /// R11-46. C `registerInterrupts` refuses the interface the port does not

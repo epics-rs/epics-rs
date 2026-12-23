@@ -88,8 +88,10 @@ impl IoIntrSample {
     /// ([`InterruptFilter::iface`]) already restricts typed fires. A driver that
     /// fires an *untyped* value (`call_param_callbacks`) reaches every
     /// subscriber, so the payload is still matched against IFACE here and a
-    /// mismatch is dropped, exactly as C's per-interface lists drop it.
-    fn from_value(iface: InterfaceType, value: &ParamValue) -> Option<Self> {
+    /// mismatch is dropped, exactly as C's per-interface lists drop it. A
+    /// UInt32 is masked as the C driver masks it for each subscriber
+    /// (asynPortDriver.cpp:729).
+    fn from_value(iface: InterfaceType, ui32mask: u32, value: &ParamValue) -> Option<Self> {
         match (iface, value) {
             // C `epicsStrSnPrintEscaped(pasynRec->tinp, sizeof(pasynRec->tinp),
             // ...)` (:725) — the same escaping, under the same 40-byte TINP
@@ -98,7 +100,9 @@ impl IoIntrSample {
                 crate::escape::escaped_from_raw(s, super::TINP_SIZE),
             )),
             (InterfaceType::Int32, ParamValue::Int32(v)) => Some(Self::Int32(*v)),
-            (InterfaceType::UInt32Digital, ParamValue::UInt32Digital(v)) => Some(Self::UInt32(*v)),
+            (InterfaceType::UInt32Digital, ParamValue::UInt32Digital(v)) => {
+                Some(Self::UInt32(v & ui32mask))
+            }
             (InterfaceType::Float64, ParamValue::Float64(v)) => Some(Self::Float64(*v)),
             _ => None,
         }
@@ -424,7 +428,9 @@ impl IoIntrScan {
             iface: Some(binding.iface.registry_type()),
         };
 
-        let iface = binding.iface;
+        let IoIntrBinding {
+            iface, ui32mask, ..
+        } = binding;
         let slot = self.slot.clone();
         let port = binding.handle.interrupts();
         let gate = RecordGate::new(port.clone(), self.gate.get().cloned());
@@ -432,7 +438,7 @@ impl IoIntrScan {
             if !gate.open() {
                 return;
             }
-            if let Some(sample) = IoIntrSample::from_value(iface, &iv.value) {
+            if let Some(sample) = IoIntrSample::from_value(iface, ui32mask, &iv.value) {
                 slot.land(sample);
             }
         });

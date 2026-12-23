@@ -7,7 +7,8 @@
 //! (motordevCom.cc:217-258), devMotorSim by `#C card S signal @drvet`
 //! through the `motor_interface.h` driver its parm names (devMotorSim.c:
 //! 131-200). A record whose axis is missing still loads and fails at init
-//! as those do.
+//! as those do. `devMotorSoft` has no axis: its OUT, STOO, DINP, RDBL and
+//! RINP are links.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -26,6 +27,7 @@ use crate::controller_port::{ControllerParams, WriteHook};
 use crate::device_support::{AxisSlot, MotorAxis, MotorDeviceSupport};
 use crate::poll_loop::MissingAxis;
 use crate::poll_loop::SharedControllerPoll;
+use crate::soft_device::SoftMotor;
 use crate::trace::{MotorTrace, TraceUser};
 
 /// `device(motor,INST_IO,devMotorAsyn,"asynMotor")` (motorSupport.dbd:8).
@@ -36,8 +38,21 @@ pub static DEV_MOTOR_ASYN: DevSup = DevSup {
     dset: MOTOR_DSET,
 };
 
+/// The motor record's `device()` lines; a motor without a DTYP has the first.
+static MOTOR_ROWS: [DevSup; 2] = [
+    DEV_MOTOR_ASYN,
+    // devSoftMotor.dbd
+    DevSup {
+        name: "devMotorSoft",
+        choice: SoftMotor::DTYP,
+        link_type: DbLinkType::Constant,
+        dset: MOTOR_DSET,
+    },
+];
+
 /// `struct motor_dset`: 8 slots, `report` and `get_ioint_info` NULL in
-/// `devMotorAsyn` (devMotorAsyn.c:83-95) and in every model-1 dset.
+/// `devMotorAsyn` (devMotorAsyn.c:83-95), `devMotorSoft` and every model-1
+/// dset.
 const MOTOR_DSET: Dset = Dset::new(8, &[2, 4, 5, 6, 7], false).with_init(motor_init);
 
 /// devMotorAsyn's `init(after)`, `dbScanLockOK = (after!=0)`
@@ -49,7 +64,7 @@ fn motor_init(_after: bool) {}
 /// `register_dynamic_device_support`; model-1 rows are added by their
 /// drivers through [`register_model1_device`].
 pub fn devices() -> [(&'static str, &'static [DevSup]); 1] {
-    [("motor", std::slice::from_ref(&DEV_MOTOR_ASYN))]
+    [("motor", &MOTOR_ROWS)]
 }
 
 /// A model-1 driver's `device(motor,VME_IO,<dset>,"<choice>")` line, e.g.
@@ -469,12 +484,16 @@ fn init_axis_params(handle: &PortHandle, addr: i32) {
 }
 
 /// The motor DTYPs' device support: `asynMotor` and every registered model-1
-/// choice, each bound to the axis its record's OUT names.
+/// choice, each bound to the axis its record's OUT names, and `Soft Channel`,
+/// bound to its record's links.
 pub fn device_support_factory()
 -> impl Fn(&DeviceSupportContext) -> Option<Box<dyn DeviceSupport>> + Send + Sync + 'static {
     |ctx: &DeviceSupportContext| {
         if ctx.record_type != "motor" {
             return None;
+        }
+        if ctx.dtyp == SoftMotor::DTYP {
+            return Some(Box::new(SoftMotor::new()));
         }
         let interface = lock(interface_choices()).get(ctx.dtyp).copied();
         let (dtyp, disables_ntm, bound) = if ctx.dtyp == DEV_MOTOR_ASYN.choice {

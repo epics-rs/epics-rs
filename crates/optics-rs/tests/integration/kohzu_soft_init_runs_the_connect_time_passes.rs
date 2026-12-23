@@ -16,7 +16,6 @@ use epics_base_rs::server::database::PvDatabase;
 use epics_base_rs::server::database::db_access::DbSubscription;
 use epics_base_rs::server::ioc_builder::IocBuilder;
 use epics_base_rs::server::recgbl::EventMask;
-use epics_base_rs::server::record::{DbLinkType, DevSup, Dset, register_device_row};
 use epics_base_rs::server::records::busy::BusyRecord;
 use epics_base_rs::server::scan::ScanOwner;
 use epics_base_rs::types::EpicsValue;
@@ -33,9 +32,9 @@ const SEQ_MACROS: &str = "P=K:,MONO=m:,M_THETA=th,M_Y=y,M_Z=z";
 const RAD_CONV: f64 = 57.2958;
 // kohzuSeq_soft.db has no SpeedCtrl record for the one kohzuCtl_soft assigns.
 const MOTORS: &str = r#"
-record(motor, "K:th") { field(HLM, "90") field(LLM, "-10") }
-record(motor, "K:y") { field(HLM, "250") field(LLM, "-250") }
-record(motor, "K:z") { field(HLM, "250") field(LLM, "-250") }
+record(motor, "K:th") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHLM, "90") field(DLLM, "-10") }
+record(motor, "K:y") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHLM, "250") field(DLLM, "-250") }
+record(motor, "K:z") { field(DTYP, "Soft Channel") field(MRES, "1e-5") field(DHLM, "250") field(DLLM, "-250") }
 record(bo, "K:m:SpeedCtrl") {}
 record(ao, "K:np") { field(OUT, "K:m:Moving.VAL NPP") }
 "#;
@@ -73,18 +72,13 @@ async fn boot_with(rbv: [f64; 3], presets: &[(&str, f64)]) -> Kohzu {
     .into_iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    // devSoftMotor.dbd's line, which kohzuSeq_soft.db's motors name. The port
-    // has no devMotorSoft, so these motors have no device support.
-    static SOFT_MOTOR: DevSup = DevSup {
-        name: "devMotorSoft",
-        choice: "Soft Channel",
-        link_type: DbLinkType::Constant,
-        dset: Dset::new(8, &[2, 4, 5, 6, 7], false),
-    };
-    register_device_row("motor", &SOFT_MOTOR);
     let ioc = IocBuilder::new()
         .register_record_type("busy", || Box::new(BusyRecord::default()))
         .register_record_type("motor", || Box::new(motor_rs::MotorRecord::new()))
+        .register_dynamic_device_support(
+            &motor_rs::devices::devices(),
+            motor_rs::devices::device_support_factory(),
+        )
         .db_string(MOTORS, &macros)
         .unwrap()
         .db_file(KOHZU_DB, &macros)
@@ -238,7 +232,6 @@ async fn a_readback_inside_the_limits_stands_after_the_connect_time_passes() {
 /// Below thetaLo the readback pass clamps the setpoints to 1 deg and Z
 /// exceeds its limit; in manual mode nothing is rolled back.
 #[epics_base_rs::epics_test]
-#[ignore = "needs devMotorSoft (devSoft.cc), reviewer6"]
 async fn a_readback_below_theta_lo_keeps_the_clamped_setpoints_in_manual_mode() {
     if own_process::rerun_with_env::<&str>(&[]) {
         return;

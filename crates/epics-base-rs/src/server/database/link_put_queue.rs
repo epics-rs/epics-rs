@@ -271,14 +271,15 @@ struct InFlight {
     holds: bool,
 }
 
-/// The order `dbCaTask` issues in. A put takes its place as the owner takes
-/// it off the ready deque and is issued at the front of the line, so puts
-/// leave as they were staged on whatever threads they run.
+/// The order puts are issued in: `dbCaTask`'s for `ca` links, and of its own
+/// for pvxs's, whose `pvaPutValueX` no dbCa target holds up. A put takes its
+/// place as the owner takes it off the ready deque and is issued at the front
+/// of the line, so puts leave as they were staged on whatever threads they
+/// run.
 #[derive(Default)]
 struct IssueLine {
-    /// The number of the first place.
-    front: u64,
-    places: VecDeque<Place>,
+    /// Each with its put's number, which rises.
+    places: VecDeque<(u64, Place)>,
 }
 
 enum Place {
@@ -290,52 +291,54 @@ enum Place {
 
 /// A put's place in the line, given up when dropped. Never waited for on a
 /// thread that holds a lock set: the put at the front takes its target's.
-pub(super) struct PutTurn {
+struct PutTurn {
     line: Arc<parking_lot::Mutex<IssueLine>>,
     number: u64,
 }
 
 impl PutTurn {
-    /// The place behind every other.
-    fn last(line: &Arc<parking_lot::Mutex<IssueLine>>) -> Self {
-        let mut ahead = line.lock();
-        let number = ahead.front + ahead.places.len() as u64;
-        ahead.places.push_back(Place::Waiting(None));
+    /// The place behind every other, for a put later than theirs.
+    fn last(line: &Arc<parking_lot::Mutex<IssueLine>>, number: u64) -> Self {
+        line.lock().places.push_back((number, Place::Waiting(None)));
         Self {
             line: line.clone(),
             number,
         }
     }
 
+    fn place_in<'a>(&self, line: &'a mut IssueLine) -> Option<(usize, &'a mut Place)> {
+        let at = line
+            .places
+            .binary_search_by_key(&self.number, |(number, _)| *number)
+            .ok()?;
+        Some((at, &mut line.places[at].1))
+    }
+
     /// Every put staged before this one is issued.
     async fn reached(&self) {
-        std::future::poll_fn(|cx| {
-            let mut line = self.line.lock();
-            match self.number.checked_sub(line.front) {
-                None | Some(0) => std::task::Poll::Ready(()),
-                Some(at) => {
-                    line.places[at as usize] = Place::Waiting(Some(cx.waker().clone()));
-                    std::task::Poll::Pending
-                }
+        std::future::poll_fn(|cx| match self.place_in(&mut self.line.lock()) {
+            None | Some((0, _)) => std::task::Poll::Ready(()),
+            Some((_, place)) => {
+                *place = Place::Waiting(Some(cx.waker().clone()));
+                std::task::Poll::Pending
             }
         })
         .await
     }
 
     /// The put is issued: the next may be.
-    pub(super) fn pass(&self) {
+    fn pass(&self) {
         let next = {
             let mut line = self.line.lock();
-            let Some(at) = self.number.checked_sub(line.front) else {
+            let Some((_, place)) = self.place_in(&mut line) else {
                 return;
             };
-            line.places[at as usize] = Place::Passed;
-            while let Some(Place::Passed) = line.places.front() {
+            *place = Place::Passed;
+            while let Some((_, Place::Passed)) = line.places.front() {
                 line.places.pop_front();
-                line.front += 1;
             }
             match line.places.front_mut() {
-                Some(Place::Waiting(waker)) => waker.take(),
+                Some((_, Place::Waiting(waker))) => waker.take(),
                 _ => None,
             }
         };
@@ -381,6 +384,8 @@ struct QueueInner {
     /// it, or its turn came while it was `held`: exactly one of these.
     links: HashMap<LinkKey, StagedPut>,
     ready: VecDeque<LinkKey>,
+    /// How many puts were given a turn: the last one's number.
+    turns: u64,
     /// Puts whose turn came and that are not finished, by
     /// [`PutTurn::number`].
     in_flight: HashMap<u64, InFlight>,
@@ -455,7 +460,8 @@ struct Owner {
 /// The queue itself. Lives in `PvDatabaseInner`; one owner task drains it.
 pub(crate) struct LinkPutQueue {
     inner: parking_lot::Mutex<QueueInner>,
-    line: Arc<parking_lot::Mutex<IssueLine>>,
+    ca_line: Arc<parking_lot::Mutex<IssueLine>>,
+    pva_line: Arc<parking_lot::Mutex<IssueLine>>,
     /// Wakes the owner when a link becomes `Queued`. The owner holds its own
     /// handle, so it can park on the signal without holding the queue itself
     /// alive — the queue must be free to drop when the database does.
@@ -492,7 +498,8 @@ impl Default for LinkPutQueue {
         let work = WorkSignal::default();
         Self {
             inner: parking_lot::Mutex::new(QueueInner::default()),
-            line: Arc::default(),
+            ca_line: Arc::default(),
+            pva_line: Arc::default(),
             cp_ready: Arc::new(CpReady {
                 slots: parking_lot::Mutex::new(VecDeque::new()),
                 work: work.clone(),
@@ -633,7 +640,13 @@ impl LinkPutQueue {
     fn take_ready(&self) -> Option<(LinkKey, PutTurn)> {
         let mut inner = self.inner.lock();
         let key = inner.ready.pop_front()?;
-        Some((key, PutTurn::last(&self.line)))
+        let line = match key.channel.scheme {
+            "ca" => &self.ca_line,
+            _ => &self.pva_line,
+        };
+        inner.turns += 1;
+        let turn = PutTurn::last(line, inner.turns);
+        Some((key, turn))
     }
 
     /// The link's put reached `turn`: what it is, its value still on the link.
@@ -1078,8 +1091,10 @@ impl HeldValue for LinkPutQueue {
 /// Per dequeued link it resolves the lset and spawns the write, to be issued
 /// in its [`PutTurn`]. C issues on the task itself, because `ca_array_put`
 /// only queues into libca's send buffer; ours spawns because
-/// `LinkSet::put_value` for pva is a full PUT round trip and a local put
-/// processes its target, and neither must stall the writes staged behind it.
+/// `LinkSet::put_value` for pva is a full PUT round trip, which must not
+/// stall the writes staged behind it, and a local put processes its target,
+/// which holds up the puts behind it (`dbChannel_put` returns from the
+/// target's `dbProcess`) and not this loop.
 async fn owner_loop(
     queue: Weak<LinkPutQueue>,
     work: WorkSignal,
@@ -1149,7 +1164,6 @@ async fn owner_loop(
                     for (key, turn) in q.ready_puts() {
                         let Some(inner) = db.upgrade() else { return };
                         let lset = resolve_lset(&inner, key.channel.scheme);
-                        let ca_links = inner.ca_links.clone();
                         let holder = key
                             .link
                             .rec
@@ -1172,7 +1186,7 @@ async fn owner_loop(
                                 },
                             };
                             let holder = holder.as_ref().map(|name| name.as_bytes());
-                            let put = run_put(lset.as_ref(), &ca_links, &key, holder, value, &turn);
+                            let put = run_put(lset.as_ref(), &key, holder, value);
                             tokio::pin!(put);
                             // An lset issues on the first poll.
                             let issued = std::future::poll_fn(|cx| {
@@ -1414,21 +1428,13 @@ fn refuse_for_want_of_a_reactor(key: &LinkKey) -> Written {
 /// The lset reports its own failure, as dbCa and pvxs each do.
 async fn run_put(
     lset: Option<&DynLinkSet>,
-    ca_links: &super::ca_link::CaLinks,
     key: &LinkKey,
     holder: Option<&[u8]>,
     value: StagedValue,
-    turn: &PutTurn,
 ) -> Written {
     let link = key.channel.link_ref();
     let (done, result) = match lset {
-        Some(_) if key.channel.scheme == "ca" => {
-            ca_links.put_in_turn(link, holder, value, Some(turn)).await
-        }
-        Some(lset) => match value.take_to_wait() {
-            Ok((value, op)) => lset.put_value_done(link, holder, value, op).await,
-            Err(removed) => removed,
-        },
+        Some(lset) => lset.put_staged(link, holder, value).await,
         None => (
             LinkPutDone::Callback,
             Err(format!(
@@ -1988,6 +1994,28 @@ mod tests {
         assert!(!reached(&late), "a turn passes once");
         drop(d);
         assert!(reached(&late));
+    }
+
+    /// Boundary: puts through pvxs's links go in their own order, whatever
+    /// `dbCaTask` waits for.
+    #[test]
+    fn a_pva_puts_turn_comes_beside_a_ca_puts() {
+        let q = LinkPutQueue::default();
+        let pva = |name| LinkKey {
+            channel: Channel::new("pva", str::as_bytes(name), &latch(name)),
+            ..key(name)
+        };
+        put(&q, "A", 1);
+        for name in ["P", "Q"] {
+            q.stage_put(pva(name), EpicsValue::Long(1), PutWaiter::None);
+        }
+        put(&q, "B", 1);
+        let [a, p, next_p, b] = std::array::from_fn(|_| q.take_ready().expect("ready").1);
+        assert!(reached(&p) && !reached(&next_p) && !reached(&b));
+        p.pass();
+        assert!(reached(&next_p) && !reached(&b));
+        a.pass();
+        assert!(reached(&b));
     }
 
     /// Boundary: a task whose turn has not come is woken by the put before

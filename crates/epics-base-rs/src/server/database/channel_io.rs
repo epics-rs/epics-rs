@@ -11,7 +11,7 @@
 use std::sync::Arc;
 
 use crate::server::database::dbr_delivery::prepare_read;
-use crate::server::database::field_io::{PutAt, PutSplit};
+use crate::server::database::field_io::PutAt;
 use crate::server::database::filters::channel::db_channel_create_at;
 use crate::server::database::filters::{ChannelCreateError, ChannelName, FilterChain};
 use crate::server::database::{PvDatabase, PvEntry};
@@ -596,6 +596,7 @@ pub async fn put(
             }
         }
         ChannelTarget::RecordField { record, field } => {
+            let at = PutAt::Cell(record);
             let value = match write {
                 PvWrite::Value(value) => value,
                 // `dbPut` dispatches on the request type (`dbAccess.c:1333-1336`)
@@ -610,47 +611,34 @@ pub async fn put(
                         .map(|()| PutStarted::Started(ProcessCompletion::Sync))?);
                 }
             };
-            put_record(db, record, field, long_string_mode, value, notify, || ())
-                .map(PutStarted::Started)
+            // A `$` channel puts by its `$` name, which the database
+            // resolves to C's DBR_CHAR address of the field.
+            let dollar;
+            let field: &str = match long_string_mode {
+                LongStringMode::DollarChar { .. } => {
+                    dollar = format!("{field}$");
+                    &dollar
+                }
+                _ => field,
+            };
+            if notify {
+                db.put_notify_at(at, field, value).map(PutStarted::Started)
+            } else {
+                // C `write_action` (`rsrv/camessage.c:781-789`)
+                // routes CA_PROTO_WRITE through `dbPutField` —
+                // no putNotify is ever built. Parking a wait-set
+                // whose receiver this fire-and-forget arm drops
+                // would occupy the record's notify slot until
+                // any async processing it starts settles (a
+                // motor's whole motion), failing every
+                // legitimate WRITE_NOTIFY on the record with
+                // ECA_PUTCBINPROG in the meantime.
+                Ok(db
+                    .put_no_notify_at(at, field, value, 0)
+                    .map(|()| PutStarted::Started(ProcessCompletion::Sync))?)
+            }
         }
     }
-}
-
-/// [`put`] of a value to `record`.`field`; `gated` runs once the put's gate
-/// (`dbScanLock`, or `dbPutFieldLink`'s) is held.
-pub(super) fn put_record(
-    db: &PvDatabase,
-    record: &Arc<RecordCell>,
-    field: &str,
-    long_string_mode: LongStringMode,
-    value: EpicsValue,
-    notify: bool,
-    gated: impl FnOnce(),
-) -> Result<ProcessCompletion, PutRefused> {
-    // A `$` channel puts by its `$` name, which the database
-    // resolves to C's DBR_CHAR address of the field.
-    let dollar;
-    let field: &str = match long_string_mode {
-        LongStringMode::DollarChar { .. } => {
-            dollar = format!("{field}$");
-            &dollar
-        }
-        _ => field,
-    };
-    let held = db.lock_for_put_at(PutAt::Cell(record), field, &value);
-    gated();
-    if notify {
-        return db.put_record_field_notify_already_locked(held, value);
-    }
-    // C `write_action` (`rsrv/camessage.c:781-789`) routes CA_PROTO_WRITE
-    // through `dbPutField` — no putNotify is ever built. Parking a wait-set
-    // whose receiver this fire-and-forget arm drops would occupy the
-    // record's notify slot until any async processing it starts settles (a
-    // motor's whole motion), failing every legitimate WRITE_NOTIFY on the
-    // record with ECA_PUTCBINPROG in the meantime.
-    let origin = crate::server::record::ambient_write_origin_scope(0);
-    db.put_no_notify_under(held, origin, value, PutSplit::DbPutField)?;
-    Ok(ProcessCompletion::Sync)
 }
 
 /// A `DBR_PUT_ACKT`/`DBR_PUT_ACKS` put down a channel to `record`.`field`,

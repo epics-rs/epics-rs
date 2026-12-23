@@ -176,12 +176,15 @@ async fn until(what: &str, mut holds: impl FnMut() -> bool) {
     }
 }
 
-/// An IOC with a record `<name>_` for each target, every link open.
+/// An IOC with a record `<name>_` for each target, every link open, and
+/// `LOCAL_`, whose target `LOCAL` waits 10 s as it processes.
 async fn ioc_of(servers: &[&Server], targets: &[String]) -> Arc<PvDatabase> {
     own_process::assert_alone("an IOC");
     let mut records = format!(
         "record(aao, \"{FILL}_\") {{ field(NELM, \"{ELEMENTS}\") field(FTVL, \"DOUBLE\") \
-         field(OUT, \"{FILL} CA\") }}\n"
+         field(OUT, \"{FILL} CA\") }}\n\
+         record(calcout, \"LOCAL\") {{ field(ODLY, \"10\") }}\n\
+         record(ao, \"LOCAL_\") {{ field(OUT, \"LOCAL.PROC CA\") }}\n"
     );
     for name in targets {
         records += &format!("record(ao, \"{name}_\") {{ field(OUT, \"{name} CA\") }}\n");
@@ -386,6 +389,26 @@ fn a_full_circuit_holds_up_no_put_to_another_server() {
             read,
             sent.map(|(name, value)| (name.to_string(), false, value))
         );
+    });
+}
+
+/// Local and remote puts are issued in one line, which a target that waits
+/// for its device does not hold.
+#[test]
+fn an_asynchronous_local_target_holds_up_no_put_to_a_server() {
+    let Some([port]) =
+        named_port::rerun_holding_ports([named_port::HeldPort::tcp], own_process::ca_name_servers)
+    else {
+        return;
+    };
+    on_the_runtime_of_an_ioc(async {
+        let server = Server::start(port, false);
+        let db = ioc_of(&[&server], &["SP".to_string()]).await;
+        put(&db, "LOCAL", EpicsValue::Double(1.0)).await;
+        put(&db, "SP", EpicsValue::Double(2.0)).await;
+        server.reads(&[("SP", 2.0)]).await;
+        let waits = db.get_pv("LOCAL.PACT").unwrap();
+        assert_eq!(waits.to_f64(), Some(1.0), "LOCAL waits as SP is put");
     });
 }
 

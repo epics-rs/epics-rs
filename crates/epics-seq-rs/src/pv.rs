@@ -970,7 +970,7 @@ fn subscribe_refused(shared: &Shared, monid: u64, e: &str) {
 /// The `count` elements `ca_array_put(typeToCA(type), ...)` sends of
 /// `value`: the variable's bits as `type`, so an unsigned short 0xffff goes
 /// as DBR_SHORT -1, and a char as the unsigned byte `dbChannel_put` stores.
-fn put_value(mut value: EpicsValue, ty: PvType, count: u32) -> EpicsValue {
+pub(crate) fn put_value(mut value: EpicsValue, ty: PvType, count: u32) -> EpicsValue {
     value.truncate(count as usize);
     let dbr = DbFieldType::from_u16(type_to_ca(ty)).expect("a simple pv type");
     value.into_type(dbr.wire_carrier())

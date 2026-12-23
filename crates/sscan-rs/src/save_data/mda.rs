@@ -161,7 +161,12 @@ pub struct Scan {
     pub scan_dim: i16,
     pub fname: String,
     pub ffname: String,
+    /// This run is the outermost of its file.
     pub first_scan: bool,
+    /// This run has its place in `ffname`.
+    pub in_file: bool,
+    /// The running scan whose file the next run joins.
+    pub outer: Option<usize>,
     /// The inner scan, an index into the scan list.
     pub nxt: Option<usize>,
     pub saved_seek_pos: i64,
@@ -195,6 +200,8 @@ impl Scan {
             fname: String::new(),
             ffname: String::new(),
             first_scan: true,
+            in_file: false,
+            outer: None,
             nxt: None,
             saved_seek_pos: 0,
             offset: 0,
@@ -217,6 +224,47 @@ impl Scan {
             det: vec![Detector::default(); SCAN_NBD],
             trg: Default::default(),
         }
+    }
+}
+
+/// Scan `i` starts: a run in the file of the scan around it, or the outermost
+/// of a file of its own, which the caller then names.
+pub fn begin(scans: &mut [Scan], i: usize) {
+    leave_file(scans, i);
+    scans[i].first_scan = scans[i].outer.is_none();
+    if let Some(o) = scans[i].outer {
+        scans[i].scan_dim = scans[o].scan_dim - 1;
+        scans[i].fname = scans[o].fname.clone();
+        scans[i].ffname = scans[o].ffname.clone();
+        return;
+    }
+    // scan_getDim and reset_old_npts
+    let mut dim = 0;
+    let mut cur = Some(i);
+    while let Some(c) = cur {
+        dim += 1;
+        scans[c].old_npts = -1;
+        cur = scans[c].nxt;
+    }
+    scans[i].scan_dim = dim;
+}
+
+/// Scan `i` has its place in its file, where the runs of its inner scan join it.
+pub fn enter_file(scans: &mut [Scan], i: usize) {
+    scans[i].in_file = true;
+    if scans[i].scan_dim > 1
+        && let Some(n) = scans[i].nxt
+    {
+        scans[n].outer = Some(i);
+    }
+}
+
+/// Scan `i` is over, or starts anew: nothing more of it, nor of its inner
+/// scan's next runs, goes to its file.
+pub fn leave_file(scans: &mut [Scan], i: usize) {
+    scans[i].in_file = false;
+    for s in scans.iter_mut().filter(|s| s.outer == Some(i)) {
+        s.outer = None;
     }
 }
 
@@ -1141,29 +1189,10 @@ mod tests {
     }
 
     fn start(scans: &mut [Scan], i: usize, retry: Retry, env: &mut TestEnv) {
+        begin(scans, i);
         count(&mut scans[i]);
         scans[i].cpt = 0;
-        if scans[i].first_scan {
-            let mut dim = 0;
-            let mut cur = Some(i);
-            while let Some(c) = cur {
-                dim += 1;
-                scans[c].old_npts = -1;
-                cur = scans[c].nxt;
-            }
-            scans[i].scan_dim = dim;
-        }
-        if let Some(n) = scans[i].nxt {
-            let (dim, fname, ffname) = (
-                scans[i].scan_dim,
-                scans[i].fname.clone(),
-                scans[i].ffname.clone(),
-            );
-            scans[n].first_scan = false;
-            scans[n].scan_dim = dim - 1;
-            scans[n].fname = fname;
-            scans[n].ffname = ffname;
-        }
+        enter_file(scans, i);
         scans[i].saved_seek_pos = 0;
         if retry == Retry::AfterFailedClose {
             fail_the_close(env, |env| {
@@ -1192,13 +1221,7 @@ mod tests {
         if retry != Retry::No {
             assert!(write_scan_rec_completed(&mut scans[i], true, env, |_| true));
         }
-        if scans[i].first_scan {
-            let mut cur = scans[i].nxt;
-            while let Some(c) = cur {
-                scans[c].first_scan = true;
-                cur = scans[c].nxt;
-            }
-        }
+        leave_file(scans, i);
     }
 
     /// The 1D scan of `mda.c`: a readback-only positioner, a trigger, a
@@ -1304,6 +1327,34 @@ mod tests {
         let retry = Retry::AfterFailedClose;
         let (_, retried) = scan_2d(retry, retry, retry);
         assert!(retried == untroubled);
+    }
+
+    /// The ranks in a file are those of its outermost scan's start: a scan
+    /// linked later has a file of its own, one no longer linked keeps its place.
+    #[test]
+    fn a_link_made_in_mid_run_joins_no_file() {
+        let mut scans: Vec<Scan> = ["a", "b", "c"].map(|n| new_scan(n, 2)).into();
+        scans[0].nxt = Some(1);
+        begin(&mut scans, 0);
+        enter_file(&mut scans, 0);
+
+        scans[1].nxt = Some(2);
+        begin(&mut scans, 1);
+        enter_file(&mut scans, 1);
+        begin(&mut scans, 2);
+        leave_file(&mut scans, 1);
+        assert_eq!(scans[2].outer, None);
+        assert!(scans[2].first_scan && !scans[1].first_scan);
+
+        (scans[0].nxt, scans[1].nxt) = (Some(2), None);
+        begin(&mut scans, 2);
+        begin(&mut scans, 1);
+        assert!(scans[2].first_scan && !scans[1].first_scan);
+
+        // Its outer scan starts anew, with no end seen.
+        begin(&mut scans, 0);
+        begin(&mut scans, 1);
+        assert!(scans[1].first_scan);
     }
 
     /// The point's write has no retry; its end says no more than it did.

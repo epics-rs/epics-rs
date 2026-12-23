@@ -560,6 +560,42 @@ struct Task {
     subs: Vec<Monitor>,
 }
 
+impl Task {
+    fn new(ca: Ca, req_file: String, req_macros: String) -> Task {
+        Task {
+            ca,
+            req_file,
+            req_macros,
+            scans: Vec::new(),
+            chans: Vec::new(),
+            extra: Vec::new(),
+            extra_chans: Vec::new(),
+            save_status: STATUS_INACTIVE,
+            save_status_ch: None,
+            message_ch: None,
+            filename_ch: None,
+            full_pathname_ch: None,
+            counter_ch: None,
+            file_subdir_ch: None,
+            curr_retries_ch: None,
+            total_retries_ch: None,
+            abandoned_writes_ch: None,
+            mounted: false,
+            server_pathname: String::new(),
+            server_subdir: 0,
+            local_subdir: String::new(),
+            real_time_1d: 1,
+            ioc_prefix: String::new(),
+            basename: String::new(),
+            nb_scan_running: 0,
+            curr_retries: 0,
+            total_retries: 0,
+            abandoned_writes: 0,
+            subs: Vec::new(),
+        }
+    }
+}
+
 /// `msg_queue` and `threadId` once `saveData_Init` ran.
 static TASK: OnceLock<mpsc::Sender<Msg>> = OnceLock::new();
 
@@ -656,37 +692,7 @@ fn save_data_task(
 ) {
     debug!(1, "Task saveDataTask running...\n");
     CPT_WAIT_TIME.store(0.1f64.to_bits(), Ordering::Relaxed);
-    let mut task = Task {
-        ca,
-        req_file,
-        req_macros,
-        scans: Vec::new(),
-        chans: Vec::new(),
-        extra: Vec::new(),
-        extra_chans: Vec::new(),
-        save_status: STATUS_INACTIVE,
-        save_status_ch: None,
-        message_ch: None,
-        filename_ch: None,
-        full_pathname_ch: None,
-        counter_ch: None,
-        file_subdir_ch: None,
-        curr_retries_ch: None,
-        total_retries_ch: None,
-        abandoned_writes_ch: None,
-        mounted: false,
-        server_pathname: String::new(),
-        server_subdir: 0,
-        local_subdir: String::new(),
-        real_time_1d: 1,
-        ioc_prefix: String::new(),
-        basename: String::new(),
-        nb_scan_running: 0,
-        curr_retries: 0,
-        total_retries: 0,
-        abandoned_writes: 0,
-        subs: Vec::new(),
-    };
+    let mut task = Task::new(ca, req_file, req_macros);
     if task.init().is_err() {
         epics_base_rs::stdout_println!("saveData: Unable to configure saveDataTask");
         let _ = done.send(());
@@ -1655,10 +1661,6 @@ impl Task {
 
     /// `dataMonitor`'s bookkeeping, done as the task takes the event.
     fn data_monitor(&mut self, scan: usize, val: i16) {
-        if let Some(n) = self.scans[scan].nxt {
-            self.scans[n].first_scan = false;
-            self.scans[n].scan_dim = self.scans[scan].scan_dim - 1;
-        }
         debug!(5, "dataMonitor({}): (DATA={val})\n", self.scans[scan].name);
         if self.scans[scan].data != -1 {
             if val == 1 {
@@ -1726,6 +1728,9 @@ impl Task {
             self.scans[scan].data = val;
             return;
         }
+        if val == 0 {
+            mda::begin(&mut self.scans, scan);
+        }
         if self.save_status == STATUS_INACTIVE || self.save_status == STATUS_ACTIVE_FS_ERROR {
             if val == 0 {
                 self.send_user_message("Scan not being saved !!!!!");
@@ -1743,6 +1748,7 @@ impl Task {
                     );
                     self.nb_scan_running = 0;
                 }
+                mda::leave_file(&mut self.scans, scan);
             }
             self.scans[scan].data = val;
             return;
@@ -1854,32 +1860,10 @@ impl Task {
             let s = &mut self.scans[scan];
             s.fname = fname;
             s.ffname = ffname;
-
-            // scan_getDim and reset_old_npts
-            let mut dim = 0;
-            let mut cur = Some(scan);
-            while let Some(c) = cur {
-                dim += 1;
-                self.scans[c].old_npts = -1;
-                cur = self.scans[c].nxt;
-            }
-            self.scans[scan].scan_dim = dim;
             self.get_extra_pvs();
         }
 
-        if let Some(n) = self.scans[scan].nxt {
-            let (dim, fname, ffname) = (
-                self.scans[scan].scan_dim,
-                self.scans[scan].fname.clone(),
-                self.scans[scan].ffname.clone(),
-            );
-            let inner = &mut self.scans[n];
-            inner.first_scan = false;
-            inner.scan_dim = dim - 1;
-            inner.fname = fname;
-            inner.ffname = ffname;
-        }
-
+        mda::enter_file(&mut self.scans, scan);
         let stamp = epics_time_to_strftime(STAMP_FORMAT, stamp);
         self.with_retries(scan, |t, retry| {
             let (scans, _, mut io) = t.io();
@@ -1895,21 +1879,17 @@ impl Task {
         {
             self.scans[scan].bcpt = v.value.to_f64().unwrap_or(0.0) as i64;
         }
-        self.with_retries(scan, |t, retry| {
-            let (scans, chans, mut io) = t.io();
-            let ca = io.ca;
-            let c = &chans[scan];
-            mda::write_scan_rec_completed(&mut scans[scan], retry, &mut io, |s| {
-                fetch_arrays(ca, c, s)
-            })
-        });
-        if self.scans[scan].first_scan {
-            let mut cur = self.scans[scan].nxt;
-            while let Some(c) = cur {
-                self.scans[c].first_scan = true;
-                cur = self.scans[c].nxt;
-            }
+        if self.scans[scan].in_file {
+            self.with_retries(scan, |t, retry| {
+                let (scans, chans, mut io) = t.io();
+                let ca = io.ca;
+                let c = &chans[scan];
+                mda::write_scan_rec_completed(&mut scans[scan], retry, &mut io, |s| {
+                    fetch_arrays(ca, c, s)
+                })
+            });
         }
+        mda::leave_file(&mut self.scans, scan);
         // hand shaking notify
         if self.chans[scan].hand_shake.is_some() {
             debug!(
@@ -1937,7 +1917,7 @@ impl Task {
         }
         self.scans[scan].cpt = val;
         let s = &self.scans[scan];
-        if s.data != 0 || s.cpt == 0 {
+        if !s.in_file || s.cpt == 0 {
             return;
         }
         debug!(
@@ -2992,5 +2972,177 @@ mod tests {
             ),
             "X's next value was queued"
         );
+    }
+
+    const STAMP: WallTime = WallTime::UNIX_EPOCH;
+
+    /// Run `drive` as the task thread, over an outer scan (0) that starts an
+    /// inner one (1), neither with a channel but what `drive` gives it.
+    async fn on_task_thread(drive: impl FnOnce(&mut Task) + Send + 'static) {
+        use epics_base_rs::runtime::sync::oneshot;
+        use epics_base_rs::server::ioc_builder::IocBuilder;
+
+        let (db, _) = IocBuilder::new()
+            .db_string("record(ao, \"X\") {}\n", &std::collections::HashMap::new())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let (tx, _queue) = mpsc::channel(1);
+        let ca = Ca {
+            ctx: db.ca_client(),
+            bridge: BlockingBridge::capture(),
+            tx,
+        };
+        let (done, ran) = oneshot::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _done = done;
+            let mut t = Task::new(ca, String::new(), String::new());
+            t.basename = "t_".into();
+            for name in ["outer", "inner"] {
+                let mut s = Scan::new(name);
+                s.data = 1;
+                s.mpts = 2;
+                s.npts = 2;
+                s.bcpt = 2;
+                s.det[0].dxnv = XXNV_OK;
+                s.det[0].dxda = Some(vec![0.0; 2]);
+                t.scans.push(s);
+                t.chans.push(ScanChans::new());
+            }
+            t.scans[0].trg[0].txsc = 0;
+            t.scans[0].trg[0].txpv_rec = "inner".into();
+            t.dispatch(Msg::Txcd {
+                scan: 0,
+                i: 0,
+                val: 1.0,
+            });
+            assert_eq!(t.scans[0].nxt, Some(1));
+            drive(&mut t);
+        });
+        let _ = timeout(fact_budget::FACT_BUDGET, ran)
+            .await
+            .expect("the task thread ends");
+        thread.join().expect("the task thread's checks hold");
+    }
+
+    impl Task {
+        fn directory(&mut self, dir: &std::path::Path) {
+            self.dispatch(Msg::FileSystem(dir.to_str().unwrap().into()));
+        }
+
+        fn data(&mut self, scan: usize, val: i16) {
+            let stamp = STAMP;
+            self.dispatch(Msg::Data { scan, stamp, val });
+        }
+
+        /// The points and the end of `scan`, each of its values `v`.
+        fn finish(&mut self, scan: usize, v: f32) {
+            for val in 1..=2 {
+                self.scans[scan].det[0].dxcv = v;
+                self.dispatch(Msg::Cpt { scan, val });
+            }
+            self.scans[scan].det[0].dxda = Some(vec![v; 2]);
+            self.data(scan, 1);
+        }
+
+        /// `scan` by itself, in scan number `counter` if a file is its own.
+        fn run(&mut self, scan: usize, counter: i64, v: f32) {
+            self.scans[scan].counter = counter;
+            self.data(scan, 0);
+            self.finish(scan, v);
+        }
+
+        fn run_2d(&mut self, counter: i64) {
+            self.scans[0].counter = counter;
+            self.data(0, 0);
+            self.run(1, counter, 1.0);
+            self.run(1, counter, 2.0);
+            self.finish(0, 3.0);
+        }
+    }
+
+    fn files(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        let read = std::fs::read_dir(dir).unwrap().map(|f| {
+            let f = f.unwrap();
+            let name = f.file_name().into_string().unwrap();
+            (name, std::fs::read(f.path()).unwrap())
+        });
+        read.collect()
+    }
+
+    /// A scan goes to the file of an outer one only while that one runs and
+    /// is saved.
+    #[epics_base_rs::epics_test]
+    async fn an_inner_scan_run_alone_has_a_file_of_its_own() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            let gone = dir.path().join("gone");
+
+            let alone = dir.path().join("alone");
+            std::fs::create_dir(&alone).unwrap();
+            t.directory(&alone);
+            t.run(1, 3, 5.0);
+            let alone = files(&alone);
+            assert_eq!(alone.keys().collect::<Vec<_>>(), ["t_0003.mda"]);
+
+            // The directory is lost for the second 2-D scan: before its
+            // start, in its first inner scan, before its end, or not at all.
+            for lost_at in 0..=3 {
+                let sub = dir.path().join(lost_at.to_string());
+                std::fs::create_dir(&sub).unwrap();
+                t.directory(&sub);
+                t.run_2d(1);
+                let first = files(&sub);
+                assert_eq!(first.keys().collect::<Vec<_>>(), ["t_0001.mda"]);
+
+                t.scans[0].counter = 2;
+                for step in 0..=3 {
+                    if step == lost_at && lost_at != 3 {
+                        t.directory(&gone);
+                    }
+                    match step {
+                        0 => t.data(0, 0),
+                        1 => t.run(1, 2, 1.0),
+                        2 => t.finish(0, 3.0),
+                        _ => {}
+                    }
+                }
+                t.directory(&sub);
+                let before = files(&sub);
+                assert_eq!(before.len(), if lost_at == 0 { 1 } else { 2 });
+
+                t.run(1, 3, 5.0);
+                let mut after = files(&sub);
+                assert_eq!(
+                    after.remove("t_0003.mda"),
+                    Some(alone["t_0003.mda"].clone())
+                );
+                assert!(
+                    after == before,
+                    "lost at {lost_at}: a finished file changed"
+                );
+            }
+        })
+        .await;
+    }
+
+    /// A scan that started unsaved has no place in any file, also when the
+    /// directory is back before its end.
+    #[epics_base_rs::epics_test]
+    async fn a_scan_started_unsaved_writes_nothing() {
+        on_task_thread(|t| {
+            let dir = tempfile::tempdir().unwrap();
+            t.directory(dir.path());
+            t.run(1, 1, 5.0);
+            let before = files(dir.path());
+
+            t.directory(&dir.path().join("gone"));
+            t.data(1, 0);
+            t.directory(dir.path());
+            t.finish(1, 6.0);
+            assert!(files(dir.path()) == before, "a finished file changed");
+        })
+        .await;
     }
 }

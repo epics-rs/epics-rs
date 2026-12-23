@@ -152,6 +152,7 @@ mod an_attribute_reads_only_as_text;
 mod an_emptied_input_link_clears_the_fetch_gate;
 mod an_invalid_cycle_sends_ivov;
 mod an_ioc_builder_builds_past_a_bad_save_file;
+mod an_mbbo_direct_sends_its_val_unsigned;
 mod an_off_table_readback_raises_nothing_of_its_own;
 mod an_out_link_cp_discard_prints_cs_warning;
 mod an_owed_callback_runs_when_its_dset_call_returns;

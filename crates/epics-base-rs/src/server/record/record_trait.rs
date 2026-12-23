@@ -6590,6 +6590,12 @@ pub trait Record: RecordAny + Send + Sync + 'static {
         }
     }
 
+    /// What C `writeValue` puts to SIOL under SIMM YES, where that is not
+    /// [`Self::output_link_value`].
+    fn simulated_output_value(&self) -> Option<EpicsValue> {
+        None
+    }
+
     /// Return multi-output link field pairs: (link_field, value_field), in
     /// the order C puts them.
     ///

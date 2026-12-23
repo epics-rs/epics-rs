@@ -11336,7 +11336,10 @@ impl PvDatabase {
                     .or_else(|| instance.record.val())
                     .map(super::PutSrc::Owned)
             } else {
-                super::PutSrc::of_output(rec, &instance, false)
+                match instance.record.simulated_output_value() {
+                    Some(value) => Some(super::PutSrc::Owned(value)),
+                    None => super::PutSrc::of_output(rec, &instance, false),
+                }
             }
         };
         match value {
